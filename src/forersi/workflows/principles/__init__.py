@@ -41,6 +41,7 @@ WHEEL_TOPIC_FILENAMES: dict[PrincipleTopic, str] = {
     "oversight": "oversight_and_hygiene.md",
     "ui_copy": "ui_and_copy.md",
     "code_style": "code_quality.md",
+    "doc_style": "ui_and_copy.md",
     "code_review": "blind_review.md",
 }
 

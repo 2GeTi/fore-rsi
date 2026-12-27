@@ -104,16 +104,25 @@ ANSI_THEME_ALIASES: dict[str, str] = {
 }
 ACTIVE_SYNTAX_LIGHT_THEME = False
 
+_CJK_RANGES = r"\u2e80-\u9fff\uf900-\ufaff\u3040-\u30ff\uac00-\ud7af"
+_CJK_OPEN_PUNCT = r"（《【「『“‘"
+_OPEN_PUNCT = rf"{_CJK_OPEN_PUNCT}("
+_CLOSE_PUNCT = r"，。、；：！？）》】」』”’…)\]"
+_NON_CJK_CORE = rf"[^ \t\r\n\f\v\u00a0{_CJK_RANGES}{_CJK_OPEN_PUNCT}]+"
+_NON_CJK_WORD = rf"[{_CJK_OPEN_PUNCT}]*{_NON_CJK_CORE}"
 CJK_WORD_UNIT_RE = re.compile(
-    r"\s*(?:"
-    r"[（《【「『“‘]*"
-    r"[\u2e80-\u9fff\uf900-\ufaff\u3040-\u30ff\uac00-\ud7af]"
-    r"[，。、；：！？）》】」』”’…—·]*"
-    r"|"
-    r"[^\s\u2e80-\u9fff\uf900-\ufaff\u3040-\u30ff\uac00-\ud7af]+"
-    r"[，。、；：！？）》】」』”’…]*"
-    r")\s*"
+    rf"[ \t\r\n\f\v]*(?:"
+    rf"[{_OPEN_PUNCT}]*[{_CJK_RANGES}]{{1,6}}\u00a0{_NON_CJK_WORD}(?:\u00a0(?:{_NON_CJK_WORD}|[{_OPEN_PUNCT}]*[{_CJK_RANGES}]))*[{_CLOSE_PUNCT}]*"
+    rf"|"
+    rf"[{_OPEN_PUNCT}]*[{_CJK_RANGES}][{_CLOSE_PUNCT}—·]*"
+    rf"|"
+    rf"{_NON_CJK_WORD}(?:\u00a0(?:{_NON_CJK_WORD}|[{_OPEN_PUNCT}]*[{_CJK_RANGES}]))*[{_CLOSE_PUNCT}]*"
+    rf"|"
+    rf"[{_CJK_OPEN_PUNCT}\u00a0]+"
+    rf")[ \t\r\n\f\v]*"
 )
+_TOKEN_BREAK_DELIMS = frozenset("/-_?&=:#+~")
+_CLOSING_PUNCT_CHARS = frozenset(").,:;!?]}`'\"，。、；：！？）》】」』”’…")
 MARKDOWN_LINK_RE = re.compile(r"\[([^\[\]\n]+)\]\([^()\n]+\)")
 MARKDOWN_EMPH_RE = re.compile(r"(\*\*|__)(.+?)\1")
 INLINE_CODE_SPAN_RE = re.compile(r"`([^`\n]+)`")
@@ -157,7 +166,8 @@ ToastRack, ToastRack:ansi {
 #graph-tabs #tabs-list-bar,
 #graph-tabs #tabs-list { width: auto; min-width: 0; }
 #graph-tabs Underline { width: 100%; }
-#session-status { width: 1fr; height: 1; padding: 0 1; content-align: right top; text-wrap: nowrap; text-overflow: ellipsis; }
+#session-status { width: 1fr; min-width: 0; height: 1; padding: 0; content-align: right top; text-wrap: nowrap; text-overflow: ellipsis; }
+#session-status-bar { width: 100%; height: 1; padding: 0 1; content-align: left top; text-wrap: nowrap; text-overflow: ellipsis; }
 #session-cost { width: auto; height: 1; padding: 0 0 0 1; text-wrap: nowrap; }
 #toggle-details,
 #toggle-details:hover,
@@ -278,7 +288,8 @@ class SelectableBody(Static):
         self.cached_width: int = -1
         self.cached_lines: int = 1
         self.cached_visual: Content | None = None
-        self.visual_cache: dict[tuple[int, int, bool], tuple[Content, int]] = {}
+        self.action_lines: dict[str, int] = {}
+        self.visual_cache: dict[tuple[int, int, bool], tuple[Content, int, dict[str, int]]] = {}
 
     @property
     def link_style(self) -> Style:
@@ -296,6 +307,7 @@ class SelectableBody(Static):
         self.cache_token = cache_token
         self.cached_width = -1
         self.cached_visual = None
+        self.action_lines = {}
         if cache_token is None:
             self.visual_cache.clear()
         self.refresh(layout=True)
@@ -318,21 +330,34 @@ class SelectableBody(Static):
         hit = self.visual_cache.get(cache_key)
         if hit is not None:
             self.visual_cache[cache_key] = self.visual_cache.pop(cache_key)
-            self.cached_visual, self.cached_lines = hit
+            self.cached_visual, self.cached_lines, self.action_lines = hit
             self.cached_width = target_width
             return self.cached_visual
         rendered = renderable_to_selectable_text(
             self.app.console, self.raw_renderable, target_width
         )
+        action_lines: dict[str, int] = {}
+        for span in rendered.spans:
+            if isinstance(span.style, Style):
+                click_act = span.style.meta.get("@click")
+                if isinstance(click_act, str) and click_act not in action_lines:
+                    action_lines[click_act] = rendered.plain.count("\n", 0, span.start)
         line_count = rendered.plain.count("\n") + 1
         visual = Content.from_rich_text(rendered, console=self.app.console)
         if len(self.visual_cache) >= 10:
             self.visual_cache.pop(next(iter(self.visual_cache)))
-        self.visual_cache[cache_key] = (visual, line_count)
+        self.visual_cache[cache_key] = (visual, line_count, action_lines)
         self.cached_width = target_width
         self.cached_lines = line_count
         self.cached_visual = visual
+        self.action_lines = action_lines
         return visual
+
+    def find_action_line(self, action: str) -> int | None:
+        """Return the 0-based wrapped line offset of `@click` `action` at the active body width."""
+        width = self.content_size.width or max(20, self.app.size.width - 4)
+        self.ensure_visual(width)
+        return self.action_lines.get(action)
 
     def render(self) -> Content:
         """Return the current width-wrapped `Content` visual with selection offsets intact."""
@@ -802,6 +827,45 @@ def format_action_button(
     )
 
 
+def _fold_overlong_token(token: str, width: int) -> list[str]:
+    """Split an unspaced path or URL across `width` cells without orphan closing punctuation."""
+    if width <= 4:
+        return chop_cells(token, width=width)
+    chunks: list[str] = []
+    rem = token
+    min_delim_cells = max(4, width // 2)
+    while cell_len(rem.rstrip(" \t\r\n\f\v")) > width:
+        first_chunk = chop_cells(rem, width=width)[0]
+        hard_idx = max(1, len(first_chunk))
+        best_delim_idx = 0
+        for idx in range(hard_idx, 1, -1):
+            if rem[idx - 1] not in _TOKEN_BREAK_DELIMS:
+                continue
+            if cell_len(rem[:idx]) < min_delim_cells:
+                break
+            tail = rem[idx:].lstrip(" \t\r\n\f\v")
+            if tail and tail[0] not in _CLOSING_PUNCT_CHARS:
+                best_delim_idx = idx
+                break
+        if best_delim_idx > 0:
+            cut_idx = best_delim_idx
+        else:
+            cut_idx = hard_idx
+            min_pull_idx = max(1, hard_idx - 4)
+            while cut_idx > min_pull_idx:
+                tail = rem[cut_idx:].rstrip(" \t\r\n\f\v")
+                tail_core = tail.rstrip("".join(_CLOSING_PUNCT_CHARS))
+                if tail and (tail[0] in _CLOSING_PUNCT_CHARS or cell_len(tail_core) < 2):
+                    cut_idx -= 1
+                    continue
+                break
+        chunks.append(rem[:cut_idx])
+        rem = rem[cut_idx:]
+    if rem:
+        chunks.append(rem)
+    return chunks
+
+
 def divide_cjk_line(text: str, width: int, *, fold: bool = True) -> list[int]:
     """Compute wrap break offsets across mixed CJK and Latin text without orphan punctuation."""
     if width <= 1 or not text:
@@ -813,7 +877,7 @@ def divide_cjk_line(text: str, width: int, *, fold: bool = True) -> list[int]:
         start, end = match.span()
         token = match.group(0)
         pos = end
-        stripped_len = cell_len(token.rstrip())
+        stripped_len = cell_len(token.rstrip(" \t\r\n\f\v"))
         full_len = cell_len(token)
         if cell_offset + stripped_len <= width:
             cell_offset += full_len
@@ -822,7 +886,7 @@ def divide_cjk_line(text: str, width: int, *, fold: bool = True) -> list[int]:
             if fold:
                 if cell_offset and start:
                     breaks.append(start)
-                chunks = chop_cells(token, width=width)
+                chunks = _fold_overlong_token(token, width)
                 offset = start
                 for idx, chunk in enumerate(chunks):
                     if idx > 0 and offset:

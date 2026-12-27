@@ -21,9 +21,9 @@ Pick between the three primary task and evolution workflows based on what you ar
 | --- | --- | --- |
 | `task-default` | Direct single-layer run for software engineering, algorithm competitions, tabular ML, or general research | Dedicated exploration, experiment, blind `Checker`, and `Watchdog` loop spending 100% of budget on the task |
 | `task-inference` | Direct single-layer run for LLM or deep-learning serving on a fixed model, accelerator chip, and workload | Stage and Roofline profiling first (`shared/target_profile.md` and `shared/experiment_runbook.md`), persistent compiler cache under `<cache-dir>/workflows/task-inference/`, and auto-mounted `skills/inference/` tools |
-| `rsi-default` (default when omitted) | Long unattended run where workflow rules may become a bottleneck, or evolving a reusable `--workflow` folder from `--reference` runs | Launches and supervises an inner `task-default` or `task-inference` session (sharing one combined budget) and updates workflow prompts and hooks live when recurring process bottlenecks appear |
+| `rsi-default` (default when omitted) | Standard or long unattended run where workflow rules may become a bottleneck, or evolving a reusable `--workflow` folder from `--reference` runs | Launches a pre-seeded inner `task-default` or `task-inference` session with zero outer cold-start LLM overhead, keeps outer supervision sleeping at 0 tokens while progress is healthy, and evolves workflow prompts and hooks live when recurring process bottlenecks appear |
 
-ForeRSI also ships `forersi-maintain` for repository maintenance and standalone `sidecar-checker`, `sidecar-watchdog`, and `sidecar-knowledge` workflows for offline verification, pool repair, and knowledge curation.
+ForeRSI also ships `forersi-maintain` for repository maintenance alongside `sidecar-checker`, `sidecar-watchdog`, `sidecar-knowledge-live`, `sidecar-knowledge-distill`, and `sidecar-knowledge-survey` for blind verification, pool repair, live trajectory synthesis, cross-session distillation, and primary-source domain surveys.
 
 Launch `task-inference` directly in a single layer when you want every token focused on your serving cluster:
 
@@ -53,7 +53,7 @@ Omit `--task` when you want to describe your goal directly in the Coordinator ch
 For repeatable multi-hour runs, put four concrete facts in a Markdown file and pass `--task my-task.md`:
 
 1. Goal and fairness boundaries: State the baseline and target or stretch metrics alongside non-negotiable invariants and what they protect, such as BF16 precision, context length, read-only holdout labels, or generation quality parity.
-2. Evaluation command and metric priority: Provide reproducible commands that write outputs into `$ARTIFACTS_DIR`, separate fast 10-to-30-second screening checks from full promotion runs, and state which metric breaks ties across concurrencies or splits.
+2. Evaluation command and metric priority: Provide reproducible commands that write outputs into `$ARTIFACTS_DIR`, separate fast 10-to-60-second screening checks from full promotion runs, and state which metric breaks ties across concurrencies or splits. Parameterized scripts let the experimenter register a zero-token `DeterministicEvalContract` with sealed read-only `shared/` harnesses. Sub-minute non-exclusive screening checks then run in-process during exploration and promote unchanged winners to formal runs in the same turn, while shared warm-service clusters reorder co-leased batches by topology affinity.
 3. Hardware and remote cluster access: List local CPU or GPU limits, or specify how local ForeRSI drives a remote cluster. A practical setup runs `forersi` on your local machine while agents sync candidate edits with `rsync` and execute benchmarks over passwordless `ssh` inside a resident container on the remote GPU node (list the SSH host alias, container name, pre-mounted weight and compiler cache paths, and assignable GPU IDs and ports).
 4. Team concurrency and budgets: Assign role counts and models (typically 2 to 4 `Explorer` slots, 1 `Experimenter` per independent benchmark queue, 1 cross-family `Checker`, and 1 `Watchdog`), enable `--elastic-slots` when multiple `Explorer` tracks share a single benchmark queue, and keep metric stop conditions separate from time, token, and USD budgets (default `$80`) so raising a budget later never changes the goal.
 
@@ -111,13 +111,13 @@ that improve c=16 throughput without regressing c=1 TPOT or GSM8K accuracy.
 ## Agent team
 - Explorer (4 total, elastic slots enabled):
     - 1 general slot on codex (gpt-5.4, medium): mount all session skills
-    - 1 first-principles slot on claude (claude-opus-4-6, medium): mount only
+    - 1 first-principles slot on agy (gemini-4-carbon, medium): mount only
       `profile-stage-bottlenecks` and `replay-layer-in-seconds`
     - 2 specialized slots on codex (gpt-5.4, medium) for `kernel-and-attention`
       and `scheduler-and-ipc`, mounting matching subsystem skills
 - Experimenter: 1 on codex (gpt-5.4-mini, medium), mounting only
   `cache-compile-and-warm-load`, `hot-reload-live-server`, and `cluster-eval`
-- Checker: 1 on claude (claude-opus-4-6, medium)
+- Checker: 1 on agy (gemini-4-carbon, medium)
 - Watchdog: 1 on codex (gpt-5.4-mini, low)
 
 ## Evaluation
@@ -191,25 +191,27 @@ Describe per-group focus areas and skill assignments plainly under `## Agent tea
 
 ## Mount custom and private knowledge
 
-Pass `--knowledge` on the command line to snapshot read-only knowledge packages into `<session>/runtime/knowledge/`, keeping curated domain and methodology references separate from the session's writable `<output-dir>/<session>/knowledge_base/` output folder. The Coordinator also discovers unmounted packages under `local/knowledge/` and `knowledge/` so your task file can request them dynamically, and `--reference` continuations inherit snapshotted packages automatically. Built-in workflows pre-mount their matching packages through `BaseWorkflow.knowledge_bases` (`task-default` mounts `task-default`, and `task-inference` mounts `task-inference` and `task-default`).
+Pass `--knowledge` on the command line to snapshot read-only knowledge packages or `<pkg>/<category>` subtopic slices into `<session>/runtime/knowledge/`, keeping reusable domain references separate from `<output-dir>/<session>/knowledge/`, where `sidecar-knowledge-live` writes the nine-section knowledge cards produced during the run. The sidecar's own runtime state, transcripts, and workspace live under `<output-dir>/<session>/subworkflows/sidecar-knowledge-live/`. The Coordinator also discovers unmounted packages under `local/knowledge/` and `knowledge/` so your task file can request them dynamically, and `--reference` continuations inherit snapshotted packages automatically. Built-in workflows pre-mount their matching domain packages through `BaseWorkflow.knowledge`: `task-default` mounts `general`, `task-inference` mounts `general` and `inference`, `rsi-default` and `forersi-maintain` mount `workflows`, and `sidecar-knowledge-*` mounts `general/research-and-learning` meta-knowledge alongside any parent domain snapshots.
 
-ForeRSI searches five locations in priority order when resolving `--knowledge` targets (see [Knowledge Packages](../knowledge/README.md) for the two-branch `knowledge/index.md` and `meta-knowledge/index.md` article structure):
+All roles open relevant nine-section `<category>/<slug>.md` articles and sibling `<category>/<slug>/` companion scripts beyond `index.md`, treating every knowledge article, companion probe, mounted `SKILL.md`, external paper, upstream or vendor operator library, and prior node record as a conditioned falsifiable hypothesis rather than dogma: they verify setup and boundary premises against active hardware and bottleneck shares, test transferred ideas with a local probe under 15 seconds on current code, re-probe prior dead ends whenever their failure precondition changes, and cite counter-evidence so `Knowledge` (`knowledge-1`) updates or deletes disproved cards in place.
+
+ForeRSI searches five locations in priority order when resolving `--knowledge` targets (see [Knowledge Packages](../knowledge/README.md) for the flat frontmatter-free nine-section `index.md` layout):
 
 | Location | Git tracking | Typical use |
 | --- | --- | --- |
-| Explicit path (`./my-kb` or `/abs/path/to/kbs`) | Caller-managed | Mount a local knowledge package or expand a parent category folder to all leaf packages inside it |
-| `local/knowledge/` | Ignored by `.gitignore` | Store proprietary hardware bounds, internal architecture notes, and private lessons without committing them (overrides same-named public packages) |
+| Explicit path (`./my-kb` or `/abs/path/to/kb`) | Caller-managed | Mount a local knowledge package directory directly |
+| `local/knowledge/` | Ignored by `.gitignore` | Store private packages (overrides same-named public packages when `index.md` is present), or drop private companion overlays under `<pkg>/<cat>/<slug>/` onto public cards without forking `<slug>.md` |
 | `knowledge/` (project checkout) | Caller-managed | Share team knowledge packages inside your own project repository |
 | `~/.config/forersi/knowledge/` (`%APPDATA%\forersi\knowledge` on Windows) | Outside repo | Reuse personal or team private knowledge packages across projects on one machine |
-| Packaged `knowledge/` | Bundled with ForeRSI | Built-in `task-default`, `task-inference`, `rsi-default`, and `forersi-maintain` packages |
+| Packaged `knowledge/` | Bundled with ForeRSI | Built-in `general`, `inference`, `quantum`, and `workflows` domain packages |
 
-Mount extra knowledge packages at launch or append new ones onto a saved session during `forersi resume`:
+Mount whole packages or `<pkg>/<category>` subtopic slices at launch, or append new ones onto a saved session during `forersi resume`:
 
 ```bash
 forersi --session serving-opt \
   --workflow task-inference \
   --task my-task.md \
-  --knowledge sm90-serving \
+  --knowledge inference/kernel-design \
   --knowledge ./project-kb \
   --detach
 ```
@@ -220,18 +222,18 @@ forersi resume --session serving-opt --knowledge ./new-comm-kb --detach
 
 ### Differentiate knowledge across Explorer groups
 
-Just like skills, the Coordinator can shard mounted knowledge packages across working seats (`Checker` blind reviews and `forersi check` walkthroughs stay unmounted):
+Just like skills, the Coordinator can shard mounted knowledge packages and `<pkg>/<category>` slices across working seats (`Checker` blind reviews and `forersi check` walkthroughs stay unmounted):
 
-- Unfiltered seats see every session package: Leaving a role or `Explorer` group without a knowledge filter exposes all session-mounted knowledge indexes alongside `<session>/knowledge_base/`.
-- Filtered seats focus on assigned packages: Listing specific package names on an `Explorer` group restricts its Turn-1 briefing and step-prompt built-in knowledge views to only those assigned packages plus `<session>/knowledge_base/`, preventing unrelated large catalogs from crowding that seat's context and carrying the assignment forward across `-2` and `-3` context rotations.
+- Unfiltered seats see every session package: Leaving a role or `Explorer` group without a knowledge filter exposes all session-mounted knowledge indexes alongside `<session>/knowledge/`.
+- Filtered seats focus on assigned slices: Listing specific package names or `<pkg>/<category>` subpaths on an `Explorer` group restricts its Turn-1 briefing and step-prompt knowledge views to only those assigned slices plus `<session>/knowledge/`, preventing unrelated catalogs from crowding that seat's context and carrying the assignment forward across `-2` and `-3` context rotations.
 
 State per-group knowledge assignments alongside skills under `## Agent team`:
 
 ```markdown
 ## Agent team
 - Explorer (3 slots):
-    - 1 first-principles slot: mount only `task-default` knowledge package
-    - 1 kernel slot: mount `task-inference` and `sm90-serving` knowledge packages
+    - 1 first-principles slot: mount only `general` knowledge package
+    - 1 kernel slot: mount `inference/kernel-design` and `sm90-serving` knowledge
     - 1 full-context synthesis slot: mount all session knowledge packages
 ```
 
@@ -308,17 +310,31 @@ ForeRSI tracks session spend separately from provider account balances so you ca
 
 ### Manage multiple accounts and check quota
 
-In a running or resumable local session, focus `Work progress` and press `b` or `a` to open the Accounts & Budgets panel (completed root sessions and `--ssh` mirrors skip local balance queries):
+In a running or resumable local session, focus `Work progress` and press `b` or `a` to open the Accounts & Budgets panel (completed root sessions, `--ssh` mirrors, and copied cross-host directories display recorded session snapshots without querying viewing-host credentials):
 
-- Directory-isolated profiles and Desktop import: Clicking add-account under Antigravity, Codex, Claude Code, or Pi runs native CLI login inside an isolated profile directory without overwriting host-wide credentials. Antigravity profiles store file-backed CLI OAuth tokens separately from the Desktop `Antigravity.app` Keychain while sharing SSH config, global skills, and conversation history, so you can keep one account signed in on Desktop while ForeRSI runs or rotates across other saved CLI accounts. Whenever Desktop `Antigravity.app` is signed into an account not yet saved or active in ForeRSI, the Antigravity section offers a one-click import or switch action without opening a browser login flow. Profiles activate once added or selected, and running agents switch between turns while keeping their conversation history.
-- Active and backup quota windows: Displays rolling remaining percentages and reset timestamps (with weekly windows listed first) for both the active account and every saved backup account on Antigravity, Codex, and Claude Code, plus live API balances or configured provider status on Pi.
-- Cached queries: Readings cache locally per profile for 5 minutes with zero background polling while closed; click the refresh button inside the panel to re-query active and backup accounts together.
+- Directory-isolated profiles and Desktop import: Clicking `[+ Account]` under Antigravity, Codex, Claude Code, or Pi runs native CLI login inside an isolated profile directory without overwriting host-wide credentials. Antigravity profiles store file-backed CLI OAuth tokens separately from the Desktop `Antigravity.app` Keychain while sharing SSH config and global skills, so you can keep one account signed in on Desktop while ForeRSI runs other saved CLI accounts. Whenever Desktop `Antigravity.app` is signed into an account not yet in the session pool, the Antigravity row offers `[+ Add to pool]` and `[⇄ Set primary]` without opening a browser. Isolated profiles share local conversation directories across saved CLI accounts so an interrupted mid-node turn can fail over in place when needed, while clean node-boundary account switches open a fresh conversation with a four-dimensional Turn-1 briefing so the new account never replays an old account's long history against a cold cloud prompt cache.
+- Equal-peer pool quotas and expiry runways: Displays remaining percentages, time remaining until reset alongside reset timestamps (with seven-day windows listed before five-hour windows), `[✓ In pool]` toggles, and bound logical seats side by side across the CLI primary account and all saved profiles on Antigravity, Codex, and Claude Code, plus live API balances or configured provider status on Pi.
+- On-demand cached queries: Each profile's reading caches locally with a jittered five-minute cooldown and zero background polling, including profiles that return empty windows or await their first turn. Opening the panel displays cached snapshots from disk and refreshes only an expired primary account; click `[↻ Refresh]` to re-check all saved accounts sequentially with random stagger delays.
 
 Every backend row in Accounts & Budgets also includes an `[API Key]` toggle for session-scoped pay-as-you-go key pools (`<session>/runtime/harnesses/<agy|codex|claude|pi>/api_keys.json`, permissions `0600`):
 
 - Explicit authorization only: ForeRSI never falls back automatically from an exhausted OAuth subscription to a paid API key pool. Paid keys take effect only when you enter and apply them for that session (or pass `GEMINI_API_KEYS`, `OPENAI_API_KEYS`, `ANTHROPIC_API_KEYS`, or `PI_API_KEYS` on the command line), and clicking `[Use OAuth]` or `[Use Account]` switches the session back to local subscription or profile credentials on the next turn.
 - Deterministic slot pinning: When you supply multiple comma- or space-separated keys (on `pi`, prefix keys with the provider name when needed, such as `deepseek:sk-...`), each member slot binds deterministically to one key across turns. That keeps per-member prompt caches warm while multiplying per-key request and spend-rate ceilings.
 - 1-token generation check and cap quarantine: Applying keys or starting a session runs a concurrent 1-token generation check against each key rather than a quota-exempt model list check. Keys rejected with `401` (invalid key) or `403` (billing or permission denied) block the update with per-key diagnostics, while keys hitting a `429` monthly spending cap alongside healthy keys are quarantined into `disabled_keys` automatically so active slots use only verified keys.
+
+### Shard seats across multiple subscription accounts
+
+When two or more saved OAuth profiles are enabled for a session, ForeRSI distributes concurrent seats across distinct accounts and records sticky leases in `<session>/runtime/harnesses/<harness>/oauth_profiles.json`. Each base seat (`explorer-1` across `-2` and `-3` context rotations) stays on its leased account throughout an active multi-turn conversation so local transcripts and cloud prompt caches remain intact. When one account hits a `429` quota limit or expired login, only seats on that depleted bucket move to another enabled account while global `active.json` and healthy sibling seats stay untouched.
+
+Toggle `[✓ In pool]` on any saved profile card in Accounts & Budgets to add or remove accounts from the current session pool live. When two or more profiles are saved and team seats exist, the seat assignment list below the pool covers every logical seat across single-layer runs, managed `rsi-default` inner runs, and active companion sidecars. Click `[⇄ Account]` on any row to cycle that seat between `Auto` routing and saved profiles, or click `[Reset all to Auto]` to clear manual pins. Idle seats without an open transcript rebind immediately, while a seat holding an active multi-turn conversation yields to live terminal typing and rotates onto the new account at its next clean boundary via a four-dimensional Turn-1 briefing so in-flight context and cloud prompt caches stay clean. Managed inner sessions launched by `rsi-default` share the outer session's enabled account pool while keeping outer and inner per-seat pins separate, and you can also restrict the pool or pin seats on launch or `forersi resume`:
+
+```bash
+forersi --session multi-acct --harness agy \
+  --account-profile agy:explorers/explorer-1=alice@example.com \
+  --account-profile codex:default,bob@example.com
+```
+
+When assigning a fresh seat in `Auto` mode, ForeRSI prefers accounts whose weekly or short quota windows expire sooner so expiring allowances are used before reset. After an account crosses its seven-day reset and starts a new cycle, any active mid-node conversation finishes uninterrupted on that account before the seat yields to an earlier-expiring account at its next fresh conversation start.
 
 ### Run detached, reattach, and use elastic slots
 
@@ -350,7 +366,7 @@ While attached to a workspace, the left sidebar footer provides session lifecycl
 
 | Control or alert button | Action |
 | --- | --- |
-| `[|| Pause]` / `[▶ Resume]` | Pause new agent turns at a clean checkpoint while keeping healthy background experiments alive for seamless pickup on resume |
+| `[|| Pause]` / `[▶ Resume]` | Pause new agent turns at a clean checkpoint while keeping healthy background experiments alive so they continue directly on resume |
 | `[■ Terminate]` | Stop all active and background experiment processes, finalize the session, and write the closing report |
 | `[detach]` | Close the terminal viewer while keeping the workflow running in the background |
 | `[+2h & Resume]`, `[+$80 & Resume]`, `[+500M & Resume]` | Extend a reached runtime, USD, or token budget cap and resume in one click |
@@ -362,7 +378,7 @@ Pausing a session via `[|| Pause]` (or when a budget or API quota limit pauses e
 
 When a session pauses after reaching its active runtime, USD (default `$80`), or token budget cap, reopen `forersi --session nightly-run` and click one of the `+Resume` buttons in the top bar (or press `b` to set custom limits in Accounts & Budgets and resume); alternatively, run `forersi resume --session nightly-run` and ask the Coordinator in chat to raise the budget (note that CLI `--budget` applies only to `forersi check`).
 
-When Antigravity, Codex, Claude Code, or Pi hits a quota allowance or an expired OAuth grant on a saved profile, ForeRSI rotates to the next healthy saved account on that backend before shifting slots to fallback models. If no healthy backup account or fallback model remains, the session pauses in place while keeping each member's original name, conversation history, and active leases intact so resuming after an account switch or quota reset continues directly in the same member slots. Auto-resume defaults to off; when enabled via `--auto-resume-on-quota-reset` or the panel toggle, ForeRSI also recovers active members automatically after unexpected host process kills, while respecting manual pauses and `forersi stop`.
+When Antigravity, Codex, Claude Code, or Pi hits a quota allowance or an expired OAuth grant on a saved profile, ForeRSI shifts only the affected seat onto the next healthy enabled profile in the session pool before shifting slots to fallback models. If no healthy profile or fallback model remains, the session pauses in place while keeping each member's original name, conversation history, and active leases intact so resuming after an account switch or quota reset continues directly in the same member slots. Auto-resume defaults to off; when enabled via `--auto-resume-on-quota-reset` or the panel toggle, ForeRSI resumes after a jittered post-reset grace window and recovers active members automatically after unexpected host process kills, while respecting manual pauses and `forersi stop`.
 
 When launched interactively on a desktop terminal without inline Kitty PNG support, ForeRSI hands off automatically to Ghostty, Kitty, or WezTerm if installed (WezTerm on Windows) for smooth mouse support and inline charts. Export `FORERSI_HOST_TERMINAL=current` to stay in your current terminal.
 
@@ -380,8 +396,8 @@ forersi --session sglang-round2 \
 
 ForeRSI mounts every `--reference` target read-only so prior sessions are never altered:
 
-- Task workflow continuation: When constraints and evaluation rules match, the new team can seed `#0` directly from a verified frontier node in a compatible reference run, or import complementary prior branches as read-only snapshots to open clean child branches on top while reusing `shared/` notes and `knowledge_base/` articles across multiple references.
-- Workflow evolution and sidecars: `rsi-default` and `sidecar-*` inspect the referenced exploration graph, workspace diffs, and raw transcripts directly to diagnose workflow bottlenecks, blind-check nodes, or curate knowledge.
+- Task workflow continuation: When constraints and evaluation rules match, the new team can seed `#0` directly from a verified frontier node in a compatible reference run, or import complementary `mature` branches as read-only snapshots to open clean child branches on top without copying prior single-run profiles or uncurated session notes automatically (use `sidecar-knowledge-distill` whenever you want transferable findings promoted into a persistent knowledge package).
+- Workflow evolution and sidecars: `rsi-default` and `sidecar-*` inspect the referenced exploration graph, workspace diffs, and raw transcripts directly to diagnose workflow bottlenecks, blind-check nodes, or distill transferable knowledge.
 
 To move a session onto a larger machine, copy `<output-dir>/<session>/` and resume by directory path:
 
@@ -397,7 +413,7 @@ You do not need to wait for a round to finish before changing course. Message th
 
 - Shift exploration priorities: Ask the Coordinator to retire low-yield branches, queue new technical leads (available Explorers pick them up in order as slots free up), or toggle elastic concurrency slots.
 - Update budgets and roles live: Press `b` in `Work progress` to change time, token, USD, or per-backend limits, role concurrency, assigned models, or quota auto-resume without restarting active agents (or ask the Coordinator in chat).
-- Built-in oversight and on-demand sidecars: Watchdog sleeps at zero idle tokens during healthy runs and wakes on physical progress anomalies to inspect raw diffs and exit codes, steer healthy slots with new facts, reset drifted turns with clean Turn-1 briefings, and repair invalid pool records, while breakthrough knowledge notes are co-verified by Checker during promotion. You can also run `sidecar-watchdog` externally with `--reference`, or run `sidecar-knowledge` standalone to curate findings offline.
+- Built-in oversight and knowledge sidecars: Enabled companion sidecars `sidecar-checker`, `sidecar-watchdog`, and `sidecar-knowledge-live` mount under `<session>/subworkflows/<sidecar>/` at zero tokens as soon as the task is published, storing each sidecar's own runtime state, transcripts, and workspaces there while writing curated nine-section knowledge articles to `<session>/knowledge/`. Watchdog sleeps at zero idle tokens during healthy runs, executes lean incremental circuit-breaker checks on routine wakeups across raw diffs, exit codes, and longitudinal pre-run versus measured trajectories (snoozing verified turns in `normal` quiet posture and resetting drifted or runaway turns with clean Turn-1 briefings), and together with `rsi-default`'s outer Supervisor runs a full-owner strategic reflection every `watchdog_reflection_interval` cycles (default 5, 0 to disable; dynamically adjustable through Coordinator or Watchdog and synchronized across managed inner sessions) against primary bottlenecks, single-node breakthrough magnitude, wave-over-wave iteration acceleration, per-node token/USD efficiency, tree diversity, and supervision spend share. `sidecar-knowledge-live` synthesizes settled empirical trajectories into `<session>/knowledge/` on an adaptive batch interval defaulting to at least 6 settled nodes or the active `Explorer` slot count, scouts uncovered primary bottlenecks non-blockingly via full primary sources and local probes under 15 seconds when session-scoped initial profile gaps, stagnation streaks, or Coordinator and Watchdog requests fire (routing outer `rsi-default` requests directly into active managed `<inner_session>/knowledge/` and disclosing unbenchmarked priors explicitly in Sections 5 and 6), runs deterministic structural, citation-range, and 15-second companion probe pre-checks in the same submission turn before `sidecar-checker` blind verification, and refreshes `explorations/frontier_brief.md` immediately. You can also run `sidecar-watchdog` externally with `--reference`, distill completed sessions into a persistent package with `sidecar-knowledge-distill`, or survey upstream repositories and papers into a package with `sidecar-knowledge-survey`.
 
 <details>
 <summary>Run manual external experiments or clear unconfirmed cleanup</summary>
@@ -456,22 +472,24 @@ Attach to any active or saved session to explore the live `Work progress` canvas
 
 ### Work progress workspace
 
-The left sidebar lists every agent pane, session controls, the Accounts & Budgets entry, and any nested inner sessions, while the top-right badge tracks cumulative spend and active runtime against your configured limits. Both the sidebar and the Agent team canvas separate active, standby, and historical seats by color and icon: running turns light up live, members waiting on an experiment or review hold at zero tokens, and paused standby seats stay readable in steel-slate `‖` while permanently rotated-out or finished seats fade out with `·`. Clicking any dormant member opens its foldable conversation transcript from Turn 1, and clicking the Coordinator of a live child or `--ssh` session connects straight to its interactive CLI.
+The left sidebar lists every agent pane, session controls, the Accounts & Budgets entry, and any nested inner sessions, while the top-right badge tracks cumulative spend and active runtime against your configured limits. On the Agent team canvas, each logical seat renders as a single card tracking its active shift generation and cumulative deliveries or reviews, while earlier rotated shifts stay folded in the left sidebar. Stage pools align active `#ID` handoffs horizontally across Exploration, Experiment, and Review columns with labeled bus wires, and companion Watchdog and Knowledge seats report live check-in and card-curation progress alongside the Coordinator. Running turns light up live, members waiting on an experiment or review hold at zero tokens, paused standby seats stay readable in steel-slate `‖`, and finished seats fade out with `○`. Each member name also shows a muted integer step count once it calls tools, incrementing live during long turns so you can see active progress and cumulative steps at a glance. When multiple accounts run concurrently, Agent team cards, Cost & usage (`By harness & budget` and `Members`), Overview branch rows, and node Proposal / Experiments headers display each seat's active `@account` badge (preserving distinguishing suffixes across shared-prefix emails) and show green pool-relay status whenever a single account's short window cools down while sibling accounts relay. Clicking any dormant member opens its foldable conversation transcript from Turn 1, and clicking the Coordinator of a live child or `--ssh` session connects straight to its interactive CLI.
+
+Opening a `sidecar-*` subworkflow adapts both upper views to that sidecar's role. Knowledge sidecars draw a category-grouped Knowledge graph with Section 8 cross-card links and runnable script badges, `sidecar-checker` lays out Review verdicts with direct access to standalone review reports, and `sidecar-watchdog` renders an Oversight timeline highlighting periodic strategic reflections. Switching to Agent team inside any sidecar shows its upstream input source, active seats, and downstream verification or target-session pulse, and clicking the target session card drills into a read-only view of that referenced session.
 
 Amber and rose badges mark only the specific seat that hit a quota limit, sign-in prompt, or runtime error, so manual team pauses never look like an alarm wall. When an exception, multi-branch fault, backend login failure, or `--ssh` drop pauses execution, the top alert bar stays compact on one or two lines without pushing the canvas off screen. Click `[Details]` or the alert headline on any terminal pane, or press `d` in `Work progress`, to open the full wrapped diagnostic modal with the trailing `runtime/workflow.log` error block, one-click clipboard copy, and a direct jump to the affected member pane.
 
-Each exploration card places `#ID` on its top border, pairs total node runtime with minute-and-hour durations across Explore, Queue, Experiment, and Review, and keeps co-leased runs waiting for hardware in Queue until execution starts. Cards align up to three metrics in `#0` condition order, leading each row with net gain over the strongest measured parent: full `"valid"` runs appear in green when improved, rose when regressed, and sky when flat, while fast `"reference"` screens stay amber and turn their delta rose on a drop. Rows compared against a non-`#0` parent add a right-hand cumulative delta against `#0` on wide viewports, and the Proposal and Experiments tabs share the same aligned multi-condition table alongside role attribution and spend.
+Each exploration card places `#ID` on its top border and pairs total node runtime with minute-and-hour durations across Explore, Queue, Experiment, and Review. Passive waits name what the branch is waiting on: cards show queued for experiment while waiting on hardware or co-leased batches, awaiting conclusion once measurements land on disk, monitoring inner run while an outer `rsi-default` candidate observes a live inner session, queued for review or reviewing across `Checker` verification, awaiting closeout while the Coordinator confirms final deliverables, and awaiting quota or sign in required when a backend pauses on credentials. Seats studying primary sources or choosing their next direction appear beside the active frontier as provisional New node cards with live minute timers until they register a `#ID`; double-clicking any active or provisional card or pressing `Enter` opens that seat's live terminal conversation. Cards align up to three metrics in `#0` condition order, leading each row with net gain over the strongest measured parent: full `"valid"` runs appear in green when improved, rose when regressed, and sky when flat, while fast `"reference"` screens stay amber and turn their delta rose on a drop. Rows compared against a non-`#0` parent add a right-hand cumulative delta against `#0` on wide viewports, and the Proposal and Experiments tabs share the same aligned multi-condition table alongside role attribution and spend.
 
 Keyboard shortcuts when `Work progress` is focused:
 
 | Key | Action |
 | --- | --- |
-| `1` / `2` / `3` | Switch the upper canvas between Exploration graph, Agent team, and Progress charts (always visible on Kitty-capable terminals) |
+| `1` / `2` / `3` | Switch the upper canvas between Exploration graph, Agent team, and Progress charts (shown on workflows with numeric progress charts in Kitty-capable terminals) |
 | `-`, `0`, `+` or `=` | Zoom out, reset to 100%, or zoom in on the graph (or click the divider zoom buttons) |
 | `h` / `l` or `[` / `]` | Pan horizontally across the graph; hold Shift (`H` / `L`) for larger steps |
 | `y` / `Y` | Cycle the chart and Overview Y-axis scale across Raw, Gain %, and Multiple × |
 | `x` / `X` | Cycle the Progress charts X-axis across active runtime, step, USD cost, calls, tokens, and compute |
-| `o` / `c` / `m` / `k` | Switch the lower detail pane between Overview, Cost & usage, Message space, and Task knowledge (selecting a card adds Proposal, Experiments, or Watchdog report tabs) |
+| `o` / `c` / `m` / `k` | Switch the lower detail pane between Overview, Cost & usage, Message space, and Knowledge (selecting a card adds Proposal, Experiments, Watchdog report, or Review report tabs) |
 | `b` or `a` | Open the Accounts & Budgets modal |
 | `d` | Open or close the full pause and fault diagnostic modal when an alert has extended details |
 | `r` or `R` | Resume a paused or interrupted session from its latest checkpoint, or confirm an in-place conversation refresh when a live idle Coordinator reaches the compaction rotation threshold |

@@ -4,11 +4,13 @@
 """Role, backend harness, model, and reasoning-effort slot scheduler for workflow agents."""
 
 import asyncio
+import random
 import time
 from collections import Counter, deque
 from collections.abc import AsyncGenerator, Callable, Collection, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
+from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Literal
 
 from loguru import logger
@@ -18,25 +20,32 @@ from forersi.agent_runtimes import canonical_harness_name, find_saved_member_har
 from forersi.agent_runtimes.account_profiles import (
     ISOLATED_PROFILE_HARNESSES,
     SIGNED_OUT_PROFILE_ID,
-    activate_account_profile,
-    active_account_profile_id,
     clear_profile_quota_exhaustion,
     extract_quota_reset_hint,
     extract_quota_reset_timestamp,
     inspect_local_harness_account,
     is_profile_model_exhausted,
-    list_account_profiles,
     models_match_quota_key,
     profile_exhausted_models,
     record_profile_quota_exhausted,
     resolve_quota_exhaustion_key,
-    select_healthy_backup_profile,
 )
-from forersi.agent_runtimes.quota_monitor import query_depleted_profile_reset_at
+from forersi.agent_runtimes.quota_monitor import (
+    query_depleted_profile_reset_at,
+    schedule_session_pool_quota_probe,
+)
+from forersi.agent_runtimes.session_profiles import (
+    failover_member_oauth_profile,
+    has_healthy_session_oauth_profile,
+    list_session_enabled_profiles,
+    needs_post_ignition_quota_refresh,
+    reconcile_seat_oauth_lease_after_turn,
+)
 from forersi.agent_runtimes.usage_store import parse_member_seat_and_generation
 from forersi.config import AgentConfig, AgentHarness, CanonicalHarness, ReasoningEffort
 from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent
 from forersi.workflow_runtimes.coordinator_loop import enqueue_coordinator_event
+from forersi.workflow_runtimes.knowledge import parse_knowledge_slice_spec
 from forersi.workflow_runtimes.turn_errors import (
     TURN_RUNTIME_EXCEPTIONS,
     AgentQuotaExhaustedError,
@@ -64,9 +73,7 @@ __all__ = [
 type Quota = int | Literal["unlimited"]
 type ModelSettings = tuple[CanonicalHarness, str | None, ReasoningEffort | None]
 type Slot = tuple[type[BaseAgent], ModelSettings]
-type AllocationProfileTuple = (
-    tuple[str, tuple[str, ...]] | tuple[str, tuple[str, ...], tuple[str, ...]]
-)
+type AllocationProfileTuple = tuple[str, tuple[str, ...], tuple[str, ...]]
 
 
 class AgentAllocation(BaseModel):
@@ -117,24 +124,24 @@ class AgentAllocation(BaseModel):
             "of this allocation; leave empty to mount all session skills."
         ),
     )
-    knowledge_bases: tuple[str, ...] = Field(
+    knowledge: tuple[str, ...] = Field(
         default=(),
         description=(
-            "Optional subset of session or discoverable knowledge-base package slugs or names "
-            "mounted specifically onto members of this allocation (alongside the shared writable "
-            "`<session>/knowledge_base/`); leave empty to mount all session knowledge bases."
+            "Optional subset of session or discoverable knowledge package names or "
+            "`<package>/<category>` subtopic slices mounted onto members of this allocation "
+            "(alongside `<session>/knowledge/`); leave empty to mount all session knowledge."
         ),
     )
 
 
 @dataclass(frozen=True, slots=True)
 class RoleAllocationProfile:
-    """Per-allocation `(quota, specialty, skills, knowledge_bases)` shard metadata within a `(role, settings)` slot."""
+    """Per-allocation `(quota, specialty, skills, knowledge)` shard metadata within a `(role, settings)` slot."""
 
     quota: Quota
     specialty: str = ""
     skills: tuple[str, ...] = ()
-    knowledge_bases: tuple[str, ...] = ()
+    knowledge: tuple[str, ...] = ()
 
 
 @dataclass(eq=False)
@@ -171,8 +178,10 @@ class AgentScheduler:
         default_harness: str = AgentConfig.harness,
         companion_role_names: Collection[str] = (),
         default_elastic_slots: bool = False,
+        session_directory: Path | None = None,
     ) -> None:
         """Initialize each registered role with a default quota of 1 native-model slot."""
+        self.session_directory: Path | None = session_directory
         self.role_classes = dict(role_classes or {})
         self.companion_role_names: frozenset[str] = frozenset(companion_role_names)
         self.companion_allocations: dict[str, tuple[AgentAllocation, ...]] = {
@@ -194,7 +203,8 @@ class AgentScheduler:
         self.allocation_profiles: dict[Slot, tuple[RoleAllocationProfile, ...]] = {}
         self._declared_allocation_profiles: dict[Slot, tuple[RoleAllocationProfile, ...]] = {}
         self.available_session_skill_names: frozenset[str] = frozenset()
-        self.available_session_knowledge_base_names: frozenset[str] = frozenset()
+        self.available_session_knowledge_names: frozenset[str] = frozenset()
+        self.available_session_knowledge_categories: dict[str, frozenset[str]] = {}
         self.default_elastic_slots: bool = default_elastic_slots
         self.team_elastic_slots: bool | None = None
         self.role_elastic_slots: dict[type[BaseAgent], bool] = {}
@@ -411,12 +421,10 @@ class AgentScheduler:
                     slot_max_subagents = agent_config.max_subagents
                 else:
                     slot_max_subagents = AgentConfig.DEFAULT_MAX_SUBAGENTS
-                chosen_specialty, chosen_skills, chosen_knowledge_bases = (
-                    self._select_allocation_profile(
-                        slot_key,
-                        agent_config=agent_config,
-                        preferred_profile=preferred_profile,
-                    )
+                chosen_specialty, chosen_skills, chosen_knowledge = self._select_allocation_profile(
+                    slot_key,
+                    agent_config=agent_config,
+                    preferred_profile=preferred_profile,
                 )
                 config = replace(
                     agent_config or workflow.default_agent_config,
@@ -427,7 +435,7 @@ class AgentScheduler:
                     auto_compact_tokens=self.auto_compact_tokens,
                     specialty=chosen_specialty,
                     skills=chosen_skills,
-                    knowledge_bases=chosen_knowledge_bases,
+                    knowledge=chosen_knowledge,
                 )
                 role_prefix = agent_class.role_name.lower()
                 role_saved = workgroup.saved_agent_names.get(agent_class.role_name)
@@ -530,7 +538,11 @@ class AgentScheduler:
                         and startup_transient_failures + 1 < startup_retry_limit
                     ):
                         startup_transient_failures += 1
-                        delay = retry_delay * (2 ** (startup_transient_failures - 1))
+                        delay = (
+                            retry_delay
+                            * (2 ** (startup_transient_failures - 1))
+                            * random.uniform(0.80, 1.25)
+                        )
                         logger.warning(
                             "Retrying transient startup error on {} (attempt {}/{}, backoff {:.1f}s): {}",
                             agent.get_full_name(),
@@ -684,31 +696,41 @@ class AgentScheduler:
                             f"available session skills: {sorted(self.available_session_skill_names)}."
                         )
                 clean_kbs = tuple(
-                    dict.fromkeys(
-                        kb.strip() for kb in allocation.knowledge_bases if kb and kb.strip()
-                    )
+                    dict.fromkeys(kb.strip() for kb in allocation.knowledge if kb and kb.strip())
                 )
                 if clean_kbs:
                     available_kbs_lower = {
-                        item.lower() for item in self.available_session_knowledge_base_names
+                        item.lower() for item in self.available_session_knowledge_names
                     }
                     if not available_kbs_lower:
                         raise ValueError(
-                            f"Role {name!r} allocation requested knowledge_bases {list(clean_kbs)}, "
+                            f"Role {name!r} allocation requested knowledge {list(clean_kbs)}, "
                             "but no session knowledge packages are mounted (pass --knowledge, "
-                            "extra_knowledge_bases, or leave knowledge_bases empty)."
+                            "extra_knowledge, or leave knowledge empty)."
                         )
-                    unknown_kbs = [
-                        kb
-                        for kb in clean_kbs
-                        if kb not in self.available_session_knowledge_base_names
-                        and kb.lower() not in available_kbs_lower
-                    ]
+                    unknown_kbs: list[str] = []
+                    for kb in clean_kbs:
+                        pkg_tok, sub_tok = parse_knowledge_slice_spec(kb)
+                        if (
+                            pkg_tok not in self.available_session_knowledge_names
+                            and pkg_tok.lower() not in available_kbs_lower
+                        ):
+                            unknown_kbs.append(kb)
+                            continue
+                        if sub_tok is not None:
+                            avail_cats = self.available_session_knowledge_categories.get(
+                                pkg_tok.lower(), frozenset()
+                            )
+                            if sub_tok not in avail_cats:
+                                raise ValueError(
+                                    f"Unknown knowledge subtopic {kb!r} in role {name!r} allocation; "
+                                    f"available categories under {pkg_tok!r}: {sorted(avail_cats)}."
+                                )
                     if unknown_kbs:
                         raise ValueError(
-                            f"Unknown knowledge_base(s) {unknown_kbs} in role {name!r} allocation; "
-                            "available session knowledge bases: "
-                            f"{sorted(self.available_session_knowledge_base_names)}."
+                            f"Unknown knowledge package(s) {unknown_kbs} in role {name!r} allocation; "
+                            "available session knowledge: "
+                            f"{sorted(self.available_session_knowledge_names)}."
                         )
                 if allocation.elastic_slots is not None:
                     saw_explicit_elastic = True
@@ -745,7 +767,7 @@ class AgentScheduler:
                             quota=allocation.quota,
                             specialty=allocation.specialty.strip(),
                             skills=clean_skills,
-                            knowledge_bases=clean_kbs,
+                            knowledge=clean_kbs,
                         )
                     )
                 if allocation.max_subagents is not None:
@@ -868,14 +890,30 @@ class AgentScheduler:
         if self.on_capacity_change is not None:
             self.on_capacity_change()
 
-    def record_turn_quota_healthy(
+    async def record_turn_quota_healthy(
         self,
         agent: BaseAgent,
         *,
         turn_started_at: float | None = None,
         profile_id: str | None = None,
     ) -> None:
-        """Clear pre-turn quota exhaustion on `agent`'s launched profile without erasing newer blocks."""
+        """Clear pre-turn exhaustion off-loop, schedule post-ignition refresh, and reconcile yield.
+
+        Called by `BaseAgent` after a successful turn completes. Clears any pre-turn
+        `quota_state.json` exhaustion older than `turn_started_at`, schedules a non-blocking
+        background quota refresh if this turn ignited a crossed 7-day cycle, and reconciles
+        `SeatProfileLease` anchors (yielding immediately only when no active conversation is saved,
+        and deferring yield until the seat's next fresh-conversation boundary otherwise).
+
+        Post-turn health reconciliation flow:
+            resolve `resolved_profile` (`profile_id` | `launched_profile_stamp[0]` | seat lookup)
+              --> `asyncio.to_thread(clear_profile_quota_exhaustion, ..., max_exhausted_at=turn_started_at)`
+              --> [isolated harness]:
+                    `needs_post_ignition_quota_refresh`?
+                      +-- True --> `schedule_session_pool_quota_probe(..., min_checked_at=completed_at)`
+                    `reconcile_seat_oauth_lease_after_turn(..., allow_conversation_switch=not has_saved_conversation())`
+                      +-- yielded to tighter profile --> `runtime.sync_profile_reload_if_needed()`
+        """
         runtime = agent.agent_runtime
         agent_config = runtime.agent_config
         harness = canonical_harness_name(agent_config.harness)
@@ -886,34 +924,84 @@ class AgentScheduler:
         elif runtime.launched_profile_stamp is not None:
             resolved_profile = runtime.launched_profile_stamp[0]
         else:
-            resolved_profile = active_account_profile_id(harness)
+            resolved_profile = runtime.resolve_member_oauth_profile_id()
         if resolved_profile != SIGNED_OUT_PROFILE_ID:
             healthy_model = runtime.model_selection()[0] or agent_config.model
-            clear_profile_quota_exhaustion(
+            await asyncio.to_thread(
+                clear_profile_quota_exhaustion,
                 harness,
                 resolved_profile,
                 model=healthy_model,
                 max_exhausted_at=turn_started_at,
             )
+            if harness in ISOLATED_PROFILE_HARNESSES:
+                completed_at = time.time()
+                should_refresh = await asyncio.to_thread(
+                    needs_post_ignition_quota_refresh,
+                    harness,
+                    runtime.workflow_directory,
+                    agent.workgroup.workgroup_name,
+                    agent.agent_name,
+                    profile_id=resolved_profile,
+                    model=healthy_model,
+                    turn_completed_at=completed_at,
+                )
+                if should_refresh:
+                    enabled = await asyncio.to_thread(
+                        list_session_enabled_profiles,
+                        harness,
+                        runtime.workflow_directory,
+                    )
+                    schedule_session_pool_quota_probe(
+                        runtime.workflow_directory,
+                        harness,
+                        enabled,
+                        model=healthy_model,
+                        only_profile_ids=(resolved_profile,),
+                        min_checked_at=completed_at,
+                    )
+                allow_switch = not runtime.has_saved_conversation()
+                yielded_to = await asyncio.to_thread(
+                    reconcile_seat_oauth_lease_after_turn,
+                    harness,
+                    runtime.workflow_directory,
+                    agent.workgroup.workgroup_name,
+                    agent.agent_name,
+                    profile_id=resolved_profile,
+                    model=healthy_model,
+                    turn_completed_at=completed_at,
+                    allow_conversation_switch=allow_switch,
+                )
+                if yielded_to is not None and yielded_to != resolved_profile:
+                    runtime.sync_profile_reload_if_needed()
+                    logger.info(
+                        "Yielded {} seat {} from {} to {} at fresh-conversation boundary to prioritize tighter quota window",
+                        harness,
+                        agent.get_full_name(),
+                        resolved_profile,
+                        yielded_to,
+                    )
 
     def is_pair_exhausted(self, harness: CanonicalHarness, model: str | None) -> bool:
-        """Return whether `harness` as a whole or `(harness, model)` across active/saved accounts is depleted."""
+        """Return whether `harness` as a whole or `(harness, model)` across session accounts is depleted."""
         if harness in self.exhausted_harnesses:
             return True
         pair = (harness, model)
         if pair not in self.exhausted_models:
             return False
         if pair in self.quota_tracked_pairs:
-            active_id = (
-                active_account_profile_id(harness)
-                if harness in ISOLATED_PROFILE_HARNESSES
-                else "default"
-            )
-            if (
-                active_id != SIGNED_OUT_PROFILE_ID
-                and not is_profile_model_exhausted(harness, active_id, model)
-                and inspect_local_harness_account(harness, profile_id=active_id).signed_in
-            ):
+            if harness in ISOLATED_PROFILE_HARNESSES:
+                recovered = has_healthy_session_oauth_profile(
+                    harness,
+                    self.session_directory,
+                    model=model,
+                )
+            else:
+                recovered = (
+                    not is_profile_model_exhausted(harness, "default", model)
+                    and inspect_local_harness_account(harness, profile_id="default").signed_in
+                )
+            if recovered:
                 self.exhausted_models.discard(pair)
                 self.quota_tracked_pairs.discard(pair)
                 self.exhausted_reasons.pop(pair, None)
@@ -1109,14 +1197,14 @@ class AgentScheduler:
         agent_config: AgentConfig | None,
         preferred_profile: AllocationProfileTuple | None = None,
     ) -> tuple[str, tuple[str, ...], tuple[str, ...]]:
-        """Choose `(specialty, skills, knowledge_bases)` for the next member launched on `slot_key`."""
+        """Choose `(specialty, skills, knowledge)` for the next member launched on `slot_key`."""
         if agent_config is not None and (
-            agent_config.specialty or agent_config.skills or agent_config.knowledge_bases
+            agent_config.specialty or agent_config.skills or agent_config.knowledge
         ):
             return (
                 agent_config.specialty.strip(),
                 agent_config.skills,
-                agent_config.knowledge_bases,
+                agent_config.knowledge,
             )
         profiles = self.allocation_profiles.get(slot_key, ())
         if not profiles:
@@ -1125,18 +1213,17 @@ class AgentScheduler:
         for member, occupied_slot in tuple(self.active_agents.items()):
             if occupied_slot == slot_key:
                 cfg = member.agent_runtime.agent_config
-                active_counts[member.specialty, cfg.skills, cfg.knowledge_bases] += 1
+                active_counts[member.specialty, cfg.skills, cfg.knowledge] += 1
         if preferred_profile is not None:
-            pref_kbs = tuple(preferred_profile[2]) if len(preferred_profile) >= 3 else ()
             pref_sig = (
                 preferred_profile[0].strip(),
                 tuple(preferred_profile[1]),
-                pref_kbs,
+                tuple(preferred_profile[2]),
             )
             total_for_pref: Quota = 0
             saw_pref = False
             for profile in profiles:
-                if (profile.specialty, profile.skills, profile.knowledge_bases) == pref_sig:
+                if (profile.specialty, profile.skills, profile.knowledge) == pref_sig:
                     saw_pref = True
                     if profile.quota == "unlimited" or total_for_pref == "unlimited":
                         total_for_pref = "unlimited"
@@ -1149,13 +1236,13 @@ class AgentScheduler:
                 return pref_sig
         remaining = dict(active_counts)
         for profile in profiles:
-            sig = (profile.specialty, profile.skills, profile.knowledge_bases)
+            sig = (profile.specialty, profile.skills, profile.knowledge)
             used = remaining.get(sig, 0)
             if profile.quota == "unlimited" or used < profile.quota:
-                return profile.specialty, profile.skills, profile.knowledge_bases
+                return profile.specialty, profile.skills, profile.knowledge
             remaining[sig] = used - profile.quota
         fallback = profiles[-1]
-        return fallback.specialty, fallback.skills, fallback.knowledge_bases
+        return fallback.specialty, fallback.skills, fallback.knowledge
 
     async def report_harness_exhausted(self, harness_name: str, reason: str) -> bool:
         """Mark all slots on `harness_name` budget-depleted and fail over quotas to healthy harnesses."""
@@ -1178,16 +1265,26 @@ class AgentScheduler:
         *,
         reason: str | None = None,
     ) -> bool:
-        """Rotate `agent`'s harness onto a healthy saved profile first, or shift role slots to fallback models.
+        """Fail over affected session seats onto a healthy enabled profile, or shift role slots.
 
-        Rotation and failover flow:
-            resolve `(harness, current_profile_id, model)`
-              --> parse deterministic `resets_at` from `reason`; if absent, actively query
-                  `quota_monitor` (`query_depleted_profile_reset_at`) before switching
-              --> record `(harness, current_profile_id, model, resets_at)` in `quota_state.json`
-              --> healthy backup profile available on `harness`?
-                  +-- Yes --> `activate_account_profile(harness, backup.profile_id)` (same model & conversation)
-                  +-- No  --> mark `(harness, model)` exhausted & `transfer_depleted_role_quotas`
+        Called by `BaseWorkflow.resolve_quota_exhaustion` when `agent` hits a `429` or provider
+        allowance limit. Records per-profile exhaustion in `quota_state.json`, attempts session-pool
+        seat failover first (`failover_member_oauth_profile`) without mutating global `active.json`,
+        and falls back to shifting `self.quotas` onto healthy sibling model slots only when every
+        enabled account in the session pool is exhausted for that model bucket.
+
+        Quota exhaustion & failover flow:
+            resolve `(exhausted_harness, exhausted_model, current_profile_id)` & `deterministic_reset`
+              +-- [reset missing] --> query `quota_state.json` or live `query_depleted_profile_reset_at`
+              --> `asyncio.to_thread(record_profile_quota_exhausted, ...)`
+              --> [isolated harness]:
+                    +-- seat already rotated onto healthy profile --> clear `exhausted_models` & flag reload
+                    +-- `failover_member_oauth_profile` finds healthy pool profile --> rebind affected seat(s),
+                    |     flag `sync_profile_reload_if_needed()`, keep role model slot active --> return `True`
+                    +-> all session pool profiles depleted for `exhausted_pair`:
+                          acquire `scheduler_condition` --> mark `exhausted_pair` (+ co-depleted sibling buckets)
+                          --> `transfer_depleted_role_quotas()` --> `notify_quota_state_changed()`
+                          --> return `has_healthy_role_quota(type(agent))`
         """
         slot = self.active_agents.get(agent)
         if slot is not None:
@@ -1215,7 +1312,7 @@ class AgentScheduler:
                     and launched_stamp[0]
                     and launched_stamp[0] != SIGNED_OUT_PROFILE_ID
                 )
-                else active_account_profile_id(exhausted_harness)
+                else agent.agent_runtime.resolve_member_oauth_profile_id()
             )
         else:
             current_profile_id = "default"
@@ -1239,64 +1336,76 @@ class AgentScheduler:
                 model=runtime_model or exhausted_model,
             )
 
-        async with self.scheduler_condition:
-            now = time.time()
-            if current_profile_id != SIGNED_OUT_PROFILE_ID:
-                record_profile_quota_exhausted(
-                    exhausted_harness,
-                    current_profile_id,
-                    model=exhausted_model,
-                    runtime_model=runtime_model,
-                    reason=raw_reason,
-                    resets_at=deterministic_reset,
-                    now=now,
-                )
+        session_dir = self.session_directory or agent.agent_runtime.workflow_directory
+        now = time.time()
+        if current_profile_id != SIGNED_OUT_PROFILE_ID:
+            await asyncio.to_thread(
+                record_profile_quota_exhausted,
+                exhausted_harness,
+                current_profile_id,
+                model=exhausted_model,
+                runtime_model=runtime_model,
+                reason=raw_reason,
+                resets_at=deterministic_reset,
+                now=now,
+            )
+        backup = None
+        already_rotated = False
+        if (
+            exhausted_harness in ISOLATED_PROFILE_HARNESSES
+            and current_profile_id != SIGNED_OUT_PROFILE_ID
+        ):
+            live_resolved = agent.agent_runtime.resolve_member_oauth_profile_id()
             if (
-                exhausted_harness in ISOLATED_PROFILE_HARNESSES
-                and current_profile_id != SIGNED_OUT_PROFILE_ID
+                live_resolved != current_profile_id
+                and live_resolved != SIGNED_OUT_PROFILE_ID
+                and not is_profile_model_exhausted(
+                    exhausted_harness, live_resolved, exhausted_quota_key, now=now
+                )
             ):
-                live_active = active_account_profile_id(exhausted_harness)
-                if (
-                    live_active != current_profile_id
-                    and live_active != SIGNED_OUT_PROFILE_ID
-                    and any(
-                        p.profile_id == live_active
-                        and not any(
-                            models_match_quota_key(exhausted_quota_key, key)
-                            for key, _ in p.exhausted_models
-                        )
-                        for p in list_account_profiles(exhausted_harness, now=now)
-                    )
-                ):
-                    self.exhausted_models.discard(exhausted_pair)
-                    self.quota_tracked_pairs.discard(exhausted_pair)
-                    self.transfer_depleted_role_quotas()
-                    agent.agent_runtime.sync_profile_reload_if_needed()
-                    self.notify_quota_state_changed()
-                    return self.has_healthy_role_quota(type(agent))
-                backup = select_healthy_backup_profile(
+                already_rotated = True
+            else:
+                backup = await asyncio.to_thread(
+                    failover_member_oauth_profile,
                     exhausted_harness,
-                    current_profile_id=current_profile_id,
+                    session_dir,
+                    agent.workgroup.workgroup_name,
+                    agent.agent_name,
+                    exhausted_profile_id=current_profile_id,
                     model=exhausted_quota_key,
                     now=now,
                 )
-                if backup is not None and activate_account_profile(
-                    exhausted_harness, backup.profile_id
-                ):
-                    self.exhausted_models.discard(exhausted_pair)
-                    self.quota_tracked_pairs.discard(exhausted_pair)
-                    self.transfer_depleted_role_quotas()
-                    if raw_reason:
-                        self.exhausted_reasons[exhausted_pair] = raw_reason
-                    logger.info(
-                        "Rotated {} account from {} to {} after quota exhaustion on {}",
-                        exhausted_harness,
-                        current_profile_id,
-                        backup.profile_id,
-                        runtime_model or exhausted_model or exhausted_harness,
-                    )
-                    self.notify_quota_state_changed()
-                    return self.has_healthy_role_quota(type(agent))
+
+        async with self.scheduler_condition:
+            if already_rotated:
+                self.exhausted_models.discard(exhausted_pair)
+                self.quota_tracked_pairs.discard(exhausted_pair)
+                self.transfer_depleted_role_quotas()
+                agent.agent_runtime.sync_profile_reload_if_needed()
+                self.notify_quota_state_changed()
+                return self.has_healthy_role_quota(type(agent))
+            if backup is not None:
+                self.exhausted_models.discard(exhausted_pair)
+                self.quota_tracked_pairs.discard(exhausted_pair)
+                self.transfer_depleted_role_quotas()
+                if raw_reason:
+                    self.exhausted_reasons[exhausted_pair] = raw_reason
+                for member in (*self.active_agents, *self.dormant_agents):
+                    if (
+                        canonical_harness_name(member.agent_runtime.harness_name)
+                        == exhausted_harness
+                    ):
+                        member.agent_runtime.sync_profile_reload_if_needed()
+                logger.info(
+                    "Shifted {} seat {} from {} to {} after quota exhaustion on {}",
+                    exhausted_harness,
+                    agent.get_full_name(),
+                    current_profile_id,
+                    backup.profile_id,
+                    runtime_model or exhausted_model or exhausted_harness,
+                )
+                self.notify_quota_state_changed()
+                return self.has_healthy_role_quota(type(agent))
 
             newly_exhausted = exhausted_pair not in self.exhausted_models
             self.exhausted_models.add(exhausted_pair)
@@ -1313,14 +1422,11 @@ class AgentScheduler:
                             continue
                         if is_profile_model_exhausted(
                             exhausted_harness, current_profile_id, slot_model, now=now
-                        ) and (
-                            select_healthy_backup_profile(
-                                exhausted_harness,
-                                current_profile_id=current_profile_id,
-                                model=slot_model,
-                                now=now,
-                            )
-                            is None
+                        ) and not has_healthy_session_oauth_profile(
+                            exhausted_harness,
+                            session_dir,
+                            model=slot_model,
+                            now=now,
                         ):
                             self.exhausted_models.add(sibling_pair)
                             self.quota_tracked_pairs.add(sibling_pair)
@@ -1537,6 +1643,36 @@ class AgentScheduler:
             for settings, limit in tuple(self.quotas.get(role, {}).items())
         )
 
+    def can_borrow_zero_quota_checker_donor(
+        self,
+        role: type[BaseAgent],
+        settings: ModelSettings,
+        *,
+        occupied: Counter[Slot],
+        excluded_family: str | None = None,
+        include_existing_occupancy: bool = False,
+    ) -> bool:
+        """Return whether a `limit == 0` `Checker` donor belongs to an unallocated cross-family model."""
+        if role.role_name != "Checker" or self.is_pair_exhausted(settings[0], settings[1]):
+            return False
+        if not self.has_healthy_role_quota(role):
+            return False
+        slot_family = infer_model_family(settings[0], settings[1])
+        if excluded_family is not None and slot_family == excluded_family:
+            return False
+        role_cap = self.max_role_slots(role)
+        role_occupied = sum(count for (r, _), count in occupied.items() if r is role)
+        if role_cap is not None and (
+            role_occupied > role_cap if include_existing_occupancy else role_occupied >= role_cap
+        ):
+            return False
+        return not any(
+            not self.is_pair_exhausted(s[0], s[1])
+            and (lim == "unlimited" or int(lim) > 0)
+            and infer_model_family(s[0], s[1]) == slot_family
+            for s, lim in tuple(self.quotas.get(role, {}).items())
+        )
+
     def has_free_cross_family_slot(
         self,
         role: type[BaseAgent],
@@ -1550,14 +1686,18 @@ class AgentScheduler:
         role_occupied = sum(count for (r, _), count in occupied.items() if r is role)
         if role_cap is not None and role_occupied >= role_cap:
             return False
-        allow_zero_donor = role.role_name == "Checker"
         for settings, limit in tuple(self.quotas.get(role, {}).items()):
             if self.is_pair_exhausted(settings[0], settings[1]):
                 continue
             if infer_model_family(settings[0], settings[1]) == excluded_family:
                 continue
             if limit == 0:
-                if allow_zero_donor:
+                if self.can_borrow_zero_quota_checker_donor(
+                    role,
+                    settings,
+                    occupied=occupied,
+                    excluded_family=excluded_family,
+                ):
                     return True
                 continue
             slot_cap = self.max_role_slots(role, limit, settings=settings)
@@ -1573,20 +1713,11 @@ class AgentScheduler:
         occupied: Counter[Slot],
     ) -> bool:
         """Return whether an active `limit == 0` `Checker` seat fits cleanly inside `max_role_slots(role)`."""
-        if role.role_name != "Checker" or self.is_pair_exhausted(settings[0], settings[1]):
-            return False
-        if not self.has_healthy_role_quota(role):
-            return False
-        role_cap = self.max_role_slots(role)
-        role_occupied = sum(count for (r, _), count in occupied.items() if r is role)
-        if role_cap is not None and role_occupied > role_cap:
-            return False
-        slot_family = infer_model_family(settings[0], settings[1])
-        return not any(
-            not self.is_pair_exhausted(s[0], s[1])
-            and (lim == "unlimited" or int(lim) > 0)
-            and infer_model_family(s[0], s[1]) == slot_family
-            for s, lim in tuple(self.quotas.get(role, {}).items())
+        return self.can_borrow_zero_quota_checker_donor(
+            role,
+            settings,
+            occupied=occupied,
+            include_existing_occupancy=True,
         )
 
     def is_role_elastic(self, role: type[BaseAgent]) -> bool:
@@ -1794,10 +1925,13 @@ class AgentScheduler:
                 slot_cap = self.max_role_slots(request.role, limit, settings=settings)
                 can_borrow_cross_family = (
                     limit == 0
-                    and request.role.role_name == "Checker"
                     and request.preferred_exclude_family is not None
-                    and slot_family != request.preferred_exclude_family
-                    and (role_cap is None or role_occupied < role_cap)
+                    and self.can_borrow_zero_quota_checker_donor(
+                        request.role,
+                        settings,
+                        occupied=occupied,
+                        excluded_family=request.preferred_exclude_family,
+                    )
                 )
                 if not request.allow_over_quota:
                     if role_cap is not None and role_occupied >= role_cap:

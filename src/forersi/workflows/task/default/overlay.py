@@ -9,7 +9,7 @@ Owns compilation and validation of external workflow package directories mounted
     candidate_dir/workflow.py
         --> load_workflow_class_from_directory() + lineage & hot-switch override check
         --> bind shared-state delegate (`delegate.__dict__ = host_workflow.__dict__`)
-        --> merge prompt & knowledge-base directory chains ahead of built-in roots
+        --> merge prompt & knowledge directory chains ahead of built-in roots
         --> smoke-render core & optional sidecar system prompts
         --> parse & compile every `.j2` template + transitive `{% extends %}` / `{% include %}` graph
         --> return immutable `WorkflowOverlay` ready for atomic mount or `<1ms` fault rollback
@@ -36,15 +36,24 @@ from forersi.utils.prompt_renderer import (
 from forersi.workflow_runtimes.agent_scheduler import AgentAllocation
 from forersi.workflow_runtimes.base_workflow import BaseWorkflow
 from forersi.workflow_runtimes.knowledge import (
-    ResolvedKnowledgeBase,
-    resolve_knowledge_base_specs,
+    ResolvedKnowledge,
+    resolve_knowledge_specs,
 )
-from forersi.workflow_runtimes.knowledge_trees import validate_knowledge_tree
+from forersi.workflow_runtimes.knowledge_store import (
+    KNOWLEDGE_DIR_NAME,
+    validate_knowledge_tree,
+)
 from forersi.workflow_runtimes.loader import load_workflow_class_from_directory
 from forersi.workflow_runtimes.session_snapshots import snapshot_active_workflow_overlay
 from forersi.workflow_runtimes.skills import ResolvedSkill, resolve_skill_specs
 from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 from forersi.workflows.sidecar.checker import PROMPTS_DIR as SIDECAR_CHECKER_PROMPTS_DIR
+from forersi.workflows.sidecar.knowledge.live import (
+    COMMON_PROMPTS_DIR as SIDECAR_KNOWLEDGE_COMMON_PROMPTS_DIR,
+)
+from forersi.workflows.sidecar.knowledge.live import (
+    PROMPTS_DIR as SIDECAR_KNOWLEDGE_LIVE_PROMPTS_DIR,
+)
 from forersi.workflows.sidecar.watchdog import PROMPTS_DIR as SIDECAR_WATCHDOG_PROMPTS_DIR
 
 if TYPE_CHECKING:
@@ -96,8 +105,8 @@ class WorkflowOverlay:
     workflow_cls: type[TaskDefaultWorkflow]
     delegate: TaskDefaultWorkflow
     prompts_dirs: tuple[Path, ...]
-    knowledge_base_dirs: tuple[Path, ...]
-    resolved_extra_knowledge_bases: tuple[ResolvedKnowledgeBase, ...] = ()
+    knowledge_dirs: tuple[Path, ...]
+    resolved_extra_knowledge: tuple[ResolvedKnowledge, ...] = ()
     resolved_extra_skills: tuple[ResolvedSkill, ...] = ()
 
 
@@ -144,20 +153,20 @@ def compile_workflow_overlay(
         if declared_skills
         else ()
     )
-    declared_kbs = getattr(workflow_type, "knowledge_bases", ())
-    base_kbs = set(getattr(type(host_workflow), "knowledge_bases", ()))
+    declared_kbs = getattr(workflow_type, "knowledge", ())
+    base_kbs = set(getattr(type(host_workflow), "knowledge", ()))
     extra_declared_kbs = tuple(kb for kb in declared_kbs if kb not in base_kbs)
     resolved_declared_kbs = (
-        resolve_knowledge_base_specs(declared_kbs, working_directory=resolved_dir)
+        resolve_knowledge_specs(declared_kbs, working_directory=resolved_dir)
         if declared_kbs
         else ()
     )
     resolved_extra_kbs = (
-        resolve_knowledge_base_specs(extra_declared_kbs, working_directory=resolved_dir)
+        resolve_knowledge_specs(extra_declared_kbs, working_directory=resolved_dir)
         if extra_declared_kbs
         else ()
     )
-    candidate_kb_root = resolved_dir / "knowledge_base"
+    candidate_kb_root = resolved_dir / KNOWLEDGE_DIR_NAME
     if candidate_kb_root.is_dir():
         validate_knowledge_tree(candidate_kb_root)
 
@@ -169,7 +178,7 @@ def compile_workflow_overlay(
     merged_prompts = tuple(dict.fromkeys((*extra_prompts, *host_workflow.base_prompts_dirs)))
     snap_sources = {
         Path(kb.source_directory).resolve()
-        for kb in host_workflow.session_knowledge_bases
+        for kb in host_workflow.session_knowledge
         if kb.source_directory
     }
     extra_declared_sources = {kb.source_directory.resolve() for kb in resolved_extra_kbs}
@@ -178,7 +187,7 @@ def compile_workflow_overlay(
         candidate_kb_candidates.append(candidate_kb_root.resolve())
     candidate_kb_candidates.extend(
         Path(p).resolve()
-        for p in getattr(workflow_type, "knowledge_base_dirs", ())
+        for p in getattr(workflow_type, "knowledge_dirs", ())
         if Path(p).resolve() not in extra_declared_sources
     )
     candidate_kb_candidates.extend(
@@ -199,8 +208,8 @@ def compile_workflow_overlay(
         workflow_cls=workflow_type,
         delegate=delegate,
         prompts_dirs=merged_prompts,
-        knowledge_base_dirs=merged_kb,
-        resolved_extra_knowledge_bases=resolved_extra_kbs,
+        knowledge_dirs=merged_kb,
+        resolved_extra_knowledge=resolved_extra_kbs,
         resolved_extra_skills=resolved_declared_skills,
     )
 
@@ -232,11 +241,27 @@ def compile_workflow_overlay(
             (*overlay.prompts_dirs, SIDECAR_WATCHDOG_PROMPTS_DIR),
             test_ctx,
         )
+    if (resolved_dir / "prompts" / "knowledge" / "system.j2").is_file():
+        render_prompt_from_dirs(
+            "knowledge/system.j2",
+            (
+                *overlay.prompts_dirs,
+                SIDECAR_KNOWLEDGE_LIVE_PROMPTS_DIR,
+                SIDECAR_KNOWLEDGE_COMMON_PROMPTS_DIR,
+            ),
+            test_ctx,
+        )
 
     candidate_prompts_root = resolved_dir / "prompts"
     if candidate_prompts_root.is_dir():
         compile_env = build_prompt_environment(
-            (*overlay.prompts_dirs, SIDECAR_CHECKER_PROMPTS_DIR, SIDECAR_WATCHDOG_PROMPTS_DIR)
+            (
+                *overlay.prompts_dirs,
+                SIDECAR_CHECKER_PROMPTS_DIR,
+                SIDECAR_WATCHDOG_PROMPTS_DIR,
+                SIDECAR_KNOWLEDGE_LIVE_PROMPTS_DIR,
+                SIDECAR_KNOWLEDGE_COMMON_PROMPTS_DIR,
+            )
         )
         checked_refs: set[str] = set()
         pending_refs: deque[str] = deque()

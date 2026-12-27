@@ -36,6 +36,7 @@ class ForersiMaintainCheckpoint(LeadCheckerCheckpoint):
     published_report_names: list[str] = Field(default_factory=list)
     repository_root: str | None = None
     active_candidate_id: str | None = None
+    blind_check_candidate_id: str | None = None
     active_mode: Literal["evolve", "audit", "review_pr"] = "evolve"
     active_scope: Literal["small_local", "major_structural"] = "major_structural"
     allow_remote_pr_actions: bool = False
@@ -48,3 +49,6 @@ class ForersiMaintainCheckpoint(LeadCheckerCheckpoint):
     readonly_prototype_path: str | None = None
     slice_relay_count: int = 0
     watchdog_auto_allocation: AgentAllocation | None = None
+    exploration_policy_revision: int = 0
+    knowledge_curation_interval_override: int | None = None
+    watchdog_reflection_interval_override: int | None = None

@@ -5,12 +5,12 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
 import socket
 import time
-from collections.abc import Sequence
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -20,6 +20,7 @@ from typing import Literal
 from forersi.utils.paths import write_private_text
 
 __all__ = [
+    "CODEBASE_HOTSPOTS_FILENAME",
     "CODE_EXTENSIONS",
     "EPHEMERAL_SHARED_DIRS",
     "MESSAGES_DIR_NAME",
@@ -33,8 +34,9 @@ __all__ = [
     "SharedDocs",
     "SharedVisibilityScope",
     "count_cached_corpus_entries",
-    "extract_session_untested_leads",
-    "extract_untested_corpus_leads",
+    "extract_target_profile_top_bottleneck",
+    "format_byte_size",
+    "list_cached_corpus_entries",
     "normalize_team_message_newlines",
     "probe_network_reachability",
 ]
@@ -45,12 +47,9 @@ type NetworkReachability = Literal["open", "search_only", "offline"]
 NETWORK_REACHABILITY_ENV_VAR = "FORERSI_NETWORK_REACHABILITY"
 _REACHABILITY_TTL_SECONDS = 120.0
 _CACHED_REACHABILITY: tuple[float, NetworkReachability] | None = None
-_EXTERNAL_URL_OR_ARXIV_RE = re.compile(
-    r"(?:https?://[^\s<>()\[\]\"'`,;]+|arXiv:\d{4}\.\d{4,5})",
-    re.IGNORECASE,
-)
 
 SHARED_DIR_NAME = "shared"
+CODEBASE_HOTSPOTS_FILENAME = "codebase_hotspots.md"
 MESSAGES_DIR_NAME = "messages"
 WORKGROUPS_SHARED_DIR_NAME = "workgroups"
 MAX_SHARED_PREVIEW_BYTES = 512 * 1024
@@ -281,7 +280,7 @@ class SharedDocs:
                     cached_entry = build_shared_entry(
                         key=f"shared/{rel_posix}",
                         group=group,
-                        badge=f"{scope_tag} · shared/{rel_posix} · {format_byte_size(st.st_size)}",
+                        badge=f"{scope_tag}  shared/{rel_posix}  {format_byte_size(st.st_size)}",
                         path=resolved,
                         root=self.directory,
                         scope=scope,
@@ -432,7 +431,7 @@ def build_shared_entry(
             if body_lines:
                 summary = " ".join(body_lines)
             elif h2_titles:
-                summary = " · ".join(h2_titles)
+                summary = ", ".join(h2_titles)
             else:
                 summary = " ".join(fallback_lines)
     elif head:
@@ -514,6 +513,80 @@ def format_byte_size(num_bytes: int) -> str:
     return f"{num_bytes / 1024:.1f} KB"
 
 
+_BOTTLENECK_SIGNAL_RE = re.compile(
+    r"(?:\b\d+(?:\.\d+)?\s*%|\bbottleneck\b|\bdominant\b|\bsink\b|\bshare\b|\bheadroom\b|瓶颈|占比|耗时)",
+    flags=re.IGNORECASE,
+)
+
+
+def extract_target_profile_top_bottleneck(
+    shared_directory: Path,
+    *,
+    max_chars: int = 280,
+) -> str:
+    """Extract the highest-signal unclosed bottleneck share summary from `shared/findings.json` or `target_profile.md`."""
+    findings_path = shared_directory / "findings.json"
+    if findings_path.is_file():
+        with suppress(OSError, UnicodeDecodeError, json.JSONDecodeError):
+            parsed = json.loads(findings_path.read_text(encoding="utf-8"))
+            if isinstance(parsed, dict):
+                for key in ("top_bottleneck", "dominant_bottleneck", "primary_sink", "summary"):
+                    raw_val = parsed.get(key)
+                    if isinstance(raw_val, str) and raw_val.strip():
+                        cleaned = " ".join(raw_val.split())
+                        return cleaned[:max_chars]
+
+    profile_path = shared_directory / "target_profile.md"
+    if not profile_path.is_file():
+        return ""
+    raw_text = ""
+    with suppress(OSError, UnicodeDecodeError):
+        raw_text = profile_path.read_text(encoding="utf-8", errors="replace")
+    if not raw_text.strip():
+        return ""
+
+    scored_lines: list[tuple[int, int, str]] = []
+    in_fence = False
+    for idx, raw_line in enumerate(raw_text.splitlines()):
+        stripped = raw_line.strip()
+        if stripped.startswith("```"):
+            in_fence = not in_fence
+            continue
+        if (
+            in_fence
+            or not stripped
+            or stripped.startswith(("#", "---", "<!--", "| ---", "|---"))
+            or DOC_AUDIENCE_BOILERPLATE_RE.search(stripped)
+        ):
+            continue
+        cleaned = clean_shared_preview_line(stripped)
+        if len(cleaned) < 12:
+            continue
+        score = 0
+        if re.search(r"\b\d+(?:\.\d+)?\s*%", cleaned):
+            score += 4
+        if _BOTTLENECK_SIGNAL_RE.search(cleaned):
+            score += 3
+        if stripped.startswith(("-", "*", "1.")):
+            score += 1
+        if score > 0:
+            scored_lines.append((-score, idx, cleaned))
+
+    if scored_lines:
+        scored_lines.sort()
+        chosen = [entry[2] for entry in scored_lines[:2]]
+        joined = "; ".join(chosen)
+        return (joined[: max_chars - 3].rstrip() + "...") if len(joined) > max_chars else joined
+
+    for raw_line in raw_text.splitlines():
+        cleaned = clean_shared_preview_line(raw_line)
+        if len(cleaned) >= 16 and not raw_line.lstrip().startswith("#"):
+            return (
+                (cleaned[: max_chars - 3].rstrip() + "...") if len(cleaned) > max_chars else cleaned
+            )
+    return ""
+
+
 def probe_network_reachability(
     timeout_seconds: float = 0.8,
     *,
@@ -558,71 +631,36 @@ def probe_network_reachability(
     return status
 
 
+def list_cached_corpus_entries(
+    *,
+    literature_dir: Path | None,
+    repos_dir: Path | None,
+) -> tuple[tuple[Path, ...], tuple[Path, ...]]:
+    """Return `(cached_fulltext_entries, cached_git_repo_dirs)` validated on disk in O(entries)."""
+    papers: list[Path] = []
+    if literature_dir is not None and literature_dir.is_dir():
+        with suppress(OSError):
+            for entry in sorted(literature_dir.iterdir(), key=lambda p: p.name):
+                if not entry.name.startswith(".") and (entry.is_dir() or entry.is_file()):
+                    papers.append(entry)
+    repos: list[Path] = []
+    if repos_dir is not None and repos_dir.is_dir():
+        with suppress(OSError):
+            for entry in sorted(repos_dir.iterdir(), key=lambda p: p.name):
+                if (
+                    not entry.name.startswith(".")
+                    and entry.is_dir()
+                    and ((entry / ".git").exists() or (entry / "HEAD").is_file())
+                ):
+                    repos.append(entry)
+    return tuple(papers), tuple(repos)
+
+
 def count_cached_corpus_entries(
     *,
     literature_dir: Path | None,
     repos_dir: Path | None,
 ) -> tuple[int, int]:
     """Return `(cached_fulltext_papers, cached_git_repos)` on disk in O(entries)."""
-    papers = 0
-    if literature_dir is not None and literature_dir.is_dir():
-        with suppress(OSError):
-            for entry in literature_dir.iterdir():
-                if not entry.name.startswith(".") and (entry.is_dir() or entry.is_file()):
-                    papers += 1
-    repos = 0
-    if repos_dir is not None and repos_dir.is_dir():
-        with suppress(OSError):
-            for entry in repos_dir.iterdir():
-                if (
-                    not entry.name.startswith(".")
-                    and entry.is_dir()
-                    and ((entry / ".git").exists() or (entry / "HEAD").is_file())
-                ):
-                    repos += 1
-    return papers, repos
-
-
-def extract_session_untested_leads(corpus_path: Path, items: Sequence[object]) -> list[str]:
-    """Read `corpus_path` and return external leads not yet referenced across non-rejected `items`."""
-    if not corpus_path.is_file():
-        return []
-    corpus_text = ""
-    with suppress(OSError, UnicodeError):
-        corpus_text = corpus_path.read_text(encoding="utf-8", errors="replace")
-    if not corpus_text.strip():
-        return []
-    tested_refs: list[str] = []
-    for item in items:
-        if getattr(item, "status", None) == "rejected":
-            continue
-        tested_refs.extend(getattr(item, "external_refs", ()) or ())
-        if desc := getattr(item, "description", None):
-            tested_refs.append(str(desc))
-        if summary := getattr(item, "analysis_summary", None):
-            tested_refs.append(str(summary))
-    return extract_untested_corpus_leads(corpus_text, tested_references=tested_refs)
-
-
-def extract_untested_corpus_leads(
-    corpus_markdown: str,
-    *,
-    tested_references: Sequence[str],
-) -> list[str]:
-    """Return distinct external URLs / arXiv IDs in `corpus_markdown` absent from `tested_references`."""
-    if not corpus_markdown.strip():
-        return []
-    tested_blob = "\n".join(tested_references).lower()
-    untested: list[str] = []
-    seen: set[str] = set()
-    for match in _EXTERNAL_URL_OR_ARXIV_RE.finditer(corpus_markdown):
-        lead = match.group(0).rstrip(".,;:)]}")
-        norm = lead.lower()
-        arxiv_num_match = re.search(r"(\d{4}\.\d{4,5})", norm)
-        key = arxiv_num_match.group(1) if arxiv_num_match else norm
-        if key in seen:
-            continue
-        seen.add(key)
-        if key not in tested_blob and norm not in tested_blob:
-            untested.append(lead)
-    return untested
+    papers, repos = list_cached_corpus_entries(literature_dir=literature_dir, repos_dir=repos_dir)
+    return len(papers), len(repos)

@@ -53,7 +53,7 @@ Once Pass 0 holds, inspect the change in four separate passes, setting aside ear
 
 - Re-read primary standards from disk against your full `git diff origin/main` after context compactions or long debugging stretches, then run Pass 0 through Pass 4 as if reading an unfamiliar submission.
 - Keep one coherent responsibility per pull request, deleting any older code path that your change replaces.
-- Record only verification commands and results that you actually ran.
+- Complete all four required sections in `.github/PULL_REQUEST_TEMPLATE.md` (`TLDR`, `Purpose`, `Design`, and `Validation`), explaining the upstream root cause, single state owner, core flow and trade-offs, and deleted legacy paths under `Design`, and recording only verification commands and results that you actually ran under `Validation`.
 
 ### Reviewing and merging incoming PRs
 

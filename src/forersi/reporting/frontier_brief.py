@@ -32,23 +32,22 @@ from forersi.workflow_runtimes.exploration_pool import (
     format_synthesis_cadence_summary,
     summarize_execution_efficiency,
 )
-from forersi.workflow_runtimes.knowledge_base import (
-    KNOWLEDGE_KIND,
-    META_KNOWLEDGE_KIND,
-    KnowledgeBase,
-)
+from forersi.workflow_runtimes.knowledge_store import KnowledgeStore
 from forersi.workflow_runtimes.metric_comparisons import FRONTIER_BRIEF_FILENAME
 from forersi.workflow_runtimes.oversight_spend import resolve_effective_session_budget_and_usage
 from forersi.workflow_runtimes.shared_docs import (
+    CODEBASE_HOTSPOTS_FILENAME,
     PER_ITEM_WRAPPER_RE,
+    SHARED_DIR_NAME,
     SharedDocs,
-    extract_untested_corpus_leads,
+    extract_target_profile_top_bottleneck,
 )
 from forersi.workflow_runtimes.task_state import (
     CostBudgetRemaining,
     compute_cost_budget_remaining,
     resolve_exploration_cadence_policy,
 )
+from forersi.workflow_runtimes.telemetry_header import extract_dead_end_triples
 from forersi.workflow_runtimes.workspace_provisioning import (
     is_imported_code_snapshot,
     is_populated_checkout_directory,
@@ -118,7 +117,7 @@ def write_frontier_brief(
     outcome: str | None = None,
     items: Sequence[ExplorationItem] | None = None,
     usage: SessionUsageSummary | None = None,
-    knowledge_base: KnowledgeBase | None = None,
+    knowledge_store: KnowledgeStore | None = None,
 ) -> Path:
     """Write a compact `<session>/explorations/frontier_brief.md` index without Matplotlib.
 
@@ -208,7 +207,7 @@ def write_frontier_brief(
         for item in resolved_items
         if item.status in ("retired", "rejected") and item.exploration_id is not None
     ]
-    resolved_kb = knowledge_base if knowledge_base is not None else KnowledgeBase(directory)
+    resolved_kb = knowledge_store if knowledge_store is not None else KnowledgeStore(directory)
     synthesis_lines = render_synthesis_reference_lines(
         resolved_items,
         mature_items=mature_items,
@@ -238,6 +237,14 @@ def write_frontier_brief(
             outcome=outcome,
             goal_max_chars=profile.goal_max_chars,
             is_zh=is_zh,
+        )
+        lines.extend(
+            render_brief_hot_index_lines(
+                resolved_items,
+                items_by_id=items_by_id,
+                session_directory=directory,
+                is_zh=is_zh,
+            )
         )
         lines.extend(
             render_brief_catalog_lines(
@@ -425,10 +432,10 @@ def render_brief_header_lines(
     )
     layout_line = (
         "目录约定：节点记录 `explorations/<id>-<slug>/record.md`、节点代码目录 `workspaces/<id>-<slug>/`、"
-        "共享脚手架 `shared/`、分类知识库 `knowledge_base/`（直接用文件工具或 `git diff` 按需读取）。"
+        "共享脚手架 `shared/`、知识目录 `knowledge/`（直接用文件工具或 `git diff` 按需读取）。"
         if is_zh
         else "Directory layout: node records `explorations/<id>-<slug>/record.md`, node checkouts "
-        "`workspaces/<id>-<slug>/`, shared tools `shared/`, knowledge base `knowledge_base/` "
+        "`workspaces/<id>-<slug>/`, shared tools `shared/`, knowledge `knowledge/` "
         "(inspect directly via file tools or `git diff`)."
     )
     lines = [title, "", goal_line, summary_line, layout_line]
@@ -443,6 +450,64 @@ def render_brief_header_lines(
         lines.append(f"{prefix}{compact_report_cell(outcome, max_chars=180)}")
     lines.append("")
     return lines
+
+
+def render_brief_hot_index_lines(
+    resolved_items: Sequence[ExplorationItem],
+    *,
+    items_by_id: dict[str, ExplorationItem],
+    session_directory: Path,
+    is_zh: bool,
+) -> list[str]:
+    """Render a compact Screen-1 Hot Index above the full frontier catalog and history."""
+    sh_root = session_directory / SHARED_DIR_NAME
+    hot_rows: list[str] = []
+    if top_sink := extract_target_profile_top_bottleneck(sh_root, max_chars=240):
+        hot_rows.append(
+            f"- 头号未闭合瓶颈占比（`shared/target_profile.md`）：{top_sink}"
+            if is_zh
+            else f"- Top unclosed bottleneck share (`shared/target_profile.md`): {top_sink}"
+        )
+    unabsorbed = find_unabsorbed_adoptable_nodes(resolved_items)
+    if unabsorbed.has_any:
+        bits: list[str] = []
+        if unabsorbed.stepping_stones:
+            tags = ", ".join(
+                f"`#{it.exploration_id}` ({it.name})" for it in unabsorbed.stepping_stones[:4]
+            )
+            bits.append(
+                f"垫脚石 `adopted=[]`: {tags}" if is_zh else f"stepping stones `adopted=[]`: {tags}"
+            )
+        if unabsorbed.orthogonal_mature:
+            tags = ", ".join(
+                f"`#{it.exploration_id}` ({it.name})" for it in unabsorbed.orthogonal_mature[:4]
+            )
+            bits.append(f"未合流正交分支: {tags}" if is_zh else f"orthogonal mature: {tags}")
+        if unabsorbed.reusable_retired:
+            tags = ", ".join(
+                f"`#{it.exploration_id}` ({it.name})" for it in unabsorbed.reusable_retired[:4]
+            )
+            bits.append(f"带可复用资产旧节点: {tags}" if is_zh else f"reusable retired: {tags}")
+        if bits:
+            hot_rows.append(
+                f"- 待合流垫脚石与可复用资产（尚未并入主干 `#{unabsorbed.primary_leader_id}`）：{'; '.join(bits)}"
+                if is_zh
+                else f"- Unabsorbed stepping stones & reusable assets (not yet in `#{unabsorbed.primary_leader_id}`): {'; '.join(bits)}"
+            )
+    if (sh_root / CODEBASE_HOTSPOTS_FILENAME).is_file():
+        hot_rows.append(
+            f"- 代码热点符号起止行号地图：`shared/{CODEBASE_HOTSPOTS_FILENAME}`（直接跳读 `Lstart-Lend`，免百行切片盲翻）"
+            if is_zh
+            else f"- Codebase hotspot symbol spans (`Lstart-Lend`): `shared/{CODEBASE_HOTSPOTS_FILENAME}`"
+        )
+    if triples := extract_dead_end_triples(resolved_items, items_by_id, limit=4):
+        hot_rows.append(
+            "- 最近已证伪死路三元组：" if is_zh else "- Recent verified falsified dead-end triples:"
+        )
+        hot_rows.extend(f"  {t}" for t in triples)
+    if not hot_rows:
+        return []
+    return ["## 首屏热索引" if is_zh else "## Screen-1 Hot Index", "", *hot_rows, ""]
 
 
 def render_brief_catalog_lines(
@@ -1164,27 +1229,13 @@ def render_mechanism_and_corpus_lines(
     session_directory: Path,
     is_zh: bool,
 ) -> list[str]:
-    """Summarize mechanism-family node distribution and untested external leads from `research_corpus.md`."""
+    """Summarize mechanism-family node distribution and trunk workspace code footprint."""
     family_buckets: dict[str, list[ExplorationItem]] = {}
-    tested_refs: list[str] = []
     for item in resolved_items:
         if item.exploration_id == BASELINE_ID or item.status == "rejected":
             continue
         if item.mechanism_family:
             family_buckets.setdefault(item.mechanism_family, []).append(item)
-        tested_refs.extend(item.external_refs)
-        tested_refs.append(item.description)
-        if item.analysis_summary:
-            tested_refs.append(item.analysis_summary)
-
-    corpus_path = session_directory / "shared" / "research_corpus.md"
-    corpus_text = ""
-    if corpus_path.is_file():
-        try:
-            corpus_text = corpus_path.read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            corpus_text = ""
-    untested_leads = extract_untested_corpus_leads(corpus_text, tested_references=tested_refs)
 
     baseline_item = next((it for it in resolved_items if it.exploration_id == BASELINE_ID), None)
     base_fp_summary = (
@@ -1239,13 +1290,11 @@ def render_mechanism_and_corpus_lines(
                 f"largest Top-3: {top_txt}; `shared/`: {fp['shared_files']} file(s) ({fp['shared_total_lines']} lines)"
             )
 
-    if not family_buckets and not untested_leads and not fp_line:
+    if not family_buckets and not fp_line:
         return []
 
     out: list[str] = [
-        "## 机制家族、代码体量与待实验外部线索"
-        if is_zh
-        else "## Mechanism Families, Code Footprint & Untested Leads",
+        "## 机制家族与代码体量" if is_zh else "## Mechanism Families & Code Footprint",
         "",
     ]
     if fp_line:
@@ -1274,25 +1323,6 @@ def render_mechanism_and_corpus_lines(
                     f"active: {', '.join(act_ids) or 'none'}; retired: {ret_count})"
                 )
             out.append(f"- `{fam}`: {detail}")
-    if untested_leads:
-        shown_leads = ", ".join(f"`{lead}`" for lead in untested_leads[:8])
-        more_leads = (
-            (
-                f" 等另 {len(untested_leads) - 8} 条"
-                if is_zh
-                else f" (+{len(untested_leads) - 8} more)"
-            )
-            if len(untested_leads) > 8
-            else ""
-        )
-        if is_zh:
-            out.append(
-                f"- `shared/research_corpus.md` 中尚未绑定节点验证的外部线索：{shown_leads}{more_leads}"
-            )
-        else:
-            out.append(
-                f"- Untested external leads in `shared/research_corpus.md`: {shown_leads}{more_leads}"
-            )
     out.append("")
     return out
 
@@ -1364,51 +1394,48 @@ def render_shared_infrastructure_lines(
 
 
 def render_knowledge_index_lines(
-    knowledge_base: KnowledgeBase,
+    knowledge_store: KnowledgeStore,
     *,
     session_directory: Path,
     is_zh: bool,
     max_entries: int = MAX_FRONTIER_KNOWLEDGE_ENTRIES,
 ) -> list[str]:
-    """Render a compact path-and-title index of session and built-in `knowledge_base/` entries."""
-    session_domain = knowledge_base.list_session(KNOWLEDGE_KIND)
-    session_meta = knowledge_base.list_session(META_KNOWLEDGE_KIND)
-    builtin_domain = knowledge_base.list_builtin(KNOWLEDGE_KIND)
-    builtin_meta = knowledge_base.list_builtin(META_KNOWLEDGE_KIND)
-    if not (session_domain or session_meta or builtin_domain or builtin_meta):
+    """Render a compact path-and-title index of session `knowledge/` and mounted knowledge entries."""
+    session_entries = knowledge_store.list_session()
+    mounted_entries = knowledge_store.list_packages()
+    if not (session_entries or mounted_entries):
         return []
     if max_entries <= 0:
-        total_entries = (
-            len(session_domain) + len(session_meta) + len(builtin_domain) + len(builtin_meta)
-        )
+        total_entries = len(session_entries) + len(mounted_entries)
         return [
             (
-                f"（知识库共 {total_entries} 条记录已折叠，详见 `knowledge_base/`。）"
+                f"（知识索引共 {total_entries} 条记录已折叠，详见 `knowledge/`。）"
                 if is_zh
-                else f"(Knowledge base index of {total_entries} entries omitted to stay compact; inspect `knowledge_base/` directly.)"
+                else f"(Knowledge index of {total_entries} entries omitted to stay compact; inspect `knowledge/` directly.)"
             ),
             "",
         ]
 
     out: list[str] = [
-        "## 知识库索引" if is_zh else "## Knowledge Base Index",
+        "## 知识索引" if is_zh else "## Knowledge Index",
         "",
     ]
-    for kind, entries, tag_en, tag_zh in (
-        (KNOWLEDGE_KIND, session_domain, "knowledge", "领域知识"),
-        (META_KNOWLEDGE_KIND, session_meta, "meta-knowledge", "团队元经验"),
-    ):
-        if not entries:
-            continue
-        shown = entries[-max_entries:]
-        tag = tag_zh if is_zh else tag_en
+    if session_entries:
+        shown = session_entries[-max_entries:]
+        tag = "本场知识" if is_zh else "session"
         for entry in shown:
             rel_entry = relative_posix_path(entry.path, session_directory)
-            out.append(f"- [{tag}] `{rel_entry}` ({entry.title})")
-        if len(entries) > len(shown):
-            omitted = len(entries) - len(shown)
+            code_hint = ""
+            if entry.companion_assets:
+                rel_assets = relative_posix_path(entry.assets_directory, session_directory)
+                code_hint = f"；配套代码：`{rel_assets}/`" if is_zh else f"; code: `{rel_assets}/`"
+            summary_snippet = compact_report_cell(entry.summary, max_chars=130)
+            detail = f": {summary_snippet}" if summary_snippet else ""
+            out.append(f"- [{tag}] `{rel_entry}` ({entry.title}{code_hint}){detail}")
+        if len(session_entries) > len(shown):
+            omitted = len(session_entries) - len(shown)
             idx_rel = relative_posix_path(
-                knowledge_base.session_index_path(kind),
+                knowledge_store.session_index_path,
                 session_directory,
             )
             out.append(
@@ -1417,20 +1444,23 @@ def render_knowledge_index_lines(
                 else f"- ({omitted} earlier entries omitted; see `{idx_rel}`)"
             )
 
-    for kind, entries, label_en, label_zh in (
-        (KNOWLEDGE_KIND, builtin_domain, "built-in knowledge", "工作流内置知识"),
-        (META_KNOWLEDGE_KIND, builtin_meta, "built-in meta-knowledge", "工作流内置元经验"),
-    ):
-        if not entries:
-            continue
-        cat_counts = Counter(entry.category for entry in entries)
+    if mounted_entries:
+        cat_counts = Counter(
+            f"{entry.package_name}/{entry.category}" if entry.package_name else entry.category
+            for entry in mounted_entries
+        )
         cat_summary = ", ".join(f"{cat}: {cnt}" for cat, cnt in sorted(cat_counts.items()))
         idx_paths = ", ".join(
-            f"`{p.as_posix()}`" for p in knowledge_base.active_builtin_index_paths(kind)
+            f"`{relative_posix_path(p, session_directory)}`"
+            for p in knowledge_store.active_package_index_paths()
         )
         if is_zh:
-            out.append(f"- [{label_zh}] 共 {len(entries)} 条（{cat_summary}），索引：{idx_paths}")
+            out.append(
+                f"- [挂载知识包] 共 {len(mounted_entries)} 条（{cat_summary}），索引：{idx_paths}"
+            )
         else:
-            out.append(f"- [{label_en}] {len(entries)} entries ({cat_summary}), index: {idx_paths}")
+            out.append(
+                f"- [mounted knowledge] {len(mounted_entries)} entries ({cat_summary}), index: {idx_paths}"
+            )
     out.append("")
     return out

@@ -23,13 +23,12 @@ from forersi.workflow_runtimes.host_pulse import compute_touched_file_line_delta
 from forersi.workflow_runtimes.hygiene import find_stray_build_artifacts
 from forersi.workflow_runtimes.task import TaskRevision
 from forersi.workflow_runtimes.task_pool_workflow import (
-    append_decision_ledger_entry,
     coordinator_transcript_paths,
     operator_intent_digest,
 )
 from forersi.workflow_runtimes.turn1_briefing import (
+    check_boundary_rotation_due,
     retire_agent_onto_successor_seat,
-    should_rotate_conversation,
     write_pending_turn1_briefing,
 )
 from forersi.workflow_runtimes.turn_errors import (
@@ -38,10 +37,7 @@ from forersi.workflow_runtimes.turn_errors import (
     AgentTransientTurnError,
     is_closed_runtime_turn_race,
 )
-from forersi.workflow_runtimes.working_register import (
-    append_working_register_reminder,
-    should_replenish_full_principles,
-)
+from forersi.workflow_runtimes.working_register import append_working_register_reminder
 from forersi.workflow_runtimes.workspace_patches import archive_retired_workspace
 from forersi.workflow_runtimes.workspace_provisioning import (
     compute_workspace_fingerprint,
@@ -76,6 +72,7 @@ from .tools import (
 from .worktree import (
     compute_candidate_change_ledger,
     discover_git_changed_paths,
+    refresh_maintenance_codebase_hotspots,
     reset_maintenance_worktree_to_base,
     resolve_active_maintainer_worktree,
     resolve_parent_worktree_path,
@@ -137,6 +134,12 @@ async def run_maintenance_subflow(
         if revision is None:
             break
         maintainer = await workflow.ensure_lead_member(workspace_id)
+        if not (workflow.shared_directory / "codebase_hotspots.md").is_file():
+            await asyncio.to_thread(
+                refresh_maintenance_codebase_hotspots,
+                workflow,
+                maintainer,
+            )
         queued = tuple(workflow.checkpoint.pending_wake_reasons)
         if queued:
             wake_reasons = tuple(dict.fromkeys((*wake_reasons, *queued)))
@@ -193,8 +196,10 @@ async def run_maintenance_subflow(
                 workspace_id=workspace_id,
                 maintainer=maintainer,
             )
+            maintainer.note_unit_settled_in_window()
             completed_turn = True
         except AgentKickedTurnError:
+            workflow.mark_prenode_cycle_settled()
             workflow.save_checkpoint()
             wake_reasons = ("watchdog_kick_respawn",)
             continue
@@ -310,11 +315,15 @@ async def run_maintenance_subflow(
         if next_reasons:
             wake_reasons = next_reasons
             continue
-        await workflow.wait_for_first_signal(
-            workflow.operator_interrupt.wait(),
-            workflow.stop_requested.wait(),
-            workflow.task.wait_for_stop(),
-        )
+        if not workflow.has_pending_lead_wakeup(maintainer):
+            workflow.checkpoint.current_stage = "await_instruction"
+            workflow.save_checkpoint()
+            workflow.publish_agent_states()
+            await workflow.wait_for_first_signal(
+                workflow.operator_interrupt.wait(),
+                workflow.stop_requested.wait(),
+                workflow.task.wait_for_stop(),
+            )
         wake_reasons = tuple(workflow.checkpoint.pending_wake_reasons) or ("operator_steering",)
         workflow.checkpoint.pending_wake_reasons.clear()
 
@@ -327,6 +336,7 @@ async def run_maintainer_graph_cycle(
     feedback: str | None = None,
 ) -> tuple[MaintenanceTurnDecision, SliceExecutionReport | None]:
     """Drive `SCOPE_AND_DESIGN` -> `IMPLEMENT_SLICE_AND_VERIFY` (or relay) -> `SETTLE_TURN`."""
+    maintainer.refresh_system_prompt()
     workflow = maintainer.workflow
     repo_root = Path(workflow.checkpoint.repository_root or str(Path.cwd())).resolve()
     intent_path, grad_paths, principle_paths = build_maintain_shared_context(workflow, repo_root)
@@ -354,7 +364,7 @@ async def run_maintainer_graph_cycle(
 
     s1_spec = MAINTAIN_STATE_GRAPH.get(MaintainStep.SCOPE_AND_DESIGN)
     assert s1_spec.template is not None
-    compacted_stage1 = maintainer.reanchor_due
+    compacted_stage1 = maintainer.compaction_reanchor_due
     stage1_ctx: dict[str, object] = {
         "revision": revision.revision_number,
         "task_file": revision.revision_file_path.resolve(),
@@ -373,11 +383,6 @@ async def run_maintainer_graph_cycle(
         "principle_paths": principle_paths,
         "principle_reanchor_paths": [str(p) for p in principle_paths],
         "compaction_reanchor_due": compacted_stage1,
-        "replenish_full_principles": should_replenish_full_principles(
-            turn_index=maintainer.review_number,
-            compacted=compacted_stage1,
-            stage_inflection=bool(feedback),
-        ),
         "shared_directory": workflow.shared_directory,
         "step_tool": ScopeAndDesignPlan.tool_name,
     }
@@ -388,6 +393,7 @@ async def run_maintainer_graph_cycle(
     try:
         with maintainer.track_cycle_active_work():
             workflow.checkpoint.current_stage = MaintainStep.SCOPE_AND_DESIGN.value
+            workflow.save_checkpoint()
             plan = await cycle.run_step(
                 "plan",
                 ScopeAndDesignPlan,
@@ -444,6 +450,7 @@ async def run_maintainer_graph_cycle(
                     MaintainStep.IMPLEMENT_SLICE_AND_VERIFY,
                 )
                 workflow.checkpoint.current_stage = MaintainStep.IMPLEMENT_SLICE_AND_VERIFY.value
+                workflow.save_checkpoint()
                 s2_spec = MAINTAIN_STATE_GRAPH.get(MaintainStep.IMPLEMENT_SLICE_AND_VERIFY)
                 assert s2_spec.template is not None
                 while True:
@@ -469,7 +476,7 @@ async def run_maintainer_graph_cycle(
                         if maintainer.current_execution is not None
                         else ()
                     )
-                    compacted_exec = maintainer.reanchor_due
+                    compacted_exec = maintainer.compaction_reanchor_due
                     execution = await cycle.run_step(
                         "execution",
                         SliceExecutionReport,
@@ -495,10 +502,6 @@ async def run_maintainer_graph_cycle(
                             "principle_paths": principle_paths,
                             "principle_reanchor_paths": [str(p) for p in principle_paths],
                             "compaction_reanchor_due": compacted_exec,
-                            "replenish_full_principles": should_replenish_full_principles(
-                                turn_index=len(completed_ids) + 1,
-                                compacted=compacted_exec,
-                            ),
                             "create_tool": create_maintenance_candidate.__name__,
                             "step_tool": SliceExecutionReport.tool_name,
                         },
@@ -552,11 +555,11 @@ async def run_maintainer_graph_cycle(
                             for s in latest_planned
                             if s.slice_id not in workflow.checkpoint.completed_slice_ids
                         ]
-                        rotation_reason = should_rotate_conversation(
-                            compaction_events=maintainer.observed_compaction_events,
-                            latest_prompt_tokens=maintainer.last_observed_prompt_tokens,
-                            auto_compact_tokens=maintainer.agent_runtime.effective_auto_compact_tokens(),
-                            call_count=maintainer.observed_call_count,
+                        if execution.completed_slice_ids:
+                            maintainer.note_unit_settled_in_window()
+                        rotation_reason = check_boundary_rotation_due(
+                            maintainer,
+                            at_node_boundary=True,
                         )
                         if (
                             rotation_reason is not None
@@ -601,6 +604,7 @@ async def run_maintainer_graph_cycle(
             )
             MAINTAIN_STATE_GRAPH.validate_transition(from_step, MaintainStep.SETTLE_TURN)
             workflow.checkpoint.current_stage = MaintainStep.SETTLE_TURN.value
+            workflow.save_checkpoint()
             s3_spec = MAINTAIN_STATE_GRAPH.get(MaintainStep.SETTLE_TURN)
             assert s3_spec.template is not None
             planned_slices_final = load_planned_slices(workflow)
@@ -610,7 +614,7 @@ async def run_maintainer_graph_cycle(
             latest_exec = maintainer.current_execution
             final_defects = latest_exec.unresolved_defects if latest_exec is not None else []
             final_touched = latest_exec.touched_or_reviewed_files if latest_exec is not None else []
-            compacted_settle = maintainer.reanchor_due
+            compacted_settle = maintainer.compaction_reanchor_due
             decision = await cycle.run_step(
                 None,
                 MaintenanceTurnDecision,
@@ -636,10 +640,6 @@ async def run_maintainer_graph_cycle(
                     "stop_conditions": tuple(revision.task_submission.constraints.stop_conditions),
                     "principle_reanchor_paths": [str(p) for p in principle_paths],
                     "compaction_reanchor_due": compacted_settle,
-                    "replenish_full_principles": should_replenish_full_principles(
-                        turn_index=maintainer.review_number + len(completed_ids),
-                        compacted=compacted_settle,
-                    ),
                     "tool": MaintenanceTurnDecision.tool_name,
                 },
                 validate=lambda item: asyncio.to_thread(
@@ -666,6 +666,7 @@ async def run_maintainer_graph_cycle(
                 ),
             )
             workflow.checkpoint.pending_cycle_state.clear()
+            workflow.mark_prenode_cycle_settled()
             return decision, None
     finally:
         maintainer.current_plan = None
@@ -730,17 +731,16 @@ async def execute_maintenance_decision(
             analysis_summary=decision.analysis_summary,
             record_entry=f"\n## Retired by Maintainer\n\n{decision.analysis_summary}\n",
         )
-        append_decision_ledger_entry(
-            workflow.session_directory,
-            candidate_id=decision.candidate_id,
-            title=cand.name,
-            outcome="retired",
-            rationale=decision.analysis_summary,
-        )
         if workflow.checkpoint.active_candidate_id == decision.candidate_id:
             workflow.checkpoint.active_candidate_id = None
         if maintainer is not None and maintainer.active_candidate_id == decision.candidate_id:
             maintainer.active_candidate_id = None
+        await asyncio.to_thread(
+            refresh_maintenance_codebase_hotspots,
+            workflow,
+            maintainer,
+        )
+        workflow.notify_knowledge_curation_progress()
         return False, ("candidate_retired_continue",)
 
     if decision.action == "promote_candidate":
@@ -771,6 +771,14 @@ async def execute_maintenance_decision(
                 base_checkout=parent_wt or base_repo,
             )
         workflow.exploration_pool.update(decision.candidate_id, status="pending_confirmation")
+        prior_stage = workflow.checkpoint.current_stage
+        workflow.checkpoint.current_stage = MaintainStep.BLIND_CHECK.value
+        workflow.checkpoint.blind_check_candidate_id = decision.candidate_id
+        workflow.save_checkpoint()
+        if maintainer is not None:
+            maintainer.awaiting_blind_check = True
+            maintainer.blind_check_candidate_id = decision.candidate_id
+        workflow.publish_agent_states()
         try:
             active_checker, verdict = await workflow.run_resilient_checker_turn(
                 workspace_id,
@@ -790,6 +798,14 @@ async def execute_maintenance_decision(
             )
             workflow.exploration_pool.update(decision.candidate_id, status=fallback_status)
             raise
+        finally:
+            workflow.checkpoint.blind_check_candidate_id = None
+            workflow.checkpoint.current_stage = prior_stage
+            workflow.save_checkpoint()
+            if maintainer is not None:
+                maintainer.awaiting_blind_check = False
+                maintainer.blind_check_candidate_id = None
+            workflow.publish_agent_states()
 
         checker_name = active_checker.agent_name
         checker_model = active_checker.agent_runtime.agent_config.model
@@ -813,6 +829,11 @@ async def execute_maintenance_decision(
                         resolved_wt,
                         parent_base=parent_wt,
                         git_base=base_rev,
+                    )
+                    await asyncio.to_thread(
+                        refresh_maintenance_codebase_hotspots,
+                        workflow,
+                        maintainer,
                     )
                 workflow.checkpoint.pending_cycle_state.clear()
                 workflow.checkpoint.completed_slice_ids.clear()
@@ -886,20 +907,19 @@ async def execute_maintenance_decision(
                 f"### Maintainer Summary\n\n{decision.analysis_summary}\n"
             ),
         )
-        append_decision_ledger_entry(
-            workflow.session_directory,
-            candidate_id=decision.candidate_id,
-            title=cand.name,
-            outcome="promoted",
-            rationale=decision.analysis_summary,
-            invariant_note=verdict.reason,
-        )
         if workflow.checkpoint.active_candidate_id == decision.candidate_id:
             workflow.checkpoint.active_candidate_id = None
         if maintainer is not None and maintainer.active_candidate_id == decision.candidate_id:
             maintainer.active_candidate_id = None
+        await asyncio.to_thread(
+            refresh_maintenance_codebase_hotspots,
+            workflow,
+            maintainer,
+        )
+        workflow.notify_knowledge_curation_progress()
         stop_cond = verdict.confirmed_stop_condition or decision.confirmed_stop_condition
         if stop_cond or decision.finalize_session:
+            await workflow.knowledge_live_sidecar.flush_tail_before_closeout()
             approved_closeout, _ = await workflow.await_coordinator_closeout_verdict(
                 candidate_id=decision.candidate_id,
                 stop_condition=stop_cond,
@@ -927,17 +947,42 @@ async def execute_maintenance_decision(
         return False, ("candidate_promoted_continue",)
 
     target_candidate = resolve_finish_target_candidate(workflow, decision.candidate_id)
-    _, verdict = await workflow.run_resilient_checker_turn(
-        workspace_id,
-        lambda ch: run_blind_check_passes(
-            ch,
-            revision,
-            decision=decision,
-            candidate=target_candidate,
-        ),
-        explicit_checker=checker,
-        retry_delay_seconds=20.0,
+    finish_blind_cid = (
+        target_candidate.exploration_id
+        if target_candidate is not None
+        else (
+            (decision.candidate_id or "").strip().lstrip("#")
+            or (BASELINE_ID if not workflow.exploration_pool.is_empty() else None)
+        )
     )
+    prior_stage = workflow.checkpoint.current_stage
+    workflow.checkpoint.current_stage = MaintainStep.BLIND_CHECK.value
+    workflow.checkpoint.blind_check_candidate_id = finish_blind_cid
+    workflow.save_checkpoint()
+    if maintainer is not None:
+        maintainer.awaiting_blind_check = True
+        maintainer.blind_check_candidate_id = finish_blind_cid
+    workflow.publish_agent_states()
+    try:
+        _, verdict = await workflow.run_resilient_checker_turn(
+            workspace_id,
+            lambda ch: run_blind_check_passes(
+                ch,
+                revision,
+                decision=decision,
+                candidate=target_candidate,
+            ),
+            explicit_checker=checker,
+            retry_delay_seconds=20.0,
+        )
+    finally:
+        workflow.checkpoint.blind_check_candidate_id = None
+        workflow.checkpoint.current_stage = prior_stage
+        workflow.save_checkpoint()
+        if maintainer is not None:
+            maintainer.awaiting_blind_check = False
+            maintainer.blind_check_candidate_id = None
+        workflow.publish_agent_states()
     if not verdict.approved:
         notice = f"Blind review did not approve finishing the session yet: {verdict.reason}"
         workflow.checkpoint.pending_feedback = (
@@ -950,6 +995,7 @@ async def execute_maintenance_decision(
     finish_cid = (
         target_candidate.exploration_id if target_candidate is not None else decision.candidate_id
     )
+    await workflow.knowledge_live_sidecar.flush_tail_before_closeout()
     approved_closeout, _ = await workflow.await_coordinator_closeout_verdict(
         candidate_id=finish_cid,
         stop_condition=stop_cond,
@@ -976,7 +1022,12 @@ async def run_blind_check_passes(
     """Execute a fresh-context zero-poisoning 2-pass blind review (`Pass 1` + `Pass 2`)."""
     workflow = checker.workflow
     await checker.reset_conversation()
-    checker.active_candidate_id = candidate.exploration_id if candidate is not None else None
+    checker.active_candidate_id = (
+        candidate.exploration_id
+        if candidate is not None
+        else workflow.checkpoint.blind_check_candidate_id
+    )
+    workflow.publish_agent_states()
     try:
         active_mode = workflow.checkpoint.active_mode
         cand_wt = (
@@ -1113,6 +1164,7 @@ async def run_blind_check_passes(
         )
     finally:
         checker.active_candidate_id = None
+        workflow.publish_agent_states()
 
 
 # ------------------------------------------------------------------

@@ -1,32 +1,244 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 #
-# Applies module labels from .github/labeler.yml on pull requests (including forks)
-# via GitHub API without checking out untrusted pull request code.
+# Syncs module labels from .github/labeler.yml and type labels ([Feat] -> enhancement,
+# [Bug]/[Fix] -> bug) via GitHub API without checking out untrusted pull request code:
+# - In-repo branch PRs run immediately on pull_request events.
+# - External fork PRs run in main's trusted context via workflow_run after CI completes.
 
 name: Pull Request Labeler
 
 on:
-  pull_request_target:
+  pull_request:
     types:
       - opened
       - synchronize
       - reopened
+      - edited
+  workflow_run:
+    workflows:
+      - CI
+    types:
+      - completed
 
 permissions:
   contents: read
   pull-requests: write
 
 concurrency:
-  group: labeler-${{ github.event.pull_request.number }}
+  group: >-
+    labeler-${{ github.event.pull_request.number ||
+    format('{0}:{1}', github.event.workflow_run.head_repository.full_name, github.event.workflow_run.head_branch) ||
+    github.run_id }}
   cancel-in-progress: true
 
 jobs:
   label:
     name: Label pull request
+    if: >-
+      (github.event_name == 'pull_request' &&
+       github.event.pull_request.head.repo.full_name == github.repository) ||
+      (github.event_name == 'workflow_run' &&
+       github.event.workflow_run.event == 'pull_request' &&
+       github.event.workflow_run.conclusion != 'cancelled' &&
+       github.event.workflow_run.head_repository != null &&
+       github.event.workflow_run.head_repository.full_name != github.repository)
     runs-on: ubuntu-latest
     timeout-minutes: 2
     steps:
-      - uses: actions/labeler@v5
+      - name: Resolve pull request numbers
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          DIRECT_PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_OWNER: ${{ github.event.workflow_run.head_repository.owner.login }}
+          HEAD_REPO: ${{ github.event.workflow_run.head_repository.full_name }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          WORKFLOW_RUN_PRS_JSON: ${{ toJSON(github.event.workflow_run.pull_requests) }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import subprocess
+          import urllib.parse
+
+          repo = os.environ["REPO"]
+          event_name = os.environ["EVENT_NAME"]
+          pr_numbers: list[int] = []
+
+          if event_name == "pull_request":
+              direct = os.environ.get("DIRECT_PR_NUMBER", "").strip()
+              if direct.isdigit() and int(direct) > 0:
+                  pr_numbers.append(int(direct))
+          else:
+              head_owner = os.environ.get("HEAD_OWNER", "").strip()
+              head_repo = os.environ.get("HEAD_REPO", "").strip()
+              head_branch = os.environ.get("HEAD_BRANCH", "").strip()
+              head_sha = os.environ.get("HEAD_SHA", "").strip()
+
+              def query_pulls(state: str) -> list[dict]:
+                  params = {"state": state, "per_page": "30"}
+                  if head_owner and head_branch:
+                      params["head"] = f"{head_owner}:{head_branch}"
+                  endpoint = f"repos/{repo}/pulls?{urllib.parse.urlencode(params)}"
+                  raw = subprocess.check_output(["gh", "api", endpoint], text=True)
+                  payload = json.loads(raw)
+                  return payload if isinstance(payload, list) else []
+
+              candidates = query_pulls("open")
+              exact_sha = [
+                  int(pr["number"])
+                  for pr in candidates
+                  if head_sha and (pr.get("head") or {}).get("sha") == head_sha
+              ]
+              if not exact_sha and head_sha:
+                  exact_sha = [
+                      int(pr["number"])
+                      for pr in query_pulls("all")
+                      if (pr.get("head") or {}).get("sha") == head_sha
+                  ]
+
+              if exact_sha:
+                  pr_numbers.extend(exact_sha)
+              else:
+                  for pr in candidates:
+                      head = pr.get("head") or {}
+                      pr_repo = (head.get("repo") or {}).get("full_name", "")
+                      if (
+                          head_repo
+                          and head_branch
+                          and pr_repo == head_repo
+                          and head.get("ref") == head_branch
+                      ):
+                          pr_numbers.append(int(pr["number"]))
+
+              if not pr_numbers:
+                  raw_prs = os.environ.get("WORKFLOW_RUN_PRS_JSON", "").strip()
+                  for item in json.loads(raw_prs) if raw_prs.startswith("[") else []:
+                      number = item.get("number") if isinstance(item, dict) else None
+                      if isinstance(number, int) and number > 0:
+                          pr_numbers.append(number)
+
+          ordered_unique = list(dict.fromkeys(pr_numbers))
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as handle:
+              if ordered_unique:
+                  handle.write("pr_numbers<<EOF\n")
+                  for number in ordered_unique:
+                      handle.write(f"{number}\n")
+                  handle.write("EOF\n")
+              else:
+                  handle.write("pr_numbers=\n")
+          PY
+
+      - name: Sync module labels
+        if: steps.resolve.outputs.pr_numbers != ''
+        uses: actions/labeler@v6
         with:
+          pr-number: ${{ steps.resolve.outputs.pr_numbers }}
           sync-labels: true
+
+      - name: Sync title-prefix type labels
+        if: steps.resolve.outputs.pr_numbers != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBERS: ${{ steps.resolve.outputs.pr_numbers }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import subprocess
+          import urllib.parse
+
+          FEAT_TOKENS = {"feat", "feature"}
+          BUG_TOKENS = {"bug", "bugfix", "fix", "hotfix"}
+          NON_TYPE_FIRST_TAGS = {"chore", "docs", "refactor", "test"}
+
+          repo = os.environ["REPO"]
+          numbers = [
+              int(line.strip())
+              for line in os.environ.get("PR_NUMBERS", "").splitlines()
+              if line.strip().isdigit()
+          ]
+
+          for pr_number in numbers:
+              raw_pr = subprocess.check_output(
+                  ["gh", "api", f"repos/{repo}/pulls/{pr_number}"],
+                  text=True,
+              )
+              pr_data = json.loads(raw_pr)
+              title = str(pr_data.get("title") or "")
+              existing = {
+                  str(item["name"])
+                  for item in (pr_data.get("labels") or [])
+                  if isinstance(item, dict) and item.get("name")
+              }
+
+              prefix_match = re.match(r"^\s*(?:\[[^\]]+\]\s*)+", title)
+              raw_tags = (
+                  re.findall(r"\[([^\]]+)\]", prefix_match.group(0))
+                  if prefix_match
+                  else []
+              )
+              tag_tokens = [
+                  [
+                      part
+                      for part in re.split(r"[\s/&,+]+", tag.strip().lower())
+                      if part
+                  ]
+                  for tag in raw_tags
+              ]
+              all_tokens = {token for group in tag_tokens for token in group}
+              first_tokens = set(tag_tokens[0]) if tag_tokens else set()
+
+              has_feat = bool(all_tokens & FEAT_TOKENS)
+              has_bug = bool(all_tokens & BUG_TOKENS)
+              desired: set[str] = set()
+              unwanted: set[str] = set()
+              if has_feat and not has_bug:
+                  desired.add("enhancement")
+                  unwanted.add("bug")
+              elif has_bug and not has_feat:
+                  desired.add("bug")
+                  unwanted.add("enhancement")
+              elif has_feat and has_bug:
+                  desired.update(("enhancement", "bug"))
+              elif first_tokens & NON_TYPE_FIRST_TAGS:
+                  unwanted.update(("enhancement", "bug"))
+
+              to_add = sorted(desired - existing)
+              to_remove = sorted(unwanted & existing)
+
+              if to_add:
+                  subprocess.run(
+                      [
+                          "gh",
+                          "api",
+                          f"repos/{repo}/issues/{pr_number}/labels",
+                          "-X",
+                          "POST",
+                          "--input",
+                          "-",
+                      ],
+                      input=json.dumps({"labels": to_add}),
+                      text=True,
+                      check=True,
+                  )
+
+              for label_name in to_remove:
+                  encoded = urllib.parse.quote(label_name, safe="")
+                  subprocess.run(
+                      [
+                          "gh",
+                          "api",
+                          f"repos/{repo}/issues/{pr_number}/labels/{encoded}",
+                          "-X",
+                          "DELETE",
+                      ],
+                      check=False,
+                  )
+          PY

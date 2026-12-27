@@ -12,7 +12,7 @@
 ForeRSI 是一个多 Agent 协作命令行与内置终端工作区。它直接调度本机已有的 Claude Code、Codex、Antigravity 与 Pi 组成团队，在各自隔离的 Git 工作树里分头查资料、改代码和跑真实实验。每项改动都由独立盲审对照实验数据确认有效后再继续推进，适合无人值守跑数小时到数天的算法冲榜、推理优化与工程重构。
 
 <p align="center">
-  <img src="docs/assets/forersi-demo_zh.svg" alt="ForeRSI 终端工作区演示：任务启动、探索图、Agent 团队协作与知识库积累" width="840">
+  <img src="docs/assets/forersi-demo_zh.svg" alt="ForeRSI 终端工作区演示：任务启动、探索图、Agent 团队协作与知识积累" width="840">
 </p>
 
 ## 快速开始
@@ -141,7 +141,7 @@ forersi --session my-serving \
 
 启动自有任务时重点确认以下四项：
 
-- 选对 `--workflow`：代码工程、算法竞赛与表格建模单层直跑传 `--workflow task-default`；大模型推理优化单层直跑传 `--workflow task-inference`（自动挂载内置五项推理加速技能）；省略 `--workflow` 则运行双层 `rsi-default`，由外层监督团队在遇到共性流程瓶颈时在线改进工作流提示词与钩子。
+- 选对 `--workflow`：省略 `--workflow` 默认运行双层 `rsi-default`，无需额外的外层冷启动推理开销即可直接拉起内层任务会话，内层健康推进期外层保持 0 Token 休眠，仅在浮现流程瓶颈或整波结算时唤醒改进工作流。需要纯单层直跑时，代码工程、算法竞赛与表格建模传 `--workflow task-default`，大模型推理优化传 `--workflow task-inference` 并自动挂载内置五项推理加速技能。
 - 写好 `my-task.md`：写清目标指标与不可退让的公平边界、结果写入 `$ARTIFACTS_DIR` 的评测命令、本地显卡配额或通过免密 `ssh` 与 `rsync` 驱动远端常驻容器的方式，以及角色并发和时长或费用预算（见[编写任务说明](docs/guide_zh.md#编写任务说明)与[示例任务](tasks/README_zh.md)）。
 - 挂载技能与知识包：只在 `my-task.md` 正文里提名字不会加载外部路径。在命令行传入 `--skill` 或 `--knowledge` 指定目录路径，或指定放在 Git 忽略目录 `local/skills/`、`local/knowledge/` 及用户配置目录里的名称，ForeRSI 会将它们快照进会话 `runtime/skills/` 与 `runtime/knowledge/`。挂载后即可在任务书中按角色或 `Explorer` 分组分配专属子集（见[挂载自定义与私有技能](docs/guide_zh.md#挂载自定义与私有技能)与[挂载自定义与私有知识包](docs/guide_zh.md#挂载自定义与私有知识包)）。
 - 单队列多方向开 `--elastic-slots`：多条 `Explorer` 探索分支共用单台实验机或单个远端容器排队评测时，加上 `--elastic-slots` 允许角色在前序分支等待评测期间扩展至最高 2 倍槽位继续写新方案，防止实验排队堵住探索。
@@ -183,7 +183,7 @@ forersi stop --session house-prices
 forersi resume --session house-prices
 ```
 
-当会话因触达时长、美元（默认 `$80`）或 Token 预算上限暂停时，执行 `forersi --session house-prices` 打开面板点击顶部提示栏的 `[+2h 并恢复]` 或 `[+$80 并恢复]`（或按 `b` 修改预算上限），也可以先 `forersi resume` 再在聊天窗通知 Coordinator 上调预算。想开启新一轮会话并只读继承上一轮的最优代码与知识库时，传入 `--reference house-prices`。
+当会话因触达时长、美元（默认 `$80`）或 Token 预算上限暂停时，执行 `forersi --session house-prices` 打开面板点击顶部提示栏的 `[+2h 并恢复]` 或 `[+$80 并恢复]`（或按 `b` 修改预算上限），也可以先 `forersi resume` 再在聊天窗通知 Coordinator 上调预算。想开启新一轮会话并只读继承上一轮已验证的前沿节点时，传入 `--reference house-prices`。
 
 删除会话目录与对话日志，同时保留跨会话共享缓存：
 
@@ -218,15 +218,16 @@ ForeRSI 把自主改进拆成三个衔接的层次，并从效果（目标指标
 2. 实现改动：在独立工作区完成编码，用轻量能力探针检验真实改进上限与关键中间结果（不只做不报错的连通自检），并明确正式评测工况。
 3. 实验验证：在共享硬件槽位充分训练至预期目标水位并运行完整评测，拆解原始输出产物的行为分布与失分构成，经独立盲审核实后决定晋级或淘汰。
 
-内置通用任务工作流由五类角色协同完成：
+内置通用任务工作流由六类角色协同完成：
 
 | 角色 | 所属范围 | 核心职责 |
 | --- | --- | --- |
 | Coordinator | 会话入口 | 解析任务目标与约束，运行中调整团队规模与预算，转达用户指令 |
-| Explorer | 探索池 | 调研外部一手源码与文献，在独立工作区实现单一假设，对照测量数据结项 |
-| Checker | 独立盲审 | 在全新上下文中独立核对基线、代码改动、评测一致性与任务结束条件 |
+| Explorer | 探索池 | 调研外部一手源码与已挂载知识，在独立工作区用探针核验假设，对照测量数据结项 |
+| Checker | 独立盲审 | 在全新上下文中独立核对基线、代码改动、评测一致性、知识修订与任务结束条件 |
 | Experimenter | 实验池 | 管理共享硬件槽位，执行评测并核实进程与设备清理干净 |
 | Watchdog | 全程巡检 | 在物理进度异常时唤醒，核对代码改动与退出码，向健康槽位同步客观事实，打断跑偏回合以干净交接书重开，并修正无效测量记录 |
+| Knowledge | 知识池 | 基于一手源码与实验轨迹提炼经核验的九小节知识文章，写时原地修订或删除已被推翻的旧结论，并异步主动拓荒未覆盖主瓶颈 |
 
 ### 内置工作流与通用子工作流
 
@@ -240,7 +241,9 @@ ForeRSI 把自主改进拆成三个衔接的层次，并从效果（目标指标
 | `forersi-maintain` | 基础设施层 | 在隔离 Git 工作树中演进 ForeRSI 核心运行时、终端、内置工作流与文档 |
 | `sidecar-checker` | 通用子工作流 | 在全新上下文中执行跨模型家族独立盲审（搭配 `--reference` 单独运行或自动内嵌挂载） |
 | `sidecar-watchdog` | 通用子工作流 | 对运行中或已保存会话执行异常触发巡检与状态修复（搭配 `--reference` 或内嵌挂载） |
-| `sidecar-knowledge` | 通用子工作流 | 将外部论文、开源仓库与历史会话经验整理为去重后的知识库条目（可独立运行） |
+| `sidecar-knowledge-live` | 通用子工作流 | 在任务运行期间按结算批次整理实证卡片并异步主动拓荒盲区，写入 `<session>/knowledge/` |
+| `sidecar-knowledge-distill` | 通用子工作流 | 从 `--reference` 历史会话提炼可迁移的通用机制与边界，合入目标持久知识包 |
+| `sidecar-knowledge-survey` | 通用子工作流 | 交叉调研外部开源源码、完整论文与 Issue 历史，经本地探针验真后构建领域知识包 |
 | 本地目录或 Python 目标 | 自定义工作流 | 基于顶层 `forersi` SDK 编写的工作流目录、脚本路径或模块类路径 |
 
 内置工作流目录结构与编写自定义工作流的完整教程见[自定义工作流](docs/workflows_zh.md)。

@@ -14,10 +14,14 @@ from loguru import logger
 
 from forersi.agent_runtimes import canonical_harness_name
 from forersi.config import WorkflowConfig
-from forersi.workflow_runtimes.subworkflows import subworkflows_directory
+from forersi.workflow_runtimes.agent_scheduler import AgentAllocation
+from forersi.workflow_runtimes.subworkflows import (
+    reclaim_disabled_subworkflow_if_empty,
+    subworkflows_directory,
+)
 from forersi.workflow_runtimes.task import TaskRevision, TaskSubmission
 
-from .watchdog_loop import AuditorAgent
+from .tools import AuditorAgent
 from .workflow import SidecarWatchdogWorkflow
 
 if TYPE_CHECKING:
@@ -146,6 +150,9 @@ async def run_attached_watchdog_sidecar(parent: TaskPoolWorkflow) -> None:
             *,
             bound_prompts: tuple[Path, ...] = prompts_dirs,
             bound_rev: int = revision.revision_number if revision else -1,
+            bound_allocs: tuple[Any, ...] = tuple(
+                submission.agent_team.roles.get(AuditorAgent.role_name, ())
+            ),
             bound_mounted: list[SidecarWatchdogWorkflow] = mounted,
         ) -> None:
             assert isinstance(sub_base, SidecarWatchdogWorkflow)
@@ -153,6 +160,7 @@ async def run_attached_watchdog_sidecar(parent: TaskPoolWorkflow) -> None:
             sub_base.cached_standby_targets = parent.cached_standby_targets
             sub_base.parent_prompts_dirs = bound_prompts
             sub_base.synced_parent_revision = bound_rev
+            sub_base.synced_auditor_allocations = bound_allocs
             sub_base.synced_parent_prompts = bound_prompts
             bound_mounted.append(sub_base)
 
@@ -216,6 +224,21 @@ async def run_attached_watchdog_sidecar(parent: TaskPoolWorkflow) -> None:
                     continue
                 if callable(mark_running):
                     mark_running(running=False)
+                disabled_by_parent = bool(mounted and mounted[0].attached_close_event.is_set())
+                if (
+                    disabled_by_parent
+                    and not parent.shutting_down
+                    and not parent.task.should_stop
+                    and not parent.stop_requested.is_set()
+                ):
+                    await reclaim_disabled_subworkflow_if_empty(
+                        parent.session_directory,
+                        ATTACHED_WATCHDOG_SIDECAR_NAME,
+                        terminal_session_name=(
+                            parent.terminal_session_name if parent.active_workspace_id else None
+                        ),
+                    )
+                    continue
                 if not parent.shutting_down and not parent.task.should_stop:
                     await parent.wait_for_first_signal(
                         parent.agent_scheduler.quota_changed.wait(),
@@ -261,16 +284,25 @@ def _signal_mounted_watchdog_stop(
 def build_watchdog_sidecar_submission(
     parent: TaskPoolWorkflow,
     revision: TaskRevision,
+    *,
+    allow_zero_quota: bool = False,
 ) -> TaskSubmission | None:
     """Derive a budget-neutral `TaskSubmission` for `SidecarWatchdogWorkflow`, or `None` if disabled."""
     parent_sub = revision.task_submission
-    effective_roles = parent.effective_team_roles(parent_sub.agent_team.roles)
+    effective_roles = parent.effective_revision_team_roles(revision)
     raw_watchdog_allocs = list(effective_roles.get("Watchdog", ()))
-    if not any(alloc.quota != 0 for alloc in raw_watchdog_allocs):
+    if not any(alloc.quota != 0 for alloc in raw_watchdog_allocs) and not allow_zero_quota:
         return None
 
     auditor_allocs = [
-        alloc.model_copy(update={"quota": 1 if alloc.quota != 0 else 0})
+        alloc.model_copy(
+            update={
+                "quota": 1 if alloc.quota != 0 else 0,
+                "specialty": "",
+                "skills": (),
+                "knowledge": (),
+            }
+        )
         for alloc in raw_watchdog_allocs
     ]
     default_harness = canonical_harness_name(parent.default_agent_config.harness)
@@ -297,8 +329,19 @@ def build_watchdog_sidecar_submission(
                 continue
             seen_models.add(donor_key)
             auditor_allocs.append(
-                donor.model_copy(update={"quota": 0, "specialty": "", "skills": ()})
+                donor.model_copy(
+                    update={"quota": 0, "specialty": "", "skills": (), "knowledge": ()}
+                )
             )
+    if not auditor_allocs:
+        auditor_allocs.append(
+            AgentAllocation(
+                harness=default_harness,
+                model=parent.config.entry_model or "gpt-5.4",
+                effort=parent.config.entry_effort or "medium",
+                quota=0,
+            )
+        )
     sidecar_team = parent_sub.agent_team.model_copy(
         update={
             "roles": {

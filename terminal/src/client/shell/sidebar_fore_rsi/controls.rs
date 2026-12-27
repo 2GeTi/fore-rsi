@@ -27,6 +27,7 @@ pub(super) const INNER_CATALOG_TOKEN: &str = "forersi_inner_catalog";
 pub(super) const INNER_SESSION_TOKEN: &str = "forersi_inner_session";
 pub(super) const INNER_SESSIONS_GROUP_KEY: &str = "forersi_inner_sessions";
 pub(super) const AGENT_STATE_METADATA_KEY: &str = "forersi_state";
+pub(super) const AGENT_TOOL_CALLS_METADATA_KEY: &str = "forersi_tool_calls";
 pub(super) const BUDGET_ATTENTION_TOKEN: &str = "forersi_budget_attention";
 pub(super) const ALERT_KIND_TOKEN: &str = "forersi_alert_kind";
 pub(super) const ALERT_TEXT_TOKEN: &str = "forersi_alert_text";

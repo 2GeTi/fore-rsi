@@ -1,0 +1,6 @@
+{#
+SPDX-License-Identifier: Apache-2.0
+SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
+#}
+
+Read the task declaration at `{{ startup_task_file }}` in full, state plainly how you are scoping the knowledge target and 5-tier output directory (`output_dir` / `output_scope` when specified), and invoke `submit_task` at the end of this same assistant turn. Allocate `Knowledge` (`quota: 1`) in `agent_team.roles` and preserve every topic boundary, `--reference` session path, output package path, and quality constraint across `goal`, `constraints`, and `task_comments`.

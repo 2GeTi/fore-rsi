@@ -22,9 +22,15 @@ from collections import OrderedDict, defaultdict
 from collections.abc import Callable, Collection, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 from typing import BinaryIO
 
+from forersi.agent_runtimes.account_profiles.session_keys import (
+    parse_member_seat_and_generation,
+    split_member_reference,
+)
+from forersi.agent_runtimes.cache_lifecycle import CacheGapSample
 from forersi.agent_runtimes.pricing import (
     ModelPricing,
     estimate_call_cost,
@@ -46,6 +52,7 @@ __all__ = [
     "MEMBER_USAGE_CACHE",
     "ROLE_LABELS_ZH",
     "ROLE_NOUNS_ZH",
+    "CacheGapSample",
     "FileUsageSnapshot",
     "IncrementalFileLedger",
     "MemberAccumulator",
@@ -65,8 +72,10 @@ __all__ = [
     "normalize_harness_usage_map",
     "parse_member_seat_and_generation",
     "parse_usage_map",
+    "parse_usage_timestamp_seconds",
     "read_binding_text_strict",
     "read_checkpoint_retired_records",
+    "resolve_canonical_member_target",
     "sort_usage_map",
     "split_member_reference",
     "stat_sig",
@@ -87,7 +96,6 @@ BUILTIN_ROLE_NAMES: dict[str, str] = {
     "maintainer": "Maintainer",
     "auditor": "Auditor",
     "verifier": "Verifier",
-    "curator": "Curator",
     "designer": "Designer",
     "explorer": "Explorer",
     "checker": "Checker",
@@ -106,7 +114,6 @@ ROLE_LABELS_ZH: dict[str, str] = {
     "Verifier": "核验",
     "Supervisor": "监督",
     "Maintainer": "维护",
-    "Curator": "编纂",
     "Designer": "设计",
     "Knowledge": "知识",
 }
@@ -121,9 +128,8 @@ ROLE_NOUNS_ZH: dict[str, str] = {
     "Verifier": "核验者",
     "Supervisor": "监督者",
     "Maintainer": "维护者",
-    "Curator": "编纂者",
     "Designer": "设计者",
-    "Knowledge": "知识编纂者",
+    "Knowledge": "知识",
 }
 
 MAX_CACHED_TRANSCRIPTS = 16_384
@@ -137,9 +143,26 @@ INCREMENTAL_FILE_STATE_CACHE: OrderedDict[
 MEMBER_USAGE_CACHE: OrderedDict[tuple[object, ...], MemberUsage | None] = OrderedDict()
 
 
+MAX_CACHE_GAP_SAMPLES = 64
+
+
+def parse_usage_timestamp_seconds(raw: object) -> float | None:
+    """Parse an ISO-8601 string or epoch-s/ms numeric JSONL timestamp into Unix epoch seconds."""
+    if isinstance(raw, int | float) and not isinstance(raw, bool):
+        val = float(raw)
+        if val <= 0.0:
+            return None
+        return val / 1000.0 if val > 1e11 else val
+    if isinstance(raw, str) and (cleaned := raw.strip()):
+        with suppress(ValueError):
+            norm = f"{cleaned[:-1]}+00:00" if cleaned.endswith(("Z", "z")) else cleaned
+            return datetime.fromisoformat(norm).timestamp()
+    return None
+
+
 @dataclass(frozen=True, slots=True)
 class PromptTokenTrace:
-    """Single-call prompt-token progression and compaction count for one active conversation."""
+    """Single-call prompt-token progression, compaction count, and empirical cache-hit trace."""
 
     call_count: int = 0
     latest_prompt_tokens: int = 0
@@ -147,6 +170,9 @@ class PromptTokenTrace:
     compaction_events: int = 0
     conversation_key: str = ""
     root_model: str | None = None
+    cache_gap_samples: tuple[CacheGapSample, ...] = ()
+    latest_call_timestamp: float | None = None
+    latest_cache_read_ratio: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -325,6 +351,9 @@ class MemberUsage:
     usage: TokenUsage
     by_model: dict[str, TokenUsage] = field(default_factory=dict)
     active_prompt_trace: PromptTokenTrace | None = field(default=None, compare=False, repr=False)
+    root_prompt_traces: tuple[PromptTokenTrace, ...] = field(
+        default=(), compare=False, repr=False
+    )
 
     def to_dict(self) -> dict[str, object]:
         """Serialize member usage for `runtime/usage.json`."""
@@ -373,6 +402,12 @@ class MemberAccumulator:
         self.harness = harness
         self.by_model: dict[str, TokenUsage] = defaultdict(TokenUsage)
         self.model_order: list[str] = []
+        self.root_prompt_traces: list[PromptTokenTrace] = []
+
+    def record_root_prompt_trace(self, trace: PromptTokenTrace) -> None:
+        """Record a root/parent conversation's `PromptTokenTrace` for session-wide cache calibration."""
+        if trace.cache_gap_samples:
+            self.root_prompt_traces.append(trace)
 
     def merge_model_usage(
         self,
@@ -406,6 +441,7 @@ class MemberAccumulator:
             usage=total,
             by_model=dict(self.by_model),
             active_prompt_trace=active_prompt_trace,
+            root_prompt_traces=tuple(self.root_prompt_traces),
         )
 
 
@@ -449,10 +485,17 @@ class IncrementalFileLedger:
         provider_cost_usd: float | None = None,
         prompt_tokens: int = 0,
         track_root_model: bool = True,
+        timestamp_seconds: float | None = None,
     ) -> None:
         """Insert or replace one streaming API call in O(1), adjusting per-model totals in place."""
         if prompt_tokens > 0:
-            self.prompt_tracker.record_call(call_key, prompt_tokens)
+            self.prompt_tracker.record_call(
+                call_key,
+                prompt_tokens,
+                cache_read_tokens=max(0, cache_read_tokens),
+                total_input_tokens=max(0, input_tokens + cache_read_tokens + cache_write_tokens),
+                timestamp_seconds=timestamp_seconds,
+            )
         built = build_normalized_call_usage(
             self.harness,
             model,
@@ -502,11 +545,18 @@ class IncrementalFileLedger:
         provider_cost_usd: float | None = None,
         prompt_tokens: int = 0,
         call_id: object | None = None,
+        timestamp_seconds: float | None = None,
     ) -> None:
         """Append one unique sequential API call (Codex cumulative deltas) in O(1)."""
         resolved_call_id = self.line_index if call_id is None else call_id
         if prompt_tokens > 0:
-            self.prompt_tracker.record_call(resolved_call_id, prompt_tokens)
+            self.prompt_tracker.record_call(
+                resolved_call_id,
+                prompt_tokens,
+                cache_read_tokens=max(0, cache_read_tokens),
+                total_input_tokens=max(0, input_tokens + cache_read_tokens + cache_write_tokens),
+                timestamp_seconds=timestamp_seconds,
+            )
         built = build_normalized_call_usage(
             self.harness,
             model,
@@ -576,24 +626,44 @@ class IncrementalFileLedger:
 
 
 class PromptTracker:
-    """Track single-call prompt-token watermarks without masking intra-step drops via averaging."""
+    """Track single-call prompt-token watermarks and `(idle_gap -> cache_read_ratio)` samples."""
 
     def __init__(self) -> None:
-        """Initialize an empty prompt-token compaction state machine."""
+        """Initialize an empty prompt-token compaction and empirical cache-hit state machine."""
         self.call_count: int = 0
         self.committed_peak: int = 0
         self.committed_compactions: int = 0
         self.active_call_id: object | None = None
         self.active_prompt_tokens: int = 0
+        self.active_cache_read_tokens: int = 0
+        self.active_total_input_tokens: int = 0
+        self.active_timestamp_seconds: float | None = None
+        self.last_committed_timestamp_seconds: float | None = None
+        self.last_committed_total_input_tokens: int = 0
+        self.next_cache_sample_seq: int = 1
+        self.committed_cache_samples: list[CacheGapSample] = []
         self.seen_call_ids: set[object] = set()
         self.explicit_compaction_pending: bool = False
 
-    def record_call(self, call_id: object, prompt_tokens: int) -> None:
-        """Record one API call's prompt size; repeated streaming chunks for `call_id` update in place."""
+    def record_call(
+        self,
+        call_id: object,
+        prompt_tokens: int,
+        *,
+        cache_read_tokens: int = 0,
+        total_input_tokens: int = 0,
+        timestamp_seconds: float | None = None,
+    ) -> None:
+        """Record one API call's prompt size and cache stats; streaming chunks update in place."""
         if prompt_tokens <= 0:
             return
+        resolved_total_in = total_input_tokens if total_input_tokens > 0 else prompt_tokens
         if self.active_call_id is not None and call_id == self.active_call_id:
             self.active_prompt_tokens = prompt_tokens
+            self.active_cache_read_tokens = max(0, cache_read_tokens)
+            self.active_total_input_tokens = max(prompt_tokens, resolved_total_in)
+            if timestamp_seconds is not None:
+                self.active_timestamp_seconds = timestamp_seconds
             self.explicit_compaction_pending = False
             return
         if call_id in self.seen_call_ids:
@@ -603,6 +673,9 @@ class PromptTracker:
             self.commit_active()
         self.active_call_id = call_id
         self.active_prompt_tokens = prompt_tokens
+        self.active_cache_read_tokens = max(0, cache_read_tokens)
+        self.active_total_input_tokens = max(prompt_tokens, resolved_total_in)
+        self.active_timestamp_seconds = timestamp_seconds
         self.seen_call_ids.add(call_id)
         self.call_count += 1
 
@@ -619,15 +692,62 @@ class PromptTracker:
         if self.committed_compactions == compactions_before:
             self.committed_compactions += 1
         self.committed_peak = 0
+        self.last_committed_total_input_tokens = 0
         self.active_call_id = None
         self.active_prompt_tokens = 0
+        self.active_cache_read_tokens = 0
+        self.active_total_input_tokens = 0
+        self.active_timestamp_seconds = None
         self.explicit_compaction_pending = True
 
+    def _build_active_gap_sample(self, *, sample_seq: int = 0) -> CacheGapSample | None:
+        """Build a `CacheGapSample` measuring prefix hit ratio against `last_committed_total_input_tokens`."""
+        prev_ts = self.last_committed_timestamp_seconds
+        cur_ts = self.active_timestamp_seconds
+        prev_in = self.last_committed_total_input_tokens
+        total_in = self.active_total_input_tokens
+        if (
+            prev_ts is None
+            or cur_ts is None
+            or cur_ts < prev_ts
+            or prev_in < 2048
+            or total_in < 2048
+            or total_in < int(prev_in * COMPACTION_DROP_RATIO)
+        ):
+            return None
+        gap = cur_ts - prev_ts
+        if gap < 1.0:
+            return None
+        cacheable_prefix = min(prev_in, total_in)
+        ratio = min(1.0, max(0.0, self.active_cache_read_tokens / cacheable_prefix))
+        return CacheGapSample(
+            idle_gap_seconds=round(gap, 2),
+            cache_read_ratio=round(ratio, 4),
+            prompt_tokens=cacheable_prefix,
+            sample_seq=sample_seq,
+            observed_at_epoch=round(cur_ts, 3),
+        )
+
     def commit_active(self) -> None:
-        """Fold `active_prompt_tokens` into `(committed_peak, committed_compactions)`."""
+        """Fold `active_prompt_tokens` and timestamp gap into committed peak, compactions, and cache trace."""
         prompt = self.active_prompt_tokens
         if prompt <= 0:
             return
+        if (
+            sample := self._build_active_gap_sample(sample_seq=self.next_cache_sample_seq)
+        ) is not None:
+            self.next_cache_sample_seq += 1
+            self.committed_cache_samples.append(sample)
+            if len(self.committed_cache_samples) > MAX_CACHE_GAP_SAMPLES:
+                del self.committed_cache_samples[:-MAX_CACHE_GAP_SAMPLES]
+        if self.active_timestamp_seconds is not None:
+            self.last_committed_timestamp_seconds = (
+                max(self.last_committed_timestamp_seconds, self.active_timestamp_seconds)
+                if self.last_committed_timestamp_seconds is not None
+                else self.active_timestamp_seconds
+            )
+        if self.active_total_input_tokens > 0:
+            self.last_committed_total_input_tokens = self.active_total_input_tokens
         if self.committed_peak >= COMPACTION_PEAK_FLOOR_TOKENS and prompt < int(
             self.committed_peak * COMPACTION_DROP_RATIO
         ):
@@ -643,6 +763,9 @@ class PromptTracker:
         peak = self.committed_peak
         compactions = self.committed_compactions
         active_prompt = self.active_prompt_tokens
+        samples = list(self.committed_cache_samples)
+        latest_ts = self.last_committed_timestamp_seconds
+        latest_ratio: float | None = None
         if active_prompt > 0:
             if peak >= COMPACTION_PEAK_FLOOR_TOKENS and active_prompt < int(
                 peak * COMPACTION_DROP_RATIO
@@ -651,6 +774,39 @@ class PromptTracker:
                 peak = active_prompt
             elif active_prompt > peak:
                 peak = active_prompt
+            if (
+                active_sample := self._build_active_gap_sample(
+                    sample_seq=self.next_cache_sample_seq
+                )
+            ) is not None:
+                samples.append(active_sample)
+                if len(samples) > MAX_CACHE_GAP_SAMPLES:
+                    samples = samples[-MAX_CACHE_GAP_SAMPLES:]
+            if self.active_timestamp_seconds is not None:
+                latest_ts = (
+                    max(latest_ts, self.active_timestamp_seconds)
+                    if latest_ts is not None
+                    else self.active_timestamp_seconds
+                )
+            if self.active_total_input_tokens > 0:
+                prev_in = self.last_committed_total_input_tokens
+                denom = (
+                    min(prev_in, self.active_total_input_tokens)
+                    if (
+                        prev_in >= 2048
+                        and self.active_total_input_tokens >= int(prev_in * COMPACTION_DROP_RATIO)
+                    )
+                    else self.active_total_input_tokens
+                )
+                latest_ratio = round(
+                    min(
+                        1.0,
+                        max(0.0, self.active_cache_read_tokens / denom),
+                    ),
+                    4,
+                )
+        elif samples:
+            latest_ratio = samples[-1].cache_read_ratio
         return PromptTokenTrace(
             call_count=self.call_count,
             latest_prompt_tokens=max(0, active_prompt),
@@ -658,6 +814,9 @@ class PromptTracker:
             compaction_events=compactions,
             conversation_key=conversation_key,
             root_model=root_model,
+            cache_gap_samples=tuple(samples),
+            latest_call_timestamp=latest_ts,
+            latest_cache_read_ratio=latest_ratio,
         )
 
     def clone(self) -> PromptTracker:
@@ -668,6 +827,13 @@ class PromptTracker:
         copied.committed_compactions = self.committed_compactions
         copied.active_call_id = self.active_call_id
         copied.active_prompt_tokens = self.active_prompt_tokens
+        copied.active_cache_read_tokens = self.active_cache_read_tokens
+        copied.active_total_input_tokens = self.active_total_input_tokens
+        copied.active_timestamp_seconds = self.active_timestamp_seconds
+        copied.last_committed_timestamp_seconds = self.last_committed_timestamp_seconds
+        copied.last_committed_total_input_tokens = self.last_committed_total_input_tokens
+        copied.next_cache_sample_seq = self.next_cache_sample_seq
+        copied.committed_cache_samples = list(self.committed_cache_samples)
         copied.seen_call_ids = set(self.seen_call_ids)
         copied.explicit_compaction_pending = self.explicit_compaction_pending
         return copied
@@ -975,35 +1141,104 @@ def decode_member_entry(filename: str) -> tuple[str, str, str | None] | None:
     return (workgroup, agent, match[3])
 
 
-def split_member_reference(raw_name: str | None) -> tuple[str, str]:
-    """Split `<member>`, `<workgroup>/<member>`, or `<subworkflow>/<workgroup>/<member>` into `(workgroup, member)`."""
-    cleaned = (raw_name or "").strip()
-    if not cleaned:
-        return ("", "")
-    if "/" not in cleaned:
-        return ("", cleaned)
-    parts = [part.strip() for part in cleaned.split("/") if part.strip()]
-    if not parts:
-        return ("", "")
-    if len(parts) == 1:
-        return ("", parts[0])
-    return (parts[-2], parts[-1])
-
-
-def parse_member_seat_and_generation(agent_name: str) -> tuple[str, int, int]:
-    """Parse `agent_name` into `(role_prefix, seat_number, generation)` (`explorer-9-2` -> `('explorer', 9, 2)`)."""
+def _parse_seat_with_explicit_generation(agent_name: str) -> tuple[str, int, int, bool]:
+    """Parse `agent_name` into `(role_prefix, seat_number, generation, has_explicit_generation)`."""
     _, bare_agent = split_member_reference(agent_name)
     cleaned = bare_agent or agent_name.strip()
     parts = cleaned.split("-")
     if len(parts) >= 3 and parts[-2].isdecimal() and parts[-1].isdecimal():
         prefix = "-".join(parts[:-2])
         if prefix:
-            return (prefix, int(parts[-2]), int(parts[-1]))
+            return (prefix, int(parts[-2]), int(parts[-1]), True)
     if len(parts) >= 2 and parts[-1].isdecimal():
         prefix = "-".join(parts[:-1])
         if prefix:
-            return (prefix, int(parts[-1]), 1)
-    return (cleaned, 0, 1)
+            return (prefix, int(parts[-1]), 1, False)
+    return (cleaned, 0, 1, False)
+
+
+def resolve_canonical_member_target(
+    raw_target: str | None,
+    canonical_members: Sequence[str],
+) -> str | None:
+    """Resolve `raw_target` onto a live `<workgroup>/<member>` across seat rotations and `_`/`-` variants.
+
+    Accepts qualified (`explorers/explorer-1-4`) or unambiguous short (`experimenter_1_5`,
+    `explorer-1`) references, normalizes underscores to hyphens, and maps predecessor generations
+    (`gen <= current_gen`) or base seat identifiers (`<role>-<seat>`) onto the active successor
+    holding that logical seat.
+    """
+    cleaned = (raw_target or "").strip()
+    while len(cleaned) >= 2 and cleaned[0] in "'\"`" and cleaned[-1] == cleaned[0]:
+        cleaned = cleaned[1:-1].strip()
+    cleaned = cleaned.lstrip("@").strip("'\"` \t\r\n")
+    if not cleaned or not canonical_members:
+        return None
+
+    wg_raw, short_raw = split_member_reference(cleaned)
+    if not short_raw:
+        return None
+    wg_norm = wg_raw.lower().replace("_", "-")
+    short_norm = short_raw.lower().replace("_", "-")
+
+    parsed_candidates: list[tuple[str, str, str, str, int, int]] = []
+    for full_name in canonical_members:
+        cand_wg, cand_short = split_member_reference(full_name)
+        if not cand_short:
+            continue
+        cand_wg_norm = cand_wg.lower().replace("_", "-")
+        cand_short_norm = cand_short.lower().replace("_", "-")
+        cand_prefix, cand_seat, cand_gen = parse_member_seat_and_generation(cand_short_norm)
+        parsed_candidates.append(
+            (full_name, cand_wg_norm, cand_short_norm, cand_prefix, cand_seat, cand_gen)
+        )
+
+    def _wg_matches(cand_wg_norm: str) -> bool:
+        if not wg_norm:
+            return True
+        if cand_wg_norm == wg_norm:
+            return True
+        return bool(cand_wg_norm and cand_wg_norm.rstrip("s") == wg_norm.rstrip("s"))
+
+    exact_matches = [
+        full_name
+        for full_name, cand_wg_norm, cand_short_norm, _, _, _ in parsed_candidates
+        if cand_short_norm == short_norm and _wg_matches(cand_wg_norm)
+    ]
+    if len(exact_matches) == 1:
+        return exact_matches[0]
+    if len(exact_matches) > 1:
+        if wg_norm:
+            strict_wg = [
+                full_name
+                for full_name, cand_wg_norm, cand_short_norm, _, _, _ in parsed_candidates
+                if cand_short_norm == short_norm and cand_wg_norm == wg_norm
+            ]
+            if len(strict_wg) == 1:
+                return strict_wg[0]
+        return None
+
+    req_prefix, req_seat, req_gen, req_has_gen = _parse_seat_with_explicit_generation(short_norm)
+    if req_seat >= 1:
+        seat_matches = [
+            full_name
+            for full_name, cand_wg_norm, _, cand_prefix, cand_seat, cand_gen in parsed_candidates
+            if _wg_matches(cand_wg_norm)
+            and cand_prefix == req_prefix
+            and cand_seat == req_seat
+            and (not req_has_gen or req_gen <= cand_gen)
+        ]
+        if len(seat_matches) == 1:
+            return seat_matches[0]
+    elif not req_has_gen and req_prefix:
+        role_matches = [
+            full_name
+            for full_name, cand_wg_norm, _, cand_prefix, _, _ in parsed_candidates
+            if _wg_matches(cand_wg_norm) and cand_prefix == req_prefix
+        ]
+        if len(role_matches) == 1:
+            return role_matches[0]
+    return None
 
 
 def next_seat_member_name(
@@ -1082,7 +1317,6 @@ def workgroup_rank(workgroup_name: str) -> int:
         return 1
     if workgroup_name in (
         "explorers",
-        "curators",
         "verifiers",
         "designers",
         "knowledge",

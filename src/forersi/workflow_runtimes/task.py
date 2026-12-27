@@ -12,12 +12,12 @@ budget cap, or Checker-confirmed stop condition via `wait_for_stop()`.
 
 import asyncio
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from subprocess import CalledProcessError
 from time import monotonic, time
-from typing import TYPE_CHECKING, Annotated
+from typing import TYPE_CHECKING, Annotated, Any, Self
 
 from pydantic import BaseModel, ConfigDict, Field, FiniteFloat, PositiveInt
 
@@ -38,10 +38,14 @@ from forersi.config import AgentConfig, WorkflowConfig
 from forersi.utils.paths import write_private_text
 from forersi.workflow_runtimes.agent_scheduler import AgentAllocation
 from forersi.workflow_runtimes.task_state import (
+    CADENCE_CONSTRAINT_FIELDS,
     DEFAULT_IMPASSE_RESTUDY_STREAK,
+    DEFAULT_KNOWLEDGE_CURATION_INTERVAL,
     DEFAULT_MAX_INFLIGHT_SYNTHESES,
     DEFAULT_MIN_NON_MERGE_NODES_BETWEEN_SYNTHESES,
+    DEFAULT_WATCHDOG_REFLECTION_INTERVAL,
     REFERENCE_LANDMARKS_FILENAME,
+    TASK_CADENCE_REVISIONS_FILENAME,
     TASK_DIR_NAME,
     TASK_ELAPSED_FILENAME,
     TASK_STOP_FILENAME,
@@ -58,6 +62,7 @@ from forersi.workflow_runtimes.task_state import (
     parse_task_budgets,
     read_reference_landmarks,
     read_task_budgets,
+    read_task_cadence_revisions,
     read_task_stop,
     resolve_exploration_cadence_policy,
     write_discovered_landmarks,
@@ -71,8 +76,10 @@ DEFAULT_WATCHDOG_INTERVAL_SECONDS = 1800
 
 __all__ = [
     "DEFAULT_IMPASSE_RESTUDY_STREAK",
+    "DEFAULT_KNOWLEDGE_CURATION_INTERVAL",
     "DEFAULT_MAX_INFLIGHT_SYNTHESES",
     "DEFAULT_MIN_NON_MERGE_NODES_BETWEEN_SYNTHESES",
+    "DEFAULT_WATCHDOG_REFLECTION_INTERVAL",
     "REFERENCE_LANDMARKS_FILENAME",
     "TASK_DIR_NAME",
     "TASK_ELAPSED_FILENAME",
@@ -233,6 +240,25 @@ class TaskConstraints(BaseModel):
             "source repositories so slots are not interrupted mechanically)."
         ),
     )
+    knowledge_curation_interval: Annotated[int, Field(strict=True, ge=0)] | None = Field(
+        default=None,
+        description=(
+            "Optional number of newly settled empirical exploration nodes between background "
+            "`sidecar-knowledge-live` curation waves into `<session>/knowledge/`. When omitted or "
+            "`null`, scales adaptively with active exploration concurrency as `max(6, explorer_slots)`; "
+            "set an explicit positive integer when requested, or `0` to disable automatic live and "
+            "default closeout curation at zero background overhead."
+        ),
+    )
+    watchdog_reflection_interval: Annotated[int, Field(strict=True, ge=0)] = Field(
+        default=DEFAULT_WATCHDOG_REFLECTION_INTERVAL,
+        description=(
+            "Number of Watchdog (or outer Supervisor) check-ins between full-owner strategic "
+            "reflections (`review_number % watchdog_reflection_interval == 0`; defaults to `5`; "
+            "set to `0` to disable periodic strategic reflection while keeping lean incremental "
+            "circuit-breaker check-ins active)."
+        ),
+    )
 
     def normalized_harness_budgets(self) -> dict[str, HarnessBudgetSpec]:
         """Return `{canonical_harness: HarnessBudgetSpec}`, conservatively merging colliding aliases."""
@@ -249,6 +275,19 @@ class TaskConstraints(BaseModel):
                 ),
             )
         return merged
+
+    def model_copy(
+        self,
+        *,
+        update: Mapping[str, Any] | None = None,
+        deep: bool = False,
+    ) -> Self:
+        """Track only explicitly updated cadence fields across `model_copy(update=...)` revisions."""
+        copied = super().model_copy(update=update, deep=deep)
+        if update is not None:
+            untouched_cadence = {f for f in CADENCE_CONSTRAINT_FIELDS if f not in update}
+            copied.__pydantic_fields_set__ = copied.__pydantic_fields_set__ - untouched_cadence
+        return copied
 
 
 class AgentTeam(BaseModel):
@@ -353,12 +392,12 @@ class TaskSubmission(BaseModel):
             "plotted on progress charts for comparison context (never treated as a stop cap)."
         ),
     )
-    extra_knowledge_bases: list[str] = Field(
+    extra_knowledge: list[str] = Field(
         default_factory=list,
         description=(
-            "Optional additional knowledge package names, category folders, or paths from "
-            "`local/knowledge/` or `knowledge/` to snapshot and mount dynamically onto "
-            "the session."
+            "Optional additional knowledge package names, `<pkg>/<category>` subtopic slices, "
+            "or paths from `local/knowledge/`, `knowledge/`, or `~/.config/forersi/knowledge/` "
+            "to snapshot and mount dynamically onto the session."
         ),
     )
     task_comments: list[str]
@@ -415,6 +454,8 @@ class Task:
         task_submission: TaskSubmission,
         *,
         allow_clear_stop: bool = False,
+        explicit_cadence_fields: Collection[str] = (),
+        force_new_revision: bool = False,
     ) -> TaskRevision:
         """Validate intake state, persist a new revision if changed, and wake revision observers.
 
@@ -424,9 +465,10 @@ class Task:
             [intake closed]                              --> raise ValueError
             [time/token/cost budget already exhausted]   --> raise ValueError with accumulated usage
             [task stopped & !allow_clear]                --> raise ValueError
-            [identical to current & live]                --> return `current_task` (idempotent replay)
+            [identical to current & live & no override]  --> return `current_task` (idempotent replay)
             [first, modified, or unstopped]              --> clear `runtime/task/stop.json` if needed
                                                          --> write `runtime/task/revision_<N>.json`
+                                                         --> stamp `runtime/task/cadence_revisions.json`
                                                          --> start active clock (when `auto_start_clock`)
                                                          --> append revision & wake observers
         """
@@ -455,12 +497,34 @@ class Task:
                 f"Session estimated cost has already reached ${bound}; increase "
                 f"constraints.cost_budget above {bound} or set it to null to continue."
             )
+        cadence_fields = frozenset(
+            f for f in explicit_cadence_fields if f in CADENCE_CONSTRAINT_FIELDS
+        )
         current = self.current_task
-        if current is not None and not had_stop and current.task_submission == task_submission:
+        overrides_active_on_explicit = False
+        if current is not None and cadence_fields:
+            active_pol = resolve_exploration_cadence_policy(
+                self.session_directory,
+                revision_payload=current.task_submission.model_dump(mode="json"),
+                revision_number=current.revision_number,
+            )
+            overrides_active_on_explicit = active_pol.has_overrides or any(
+                getattr(active_pol, f) != getattr(task_submission.constraints, f)
+                for f in cadence_fields
+            )
+        if (
+            current is not None
+            and not had_stop
+            and not force_new_revision
+            and not overrides_active_on_explicit
+            and current.task_submission == task_submission
+        ):
             return current
         if had_stop:
             self.clear_stop()
         revision = self.write_task_revision(len(self.task_revisions) + 1, task_submission)
+        if cadence_fields:
+            self._record_explicit_cadence_revisions(revision.revision_number, cadence_fields)
         self.task_revisions.append(revision)
         if self.auto_start_clock:
             self.start_clock()
@@ -476,6 +540,8 @@ class Task:
         max_inflight_syntheses: int | None = None,
         min_non_merge_nodes_between_syntheses: int | None = None,
         impasse_restudy_streak: int | None = None,
+        knowledge_curation_interval: int | None = None,
+        watchdog_reflection_interval: int | None = None,
     ) -> TaskRevision | None:
         """Persist updated runtime preferences or cadence policy without clearing stops or starting clocks."""
         self.reload_external_revisions()
@@ -483,7 +549,9 @@ class Task:
         if current is None or self.submissions_closed:
             return current
         constraint_updates: dict[str, object] = {}
+        explicit_cadence: list[str] = []
         current_constraints = current.task_submission.constraints
+        active_policy = resolve_exploration_cadence_policy(self.session_directory)
         if (
             auto_resume_on_quota_reset is not None
             and current_constraints.auto_resume_on_quota_reset != auto_resume_on_quota_reset
@@ -493,20 +561,52 @@ class Task:
             clean_max = int(max_inflight_syntheses)
             if clean_max < 0:
                 raise ValueError("`max_inflight_syntheses` must be >= 0.")
-            if current_constraints.max_inflight_syntheses != clean_max:
+            if (
+                current_constraints.max_inflight_syntheses != clean_max
+                or active_policy.max_inflight_syntheses != clean_max
+            ):
                 constraint_updates["max_inflight_syntheses"] = clean_max
+                explicit_cadence.append("max_inflight_syntheses")
         if min_non_merge_nodes_between_syntheses is not None:
             clean_gap = int(min_non_merge_nodes_between_syntheses)
             if clean_gap < 0:
                 raise ValueError("`min_non_merge_nodes_between_syntheses` must be >= 0.")
-            if current_constraints.min_non_merge_nodes_between_syntheses != clean_gap:
+            if (
+                current_constraints.min_non_merge_nodes_between_syntheses != clean_gap
+                or active_policy.min_non_merge_nodes_between_syntheses != clean_gap
+            ):
                 constraint_updates["min_non_merge_nodes_between_syntheses"] = clean_gap
+                explicit_cadence.append("min_non_merge_nodes_between_syntheses")
         if impasse_restudy_streak is not None:
             clean_streak = int(impasse_restudy_streak)
             if clean_streak < 1:
                 raise ValueError("`impasse_restudy_streak` must be >= 1.")
-            if current_constraints.impasse_restudy_streak != clean_streak:
+            if (
+                current_constraints.impasse_restudy_streak != clean_streak
+                or active_policy.impasse_restudy_streak != clean_streak
+            ):
                 constraint_updates["impasse_restudy_streak"] = clean_streak
+                explicit_cadence.append("impasse_restudy_streak")
+        if knowledge_curation_interval is not None:
+            clean_kb_interval = int(knowledge_curation_interval)
+            if clean_kb_interval < 0:
+                raise ValueError("`knowledge_curation_interval` must be >= 0.")
+            if (
+                current_constraints.knowledge_curation_interval != clean_kb_interval
+                or active_policy.knowledge_curation_interval != clean_kb_interval
+            ):
+                constraint_updates["knowledge_curation_interval"] = clean_kb_interval
+                explicit_cadence.append("knowledge_curation_interval")
+        if watchdog_reflection_interval is not None:
+            clean_wd_interval = int(watchdog_reflection_interval)
+            if clean_wd_interval < 0:
+                raise ValueError("`watchdog_reflection_interval` must be >= 0.")
+            if (
+                current_constraints.watchdog_reflection_interval != clean_wd_interval
+                or active_policy.watchdog_reflection_interval != clean_wd_interval
+            ):
+                constraint_updates["watchdog_reflection_interval"] = clean_wd_interval
+                explicit_cadence.append("watchdog_reflection_interval")
 
         updates: dict[str, object] = {}
         if constraint_updates:
@@ -524,6 +624,8 @@ class Task:
             len(self.task_revisions) + 1,
             current.task_submission.model_copy(update=updates),
         )
+        if explicit_cadence:
+            self._record_explicit_cadence_revisions(revision.revision_number, explicit_cadence)
         self.task_revisions.append(revision)
         self.notify_observers()
         return revision
@@ -1081,6 +1183,27 @@ class Task:
             revision_file_path=destination,
             task_submission=task_submission,
         )
+
+    def _record_explicit_cadence_revisions(
+        self,
+        revision_number: int,
+        fields: Iterable[str],
+    ) -> None:
+        """Persist explicit `Coordinator` or preference cadence revision numbers to `cadence_revisions.json`."""
+        existing = read_task_cadence_revisions(self.session_directory)
+        changed = False
+        for field_name in fields:
+            if (
+                field_name in CADENCE_CONSTRAINT_FIELDS
+                and existing.get(field_name) != revision_number
+            ):
+                existing[field_name] = revision_number
+                changed = True
+        if changed:
+            write_private_text(
+                self.directory / TASK_CADENCE_REVISIONS_FILENAME,
+                json.dumps(existing, indent=2) + "\n",
+            )
 
 
 async def check_team_backends_ready(

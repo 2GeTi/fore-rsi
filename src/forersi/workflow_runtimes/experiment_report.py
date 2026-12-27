@@ -164,6 +164,8 @@ class StageEvaluationRecord(BaseModel):
     stage: PositiveInt
     duration_seconds: int = Field(default=0, ge=0)
     unit_seconds: int | None = Field(default=None, ge=0)
+    expected_duration_seconds: PositiveInt | None = None
+    estimated_seconds: PositiveInt | None = None
     measured_at_seconds: FiniteFloat | None = Field(default=None, ge=0)
     evaluation_step: PositiveInt | None = None
     execution_mode: ExecutionMode | None = None

@@ -158,6 +158,7 @@ class SessionSnapshot:
     settled_worker_turns: int = 0
     target_profile_ready: bool = False
     experiment_runbook_ready: bool = False
+    upstream_graduation_bytes: int = 0
     baseline_settled: bool = False
     total_items: int = 0
     queued_items: int = 0
@@ -250,6 +251,7 @@ class SessionMonitor:
         wake_after_events: int = 1,
         min_routine_interval_seconds: float = 0.0,
         wake_on_cold_start_files: bool = False,
+        wake_on_upstream_graduation: bool = False,
         wake_on_stagnation_streaks: bool = False,
         stall_threshold: int = 3,
         wake_on_watchdog_reports: bool = True,
@@ -341,6 +343,7 @@ class SessionMonitor:
                     ),
                     allow_routine=allow_routine,
                     wake_on_cold_start_files=wake_on_cold_start_files,
+                    wake_on_upstream_graduation=wake_on_upstream_graduation,
                     wake_on_stagnation_streaks=wake_on_stagnation_streaks,
                     stall_threshold=stall_threshold,
                     wake_on_watchdog_reports=wake_on_watchdog_reports,
@@ -452,6 +455,7 @@ def evaluate_wakeup_reasons(
     experiment_runbook_already_seen: bool = False,
     allow_routine: bool = True,
     wake_on_cold_start_files: bool = False,
+    wake_on_upstream_graduation: bool = False,
     wake_on_stagnation_streaks: bool = False,
     stall_threshold: int = 3,
     wake_on_watchdog_reports: bool = True,
@@ -470,6 +474,13 @@ def evaluate_wakeup_reasons(
 
     if current.experiment_blocker and current.experiment_blocker != baseline.experiment_blocker:
         reasons.append("inner_experiment_team_blocked")
+
+    if (
+        wake_on_upstream_graduation
+        and current.upstream_graduation_bytes > 0
+        and current.upstream_graduation_bytes != baseline.upstream_graduation_bytes
+    ):
+        reasons.append("inner_upstream_graduation_updated")
 
     if not allow_routine:
         return reasons
@@ -693,6 +704,11 @@ def capture_session_snapshot(output_dir: Path, session_ref: str) -> SessionSnaps
     shared_dir = session_dir / SHARED_DIR_NAME
     target_profile_ready = (shared_dir / "target_profile.md").is_file()
     experiment_runbook_ready = (shared_dir / "experiment_runbook.md").is_file()
+    graduation_path = shared_dir / "upstream_graduation.md"
+    upstream_graduation_bytes = 0
+    if graduation_path.is_file():
+        with suppress(OSError):
+            upstream_graduation_bytes = max(0, int(graduation_path.stat().st_size))
     watchdog_store = WatchdogReports(session_dir)
     watchdog_reports_count = len(watchdog_store.published_names())
     watchdog_interventions_count = len(watchdog_store.intervention_names())
@@ -720,6 +736,7 @@ def capture_session_snapshot(output_dir: Path, session_ref: str) -> SessionSnaps
         settled_worker_turns=settled_worker_turns,
         target_profile_ready=target_profile_ready,
         experiment_runbook_ready=experiment_runbook_ready,
+        upstream_graduation_bytes=upstream_graduation_bytes,
         baseline_settled=counters.baseline_settled,
         total_items=counters.total_items,
         queued_items=counters.queued_items,
@@ -1320,7 +1337,7 @@ def build_monitored_session_context(
             "operator_intent_path": str(intent_file) if intent_file.is_file() else None,
             "coordinator_transcript_paths": coord_transcripts,
             "all_transcript_paths": all_transcript_paths,
-            "knowledge_base_directory": str((session_dir / "knowledge_base").resolve()),
+            "knowledge_directory": str((session_dir / "knowledge").resolve()),
             "workflow_log_path": str(WorkflowRunner.host_log_path(session_dir).resolve()),
             "report_path": str((session_dir / "report.md").resolve()),
             "report_assets_directory": str((session_dir / "report_assets").resolve()),
@@ -1382,8 +1399,8 @@ def collect_target_accessible_directories(
     if target_dir is None:
         return ()
     from forersi.workflow_runtimes.knowledge import (
-        load_snapshotted_session_knowledge_bases,
-        session_knowledge_bases_root,
+        load_snapshotted_session_knowledge,
+        session_knowledge_snapshots_root,
     )
     from forersi.workflow_runtimes.skills import (
         load_snapshotted_session_skills,
@@ -1398,10 +1415,10 @@ def collect_target_accessible_directories(
         for snap_skill in load_snapshotted_session_skills(resolved_target):
             if snap_skill.directory.is_dir():
                 directories.append(snap_skill.directory.resolve())
-    kbs_root = session_knowledge_bases_root(resolved_target)
+    kbs_root = session_knowledge_snapshots_root(resolved_target)
     if kbs_root.is_dir():
         directories.append(kbs_root.resolve())
-        for snap_kb in load_snapshotted_session_knowledge_bases(resolved_target):
+        for snap_kb in load_snapshotted_session_knowledge(resolved_target):
             if snap_kb.directory.is_dir():
                 directories.append(snap_kb.directory.resolve())
     effective_pool = pool

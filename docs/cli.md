@@ -106,13 +106,22 @@ The Scope column below shows whether each option applies on initial launch, `res
 | `--task PATH` / `NAME` | None | Run / Check | Markdown task file path or built-in starter name (`house-prices-cpu`, `house-prices-cpu_zh`) |
 | `--reference SESSION [...]` | None | Run / Check | Mount one or more prior session names or directories read-only; accepts space-separated, comma-separated, or repeated flags (see [User Guide](guide.md#continue-or-migrate-sessions)) |
 | `--skill TARGET [...]` | None | Run / Resume / Check | Mount one or more optional Agent Skills by bare name, category subpath, or local directory path (`local/skills/`, `<user_config_dir>/skills/`, or `skills/`; mentioning a skill in `--task` alone does not load it); expands parent category folders, snapshots into `<session>/runtime/skills/` (additive on `resume`), preserves user default CLI skills, and excludes blind `Checker` reviews and read-only `check` walkthroughs |
-| `--knowledge TARGET [...]` | None | Run / Resume / Check | Mount one or more read-only knowledge packages by bare name, category subpath, or local directory path (`local/knowledge/`, `knowledge/`, or `<user_config_dir>/knowledge/`); expands parent category folders, validates `knowledge/index.md` and `meta-knowledge/index.md` trees, snapshots into `<session>/runtime/knowledge/` (additive on `resume`), and excludes blind `Checker` reviews and read-only `check` walkthroughs |
+| `--knowledge TARGET [...]` | None | Run / Resume / Check | Mount read-only knowledge packages or `<pkg>/<category>` slices by name or directory path across `local/knowledge/`, `knowledge/`, and `<user_config_dir>/knowledge/`. Validates nine-section `index.md` trees, merges matching `local/knowledge/` private companion overlays into `<session>/runtime/knowledge/` (additive on `resume`), and excludes blind `Checker` reviews and `check` walkthroughs (see [Knowledge Guide](../knowledge/README.md)) |
+| `--account-profile SPEC [...]` | All saved profiles | Run / Resume | Select this session's enabled OAuth profile subset or pin `<seat>=<profile>` (`<seat>=all` to unpin) by email label or profile ID (`default`, `acct-*`), with optional `agy:`, `codex:`, `claude:`, or `pi:` prefixes |
 | `--harness {pi,codex,claude,agy}` | `pi` | Run / Check | Default CLI backend for roles without a per-role assignment (`antigravity` accepted as alias) |
 | `--model STR` | Backend default | Run / Resume / Check | Model identifier for the entry role (or read-only walkthrough reviewer on `check`) |
 | `--effort {off,minimal,low,medium,high,xhigh,max}` | Backend default | Run / Resume / Check | Reasoning effort level for the entry role (or read-only walkthrough reviewer on `check`) |
 | `--max-attempts INT` | `3` | Run / Resume | Maximum retry rounds per required tool call, proposal, review, or completion check (at least `1`) |
 | `--elastic-slots` | `False` | Run / Resume | Allow roles to open up to 2x concurrent slots while earlier members await downstream evaluations |
 | `--auto-resume-on-quota-reset` | `False` | Run / Resume | Resume automatically from checkpoint after rolling quota resets and unexpected host process kills |
+
+Each `--account-profile` entry writes `<session>/runtime/harnesses/<harness>/oauth_profiles.json` (`0600`) without modifying global `active.json`. Pass a profile list (`codex:default,acct-99a1b2c3`), `<seat>=<profile>` to pin a seat across `-2` and `-3` rotations while leaving remaining profiles enabled for other seats, `<seat>=all` to clear a seat pin, or `agy:all` on `resume` to re-enable all saved accounts and clear prior pins:
+
+```bash
+forersi --session multi-acct --harness agy \
+  --account-profile agy:explorers/explorer-1=alice@example.com \
+  --account-profile codex:default,acct-99a1b2c3
+```
 
 ## Logging options
 
@@ -138,6 +147,8 @@ Non-session management subcommands write diagnostic logs to standard error. Work
 | `DEEPSEEK_API_KEY`, `OPENROUTER_API_KEY`, `MOONSHOT_API_KEY` | Pi provider keys and live balance endpoints queried in Accounts & Budgets |
 | `AGY_ADC_AUTH` | Set `true` to authenticate Antigravity with Google Cloud ADC (`gcloud auth application-default login`) |
 | `CLAUDE_CODE_MAX_CONTEXT_TOKENS`, `CLAUDE_CODE_DISABLE_1M_CONTEXT`, `CLAUDE_CODE_AUTO_COMPACT_WINDOW`, `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE` | Control Claude Code 1M context upgrades, custom gateway limits, and auto-compaction thresholds |
+| `ANTHROPIC_CACHE_TTL`, `CLAUDE_CODE_CACHE_TTL` | Set `1h` (or `extended`) when using Anthropic's 1-hour prompt-cache retention tier (also read from Claude Code `settings.json` `env`) so window lifecycle decisions match the extended horizon |
+| `OPENAI_PROMPT_CACHE_RETENTION`, `CODEX_PROMPT_CACHE_RETENTION` | Set `24h` (or `extended`) when using OpenAI's 24-hour prefix-cache retention policy (also read from Codex `config.toml` `prompt_cache_retention`) |
 | `AGY_CLI_AUTO_COMPACT_OVERRIDE` | Explicitly override Antigravity auto-compaction token limit |
 | `XDG_CONFIG_HOME`, `XDG_STATE_HOME` | Base configuration and state directories on Linux and macOS (`~/.config` and `~/.local/state` by default) |
 
@@ -147,7 +158,7 @@ Non-session management subcommands write diagnostic logs to standard error. Work
 | --- | --- |
 | `0` | Clean command completion, `--help`, `--version`, or `forersi check` with zero Layer 1 violations and all three pillars `READY` (or `RISK` acknowledged with `--allow-risk`) |
 | `1` | Cancelled login, failed `forersi check` verification (a Layer 1 contract or `shared/*.py` syntax violation, any `BLOCKED` pillar, an unverified source line citation, an incomplete three-pillar gate matrix, a check timeout, a reached `--budget` cap, or a backend/model that cannot enforce `--budget`), or runtime workflow error |
-| `2` | Invalid CLI syntax, rejected flag combination, missing, invalid, or ambiguous `--skill` or `--knowledge` target, or invalid session target |
+| `2` | Invalid CLI syntax, rejected flag combination, missing, invalid, or ambiguous `--skill`, `--knowledge`, or `--account-profile` target, or invalid session target |
 | `3` | `forersi check` completed with zero `BLOCKED` pillars while one or more pillars reported `RISK` without `--allow-risk` |
 | `128 + signal` | Process terminated by OS signal: `129` (`SIGHUP`), `130` (`SIGINT` / `Ctrl+C`), or `143` (`SIGTERM`) |
 
@@ -161,11 +172,11 @@ Each local session stores its deliverables and runtime checkpoints under `<outpu
 ├── report_assets/            # Generated SVG and PNG progress charts
 ├── explorations/             # Node records, frontier_brief.md summary, and lineage.sqlite3 database
 ├── workspaces/               # Isolated Git checkouts per candidate branch
-├── knowledge_base/           # Promoted domain and workflow knowledge articles
-├── shared/                   # Experiment runbooks, target profiles, research corpus, and team inbox
+├── knowledge/                # Verified 9-section domain and mechanism articles synthesized in this session
+├── shared/                   # Operator intent, codebase_hotspots.md symbol spans, target profile, runbook, and inbox
 ├── watchdog/                 # Published Watchdog review reports and published.json index
 ├── subworkflows/             # Attached sidecars and child subworkflows (rsi-default inner runs live at <output-dir>/<inner-session>/)
-└── runtime/                  # Session state, task revisions, backend transcripts, logs, and checkpoints
+└── runtime/                  # Session state, heritage archives, registers, tool_outputs logs, transcripts, and checkpoints
 ```
 
 Shared user-level files outside individual sessions live in standard OS directories (`~/.config/forersi/` and `~/.local/state/forersi/` on Linux and macOS; `%APPDATA%\forersi` and `%LOCALAPPDATA%\forersi` on Windows):

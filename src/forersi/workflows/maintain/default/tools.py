@@ -34,13 +34,12 @@ from forersi.workflow_runtimes.task_pool_workflow import (
     BaseCoordinatorAgent,
     SubmissionFileInput,
     TaskSubmissionInput,
-    decision_ledger_file_path,
     operator_intent_file_path,
     resolve_coordinator_task_submission,
     resume_pool_workflow,
     stop_pool_workflow,
 )
-from forersi.workflow_runtimes.turn1_briefing import should_rotate_conversation
+from forersi.workflow_runtimes.turn1_briefing import check_boundary_rotation_due
 from forersi.workflow_runtimes.types import RequiredText
 from forersi.workflow_runtimes.watchdog_reports import WatchdogReports
 from forersi.workflow_runtimes.workgroup import Workgroup
@@ -53,6 +52,7 @@ from .worktree import (
     discover_git_changed_paths,
     enforce_evolve_worktree_cleanliness,
     provision_candidate_git_worktree,
+    refresh_maintenance_codebase_hotspots,
     require_maintenance_candidate_item,
     resolve_git_repository_root,
     resolve_parent_worktree_path,
@@ -307,9 +307,11 @@ class CoordinatorAgent(BaseCoordinatorAgent):
         submission_file: SubmissionFileInput = None,
         *,
         allow_remote_pr_actions: bool = False,
+        flush_knowledge_curation: bool = False,
+        knowledge_scout_focus: str | None = None,
         workflow: ForersiMaintainWorkflow,
     ) -> dict[str, object]:
-        """Publish or revise a repository maintenance or PR review task (`Maintainer` + `Checker` + `Watchdog`)."""
+        """Publish or revise a repository maintenance or PR review task (`Maintainer` + `Checker` + `Watchdog` + optional `Knowledge`)."""
         prior_revision = workflow.task.current_task
         if prior_revision is not None:
             resolved = resolve_coordinator_task_submission(
@@ -329,10 +331,25 @@ class CoordinatorAgent(BaseCoordinatorAgent):
             workflow=workflow,
             role_guidance=(
                 "(allocate `Maintainer` and `Checker`, plus `Watchdog` on `major_structural` "
-                "runs; omit `Watchdog` on `small_local` and `review_pr`)."
+                "runs; `Knowledge` via `sidecar-knowledge-live` is auto-derived when omitted "
+                "and `knowledge_curation_interval > 0`)."
             ),
         )
-        return {**result, "allow_remote_pr_actions": workflow.checkpoint.allow_remote_pr_actions}
+        clean_scout_focus = " ".join((knowledge_scout_focus or "").split()) or None
+        if flush_knowledge_curation or clean_scout_focus is not None:
+            workflow.request_knowledge_curation_flush(
+                reason="Coordinator requested live knowledge curation or blind-spot scouting.",
+                scout_focus=clean_scout_focus,
+                flush_unsettled_batch=bool(flush_knowledge_curation),
+            )
+        else:
+            workflow.notify_knowledge_curation_progress()
+        return {
+            **result,
+            "allow_remote_pr_actions": workflow.checkpoint.allow_remote_pr_actions,
+            "knowledge_curation_flushed": bool(flush_knowledge_curation),
+            "knowledge_scout_focus": clean_scout_focus,
+        }
 
     async def authorize_remote_pr_actions(
         self,
@@ -412,21 +429,42 @@ class MaintainerAgent(BaseAgent):
         self.review_number = workflow.checkpoint.review_number
         self.review_path: Path | None = None
         self.active_candidate_id: str | None = workflow.checkpoint.active_candidate_id
+        self.awaiting_blind_check: bool = False
+        self.blind_check_candidate_id: str | None = None
         self.current_plan: ScopeAndDesignPlan | None = None
         self.current_execution: SliceExecutionReport | None = None
         tools = [register_agent_tool(create_maintenance_candidate, maintainer=self)]
         super().__init__(agent_name, workgroup, agent_config, workflow=workflow, tools=tools)
-        self.system_prompt = merge_prompts(
+        self.refresh_system_prompt()
+
+    def refresh_system_prompt(self) -> None:
+        """Render `common/system.j2` + `maintainer/system.j2` with mounted seat knowledge and skills."""
+        prompt = merge_prompts(
             [
-                workflow.render_role_prompt("common/system.j2", {"role_name": self.role_name}),
-                workflow.render_role_prompt("maintainer/system.j2", {"role_name": self.role_name}),
+                self.workflow.render_role_prompt("common/system.j2", {"role_name": self.role_name}),
+                self.workflow.render_role_prompt(
+                    "maintainer/system.j2",
+                    {
+                        "role_name": self.role_name,
+                        "member_specialty": self.specialty,
+                        "mounted_skills": self.mounted_skills(),
+                        **self.seat_prompt_knowledge_context(self.workflow.knowledge_store),
+                    },
+                ),
             ]
         )
+        self.update_system_prompt(prompt)
 
     def active_usage_node_ids(self) -> tuple[str, ...]:
-        """Attribute maintainer token spend to the active worktree candidate."""
+        """Attribute maintainer token spend and team state to the active or blind-checked candidate."""
+        if self.awaiting_blind_check and self.blind_check_candidate_id:
+            return (self.blind_check_candidate_id,)
         cid = self.active_candidate_id or self.workflow.checkpoint.active_candidate_id
         return (cid,) if cid else ()
+
+    def has_inflight_external_wait(self) -> bool:
+        """Return `True` while waiting at zero tokens on 2-pass blind review or closeout verdict."""
+        return self.awaiting_blind_check or bool(self.workflow.checkpoint.pending_closeout_due)
 
 
 class CheckerAgent(BaseAgent):
@@ -434,7 +472,7 @@ class CheckerAgent(BaseAgent):
 
     role_name = "Checker"
     mounts_session_skills = False
-    mounts_session_knowledge_bases = False
+    mounts_session_knowledge = False
     activity_kind = "reviewing"
     step_models = (BlindTechnicalReview, MaintenanceCheckDecision)
 
@@ -593,6 +631,11 @@ async def create_maintenance_candidate(
     workflow.checkpoint.active_candidate_id = created_id
     maintainer.sync_turn_active_work_bindings()
     workflow.save_checkpoint()
+    await asyncio.to_thread(
+        refresh_maintenance_codebase_hotspots,
+        workflow,
+        maintainer,
+    )
     record_path = (
         workflow.exploration_pool.item_directory(created_id, cand_item.name)
         / cand_item.exploration_record_path
@@ -786,15 +829,7 @@ def validate_slice_execution(
     has_verified_probe = any(
         not NOOP_REPRO_COMMAND_RE.search(cmd) and cmd in commands for cmd in probes
     )
-    rotation_due = (
-        should_rotate_conversation(
-            compaction_events=maintainer.observed_compaction_events,
-            latest_prompt_tokens=maintainer.last_observed_prompt_tokens,
-            auto_compact_tokens=maintainer.agent_runtime.effective_auto_compact_tokens(),
-            call_count=maintainer.observed_call_count,
-        )
-        is not None
-    )
+    rotation_due = check_boundary_rotation_due(maintainer, at_node_boundary=True) is not None
 
     if report.action == "next_slice":
         if planned_ids and not remaining_slices:
@@ -1247,15 +1282,11 @@ def build_maintain_shared_context(
 ) -> tuple[Path, list[str], list[str]]:
     """Build `(intent_path, graduation_paths, principle_paths)` once for both `Maintainer` and `Checker`."""
     intent_path = operator_intent_file_path(workflow.session_directory)
-    decision_ledger = decision_ledger_file_path(workflow.session_directory)
     grad_paths: list[str] = []
     for ref in workflow.reference_sessions:
-        for name in ("upstream_graduation.md", "decision_ledger.md"):
-            grad_candidate = ref.directory / "shared" / name
-            if grad_candidate.is_file():
-                grad_paths.append(str(grad_candidate))
-    if decision_ledger.is_file():
-        grad_paths.append(str(decision_ledger))
+        grad_candidate = ref.directory / "shared" / "upstream_graduation.md"
+        if grad_candidate.is_file():
+            grad_paths.append(str(grad_candidate))
     principle_paths = [
         str(path)
         for path in resolve_principle_paths(

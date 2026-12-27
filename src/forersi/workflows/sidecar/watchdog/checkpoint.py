@@ -11,6 +11,7 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from forersi.agent_runtimes.usage import TokenUsage, format_token_count, format_usd
 from forersi.workflow_runtimes.exploration_pool import (
     ExplorationItem,
     compute_settled_since_primary_advance,
@@ -26,20 +27,29 @@ from forersi.workflow_runtimes.lead_checker_workflow import (
     CHECKPOINT_FILENAME,
     LeadCheckerCheckpoint,
 )
+from forersi.workflow_runtimes.oversight_spend import (
+    collect_richer_session_usage,
+    compute_oversight_spend_breakdown,
+    resolve_session_workflow_and_external_refs,
+)
 from forersi.workflow_runtimes.session_monitor import (
     count_settled_candidates_behind_external_reference,
     count_trailing_non_mature_candidates,
     read_active_explorer_slot_count,
 )
-from forersi.workflow_runtimes.task_state import read_reference_landmarks
+from forersi.workflow_runtimes.task_state import (
+    read_no_external_benchmarks_confirmed,
+    read_reference_landmarks,
+)
 from forersi.workflow_runtimes.types import SingleLineText
 
 AUDITORS_WORKGROUP_NAME = "watchdogs"
 DEFAULT_FRONTIER_STALL_THRESHOLD = 3
 DEFAULT_HIGH_SPEND_ZERO_PROBE_TOKENS = 90_000
-_DEFAULT_WATCHDOG_STEP_CHURN_CALLS = 40
+_DEFAULT_WATCHDOG_STEP_CHURN_CALLS = 64
 _DEFAULT_WATCHDOG_MICRO_SLICE_READS = 16
 _DEFAULT_WATCHDOG_UNPROBED_WRITES = 6
+_MAX_CHECKIN_HISTORY_SAMPLES = 24
 
 _ROLLBACK_WATERMARK_FIELDS: set[str] = {
     "seen_target_profile_ready",
@@ -76,11 +86,13 @@ __all__ = [
     "DEFAULT_FRONTIER_STALL_THRESHOLD",
     "DEFAULT_HIGH_SPEND_ZERO_PROBE_TOKENS",
     "SidecarWatchdogCheckpoint",
+    "WatchdogCheckinSample",
     "WatchdogInterventionRecord",
     "WatchdogWakePolicy",
     "build_inflight_criteria",
     "capture_applied_interventions",
     "format_active_wake_policy_summary",
+    "format_watchdog_self_utilization_telemetry",
     "member_matches_policy_list",
     "normalize_watchdog_member_key",
     "reconcile_pending_interventions",
@@ -121,6 +133,22 @@ class WatchdogInterventionRecord(BaseModel):
     baseline_transcript_path: str = ""
 
 
+class WatchdogCheckinSample(BaseModel):
+    """Compact telemetry sample for one completed Watchdog check-in (`checkin_history`)."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    review_number: int
+    wall_epoch: float
+    action: str
+    is_reflection: bool = False
+    is_intervention: bool = False
+    report_published: bool = False
+    horizon_mode: str = "normal"
+    horizon_seconds: int | None = None
+    wake_reasons: list[str] = Field(default_factory=list)
+
+
 class WatchdogWakePolicy(BaseModel):
     """Self-controlled routine wakeup thresholds, quiet window, and member focus/snooze rules."""
 
@@ -153,7 +181,10 @@ class WatchdogWakePolicy(BaseModel):
     step_churn_tool_calls: int | None = Field(
         default=None,
         ge=0,
-        description="Override routine single-turn tool-call count wakeup stride (`0` disables; defaults to `40`).",
+        description=(
+            "Override routine single-turn tool-call count wakeup stride (`0` disables; defaults "
+            "to `64`, doubled to `128` on zero-micro-slice clean turns)."
+        ),
     )
     max_turn_micro_slice_reads: int | None = Field(
         default=None,
@@ -255,7 +286,7 @@ class SidecarWatchdogCheckpoint(LeadCheckerCheckpoint):
     next_check_after_seconds: int | None = None
     next_check_at_epoch: float | None = None
     expected_delta_evidence: str = ""
-    horizon_mode: str = "tight"
+    horizon_mode: str = "normal"
     prior_due_reason: str = ""
     last_heartbeat_summary: str = ""
     last_checkin_metrics: dict[str, int | float | str] = Field(default_factory=dict)
@@ -267,6 +298,39 @@ class SidecarWatchdogCheckpoint(LeadCheckerCheckpoint):
     deferred_wake_reasons: list[str] = Field(default_factory=list)
     pending_urgent_wake_reasons: list[str] = Field(default_factory=list)
     pending_interventions: list[WatchdogInterventionRecord] = Field(default_factory=list)
+    watchdog_reflection_interval_override: int | None = None
+    reflection_policy_revision: int = 0
+    checkin_history: list[WatchdogCheckinSample] = Field(default_factory=list)
+
+    def record_checkin_sample(
+        self,
+        *,
+        review_number: int,
+        wall_epoch: float,
+        action: str,
+        is_reflection: bool,
+        is_intervention: bool,
+        report_published: bool,
+        horizon_mode: str,
+        horizon_seconds: int | None,
+        wake_reasons: Sequence[str],
+    ) -> None:
+        """Append one completed check-in sample while keeping `checkin_history` bounded."""
+        self.checkin_history.append(
+            WatchdogCheckinSample(
+                review_number=review_number,
+                wall_epoch=wall_epoch,
+                action=action,
+                is_reflection=is_reflection,
+                is_intervention=is_intervention,
+                report_published=report_published,
+                horizon_mode=horizon_mode,
+                horizon_seconds=horizon_seconds,
+                wake_reasons=list(wake_reasons)[:6],
+            )
+        )
+        if len(self.checkin_history) > _MAX_CHECKIN_HISTORY_SAMPLES:
+            self.checkin_history = self.checkin_history[-_MAX_CHECKIN_HISTORY_SAMPLES:]
 
     def snapshot_watermarks(self) -> dict[str, Any]:
         """Capture mutable wakeup watermarks before sleeping so aborted turns roll back cleanly."""
@@ -315,12 +379,18 @@ class SidecarWatchdogCheckpoint(LeadCheckerCheckpoint):
             return reasons
 
         landmarks = read_reference_landmarks(session_dir)
+        no_benchmarks = read_no_external_benchmarks_confirmed(session_dir)
+        wf_name, session_ext_refs = resolve_session_workflow_and_external_refs(session_dir)
         slots = read_active_explorer_slot_count(session_dir)
         item_list = list(items)
 
         streak = max(
             count_trailing_non_mature_candidates(item_list),
-            compute_settled_since_primary_advance(item_list, landmarks=landmarks),
+            compute_settled_since_primary_advance(
+                item_list,
+                landmarks=landmarks,
+                workflow_name=wf_name,
+            ),
         )
         retired_attr = f"{attr_prefix}retired_streak_watermark"
         if streak == 0:
@@ -362,7 +432,12 @@ class SidecarWatchdogCheckpoint(LeadCheckerCheckpoint):
                 f"{reason_prefix}external_reference_lag_streak(settled_behind_reference={ref_lag})"
             )
 
-        closed_door = count_trailing_closed_door_candidates(item_list)
+        closed_door = count_trailing_closed_door_candidates(
+            item_list,
+            session_external_refs=session_ext_refs,
+            no_external_benchmarks=no_benchmarks,
+            workflow_name=wf_name,
+        )
         cd_attr = f"{attr_prefix}closed_door_streak_watermark"
         if closed_door < base_stall_floor:
             setattr(self, cd_attr, 0)
@@ -735,7 +810,140 @@ def reconcile_pending_interventions(
         else:
             followups.append(
                 f"Check-in #{rec.review_number} escalation to `Coordinator` "
-                f'("{rec.directive_summary}"): check `shared/operator_intent.md` and '
-                "`shared/decision_ledger.md` for any updated task arbitration."
+                f'("{rec.directive_summary}"): check `shared/operator_intent.md` '
+                "for any updated task arbitration."
             )
     return followups, still_open
+
+
+def _format_duration_brief(seconds: float) -> str:
+    """Format positive wall-clock seconds as `Xm Ys` or `Xs`."""
+    rounded = max(0, round(seconds))
+    mins, secs = divmod(rounded, 60)
+    if mins >= 60:
+        hrs, rem_mins = divmod(mins, 60)
+        return f"{hrs}h {rem_mins}m"
+    return f"{mins}m {secs}s" if mins > 0 else f"{secs}s"
+
+
+def format_watchdog_self_utilization_telemetry(
+    checkpoint: SidecarWatchdogCheckpoint,
+    *,
+    target_dir: Path,
+    sidecar_dir: Path,
+    inner_dir: Path | None = None,
+    review_number: int,
+    reflection_interval: int,
+    detailed: bool = False,
+    landed_intervention_count: int = 0,
+    open_intervention_count: int = 0,
+    now_epoch: float | None = None,
+) -> str:
+    """Render objective Watchdog spend share, recent wakeup pacing, and intervention hit-rate telemetry."""
+    import time
+
+    now_ts = now_epoch if now_epoch is not None else time.time()
+    target_usage = collect_richer_session_usage(target_dir)
+    breakdown = compute_oversight_spend_breakdown(
+        target_dir,
+        target_usage,
+        companion_session_directory=inner_dir,
+    )
+    watchdog_usage = TokenUsage()
+    for role_label, role_usage in breakdown.oversight_by_role:
+        if "watchdog" in role_label.lower() or "auditor" in role_label.lower():
+            watchdog_usage = watchdog_usage.add(role_usage)
+    resolved_sidecar = sidecar_dir.resolve()
+    resolved_target = target_dir.resolve()
+    if (
+        watchdog_usage.total_tokens == 0
+        and resolved_sidecar != resolved_target
+        and not resolved_sidecar.is_relative_to(resolved_target)
+    ):
+        watchdog_usage = collect_richer_session_usage(resolved_sidecar).total
+
+    total_usage = breakdown.worker_usage.add(breakdown.oversight_usage)
+    if total_usage.cost_usd > 0.0:
+        wd_share = round(watchdog_usage.cost_usd / total_usage.cost_usd * 100.0, 1)
+    elif total_usage.total_tokens > 0:
+        wd_share = round(watchdog_usage.total_tokens / total_usage.total_tokens * 100.0, 1)
+    else:
+        wd_share = 0.0
+
+    experimenter_clause = ""
+    for role_key, r_usage in target_usage.by_role.items():
+        if role_key.strip().lower() == "experimenter" and (
+            r_usage.cost_usd > 0.0 or r_usage.total_tokens > 0
+        ):
+            experimenter_clause = (
+                f"; `Experimenter` {format_usd(r_usage.cost_usd)} "
+                f"({format_token_count(r_usage.total_tokens)} tok)"
+            )
+            break
+
+    spend_line = (
+        f"Watchdog spend {format_usd(watchdog_usage.cost_usd)} "
+        f"({format_token_count(watchdog_usage.total_tokens)} tok, `{wd_share}%` of session "
+        f"{format_usd(total_usage.cost_usd)}); total oversight "
+        f"{format_usd(breakdown.oversight_usage.cost_usd)} (`{breakdown.oversight_share_pct}%`) "
+        f"vs execution workers {format_usd(breakdown.worker_usage.cost_usd)}{experimenter_clause}"
+    )
+
+    window_size = max(1, reflection_interval if reflection_interval > 0 else 5)
+    window = checkpoint.checkin_history[-window_size:]
+    if not window:
+        return f"Watchdog self-utilization pulse (check-in #{review_number}): {spend_line}; first check-in."
+
+    timestamps = [sample.wall_epoch for sample in window if sample.wall_epoch > 0.0]
+    if timestamps and now_ts > timestamps[-1]:
+        timestamps = [*timestamps, now_ts]
+    gaps = [
+        timestamps[idx] - timestamps[idx - 1]
+        for idx in range(1, len(timestamps))
+        if timestamps[idx] >= timestamps[idx - 1]
+    ]
+    avg_gap_txt = (
+        f"avg wakeup interval `{_format_duration_brief(sum(gaps) / len(gaps))}` "
+        f"(min `{_format_duration_brief(min(gaps))}`, max `{_format_duration_brief(max(gaps))}`)"
+        if gaps
+        else "wakeup interval `<1s`"
+    )
+    tight_count = sum(1 for s in window if s.horizon_mode == "tight")
+    quiet_obs_count = sum(
+        1
+        for s in window
+        if s.action == "observe" and not s.is_intervention and not s.report_published
+    )
+    interv_count = sum(1 for s in window if s.is_intervention)
+    reports_count = sum(1 for s in window if s.report_published)
+    span_lbl = f"#{window[0].review_number}..#{window[-1].review_number}"
+
+    if not detailed:
+        return (
+            f"Watchdog self-utilization pulse: {spend_line}; recent {len(window)} check-in(s) "
+            f"({span_lbl}): {avg_gap_txt}, `tight` posture `{tight_count}/{len(window)}`, "
+            f"quiet `observe` `{quiet_obs_count}`, active interventions `{interv_count}`, "
+            f"`watchdog/*.md` reports `{reports_count}`."
+        )
+
+    all_interventions = sum(1 for s in checkpoint.checkin_history if s.is_intervention)
+    all_reports = sum(1 for s in checkpoint.checkin_history if s.report_published)
+    return "\n".join(
+        [
+            "Watchdog self-utilization & ROI ledger (objective ground truth for your self-reflection):",
+            f"- Cumulative Watchdog spend & share: {spend_line}.",
+            (
+                f"- Recent {len(window)} check-in(s) ({span_lbl}): {avg_gap_txt}; posture mix "
+                f"`tight={tight_count}`, `normal/relaxed={len(window) - tight_count}`; "
+                f"silent zero-report `observe` turns `{quiet_obs_count}/{len(window)}`."
+            ),
+            (
+                f"- Intervention & disk-report footprint: `{interv_count}` active intervention "
+                f"turn(s) and `{reports_count}` `watchdog/*.md` report(s) in recent window "
+                f"(recorded history total: `{all_interventions}` intervention turn(s), "
+                f"`{all_reports}` report(s); `{landed_intervention_count}` prior intervention(s) "
+                f"reconciled on this turn, `{open_intervention_count}` queued note(s) still awaiting "
+                "a step boundary)."
+            ),
+        ]
+    )

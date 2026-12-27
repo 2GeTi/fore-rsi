@@ -26,6 +26,7 @@ from forersi.reporting.chart_layout import (
     localize_metric_identifier,
     visual_text_units,
 )
+from forersi.workflow_runtimes.deterministic_evaluator import AUTO_EVAL_AGENT_NAME
 
 if TYPE_CHECKING:
     from matplotlib.axes import Axes
@@ -514,10 +515,15 @@ def render_activity_lanes_panel(
             clip_on=False,
             zorder=3.5,
         )
+        display_label = (
+            ("自动评测" if is_zh else "0-token eval")
+            if lane.label == AUTO_EVAL_AGENT_NAME
+            else lane.label
+        )
         lanes_axis.text(
             -0.014 if is_wide else -0.021,
             ry,
-            lane.label,
+            display_label,
             transform=lanes_axis.get_yaxis_transform(),
             ha="right",
             va="center",

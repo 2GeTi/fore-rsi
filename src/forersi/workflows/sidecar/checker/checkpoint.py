@@ -5,7 +5,9 @@
 
 from __future__ import annotations
 
-from pydantic import ConfigDict
+from typing import Any
+
+from pydantic import ConfigDict, Field
 
 from forersi.workflow_runtimes.lead_checker_workflow import (
     CHECKERS_WORKGROUP_NAME,
@@ -27,3 +29,5 @@ class SidecarCheckerCheckpoint(LeadCheckerCheckpoint):
 
     target_session: str | None = None
     verification_number: int = 0
+    operator_directives: list[str] = Field(default_factory=list)
+    pending_batch_verdicts: dict[str, dict[str, Any]] = Field(default_factory=dict)

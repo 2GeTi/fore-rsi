@@ -1,0 +1,26 @@
+<!--
+SPDX-License-Identifier: Apache-2.0
+SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
+-->
+
+# Quantum Knowledge Index
+
+## Exact and equality saturation
+
+- [Equality Saturation Over Circuit E-Graphs Escapes Peephole Phase-Ordering Local Minima](exact-and-equality-saturation/egraph-equality-saturation-peephole-optimization.md): Greedy peephole compilers apply rewrite rules destructively one by one, trapping circuits in local minima whenever an intermediate gate-count-neutral or gate-inflating rewrite (such as Hadamard CNOT orientation reversal or the three-wire CNOT Yang-Baxter triangle law) is required to unlock downstream cancellations. Equality saturation represents millions…
+- [Phase-Polynomial Parity Factorization and Third-Order Reed-Muller Destruction Reduce T-Count Beyond Binary ZX Fusion](exact-and-equality-saturation/phase-polynomial-todd-third-order-t-reduction.md): Every Hadamard-free `{CNOT, CZ, S, T}` subcircuit acts diagonally up to an invertible $\mathbb{F}_2$ linear basis permutation, mapping $|x\rangle \mapsto e^{i \frac{\pi}{4} f(x)} |A x\rangle$ for a $\mathbb{Z}_8$-weighted parity polynomial $f(x)$ [1, 2]. Because binary ZX gadget fusion merges only identical parity sets, applying weight-4 punctured…
+
+## Qubit routing
+
+- [Pauli-Axis Commutation DAGs Cancel Non-Adjacent CNOTs and Expose Maximal Two-Qubit KAK Superblocks](qubit-routing/commutation-dag-cnot-cancellation-and-two-qubit-resynthesis.md): Adjacent peephole rules miss inverse gate pairs and mergeable rotations whenever commuting operations sit in between on shared wires. Tracking each wire's active Pauli commutation axis ($Z$-diagonal on CNOT controls and $R_z$, $X$-diagonal on CNOT targets and $R_x$) builds a true commutation quotient DAG that cancels non-adjacent `CNOT` pairs, folds…
+- [SABRE Bidirectional Layout and Decay-Weighted Routing Minimize Topology SWAP Overhead Without Exponential Search](qubit-routing/sabre-bidirectional-swap-routing.md): Mapping an arbitrary quantum circuit onto a restricted physical coupling graph is NP-complete, and exact $A^*$ layer search [4] blows up in memory and runtime past 10 to 15 qubits. SABRE (SWAP-based Bidirectional heuristic search) [1] pairs a decay-weighted two-tier lookahead heuristic with forward-reverse circuit traversal to jointly optimize initial…
+
+## Unitary synthesis
+
+- [Cartan KAK Decomposition Synthesizes Arbitrary Two-Qubit Unitaries in Minimal 0 to 3 CNOTs](unitary-synthesis/kak-su4-optimal-cnot-decomposition.md): Cartan KAK decomposition factors any two-qubit operator in $U(4)$ into four single-qubit rotations surrounding a canonical Weyl interaction $\exp(i(a X \otimes X + b Y \otimes Y + c Z \otimes Z))$. Inspecting the Weyl chamber coordinates $(a, b, c)$ selects the exact 0, 1, 2, or 3 CNOT circuit minimum without numerical search, collapsing long two-qubit…
+- [Quantum Shannon Decomposition and Walsh-Gray Multiplexers Synthesize Multi-Qubit Unitaries Within Twice the Counting Bound](unitary-synthesis/quantum-shannon-and-zyz-multi-qubit-synthesis.md): Quantum Shannon Decomposition (QSD) factors any $n$-qubit operator in $U(2^n)$ recursively through Cosine-Sine Decomposition and unitary demultiplexing into four $(n-1)$-qubit unitaries interleaved with three uniformly controlled single-qubit rotations. Synthesizing each uniformly controlled rotation via reflected Gray-code CNOT schedules and terminating…
+
+## Zx calculus
+
+- [Block-LU Boolean Elimination and Graph-State Extraction Compress Dense Clifford Parity Networks to Sub-Quadratic CNOTs](zx-calculus/clifford-graph-state-extraction-and-cnot-parity-synthesis.md): Any linear reversible parity transform $y = A x \pmod 2$ on $n$ qubits corresponds to an invertible matrix $A \in GL(n, \mathbb{F}_2)$, and every graph-like ZX-diagram reduces its frontier extraction step to eliminating a Boolean biadjacency matrix over $\mathbb{F}_2$ [2]. Partitioning $A$ into blocks of width $m = \lfloor \alpha \log_2 n \rfloor$ via…
+- [Reduce Non-Clifford T-Count at Zero CNOT Inflation via ZX-Calculus Phase Teleportation](zx-calculus/zx-phase-teleportation-t-reduction.md): Running symbolic ZX-calculus simplification with phase-gadget pivoting and teleporting fused angles back onto the original circuit reduces non-Clifford $T$ and $R_z(\alpha)$ gate counts by up to 71% without adding ancillae or altering any two-qubit CNOT gate. Preserving the exact non-phase gate skeleton keeps pre-routed hardware qubit connectivity and…

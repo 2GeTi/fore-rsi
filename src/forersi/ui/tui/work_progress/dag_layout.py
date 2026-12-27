@@ -12,8 +12,10 @@ from dataclasses import dataclass, field
 from graphlib import TopologicalSorter
 from pathlib import Path
 
+from rich.cells import cell_len
 from rich.text import Text
 
+from forersi.agent_runtimes.usage_store import parse_member_seat_and_generation
 from forersi.config import UiLanguage
 from forersi.reporting import (
     BASELINE_ID,
@@ -36,6 +38,11 @@ from .i18n import (
     compact_metric_unit,
 )
 from .node_timing import ActiveNodePhase
+from .sidecar_graphs import (
+    CheckerVerdictNode,
+    KnowledgeCardNode,
+    WatchdogAuditNode,
+)
 from .subworkflow_sessions import NodeInnerSession
 
 __all__ = [
@@ -43,23 +50,22 @@ __all__ = [
     "CANVAS_PAD_X",
     "CANVAS_PAD_Y",
     "CARD_HEIGHT",
-    "COLUMN_STEP",
     "GUTTER_WIDTH",
-    "INNER_WIDTH",
     "MAX_BASELINE_CARD_METRIC_ROWS",
     "MAX_CARD_METRIC_ROWS",
     "MAX_ELASTIC_BOX_WIDTH",
     "ROW_GAP",
-    "SINGLE_LINE_TITLE_MAX_CELLS",
     "STATUS_GLYPHS",
     "WATCHDOG_BOX_WIDTH",
     "WATCHDOG_CARD_HEIGHT",
     "WATCHDOG_GUTTER_WIDTH",
     "CardMetricRow",
     "GraphNode",
+    "ProvisionalNode",
     "RenderedCard",
     "abbreviate_metric_name",
     "bake_node_card",
+    "cell_width",
     "compact_condition_label",
     "format_card_delta",
     "format_card_metric",
@@ -68,21 +74,47 @@ __all__ = [
     "format_parent_lineage_tag",
     "layout",
     "layout_card_rows",
+    "layout_parent_dag",
     "measure_card_natural_width",
     "merge_branch_rows",
     "nodes_equal",
-    "place_column_toward_targets",
     "select_card_measurements",
-    "select_lead_measurement",
+    "wire_selection_id",
     "wrap_card_title",
 ]
 
-type GraphNode = ExplorationItem | Path
+
+@dataclass(frozen=True, slots=True)
+class ProvisionalNode:
+    """Read-only view projection of an authoring seat working in a pre-node direction/study step."""
+
+    workgroup: str
+    agent: str
+    role: str
+    step: str
+    state: str = "running"
+    turn_started_at_seconds: float | None = None
+    model: str | None = None
+    effort: str | None = None
+    specialty: str | None = None
+    active_subagents: int = 0
+    max_subagents: int | None = None
+    prior_agents: tuple[str, ...] = ()
+
+
+type GraphNode = (
+    ExplorationItem
+    | ProvisionalNode
+    | Path
+    | KnowledgeCardNode
+    | CheckerVerdictNode
+    | WatchdogAuditNode
+)
 
 BOX_WIDTH = 38
-INNER_WIDTH = BOX_WIDTH - 4
+_INNER_WIDTH = BOX_WIDTH - 4
 MAX_ELASTIC_BOX_WIDTH = 56
-SINGLE_LINE_TITLE_MAX_CELLS = 48
+_SINGLE_LINE_TITLE_MAX_CELLS = 48
 CARD_HEIGHT = 5
 MAX_CARD_METRIC_ROWS = 3
 MAX_BASELINE_CARD_METRIC_ROWS = 8
@@ -90,7 +122,7 @@ WATCHDOG_BOX_WIDTH = 20
 WATCHDOG_CARD_HEIGHT = 3
 WATCHDOG_GUTTER_WIDTH = 5
 GUTTER_WIDTH = 12
-COLUMN_STEP = BOX_WIDTH + GUTTER_WIDTH
+_COLUMN_STEP = BOX_WIDTH + GUTTER_WIDTH
 ROW_GAP = 1
 CANVAS_PAD_X = 2
 CANVAS_PAD_Y = 1
@@ -225,7 +257,48 @@ def layout(
     items: Sequence[ExplorationItem],
     *,
     body_row_counts: Mapping[str, int] | None = None,
-    column_step: int = COLUMN_STEP,
+    column_step: int = _COLUMN_STEP,
+    card_height: int = CARD_HEIGHT,
+    row_gap: int = ROW_GAP,
+) -> tuple[
+    dict[object, tuple[int, int]],
+    list[tuple[object, object]],
+    dict[object, int],
+    dict[str, list[str]],
+    dict[object, int],
+    dict[tuple[object, object], set[tuple[str, str]]],
+]:
+    """Compute `(positions, edges, heights, parents, depths, edge_lineages)` for `ExplorationItem`s."""
+    by_id = {item.exploration_id: item for item in items if item.exploration_id is not None}
+    parents: dict[str, list[str]] = {
+        item.exploration_id: list(dict.fromkeys(item.parent_exploration_ids))
+        for item in items
+        if item.exploration_id is not None
+    }
+    if not parents:
+        return {}, [], {}, parents, {}, {}
+    resolved_counts = {
+        key: (
+            body_row_counts[key]
+            if body_row_counts is not None and key in body_row_counts
+            else count_default_body_rows(by_id.get(key))
+        )
+        for key in parents
+    }
+    return layout_parent_dag(
+        parents,
+        body_row_counts=resolved_counts,
+        column_step=column_step,
+        card_height=card_height,
+        row_gap=row_gap,
+    )
+
+
+def layout_parent_dag(
+    raw_parents: Mapping[str, Sequence[str]],
+    *,
+    body_row_counts: Mapping[str, int] | None = None,
+    column_step: int = _COLUMN_STEP,
     card_height: int = CARD_HEIGHT,
     row_gap: int = ROW_GAP,
 ) -> tuple[
@@ -244,11 +317,9 @@ def layout(
             --> 3 symmetric forward/backward PAV V-cycles (keeping trunks horizontally centered)
             --> final forward polish pass & normalize `(CANVAS_PAD_X, CANVAS_PAD_Y)`
     """
-    by_id = {item.exploration_id: item for item in items if item.exploration_id is not None}
     parents: dict[str, list[str]] = {
-        item.exploration_id: list(dict.fromkeys(item.parent_exploration_ids))
-        for item in items
-        if item.exploration_id is not None
+        key: list(dict.fromkeys(p for p in p_list if p and p != key))
+        for key, p_list in raw_parents.items()
     }
     if not parents:
         return {}, [], {}, parents, {}, {}
@@ -298,11 +369,7 @@ def layout(
             heights[key] = 1
         else:
             in_deg = len(incoming_adj.get(key, ()))
-            row_count = (
-                body_row_counts.get(str(key))
-                if body_row_counts is not None and str(key) in body_row_counts
-                else count_default_body_rows(by_id.get(str(key)))
-            )
+            row_count = body_row_counts.get(str(key), 0) if body_row_counts is not None else 1
             base_chrome_rows = 2 if card_height <= 3 else 4
             min_card_h = max(card_height, base_chrome_rows + (row_count or 0))
             in_deg_h = (
@@ -380,7 +447,7 @@ def layout(
                 if incoming_adj.get(key)
             }
             y_coords.update(
-                place_column_toward_targets(columns[depth], heights, desired, row_gap=row_gap)
+                _place_column_toward_targets(columns[depth], heights, desired, row_gap=row_gap)
             )
         for depth in range(max_depth - 1, -1, -1):
             desired_parents: dict[object, float] = {}
@@ -402,7 +469,7 @@ def layout(
                 else:
                     desired_parents[key] = float(node_midpoint(y_coords[key], heights[key]))
             y_coords.update(
-                place_column_toward_targets(
+                _place_column_toward_targets(
                     columns[depth], heights, desired_parents, row_gap=row_gap
                 )
             )
@@ -422,7 +489,7 @@ def layout(
             else:
                 desired_final[key] = float(node_midpoint(y_coords[key], heights[key]))
         y_coords.update(
-            place_column_toward_targets(columns[depth], heights, desired_final, row_gap=row_gap)
+            _place_column_toward_targets(columns[depth], heights, desired_final, row_gap=row_gap)
         )
 
     min_y = min(y_coords.values(), default=0)
@@ -433,7 +500,7 @@ def layout(
     return positions, edges, heights, parents, depths, edge_lineages
 
 
-def place_column_toward_targets(
+def _place_column_toward_targets(
     column: Sequence[object],
     heights: dict[object, int],
     desired_centers: dict[object, float],
@@ -498,21 +565,63 @@ def merge_branch_rows(target_y: int, target_height: int, count: int) -> list[int
     return [target_y + min(interior, start_offset + idx) for idx in range(count)]
 
 
+def _graph_node_identity(node: GraphNode | None) -> str | None:
+    """Return a canonical identity string across `ExplorationItem`, `ProvisionalNode`, `Path`, and sidecar nodes."""
+    if node is None:
+        return None
+    if isinstance(node, ExplorationItem):
+        return f"item:{node.exploration_id}" if node.exploration_id is not None else None
+    if isinstance(node, ProvisionalNode):
+        root_agent = node.prior_agents[0] if node.prior_agents else node.agent
+        prefix, seat, _ = parse_member_seat_and_generation(root_agent)
+        clean_prefix = prefix.strip().lower()
+        if seat > 0:
+            return f"prov:{node.workgroup}/{clean_prefix}:{seat}"
+        return f"prov:{node.workgroup}/{clean_prefix}"
+    if isinstance(node, (KnowledgeCardNode, CheckerVerdictNode)):
+        return node.node_key
+    if isinstance(node, WatchdogAuditNode):
+        return f"wd:{node.report_path}"
+    if isinstance(node, Path):
+        return f"wd:{node}"
+    return None
+
+
+def wire_selection_id(node: GraphNode | None) -> str | None:
+    """Return the wire-lineage token highlighted when `node` is selected in `ExplorationGraph`."""
+    if node is None:
+        return None
+    if isinstance(node, ExplorationItem):
+        return node.exploration_id
+    if isinstance(node, (KnowledgeCardNode, CheckerVerdictNode, WatchdogAuditNode)):
+        return node.node_key
+    if isinstance(node, Path):
+        return f"wd:{node.name}"
+    return None
+
+
 def nodes_equal(left: GraphNode | None, right: GraphNode | None) -> bool:
-    """Return whether two `GraphNode` values identify the same exploration ID or report `Path`."""
-    if isinstance(left, ExplorationItem) and isinstance(right, ExplorationItem):
-        return left.exploration_id == right.exploration_id
+    """Return whether two `GraphNode` values identify the same graph entity."""
+    if left is None or right is None:
+        return left is right
+    left_id = _graph_node_identity(left)
+    right_id = _graph_node_identity(right)
+    if left_id is not None and right_id is not None:
+        return left_id == right_id
     return left == right
 
 
 def node_sort_key(node: object) -> tuple[int, int, str]:
-    """Sort numeric exploration IDs naturally ahead of lexical IDs and pass-through tuples."""
+    """Sort numeric exploration and `chk:<id>` IDs naturally ahead of lexical IDs and waypoints."""
     if isinstance(node, str):
-        return (0, int(node), "") if node.isdecimal() else (1, 0, node)
+        bare = node.removeprefix("chk:")
+        if bare.isdecimal():
+            return (0, int(bare), "")
+        return (1, 0, node)
     return (2, 0, repr(node))
 
 
-def select_lead_measurement(
+def _select_lead_measurement(
     measurements: Sequence[ExperimentMetricResult],
     baselines: Mapping[ComparisonKey, MeasuredBaseline] | None = None,
 ) -> ExperimentMetricResult:
@@ -574,7 +683,7 @@ def select_card_measurements(
     if len(ordered_conditions) >= 2:
         candidates_per_cond: list[tuple[int, float | None, ExperimentMetricResult]] = []
         for cond_order, (_, (_, cond_ms)) in enumerate(ordered_conditions):
-            lead = select_lead_measurement(cond_ms, baselines)
+            lead = _select_lead_measurement(cond_ms, baselines)
             if is_baseline or not baselines:
                 candidates_per_cond.append((cond_order, None, lead))
                 continue
@@ -697,11 +806,41 @@ def select_card_measurements(
     return ordered
 
 
-_TRAILING_CJK_PUNCT: frozenset[str] = frozenset("，、。；：！？）》】」』")
+_LEADING_CJK_PUNCT: frozenset[str] = frozenset("（《【「『“‘")
+_TRAILING_CJK_PUNCT: frozenset[str] = frozenset("，、。；：！？）》】」』”’…")
+_CJK_ADJACENT_SPACE_RE = re.compile(
+    r"(?<=[\u2e80-\u9fff\uf900-\ufaff\u3040-\u30ff\uac00-\ud7af])"
+    r"\s+"
+    r"(?=[\u2e80-\u9fff\uf900-\ufaff\u3040-\u30ff\uac00-\ud7af])"
+)
+
+
+def _is_cjk_ideograph(ch: str) -> bool:
+    """Return whether `ch` is a CJK ideograph, Kana, or Hangul glyph that joins without spaces."""
+    code = ord(ch)
+    return (
+        0x2E80 <= code <= 0x9FFF
+        or 0xF900 <= code <= 0xFAFF
+        or 0x3040 <= code <= 0x30FF
+        or 0xAC00 <= code <= 0xD7AF
+    )
+
+
+def _normalize_card_title(title: str) -> str:
+    """Collapse title whitespace while joining adjacent CJK glyphs without artificial spaces."""
+    collapsed = " ".join(title.split())
+    if not collapsed:
+        return ""
+    return _CJK_ADJACENT_SPACE_RE.sub("", collapsed)
+
+
+def _is_ascii_title_word_char(ch: str) -> bool:
+    """Return whether `ch` belongs to an indivisible ASCII word, number, or `#ID` token."""
+    return ch.isascii() and (ch.isalnum() or ch in "_#./+-=:")
 
 
 def _tokenize_title_units(clean_title: str) -> list[tuple[str, bool]]:
-    """Split `clean_title` into `(token, space_before)` units preserving words and `#ID`s whole."""
+    """Split `clean_title` into `(token, space_before)` units with CJK kinsoku punctuation binding."""
     units: list[tuple[str, bool]] = []
     idx = 0
     n = len(clean_title)
@@ -712,32 +851,49 @@ def _tokenize_title_units(clean_title: str) -> list[tuple[str, bool]]:
             need_space = True
             idx += 1
             continue
-        if ch.isascii() and (ch.isalnum() or ch in "_#./+-=:"):
-            start = idx
-            while (
-                idx < n
-                and clean_title[idx].isascii()
-                and (clean_title[idx].isalnum() or clean_title[idx] in "_#./+-=:")
-            ):
-                idx += 1
-            units.append((clean_title[start:idx], need_space and bool(units)))
-            need_space = False
-            continue
         start = idx
-        idx += 1
+        while idx < n and clean_title[idx] in _LEADING_CJK_PUNCT:
+            idx += 1
+        if idx < n:
+            if _is_ascii_title_word_char(clean_title[idx]):
+                while idx < n and _is_ascii_title_word_char(clean_title[idx]):
+                    idx += 1
+            else:
+                idx += 1
         while idx < n and clean_title[idx] in _TRAILING_CJK_PUNCT:
             idx += 1
-        units.append((clean_title[start:idx], need_space and bool(units)))
+        tok = clean_title[start:idx]
+        prev_tok = units[-1][0] if units else ""
+        keep_space = (
+            need_space
+            and bool(prev_tok)
+            and not (_is_cjk_ideograph(prev_tok[-1]) and _is_cjk_ideograph(tok[0]))
+        )
+        units.append((tok, keep_space))
         need_space = False
     return units
 
 
-def _pack_title_lines_unbounded(clean_title: str, inner_width: int) -> list[str]:
-    """Pack `clean_title` into lines of at most `inner_width` cells with balanced 2-line breaks."""
-    total_cells = cell_width(clean_title)
-    if total_cells <= inner_width:
-        return [clean_title]
-    raw_units = _tokenize_title_units(clean_title)
+def _join_title_units(units: Sequence[tuple[str, bool]]) -> str:
+    """Rejoin `(token, space_before)` units, keeping spaces strictly on non-CJK word boundaries."""
+    parts: list[str] = []
+    for idx, (tok, sp) in enumerate(units):
+        if (
+            idx > 0
+            and sp
+            and parts
+            and not (_is_cjk_ideograph(parts[-1][-1]) and _is_cjk_ideograph(tok[0]))
+        ):
+            parts.append(" ")
+        parts.append(tok)
+    return "".join(parts)
+
+
+def _split_oversized_title_units(
+    raw_units: Sequence[tuple[str, bool]],
+    inner_width: int,
+) -> list[tuple[str, bool]]:
+    """Split any single token wider than `inner_width` at full codepoint cell boundaries."""
     units: list[tuple[str, bool]] = []
     for tok, sp in raw_units:
         if cell_width(tok) <= inner_width:
@@ -754,39 +910,40 @@ def _pack_title_lines_unbounded(clean_title: str, inner_width: int) -> list[str]
                 cur += ch
         if cur:
             units.append((cur, sp if first_chunk else False))
+    return units
 
-    if len(units) >= 2:
-        best_pair: tuple[int, int, str, str] | None = None
-        for split_idx in range(1, len(units)):
-            left_str = "".join(
-                (" " + t if (i > 0 and s) else t) for i, (t, s) in enumerate(units[:split_idx])
-            )
-            right_str = "".join(
-                (" " + t if (i > 0 and s) else t) for i, (t, s) in enumerate(units[split_idx:])
-            )
-            lw = cell_width(left_str)
-            rw = cell_width(right_str)
-            if lw <= inner_width and rw <= inner_width:
-                diff = abs(lw - rw)
-                tie_penalty = 0 if lw >= rw else 1
-                cand = (diff, tie_penalty, left_str, right_str)
-                if best_pair is None or cand[:2] < best_pair[:2]:
-                    best_pair = cand
-        if best_pair is not None:
-            return [best_pair[2], best_pair[3]]
 
-    lines: list[str] = []
-    cur_line = ""
-    for tok, sp in units:
-        addition = f" {tok}" if (cur_line and sp) else tok
-        if cur_line and cell_width(cur_line + addition) > inner_width:
-            lines.append(cur_line)
-            cur_line = tok
+def _pack_title_unit_spans(
+    units: Sequence[tuple[str, bool]],
+    inner_width: int,
+) -> list[tuple[int, int]]:
+    """Greedily fill each line up to `inner_width` cells, avoiding a 1-character 2nd-line orphan."""
+    if not units:
+        return []
+    spans: list[tuple[int, int]] = []
+    line_start = 0
+    line_cells = 0
+    for idx, (tok, sp) in enumerate(units):
+        tok_cells = cell_width(tok)
+        sep_cells = 1 if (idx > line_start and sp) else 0
+        if idx > line_start and line_cells + sep_cells + tok_cells > inner_width:
+            spans.append((line_start, idx))
+            line_start = idx
+            line_cells = tok_cells
         else:
-            cur_line += addition
-    if cur_line:
-        lines.append(cur_line)
-    return lines or [clean_title]
+            line_cells += sep_cells + tok_cells
+    spans.append((line_start, len(units)))
+
+    # Stage: when a 2-line title drops a lone 1-character tail (`< 4` cells) onto line 2, pull one
+    # trailing unit from line 1 only if line 1 still fills `inner_width - 4` cells without gap.
+    if len(spans) == 2:
+        (s0, e0), (s1, e1) = spans
+        if e0 - s0 >= 2 and cell_width(_join_title_units(units[s1:e1])) < 4:
+            cand_line1 = _join_title_units(units[s0 : e0 - 1])
+            cand_line2 = _join_title_units(units[e0 - 1 : e1])
+            if cell_width(cand_line2) <= inner_width and cell_width(cand_line1) >= inner_width - 4:
+                spans = [(s0, e0 - 1), (e0 - 1, e1)]
+    return spans
 
 
 def wrap_card_title(
@@ -795,8 +952,8 @@ def wrap_card_title(
     *,
     max_lines: int = 2,
 ) -> tuple[str, ...]:
-    """Wrap `title` into `1..max_lines` balanced lines within `inner_width` cells."""
-    clean = " ".join(title.split())
+    """Wrap `title` naturally across `1..max_lines` full-width lines within `inner_width` cells."""
+    clean = _normalize_card_title(title)
     if not clean:
         return ("",)
     safe_inner = max(8, inner_width)
@@ -805,11 +962,12 @@ def wrap_card_title(
         if fitted.cell_len > safe_inner:
             fitted.truncate(safe_inner, overflow="ellipsis")
         return (fitted.plain,)
-    packed = _pack_title_lines_unbounded(clean, safe_inner)
-    if len(packed) <= max_lines:
-        return tuple(packed)
-    kept = list(packed[: max_lines - 1])
-    tail = Text(" ".join(packed[max_lines - 1 :]), no_wrap=True)
+    units = _split_oversized_title_units(_tokenize_title_units(clean), safe_inner)
+    spans = _pack_title_unit_spans(units, safe_inner)
+    if len(spans) <= max_lines:
+        return tuple(_join_title_units(units[s:e]) for s, e in spans)
+    kept = [_join_title_units(units[s:e]) for s, e in spans[: max_lines - 1]]
+    tail = Text(_join_title_units(units[spans[max_lines - 1][0] :]), no_wrap=True)
     tail.truncate(safe_inner, overflow="ellipsis")
     kept.append(tail.plain)
     return tuple(kept)
@@ -829,21 +987,17 @@ def measure_card_natural_width(
     header_left: str = "",
 ) -> int:
     """Return the outer card width needed for untruncated rows, clamped to `[min_width, max_width]`."""
-    clean_title = " ".join(title.split())
+    clean_title = _normalize_card_title(title)
     title_label = f"{id_prefix} {clean_title}".strip() if id_prefix else clean_title
     title_cells = cell_width(title_label)
     max_inner = max(8, max_width - 4)
     min_inner = max(8, min_width - 4)
-    if title_cells <= min(SINGLE_LINE_TITLE_MAX_CELLS, max_inner):
-        title_inner = title_cells
-    else:
-        title_inner = max(min_inner, min(max_inner, (title_cells + 1) // 2 + 2))
-        while (
-            title_inner < max_inner
-            and len(_pack_title_lines_unbounded(title_label, title_inner)) > 2
-        ):
-            title_inner += 2
-        title_inner = min(max_inner, title_inner)
+    scaled_title_cap = max(
+        _SINGLE_LINE_TITLE_MAX_CELLS,
+        _SINGLE_LINE_TITLE_MAX_CELLS * max_width // MAX_ELASTIC_BOX_WIDTH,
+    )
+    title_cap = max(min_inner, min(max_inner, scaled_title_cap))
+    title_inner = min(title_cells, title_cap)
 
     status_left = cell_width(f"{status_glyph} {status_label}".strip())
     lineage_cells = cell_width(lineage_tag) if lineage_tag else 0
@@ -1074,13 +1228,13 @@ def combine_zh_metric_stat(stem: str, stat: str | None) -> str:
     short_cjk = stem[-2:] if has_cjk and len(stem) > 2 else stem
     if stat in QUANTILE_TOKENS:
         q = stat.upper()
-        return f"{q}{short_cjk}" if has_cjk else f"{q}·{stem}"
+        return f"{q}{short_cjk}" if has_cjk else f"{q} {stem}"
     if stat in ("avg", "mean"):
         if has_cjk and len(stem) > 2:
             return stem
         return f"{stem}均"
     prefix = {"median": "中位", "max": "峰值", "min": "最低"}.get(stat, stat.upper())
-    return f"{prefix}{short_cjk}" if has_cjk else f"{prefix}·{stem}"
+    return f"{prefix}{short_cjk}" if has_cjk else f"{prefix} {stem}"
 
 
 def combine_en_metric_stat(stem: str, stat: str | None, *, stat_was_prefix: bool) -> str:
@@ -1118,7 +1272,7 @@ def format_card_delta(direction: str, gain: float) -> str:
 def layout_card_rows(
     rows: Sequence[CardMetricRow | Text],
     *,
-    inner_width: int = INNER_WIDTH,
+    inner_width: int = _INNER_WIDTH,
 ) -> tuple[Text, ...]:
     """Align one card's metric rows into `<label>  <value>  <delta> #anchor  <cumulative> #0` columns.
 
@@ -1216,7 +1370,7 @@ def format_compact_metric_row(row: CardMetricRow) -> Text:
 
 def cell_width(text: str) -> int:
     """Return the terminal cell width of `text` (CJK glyphs count as two cells)."""
-    return Text(text, no_wrap=True).cell_len
+    return cell_len(text)
 
 
 def pad_cells(text: str, width: int, *, right: bool = False) -> str:
@@ -1228,7 +1382,7 @@ def pad_cells(text: str, width: int, *, right: bool = False) -> str:
 def fit_card_candidates(
     candidates: Sequence[str],
     *,
-    inner_width: int = INNER_WIDTH,
+    inner_width: int = _INNER_WIDTH,
     preserve_suffix: str = "",
 ) -> str:
     """Return the first candidate fitting within `inner_width`, keeping `preserve_suffix` intact."""
@@ -1253,7 +1407,7 @@ def format_node_sessions_card_row(
     sessions: Sequence[NodeInnerSession],
     *,
     language: UiLanguage,
-    inner_width: int = INNER_WIDTH,
+    inner_width: int = _INNER_WIDTH,
 ) -> Text:
     """Format clickable subordinate task sessions (`● 任务 sglang-a100-r9 →`) within `inner_width`."""
     any_live = any(sess.live for sess in sessions)
@@ -1290,7 +1444,7 @@ def format_node_sessions_card_row(
 def bake_node_card(card: RenderedCard) -> BakedCometBox:
     """Pre-bake static and animated frames for an `ExplorationGraph` card with multi-row metrics."""
     if card.mini:
-        clean_title = " ".join((card.title or card.status_label).split())
+        clean_title = _normalize_card_title(card.title or card.status_label)
         title_style = "bold" if card.selected else ("dim" if card.muted else "")
         mini_row = padded_card_line(Text(clean_title, style=title_style, no_wrap=True), card.width)
 
@@ -1310,7 +1464,16 @@ def bake_node_card(card: RenderedCard) -> BakedCometBox:
             header_right_style=card.header_right_style,
         )
 
-    resolved_titles = card.title_lines or wrap_card_title(card.title, max(8, card.width - 4))
+    prefix_cells = (cell_width(card.id_prefix) + 1) if card.id_prefix else 0
+    if card.title_lines:
+        resolved_titles: Sequence[str] = card.title_lines
+    elif card.title.strip():
+        resolved_titles = wrap_card_title(
+            card.title,
+            max(8, card.width - 4 - prefix_cells),
+        )
+    else:
+        resolved_titles = ()
     title_rows = [
         format_title_row(card, line_text, show_prefix=(idx == 0))
         for idx, line_text in enumerate(resolved_titles)
@@ -1343,7 +1506,7 @@ def format_title_row(
     show_prefix: bool = True,
 ) -> Text:
     """Build one left-aligned node title row inside `card.width`."""
-    clean_title = " ".join((card.title if line_text is None else line_text).split())
+    clean_title = _normalize_card_title(card.title if line_text is None else line_text)
     row = Text(no_wrap=True)
     if show_prefix and card.id_prefix:
         badge_style = (
@@ -1382,14 +1545,7 @@ def format_status_row(card: RenderedCard, spinner: str | None) -> Text:
     else:
         status_style = card.color
 
-    left = Text(f"{glyph} {card.status_label}", style=status_style, no_wrap=True)
-    if card.status_total_label:
-        total_style = (
-            "dim" if (card.muted and not card.selected) else ("bold" if card.selected else "")
-        )
-        left.append(" · ", style="dim")
-        left.append(card.status_total_label, style=total_style)
-
+    status_head = Text(f"{glyph} {card.status_label}", style=status_style, no_wrap=True)
     tag_style = (
         "dim"
         if (card.muted and not card.selected)
@@ -1400,14 +1556,40 @@ def format_status_row(card: RenderedCard, spinner: str | None) -> Text:
         )
     )
     right = Text(card.lineage_tag, style=tag_style, no_wrap=True) if card.lineage_tag else Text()
+    inner_width = max(8, card.width - 4)
+    min_gap = 2 if card.width <= 36 else 3
+    if right.plain:
+        max_right = max(4, inner_width - min_gap - 8)
+        if right.cell_len > max_right:
+            right.truncate(max_right, overflow="ellipsis")
+        max_left = max(8, inner_width - right.cell_len - min_gap)
+    else:
+        max_left = inner_width
+
+    if card.status_total_label:
+        total_style = (
+            "dim" if (card.muted and not card.selected) else ("bold" if card.selected else "")
+        )
+        total_text = Text(card.status_total_label, style=total_style, no_wrap=True)
+        total_cells = total_text.cell_len
+        if status_head.cell_len + 2 + total_cells <= max_left:
+            left = Text.assemble(status_head, "  ", total_text)
+        elif status_head.cell_len + 1 + total_cells <= max_left:
+            left = Text.assemble(status_head, " ", total_text)
+        elif total_cells + 4 <= max_left:
+            status_head.truncate(max_left - 1 - total_cells, overflow="ellipsis")
+            left = Text.assemble(status_head, " ", total_text)
+        else:
+            left = Text.assemble(status_head, " ", total_text)
+            left.truncate(max_left, overflow="ellipsis")
+    else:
+        left = status_head
+        if left.cell_len > max_left:
+            left.truncate(max_left, overflow="ellipsis")
+
     if not right.plain:
         return padded_card_line(left, card.width)
 
-    inner_width = card.width - 4
-    min_gap = 2 if card.width <= 36 else 3
-    max_left = max(8, inner_width - right.cell_len - min_gap)
-    if left.cell_len > max_left:
-        left.truncate(max_left, overflow="ellipsis")
     gap = max(min_gap, inner_width - left.cell_len - right.cell_len)
     combined = Text.assemble(left, " " * gap, right)
     return padded_card_line(combined, card.width)

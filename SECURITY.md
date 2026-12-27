@@ -34,4 +34,4 @@ ForeRSI coordinates local coding agent CLIs (`pi`, `codex`, `claude`, `agy`) tha
 - Keep API keys, tokens, private SSH keys, and secrets out of task files, checked-in repositories, and session directories you plan to share or copy across machines.
 - When using `--ssh`, connect only to trusted hosts and inspect remote session outputs before running copied scripts locally.
 - ForeRSI creates session directories and atomic metadata files with owner-only permissions (`0700` / `0600`) where supported and keeps loopback MCP and IPC tokens out of process `argv`. It does not scan or scrub secrets written into agent workspaces, Git commits, or external CLI stores.
-- Repository workflows running under `pull_request_target` read configuration from `main` via the GitHub API and never check out or execute untrusted fork pull request code.
+- Repository workflows running under `workflow_run` read configuration from `main` via the GitHub API and never check out or execute untrusted fork pull request code.

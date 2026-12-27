@@ -3,15 +3,15 @@ SPDX-License-Identifier: Apache-2.0
 SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 #}
 
-Let's review what landed and wrap up this maintenance cycle (mode `{{ mode | default("evolve") }}`, scope `{{ scope | default("major_structural") }}`).
-- Active candidate: `{{ ("#" ~ active_candidate_id) if (active_candidate_id is defined and active_candidate_id) else "none" }}` at worktree `{{ (active_worktree_path | default(none)) or "(none)" }}`
-- Slice progress: completed {{ (completed_slice_ids | default([])) | human_list(empty="none", code=true) }}; remaining {{ (remaining_slice_ids | default([])) | human_list(empty="none", code=true) }}
-- Local verification passed: {{ "yes" if (local_verification_passed | default(false)) else "no" }}; unresolved defects logged: {{ (unresolved_defects | default([])) | length }}; optional review note path: `{{ review_path }}`
-{% if stop_conditions is defined and stop_conditions %}- Declared whole-task stop conditions: {{ stop_conditions | human_list(code=true) }}
+Stage 3 (`SETTLE_TURN`, mode `{{ mode | default("evolve") }}`, scope `{{ scope | default("major_structural") }}`).
+- Active candidate: `{{ ("#" ~ active_candidate_id) if (active_candidate_id is defined and active_candidate_id) else "none" }}` at `{{ (active_worktree_path | default(none)) or "(none)" }}`
+- Completed slices: {{ (completed_slice_ids | default([])) | human_list(empty="none", code=true) }} | Remaining: {{ (remaining_slice_ids | default([])) | human_list(empty="none", code=true) }}
+- Local verification passed: {{ "yes" if (local_verification_passed | default(false)) else "no" }} | Unresolved defects: {{ (unresolved_defects | default([])) | length }} | Review note path: `{{ review_path }}`
+{% if stop_conditions is defined and stop_conditions %}- Declared stop conditions: {{ stop_conditions | human_list(code=true) }}
 {% endif %}
 {% include "principles/periodic_principles_refresh.j2" %}
-On every settlement turn, speak openly in plain everyday prose in your visible reply (never defaulting to silence) to articulate how our governing principles apply causally to what was delivered and verified across complete post-edit modules, `rg` downstream consumers, rendered prompts, full doc chapters, and `<3s` real-data probe outputs beyond `git diff`, plus any remaining follow-ups, then invoke `{{ tool }}` at the end of this same turn (passing a concise `analysis_summary`):
-- `promote_candidate`: hand `#{{ (active_candidate_id | default("1")) }}` to fresh 2-pass blind `Checker` verification once all slices are verified and zero temporary probe files or added unit-test bloat remain (set `finalize_session=true` if this candidate completes the whole task);
-- `continue_iteration`: keep iterating if any defect, remaining slice, or failing check needs another pass;
-- `retire_candidate`: archive the diff patch and discard a falsified candidate worktree;
-- `finish`: conclude once an already-promoted `mature` candidate satisfies every task requirement (or, in read-only `audit` / `review_pr` mode with `requires_new_worktree_execution=false`, write your findings report to `{{ review_path }}` and pass `report_path` so blind `Checker` verifies the report directly).
+Explain plainly in visible prose what was delivered and verified across complete modules, `rg` consumers, rendered prompts, bilingual docs, and `<3s` probe outputs beyond `git diff`, then invoke `{{ tool }}` in this same turn:
+- `promote_candidate`: send `#{{ (active_candidate_id | default("1")) }}` to 2-pass blind `Checker` review once all slices pass and zero temporary probes or added unit tests remain (`finalize_session=true` when completing the whole task);
+- `continue_iteration`: run another cycle if slices, defects, or checks remain open;
+- `retire_candidate`: archive the patch and discard a falsified worktree;
+- `finish`: conclude on an already-`mature` candidate (or pass `report_path` at `{{ review_path }}` in read-only `audit` / `review_pr` mode with `requires_new_worktree_execution=false`).

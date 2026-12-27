@@ -38,7 +38,7 @@ from typing import TYPE_CHECKING
 
 from forersi.config import Config, WorkflowConfig
 from forersi.utils.paths import resolve_project_path, write_private_text
-from forersi.workflow_runtimes.knowledge_base import KNOWLEDGE_BASE_DIR_NAME
+from forersi.workflow_runtimes.knowledge_store import KNOWLEDGE_DIR_NAME
 from forersi.workflow_runtimes.session_location import (
     looks_like_workflow_path_spec,
     split_workflow_spec_class_suffix,
@@ -53,6 +53,7 @@ __all__ = [
     "archive_prior_session_workflow",
     "canonicalize_workflow_spec",
     "collect_workflow_files",
+    "companion_sidecar_workflow_name",
     "copy_workflow_tree",
     "create_workflow_runner",
     "discover_builtin_workflows",
@@ -162,7 +163,7 @@ def _scan_builtin_workflows_cached(
         if cls_node.supports_standby is not None:
             return cls_node.supports_standby
         for base in cls_node.base_names:
-            if base in ("TaskPoolWorkflow", "LeadCheckerPoolWorkflow"):
+            if base in ("TaskPoolWorkflow", "LeadCheckerPoolWorkflow", "KnowledgeWorkflowBase"):
                 return True
             if base == "BaseWorkflow":
                 return False
@@ -628,11 +629,26 @@ def evict_unreferenced_dynamic_workflow_packages() -> int:
     return evicted
 
 
+COMPANION_ROLE_WORKFLOW_NAMES: dict[str, str] = {
+    "Checker": "sidecar-checker",
+    "Watchdog": "sidecar-watchdog",
+    "Knowledge": "sidecar-knowledge-live",
+}
+
+
+def companion_sidecar_workflow_name(role_name: str) -> str:
+    """Resolve the built-in sidecar workflow name owning `companion_role_names` entry `role_name`."""
+    cleaned = role_name.strip()
+    if cleaned in COMPANION_ROLE_WORKFLOW_NAMES:
+        return COMPANION_ROLE_WORKFLOW_NAMES[cleaned]
+    return f"sidecar-{cleaned.lower()}"
+
+
 def bind_directory_workflow_assets(
     workflow_cls: type[BaseWorkflow],
     package_dir: Path,
 ) -> None:
-    """Attach `<package_dir>/prompts` and `<package_dir>/knowledge_base` onto `workflow_cls`."""
+    """Attach `<package_dir>/prompts` and `<package_dir>/knowledge` onto `workflow_cls`."""
     workflow_cls.workflow_package_dir = package_dir
     prompts_dir = (package_dir / "prompts").resolve()
     if prompts_dir.is_dir():
@@ -642,13 +658,11 @@ def bind_directory_workflow_assets(
         if prompts_dir not in inherited_prompts:
             workflow_cls.prompts_dirs = (prompts_dir, *inherited_prompts)
 
-    kb_dir = (package_dir / KNOWLEDGE_BASE_DIR_NAME).resolve()
+    kb_dir = (package_dir / KNOWLEDGE_DIR_NAME).resolve()
     if kb_dir.is_dir():
-        inherited_kb = tuple(
-            Path(p).resolve() for p in getattr(workflow_cls, "knowledge_base_dirs", ())
-        )
+        inherited_kb = tuple(Path(p).resolve() for p in getattr(workflow_cls, "knowledge_dirs", ()))
         if kb_dir not in inherited_kb:
-            workflow_cls.knowledge_base_dirs = (kb_dir, *inherited_kb)
+            workflow_cls.knowledge_dirs = (kb_dir, *inherited_kb)
 
 
 def resolve_workflow_source_file(candidate: Path, *, original_spec: str) -> Path:

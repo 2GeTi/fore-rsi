@@ -112,19 +112,20 @@ Replacing inline-code symbol dumps with one concept sentence and a short code bl
 Before:
 Import `TaskDefaultWorkflow` from `forersi` to reuse parallel exploration
 while customizing `agent_roles`, `effective_team_roles`, `extra_role_tools`,
-`prompts_dirs`, `knowledge_base_dirs`, `extra_prompt_context()`, or
+`prompts_dirs`, `knowledge`, `knowledge_dirs`, `extra_prompt_context()`, or
 submission hooks (`validate_direction_submission`, ...).
 
 After:
 Subclass `TaskDefaultWorkflow` to reuse parallel exploration and blind
-verification while layering domain prompts and knowledge articles:
+verification while layering domain prompts and knowledge packages:
 
 class KernelTaskWorkflow(TaskDefaultWorkflow):
     workflow_name = "task-kernel"
+    knowledge = ("general", "kernel-tuning")
     prompts_dirs = (PACKAGE_DIR / "prompts", *TaskDefaultWorkflow.prompts_dirs)
-    knowledge_base_dirs = (
-        PACKAGE_DIR / "knowledge_base",
-        *TaskDefaultWorkflow.knowledge_base_dirs,
+    knowledge_dirs = (
+        PACKAGE_DIR / "knowledge",
+        *TaskDefaultWorkflow.knowledge_dirs,
     )
 ```
 
@@ -139,6 +140,7 @@ class KernelTaskWorkflow(TaskDefaultWorkflow):
 - Column-zero `<details>` folds: place collapsible tags and `<summary>` headers at column 0 outside code fences, with blank lines around inner Markdown blocks.
 - Numbers and units: use ASCII digits with one space before unit symbols (such as "64 MB" or "5 minutes") except `%`, and write decreases as percentages ("latency drops by 35%").
 - Headers and bilingual pairs: start `docs/*.md` files with the 4-line Apache-2.0 SPDX HTML comment header. Keep paired `*.md` and `*_zh.md` files synchronized across root guides, `docs/`, and task templates with top language links.
+- Knowledge card references and inline citations: in 9-section `knowledge/` articles, format Section 9 (`## References`) as hyphenated numbered list bullets `- [1] ...`, `- [2] ...` rather than line-start `[1]: https://...` definitions (which CommonMark hides from rendered output). Attach full provenance and a clickable `https://...` Markdown link to every public paper (`[arXiv:XXXX.XXXXX](https://arxiv.org/abs/XXXX.XXXXX)` or `[DOI](https://doi.org/...)`), open-source file (`[org/repo@commit (path/to/file.py)](https://github.com/org/repo/blob/commit/path/to/file.py)`), or official manual (citing exact repo name, commit, relative path, and symbol without a URL only for non-public internal repositories, and never leaving bare unlinked `arXiv:...` code spans or local `cache/` paths), and cite `[1]` or `[1, 2]` naturally in body prose wherever a specific formula, baseline figure, upstream code mechanism, or failure case from `References` is used.
 
 ## Verify before committing
 

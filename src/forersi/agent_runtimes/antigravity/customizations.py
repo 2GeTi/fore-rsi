@@ -98,6 +98,7 @@ def agy_base_environment(
     }
     compact_tokens = resolve_auto_compact_tokens(model, target=auto_compact_tokens)
     environment.setdefault("AGY_CLI_AUTO_COMPACT_OVERRIDE", str(compact_tokens))
+    environment.setdefault("PYTHONDONTWRITEBYTECODE", "1")
     return environment
 
 
@@ -395,9 +396,18 @@ def _write_agy_role_rule(
     (rules_dir / "fore-rsi-role.md").unlink(missing_ok=True)
     rule_path = rules_dir / "forersi-role.md"
     if effective_prompt:
+        body = effective_prompt.strip()
+        if has_tools:
+            body = (
+                f"{body}\n\n"
+                "Execution cadence note: in headless step runs, an assistant turn containing "
+                "prose alone with zero tool calls ends the active turn immediately. Keep your "
+                "plain-language causal reasoning in the same response as your next native tool "
+                "call or step exit MCP tool call (including right after background task wakeups)."
+            )
         write_private_text(
             rule_path,
-            f"---\ntrigger: always_on\n---\n\n{effective_prompt.strip()}\n",
+            f"---\ntrigger: always_on\n---\n\n{body}\n",
         )
     elif has_tools:
         rule_path.unlink(missing_ok=True)

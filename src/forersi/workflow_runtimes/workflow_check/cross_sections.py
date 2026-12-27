@@ -201,7 +201,7 @@ def render_call_site_cross_sections(
     step_meta: dict[str, tuple[str, tuple[str, ...]]] = {}
     for g in state_graphs:
         for st in g.steps:
-            if st.template:
+            if st.template and not st.template.endswith("/system.j2"):
                 step_meta[st.template] = (st.state, st.exit_tools)
 
     for role_name, agent in role_instances.items():
@@ -238,6 +238,20 @@ def render_call_site_cross_sections(
             "coordinator/verify_closeout.j2",
         )
     )
+    own_prefixes = {pfx for pfxs in role_prefixes.values() for pfx in pfxs}
+    companion_only_prefixes = {
+        pfx for c in companion_specs for pfx in c.prompt_prefixes if pfx not in own_prefixes
+    }
+    primary_include_prefixes: frozenset[str] | None = None
+    if companion_only_prefixes:
+        discovered_primary_prefixes = {
+            (j2_path.relative_to(root).parts[0] if len(j2_path.relative_to(root).parts) > 1 else "")
+            for root in prompts_dirs
+            if Path(root).is_dir()
+            for j2_path in Path(root).rglob("*.j2")
+        }
+        primary_include_prefixes = frozenset(discovered_primary_prefixes - companion_only_prefixes)
+
     sec, v_w, a_w = _render_template_roots(
         workflow_obj=workflow_obj,
         scope_name=workflow_name,
@@ -248,7 +262,7 @@ def render_call_site_cross_sections(
         role_prefixes=role_prefixes,
         bindings=call_site_bindings,
         step_meta=step_meta,
-        include_prefixes=None,
+        include_prefixes=primary_include_prefixes,
         skip_templates=skip_coord,
     )
     sections.extend(sec)
@@ -261,16 +275,13 @@ def render_call_site_cross_sections(
         c_steps: dict[str, tuple[str, tuple[str, ...]]] = {}
         if comp.graph_summary is not None:
             for st in comp.graph_summary.steps:
-                if st.template:
+                if st.template and not st.template.endswith("/system.j2"):
                     c_steps[st.template] = (st.state, st.exit_tools)
-        only_dirs = tuple(
-            Path(p).resolve() for p in comp.sidecar_obj.prompts_dirs if Path(p).is_dir()
-        )
         c_sec, c_v, c_a = _render_template_roots(
             workflow_obj=comp.sidecar_obj,
             scope_name=f"{workflow_name}[{comp.sidecar_name}]",
             task_path=task_path,
-            roots=only_dirs,
+            roots=comp.prompts_dirs,
             search_dirs=comp.prompts_dirs,
             role_schemas=c_schemas,
             role_prefixes=c_prefixes,
@@ -550,7 +561,9 @@ def _render_bound_template(
         elif var_name in defaults:
             context[var_name] = defaults[var_name]
         elif var_name in {
-            "knowledge_base",
+            "knowledge_store",
+            "session_knowledge",
+            "mounted_knowledge",
             "shared_docs",
             "shared_cache",
             "reference_sessions",
@@ -574,7 +587,7 @@ def _render_bound_template(
         elif var_name in shape.attr_map:
             context[var_name] = shape.attr_map[var_name]
         elif var_name in shape.numeric_vars or var_name.endswith(
-            ("_number", "_count", "_index", "_rounds", "_streak")
+            ("_number", "_count", "_index", "_rounds", "_streak", "_total")
         ):
             context[var_name] = 1
         elif var_name in shape.list_vars or var_name.endswith(_LIST_ATTR_SUFFIXES):
@@ -615,7 +628,13 @@ def _render_bound_template(
         "shared_cache": workflow_obj.shared_cache,
         "reference_sessions": workflow_obj.reference_sessions,
     }
-    for opt_attr in ("knowledge_base", "overview_report_path", "frontier_brief_path"):
+    for opt_attr in (
+        "knowledge_store",
+        "session_knowledge",
+        "mounted_knowledge",
+        "overview_report_path",
+        "frontier_brief_path",
+    ):
         if hasattr(workflow_obj, opt_attr):
             merged[opt_attr] = getattr(workflow_obj, opt_attr)
     active_ctx_fn = getattr(workflow_obj, "active_prompt_context", None)
@@ -849,7 +868,9 @@ def _record_getattr_shape(
             cur_map[part] = _ProbedAttrDict(".".join(chain[: depth + 1]))
         cur_map = cur_map[part]
     leaf = chain[-1]
-    if leaf in {"cost", "budget", "line", "revision", "number"}:
+    if leaf in {"cost", "budget", "line", "revision", "number"} or leaf.endswith(
+        ("_number", "_count", "_index", "_rounds", "_streak", "_total")
+    ):
         leaf_def: Any = 1
     elif chain in sliced_chains or leaf.endswith(_LIST_ATTR_SUFFIXES):
         leaf_def = [f"<{'_'.join(chain)}_item>"]
@@ -894,8 +915,16 @@ def _build_loop_placeholder(var_name: str, attr_paths: set[str]) -> list[Any]:
             if not isinstance(entry.get(top_k), dict):
                 entry[top_k] = _ProbedAttrDict(top_k)
             entry[top_k][sub_k] = f"<{top_k}.{sub_k}>"
+        elif ap in {"cost", "budget", "line", "revision", "number"} or ap.endswith(
+            ("_number", "_count", "_index", "_rounds", "_streak", "_total")
+        ):
+            entry.setdefault(ap, 1)
+        elif ap == "target_modules":
+            entry.setdefault(ap, ["module.py"])
+        elif ap.endswith(_LIST_ATTR_SUFFIXES):
+            entry.setdefault(ap, [f"<{ap}_item>"])
         else:
-            entry.setdefault(ap, ["module.py"] if ap == "target_modules" else f"<{ap}>")
+            entry.setdefault(ap, f"<{ap}>")
     return [entry] if attr_paths else [f"<{var_name}_item>"]
 
 
@@ -986,8 +1015,8 @@ def profile_continuous_window_growth(
                     t_overrides[k] = turn_idx
                 elif "first_turn" in low or "is_cold_start" in low or "is_initial" in low:
                     t_overrides[k] = turn_idx == 1
-                elif "compaction_reanchor_due" in low or "replenish_full_principles" in low:
-                    t_overrides.setdefault(k, turn_idx == 1)
+                elif "compaction_reanchor_due" in low:
+                    t_overrides.setdefault(k, False)
             for sticky_key in b.sticky_true_booleans:
                 t_overrides[sticky_key] = True
             for guard_key in b.negated_latch_guards:
@@ -1258,7 +1287,7 @@ def snapshot_reference_reality_in_sandbox(
                     py_syntax_errors.append(msg)
                     violations.append(f"[reference::{resolved_ref.name}] {msg}")
 
-    kb_dir = resolved_ref / "knowledge_base"
+    kb_dir = resolved_ref / "knowledge"
     kb_count = (
         sum(1 for p in kb_dir.rglob("*.md") if p.is_file() and p.name != "index.md")
         if kb_dir.is_dir()
@@ -1290,7 +1319,7 @@ def collect_check_context_documents(
     task_text: str | None,
     reference_dir: Path | None,
 ) -> tuple[ContextDocument, ...]:
-    """Collect `--task` and text files from `--reference` (`shared/`, `knowledge_base/`) for mounting."""
+    """Collect `--task` and text files from `--reference` (`shared/`, `knowledge/`) for mounting."""
     docs: list[ContextDocument] = []
     if task_text:
         resolved_task = task_path.expanduser().resolve() if task_path else Path("<inline-task>")
@@ -1309,7 +1338,7 @@ def collect_check_context_documents(
 
     if reference_dir is not None:
         resolved_ref = reference_dir.expanduser().resolve()
-        for sub_name, base_rank in (("shared", 2), ("knowledge_base", 4)):
+        for sub_name, base_rank in (("shared", 2), ("knowledge", 4)):
             sub_dir = resolved_ref / sub_name
             if not sub_dir.is_dir():
                 continue
@@ -1325,7 +1354,7 @@ def collect_check_context_documents(
                 )
                 rank = (
                     1
-                    if fp.name in ("index.md", "operator_intent.md", "decision_ledger.md")
+                    if fp.name in ("index.md", "operator_intent.md", "target_profile.md")
                     else base_rank
                 )
                 docs.append(

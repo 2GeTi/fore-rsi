@@ -19,7 +19,7 @@ To co-evolve alongside a live inference session, add the inner session launch co
 
 - Baseline `#0`: snapshot `src/forersi/workflows/task/inference` unmodified. Every candidate directory must run both standalone via `forersi --workflow <dir>` and via live hot-switch on an active session.
 - Objectives: increase inner-session breakthrough rate per hour, keep multi-agent exploration and GPU evaluation collision-free, and reduce wasted LLM tokens and GPU cold-boot overhead.
-- Permitted scope inside candidate directories: `workflow.py` and submodules, `prompts/` Jinja2 block overrides, and `knowledge_base/` articles.
+- Permitted scope inside candidate directories: `workflow.py` and submodules, `prompts/` Jinja2 block overrides, and package-local `knowledge/` articles.
 - Fixed boundaries: do not modify `src/forersi/` core runtime source or active inner candidate worktrees, and do not hard-code single-incident recipes or workspace regex/AST linters.
 - Cost budget: $80 combined outer and inner estimated API spend.
 

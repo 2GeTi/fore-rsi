@@ -106,13 +106,22 @@ forersi stop --ssh gpu-box --session sglang-opt
 | `--task PATH` / `NAME` | 无 | 启动 / 预检 | Markdown 任务文件路径或内置示例任务名（`house-prices-cpu`、`house-prices-cpu_zh`） |
 | `--reference SESSION [...]` | 无 | 启动 / 预检 | 以只读方式挂载一个或多个历史会话名或目录，支持空格、逗号或重复传参（详见[用户指南](guide_zh.md#延续历史会话与跨机迁移)） |
 | `--skill TARGET [...]` | 无 | 启动 / 恢复 / 预检 | 按短名、分类相对路径或本地目录路径挂载一个或多个可选 Agent Skill（检索 `local/skills/`、`<user_config_dir>/skills/` 与 `skills/`；仅在 `--task` 任务书里提名字不会加载技能）；支持传入父级分类目录展开全部叶子技能，自动快照至 `<session>/runtime/skills/`（`resume` 时增量追加），保留本机 CLI 默认技能，且不挂载至独立盲审 `Checker` 与 `check` 只读走查 |
-| `--knowledge TARGET [...]` | 无 | 启动 / 恢复 / 预检 | 按短名、分类相对路径或本地目录路径挂载一个或多个只读知识包（检索 `local/knowledge/`、`knowledge/` 与 `<user_config_dir>/knowledge/`）；支持传入父级分类目录展开全部叶子知识包，校验双分支索引结构并快照至 `<session>/runtime/knowledge/`（`resume` 时增量追加），且不挂载至独立盲审 `Checker` 与 `check` 只读走查 |
+| `--knowledge TARGET [...]` | 无 | 启动 / 恢复 / 预检 | 按包名、`<pkg>/<category>` 子专题切片或目录路径挂载只读知识包，依次检索 `local/knowledge/`、`knowledge/` 与 `<user_config_dir>/knowledge/`。校验九小节 `index.md` 目录树，将匹配的 `local/knowledge/` 本地私有配套叠加文件一并快照至 `<session>/runtime/knowledge/`（`resume` 时增量追加），且不挂载至独立盲审 `Checker` 与 `check` 只读走查（详见[知识库说明](../knowledge/README_zh.md)） |
+| `--account-profile SPEC [...]` | 全部已保存账号 | 启动 / 恢复 | 按邮箱标签或目录 ID（`default`、`acct-*`）限定当前会话启用的 OAuth 账号子集或绑定 `<seat>=<profile>`（`<seat>=all` 解除单席位绑定），支持 `agy:`、`codex:`、`claude:`、`pi:` 前缀 |
 | `--harness {pi,codex,claude,agy}` | `pi` | 启动 / 预检 | 未按角色单独指定后端时的默认 CLI 后端（同时兼容 `antigravity` 全称） |
 | `--model STR` | 后端默认 | 启动 / 恢复 / 预检 | 入口角色（或 `check` 只读认知走查）使用的模型标识 |
 | `--effort {off,minimal,low,medium,high,xhigh,max}` | 后端默认 | 启动 / 恢复 / 预检 | 入口角色（或 `check` 只读认知走查）的推理强度档位 |
 | `--max-attempts INT` | `3` | 启动 / 恢复 | 必选工具调用、方向提案、代码审查或结束核验的最大重试次数（至少为 `1`） |
 | `--elastic-slots` | `False` | 启动 / 恢复 | 允许角色在前序成员等待下游实验或审查时，按需弹性扩展至最高 2 倍并发槽位 |
 | `--auto-resume-on-quota-reset` | `False` | 启动 / 恢复 | 在服务商滚动额度重置到期后自动从断点续跑，并在宿主进程意外终止时自动拉起 |
+
+每条 `--account-profile` 参数以 `0600` 权限写入 `<session>/runtime/harnesses/<harness>/oauth_profiles.json`，不改写宿主机全局 `active.json`。可传入启用账号列表（如 `codex:default,acct-99a1b2c3`），也可单传 `<seat>=<profile>` 固定指定席位及其 `-2`、`-3` 换班后代（其余席位继续共享其他已保存账号）；在 `resume` 时传 `<seat>=all` 可解除单席位固定，传 `agy:all` 则恢复启用全部已保存账号并清空旧绑定：
+
+```bash
+forersi --session multi-acct --harness agy \
+  --account-profile agy:explorers/explorer-1=alice@example.com \
+  --account-profile codex:default,acct-99a1b2c3
+```
 
 ## 日志参数
 
@@ -138,6 +147,8 @@ forersi stop --ssh gpu-box --session sglang-opt
 | `DEEPSEEK_API_KEY`、`OPENROUTER_API_KEY`、`MOONSHOT_API_KEY` | 供 Pi 调用模型及在账号与预算面板中查询可用余额的密钥 |
 | `AGY_ADC_AUTH` | 设为 `true` 时使用 Google Cloud ADC（`gcloud auth application-default login`）认证 Antigravity |
 | `CLAUDE_CODE_MAX_CONTEXT_TOKENS`、`CLAUDE_CODE_DISABLE_1M_CONTEXT`、`CLAUDE_CODE_AUTO_COMPACT_WINDOW`、`CLAUDE_AUTOCOMPACT_PCT_OVERRIDE` | 控制 Claude Code 1M 长上下文开关、自定义网关容量上限或自动压缩阈值 |
+| `ANTHROPIC_CACHE_TTL`、`CLAUDE_CODE_CACHE_TTL` | 启用 Anthropic 1 小时扩展提示词缓存档位时设为 `1h`（或 `extended`，同时兼容 Claude Code `settings.json` 的 `env` 字段），使窗口保留决策对齐扩展缓存寿命 |
+| `OPENAI_PROMPT_CACHE_RETENTION`、`CODEX_PROMPT_CACHE_RETENTION` | 启用 OpenAI 24 小时前缀缓存保留策略时设为 `24h`（或 `extended`，同时兼容 Codex `config.toml` 的 `prompt_cache_retention` 字段） |
 | `AGY_CLI_AUTO_COMPACT_OVERRIDE` | 显式覆盖 Antigravity 自动压缩 Token 阈值 |
 | `XDG_CONFIG_HOME`、`XDG_STATE_HOME` | Linux 与 macOS 用户配置和状态根目录（默认 `~/.config` 与 `~/.local/state`） |
 
@@ -147,7 +158,7 @@ forersi stop --ssh gpu-box --session sglang-opt
 | --- | --- |
 | `0` | 命令正常完成、`--help`、`--version`，或 `forersi check` 第 1 层零违规且第 2 层三项支柱全部为 `READY`（或带 `--allow-risk` 确认放行 `RISK`） |
 | `1` | 登录取消、`forersi check` 未通过（第 1 层契约或 `shared/*.py` 语法违规、第 2 层任一支柱为 `BLOCKED`、源码行号引用校验失败、三支柱裁决表不完整、预检超时、触达 `--budget` 预算上限，或当前后端与模型不支持 `--budget`），或工作流运行时异常 |
-| `2` | 命令语法错误、参数组合冲突、`--skill` 或 `--knowledge` 未找到、结构不合法或短名存在多分类歧义，或会话目标不合法 |
+| `2` | 命令语法错误、参数组合冲突，`--skill`、`--knowledge` 或 `--account-profile` 未找到、结构不合法或存在歧义，或会话目标不合法 |
 | `3` | `forersi check` 未传入 `--allow-risk` 时，第 2 层无 `BLOCKED` 阻断但至少一项支柱报告了 `RISK` 条件性风险 |
 | `128 + signal` | 进程收到系统信号终止：`129`（`SIGHUP`）、`130`（`SIGINT` / `Ctrl+C`）或 `143`（`SIGTERM`） |
 
@@ -161,11 +172,11 @@ forersi stop --ssh gpu-box --session sglang-opt
 ├── report_assets/            # 自动生成的 SVG 与 PNG 进展图表
 ├── explorations/             # 探索节点记录、frontier_brief.md 摘要与 lineage.sqlite3 图谱库
 ├── workspaces/               # 按候选节点隔离的独立 Git 工作目录
-├── knowledge_base/           # 跨节点与跨轮次复用的领域和工作流知识条目
-├── shared/                   # 实验运行手册、目标画像、文献记录与团队消息空间
+├── knowledge/                # 本场会话经核验产出的九小节领域与机制知识条目
+├── shared/                   # 任务意图、codebase_hotspots.md 符号行号表、目标画像、实验运行手册与团队消息空间
 ├── watchdog/                 # 已发布的巡查报告与 published.json 索引
 ├── subworkflows/             # 内嵌挂载的 Sidecar 与子工作流目录（rsi-default 内层任务位于同级 <output-dir>/<inner-session>/）
-└── runtime/                  # 会话状态、任务修订记录、各后端对话日志与断点文件
+└── runtime/                  # 会话状态、交接档案、工作记录、tool_outputs 折叠原日志、各后端对话日志与断点文件
 ```
 
 跨会话共享的用户级配置与状态保存在系统标准路径下。Linux 与 macOS 默认位于 `~/.config/forersi/` 和 `~/.local/state/forersi/`，Windows 默认位于 `%APPDATA%\forersi` 和 `%LOCALAPPDATA%\forersi`：

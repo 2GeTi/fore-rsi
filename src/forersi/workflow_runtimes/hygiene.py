@@ -9,7 +9,7 @@ or bilingual docs) or brittle style heuristics:
   - Python AST syntax (`ast.parse`)
   - Static module `__all__` export resolution (including top-level `if` / `try` / `with` blocks)
   - Jinja2 `.j2` template syntax (`jinja2.Environment.parse`)
-  - `knowledge_base/` index-to-article parity (`validate_knowledge_tree`)
+  - `knowledge/` 9-section article & full-tree relative-link parity (`validate_knowledge_tree`)
   - Empty `__pycache__`-only ghost directories left behind after deletes or moves
   - Explicit `expected_deleted_paths` verification
 """
@@ -31,7 +31,8 @@ __all__ = [
     "has_excluded_directory",
 ]
 
-KNOWLEDGE_BASE_DIR_NAME = "knowledge_base"
+KNOWLEDGE_DIR_NAME = "knowledge"
+INDEX_FILENAME = "index.md"
 EXCLUDED_WALK_DIRECTORIES: frozenset[str] = frozenset(
     {
         ".git",
@@ -93,13 +94,13 @@ def check_workflow_hygiene(
             f"`{ghost_dir}` is an empty/__pycache__-only ghost directory left behind after move/delete."
         )
 
-    checked_kb_roots = discover_knowledge_base_roots(
+    checked_kb_roots = discover_knowledge_roots(
         resolved_root,
         target_paths=target_paths,
         files=files,
     )
     if checked_kb_roots:
-        from forersi.workflow_runtimes.knowledge_base import validate_knowledge_tree
+        from forersi.workflow_runtimes.knowledge_store import validate_knowledge_tree
 
         for kb_root in checked_kb_roots:
             rel_kb = (
@@ -148,10 +149,10 @@ def check_workflow_hygiene(
             except SyntaxError as error:
                 violations.append(f"`{rel_path}:{error.lineno}` Python SyntaxError: {error.msg}")
                 continue
-            in_knowledge_base = f"/{KNOWLEDGE_BASE_DIR_NAME}/" in f"/{rel_path}" or any(
+            in_knowledge_tree = any(
                 file_path.is_relative_to(kb_root) for kb_root in checked_kb_roots
             )
-            if not in_knowledge_base:
+            if not in_knowledge_tree:
                 check_module_dunder_all_exports(rel_path, tree, violations=violations)
 
     return WorkflowHygieneReport(
@@ -303,33 +304,27 @@ def has_excluded_directory(path: Path, *, relative_to: Path) -> bool:
 
 
 def _is_knowledge_tree_root(directory: Path, *, rel_base: Path) -> bool:
-    """Return `True` when `directory` is a non-template `knowledge_base/` dir or leaf knowledge package."""
+    """Return `True` when `directory` is a flat knowledge package or workflow `knowledge/` root."""
     if (
         not directory.is_dir()
         or directory.is_symlink()
         or directory.parent.name == "templates"
+        or directory.name == "templates"
         or has_excluded_directory(directory, relative_to=rel_base)
     ):
         return False
-    if directory.name == KNOWLEDGE_BASE_DIR_NAME:
+    if (directory / INDEX_FILENAME).is_file():
         return True
-    return (directory / "knowledge" / "index.md").is_file() or (
-        directory / "meta-knowledge" / "index.md"
-    ).is_file()
+    return directory.name == KNOWLEDGE_DIR_NAME and (directory.parent / "workflow.py").is_file()
 
 
-def discover_knowledge_base_roots(
+def discover_knowledge_roots(
     resolved_root: Path,
     *,
     target_paths: Sequence[str | Path] | None,
     files: Sequence[Path],
 ) -> list[Path]:
-    """Find all non-template `knowledge_base/` roots and `knowledge/<pkg>/` trees.
-
-    Scans directory entries directly rather than inferring roots solely from `.py`/`.j2` files so
-    Markdown-only knowledge packages (under top-level `knowledge/` or custom workflow
-    `knowledge_base/` directories) are always validated.
-    """
+    """Find all non-template flat `knowledge/<pkg>/` packages and workflow `knowledge/` trees."""
     discovered: set[Path] = set()
 
     def record_kb_root(kb_dir: Path, *, rel_base: Path) -> None:
@@ -338,11 +333,12 @@ def discover_knowledge_base_roots(
 
     def scan_subtree(base_dir: Path, *, rel_base: Path) -> None:
         record_kb_root(base_dir, rel_base=rel_base)
-        for kb_dir in sorted(base_dir.rglob(KNOWLEDGE_BASE_DIR_NAME)):
-            record_kb_root(kb_dir, rel_base=rel_base)
-        for index_file in sorted(base_dir.rglob("index.md")):
-            if index_file.parent.name in ("knowledge", "meta-knowledge"):
-                record_kb_root(index_file.parent.parent, rel_base=rel_base)
+        for index_file in sorted(base_dir.rglob(INDEX_FILENAME)):
+            record_kb_root(index_file.parent, rel_base=rel_base)
+        for wf_file in sorted(base_dir.rglob("workflow.py")):
+            wf_kb = wf_file.parent / KNOWLEDGE_DIR_NAME
+            if wf_kb.is_dir():
+                record_kb_root(wf_kb, rel_base=rel_base)
 
     if target_paths:
         for entry in target_paths:

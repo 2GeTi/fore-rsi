@@ -36,6 +36,7 @@ __all__ = [
     "ensure_terminal_pane",
     "json_wire_byte_len",
     "list_terminal_panes",
+    "remove_terminal_pane",
     "report_terminal_metadata",
     "run_terminal",
     "subscribe_terminal_events",
@@ -444,6 +445,33 @@ async def report_terminal_metadata(
     for key, value in tokens.items():
         arguments.extend(["--token", f"{key}={value}"])
     await run_terminal(arguments, session, capture_output=True)
+
+
+async def remove_terminal_pane(
+    session: str,
+    *,
+    key: str,
+    terminal_id: str,
+) -> None:
+    """Remove managed pane `key` (`terminal_id`) from `session` via Unix RPC or CLI fallback.
+
+    Called by `AgentRuntime`, `workflow_runtimes.sidebar_panes`, `InnerSessionPaneRegistry`, and
+    `RemoteSessionMirror` when evicting failed, over-quota placeholder, or unmounted panes.
+    """
+    if not key or not terminal_id:
+        return
+    rpc_removed = await call_terminal_rpc(
+        session,
+        "pane.remove",
+        {"key": key, "terminal_id": terminal_id},
+    )
+    if rpc_removed is not None:
+        return
+    await run_terminal(
+        ["pane", "remove", "--key", key, "--terminal-id", terminal_id],
+        session,
+        capture_output=True,
+    )
 
 
 def terminal_command(arguments: list[str], session: str | None = None) -> list[str]:

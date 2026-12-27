@@ -17,8 +17,8 @@ from pathlib import Path
 from forersi.utils.process import BACKGROUND_PROCESS_FLAGS
 from forersi.workflow_runtimes.base_workflow import BaseWorkflow
 from forersi.workflow_runtimes.hygiene import EXCLUDED_WALK_DIRECTORIES
-from forersi.workflow_runtimes.knowledge import resolve_knowledge_base_specs
-from forersi.workflow_runtimes.knowledge_base import KNOWLEDGE_BASE_DIR_NAME
+from forersi.workflow_runtimes.knowledge import resolve_knowledge_specs
+from forersi.workflow_runtimes.knowledge_store import KNOWLEDGE_DIR_NAME
 from forersi.workflow_runtimes.loader import (
     collect_workflow_files,
     discover_builtin_workflows,
@@ -159,7 +159,7 @@ def collect_inherited_overlay_entries(
     *,
     workflow_class: type[BaseWorkflow] | None = None,
 ) -> list[tuple[str, bytes]]:
-    """Collect `(relative_path, raw_bytes)` from inherited MRO `.py`/`.j2`/`knowledge_base/` and sidecar layers."""
+    """Collect `(relative_path, raw_bytes)` from inherited MRO `.py`/`.j2`/`knowledge/` and sidecar layers."""
     candidate_root = candidate_directory.expanduser().resolve()
     base_root = base_directory.expanduser().resolve() if base_directory is not None else None
     excluded = {candidate_root, *([base_root] if base_root is not None else [])}
@@ -183,7 +183,7 @@ def collect_inherited_overlay_entries(
                 rel = f"{prefix}{file_path.relative_to(directory).as_posix()}"
                 entries.append((rel, file_path.read_bytes()))
 
-    kb_prefix = f"{KNOWLEDGE_BASE_DIR_NAME}/"
+    kb_prefix = f"{KNOWLEDGE_DIR_NAME}/"
     scanned_dirs: set[tuple[str, Path]] = set()
     for raw_dir in getattr(loaded_class, "prompts_dirs", ()):
         resolved_prompt_dir = Path(raw_dir).resolve()
@@ -191,13 +191,13 @@ def collect_inherited_overlay_entries(
             scanned_dirs.add(("prompts/", resolved_prompt_dir))
             scan_tree(resolved_prompt_dir, "prompts/")
     inherited_kb_dirs: list[Path] = [
-        Path(raw_dir).resolve() for raw_dir in getattr(loaded_class, "knowledge_base_dirs", ())
+        Path(raw_dir).resolve() for raw_dir in getattr(loaded_class, "knowledge_dirs", ())
     ]
-    if declared_kbs := getattr(loaded_class, "knowledge_bases", ()):
+    if declared_kbs := getattr(loaded_class, "knowledge", ()):
         with suppress(OSError, ValueError):
             inherited_kb_dirs.extend(
                 kb.source_directory.resolve()
-                for kb in resolve_knowledge_base_specs(
+                for kb in resolve_knowledge_specs(
                     declared_kbs,
                     working_directory=candidate_root,
                 )
@@ -211,6 +211,7 @@ def collect_inherited_overlay_entries(
         for sidecar_name, subdir in (
             ("sidecar-checker", "checker"),
             ("sidecar-watchdog", "auditor"),
+            ("sidecar-knowledge-live", "knowledge"),
         ):
             decl = builtins.get(sidecar_name)
             role_dir = decl.package_dir.resolve() / "prompts" / subdir if decl else None

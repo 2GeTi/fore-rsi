@@ -102,7 +102,10 @@
         <text x="202" y="396" text-anchor="end" class="mono" font-size="10.2" fill="#64748b">slot-1</text><text x="14" y="420" class="mono" font-size="10.8" font-weight="600" fill="#64748b">▾ watchdogs</text>
         <text x="23" y="439" class="mono" font-size="11.5" fill="#16a34a">●</text>
         <text x="37" y="439" class="mono" font-size="11.5" fill="#0f172a">watchdog-1</text>
-        <text x="202" y="439" text-anchor="end" class="mono" font-size="10.2" fill="#64748b">2 rev</text>
+        <text x="202" y="439" text-anchor="end" class="mono" font-size="10.2" fill="#64748b">2 rev</text><text x="14" y="463" class="mono" font-size="10.8" font-weight="600" fill="#64748b">▾ knowledge</text>
+        <text x="23" y="482" class="mono" font-size="11.5" fill="#16a34a">●</text>
+        <text x="37" y="482" class="mono" font-size="11.5" fill="#0f172a">knowledge-1</text>
+        <text x="202" y="482" text-anchor="end" class="mono" font-size="10.2" fill="#64748b">3 art</text>
     <line x1="0" y1="664" x2="216" y2="664" stroke="#e2e8f0"/>
     <text x="14" y="682" class="mono" font-size="11.2" font-weight="600" fill="#15803d">● 运行中 · 02:15:40</text>
     <rect x="10" y="691" width="94" height="22" rx="4" fill="#ffffff" stroke="#cbd5e1"/>
@@ -175,7 +178,10 @@
         <text x="202" y="396" text-anchor="end" class="mono" font-size="10.2" fill="#64748b">slot-1</text><text x="14" y="420" class="mono" font-size="10.8" font-weight="600" fill="#64748b">▾ watchdogs</text>
         <text x="23" y="439" class="mono" font-size="11.5" fill="#16a34a">●</text>
         <text x="37" y="439" class="mono" font-size="11.5" fill="#0f172a">watchdog-1</text>
-        <text x="202" y="439" text-anchor="end" class="mono" font-size="10.2" fill="#64748b">2 rev</text>
+        <text x="202" y="439" text-anchor="end" class="mono" font-size="10.2" fill="#64748b">2 rev</text><text x="14" y="463" class="mono" font-size="10.8" font-weight="600" fill="#64748b">▾ knowledge</text>
+        <text x="23" y="482" class="mono" font-size="11.5" fill="#16a34a">●</text>
+        <text x="37" y="482" class="mono" font-size="11.5" fill="#0f172a">knowledge-1</text>
+        <text x="202" y="482" text-anchor="end" class="mono" font-size="10.2" fill="#64748b">3 art</text>
     <line x1="0" y1="664" x2="216" y2="664" stroke="#e2e8f0"/>
     <text x="14" y="682" class="mono" font-size="11.2" font-weight="600" fill="#15803d">● 运行中 · 02:15:40</text>
     <rect x="10" y="691" width="94" height="22" rx="4" fill="#ffffff" stroke="#cbd5e1"/>
@@ -287,7 +293,7 @@
     </g>
 
       <line x1="216" y1="460" x2="1240" y2="460" stroke="#e2e8f0"/>
-      <rect x="216" y="460" width="1024" height="32" fill="#f8fafc"/><line x1="216" y1="492" x2="1240" y2="492" stroke="#e2e8f0"/><text x="236" y="480.5" class="sans" font-size="12.2" font-weight="600" fill="#2563eb">概览</text><rect x="234" y="489.5" width="36" height="2.5" fill="#2563eb"/><text x="296" y="480.5" class="sans" font-size="12.2" font-weight="600" fill="#64748b">成本与用量</text><text x="394" y="480.5" class="sans" font-size="12.2" font-weight="600" fill="#64748b">消息空间</text><text x="480" y="480.5" class="sans" font-size="12.2" font-weight="600" fill="#64748b">任务知识库 (3)</text>
+      <rect x="216" y="460" width="1024" height="32" fill="#f8fafc"/><line x1="216" y1="492" x2="1240" y2="492" stroke="#e2e8f0"/><text x="236" y="480.5" class="sans" font-size="12.2" font-weight="600" fill="#2563eb">概览</text><rect x="234" y="489.5" width="36" height="2.5" fill="#2563eb"/><text x="296" y="480.5" class="sans" font-size="12.2" font-weight="600" fill="#64748b">成本与用量</text><text x="394" y="480.5" class="sans" font-size="12.2" font-weight="600" fill="#64748b">消息空间</text><text x="480" y="480.5" class="sans" font-size="12.2" font-weight="600" fill="#64748b">知识 (3)</text>
       <text x="238" y="516" class="sans" font-size="12.2" fill="#475569">优化目标：提升 SGLang 上 BF16 Qwen/Qwen3.5-35B-A3B 在并发 1 与 16 下的输出吞吐量（tok/s）与 P95 流式交互速度。</text>
       <text x="238" y="546" class="sans" font-size="11.5" font-weight="600" fill="#64748b">节点</text><text x="452" y="546" class="sans" font-size="11.5" font-weight="600" fill="#64748b">状态</text><text x="542" y="546" class="sans" font-size="11.5" font-weight="600" fill="#64748b">c16 输出吞吐 ↑</text><text x="706" y="546" class="sans" font-size="11.5" font-weight="600" fill="#64748b">c16 P95 交互速度 ↑</text><text x="888" y="546" class="sans" font-size="11.5" font-weight="600" fill="#64748b">c1 输出吞吐 ↑</text><text x="1048" y="546" class="sans" font-size="11.5" font-weight="600" fill="#64748b">GSM8K</text>
       <line x1="236" y1="554" x2="1216" y2="554" stroke="#e2e8f0"/>
@@ -368,7 +374,10 @@
         <text x="202" y="396" text-anchor="end" class="mono" font-size="10.2" fill="#64748b">slot-1</text><text x="14" y="420" class="mono" font-size="10.8" font-weight="600" fill="#64748b">▾ watchdogs</text>
         <text x="23" y="439" class="mono" font-size="11.5" fill="#16a34a">●</text>
         <text x="37" y="439" class="mono" font-size="11.5" fill="#0f172a">watchdog-1</text>
-        <text x="202" y="439" text-anchor="end" class="mono" font-size="10.2" fill="#64748b">2 rev</text>
+        <text x="202" y="439" text-anchor="end" class="mono" font-size="10.2" fill="#64748b">2 rev</text><text x="14" y="463" class="mono" font-size="10.8" font-weight="600" fill="#64748b">▾ knowledge</text>
+        <text x="23" y="482" class="mono" font-size="11.5" fill="#16a34a">●</text>
+        <text x="37" y="482" class="mono" font-size="11.5" fill="#0f172a">knowledge-1</text>
+        <text x="202" y="482" text-anchor="end" class="mono" font-size="10.2" fill="#64748b">3 art</text>
     <line x1="0" y1="664" x2="216" y2="664" stroke="#e2e8f0"/>
     <text x="14" y="682" class="mono" font-size="11.2" font-weight="600" fill="#15803d">● 运行中 · 02:15:40</text>
     <rect x="10" y="691" width="94" height="22" rx="4" fill="#ffffff" stroke="#cbd5e1"/>
@@ -425,7 +434,7 @@
         <rect width="294" height="62" rx="6" fill="none" stroke="#2563eb" stroke-width="1.7" stroke-dasharray="68 644" class="comet"/>
         <text x="12" y="22" class="mono" font-size="12" font-weight="600" fill="#0f172a">● watchdog-1</text>
         <text x="282" y="22" text-anchor="end" class="mono" font-size="10.5" fill="#2563eb">gpt-5.4 · high</text>
-        <text x="12" y="44" class="sans" font-size="11.5" fill="#475569">跨分支巡检并整理会话知识库（2 份报告）</text>
+        <text x="12" y="44" class="sans" font-size="11.5" fill="#475569">异常脉冲巡检与进度把关（2 份报告）</text>
       </g>
 
       <g transform="translate(238,270)" filter="url(#cardShadow)">
@@ -479,8 +488,8 @@
       </g>
 
       <line x1="216" y1="460" x2="1240" y2="460" stroke="#e2e8f0"/>
-      <rect x="216" y="460" width="1024" height="32" fill="#f8fafc"/><line x1="216" y1="492" x2="1240" y2="492" stroke="#e2e8f0"/><text x="236" y="480.5" class="sans" font-size="12.2" font-weight="600" fill="#64748b">概览</text><text x="296" y="480.5" class="sans" font-size="12.2" font-weight="600" fill="#64748b">成本与用量</text><text x="394" y="480.5" class="sans" font-size="12.2" font-weight="600" fill="#64748b">消息空间</text><text x="480" y="480.5" class="sans" font-size="12.2" font-weight="600" fill="#2563eb">任务知识库 (3)</text><rect x="478" y="489.5" width="103" height="2.5" fill="#2563eb"/>
-      <text x="238" y="516" class="sans" font-size="12.2" font-weight="600" fill="#475569">会话持续积累的领域经验（knowledge_base/）</text>
+      <rect x="216" y="460" width="1024" height="32" fill="#f8fafc"/><line x1="216" y1="492" x2="1240" y2="492" stroke="#e2e8f0"/><text x="236" y="480.5" class="sans" font-size="12.2" font-weight="600" fill="#64748b">概览</text><text x="296" y="480.5" class="sans" font-size="12.2" font-weight="600" fill="#64748b">成本与用量</text><text x="394" y="480.5" class="sans" font-size="12.2" font-weight="600" fill="#64748b">消息空间</text><text x="480" y="480.5" class="sans" font-size="12.2" font-weight="600" fill="#2563eb">知识 (3)</text><rect x="478" y="489.5" width="58" height="2.5" fill="#2563eb"/>
+      <text x="238" y="516" class="sans" font-size="12.2" font-weight="600" fill="#475569">本场经核验提炼的九小节领域与机制知识（knowledge/）</text>
 
       <rect x="238" y="538" width="980" height="46" rx="5" fill="#f8fafc" stroke="#e2e8f0"/>
       <text x="250" y="556" class="mono" font-size="11.2" font-weight="600" fill="#2563eb">speculative/variable-width-supergraph.md</text>

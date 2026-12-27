@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 #
-# Maps changed file paths to single-owner ForeRSI module labels via actions/labeler@v5.
+# Maps changed file paths to single-owner ForeRSI module labels via actions/labeler@v6.
 
 workflows:
   - changed-files:

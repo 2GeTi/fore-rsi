@@ -30,7 +30,7 @@ __all__ = [
 
 SUPERVISORS_WORKGROUP_NAME = "supervisors"
 MIN_OUTER_WAKE_EVENTS = 3
-DEFAULT_OUTER_WAKE_EVENTS = 4
+DEFAULT_OUTER_WAKE_EVENTS = 6
 
 
 class FirstLapHypothesis(BaseModel):
@@ -60,6 +60,8 @@ class RsiCheckpoint(LeadCheckerCheckpoint):
 
     supervisor_name: str | None = None
     supervisor_review_number: int = 0
+    current_stage: str | None = None
+    blind_check_candidate_id: str | None = None
     cold_start_baseline: bool = False
     active_inner_session: str | None = None
     managed_inner_sessions: list[str] = Field(default_factory=list)
@@ -70,6 +72,16 @@ class RsiCheckpoint(LeadCheckerCheckpoint):
     wake_after_inner_events: int = DEFAULT_OUTER_WAKE_EVENTS
     first_lap_hypothesis: FirstLapHypothesis | None = None
     upstream_host_gaps: list[dict[str, str]] = Field(default_factory=list)
+    exploration_policy_revision: int = 0
+    knowledge_curation_interval_override: int | None = None
+    watchdog_reflection_interval_override: int | None = None
+    pending_inner_knowledge_flush: bool = False
+    pending_inner_scout_focuses: list[str] = Field(default_factory=list)
+    staged_inner_workflow: str | None = None
+    staged_inner_roles: dict[str, list[dict[str, object]]] = Field(default_factory=dict)
+    staged_inner_task_file: str | None = None
+    auto_launch_inner_session: bool | None = None
+    last_reviewed_graduation_bytes: int = 0
 
     @field_validator("wake_after_inner_events", mode="after")
     @classmethod

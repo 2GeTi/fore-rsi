@@ -119,7 +119,7 @@ def render_empty_brand_state(
         `width >= 61` and `height >= 9` --> 59x7 half-block icon + `ForeRSI` lockup + subtitle
         `width >= 18` and `height >= 9` --> 13x7 half-block icon + styled `ForeRSI` + subtitle
         `width >= 18` and `height >= 5` --> 7x3 half-block mark + inline `ForeRSI` + subtitle
-        smaller viewports               --> single-line `◆ ForeRSI · <message>` fallback
+        smaller viewports               --> single-line `◆ ForeRSI  <message>` fallback
     """
     palette = LIGHT_LOGO_PALETTE if light_theme else DARK_LOGO_PALETTE
     canvas_width = max(1, width)
@@ -158,13 +158,13 @@ def render_empty_brand_state(
         return out
 
     inline = Text(no_wrap=True, overflow="ellipsis")
-    inline_cells = 10 + (3 + cell_len(message) if message else 0)
+    inline_cells = 10 + (2 + cell_len(message) if message else 0)
     if canvas_width > inline_cells:
         inline.append(" " * ((canvas_width - inline_cells) // 2))
     inline.append("◆ ", Style(color=palette["S"], bold=True))
     append_wordmark(inline, palette=palette)
     if message:
-        inline.append(f" · {message}", style="dim")
+        inline.append(f"  {message}", style="dim")
     return inline
 
 

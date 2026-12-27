@@ -27,7 +27,7 @@ from forersi.reporting import (
     resolve_parent_metric_anchors,
 )
 from forersi.workflow_runtimes.experiment_report import ExperimentMetricResult
-from forersi.workflow_runtimes.exploration_pool import ExplorationItem
+from forersi.workflow_runtimes.exploration_pool import ExplorationItem, format_minute_duration
 
 from .canvas_view import (
     ARROWHEAD,
@@ -53,15 +53,16 @@ from .dag_layout import (
     MAX_CARD_METRIC_ROWS,
     MAX_ELASTIC_BOX_WIDTH,
     ROW_GAP,
-    STATUS_GLYPHS,
     WATCHDOG_BOX_WIDTH,
     WATCHDOG_CARD_HEIGHT,
     WATCHDOG_GUTTER_WIDTH,
     CardMetricRow,
     GraphNode,
+    ProvisionalNode,
     RenderedCard,
     abbreviate_metric_name,
     bake_node_card,
+    cell_width,
     compact_condition_label,
     format_card_delta,
     format_card_metric,
@@ -74,6 +75,7 @@ from .dag_layout import (
     merge_branch_rows,
     nodes_equal,
     select_card_measurements,
+    wire_selection_id,
     wrap_card_title,
 )
 from .i18n import (
@@ -83,27 +85,34 @@ from .i18n import (
     COLOR_ROSE,
     COLOR_SKY,
     DisplayStatus,
+    LiveItemSubphase,
     compact_node_owner_badge,
+    compact_provisional_owner_badge,
     gain_tier,
     gain_tier_styles,
     measurement_parent_gains,
-    resolve_node_display_color,
 )
 from .node_timing import (
     NodePhaseTimings,
     format_card_phase_breakdown_row,
     format_card_total_status_parts,
+    provisional_timing_signature,
     reserved_card_status_template,
 )
+from .sidecar_graph_layout import (
+    ARROWHEAD_DOWN,
+    ARROWHEAD_LEFT,
+    render_sidecar_exploration_graph,
+)
+from .sidecar_graphs import (
+    CheckerVerdictNode,
+    SidecarViewProjection,
+    extract_watchdog_review_number,
+)
+from .team_snapshot import NodeVisualState, resolve_provisional_visual
 
 __all__ = [
-    "STATUS_GLYPHS",
     "ExplorationGraph",
-    "GraphNode",
-    "abbreviate_metric_name",
-    "compact_condition_label",
-    "layout",
-    "nodes_equal",
 ]
 
 SKIP_RAIL_GLYPH = "┄"
@@ -153,18 +162,52 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
         self.cell_bit_lineages: dict[tuple[int, int, int], set[tuple[str, str]]] = defaultdict(set)
         self.node_wire_rows: dict[str, set[int]] = defaultdict(set)
         self.edge_arrows: set[tuple[int, int]] = set()
+        self.edge_arrows_left: set[tuple[int, int]] = set()
+        self.edge_arrows_down: set[tuple[int, int]] = set()
         self.node_boxes: dict[tuple[int, int], tuple[int, Text]] = {}
         self.initial_viewport_centered = False
+        self._last_sidecar_projection: SidecarViewProjection | None = None
+        self._last_sidecar_width: int = -1
+        self._last_prov_width_cap: int | None = None
         self._body_rows_cache: dict[tuple[object, ...], tuple[Text, ...]] = {}
         self._baked_card_cache: dict[tuple[object, ...], BakedCometBox] = {}
+
+    def on_resize(self, event: events.Resize) -> None:
+        """Reflow responsive sidecar graphs or narrow provisional cards when viewport width changes."""
+        if (
+            self._last_sidecar_projection is not None
+            and event.size.width > 0
+            and abs(event.size.width - self._last_sidecar_width) >= 6
+        ):
+            self.show_items(
+                [],
+                self.selected,
+                (),
+                sidecar_projection=self._last_sidecar_projection,
+            )
+            return
+        if (
+            self.display
+            and self.app.initial_redraw_done
+            and self.app.active_graph_mode == "exploration"
+            and self.app.provisional_nodes
+            and self.provisional_viewport_width_cap() != self._last_prov_width_cap
+        ):
+            self.app.render_active_upper_graph(
+                selection=self.selected,
+                allow_auto_fallback=False,
+            )
 
     def show_items(
         self,
         items: list[ExplorationItem],
         selected: GraphNode | None = None,
         watchdog_reports: Sequence[Path] = (),
+        provisional_nodes: Sequence[ProvisionalNode] = (),
+        *,
+        sidecar_projection: SidecarViewProjection | None = None,
     ) -> None:
-        """Compute parent-aligned DAG geometry, rasterize orthogonal arrows, and render cards.
+        """Compute parent-aligned DAG or sidecar graph geometry, rasterize arrows, and render cards.
 
         Rendering & animation pipeline:
             `layout(items)` (shared `(parent, depth)` skip trunks + barycenter ordering)
@@ -175,6 +218,33 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
                 --> `sync_animation_timer()` --> rebuild `canvas_rows` --> `flush_canvas`
         """
         old_size = (self.canvas_width, self.canvas_height)
+        self._last_sidecar_projection = sidecar_projection
+        self._last_sidecar_width = self.scrollable_content_region.width or self.size.width
+        if sidecar_projection is not None:
+            self.selected = selected
+            self.edge_bits = {}
+            self.junction_cells = set()
+            self.bridge_cells = {}
+            self.cell_lineages = defaultdict(set)
+            self.cell_bit_lineages = defaultdict(set)
+            self.node_wire_rows = defaultdict(set)
+            self.edge_arrows = set()
+            self.edge_arrows_left = set()
+            self.edge_arrows_down = set()
+            self.node_boxes = {}
+            self.cards = []
+            self.active_nodes = []
+            self.node_regions = {}
+            self.canvas_width, self.canvas_height = render_sidecar_exploration_graph(
+                self,
+                sidecar_projection,
+                selected=selected,
+            )
+            self.canvas_rows = [self.build_canvas_row(y) for y in range(self.canvas_height)]
+            self.sync_animation_timer()
+            self.flush_canvas(layout_changed=(self.canvas_width, self.canvas_height) != old_size)
+            return
+
         scale = self.zoom_percent / 100
         is_mini = self.zoom_percent <= 50
         is_compact = self.zoom_percent < 100
@@ -195,9 +265,10 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
             self._body_rows_cache.clear()
         if len(self._baked_card_cache) > 2048:
             self._baked_card_cache.clear()
-        statuses: dict[str, DisplayStatus] = {
-            key: self.app.display_status(item) for key, item in by_id.items()
+        visuals: dict[str, NodeVisualState] = {
+            key: self.app.node_visual(item) for key, item in by_id.items()
         }
+        statuses: dict[str, DisplayStatus] = {key: vis.status for key, vis in visuals.items()}
         self.selected = selected
         selected_id = selected.exploration_id if isinstance(selected, ExplorationItem) else None
         selected_report = selected if isinstance(selected, Path) else None
@@ -233,31 +304,18 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
                 NodePhaseTimings,
             ],
         ] = {}
-        node_subphases: dict[str, str | None] = {}
+        node_subphases: dict[str, LiveItemSubphase | None] = {}
         for key in topo_depths:
             item = by_id.get(key)
-            status = statuses.get(key)
-            subphase = self.app.live_exploring_subphase(item) if status == "exploring" else None
+            vis = visuals.get(key)
+            status = vis.status if vis is not None else None
+            subphase = vis.subphase if vis is not None else None
             node_subphases[key] = subphase
             phase_status = None if (item is not None and item.branch_stop_reason) else status
-            if status is not None:
-                if subphase == "blind_check":
-                    color = COLOR_SKY
-                    glyph = STATUS_GLYPHS.get("experimenting", "●")
-                elif subphase == "waiting":
-                    color = COLOR_AMBER
-                    glyph = STATUS_GLYPHS.get("queued_for_experiment", "◦")
-                else:
-                    color = resolve_node_display_color(
-                        item,
-                        status,
-                        baselines=self.app.baselines,
-                        items_by_id=by_id,
-                    )
-                    glyph = STATUS_GLYPHS.get(status, "◦")
-                raw_label = self._compact_card_status_label(
-                    self.app.exploration_status_label(status, item)
-                )
+            if vis is not None:
+                color = vis.color
+                glyph = vis.glyph
+                raw_label = self._compact_card_status_label(vis.label)
             else:
                 color = "default"
                 glyph = "◦"
@@ -412,6 +470,8 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
         self.cell_bit_lineages = defaultdict(set)
         self.node_wire_rows = defaultdict(set)
         self.edge_arrows = set()
+        self.edge_arrows_left = set()
+        self.edge_arrows_down = set()
         self.node_boxes = {}
         self.cards = []
         self.active_nodes = []
@@ -513,13 +573,8 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
                 timings,
             ) = node_headers[key]
             is_selected = key == selected_id
-            working = (
-                live
-                and item is not None
-                and not item.branch_stop_reason
-                and status in ACTIVE_STATUSES
-                and node_subphases.get(key) != "waiting"
-            )
+            vis_now = visuals.get(key)
+            working = vis_now.working if vis_now is not None else False
             muted = status in ("retired", "rejected")
             lineage_tag, lineage_style = self.lineage_badge(
                 key,
@@ -538,11 +593,15 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
                     key, item, status=status, status_label=raw_label, glyph=glyph
                 )
             elif item is not None:
-                left_rail_budget = len(header_left) + 5
-                owner_tag = compact_node_owner_badge(
-                    self.app,
-                    item,
-                    max_cells=max(10, card_width - left_rail_budget - 4),
+                rail_budget = card_width - cell_width(header_left) - 9
+                owner_tag = (
+                    compact_node_owner_badge(
+                        self.app,
+                        item,
+                        max_cells=rail_budget,
+                    )
+                    if rail_budget >= 5
+                    else ""
                 )
                 if owner_tag:
                     header_right = owner_tag
@@ -589,6 +648,27 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
             (y + heights[key] for key, (_, y) in positions.items()),
             default=0,
         )
+        if provisional_nodes:
+            prov_width, prov_bottom = self._render_provisional_cards(
+                provisional_nodes,
+                selected=selected,
+                positions=positions,
+                heights=heights,
+                depths=depths,
+                column_widths=column_widths,
+                statuses=statuses,
+                by_id=by_id,
+                min_box_width=min_box_width,
+                max_box_width=max_box_width,
+                row_gap=row_gap,
+                scale=scale,
+                is_mini=is_mini,
+                is_compact=is_compact,
+                live=live,
+                now_epoch=now_epoch,
+            )
+            dag_width = max(dag_width, prov_width)
+            dag_bottom = max(dag_bottom, prov_bottom)
 
         watchdog_width = 0
         total_height = dag_bottom + (CANVAS_PAD_Y if dag_bottom else 0)
@@ -640,7 +720,7 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
             row_idx, col_idx = divmod(index, wd_cols)
             x = wd_x0 + col_idx * wd_step
             row_y = chain_y + row_idx * wd_row_step
-            number = index + 1
+            number = extract_watchdog_review_number(report_path, fallback=index + 1)
             card = RenderedCard(
                 node=report_path,
                 x=x,
@@ -710,12 +790,235 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
         total_height = chain_y + (num_rows - 1) * wd_row_step + watchdog_height + CANVAS_PAD_Y
         return watchdog_width, total_height
 
+    def provisional_viewport_width_cap(self) -> int | None:
+        """Return the narrow-viewport provisional card width cap, or `None` on wide screens."""
+        raw_view_w = self.scrollable_content_region.width or self.size.width
+        if raw_view_w <= 0 and self.app.size.width > 0:
+            raw_view_w = max(24, self.app.size.width - 5)
+        if raw_view_w <= 0:
+            return None
+        cap = max(24, raw_view_w - 2 * CANVAS_PAD_X)
+        return cap if cap < self.max_box_width else None
+
+    def _render_provisional_cards(
+        self,
+        provisional_nodes: Sequence[ProvisionalNode],
+        *,
+        selected: GraphNode | None,
+        positions: Mapping[object, tuple[int, int]],
+        heights: Mapping[object, int],
+        depths: Mapping[object, int],
+        column_widths: Mapping[int, int],
+        statuses: Mapping[str, DisplayStatus],
+        by_id: Mapping[str, ExplorationItem],
+        min_box_width: int,
+        max_box_width: int,
+        row_gap: int,
+        scale: float,
+        is_mini: bool,
+        is_compact: bool,
+        live: bool,
+        now_epoch: float,
+    ) -> tuple[int, int]:
+        """Place wire-free 3-row provisional cards beside the active frontier and return `(width, bottom)`."""
+        prov_height = 3
+        viewport_cap = self.provisional_viewport_width_cap()
+        self._last_prov_width_cap = viewport_cap
+        prov_max_width = (
+            min(max_box_width, viewport_cap) if viewport_cap is not None else max_box_width
+        )
+        prov_min_width = min(min_box_width, prov_max_width)
+        compact_card = prov_max_width < 38
+        header_left = (
+            "New"
+            if ((is_mini or prov_max_width < 34) and self.app.language != "zh")
+            else self.app.tr("New node")
+        )
+        left_cells = Text(header_left, no_wrap=True).cell_len
+        completed = self.app.is_completed_session
+
+        prov_specs: list[
+            tuple[
+                ProvisionalNode,
+                bool,
+                str,
+                str,
+                str,
+                str,
+                str,
+                tuple[bool, int],
+            ]
+        ] = []
+        prov_col_width = prov_min_width
+        for pnode in provisional_nodes:
+            vis = resolve_provisional_visual(
+                pnode,
+                live=live,
+                completed=completed,
+                language=self.app.language,
+                mini=is_mini,
+                compact_card=compact_card,
+            )
+            working = vis.working
+            color = vis.color
+            glyph = vis.glyph
+            status_label = vis.card_label
+            elapsed_s, has_elapsed = self.app.resolve_provisional_timing(
+                pnode,
+                now_epoch=now_epoch,
+            )
+            dur_label = format_minute_duration(elapsed_s) if has_elapsed else ""
+            timing_sig = provisional_timing_signature(elapsed_s, has_elapsed=has_elapsed)
+            sub_tag = ""
+            if working and pnode.active_subagents > 0 and not is_mini:
+                sub_tag = (
+                    self.app.tr("sub {active}/{limit}").format(
+                        active=pnode.active_subagents,
+                        limit=pnode.max_subagents,
+                    )
+                    if pnode.max_subagents is not None and pnode.max_subagents > 0
+                    else self.app.tr("sub {active}").format(active=pnode.active_subagents)
+                )
+            if not is_mini and prov_min_width < prov_max_width:
+                owner_preview = compact_provisional_owner_badge(
+                    pnode.agent,
+                    pnode.model,
+                    max_cells=max(6, prov_max_width - left_cells - 9),
+                )
+                reserved_dur = (
+                    (dur_label if cell_width(dur_label) > 6 else "9h 59m") if working else dur_label
+                )
+                reserved_status = (
+                    f"{status_label}  {reserved_dur}" if reserved_dur else status_label
+                )
+                natural_w = measure_card_natural_width(
+                    id_prefix="",
+                    title="",
+                    status_glyph=glyph,
+                    status_label=reserved_status,
+                    lineage_tag=sub_tag,
+                    owner_tag=owner_preview,
+                    body_rows=(),
+                    min_width=prov_min_width,
+                    max_width=prov_max_width,
+                    header_left=header_left,
+                )
+                prov_col_width = max(prov_col_width, natural_w)
+            prov_specs.append(
+                (pnode, working, color, glyph, status_label, dur_label, sub_tag, timing_sig)
+            )
+
+        if positions:
+            provisional_gap = 4 if is_mini else (5 if is_compact else max(6, round(7 * scale)))
+            active_keys = [
+                k
+                for k in positions
+                if isinstance(k, str)
+                and (
+                    statuses.get(k) in ACTIVE_STATUSES or statuses.get(k) == "queued_for_experiment"
+                )
+                and not (by_id.get(k) is not None and by_id[k].branch_stop_reason)
+            ]
+            if active_keys:
+                deepest_active = max(depths[k] for k in active_keys)
+                anchor_keys = [k for k in active_keys if depths[k] == deepest_active]
+            else:
+                mature_keys = [
+                    k for k in positions if isinstance(k, str) and statuses.get(k) == "mature"
+                ]
+                if mature_keys:
+                    deepest_mature = max(depths[k] for k in mature_keys)
+                    anchor_keys = [k for k in mature_keys if depths[k] == deepest_mature]
+                else:
+                    anchor_keys = [k for k in positions if isinstance(k, str)]
+            anchor_mids = [node_midpoint(positions[k][1], heights[k]) for k in anchor_keys] or [
+                CANVAS_PAD_Y
+            ]
+            total_prov_h = len(prov_specs) * prov_height + max(0, len(prov_specs) - 1) * row_gap
+            anchor_mid_y = round(sum(anchor_mids) / len(anchor_mids))
+            start_y = max(CANVAS_PAD_Y, anchor_mid_y - total_prov_h // 2)
+            band_top = start_y - row_gap
+            band_bottom = start_y + total_prov_h + row_gap
+            anchor_right_edge = max(
+                (positions[k][0] + column_widths[depths[k]] for k in anchor_keys),
+                default=CANVAS_PAD_X,
+            )
+            band_right_edge = anchor_right_edge
+            for key, (kx, ky) in positions.items():
+                kh = heights[key]
+                if ky < band_bottom and (ky + kh) > band_top:
+                    band_right_edge = max(band_right_edge, kx + column_widths[depths[key]])
+            for (ex, ey), mask in self.edge_bits.items():
+                if mask and band_top <= ey < band_bottom:
+                    band_right_edge = max(band_right_edge, ex + 1)
+            for ax, ay in self.edge_arrows:
+                if band_top <= ay < band_bottom:
+                    band_right_edge = max(band_right_edge, ax + 1)
+            for bx, by in self.bridge_cells:
+                if band_top <= by < band_bottom:
+                    band_right_edge = max(band_right_edge, bx + 1)
+            prov_x = band_right_edge + provisional_gap
+        else:
+            prov_x = CANVAS_PAD_X
+            start_y = CANVAS_PAD_Y
+
+        right_budget = max(6, prov_col_width - left_cells - 9)
+        cursor_y = start_y
+        for (
+            pnode,
+            working,
+            color,
+            glyph,
+            status_label,
+            dur_label,
+            sub_tag,
+            timing_sig,
+        ) in prov_specs:
+            owner_badge = compact_provisional_owner_badge(
+                pnode.agent,
+                pnode.model,
+                max_cells=right_budget,
+            )
+            card = RenderedCard(
+                node=pnode,
+                x=prov_x,
+                y=cursor_y,
+                height=prov_height,
+                selected=nodes_equal(pnode, selected),
+                color=color,
+                muted=False,
+                id_prefix="",
+                title="",
+                status_label=status_label,
+                status_glyph=glyph,
+                lineage_tag=sub_tag,
+                lineage_style="dim",
+                body_rows=(),
+                working=working,
+                width=prov_col_width,
+                mini=False,
+                header_left=header_left,
+                header_right=owner_badge,
+                header_right_style="dim",
+                title_lines=(),
+                raw_status_label=status_label,
+                status_total_label=dur_label,
+                timing_display_sig=timing_sig,
+            )
+            self.node_regions[Region(prov_x, cursor_y, prov_col_width, prov_height)] = pnode
+            self.cards.append(card)
+            if working:
+                self.active_nodes.append(card)
+            self.paint_card(card)
+            cursor_y += prov_height + row_gap
+
+        prov_bottom = cursor_y - row_gap if prov_specs else 0
+        return (prov_x + prov_col_width + CANVAS_PAD_X, prov_bottom)
+
     def update_selection(self, selected: GraphNode | None) -> None:
         """Update deselected/selected card borders and connected lineage wires without re-layout."""
-        old_id = (
-            self.selected.exploration_id if isinstance(self.selected, ExplorationItem) else None
-        )
-        new_id = selected.exploration_id if isinstance(selected, ExplorationItem) else None
+        old_id = wire_selection_id(self.selected)
+        new_id = wire_selection_id(selected)
         self.selected = selected
         dirty_rows: set[int] = set()
         if old_id != new_id:
@@ -746,6 +1049,31 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
         dirty_min: int | None = None
         dirty_max = -1
         for card in self.cards:
+            if isinstance(card.node, ProvisionalNode):
+                if not card.working:
+                    continue
+                elapsed_s, has_elapsed = self.app.resolve_provisional_timing(
+                    card.node,
+                    now_epoch=resolved_now,
+                )
+                prov_sig = provisional_timing_signature(elapsed_s, has_elapsed=has_elapsed)
+                if prov_sig == card.timing_display_sig:
+                    continue
+                card.timing_display_sig = prov_sig
+                next_dur = format_minute_duration(elapsed_s) if has_elapsed else ""
+                if next_dur == card.status_total_label:
+                    continue
+                card.status_total_label = next_dur
+                card.baked = None
+                self.paint_card(card)
+                self.invalidate_canvas_rows(card.y, card.y + card.height)
+                if card.y + card.height > doc_top and card.y < doc_bottom:
+                    r0 = max(doc_top, card.y)
+                    r1 = min(doc_bottom, card.y + card.height)
+                    if dirty_min is None or r0 < dirty_min:
+                        dirty_min = r0
+                    dirty_max = max(dirty_max, r1)
+                continue
             if card.active_phase is None or card.mini or not isinstance(card.node, ExplorationItem):
                 continue
             timings = self.app.resolve_item_phase_timings(
@@ -948,6 +1276,16 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
                 ARROWHEAD,
                 self.lineage_style_for(self.cell_lineages.get((x, y)), selected_id),
             )
+        if (x, y) in self.edge_arrows_left:
+            return (
+                ARROWHEAD_LEFT,
+                self.lineage_style_for(self.cell_lineages.get((x, y)), selected_id),
+            )
+        if (x, y) in self.edge_arrows_down:
+            return (
+                ARROWHEAD_DOWN,
+                self.lineage_style_for(self.cell_lineages.get((x, y)), selected_id),
+            )
         if (bridge_ch := self.bridge_cells.get((x, y))) is not None:
             return (
                 bridge_ch,
@@ -979,9 +1317,7 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
 
     def build_canvas_row(self, y: int) -> Text:
         """Compose horizontal canvas row `y`, coalescing adjacent edge/space runs to minimize Spans."""
-        selected_id = (
-            self.selected.exploration_id if isinstance(self.selected, ExplorationItem) else None
-        )
+        selected_id = wire_selection_id(self.selected)
         return compose_box_and_wire_row(
             self.canvas_width,
             y,
@@ -990,15 +1326,19 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
         )
 
     def _compact_card_status_label(self, raw_label: str) -> str:
-        """Shorten verbose English status phrases on cards while keeping any `(Paused)` qualifier."""
+        """Shorten verbose English status phrases on compact cards while keeping `(Paused)`."""
         if self.app.language == "zh":
             return raw_label
-        if raw_label.startswith("Pending confirmation"):
-            return "Reviewing" + raw_label.removeprefix("Pending confirmation")
-        if self.zoom_percent < 100 and raw_label.startswith("Experimenting ("):
-            return "Eval (" + raw_label.removeprefix("Experimenting (")
-        if self.zoom_percent < 100 and raw_label.startswith("Reviewing ("):
-            return "Review (" + raw_label.removeprefix("Reviewing (")
+        if self.zoom_percent < 100:
+            for full_prefix, short_prefix in (
+                ("Queued for experiment", "Queued for eval"),
+                ("Queued for review", "Review queued"),
+                ("Awaiting conclusion", "To conclude"),
+                ("Experimenting (", "Eval ("),
+                ("Reviewing (", "Review ("),
+            ):
+                if raw_label.startswith(full_prefix):
+                    return short_prefix + raw_label.removeprefix(full_prefix)
         return raw_label
 
     def lineage_badge(
@@ -1280,9 +1620,10 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
         primary_gain: float | None = None
         base_gain: float | None = None
         anchor_id = ""
+        baselines = self.app.effective_baselines
         if item.exploration_id != BASELINE_ID:
             base_gain = improvement_percent(
-                measurement, self.app.baselines.get(key), allow_reference=is_reference
+                measurement, baselines.get(key), allow_reference=is_reference
             )
             strongest = resolve_parent_metric_anchors(
                 item,
@@ -1306,7 +1647,7 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
             elif fallback_gains := measurement_parent_gains(
                 item,
                 measurement,
-                baselines=self.app.baselines,
+                baselines=baselines,
                 items_by_id=items_by_id,
                 allow_reference=is_reference,
             ):
@@ -1362,12 +1703,13 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
         multi_condition = self.has_multiple_conditions(item)
         is_baseline = item.exploration_id == BASELINE_ID
 
+        baselines = self.app.effective_baselines
         if valid_measured or reference_measured:
-            items_by_id = self.app.items_by_id or {
+            items_by_id = self.app.effective_items_by_id or {
                 it.exploration_id: it for it in self.app.items if it.exploration_id is not None
             }
             condition_rank: dict[str, int] = {}
-            for idx, key in enumerate(self.app.baselines):
+            for idx, key in enumerate(baselines):
                 cond_key = compact_condition_label(key[0]) or key[0]
                 condition_rank.setdefault(cond_key, idx)
 
@@ -1393,7 +1735,7 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
                 if len(condition_rank) > 3:
                     pos_nodes: dict[str, set[str]] = defaultdict(set)
                     moved_nodes: dict[str, set[str]] = defaultdict(set)
-                    for other in self.app.items:
+                    for other in items_by_id.values():
                         oid = other.exploration_id
                         if not oid or oid == BASELINE_ID:
                             continue
@@ -1402,9 +1744,7 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
                             if om.status == "reference" and om.value is not None:
                                 moved_nodes[ck].add(oid)
                             elif om.status == "valid" and om.value is not None:
-                                og = improvement_percent(
-                                    om, self.app.baselines.get(comparison_key(om))
-                                )
+                                og = improvement_percent(om, baselines.get(comparison_key(om)))
                                 if og is not None and abs(og) > 0.05:
                                     moved_nodes[ck].add(oid)
                                     if og > 0.05:
@@ -1416,7 +1756,7 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
                 if valid_measured:
                     chosen_base_valid = select_card_measurements(
                         valid_measured,
-                        self.app.baselines,
+                        baselines,
                         is_baseline=True,
                         max_rows=5,
                         condition_priority=condition_priority or None,
@@ -1429,7 +1769,7 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
                     ]
                     chosen_base_ref = select_card_measurements(
                         primary_base_refs or reference_measured,
-                        self.app.baselines,
+                        baselines,
                         is_baseline=True,
                         max_rows=MAX_BASELINE_CARD_METRIC_ROWS - len(baseline_rows),
                         allow_reference=True,
@@ -1442,7 +1782,7 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
             row_seq = 0
             if valid_measured:
                 for measurement in select_card_measurements(
-                    valid_measured, self.app.baselines, is_baseline=False
+                    valid_measured, baselines, is_baseline=False
                 ):
                     row, gain = build_row(measurement)
                     entry = (measurement_order_key(measurement, row_seq), row)
@@ -1472,7 +1812,7 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
                 if candidate_refs and ref_budget > 0:
                     for measurement in select_card_measurements(
                         candidate_refs,
-                        self.app.baselines,
+                        baselines,
                         is_baseline=False,
                         max_rows=ref_budget,
                         allow_reference=True,
@@ -1495,14 +1835,16 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
             template = "Baseline failed ({count})" if is_baseline else "Evaluation failed ({count})"
             return (Text(self.app.tr(template).format(count=failed_count), style=COLOR_ROSE),)
 
-        if item.branch_stop_reason and not self.app.inactive_exploration_label(status, item):
+        if item.branch_stop_reason and not self.app.node_visual(item).inactive_label:
             return (Text(self.app.tr("Stopped"), style="dim"),)
         return ()
 
     def has_multiple_conditions(self, item: ExplorationItem) -> bool:
         """Return whether baselines or `item` span multiple distinct benchmark conditions."""
         conditions = {
-            compact_condition_label(key[0]) for key in self.app.baselines if key[0].strip()
+            compact_condition_label(key[0])
+            for key in self.app.effective_baselines
+            if key[0].strip()
         }
         conditions.update(
             compact_condition_label(m.condition) for m in item.measurements if m.condition.strip()
@@ -1563,7 +1905,8 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
             (
                 region
                 for region, node in self.node_regions.items()
-                if isinstance(node, ExplorationItem) and node.exploration_id == BASELINE_ID
+                if (isinstance(node, ExplorationItem) and node.exploration_id == BASELINE_ID)
+                or (isinstance(node, CheckerVerdictNode) and node.exploration_id == BASELINE_ID)
             ),
             self.selected_region(),
         )
@@ -1617,8 +1960,15 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
         await self.app.action_jump_to_node(exploration_id, next_tab)
 
     async def action_activate_selected(self) -> None:
-        """Drill into the selected node's child session on `Enter`, or toggle its lower detail view."""
+        """Drill into the selected node's child session or live member terminal on `Enter`."""
         node = self.selected
+        if isinstance(node, ProvisionalNode):
+            await self.app.action_activate_team_member(
+                node.workgroup,
+                node.agent,
+                prior_agents=node.prior_agents,
+            )
+            return
         if isinstance(node, ExplorationItem) and node.exploration_id:
             node_sessions = self.app.node_inner_sessions.get(node.exploration_id, ())
             if node_sessions:
@@ -1627,10 +1977,16 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
                     from_node_id=node.exploration_id,
                 )
                 return
+            if await self.app.focus_active_item_terminal(node):
+                return
             await self.toggle_node_detail_tab(node.exploration_id)
+        elif isinstance(node, CheckerVerdictNode) and node.exploration_id:
+            await self.toggle_node_detail_tab(node.exploration_id)
+        elif node is not None:
+            self.post_message(self.Selected(node))
 
     async def on_click(self, event: events.Click) -> None:
-        """Select the clicked card, or drill straight into its child session on row/double click."""
+        """Select the clicked card, or drill straight into its child session or live terminal on double click."""
         if self.pan_suppress_click:
             self.pan_suppress_click = False
             return
@@ -1640,6 +1996,23 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
         )
         for region, node in self.node_regions.items():
             if region.contains_point(point):
+                if (
+                    isinstance(node, CheckerVerdictNode)
+                    and node.exploration_id
+                    and event.chain >= 2
+                ):
+                    await self.toggle_node_detail_tab(node.exploration_id)
+                    return
+                if isinstance(node, ProvisionalNode):
+                    if not nodes_equal(self.selected, node):
+                        await self.app.select_node(node)
+                    if event.chain >= 2:
+                        await self.app.action_activate_team_member(
+                            node.workgroup,
+                            node.agent,
+                            prior_agents=node.prior_agents,
+                        )
+                    return
                 if isinstance(node, ExplorationItem) and node.exploration_id:
                     node_sessions = self.app.node_inner_sessions.get(node.exploration_id, ())
                     rel_y = point.y - region.y
@@ -1667,6 +2040,10 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
                         )
                         return
                     if event.chain >= 2:
+                        if not nodes_equal(self.selected, node):
+                            await self.app.select_node(node)
+                        if await self.app.focus_active_item_terminal(node):
+                            return
                         await self.toggle_node_detail_tab(node.exploration_id)
                         return
                 self.post_message(self.Selected(node))

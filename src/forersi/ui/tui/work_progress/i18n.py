@@ -8,12 +8,19 @@ from __future__ import annotations
 import json
 import re
 import time
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
 from typing import Any, Literal
 
-from forersi.agent_runtimes.account_profiles import extract_quota_reset_hint
+from rich.cells import cell_len
+from rich.text import Text
+
+from forersi.agent_runtimes.account_profiles import (
+    extract_quota_reset_hint,
+    match_seat_assignment,
+    normalize_member_base_seat,
+)
 from forersi.agent_runtimes.saved_transcript import normalize_model_and_effort
 from forersi.agent_runtimes.usage_store import (
     infer_role_name,
@@ -30,6 +37,7 @@ from forersi.reporting import (
     relative_improvement_percent,
 )
 from forersi.utils.text import contains_cjk
+from forersi.workflow_runtimes.deterministic_evaluator import AUTO_EVAL_AGENT_NAME
 from forersi.workflow_runtimes.experiment_report import ExperimentMetricResult
 from forersi.workflow_runtimes.exploration_pool import (
     ExplorationItem,
@@ -40,6 +48,7 @@ from forersi.workflow_runtimes.quota_recovery import (
     QUOTA_AUTO_RESUME_GRACE_SECONDS,
     ROLLING_QUOTA_KEYWORDS,
     format_compact_eta_seconds,
+    is_controlled_operator_stop_reason,
     parse_quota_stop_actor_and_model,
 )
 
@@ -56,28 +65,48 @@ __all__ = [
     "STATUS_STYLES",
     "DisplayStatus",
     "GainTier",
+    "LiveItemSubphase",
     "PauseDiagnostic",
     "classify_measurement_gain",
     "clean_model_label",
+    "collect_session_account_peer_labels",
+    "compact_author_badge",
     "compact_metric_unit",
+    "compact_model_badge",
     "compact_node_owner_badge",
+    "compact_provisional_owner_badge",
     "display_harness_badge",
+    "format_compact_account_handle",
     "format_model_effort_badge",
     "gain_tier",
     "gain_tier_styles",
+    "is_multi_account_session",
     "localize_knowledge_category",
-    "localize_role_noun",
     "localize_system_summary",
     "localize_workgroup_name",
     "measurement_parent_gains",
+    "provisional_step_label",
+    "resolve_member_account_label",
     "resolve_node_agent_role",
     "resolve_node_display_color",
+    "resolve_node_role_account",
     "resolve_node_role_model",
     "summarize_pause_reason",
     "translate",
 ]
 
 type DisplayStatus = ExplorationItemStatus | Literal["blocked"]
+type LiveItemSubphase = Literal[
+    "reviewing",
+    "queued_for_review",
+    "awaiting_conclusion",
+    "awaiting_closeout",
+    "monitoring_inner",
+    "awaiting_instruction",
+    "awaiting_quota",
+    "awaiting_auth",
+    "awaiting_slot",
+]
 type GainTier = Literal["parent", "baseline_only", "parent_only", "regressed", "neutral"]
 type PauseKind = Literal[
     "quota",
@@ -147,11 +176,11 @@ ACTIVE_STATUSES: frozenset[DisplayStatus] = frozenset(
 )
 
 STATUS_STYLES: dict[DisplayStatus, tuple[str, str]] = {
-    "pending_confirmation": ("Pending confirmation", COLOR_SKY),
+    "pending_confirmation": ("Queued for review", COLOR_SKY),
     "approved": ("Approved", COLOR_GREEN),
-    "rejected": ("Rejected", COLOR_ROSE),
+    "rejected": ("Rejected", "default"),
     "exploring": ("Exploring", COLOR_BLUE),
-    "queued_for_experiment": ("Queued", COLOR_AMBER),
+    "queued_for_experiment": ("Queued for experiment", COLOR_AMBER),
     "experimenting": ("Experimenting", COLOR_SKY),
     "blocked": ("Blocked", COLOR_LAVENDER),
     "retired": ("Not adopted", "default"),
@@ -168,7 +197,6 @@ WORKGROUP_NAMES_ZH: dict[str, str] = {
     "verifiers": "核验组",
     "supervisors": "监督组",
     "maintainers": "维护组",
-    "curators": "编纂组",
     "designers": "设计组",
     "knowledge": "知识组",
     "knowledges": "知识组",
@@ -184,7 +212,6 @@ WORKGROUP_NAMES_EN: dict[str, str] = {
     "verifiers": "Verifiers",
     "supervisors": "Supervisors",
     "maintainers": "Maintainers",
-    "curators": "Curators",
     "designers": "Designers",
     "knowledge": "Knowledge",
     "knowledges": "Knowledge",
@@ -194,6 +221,20 @@ KNOWLEDGE_CATEGORIES_ZH: dict[str, str] = {
     "evaluation": "评测与实验基建",
     "speculative decoding": "投机解码",
     "speculative-decoding": "投机解码",
+    "attention and kda": "注意力与线性注意力",
+    "attention-and-kda": "注意力与线性注意力",
+    "disaggregated 1p2d": "1P2D 分离式推理",
+    "disaggregated-1p2d": "1P2D 分离式推理",
+    "moe and ep": "MoE 与专家并行",
+    "moe-and-ep": "MoE 与专家并行",
+    "memory and kv cache": "显存与 KV 缓存",
+    "memory-and-kv-cache": "显存与 KV 缓存",
+    "quantization": "量化与数值精度",
+    "parallelism": "分布式与并行策略",
+    "scheduling": "批调度与流水线",
+    "communication": "跨卡与跨机通信",
+    "profiling": "性能剖析与诊断",
+    "compilation": "图捕获与编译优化",
     "engineering": "工程与代码演进",
     "architecture": "架构设计",
     "kernels": "算子与内核",
@@ -216,10 +257,34 @@ MODEL_BADGE_ALIASES: dict[str, str] = {
     "gemini-3-flash-preview": "gemini-3-flash",
 }
 
+AUTHOR_STEM_ALIASES: dict[str, str] = {
+    "explorer": "exp",
+    "explorers": "exp",
+    "experimenter": "eval",
+    "experimenters": "eval",
+    "coordinator": "coord",
+    "supervisor": "sup",
+    "supervisors": "sup",
+    "watchdog": "wd",
+    "watchdogs": "wd",
+    "checker": "chk",
+    "checkers": "chk",
+    "maintainer": "maint",
+    "maintainers": "maint",
+    "auditor": "aud",
+    "auditors": "aud",
+    "verifier": "ver",
+    "verifiers": "ver",
+    "designer": "des",
+    "designers": "des",
+    "knowledge": "kb",
+    "knowledges": "kb",
+}
+
 BASELINE_SNAPSHOT_SUMMARY_RE = re.compile(r"^Baseline workflow snapshot \((.+)\)\.?$")
 DEPLOYED_INNER_SUMMARY_RE = re.compile(r"^Deployed onto inner session `?([^`.]+?)`?\.?$")
 AUDITING_NODES_SUMMARY_RE = re.compile(r"^Auditing (\d+) node\(s\) in `?([^`.]+?)`?\.?$")
-MEMBER_INDEX_SUFFIX_RE = re.compile(r"^(.+?)([-_]\d+)$")
+MEMBER_INDEX_SUFFIX_RE = re.compile(r"^(.+?)((?:[-_]\d+)+)$")
 AUTO_WORKGROUP_RE = re.compile(r"^workgroup-\d+$")
 _FAULT_BRANCH_SPLIT_RE = re.compile(r"(?m)^(?=\[\d+/\d+\]\s)")
 ACTOR_MEMBER_TOKEN_RE = re.compile(
@@ -351,17 +416,17 @@ def resolve_node_display_color(
     baselines: Mapping[ComparisonKey, MeasuredBaseline],
     items_by_id: Mapping[str, ExplorationItem],
 ) -> str:
-    """Resolve card/badge color: `COLOR_GREEN` when advancing over parent(s), `COLOR_LIME` when baseline-only."""
+    """Resolve card/badge color strictly from lifecycle adoption status (`COLOR_GREEN`/`COLOR_LIME` only when adopted)."""
     if item is None or status is None:
         return "default"
     if item.exploration_id == BASELINE_ID and status in ("mature", "approved"):
         return "default"
-    if status not in ("mature", "approved", "retired"):
+    if status not in ("mature", "approved"):
         return STATUS_STYLES[status][1]
 
     valid_all = [m for m in item.measurements if m.status == "valid" and m.value is not None]
     if not valid_all:
-        return COLOR_GREEN if status in ("mature", "approved") else "default"
+        return COLOR_GREEN
 
     adopted = set(item.adopted_conditions)
     scoped = [m for m in valid_all if not adopted or m.condition in adopted]
@@ -405,22 +470,25 @@ def format_model_effort_badge(
     *,
     max_cells: int | None = None,
 ) -> str:
-    """Format `model · effort` without duplicate effort tokens, compacting cleanly when tight."""
+    """Format `model  effort` without duplicate effort tokens, compacting cleanly when tight."""
     model, effort = normalize_model_and_effort(raw_model, raw_effort)
     if not model and not effort:
         return ""
     if not model:
-        return effort
-    full = f"{model} · {effort}" if effort else model
-    if max_cells is None or len(full) <= max_cells:
+        return effort if max_cells is None else _truncate_badge_cells(effort, max_cells)
+    full = f"{model}  {effort}" if effort else model
+    if max_cells is None or cell_len(full) <= max_cells:
         return full
+    single_gap = f"{model} {effort}" if effort else model
+    if cell_len(single_gap) <= max_cells:
+        return single_gap
     short_model = compact_model_badge(model, max_cells=max_cells)
-    compact = f"{short_model} · {effort}" if effort else short_model
-    if len(compact) <= max_cells:
-        return compact
-    if max_cells <= 1:
-        return "…"
-    return compact[: max_cells - 1] + "…"
+    for sep in ("  ", " "):
+        cand = f"{short_model}{sep}{effort}" if effort else short_model
+        if cell_len(cand) <= max_cells:
+            return cand
+    compact = f"{short_model} {effort}" if effort else short_model
+    return _truncate_badge_cells(compact, max_cells)
 
 
 def localize_workgroup_name(
@@ -450,12 +518,27 @@ def localize_workgroup_name(
     return WORKGROUP_NAMES_EN.get(lower, cleaned)
 
 
+KNOWLEDGE_CATEGORIES_EN: dict[str, str] = {
+    "attention and kda": "Attention and KDA",
+    "attention-and-kda": "Attention and KDA",
+    "disaggregated 1p2d": "Disaggregated 1P2D",
+    "disaggregated-1p2d": "Disaggregated 1P2D",
+    "moe and ep": "MoE and EP",
+    "moe-and-ep": "MoE and EP",
+    "memory and kv cache": "Memory and KV Cache",
+    "memory-and-kv-cache": "Memory and KV Cache",
+}
+
+
 def localize_knowledge_category(category_title: str, language: UiLanguage) -> str:
-    """Localize common English `knowledge_base/` category folder titles in Chinese UI."""
+    """Localize or acronym-polish `knowledge/` category folder titles across EN/ZH."""
     cleaned = category_title.strip()
-    if language != "zh" or not cleaned:
+    if not cleaned:
         return cleaned
-    return KNOWLEDGE_CATEGORIES_ZH.get(cleaned.lower(), cleaned)
+    key = cleaned.lower()
+    if language == "zh":
+        return KNOWLEDGE_CATEGORIES_ZH.get(key, cleaned)
+    return KNOWLEDGE_CATEGORIES_EN.get(key, cleaned)
 
 
 def localize_system_summary(text: str, language: UiLanguage) -> str:
@@ -479,27 +562,444 @@ def compact_node_owner_badge(
     item: ExplorationItem | None,
     *,
     max_cells: int = 28,
+    include_account: bool = False,
 ) -> str:
-    """Format a workflow-neutral `author · model` badge (`explorer-1 · neon`, `supervisor · gpt-5.4`)."""
-    author = resolve_node_author_name(item)
-    raw_model = resolve_node_role_model(app, item, "explorer")
+    """Format a workflow-neutral `author [@account] model` badge (`explorer-1 @shiwe…0311 carbon`)."""
+    raw_acct = ""
+    peers: Sequence[str] = ()
+    if include_account and is_multi_account_session(app):
+        raw_acct = resolve_node_role_account(app, item, "explorer")
+        if raw_acct:
+            peers = collect_session_account_peer_labels(app)
+    return _format_owner_model_badge(
+        resolve_node_author_name(item),
+        resolve_node_role_model(app, item, "explorer"),
+        max_cells=max_cells,
+        raw_account=raw_acct,
+        peer_labels=peers,
+    )
+
+
+def compact_provisional_owner_badge(
+    agent_name: str,
+    raw_model: str | None,
+    *,
+    max_cells: int = 28,
+) -> str:
+    """Format a space-separated `<seat>  <model>` badge (`explorer-7  carbon`) without middle dots."""
+    _, bare_agent = split_member_reference(agent_name)
+    return _format_owner_model_badge(
+        (bare_agent or agent_name).strip(),
+        raw_model,
+        max_cells=max_cells,
+    )
+
+
+def _format_owner_model_badge(
+    author: str,
+    raw_model: str | None,
+    *,
+    max_cells: int = 28,
+    raw_account: str = "",
+    peer_labels: Sequence[str] = (),
+) -> str:
+    """Format a cell-width-bounded `<author> [@account] <model>` badge using semantic role stem aliases."""
+    if max_cells <= 0:
+        return ""
     model_tag = compact_model_badge(raw_model, max_cells=min(16, max(6, max_cells)))
-    if author and model_tag:
-        full = f"{author} · {model_tag}"
-        if len(full) <= max_cells:
-            return full
-        if max_cells >= 11:
-            model_budget = min(len(model_tag), max(6, (max_cells - 3) // 2))
+    acct_chip = (
+        format_compact_account_handle(
+            raw_account,
+            max_cells=min(15, max(8, max_cells // 2)),
+            peer_labels=peer_labels,
+        )
+        if raw_account
+        else ""
+    )
+    author_with_acct = f"{author} {acct_chip}".strip() if acct_chip else author
+    if author_with_acct and model_tag:
+        for sep in ("  ", " "):
+            full = f"{author_with_acct}{sep}{model_tag}"
+            if cell_len(full) <= max_cells:
+                return full
+        semantic_base = _semantic_short_author(author) if author else ""
+        semantic_author = f"{semantic_base} {acct_chip}".strip() if acct_chip else semantic_base
+        if semantic_author != author_with_acct:
+            for sep in ("  ", " "):
+                cand = f"{semantic_author}{sep}{model_tag}"
+                if cell_len(cand) <= max_cells:
+                    return cand
+        if acct_chip and author and max_cells >= 16:
+            tight_acct = format_compact_account_handle(
+                raw_account,
+                max_cells=max(
+                    8, min(11, max_cells - cell_len(semantic_base) - cell_len(model_tag) - 2)
+                ),
+                peer_labels=peer_labels,
+            )
+            if tight_acct:
+                cand_tight = f"{semantic_base} {tight_acct} {model_tag}"
+                if cell_len(cand_tight) <= max_cells:
+                    return cand_tight
+        if max_cells >= 9:
+            author_ref = semantic_base if cell_len(semantic_base) < cell_len(author) else author
+            min_author = min(cell_len(author_ref), 5)
+            model_budget = min(cell_len(model_tag), max(4, max_cells - 1 - min_author))
             short_model = compact_model_badge(raw_model, max_cells=model_budget)
-            author_budget = max(4, max_cells - 3 - len(short_model))
+            author_budget = max(3, max_cells - 1 - cell_len(short_model))
             short_author = compact_author_badge(author, max_cells=author_budget)
-            return f"{short_author} · {short_model}"
+            if (
+                short_author
+                and short_model
+                and cell_len(f"{short_author} {short_model}") <= max_cells
+            ):
+                return f"{short_author} {short_model}"
+        if cell_len(semantic_base) <= max_cells:
+            return semantic_base
         return compact_author_badge(author, max_cells=max_cells)
-    if author:
+    if author_with_acct:
+        if cell_len(author_with_acct) <= max_cells:
+            return author_with_acct
         return compact_author_badge(author, max_cells=max_cells)
     if model_tag:
         return compact_model_badge(raw_model, max_cells=max_cells)
     return ""
+
+
+def format_compact_account_handle(
+    raw_label: str | None,
+    *,
+    max_cells: int = 16,
+    peer_labels: Sequence[str] = (),
+) -> str:
+    """Format an `@account` badge preserving distinguishing tails on shared-prefix emails.
+
+    Keeps full `@local` stems whenever they fit `max_cells` (for example `@shiweijie0311` vs
+    `@shiweijie266`), and falls back to peer-aware suffix-preserving middle ellipsis
+    (`@shiwe…0311`, `@shiwei…266`, `@silvwr…944`) without dangling punctuation or wide-glyph overflow.
+    """
+    cleaned = (raw_label or "").strip()
+    if not cleaned or max_cells < 4:
+        return ""
+    if cleaned.startswith("API "):
+        key_body = cleaned.removeprefix("API ").strip()
+        full_api = f"API {key_body}" if key_body else "API"
+        if cell_len(full_api) <= max_cells:
+            return full_api
+        tail = key_body[-4:] if len(key_body) >= 4 else key_body
+        short_api = f"key…{tail}" if tail else "API"
+        return (
+            short_api
+            if cell_len(short_api) <= max_cells
+            else _truncate_badge_cells(short_api, max_cells)
+        )
+
+    stripped_self = cleaned.lstrip("@")
+    local_part, has_at, domain_part = stripped_self.partition("@")
+    peers = [
+        p.strip().lstrip("@")
+        for p in peer_labels
+        if p and p.strip() and p.strip().lstrip("@").lower() != stripped_self.lower()
+    ]
+    same_local_diff_domain = bool(
+        has_at
+        and local_part
+        and domain_part
+        and any(
+            p_has_at
+            and p_local.lower() == local_part.lower()
+            and p_dom.lower() != domain_part.lower()
+            for p_local, p_has_at, p_dom in (peer.partition("@") for peer in peers)
+        )
+    )
+    if same_local_diff_domain:
+        dom_head = domain_part.split(".", 1)[0] or domain_part
+        stem = f"{local_part}@{dom_head}"
+        prefix_at = ""
+    else:
+        stem = local_part if (has_at and local_part) else stripped_self
+        prefix_at = "@"
+
+    full_badge = f"{prefix_at}{stem}"
+    if cell_len(full_badge) <= max_cells:
+        return full_badge
+
+    budget = max_cells - len(prefix_at)
+    if budget <= 3:
+        return _truncate_badge_cells(full_badge, max_cells)
+
+    # Measure trailing digits and shared-prefix divergence against sibling accounts in the pool.
+    trailing_digits = 0
+    for ch in reversed(stem):
+        if ch.isdigit():
+            trailing_digits += 1
+        else:
+            break
+    peer_stems = [
+        (p.partition("@")[0] if ("@" in p and not same_local_diff_domain) else p) for p in peers
+    ]
+    max_diverge_tail = 0
+    stem_low = stem.lower()
+    for p_stem in peer_stems:
+        p_low = p_stem.lower()
+        common_len = 0
+        for a_ch, b_ch in zip(stem_low, p_low, strict=False):
+            if a_ch != b_ch:
+                break
+            common_len += 1
+        if common_len >= 3 and common_len < len(stem):
+            max_diverge_tail = max(max_diverge_tail, len(stem) - common_len)
+
+    desired_tail = max(trailing_digits, max_diverge_tail, min(3, budget // 3))
+    max_tail_budget = max(2, budget - 3)
+    keep_tail_cells = min(max_tail_budget, max(2, desired_tail)) if budget >= 5 else 1
+    tail_str = _take_suffix_by_cells(stem, keep_tail_cells).lstrip("._-/ ")
+    if not tail_str:
+        tail_str = _take_suffix_by_cells(stem, max(1, keep_tail_cells))
+
+    head_budget = max(1, budget - 1 - cell_len(tail_str))
+    head_str = _take_prefix_by_cells(stem, head_budget).rstrip("._-/ ")
+    if not head_str:
+        head_str = _take_prefix_by_cells(stem, max(1, head_budget))
+
+    candidate = f"{prefix_at}{head_str}…{tail_str}"
+    if cell_len(candidate) <= max_cells:
+        return candidate
+    return _truncate_badge_cells(candidate, max_cells)
+
+
+def _take_prefix_by_cells(text: str, max_cells: int) -> str:
+    """Return the longest prefix of `text` fitting within `max_cells` terminal columns."""
+    out: list[str] = []
+    used = 0
+    for ch in text:
+        w = cell_len(ch)
+        if used + w > max_cells:
+            break
+        out.append(ch)
+        used += w
+    return "".join(out)
+
+
+def _take_suffix_by_cells(text: str, max_cells: int) -> str:
+    """Return the longest suffix of `text` fitting within `max_cells` terminal columns."""
+    out: list[str] = []
+    used = 0
+    for ch in reversed(text):
+        w = cell_len(ch)
+        if used + w > max_cells:
+            break
+        out.append(ch)
+        used += w
+    out.reverse()
+    return "".join(out)
+
+
+def is_multi_account_session(app: Any) -> bool:
+    """Return `True` when `app`'s viewed session uses a 2+ account pool or multiple bound profiles."""
+    team_snapshot = getattr(app, "team_snapshot", None)
+    if team_snapshot is None:
+        return False
+    oauth_pools = getattr(team_snapshot, "oauth_pools", ()) or ()
+    if any(
+        getattr(pool, "enabled_count", 0) >= 2
+        or len({pid for _, pid in getattr(pool, "seat_bindings", ()) if pid}) >= 2
+        for pool in oauth_pools
+    ):
+        return True
+    distinct_profiles = {
+        m.account_profile
+        for m in getattr(team_snapshot, "members", ())
+        if getattr(m, "account_profile", None)
+    }
+    return len(distinct_profiles) >= 2
+
+
+def collect_session_account_peer_labels(app: Any) -> tuple[str, ...]:
+    """Collect all distinct account labels across enabled OAuth pools, pins, and team members."""
+    labels: list[str] = []
+    seen: set[str] = set()
+    team_snapshot = getattr(app, "team_snapshot", None)
+    if team_snapshot is None:
+        return ()
+    for pool in getattr(team_snapshot, "oauth_pools", ()) or ():
+        id_to_lbl: dict[str, str] = {}
+        for pid, lbl in getattr(pool, "enabled_profiles", ()):
+            clean = str(lbl or "").strip()
+            if pid and clean:
+                id_to_lbl[str(pid).strip()] = clean
+            if clean and clean.lower() not in seen:
+                seen.add(clean.lower())
+                labels.append(clean)
+        for _, assigned_pid in getattr(pool, "assignments", ()):
+            cand = id_to_lbl.get(str(assigned_pid or "").strip()) or str(assigned_pid or "").strip()
+            if cand and cand.lower() not in seen:
+                seen.add(cand.lower())
+                labels.append(cand)
+    for member in getattr(team_snapshot, "members", ()):
+        clean = str(getattr(member, "account_label", "") or "").strip()
+        if clean and clean.lower() not in seen:
+            seen.add(clean.lower())
+            labels.append(clean)
+    return tuple(labels)
+
+
+def resolve_member_account_label(
+    app: Any,
+    workgroup_name: str | None,
+    agent_name: str | None,
+) -> str:
+    """Resolve `(workgroup_name, agent_name)`'s bound account label across rotations and sidecars."""
+    raw_ag = (agent_name or "").strip()
+    if not raw_ag:
+        return ""
+    wg_from_ag, bare_ag = split_member_reference(raw_ag)
+    raw_wg = (workgroup_name or "").strip()
+    _, tail_wg = split_member_reference(raw_wg)
+    effective_wg = tail_wg or raw_wg or wg_from_ag
+    clean_group, clean_agent, base_agent, base_full_seat = normalize_member_base_seat(
+        effective_wg,
+        bare_ag or raw_ag,
+    )
+
+    team_snapshot = getattr(app, "team_snapshot", None)
+    if team_snapshot is None:
+        return ""
+    base_match = ""
+    for member in getattr(team_snapshot, "members", ()):
+        m_label = str(getattr(member, "account_label", "") or "").strip()
+        if not m_label:
+            continue
+        m_wg = str(getattr(member, "workgroup", "") or "").strip()
+        m_ag = str(getattr(member, "agent", "") or "").strip()
+        if m_ag == (bare_ag or raw_ag) and (not clean_group or m_wg.lower() == clean_group):
+            return m_label
+        _, _, m_base_ag, m_base_full = normalize_member_base_seat(m_wg, m_ag)
+        if (m_base_full == base_full_seat or (not clean_group and m_base_ag == base_agent)) and (
+            not base_match or getattr(member, "state", "") != "retired"
+        ):
+            base_match = m_label
+    if base_match:
+        return base_match
+
+    for pool in getattr(team_snapshot, "oauth_pools", ()) or ():
+        label_by_id = dict(getattr(pool, "enabled_profiles", ()))
+        seat_bindings = dict(getattr(pool, "seat_bindings", ()))
+        for cand_key in (
+            f"{clean_group}/{clean_agent}" if clean_group else clean_agent,
+            base_full_seat,
+            clean_agent,
+            base_agent,
+        ):
+            if cand_key and (pid := seat_bindings.get(cand_key)):
+                return label_by_id.get(pid, pid)
+        assignments = dict(getattr(pool, "assignments", ()))
+        if assigned_tok := match_seat_assignment(
+            assignments,
+            clean_group=clean_group,
+            clean_agent=clean_agent,
+            base_agent=base_agent,
+            base_full_seat=base_full_seat,
+        ):
+            return label_by_id.get(assigned_tok, assigned_tok)
+    return ""
+
+
+def resolve_node_role_account(
+    app: Any,
+    item: ExplorationItem | None,
+    role: Literal["explorer", "checker", "experimenter"],
+) -> str:
+    """Resolve the account label bound to `item`'s `explorer`, `checker`, or `experimenter`."""
+    if item is None or (role == "explorer" and item.reused_from):
+        return ""
+    raw_agent = {
+        "explorer": item.explorer_name,
+        "checker": item.checker_name,
+        "experimenter": item.experimenter_name,
+    }[role]
+    if not raw_agent:
+        return ""
+    default_wg = {
+        "explorer": item.workgroup_name or "explorers",
+        "checker": "checkers",
+        "experimenter": "experimenters",
+    }[role]
+    return resolve_member_account_label(app, default_wg, raw_agent)
+
+
+def provisional_step_label(
+    step: str,
+    language: UiLanguage,
+    *,
+    mini: bool = False,
+) -> str:
+    """Return a concise localized stage label for a pre-node provisional direction/study card."""
+    cleaned = step.strip().lower()
+    if mini:
+        if language == "zh":
+            mini_zh = {
+                "select_direction": "选方向",
+                "study_primary": "调研学习",
+                "study_framework": "调研学习",
+                "study_environment": "调研学习",
+                "survey_and_screen": "调研学习",
+                "prepare_baseline": "准备基线",
+                "bootstrap_baseline": "准备基线",
+                "adopt_reference": "评估引用",
+                "check_reference_adoption": "评估引用",
+                "scope_and_design": "摸底设计",
+                "implement_slice_and_verify": "代码实现",
+                "implement_and_probe": "代码实现",
+                "settle_turn": "结项收口",
+                "diagnose_inner": "诊断内层",
+                "evolve_or_observe": "演进流程",
+            }
+            if label := mini_zh.get(cleaned):
+                return label
+        else:
+            mini_en = {
+                "select_direction": "Selecting",
+                "study_primary": "Studying",
+                "study_framework": "Studying",
+                "study_environment": "Studying",
+                "survey_and_screen": "Studying",
+                "prepare_baseline": "Baseline",
+                "bootstrap_baseline": "Baseline",
+                "adopt_reference": "References",
+                "check_reference_adoption": "References",
+                "scope_and_design": "Scoping",
+                "implement_slice_and_verify": "Implementing",
+                "implement_and_probe": "Implementing",
+                "settle_turn": "Settling",
+                "diagnose_inner": "Diagnosing",
+                "evolve_or_observe": "Evolving",
+            }
+            if label := mini_en.get(cleaned):
+                return label
+    key_map = {
+        "select_direction": "Selecting direction",
+        "study_primary": "Studying sources",
+        "study_framework": "Studying sources",
+        "study_environment": "Studying sources",
+        "survey_and_screen": "Studying sources",
+        "prepare_baseline": "Preparing baseline",
+        "bootstrap_baseline": "Preparing baseline",
+        "adopt_reference": "Checking references",
+        "check_reference_adoption": "Checking references",
+        "scope_and_design": "Scoping design",
+        "implement_slice_and_verify": "Implementing",
+        "implement_and_probe": "Implementing",
+        "settle_turn": "Settling turn",
+        "diagnose_inner": "Diagnosing run",
+        "evolve_or_observe": "Evolving workflow",
+    }
+    if canonical := key_map.get(cleaned):
+        return translate(canonical, language)
+    words = [w for w in cleaned.replace("-", "_").split("_") if w]
+    if not words:
+        return translate("Selecting direction", language)
+    return " ".join(words).capitalize()
 
 
 def resolve_node_role_model(
@@ -546,7 +1046,10 @@ def resolve_node_role_model(
     if team_snapshot is not None:
         fallback_model = ""
         for member in team_snapshot.members:
-            if member.agent in agent_candidates and member.model:
+            prior_set = getattr(member, "prior_agents", ())
+            if (
+                member.agent in agent_candidates or any(p in agent_candidates for p in prior_set)
+            ) and member.model:
                 if not expected_workgroup or member.workgroup == expected_workgroup:
                     return clean_model_label(member.model)
                 if not fallback_model:
@@ -593,7 +1096,10 @@ def resolve_node_agent_role(
     if team_snapshot is not None:
         fallback_match = ""
         for member in team_snapshot.members:
-            if member.agent in agent_candidates and member.role:
+            prior_set = getattr(member, "prior_agents", ())
+            if (
+                member.agent in agent_candidates or any(p in agent_candidates for p in prior_set)
+            ) and member.role:
                 role_val = infer_role_name(member.role, {}) if "/" in member.role else member.role
                 if not effective_wg or member.workgroup == effective_wg:
                     return role_val
@@ -610,6 +1116,8 @@ def resolve_node_agent_role(
 
 
 ZH_TRANSLATIONS: dict[str, str] = {
+    "0-token eval": "自动评测",
+    AUTO_EVAL_AGENT_NAME: "自动评测",
     "No explorations to display": "暂无可显示的探索节点",
     "No team members to display": "暂无可显示的团队成员",
     "No measured metrics to plot yet": "暂无可绘制的实验指标",
@@ -646,7 +1154,7 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Message space": "消息空间",
     "Global shared": "全局共享",
     "Global messages": "全局消息",
-    "Workgroup · {name}": "同组可见 · {name}",
+    "Workgroup {name}": "同组可见：{name}",
     "Direct messages": "定向消息",
     "Shared benchmarks": "基准与验证",
     "Shared profiles": "性能画像",
@@ -654,18 +1162,30 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Shared simulators": "模拟与重放",
     "Shared scripts": "运行脚本",
     "Shared fixtures": "测试样本",
-    "Shared module · {name}": "共享模块 · {name}",
+    "Shared module {name}": "共享模块：{name}",
     "Team broadcast": "全局广播",
     "Group channel": "组内频道",
     "{count} msgs": "{count} 条消息",
     "latest {time}": "最新 {time}",
     "No messages in message space yet": "消息空间暂无内容",
-    "Task knowledge": "任务知识库",
-    "Domain knowledge": "领域知识",
-    "Meta-knowledge": "元知识",
+    "Knowledge": "知识",
+    "Knowledge Index": "知识索引",
+    "Knowledge pool": "知识池",
+    "Session knowledge": "本场知识",
+    "Mounted knowledge": "挂载知识包",
     "Session entry": "本场新增",
-    "+{count} files": "+{count} 个文件",
+    "{count} files ({local_count} local)": "{count} 个配套文件（含 {local_count} 本地私有）",
+    "{count} files": "{count} 个配套文件",
+    "1 file": "1 个配套文件",
     "Companion files ({count})": "配套文件（{count}）",
+    "public": "公开",
+    "local": "本地私有",
+    "session": "本场",
+    "{count} lines ({size})": "{count} 行 ({size})",
+    "1 line ({size})": "1 行 ({size})",
+    "binary ({size})": "二进制 ({size})",
+    "Collapse file": "收起此文件",
+    "Collapse entry": "收起此卡片",
     "No knowledge entries yet": "暂无知识条目",
     "No token or experiment usage recorded yet": "暂无模型 Token 或实验算力记录",
     "Estimated cost": "估算成本",
@@ -698,7 +1218,10 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Est. cost": "估算成本",
     "Members": "按成员查看",
     "Member": "成员",
+    "Account": "账号",
     "Harness": "运行后端",
+    "{count} accounts": "{count} 个账号并发",
+    "Pool relay active": "局部限流已接力",
     "{tokens} tok": "{tokens} Token",
     "Click for cost & usage details": "点击查看成本与用量明细",
     "Proposal": "节点方案",
@@ -706,10 +1229,13 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Expected targets": "预期目标",
     "Experiments": "实验数据",
     "Watchdog report": "巡查报告",
+    "Review report": "盲审报告",
     "Watchdog #{number}": "巡查报告 #{number}",
     "Review #{number}": "第 {number} 次巡查",
     "Cannot read file": "无法读取文件",
     "Loading report…": "正在读取报告…",
+    "Loading file…": "正在读取文件…",
+    "Empty file": "空文件",
     "Parents": "父节点",
     "base #{parent_id}": "起点 #{parent_id}",
     "fallback base #{parent_id}": "回退起点 #{parent_id}",
@@ -723,16 +1249,79 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Experiment": "实验",
     "Review": "审查",
     "Reviewing": "审查中",
-    "Running · est. {duration}": "实验中 · 预计 {duration}",
-    "estimated {duration}": "预计 {duration}",
-    "actual {duration}": "实际 {duration}",
+    "Running (est. {duration})": "实验中（预计 {duration}）",
     "Adopted conditions": "采纳工况",
+    "Reusable contributions": "可复用产出",
+    "Mechanism family": "机制类别",
+    "External references": "外部引用",
+    "Fast probe (<15s)": "快速探针 (<15s)",
     "Exploration graph": "探索图",
+    "Knowledge graph": "知识图谱",
+    "Review verdicts": "审查裁决",
+    "Oversight timeline": "巡检脉络",
     "Oversight steps": "巡检步骤",
+    "Waiting for candidate reviews…": "等待候选节点进入盲审…",
+    "Waiting for Watchdog check-in…": "等待首次巡检报告发布…",
+    "Shift {gen}": "第{gen}棒",
+    "{count} reports": "{count} 份报告",
+    "{count} checks": "{count} 次",
+    "{count} cards": "{count} 篇卡",
+    "{count} reviewed": "已审 {count}",
+    "1 eval": "已测 1",
+    "{count} evals": "已测 {count}",
+    "{count} delivered": "已交付 {count}",
+    "{count} done": "交付 {count}",
+    "Verifying knowledge cards…": "校验九小节知识卡片…",
+    "Inspecting target session…": "巡检目标会话中…",
+    "Upstream input": "上游输入源",
+    "Verification & cards": "盲审与成卡",
+    "Pending review queue": "上游待审队列",
+    "Monitored target session": "被监督目标会话",
+    "Parent session": "父级目标会话",
+    "Empirical stream": "实证输入流",
+    "Reference sessions": "历史参考会话",
+    "Reference archive": "历史归档源",
+    "Completed session distillation": "历史会话跨分支提纯",
+    "Survey sources": "多源调研输入",
+    "Multi-source literature & code survey": "多源一手文献与源码拓荒",
+    "Candidate queue": "候选待审队列",
+    "Node verification": "节点盲审",
+    "Frontier & seats": "席位与前沿脉搏",
+    "Eval pipeline": "评测与租约流水",
+    "Reflection cadence": "战略反思节律",
+    "Empirical": "本场实证",
+    "Distilled": "历史提纯",
+    "Survey prior": "调研先验",
+    "+{count} scripts": "+{count} 脚本",
+    "Turn {turn} verified": "已核验（第 {turn} 轮）",
+    "Verified T{turn}": "第 {turn} 轮已核验",
+    "Checker verified": "盲审已核验",
+    "{count} linked": "关联 {count} 篇",
+    "Adopted": "已通过",
+    "Stepping stone": "垫脚石",
+    "Not passed": "未通过",
+    "Knowledge verified": "知识已核验",
+    "Pool repair": "池校准回退",
+    "Seat respawn": "重启换班",
+    "Preempt steer": "即时纠偏",
+    "Step steer": "步界指引",
+    "Healthy pulse": "巡检正常",
+    "Oversight pulse": "常规巡检",
+    "Strategic reflection": "战略反思",
+    "★ Reflection #{cycle}": "★ 战略反思 #{cycle}",
+    "nodes": "节点",
+    "Graph": "图谱",
+    "Charts": "曲线",
+    "Shared": "消息",
+    "KB": "知识",
+    "Plan": "方案",
+    "Results": "实验",
+    "Report": "报告",
     "Agent team": "团队",
     "Progress charts": "进展曲线",
     "Milestones": "里程碑演进",
     "Milestones:": "里程碑",
+    "Trajectory": "轨迹",
     "Search trajectory": "探索轨迹",
     "X-axis": "横轴",
     "Y-axis": "纵轴",
@@ -756,7 +1345,23 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Review pool": "审查池",
     "Experiment pool": "实验池",
     "Exploration pool": "探索池",
-    "To conclude": "待结项",
+    "To conclude": "已测待结项",
+    "Queued for experiment": "排队等实验",
+    "Queued for review": "待盲审",
+    "Awaiting conclusion": "已测待结项",
+    "Awaiting closeout": "待结项确认",
+    "Awaiting instruction": "待新指令",
+    "Awaiting quota": "等配额恢复",
+    "Awaiting slot": "等调度槽位",
+    "{item} queued for experiment": "{item} 排队等实验",
+    "{item} queued for review": "{item} 待盲审",
+    "{item} awaiting conclusion": "{item} 已测待结项",
+    "{item} awaiting instruction": "{item} 待新指令",
+    "{item} awaiting slot": "{item} 等调度槽位",
+    "Awaiting experiment queue": "待命等实验队列",
+    "Awaiting review queue": "待命等盲审任务",
+    "Awaiting curation batch": "待命等知识整理",
+    "Oversight standby": "巡检静默待命",
     "Pending explorers (×{count})": "待启动探索者（×{count}）",
     "Starts once baseline #0 is registered": "基线 #0 登记通过后启动",
     "Parsing task…": "解析任务需求…",
@@ -778,23 +1383,32 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Auditing publication batch…": "批量终审候选发布…",
     "Auditing workflow…": "终审候选工作流…",
     "Cross-branch review…": "跨分支巡检与总结…",
+    "Curating knowledge…": "整理本场知识…",
+    "Reviewing knowledge cards…": "盲审知识卡片…",
+    "Distilling reference knowledge…": "提炼历史会话知识…",
+    "Surveying primary sources…": "深调多源文献与源码…",
+    "Authoring knowledge cards…": "撰写与修订知识卡片…",
+    "Scoping design…": "摸底架构与设计方案…",
+    "Diagnosing inner run…": "诊断内层会话…",
+    "Evolving workflow…": "演进候选工作流…",
     "Supervising {item}…": "监督 {item}…",
     "Supervising inner run…": "监督内层运行…",
     "Running…": "运行中…",
     "sub {active}/{limit}": "子代理 {active}/{limit}",
     "sub {active}": "子代理 {active}",
     "Queued {item}": "{item} 排队中",
+    "Awaiting {item} eval": "等待 {item} 实验",
+    "Awaiting {item} review": "等待 {item} 盲审",
     "Waiting on {item} experiment": "等待 {item} 实验结果",
     "Waiting on {item} review": "等待 {item} 盲审结果",
+    "Waiting on {item} closeout": "等待 {item} 结项确认",
     "Monitoring {item}": "监控 {item} 实验",
-    "Monitoring inner run": "监控内层会话",
+    "Monitoring {item} inner run": "观察 {item} 内层运行",
+    "Monitoring inner run": "观察内层运行",
     "Ready": "就绪",
     "Queued": "排队中",
     "Sign in required": "需登录",
     "Sign in required ({harnesses})": "需登录（{harnesses}）",
-    "Quota exhausted": "额度耗尽",
-    "quota exhausted": "额度耗尽",
-    "Waiting": "等待中",
     "Idle": "休眠",
     "Retired": "已退役",
     "retired": "已退役",
@@ -807,9 +1421,7 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Maintainer": "维护",
     "Auditor": "稽核",
     "Verifier": "核验",
-    "Curator": "编纂",
     "Designer": "设计",
-    "Knowledge": "知识",
     "Watchdog": "巡检",
     "Checker": "审查",
     "Experimenter": "实验",
@@ -827,14 +1439,17 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Published": "已发布",
     "Metric": "指标",
     "Measured value": "实验值",
+    "Value": "实验值",
     "Baseline": "基线",
     "vs #{id}": "相比 #{id}",
     "vs strongest #{id}": "相比最强 #{id}",
     "Expected value": "预期值",
+    "Expected": "预期值",
     "Control baseline": "对照基线",
     "Failed": "失败",
     "Improved": "有效提升",
     "Screen reference": "快筛参考",
+    "Regressed": "回退",
     "Regressed / failed": "回退/失败",
     "Branch stop reason": "分支停止原因",
     "Paused": "已暂停",
@@ -863,7 +1478,6 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Reused {source}": "复用 {source}",
     "Resuming workflow…": "正在恢复工作流…",
     "Terminating task…": "正在终止任务…",
-    "Pending confirmation": "待确认",
     "Reviewing reference adoption…": "审核历史引用迁移…",
     "Approved": "已批准",
     "Rejected": "已拒绝",
@@ -883,13 +1497,7 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Cap reached": "已达上限",
     "Partial quota": "部分模型限流",
     "Failover active": "已自动接力",
-    "Compute slots": "实验资源",
-    "{online} online · {busy} in use ({total} total)": "已申请 {online} · 使用中 {busy}（共 {total}）",
-    "{online} online · {busy} in use": "已申请 {online} · 使用中 {busy}",
-    "Local host": "本机资源",
     "Remote host ({host})": "远端主机（{host}）",
-    "{cores} cores{ram} · {free:.1f} GiB free": "{cores} 核{ram} · 磁盘可用 {free:.1f} GiB",
-    "{cores} cores{ram}": "{cores} 核{ram}",
     "Compute & local resources": "实验与本机资源",
     "Compute & remote resources": "实验与远端资源",
     "Local machine": "本机环境",
@@ -919,14 +1527,13 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Best valid": "当前最优",
     "Change": "提升",
     "awaiting review": "待复核",
-    "Awaiting review": "已测待审",
     "Slots {busy}/{online} ({total})": "槽位 {busy}/{online}（共 {total}）",
     "Slots {busy}/{online}": "槽位 {busy}/{online}",
-    "Inner experiments · {name}": "内层实验 ({name})",
+    "Inner experiments ({name})": "内层实验 ({name})",
     "Compacted {count}x (press R to refresh)": "已压缩 {count} 次（按 R 刷新）",
     "Refresh {agent} conversation ({count} compactions)?": "原位刷新 {agent} 对话会话（已压缩 {count} 次）？",
     "Replaces the degraded context window in place while deterministically carrying over all verbatim user prompts, recent visible replies, and live session ledgers.": (
-        "原位替换多次压缩老化的对话窗口，自动零改写带入本场全部用户原话、近期完整可见问答与实时工作台账。"
+        "原位替换多次压缩老化的对话窗口，自动零改写带入本场全部用户原话、近期完整可见问答与实时工作记录。"
     ),
     "Refresh now [R]": "立即刷新 [R]",
     "Cancel [Esc]": "取消 [Esc]",
@@ -945,6 +1552,21 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Associated member": "关联成员",
     "Workflow log": "运行日志",
     "Recent workflow.log error excerpt": "workflow.log 尾部异常摘录",
+    "New node": "新节点",
+    "Selecting direction": "选方向中",
+    "Studying sources": "调研学习中",
+    "Preparing baseline": "准备基线中",
+    "Checking references": "评估历史引用中",
+    "Scoping design": "摸底设计中",
+    "Implementing": "代码实现中",
+    "Settling turn": "结项收口中",
+    "Diagnosing run": "诊断内层会话中",
+    "Evolving workflow": "演进工作流中",
+    "Current stage": "当前阶段",
+    "Elapsed": "已运行",
+    "Stage status": "阶段说明",
+    "Seat focus": "席位分工",
+    "Open {member} terminal →": "进入 {member} 终端 →",
     "Copied full diagnostic details": "已复制完整诊断信息",
 }
 
@@ -1130,6 +1752,33 @@ def summarize_pause_reason(
             trivial=not raw_multiline or ("\n" not in raw_multiline and len(clean_raw) <= 52),
         )
 
+    is_standard_operator_msg = is_controlled_operator_stop_reason(raw)
+    if task_stop_cause == "operator" or is_standard_operator_msg:
+        is_term = task_stop_cause == "operator"
+        title = (
+            ("已手动终止" if is_term else "已暂停")
+            if is_zh
+            else ("Terminated" if is_term else "Paused")
+        )
+        detail = (
+            ("会话已手动终止。" if is_term else "会话处于暂停待命状态。")
+            if is_zh
+            else ("Session terminated by operator." if is_term else "Session is paused.")
+        )
+        has_custom_note = bool(
+            raw_multiline
+            and not is_standard_operator_msg
+            and ("\n" in raw_multiline or len(clean_raw) > 52)
+        )
+        return _diag(
+            "operator",
+            "stopped" if is_term else "paused",
+            title,
+            title,
+            detail,
+            trivial=not has_custom_note,
+        )
+
     if fault_branches and all(
         "per-harness budget reached" in branch or any(kw in branch for kw in ROLLING_QUOTA_KEYWORDS)
         for branch in fault_branches
@@ -1251,37 +1900,6 @@ def summarize_pause_reason(
         )
         return _diag("auth", "paused_auth", title, title, detail)
 
-    is_standard_operator_msg = (
-        not raw
-        or lower in ("paused from ui", "stopped from ui", "paused by user", "stopped by user")
-        or lower.startswith(("paused by ", "stopped by user", "paused from ui", "stopped from ui"))
-    )
-    if task_stop_cause == "operator" or is_standard_operator_msg:
-        is_term = task_stop_cause == "operator"
-        title = (
-            ("已手动终止" if is_term else "已暂停")
-            if is_zh
-            else ("Terminated" if is_term else "Paused")
-        )
-        detail = (
-            ("会话已手动终止。" if is_term else "会话处于暂停待命状态。")
-            if is_zh
-            else ("Session terminated by operator." if is_term else "Session is paused.")
-        )
-        has_custom_note = bool(
-            raw_multiline
-            and not is_standard_operator_msg
-            and ("\n" in raw_multiline or len(clean_raw) > 52)
-        )
-        return _diag(
-            "operator",
-            "stopped" if is_term else "paused",
-            title,
-            title,
-            detail,
-            trivial=not has_custom_note,
-        )
-
     if fault_branches and all(
         any(
             kw in branch
@@ -1358,32 +1976,71 @@ def clean_model_label(raw_model: str | None) -> str:
     return normalize_model_and_effort(raw_model)[0]
 
 
+def _truncate_badge_cells(text: str, max_cells: int) -> str:
+    """Truncate `text` to `max_cells` display columns without splitting wide glyphs or leaving dangling `-`/`.`."""
+    if cell_len(text) <= max_cells:
+        return text
+    if max_cells <= 1:
+        return "…" if max_cells == 1 else ""
+    fitted = Text(text, no_wrap=True)
+    fitted.truncate(max_cells, overflow="ellipsis")
+    plain = fitted.plain
+    if plain.endswith("…"):
+        stem = plain[:-1].rstrip("-_./ ")
+        return f"{stem}…" if stem else "…"
+    return plain.rstrip("-_./ ")
+
+
+def _semantic_short_author(cleaned_author: str) -> str:
+    """Abbreviate known role stems while keeping full `-<seat>-<gen>` suffixes ellipsis-free."""
+    if (match := MEMBER_INDEX_SUFFIX_RE.match(cleaned_author)) is not None:
+        stem, suffix = match.group(1), match.group(2)
+        short_stem = AUTHOR_STEM_ALIASES.get(stem.lower())
+        if short_stem:
+            return f"{short_stem}{suffix}"
+    return AUTHOR_STEM_ALIASES.get(cleaned_author.lower(), cleaned_author)
+
+
 def compact_model_badge(raw_model: str | None, *, max_cells: int = 14) -> str:
     """Shorten a model ID (`gemini-4-neon` -> `neon`, `claude-opus-4-6` -> `opus-4.6`) for cards."""
     cleaned = clean_model_label(raw_model)
     if not cleaned:
         return ""
-    short = MODEL_BADGE_ALIASES.get(cleaned.lower(), cleaned)
-    if len(short) > max_cells:
-        return short[: max(1, max_cells - 1)] + "…"
-    return short
+    lower = cleaned.lower()
+    short = MODEL_BADGE_ALIASES.get(lower) or cleaned.removesuffix("-preview")
+    if cell_len(short) > max_cells and short.lower().startswith("gemini-"):
+        gem_short = "gem-" + short[7:]
+        if cell_len(gem_short) <= max_cells or max_cells < 10:
+            short = gem_short
+    return _truncate_badge_cells(short, max_cells)
 
 
 def compact_author_badge(raw_author: str | None, *, max_cells: int = 16) -> str:
-    """Shorten a node author member or workgroup name while preserving any trailing `-<N>` index."""
+    """Shorten a node author member or workgroup name while preserving full `-<seat>-<gen>` indices."""
     if not raw_author:
         return ""
     cleaned = raw_author.strip()
-    if len(cleaned) <= max_cells:
+    if cell_len(cleaned) <= max_cells:
         return cleaned
     if max_cells <= 1:
-        return "…"
+        return "…" if max_cells == 1 else ""
+    semantic = _semantic_short_author(cleaned)
+    if cell_len(semantic) <= max_cells:
+        return semantic
     if (match := MEMBER_INDEX_SUFFIX_RE.match(cleaned)) is not None:
         stem, suffix = match.group(1), match.group(2)
-        if len(suffix) + 2 <= max_cells:
-            keep = max_cells - len(suffix) - 1
-            return f"{stem[:keep]}…{suffix}"
-    return cleaned[: max_cells - 1] + "…"
+        short_stem = AUTHOR_STEM_ALIASES.get(stem.lower(), stem)
+        suffix_cells = cell_len(suffix)
+        if suffix_cells + 1 <= max_cells:
+            stem_budget = max_cells - suffix_cells
+            if cell_len(short_stem) <= stem_budget:
+                return f"{short_stem}{suffix}"
+            if short_stem and short_stem[0].isascii():
+                return f"{short_stem[0]}{suffix}"
+        bare_digits = suffix.lstrip("-_")
+        if cell_len(bare_digits) <= max_cells:
+            return bare_digits
+    return _truncate_badge_cells(semantic, max_cells)
 
 
 def resolve_node_author_name(item: ExplorationItem | None) -> str:

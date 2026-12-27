@@ -5,7 +5,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 # `forersi-maintain`
 
-`ForersiMaintainWorkflow` (`--workflow forersi-maintain`) evolves ForeRSI's own core runtimes, CLI, TUI, built-in terminal, built-in workflows, knowledge packages, and documentation inside isolated Git worktrees. Mounting `knowledge/forersi-maintain/` (`knowledge_bases = ("forersi-maintain",)`), it drives `Maintainer` through causal design, slice-by-slice implementation, fast real-data capability probes, and two-pass fresh blind `Checker` verification, sharing the same verification script and conventions as [.agents/skills/forersi-maintain/SKILL.md](../../../../../.agents/skills/forersi-maintain/SKILL.md).
+`ForersiMaintainWorkflow` (`--workflow forersi-maintain`) evolves ForeRSI's own core runtimes, CLI, TUI, built-in terminal, built-in workflows, knowledge packages, and documentation inside isolated Git worktrees. Mounting `knowledge/workflows/` (`knowledge = ("workflows",)`), it drives `Maintainer` through causal design, slice-by-slice implementation, fast real-data capability probes, and two-pass fresh blind `Checker` verification, sharing the same verification script and conventions as [.agents/skills/forersi-maintain/SKILL.md](../../../../../.agents/skills/forersi-maintain/SKILL.md).
 
 Use `forersi-maintain` for autonomous repository maintenance, PR reviews, or folding verified `rsi-default` improvements (`shared/upstream_graduation.md`) back into the ForeRSI codebase.
 
@@ -24,8 +24,8 @@ Depending on the task goal, `forersi-maintain` supports isolated worktree evolut
 ## Inputs and outputs
 
 - Inputs: Maintenance or review goal from `--task` or Coordinator chat, target repository root, optional `--reference` sessions, and an explicit remote-PR authorization flag that defaults to off.
-- Candidate worktrees and slice plans: Isolated Git worktrees under `workspaces/` tracked in `explorations/lineage.sqlite3`, paired with per-cycle slice plans saved under the workflow runtime directory.
-- Blind review and verification outputs: Maintainer audit reports and Watchdog oversight reviews tracked separately under `watchdog/`, two-pass Checker blind verdicts recorded in `shared/decision_ledger.md`, pre-closeout verification by the resident Coordinator, clean-boundary slice relay briefings, and `report.md`.
+- Candidate worktrees and slice plans: Isolated Git worktrees under `workspaces/` tracked in `explorations/lineage.sqlite3`, paired with `shared/codebase_hotspots.md` (`< 4 KB` cross-language `Lstart-Lend` symbol map refreshed from the active candidate worktree, latest `mature` candidate, or base repository across creation, promotion, and retirement) and per-cycle slice plans saved under the workflow runtime directory.
+- Blind review and verification outputs: Maintainer audit reports and Watchdog oversight reviews tracked separately under `watchdog/`, two-pass Checker blind verdicts persisted on `ExplorationPool` records, pre-closeout verification by the resident Coordinator, clean-boundary slice relay briefings, and `report.md`.
 
 ## Operating boundaries
 

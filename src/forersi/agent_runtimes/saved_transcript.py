@@ -25,6 +25,7 @@ from forersi.agent_runtimes import (
 )
 from forersi.agent_runtimes.base_runtime import (
     AGENT_STATE_METADATA_KEY,
+    AGENT_TOOL_CALLS_METADATA_KEY,
     member_pane_key,
 )
 from forersi.agent_runtimes.transcript_heritage import (
@@ -140,6 +141,7 @@ async def mount_saved_member_panes(
     *,
     paused_members: AbstractSet[tuple[str, str]] | None = None,
     member_states: Mapping[tuple[str, str], str] | None = None,
+    member_tool_calls: Mapping[tuple[str, str], int] | None = None,
     default_state: str = "retired",
     role_configs: Mapping[str, AgentConfig] | None = None,
     skip_members: Collection[tuple[str, str]] = (),
@@ -155,10 +157,13 @@ async def mount_saved_member_panes(
     Mount flow:
         scan `<session>/runtime/harnesses/*` for saved `(workgroup, agent)` pairs
             --> sort by `(int(workgroup_order), workgroup, agent)` and skip `skip_members`
-            --> `ensure_terminal_pane(key=member_pane_key(workgroup, agent), dormant=True, tokens={group, order, member, state})`
+            --> `ensure_terminal_pane(key=member_pane_key(workgroup, agent), dormant=True, tokens={group, order, member, state, tool_calls})`
     """
+    from forersi.workflow_runtimes.inflight_pulse import count_member_tool_calls
+
     skipped = set(skip_members)
-    members = discover_saved_members(session_directory) - skipped
+    discovered = await asyncio.to_thread(discover_saved_members, session_directory)
+    members = discovered - skipped
     if not members:
         return
     ordered = sorted(
@@ -179,11 +184,26 @@ async def mount_saved_member_panes(
             state = "paused"
         else:
             state = default_state
+        explicit_steps = (
+            member_tool_calls.get((workgroup_name, agent_name))
+            if member_tool_calls is not None
+            else None
+        )
+        if explicit_steps is not None:
+            tool_calls = max(0, int(explicit_steps))
+        else:
+            tool_calls = await asyncio.to_thread(
+                count_member_tool_calls,
+                session_directory,
+                workgroup_name,
+                agent_name,
+            )
         tokens = {
             "forersi_group": workgroup_name,
             "forersi_group_order": workgroup_order(workgroup_name),
             "forersi_member": agent_name,
             AGENT_STATE_METADATA_KEY: state,
+            AGENT_TOOL_CALLS_METADATA_KEY: str(tool_calls),
         }
         base_key = member_pane_key(workgroup_name, agent_name)
         if inner_session_name:
@@ -236,13 +256,14 @@ def resolve_external_session_member_roster(
     workflow_state: str,
     session_live: bool,
     saved_pairs: AbstractSet[tuple[str, str]] | None = None,
-) -> list[tuple[str, str, str, str, str]]:
-    """Hydrate `(workgroup, agent, state, model_badge, transcript_path)` from `agent_states.json`."""
+) -> list[tuple[str, str, str, str, str, int]]:
+    """Hydrate `(workgroup, agent, state, model_badge, transcript_path, tool_calls)` from `agent_states.json` with transcript fallback."""
     from forersi.agent_runtimes.base_runtime import (
         COMPLETED_WORKFLOW_TOKENS,
         RESUMABLE_PAUSED_WORKFLOW_TOKENS,
         resolve_inactive_member_state,
     )
+    from forersi.workflow_runtimes.inflight_pulse import count_member_tool_calls
 
     resolved_session_root = session_directory.resolve()
     normalized_wf = workflow_state.strip().lower()
@@ -263,7 +284,10 @@ def resolve_external_session_member_roster(
             parsed_workflow = json.loads(workflow_record_path.read_text(encoding="utf-8"))
             if isinstance(parsed_workflow, Mapping):
                 is_ssh_mirror = bool(str(parsed_workflow.get("remote_ssh_target") or "").strip())
-    member_metadata: dict[tuple[str, str], tuple[str, str, str]] = {}
+    discovered_pairs = (
+        set(saved_pairs) if saved_pairs is not None else discover_saved_members(session_directory)
+    )
+    member_metadata: dict[tuple[str, str], tuple[str, str, str, int]] = {}
     states_path = resolved_session_root / WorkflowConfig.RUNTIME_DIR_NAME / "agent_states.json"
     if states_path.is_file():
         try:
@@ -309,6 +333,18 @@ def resolve_external_session_member_roster(
                             transcript_path = ""
                     except OSError:
                         transcript_path = ""
+                raw_tc = entry.get("tool_calls")
+                has_recorded_tc = isinstance(raw_tc, int) and not isinstance(raw_tc, bool)
+                recorded_tc = max(0, int(raw_tc)) if has_recorded_tc else 0
+                if not has_recorded_tc or (
+                    not session_live
+                    and recorded_tc == 0
+                    and (workgroup_name, agent_name) in discovered_pairs
+                ):
+                    recorded_tc = max(
+                        recorded_tc,
+                        count_member_tool_calls(resolved_session_root, workgroup_name, agent_name),
+                    )
                 default_state = (
                     (
                         "ready"
@@ -322,16 +358,14 @@ def resolve_external_session_member_roster(
                     member_state or default_state,
                     model_badge,
                     transcript_path,
+                    recorded_tc,
                 )
 
-    discovered_pairs = (
-        set(saved_pairs) if saved_pairs is not None else discover_saved_members(session_directory)
-    )
     all_pairs = sorted(
         discovered_pairs | set(member_metadata),
         key=lambda pair: (int(workgroup_order(pair[0])), pair[0], agent_sort_key(pair[1])),
     )
-    roster: list[tuple[str, str, str, str, str]] = []
+    roster: list[tuple[str, str, str, str, str, int]] = []
     for workgroup_name, agent_name in all_pairs:
         if workgroup_name == "global" and agent_name == "coordinator":
             fallback_state = "ready" if session_live else inactive_fallback_state
@@ -341,11 +375,15 @@ def resolve_external_session_member_roster(
             fallback_state = inactive_fallback_state
         else:
             fallback_state = "sleeping"
-        member_state, model_badge, transcript_path = member_metadata.get(
-            (workgroup_name, agent_name),
-            (fallback_state, "", ""),
+        existing_meta = member_metadata.get((workgroup_name, agent_name))
+        if existing_meta is not None:
+            member_state, model_badge, transcript_path, tool_calls = existing_meta
+        else:
+            member_state, model_badge, transcript_path = (fallback_state, "", "")
+            tool_calls = count_member_tool_calls(resolved_session_root, workgroup_name, agent_name)
+        roster.append(
+            (workgroup_name, agent_name, member_state, model_badge, transcript_path, tool_calls)
         )
-        roster.append((workgroup_name, agent_name, member_state, model_badge, transcript_path))
     return roster
 
 
@@ -433,7 +471,7 @@ def format_dormant_member_header(
     """Build a `<0.1ms` ANSI header (plus optional unviewed placeholder notice) without reading JSONLs."""
     is_zh = read_ui_language(ui_language_path()) == "zh"
     clean_model = normalize_transcript_model_label(model_label)
-    badge = f" \x1b[2m· {clean_model}\x1b[0m" if clean_model else ""
+    badge = f"  \x1b[2m{clean_model}\x1b[0m" if clean_model else ""
     header = f"\x1b[1;36m{workgroup_name}/{agent_name}\x1b[0m{badge}"
     if not placeholder:
         return header
@@ -844,35 +882,37 @@ def list_saved_member_transcript_files(
                     for path in sorted(member_dir.glob("*.jsonl")):
                         add_path(path)
         elif runtime_cls.harness_name == "claude":
+            from forersi.agent_runtimes.account_profiles import (
+                default_harness_config_dir,
+                isolated_profiles_directory,
+                resolve_profile_config_dir,
+            )
+            from forersi.workflow_runtimes.session_location import owns_native_harness_storage
+
             session_file = runtime_cls.member_file_path(
                 session_directory, workgroup_name, agent_name, ".session"
             )
             claude_dir = session_file.parent
+            project_directory = claude_dir / "projects" / "agents" / session_file.stem
+            owns_native = owns_native_harness_storage(session_directory)
+            resolved_session_dir = session_directory.resolve()
+            fallback_profiles: list[Path] = []
+            if owns_native:
+                for base_prof in (
+                    resolve_profile_config_dir("claude"),
+                    default_harness_config_dir("claude"),
+                ):
+                    if base_prof not in fallback_profiles:
+                        fallback_profiles.append(base_prof)
+                iso_root = isolated_profiles_directory("claude")
+                with suppress(OSError):
+                    if iso_root.is_dir():
+                        for prof_entry in sorted(iso_root.iterdir()):
+                            if prof_entry.is_dir() and prof_entry not in fallback_profiles:
+                                fallback_profiles.append(prof_entry)
+
             claude_by_name: OrderedDict[str, Path] = OrderedDict()
             claude_candidates: list[Path] = []
-
-            def collect_claude_meta(
-                payload: object,
-                target_dir: Path,
-                candidates: list[Path],
-            ) -> None:
-                if not isinstance(payload, dict):
-                    return
-                if (
-                    isinstance(link := payload.get("transcript_link"), str)
-                    and link
-                    and can_use_claude_transcript_link(Path(link), claude_dir=target_dir)
-                ):
-                    candidates.append(Path(link))
-                if isinstance(conversation_id := payload.get("id"), str) and conversation_id:
-                    with suppress(OSError):
-                        if target_dir.is_dir():
-                            candidates.extend(
-                                match
-                                for match in sorted(target_dir.rglob(f"{conversation_id}.jsonl"))
-                                if "subagents" not in match.parts
-                            )
-
             history_file = runtime_cls.member_file_path(
                 session_directory, workgroup_name, agent_name, ".history-sessions"
             )
@@ -882,7 +922,15 @@ def list_saved_member_transcript_files(
                         encoding="utf-8", errors="replace"
                     ).splitlines():
                         with suppress(ValueError):
-                            collect_claude_meta(json.loads(raw_line), claude_dir, claude_candidates)
+                            _collect_claude_binding_candidates(
+                                json.loads(raw_line),
+                                claude_dir=claude_dir,
+                                project_directory=project_directory,
+                                resolved_session_dir=resolved_session_dir,
+                                owns_native=owns_native,
+                                fallback_profiles=fallback_profiles,
+                                candidates=claude_candidates,
+                            )
             with suppress(OSError):
                 if claude_dir.is_dir():
                     scope_sessions = sorted(
@@ -891,12 +939,15 @@ def list_saved_member_transcript_files(
                     )
                     for meta_file in scope_sessions:
                         with suppress(OSError, ValueError):
-                            collect_claude_meta(
+                            _collect_claude_binding_candidates(
                                 json.loads(meta_file.read_text(encoding="utf-8")),
-                                claude_dir,
-                                claude_candidates,
+                                claude_dir=claude_dir,
+                                project_directory=project_directory,
+                                resolved_session_dir=resolved_session_dir,
+                                owns_native=owns_native,
+                                fallback_profiles=fallback_profiles,
+                                candidates=claude_candidates,
                             )
-            project_directory = claude_dir / "projects" / "agents" / session_file.stem
             with suppress(OSError):
                 if project_directory.is_dir():
                     claude_candidates.extend(
@@ -904,10 +955,14 @@ def list_saved_member_transcript_files(
                     )
             with suppress(OSError, ValueError):
                 if session_file.is_file():
-                    collect_claude_meta(
+                    _collect_claude_binding_candidates(
                         json.loads(session_file.read_text(encoding="utf-8")),
-                        claude_dir,
-                        claude_candidates,
+                        claude_dir=claude_dir,
+                        project_directory=project_directory,
+                        resolved_session_dir=resolved_session_dir,
+                        owns_native=owns_native,
+                        fallback_profiles=fallback_profiles,
+                        candidates=claude_candidates,
                     )
             for candidate in claude_candidates:
                 with suppress(OSError):
@@ -946,6 +1001,103 @@ def list_saved_member_transcript_files(
 
     discovered.sort(key=_safe_mtime)
     return discovered
+
+
+def _collect_claude_binding_candidates(
+    payload: object,
+    *,
+    claude_dir: Path,
+    project_directory: Path,
+    resolved_session_dir: Path,
+    owns_native: bool,
+    fallback_profiles: Sequence[Path],
+    candidates: list[Path],
+) -> None:
+    """Resolve workflow-owned and unbound Turn-1 `<native_profile>/projects/*/<id>.jsonl` transcripts."""
+    if not isinstance(payload, dict):
+        return
+    from forersi.agent_runtimes.claude_code.record_file import is_bound_claude_transcript
+    from forersi.workflow_runtimes.session_location import is_foreign_os_path
+
+    raw_id = payload.get("id")
+    conversation_id = raw_id.strip() if isinstance(raw_id, str) else ""
+    safe_id = (
+        conversation_id
+        if conversation_id and "/" not in conversation_id and "\\" not in conversation_id
+        else ""
+    )
+    owned_transcript = project_directory / f"{safe_id}.jsonl" if safe_id else None
+    bound_link_present = False
+    raw_previous = payload.get("previous_transcript_links")
+    all_links = [
+        payload.get("transcript_link"),
+        *(raw_previous if isinstance(raw_previous, list) else ()),
+    ]
+    if owns_native:
+        for idx, raw_link in enumerate(all_links):
+            if not (isinstance(raw_link, str) and raw_link.strip()):
+                continue
+            clean_link = raw_link.strip()
+            if is_foreign_os_path(clean_link):
+                continue
+            link_path = Path(clean_link).expanduser()
+            if not can_use_claude_transcript_link(link_path, claude_dir=claude_dir):
+                continue
+            candidates.append(link_path)
+            if idx == 0:
+                with suppress(OSError):
+                    bound_link_present = link_path.is_file()
+
+    if not safe_id:
+        return
+    agents_root = claude_dir / "projects" / "agents"
+    with suppress(OSError):
+        if owned_transcript is not None and owned_transcript.is_file():
+            candidates.append(owned_transcript)
+        else:
+            if agents_root.is_dir():
+                candidates.extend(
+                    match
+                    for match in sorted(agents_root.glob(f"*/{safe_id}.jsonl"))
+                    if match.is_file()
+                )
+            local_projects = claude_dir / "projects"
+            if local_projects.is_dir():
+                candidates.extend(
+                    match
+                    for match in sorted(local_projects.glob(f"*/{safe_id}.jsonl"))
+                    if match.is_file()
+                )
+
+    if owns_native and not bound_link_present:
+        raw_profile = str(payload.get("native_profile") or "").strip()
+        profile_dirs: list[Path] = []
+        if raw_profile and not is_foreign_os_path(raw_profile):
+            profile_dirs.append(Path(raw_profile).expanduser())
+        for fb_prof in fallback_profiles:
+            if fb_prof not in profile_dirs:
+                profile_dirs.append(fb_prof)
+        for prof_dir in profile_dirs:
+            projects_root = prof_dir / "projects"
+            with suppress(OSError):
+                if not projects_root.is_dir():
+                    continue
+                for native_cand in sorted(projects_root.glob(f"*/{safe_id}.jsonl")):
+                    if not can_use_claude_transcript_link(native_cand, claude_dir=claude_dir):
+                        continue
+                    if native_cand.is_symlink():
+                        if not native_cand.resolve().is_relative_to(resolved_session_dir):
+                            continue
+                    elif native_cand.is_file():
+                        if (
+                            owned_transcript is not None
+                            and not is_bound_claude_transcript(native_cand, owned_transcript)
+                            and native_cand.stat().st_nlink > 1
+                        ):
+                            continue
+                    else:
+                        continue
+                    candidates.append(native_cand)
 
 
 def collect_mirrored_codex_thread_ids(id_path: Path, *, strict: bool = False) -> list[str]:
@@ -1070,11 +1222,11 @@ def normalize_transcript_model_label(
     raw_model: str | None,
     raw_effort: str | None = None,
 ) -> str:
-    """Format a clean `model · effort` header tag without duplicated effort suffixes."""
+    """Format a clean `model effort` header tag without duplicated effort suffixes."""
     model, effort = normalize_model_and_effort(raw_model, raw_effort)
     if not model:
         return effort
-    return f"{model} · {effort}" if effort else model
+    return f"{model} {effort}" if effort else model
 
 
 def encode_dormant_fold_marker(fold_id: int, detail_lines: Sequence[str]) -> str:
@@ -1327,7 +1479,7 @@ def agent_sort_key(agent_name: str) -> tuple[int, str, int, int]:
         "watchdog": 1,
         "auditor": 1,
         "explorer": 2,
-        "curator": 2,
+        "knowledge": 2,
         "checker": 3,
         "experimenter": 4,
     }

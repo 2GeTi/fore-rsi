@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import random
 import re
 import time
 from collections.abc import AsyncGenerator, Callable, Mapping
@@ -47,6 +48,7 @@ from forersi.agent_runtimes.authentication import (
     run_isolated_or_default_sign_in,
 )
 from forersi.agent_runtimes.installation import find_installed_cli, resolve_cli_executable
+from forersi.agent_runtimes.session_profiles import probe_session_oauth_pool_login
 from forersi.config import user_state_dir
 from forersi.utils.paths import try_lock_file_nonblocking, unlock_file, write_private_text
 
@@ -77,8 +79,10 @@ __all__ = [
 
 AGY_HEADLESS_AUTH_STATE_FILENAME = "agy_headless_auth.json"
 AGY_HEADLESS_AUTH_LOCK_FILENAME = "agy_headless_auth.lock"
-AGY_AUTH_STAMP_TTL_SECONDS = 15.0
+AGY_AUTH_STAMP_TTL_SECONDS = 240.0
+AGY_AUTH_STAMP_JITTER_RANGE: tuple[float, float] = (0.80, 1.25)
 AGY_AUTH_POLL_INTERVAL_SECONDS = 4.0
+AGY_AUTH_POLL_JITTER_RANGE: tuple[float, float] = (0.80, 1.30)
 AGY_AUTH_PROBE_TIMEOUT_SECONDS = 30.0
 AGY_AUTH_WAIT_TIMEOUT_SECONDS = 180.0
 
@@ -177,12 +181,16 @@ async def ensure_agy_headless_auth(
             remaining,
         )
         while time.monotonic() < deadline:
+            jittered_poll = bounded_poll * random.uniform(*AGY_AUTH_POLL_JITTER_RANGE)
             await sleep_until_next_poll(
-                min(bounded_poll, max(0.05, deadline - time.monotonic())),
+                min(jittered_poll, max(0.05, deadline - time.monotonic())),
                 cancel_check=cancel_check,
             )
+            target_profile = _infer_agy_profile_id_from_environment(environment)
             refreshed_env = apply_harness_profile_environment(
-                "antigravity", agy_probe_environment(os.environ)
+                "antigravity",
+                agy_probe_environment(os.environ),
+                profile_id=target_profile,
             )
             if await probe_agy_account_status(executable, refreshed_env) == "ok":
                 write_agy_auth_stamp(executable, status="ok", environment=refreshed_env)
@@ -240,18 +248,33 @@ def has_fresh_agy_auth_stamp(
     executable: Path,
     *,
     environment: Mapping[str, str] | None = None,
-    ttl_seconds: float = AGY_AUTH_STAMP_TTL_SECONDS,
+    ttl_seconds: float | None = None,
 ) -> bool:
-    """Return whether `agy_headless_auth.json` has a verified `status == 'ok'` within `ttl_seconds`."""
+    """Return whether `agy_headless_auth.json` has an unexpired `'ok'` stamp with matching credential mtime."""
     state = read_agy_auth_state()
     entry = state.get(agy_auth_key(executable, environment))
     if not isinstance(entry, dict) or entry.get("status") != "ok":
         return False
     verified_at = entry.get("verified_at")
-    if not isinstance(verified_at, (int, float)):
+    if not isinstance(verified_at, int | float) or isinstance(verified_at, bool):
         return False
-    age = time.time() - float(verified_at)
-    return 0.0 <= age <= ttl_seconds
+    recorded_sig = entry.get("cred_sig")
+    if isinstance(recorded_sig, list):
+        live_sig = _agy_credential_files_signature(
+            _resolve_agy_cli_dir_from_environment(environment)
+        )
+        if live_sig != recorded_sig:
+            return False
+    now = time.time()
+    age = now - float(verified_at)
+    if age < 0.0:
+        return False
+    if ttl_seconds is not None:
+        return age <= ttl_seconds
+    expires_at = entry.get("expires_at")
+    if isinstance(expires_at, int | float) and not isinstance(expires_at, bool):
+        return now <= float(expires_at)
+    return age <= AGY_AUTH_STAMP_TTL_SECONDS
 
 
 def has_unauthenticated_agy_auth_stamp(
@@ -270,15 +293,21 @@ def write_agy_auth_stamp(
     status: str,
     environment: Mapping[str, str] | None = None,
 ) -> None:
-    """Persist `status` (`'ok'` or `'unauthenticated'`) for `(executable, profile)` in `agy_headless_auth.json`."""
+    """Persist jittered `status` (`'ok'` or `'unauthenticated'`) and credential mtime signature."""
     state_file = user_state_dir() / AGY_HEADLESS_AUTH_STATE_FILENAME
     state = read_agy_auth_state()
     now = time.time()
-    state[agy_auth_key(executable, environment)] = (
-        {"status": "ok", "verified_at": now}
-        if status == "ok"
-        else {"status": status, "checked_at": now}
-    )
+    if status == "ok":
+        cli_dir = _resolve_agy_cli_dir_from_environment(environment)
+        jittered_ttl = AGY_AUTH_STAMP_TTL_SECONDS * random.uniform(*AGY_AUTH_STAMP_JITTER_RANGE)
+        state[agy_auth_key(executable, environment)] = {
+            "status": "ok",
+            "verified_at": now,
+            "expires_at": now + jittered_ttl,
+            "cred_sig": _agy_credential_files_signature(cli_dir),
+        }
+    else:
+        state[agy_auth_key(executable, environment)] = {"status": status, "checked_at": now}
     with suppress(OSError):
         write_private_text(state_file, json.dumps(state, separators=(",", ":")) + "\n")
 
@@ -354,7 +383,8 @@ async def acquire_agy_auth_singleflight(
                         "Antigravity authentication unavailable: timed out waiting for "
                         "singleflight sign-in check."
                     )
-                await asyncio.sleep(min(0.25, max(0.05, deadline - time.monotonic())))
+                retry_wait = 0.25 * random.uniform(*AGY_AUTH_POLL_JITTER_RANGE)
+                await asyncio.sleep(min(retry_wait, max(0.05, deadline - time.monotonic())))
             yield has_fresh_agy_auth_stamp(executable, environment=environment)
         finally:
             if locked:
@@ -404,6 +434,34 @@ def _resolve_agy_cli_dir_from_environment(environment: Mapping[str, str] | None)
     with suppress(OSError):
         return resolved.resolve()
     return resolved
+
+
+def _infer_agy_profile_id_from_environment(environment: Mapping[str, str] | None) -> str | None:
+    """Infer the target isolated `profile_id` (`'default'` or `'acct-*'`) from `environment`."""
+    cli_dir = _resolve_agy_cli_dir_from_environment(environment)
+    default_dir = default_harness_config_dir("antigravity")
+    with suppress(OSError):
+        if cli_dir.resolve() == default_dir.resolve():
+            return "default"
+    return cli_dir.name if cli_dir.name else None
+
+
+def _agy_credential_files_signature(cli_dir: Path) -> list[list[object]]:
+    """Capture `(path, st_mtime_ns, st_size)` for `cli_dir`'s OAuth token and settings files."""
+    default_dir = default_harness_config_dir("antigravity")
+    is_default = True
+    with suppress(OSError):
+        is_default = cli_dir.resolve() == default_dir.resolve()
+    watched = (
+        *agy_profile_credential_paths(cli_dir, is_default=is_default),
+        cli_dir / "settings.json",
+    )
+    signature: list[list[object]] = []
+    for path in watched:
+        with suppress(OSError):
+            st = path.stat()
+            signature.append([os.path.normcase(str(path)), st.st_mtime_ns, st.st_size])
+    return signature
 
 
 def agy_auth_key(executable: Path, environment: Mapping[str, str] | None = None) -> str:
@@ -484,6 +542,32 @@ async def has_agy_account_login(
     return await cached_account_auth_probe(cache_namespace, executable, watched, probe)
 
 
+async def _has_session_agy_account_login(
+    executable: Path,
+    *,
+    session_dir: Path | None,
+    model: str | None,
+) -> bool:
+    """Return whether at least one session-enabled Antigravity OAuth profile passes `agy models`."""
+
+    async def _probe_one(profile_id: str | None) -> bool:
+        if profile_id is None:
+            return await has_agy_account_login(executable)
+        candidate_env = apply_harness_profile_environment(
+            "antigravity",
+            agy_probe_environment(os.environ),
+            profile_id=profile_id,
+        )
+        return await has_agy_account_login(executable, environment=candidate_env)
+
+    return await probe_session_oauth_pool_login(
+        "antigravity",
+        session_dir,
+        model=model,
+        probe_profile=_probe_one,
+    )
+
+
 async def can_open_agy_standby(
     *,
     model: str | None = None,
@@ -508,7 +592,9 @@ async def can_open_agy_standby(
             if report.quarantined_verdicts and report.healthy_entries:
                 logger.warning("{}", report.format_quarantine_notice(is_zh=False))
             return bool(report.healthy_entries)
-        return await has_agy_account_login(executable)
+        return await _has_session_agy_account_login(
+            executable, session_dir=session_dir, model=model
+        )
     except (OSError, TimeoutError, RuntimeError, SystemExit):
         return False
 
@@ -556,7 +642,7 @@ async def ensure_agy_cli_authenticated(
             logger.warning("{}", report.format_quarantine_notice(is_zh=False))
         return
 
-    if await has_agy_account_login(executable):
+    if await _has_session_agy_account_login(executable, session_dir=session_dir, model=model):
         return
 
     if configured_agy_model_provider() == "gemini" and snapshot.mode != "oauth":

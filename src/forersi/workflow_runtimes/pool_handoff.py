@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Read-only handoff section assembly over `Task`, `ExplorationPool`, and session ledgers.
+"""Read-only handoff section assembly over `Task`, `ExplorationPool`, and `operator_intent.md`.
 
 Preserves complete active task goals, stop conditions, non-superseded operator directives across
-all revisions of `operator_intent.md`, decision-ledger rationales, and falsified dead-end causes
-without arbitrary mid-sentence character chopping.
+all revisions of `operator_intent.md`, promoted mature milestones, and falsified dead-end causes
+directly from `ExplorationPool` without duplicate side ledgers or mid-sentence character chopping.
 """
 
 from __future__ import annotations
@@ -30,9 +30,7 @@ if TYPE_CHECKING:
 __all__ = [
     "build_task_pool_handoff_sections",
     "collect_recent_dead_end_autopsies",
-    "extract_recent_decision_ledger_lines",
     "extract_recent_operator_intent_lines",
-    "extract_recent_retired_ledger_entries",
 ]
 
 
@@ -41,9 +39,8 @@ def build_task_pool_handoff_sections(
     agent: BaseAgent,
     *,
     intent_path: Path,
-    ledger_path: Path,
 ) -> tuple[HandoffSection, ...]:
-    """Assemble full task directives, decision ledger entries, and pool history for non-blind roles."""
+    """Assemble full task directives and `ExplorationPool` frontier/dead-end history for non-blind roles."""
     if agent.role_name == "Checker":
         return ()
     sections: list[HandoffSection] = []
@@ -78,23 +75,13 @@ def build_task_pool_handoff_sections(
     if directive_lines:
         sections.append(("Task Requirements & Notes", tuple(directive_lines)))
 
-    ledger_entries = _parse_decision_ledger_entries(ledger_path)[-8:]
-    history_lines = [formatted for _, _, _, _, formatted in ledger_entries]
-    covered_keys = {
-        (cand_id, _normalize_ledger_title(title))
-        for cand_id, title, _, _, _ in ledger_entries
-        if cand_id
-    }
+    history_lines: list[str] = []
     with suppress(OSError, sqlite3.Error, ValueError):
         pool_items = workflow.exploration_pool.list()
         mature_items = [
-            item
-            for item in pool_items
-            if item.exploration_id
-            and item.status == "mature"
-            and (item.exploration_id, _normalize_ledger_title(item.name)) not in covered_keys
+            item for item in pool_items if item.exploration_id and item.status == "mature"
         ]
-        for item in mature_items[-6:]:
+        for item in mature_items[-8:]:
             adopted = (
                 ", ".join(item.adopted_conditions)
                 if item.adopted_conditions
@@ -105,13 +92,9 @@ def build_task_pool_handoff_sections(
                 f"- Mature #{item.exploration_id} {clean_name} (adopted: {adopted})"
             )
         retired_items = [
-            item
-            for item in pool_items
-            if item.exploration_id
-            and item.status == "retired"
-            and (item.exploration_id, _normalize_ledger_title(item.name)) not in covered_keys
+            item for item in pool_items if item.exploration_id and item.status == "retired"
         ]
-        for item in retired_items[-6:]:
+        for item in retired_items[-8:]:
             why = " ".join(
                 (
                     item.branch_stop_reason
@@ -171,8 +154,8 @@ def extract_recent_operator_intent_lines(intent_path: Path) -> list[str]:
     return []
 
 
-def _normalize_ledger_title(title: str) -> str:
-    """Normalize a candidate title for cross-session `(candidate_id, title)` deduplication."""
+def _normalize_candidate_title(title: str) -> str:
+    """Normalize a candidate title for `(candidate_id, title)` deduplication."""
     return " ".join(title.split()).lower()
 
 
@@ -184,112 +167,22 @@ def _sanitize_autopsy_field(text: str, *, max_chars: int | None = None) -> str:
     return cleaned
 
 
-def _parse_ledger_header(head: str) -> tuple[str, str, str]:
-    """Split `'<id> <title> (<outcome>, <stamp>)'` into `(candidate_id, title, outcome)`."""
-    cand_id, _, rest = head.partition(" ")
-    cand_id = cand_id.strip()
-    rest = rest.strip()
-    if not rest.endswith(")"):
-        return cand_id, rest, ""
-    depth = 0
-    open_idx = -1
-    for idx in range(len(rest) - 1, -1, -1):
-        ch = rest[idx]
-        if ch == ")":
-            depth += 1
-        elif ch == "(":
-            depth -= 1
-            if depth == 0:
-                open_idx = idx
-                break
-    if open_idx == -1:
-        return cand_id, rest, ""
-    title = rest[:open_idx].strip()
-    meta = rest[open_idx + 1 : -1].strip()
-    outcome = meta.rsplit(",", 1)[0].strip() if "," in meta else meta
-    return cand_id, title, outcome
-
-
-def _is_retired_candidate_outcome(candidate_id: str, outcome: str) -> bool:
-    """Return `True` for retired/rejected candidate entries (excluding `rejected_closeout` or `coord`)."""
-    if candidate_id in ("", BASELINE_ID, "coord", "closeout"):
-        return False
-    low = outcome.strip().lower()
-    return low in ("retired", "rejected") or low.startswith(
-        ("retired ", "retired(", "rejected ", "rejected(")
-    )
-
-
-def _parse_decision_ledger_entries(ledger_path: Path) -> list[tuple[str, str, str, str, str]]:
-    """Return `(candidate_id, title, outcome, details_text, formatted_line)` for ledger entries."""
-    if not ledger_path.is_file():
-        return []
-    parsed: list[tuple[str, str, str, str, str]] = []
-    with suppress(OSError):
-        raw = ledger_path.read_text(encoding="utf-8", errors="replace")
-        entries = [part.strip() for part in f"\n{raw}".split("\n## #")[1:] if part.strip()]
-        for entry in entries:
-            entry_lines = [row.strip() for row in entry.splitlines() if row.strip()]
-            if not entry_lines:
-                continue
-            head = " ".join(entry_lines[0].split())
-            cand_id, title, outcome = _parse_ledger_header(head)
-            details = [
-                " ".join(row.lstrip("- ").split())
-                for row in entry_lines[1:5]
-                if row.startswith("- ")
-            ]
-            details_text = " | ".join(details)
-            joined = f": {details_text}" if details_text else ""
-            parsed.append((cand_id, title, outcome, details_text, f"- #{head}{joined}"))
-    return parsed
-
-
-def extract_recent_decision_ledger_lines(
-    ledger_path: Path,
-    *,
-    max_entries: int = 8,
-) -> tuple[list[str], set[str]]:
-    """Return `(summary_lines, covered_candidate_ids)` from tail entries of `decision_ledger.md`."""
-    entries = _parse_decision_ledger_entries(ledger_path)[-max_entries:]
-    lines = [formatted for _, _, _, _, formatted in entries]
-    covered_ids = {cand_id for cand_id, _, _, _, _ in entries if cand_id}
-    return lines, covered_ids
-
-
-def extract_recent_retired_ledger_entries(
-    ledger_path: Path,
-    *,
-    max_entries: int = 6,
-) -> list[tuple[str, str, str, str]]:
-    """Return tail `(candidate_id, title, rationale, formatted_line)` for retired candidate entries."""
-    retired = [
-        (cand_id, title, details_text, formatted)
-        for cand_id, title, outcome, details_text, formatted in _parse_decision_ledger_entries(
-            ledger_path
-        )
-        if _is_retired_candidate_outcome(cand_id, outcome)
-    ]
-    return retired[-max_entries:]
-
-
 def collect_recent_dead_end_autopsies(
     pool_items: Sequence[ExplorationItem],
-    ledger_path: Path,
     *,
     max_entries: int = 6,
     latest_autopsy: DeadEndAutopsy | None = None,
     latest_candidate_key: tuple[str, str] | None = None,
     patch_path_resolver: Callable[[ExplorationItem], Path | None] | None = None,
 ) -> tuple[DeadEndAutopsy, ...]:
-    """Collect deduplicated recent `DeadEndAutopsy` entries across `ExplorationPool` and `decision_ledger.md`."""
+    """Collect deduplicated recent `DeadEndAutopsy` entries directly from `ExplorationPool`."""
     dead_ends: list[DeadEndAutopsy] = []
     seen_keys: set[tuple[str, str]] = set()
     if latest_autopsy is not None:
         dead_ends.append(latest_autopsy)
         if latest_candidate_key is not None:
             seen_keys.add(
-                (latest_candidate_key[0], _normalize_ledger_title(latest_candidate_key[1]))
+                (latest_candidate_key[0], _normalize_candidate_title(latest_candidate_key[1]))
             )
 
     for settled_item in reversed(pool_items):
@@ -301,7 +194,7 @@ def collect_recent_dead_end_autopsies(
             and settled_item.status == "retired"
             and settled_item.branch_stop_reason
         ):
-            key = (settled_item.exploration_id, _normalize_ledger_title(settled_item.name))
+            key = (settled_item.exploration_id, _normalize_candidate_title(settled_item.name))
             if key in seen_keys:
                 continue
             seen_keys.add(key)
@@ -321,29 +214,6 @@ def collect_recent_dead_end_autopsies(
                     archived_patch_path=(
                         str(patch_file) if patch_file is not None and patch_file.is_file() else None
                     ),
-                )
-            )
-
-    if len(dead_ends) < max_entries:
-        for cand_id, title, rationale, _ in reversed(
-            extract_recent_retired_ledger_entries(ledger_path, max_entries=max_entries + 4)
-        ):
-            if len(dead_ends) >= max_entries:
-                break
-            key = (cand_id, _normalize_ledger_title(title))
-            if key in seen_keys:
-                continue
-            seen_keys.add(key)
-            raw_route = f"#{cand_id} ({title})" if title else f"#{cand_id}"
-            route = _sanitize_autopsy_field(raw_route)
-            if any(existing.attempted_route == route for existing in dead_ends):
-                continue
-            falsification = _sanitize_autopsy_field(rationale or raw_route, max_chars=400) or route
-            dead_ends.append(
-                DeadEndAutopsy(
-                    attempted_route=route,
-                    physical_falsification=falsification,
-                    archived_patch_path=None,
                 )
             )
     return tuple(dead_ends)

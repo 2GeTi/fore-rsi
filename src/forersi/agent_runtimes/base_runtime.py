@@ -5,6 +5,8 @@
 
 import asyncio
 import json
+import os
+import random
 import subprocess
 import sys
 import time
@@ -25,24 +27,28 @@ from forersi.agent_runtimes.account_profiles import (
     SIGNED_OUT_PROFILE_ID,
     SessionApiKeyEntry,
     SessionAuthMode,
-    activate_account_profile,
     active_account_profile_id,
     active_account_profile_stamp,
     classify_profile_quota_or_auth_fault,
     describe_session_auth,
     extract_quota_reset_timestamp,
+    harness_launch_environment_overrides,
     infer_enclosing_session_dir,
     is_burst_rate_limit_fault,
-    list_account_profiles,
-    maybe_prefer_healthy_pi_oauth_profile,
-    models_match_quota_key,
     parse_burst_retry_delay_seconds,
     probe_session_api_key_pool,
     record_profile_quota_exhausted,
-    select_healthy_backup_profile,
+    resolve_profile_config_dir,
     select_member_session_api_key,
     session_key_launch_overrides,
     session_member_credential_tag,
+)
+from forersi.agent_runtimes.cache_lifecycle import (
+    CacheGapSample,
+    EndpointCacheSamplePool,
+    VendorCacheProfile,
+    calibrate_effective_cache_horizon,
+    resolve_vendor_cache_profile,
 )
 from forersi.agent_runtimes.context_window import resolve_auto_compact_tokens
 from forersi.agent_runtimes.ephemeral import (
@@ -54,6 +60,13 @@ from forersi.agent_runtimes.ephemeral import (
 )
 from forersi.agent_runtimes.pane_activation import get_pane_activation_manager
 from forersi.agent_runtimes.pricing import resolve_model_pricing
+from forersi.agent_runtimes.quota_monitor import schedule_session_pool_quota_probe
+from forersi.agent_runtimes.session_profiles import (
+    bind_member_session_oauth_lease,
+    list_session_enabled_profiles,
+    resolve_member_session_oauth_profile_id,
+    select_ephemeral_session_oauth_profile,
+)
 from forersi.agent_runtimes.tool_mcp import (
     AgentTool,
     ToolMcpHost,
@@ -65,6 +78,7 @@ from forersi.utils.terminal import (
     PaneLocation,
     call_terminal_rpc,
     ensure_terminal_pane,
+    remove_terminal_pane,
     report_terminal_metadata,
     run_terminal,
     terminal_executable,
@@ -75,7 +89,10 @@ from forersi.workflow_runtimes.task_state import normalize_budget_harness_key
 type MessageDeliveryMode = Literal["queue", "steer"]
 
 AGENT_STATE_METADATA_KEY = "forersi_state"
+AGENT_TOOL_CALLS_METADATA_KEY = "forersi_tool_calls"
 LOOPBACK_MCP_TIMEOUT_SECONDS = 86_400
+_MIN_HEADLESS_DAEMON_KEEPALIVE_SECONDS = 15.0
+_MAX_HEADLESS_DAEMON_KEEPALIVE_SECONDS = 1_800.0
 PAUSED_PANE_STATES: frozenset[str] = frozenset({"paused", "quota_exhausted"})
 TERMINAL_PANE_STATES: frozenset[str] = frozenset({"retired", "failed"})
 PRESERVED_PAUSE_MEMBER_STATES: frozenset[str] = frozenset(
@@ -123,6 +140,7 @@ def resolve_inactive_member_state(
 
 __all__ = [
     "AGENT_STATE_METADATA_KEY",
+    "AGENT_TOOL_CALLS_METADATA_KEY",
     "COMPLETED_WORKFLOW_TOKENS",
     "HIBERNATABLE_PANE_STATES",
     "LOOPBACK_MCP_TIMEOUT_SECONDS",
@@ -182,6 +200,7 @@ class BudgetCapableEphemeralRuntime(Protocol):
         max_cost_usd: float | None = None,
         auto_compact_tokens: int = AgentConfig.AUTO_COMPACT_TOKENS,
         context_scope_root: Path | None = None,
+        profile_id: str | None = None,
     ) -> EphemeralSubagentResult:
         """Execute a headless ephemeral subagent enforcing `max_cost_usd` mid-run."""
         ...
@@ -276,6 +295,8 @@ class AgentRuntime(ABC):
         self.awaiting_background_tasks = False
         self.preempt_lock = asyncio.Lock()
         self.current_pane_state = "ready"
+        self.current_pane_tool_calls = 0
+        self.desired_pane_tool_calls = 0
         self.step_completed = False
         self.step_completed_at: float | None = None
         self.last_stream_activity_at = 0.0
@@ -292,9 +313,16 @@ class AgentRuntime(ABC):
         self.launched_profile_stamp: tuple[str, int, int, str] | None = (
             self.current_credential_stamp()
         )
+        self._conversation_oauth_profile_id: str | None = None
         self.config_restart_pending = False
         self.profile_reload_pending = False
         self.pending_missing_session_briefing_reason: str | None = None
+        self._cache_sample_pool: EndpointCacheSamplePool = EndpointCacheSamplePool()
+        self._headless_keepalive_task: asyncio.Task[None] | None = None
+
+    def bind_cache_sample_pool(self, pool: EndpointCacheSamplePool) -> None:
+        """Bind this runtime to the shared session-wide `EndpointCacheSamplePool`."""
+        self._cache_sample_pool = pool
 
     def consume_missing_session_briefing_reason(self) -> str | None:
         """Pop and return any proactive missing-conversation rotation reason queued for Turn 1."""
@@ -397,6 +425,7 @@ class AgentRuntime(ABC):
         await self.remove_failed_pane()
         if headless_only or dormant or not self.is_entry_pane:
             try:
+                await self._prepare_member_oauth_lease_and_quotas()
                 await self.tool_mcp_host.publish(
                     self.tool_mcp,
                     address_file=self.get_agent_file_path(".mcp-url"),
@@ -429,6 +458,7 @@ class AgentRuntime(ABC):
 
         try:
             # Step 2: Expose this member's MCP tools on loopback and write its `.mcp-url` file.
+            await self._prepare_member_oauth_lease_and_quotas()
             await self.tool_mcp_host.publish(
                 self.tool_mcp,
                 address_file=self.get_agent_file_path(".mcp-url"),
@@ -522,24 +552,59 @@ class AgentRuntime(ABC):
             self in manager.headless_permit_holders and not manager.headless_turn_semaphore.locked()
         )
 
+    def _cancel_headless_keepalive_timer(self) -> None:
+        """Cancel any pending idle-reap timer for a warm 0-PTY headless daemon."""
+        task, self._headless_keepalive_task = self._headless_keepalive_task, None
+        if task is not None and not task.done() and task is not asyncio.current_task():
+            task.cancel()
+
+    async def _reap_expired_headless_daemon(self, delay_seconds: float) -> None:
+        """Stop an idle 0-PTY headless daemon once its warm-cache keepalive window elapses."""
+        try:
+            await asyncio.sleep(max(1.0, delay_seconds))
+        except asyncio.CancelledError:
+            return
+        if self.closed or self.turn_in_progress or self.dormant or not self.headless_active:
+            return
+        async with self.lifecycle, self.message_lock:
+            if (
+                self.closed
+                or self.turn_in_progress
+                or self.dormant
+                or not self.headless_active
+                or self.current_pane_state not in HIBERNATABLE_PANE_STATES
+            ):
+                return
+            await self.suspend_to_dormant_pane()
+
     async def ensure_turn_ready(self) -> None:
         """Wake a dormant member and hold a headless or PTY permit before dispatching a prompt."""
         manager = get_pane_activation_manager(self.terminal_session_name)
         async with self.lifecycle:
             if self.closed:
                 raise RuntimeError("This runtime was closed and cannot execute a turn.")
+            self._cancel_headless_keepalive_timer()
             self.turn_in_progress = True
             try:
                 if not self.dormant:
                     if self.headless_active:
-                        if not self.is_entry_pane:
-                            await manager.acquire_headless_turn_permit(self)
+                        if (
+                            self.config_restart_pending
+                            or self.profile_reload_pending
+                            or not self.has_live_headless_process()
+                        ):
+                            await self.suspend_to_dormant_pane()
+                        else:
+                            if not self.is_entry_pane:
+                                await manager.acquire_headless_turn_permit(self)
+                            return
+                    else:
+                        if not self.is_entry_pane and self.has_live_pane_process():
+                            await manager.acquire_turn_permit(self)
                         return
-                    if not self.is_entry_pane and self.has_live_pane_process():
-                        await manager.acquire_turn_permit(self)
-                    return
                 if self.workspace_id is None:
                     raise RuntimeError("Start the runtime before dispatching a workflow turn.")
+                await self._prepare_member_oauth_lease_and_quotas()
                 if not self.is_entry_pane:
                     await manager.acquire_headless_turn_permit(self)
                     try:
@@ -587,6 +652,7 @@ class AgentRuntime(ABC):
         prior_pane_state = self.current_pane_state
         promoted_entry = self.is_entry_pane and prior_pane_state in STANDBY_ENTRY_PANE_STATES
         try:
+            await self._prepare_member_oauth_lease_and_quotas()
             await self.open_conversation()
             command = self.build_launch_command(
                 executable, system_prompt=self.effective_system_prompt()
@@ -663,7 +729,11 @@ class AgentRuntime(ABC):
         if self.has_live_pane_process():
             if self.is_entry_pane:
                 self.sync_profile_reload_if_needed()
-                if self.profile_reload_pending and not self.turn_active:
+                if (
+                    self.profile_reload_pending
+                    and not self.turn_active
+                    and not self.needs_cross_account_conversation_rotation()
+                ):
                     await self.reconnect(initial_state=self.current_pane_state)
             return
         async with self.lifecycle:
@@ -678,10 +748,18 @@ class AgentRuntime(ABC):
                 self.pane_id, self.terminal_id = pane["pane_id"], pane["terminal_id"]
                 get_pane_activation_manager(self.terminal_session_name).register(self)
                 return
+            if self.needs_cross_account_conversation_rotation():
+                async with self.message_lock:
+                    await self.prepare_for_conversation_reset()
+                    archived = await self.archive_active_conversation()
+                    if archived or not self.has_saved_conversation():
+                        self._conversation_oauth_profile_id = None
+                    if archived:
+                        self.pending_missing_session_briefing_reason = "seat_account_switch"
             await self.attach_live_pane_runtime()
 
     async def suspend_if_idle(self) -> None:
-        """Stop any idle background turn runner and render `self.pane_id` as a zero-PTY transcript view."""
+        """Release turn permits and either retain warm 0-PTY sticky daemons or hibernate to dormant."""
         if (
             self.closed
             or not self.workspace_id
@@ -702,10 +780,40 @@ class AgentRuntime(ABC):
                 or self.current_pane_state not in HIBERNATABLE_PANE_STATES
             ):
                 return
+            manager = get_pane_activation_manager(self.terminal_session_name)
+            if (
+                self.headless_active
+                and self.has_live_headless_process()
+                and self.current_pane_state in ("waiting", "sleeping")
+                and not self.config_restart_pending
+                and not self.profile_reload_pending
+            ):
+                manager.release_turn_permit(self)
+                if not manager.headless_turn_semaphore.locked():
+                    if self.workspace_id:
+                        pane = await self.mount_dormant_pane(
+                            self.workspace_id,
+                            initial_state=self.current_pane_state,
+                        )
+                        self.pane_id, self.terminal_id = pane["pane_id"], pane["terminal_id"]
+                        manager.register(self)
+                    self._cancel_headless_keepalive_timer()
+                    keepalive_s = max(
+                        _MIN_HEADLESS_DAEMON_KEEPALIVE_SECONDS,
+                        min(
+                            _MAX_HEADLESS_DAEMON_KEEPALIVE_SECONDS,
+                            self._calibrated_cache_horizon_seconds(),
+                        ),
+                    )
+                    self._headless_keepalive_task = asyncio.create_task(
+                        self._reap_expired_headless_daemon(keepalive_s)
+                    )
+                    return
             await self.suspend_to_dormant_pane()
 
     async def suspend_to_dormant_pane(self) -> None:
         """Suspend this member in place to zero-PTY dormant mode while holding `lifecycle`."""
+        self._cancel_headless_keepalive_timer()
         manager = get_pane_activation_manager(self.terminal_session_name)
         try:
             if self.workspace_id:
@@ -740,6 +848,7 @@ class AgentRuntime(ABC):
 
     async def prepare_for_conversation_reset(self) -> None:
         """Stop any active headless runner or live PTY before rotating member session files."""
+        self._cancel_headless_keepalive_timer()
         if self.headless_active:
             try:
                 await self.stop_agent_runtime(fast=True)
@@ -776,6 +885,8 @@ class AgentRuntime(ABC):
             async with self.message_lock:
                 await self.prepare_for_conversation_reset()
                 archived = await self.archive_active_conversation()
+                if archived or not self.has_saved_conversation():
+                    self._conversation_oauth_profile_id = None
                 if self.workspace_id is not None and (archived or not self.dormant):
                     await self.suspend_to_dormant_pane()
             if was_live_entry and archived:
@@ -808,6 +919,7 @@ class AgentRuntime(ABC):
 
     async def finalize_kicked_pane_and_permits(self) -> None:
         """Release turn permits, clear buffered prompts/steers, and refresh the dormant pane view."""
+        self._cancel_headless_keepalive_timer()
         manager = get_pane_activation_manager(self.terminal_session_name)
         try:
             self.queue.clear()
@@ -1167,9 +1279,110 @@ class AgentRuntime(ABC):
             auth_mode=self.session_auth_mode(),
         )
 
+    async def _prepare_member_oauth_lease_and_quotas(self) -> None:
+        """Schedule non-blocking quota probes and bind this member seat's OAuth lease off-loop.
+
+        Called by `open_runtime`, `ensure_turn_ready`, and `attach_live_pane_runtime` while holding
+        `self.lifecycle`. Triggers a background single-flight quota probe (`schedule_session_pool_quota_probe`) so CLI usage
+        subprocesses never block turn startup, and persists the seat's `SeatProfileLease` via
+        `asyncio.to_thread(bind_member_session_oauth_lease, ...)` with
+        `allow_idle_ignition = not self.has_saved_conversation()`.
+
+        Preparation flow:
+            verify isolated-profile harness & non-`api_key` session auth
+              --> read `enabled` profiles off-loop (`list_session_enabled_profiles`)
+              --> [if `len(enabled) >= 2`] fire `schedule_session_pool_quota_probe` (non-blocking)
+              --> `asyncio.to_thread(bind_member_session_oauth_lease, ..., allow_idle_ignition=not has_saved_conversation())`
+        """
+        normalized = normalize_budget_harness_key(self.harness_name)
+        if normalized not in ISOLATED_PROFILE_HARNESSES or self.session_auth_mode() == "api_key":
+            return
+        enabled = await asyncio.to_thread(
+            list_session_enabled_profiles,
+            normalized,
+            self.workflow_directory,
+        )
+        if len(enabled) >= 2:
+            schedule_session_pool_quota_probe(
+                self.workflow_directory,
+                normalized,
+                enabled,
+                model=self.agent_config.model,
+            )
+        allow_ignition = not self.has_saved_conversation()
+        bound_pid = await asyncio.to_thread(
+            bind_member_session_oauth_lease,
+            normalized,
+            self.workflow_directory,
+            self.workgroup_name,
+            self.agent_name,
+            default_model=self.agent_config.model,
+            allow_idle_ignition=allow_ignition,
+        )
+        if allow_ignition or self._conversation_oauth_profile_id is None:
+            self.latch_conversation_oauth_profile(bound_pid)
+
+    @property
+    def conversation_oauth_profile_id(self) -> str | None:
+        """Return the OAuth `profile_id` owning this runtime's currently saved local conversation."""
+        return self._conversation_oauth_profile_id
+
+    def needs_cross_account_conversation_rotation(self) -> bool:
+        """Return `True` when a saved conversation's owning OAuth profile differs from target profile."""
+        normalized = normalize_budget_harness_key(self.harness_name)
+        if (
+            normalized not in ISOLATED_PROFILE_HARNESSES
+            or self.session_auth_mode() == "api_key"
+            or not self.has_saved_conversation()
+        ):
+            return False
+        conv_pid = self._conversation_oauth_profile_id
+        if not conv_pid or conv_pid == SIGNED_OUT_PROFILE_ID:
+            return False
+        desired_pid = self.resolve_member_oauth_profile_id()
+        return bool(
+            desired_pid and desired_pid != SIGNED_OUT_PROFILE_ID and desired_pid != conv_pid
+        )
+
+    def latch_conversation_oauth_profile(self, profile_id: str | None = None) -> None:
+        """Record which OAuth `profile_id` owns the local conversation without dormant overwrites."""
+        normalized = normalize_budget_harness_key(self.harness_name)
+        if normalized not in ISOLATED_PROFILE_HARNESSES or self.session_auth_mode() == "api_key":
+            self._conversation_oauth_profile_id = None
+            return
+        candidate = (
+            profile_id
+            if profile_id is not None
+            else (
+                self.launched_profile_stamp[0]
+                if self.launched_profile_stamp is not None
+                else self.resolve_member_oauth_profile_id()
+            )
+        )
+        if (
+            candidate
+            and candidate != SIGNED_OUT_PROFILE_ID
+            and not candidate.startswith("api_key:")
+        ):
+            self._conversation_oauth_profile_id = candidate
+
+    def resolve_member_oauth_profile_id(self) -> str:
+        """Resolve this member seat's sticky isolated OAuth `profile_id` in `<0.05ms` read-only."""
+        return resolve_member_session_oauth_profile_id(
+            self.harness_name,
+            self.workflow_directory,
+            self.workgroup_name,
+            self.agent_name,
+            default_model=self.agent_config.model,
+        )
+
     def current_credential_stamp(self) -> tuple[str, int, int, str]:
         """Return `(profile_id, generation, mtime_ns, session_cred_tag)` in `<0.1ms`."""
-        profile_id, generation, stamp_ns = active_account_profile_stamp(self.harness_name)
+        member_profile_id = self.resolve_member_oauth_profile_id()
+        profile_id, generation, stamp_ns = active_account_profile_stamp(
+            self.harness_name,
+            profile_id=member_profile_id,
+        )
         cred_tag = session_member_credential_tag(
             self.harness_name,
             self.workflow_directory,
@@ -1181,6 +1394,14 @@ class AgentRuntime(ABC):
 
     def on_session_credentials_updated(self) -> None:
         """Hook called when dormant member credentials change before the next turn wakes."""
+
+    def has_pending_credential_reload(self) -> bool:
+        """Pure read-only `<0.1ms` check whether this member's active profile or session key changed."""
+        if self.profile_reload_pending:
+            return True
+        if self.launched_profile_stamp is None:
+            return False
+        return self.current_credential_stamp() != self.launched_profile_stamp
 
     def sync_profile_reload_if_needed(self) -> bool:
         """Flag `profile_reload_pending` in `<0.1ms` when active profile or session key changed."""
@@ -1204,6 +1425,10 @@ class AgentRuntime(ABC):
         """Clear pending config/profile reload flags after starting or reconnecting onto active credentials."""
         self.launched_profile_stamp = self.current_credential_stamp()
         self._launched_session_key_entry = self.resolve_member_api_key_entry()
+        if not self.dormant and (
+            not self.has_saved_conversation() or self._conversation_oauth_profile_id is None
+        ):
+            self.latch_conversation_oauth_profile(self.launched_profile_stamp[0])
         self.config_restart_pending = False
         self.profile_reload_pending = False
 
@@ -1378,24 +1603,39 @@ class AgentRuntime(ABC):
         _ = model, session_dir
         return False
 
-    async def publish_agent_state_to_pane(self, state: str) -> None:
-        """Publish `state` to the terminal sidebar badge and schedule idle hibernation if unviewed.
+    async def publish_agent_state_to_pane(
+        self,
+        state: str,
+        *,
+        tool_calls: int | None = None,
+    ) -> None:
+        """Publish `state` (and latest `tool_calls`) to the terminal sidebar badge and schedule idle hibernation.
 
-        Called by `BaseAgent.set_state`. Serialized by `self.pane_state_lock` so rapid transitions
-        (`running` -> `sleeping` -> `retired`) arrive at the terminal server in exact order.
+        Called by `BaseAgent.set_state` and `sync_workflow_sidebar_panes`. Serialized by
+        `self.pane_state_lock` so rapid transitions (`running` -> `sleeping` -> `retired`) and tool
+        step counts arrive at the terminal server in exact order.
         """
         async with self.pane_state_lock:
             self.current_pane_state = state
+            target_steps = max(
+                0,
+                int(self.desired_pane_tool_calls if tool_calls is None else tool_calls),
+            )
+            self.desired_pane_tool_calls = target_steps
             if state in QUIESCENT_PANE_STATES:
                 self.turn_in_progress = False
             if self.pane_id is None:
                 return
+            self.current_pane_tool_calls = target_steps
             try:
                 await report_terminal_metadata(
                     self.terminal_session_name,
                     "pane",
                     self.pane_id,
-                    {AGENT_STATE_METADATA_KEY: state},
+                    {
+                        AGENT_STATE_METADATA_KEY: state,
+                        AGENT_TOOL_CALLS_METADATA_KEY: str(target_steps),
+                    },
                 )
             except (OSError, subprocess.CalledProcessError) as error:
                 logger.warning(
@@ -1410,6 +1650,35 @@ class AgentRuntime(ABC):
                 get_pane_activation_manager(self.terminal_session_name).release_turn_permit(self)
             elif state != "ready":
                 get_pane_activation_manager(self.terminal_session_name).notify_member_idle(self)
+
+    async def publish_tool_calls_to_pane(self, tool_calls: int) -> None:
+        """Publish an updated `forersi_tool_calls` integer badge to `self.pane_id` mid-turn.
+
+        Called by `BaseWorkflow.poll_operator_chat_lifecycle` whenever a live member executes new
+        tools during an in-flight turn. Serialized by `self.pane_state_lock` and elided when the
+        pane is not yet mounted or already displays `tool_calls`.
+        """
+        target_steps = max(0, int(tool_calls))
+        async with self.pane_state_lock:
+            self.desired_pane_tool_calls = target_steps
+            if self.pane_id is None or target_steps == self.current_pane_tool_calls:
+                return
+            self.current_pane_tool_calls = target_steps
+            try:
+                await report_terminal_metadata(
+                    self.terminal_session_name,
+                    "pane",
+                    self.pane_id,
+                    {AGENT_TOOL_CALLS_METADATA_KEY: str(target_steps)},
+                )
+            except (OSError, subprocess.CalledProcessError) as error:
+                logger.warning(
+                    "Could not publish {} tool_calls {} to pane {}: {}",
+                    self.agent_name,
+                    target_steps,
+                    self.pane_id,
+                    error,
+                )
 
     def native_session_id(self) -> str | None:
         """Return this member's native CLI conversation, thread, or session identifier if bound."""
@@ -1439,6 +1708,100 @@ class AgentRuntime(ABC):
             selected_model,
             target=self.agent_config.auto_compact_tokens,
         )
+
+    def active_model_identifier(self) -> str | None:
+        """Return the currently active model slug reported by the runtime or configured on launch."""
+        return (
+            self.live_model_selection[0]
+            if self.live_model_selection and self.live_model_selection[0]
+            else None
+        ) or self.agent_config.model
+
+    def _effective_profile_config_dir(self) -> Path | None:
+        """Return the active isolated profile or Codex home directory for this runtime slot."""
+        codex_server = getattr(self, "app_server", None)
+        codex_home = getattr(codex_server, "codex_home", None) or getattr(
+            self, "last_codex_home", None
+        )
+        if isinstance(codex_home, Path):
+            return codex_home
+        with suppress(OSError, ValueError):
+            norm_key = normalize_budget_harness_key(self.harness_name)
+            return resolve_profile_config_dir(norm_key, self.resolve_member_oauth_profile_id())
+        return None
+
+    def vendor_cache_profile(self) -> VendorCacheProfile:
+        """Resolve the polymorphic KV/prefix-cache retention profile for this runtime's backend."""
+        norm_key = normalize_budget_harness_key(self.harness_name)
+        member_profile_id = self.resolve_member_oauth_profile_id()
+        merged_env: dict[str, str] = dict(os.environ)
+        for source_map in (
+            harness_launch_environment_overrides(norm_key, profile_id=member_profile_id),
+            self.member_session_key_overrides(),
+        ):
+            for k, v in source_map.items():
+                if isinstance(k, str):
+                    if isinstance(v, str):
+                        merged_env[k] = v
+                    elif v is None:
+                        merged_env.pop(k, None)
+        with suppress(RuntimeError, OSError):
+            for k, v in self.launch_environment().items():
+                if isinstance(k, str) and isinstance(v, str):
+                    merged_env[k] = v
+        return resolve_vendor_cache_profile(
+            self.harness_name,
+            self.active_model_identifier(),
+            session_directory=self.workflow_directory,
+            profile_dir=self._effective_profile_config_dir(),
+            member_key_entry=self.resolve_member_api_key_entry(),
+            env=merged_env,
+        )
+
+    def record_cache_gap_samples(
+        self,
+        conversation_key: str,
+        samples: Sequence[CacheGapSample],
+        *,
+        model_override: str | None = None,
+    ) -> None:
+        """Record `(idle_gap_seconds, cache_read_ratio)` observations into the shared endpoint pool."""
+        if not samples:
+            return
+        profile = self.vendor_cache_profile()
+        eff_model = (model_override or "").strip() or self.active_model_identifier()
+        self._cache_sample_pool.record_samples(
+            harness=self.harness_name,
+            vendor_family=profile.vendor_family,
+            model=eff_model,
+            conversation_key=conversation_key,
+            samples=samples,
+        )
+
+    def cache_gap_samples(self) -> tuple[CacheGapSample, ...]:
+        """Return empirical `(idle_gap_seconds, cache_read_ratio)` samples shared on this endpoint."""
+        profile = self.vendor_cache_profile()
+        return self._cache_sample_pool.get_samples(
+            harness=self.harness_name,
+            vendor_family=profile.vendor_family,
+            model=self.active_model_identifier(),
+        )
+
+    def _calibrated_cache_horizon_seconds(self) -> float:
+        """Return the empirically calibrated KV-cache retention horizon (`seconds`) on this backend."""
+        profile = self.vendor_cache_profile()
+        return calibrate_effective_cache_horizon(
+            profile,
+            self._cache_sample_pool.get_samples(
+                harness=self.harness_name,
+                vendor_family=profile.vendor_family,
+                model=self.active_model_identifier(),
+            ),
+        ).effective_horizon_seconds
+
+    def tool_output_spill_directory(self) -> Path:
+        """Return `<session>/runtime/tool_outputs` storing unfiltered oversized tool/command logs."""
+        return self.workflow_directory.resolve() / WorkflowConfig.RUNTIME_DIR_NAME / "tool_outputs"
 
     def record_model_selection(self, model: object, effort: object = None) -> None:
         """Publish a changed native selection without modifying the scheduler's allocation."""
@@ -1705,11 +2068,14 @@ class AgentRuntime(ABC):
             workgroup_order,
         )
 
+        target_steps = max(0, int(self.desired_pane_tool_calls))
+        self.current_pane_tool_calls = target_steps
         pane_metadata = {
             "forersi_group": self.workgroup_name,
             "forersi_group_order": workgroup_order(self.workgroup_name),
             "forersi_member": self.agent_name,
             AGENT_STATE_METADATA_KEY: initial_state,
+            AGENT_TOOL_CALLS_METADATA_KEY: str(target_steps),
         }
         if self.inner_session_name:
             pane_metadata["forersi_inner_session"] = self.inner_session_name
@@ -1807,14 +2173,22 @@ class AgentRuntime(ABC):
         """
         from forersi.agent_runtimes.saved_transcript import workgroup_order
 
+        target_steps = max(0, int(self.desired_pane_tool_calls))
+        self.current_pane_tool_calls = target_steps
         pane_metadata = {
             "forersi_group": self.workgroup_name,
             "forersi_group_order": workgroup_order(self.workgroup_name),
             "forersi_member": self.agent_name,
             AGENT_STATE_METADATA_KEY: initial_state,
+            AGENT_TOOL_CALLS_METADATA_KEY: str(target_steps),
         }
         if self.inner_session_name:
             pane_metadata["forersi_inner_session"] = self.inner_session_name
+        pane_environment: dict[str, str | None] = {
+            "PYTHONDONTWRITEBYTECODE": os.environ.get("PYTHONDONTWRITEBYTECODE", "1"),
+            CONTEXT_SCOPE_ROOT_ENV: str(self.context_scope_root),
+            **self.launch_environment(),
+        }
         pane = await ensure_terminal_pane(
             self.terminal_session_name,
             key=self.pane_key,
@@ -1823,10 +2197,7 @@ class AgentRuntime(ABC):
             command=command,
             label=self.pane_label,
             tokens=pane_metadata,
-            environment={
-                CONTEXT_SCOPE_ROOT_ENV: str(self.context_scope_root),
-                **self.launch_environment(),
-            },
+            environment=pane_environment,
         )
         if pane.get("created"):
             self.failed_pane_id = pane["terminal_id"]
@@ -1961,24 +2332,11 @@ class AgentRuntime(ABC):
     async def remove_failed_pane(self) -> None:
         """Remove a newly created terminal pane left behind by an incomplete `open_runtime()` attempt."""
         if self.failed_pane_id is not None:
-            rpc_removed = await call_terminal_rpc(
+            await remove_terminal_pane(
                 self.terminal_session_name,
-                "pane.remove",
-                {"key": self.pane_key, "terminal_id": self.failed_pane_id},
+                key=self.pane_key,
+                terminal_id=self.failed_pane_id,
             )
-            if rpc_removed is None:
-                await run_terminal(
-                    [
-                        "pane",
-                        "remove",
-                        "--key",
-                        self.pane_key,
-                        "--terminal-id",
-                        self.failed_pane_id,
-                    ],
-                    self.terminal_session_name,
-                    capture_output=True,
-                )
             self.failed_pane_id = None
 
     async def release_runtime(
@@ -1988,6 +2346,7 @@ class AgentRuntime(ABC):
         preserve_retired_pane: bool = False,
     ) -> None:
         """Stop the native CLI, remove or convert its pane to dormant `retired`, and unpublish MCP."""
+        self._cancel_headless_keepalive_timer()
         get_pane_activation_manager(self.terminal_session_name).unregister(self)
         target = self.terminal_id
         try:
@@ -2005,17 +2364,11 @@ class AgentRuntime(ABC):
                     kept_retired_pane = True
             if target is not None and not kept_retired_pane:
                 with suppress(OSError, subprocess.CalledProcessError):
-                    rpc_removed = await call_terminal_rpc(
+                    await remove_terminal_pane(
                         self.terminal_session_name,
-                        "pane.remove",
-                        {"key": self.pane_key, "terminal_id": target},
+                        key=self.pane_key,
+                        terminal_id=target,
                     )
-                    if rpc_removed is None:
-                        await run_terminal(
-                            ["pane", "remove", "--key", self.pane_key, "--terminal-id", target],
-                            self.terminal_session_name,
-                            capture_output=True,
-                        )
             self.pane_id = self.terminal_id = None
             self.dormant = False
             self.headless_active = False
@@ -2056,26 +2409,8 @@ class AgentRuntime(ABC):
         model: str | None = None,
         session_dir: Path | None = None,
     ) -> bool:
-        """Verify `can_open_standby`, rotating to an authenticated backup profile when eligible."""
-        if await cls.can_open_standby(model=model, session_dir=session_dir):
-            return True
-        harness_key = normalize_budget_harness_key(cls.harness_name)
-        if harness_key not in ISOLATED_PROFILE_HARNESSES:
-            return False
-        current_id = active_account_profile_id(harness_key)
-        if current_id == SIGNED_OUT_PROFILE_ID:
-            return False
-        for candidate in list_account_profiles(harness_key):
-            if candidate.profile_id == current_id or any(
-                models_match_quota_key(model, key) for key, _ in candidate.exhausted_models
-            ):
-                continue
-            if activate_account_profile(
-                harness_key, candidate.profile_id
-            ) and await cls.can_open_standby(model=model, session_dir=session_dir):
-                return True
-        activate_account_profile(harness_key, current_id)
-        return False
+        """Verify `can_open_standby` across the session's enabled OAuth profile pool without mutating global `active.json`."""
+        return await cls.can_open_standby(model=model, session_dir=session_dir)
 
     @classmethod
     async def run_ephemeral_subagent(
@@ -2092,6 +2427,7 @@ class AgentRuntime(ABC):
         read_only: bool = False,
         auto_compact_tokens: int = AgentConfig.AUTO_COMPACT_TOKENS,
         context_scope_root: Path | None = None,
+        profile_id: str | None = None,
     ) -> EphemeralSubagentResult:
         """Execute a one-shot headless non-interactive subagent turn without persisting sessions."""
         _ = (
@@ -2106,6 +2442,7 @@ class AgentRuntime(ABC):
             read_only,
             auto_compact_tokens,
             context_scope_root,
+            profile_id,
         )
         raise NotImplementedError(
             f"{cls.harness_name!r} does not expose a headless ephemeral subagent mode."
@@ -2145,17 +2482,41 @@ class AgentRuntime(ABC):
         inferred_session = infer_enclosing_session_dir(
             (context_scope_root, cwd, *extra_directories)
         )
+        shard_seed = f"{cwd}:{prompt[:256]}"
         prior_usage: EphemeralSubagentResult | None = None
-        if (
-            harness_key == "pi"
-            and describe_session_auth("pi", inferred_session, default_model=model).mode != "api_key"
+        if supports_profiles and (
+            describe_session_auth(harness_key, inferred_session, default_model=model).mode
+            != "api_key"
         ):
-            maybe_prefer_healthy_pi_oauth_profile(model=model)
+            enabled_ephemeral = await asyncio.to_thread(
+                list_session_enabled_profiles,
+                harness_key,
+                inferred_session,
+            )
+            if len(enabled_ephemeral) >= 2:
+                schedule_session_pool_quota_probe(
+                    inferred_session,
+                    harness_key,
+                    enabled_ephemeral,
+                    model=model,
+                )
 
         while True:
-            current_profile = (
-                active_account_profile_id(harness_key) if supports_profiles else "default"
-            )
+            if supports_profiles and (
+                describe_session_auth(harness_key, inferred_session, default_model=model).mode
+                != "api_key"
+            ):
+                current_profile = select_ephemeral_session_oauth_profile(
+                    harness_key,
+                    (context_scope_root, cwd, *extra_directories),
+                    shard_seed=shard_seed,
+                    default_model=model,
+                    exclude_profile_ids=tried_profiles,
+                )[0]
+            else:
+                current_profile = (
+                    active_account_profile_id(harness_key) if supports_profiles else "default"
+                )
             tried_profiles.add(current_profile)
             if timeout_seconds is not None:
                 remaining_timeout = timeout_seconds - (time.monotonic() - started_at)
@@ -2252,6 +2613,7 @@ class AgentRuntime(ABC):
                         max_cost_usd=remaining_budget,
                         auto_compact_tokens=auto_compact_tokens,
                         context_scope_root=context_scope_root,
+                        profile_id=current_profile if supports_profiles else None,
                     )
                 else:
                     attempt_result = await cls.run_ephemeral_subagent(
@@ -2266,6 +2628,7 @@ class AgentRuntime(ABC):
                         read_only=read_only,
                         auto_compact_tokens=auto_compact_tokens,
                         context_scope_root=context_scope_root,
+                        profile_id=current_profile if supports_profiles else None,
                     )
                 return merge_ephemeral_results(prior_usage, attempt_result)
             except ToolError as error:
@@ -2293,16 +2656,17 @@ class AgentRuntime(ABC):
                 detail = str(error)
                 if is_burst_rate_limit_fault(detail) and burst_retries < 4:
                     burst_retries += 1
-                    retry_delay = parse_burst_retry_delay_seconds(detail) or min(
+                    base_retry_delay = parse_burst_retry_delay_seconds(detail) or min(
                         45.0, 10.0 * (2 ** (burst_retries - 1))
                     )
+                    retry_delay = base_retry_delay * random.uniform(0.85, 1.30)
                     if (
                         timeout_seconds is None
                         or (time.monotonic() - started_at) + retry_delay < timeout_seconds
                     ):
                         logger.warning(
                             "Ephemeral {} subagent hit per-minute burst rate limit on profile '{}' "
-                            "(retry {}/4 in {:.0f}s): {}",
+                            "(retry {}/4 in {:.1f}s): {}",
                             harness_name,
                             current_profile,
                             burst_retries,
@@ -2340,7 +2704,8 @@ class AgentRuntime(ABC):
                         if prior_usage is not None and prior_usage.model
                         else (resolved_model or model)
                     )
-                    record_profile_quota_exhausted(
+                    await asyncio.to_thread(
+                        record_profile_quota_exhausted,
                         harness_key,
                         current_profile,
                         model=None if is_auth_fault else model,
@@ -2353,16 +2718,18 @@ class AgentRuntime(ABC):
                         ),
                         now=now,
                     )
-                    backup = select_healthy_backup_profile(
+                    next_profile = select_ephemeral_session_oauth_profile(
                         harness_key,
-                        current_profile_id=current_profile,
-                        model=model,
+                        (context_scope_root, cwd, *extra_directories),
+                        shard_seed=shard_seed,
+                        default_model=model,
+                        exclude_profile_ids=tried_profiles,
                         now=now,
-                    )
+                    )[0]
                     if (
-                        backup is not None
-                        and backup.profile_id not in tried_profiles
-                        and activate_account_profile(harness_key, backup.profile_id)
+                        next_profile
+                        and next_profile != SIGNED_OUT_PROFILE_ID
+                        and next_profile not in tried_profiles
                     ):
                         continue
                 raise

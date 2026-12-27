@@ -77,7 +77,8 @@ def render_prompt_from_dirs(
     Called by `TaskPoolWorkflow.render_role_prompt` and `render_prompt`. Searches `search_dirs` in
     priority order and mounts built-in workflows under their self-declared `<workflow_name>/...`
     prefixes (`task-default/...`, `task-inference/...`, `rsi-default/...`, `sidecar-watchdog/...`,
-    `sidecar-checker/...`, `sidecar-knowledge/...`).
+    `sidecar-checker/...`, `sidecar-knowledge-live/...`, `sidecar-knowledge-distill/...`,
+    `sidecar-knowledge-survey/...`).
     """
     environment = build_prompt_environment(search_dirs)
     return environment.get_template(template_name).render(context or {})

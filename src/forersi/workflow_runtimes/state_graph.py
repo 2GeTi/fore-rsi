@@ -168,6 +168,12 @@ def discover_workflow_state_graphs(
         if module is not None:
             modules.append(module)
 
+    own_module = inspect.getmodule(workflow_cls)
+    own_pkg = (
+        (getattr(own_module, "__package__", None) or getattr(own_module, "__name__", None) or "")
+        if own_module is not None
+        else ""
+    )
     raw_packages = [
         pkg
         for mod in modules
@@ -181,14 +187,22 @@ def discover_workflow_state_graphs(
                     importlib.import_module(f"{raw_packages[0]}.{py_file.stem}")
 
     found_by_id: dict[int, StateGraph[Any]] = {}
-    prefixes = tuple(f"{pkg}." for pkg in packages)
+    ancestor_pkgs = frozenset(
+        pkg for pkg in packages if own_pkg and pkg != own_pkg and own_pkg.startswith(f"{pkg}.")
+    )
+    non_ancestor_prefixes = tuple(f"{pkg}." for pkg in packages if pkg not in ancestor_pkgs)
     for mod_name, module in list(sys.modules.items()):
         if module is None:
             continue
+        in_ancestor_direct = any(
+            mod_name.startswith(f"{anc}.") and "." not in mod_name[len(anc) + 1 :]
+            for anc in ancestor_pkgs
+        )
         in_scope = (
             module in modules
             or mod_name in packages
-            or (bool(prefixes) and mod_name.startswith(prefixes))
+            or in_ancestor_direct
+            or (bool(non_ancestor_prefixes) and mod_name.startswith(non_ancestor_prefixes))
         )
         if not in_scope:
             continue

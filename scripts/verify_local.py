@@ -459,7 +459,7 @@ def check_spdx_headers(resolved_root: Path) -> list[str]:
             ):
                 continue
             rel_parts = readme_path.relative_to(resolved_root).parts
-            if "knowledge_base" in rel_parts or "templates" in rel_parts:
+            if "templates" in rel_parts:
                 continue
             candidates.append((readme_path, readme_path.relative_to(resolved_root).as_posix()))
 
@@ -491,7 +491,7 @@ def check_builtin_workflow_readmes(resolved_root: Path) -> list[str]:
         ):
             continue
         rel_parts = workflow_file.relative_to(resolved_root).parts
-        if "knowledge_base" in rel_parts or "templates" in rel_parts:
+        if "templates" in rel_parts:
             continue
         readme_path = workflow_file.parent / "README.md"
         rel_readme = readme_path.relative_to(resolved_root).as_posix()

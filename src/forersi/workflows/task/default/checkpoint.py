@@ -19,12 +19,18 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from forersi.agent_runtimes.usage_store import decode_member_entry
 from forersi.config import WorkflowConfig
 from forersi.utils.paths import write_private_text
+from forersi.workflow_runtimes.deterministic_evaluator import (
+    DeterministicEvalContract,
+    ReadonlyIntegrityManifest,
+)
+from forersi.workflow_runtimes.experiment_report import ExecutionMode
 from forersi.workflow_runtimes.workgroup import InboxNoticeCheckpoint
 
 __all__ = [
     "CHECKPOINT_FILENAME",
     "EXPERIMENTERS_WORKGROUP_NAME",
     "EXPLORERS_WORKGROUP_NAME",
+    "DeterministicSchedulerCheckpoint",
     "EvaluationMode",
     "ExplorerSlotCheckpoint",
     "InboxNoticeCheckpoint",
@@ -69,7 +75,8 @@ class ExplorerSlotCheckpoint(BaseModel):
     suggested_direction: str | None = None
     prose_fix_used: bool = False
     dormant: bool = False
-    latest_working_mode_reflection: str = ""
+    no_viable_direction_parked: bool = False
+    prenode_settled_at_elapsed: float = 0.0
 
 
 class InterruptedRunCheckpoint(BaseModel):
@@ -86,13 +93,28 @@ class InterruptedRunCheckpoint(BaseModel):
     interrupted: bool = False
     last_cleanup_status: str = ""
     evaluation_mode: EvaluationMode | None = None
+    execution_mode: ExecutionMode | None = None
+    topology_key: str = "default"
+    is_inline_fast_screen: bool = False
     started_at_epoch: float | None = None
     started_at_elapsed: float | None = None
     experiment_commands: list[str] = Field(default_factory=list)
     estimated_seconds: int | None = None
+    live_target_seconds: int | None = None
     shared_pipeline: bool = False
     co_lease_standby: bool | None = None
     promoted_standby_seconds: float = 0.0
+
+
+class DeterministicSchedulerCheckpoint(BaseModel):
+    """Unified checkpoint state for `ExperimentLeaseTable`'s 0-token evaluation scheduler."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    contract: DeterministicEvalContract | None = None
+    readonly_manifest: ReadonlyIntegrityManifest | None = None
+    fault_reason: str | None = None
+    resident_topology_by_group: dict[str, str] = Field(default_factory=dict)
 
 
 class TaskDefaultWorkflowCheckpoint(BaseModel):
@@ -105,7 +127,6 @@ class TaskDefaultWorkflowCheckpoint(BaseModel):
     baseline_settled: bool = False
     target_profile_baseline_calibrated: bool = False
     baseline_measured_profile_sha256: str | None = None
-    reference_profile_needs_refresh: bool = False
     inherited_target_profile_sha256: str = ""
     impasse_restudy_pending: bool = False
     study_rounds: int = 0
@@ -114,10 +135,14 @@ class TaskDefaultWorkflowCheckpoint(BaseModel):
     max_inflight_syntheses_override: int | None = None
     min_non_merge_nodes_between_syntheses_override: int | None = None
     impasse_restudy_streak_override: int | None = None
+    knowledge_curation_interval_override: int | None = None
+    watchdog_reflection_interval_override: int | None = None
     exploration_policy_revision: int = 0
     suggested_orthogonal_tracks: int = 0
     last_infra_frontier_id: str | None = None
     proactive_infra_ready: bool = False
+    proactive_infra_settled_eval_count: int = 0
+    deterministic_scheduler: DeterministicSchedulerCheckpoint | None = None
     requested_directions: list[str] = Field(default_factory=list)
     experimenter_pool_agents: list[str] = Field(default_factory=list)
     experiment_resource_units: dict[str, str] = Field(default_factory=dict)

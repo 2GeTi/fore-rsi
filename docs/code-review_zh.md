@@ -53,7 +53,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 - 经历上下文压缩或长程排障后先从磁盘重读一手规范原文，再对照 `origin/main` 完整 `git diff` 按陌生投稿的标准跑完第 0 轮至第 4 轮自查。
 - 每个 PR 聚焦单一职责；替换旧逻辑时在同一改动里把旧路径删干净。
-- 验证栏只如实填写实际跑过的命令、环境与结果。
+- 按 `.github/PULL_REQUEST_TEMPLATE_zh.md` 完整保留 `TLDR`、`目的`、`设计` 与 `验证` 四个核心章节，在 `设计` 中说明上游根因、单一状态宿主、核心流转与取舍及同刀删净的旧路径，在 `验证` 中只如实填写实际跑过的命令、环境与结果。
 
 ### 评审与合并他人 PR
 

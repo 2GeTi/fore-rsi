@@ -155,7 +155,7 @@ def test_cli_check_parsing_and_boundary_validation(
 
 
 def test_builtin_workflow_ast_discovery_and_lazy_exports() -> None:
-    """Discover all 7 built-in workflows via AST without eager imports and match lazy package exports."""
+    """Discover all 9 built-in workflows via AST without eager imports and match lazy package exports."""
     discovered = discover_builtin_workflows()
     expected = {
         "task-default": forersi.TaskDefaultWorkflow,
@@ -164,7 +164,9 @@ def test_builtin_workflow_ast_discovery_and_lazy_exports() -> None:
         "forersi-maintain": forersi.ForersiMaintainWorkflow,
         "sidecar-checker": forersi.SidecarCheckerWorkflow,
         "sidecar-watchdog": forersi.SidecarWatchdogWorkflow,
-        "sidecar-knowledge": forersi.SidecarKnowledgeWorkflow,
+        "sidecar-knowledge-live": forersi.SidecarKnowledgeLiveWorkflow,
+        "sidecar-knowledge-distill": forersi.SidecarKnowledgeDistillWorkflow,
+        "sidecar-knowledge-survey": forersi.SidecarKnowledgeSurveyWorkflow,
     }
     assert set(discovered) == set(expected)
     for wf_name, expected_cls in expected.items():

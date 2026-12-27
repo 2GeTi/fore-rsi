@@ -114,22 +114,12 @@
 {% else -%}
 {{ '暂无探索记录。' if is_zh else 'No explorations recorded yet.' }}
 {% endif -%}
-{% if knowledge_entries or meta_knowledge_entries %}
-## {{ '任务知识库' if is_zh else 'Knowledge base' }}
 {% if knowledge_entries %}
-### {{ '知识' if is_zh else 'Knowledge' }}
+## {{ '知识' if is_zh else 'Knowledge' }}
 
 {% for entry in knowledge_entries -%}
 - {{ report_link(entry.title, entry.url) }} ({% if entry.package_name %}{{ markdown_cell(entry.package_name) }} · {% endif %}{{ markdown_cell(entry.category_title) }}){{ '：' if is_zh else ': ' }}{{ entry.summary }}
 {% endfor -%}
-{% endif -%}
-{% if meta_knowledge_entries %}
-### {{ '元知识' if is_zh else 'Meta-knowledge' }}
-
-{% for entry in meta_knowledge_entries -%}
-- {{ report_link(entry.title, entry.url) }} ({% if entry.package_name %}{{ markdown_cell(entry.package_name) }} · {% endif %}{{ markdown_cell(entry.category_title) }}){{ '：' if is_zh else ': ' }}{{ entry.summary }}
-{% endfor -%}
-{% endif -%}
 {% endif -%}
 {% if comparisons %}
 ## {{ '实验对比' if is_zh else 'Measurements' }}

@@ -92,6 +92,7 @@
     checkers: "审查池",
     experimenters: "实验池",
     watchdogs: "巡检池",
+    knowledge: "知识池",
     supervisors: "监督池",
   };
 
@@ -102,6 +103,9 @@
     "1 rev": "1 份报告",
     "2 rev": "2 份报告",
     "4 rev": "4 份报告",
+    "2 art": "2 篇",
+    "3 art": "3 篇",
+    "4 art": "4 篇",
     "cpu-4t": "4 核 CPU",
   };
 
@@ -522,6 +526,7 @@
       ["checkers", [["checker-1", true, "review"]]],
       ["experimenters", [["experimenter-1", true, "slot-0"], ["experimenter-2", true, "slot-1"]]],
       ["watchdogs", [["watchdog-1", t > 10.0, t > 15.5 ? "2 rev" : "1 rev"]]],
+      ["knowledge", [["knowledge-1", t > 13.0, t > 15.8 ? "3 art" : "2 art"]]],
     ];
     const sbTreeHtml = groups.map(function (g) {
       const rows = g[1].map(function (m) {
@@ -727,7 +732,7 @@
           '<p class="detail-goal">' + esc(W.goal) + "</p>" +
           '<div class="table-wrap"><table class="tui-table"><thead><tr>' + ths + "</tr></thead><tbody>" + rowsHtml + "</tbody></table></div>";
       } else {
-        // Act 4: Vector Agent Team + Knowledge Base
+        // Act 4: Vector Agent Team + Knowledge
         const tp = easeOut((t - 23.8) / 0.45);
         out +=
           '<g opacity="' + tp.toFixed(3) + '">' +
@@ -768,7 +773,7 @@
           if (kp > 0.01) {
             kHtml +=
               '<div class="kb-card" style="opacity:' + kp.toFixed(3) + ";transform:translateY(" + ((1 - kp) * 6).toFixed(1) + 'px)">' +
-                '<div class="kb-path">knowledge_base/' + esc(entry[0]) + "</div>" +
+                '<div class="kb-path">knowledge/' + esc(entry[0]) + "</div>" +
                 '<div class="kb-text">' + esc(entry[1]) + "</div>" +
               "</div>";
           }
@@ -1225,7 +1230,7 @@
           sc.knowledge[lang].map(function (k) {
             return (
               '<div class="kb-card">' +
-                '<div class="kb-path">knowledge_base/' + esc(k[0]) + "</div>" +
+                '<div class="kb-path">knowledge/' + esc(k[0]) + "</div>" +
                 '<div class="kb-text">' + esc(k[1]) + "</div>" +
               "</div>"
             );

@@ -13,14 +13,14 @@ from pathlib import Path
 from typing import ClassVar
 
 from forersi.workflows.task.default import (
-    KNOWLEDGE_BASE_DIR as DEFAULT_KNOWLEDGE_BASE_DIR,
+    KNOWLEDGE_DIR as DEFAULT_KNOWLEDGE_DIR,
 )
 from forersi.workflows.task.default import (
     PROMPTS_DIR as DEFAULT_PROMPTS_DIR,
 )
 from forersi.workflows.task.default.workflow import TaskDefaultWorkflow
 
-from . import KNOWLEDGE_BASE_DIR, PROMPTS_DIR
+from . import KNOWLEDGE_DIR, PROMPTS_DIR
 
 __all__ = ["TaskInferenceWorkflow"]
 
@@ -29,28 +29,29 @@ class TaskInferenceWorkflow(TaskDefaultWorkflow):
     """Specialize the task execution loop for bespoke `(model x chip x cluster state)` inference code.
 
     Specialization architecture:
-        Coordinator      --> lock fixed model/dtype, chip & deployment budget, and live cluster/workload
-                             targets into versioned `TaskSubmission`s and `shared/operator_intent.md`
-        Explorers        --> reuse `shared/target_profile.md` from `--reference` when compatible, or
-                             run single-writer `STUDY_PRIMARY` + `#0` baseline setup before dynamic `1 -> K -> 1`
-                             slot scaling across orthogonal kernel/runtime tracks
-        Experimenter     --> reuse `shared/experiment_runbook.md` when compatible, or inspect live chip
-                             SKU, interconnect (`topo`), NUMA, & caches in parallel --> `experiment_runbook.md`
-        Workgroups       --> maintain continuous warm conversations, consult `knowledge_base` +
-                             `target_profile.md` + `experiment_runbook.md` on demand
-                             --> screen kernels/slices fast (`reference`) --> verify warm-server parity (`valid`)
-                             --> synthesize orthogonal `mature` wins into one customized inference codebase
-        sidecar-checker  --> 1-step isolated cross-family blind `Checker` verification & co-checked `KnowledgeNote`s
-        sidecar-watchdog --> zero-idle-token Priority-0 `Watchdog` pulse circuit-breaker (`kick_and_respawn`, `preempt_and_steer`)
+        Coordinator            --> lock fixed model/dtype, chip & deployment budget, and live cluster/workload
+                                   targets into versioned `TaskSubmission`s and `shared/operator_intent.md`
+        Explorers              --> run single-writer `STUDY_PRIMARY` + `#0` baseline setup (or adopt clean
+                                   `--reference` nodes) before dynamic `1 -> K -> 1` slot scaling across
+                                   orthogonal kernel/runtime tracks
+        Experimenter           --> inspect live chip SKU, interconnect (`topo`), NUMA, & caches in parallel
+                                   --> `experiment_runbook.md`
+        Workgroups             --> maintain continuous warm conversations, consult `knowledge/` +
+                                   `target_profile.md` + `experiment_runbook.md` as falsifiable priors
+                                   --> screen kernels/slices fast (`reference`) --> verify warm-server parity (`valid`)
+                                   --> synthesize orthogonal `mature` wins into one customized inference codebase
+        sidecar-checker        --> 1-step isolated cross-family blind `Checker` verification
+        sidecar-watchdog       --> zero-idle-token Priority-0 `Watchdog` pulse circuit-breaker (`kick_and_respawn`, `preempt_and_steer`)
+        sidecar-knowledge-live --> zero-idle-token empirical `Knowledge` curation into `<session>/knowledge/`
     """
 
     workflow_name = "task-inference"
     skills: ClassVar[tuple[str | Path, ...]] = ("inference",)
     prompts_dirs: ClassVar[tuple[Path, ...]] = (PROMPTS_DIR, DEFAULT_PROMPTS_DIR)
-    knowledge_bases: ClassVar[tuple[str | Path, ...]] = ("task-inference", "task-default")
-    knowledge_base_dirs: ClassVar[tuple[Path, ...]] = (
-        KNOWLEDGE_BASE_DIR,
-        DEFAULT_KNOWLEDGE_BASE_DIR,
+    knowledge: ClassVar[tuple[str | Path, ...]] = ("general", "inference")
+    knowledge_dirs: ClassVar[tuple[Path, ...]] = (
+        DEFAULT_KNOWLEDGE_DIR,
+        KNOWLEDGE_DIR,
     )
 
     @property
@@ -63,10 +64,10 @@ class TaskInferenceWorkflow(TaskDefaultWorkflow):
         snap_inf = next(
             (
                 kb.directory
-                for kb in self.session_knowledge_bases
-                if kb.slug == "task-inference" or kb.name == "task-inference"
+                for kb in self.session_knowledge
+                if kb.slug == "inference" or kb.name == "inference"
             ),
-            KNOWLEDGE_BASE_DIR.resolve(),
+            KNOWLEDGE_DIR.resolve(),
         )
         return {
             **super().extra_prompt_context(),

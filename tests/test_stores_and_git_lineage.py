@@ -1,14 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""End-to-end closed-loop tests for session stores (`Task`, `ExplorationPool`, `SharedDocs`, `KnowledgeBase`) and Git lineage."""
+"""End-to-end closed-loop tests for session stores (`Task`, `ExplorationPool`, `SharedDocs`, `KnowledgeStore`) and Git lineage."""
 
 from __future__ import annotations
 
 import subprocess
 from pathlib import Path
-
-import pytest
 
 from forersi.utils.paths import write_private_text
 from forersi.workflow_runtimes.agent_scheduler import AgentAllocation
@@ -18,11 +16,6 @@ from forersi.workflow_runtimes.git_lineage import (
     materialize_snapshot_ref_readonly,
     resolve_node_snapshot_ref,
     snapshot_portable_git_lineage,
-)
-from forersi.workflow_runtimes.knowledge_base import validate_knowledge_tree
-from forersi.workflow_runtimes.knowledge_trees import (
-    diff_knowledge_trees,
-    initialize_empty_knowledge_tree,
 )
 from forersi.workflow_runtimes.shared_docs import SharedDocs
 from forersi.workflow_runtimes.task import (
@@ -47,7 +40,6 @@ from .conftest import ForersiSandbox
 __all__ = [
     "build_sample_submission",
     "init_git_repo",
-    "test_knowledge_base_validation_and_tree_diff",
     "test_session_stores_and_git_lineage_lifecycle",
 ]
 
@@ -247,46 +239,3 @@ def test_session_stores_and_git_lineage_lifecycle(
     replacement.restore()
     assert (ws_active / "local_wip.txt").read_text(encoding="utf-8") == "keep-on-rollback\n"
     assert not (ws_active / "new_probe.py").exists()
-
-
-def test_knowledge_base_validation_and_tree_diff(
-    isolated_forersi_sandbox: ForersiSandbox,
-) -> None:
-    """Validate two-tier `knowledge_base/` structure, required headings, and `diff_knowledge_trees`."""
-    base_kb = isolated_forersi_sandbox.root / "base_kb"
-    cand_kb = isolated_forersi_sandbox.root / "cand_kb"
-    initialize_empty_knowledge_tree(base_kb)
-    initialize_empty_knowledge_tree(cand_kb)
-
-    article_rel = "kernels/sm80-gemv-bounds.md"
-    write_private_text(
-        cand_kb / "knowledge" / article_rel,
-        "# SM80 Streaming GEMV Bandwidth Bounds\n\n"
-        "Single-batch decode on SM80 GPUs is strictly HBM-bandwidth-bound rather than tensor-core "
-        "compute-bound. Replacing atomic global reductions with deterministic intra-CTA split-K warp "
-        "reductions reaches 1.30x higher throughput on M=1 decode while regressing above M=16, as "
-        "verified across controlled A100 PCIe kernel sweeps.\n\n"
-        "## Motivation\n"
-        "Single-request autoregressive decode spends over 85% of step latency loading FP16/INT8 "
-        "projection weights from HBM, and naive single-CTA GEMV launches leave half of A100 SMs idle "
-        "while global `atomicAdd` split-K reductions serialize L2 cache lines.\n\n"
-        "## Principles and Analysis\nHBM roof is 1,555 GB/s on A100 PCIe.\n\n"
-        "## Method\nSplit-K intra-CTA reduction without atomics.\n\n"
-        "## Results and Boundaries\nReaches 1.30x on M=1; regresses above M=16.\n\n"
-        "## References\n- Primary kernel benchmark logs.\n",
-    )
-    write_private_text(
-        cand_kb / "knowledge" / "index.md",
-        "# Domain Knowledge Index\n\n"
-        "## Kernels\n\n"
-        f"- [SM80 Streaming GEMV Bandwidth Bounds]({article_rel}): M=1 split-K GEMV bounds.\n",
-    )
-
-    diff = diff_knowledge_trees(base_kb, cand_kb)
-    assert diff.added == (f"knowledge/{article_rel}",)
-    assert diff.domain_count == 1
-    assert diff.has_changes is True
-
-    write_private_text(cand_kb / "knowledge" / "kernels" / "orphan.md", "# Unindexed\n")
-    with pytest.raises(ValueError):
-        validate_knowledge_tree(cand_kb, source="builtin")

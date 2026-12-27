@@ -18,8 +18,8 @@ mutating them in place:
         --> `plan_reference_adoption()` validates root ancestry, verified checkouts, & projected DAG
         --> Checker inspects compatibility & frontier selection (`submit_reference_check`)
             +-- approved & non-empty `nodes` --> `commit_reference_adoption()` clones checkouts,
-            |                                    reuses `shared/` study docs (`target_profile.md`,
-            |                                    `experiment_runbook.md`, profiles/benchmarks),
+            |                                    archives `<reference>/shared/` read-only while
+            |                                    importing only landmarks/promotion hooks,
             |                                    remaps IDs/parents/measurements, & settles `#0`
             +-- approved & `nodes == []`     --> import any approved `knowledge_sessions` &
                                                  fall back to fresh `prepare_baseline` (`#0`)
@@ -53,13 +53,20 @@ from forersi.workflow_runtimes.experiment_report import (
 from forersi.workflow_runtimes.exploration_pool import (
     ExplorationItem,
     ExplorationPool,
+    parse_exploration_record,
 )
 from forersi.workflow_runtimes.git_lineage import (
     NodeSnapshotRef,
     materialize_snapshot_ref_readonly,
     resolve_node_snapshot_ref,
 )
-from forersi.workflow_runtimes.knowledge_base import import_reference_knowledge
+from forersi.workflow_runtimes.knowledge_store import (
+    IGNORED_KNOWLEDGE_ASSET_NAMES,
+    INDEX_FILENAME,
+    KNOWLEDGE_DIR_NAME,
+    rebuild_knowledge_index,
+    validate_knowledge_markdown,
+)
 from forersi.workflow_runtimes.shared_docs import (
     CODE_EXTENSIONS,
     EPHEMERAL_SHARED_DIRS,
@@ -103,23 +110,8 @@ __all__ = [
 
 MAX_COPIED_ARTIFACT_BYTES = 64 * 1024 * 1024
 AUTHORITATIVE_SHARED_DOCS: tuple[str, ...] = (
-    "target_profile.md",
-    "research_corpus.md",
-    "experiment_runbook.md",
-    "operator_intent.md",
-    "decision_ledger.md",
-    "upstream_graduation.md",
     REFERENCE_LANDMARKS_FILENAME,
     MATURE_PROMOTION_HOOK_FILENAME,
-)
-STUDY_ONLY_SHARED_DOCS: frozenset[str] = frozenset(
-    {
-        "target_profile.md",
-        "experiment_runbook.md",
-        "operator_intent.md",
-        REFERENCE_LANDMARKS_FILENAME,
-        MATURE_PROMOTION_HOOK_FILENAME,
-    }
 )
 WORKGROUP_CHAT_SHARED_FILENAMES: frozenset[str] = frozenset(
     {
@@ -129,15 +121,16 @@ WORKGROUP_CHAT_SHARED_FILENAMES: frozenset[str] = frozenset(
         "checkers.md",
         "supervisors.md",
         "maintainers.md",
-        "curators.md",
+        "knowledge.md",
     }
-)
-REFERENCE_RUNBOOK_NOTE_RE = re.compile(
-    r"^> Inherited from reference session `[^`]+`:[^\n]*\n+",
-    flags=re.MULTILINE,
 )
 ADOPTION_HEADER_RE = re.compile(
     r"^(?:\*\*|###\s+)Adopted from reference session `[^`]+`[^\n]*\n(?:.*?\n)?---\s*\n+",
+    flags=re.DOTALL,
+)
+ADOPTION_SUPPLEMENT_BLOCK_RE = re.compile(
+    r"(?:^|\n+)###\s+Adopted from reference session `[^`]+`[^\n]*"
+    r"(?:\n.*?- Reference record: `[^`\n]+`[ \t]*(?=\n|$)|\n.*$|$)",
     flags=re.DOTALL,
 )
 ADOPTION_FOOTER_RE = re.compile(
@@ -182,8 +175,8 @@ class ReferenceAdoptionSubmission(BaseModel):
     knowledge_sessions: list[SingleLineText] = Field(
         default_factory=list,
         description=(
-            "Attached `--reference` session names whose session `knowledge_base/` entries should "
-            "be imported into this session."
+            "Attached `--reference` session names whose session `knowledge/` articles should "
+            "be imported into this session (`[]` imports zero prior session knowledge)."
         ),
     )
     rationale: RequiredText = Field(
@@ -502,7 +495,7 @@ def format_adoption_plan_for_review(plan: ReferenceAdoptionPlan) -> str:
     """Render a concise Markdown summary of `plan` for `CheckerAgent.review_reference_adoption`."""
     kb_names = ", ".join(f"`{ref.name}`" for ref in plan.knowledge_sessions) or "none"
     lines = [
-        f"- Knowledge base import sessions: {kb_names}",
+        f"- Knowledge import sessions: {kb_names}",
         f"- Explorer rationale: {plan.rationale}",
     ]
     if not plan.nodes:
@@ -569,7 +562,7 @@ def commit_reference_adoption(
     Returns the list of newly registered exploration IDs (`['0', '1', ...]` or `[]`).
 
     Commit & rollback flow:
-        import validated `knowledge_sessions` entries into `<session>/knowledge_base/`
+        import validated `knowledge_sessions` entries into `<session>/knowledge/`
             --> [if `plan.nodes` empty] return `[]`
             --> under `ExitStack`:
                 for each `PlannedReferenceNode` in topological order:
@@ -583,7 +576,7 @@ def commit_reference_adoption(
     """
 
     for ref in plan.knowledge_sessions:
-        import_reference_knowledge(ref.directory, workflow.knowledge_base)
+        _import_reference_knowledge(ref.directory, workflow.knowledge_store.directory)
 
     if not plan.nodes:
         copy_extra_knowledge_shared_docs(plan.knowledge_sessions, workflow=workflow)
@@ -646,11 +639,11 @@ def commit_reference_adoption(
             )
             source_record_path = node.source_item_dir / "record.md"
             raw_source_record = (
-                source_record_path.read_text(encoding="utf-8", errors="replace").strip()
+                source_record_path.read_text(encoding="utf-8", errors="replace")
                 if source_record_path.is_file()
                 else ""
             )
-            source_record = strip_adoption_provenance(raw_source_record)
+            parsed_source_record = parse_exploration_record(raw_source_record, src_item)
             has_valid_measurements = any(m.status == "valid" for m in remapped_measurements)
             cond_validity: dict[str, bool] = {}
             for m in remapped_measurements:
@@ -729,9 +722,19 @@ def commit_reference_adoption(
                 f"- Checker review: {checker_reason}\n"
                 f"- Reference record: `{source_record_path}`\n"
             )
-            combined_record = (
-                f"{source_record}\n\n---\n\n{provenance}" if source_record else provenance
-            )
+            if parsed_source_record.is_structured:
+                prior_supplement = strip_adoption_provenance(parsed_source_record.supplement)
+                combined_record = (
+                    f"{prior_supplement}\n\n{provenance}" if prior_supplement else provenance
+                )
+            else:
+                source_record = strip_adoption_provenance(raw_source_record)
+                legacy_excerpt = "\n".join(source_record.splitlines()[:24]).strip()
+                if len(legacy_excerpt) > 900:
+                    legacy_excerpt = legacy_excerpt[:900].rsplit(" ", 1)[0].rstrip() + "..."
+                combined_record = (
+                    f"{legacy_excerpt}\n\n{provenance}" if legacy_excerpt else provenance
+                )
             origin_model = resolve_reference_explorer_model(
                 src_item,
                 node.reference.directory,
@@ -744,6 +747,49 @@ def commit_reference_adoption(
                 [t.model_copy(update={"expected_value": None}) for t in src_item.target_metrics]
                 if node.new_id == BASELINE_ID
                 else list(src_item.target_metrics)
+            )
+            adopted_probe_cmd = (
+                rewrite_reference_local_paths(
+                    src_item.probe_command,
+                    source_session_dir=node.reference.directory,
+                    source_item_dir=node.source_item_dir,
+                    source_workspace=node.original_workspace or node.source_workspace,
+                    dest_session_dir=workflow.session_directory,
+                    dest_item_dir=target_dir,
+                    dest_workspace=dest_ws,
+                )
+                if src_item.probe_command
+                else ""
+            )
+            adopted_probe_summary = (
+                rewrite_reference_local_paths(
+                    src_item.probe_summary,
+                    source_session_dir=node.reference.directory,
+                    source_item_dir=node.source_item_dir,
+                    source_workspace=node.original_workspace or node.source_workspace,
+                    dest_session_dir=workflow.session_directory,
+                    dest_item_dir=target_dir,
+                    dest_workspace=dest_ws,
+                )
+                if src_item.probe_summary
+                else ""
+            )
+            adopted_causal_notes = (
+                ""
+                if clear_source_evaluation
+                else (
+                    rewrite_reference_local_paths(
+                        src_item.causal_notes,
+                        source_session_dir=node.reference.directory,
+                        source_item_dir=node.source_item_dir,
+                        source_workspace=node.original_workspace or node.source_workspace,
+                        dest_session_dir=workflow.session_directory,
+                        dest_item_dir=target_dir,
+                        dest_workspace=dest_ws,
+                    )
+                    if src_item.causal_notes
+                    else ""
+                )
             )
             adopted_reusable = [
                 rewrite_reference_local_paths(
@@ -767,10 +813,19 @@ def commit_reference_adoption(
                 code_workspace_path=str(dest_ws),
                 experiment_spec=adopted_exp_spec,
                 experiment_commands=adopted_exp_commands,
+                expected_duration_seconds=(
+                    None
+                    if (clear_source_evaluation or node.new_id == BASELINE_ID)
+                    else src_item.expected_duration_seconds
+                ),
                 estimated_seconds=None,
                 experiment_duration_seconds=None,
                 experiment_unit_seconds=None,
-                execution_mode=None if clear_source_evaluation else src_item.execution_mode,
+                execution_mode=(
+                    None
+                    if (clear_source_evaluation or node.new_id == BASELINE_ID)
+                    else src_item.execution_mode
+                ),
                 startup_load_seconds=None,
                 active_eval_seconds=None,
                 active_work_seconds=None,
@@ -779,11 +834,14 @@ def commit_reference_adoption(
                 target_metrics=adopted_targets,
                 mechanism_family=src_item.mechanism_family,
                 external_refs=list(src_item.external_refs),
+                probe_command=adopted_probe_cmd,
+                probe_summary=adopted_probe_summary,
                 reusable_contributions=adopted_reusable,
                 experiment_result=adopted_exp_result,
                 experiment_summary=adopted_exp_summary,
                 measurements=adopted_measurements,
                 analysis_summary=adopted_analysis,
+                causal_notes=adopted_causal_notes,
                 adopted_conditions=adopted_conds,
                 workgroup_name=workgroup_name,
                 explorer_name=explorer_name,
@@ -811,7 +869,11 @@ def commit_reference_adoption(
                     exploration_id=assigned_id,
                     experiment_commands=adopted_exp_commands,
                     estimated_seconds=None,
-                    execution_mode=None if clear_source_evaluation else src_item.execution_mode,
+                    execution_mode=(
+                        None
+                        if (clear_source_evaluation or node.new_id == BASELINE_ID)
+                        else src_item.execution_mode
+                    ),
                     experiment_summary=adopted_exp_summary or "Adopted from reference session",
                     resources_released=True,
                     measurements=adopted_measurements,
@@ -834,9 +896,15 @@ def commit_reference_adoption(
         workflow=workflow,
         exclude_dir=plan.nodes[0].reference.directory,
     )
-    workflow.reference_profile_needs_refresh = (
-        workflow.target_profile_path.is_file() and workflow.target_profile_path.stat().st_size > 0
-    )
+    root_adopted = pool.get(BASELINE_ID)
+    if root_adopted.status == "mature":
+        _seed_adopted_baseline_shared_stubs(
+            workflow,
+            reference=plan.nodes[0].reference,
+            source_id=plan.nodes[0].source_id,
+            adopted_root=root_adopted,
+        )
+    workflow.refresh_codebase_hotspots()
 
     logger.info(
         "Adopted {} node(s) ({}) from reference session '{}'.",
@@ -1018,13 +1086,54 @@ def require_reference_session(
     return matched
 
 
+def _import_reference_knowledge(reference_dir: Path, destination_root: Path) -> int:
+    """Merge valid 9-section `<reference>/knowledge/<category>/<slug>.md` cards into `destination_root`."""
+    src_kb = reference_dir / KNOWLEDGE_DIR_NAME
+    if not src_kb.is_dir() or src_kb.is_symlink():
+        return 0
+    resolved_src = src_kb.resolve()
+    resolved_dst = destination_root.expanduser().resolve()
+    imported = 0
+
+    def ignore_names(_directory: str, names: list[str]) -> set[str]:
+        return {n for n in names if n in IGNORED_KNOWLEDGE_ASSET_NAMES or n.endswith(".pyc")}
+
+    for cat_dir in sorted(resolved_src.iterdir(), key=lambda p: p.name):
+        if (
+            not cat_dir.is_dir()
+            or cat_dir.is_symlink()
+            or cat_dir.name.startswith(".")
+            or cat_dir.name in IGNORED_KNOWLEDGE_ASSET_NAMES
+        ):
+            continue
+        for md_file in sorted(cat_dir.glob("*.md"), key=lambda p: p.name):
+            if md_file.is_symlink() or md_file.name == INDEX_FILENAME:
+                continue
+            target_md = resolved_dst / cat_dir.name / md_file.name
+            if target_md.exists():
+                continue
+            with suppress(OSError, UnicodeError, ValueError):
+                raw_text = md_file.read_text(encoding="utf-8")
+                validate_knowledge_markdown(raw_text, source_label=str(md_file))
+                target_md.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+                shutil.copy2(md_file, target_md)
+                src_assets = md_file.with_suffix("")
+                dst_assets = target_md.with_suffix("")
+                if src_assets.is_dir() and not src_assets.is_symlink() and not dst_assets.exists():
+                    shutil.copytree(src_assets, dst_assets, symlinks=False, ignore=ignore_names)
+                imported += 1
+    if imported > 0:
+        rebuild_knowledge_index(resolved_dst)
+    return imported
+
+
 def copy_extra_knowledge_shared_docs(
     knowledge_sessions: tuple[ReferenceSession, ...],
     *,
     workflow: TaskDefaultWorkflow,
     exclude_dir: Path | None = None,
 ) -> None:
-    """Import non-study shared documents from additional `knowledge_sessions`."""
+    """Archive `<reference>/shared/` trees from additional `knowledge_sessions` read-only."""
     for ref in knowledge_sessions:
         if ref.directory != exclude_dir:
             copy_reference_shared_docs(
@@ -1032,13 +1141,77 @@ def copy_extra_knowledge_shared_docs(
                 workflow.shared_directory,
                 dest_session_dir=workflow.session_directory,
                 reference_name=ref.name,
-                include_study_docs=False,
             )
 
 
+def _seed_adopted_baseline_shared_stubs(
+    workflow: TaskDefaultWorkflow,
+    *,
+    reference: ReferenceSession,
+    source_id: str,
+    adopted_root: ExplorationItem,
+) -> None:
+    """Create minimal active `shared/{target_profile,experiment_runbook}.md` stubs for settled `#0` adoption."""
+    shared_dir = workflow.shared_directory.resolve()
+    shared_dir.mkdir(mode=0o755, parents=True, exist_ok=True)
+    ref_label = reference.name.strip() or reference.directory.resolve().name or "reference"
+    archive_root = (
+        workflow.session_directory.resolve() / "runtime" / "reference_shared_archive" / ref_label
+    ).resolve()
+    root_item_dir = workflow.exploration_pool.item_directory(BASELINE_ID, adopted_root.name)
+    root_ws = adopted_root.code_workspace_path or str(
+        workflow.workspaces_directory.resolve() / root_item_dir.name
+    )
+
+    profile_path = shared_dir / "target_profile.md"
+    if not profile_path.exists():
+        archived_profile = archive_root / "target_profile.md"
+        archive_line = (
+            f"- Archived prior profile (read-only reference, verify before trusting): `{archived_profile}`\n"
+            if archived_profile.is_file()
+            else f"- Prior reference archive directory (read-only): `{archive_root}`\n"
+        )
+        write_private_text(
+            profile_path,
+            "# Target Profile (Adopted Baseline `#0`)\n\n"
+            f"- Seeded baseline `#0` (`{adopted_root.name}`) from `{reference.name} #{source_id}`.\n"
+            f"- Active `#0` checkout: `{root_ws}` | `#0` artifacts: `{root_item_dir / 'artifacts'}`\n"
+            f"{archive_line}"
+            "- Refresh active bottleneck shares and ceiling bounds in place against `#0` on current hardware.\n",
+        )
+
+    runbook_path = shared_dir / "experiment_runbook.md"
+    if not runbook_path.exists():
+        archived_runbook = archive_root / "experiment_runbook.md"
+        archive_line = (
+            f"- Archived prior runbook (read-only reference, verify local paths & devices): `{archived_runbook}`\n"
+            if archived_runbook.is_file()
+            else f"- Prior reference archive directory (read-only): `{archive_root}`\n"
+        )
+        cmds_line = (
+            f"- Adopted `#0` evaluation command(s): `{'; '.join(adopted_root.experiment_commands)}`\n"
+            if adopted_root.experiment_commands
+            else ""
+        )
+        write_private_text(
+            runbook_path,
+            "# Experiment Runbook (Adopted Baseline `#0`)\n\n"
+            f"- Seeded baseline `#0` (`{adopted_root.name}`) from `{reference.name} #{source_id}`.\n"
+            f"{cmds_line}"
+            f"{archive_line}"
+            "- Verify active device topology, warm-reuse hooks, and `$ARTIFACTS_DIR` commands in place before running `#1+`.\n",
+        )
+
+
 def archive_reference_shared_tree(src_root: Path, archive_root: Path) -> int:
-    """Archive `<reference>/shared/` read-only into `<session>/runtime/reference_shared_archive/<ref>/`."""
+    """Archive `<reference>/shared/` read-only (`0o555` dirs, `0o444`/`0o555` files) under `archive_root`."""
     archived_count = 0
+    touched_dirs: set[Path] = set()
+    if archive_root.exists():
+        for existing_dir in (archive_root, *(p for p in archive_root.rglob("*") if p.is_dir())):
+            with suppress(OSError):
+                existing_dir.chmod(0o755)
+    archive_root.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
     for candidate in sorted(src_root.rglob("*")):
         if candidate.is_symlink() or not candidate.is_file():
             continue
@@ -1054,13 +1227,22 @@ def archive_reference_shared_tree(src_root: Path, archive_root: Path) -> int:
         with suppress(OSError):
             if resolved.stat().st_size > MAX_COPIED_ARTIFACT_BYTES:
                 continue
-            target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            target.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+            cur_dir = target.parent
+            while cur_dir == archive_root or cur_dir.is_relative_to(archive_root):
+                touched_dirs.add(cur_dir)
+                if cur_dir == archive_root:
+                    break
+                cur_dir = cur_dir.parent
             if target.exists():
-                target.chmod(0o600)
+                target.chmod(0o644)
             shutil.copy2(resolved, target)
             is_exec = bool(resolved.stat().st_mode & 0o111)
-            target.chmod(0o500 if is_exec else 0o400)
+            target.chmod(0o555 if is_exec else 0o444)
             archived_count += 1
+    for directory in sorted(touched_dirs, key=lambda p: len(p.parts), reverse=True):
+        with suppress(OSError):
+            directory.chmod(0o555)
     return archived_count
 
 
@@ -1070,9 +1252,8 @@ def copy_reference_shared_docs(
     *,
     dest_session_dir: Path | None = None,
     reference_name: str | None = None,
-    include_study_docs: bool = True,
 ) -> int:
-    """Archive `<reference>/shared/` read-only and import authoritative docs, hooks, and their transitive closure."""
+    """Archive `<reference>/shared/` read-only and import only landmarks, hooks, and referenced scripts/configs."""
     src_docs = SharedDocs(reference_dir)
     dest_root = dest_shared_dir.resolve()
     ref_session_str = str(reference_dir.resolve())
@@ -1093,9 +1274,7 @@ def copy_reference_shared_docs(
     archived_files = archive_reference_shared_tree(src_root, archive_root)
 
     seed_docs: dict[str, Path] = {}
-    for doc_name in AUTHORITATIVE_SHARED_DOCS:
-        if not include_study_docs and doc_name in STUDY_ONLY_SHARED_DOCS:
-            continue
+    for doc_name in (*AUTHORITATIVE_SHARED_DOCS, "target_profile.md", "experiment_runbook.md"):
         doc_candidate = src_root / doc_name
         if doc_candidate.is_file() and not doc_candidate.is_symlink():
             seed_docs[doc_name] = doc_candidate.resolve()
@@ -1117,13 +1296,12 @@ def copy_reference_shared_docs(
             continue
         if rel.name.lower() in WORKGROUP_CHAT_SHARED_FILENAMES:
             continue
-        if resolved.suffix.lower() not in TEXT_EXTENSIONS:
+        suffix_lower = resolved.suffix.lower()
+        if suffix_lower not in TEXT_EXTENSIONS or suffix_lower in (".md", ".markdown"):
             continue
 
         rel_posix = rel.as_posix()
         is_authoritative_doc = rel_posix in AUTHORITATIVE_SHARED_DOCS
-        if is_authoritative_doc and not include_study_docs and rel_posix in STUDY_ONLY_SHARED_DOCS:
-            continue
         if not is_authoritative_doc and PER_ITEM_WRAPPER_RE.search(resolved.stem):
             continue
 
@@ -1155,13 +1333,6 @@ def copy_reference_shared_docs(
                             f"/{ref_label}/{mutable_sub}",
                             f"/{dest_name}/{mutable_sub}",
                         )
-                if rel_posix in ("experiment_runbook.md", "target_profile.md"):
-                    stripped_body = REFERENCE_RUNBOOK_NOTE_RE.sub("", updated_text).lstrip("\n")
-                    archive_banner = (
-                        f"> Inherited from reference session `{ref_label}` "
-                        f"(full prior `shared/` archived read-only at `{archive_root}`).\n\n"
-                    )
-                    updated_text = archive_banner + stripped_body
                 write_private_text(target, updated_text)
                 with suppress(OSError):
                     shutil.copymode(resolved, target)
@@ -1309,11 +1480,12 @@ def resolve_python_shared_imports(
 
 
 def strip_adoption_provenance(markdown_text: str) -> str:
-    """Remove stacked `**Adopted from reference session ...**` blocks so the node's own record leads."""
+    """Remove stacked `Adopted from reference session ...` blocks so the node's own record leads."""
     cleaned = markdown_text.strip()
     while ADOPTION_HEADER_RE.match(cleaned):
         cleaned = ADOPTION_HEADER_RE.sub("", cleaned, count=1).strip()
     cleaned = ADOPTION_FOOTER_RE.sub("", cleaned).strip()
+    cleaned = ADOPTION_SUPPLEMENT_BLOCK_RE.sub("", cleaned).strip()
     return cleaned
 
 

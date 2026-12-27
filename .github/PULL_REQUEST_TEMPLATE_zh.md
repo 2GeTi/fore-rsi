@@ -3,7 +3,7 @@ SPDX-License-Identifier: Apache-2.0
 SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 -->
 
-<!-- 必须保留 TLDR、目的和验证。
+<!-- 所有 PR 均须保留 TLDR、目的、设计和验证四个核心章节。
 其余章节按需保留，删除不适用的部分。英文模板：PULL_REQUEST_TEMPLATE.md -->
 
 ## TLDR
@@ -16,11 +16,12 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 ## 设计
 
-<!-- 新增设计型功能适用：说明核心流程、职责和关键取舍，详细方案用链接引用。 -->
+<!-- 说明缺陷或瓶颈的上游根因、单一状态宿主与模块职责边界、核心数据流或状态流与正反取舍，以及同一改动删净的冗余旧路径。
+聚焦型修复用三五句平实话写清根因与改法即可；较大设计附上简明流转与方案链接。 -->
 
 ## 接口
 
-<!-- 新增设计型功能适用：给出典型命令、配置或 API 示例及运行结果。 -->
+<!-- 涉及命令行参数、配置或公开 SDK 接口变化时适用：给出典型调用示例及运行结果。 -->
 
 ## 验证
 

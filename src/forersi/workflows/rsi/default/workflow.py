@@ -16,6 +16,7 @@ from pathlib import Path
 from time import monotonic
 from typing import ClassVar, Literal, cast
 
+from forersi.agent_runtimes import find_saved_member_harnesses
 from forersi.agent_runtimes.usage import (
     SessionUsageSummary,
     TokenUsage,
@@ -23,6 +24,7 @@ from forersi.agent_runtimes.usage import (
     normalize_harness_usage_map,
     read_saved_session_usage,
 )
+from forersi.agent_runtimes.usage_store import resolve_canonical_member_target
 from forersi.config import WorkflowConfig
 from forersi.reporting import BASELINE_ID
 from forersi.sessions.manager import stop_session
@@ -61,25 +63,40 @@ from forersi.workflow_runtimes.subworkflows import discover_session_subworkflows
 from forersi.workflow_runtimes.task import Task, TaskRevision
 from forersi.workflow_runtimes.task_pool_workflow import (
     bump_operator_intent_revision,
-    decision_ledger_file_path,
     enqueue_coordinator_event,
     operator_intent_file_path,
     split_operator_intent_document,
 )
 from forersi.workflow_runtimes.task_state import (
+    DEFAULT_IMPASSE_RESTUDY_STREAK,
+    DEFAULT_KNOWLEDGE_CURATION_INTERVAL,
+    DEFAULT_MAX_INFLIGHT_SYNTHESES,
+    DEFAULT_MIN_NON_MERGE_NODES_BETWEEN_SYNTHESES,
+    ExplorationCadencePolicy,
+    enqueue_knowledge_curation_request,
+    is_cadence_override_superseded,
     read_latest_task_revision,
+    read_latest_task_revision_with_number,
+    read_task_cadence_revisions,
     read_task_stop,
     resolve_exploration_cadence_policy,
 )
-from forersi.workflow_runtimes.turn1_briefing import KickDirective, Turn1Briefing
+from forersi.workflow_runtimes.turn1_briefing import (
+    KickDirective,
+    Turn1Briefing,
+    write_pending_turn1_briefing,
+)
 from forersi.workflow_runtimes.turn_errors import first_recoverable_fault
 from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
+from forersi.workflows.sidecar.knowledge.dossier import collect_settled_empirical_node_ids
+from forersi.workflows.sidecar.knowledge.live.attach import AttachedKnowledgeLiveSidecar
 from forersi.workflows.sidecar.watchdog.attach import run_attached_watchdog_sidecar
 
-from . import KNOWLEDGE_BASE_DIR, PROMPTS_DIR
+from . import KNOWLEDGE_DIR, PROMPTS_DIR
 from .checkpoint import (
     CHECKERS_WORKGROUP_NAME,
     CHECKPOINT_FILENAME,
+    DEFAULT_OUTER_WAKE_EVENTS,
     MIN_OUTER_WAKE_EVENTS,
     SUPERVISORS_WORKGROUP_NAME,
     RsiCheckpoint,
@@ -101,15 +118,15 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
 
     workflow_name = "rsi-default"
     prompts_dirs: ClassVar[tuple[Path, ...]] = (PROMPTS_DIR,)
-    knowledge_bases: ClassVar[tuple[str | Path, ...]] = ("rsi-default",)
-    knowledge_base_dirs: ClassVar[tuple[Path, ...]] = (KNOWLEDGE_BASE_DIR,)
+    knowledge: ClassVar[tuple[str | Path, ...]] = ("workflows",)
+    knowledge_dirs: ClassVar[tuple[Path, ...]] = (KNOWLEDGE_DIR,)
     uses_resident_coordinator: ClassVar[bool] = True
     agent_roles: ClassVar[Mapping[str, type[BaseAgent]]] = {
         CoordinatorAgent.role_name: CoordinatorAgent,
         SupervisorAgent.role_name: SupervisorAgent,
         CheckerAgent.role_name: CheckerAgent,
     }
-    companion_role_names: ClassVar[frozenset[str]] = frozenset({"Watchdog"})
+    companion_role_names: ClassVar[frozenset[str]] = frozenset({"Watchdog", "Knowledge"})
     watchdog_preemptable_role_names: ClassVar[frozenset[str]] = frozenset(
         {SupervisorAgent.role_name}
     )
@@ -132,21 +149,24 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
     ) -> None:
         super().__init__(config, session_directory, cache_directory=cache_directory)
         self.inner_monitor = SessionMonitor(self.session_directory.parent.resolve())
+        self.inner_bootstrap_in_progress = False
         self.lead_subflow_concluded = False
         self.last_combined_budget_refresh_at = 0.0
         self.auto_resumed_inner_quota_signatures: set[tuple[str, tuple[int, int]]] = set()
+        self._cadence_synced_inners: set[Path] = set()
         self.watchdog_sidecar_running = False
         self.watchdog_wake = asyncio.Event()
         self.watchdog_wake_reasons: list[str] = []
         self.watchdog_urgent_reasons: set[str] = set()
         self.watchdog_accountability_queue: list[tuple[str, str]] = []
+        self.knowledge_live_sidecar = AttachedKnowledgeLiveSidecar(self)
 
     # ------------------------------------------------------------------
     # Primary lifecycle entry and teardown
     # ------------------------------------------------------------------
 
     async def run_lead_subflow(self, workspace_id: str) -> None:
-        """Drive `RSI_STATE_GRAPH` concurrently with optional attached `sidecar-watchdog`."""
+        """Drive `RSI_STATE_GRAPH` concurrently with attached `Watchdog` and `Knowledge` sidecars."""
         self.lead_subflow_concluded = False
         if (
             self.resume
@@ -157,18 +177,24 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
         ):
             await self.resume_paused_managed_inner_sessions()
         watchdog_task = asyncio.create_task(run_attached_watchdog_sidecar(self))
+        knowledge_task = asyncio.create_task(self.knowledge_live_sidecar.run())
         try:
             self.lead_subflow_concluded = await run_supervision_subflow(self, workspace_id)
         finally:
             active_exc = sys.exc_info()[1]
+            concluding_completed = self.is_concluding_as_completed()
             if active_exc is not None and not (
-                isinstance(active_exc, asyncio.CancelledError) and self.is_concluding_as_completed()
+                isinstance(active_exc, asyncio.CancelledError) and concluding_completed
             ):
                 self.pausing_on_shutdown = True
-            if not watchdog_task.done():
-                watchdog_task.cancel()
-            with suppress(asyncio.CancelledError):
-                await watchdog_task
+            await self.knowledge_live_sidecar.close(
+                completed=self.lead_subflow_concluded or concluding_completed
+            )
+            for bg_task in (watchdog_task, knowledge_task):
+                if not bg_task.done():
+                    bg_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await bg_task
 
     async def after_lead_subflow(self) -> None:
         """Pause or stop managed detached inner sessions on exit and write graduation handoff."""
@@ -408,7 +434,7 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
         return WorkflowConfig.LEGACY_SAVED_WORKFLOW_FALLBACK
 
     def default_outer_wave_events(self, inner_dir: Path | None = None) -> int:
-        """Compute default wave wakeup size (`max(active_explorer_slots, 3)`) from inner session slots."""
+        """Compute default macro wave wakeup size (`max(active_explorer_slots, 6)`) from inner session slots."""
         target_dir = inner_dir
         if target_dir is None and self.checkpoint.active_inner_session:
             with suppress(OSError, ValueError):
@@ -451,12 +477,16 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
                                     quota = alloc.get("quota")
                                     if isinstance(quota, int) and not isinstance(quota, bool):
                                         explorer_slots += max(0, quota)
-        return max(MIN_OUTER_WAKE_EVENTS, explorer_slots)
+        return max(DEFAULT_OUTER_WAKE_EVENTS, MIN_OUTER_WAKE_EVENTS, explorer_slots)
 
     @classmethod
     def extra_paused_checkpoint_reset(cls) -> dict[str, object]:
-        """Clear `observing_candidate_id` when finalized offline."""
-        return {"observing_candidate_id": None}
+        """Clear `observing_candidate_id`, `current_stage`, and `blind_check_candidate_id` when finalized offline."""
+        return {
+            "observing_candidate_id": None,
+            "current_stage": None,
+            "blind_check_candidate_id": None,
+        }
 
     def recover_interrupted_confirmation_status(self, item: ExplorationItem) -> str:
         """Restore `observing_candidate_id` back to `'experimenting'`, else `'exploring'`."""
@@ -660,28 +690,283 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
         """Clear `observing_candidate_id` when retiring active candidates."""
         self.checkpoint.observing_candidate_id = None
 
-    def extra_prompt_context(self) -> dict[str, object]:
-        """Expose outer intent paths and active inner exploration cadence policy across `rsi-default` prompts."""
-        intent_file = operator_intent_file_path(self.session_directory)
-        policy_root = self.session_directory
-        active_ref = self.canonical_inner_session_key(self.checkpoint.active_inner_session)
-        if active_ref:
-            with suppress(OSError, ValueError, RuntimeError):
-                _, _, candidate_inner = resolve_monitored_session_target(
-                    self.session_directory.parent.resolve(),
-                    active_ref,
+    def effective_exploration_policy(
+        self,
+        inner_dir: Path | None = None,
+    ) -> ExplorationCadencePolicy:
+        """Resolve the single authoritative `ExplorationCadencePolicy` across outer and managed inner sessions."""
+        outer_policy = resolve_exploration_cadence_policy(
+            self.session_directory,
+            checkpoint_data=self.checkpoint.model_dump(mode="json"),
+        )
+        candidate_inner = inner_dir
+        if candidate_inner is None:
+            active_ref = self.canonical_inner_session_key(self.checkpoint.active_inner_session)
+            if active_ref:
+                with suppress(OSError, ValueError, RuntimeError):
+                    _, _, resolved = resolve_monitored_session_target(
+                        self.session_directory.parent.resolve(),
+                        active_ref,
+                    )
+                    if resolved.resolve().is_dir():
+                        candidate_inner = resolved.resolve()
+        if (
+            candidate_inner is not None
+            and candidate_inner != self.session_directory.resolve()
+            and read_latest_task_revision_with_number(candidate_inner)[0] > 0
+        ):
+            inner_policy = resolve_exploration_cadence_policy(candidate_inner)
+            return ExplorationCadencePolicy(
+                max_inflight_syntheses=inner_policy.max_inflight_syntheses,
+                min_non_merge_nodes_between_syntheses=inner_policy.min_non_merge_nodes_between_syntheses,
+                impasse_restudy_streak=inner_policy.impasse_restudy_streak,
+                knowledge_curation_interval=outer_policy.knowledge_curation_interval,
+                watchdog_reflection_interval=outer_policy.watchdog_reflection_interval,
+                has_overrides=inner_policy.has_overrides or outer_policy.has_overrides,
+            )
+        return outer_policy
+
+    def sync_exploration_policy_from_revision(
+        self,
+        *,
+        previous: TaskRevision | None = None,
+        current: TaskRevision | None = None,
+    ) -> None:
+        """Yield outer Watchdog cadence overrides to explicit outer `TaskRevision` edits and sync managed inner tasks."""
+        rev = current or self.task.current_task
+        if rev is None:
+            return
+        ckpt = self.checkpoint
+        policy_rev = int(ckpt.exploration_policy_revision or 0)
+        recorded_rev = (
+            next(
+                (cand for cand in self.task.task_revisions if cand.revision_number == policy_rev),
+                previous,
+            )
+            if policy_rev > 0
+            else previous
+        )
+        recorded_c = recorded_rev.task_submission.constraints if recorded_rev is not None else None
+        curr_c = rev.task_submission.constraints
+        explicit_revs = read_task_cadence_revisions(self.session_directory)
+        eff_policy_rev = (
+            policy_rev
+            if policy_rev > 0
+            else (previous.revision_number if previous is not None else 0)
+        )
+        if is_cadence_override_superseded(
+            "knowledge_curation_interval",
+            policy_revision=eff_policy_rev,
+            latest_revision=rev.revision_number,
+            current_value=curr_c.knowledge_curation_interval,
+            recorded_value=(
+                recorded_c.knowledge_curation_interval if recorded_c is not None else None
+            ),
+            explicit_cadence_revisions=explicit_revs,
+            has_recorded_revision=recorded_c is not None,
+        ):
+            ckpt.knowledge_curation_interval_override = None
+        if is_cadence_override_superseded(
+            "watchdog_reflection_interval",
+            policy_revision=eff_policy_rev,
+            latest_revision=rev.revision_number,
+            current_value=curr_c.watchdog_reflection_interval,
+            recorded_value=(
+                recorded_c.watchdog_reflection_interval if recorded_c is not None else None
+            ),
+            explicit_cadence_revisions=explicit_revs,
+        ):
+            ckpt.watchdog_reflection_interval_override = None
+
+        has_override = (
+            ckpt.knowledge_curation_interval_override is not None
+            or ckpt.watchdog_reflection_interval_override is not None
+        )
+        ckpt.exploration_policy_revision = rev.revision_number if has_override else 0
+
+        if previous is not None or any(v == rev.revision_number for v in explicit_revs.values()):
+            prev_c = previous.task_submission.constraints if previous is not None else None
+            new_max = (
+                curr_c.max_inflight_syntheses
+                if explicit_revs.get("max_inflight_syntheses", 0) == rev.revision_number
+                or (
+                    prev_c is not None
+                    and curr_c.max_inflight_syntheses != prev_c.max_inflight_syntheses
                 )
-                if candidate_inner.resolve().is_dir():
-                    policy_root = candidate_inner.resolve()
-        policy = resolve_exploration_cadence_policy(policy_root)
+                else None
+            )
+            new_gap = (
+                curr_c.min_non_merge_nodes_between_syntheses
+                if explicit_revs.get("min_non_merge_nodes_between_syntheses", 0)
+                == rev.revision_number
+                or (
+                    prev_c is not None
+                    and curr_c.min_non_merge_nodes_between_syntheses
+                    != prev_c.min_non_merge_nodes_between_syntheses
+                )
+                else None
+            )
+            new_streak = (
+                curr_c.impasse_restudy_streak
+                if explicit_revs.get("impasse_restudy_streak", 0) == rev.revision_number
+                or (
+                    prev_c is not None
+                    and curr_c.impasse_restudy_streak != prev_c.impasse_restudy_streak
+                )
+                else None
+            )
+            new_kb = (
+                curr_c.knowledge_curation_interval
+                if explicit_revs.get("knowledge_curation_interval", 0) == rev.revision_number
+                or (
+                    prev_c is not None
+                    and curr_c.knowledge_curation_interval != prev_c.knowledge_curation_interval
+                )
+                else None
+            )
+            new_wd = (
+                curr_c.watchdog_reflection_interval
+                if explicit_revs.get("watchdog_reflection_interval", 0) == rev.revision_number
+                or (
+                    prev_c is not None
+                    and curr_c.watchdog_reflection_interval != prev_c.watchdog_reflection_interval
+                )
+                else None
+            )
+            if new_kb is not None:
+                self.notify_knowledge_curation_progress()
+            if any(val is not None for val in (new_max, new_gap, new_streak, new_kb, new_wd)):
+                for target_inner in self.list_existing_managed_inner_directories():
+                    with suppress(OSError, ValueError, RuntimeError):
+                        inner_task = Task(target_inner, auto_start_clock=False)
+                        if inner_task.current_task is not None:
+                            inner_task.update_runtime_preferences(
+                                max_inflight_syntheses=new_max,
+                                min_non_merge_nodes_between_syntheses=new_gap,
+                                impasse_restudy_streak=new_streak,
+                                knowledge_curation_interval=new_kb,
+                                watchdog_reflection_interval=new_wd,
+                            )
+
+    def _flush_pending_inner_knowledge_requests(self, inner_dir: Path) -> None:
+        """Deliver any queued `pending_inner_*` knowledge curation/scouting requests to `inner_dir`."""
+        if (
+            not self.checkpoint.pending_inner_knowledge_flush
+            and not self.checkpoint.pending_inner_scout_focuses
+        ):
+            return
+        resolved_inner = inner_dir.resolve()
+        if (
+            not resolved_inner.is_dir()
+            or resolved_inner == self.session_directory.resolve()
+            or resolved_inner in self.reference_session_directories()
+        ):
+            return
+        with suppress(OSError, ValueError, RuntimeError):
+            enqueue_knowledge_curation_request(
+                resolved_inner,
+                flush_unsettled_batch=self.checkpoint.pending_inner_knowledge_flush,
+                scout_focus=tuple(self.checkpoint.pending_inner_scout_focuses),
+                reason="deferred_outer_rsi_knowledge_request",
+            )
+            self.checkpoint.pending_inner_knowledge_flush = False
+            self.checkpoint.pending_inner_scout_focuses.clear()
+            self.save_checkpoint()
+
+    def sync_outer_cadence_to_managed_inner(self, inner_dir: Path) -> None:
+        """Propagate authoritative outer cadence settings onto a newly attached managed inner session."""
+        resolved_inner = inner_dir.resolve()
+        if (
+            not resolved_inner.is_dir()
+            or resolved_inner == self.session_directory.resolve()
+            or resolved_inner in self.reference_session_directories()
+        ):
+            return
+        self._flush_pending_inner_knowledge_requests(resolved_inner)
+        with suppress(OSError, ValueError, RuntimeError):
+            inner_task = Task(resolved_inner, auto_start_clock=False)
+            inner_rev = inner_task.current_task
+            if inner_rev is None:
+                return
+            self._cadence_synced_inners.add(resolved_inner)
+            if inner_rev.revision_number != 1:
+                return
+            outer_rev_num, outer_rev_payload = read_latest_task_revision_with_number(
+                self.session_directory
+            )
+            outer_pol = resolve_exploration_cadence_policy(
+                self.session_directory,
+                revision_payload=outer_rev_payload,
+                revision_number=outer_rev_num if outer_rev_num > 0 else None,
+                checkpoint_data=self.checkpoint.model_dump(mode="json"),
+            )
+            inner_c = inner_rev.task_submission.constraints
+            outer_customized = outer_rev_num > 1 or outer_pol.has_overrides
+            upd_max = (
+                outer_pol.max_inflight_syntheses
+                if (
+                    outer_pol.max_inflight_syntheses != DEFAULT_MAX_INFLIGHT_SYNTHESES
+                    or outer_customized
+                )
+                and inner_c.max_inflight_syntheses != outer_pol.max_inflight_syntheses
+                else None
+            )
+            upd_gap = (
+                outer_pol.min_non_merge_nodes_between_syntheses
+                if (
+                    outer_pol.min_non_merge_nodes_between_syntheses
+                    != DEFAULT_MIN_NON_MERGE_NODES_BETWEEN_SYNTHESES
+                    or outer_customized
+                )
+                and inner_c.min_non_merge_nodes_between_syntheses
+                != outer_pol.min_non_merge_nodes_between_syntheses
+                else None
+            )
+            upd_streak = (
+                outer_pol.impasse_restudy_streak
+                if (
+                    outer_pol.impasse_restudy_streak != DEFAULT_IMPASSE_RESTUDY_STREAK
+                    or outer_customized
+                )
+                and inner_c.impasse_restudy_streak != outer_pol.impasse_restudy_streak
+                else None
+            )
+            upd_kb = (
+                outer_pol.knowledge_curation_interval
+                if (
+                    outer_pol.knowledge_curation_interval != DEFAULT_KNOWLEDGE_CURATION_INTERVAL
+                    or outer_customized
+                )
+                and inner_c.knowledge_curation_interval != outer_pol.knowledge_curation_interval
+                else None
+            )
+            upd_wd = (
+                outer_pol.watchdog_reflection_interval
+                if inner_c.watchdog_reflection_interval != outer_pol.watchdog_reflection_interval
+                else None
+            )
+            if any(val is not None for val in (upd_max, upd_gap, upd_streak, upd_kb, upd_wd)):
+                inner_task.update_runtime_preferences(
+                    max_inflight_syntheses=upd_max,
+                    min_non_merge_nodes_between_syntheses=upd_gap,
+                    impasse_restudy_streak=upd_streak,
+                    knowledge_curation_interval=upd_kb,
+                    watchdog_reflection_interval=upd_wd,
+                )
+
+    def extra_prompt_context(self) -> dict[str, object]:
+        """Expose outer intent paths and active exploration cadence policy across `rsi-default` prompts."""
+        intent_file = operator_intent_file_path(self.session_directory)
+        policy = self.effective_exploration_policy()
         return {
             "operator_intent_path": intent_file,
             "operator_intent_exists": intent_file.is_file(),
-            "decision_ledger_path": decision_ledger_file_path(self.session_directory),
             "exploration_policy": policy,
             "max_inflight_syntheses": policy.max_inflight_syntheses,
             "min_non_merge_nodes_between_syntheses": policy.min_non_merge_nodes_between_syntheses,
             "impasse_restudy_streak": policy.impasse_restudy_streak,
+            "knowledge_curation_interval": policy.knowledge_curation_interval,
+            "watchdog_reflection_interval": policy.watchdog_reflection_interval,
         }
 
     def reference_session_directories(self) -> frozenset[Path]:
@@ -846,7 +1131,8 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
         *,
         previous: TaskRevision | None = None,
     ) -> None:
-        """Sync updated outer task requirements to managed inner sessions and wake `Supervisor` on requirement deltas."""
+        """Sync outer cadence overrides + task requirements to managed inner sessions and wake `Supervisor` on requirement deltas."""
+        self.sync_exploration_policy_from_revision(previous=previous, current=revision)
         if previous is None or not self.same_task_requirements(previous, revision):
             self.sync_outer_operator_intent_to_inner()
         await super().notify_task_revision_updated(revision, previous=previous)
@@ -873,6 +1159,7 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
                 if inner_dir.is_dir():
                     write_parent_outer_session_pointer(inner_dir, self.session_directory)
                     self.sync_outer_operator_intent_to_inner(inner_dir)
+                    self._flush_pending_inner_knowledge_requests(inner_dir)
 
     def register_managed_inner_session(self, session_ref: str, *, make_active: bool = True) -> None:
         """Register `session_ref` in `managed_inner_sessions`, write `parent_outer_session.json`, and sync intent."""
@@ -898,8 +1185,19 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
                 canonical,
             )
             if inner_dir.is_dir():
+                from forersi.agent_runtimes.session_profiles import (
+                    seed_child_session_oauth_profiles,
+                )
+
                 write_parent_outer_session_pointer(inner_dir, self.session_directory)
+                seed_child_session_oauth_profiles(
+                    self.session_directory,
+                    inner_dir,
+                    fallback_specs=self.config.account_profiles,
+                    default_harness=self.config.harness_or_default,
+                )
                 self.sync_outer_operator_intent_to_inner(inner_dir)
+                self.sync_outer_cadence_to_managed_inner(inner_dir)
 
     def record_candidate_inner_session(
         self,
@@ -979,13 +1277,12 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
             "# Upstream Graduation Handoff",
             "",
             f"- Outer RSI session: `{self.session_directory.resolve()}`",
-            f"- Decision rationale ledger: `{decision_ledger_file_path(self.session_directory)}`",
             f"- Latest principle & raw-evidence diagnosis: `{latest_review_path}`",
             f"- Active inner session: `{self.checkpoint.active_inner_session or 'none'}`",
             f"- Combined usage: {spend['combined_tokens']} tokens (${spend['combined_cost_usd']})",
             "",
             "## Re-Read Principles & Raw Primary-Content Verification Contract",
-            "- Before graduating or editing code, re-read `workflows/principles/` and `docs/code-style.md` in full alongside complete workflow `.py` source files, upstream/downstream runtime call chains, full rendered `.j2` prompts outside `git diff`, first-hand inner `shared/research_corpus.md`, complete candidate business source code, and raw experiment/training convergence `artifacts/` (never relying on `git diff` hunks alone, `record.md`, `watchdog` digests, or runtime counters), and state the governing principles and verified raw evidence explicitly in the review and PR record.",
+            "- Before graduating or editing code, re-read `workflows/principles/` and `docs/code-style.md` in full alongside complete workflow `.py` source files, upstream/downstream runtime call chains, full rendered `.j2` prompts outside `git diff`, first-hand inner `shared/target_profile.md` and `knowledge/` articles, complete candidate business source code, and raw experiment/training convergence `artifacts/` (never relying on `git diff` hunks alone, `record.md`, `watchdog` digests, or runtime counters), and state the governing principles and verified raw evidence explicitly in the review and PR record.",
             "",
             "## Verified Mature Delta Files",
             *(changed_labels or ["- None promoted beyond baseline #0 yet."]),
@@ -1038,6 +1335,9 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
         if (now - self.last_combined_budget_refresh_at) < 2.5:
             return
         self.last_combined_budget_refresh_at = now
+        for inner_dir in self.list_existing_managed_inner_directories():
+            if inner_dir not in self._cadence_synced_inners:
+                self.sync_outer_cadence_to_managed_inner(inner_dir)
         inner_total, inner_by_harness, _ = self.collect_managed_inner_usages()
         summary = self.cached_usage_summary or self.collect_usage()
         self.on_usage_updated(summary, precomputed_inner=(inner_total, inner_by_harness))
@@ -1267,29 +1567,34 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
     ) -> list[str]:
         """Deliver outer `Watchdog` guidance via queued `inbox` or urgent `preempt_and_steer`."""
         delivered: list[str] = []
-        woke_sleeping_supervisor = False
-        group = self.workgroups.workgroups_by_name.get(self.lead_workgroup_name)
-        if group is None:
-            return delivered
+        queued_for_next_turn = False
+        group = self.workgroups.ensure(self.lead_workgroup_name)
+        live_members = tuple(
+            m
+            for m in group.members_of_role(SupervisorAgent)
+            if not m.agent_runtime.closed
+            and m.state not in (AgentState.RETIRED, AgentState.FAILED)
+            and m.role_name in self.watchdog_preemptable_role_names
+        )
+        members_by_full = {m.get_full_name(): m for m in live_members}
+        saved_names = self.saved_workgroup_member_names(self.lead_workgroup_name)
+        saved_by_full = {
+            f"{self.lead_workgroup_name}/{short_name}": short_name
+            for short_name in saved_names
+            if f"{self.lead_workgroup_name}/{short_name}" not in members_by_full
+        }
         root_wf = self.team_root_workflow()
         for raw_target, text in steers.items():
             target = raw_target.strip().strip("\"'`").strip()
-            member = next(
-                (
-                    m
-                    for m in group.members_of_role(SupervisorAgent)
-                    if m.role_name in self.watchdog_preemptable_role_names
-                    and target in (m.get_full_name(), m.agent_name)
-                ),
-                None,
-            )
+            matched_full = resolve_canonical_member_target(target, tuple(members_by_full))
+            member = members_by_full.get(matched_full) if matched_full is not None else None
             if member is not None:
                 full_name = member.get_full_name()
                 if preempt:
                     steered_in_turn = await member.preempt_and_steer(text, sender=sender)
                     delivered.append(full_name)
                     if not steered_in_turn:
-                        woke_sleeping_supervisor = True
+                        queued_for_next_turn = True
                 else:
                     root_wf.shared_docs.append_message(
                         sender=sender,
@@ -1305,10 +1610,30 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
                         recipient=full_name,
                     ):
                         delivered.append(full_name)
-                        if member.state != AgentState.RUNNING:
-                            woke_sleeping_supervisor = True
-        if woke_sleeping_supervisor:
-            self.operator_interrupt.set()
+                        queued_for_next_turn = True
+                continue
+
+            if not preempt and saved_by_full:
+                resolved_saved = resolve_canonical_member_target(target, tuple(saved_by_full))
+                if resolved_saved is not None:
+                    saved_short = saved_by_full[resolved_saved]
+                    root_wf.shared_docs.append_message(
+                        sender=sender,
+                        scope="member",
+                        audience=resolved_saved,
+                        message=text,
+                    )
+                    group.stash_saved_inbox(
+                        saved_short,
+                        [{"sender": sender, "message": text, "recipient": resolved_saved}],
+                    )
+                    delivered.append(resolved_saved)
+                    queued_for_next_turn = True
+        if queued_for_next_turn:
+            if "watchdog_queued_steer" not in self.checkpoint.pending_wake_reasons:
+                self.checkpoint.pending_wake_reasons.append("watchdog_queued_steer")
+            self.save_checkpoint()
+            self.notify_operator_interrupt()
         return delivered
 
     async def execute_watchdog_kick(
@@ -1324,20 +1649,57 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
         """Execute `<1s` `kick_and_respawn` on `Supervisor` and reset the outer loop to `DIAGNOSE_INNER`."""
         _ = requires_restudy, preserve_node
         target = target_member.strip().strip("\"'`").strip()
-        group = self.workgroups.workgroups_by_name.get(self.lead_workgroup_name)
-        if group is None:
-            return False
-        member = next(
-            (
-                m
-                for m in group.members_of_role(SupervisorAgent)
-                if m.role_name in self.watchdog_preemptable_role_names
-                and target in (m.get_full_name(), m.agent_name)
-            ),
-            None,
+        group = self.workgroups.ensure(self.lead_workgroup_name)
+        live_members = tuple(
+            m
+            for m in group.members_of_role(SupervisorAgent)
+            if not m.agent_runtime.closed
+            and m.state not in (AgentState.RETIRED, AgentState.FAILED)
+            and m.role_name in self.watchdog_preemptable_role_names
         )
+        members_by_full = {m.get_full_name(): m for m in live_members}
+        matched_full = resolve_canonical_member_target(target, tuple(members_by_full))
+        member = members_by_full.get(matched_full) if matched_full is not None else None
         if member is None:
-            return False
+            saved_names = self.saved_workgroup_member_names(self.lead_workgroup_name)
+            saved_by_full = {
+                f"{self.lead_workgroup_name}/{short_name}": short_name for short_name in saved_names
+            }
+            resolved_saved = resolve_canonical_member_target(target, tuple(saved_by_full))
+            if resolved_saved is None:
+                return False
+            saved_short = saved_by_full[resolved_saved]
+            prior_full = f"{self.lead_workgroup_name}/{saved_short}"
+            next_short = saved_short
+            if find_saved_member_harnesses(
+                self.session_directory,
+                self.lead_workgroup_name,
+                saved_short,
+            ):
+                next_short = group.allocate_successor_member_name(saved_short)
+                if moved_inbox := group.saved_inboxes.pop(saved_short, None):
+                    group.stash_saved_inbox(next_short, moved_inbox, prepend=True)
+            self.set_saved_lead_agent_name(next_short)
+            group.saved_agent_names[SupervisorAgent.role_name] = next_short
+            write_pending_turn1_briefing(
+                self.workflow_runtime_directory,
+                f"{self.lead_workgroup_name}/{next_short}",
+                kind=briefing.kind,
+                reason=reason,
+                role=SupervisorAgent.role_name,
+                slot_reserved=True,
+                briefing=briefing,
+                ledger_member=prior_full,
+            )
+            self.checkpoint.pending_feedback = (
+                f"Outer Watchdog (`{sender}`) triggered an anti-corruption reset: {reason}"
+            )
+            if "watchdog_kick_respawn" not in self.checkpoint.pending_wake_reasons:
+                self.checkpoint.pending_wake_reasons.append("watchdog_kick_respawn")
+            self.mark_prenode_cycle_settled()
+            self.save_checkpoint()
+            self.operator_interrupt.set()
+            return True
         kicked = await member.kick_and_respawn(
             KickDirective(
                 reason=reason,
@@ -1351,6 +1713,7 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
             )
             if "watchdog_kick_respawn" not in self.checkpoint.pending_wake_reasons:
                 self.checkpoint.pending_wake_reasons.append("watchdog_kick_respawn")
+            self.mark_prenode_cycle_settled()
             self.save_checkpoint()
             self.operator_interrupt.set()
         return kicked
@@ -1401,6 +1764,10 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
         )
         if invalidated or demoted or updated_quotas:
             self.save_checkpoint()
+            if demoted or updated_quotas:
+                self.notify_knowledge_curation_progress()
+            if updated_quotas:
+                self.watchdog_wake.set()
             self.operator_interrupt.set()
         return {
             "invalidated_node_ids": invalidated,
@@ -1414,11 +1781,10 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
         max_inflight_syntheses: int | None = None,
         min_non_merge_nodes_between_syntheses: int | None = None,
         impasse_restudy_streak: int | None = None,
+        knowledge_curation_interval: int | None = None,
+        watchdog_reflection_interval: int | None = None,
     ) -> dict[str, int]:
-        """Forward outer `Watchdog` cadence updates atomically to the active managed inner `Task`."""
-        active_ref = self.canonical_inner_session_key(self.checkpoint.active_inner_session)
-        if not active_ref:
-            return {}
+        """Apply Watchdog cadence overrides locally and forward inner-task cadence updates."""
         applied: dict[str, int] = {}
         if max_inflight_syntheses is not None:
             applied["max_inflight_syntheses"] = max(0, int(max_inflight_syntheses))
@@ -1428,20 +1794,162 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
             )
         if impasse_restudy_streak is not None:
             applied["impasse_restudy_streak"] = max(1, int(impasse_restudy_streak))
+        if knowledge_curation_interval is not None:
+            clean_kb = max(0, int(knowledge_curation_interval))
+            applied["knowledge_curation_interval"] = clean_kb
+            self.checkpoint.knowledge_curation_interval_override = clean_kb
+        if watchdog_reflection_interval is not None:
+            clean_wd = max(0, int(watchdog_reflection_interval))
+            applied["watchdog_reflection_interval"] = clean_wd
+            self.checkpoint.watchdog_reflection_interval_override = clean_wd
+        if "knowledge_curation_interval" in applied or "watchdog_reflection_interval" in applied:
+            rev = self.task.current_task
+            self.checkpoint.exploration_policy_revision = (
+                rev.revision_number if rev is not None else 1
+            )
+            self.save_checkpoint()
+        if "knowledge_curation_interval" in applied:
+            self.notify_knowledge_curation_progress()
         if not applied:
             return {}
-        output_root = self.session_directory.parent.resolve()
-        with suppress(OSError, ValueError, RuntimeError):
-            _, _, inner_dir = resolve_monitored_session_target(output_root, active_ref)
-            resolved_inner = inner_dir.resolve()
-            if resolved_inner != self.session_directory.resolve() and resolved_inner.is_dir():
+        targets = self.list_existing_managed_inner_directories()
+        updated_any_inner = False
+        for resolved_inner in targets:
+            with suppress(OSError, ValueError, RuntimeError):
                 inner_task = Task(resolved_inner, auto_start_clock=False)
-                inner_task.update_runtime_preferences(
-                    max_inflight_syntheses=applied.get("max_inflight_syntheses"),
-                    min_non_merge_nodes_between_syntheses=applied.get(
-                        "min_non_merge_nodes_between_syntheses"
-                    ),
-                    impasse_restudy_streak=applied.get("impasse_restudy_streak"),
+                if inner_task.current_task is not None:
+                    inner_task.update_runtime_preferences(
+                        max_inflight_syntheses=applied.get("max_inflight_syntheses"),
+                        min_non_merge_nodes_between_syntheses=applied.get(
+                            "min_non_merge_nodes_between_syntheses"
+                        ),
+                        impasse_restudy_streak=applied.get("impasse_restudy_streak"),
+                        knowledge_curation_interval=applied.get("knowledge_curation_interval"),
+                        watchdog_reflection_interval=applied.get("watchdog_reflection_interval"),
+                    )
+                    updated_any_inner = True
+        if updated_any_inner:
+            return applied
+        return {
+            key: applied[key]
+            for key in ("knowledge_curation_interval", "watchdog_reflection_interval")
+            if key in applied
+        }
+
+    def notify_knowledge_curation_progress(self) -> None:
+        """Wake `AttachedKnowledgeLiveSidecar` when outer workflow candidates settle."""
+        if not self.shutting_down:
+            self.knowledge_live_sidecar.notify_progress()
+
+    def _resolve_target_managed_inner_directories(self) -> tuple[Path, ...]:
+        """Resolve the active (or live/latest) managed inner session directory for runtime forwarding."""
+        managed = self.list_existing_managed_inner_directories()
+        if not managed:
+            return ()
+        active_ref = (self.checkpoint.active_inner_session or "").strip()
+        if active_ref:
+            with suppress(OSError, ValueError):
+                _, _, active_dir = resolve_monitored_session_target(
+                    self.session_directory.parent.resolve(),
+                    active_ref,
                 )
-                return applied
-        return {}
+                resolved_active = active_dir.resolve()
+                if resolved_active in managed:
+                    return (resolved_active,)
+        live_dirs = [
+            cand
+            for cand in managed
+            if isinstance(rec := WorkflowRunner.read_workflow_session(cand), Mapping)
+            and rec.get("state") == WorkflowState.RUNNING.value
+        ]
+        return tuple(live_dirs) if live_dirs else (managed[-1],)
+
+    def _has_unprocessed_outer_empirical_nodes(self) -> bool:
+        """Return `True` when outer `RsiDefaultWorkflow` has settled non-baseline workflow candidates awaiting curation."""
+        settled_ids = collect_settled_empirical_node_ids(self.exploration_pool.list())
+        if not settled_ids:
+            return False
+        sub_wf = self.knowledge_live_sidecar.subworkflow
+        if sub_wf is not None:
+            done_ids = set(sub_wf.checkpoint.processed_node_ids)
+            return any(nid not in done_ids for nid in settled_ids)
+        ckpt_file = (
+            self.session_directory
+            / WorkflowConfig.SUBWORKFLOWS_DIR_NAME
+            / "sidecar-knowledge-live"
+            / WorkflowConfig.RUNTIME_DIR_NAME
+            / WorkflowConfig.WORKFLOW_RUNTIME_DIR_NAME
+            / "checkpoint.json"
+        )
+        if ckpt_file.is_file():
+            with suppress(OSError, ValueError, TypeError):
+                raw = json.loads(ckpt_file.read_text(encoding="utf-8"))
+                if isinstance(raw, Mapping) and isinstance(
+                    proc := raw.get("processed_node_ids"), list
+                ):
+                    done_ids = {str(x).strip() for x in proc if str(x).strip()}
+                    return any(nid not in done_ids for nid in settled_ids)
+        return True
+
+    def request_knowledge_curation_flush(
+        self,
+        *,
+        reason: str = "",
+        scout_focus: str | None = None,
+        flush_unsettled_batch: bool = True,
+        target_layer: Literal["auto", "inner", "outer"] = "auto",
+    ) -> None:
+        """Persistently route knowledge flushes and `scout_focus` to managed inner task sessions, queuing when inner is not yet on disk."""
+        if self.shutting_down:
+            return
+        clean_focus = " ".join((scout_focus or "").split()) or None
+        if not flush_unsettled_batch and clean_focus is None:
+            return
+
+        if target_layer == "outer":
+            if flush_unsettled_batch:
+                self.knowledge_live_sidecar.request_flush(scout_focus=clean_focus)
+            elif clean_focus is not None:
+                self.knowledge_live_sidecar.request_scout(clean_focus)
+            return
+
+        inner_targets = self._resolve_target_managed_inner_directories()
+        if inner_targets:
+            for inner_dir in inner_targets:
+                enqueue_knowledge_curation_request(
+                    inner_dir,
+                    flush_unsettled_batch=flush_unsettled_batch,
+                    scout_focus=clean_focus,
+                    reason=reason or "outer_rsi_knowledge_request",
+                )
+            if (
+                target_layer == "auto"
+                and flush_unsettled_batch
+                and clean_focus is None
+                and self._has_unprocessed_outer_empirical_nodes()
+            ):
+                self.knowledge_live_sidecar.request_flush()
+            return
+
+        # Managed inner session directory is not on disk yet (`PARSE_TASK` or `BOOTSTRAP_BASELINE`):
+        # buffer inner requests on `RsiCheckpoint` so `_flush_pending_inner_knowledge_requests`
+        # delivers them as soon as the managed inner session is prepared or attached.
+        changed = False
+        if flush_unsettled_batch:
+            if (
+                target_layer == "auto"
+                and clean_focus is None
+                and self._has_unprocessed_outer_empirical_nodes()
+            ):
+                self.knowledge_live_sidecar.request_flush()
+            if not self.checkpoint.pending_inner_knowledge_flush:
+                self.checkpoint.pending_inner_knowledge_flush = True
+                changed = True
+        if (
+            clean_focus is not None
+            and clean_focus not in self.checkpoint.pending_inner_scout_focuses
+        ):
+            self.checkpoint.pending_inner_scout_focuses.append(clean_focus)
+            changed = True
+        if changed:
+            self.save_checkpoint()

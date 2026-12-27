@@ -1,0 +1,2356 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
+
+"""Single-track flat 9-section Markdown knowledge store, `<3ms` validator, and in-memory snapshots.
+
+Every knowledge package (`knowledge/<pkg>/`, `local/knowledge/<pkg>/`, `~/.config/forersi/knowledge/<pkg>/`)
+and every per-session `<session>/knowledge/` directory uses one flat, frontmatter-free layout:
+
+    <root>/
+    ├── index.md
+    └── <category>/
+        ├── <slug>.md
+        └── <slug>/          # optional companion multi-file source, kernels, test vectors, & probes
+
+Each `<category>/<slug>.md` article begins directly with `# <Propositional Title>` (no YAML
+frontmatter), followed by a 1-2 sentence plain-language lead summary paragraph before the first
+`## ` heading, and strictly contains all 9 level-2 sections in order (uniformly English or
+Simplified Chinese):
+    1. `## Motivation` / `## 动机`
+    2. `## Applicability` / `## 适用场景`
+    3. `## Principles and Analysis` / `## 原理与分析`
+    4. `## Method and Implementation` / `## 方法与实现`
+    5. `## Experimental Setup` / `## 实验环境与任务设定`
+    6. `## Results and Boundaries` / `## 效果与边界`
+    7. `## Pitfalls and Troubleshooting` / `## 常见坑与排查`
+    8. `## Related Work` / `## 相关工作与知识关联`
+    9. `## References` / `## 参考资料`
+"""
+
+from __future__ import annotations
+
+import ast
+import difflib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import threading
+from collections import OrderedDict
+from collections.abc import Callable, Mapping, Sequence
+from contextlib import suppress
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Literal
+
+from forersi.utils.paths import remove_directory_tree, replace_path, write_private_text
+from forersi.utils.text import contains_cjk
+
+__all__ = [
+    "DEFAULT_KNOWLEDGE_PROBE_TIMEOUT_SECONDS",
+    "HTML_COMMENT_RE",
+    "IGNORED_KNOWLEDGE_ASSET_NAMES",
+    "INDEX_FILENAME",
+    "KNOWLEDGE_DIR_NAME",
+    "KNOWLEDGE_SECTIONS_EN",
+    "KNOWLEDGE_SECTIONS_ZH",
+    "LOCAL_OVERLAY_SNAPSHOT_PREFIX",
+    "CompanionAsset",
+    "KnowledgeEntry",
+    "KnowledgeStore",
+    "KnowledgeTurnDiff",
+    "cleanup_knowledge_bytecode_artifacts",
+    "copy_knowledge_tree",
+    "diff_knowledge_snapshots",
+    "discover_effective_session_knowledge_roots",
+    "discover_persisted_session_knowledge_roots",
+    "extract_lead_summary",
+    "initialize_empty_knowledge_tree",
+    "is_companion_overlay_only_dir",
+    "knowledge_template_path",
+    "list_knowledge_companion_directories",
+    "list_knowledge_companion_files",
+    "locate_public_knowledge_anchor",
+    "mirror_knowledge_tree",
+    "parse_knowledge_markdown",
+    "read_snapshot_package_provenance",
+    "rebuild_knowledge_index",
+    "resolve_session_knowledge_directory",
+    "resolve_sibling_local_overlay_dir",
+    "resolve_sibling_local_overlay_path",
+    "restore_knowledge_files",
+    "snapshot_knowledge_files",
+    "validate_companion_overlay_tree",
+    "validate_knowledge_markdown",
+    "validate_knowledge_tree",
+    "verify_knowledge_turn_precheck",
+]
+
+KNOWLEDGE_DIR_NAME = "knowledge"
+INDEX_FILENAME = "index.md"
+LOCAL_OVERLAY_SNAPSHOT_PREFIX = "@local/"
+DEFAULT_KNOWLEDGE_PROBE_TIMEOUT_SECONDS = 15.0
+_TEMPLATES_DIR = (Path(__file__).resolve().parent / "templates" / KNOWLEDGE_DIR_NAME).resolve()
+
+KNOWLEDGE_SECTIONS_EN: tuple[str, ...] = (
+    "Motivation",
+    "Applicability",
+    "Principles and Analysis",
+    "Method and Implementation",
+    "Experimental Setup",
+    "Results and Boundaries",
+    "Pitfalls and Troubleshooting",
+    "Related Work",
+    "References",
+)
+KNOWLEDGE_SECTIONS_ZH: tuple[str, ...] = (
+    "动机",
+    "适用场景",
+    "原理与分析",
+    "方法与实现",
+    "实验环境与任务设定",
+    "效果与边界",
+    "常见坑与排查",
+    "相关工作与知识关联",
+    "参考资料",
+)
+
+IGNORED_KNOWLEDGE_ASSET_NAMES: frozenset[str] = frozenset(
+    {".DS_Store", "__pycache__", ".mypy_cache", ".pytest_cache", ".ruff_cache"}
+)
+
+_SLUG_SEGMENT_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
+_LOG_STYLE_SLUG_RE = re.compile(
+    r"^(?:item|exp|experiment|exploration|review|watchdog|round|note|step|attempt|run|node)-\d+$"
+)
+_INDEX_TOP_HEADING_RE = re.compile(r"^#\s+(.+?)\s*$")
+_INDEX_CATEGORY_HEADING_RE = re.compile(r"^##\s+(.+?)\s*$")
+_INDEX_BULLET_RE = re.compile(
+    r"^[-*]\s+\[(.+?)\]\((?:\./)?([a-z0-9][a-z0-9-]*/[a-z0-9][a-z0-9-]*\.md)\)"
+    r"\s*[:：]\s*(.+?)\s*$"
+)
+_FENCE_RE = re.compile(r"^(`{3,}|~{3,})")
+_HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
+HTML_COMMENT_RE = _HTML_COMMENT_RE
+_YAML_FRONTMATTER_RE = re.compile(r"^---[ \t]*\r?\n")
+_DISPLAY_MATH_RE = re.compile(r"\$\$.*?\$\$", re.DOTALL)
+_INLINE_MATH_RE = re.compile(r"(?<!\\)\$[^$\n]+?(?<!\\)\$")
+_INLINE_CODE_RE = re.compile(r"`[^`\n]+`")
+_SENTENCE_SPLIT_RE = re.compile(r"(?:(?<=[.!?])(?:\s+|$)|[。！？；]+|;\s+)")
+_MARKDOWN_LINK_RE = re.compile(r"!?\[[^\[\]\n]*\]\(([^()\s]+)(?:\s+[\"'][^\"']*[\"'])?\)")
+_INLINE_REL_LINK_RE = re.compile(
+    r"`((?:\.\./[a-z0-9][a-z0-9-]*/[a-z0-9][a-z0-9_.-]*(?:/[A-Za-z0-9_.-]+)*)"
+    r"|(?:\./[a-z0-9][a-z0-9-]*/[A-Za-z0-9_./-]+))`"
+)
+_PLACEHOLDER_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"^\s*<[^>\n]+>\s*$"),
+    re.compile(r"\b(?:TODO|TBD|FIXME)\b"),
+)
+_PUBLIC_LOCAL_PATH_LEAK_RE = re.compile(
+    r"(?:"
+    r"(?<![A-Za-z0-9_])(?:/Users/[A-Za-z0-9._-]+/|/home/[A-Za-z0-9._-]+/|/private/var/folders/|/var/folders/|/export/[A-Za-z0-9._-]+/)"
+    r"|[A-Za-z]:[\\/][Uu]sers[\\/][A-Za-z0-9._-]+[\\/]"
+    r"|(?<![A-Za-z0-9_.-])local/knowledge/[a-z0-9_-]+/"
+    r"|(?<![A-Za-z0-9_.-])cache/(?:repos|literature)/[A-Za-z0-9._-]+"
+    r")"
+)
+
+_MIN_LEAD_CHARS_ZH = 15
+_MIN_LEAD_CHARS_EN = 30
+_MIN_SUMMARY_CHARS = 10
+_MAX_SUMMARY_CHARS = 360
+_MAX_CAPSULES_PER_SENTENCE = 2
+_MAX_ASSET_FILE_BYTES = 2 * 1024 * 1024
+_MAX_ENTRY_ASSETS_BYTES = 16 * 1024 * 1024
+
+type _CompanionAssetOrigin = Literal["public", "local", "session"]
+type _KnowledgePackageOrigin = Literal[
+    "session",
+    "local",
+    "project",
+    "user",
+    "builtin",
+    "explicit",
+]
+type _KnowledgeTreeVisibility = Literal["auto", "public", "private", "session"]
+
+
+@dataclass(frozen=True, slots=True)
+class CompanionAsset:
+    """Metadata, off-thread file stats, and containment root for one `<category>/<slug>/` file."""
+
+    relative_path: str
+    path: Path
+    containment_root: Path
+    origin: _CompanionAssetOrigin
+    mtime_ns: int = 0
+    size_bytes: int = 0
+    line_count: int | None = 0
+
+
+@dataclass(frozen=True, slots=True)
+class KnowledgeEntry:
+    """Metadata, resolved path, and pre-scanned companion assets for one 9-section article."""
+
+    category: str
+    category_title: str
+    slug: str
+    title: str
+    summary: str
+    path: Path
+    source: Literal["session", "builtin"]
+    package_name: str = ""
+    package_origin: _KnowledgePackageOrigin = "builtin"
+    companion_assets: tuple[CompanionAsset, ...] = ()
+
+    @property
+    def relative_path(self) -> str:
+        """Return `<category>/<slug>.md` relative to its knowledge package root."""
+        return f"{self.category}/{self.slug}.md"
+
+    @property
+    def unique_key(self) -> str:
+        """Return a collision-free disclosure key across session and multi-package entries."""
+        scope = f"{self.source}:{self.package_name}" if self.package_name else self.source
+        return f"{scope}:{self.relative_path}"
+
+    @property
+    def assets_directory(self) -> Path:
+        """Return the optional companion `<category>/<slug>/` asset directory beside `self.path`."""
+        return self.path.with_suffix("")
+
+
+@dataclass(frozen=True, slots=True)
+class KnowledgeTurnDiff:
+    """In-memory snapshot comparison produced after an in-place `Knowledge` turn settles."""
+
+    added: tuple[str, ...]
+    modified: tuple[str, ...]
+    removed: tuple[str, ...]
+    cards_before: int
+    cards_after: int
+    added_lines: int
+    removed_lines: int
+    unified_diff: str
+
+    @property
+    def has_changes(self) -> bool:
+        """Return whether any card or companion file changed relative to `before_files`."""
+        return bool(self.added or self.modified or self.removed)
+
+    @property
+    def net_lines_delta(self) -> int:
+        """Return net line-count delta (`added_lines - removed_lines`)."""
+        return self.added_lines - self.removed_lines
+
+    def compact_badge(self) -> str:
+        """Format a concise summary line (`cards 4 -> 3 | +1 ~1 -2 | -48 net lines`)."""
+        return (
+            f"cards {self.cards_before} -> {self.cards_after} | "
+            f"+{len(self.added)} ~{len(self.modified)} -{len(self.removed)} files | "
+            f"{self.net_lines_delta:+d} net lines (+{self.added_lines}/-{self.removed_lines})"
+        )
+
+
+class KnowledgeStore:
+    """Read-only view over `<session>/knowledge/` and mounted `<session>/runtime/knowledge/*` packages.
+
+    Does not create directories on construction so inspecting saved or offline sessions never
+    mutates disk. Only `sidecar-knowledge-*` workflows write to knowledge directories.
+    """
+
+    def __init__(
+        self,
+        session_directory: Path,
+        *,
+        directory: Path | None = None,
+        package_roots: Sequence[Path] | None = None,
+        on_update: Callable[[], None] | None = None,
+    ) -> None:
+        """Bind `<session_directory>/knowledge` (or explicit `directory`) and read-only `package_roots`."""
+        self.session_directory = session_directory.expanduser().resolve()
+        self.directory = (
+            directory.expanduser().resolve()
+            if directory is not None
+            else (self.session_directory / KNOWLEDGE_DIR_NAME)
+        )
+        resolved_roots = (
+            discover_persisted_session_knowledge_roots(self.session_directory)
+            if package_roots is None
+            else package_roots
+        )
+        self.package_roots: tuple[Path, ...] = tuple(
+            dict.fromkeys(Path(root).expanduser().resolve() for root in resolved_roots)
+        )
+        self.on_update = on_update
+
+    @property
+    def session_index_path(self) -> Path:
+        """Return `<session>/knowledge/index.md`."""
+        return self.directory / INDEX_FILENAME
+
+    def active_package_index_paths(self) -> list[Path]:
+        """Return mounted `<package_root>/index.md` paths containing at least one indexed article."""
+        return [
+            root / INDEX_FILENAME
+            for root in self.package_roots
+            if _read_indexed_entries(root, source="builtin")
+        ]
+
+    def session_signature(self) -> tuple[tuple[str, int, int], ...]:
+        """Return a deterministic `(rel_path, mtime_ns, size)` signature for `<session>/knowledge/`."""
+        return _tree_signature(self.directory, prefix="session")
+
+    def combined_signature(self) -> tuple[tuple[str, int, int], ...]:
+        """Return a deterministic signature covering `<session>/knowledge/`, mounted packages, and local overlays."""
+        rows: list[tuple[str, int, int]] = list(self.session_signature())
+        seen_manifests: set[Path] = set()
+        for root in self.package_roots:
+            pkg = root.expanduser().resolve().name
+            rows.extend(_tree_signature(root, prefix=f"pkg:{pkg}"))
+            manifest_file = root.parent / "manifest.json"
+            if manifest_file not in seen_manifests:
+                seen_manifests.add(manifest_file)
+                with suppress(OSError):
+                    if not manifest_file.is_symlink() and manifest_file.is_file():
+                        st = manifest_file.stat()
+                        rows.append((f"manifest:{root.parent.name}", st.st_mtime_ns, st.st_size))
+            if overlay_dir := resolve_sibling_local_overlay_dir(root):
+                rows.extend(_tree_signature(overlay_dir, prefix=f"overlay:{pkg}"))
+        return tuple(rows)
+
+    def list_session(self) -> list[KnowledgeEntry]:
+        """Return published session `KnowledgeEntry` items from `<session>/knowledge/index.md`."""
+        return _read_indexed_entries(self.directory, source="session")
+
+    def list_packages(self) -> list[KnowledgeEntry]:
+        """Return mounted package `KnowledgeEntry` items across `self.package_roots`."""
+        seen: set[tuple[str, str]] = set()
+        entries: list[KnowledgeEntry] = []
+        for root in self.package_roots:
+            for entry in _read_indexed_entries(root, source="builtin"):
+                key = (entry.package_name, entry.relative_path)
+                if key not in seen:
+                    seen.add(key)
+                    entries.append(entry)
+        return entries
+
+    def list_all(self) -> list[KnowledgeEntry]:
+        """Return session entries followed by mounted package entries."""
+        session_entries = self.list_session()
+        seen_paths = {entry.path for entry in session_entries}
+        combined = list(session_entries)
+        for entry in self.list_packages():
+            if entry.path not in seen_paths:
+                seen_paths.add(entry.path)
+                combined.append(entry)
+        return combined
+
+
+# ------------------------------------------------------------------
+# Public validation, `<1ms` index generation, and `<0.5ms` snapshots
+# ------------------------------------------------------------------
+
+
+def knowledge_template_path(*, language: Literal["en", "zh"] = "en") -> Path:
+    """Return the packaged 9-section Markdown reference template path in `'en'` or `'zh'`."""
+    if language not in ("en", "zh"):
+        raise ValueError(f"Invalid template language {language!r}; expected 'en' or 'zh'.")
+    suffix = "_zh" if language == "zh" else ""
+    return _TEMPLATES_DIR / f"article{suffix}.md"
+
+
+def parse_knowledge_markdown(
+    markdown_text: str,
+    *,
+    source_label: str = "<markdown>",
+) -> tuple[str, str, list[tuple[str, str]]]:
+    """Parse `(title, lead_paragraph, [(h2_heading, body), ...])` while rejecting YAML frontmatter."""
+    without_bom = markdown_text.lstrip("\ufeff")
+    stripped_leading = _HTML_COMMENT_RE.sub("", without_bom).lstrip("\r\n ")
+    if not stripped_leading:
+        raise ValueError(f"{source_label}: knowledge article is empty.")
+    if _YAML_FRONTMATTER_RE.match(stripped_leading):
+        raise ValueError(
+            f"{source_label}: YAML frontmatter (`---`) is not allowed; start directly with "
+            "`# <Propositional Title>` followed by a 1-2 sentence opening summary paragraph."
+        )
+
+    cleaned = _HTML_COMMENT_RE.sub("", without_bom).strip()
+    title: str | None = None
+    lead_lines: list[str] = []
+    sections: list[tuple[str, list[str]]] = []
+    active_fence: str | None = None
+    fence_open_line = 0
+
+    for line_no, raw_line in enumerate(cleaned.splitlines(), start=1):
+        stripped = raw_line.strip()
+        fence_match = _FENCE_RE.match(stripped)
+        if fence_match is not None:
+            marker = fence_match.group(1)
+            if active_fence is None:
+                if title is not None and not sections:
+                    raise ValueError(
+                        f"{source_label}:{line_no}: opening summary paragraph before the first "
+                        "`## ` section must be plain text without fenced code blocks."
+                    )
+                active_fence = marker[0] * len(marker)
+                fence_open_line = line_no
+            elif stripped.startswith(active_fence[0]) and len(marker) >= len(active_fence):
+                active_fence = None
+            if sections:
+                sections[-1][1].append(raw_line)
+            continue
+
+        if active_fence is None:
+            if raw_line.startswith("# ") and not raw_line.startswith("## "):
+                if title is not None:
+                    raise ValueError(
+                        f"{source_label}:{line_no}: use only one top-level `# <Title>` heading; "
+                        "use `## ` and `### ` inside sections."
+                    )
+                if sections:
+                    raise ValueError(
+                        f"{source_label}:{line_no}: place `# <Title>` at line 1 before `## ` sections."
+                    )
+                title = raw_line[2:].strip()
+                continue
+            if raw_line.startswith("## ") and not raw_line.startswith("### "):
+                if title is None:
+                    raise ValueError(
+                        f"{source_label}:{line_no}: start with `# <Title>` before `## ` sections."
+                    )
+                sections.append((raw_line[3:].strip(), []))
+                continue
+
+        if title is None:
+            if stripped:
+                raise ValueError(
+                    f"{source_label}:{line_no}: start with `# <Title>` before body text."
+                )
+        elif not sections:
+            lead_lines.append(raw_line)
+        else:
+            sections[-1][1].append(raw_line)
+
+    if active_fence is not None:
+        raise ValueError(
+            f"{source_label}:{fence_open_line}: unclosed fenced code block `{active_fence}`."
+        )
+    if not title:
+        raise ValueError(f"{source_label}: missing top-level `# <Title>` heading.")
+    return (
+        title,
+        "\n".join(lead_lines).strip(),
+        [(heading, "\n".join(lines).strip()) for heading, lines in sections],
+    )
+
+
+def extract_lead_summary(lead_paragraph: str) -> str:
+    """Collapse the opening lead paragraph below `# <Title>` into a single-line index summary."""
+    lines = [
+        line.strip()
+        for line in lead_paragraph.splitlines()
+        if line.strip() and not line.lstrip().startswith((">", "<!--"))
+    ]
+    collapsed = " ".join(" ".join(lines).split())
+    if len(collapsed) <= _MAX_SUMMARY_CHARS:
+        return collapsed
+    clipped = collapsed[: _MAX_SUMMARY_CHARS - 1].rsplit(" ", 1)[0].rstrip(",;:")
+    return f"{clipped}…"
+
+
+def validate_knowledge_markdown(
+    markdown_text: str,
+    *,
+    source_label: str = "<markdown>",
+) -> tuple[str, str]:
+    """Validate `markdown_text` against the 9-section contract and return `(title, summary)`.
+
+    Enforces in `<0.5ms`:
+        1. Zero YAML frontmatter, single `# <Propositional Title>`, and substantive 1-2 sentence
+           plain-language opening summary before the first `## ` heading.
+        2. Exact 9 ordered `## ` sections (uniformly English or Simplified Chinese), all non-empty.
+        3. Zero `**` Markdown bold walls in body prose and headings outside code/math spans.
+        4. At most 2 inline backtick landmarks (`<= 2`) in any single prose sentence.
+    """
+    title, lead, sections = parse_knowledge_markdown(markdown_text, source_label=source_label)
+    if _has_unfilled_placeholder(title):
+        raise ValueError(f"{source_label}: replace placeholder in `# <Title>` with a real title.")
+
+    lead_summary = extract_lead_summary(lead)
+    lead_chars = _compact_char_count(lead_summary)
+    min_lead = _MIN_LEAD_CHARS_ZH if contains_cjk(lead_summary) else _MIN_LEAD_CHARS_EN
+    if lead_chars < min_lead or _has_unfilled_placeholder(lead):
+        raise ValueError(
+            f"{source_label}: write a 1-2 sentence plain-language summary right below `# <Title>` "
+            "(before the first `## ` section) stating the core mechanism and applicability."
+        )
+
+    actual_headings = tuple(heading for heading, _ in sections)
+    if actual_headings not in (KNOWLEDGE_SECTIONS_EN, KNOWLEDGE_SECTIONS_ZH):
+        en_expected = " -> ".join(f"`## {h}`" for h in KNOWLEDGE_SECTIONS_EN)
+        zh_expected = " -> ".join(f"`## {h}`" for h in KNOWLEDGE_SECTIONS_ZH)
+        got = " -> ".join(f"`## {h}`" for h in actual_headings) if actual_headings else "none"
+        raise ValueError(
+            f"{source_label}: invalid `## ` section sequence (got {got}). "
+            f"Include all 9 sections in exact order: {en_expected} (or Chinese: {zh_expected})."
+        )
+
+    for heading, body in sections:
+        if not body.strip() or _has_unfilled_placeholder(body):
+            raise ValueError(
+                f"{source_label}: section `## {heading}` must contain substantive content."
+            )
+
+    ref_heading, ref_body = sections[-1]
+    ref_count = _validate_references_section(
+        ref_body,
+        heading=ref_heading,
+        source_label=source_label,
+    )
+    _validate_inline_citation_bounds(
+        markdown_text,
+        ref_heading=ref_heading,
+        ref_count=ref_count,
+        source_label=source_label,
+    )
+    _validate_prose_craft(markdown_text, source_label=source_label)
+    return " ".join(title.split()), lead_summary
+
+
+def rebuild_knowledge_index(
+    root: Path,
+    *,
+    title: str | None = None,
+) -> Path:
+    """Scan `<root>/<category>/<slug>.md` in `<1ms` and deterministically write `<root>/index.md`."""
+    resolved_root = root.expanduser().resolve()
+    resolved_root.mkdir(mode=0o755, parents=True, exist_ok=True)
+    index_path = resolved_root / INDEX_FILENAME
+
+    leading_html_comment = ""
+    existing_top_title: str | None = None
+    existing_category_titles: dict[str, str] = {}
+    if index_path.is_file() and not index_path.is_symlink():
+        with suppress(OSError, UnicodeError):
+            full_existing = index_path.read_text(encoding="utf-8")
+            if m_comment := re.match(r"^\ufeff?(<!--.*?-->)[ \t]*\r?\n", full_existing, re.DOTALL):
+                leading_html_comment = m_comment.group(1).strip()
+            raw_existing = _HTML_COMMENT_RE.sub("", full_existing)
+            last_cat_heading: str | None = None
+            for raw_line in raw_existing.splitlines():
+                stripped = raw_line.strip()
+                if not stripped:
+                    continue
+                if existing_top_title is None and (m_top := _INDEX_TOP_HEADING_RE.match(raw_line)):
+                    if not raw_line.startswith("## "):
+                        existing_top_title = m_top.group(1).strip()
+                    continue
+                if m_cat := _INDEX_CATEGORY_HEADING_RE.match(raw_line):
+                    if not raw_line.startswith("### "):
+                        last_cat_heading = m_cat.group(1).strip()
+                    continue
+                if (m_bul := _INDEX_BULLET_RE.match(raw_line)) and last_cat_heading:
+                    cat_slug = m_bul.group(2).split("/", 1)[0]
+                    existing_category_titles.setdefault(cat_slug, last_cat_heading)
+
+    entries_by_cat: dict[str, list[tuple[str, str, str]]] = {}
+    all_cjk = False
+    for cat_dir in sorted(resolved_root.iterdir(), key=lambda p: p.name):
+        if (
+            not cat_dir.is_dir()
+            or cat_dir.is_symlink()
+            or cat_dir.name.startswith(".")
+            or cat_dir.name in IGNORED_KNOWLEDGE_ASSET_NAMES
+        ):
+            continue
+        if (cat_dir / INDEX_FILENAME).exists():
+            raise ValueError(
+                f"Nested `{cat_dir.name}/index.md` is not supported under {resolved_root}; "
+                "place `<category>/<slug>.md` directly under the root directory."
+            )
+        for md_file in sorted(cat_dir.glob("*.md"), key=lambda p: p.name):
+            if md_file.is_symlink() or md_file.name == INDEX_FILENAME:
+                continue
+            slug = md_file.stem
+            _validate_category_and_slug(cat_dir.name, slug, root=resolved_root)
+            raw_md = md_file.read_text(encoding="utf-8")
+            art_title, art_summary = validate_knowledge_markdown(
+                raw_md,
+                source_label=str(md_file),
+            )
+            if contains_cjk(art_title) or contains_cjk(art_summary):
+                all_cjk = True
+            entries_by_cat.setdefault(cat_dir.name, []).append(
+                (f"{cat_dir.name}/{slug}.md", art_title, art_summary)
+            )
+        if cat_dir.name not in entries_by_cat:
+            with suppress(OSError):
+                if not any(cat_dir.iterdir()):
+                    cat_dir.rmdir()
+
+    top_heading = (
+        title.strip()
+        if title and title.strip()
+        else (existing_top_title or ("知识索引" if all_cjk else "Knowledge Index"))
+    )
+    lines: list[str] = []
+    if leading_html_comment:
+        lines.extend((leading_html_comment, ""))
+    lines.append(f"# {top_heading}")
+    for cat_slug in sorted(entries_by_cat):
+        cat_heading = existing_category_titles.get(cat_slug) or _humanize_category_slug(cat_slug)
+        lines.extend(("", f"## {cat_heading}", ""))
+        for rel_posix, art_title, art_summary in entries_by_cat[cat_slug]:
+            lines.append(f"- [{art_title}]({rel_posix}): {art_summary}")
+
+    write_private_text(index_path, "\n".join(lines).rstrip() + "\n")
+    with suppress(OSError):
+        index_path.chmod(0o644)
+    return index_path
+
+
+def locate_public_knowledge_anchor(root: Path) -> tuple[Path, tuple[str, ...]] | None:
+    """Return `(enclosing_base, rel_package_parts)` when `root` sits under a public `knowledge/` tree.
+
+    Supports both flat `knowledge/<pkg>` and grouped `knowledge/<group...>/<pkg>` layouts while
+    excluding `local/knowledge/`, `runtime/knowledge/`, `outputs/`, `remote_sessions/`, and
+    user-global `~/.config/forersi/knowledge/` trees.
+    """
+    resolved = Path(root).expanduser().resolve()
+    with suppress(ImportError, OSError):
+        from forersi.config import user_config_dir
+
+        user_kb_root = (user_config_dir() / KNOWLEDGE_DIR_NAME).resolve()
+        if resolved == user_kb_root or resolved.is_relative_to(user_kb_root):
+            return None
+
+    parts = resolved.parts
+    for idx in range(len(parts) - 1):
+        if (parts[idx], parts[idx + 1]) in (
+            ("local", KNOWLEDGE_DIR_NAME),
+            ("runtime", KNOWLEDGE_DIR_NAME),
+            ("outputs", KNOWLEDGE_DIR_NAME),
+        ):
+            return None
+
+    for idx in range(len(parts) - 1, -1, -1):
+        if parts[idx] != KNOWLEDGE_DIR_NAME:
+            continue
+        if idx > 0 and parts[idx - 1] in ("local", "runtime", "outputs"):
+            return None
+        prefix_parts = parts[:idx]
+        if "outputs" in prefix_parts or "remote_sessions" in prefix_parts:
+            return None
+        rel_parts = parts[idx + 1 :]
+        if not rel_parts:
+            return None
+        if any(seg in ("local", "runtime", "outputs", "templates") for seg in rel_parts):
+            return None
+        base_dir = Path(*prefix_parts) if prefix_parts else Path("/")
+        return (base_dir.resolve(), tuple(rel_parts))
+    return None
+
+
+def _infer_knowledge_tree_visibility(
+    root: Path,
+    *,
+    source: Literal["session", "builtin"] = "builtin",
+) -> Literal["public", "private", "session"]:
+    """Classify `root` as `'public'` (`knowledge/[<group>/]<pkg>`), `'private'`, or `'session'`."""
+    if source == "session":
+        return "session"
+    resolved = Path(root).expanduser().resolve()
+    parts = resolved.parts
+    for idx in range(len(parts) - 1):
+        pair = (parts[idx], parts[idx + 1])
+        if pair == ("local", KNOWLEDGE_DIR_NAME):
+            return "private"
+        if pair == ("runtime", KNOWLEDGE_DIR_NAME):
+            _, snap_origin, _ = read_snapshot_package_provenance(resolved)
+            if snap_origin in ("local", "user"):
+                return "private"
+            if snap_origin in ("project", "builtin"):
+                return "public"
+            return "session"
+        if pair == ("outputs", KNOWLEDGE_DIR_NAME):
+            return "session"
+    with suppress(ImportError, OSError):
+        from forersi.config import user_config_dir
+
+        user_kb_root = (user_config_dir() / KNOWLEDGE_DIR_NAME).resolve()
+        if resolved == user_kb_root or resolved.is_relative_to(user_kb_root):
+            return "private"
+    if locate_public_knowledge_anchor(resolved) is not None:
+        return "public"
+    if resolved.name == KNOWLEDGE_DIR_NAME:
+        if (
+            (resolved.parent / "workflow.py").is_file()
+            and "outputs" not in parts
+            and "local" not in parts
+        ):
+            return "public"
+        return "session"
+    return "private"
+
+
+def is_companion_overlay_only_dir(directory: Path) -> bool:
+    """Return `True` when `directory` is a non-symlink companion overlay tree with zero `index.md` packages."""
+    with suppress(OSError):
+        if (
+            directory.is_symlink()
+            or not directory.is_dir()
+            or directory.parent.name == "templates"
+            or (directory / INDEX_FILENAME).exists()
+            or (directory / INDEX_FILENAME).is_symlink()
+        ):
+            return False
+        stack: list[Path] = [directory.resolve()]
+        while stack:
+            current = stack.pop()
+            for child in current.iterdir():
+                if (
+                    child.name.startswith(".")
+                    or child.name in IGNORED_KNOWLEDGE_ASSET_NAMES
+                    or child.name in ("templates", "node_modules")
+                    or child.is_symlink()
+                    or not child.is_dir()
+                ):
+                    continue
+                if (child / INDEX_FILENAME).exists() or (child / INDEX_FILENAME).is_symlink():
+                    return False
+                stack.append(child)
+        return True
+    return False
+
+
+def resolve_sibling_local_overlay_path(package_root: Path) -> Path | None:
+    """Return `<base>/local/knowledge/[<group>/]<pkg>` candidate path for a writable public package."""
+    anchor = locate_public_knowledge_anchor(package_root)
+    if anchor is None:
+        return None
+    base_dir, rel_parts = anchor
+    if base_dir.name == "forersi" and base_dir.parent.name == "share":
+        return None
+    return base_dir / "local" / KNOWLEDGE_DIR_NAME / Path(*rel_parts)
+
+
+def resolve_sibling_local_overlay_dir(package_root: Path) -> Path | None:
+    """Return `<base>/local/knowledge/[<group>/]<pkg>` when present on disk as a pure companion overlay."""
+    candidate = resolve_sibling_local_overlay_path(package_root)
+    if candidate is not None and is_companion_overlay_only_dir(candidate):
+        return candidate.resolve()
+    return None
+
+
+def validate_companion_overlay_tree(
+    overlay_root: Path,
+    *,
+    base_package_root: Path,
+) -> dict[str, tuple[Path, ...]]:
+    """Validate a zero-fork `local/knowledge/<pkg>/<cat>/<slug>/` companion overlay against `base_package_root`.
+
+    Ensures zero symlinks, zero orphan `<cat>/<slug>/` folders missing a matching `<cat>/<slug>.md`
+    article in `base_package_root`, and regular companion files within the 2 MiB / 16 MiB limits.
+    """
+    candidate_overlay = Path(overlay_root)
+    if candidate_overlay.is_symlink():
+        raise ValueError(f"Local companion overlay {candidate_overlay} must not be a symlink.")
+    resolved_overlay = candidate_overlay.resolve(strict=True)
+    if not resolved_overlay.is_dir():
+        raise ValueError(f"Local companion overlay {resolved_overlay} is not a directory.")
+    if (resolved_overlay / INDEX_FILENAME).exists():
+        raise ValueError(
+            f"Overlay directory {resolved_overlay} contains `{INDEX_FILENAME}`; either remove "
+            f"`{INDEX_FILENAME}` for a companion-only overlay on `{base_package_root}`, or validate "
+            "it as a standalone private knowledge package."
+        )
+
+    base_entries = validate_knowledge_tree(base_package_root, source="builtin")
+    valid_pairs = {(entry.category, entry.slug) for entry in base_entries}
+    overlay_files_by_card: dict[str, tuple[Path, ...]] = {}
+
+    for cat_entry in sorted(resolved_overlay.iterdir(), key=lambda p: p.name):
+        if cat_entry.name in IGNORED_KNOWLEDGE_ASSET_NAMES or cat_entry.name.startswith("."):
+            continue
+        if cat_entry.is_symlink():
+            raise ValueError(
+                f"Symlink {cat_entry} is not permitted inside local overlay {resolved_overlay}."
+            )
+        if not cat_entry.is_dir():
+            raise ValueError(
+                f"Unexpected file {cat_entry} at root of companion overlay {resolved_overlay}; "
+                "place private companion files inside `<category>/<slug>/`."
+            )
+        for slug_entry in sorted(cat_entry.iterdir(), key=lambda p: p.name):
+            if slug_entry.name in IGNORED_KNOWLEDGE_ASSET_NAMES or slug_entry.name.startswith("."):
+                continue
+            if slug_entry.is_symlink():
+                raise ValueError(
+                    f"Symlink {slug_entry} is not permitted inside local overlay {resolved_overlay}."
+                )
+            if not slug_entry.is_dir():
+                raise ValueError(
+                    f"Unexpected file {slug_entry} in companion-only overlay {resolved_overlay}; "
+                    f"keep `<category>/<slug>.md` in `{base_package_root}` and place private "
+                    "companion files inside `local/knowledge/<pkg>/<category>/<slug>/`."
+                )
+            pair = (cat_entry.name, slug_entry.name)
+            if pair not in valid_pairs:
+                raise ValueError(
+                    f"Local overlay directory `{cat_entry.name}/{slug_entry.name}/` under "
+                    f"{resolved_overlay} does not match any indexed `<category>/<slug>.md` card "
+                    f"in `{base_package_root}`."
+                )
+            validated_files = _validate_entry_assets_directory(slug_entry)
+            overlay_files_by_card[f"{cat_entry.name}/{slug_entry.name}"] = tuple(validated_files)
+
+    return overlay_files_by_card
+
+
+def validate_knowledge_tree(
+    root: Path,
+    *,
+    source: Literal["session", "builtin"] = "builtin",
+    visibility: _KnowledgeTreeVisibility = "auto",
+) -> list[KnowledgeEntry]:
+    """Deterministically validate a flat 9-section knowledge tree in `<3ms`.
+
+    Verifies:
+        - `root` is a non-symlink directory with `<root>/index.md` and zero nested `<subdir>/index.md`
+          subtrees.
+        - Every indexed `<category>/<slug>.md` passes `validate_knowledge_markdown()` (9 non-empty
+          sections, zero YAML frontmatter, zero `**` bold walls, `<= 2` backtick landmarks/sentence)
+          and matches its `# <Title>` in `index.md`.
+        - 100% of `../<category>/<slug>.md` and `./<slug>/...` relative links across ALL articles
+          in the tree resolve to real files on disk inside `root`.
+        - Public packages (`knowledge/<pkg>/`) contain zero machine-local paths (`/Users/...`,
+          `/home/...`, `C:\\Users\\...`, `/export/...`, `local/knowledge/...`, `cache/repos/...`)
+          across articles and public companion files.
+        - Zero unindexed files and zero orphan companion `<category>/<slug>/` directories exist.
+    """
+    candidate_root = Path(root)
+    if candidate_root.is_symlink():
+        raise ValueError(f"Knowledge root {candidate_root} must not be a symlink.")
+    resolved_root = candidate_root.resolve(strict=True)
+    if not resolved_root.is_dir():
+        raise ValueError(f"Knowledge root {resolved_root} is not a directory.")
+
+    for child_dir in sorted(resolved_root.iterdir(), key=lambda p: p.name):
+        if (
+            child_dir.is_dir()
+            and not child_dir.is_symlink()
+            and (child_dir / INDEX_FILENAME).exists()
+        ):
+            raise ValueError(
+                f"Nested `{child_dir.name}/index.md` found under {resolved_root}; "
+                "use flat `<root>/index.md` + `<root>/<category>/<slug>.md`."
+            )
+
+    index_path = resolved_root / INDEX_FILENAME
+    if index_path.is_symlink() or not index_path.is_file():
+        raise ValueError(f"Missing required knowledge index {index_path}.")
+
+    manifest_name, manifest_origin, manifest_overlays = (
+        read_snapshot_package_provenance(resolved_root)
+        if source == "builtin"
+        else (None, None, frozenset())
+    )
+    effective_visibility = (
+        _infer_knowledge_tree_visibility(resolved_root, source=source)
+        if visibility == "auto"
+        else visibility
+    )
+    pkg_origin: _KnowledgePackageOrigin = (
+        manifest_origin
+        if manifest_origin is not None
+        else (
+            "session"
+            if effective_visibility == "session"
+            else ("local" if effective_visibility == "private" else "builtin")
+        )
+    )
+    pkg_name = (manifest_name or resolved_root.name) if source == "builtin" else ""
+    raw_index = _HTML_COMMENT_RE.sub("", index_path.read_text(encoding="utf-8").lstrip("\ufeff"))
+    top_heading: str | None = None
+    current_category_title: str | None = None
+    entries: list[KnowledgeEntry] = []
+    seen_relpaths: set[str] = set()
+    article_texts: list[tuple[Path, str]] = []
+
+    for line_no, raw_line in enumerate(raw_index.splitlines(), start=1):
+        stripped = raw_line.strip()
+        if not stripped:
+            continue
+        if top_heading is None:
+            m_top = _INDEX_TOP_HEADING_RE.match(raw_line)
+            if m_top is None or raw_line.startswith("## "):
+                raise ValueError(
+                    f"{index_path}:{line_no}: start index.md with a top-level `# <Title>` heading."
+                )
+            top_heading = m_top.group(1).strip()
+            continue
+        if m_cat := _INDEX_CATEGORY_HEADING_RE.match(raw_line):
+            if raw_line.startswith("### "):
+                raise ValueError(
+                    f"{index_path}:{line_no}: use `## <Category>` headings in index.md."
+                )
+            current_category_title = m_cat.group(1).strip()
+            continue
+        m_bul = _INDEX_BULLET_RE.match(raw_line)
+        if m_bul is None:
+            raise ValueError(
+                f"{index_path}:{line_no}: invalid index line {raw_line!r}; expected "
+                "`## <Category>` or `- [Title](<category>/<slug>.md): <summary>`."
+            )
+        if not current_category_title:
+            raise ValueError(
+                f"{index_path}:{line_no}: place bullet `{raw_line}` under a `## <Category>` heading."
+            )
+        indexed_title, rel_posix, raw_summary = m_bul.groups()
+        if rel_posix in seen_relpaths:
+            raise ValueError(f"{index_path}:{line_no}: duplicate index entry {rel_posix!r}.")
+        category, filename = rel_posix.split("/", 1)
+        slug = filename.removesuffix(".md")
+        _validate_category_and_slug(category, slug, root=resolved_root)
+        target_path = resolved_root / category / filename
+        if target_path.is_symlink() or not target_path.is_file():
+            raise ValueError(
+                f"{index_path}:{line_no}: indexed article `{rel_posix}` does not exist as a regular file."
+            )
+        raw_article = target_path.read_text(encoding="utf-8")
+        actual_title, extracted_summary = validate_knowledge_markdown(
+            raw_article,
+            source_label=str(target_path),
+        )
+        norm_indexed = " ".join(indexed_title.split())
+        if norm_indexed != actual_title:
+            raise ValueError(
+                f"{index_path}:{line_no}: indexed title {norm_indexed!r} does not match "
+                f"`# {actual_title}` in {target_path}."
+            )
+        clean_summary = " ".join(raw_summary.split()) or extracted_summary
+        if len(clean_summary) < _MIN_SUMMARY_CHARS:
+            raise ValueError(
+                f"{index_path}:{line_no}: summary for `{rel_posix}` is too short ({clean_summary!r})."
+            )
+        seen_relpaths.add(rel_posix)
+        article_texts.append((target_path, raw_article))
+        resolved_article_path = target_path.resolve(strict=True)
+        card_prefix = f"{category}/{slug}/"
+        card_overlay_rels = frozenset(
+            ov[len(card_prefix) :] for ov in manifest_overlays if ov.startswith(card_prefix)
+        )
+        entries.append(
+            KnowledgeEntry(
+                category=category,
+                category_title=current_category_title,
+                slug=slug,
+                title=actual_title,
+                summary=clean_summary,
+                path=resolved_article_path,
+                source=source,
+                package_name=pkg_name,
+                package_origin=pkg_origin,
+                companion_assets=_collect_companion_assets(
+                    article_path=resolved_article_path,
+                    source=source,
+                    package_origin=pkg_origin,
+                    overlay_assets_directory=None,
+                    local_overlay_relpaths=card_overlay_rels,
+                ),
+            )
+        )
+
+    if top_heading is None:
+        raise ValueError(f"{index_path} is empty; include a top-level `# <Title>` heading.")
+
+    valid_asset_dirs: set[Path] = set()
+    public_companion_files: list[Path] = []
+    for entry in entries:
+        assets_dir = entry.assets_directory
+        validated_assets = _validate_entry_assets_directory(assets_dir)
+        if assets_dir.is_dir():
+            valid_asset_dirs.add(assets_dir.resolve(strict=True))
+            if effective_visibility == "public":
+                public_companion_files.extend(
+                    asset_file
+                    for asset_file in validated_assets
+                    if asset_file.relative_to(resolved_root).as_posix() not in manifest_overlays
+                )
+
+    valid_category_dirs = {
+        (resolved_root / entry.category).resolve(strict=True) for entry in entries
+    }
+    for path in _iter_tree_paths(resolved_root):
+        rel_parts = path.relative_to(resolved_root).parts
+        if _is_ignored_asset_parts(rel_parts):
+            continue
+        if path.is_symlink():
+            raise ValueError(f"Symlink {path} is not permitted inside {resolved_root}.")
+        resolved_candidate = path.resolve(strict=True)
+        if any(
+            resolved_candidate == asset_root or resolved_candidate.is_relative_to(asset_root)
+            for asset_root in valid_asset_dirs
+        ):
+            continue
+        if resolved_candidate == index_path.resolve(strict=True):
+            continue
+        if path.is_dir():
+            if resolved_candidate not in valid_category_dirs:
+                raise ValueError(
+                    f"Orphan directory {path} under {resolved_root}; companion directories must "
+                    "match an indexed `<category>/<slug>.md` article."
+                )
+            continue
+        rel_posix = path.relative_to(resolved_root).as_posix()
+        if rel_posix not in seen_relpaths:
+            raise ValueError(
+                f"Unindexed file {path} under {resolved_root}; rebuild `{INDEX_FILENAME}` or place "
+                "companion files inside `<category>/<slug>/`."
+            )
+
+    for article_path, raw_article in article_texts:
+        _validate_article_relative_links(article_path, raw_article, resolved_root=resolved_root)
+        if effective_visibility == "public":
+            _validate_public_no_local_path_leaks(article_path, raw_article)
+
+    if effective_visibility == "public":
+        for asset_path in public_companion_files:
+            _validate_public_companion_file_no_leaks(asset_path)
+
+    return entries
+
+
+def verify_knowledge_turn_precheck(
+    root: Path,
+    *,
+    overlay_root: Path | None = None,
+    source: Literal["session", "builtin"] = "builtin",
+    changed_rel_paths: Sequence[str] | None = None,
+    probe_timeout_seconds: float = DEFAULT_KNOWLEDGE_PROBE_TIMEOUT_SECONDS,
+) -> tuple[list[KnowledgeEntry], tuple[str, ...]]:
+    """Run deterministic 0-false-positive prechecks before committing a `Knowledge` turn.
+
+    Called symmetrically across `sidecar-knowledge-{live,distill,survey}` inside
+    `KnowledgeAgent.submit_knowledge_turn` so mechanical issues raise `ToolError` for in-turn
+    self-repair before invoking `sidecar-checker` blind substantive review.
+
+    Precheck pipeline:
+        verify zero `__pycache__` / `.pyc` / `.pyo` residue in `root` (and `overlay_root`)
+            --> `rebuild_knowledge_index(root)`
+            --> `validate_knowledge_tree(root)` (9 sections, links, `[k]` bounds `1..N`, public path leaks)
+            --> `validate_companion_overlay_tree(overlay_root, base_package_root=root)` when present
+            --> parse AST of touched companion `<category>/<slug>/**/*.py` files
+            --> execute explicit zero-arg `<category>/<slug>/verify_probe.py` probes (`python -B`, `<15s`)
+            --> re-verify zero `__pycache__` / `.pyc` / `.pyo` residue
+    """
+    resolved_root = root.expanduser().resolve()
+    resolved_overlay = (
+        Path(os.path.abspath(overlay_root.expanduser())) if overlay_root is not None else None
+    )
+    _assert_zero_bytecode_residue(resolved_root)
+    if resolved_overlay is not None and resolved_overlay.is_dir():
+        _assert_zero_bytecode_residue(resolved_overlay)
+
+    rebuild_knowledge_index(resolved_root)
+    entries = validate_knowledge_tree(resolved_root, source=source)
+    if resolved_overlay is not None and (
+        resolved_overlay.exists() or resolved_overlay.is_symlink()
+    ):
+        validate_companion_overlay_tree(
+            resolved_overlay,
+            base_package_root=resolved_root,
+        )
+    _assert_zero_bytecode_residue(resolved_root)
+    if resolved_overlay is not None and resolved_overlay.is_dir():
+        _assert_zero_bytecode_residue(resolved_overlay)
+
+    entries_by_rel = {entry.relative_path: entry for entry in entries}
+    target_entries = _select_touched_entries(entries_by_rel, changed_rel_paths)
+    bounded_timeout = max(
+        1.0,
+        min(DEFAULT_KNOWLEDGE_PROBE_TIMEOUT_SECONDS, float(probe_timeout_seconds)),
+    )
+    executed_probes: list[str] = []
+    for entry in target_entries:
+        for probe_rel in _verify_entry_companion_probes(
+            entry,
+            resolved_root=resolved_root,
+            overlay_root=resolved_overlay,
+            timeout_seconds=bounded_timeout,
+        ):
+            if probe_rel not in executed_probes:
+                executed_probes.append(probe_rel)
+
+    _assert_zero_bytecode_residue(resolved_root)
+    if resolved_overlay is not None and resolved_overlay.is_dir():
+        _assert_zero_bytecode_residue(resolved_overlay)
+    return entries, tuple(executed_probes)
+
+
+def snapshot_knowledge_files(
+    root: Path,
+    *,
+    overlay_root: Path | None = None,
+) -> dict[str, bytes]:
+    """Read `{rel_posix: raw_bytes}` across `root` (and optional `@local/` `overlay_root`) in `<0.5ms`."""
+    resolved = root.expanduser().resolve()
+    snapshot: dict[str, bytes] = {}
+    if resolved.is_dir() and not resolved.is_symlink():
+        for candidate in _iter_tree_paths(resolved):
+            rel_parts = candidate.relative_to(resolved).parts
+            if (
+                _is_ignored_asset_parts(rel_parts)
+                or candidate.is_symlink()
+                or not candidate.is_file()
+            ):
+                continue
+            snapshot[candidate.relative_to(resolved).as_posix()] = candidate.read_bytes()
+    if overlay_root is not None:
+        ov_candidate = Path(os.path.abspath(overlay_root.expanduser()))
+        if ov_candidate.is_dir() and not ov_candidate.is_symlink():
+            resolved_ov = ov_candidate.resolve()
+            for candidate in _iter_tree_paths(resolved_ov):
+                rel_parts = candidate.relative_to(resolved_ov).parts
+                if (
+                    _is_ignored_asset_parts(rel_parts)
+                    or candidate.is_symlink()
+                    or not candidate.is_file()
+                ):
+                    continue
+                rel_key = candidate.relative_to(resolved_ov).as_posix()
+                snapshot[f"{LOCAL_OVERLAY_SNAPSHOT_PREFIX}{rel_key}"] = candidate.read_bytes()
+    return snapshot
+
+
+def _restore_single_tree_files(
+    target_root: Path,
+    snapshot: Mapping[str, bytes],
+    *,
+    prune_empty_ancestors_to: Path | None = None,
+) -> None:
+    if target_root.is_symlink():
+        target_root.unlink(missing_ok=True)
+    if not snapshot:
+        if target_root.is_file():
+            target_root.unlink(missing_ok=True)
+        elif target_root.is_dir():
+            remove_directory_tree(target_root)
+        if prune_empty_ancestors_to is not None:
+            cur = target_root.parent
+            stop = Path(os.path.abspath(prune_empty_ancestors_to.expanduser()))
+            while cur != stop and cur.is_relative_to(stop):
+                with suppress(OSError):
+                    if not cur.is_symlink() and cur.is_dir() and not any(cur.iterdir()):
+                        cur.rmdir()
+                        cur = cur.parent
+                        continue
+                break
+        return
+
+    target_root.mkdir(mode=0o755, parents=True, exist_ok=True)
+    resolved = target_root.resolve()
+    for existing in reversed(_iter_tree_paths(resolved)):
+        if existing == resolved:
+            continue
+        rel = existing.relative_to(resolved).as_posix()
+        if existing.is_symlink() or (existing.is_file() and rel not in snapshot):
+            existing.unlink(missing_ok=True)
+
+    for rel_posix, payload in sorted(snapshot.items()):
+        target = resolved / rel_posix
+        target.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+        if not target.is_file() or target.read_bytes() != payload:
+            target.write_bytes(payload)
+            with suppress(OSError):
+                target.chmod(0o644)
+
+    for directory in sorted(
+        (p for p in _iter_tree_paths(resolved) if p.is_dir() and not p.is_symlink()),
+        key=lambda p: len(p.parts),
+        reverse=True,
+    ):
+        with suppress(OSError):
+            if not any(directory.iterdir()):
+                directory.rmdir()
+
+
+def restore_knowledge_files(
+    root: Path,
+    snapshot: Mapping[str, bytes],
+    *,
+    overlay_root: Path | None = None,
+) -> None:
+    """Losslessly roll `root` (and optional `overlay_root`) back to `snapshot` in `<1ms`."""
+    base_snap = {
+        k: v for k, v in snapshot.items() if not k.startswith(LOCAL_OVERLAY_SNAPSHOT_PREFIX)
+    }
+    _restore_single_tree_files(Path(os.path.abspath(root.expanduser())), base_snap)
+    if overlay_root is not None:
+        overlay_snap = {
+            k.removeprefix(LOCAL_OVERLAY_SNAPSHOT_PREFIX): v
+            for k, v in snapshot.items()
+            if k.startswith(LOCAL_OVERLAY_SNAPSHOT_PREFIX)
+        }
+        ov_path = Path(os.path.abspath(overlay_root.expanduser()))
+        stop_root: Path | None = None
+        for parent in ov_path.parents:
+            if parent.name == KNOWLEDGE_DIR_NAME and parent.parent.name == "local":
+                stop_root = parent.parent
+                break
+        _restore_single_tree_files(
+            ov_path,
+            overlay_snap,
+            prune_empty_ancestors_to=stop_root,
+        )
+
+
+def diff_knowledge_snapshots(
+    before_files: Mapping[str, bytes],
+    after_files: Mapping[str, bytes],
+) -> KnowledgeTurnDiff:
+    """Compute card counts, added/modified/removed paths, and `difflib` unified diff across snapshots."""
+
+    def is_card_rel(rel_posix: str) -> bool:
+        parts = rel_posix.split("/")
+        return len(parts) == 2 and parts[1].endswith(".md") and parts[1] != INDEX_FILENAME
+
+    cards_before = sum(1 for k in before_files if is_card_rel(k))
+    cards_after = sum(1 for k in after_files if is_card_rel(k))
+    added = tuple(sorted(k for k in after_files if k not in before_files and k != INDEX_FILENAME))
+    removed = tuple(sorted(k for k in before_files if k not in after_files and k != INDEX_FILENAME))
+    modified = tuple(
+        sorted(
+            k
+            for k in after_files
+            if k in before_files and k != INDEX_FILENAME and after_files[k] != before_files[k]
+        )
+    )
+
+    diff_chunks: list[str] = []
+    added_lines = 0
+    removed_lines = 0
+    all_keys = sorted((set(before_files) | set(after_files)) - {INDEX_FILENAME})
+    for rel_key in all_keys:
+        old_bytes = before_files.get(rel_key)
+        new_bytes = after_files.get(rel_key)
+        if old_bytes == new_bytes:
+            continue
+        try:
+            old_lines = old_bytes.decode("utf-8").splitlines() if old_bytes is not None else []
+            new_lines = new_bytes.decode("utf-8").splitlines() if new_bytes is not None else []
+        except UnicodeDecodeError:
+            old_len = len(old_bytes) if old_bytes is not None else 0
+            new_len = len(new_bytes) if new_bytes is not None else 0
+            diff_chunks.append(f"Binary file {rel_key} changed ({old_len} -> {new_len} bytes)")
+            continue
+        from_label = f"a/{rel_key}" if old_bytes is not None else "/dev/null"
+        to_label = f"b/{rel_key}" if new_bytes is not None else "/dev/null"
+        hunk_lines = list(
+            difflib.unified_diff(
+                old_lines,
+                new_lines,
+                fromfile=from_label,
+                tofile=to_label,
+                lineterm="",
+            )
+        )
+        for line in hunk_lines:
+            if line.startswith("+") and not line.startswith("+++"):
+                added_lines += 1
+            elif line.startswith("-") and not line.startswith("---"):
+                removed_lines += 1
+        if hunk_lines:
+            diff_chunks.append("\n".join(hunk_lines))
+
+    return KnowledgeTurnDiff(
+        added=added,
+        modified=modified,
+        removed=removed,
+        cards_before=cards_before,
+        cards_after=cards_after,
+        added_lines=added_lines,
+        removed_lines=removed_lines,
+        unified_diff="\n\n".join(diff_chunks),
+    )
+
+
+def initialize_empty_knowledge_tree(
+    destination_dir: Path,
+    *,
+    title: str = "Knowledge Index",
+) -> Path:
+    """Create a schema-valid empty flat knowledge directory with `<destination_dir>/index.md`."""
+    resolved = destination_dir.expanduser().resolve()
+    resolved.mkdir(mode=0o755, parents=True, exist_ok=True)
+    index_file = resolved / INDEX_FILENAME
+    if not index_file.is_file():
+        write_private_text(index_file, f"# {title.strip() or 'Knowledge Index'}\n")
+        with suppress(OSError):
+            index_file.chmod(0o644)
+    validate_knowledge_tree(resolved, source="builtin")
+    return resolved
+
+
+def copy_knowledge_tree(source_dir: Path, destination_dir: Path) -> Path:
+    """Copy a flat knowledge tree cleanly into `destination_dir`, omitting cache noise."""
+    src = source_dir.expanduser().resolve()
+    dst = destination_dir.expanduser().resolve()
+    if not src.is_dir():
+        raise ValueError(f"Source knowledge directory does not exist: {src}")
+    if src == dst:
+        return dst
+    if dst.exists():
+        remove_directory_tree(dst)
+    dst.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+
+    def ignore_names(_directory: str, names: list[str]) -> set[str]:
+        return {
+            n for n in names if n in IGNORED_KNOWLEDGE_ASSET_NAMES or n.endswith((".pyc", ".pyo"))
+        }
+
+    shutil.copytree(src, dst, symlinks=False, ignore=ignore_names)
+    index_file = dst / INDEX_FILENAME
+    if not index_file.is_file():
+        rebuild_knowledge_index(dst)
+    return dst
+
+
+def cleanup_knowledge_bytecode_artifacts(root: Path) -> int:
+    """Remove Python `__pycache__` directories and `.pyc`/`.pyo` files under `root` without following symlinks."""
+    expanded = root.expanduser()
+    try:
+        if expanded.is_symlink() or not expanded.is_dir():
+            return 0
+        resolved_root = expanded.resolve(strict=True)
+    except OSError:
+        return 0
+    removed = 0
+    for candidate in reversed(_iter_tree_paths(resolved_root)):
+        if candidate == resolved_root or candidate.is_symlink():
+            continue
+        with suppress(OSError):
+            if candidate.is_file() and candidate.name.endswith((".pyc", ".pyo")):
+                candidate.unlink(missing_ok=True)
+                removed += 1
+            elif candidate.is_dir() and candidate.name == "__pycache__":
+                remove_directory_tree(candidate, ignore_errors=True)
+                removed += 1
+    return removed
+
+
+def list_knowledge_companion_directories(
+    root: Path,
+    *,
+    category: str | None = None,
+) -> tuple[Path, ...]:
+    """Return existing non-empty `<category>/<slug>/` companion code/probe directories under `root`."""
+    clean_category = (category or "").strip().strip("/")
+    entries = _read_indexed_entries(root, source="builtin")
+    companion_dirs: list[Path] = []
+    for entry in entries:
+        if clean_category and entry.category != clean_category:
+            continue
+        if entry.companion_assets:
+            companion_dirs.append(entry.assets_directory)
+    return tuple(companion_dirs)
+
+
+def list_knowledge_companion_files(
+    root: Path,
+    *,
+    category: str | None = None,
+) -> tuple[Path, ...]:
+    """Return `<category>/<slug>/*` companion scripts/probes interleaved across categories under `root`.
+
+    Prioritizes runnable `.py` mechanism scripts across all cards and categories first, followed by
+    runnable `*probe*.py` falsification scripts, then other companion code files, and finally
+    `.md` coordinate maps (`code_refs.md`) so earlier cards' `code_refs.md` files never crowd
+    subsequent cards' `.py` scripts out of bounded Turn-1 or prompt windows.
+    """
+    clean_category = (category or "").strip().strip("/")
+    entries = _read_indexed_entries(root, source="builtin")
+    tiers_by_category: tuple[dict[str, list[Path]], ...] = ({}, {}, {}, {})
+    for entry in entries:
+        if clean_category and entry.category != clean_category:
+            continue
+        if not entry.companion_assets:
+            continue
+        ordered_assets = sorted(
+            (asset.path for asset in entry.companion_assets),
+            key=lambda p: p.name,
+        )
+        for path in ordered_assets:
+            suffix_low = path.suffix.lower()
+            if suffix_low == ".py":
+                tier_idx = 1 if "probe" in path.stem.lower() else 0
+            elif suffix_low == ".md":
+                tier_idx = 3
+            else:
+                tier_idx = 2
+            tiers_by_category[tier_idx].setdefault(entry.category, []).append(path)
+
+    interleaved: list[Path] = []
+    for by_category in tiers_by_category:
+        buckets = [items for _, items in sorted(by_category.items())]
+        idx = 0
+        while True:
+            added_in_round = False
+            for bucket in buckets:
+                if idx < len(bucket):
+                    interleaved.append(bucket[idx])
+                    added_in_round = True
+            if not added_in_round:
+                break
+            idx += 1
+    return tuple(interleaved)
+
+
+def mirror_knowledge_tree(source_dir: Path, target_dir: Path) -> Path:
+    """Validate `source_dir` and atomically swap it into `target_dir`."""
+    src = source_dir.expanduser().resolve()
+    dst = target_dir.expanduser().resolve()
+    validate_knowledge_tree(src, source="builtin")
+    if src == dst:
+        return dst
+
+    dst.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+    staging = dst.parent / f".{dst.name}.staging"
+    backup = dst.parent / f".{dst.name}.backup"
+    if staging.exists():
+        remove_directory_tree(staging)
+    if backup.exists():
+        remove_directory_tree(backup)
+
+    copy_knowledge_tree(src, staging)
+    validate_knowledge_tree(staging, source="builtin")
+    had_existing = dst.exists()
+    if had_existing:
+        replace_path(dst, backup)
+    try:
+        replace_path(staging, dst)
+    except BaseException:
+        if had_existing and backup.exists() and not dst.exists():
+            replace_path(backup, dst)
+        raise
+    finally:
+        if staging.exists():
+            remove_directory_tree(staging)
+        if backup.exists():
+            remove_directory_tree(backup)
+    return dst
+
+
+def discover_persisted_session_knowledge_roots(session_directory: Path) -> tuple[Path, ...]:
+    """Return snapshotted `<session>/runtime/knowledge/<slug>/` package roots on disk."""
+    runtime_kb_root = session_directory.expanduser().resolve() / "runtime" / KNOWLEDGE_DIR_NAME
+    if not runtime_kb_root.is_dir():
+        return ()
+    manifest_file = runtime_kb_root / "manifest.json"
+    ordered: list[Path] = []
+    seen: set[Path] = set()
+    if manifest_file.is_file():
+        with suppress(OSError, UnicodeError, json.JSONDecodeError):
+            payload = json.loads(manifest_file.read_text(encoding="utf-8"))
+            raw_list = payload.get("knowledge") if isinstance(payload, dict) else None
+            if isinstance(raw_list, list):
+                for item in raw_list:
+                    if not isinstance(item, dict):
+                        continue
+                    slug = str(item.get("slug") or "").strip()
+                    if not slug or "/" in slug or "\\" in slug:
+                        continue
+                    cand = (runtime_kb_root / slug).resolve()
+                    if cand not in seen and (cand / INDEX_FILENAME).is_file():
+                        seen.add(cand)
+                        ordered.append(cand)
+    with suppress(OSError):
+        for child in sorted(runtime_kb_root.iterdir(), key=lambda p: p.name):
+            if child.is_dir() and not child.is_symlink() and (child / INDEX_FILENAME).is_file():
+                resolved_child = child.resolve()
+                if resolved_child not in seen:
+                    seen.add(resolved_child)
+                    ordered.append(resolved_child)
+    return tuple(ordered)
+
+
+def resolve_session_knowledge_directory(
+    session_directory: Path,
+    raw_checkpoint: Mapping[str, object] | None = None,
+) -> Path:
+    """Resolve the output `knowledge/` directory owned or curated by `session_directory`."""
+    resolved = session_directory.expanduser().resolve()
+    own_kb = (resolved / KNOWLEDGE_DIR_NAME).resolve()
+    shares_parent_kb = resolved.parent.name == "subworkflows" and resolved.name.startswith(
+        "sidecar-knowledge"
+    )
+    parent_kb = (
+        (resolved.parent.parent / KNOWLEDGE_DIR_NAME).resolve() if shares_parent_kb else None
+    )
+    ckpt = raw_checkpoint
+    if ckpt is None:
+        ckpt_path = resolved / "runtime" / "workflow" / "checkpoint.json"
+        if ckpt_path.is_file():
+            with suppress(OSError, UnicodeError, json.JSONDecodeError):
+                parsed = json.loads(ckpt_path.read_text(encoding="utf-8"))
+                if isinstance(parsed, Mapping):
+                    ckpt = parsed
+    if isinstance(ckpt, Mapping):
+        raw_out = ckpt.get("output_target_dir")
+        if isinstance(raw_out, str) and raw_out.strip():
+            cand = Path(raw_out.strip()).expanduser()
+            if cand.exists():
+                return cand.resolve()
+            if (own_kb / INDEX_FILENAME).is_file():
+                return own_kb
+            if parent_kb is not None and (parent_kb / INDEX_FILENAME).is_file():
+                return parent_kb
+            return cand.resolve()
+    if (own_kb / INDEX_FILENAME).is_file():
+        return own_kb
+    if parent_kb is not None and ((parent_kb / INDEX_FILENAME).is_file() or not own_kb.is_dir()):
+        return parent_kb
+    return own_kb
+
+
+def discover_effective_session_knowledge_roots(session_directory: Path) -> tuple[Path, ...]:
+    """Return snapshotted `runtime/knowledge/*` package roots, inheriting parent roots on sidecars."""
+    resolved = session_directory.expanduser().resolve()
+    roots = discover_persisted_session_knowledge_roots(resolved)
+    if roots:
+        return roots
+    if resolved.parent.name == "subworkflows":
+        return discover_persisted_session_knowledge_roots(resolved.parent.parent)
+    return ()
+
+
+# ------------------------------------------------------------------
+# Private craft, relative-link, index-reading, and signature helpers
+# ------------------------------------------------------------------
+
+
+def _validate_category_and_slug(category: str, slug: str, *, root: Path) -> None:
+    if slug == "index" or slug.endswith("_zh"):
+        raise ValueError(
+            f"Reserved entry filename `{category}/{slug}.md` under {root}; write a topic slug."
+        )
+    if not _SLUG_SEGMENT_RE.match(category) or not _SLUG_SEGMENT_RE.match(slug):
+        raise ValueError(
+            "Use lowercase kebab-case ASCII directory and file names (`<category>/<slug>.md`, "
+            f"letters/digits/hyphens only); got `{category}/{slug}.md` under {root}."
+        )
+    if _LOG_STYLE_SLUG_RE.match(slug):
+        raise ValueError(
+            f"Name `{category}/{slug}.md` after its core mechanism rather than a numbered run log."
+        )
+
+
+_HIDDEN_LINK_DEF_RE = re.compile(r"^\s*\[[^\]]+\]:(?:\s|$)")
+_NUMBERED_REF_BULLET_RE = re.compile(r"^-\s+\[(\d+)\]\s+(\S.*)$")
+_CLICKABLE_HTTP_LINK_RE = re.compile(r"\[[^\]\n]+\]\(\s*https?://[^)\s]+\s*\)")
+_RAW_HTTP_URL_RE = re.compile(r"https?://\S+")
+_BARE_ARXIV_RE = re.compile(r"\barXiv\s*:\s*\d{4}\.\d{4,5}(?:v\d+)?\b", re.IGNORECASE)
+_EPHEMERAL_CACHE_REF_RE = re.compile(r"(?:^|[\s`(/])cache/(?:repos|literature)(?:/|[\s`.,;)]|$)")
+_MARKDOWN_LINK_SPAN_RE = re.compile(r"!?\[[^\[\]\n]*\]\([^()\n]*\)")
+_INLINE_CITATION_GROUP_RE = re.compile(r"(?<![!A-Za-z0-9_`])\[(\d+(?:\s*,\s*\d+)*)\](?!\s*[\(:])")
+_MATH_INTERVAL_PREFIX_RE = re.compile(r"(?:\binterval|\brange|∈|区间)\s*$", re.IGNORECASE)
+
+
+def _validate_references_section(
+    body: str,
+    *,
+    heading: str,
+    source_label: str,
+) -> int:
+    """Verify `## References` / `## 参考资料` uses `- [1] ...` items and clickable `https://` links."""
+    without_comments = _HTML_COMMENT_RE.sub("", body)
+    active_fence: str | None = None
+    numbered_indices: list[int] = []
+    for raw_line in without_comments.splitlines():
+        stripped = raw_line.strip()
+        fence_match = _FENCE_RE.match(stripped)
+        if fence_match is not None:
+            marker = fence_match.group(1)
+            if active_fence is None:
+                active_fence = marker[0] * len(marker)
+            elif stripped.startswith(active_fence[0]) and len(marker) >= len(active_fence):
+                active_fence = None
+            continue
+        if active_fence is not None or not stripped:
+            continue
+
+        if _HIDDEN_LINK_DEF_RE.match(raw_line):
+            raise ValueError(
+                f"{source_label}: section `## {heading}` uses `[n]: ...` link-reference definition "
+                f"syntax (`{stripped[:90]}`), which CommonMark hides from rendered output; "
+                "write explicit hyphenated bullets `- [1] ...` instead."
+            )
+
+        if m_ref := _NUMBERED_REF_BULLET_RE.match(stripped):
+            numbered_indices.append(int(m_ref.group(1)))
+        elif stripped.startswith(("- ", "* ")) and not raw_line.startswith(("  ", "\t")):
+            raise ValueError(
+                f"{source_label}: section `## {heading}` bullet `{stripped[:90]}` must start with "
+                "an explicit numbered citation prefix `- [1] ...`, `- [2] ...`."
+            )
+
+        without_clickable_links = _CLICKABLE_HTTP_LINK_RE.sub(" ", raw_line)
+        if m_bare := _RAW_HTTP_URL_RE.search(without_clickable_links):
+            raise ValueError(
+                f"{source_label}: section `## {heading}` contains a non-clickable URL "
+                f"`{m_bare.group(0)[:80]}`; format external URLs as clickable Markdown links "
+                "`[label](https://...)`."
+            )
+        if m_arxiv := _BARE_ARXIV_RE.search(without_clickable_links):
+            raise ValueError(
+                f"{source_label}: section `## {heading}` leaves bare unlinked `{m_arxiv.group(0)}`; "
+                "format as `[arXiv:...](https://arxiv.org/abs/...)`."
+            )
+        if _EPHEMERAL_CACHE_REF_RE.search(without_clickable_links):
+            raise ValueError(
+                f"{source_label}: section `## {heading}` cites an ephemeral local `cache/` path "
+                f"(`{stripped[:95]}`); cite permanent upstream URLs/commits or session node artifacts."
+            )
+
+    if not numbered_indices:
+        raise ValueError(
+            f"{source_label}: section `## {heading}` must list numbered `- [1] ...` reference items."
+        )
+    expected_indices = list(range(1, len(numbered_indices) + 1))
+    if numbered_indices != expected_indices:
+        raise ValueError(
+            f"{source_label}: section `## {heading}` reference numbers must run sequentially "
+            f"`1..{len(numbered_indices)}` (`- [1] ...`, `- [2] ...`); got `{numbered_indices}`."
+        )
+    return len(numbered_indices)
+
+
+def _validate_inline_citation_bounds(
+    markdown_text: str,
+    *,
+    ref_heading: str,
+    ref_count: int,
+    source_label: str,
+) -> None:
+    """Verify inline `[k]` / `[1, 2]` citations in body prose fall within Section-9 `1..ref_count`."""
+    body_before_refs = markdown_text.rsplit(f"## {ref_heading}", 1)[0]
+    without_comments = _HTML_COMMENT_RE.sub(
+        lambda m: "\n" * m.group(0).count("\n"),
+        body_before_refs.lstrip("\ufeff"),
+    )
+    without_display_math = _DISPLAY_MATH_RE.sub(
+        lambda m: "\n" * m.group(0).count("\n"),
+        without_comments,
+    )
+    active_fence: str | None = None
+    for line_no, raw_line in enumerate(without_display_math.splitlines(), start=1):
+        stripped = raw_line.strip()
+        fence_match = _FENCE_RE.match(stripped)
+        if fence_match is not None:
+            marker = fence_match.group(1)
+            if active_fence is None:
+                active_fence = marker[0] * len(marker)
+            elif stripped.startswith(active_fence[0]) and len(marker) >= len(active_fence):
+                active_fence = None
+            continue
+        if active_fence is not None or not stripped:
+            continue
+        if stripped.startswith("|") and stripped.endswith("|"):
+            continue
+        unmasked = _MARKDOWN_LINK_SPAN_RE.sub(
+            " ",
+            _INLINE_CODE_RE.sub(" ", _INLINE_MATH_RE.sub(" ", raw_line)),
+        )
+        for m_cite in _INLINE_CITATION_GROUP_RE.finditer(unmasked):
+            raw_tokens = [tok.strip() for tok in m_cite.group(1).split(",") if tok.strip()]
+            if not raw_tokens or not all(tok.isdigit() for tok in raw_tokens):
+                continue
+            nums = [int(tok) for tok in raw_tokens]
+            prefix = unmasked[max(0, m_cite.start() - 24) : m_cite.start()]
+            if len(nums) == 2 and (nums[0] == 0 or _MATH_INTERVAL_PREFIX_RE.search(prefix)):
+                continue
+            for idx in nums:
+                if idx < 1 or idx > ref_count:
+                    raise ValueError(
+                        f"{source_label}:{line_no}: inline citation `[{m_cite.group(1)}]` references "
+                        f"`[{idx}]`, outside Section 9 range `1..{ref_count}` (`{stripped[:95]}`)."
+                    )
+
+
+def _assert_zero_bytecode_residue(root: Path) -> None:
+    """Reject any `__pycache__` directory or `.pyc` / `.pyo` file inside `root`."""
+    if not root.is_dir():
+        return
+    for candidate in _iter_tree_paths(root):
+        if candidate.name == "__pycache__" or candidate.suffix in (".pyc", ".pyo"):
+            raise ValueError(
+                f"Bytecode artifact `{candidate}` found inside `{root}`; run Python probes with "
+                "`PYTHONDONTWRITEBYTECODE=1` (`python3 -B`) and remove `__pycache__` / `.pyc` files."
+            )
+
+
+def _select_touched_entries(
+    entries_by_rel: Mapping[str, KnowledgeEntry],
+    changed_rel_paths: Sequence[str] | None,
+) -> list[KnowledgeEntry]:
+    """Select newly added or modified entries (including companion and `@local/` overlay edits)."""
+    if changed_rel_paths is None:
+        return [entries_by_rel[key] for key in sorted(entries_by_rel)]
+    selected: set[str] = set()
+    for raw_rel in changed_rel_paths:
+        clean = raw_rel.strip().removeprefix(LOCAL_OVERLAY_SNAPSHOT_PREFIX).lstrip("./")
+        if not clean or clean == INDEX_FILENAME:
+            continue
+        if clean in entries_by_rel:
+            selected.add(clean)
+            continue
+        parts = clean.split("/")
+        if len(parts) >= 3:
+            owner_card = f"{parts[0]}/{parts[1]}.md"
+            if owner_card in entries_by_rel:
+                selected.add(owner_card)
+    return [entries_by_rel[key] for key in sorted(selected)]
+
+
+def _collect_regular_python_files(assets_dir: Path | None) -> tuple[Path, ...]:
+    """Return regular non-symlink `.py` files under `assets_dir`, or `()` when absent."""
+    if assets_dir is None or assets_dir.is_symlink() or not assets_dir.is_dir():
+        return ()
+    resolved_dir = assets_dir.resolve(strict=True)
+    py_files: list[Path] = []
+    for candidate in _iter_tree_paths(resolved_dir):
+        rel_parts = candidate.relative_to(resolved_dir).parts
+        if _is_ignored_asset_parts(rel_parts) or candidate.is_symlink() or not candidate.is_file():
+            continue
+        if candidate.suffix == ".py":
+            py_files.append(candidate)
+    return tuple(py_files)
+
+
+def _verify_entry_companion_probes(
+    entry: KnowledgeEntry,
+    *,
+    resolved_root: Path,
+    overlay_root: Path | None = None,
+    timeout_seconds: float,
+) -> tuple[str, ...]:
+    """Syntax-check companion `.py` files and run explicit zero-arg `verify_probe.py` under `python -B`."""
+    base_assets_dir = (
+        entry.assets_directory.resolve(strict=True)
+        if not entry.assets_directory.is_symlink() and entry.assets_directory.is_dir()
+        else None
+    )
+    resolved_ov_root = (
+        overlay_root.resolve(strict=True)
+        if overlay_root is not None and not overlay_root.is_symlink() and overlay_root.is_dir()
+        else None
+    )
+    ov_cand = (
+        resolved_ov_root / entry.category / entry.slug if resolved_ov_root is not None else None
+    )
+    overlay_assets_dir = (
+        ov_cand.resolve(strict=True)
+        if ov_cand is not None and not ov_cand.is_symlink() and ov_cand.is_dir()
+        else None
+    )
+
+    scoped_py_files: list[tuple[Path, Path, str]] = [
+        *[
+            (
+                py_file,
+                base_assets_dir,
+                py_file.relative_to(resolved_root).as_posix(),
+            )
+            for py_file in _collect_regular_python_files(base_assets_dir)
+            if base_assets_dir is not None
+        ],
+        *[
+            (
+                py_file,
+                overlay_assets_dir,
+                f"{LOCAL_OVERLAY_SNAPSHOT_PREFIX}{py_file.relative_to(resolved_ov_root).as_posix()}",
+            )
+            for py_file in _collect_regular_python_files(overlay_assets_dir)
+            if overlay_assets_dir is not None and resolved_ov_root is not None
+        ],
+    ]
+    if not scoped_py_files:
+        return ()
+
+    probe_targets: list[tuple[Path, Path, str]] = []
+    for py_file, owning_assets_dir, rel_label in scoped_py_files:
+        source_text = py_file.read_text(encoding="utf-8")
+        try:
+            tree = ast.parse(source_text, filename=str(py_file))
+        except SyntaxError as error:
+            raise ValueError(
+                f"{py_file}:{error.lineno}: Python syntax error: {error.msg}"
+            ) from error
+        if py_file.name == "verify_probe.py":
+            has_falsification = any(
+                isinstance(node, ast.Assert | ast.Raise)
+                and not (
+                    isinstance(node, ast.Assert)
+                    and isinstance(node.test, ast.Constant)
+                    and node.test.value is True
+                )
+                for node in ast.walk(tree)
+            )
+            if not has_falsification:
+                raise ValueError(
+                    f"{py_file}: explicit `verify_probe.py` must contain at least one non-trivial "
+                    "`assert` or `raise` falsification check (not a bare exit-0 stub)."
+                )
+            probe_targets.append((py_file, owning_assets_dir, rel_label))
+
+    if not probe_targets:
+        return ()
+
+    py_path_entries = [str(d) for d in (overlay_assets_dir, base_assets_dir) if d is not None]
+    existing_py_path = os.environ.get("PYTHONPATH", "").strip()
+    if existing_py_path:
+        py_path_entries.append(existing_py_path)
+    probe_env = {
+        **os.environ,
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "PYTHONPATH": os.pathsep.join(py_path_entries),
+    }
+
+    executed: list[str] = []
+    for target_py, owning_assets_dir, rel_label in probe_targets:
+        try:
+            completed = subprocess.run(
+                [sys.executable, "-B", str(target_py)],
+                cwd=str(owning_assets_dir),
+                env=probe_env,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout_seconds,
+                check=False,
+            )
+        except subprocess.TimeoutExpired as error:
+            raise ValueError(
+                f"Companion probe `{rel_label}` exceeded `{timeout_seconds:.1f}s` budget; "
+                "keep `verify_probe.py` probes under `< 15s`."
+            ) from error
+        if completed.returncode != 0:
+            tail = (completed.stderr or completed.stdout or "").strip()[-400:]
+            raise ValueError(
+                f"Companion probe `{rel_label}` exited with code `{completed.returncode}`: "
+                f"{tail or 'no output'}"
+            )
+        executed.append(rel_label)
+
+    if base_assets_dir is not None:
+        _assert_zero_bytecode_residue(base_assets_dir)
+    if overlay_assets_dir is not None:
+        _assert_zero_bytecode_residue(overlay_assets_dir)
+    return tuple(executed)
+
+
+def _validate_prose_craft(markdown_text: str, *, source_label: str) -> None:
+    """Verify zero `**` Markdown bold walls and `<= 2` inline backtick landmarks per prose sentence."""
+    without_comments = _HTML_COMMENT_RE.sub(
+        lambda m: "\n" * m.group(0).count("\n"),
+        markdown_text.lstrip("\ufeff"),
+    )
+    without_display_math = _DISPLAY_MATH_RE.sub(
+        lambda m: "\n" * m.group(0).count("\n"),
+        without_comments,
+    )
+    active_fence: str | None = None
+    for line_no, raw_line in enumerate(without_display_math.splitlines(), start=1):
+        stripped = raw_line.strip()
+        fence_match = _FENCE_RE.match(stripped)
+        if fence_match is not None:
+            marker = fence_match.group(1)
+            if active_fence is None:
+                active_fence = marker[0] * len(marker)
+            elif stripped.startswith(active_fence[0]) and len(marker) >= len(active_fence):
+                active_fence = None
+            continue
+        if active_fence is not None or not stripped:
+            continue
+
+        prose_no_math = _INLINE_MATH_RE.sub(" ", raw_line)
+        prose_no_code = _INLINE_CODE_RE.sub(" ", prose_no_math)
+        if "**" in prose_no_code:
+            raise ValueError(
+                f"{source_label}:{line_no}: remove `**` bold emphasis in prose (`{stripped[:100]}`); "
+                "write plain natural sentences without bold walls."
+            )
+
+        # Skip Markdown table rows when counting single-sentence inline-code capsule density.
+        if stripped.startswith("|") and stripped.endswith("|"):
+            continue
+        for sentence in _SENTENCE_SPLIT_RE.split(prose_no_math):
+            clean_sentence = sentence.strip()
+            if not clean_sentence:
+                continue
+            capsules = _INLINE_CODE_RE.findall(clean_sentence)
+            if len(capsules) > _MAX_CAPSULES_PER_SENTENCE:
+                raise ValueError(
+                    f"{source_label}:{line_no}: single prose sentence stacks {len(capsules)} "
+                    f"backtick capsules (max {_MAX_CAPSULES_PER_SENTENCE}); rewrite in plain prose "
+                    f"or move enumerations to a table/code block (`{clean_sentence[:110]}`)."
+                )
+
+
+def _validate_article_relative_links(
+    article_path: Path,
+    markdown_text: str,
+    *,
+    resolved_root: Path,
+) -> None:
+    """Verify every `../<category>/<slug>.md` and `./<slug>/...` link in `article_path` exists."""
+    without_comments = _HTML_COMMENT_RE.sub(
+        lambda m: "\n" * m.group(0).count("\n"),
+        markdown_text.lstrip("\ufeff"),
+    )
+    active_fence: str | None = None
+    article_dir = article_path.parent.resolve(strict=True)
+
+    for line_no, raw_line in enumerate(without_comments.splitlines(), start=1):
+        stripped = raw_line.strip()
+        fence_match = _FENCE_RE.match(stripped)
+        if fence_match is not None:
+            marker = fence_match.group(1)
+            if active_fence is None:
+                active_fence = marker[0] * len(marker)
+            elif stripped.startswith(active_fence[0]) and len(marker) >= len(active_fence):
+                active_fence = None
+            continue
+        if active_fence is not None or not stripped:
+            continue
+
+        targets: list[str] = []
+        line_without_code = _INLINE_CODE_RE.sub(" ", raw_line)
+        for m_link in _MARKDOWN_LINK_RE.finditer(line_without_code):
+            targets.append(m_link.group(1).strip())
+        for m_inline in _INLINE_REL_LINK_RE.finditer(raw_line):
+            targets.append(m_inline.group(1).strip())
+
+        for raw_target in targets:
+            if not raw_target or raw_target.startswith(
+                ("http://", "https://", "mailto:", "#", "file://")
+            ):
+                continue
+            path_part = raw_target.split("#", 1)[0].split("?", 1)[0].strip()
+            if not path_part or "<" in path_part or ">" in path_part or "{" in path_part:
+                continue
+            resolved_target = (article_dir / path_part).resolve(strict=False)
+            if not resolved_target.is_relative_to(resolved_root):
+                raise ValueError(
+                    f"{article_path}:{line_no}: relative link `{raw_target}` escapes knowledge root "
+                    f"`{resolved_root}`."
+                )
+            if path_part.endswith("/"):
+                exists = resolved_target.is_dir() and not resolved_target.is_symlink()
+            else:
+                exists = resolved_target.is_file() and not resolved_target.is_symlink()
+            if not exists:
+                raise ValueError(
+                    f"{article_path}:{line_no}: broken relative knowledge link `{raw_target}` "
+                    f"(missing `{resolved_target.relative_to(resolved_root).as_posix()}`)."
+                )
+
+
+def _validate_entry_assets_directory(assets_directory: Path) -> list[Path]:
+    """Validate optional `<category>/<slug>/` companion files."""
+    if assets_directory.is_symlink():
+        raise ValueError(f"Companion asset directory {assets_directory} must not be a symlink.")
+    if not assets_directory.exists():
+        return []
+    if not assets_directory.is_dir():
+        raise ValueError(f"Companion asset path {assets_directory} must be a directory.")
+    resolved_assets = assets_directory.resolve(strict=True)
+    total_bytes = 0
+    files: list[Path] = []
+    for candidate in _iter_tree_paths(resolved_assets):
+        rel_parts = candidate.relative_to(resolved_assets).parts
+        if _is_ignored_asset_parts(rel_parts):
+            continue
+        if candidate.is_symlink():
+            raise ValueError(
+                f"Symlink {candidate} is not permitted inside companion assets {resolved_assets}."
+            )
+        if candidate.is_dir():
+            continue
+        if not candidate.is_file():
+            raise ValueError(f"Companion asset {candidate} must be a regular file.")
+        size = candidate.stat().st_size
+        if size > _MAX_ASSET_FILE_BYTES:
+            raise ValueError(
+                f"Companion asset {candidate} ({size:,} bytes) exceeds 2 MiB per-file limit."
+            )
+        total_bytes += size
+        if total_bytes > _MAX_ENTRY_ASSETS_BYTES:
+            raise ValueError(
+                f"Companion assets under {resolved_assets} ({total_bytes:,} bytes) exceed 16 MiB limit."
+            )
+        files.append(candidate)
+    if not files:
+        raise ValueError(
+            f"Empty companion directory {resolved_assets}; remove it or add companion files."
+        )
+    return files
+
+
+def _validate_public_no_local_path_leaks(file_path: Path, text: str) -> None:
+    """Reject machine-local absolute paths and private tier paths inside public `knowledge/<pkg>/`."""
+    for line_no, raw_line in enumerate(text.splitlines(), start=1):
+        if match := _PUBLIC_LOCAL_PATH_LEAK_RE.search(raw_line):
+            leaked = match.group(0)
+            raise ValueError(
+                f"{file_path}:{line_no}: public knowledge package contains machine-local or private "
+                f"path `{leaked}`; use pinned public `https://...` commit links / repository-relative "
+                "paths, or place local private files under Git-ignored "
+                "`local/knowledge/<pkg>/<category>/<slug>/`."
+            )
+
+
+def _validate_public_companion_file_no_leaks(asset_path: Path) -> None:
+    """Scan UTF-8 text companion files in public `knowledge/<pkg>/` for machine-local path leaks."""
+    try:
+        raw_bytes = asset_path.read_bytes()
+    except OSError:
+        return
+    if b"\x00" in raw_bytes[:8192]:
+        return
+    try:
+        decoded = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError:
+        return
+    _validate_public_no_local_path_leaks(asset_path, decoded)
+
+
+def read_snapshot_package_provenance(
+    package_root: Path,
+) -> tuple[str | None, _KnowledgePackageOrigin | None, frozenset[str]]:
+    """Read `(name, origin, local_overlay_files)` from `<session>/runtime/knowledge/manifest.json`."""
+    resolved_root = Path(package_root).expanduser().resolve()
+    manifest_file = resolved_root.parent / "manifest.json"
+    if not manifest_file.is_file() or manifest_file.is_symlink():
+        return (None, None, frozenset())
+    with suppress(OSError, UnicodeError, json.JSONDecodeError):
+        payload = json.loads(manifest_file.read_text(encoding="utf-8"))
+        entries = payload.get("knowledge") if isinstance(payload, dict) else None
+        if isinstance(entries, list):
+            for item in entries:
+                if not isinstance(item, dict):
+                    continue
+                if str(item.get("slug") or "").strip() != resolved_root.name:
+                    continue
+                raw_name = str(item.get("name") or "").strip() or None
+                raw_origin = str(item.get("origin") or "").strip()
+                origin: _KnowledgePackageOrigin | None = (
+                    raw_origin  # type: ignore[assignment]
+                    if raw_origin in ("local", "project", "user", "builtin", "explicit")
+                    else None
+                )
+                raw_overlays = item.get("local_overlay_files")
+                overlays = (
+                    frozenset(
+                        str(rel).strip().strip("/")
+                        for rel in raw_overlays
+                        if isinstance(rel, str) and str(rel).strip()
+                    )
+                    if isinstance(raw_overlays, list)
+                    else frozenset()
+                )
+                return (raw_name, origin, overlays)
+    return (None, None, frozenset())
+
+
+_COMPANION_LINE_COUNT_LOCK = threading.Lock()
+_COMPANION_LINE_COUNT_CACHE: OrderedDict[tuple[Path, int, int], int | None] = OrderedDict()
+
+
+def _stat_companion_asset(
+    candidate: Path,
+    *,
+    relative_path: str,
+    containment_root: Path,
+    origin: _CompanionAssetOrigin,
+) -> CompanionAsset:
+    """Stat `candidate` and sample UTF-8 line count off-thread with bounded `(path, mtime, size)` LRU."""
+    try:
+        st = candidate.stat()
+        mtime_ns, size_bytes = st.st_mtime_ns, st.st_size
+    except OSError:
+        return CompanionAsset(
+            relative_path=relative_path,
+            path=candidate,
+            containment_root=containment_root,
+            origin=origin,
+        )
+
+    cache_key = (candidate, mtime_ns, size_bytes)
+    with _COMPANION_LINE_COUNT_LOCK:
+        if cache_key in _COMPANION_LINE_COUNT_CACHE:
+            _COMPANION_LINE_COUNT_CACHE.move_to_end(cache_key)
+            return CompanionAsset(
+                relative_path=relative_path,
+                path=candidate,
+                containment_root=containment_root,
+                origin=origin,
+                mtime_ns=mtime_ns,
+                size_bytes=size_bytes,
+                line_count=_COMPANION_LINE_COUNT_CACHE[cache_key],
+            )
+
+    if size_bytes == 0:
+        line_count: int | None = 0
+    else:
+        try:
+            with candidate.open("rb") as stream:
+                sample = stream.read(min(size_bytes, _MAX_ASSET_FILE_BYTES))
+            line_count = None if b"\x00" in sample[:8192] else len(sample.splitlines())
+        except OSError:
+            line_count = 0
+
+    with _COMPANION_LINE_COUNT_LOCK:
+        _COMPANION_LINE_COUNT_CACHE[cache_key] = line_count
+        _COMPANION_LINE_COUNT_CACHE.move_to_end(cache_key)
+        while len(_COMPANION_LINE_COUNT_CACHE) > 2048:
+            _COMPANION_LINE_COUNT_CACHE.popitem(last=False)
+
+    return CompanionAsset(
+        relative_path=relative_path,
+        path=candidate,
+        containment_root=containment_root,
+        origin=origin,
+        mtime_ns=mtime_ns,
+        size_bytes=size_bytes,
+        line_count=line_count,
+    )
+
+
+def _collect_companion_assets(
+    *,
+    article_path: Path,
+    source: Literal["session", "builtin"],
+    package_origin: _KnowledgePackageOrigin,
+    overlay_assets_directory: Path | None,
+    local_overlay_relpaths: frozenset[str],
+) -> tuple[CompanionAsset, ...]:
+    """Scan `<category>/<slug>/` and any `local/knowledge/` overlay off-thread into immutable `CompanionAsset`s."""
+    by_rel: dict[str, CompanionAsset] = {}
+    base_root = article_path.parent.parent.resolve()
+    default_origin: _CompanionAssetOrigin = (
+        "session"
+        if (source == "session" or package_origin == "session")
+        else ("local" if package_origin in ("local", "user") else "public")
+    )
+    assets_dir = article_path.with_suffix("")
+    with suppress(OSError):
+        if not assets_dir.is_symlink() and assets_dir.is_dir():
+            resolved_assets = assets_dir.resolve(strict=True)
+            for candidate in _iter_tree_paths(resolved_assets):
+                rel_parts = candidate.relative_to(resolved_assets).parts
+                if (
+                    _is_ignored_asset_parts(rel_parts)
+                    or candidate.is_symlink()
+                    or not candidate.is_file()
+                ):
+                    continue
+                rel_posix = candidate.relative_to(resolved_assets).as_posix()
+                origin: _CompanionAssetOrigin = (
+                    "local" if rel_posix in local_overlay_relpaths else default_origin
+                )
+                by_rel[rel_posix] = _stat_companion_asset(
+                    candidate,
+                    relative_path=rel_posix,
+                    containment_root=base_root,
+                    origin=origin,
+                )
+
+    if overlay_assets_directory is not None:
+        with suppress(OSError):
+            if not overlay_assets_directory.is_symlink() and overlay_assets_directory.is_dir():
+                resolved_overlay = overlay_assets_directory.resolve(strict=True)
+                overlay_root = resolved_overlay.parent.parent.resolve()
+                for candidate in _iter_tree_paths(resolved_overlay):
+                    rel_parts = candidate.relative_to(resolved_overlay).parts
+                    if (
+                        _is_ignored_asset_parts(rel_parts)
+                        or candidate.is_symlink()
+                        or not candidate.is_file()
+                    ):
+                        continue
+                    rel_posix = candidate.relative_to(resolved_overlay).as_posix()
+                    by_rel[rel_posix] = _stat_companion_asset(
+                        candidate,
+                        relative_path=rel_posix,
+                        containment_root=overlay_root,
+                        origin="local",
+                    )
+
+    return tuple(by_rel[key] for key in sorted(by_rel))
+
+
+def _read_indexed_entries(
+    root: Path,
+    *,
+    source: Literal["session", "builtin"],
+) -> list[KnowledgeEntry]:
+    """Read indexed `KnowledgeEntry` records from `<root>/index.md` tolerating read-only views."""
+    index_path = root / INDEX_FILENAME
+    if (
+        not root.is_dir()
+        or root.is_symlink()
+        or not index_path.is_file()
+        or index_path.is_symlink()
+    ):
+        return []
+    try:
+        resolved_root = root.resolve(strict=True)
+        raw_index = _HTML_COMMENT_RE.sub(
+            "", index_path.read_text(encoding="utf-8").lstrip("\ufeff")
+        )
+    except (OSError, UnicodeError):
+        return []
+
+    manifest_name, manifest_origin, manifest_overlays = (
+        read_snapshot_package_provenance(resolved_root)
+        if source == "builtin"
+        else (None, None, frozenset())
+    )
+    pkg_name = (manifest_name or resolved_root.name) if source == "builtin" else ""
+    if source == "session":
+        pkg_origin: _KnowledgePackageOrigin = "session"
+        live_sibling_overlay: Path | None = None
+    elif manifest_origin is not None:
+        pkg_origin = manifest_origin
+        live_sibling_overlay = None
+    else:
+        vis = _infer_knowledge_tree_visibility(resolved_root, source="builtin")
+        pkg_origin = "local" if vis == "private" else "builtin"
+        live_sibling_overlay = (
+            resolve_sibling_local_overlay_dir(resolved_root) if vis == "public" else None
+        )
+
+    current_heading = ""
+    entries: list[KnowledgeEntry] = []
+    seen: set[str] = set()
+    for raw_line in raw_index.splitlines():
+        stripped = raw_line.strip()
+        if not stripped:
+            continue
+        if raw_line.startswith("# ") and not raw_line.startswith("## "):
+            continue
+        if m_cat := _INDEX_CATEGORY_HEADING_RE.match(raw_line):
+            if not raw_line.startswith("### "):
+                current_heading = m_cat.group(1).strip()
+            continue
+        m_bul = _INDEX_BULLET_RE.match(raw_line)
+        if m_bul is None:
+            continue
+        indexed_title, rel_posix, raw_summary = m_bul.groups()
+        if rel_posix in seen:
+            continue
+        category, filename = rel_posix.split("/", 1)
+        slug = filename.removesuffix(".md")
+        target_path = resolved_root / category / filename
+        if target_path.is_symlink() or not target_path.is_file():
+            continue
+        seen.add(rel_posix)
+        card_prefix = f"{category}/{slug}/"
+        card_overlay_rels = frozenset(
+            ov[len(card_prefix) :] for ov in manifest_overlays if ov.startswith(card_prefix)
+        )
+        overlay_assets_dir: Path | None = None
+        if live_sibling_overlay is not None:
+            cand_ov = live_sibling_overlay / category / slug
+            with suppress(OSError):
+                if cand_ov.is_dir() and not cand_ov.is_symlink():
+                    overlay_assets_dir = cand_ov.resolve()
+        entries.append(
+            KnowledgeEntry(
+                category=category,
+                category_title=current_heading or _humanize_category_slug(category),
+                slug=slug,
+                title=" ".join(indexed_title.split()),
+                summary=" ".join(raw_summary.split()),
+                path=target_path,
+                source=source,
+                package_name=pkg_name,
+                package_origin=pkg_origin,
+                companion_assets=_collect_companion_assets(
+                    article_path=target_path,
+                    source=source,
+                    package_origin=pkg_origin,
+                    overlay_assets_directory=overlay_assets_dir,
+                    local_overlay_relpaths=card_overlay_rels,
+                ),
+            )
+        )
+    return entries
+
+
+def _tree_signature(directory: Path, *, prefix: str) -> tuple[tuple[str, int, int], ...]:
+    if not directory.is_dir() or directory.is_symlink():
+        return ()
+    rows: list[tuple[str, int, int]] = []
+    with suppress(OSError):
+        resolved = directory.resolve()
+        for candidate in _iter_tree_paths(resolved):
+            rel_parts = candidate.relative_to(resolved).parts
+            if (
+                _is_ignored_asset_parts(rel_parts)
+                or candidate.is_symlink()
+                or not candidate.is_file()
+            ):
+                continue
+            st = candidate.stat()
+            rows.append(
+                (
+                    f"{prefix}:{candidate.relative_to(resolved).as_posix()}",
+                    st.st_mtime_ns,
+                    st.st_size,
+                )
+            )
+    return tuple(rows)
+
+
+def _iter_tree_paths(root: Path) -> list[Path]:
+    """Return sorted descendant paths under `root` without following directory symlinks."""
+    found: list[Path] = []
+    stack: list[Path] = [root]
+    while stack:
+        current = stack.pop()
+        try:
+            children = sorted(current.iterdir())
+        except OSError:
+            continue
+        for child in children:
+            found.append(child)
+            if not child.is_symlink() and child.is_dir():
+                stack.append(child)
+    found.sort()
+    return found
+
+
+def _humanize_category_slug(category: str) -> str:
+    return category.replace("-", " ").replace("_", " ").strip().capitalize() or "General"
+
+
+def _is_ignored_asset_parts(parts: Sequence[str]) -> bool:
+    return any(
+        part in IGNORED_KNOWLEDGE_ASSET_NAMES or part.endswith((".pyc", ".pyo")) for part in parts
+    )
+
+
+def _compact_char_count(text: str) -> int:
+    return len("".join(text.split()))
+
+
+def _has_unfilled_placeholder(text: str) -> bool:
+    return any(pattern.search(text) is not None for pattern in _PLACEHOLDER_PATTERNS)

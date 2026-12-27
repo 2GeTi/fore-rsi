@@ -53,12 +53,10 @@ if TYPE_CHECKING:
 type InterruptedLeaseDisposition = Literal["requeue", "bounce", "retire"]
 
 __all__ = [
-    "LEASE_CLEANUP_TIMEOUT_SECONDS",
     "InterruptedLeaseDisposition",
     "drain_active_experiment_leases",
     "find_units_requiring_cleanup_command",
     "is_pid_alive",
-    "lease_cleanup_log_path",
     "run_lease_cleanup_command",
     "teardown_experiment_lease",
     "teardown_invalidated_node_lease",
@@ -71,7 +69,7 @@ __all__ = [
 
 # Covers a WAN SSH connection handshake + remote PGID signal or cloud session stop CLI call
 # without allowing a hung network endpoint to stall Watchdog kick_and_respawn or pool repair.
-LEASE_CLEANUP_TIMEOUT_SECONDS = 20.0
+_LEASE_CLEANUP_TIMEOUT_SECONDS = 20.0
 
 CLOUD_POOL_UNIT_RE = re.compile(
     r"(?:^|[^a-z0-9])(?:colab|colab_pool|colab-pool|runpod|vastai|modal|sagemaker|vertex)(?:[^a-z0-9]|$)|云端",
@@ -126,10 +124,13 @@ async def teardown_experiment_lease(
     bounce_reason: str | None = None,
     preserve_shared_siblings: bool = True,
     owner_confirmed_released: bool = False,
+    notify_waiters: bool = True,
+    force_status_on_dirty_cleanup: bool = False,
 ) -> tuple[bool, str]:
     """Reap local process tree, execute registered `cleanup_command`, and reconcile hardware units."""
     workflow = table.workflow
     eid = exploration_id.strip()
+    table.deterministic.mark_aborted(eid)
     lease = table.active_leases.get(eid)
     local_dead = True
     cmd_ok = True
@@ -178,34 +179,39 @@ async def teardown_experiment_lease(
     if eid in table.fifo_queue:
         table.fifo_queue.remove(eid)
 
-    if retire_reason is not None:
-        table.queued_modes.pop(eid, None)
-        table.close_queue_wait(eid)
-        with suppress(FileNotFoundError):
-            cur_item = workflow.exploration_pool.get(eid)
-            retire_updates: dict[str, object] = {
-                "status": "retired",
-                "branch_stop_reason": retire_reason,
-            }
-            if cur_item.experiment_duration_seconds is None:
-                retire_updates["estimated_seconds"] = None
-            workflow.exploration_pool.update(eid, retire_updates)
-        if ev := table.item_events.get(eid):
-            ev.set()
-    elif bounce_reason is not None:
-        table.queued_modes.pop(eid, None)
-        table.close_queue_wait(eid)
-        with suppress(FileNotFoundError):
-            workflow.exploration_pool.update(
-                eid,
-                status="exploring",
-                experiment_summary=bounce_reason,
-                estimated_seconds=None,
-            )
-        if ev := table.item_events.get(eid):
-            ev.set()
+    can_release_units = lease is None or (local_dead and cmd_ok)
+    if can_release_units or force_status_on_dirty_cleanup:
+        if retire_reason is not None:
+            with suppress(FileNotFoundError):
+                cur_item = workflow.exploration_pool.get(eid)
+                if cur_item.status in ("queued_for_experiment", "experimenting"):
+                    table.queued_modes.pop(eid, None)
+                    table.close_queue_wait(eid)
+                    retire_updates: dict[str, object] = {
+                        "status": "retired",
+                        "branch_stop_reason": retire_reason,
+                    }
+                    if cur_item.experiment_duration_seconds is None:
+                        retire_updates["estimated_seconds"] = None
+                    workflow.exploration_pool.update(eid, retire_updates)
+                    if notify_waiters and (ev := table.item_events.get(eid)):
+                        ev.set()
+        elif bounce_reason is not None:
+            with suppress(FileNotFoundError):
+                cur_item = workflow.exploration_pool.get(eid)
+                if cur_item.status in ("queued_for_experiment", "experimenting"):
+                    table.queued_modes.pop(eid, None)
+                    table.close_queue_wait(eid)
+                    workflow.exploration_pool.update(
+                        eid,
+                        status="exploring",
+                        experiment_summary=bounce_reason,
+                        estimated_seconds=None,
+                    )
+                    if notify_waiters and (ev := table.item_events.get(eid)):
+                        ev.set()
 
-    if lease is None or (local_dead and cmd_ok):
+    if can_release_units:
         had_lease = pop_active_lease_and_advance_standby(table, eid) is not None
         if had_lease:
             table.deferred_until_queue_change.clear()
@@ -413,6 +419,7 @@ async def teardown_kicked_explorer_slot_lease(
     explorer_member_name: str,
     kick_reason: str,
     preserve_node: bool = False,
+    notify_waiters: bool = True,
 ) -> None:
     """Tear down any queued or running experiment lease held by an `ExplorerSlot` being kicked."""
     if not active_item_id or active_item_id == BASELINE_ID:
@@ -434,6 +441,8 @@ async def teardown_kicked_explorer_slot_lease(
                         f"Interrupted for clean Turn-1 continuation ({explorer_member_name}): "
                         f"{kick_reason}"
                     ),
+                    notify_waiters=notify_waiters,
+                    force_status_on_dirty_cleanup=True,
                 )
             else:
                 await teardown_experiment_lease(
@@ -441,6 +450,8 @@ async def teardown_kicked_explorer_slot_lease(
                     active_item_id,
                     reason=f"Watchdog kick on {explorer_member_name}: {kick_reason}",
                     retire_reason=f"Watchdog circuit-breaker respawn: {kick_reason}",
+                    notify_waiters=notify_waiters,
+                    force_status_on_dirty_cleanup=True,
                 )
 
 
@@ -470,6 +481,7 @@ async def teardown_invalidated_node_lease(
                     if item.status in ("queued_for_experiment", "experimenting")
                     else None
                 ),
+                force_status_on_dirty_cleanup=True,
             )
 
 
@@ -581,7 +593,7 @@ async def verify_and_release_interrupted_lease(
 # ------------------------------------------------------------------
 
 
-def lease_cleanup_log_path(runtime_directory: Path, exploration_id: str) -> Path:
+def _lease_cleanup_log_path(runtime_directory: Path, exploration_id: str) -> Path:
     """Return `<session>/runtime/hooks/lease_cleanup-<id>.log`."""
     return (
         runtime_directory / HOOKS_DIR_NAME / f"lease_cleanup-{exploration_id.strip()}.log"
@@ -595,15 +607,16 @@ async def run_lease_cleanup_command(
     command: str,
     *,
     reason: str,
-    timeout_seconds: float = LEASE_CLEANUP_TIMEOUT_SECONDS,
+    timeout_seconds: float = _LEASE_CLEANUP_TIMEOUT_SECONDS,
 ) -> tuple[bool, str, Path]:
     """Execute a lease's registered shell `cleanup_command` with hard timeout and atomic log capture."""
     eid = exploration_id.strip()
-    log_path = lease_cleanup_log_path(runtime_directory, eid)
+    log_path = _lease_cleanup_log_path(runtime_directory, eid)
     session_dir_str = str(session_directory.resolve())
     env = {
         **os.environ,
         "PYTHONUTF8": "1",
+        "PYTHONDONTWRITEBYTECODE": os.environ.get("PYTHONDONTWRITEBYTECODE", "1"),
         "FRSI_SESSION_DIR": session_dir_str,
         "FRSI_EXPLORATION_ID": eid,
     }
@@ -637,6 +650,9 @@ async def run_lease_cleanup_command(
                         partial = await proc.stdout.read()
                     output_text = partial.decode("utf-8", errors="replace")
             exit_code = proc.returncode
+        finally:
+            if proc.returncode is None:
+                await terminate_process_tree(proc, timeout=1.0)
     except OSError as error:
         launch_error = str(error)
 

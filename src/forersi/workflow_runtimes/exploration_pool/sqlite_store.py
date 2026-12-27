@@ -15,10 +15,10 @@ import re
 import sqlite3
 from collections.abc import Collection, Sequence
 from contextlib import ExitStack, suppress
-from os import SEEK_END
 from pathlib import Path
 from stat import S_ISREG
-from urllib.parse import quote
+
+from pydantic import ValidationError
 
 from forersi.utils.paths import write_private_text
 from forersi.workflow_runtimes.experiment_report import (
@@ -27,10 +27,16 @@ from forersi.workflow_runtimes.experiment_report import (
     StageEvaluationRecord,
 )
 from forersi.workflow_runtimes.exploration_pool.models import (
+    EXPLORATION_RECORD_FILENAME,
     EXPLORATIONS_DIR_NAME,
+    MAX_STRUCTURED_RECORD_BYTES,
     PROGRESS_FILENAME,
     ExplorationItem,
+    clip_record_lines_bytes,
+    exploration_item_directory,
+    parse_exploration_record,
     progress_markdown,
+    record_markdown,
 )
 from forersi.workflow_runtimes.session_location import rebase_workspace_path_string
 
@@ -42,14 +48,16 @@ __all__ = [
     "UPDATE_EXPLORATION_SQL",
     "allocate_item_workspace",
     "ancestor_ids_for_parents",
-    "append_record_file",
     "database_commit_token",
     "downgrade_measurements_to_failed",
+    "initial_record_markdown",
     "item_from_row",
     "next_evaluation_step",
     "read_items",
     "row_values",
     "sync_progress_file",
+    "sync_rebased_exploration_files",
+    "sync_record_file",
     "sync_report_json_measurements",
     "validate_exploration_schema",
     "validate_parent_links",
@@ -83,6 +91,7 @@ EXPLORATION_TABLE_COLUMNS: tuple[tuple[str, str], ...] = (
     ("prior_stage_evaluations", "TEXT NOT NULL DEFAULT '[]'"),
     ("prior_retry_evaluations", "TEXT NOT NULL DEFAULT '[]'"),
     ("experiment_commands", "TEXT NOT NULL DEFAULT '[]'"),
+    ("expected_duration_seconds", "INTEGER"),
     ("estimated_seconds", "INTEGER"),
     ("experiment_duration_seconds", "INTEGER"),
     ("experiment_unit_seconds", "INTEGER"),
@@ -106,6 +115,9 @@ EXPLORATION_TABLE_COLUMNS: tuple[tuple[str, str], ...] = (
     ("workflow_source", "TEXT"),
     ("mechanism_family", "TEXT NOT NULL DEFAULT ''"),
     ("external_refs", "TEXT NOT NULL DEFAULT '[]'"),
+    ("probe_command", "TEXT NOT NULL DEFAULT ''"),
+    ("probe_summary", "TEXT NOT NULL DEFAULT ''"),
+    ("causal_notes", "TEXT NOT NULL DEFAULT ''"),
     ("reusable_contributions", "TEXT NOT NULL DEFAULT '[]'"),
 )
 
@@ -127,8 +139,12 @@ ADDITIVE_EXPLORATION_COLUMNS: dict[str, str] = {
     "active_work_started_at_seconds": "REAL",
     "mechanism_family": "TEXT NOT NULL DEFAULT ''",
     "external_refs": "TEXT NOT NULL DEFAULT '[]'",
+    "probe_command": "TEXT NOT NULL DEFAULT ''",
+    "probe_summary": "TEXT NOT NULL DEFAULT ''",
+    "causal_notes": "TEXT NOT NULL DEFAULT ''",
     "reusable_contributions": "TEXT NOT NULL DEFAULT '[]'",
     "prior_retry_evaluations": "TEXT NOT NULL DEFAULT '[]'",
+    "expected_duration_seconds": "INTEGER",
 }
 
 RETIRED_EXPLORATION_COLUMNS: frozenset[str] = frozenset(
@@ -178,11 +194,13 @@ _ARCHIVED_ATTEMPT_FILE_RE = re.compile(r"^experiment_report\.attempt-(\d+)(?:-(\
 
 
 def database_commit_token(database_path: Path) -> tuple[object, ...] | None:
-    """Read SQLite's file-change counter and WAL salt/size header without holding open descriptors.
+    """Read SQLite's file-change counter, WAL header, and SHM WAL-index header without open locks.
 
-    Combines `lineage.sqlite3`'s 32-bit change counter (`bytes[24:28]`) with `lineage.sqlite3-wal`'s
-    checkpoint/salt header (`bytes[12:24]`) and byte length so both in-process and external commits
-    invalidate `ExplorationPool`'s RAM cache deterministically across Linux, macOS, and Windows.
+    Combines `lineage.sqlite3`'s `(st_dev, st_ino, st_size, st_mtime_ns)` and 32-bit change counter
+    (`bytes[24:28]`), `lineage.sqlite3-wal`'s checkpoint/salt header (`bytes[12:24]`) and size, and
+    `lineage.sqlite3-shm`'s 96-byte dual `WalIndexHdr` (`iChange` + `mxFrame`) so both in-process,
+    external, and post-checkpoint in-place WAL commits invalidate caches deterministically across
+    Linux, macOS, and Windows.
     """
     try:
         db_stat = database_path.stat()
@@ -207,7 +225,20 @@ def database_commit_token(database_path: Path) -> tuple[object, ...] | None:
                     wal_header = wal_stream.read(24)[12:24]
     except OSError:
         pass
+    shm_path = database_path.with_name(f"{database_path.name}-shm")
+    shm_size = 0
+    shm_header = b""
+    if wal_size > 0:
+        try:
+            shm_stat = shm_path.stat()
+            shm_size = shm_stat.st_size
+            if shm_size >= 96:
+                with shm_path.open("rb") as shm_stream:
+                    shm_header = shm_stream.read(96)
+        except OSError:
+            pass
     return (
+        db_stat.st_dev,
         db_stat.st_ino,
         db_stat.st_size,
         db_stat.st_mtime_ns,
@@ -215,6 +246,8 @@ def database_commit_token(database_path: Path) -> tuple[object, ...] | None:
         wal_size,
         wal_mtime,
         wal_header,
+        shm_size,
+        shm_header,
     )
 
 
@@ -314,6 +347,7 @@ def row_values(item: ExplorationItem) -> dict[str, object]:
         "verified_workspace_fingerprint": item.verified_workspace_fingerprint,
         "experiment_spec": item.experiment_spec,
         "experiment_commands": json.dumps(item.experiment_commands, ensure_ascii=False),
+        "expected_duration_seconds": item.expected_duration_seconds,
         "estimated_seconds": item.estimated_seconds,
         "experiment_duration_seconds": item.experiment_duration_seconds,
         "experiment_unit_seconds": item.experiment_unit_seconds,
@@ -344,6 +378,9 @@ def row_values(item: ExplorationItem) -> dict[str, object]:
         "workflow_source": item.workflow_source,
         "mechanism_family": item.mechanism_family,
         "external_refs": json.dumps(item.external_refs, ensure_ascii=False),
+        "probe_command": item.probe_command,
+        "probe_summary": item.probe_summary,
+        "causal_notes": item.causal_notes,
         "reusable_contributions": json.dumps(item.reusable_contributions, ensure_ascii=False),
     }
 
@@ -364,6 +401,12 @@ def item_from_row(
         fields["mechanism_family"] = ""
     if fields.get("external_refs") is None:
         fields["external_refs"] = []
+    if fields.get("probe_command") is None:
+        fields["probe_command"] = ""
+    if fields.get("probe_summary") is None:
+        fields["probe_summary"] = ""
+    if fields.get("causal_notes") is None:
+        fields["causal_notes"] = ""
     if fields.get("profile_paths") is None:
         fields["profile_paths"] = []
     if fields.get("reusable_contributions") is None:
@@ -388,6 +431,13 @@ def item_from_row(
         )
     if fields.get("execution_mode") not in (None, "hot_reload", "warm_reuse", "cold_start"):
         fields["execution_mode"] = None
+    raw_exp_dur = fields.get("expected_duration_seconds")
+    if raw_exp_dur is not None:
+        try:
+            ival = int(raw_exp_dur)
+            fields["expected_duration_seconds"] = ival if ival > 0 else None
+        except (TypeError, ValueError):
+            fields["expected_duration_seconds"] = None
     for sec_key in ("startup_load_seconds", "active_eval_seconds"):
         raw_sec = fields.get(sec_key)
         if raw_sec is not None:
@@ -414,9 +464,11 @@ def _backfill_legacy_retry_evaluations(
     required_units: int,
 ) -> list[dict[str, object]]:
     """Hydrate `prior_retry_evaluations` from legacy `experiment_report.attempt-*.json` files."""
-    key = quote(exploration_id, safe="").replace(".", "%2E").replace("-", "%2D")
-    label = re.sub(r'[<>:"/\\|?*\x00-\x1f\x7f]|[ .]+$', "-", name)
-    item_dir = session_directory / EXPLORATIONS_DIR_NAME / f"{key}-{label}"
+    item_dir = exploration_item_directory(
+        session_directory / EXPLORATIONS_DIR_NAME,
+        exploration_id,
+        name,
+    )
     if not item_dir.is_dir():
         return []
     try:
@@ -520,19 +572,162 @@ def allocate_item_workspace(workspace_root: Path, directory_name: str, undo: Exi
     return candidate.resolve()
 
 
-def truncate_record(path: Path, size: int) -> None:
-    """Restore `path` to byte length `size` when rolling back an aborted `write_transaction`."""
-    with path.open("r+b") as record:
-        record.truncate(size)
+def _normalize_supplemental_entry(item: ExplorationItem, raw_entry: str | None) -> str:
+    """Strip outer whitespace/bold and drop `raw_entry` when it merely repeats `record_markdown(item)`."""
+    if not raw_entry or not raw_entry.strip():
+        return ""
+    cleaned = raw_entry.replace("**", "").strip()
+    base = record_markdown(item).strip()
+    if cleaned == base:
+        return ""
+    non_heading_lines = [
+        line.strip()
+        for line in cleaned.splitlines()
+        if line.strip() and not line.lstrip().startswith("#")
+    ]
+    if not non_heading_lines:
+        return ""
+    collapsed_body = " ".join(" ".join(non_heading_lines).split())
+    collapsed_desc = " ".join(item.description.replace("**", "").split())
+    return "" if collapsed_body == collapsed_desc else cleaned
 
 
-def append_record_file(path: Path, entry: str, undo: ExitStack) -> None:
-    """Append `entry` to regular file `path` and register a byte-offset truncation callback on `undo`."""
-    require_record_file(path)
-    with path.open("r+b") as record:
-        size = record.seek(0, SEEK_END)
-        undo.callback(truncate_record, path, size)
-        record.write((entry.rstrip("\n") + "\n").encode("utf-8"))
+def _compose_structured_record_text(item: ExplorationItem, supplement: str) -> str:
+    """Combine `record_markdown(item)` and optional `supplement` within `MAX_STRUCTURED_RECORD_BYTES`."""
+    clean_supplement = supplement.replace("**", "").strip()
+    base = record_markdown(item).rstrip("\n")
+    if not clean_supplement:
+        return f"{base}\n"
+    combined = f"{base}\n\n---\n\n{clean_supplement}\n"
+    if len(combined.encode("utf-8")) <= MAX_STRUCTURED_RECORD_BYTES:
+        return combined
+    clipped_supplement = clip_record_lines_bytes(
+        f"{clean_supplement}\n",
+        max_bytes=760,
+    ).rstrip("\n")
+    supp_overhead = len(f"\n\n---\n\n{clipped_supplement}\n".encode())
+    shrunk_base = record_markdown(
+        item,
+        max_bytes=max(1200, MAX_STRUCTURED_RECORD_BYTES - supp_overhead),
+    ).rstrip("\n")
+    return clip_record_lines_bytes(
+        f"{shrunk_base}\n\n---\n\n{clipped_supplement}\n",
+        max_bytes=MAX_STRUCTURED_RECORD_BYTES,
+    )
+
+
+def initial_record_markdown(item: ExplorationItem, *, extra_entry: str = "") -> str:
+    """Render initial `<directory>/record.md` combining deterministic `record_markdown` and notes."""
+    supplement = _normalize_supplemental_entry(item, extra_entry)
+    return _compose_structured_record_text(item, supplement)
+
+
+def sync_record_file(
+    directory: Path,
+    before_item: ExplorationItem,
+    after_item: ExplorationItem,
+    undo: ExitStack,
+    *,
+    extra_entry: str | None = None,
+    only_if_exists: bool = False,
+) -> None:
+    """Refresh `<directory>/record.md` deterministically from `after_item` while preserving notes.
+
+    Preserves any supplemental provenance, invalidation, or child follow-up notes appended below
+    `---` within `MAX_STRUCTURED_RECORD_BYTES`, leaves pre-existing legacy hand-written `record.md`
+    files intact on resumed sessions, and restores prior file contents on SQLite transaction rollback.
+    """
+    record_path = directory / EXPLORATION_RECORD_FILENAME
+    file_existed = record_path.is_file()
+    if only_if_exists and not file_existed:
+        return
+    if file_existed:
+        require_record_file(record_path)
+        before_text = record_path.read_text(encoding="utf-8", errors="replace")
+    else:
+        before_text = ""
+
+    parsed_before = parse_exploration_record(before_text, before_item)
+    new_supplement = _normalize_supplemental_entry(after_item, extra_entry)
+    if parsed_before.is_structured:
+        parts: list[str] = []
+        if parsed_before.supplement:
+            parts.append(parsed_before.supplement)
+        if new_supplement and new_supplement not in parsed_before.supplement:
+            parts.append(new_supplement)
+        after_text = _compose_structured_record_text(after_item, "\n\n".join(parts))
+    else:
+        raw_extra = (extra_entry or "").strip()
+        after_text = (
+            f"{before_text.rstrip()}\n\n{raw_extra}\n"
+            if raw_extra and raw_extra not in before_text
+            else before_text
+        )
+
+    if after_text != before_text:
+        write_private_text(record_path, after_text)
+        if file_existed:
+            undo.callback(write_private_text, record_path, before_text)
+        else:
+            undo.callback(record_path.unlink)
+
+
+def sync_rebased_exploration_files(
+    session_directory: Path,
+    database: sqlite3.Connection,
+    exploration_ids: Sequence[str],
+) -> None:
+    """Refresh on-disk `progress.md` and structured `record.md` files after SQLite path rebasing.
+
+    Called by `session_portability.rebase_lineage_workspaces` after committing relocated
+    `code_workspace_path` or `workflow_source` updates in `lineage.sqlite3`. Re-renders structured
+    `record.md` headers (preserving any `---` supplement notes) and `progress.md` summaries so disk
+    artifacts match SQLite immediately, while leaving legacy hand-written `record.md` prose intact.
+    """
+    unique_ids = tuple(dict.fromkeys(eid for eid in exploration_ids if eid))
+    if not unique_ids:
+        return
+    session_root = session_directory.resolve()
+    explorations_dir = session_root / EXPLORATIONS_DIR_NAME
+    if not explorations_dir.is_dir():
+        return
+    placeholders = ", ".join("?" for _ in unique_ids)
+    previous_factory = database.row_factory
+    database.row_factory = sqlite3.Row
+    try:
+        rows = database.execute(
+            f"SELECT * FROM explorations WHERE exploration_id IN ({placeholders})",
+            unique_ids,
+        ).fetchall()
+    finally:
+        database.row_factory = previous_factory
+
+    for row in rows:
+        with suppress(ValidationError, ValueError, KeyError, TypeError, OSError):
+            rebased_item = item_from_row(row, session_directory=session_root)
+            if rebased_item.exploration_id is None:
+                continue
+            item_dir = exploration_item_directory(
+                explorations_dir,
+                rebased_item.exploration_id,
+                rebased_item.name,
+            )
+            if not item_dir.is_dir():
+                continue
+            progress_path = item_dir / PROGRESS_FILENAME
+            if progress_path.is_file():
+                rendered_progress = progress_markdown(rebased_item)
+                if progress_path.read_text(encoding="utf-8", errors="replace") != rendered_progress:
+                    write_private_text(progress_path, rendered_progress)
+            with ExitStack() as undo:
+                sync_record_file(
+                    item_dir,
+                    rebased_item,
+                    rebased_item,
+                    undo,
+                    only_if_exists=True,
+                )
+                undo.pop_all()
 
 
 def sync_progress_file(

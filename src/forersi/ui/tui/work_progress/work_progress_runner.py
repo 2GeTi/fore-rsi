@@ -41,7 +41,7 @@ async def ensure_work_progress_pane(session_name: str, archive: Path | None) -> 
 
     entry = [str(archive)] if archive is not None else ["-m", __name__]
     cwd = archive.parent if archive is not None else Path.cwd()
-    session_dir = get_workflow_session_directory(session_name)
+    session_dir = get_workflow_session_directory(session_name).resolve()
     workflow = WorkflowRunner.read_workflow_session(session_dir)
     state = str(workflow.get("state")) if workflow is not None else ""
     task_stop = read_task_stop(session_dir)
@@ -53,6 +53,9 @@ async def ensure_work_progress_pane(session_name: str, archive: Path | None) -> 
         "failed",
         "interrupted",
     }
+    pane_env: dict[str, str | None] = {"HERDR_SESSION": session_name}
+    if archive is not None:
+        pane_env["PYTHONPATH"] = str(archive)
     pane = await ensure_terminal_pane(
         session_name,
         key=Config.WORK_PROGRESS_PANE_KEY,
@@ -61,12 +64,13 @@ async def ensure_work_progress_pane(session_name: str, archive: Path | None) -> 
         tokens={
             "forersi_view": "progress",
             "forersi_session_dir": str(session_dir),
+            "forersi_root_session_dir": str(session_dir),
             "forersi_can_resume": "1" if can_resume else "0",
             "forersi_can_pause": "1" if can_pause else "0",
             "forersi_can_finish": "1" if can_finish else "0",
         },
         command=[sys.executable, "-P", *entry, session_name],
-        environment={"PYTHONPATH": str(archive)} if archive is not None else None,
+        environment=pane_env,
     )
     return pane["workspace_id"]
 
@@ -79,13 +83,15 @@ def enclosing_viewer_pane_alive(
     require_tty: bool = False,
 ) -> bool:
     """Return `True` while the owning terminal server, PTY, and single-viewer lock stay valid."""
+    from forersi.ui.tui.tui_runner import active_terminal_session_name
+
     if require_tty and not (os.isatty(0) and os.isatty(1)):
         return False
     if not in_managed_pane:
         return True
     if initial_ppid > 1 and os.getppid() != initial_ppid:
         return False
-    herdr_session = os.environ.get("HERDR_SESSION") or session_name
+    herdr_session = active_terminal_session_name(session_name)
     if os.name != "nt" and not terminal_socket_path(herdr_session).exists():
         return False
     owner = _read_viewer_owner(
@@ -101,7 +107,7 @@ def run_embedded_page() -> None:
     from pydantic import ValidationError
 
     from forersi.__main__ import configure_utf8_stdio
-    from forersi.ui.tui.tui_runner import inside_forersi_pane
+    from forersi.ui.tui.tui_runner import active_terminal_session_name, inside_forersi_pane
     from forersi.ui.tui.work_progress.app import WorkProgressApp
     from forersi.ui.tui.work_progress.work_progress_runtime import resolve_active_progress_runtime
 
@@ -121,7 +127,7 @@ def run_embedded_page() -> None:
     initial_ppid = os.getppid()
     had_tty = os.isatty(0) and os.isatty(1)
     in_managed_pane = inside_forersi_pane()
-    herdr_session = os.environ.get("HERDR_SESSION") or session_name
+    herdr_session = active_terminal_session_name(session_name)
     if in_managed_pane:
         pid_file = _claim_viewer_instance(herdr_session)
         atexit.register(

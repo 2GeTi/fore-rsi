@@ -743,7 +743,7 @@ def build_sections_renderables(
                 )
             else:
                 heading_text = (
-                    f"任务书、引用脚本与知识库 ({doc_count})"
+                    f"任务书、引用脚本与知识 ({doc_count})"
                     if zh
                     else f"Task, Shared & Knowledge Files ({doc_count})"
                 )
@@ -765,7 +765,7 @@ def build_sections_renderables(
             "prompt": "导航索引或未折叠提示词全文",
             "inner_prompt": "耦合内层未折叠提示词全文",
             "task": "任务规格全文",
-            "reference": "引用会话 shared/ 或 knowledge_base/ 文件全文",
+            "reference": "引用会话 shared/ 或 knowledge/ 文件全文",
         }[current.kind]
         stats_sub = f"{kind_badge}  |  {current.line_count} 行  {current.byte_size:,} B"
     else:
@@ -773,7 +773,7 @@ def build_sections_renderables(
             "prompt": "Navigation Index or Unfolded Prompt Cross-Section",
             "inner_prompt": "Coupled Inner Unfolded Prompt Cross-Section",
             "task": "Task Specification",
-            "reference": "Referenced Session shared/ or knowledge_base/ File",
+            "reference": "Referenced Session shared/ or knowledge/ File",
         }[current.kind]
         stats_sub = f"{kind_badge}  |  {current.line_count} lines  {current.byte_size:,} B"
 

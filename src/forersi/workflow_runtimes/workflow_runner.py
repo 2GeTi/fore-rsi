@@ -495,7 +495,7 @@ class WorkflowRunner:
         """Validate `runtime/workflow.json`, harness name, and cross-workflow stores in `session_directory`.
 
         Called by `resolve_reference_sessions` (`--reference`, which reads session stores,
-        `workspaces/`, `shared/`, and `knowledge_base/` read-only without loading `checkpoint.json`)
+        `workspaces/`, `shared/`, and `knowledge/` read-only without loading `checkpoint.json`)
         and by `validate_saved_session_directory` ahead of workflow-specific checkpoint validation.
         """
         # Break import cycle with agent_runtimes and workflow_runtimes.base_workflow.
@@ -552,8 +552,12 @@ class WorkflowRunner:
                             or "managed_inner_sessions" in checkpoint
                         ):
                             return "rsi-default"
-                        if "curator_name" in checkpoint or "sync_target_dir" in checkpoint:
-                            return "sidecar-knowledge"
+                        if "processed_node_ids" in checkpoint and "knowledge_name" in checkpoint:
+                            return "sidecar-knowledge-live"
+                        if "survey_screening_completed" in checkpoint:
+                            return "sidecar-knowledge-survey"
+                        if "target_knowledge_dir" in checkpoint and "knowledge_name" in checkpoint:
+                            return "sidecar-knowledge-distill"
                         if "active_candidate_id" in checkpoint:
                             return "forersi-maintain"
                         if "verification_number" in checkpoint:
@@ -668,6 +672,8 @@ class WorkflowRunner:
         }
         if isinstance(workflow_spec := record.get("workflow_spec"), str) and workflow_spec:
             session["workflow_spec"] = workflow_spec
+        if isinstance(saved_harness := record.get("harness"), str) and saved_harness.strip():
+            session["harness"] = saved_harness.strip()
         if "state" in record:
             recorded_state = WorkflowState(record["state"])
             if is_ssh_mirror:
@@ -696,6 +702,10 @@ class WorkflowRunner:
             session["context_scope_root"] = scope_root
         if isinstance(binds_repo := record.get("binds_launch_repository_cwd"), bool):
             session["binds_launch_repository_cwd"] = binds_repo
+        if isinstance(supports_charts := record.get("supports_progress_charts"), bool):
+            session["supports_progress_charts"] = supports_charts
+        if isinstance(stopping_mode := record.get("stopping_mode"), str) and stopping_mode:
+            session["stopping_mode"] = stopping_mode
         if isinstance(saved_cache := record.get("cache_dir"), str) and saved_cache:
             session["cache_dir"] = saved_cache
         if is_ssh_mirror:
@@ -916,22 +926,22 @@ class WorkflowRunner:
                     conflicts.append("--skill")
         if "--knowledge" in supplied_options:
             from forersi.workflow_runtimes.knowledge import (
-                load_snapshotted_session_knowledge_bases,
-                resolve_knowledge_base_specs,
+                load_snapshotted_session_knowledge,
+                resolve_knowledge_specs,
             )
 
             saved_kb_slugs = tuple(
-                kb.slug for kb in load_snapshotted_session_knowledge_bases(session_root)
+                kb.slug for kb in load_snapshotted_session_knowledge(session_root)
             )
-            if not saved_kb_slugs and isinstance(record.get("knowledge_bases"), list):
+            if not saved_kb_slugs and isinstance(record.get("knowledge"), list):
                 saved_kb_slugs = tuple(
-                    str(entry).strip() for entry in record["knowledge_bases"] if str(entry).strip()
+                    str(entry).strip() for entry in record["knowledge"] if str(entry).strip()
                 )
             try:
                 requested_kb_slugs = tuple(
                     kb.slug
-                    for kb in resolve_knowledge_base_specs(
-                        requested.knowledge_bases,
+                    for kb in resolve_knowledge_specs(
+                        requested.knowledge,
                         working_directory=Path.cwd(),
                     )
                 )
@@ -940,6 +950,48 @@ class WorkflowRunner:
             else:
                 if not set(requested_kb_slugs).issubset(set(saved_kb_slugs)):
                     conflicts.append("--knowledge")
+        if "--account-profile" in supplied_options:
+            from forersi.agent_runtimes.session_profiles import (
+                describe_session_oauth_pool,
+                validate_cli_account_profile_specs,
+            )
+
+            effective_default_harness = requested.harness or str(
+                record.get("harness") or requested.harness_or_default
+            )
+            try:
+                requested_pools = validate_cli_account_profile_specs(
+                    requested.account_profiles,
+                    default_harness=effective_default_harness,
+                )
+            except ValueError:
+                conflicts.append("--account-profile")
+            else:
+                for harness_name, (req_ids, req_assign) in requested_pools.items():
+                    saved_pool = describe_session_oauth_pool(harness_name, session_root)
+                    saved_ids = [p.profile_id for p in saved_pool.enabled_profiles]
+                    ids_conflict = bool(req_ids) and (
+                        (
+                            req_ids == ["all"]
+                            and (
+                                saved_pool.restrict_profiles
+                                or any(k not in req_assign for k in saved_pool.assignments)
+                            )
+                        )
+                        or (
+                            req_ids != ["all"]
+                            and (not saved_pool.restrict_profiles or req_ids != saved_ids)
+                        )
+                    )
+                    assign_conflict = any(
+                        (k in saved_pool.assignments)
+                        if not v
+                        else (saved_pool.assignments.get(k) != v)
+                        for k, v in req_assign.items()
+                    )
+                    if ids_conflict or assign_conflict:
+                        conflicts.append("--account-profile")
+                        break
         return conflicts
 
     @staticmethod
@@ -1119,8 +1171,9 @@ class WorkflowRunner:
             task=resolved_task,
             references=saved_refs,
             skills=overrides.skills if "--skill" in supplied_options else (),
-            knowledge_bases=(
-                overrides.knowledge_bases if "--knowledge" in supplied_options else ()
+            knowledge=(overrides.knowledge if "--knowledge" in supplied_options else ()),
+            account_profiles=(
+                overrides.account_profiles if "--account-profile" in supplied_options else ()
             ),
             harness=str(record.get("harness") or AgentConfig.harness),
             entry_model=(
@@ -1726,13 +1779,13 @@ class WorkflowRunner:
             ]
         if self.workflow.session_skills:
             record["skills"] = [skill.slug for skill in self.workflow.session_skills]
-        if self.workflow.session_knowledge_bases:
-            record["knowledge_bases"] = [kb.slug for kb in self.workflow.session_knowledge_bases]
+        if self.workflow.session_knowledge:
+            record["knowledge"] = [kb.slug for kb in self.workflow.session_knowledge]
         custom_kb_dirs = [
-            str(Path(p).resolve()) for p in getattr(self.workflow, "custom_knowledge_base_dirs", ())
+            str(Path(p).resolve()) for p in getattr(self.workflow, "custom_knowledge_dirs", ())
         ]
         if custom_kb_dirs:
-            record["knowledge_base_dirs"] = custom_kb_dirs
+            record["knowledge_dirs"] = custom_kb_dirs
         if state != WorkflowState.RUNNING:
             if self.workflow.stop_reason:
                 record["stop_reason"] = self.workflow.stop_reason

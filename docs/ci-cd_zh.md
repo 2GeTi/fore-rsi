@@ -48,7 +48,7 @@ pull_request / push (main)
 
 ## Pull Request 自动标签与发版分类
 
-[.github/workflows/labeler.yaml](../.github/workflows/labeler.yaml) 在 `pull_request_target` 事件上运行 `actions/labeler@v5`（开启 `sync-labels: true`），让来自外部 Fork 的 Pull Request 也能在创建或更新时自动同步模块标签。该任务仅申请 `contents: read` 与 `pull-requests: write` 权限，直接通过 GitHub API 读取 `main` 分支上的 [.github/labeler.yml](../.github/labeler.yml) 路径规则，全程不检出不可信的分支代码。
+[.github/workflows/labeler.yaml](../.github/workflows/labeler.yaml) 通过 `actions/labeler@v6`（开启 `sync-labels: true`）按 [.github/labeler.yml](../.github/labeler.yml) 同步模块标签，并根据标题前导方括号标签同步类型标签（`[Feat]` 对应 `enhancement`，`[Fix]` 与 `[Bug]` 对应 `bug`）。仓内分支发起的 Pull Request 在 `pull_request` 事件（`opened`、`synchronize`、`reopened`、`edited`）上即时运行；外部 Fork 发起的 Pull Request 则在 `CI` 完成后通过 `workflow_run` 于 `main` 分支受信任上下文运行。两条路径都只申请 `contents: read` 与 `pull-requests: write` 权限，全程通过 GitHub API 读写元数据，不检出不可信的分支代码。
 
 推送版本标签发版时，[.github/release.yml](../.github/release.yml) 按同一套模块标签自动分栏生成 GitHub Release 说明，并过滤带有 `duplicate` 标签的条目。
 

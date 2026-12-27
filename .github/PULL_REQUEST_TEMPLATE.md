@@ -3,7 +3,8 @@ SPDX-License-Identifier: Apache-2.0
 SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 -->
 
-<!-- Keep TLDR, Purpose and Validation. Remove other sections that do not apply.
+<!-- Keep TLDR, Purpose, Design, and Validation on every pull request.
+Remove optional sections below that do not apply.
 Chinese template: PULL_REQUEST_TEMPLATE_zh.md -->
 
 ## TLDR
@@ -16,12 +17,12 @@ Chinese template: PULL_REQUEST_TEMPLATE_zh.md -->
 
 ## Design
 
-<!-- For design-oriented features: explain the core flow, responsibilities and key trade-offs.
-Link detailed proposals rather than reproducing them. -->
+<!-- Explain the upstream root cause, single state owner and module boundaries, core data or control flow, key trade-offs, and legacy paths deleted in the same change.
+Use 3 to 5 plain sentences for focused fixes; attach concise flow diagrams or proposal links for larger designs. -->
 
 ## Interface
 
-<!-- For design-oriented features: show a typical command, configuration or API call and its result. -->
+<!-- When CLI flags, configuration, or public APIs change: show a typical call and its result. -->
 
 ## Validation
 

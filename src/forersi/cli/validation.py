@@ -23,6 +23,7 @@ RESUME_OVERRIDE_OPTIONS = frozenset(
         "--workflow",
         "--skill",
         "--knowledge",
+        "--account-profile",
         "--cache-dir",
         "--model",
         "--effort",
@@ -38,6 +39,7 @@ CHECK_REJECTED_OPTIONS = frozenset(
     {
         "--session",
         "--ssh",
+        "--account-profile",
         "--max-attempts",
         "--elastic-slots",
         "--no-elastic-slots",
@@ -310,16 +312,19 @@ def validate_config(config: Config, arguments: Sequence[str]) -> None:
             print(f"forersi: {error}", file=sys.stderr)
             raise SystemExit(2) from None
 
-    if config.workflow.knowledge_bases:
+    if config.workflow.knowledge:
         # Lazy import to keep `--help`/`--version` CLI startup lightweight when `--knowledge` is omitted.
-        from forersi.workflow_runtimes.knowledge import resolve_knowledge_base_specs
+        from forersi.workflow_runtimes.knowledge import resolve_knowledge_specs
 
         try:
-            resolved_kbs = resolve_knowledge_base_specs(
-                config.workflow.knowledge_bases,
+            resolved_kbs = resolve_knowledge_specs(
+                config.workflow.knowledge,
                 working_directory=Path.cwd(),
             )
-            config.workflow.knowledge_bases = tuple(str(kb.source_directory) for kb in resolved_kbs)
+            config.workflow.knowledge = tuple(
+                f"{kb.source_directory}/{kb.subtopic}" if kb.subtopic else str(kb.source_directory)
+                for kb in resolved_kbs
+            )
         except (OSError, ValueError) as error:
             print(f"forersi: {error}", file=sys.stderr)
             raise SystemExit(2) from None
@@ -330,6 +335,38 @@ def validate_config(config: Config, arguments: Sequence[str]) -> None:
 
         try:
             canonical_harness_name(config.workflow.harness)
+        except ValueError as error:
+            print(f"forersi: {error}", file=sys.stderr)
+            raise SystemExit(2) from None
+
+    if config.workflow.account_profiles:
+        from forersi.agent_runtimes.session_profiles import (
+            parse_cli_account_profile_specs,
+            validate_cli_account_profile_specs,
+        )
+
+        try:
+            parse_cli_account_profile_specs(
+                config.workflow.account_profiles,
+                default_harness=config.workflow.harness_or_default,
+            )
+            if config.session_action == "run" or config.workflow.harness is not None:
+                validate_cli_account_profile_specs(
+                    config.workflow.account_profiles,
+                    default_harness=config.workflow.harness_or_default,
+                )
+            else:
+                prefixed_specs = tuple(
+                    raw_spec.strip()
+                    for raw_entry in config.workflow.account_profiles
+                    for raw_spec in raw_entry.split(";")
+                    if ":" in raw_spec.strip()
+                )
+                if prefixed_specs:
+                    validate_cli_account_profile_specs(
+                        prefixed_specs,
+                        default_harness=config.workflow.harness_or_default,
+                    )
         except ValueError as error:
             print(f"forersi: {error}", file=sys.stderr)
             raise SystemExit(2) from None

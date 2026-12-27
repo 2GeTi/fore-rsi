@@ -33,9 +33,9 @@ pub(in crate::client::shell) use controls::{
 };
 use controls::{
     effective_viewed_inner_session, parse_inner_catalog, root_session_dir_for, token,
-    InnerCatalogEntry, AGENT_STATE_METADATA_KEY, ENTRY_TOKEN, GROUP_ORDER_TOKEN, GROUP_TOKEN,
-    INNER_CATALOG_TOKEN, INNER_SESSIONS_GROUP_KEY, INNER_SESSION_TOKEN,
-    LEGACY_TRUNCATED_TOKEN_VALUE_LEN, MEMBER_TOKEN, VIEW_TOKEN,
+    InnerCatalogEntry, AGENT_STATE_METADATA_KEY, AGENT_TOOL_CALLS_METADATA_KEY, ENTRY_TOKEN,
+    GROUP_ORDER_TOKEN, GROUP_TOKEN, INNER_CATALOG_TOKEN, INNER_SESSIONS_GROUP_KEY,
+    INNER_SESSION_TOKEN, LEGACY_TRUNCATED_TOKEN_VALUE_LEN, MEMBER_TOKEN, VIEW_TOKEN,
 };
 pub(in crate::client::shell) use graphics::{
     brand_logo_placement, charts_overlay_blocks_surface_patch, charts_overlay_changed_on_disk,
@@ -82,6 +82,7 @@ impl MemberStateColumn {
         let mut compact_width = 0;
         // (cells before the name, name width) for rows that show a state word.
         let mut names = Vec::new();
+        let mut min_names = Vec::new();
         for (row, snapshot) in rows {
             let NavigationRow::Member {
                 member,
@@ -98,22 +99,40 @@ impl MemberStateColumn {
             compact_width = compact_width.max(display_width(compact_agent_state(state, is_zh)));
             // Status icons are one cell wide and followed by one blank cell.
             let name_x = member_indent(*depth, *inner_rail).saturating_add(2);
-            names.push((name_x, display_width(member_label(*member, is_zh))));
+            let label = member_label(*member, is_zh);
+            let label_w = display_width(label);
+            let min_w = u16::try_from(min_member_label_budget(label))
+                .unwrap_or(4)
+                .min(label_w);
+            let steps_extra = member_tool_calls(*member).map_or(0, |steps| {
+                1u16.saturating_add(display_width(&steps.to_string()))
+            });
+            if !*inner_rail {
+                min_names.push((name_x, min_w));
+            }
+            names.push((name_x, label_w.saturating_add(steps_extra)));
         }
-        let names_fit = |column_width: u16| {
+        let fits_all = |items: &[(u16, u16)], column_width: u16| {
             let reserved = column_width.saturating_add(MEMBER_STATE_GAP);
-            names.iter().all(|(name_x, name_width)| {
-                name_x.saturating_add(*name_width).saturating_add(reserved) <= row_width
+            items.iter().all(|(name_x, width)| {
+                name_x.saturating_add(*width).saturating_add(reserved) <= row_width
             })
         };
-        if names_fit(full_width) || full_width == compact_width {
+        if fits_all(&names, full_width)
+            || (full_width == compact_width && fits_all(&min_names, full_width))
+        {
             Self {
                 width: full_width,
                 compact: false,
             }
-        } else {
+        } else if fits_all(&min_names, compact_width) {
             Self {
                 width: compact_width,
+                compact: true,
+            }
+        } else {
+            Self {
+                width: 0,
                 compact: true,
             }
         }
@@ -1241,11 +1260,22 @@ fn render_row(
             let name_x = content.x.saturating_add(status_icon_width + 1);
             // The state word sits in the sidebar-wide column so every row shares one left edge;
             // only the member name yields width (with an ellipsis) when the row is too narrow.
-            let state_text = agent_state.map(|state| context.state_column.state_text(state, is_zh));
+            let state_text = agent_state
+                .filter(|_| context.state_column.width > 0)
+                .map(|state| context.state_column.state_text(state, is_zh));
             let state_x = rect.right().saturating_sub(context.state_column.width);
-            let name_limit = match state_text {
-                Some(_) if state_x > name_x => state_x.saturating_sub(MEMBER_STATE_GAP),
-                _ => rect.right(),
+            let min_name_w = u16::try_from(min_member_label_budget(label))
+                .unwrap_or(4)
+                .min(rect.right().saturating_sub(name_x));
+            let show_state = state_text.is_some()
+                && state_x
+                    >= name_x
+                        .saturating_add(min_name_w)
+                        .saturating_add(MEMBER_STATE_GAP);
+            let name_limit = if show_state {
+                state_x.saturating_sub(MEMBER_STATE_GAP)
+            } else {
+                rect.right()
             };
             let name_width = name_limit.saturating_sub(name_x);
             if context.endpoint_active && pane.focused {
@@ -1264,15 +1294,39 @@ fn render_row(
                 status_icon,
                 icon_style,
             );
+            let step_badge = member_tool_calls(*member).map(|steps| steps.to_string());
+            let step_style = if agent_state == Some("retired") {
+                Style::default()
+                    .fg(palette.overlay0)
+                    .add_modifier(Modifier::DIM)
+            } else {
+                Style::default()
+                    .fg(palette.overlay1)
+                    .add_modifier(Modifier::DIM)
+            };
+            let (trunc_name, shown_badge) =
+                fit_member_label_and_steps(label, step_badge.as_deref(), usize::from(name_width));
+            let drawn_name_w = display_width(&trunc_name).min(name_width);
             put_text(
                 buffer,
                 name_x,
                 content.y,
-                name_width,
-                &crate::ui::truncate_end(label, usize::from(name_width)),
+                drawn_name_w,
+                &trunc_name,
                 name_style,
             );
-            if let Some(state_text) = state_text.filter(|_| state_x > name_x) {
+            if let Some(badge) = shown_badge {
+                let badge_x = name_x.saturating_add(drawn_name_w).saturating_add(1);
+                put_text(
+                    buffer,
+                    badge_x,
+                    content.y,
+                    name_limit.saturating_sub(badge_x),
+                    badge,
+                    step_style,
+                );
+            }
+            if let Some(state_text) = state_text.filter(|_| show_state) {
                 put_text(
                     buffer,
                     state_x,
@@ -1581,17 +1635,81 @@ fn member_agent_state<'a>(
     }
 }
 
+fn member_tool_calls(member: Member<'_>) -> Option<u64> {
+    member
+        .token(AGENT_TOOL_CALLS_METADATA_KEY)?
+        .trim()
+        .parse::<u64>()
+        .ok()
+        .filter(|&steps| steps > 0)
+}
+
+fn min_member_label_budget(label: &str) -> usize {
+    let (head, _, _) = parse_workflow_member_name(label);
+    if head.len() < label.len() {
+        let tail = &label[head.len()..];
+        let first_head_w = head
+            .chars()
+            .next()
+            .and_then(unicode_width::UnicodeWidthChar::width)
+            .unwrap_or(1)
+            .max(1);
+        return usize::from(display_width(tail))
+            .saturating_add(first_head_w)
+            .saturating_add(1);
+    }
+    4
+}
+
+fn fit_member_label_and_steps<'a>(
+    label: &str,
+    step_badge: Option<&'a str>,
+    avail: usize,
+) -> (String, Option<&'a str>) {
+    if let Some(badge) = step_badge {
+        let badge_and_space = usize::from(display_width(badge)).saturating_add(1);
+        if avail >= badge_and_space.saturating_add(min_member_label_budget(label)) {
+            return (
+                truncate_member_label_preserving_seat(label, avail - badge_and_space),
+                Some(badge),
+            );
+        }
+    }
+    (truncate_member_label_preserving_seat(label, avail), None)
+}
+
+/// Shorten a numbered seat label (`experimenter-1-10` -> `ex…-1-10`) without clipping its seat suffix.
+fn truncate_member_label_preserving_seat(label: &str, max_width: usize) -> String {
+    if usize::from(display_width(label)) <= max_width {
+        return label.to_owned();
+    }
+    let (head, _, _) = parse_workflow_member_name(label);
+    if head.len() < label.len() {
+        let tail = &label[head.len()..];
+        let tail_w = usize::from(display_width(tail));
+        if max_width >= tail_w.saturating_add(2) {
+            let head_with_ellipsis = crate::ui::truncate_end(head, max_width - tail_w);
+            if !head_with_ellipsis.is_empty() && head_with_ellipsis != "…" {
+                return format!("{head_with_ellipsis}{tail}");
+            }
+        }
+    }
+    crate::ui::truncate_end(label, max_width)
+}
+
 fn parse_workflow_member_name(name: &str) -> (&str, u64, u64) {
     if let Some((rest, last_tail)) = name.rsplit_once('-') {
-        if let Ok(last_num) = last_tail.parse::<u64>() {
-            if let Some((head, mid_tail)) = rest.rsplit_once('-') {
-                if !head.is_empty() {
-                    if let Ok(seat_num) = mid_tail.parse::<u64>() {
-                        return (head, seat_num, last_num);
+        if !rest.is_empty() {
+            if let Ok(last_num) = last_tail.parse::<u64>() {
+                if let Some((head, mid_tail)) = rest.rsplit_once('-') {
+                    if !head.is_empty() {
+                        if let Ok(seat_num) = mid_tail.parse::<u64>() {
+                            return (head, seat_num, last_num);
+                        }
                     }
                 }
+                return (rest, last_num, 1);
             }
-            return (rest, last_num, 1);
         }
     }
     (name, 0, 1)
@@ -1605,7 +1723,7 @@ fn workflow_member_sort_key(member_name: Option<&str>) -> (u8, u64, u64, &str) {
     let role_rank = match prefix {
         "coordinator" => 0,
         "supervisor" | "maintainer" | "watchdog" | "auditor" => 1,
-        "explorer" | "curator" => 2,
+        "explorer" | "knowledge" => 2,
         "checker" => 3,
         "experimenter" => 4,
         _ => 5,
@@ -1627,7 +1745,7 @@ fn localized_group_label(label: &str, is_zh: bool) -> Cow<'_, str> {
         "supervisors" => Cow::Borrowed("监督池"),
         "maintainers" => Cow::Borrowed("维护池"),
         "explorers" => Cow::Borrowed("探索池"),
-        "curators" => Cow::Borrowed("编纂池"),
+        "knowledge" => Cow::Borrowed("知识池"),
         "verifiers" => Cow::Borrowed("核验池"),
         "designers" => Cow::Borrowed("设计池"),
         "checkers" => Cow::Borrowed("审查池"),
@@ -2017,13 +2135,31 @@ pub(in crate::client::shell) fn collect_fore_rsi_mobile_rows(
                     .saturating_add(display_width(icon))
                     .saturating_add(1);
                 let state_w = display_width(state_word);
-                let max_name_w = content_width
+                let avail_before_state = content_width
                     .saturating_sub(lead_w)
                     .saturating_sub(state_w.saturating_add(u16::from(state_w > 0) * 2))
                     .max(6);
-                let trunc_name = crate::ui::truncate_end(label, usize::from(max_name_w));
+                let step_badge = member_tool_calls(member).map(|steps| steps.to_string());
+                let step_style = Style::default()
+                    .fg(if agent_state == Some("retired") {
+                        palette.overlay0
+                    } else {
+                        palette.overlay1
+                    })
+                    .bg(bg)
+                    .add_modifier(Modifier::DIM);
+                let (trunc_name, shown_badge) = fit_member_label_and_steps(
+                    label,
+                    step_badge.as_deref(),
+                    usize::from(avail_before_state),
+                );
+                let badge_cells = shown_badge.map_or(0, |b| display_width(b).saturating_add(1));
                 let pad_cells = content_width
-                    .saturating_sub(lead_w.saturating_add(display_width(&trunc_name)))
+                    .saturating_sub(
+                        lead_w
+                            .saturating_add(display_width(&trunc_name))
+                            .saturating_add(badge_cells),
+                    )
                     .saturating_sub(state_w)
                     .max(1);
                 let mut spans = vec![
@@ -2032,6 +2168,9 @@ pub(in crate::client::shell) fn collect_fore_rsi_mobile_rows(
                     Span::styled(" ", Style::default().bg(bg)),
                     Span::styled(trunc_name, name_style),
                 ];
+                if let Some(badge) = shown_badge {
+                    spans.push(Span::styled(format!(" {badge}"), step_style));
+                }
                 if !state_word.is_empty() {
                     spans.push(Span::styled(
                         " ".repeat(usize::from(pad_cells)),

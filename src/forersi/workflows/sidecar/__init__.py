@@ -1,25 +1,37 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""General-purpose reusable sidecar workflows (`sidecar-watchdog`, `sidecar-checker`, `sidecar-knowledge`)."""
+"""General-purpose reusable sidecar workflows (`sidecar-watchdog`, `sidecar-checker`, `sidecar-knowledge-{live,distill,survey}`)."""
 
 from pkgutil import resolve_name
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from forersi.workflows.sidecar.checker.workflow import SidecarCheckerWorkflow
-    from forersi.workflows.sidecar.knowledge.workflow import SidecarKnowledgeWorkflow
+    from forersi.workflows.sidecar.knowledge.distill.workflow import SidecarKnowledgeDistillWorkflow
+    from forersi.workflows.sidecar.knowledge.live.workflow import SidecarKnowledgeLiveWorkflow
+    from forersi.workflows.sidecar.knowledge.survey.workflow import SidecarKnowledgeSurveyWorkflow
     from forersi.workflows.sidecar.watchdog.workflow import SidecarWatchdogWorkflow
 
 LAZY_EXPORTS = {
     "SidecarCheckerWorkflow": "forersi.workflows.sidecar.checker.workflow:SidecarCheckerWorkflow",
-    "SidecarKnowledgeWorkflow": "forersi.workflows.sidecar.knowledge.workflow:SidecarKnowledgeWorkflow",
+    "SidecarKnowledgeDistillWorkflow": (
+        "forersi.workflows.sidecar.knowledge.distill.workflow:SidecarKnowledgeDistillWorkflow"
+    ),
+    "SidecarKnowledgeLiveWorkflow": (
+        "forersi.workflows.sidecar.knowledge.live.workflow:SidecarKnowledgeLiveWorkflow"
+    ),
+    "SidecarKnowledgeSurveyWorkflow": (
+        "forersi.workflows.sidecar.knowledge.survey.workflow:SidecarKnowledgeSurveyWorkflow"
+    ),
     "SidecarWatchdogWorkflow": "forersi.workflows.sidecar.watchdog.workflow:SidecarWatchdogWorkflow",
 }
 
 __all__ = [
     "SidecarCheckerWorkflow",
-    "SidecarKnowledgeWorkflow",
+    "SidecarKnowledgeDistillWorkflow",
+    "SidecarKnowledgeLiveWorkflow",
+    "SidecarKnowledgeSurveyWorkflow",
     "SidecarWatchdogWorkflow",
 ]
 

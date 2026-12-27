@@ -9,7 +9,8 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from .attach import ATTACHED_SIDECAR_NAME, AttachedCheckerSidecar
     from .checker import (
-        KnowledgeNoteProposal,
+        KnowledgeCheckVerdict,
+        KnowledgeReviewSpec,
         PublicationCandidateSpec,
         PublicationCheck,
         PublicationVerdict,
@@ -27,7 +28,8 @@ __all__ = [
     "PACKAGE_DIR",
     "PROMPTS_DIR",
     "AttachedCheckerSidecar",
-    "KnowledgeNoteProposal",
+    "KnowledgeCheckVerdict",
+    "KnowledgeReviewSpec",
     "PublicationCandidateSpec",
     "PublicationCheck",
     "PublicationVerdict",
@@ -49,7 +51,8 @@ def __getattr__(name: str) -> object:
 
         return getattr(attach, name)
     if name in (
-        "KnowledgeNoteProposal",
+        "KnowledgeCheckVerdict",
+        "KnowledgeReviewSpec",
         "PublicationCandidateSpec",
         "PublicationCheck",
         "PublicationVerdict",

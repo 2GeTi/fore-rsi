@@ -34,7 +34,14 @@ HARNESS_STORAGE_DIRS: dict[CanonicalHarness, str] = {
 LAZY_RUNTIME_EXPORTS: dict[str, str] = {
     "AgentRuntime": "forersi.agent_runtimes.base_runtime:AgentRuntime",
     "AgentTool": "forersi.agent_runtimes.tool_mcp:AgentTool",
+    "CacheGapSample": "forersi.agent_runtimes.cache_lifecycle:CacheGapSample",
+    "EndpointCacheSamplePool": "forersi.agent_runtimes.cache_lifecycle:EndpointCacheSamplePool",
     "ToolMcpHost": "forersi.agent_runtimes.tool_mcp:ToolMcpHost",
+    "VendorCacheProfile": "forersi.agent_runtimes.cache_lifecycle:VendorCacheProfile",
+    "WindowLifecycleDecision": "forersi.agent_runtimes.cache_lifecycle:WindowLifecycleDecision",
+    "calibrate_effective_cache_horizon": "forersi.agent_runtimes.cache_lifecycle:calibrate_effective_cache_horizon",
+    "evaluate_window_lifecycle": "forersi.agent_runtimes.cache_lifecycle:evaluate_window_lifecycle",
+    "resolve_vendor_cache_profile": "forersi.agent_runtimes.cache_lifecycle:resolve_vendor_cache_profile",
 }
 
 __all__ = [
@@ -42,11 +49,18 @@ __all__ = [
     "HARNESS_STORAGE_DIRS",
     "AgentRuntime",
     "AgentTool",
+    "CacheGapSample",
+    "EndpointCacheSamplePool",
     "ToolMcpHost",
+    "VendorCacheProfile",
+    "WindowLifecycleDecision",
+    "calibrate_effective_cache_horizon",
     "canonical_harness_name",
     "create_agent_runtime",
+    "evaluate_window_lifecycle",
     "find_saved_member_harnesses",
     "get_agent_runtime_class",
+    "resolve_vendor_cache_profile",
 ]
 
 

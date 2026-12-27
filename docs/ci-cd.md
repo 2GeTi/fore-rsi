@@ -48,7 +48,7 @@ Pushing a new commit to the same branch cancels older in-flight runs (`cancel-in
 
 ## Pull request labeling and release categories
 
-[.github/workflows/labeler.yaml](../.github/workflows/labeler.yaml) runs `actions/labeler@v5` with `sync-labels: true` on `pull_request_target` events so fork pull requests receive module labels automatically. The job grants only `contents: read` and `pull-requests: write`, reading path rules from [.github/labeler.yml](../.github/labeler.yml) on `main` over the GitHub API without checking out untrusted pull request code.
+[.github/workflows/labeler.yaml](../.github/workflows/labeler.yaml) syncs module labels from [.github/labeler.yml](../.github/labeler.yml) via `actions/labeler@v6` (`sync-labels: true`) and syncs type labels from leading title tags (`[Feat]` maps to `enhancement`; `[Fix]` and `[Bug]` map to `bug`). In-repo branch pull requests run immediately on `pull_request` events (`opened`, `synchronize`, `reopened`, and `edited`), while external fork pull requests run in `main`'s trusted context via `workflow_run` once `CI` finishes. Both paths grant only `contents: read` and `pull-requests: write` and talk purely to the GitHub API without checking out untrusted pull request code.
 
 When a tagged release runs, [.github/release.yml](../.github/release.yml) groups merged pull requests into sections matching those module labels and omits `duplicate` entries from the generated GitHub Release notes.
 

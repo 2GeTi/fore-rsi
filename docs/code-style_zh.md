@@ -17,7 +17,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 - 顶层入口收敛：`src/forersi/` 根目录只保留程序入口、共享配置、日志初始化、按需延迟加载的公开 SDK（`__init__.py`）与 PEP 561 类型标记（`py.typed`），子系统实现全部放入对应子包（目录表见[贡献指南](../CONTRIBUTING_zh.md)）。
 - 跨工作流中立边界：`workflow_runtimes/` 保持跨工作流中立，绝不混入特定工作流或特定仓库的业务策略；`agent_runtimes/` 保持为四大原生 CLI 的薄适配层；`ui/tui/` 与 `ui/web/` 视图只读读取会话存储，绝不反向改写运行时文件；不在 `terminal/vendor/` 上游源码内编写 ForeRSI 业务逻辑。
-- 内置工作流内聚：`src/forersi/workflows/` 下的每个内置工作流包各自声明 `workflow_name` 并维护同级 `README.md`；包内集中管理入口源码、声明式状态机与驱动模块、工具定义与 `prompts/`，并通过 `BaseWorkflow.knowledge_bases` 按包名挂载顶层 `knowledge/` 下的只读知识包。
+- 内置工作流内聚：`src/forersi/workflows/` 下的每个内置工作流包各自声明 `workflow_name` 并维护同级 `README.md`；包内集中管理入口源码、声明式状态机与驱动模块、工具定义与 `prompts/`，并通过 `BaseWorkflow.knowledge` 按包名或子专题切片挂载顶层 `knowledge/` 下的只读知识包。
 - 回环 MCP 职责：本地回环 MCP 工具只用于事务性工作流状态流转、跨工作组唤醒和共享存储写入；角色原生 CLI 自带的命令执行与文件读写不再重复包装。
 
 重构或删除代码前先查 `git log -S/-L`、相关 GitHub Issue / PR 与内置 `knowledge/` 记录，用心守护项目已经打磨成熟的架构优势与真实物理保护（跨平台进程树清理、四后端原生协议与压缩计费、配额切槽、CoW 隔离以及 `< 1 ms` 切流故障回滚）。代码质量与面向读者的中英文文档质量在同一改动中同步打磨，从新用户视角通读更新后的页面，保证十秒能读懂、命令可直接跑通、概念零滞后。替换旧路径时配合全仓 `rg` 与 `ty check` 一次性做净减法，删净旧函数与兼容垫片，同时清理失效 `__all__` 导出和空的字节码缓存残留目录。
@@ -91,7 +91,7 @@ async def run_new_workflow(config: Config, terminal: TuiRunner, arguments: Seque
 
 在关键阶段切换、锁范围变化和异常恢复分支前加简短英文 `# Stage:` 注释，点明单看语法看不出来的先后依赖与历史物理约束；不逐行复述语法，不写与已删旧代码的对比或评审对话记录。
 
-## 工作流 `.j2` 提示词与内置知识库
+## 工作流 `.j2` 提示词与内置知识
 
 工作流 `.j2` 模板和随包分发的 `knowledge/` 都是可执行的工作流源码：
 

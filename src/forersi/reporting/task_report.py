@@ -42,16 +42,13 @@ from forersi.workflow_runtimes.exploration_pool import (
     format_seconds,
     summarize_execution_efficiency,
 )
-from forersi.workflow_runtimes.knowledge_base import (
-    KNOWLEDGE_KIND,
-    META_KNOWLEDGE_KIND,
-    KnowledgeBase,
-    KnowledgeEntry,
-)
+from forersi.workflow_runtimes.knowledge_store import KnowledgeEntry, KnowledgeStore
 from forersi.workflow_runtimes.oversight_spend import resolve_effective_session_budget_and_usage
 from forersi.workflow_runtimes.quota_recovery import (
     AUTH_STOP_KEYWORDS,
     ROLLING_QUOTA_KEYWORDS,
+    is_controlled_operator_stop_reason,
+    is_parent_controlled_sidecar_stop_reason,
     parse_quota_stop_actor_and_model,
 )
 from forersi.workflow_runtimes.task import TaskBudgets
@@ -119,7 +116,7 @@ def write_task_report(
     *,
     outcome: str | None = None,
     usage: SessionUsageSummary | None = None,
-    knowledge_base: KnowledgeBase | None = None,
+    knowledge_store: KnowledgeStore | None = None,
     write_brief: bool = True,
 ) -> Path:
     """Render `report.md` and PNG/SVG progress charts from one `pool` and usage snapshot.
@@ -164,7 +161,7 @@ def write_task_report(
         if baseline_index is not None and 0 <= baseline_index < len(items)
         else ""
     )
-    resolved_kb = knowledge_base if knowledge_base is not None else KnowledgeBase(directory)
+    resolved_kb = knowledge_store if knowledge_store is not None else KnowledgeStore(directory)
     if write_brief:
         write_frontier_brief(
             pool,
@@ -172,7 +169,7 @@ def write_task_report(
             outcome=outcome,
             items=items,
             usage=usage,
-            knowledge_base=resolved_kb,
+            knowledge_store=resolved_kb,
         )
 
     needs_assets = bool(groups)
@@ -228,12 +225,7 @@ def write_task_report(
             budgets=eff_budget.budgets,
             combined_usage=eff_budget.combined_usage if eff_budget.is_coupled else None,
         )
-        knowledge_entries = format_knowledge_report_entries(
-            directory, resolved_kb.list_all(KNOWLEDGE_KIND)
-        )
-        meta_knowledge_entries = format_knowledge_report_entries(
-            directory, resolved_kb.list_all(META_KNOWLEDGE_KIND)
-        )
+        knowledge_entries = format_knowledge_report_entries(directory, list(resolved_kb.list_all()))
         watchdog_paths = WatchdogReports(directory).list()
         latest_watchdog = (
             {
@@ -265,7 +257,6 @@ def write_task_report(
                 "explorations": displayed_explorations,
                 "total_explorations_count": len(explorations),
                 "knowledge_entries": knowledge_entries,
-                "meta_knowledge_entries": meta_knowledge_entries,
                 "comparisons": comparisons,
                 "condition_tables": condition_tables,
                 "markdown_cell": escape_markdown_cell,
@@ -336,6 +327,12 @@ def format_report_outcome(outcome: str | None, *, is_zh: bool) -> str | None:
     if not cleaned or not is_zh or contains_cjk(cleaned):
         return outcome.strip()
     lower = cleaned.lower()
+    if is_parent_controlled_sidecar_stop_reason(cleaned):
+        return "伴随子工作流已随父会话受控停用，检查点已保存。"
+    if lower.startswith(("stopped by user", "stopped from ui")):
+        return "已手动停止会话。"
+    if is_controlled_operator_stop_reason(cleaned):
+        return "已按用户请求暂停，检查点已保存。"
     if "per-harness budget reached" in lower or any(
         keyword in lower for keyword in ROLLING_QUOTA_KEYWORDS
     ):
@@ -353,10 +350,6 @@ def format_report_outcome(outcome: str | None, *, is_zh: bool) -> str | None:
         return "已达到设定的运行时长上限，会话已保存并暂停。"
     if "cost budget" in lower or "token budget" in lower or "budget reached" in lower:
         return "已达到设定的费用或 Token 预算上限，会话已保存并暂停。"
-    if lower.startswith(("paused by user", "paused from ui")):
-        return "已按用户请求暂停，检查点已保存。"
-    if lower.startswith(("stopped by user", "stopped from ui")):
-        return "已手动停止会话。"
     return f"运行暂停：{cleaned}"
 
 
@@ -1049,7 +1042,7 @@ def format_knowledge_report_entries(
     session_directory: Path,
     entries: list[KnowledgeEntry],
 ) -> list[dict[str, str]]:
-    """Build relative Markdown link descriptors for session and mounted `knowledge_base` entries."""
+    """Build relative Markdown link descriptors for session `knowledge/` and mounted entries."""
     resolved_session = session_directory.resolve()
     rows: list[dict[str, str]] = []
     for entry in entries:

@@ -282,10 +282,6 @@ def rebase_session_internal_path(
             f"/{WorkflowConfig.RUNTIME_DIR_NAME}/knowledge/",
             Path(WorkflowConfig.RUNTIME_DIR_NAME) / "knowledge",
         ),
-        (
-            f"/{WorkflowConfig.RUNTIME_DIR_NAME}/knowledge_bases/",
-            Path(WorkflowConfig.RUNTIME_DIR_NAME) / "knowledge_bases",
-        ),
     ]
     if include_watchdog_reports:
         markers.append(("/watchdog/", Path("watchdog")))
@@ -300,7 +296,6 @@ def rebase_session_internal_path(
         STARTER_CWD_DIR_NAME,
         "skills",
         "knowledge",
-        "knowledge_bases",
     ):
         exact_marker = f"/{WorkflowConfig.RUNTIME_DIR_NAME}/{portable_dir}"
         if normalized.endswith(exact_marker):

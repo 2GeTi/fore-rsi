@@ -6,7 +6,7 @@
 Resolves child subworkflows (`<session>/subworkflows/<name>/` and `runtime/subworkflows.json`) and
 Workflow-layer managed inner sessions (`checkpoint.json`, sibling `workflow.json`, and
 `workflow_archive/`) onto their owning exploration `#ID`s (`NodeInnerSession`) and session-wide
-`Overview` / sidebar summaries (`InnerSessionSummary`) while caching SQLite and `knowledge_base/`
+`Overview` / sidebar summaries (`InnerSessionSummary`) while caching SQLite and `knowledge/`
 counts by `mtime_ns`. Terminal pane mounting lives orthogonally in `inner_session_panes.py`.
 """
 
@@ -23,10 +23,9 @@ from typing import Any
 from forersi.config import WorkflowConfig
 from forersi.sessions.manager import resolve_session_storage
 from forersi.workflow_runtimes.exploration_pool import ExplorationItem, ExplorationPool
-from forersi.workflow_runtimes.knowledge_base import (
-    KNOWLEDGE_KIND,
-    META_KNOWLEDGE_KIND,
-    KnowledgeBase,
+from forersi.workflow_runtimes.knowledge_store import (
+    KnowledgeStore,
+    resolve_session_knowledge_directory,
 )
 from forersi.workflow_runtimes.session_location import (
     match_session_workspace_node_id,
@@ -790,12 +789,12 @@ def inspect_child_stats(
         if main_db_sig is not None
         else None
     )
-    kb_root = session_directory / "knowledge_base"
-    kb_store: KnowledgeBase | None = None
+    kb_root = resolve_session_knowledge_directory(session_directory)
+    kb_store: KnowledgeStore | None = None
     kb_sig: tuple[tuple[str, int, int], ...] | None = None
     if kb_root.is_dir():
         with suppress(OSError, ValueError, TypeError, KeyError):
-            kb_store = KnowledgeBase(session_directory)
+            kb_store = KnowledgeStore(session_directory, directory=kb_root)
             kb_sig = kb_store.session_signature()
 
     cached = stats_cache.get(session_directory) if stats_cache is not None else None
@@ -822,9 +821,7 @@ def inspect_child_stats(
     knowledge_count = 0
     if kb_store is not None:
         with suppress(OSError, ValueError, TypeError, KeyError):
-            knowledge_count = len(kb_store.list_session(KNOWLEDGE_KIND)) + len(
-                kb_store.list_session(META_KNOWLEDGE_KIND)
-            )
+            knowledge_count = len(kb_store.list_session())
 
     if latest_mature_summary:
         outcome = latest_mature_summary
@@ -834,7 +831,7 @@ def inspect_child_stats(
             bits.append(f"{mature_nodes} mature")
         if knowledge_count > 0:
             bits.append(f"{knowledge_count} knowledge entries")
-        outcome = " · ".join(bits)
+        outcome = ", ".join(bits)
 
     entry = CachedChildStats(
         db_sig=db_sig,

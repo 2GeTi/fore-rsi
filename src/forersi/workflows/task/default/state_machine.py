@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any
 
+from forersi.workflow_runtimes.experiment_report import ExecutionMode
 from forersi.workflow_runtimes.state_graph import StateGraph, StepSpec
 
 from .checkpoint import EvaluationMode, NextAction, TargetProfileStudyMode
@@ -111,7 +112,7 @@ EXPLORER_STATE_GRAPH: StateGraph[ExplorerStep] = StateGraph(
         ),
         StepSpec(
             state=ExplorerStep.SELECT_DIRECTION,
-            purpose="Autonomously route into primary study or register one causally attributable hypothesis, paradigm pivot, stepping stone, or synthesis node #k.",
+            purpose="Verify feasibility via a <15s read-only premise/call-chain probe when applicable, then route to study or register one cohesive falsifiable hypothesis, stepping stone, or synthesis node #k.",
             template="explorer/select_direction.j2",
             exit_tools=frozenset(
                 {
@@ -130,7 +131,7 @@ EXPLORER_STATE_GRAPH: StateGraph[ExplorerStep] = StateGraph(
         ),
         StepSpec(
             state=ExplorerStep.IMPLEMENT_AND_PROBE,
-            purpose="Implement the candidate hypothesis cleanly on the chosen workspace base and verify via a <5-15s local capability probe before queueing.",
+            purpose="Implement the node's single cohesive mechanism cleanly and verify both target gain and non-target regression boundaries via a <15s local probe before queueing.",
             template="explorer/exploration.j2",
             exit_tools=frozenset({"submit_exploration_update"}),
             allowed_next=frozenset(
@@ -157,7 +158,7 @@ EXPLORER_STATE_GRAPH: StateGraph[ExplorerStep] = StateGraph(
         ),
         StepSpec(
             state=ExplorerStep.CONCLUDE_EXPLORATION,
-            purpose="Reconcile pre-run predictions against raw artifacts and choose upgrade, promotion, or retirement.",
+            purpose="Reconcile raw artifacts against pre-run targets and advance, promote (including zero-extra-burn adopted_conditions=[] stepping stones and bugfixes), or retire.",
             template="explorer/conclude_exploration.j2",
             exit_tools=frozenset({"submit_next_action"}),
             allowed_next=frozenset(
@@ -172,7 +173,7 @@ EXPLORER_STATE_GRAPH: StateGraph[ExplorerStep] = StateGraph(
         ),
         StepSpec(
             state=ExplorerStep.BLIND_CHECK,
-            purpose="Fresh cross-family blind Checker verification of code, parity, stop condition, and optional KnowledgeNote.",
+            purpose="Fresh cross-family blind Checker verification of code, parity, and stop condition.",
             template=None,
             exit_tools=frozenset(),
             allowed_next=frozenset(
@@ -264,8 +265,6 @@ class PendingConclusionSubmission:
     analysis_summary: str
     adopted_conditions: tuple[str, ...]
     publish: bool
-    knowledge_note: Any = None
-    working_mode_reflection: str = ""
     reusable_contributions: tuple[str, ...] | None = None
 
 
@@ -284,16 +283,19 @@ class ExplorerSlot:
     feedback: str | None = None
     prose_fix_used: bool = False
     no_viable_direction_parked: bool = False
+    prenode_settled_at_elapsed: float = 0.0
     kick_reset_target: ExplorerStep | None = None
     kick_preserve_node: bool = False
-    preserve_existing_drafts_once: bool = False
-    pending_failover_briefing_member: str | None = None
     preferred_settings: Any = None
-    preferred_profile: (
-        tuple[str, tuple[str, ...]] | tuple[str, tuple[str, ...], tuple[str, ...]] | None
-    ) = None
+    preferred_profile: tuple[str, tuple[str, ...], tuple[str, ...]] | None = None
     pending_conclusion: PendingConclusionSubmission | None = None
-    latest_working_mode_reflection: str = ""
+
+    def mark_prenode_settled(self, elapsed_seconds: float) -> None:
+        """Advance the deterministic watermark marking completion of a pre-node cycle."""
+        self.prenode_settled_at_elapsed = max(
+            float(self.prenode_settled_at_elapsed),
+            round(float(elapsed_seconds), 3),
+        )
 
     def is_waiting_externally_at(self, step: ExplorerStep | None = None) -> bool:
         """Return `True` when bound to an in-flight candidate at an external wait `step`."""
@@ -324,6 +326,9 @@ class ActiveExperimentLease:
     owner: str
     units: tuple[str, ...]
     evaluation_mode: EvaluationMode = "full"
+    execution_mode: ExecutionMode | None = None
+    topology_key: str = "default"
+    is_inline_fast_screen: bool = False
     pid: int | None = None
     note: str = ""
     cleanup_command: str = ""
@@ -336,6 +341,7 @@ class ActiveExperimentLease:
     started_at_elapsed: float | None = None
     experiment_commands: tuple[str, ...] = ()
     estimated_seconds: int | None = None
+    live_target_seconds: int | None = None
     shared_pipeline: bool = False
     co_lease_standby: bool = False
     promoted_standby_seconds: float = 0.0

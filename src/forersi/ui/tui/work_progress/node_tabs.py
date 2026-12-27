@@ -17,6 +17,7 @@ from rich.style import Style
 from rich.table import Table
 from rich.text import Text
 
+from forersi.agent_runtimes.saved_transcript import normalize_model_and_effort
 from forersi.agent_runtimes.usage import format_token_count, format_usd
 from forersi.agent_runtimes.usage_store import split_member_reference
 from forersi.reporting import (
@@ -29,9 +30,14 @@ from forersi.reporting import (
     resolve_parent_metric_anchors,
 )
 from forersi.reporting.chart_layout import localize_metric_identifier
+from forersi.workflow_runtimes.deterministic_evaluator import AUTO_EVAL_AGENT_NAME
 from forersi.workflow_runtimes.experiment_report import ExperimentMetricResult
-from forersi.workflow_runtimes.exploration_pool import format_minute_duration
+from forersi.workflow_runtimes.exploration_pool import (
+    format_minute_duration,
+    parse_exploration_record,
+)
 
+from .dag_layout import ProvisionalNode
 from .detail_widgets import (
     PROSE_MAX_WIDTH,
     TABLE_MAX_WIDTH,
@@ -39,11 +45,11 @@ from .detail_widgets import (
     MaxWidthBlock,
     ProseText,
     clean_inline_latex,
+    display_cell_len,
     format_action_button,
     format_overview_number,
     split_balanced_chunks,
 )
-from .exploration_graph import STATUS_GLYPHS
 from .i18n import (
     COLOR_AMBER,
     COLOR_BLUE,
@@ -53,19 +59,25 @@ from .i18n import (
     COLOR_ROSE,
     COLOR_SKY,
     classify_measurement_gain,
+    clean_model_label,
+    collect_session_account_peer_labels,
     compact_metric_unit,
+    format_compact_account_handle,
     format_model_effort_badge,
     gain_tier,
     gain_tier_styles,
+    is_multi_account_session,
     localize_system_summary,
     localize_workgroup_name,
+    resolve_member_account_label,
     resolve_node_agent_role,
-    resolve_node_display_color,
+    resolve_node_role_account,
     resolve_node_role_model,
 )
 from .node_timing import ActiveNodePhase, NodePhaseTimings
 from .overview_tab import build_measurement_color_legend, format_subworkflow_progress_text
 from .subworkflow_sessions import NodeInnerSession
+from .team_snapshot import resolve_provisional_visual
 
 if TYPE_CHECKING:
     from forersi.workflow_runtimes.exploration_pool import ExplorationItem
@@ -76,6 +88,7 @@ __all__ = [
     "clean_inline_record_markdown",
     "render_experiments_view",
     "render_proposal_view",
+    "render_provisional_proposal_view",
 ]
 
 LONG_EXPERIMENT_RESULT_CHARS = 480
@@ -103,6 +116,11 @@ def render_proposal_view(details: ProgressDetails, item: ExplorationItem) -> Ren
     if item.analysis_summary:
         localized_conclusion = localize_system_summary(item.analysis_summary, app.language)
         callout_blocks.append(details.cached_markdown(localized_conclusion))
+    norm_analysis = " ".join((item.analysis_summary or "").split())
+    norm_stop = " ".join((item.branch_stop_reason or "").split())
+    norm_causal = " ".join(item.causal_notes.split())
+    if norm_causal and norm_causal not in (norm_analysis, norm_stop):
+        callout_blocks.append(details.cached_markdown(item.causal_notes))
     meta_callout = ProseText()
     if item.adopted_conditions:
         append_meta_line(
@@ -112,6 +130,14 @@ def render_proposal_view(details: ProgressDetails, item: ExplorationItem) -> Ren
             label_style="dim",
             value_style=COLOR_GREEN,
         )
+    if item.reusable_contributions:
+        append_meta_line(
+            meta_callout,
+            app.tr("Reusable contributions"),
+            "; ".join(item.reusable_contributions),
+            label_style="dim",
+            value_style="",
+        )
     if item.branch_stop_reason and (cleaned_stop := format_branch_stop_reason(item)):
         append_meta_line(
             meta_callout,
@@ -120,7 +146,7 @@ def render_proposal_view(details: ProgressDetails, item: ExplorationItem) -> Ren
             label_style=f"bold {COLOR_AMBER}",
             value_style="",
         )
-    if blocker := app.item_blocker(item):
+    if blocker := app.node_visual(item).blocker:
         append_meta_line(
             meta_callout,
             app.tr("Blocked"),
@@ -156,11 +182,48 @@ def render_proposal_view(details: ProgressDetails, item: ExplorationItem) -> Ren
                 indent="  ",
             )
         )
+        proposal_meta = ProseText()
+        if item.mechanism_family:
+            append_meta_line(
+                proposal_meta,
+                app.tr("Mechanism family"),
+                item.mechanism_family,
+                label_style="dim",
+                value_style=COLOR_BLUE,
+            )
+        if item.external_refs:
+            refs_preview = ", ".join(item.external_refs[:6])
+            if len(item.external_refs) > 6:
+                refs_preview = f"{refs_preview} (+{len(item.external_refs) - 6})"
+            append_meta_line(
+                proposal_meta,
+                app.tr("External references"),
+                refs_preview,
+                label_style="dim",
+                value_style="",
+            )
+        if proposal_meta:
+            parts.append(
+                MaxWidthBlock(
+                    proposal_meta,
+                    max_width=PROSE_MAX_WIDTH,
+                    indent="  ",
+                )
+            )
         if expected_blocks := render_proposal_expected_targets(details, item):
             parts.extend(expected_blocks)
 
-    # Section 3: Collapsible disclosures (`Design & iteration log`, `Experiment request`, `Commands`).
+    # Section 3: Collapsible disclosures (`Fast probe (<15s)`, `Design & iteration log`, `Experiment request`, `Commands`).
     disclosures: list[list[RenderableType]] = []
+    if probe_markdown := _format_fast_probe_markdown(item):
+        disclosures.append(
+            render_collapsible_markdown_section(
+                details,
+                title=app.tr("Fast probe (<15s)"),
+                section_key="node:probe",
+                markdown_text=probe_markdown,
+            )
+        )
     if inline_record := extract_inline_record_markdown(details, item):
         disclosures.append(
             render_collapsible_markdown_section(
@@ -185,6 +248,198 @@ def render_proposal_view(details: ProgressDetails, item: ExplorationItem) -> Ren
     return Group(*parts)
 
 
+def render_provisional_proposal_view(
+    details: ProgressDetails,
+    node: ProvisionalNode,
+    *,
+    elapsed_seconds: int,
+    has_elapsed: bool,
+) -> RenderableType:
+    """Render the `Proposal` tab for a pre-node `ProvisionalNode` before a formal `#ID` exists."""
+    app = details.app
+    vis = resolve_provisional_visual(
+        node,
+        live=app.show_live_progress,
+        completed=app.is_completed_session,
+        language=app.language,
+    )
+    working = vis.working
+    glyph = vis.glyph
+    status_label = vis.detail_label
+    status_style = f"bold {vis.color}" if (working or vis.color == COLOR_AMBER) else vis.color
+
+    header = ProseText()
+    header.append(app.tr("New node"), style=f"bold {COLOR_BLUE}")
+    header.append(f"   {glyph} {status_label}", style=status_style)
+    action_button = format_action_button(
+        app.tr("Open {member} terminal →").format(member=node.agent),
+        action=f"app.activate_team_member({node.workgroup!r}, {node.agent!r})",
+    )
+    raw_pane_width = max(24, (details.size.width or app.size.width or TABLE_MAX_WIDTH) - 5)
+    if header.cell_len + 3 + action_button.cell_len > min(TABLE_MAX_WIDTH, raw_pane_width):
+        header.append("\n")
+    else:
+        header.append("   ")
+    header.append_text(action_button)
+
+    owner_role = resolve_node_agent_role(app, node.agent, node.workgroup, node.role or "Explorer")
+    model_id, effort_id = normalize_model_and_effort(node.model, node.effort)
+    prov_acct = (
+        format_compact_account_handle(
+            resolve_member_account_label(app, node.workgroup, node.agent),
+            max_cells=18,
+            peer_labels=collect_session_account_peer_labels(app),
+        )
+        if is_multi_account_session(app)
+        else ""
+    )
+    attribution_segments: list[str] = [
+        format_role_owner(app.tr(owner_role), node.agent, "", account_badge=prov_acct)
+    ]
+    if model_id:
+        model_display = f"{model_id} ({effort_id})" if effort_id else model_id
+        attribution_segments.append(f"{app.tr('Model')} {model_display}")
+    if node.workgroup:
+        wg_label = localize_workgroup_name(node.workgroup, app.language, role=owner_role)
+        if wg_label:
+            attribution_segments.append(f"{app.tr('Team')} {wg_label}")
+
+    member_usage = next(
+        (
+            m
+            for m in app.usage_summary.members
+            if m.agent == node.agent and (not node.workgroup or m.workgroup == node.workgroup)
+        ),
+        None,
+    )
+    if member_usage is not None and (
+        member_usage.usage.total_tokens > 0 or member_usage.usage.cost_usd > 0.0
+    ):
+        u = member_usage.usage
+        spend_bits: list[str] = []
+        if u.has_cost:
+            spend_bits.append(format_usd(u.cost_usd, partial=u.unpriced_tokens > 0))
+        spend_bits.append(app.tr("{turns} calls").format(turns=f"{u.turns:,}"))
+        spend_bits.append(app.tr("{tokens} tok").format(tokens=format_token_count(u.total_tokens)))
+        attribution_segments.append(f"{app.tr('Cost')} {'  '.join(spend_bits)}")
+
+    timing_line = ProseText()
+    timing_line.append(f"{app.tr('Current stage')}  ", style="dim")
+    timing_line.append(status_label, style=status_style if working else "")
+    if has_elapsed:
+        timing_line.append("   ")
+        timing_line.append(f"{app.tr('Elapsed')} ", style="dim")
+        timing_line.append(
+            format_minute_duration(elapsed_seconds),
+            style="bold" if working else "",
+        )
+    if working and node.active_subagents > 0:
+        sub_txt = (
+            app.tr("sub {active}/{limit}").format(
+                active=node.active_subagents,
+                limit=node.max_subagents,
+            )
+            if node.max_subagents is not None and node.max_subagents > 0
+            else app.tr("sub {active}").format(active=node.active_subagents)
+        )
+        timing_line.append("   ")
+        timing_line.append(sub_txt, style=COLOR_SKY)
+
+    parts: list[RenderableType] = [
+        MaxWidthBlock(header, max_width=TABLE_MAX_WIDTH),
+        MaxWidthBlock(
+            ProseText("   ".join(attribution_segments), style="dim"), max_width=TABLE_MAX_WIDTH
+        ),
+        MaxWidthBlock(timing_line, max_width=TABLE_MAX_WIDTH),
+        Text(""),
+    ]
+
+    stage_heading, stage_expanded = details.collapsible_section_heading(
+        app.tr("Stage status"),
+        section_key="node:provisional_stage",
+    )
+    parts.append(stage_heading)
+    if stage_expanded:
+        parts.append(
+            MaxWidthBlock(
+                ProseText(_describe_provisional_stage(node.step, is_zh=app.language == "zh")),
+                max_width=PROSE_MAX_WIDTH,
+                indent="  ",
+            )
+        )
+
+    if node.specialty and node.specialty.strip():
+        parts.append(Text(""))
+        focus_heading, focus_expanded = details.collapsible_section_heading(
+            app.tr("Seat focus"),
+            section_key="node:provisional_focus",
+        )
+        parts.append(focus_heading)
+        if focus_expanded:
+            parts.append(
+                MaxWidthBlock(
+                    ProseText(clean_inline_latex(" ".join(node.specialty.split()))),
+                    max_width=PROSE_MAX_WIDTH,
+                    indent="  ",
+                )
+            )
+    return Group(*parts)
+
+
+def _describe_provisional_stage(step: str, *, is_zh: bool) -> str:
+    """Return a plain-language explanation of what an authoring seat is doing in `step`."""
+    cleaned = step.strip().lower()
+    if cleaned in ("study_primary", "study_framework", "study_environment", "survey_and_screen"):
+        if is_zh:
+            return (
+                "该席位正在通读目标代码库、剖析产物与外部一手文献源码，梳理关键瓶颈与验证边界。"
+                "调研完成后将进入方向立项并登记正式 #ID 节点。双击上方卡片或按回车可直接打开该席位的实时终端对话。"
+            )
+        return (
+            "This seat is studying the target codebase, profiling outputs, and primary external "
+            "sources to map key bottlenecks before registering a formal #ID node. Double-click "
+            "the card or press Enter to open its live terminal conversation."
+        )
+    if cleaned in (
+        "prepare_baseline",
+        "bootstrap_baseline",
+        "adopt_reference",
+        "check_reference_adoption",
+    ):
+        if is_zh:
+            return (
+                "该席位正在核验初始工作区与评测命令，准备登记 #0 基线节点。"
+                "基线提交落盘后，此暂定卡片会自动切换为 #0 节点。双击上方卡片或按回车可直接打开该席位的实时终端对话。"
+            )
+        return (
+            "This seat is verifying the initial checkout and evaluation commands to register "
+            "baseline #0. Once submitted, this provisional card switches automatically to #0. "
+            "Double-click the card or press Enter to open its live terminal conversation."
+        )
+    if cleaned in ("scope_and_design", "diagnose_inner", "evolve_or_observe"):
+        if is_zh:
+            return (
+                "该席位正在结合运行证据与上游状态规划下一轮候选方案，尚未创建正式 #ID 节点。"
+                "提交候选方案后，此暂定卡片会自动切换为对应 #ID 节点。双击上方卡片或按回车可直接打开该席位的实时终端对话。"
+            )
+        return (
+            "This seat is analyzing runtime evidence and scoping the next candidate plan before "
+            "registering a formal #ID node. Double-click the card or press Enter to open its "
+            "live terminal conversation."
+        )
+    if is_zh:
+        return (
+            "该席位正在对比当前成熟前沿分支与尚未闭合的主瓶颈，确定下一轮探索假设、父节点起点与预期指标目标。"
+            "提交立项后，此暂定卡片会自动切换为正式 #ID 节点。双击上方卡片或按回车可直接打开该席位的实时终端对话。"
+        )
+    return (
+        "This seat is comparing mature frontier branches and open bottlenecks to choose its next "
+        "hypothesis, parent anchor, and target metrics. Once registered, this provisional card "
+        "switches automatically to the new #ID node. Double-click the card or press Enter to "
+        "open its live terminal conversation."
+    )
+
+
 def render_proposal_expected_targets(
     details: ProgressDetails,
     item: ExplorationItem,
@@ -203,7 +458,7 @@ def render_proposal_expected_targets(
         return []
     app = details.app
     is_zh = app.language == "zh"
-    items_by_id = app.items_by_id or {
+    items_by_id = app.effective_items_by_id or {
         it.exploration_id: it for it in app.items if it.exploration_id is not None
     }
     by_condition: dict[str, list[ExperimentMetricResult]] = defaultdict(list)
@@ -226,9 +481,10 @@ def render_proposal_expected_targets(
     reference_ids = [*parent_ids, BASELINE_ID]
     avail_width = details.available_content_width()
     multi_condition = len(by_condition) > 1
+    val_header = app.tr("Expected" if avail_width < 56 else "Expected value")
     headers = [
         Text(app.tr("Metric"), style="bold dim", no_wrap=True),
-        Text(app.tr("Expected value"), style="bold dim", no_wrap=True),
+        Text(val_header, style="bold dim", no_wrap=True),
         *(
             format_reference_column_header(
                 details, item, pid, items_by_id=items_by_id, strongest=pid == strongest_id
@@ -241,7 +497,7 @@ def render_proposal_expected_targets(
         named = multi_condition or condition.strip().lower() not in ("", "default")
         heading = (
             MaxWidthBlock(
-                Text(f"◆ {condition}", style=f"bold {COLOR_BLUE}"),
+                ProseText(f"◆\u00a0{condition}", style=f"bold {COLOR_BLUE}"),
                 max_width=avail_width,
                 indent="  ",
             )
@@ -298,10 +554,16 @@ def render_aligned_comparison_tables(
         for col in range(len(headers))
     ]
     budget = max(16, available_width - 2)
-    readable_label = min(natural[0], 20)
+    readable_label = min(natural[0], 14 if budget < 48 else 20)
 
     def column_gap(chunk: Sequence[int]) -> int:
-        return 3 if len(chunk) >= 3 else 4
+        preferred = 3 if len(chunk) >= 3 else 4
+        raw_nums = natural[1] + sum(natural[col] for col in chunk)
+        num_gaps = len(chunk) + 1
+        for cand_gap in (preferred, 2, 1):
+            if cand_gap <= preferred and readable_label + raw_nums + cand_gap * num_gaps <= budget:
+                return cand_gap
+        return 1
 
     def fixed_width(chunk: Sequence[int]) -> int:
         return (
@@ -320,7 +582,9 @@ def render_aligned_comparison_tables(
         if chunk_idx > 0:
             blocks.append(Text(""))
         columns = (0, 1, *chunk)
-        widths = [max(4, min(natural[0], budget - fixed_width(chunk))), *natural[1:]]
+        rem_label = budget - fixed_width(chunk)
+        label_w = max(1, min(natural[0], rem_label))
+        widths = [label_w, *natural[1:]]
         grid = partial(
             _comparison_grid,
             headers,
@@ -395,7 +659,7 @@ def format_expected_target_cell(
     app = details.app
     anchor_note = ""
     if pid == BASELINE_ID:
-        baseline = app.baselines.get(comparison_key(expected))
+        baseline = app.effective_baselines.get(comparison_key(expected))
         if baseline is None:
             return Text("—", style="dim", no_wrap=True)
         ref_value = baseline.value
@@ -487,8 +751,9 @@ def render_experiments_view(details: ProgressDetails, item: ExplorationItem) -> 
     """Format node banner, calm outcome summary, metric table, and progressive disclosures."""
     app = details.app
     parts: list[RenderableType] = [*render_node_header_block(details, item), Text("")]
-    status = app.display_status(item)
-    inactive = app.inactive_exploration_label(status, item)
+    vis = app.node_visual(item)
+    status = vis.status
+    inactive = bool(vis.inactive_label)
 
     # Section 1: Collapsible normal-weight outcome summary symmetric with `Conclusion`.
     if item.experiment_summary:
@@ -510,7 +775,7 @@ def render_experiments_view(details: ProgressDetails, item: ExplorationItem) -> 
     elif status == "experimenting" and not inactive:
         parts.append(Text(app.tr("Experiment running…"), style=f"bold {COLOR_SKY}"))
     elif status == "queued_for_experiment" and not inactive:
-        parts.append(Text(app.tr("Queued"), style=f"bold {COLOR_AMBER}"))
+        parts.append(Text(app.tr("Queued for experiment"), style=f"bold {COLOR_AMBER}"))
     elif not item.measurements and not item.experiment_result:
         parts.append(Text(app.tr("No experiment result yet"), style="dim"))
 
@@ -575,29 +840,23 @@ def render_node_header_block(
 ) -> list[RenderableType]:
     """Build the node banner plus crisp 2-line attribution/spend and per-phase timing header."""
     app = details.app
-    status = app.display_status(item)
-    subphase = app.live_exploring_subphase(item) if status == "exploring" else None
-    items_by_id = {it.exploration_id: it for it in app.items if it.exploration_id is not None}
-    if subphase == "blind_check":
-        color = COLOR_SKY
-        glyph = STATUS_GLYPHS.get("experimenting", "●")
-    elif subphase == "waiting":
-        color = COLOR_AMBER
-        glyph = STATUS_GLYPHS.get("queued_for_experiment", "◦")
-    else:
-        color = resolve_node_display_color(
-            item, status, baselines=app.baselines, items_by_id=items_by_id
-        )
-        glyph = STATUS_GLYPHS.get(status, "◦")
+    vis = app.node_visual(item)
+    status = vis.status
+    subphase = vis.subphase
+    color = vis.color
+    glyph = vis.glyph
     status_style = (
         "dim" if status in ("retired", "rejected") else (color if color != "default" else "")
     )
 
-    header = Text()
+    header = ProseText()
     header.append(f"#{item.exploration_id}", style=f"bold {COLOR_BLUE}")
     if item.name:
         header.append(f"  {item.name}", style="bold")
-    header.append(f"   {glyph} {app.exploration_status_label(status, item)}", style=status_style)
+    header.append(
+        f"   {glyph} {vis.label}",
+        style=status_style,
+    )
 
     # Status Line 1: Attribution, lineage, token/USD spend, and workspace path (zero parenthesis walls).
     attribution_segments: list[str] = []
@@ -616,11 +875,40 @@ def render_node_header_block(
                     parent_id=item.provisioned_from_parent_id
                 )
             parent_ids = f"{parent_ids}  {base_label}"
-        attribution_segments.append(f"{app.tr('Parents')} {parent_ids}")
+        attribution_segments.append(f"{app.tr('Parents')}\u00a0{parent_ids}")
 
     explorer_model = resolve_node_role_model(app, item, "explorer")
     checker_model = resolve_node_role_model(app, item, "checker")
     experimenter_model = resolve_node_role_model(app, item, "experimenter")
+    multi_account = is_multi_account_session(app)
+    peer_labels = collect_session_account_peer_labels(app) if multi_account else ()
+    explorer_acct = (
+        format_compact_account_handle(
+            resolve_node_role_account(app, item, "explorer"),
+            max_cells=18,
+            peer_labels=peer_labels,
+        )
+        if multi_account
+        else ""
+    )
+    experimenter_acct = (
+        format_compact_account_handle(
+            resolve_node_role_account(app, item, "experimenter"),
+            max_cells=18,
+            peer_labels=peer_labels,
+        )
+        if multi_account
+        else ""
+    )
+    checker_acct = (
+        format_compact_account_handle(
+            resolve_node_role_account(app, item, "checker"),
+            max_cells=18,
+            peer_labels=peer_labels,
+        )
+        if multi_account
+        else ""
+    )
     seen_participants: set[tuple[str, str]] = set()
     if item.reused_from:
         reused_text = app.tr("Reused {source}").format(source=item.reused_from)
@@ -637,7 +925,12 @@ def render_node_header_block(
                 "Explorer",
             )
             attribution_segments.append(
-                format_role_owner(app.tr(owner_role), bare_explorer or None, explorer_model)
+                format_role_owner(
+                    app.tr(owner_role),
+                    bare_explorer or None,
+                    explorer_model,
+                    account_badge=explorer_acct,
+                )
             )
             if bare_explorer:
                 seen_participants.add((bare_explorer, owner_role))
@@ -647,16 +940,24 @@ def render_node_header_block(
             )
     if item.experimenter_name or experimenter_model:
         eval_wg_hint, bare_experimenter = split_member_reference(item.experimenter_name)
-        eval_role = resolve_node_agent_role(
-            app, item.experimenter_name, eval_wg_hint or None, "Experimenter"
-        )
-        key = (bare_experimenter, eval_role)
-        if not bare_experimenter or key not in seen_participants:
-            attribution_segments.append(
-                format_role_owner(app.tr(eval_role), bare_experimenter or None, experimenter_model)
+        if bare_experimenter == AUTO_EVAL_AGENT_NAME:
+            attribution_segments.append(app.tr("0-token eval"))
+        else:
+            eval_role = resolve_node_agent_role(
+                app, item.experimenter_name, eval_wg_hint or None, "Experimenter"
             )
-            if bare_experimenter:
-                seen_participants.add(key)
+            key = (bare_experimenter, eval_role)
+            if not bare_experimenter or key not in seen_participants:
+                attribution_segments.append(
+                    format_role_owner(
+                        app.tr(eval_role),
+                        bare_experimenter or None,
+                        experimenter_model,
+                        account_badge=experimenter_acct,
+                    )
+                )
+                if bare_experimenter:
+                    seen_participants.add(key)
     if not item.reused_from and (item.checker_name or checker_model):
         chk_wg_hint, bare_checker = split_member_reference(item.checker_name)
         reviewer_role = resolve_node_agent_role(
@@ -665,7 +966,12 @@ def render_node_header_block(
         key = (bare_checker, reviewer_role)
         if not bare_checker or key not in seen_participants:
             attribution_segments.append(
-                format_role_owner(app.tr(reviewer_role), bare_checker or None, checker_model)
+                format_role_owner(
+                    app.tr(reviewer_role),
+                    bare_checker or None,
+                    checker_model,
+                    account_badge=checker_acct,
+                )
             )
             if bare_checker:
                 seen_participants.add(key)
@@ -684,7 +990,7 @@ def render_node_header_block(
         spend_bits.append(
             app.tr("{tokens} tok").format(tokens=format_token_count(node_usage.total_tokens))
         )
-        attribution_segments.append(f"{app.tr('Cost')} {'  '.join(spend_bits)}")
+        attribution_segments.append(f"{app.tr('Cost')}\u00a0{'  '.join(spend_bits)}")
     if item.code_workspace_path:
         attribution_segments.append(compact_workspace_path(details, item.code_workspace_path))
 
@@ -696,7 +1002,7 @@ def render_node_header_block(
     if attribution_segments:
         out.append(
             MaxWidthBlock(
-                Text("   ".join(attribution_segments), style="dim"),
+                ProseText("   ".join(attribution_segments), style="dim"),
                 max_width=TABLE_MAX_WIDTH,
             )
         )
@@ -798,7 +1104,7 @@ def render_node_subworkflows_section(
                 clean_sum = " ".join(sess.summary.split())
                 if len(clean_sum) > 120:
                     clean_sum = clean_sum[:119] + "…"
-                note = Text("    ")
+                note = ProseText("    ")
                 if len(typed_sessions) > 1:
                     note.append(f"{sess.name}: ", style="bold dim")
                 note.append(clean_sum, style="dim")
@@ -809,12 +1115,15 @@ def render_node_subworkflows_section(
 def render_measurements(details: ProgressDetails, item: ExplorationItem) -> list[RenderableType]:
     """Build condition-grouped `Measurements` tables comparing against `#0` and direct parents."""
     app = details.app
-    items_by_id = {it.exploration_id: it for it in app.items if it.exploration_id is not None}
+    items_by_id = app.effective_items_by_id or {
+        it.exploration_id: it for it in app.items if it.exploration_id is not None
+    }
+    baselines = app.effective_baselines
     strongest_id: str | None = None
 
     if item.exploration_id == BASELINE_ID:
         has_external_control = any(
-            (base := app.baselines.get(comparison_key(r))) is not None
+            (base := baselines.get(comparison_key(r))) is not None
             and base.source.exploration_id != BASELINE_ID
             for r in item.measurements
         )
@@ -854,10 +1163,17 @@ def render_measurements(details: ProgressDetails, item: ExplorationItem) -> list
     meas_bar = Table.grid(expand=True)
     meas_bar.add_column(no_wrap=True)
     meas_bar.add_column(justify="right", no_wrap=True)
-    meas_bar.add_row(meas_heading, build_measurement_color_legend(app.tr))
+    meas_bar.add_row(
+        meas_heading,
+        build_measurement_color_legend(
+            app.tr,
+            max_width=max(16, avail_width - display_cell_len(meas_heading.plain) - 2),
+        ),
+    )
+    val_header = app.tr("Value" if avail_width < 56 else "Measured value")
     headers = [
         Text(app.tr("Metric"), style="bold dim", no_wrap=True),
-        Text(app.tr("Measured value"), style="bold dim", no_wrap=True),
+        Text(val_header, style="bold dim", no_wrap=True),
         *(
             format_reference_column_header(
                 details, item, pid, items_by_id=items_by_id, strongest=pid == strongest_id
@@ -869,7 +1185,7 @@ def render_measurements(details: ProgressDetails, item: ExplorationItem) -> list
     for condition, group_results in by_condition.items():
         if multi_condition:
             cond_header, cond_expanded = details.collapsible_section_heading(
-                f"◆ {condition}",
+                f"◆\u00a0{condition}",
                 section_key=f"node:meas_cond:{condition}",
                 subtitle=str(len(group_results)),
                 indent="  ",
@@ -879,7 +1195,7 @@ def render_measurements(details: ProgressDetails, item: ExplorationItem) -> list
             cond_expanded = True
             heading = (
                 MaxWidthBlock(
-                    Text(f"◆ {condition}", style=f"bold {COLOR_BLUE}"),
+                    ProseText(f"◆\u00a0{condition}", style=f"bold {COLOR_BLUE}"),
                     max_width=avail_width,
                     indent="  ",
                 )
@@ -1007,9 +1323,10 @@ def format_reference_comparison_cell(
     Screen-reference pairs keep amber values with an amber rise or rose drop, matching card rows.
     """
     app = details.app
+    baselines = app.effective_baselines
     key = comparison_key(result)
     if item.exploration_id == BASELINE_ID:
-        baseline = app.baselines.get(key)
+        baseline = baselines.get(key)
         if baseline is not None and baseline.source.exploration_id != BASELINE_ID:
             tag = app.tr("control #{source}").format(source=baseline.source.exploration_id)
             return Text(
@@ -1042,7 +1359,7 @@ def format_reference_comparison_cell(
         ref_value = control.value
         ref_status = "reference" if result.status == "reference" else "valid"
     elif pid == BASELINE_ID:
-        baseline = app.baselines.get(key)
+        baseline = baselines.get(key)
         if baseline is not None:
             ref_value = baseline.value
             ref_status = (
@@ -1100,7 +1417,7 @@ def format_reference_comparison_cell(
         has_non_base_parent = any(p != BASELINE_ID for p in item.parent_exploration_ids)
         if pid == BASELINE_ID and has_non_base_parent:
             tier = classify_measurement_gain(
-                item, result, baselines=app.baselines, items_by_id=items_by_id
+                item, result, baselines=baselines, items_by_id=items_by_id
             )
             gain_style = f"bold {COLOR_GREEN}" if tier == "parent" else COLOR_LIME
         else:
@@ -1194,15 +1511,36 @@ def render_collapsible_controls(
     return [header, DisclosureBody(MaxWidthBlock(body, max_width=PROSE_MAX_WIDTH))]
 
 
-def format_role_owner(role_label: str, agent_name: str | None, model_name: str) -> str:
-    """Format `<Role> <agent>/<short_model>` cleanly without nested parentheses or workgroup prefixes."""
+def format_role_owner(
+    role_label: str,
+    agent_name: str | None,
+    model_name: str,
+    *,
+    account_badge: str = "",
+) -> str:
+    """Format `<Role> <agent> [@account]/<short_model>` keeping `<Role>\u00a0<agent>` atomic on narrow wraps."""
     _, bare_agent = split_member_reference(agent_name)
-    short_model = format_model_effort_badge(model_name) if model_name else ""
-    if bare_agent and short_model:
-        return f"{role_label} {bare_agent}/{short_model}"
+    cleaned_model = clean_model_label(model_name)
+    if "/" in cleaned_model:
+        prefix, _, tail = cleaned_model.partition("/")
+        if (
+            prefix.lower() in ("antigravity", "agy", "codex", "claude", "claude_code", "pi")
+            and tail
+        ):
+            cleaned_model = tail
+    short_model = format_model_effort_badge(cleaned_model) if cleaned_model else ""
+    lead_unit = f"{role_label}\u00a0{bare_agent}" if bare_agent else role_label
+    if bare_agent and account_badge:
+        actor_clause = f"{lead_unit} {account_badge}"
+    elif account_badge:
+        actor_clause = f"{role_label}\u00a0{account_badge}"
+    else:
+        actor_clause = lead_unit
+    if (bare_agent or account_badge) and short_model:
+        return f"{actor_clause}/{short_model}"
     if short_model:
-        return f"{role_label} {short_model}"
-    return f"{role_label} {bare_agent}"
+        return f"{role_label}\u00a0{short_model}"
+    return actor_clause
 
 
 def format_node_phase_timing_line(
@@ -1283,14 +1621,42 @@ def format_node_phase_timing_line(
     return line
 
 
+def _format_fast_probe_markdown(item: ExplorationItem) -> str:
+    """Format `item.probe_command` and `item.probe_summary` into a concise Markdown disclosure body."""
+    parts: list[str] = []
+    if item.probe_command:
+        if "\n" in item.probe_command:
+            parts.append(f"```sh\n{item.probe_command}\n```")
+        else:
+            parts.append(f"`{item.probe_command}`")
+    if item.probe_summary:
+        parts.append(item.probe_summary)
+    return "\n\n".join(parts)
+
+
 def clean_inline_record_markdown(
     raw_text: str,
     *,
-    exploration_id: str | None,
-    name: str | None,
-    description: str,
+    exploration_id: str | None = None,
+    name: str | None = None,
+    description: str = "",
+    item: ExplorationItem | None = None,
 ) -> str:
-    """Clean `record.md` prose into the canonical single-owner Markdown string rendered inline."""
+    """Extract incremental `---` notes from structured `record.md` or clean legacy prose records.
+
+    Delegates structured-head detection and `---` supplement splitting to `exploration_pool`'s
+    authoritative `parse_exploration_record` when `item` is provided so `Proposal` never repeats
+    structured metadata, targets, commands, or measurements already rendered natively, while
+    pre-structured legacy hand-written `record.md` essays continue to render in full.
+    """
+    if item is not None:
+        parsed = parse_exploration_record(raw_text, item)
+        if parsed.is_structured:
+            return parsed.supplement
+        exploration_id = item.exploration_id
+        name = item.name
+        description = item.description
+
     cleaned = raw_text.lstrip("\ufeff").strip()
     if not cleaned:
         return ""
@@ -1307,24 +1673,31 @@ def clean_inline_record_markdown(
     if heading_match := re.match(r"^#{1,3}[ \t]+(.+)$", first_line.strip()):
         heading_title = heading_match.group(1).strip()
         item_title = (name or "").strip()
+        clean_item_title = item_title.replace("**", "").strip()
         if item_title and (
-            heading_title == item_title
+            heading_title in (item_title, clean_item_title)
             or heading_title.startswith((f"{item_title}（", f"{item_title} ("))
             or (
                 bool(exploration_id)
                 and f"#{exploration_id}" in heading_title
-                and item_title in heading_title
+                and (item_title in heading_title or clean_item_title in heading_title)
             )
         ):
             cleaned = rest.strip()
 
-    if not cleaned or " ".join(cleaned.split()) == " ".join(description.split()):
+    norm_desc = " ".join(description.replace("**", "").split())
+    if cleaned and norm_desc:
+        lead_para, sep, trailing = cleaned.partition("\n\n")
+        if " ".join(lead_para.replace("**", "").split()) == norm_desc:
+            cleaned = trailing.strip() if sep else ""
+
+    if not cleaned or " ".join(cleaned.split()) == norm_desc:
         return ""
     return cleaned
 
 
 def extract_inline_record_markdown(details: ProgressDetails, item: ExplorationItem) -> str:
-    """Return cleaned `record.md` technical logic for inline display below `item.description`."""
+    """Return incremental `record.md` supplement notes (or legacy design prose) for inline display."""
     record_path = details.item_record_path(item)
     if record_path is None:
         return ""
@@ -1333,9 +1706,7 @@ def extract_inline_record_markdown(details: ProgressDetails, item: ExplorationIt
         return ""
     return clean_inline_record_markdown(
         cached[2],
-        exploration_id=item.exploration_id,
-        name=item.name,
-        description=item.description,
+        item=item,
     )
 
 

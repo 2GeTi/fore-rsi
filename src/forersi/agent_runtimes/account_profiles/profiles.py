@@ -6,8 +6,12 @@
 from __future__ import annotations
 
 import json
+import os
+import threading
 import time
-from collections.abc import Sequence
+from collections import OrderedDict
+from collections.abc import Collection, Sequence
+from contextlib import suppress
 from dataclasses import dataclass, replace
 from hashlib import sha256
 from pathlib import Path
@@ -17,9 +21,16 @@ from forersi.workflow_runtimes.task_state import normalize_budget_harness_key
 
 from .inspection import (
     AGY_FILE_TOKEN_FILENAME,
+    AGY_UNIFIED_TOKEN_FILENAME,
+    AUTH_PROBE_CACHE_FILENAME,
+    CLAUDE_CLOUD_FLAGS,
+    CLAUDE_GATEWAY_VARS,
+    HARNESS_DIR_ENV_VAR,
     ISOLATED_PROFILE_HARNESSES,
+    PI_AMBIENT_KEY_ENV_VARS,
     SIGNED_OUT_PROFILE_ID,
     LocalHarnessAccountSnapshot,
+    claude_account_file_for_dir,
     compute_agy_oauth_digest,
     configured_pi_providers,
     default_harness_config_dir,
@@ -28,6 +39,8 @@ from .inspection import (
     read_desktop_agy_oauth_payload,
     read_json_dict,
     resolve_harness_cli_installed,
+    resolve_host_home,
+    state_root_for_home,
 )
 from .provisioning import (
     PROFILE_METADATA_FILENAME,
@@ -60,10 +73,17 @@ __all__ = [
     "inspect_desktop_agy_account",
     "inspect_local_harness_account",
     "list_account_profiles",
-    "maybe_prefer_healthy_pi_oauth_profile",
-    "select_healthy_backup_profile",
+    "pi_profile_model_tier",
     "sign_out_active_profile",
 ]
+
+
+_MAX_PROFILE_LIST_CACHE_ENTRIES = 32
+_PROFILE_LIST_CACHE_LOCK = threading.Lock()
+_PROFILE_LIST_CACHE: OrderedDict[
+    tuple[str, str],
+    tuple[tuple[object, ...], float, float | None, tuple[SavedAccountProfile, ...]],
+] = OrderedDict()
 
 
 @dataclass(frozen=True, slots=True)
@@ -78,6 +98,7 @@ class SavedAccountProfile:
     config_directory: Path | None = None
     exhausted_models: tuple[tuple[str, float | None], ...] = ()
     fingerprint: str = ""
+    quota_account_key: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -149,6 +170,107 @@ def account_key(harness: str, *, profile_id: str | None = None, home: Path | Non
     return sha256(info.quota_account_seed.encode()).hexdigest() if info.quota_account_seed else ""
 
 
+def _quota_key_from_seed(normalized: str, quota_seed: str) -> str:
+    """Compute the SHA-256 `AccountQuota.account` digest directly from `quota_account_seed`."""
+    if normalized not in ("antigravity", "codex", "claude") or not quota_seed:
+        return ""
+    return sha256(quota_seed.encode()).hexdigest()
+
+
+def _stat_pair(path: Path) -> tuple[int, int]:
+    """Return `(st_mtime_ns, st_size)` for `path`, or `(0, 0)` when absent."""
+    try:
+        st = path.stat()
+    except OSError:
+        return (0, 0)
+    return (st.st_mtime_ns, st.st_size)
+
+
+def _profile_dir_watched_files(
+    normalized: str,
+    config_dir: Path,
+    *,
+    resolved_home: Path,
+    is_default: bool,
+) -> tuple[Path, ...]:
+    """Return credential and metadata files whose `stat` governs `inspect_profile_directory`."""
+    if normalized == "antigravity":
+        return (
+            config_dir / AGY_FILE_TOKEN_FILENAME,
+            config_dir / AGY_UNIFIED_TOKEN_FILENAME,
+            config_dir / "cli.log",
+            config_dir / "log",
+            config_dir / "antigravity_state.pbtxt",
+        )
+    if normalized == "codex":
+        return (config_dir / "auth.json",)
+    if normalized == "claude":
+        return (
+            claude_account_file_for_dir(
+                resolved_home, profile_dir=config_dir, is_default=is_default
+            ),
+            config_dir / "settings.json",
+        )
+    return (config_dir / "auth.json", config_dir / "settings.json")
+
+
+def _build_profile_list_signature(
+    normalized: str,
+    *,
+    home: Path | None,
+) -> tuple[object, ...]:
+    """Build a lightweight stat + ambient-env signature for `list_account_profiles`."""
+    resolved_home = resolve_host_home(home)
+    state_root = state_root_for_home(home)
+    acct_root = state_root / "account_profiles" / normalized
+    default_dir = default_harness_config_dir(normalized, home=home)
+    profiles_dir = isolated_profiles_directory(normalized, home=home)
+
+    env_keys: tuple[str, ...]
+    if normalized == "antigravity":
+        env_keys = ("AGY_ADC_AUTH", "GEMINI_API_KEY", "GEMINI_API_KEYS")
+    elif normalized == "codex":
+        env_keys = ("CODEX_HOME", "OPENAI_API_KEY")
+    elif normalized == "claude":
+        env_keys = ("CLAUDE_CONFIG_DIR", *CLAUDE_GATEWAY_VARS, *CLAUDE_CLOUD_FLAGS)
+    else:
+        env_keys = ("PI_CODING_AGENT_DIR", *PI_AMBIENT_KEY_ENV_VARS)
+    if (dir_var := HARNESS_DIR_ENV_VAR.get(normalized)) and dir_var not in env_keys:
+        env_keys = (dir_var, *env_keys)
+
+    sig_parts: list[object] = [
+        str(state_root),
+        tuple((k, os.environ.get(k, "")) for k in env_keys),
+        _stat_pair(acct_root / "active.json"),
+        _stat_pair(acct_root / "quota_state.json"),
+        _stat_pair(profiles_dir),
+    ]
+    if normalized == "antigravity":
+        sig_parts.append(_stat_pair(state_root / "agy_headless_auth.json"))
+        sig_parts.append(_stat_pair(state_root / AUTH_PROBE_CACHE_FILENAME))
+    for watched in _profile_dir_watched_files(
+        normalized, default_dir, resolved_home=resolved_home, is_default=True
+    ):
+        sig_parts.append(_stat_pair(watched))
+
+    if profiles_dir.is_dir():
+        with suppress(OSError):
+            for entry_dir in sorted(profiles_dir.iterdir()):
+                if not entry_dir.is_dir() or entry_dir.name.startswith("."):
+                    continue
+                meta_sig = _stat_pair(entry_dir / PROFILE_METADATA_FILENAME)
+                if meta_sig == (0, 0):
+                    continue
+                entry_sigs = [
+                    _stat_pair(w)
+                    for w in _profile_dir_watched_files(
+                        normalized, entry_dir, resolved_home=resolved_home, is_default=False
+                    )
+                ]
+                sig_parts.append((entry_dir.name, meta_sig, tuple(entry_sigs)))
+    return tuple(sig_parts)
+
+
 def list_account_profiles(
     harness_key: str, *, home: Path | None = None, now: float | None = None
 ) -> tuple[SavedAccountProfile, ...]:
@@ -156,12 +278,29 @@ def list_account_profiles(
     normalized = normalize_budget_harness_key(harness_key)
     if normalized not in ISOLATED_PROFILE_HARNESSES:
         return ()
+    base_now = time.time() if now is None else now
+    resolved_home = resolve_host_home(home)
+    cache_key = (normalized, str(resolved_home))
+    signature = _build_profile_list_signature(normalized, home=home)
+    if now is None:
+        with _PROFILE_LIST_CACHE_LOCK:
+            cached = _PROFILE_LIST_CACHE.get(cache_key)
+            if cached is not None:
+                cached_sig, cached_at, earliest_expiry, cached_profiles = cached
+                if (
+                    cached_sig == signature
+                    and base_now >= cached_at
+                    and (earliest_expiry is None or base_now < earliest_expiry)
+                ):
+                    _PROFILE_LIST_CACHE.move_to_end(cache_key)
+                    return cached_profiles
+
     active_id = active_account_profile_id(normalized, home=home)
     default_dir = default_harness_config_dir(normalized, home=home)
     default_info = inspect_profile_directory(normalized, default_dir, is_default=True, home=home)
 
     isolated: list[tuple[SavedAccountProfile, str]] = []
-    if (profiles_dir := isolated_profiles_directory(normalized)).is_dir():
+    if (profiles_dir := isolated_profiles_directory(normalized, home=home)).is_dir():
         for entry_dir in sorted(profiles_dir.iterdir()):
             if (
                 not entry_dir.is_dir()
@@ -183,7 +322,9 @@ def list_account_profiles(
                 else 0.0
             )
             label = str(metadata.get("label") or info.identity or entry_dir.name).strip()
-            exhausted = profile_exhausted_models(normalized, entry_dir.name, now=now)
+            exhausted = profile_exhausted_models(
+                normalized, entry_dir.name, now=base_now, home=home
+            )
             profile = SavedAccountProfile(
                 normalized,
                 entry_dir.name,
@@ -193,6 +334,7 @@ def list_account_profiles(
                 resolved_entry,
                 exhausted,
                 info.fingerprint,
+                _quota_key_from_seed(normalized, info.quota_account_seed),
             )
             isolated.append((profile, info.fingerprint))
 
@@ -215,10 +357,13 @@ def list_account_profiles(
         if default_info.fingerprint and fingerprint == default_info.fingerprint
     ]
     shared_exhaustion = merge_exhausted_models(
-        profile_exhausted_models(normalized, "default", now=now),
+        profile_exhausted_models(normalized, "default", now=base_now, home=home),
         *(profile.exhausted_models for profile in matching_profiles),
     )
     duplicate_profile = matching_profiles[0] if matching_profiles else None
+    default_quota_key = _quota_key_from_seed(normalized, default_info.quota_account_seed) or (
+        duplicate_profile.quota_account_key if duplicate_profile is not None else ""
+    )
     if default_info.signed_in and (duplicate_profile is None or active_id == "default"):
         label = (
             duplicate_profile.label
@@ -235,18 +380,45 @@ def list_account_profiles(
                 default_dir,
                 shared_exhaustion,
                 default_info.fingerprint,
+                default_quota_key,
             )
         )
     for profile, fingerprint in isolated:
         same_as_default = bool(default_info.fingerprint and fingerprint == default_info.fingerprint)
         if not (active_id == "default" and default_info.signed_in and same_as_default):
             results.append(
-                replace(profile, exhausted_models=shared_exhaustion) if same_as_default else profile
+                replace(
+                    profile,
+                    exhausted_models=shared_exhaustion,
+                    quota_account_key=profile.quota_account_key or default_quota_key,
+                )
+                if same_as_default
+                else profile
             )
-    return tuple(results)
+
+    final_profiles = tuple(results)
+    if now is None:
+        future_resets = [
+            reset_ts
+            for prof in final_profiles
+            for _, reset_ts in prof.exhausted_models
+            if reset_ts is not None and reset_ts > base_now
+        ]
+        earliest_expiry = min(future_resets) if future_resets else None
+        with _PROFILE_LIST_CACHE_LOCK:
+            _PROFILE_LIST_CACHE[cache_key] = (
+                signature,
+                base_now,
+                earliest_expiry,
+                final_profiles,
+            )
+            _PROFILE_LIST_CACHE.move_to_end(cache_key)
+            while len(_PROFILE_LIST_CACHE) > _MAX_PROFILE_LIST_CACHE_ENTRIES:
+                _PROFILE_LIST_CACHE.popitem(last=False)
+    return final_profiles
 
 
-def _pi_profile_model_tier(profile: SavedAccountProfile, target_model: str | None) -> int | None:
+def pi_profile_model_tier(profile: SavedAccountProfile, target_model: str | None) -> int | None:
     """Rank Pi profile compatibility (`0` for `google-ai-ultra` OAuth / exact provider, `1` for `google` API key fallback, `None` when unsupported)."""
     if profile.config_directory is None:
         return 0
@@ -278,93 +450,31 @@ def _pi_profile_model_tier(profile: SavedAccountProfile, target_model: str | Non
     return 0 if "google-ai-ultra" in providers else 1
 
 
-def select_healthy_backup_profile(
-    harness_key: str,
-    *,
-    current_profile_id: str,
-    model: str | None = None,
-    candidate_models: Sequence[str | None] | None = None,
-    home: Path | None = None,
-    now: float | None = None,
-) -> SavedAccountProfile | None:
-    """Return the highest-priority signed-in backup profile on `harness_key` able to run a target model."""
-    normalized = normalize_budget_harness_key(harness_key)
-    if normalized not in ISOLATED_PROFILE_HARNESSES:
-        return None
-    models_to_check = tuple(candidate_models) if candidate_models else (model,)
-    best: tuple[int, int, SavedAccountProfile] | None = None
-    for idx, candidate in enumerate(list_account_profiles(normalized, home=home, now=now)):
-        if candidate.profile_id == current_profile_id:
-            continue
-        candidate_tier: int | None = None
-        for target in models_to_check:
-            if any(models_match_quota_key(target, key) for key, _ in candidate.exhausted_models):
-                continue
-            tier = _pi_profile_model_tier(candidate, target) if normalized == "pi" else 0
-            if tier is not None and (candidate_tier is None or tier < candidate_tier):
-                candidate_tier = tier
-        if candidate_tier is not None and (
-            best is None or (candidate_tier, idx) < (best[0], best[1])
-        ):
-            best = (candidate_tier, idx, candidate)
-    return best[2] if best is not None else None
-
-
-def maybe_prefer_healthy_pi_oauth_profile(
-    *,
-    model: str | None = None,
-    home: Path | None = None,
-    now: float | None = None,
-) -> str:
-    """Prefer a healthy `google-ai-ultra` OAuth profile before falling back to `google` API Key profiles."""
-    current_id = active_account_profile_id("pi", home=home)
-    if current_id == SIGNED_OUT_PROFILE_ID:
-        return current_id
-    profiles = list_account_profiles("pi", home=home, now=now)
-    current_profile = next((item for item in profiles if item.profile_id == current_id), None)
-    current_exhausted = current_profile is None or any(
-        models_match_quota_key(model, key) for key, _ in current_profile.exhausted_models
-    )
-    current_tier = (
-        _pi_profile_model_tier(current_profile, model) if current_profile is not None else None
-    )
-    if not current_exhausted and current_tier == 0:
-        return current_id
-    backup = select_healthy_backup_profile(
-        "pi",
-        current_profile_id=current_id,
-        model=model,
-        home=home,
-        now=now,
-    )
-    if backup is None:
-        return current_id
-    backup_tier = _pi_profile_model_tier(backup, model)
-    if (
-        current_exhausted or current_tier is None or (backup_tier == 0 and (current_tier or 0) > 0)
-    ) and (activate_account_profile("pi", backup.profile_id, home=home)):
-        return backup.profile_id
-    return current_id
-
-
 def earliest_profile_quota_reset(
     harness_key: str,
     *,
     model: str | None = None,
     candidate_models: Sequence[str | None] | None = None,
     max_exhausted_at: float | None = None,
+    profile_ids: Collection[str] | None = None,
     home: Path | None = None,
 ) -> tuple[str, float] | None:
     """Return `(profile_id, earliest_resets_at)` across signed-in profiles unlocking a target model."""
     normalized = normalize_budget_harness_key(harness_key)
     cutoff = max_exhausted_at if max_exhausted_at is not None else 0.0
+    allowed_ids = (
+        {pid.strip() for pid in profile_ids if pid and pid.strip()}
+        if profile_ids is not None
+        else None
+    )
     profile_entries = (
         [
             (profile.profile_id, profile.exhausted_models)
             for profile in list_account_profiles(normalized, home=home, now=cutoff)
+            if allowed_ids is None or profile.profile_id in allowed_ids
         ]
         if normalized in ISOLATED_PROFILE_HARNESSES
-        else [("default", profile_exhausted_models(normalized, "default", now=cutoff))]
+        else [("default", profile_exhausted_models(normalized, "default", now=cutoff, home=home))]
     )
     models_to_check = tuple(candidate_models) if candidate_models else (model,)
     best: tuple[str, float] | None = None
@@ -518,9 +628,9 @@ def finalize_staged_account_profile(
         and staged_info.fingerprint == default_info.fingerprint
     )
     if same_as_default:
-        clear_profile_quota_exhaustion(normalized, "default")
+        clear_profile_quota_exhaustion(normalized, "default", home=home)
 
-    profiles_dir = isolated_profiles_directory(normalized)
+    profiles_dir = isolated_profiles_directory(normalized, home=home)
     profiles_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     explicit_custom = (custom_label or "").strip()
     matched_dir = (
@@ -568,7 +678,7 @@ def finalize_staged_account_profile(
         and active_account_profile_id(normalized, home=home) == matched_dir.name
     )
     if matched_dir is not None:
-        clear_profile_quota_exhaustion(normalized, matched_dir.name)
+        clear_profile_quota_exhaustion(normalized, matched_dir.name, home=home)
         remove_isolated_profile_storage(normalized, matched_dir, home=home)
 
     now = time.time()
@@ -600,10 +710,10 @@ def finalize_staged_account_profile(
         json.dumps(metadata, indent=2, ensure_ascii=False) + "\n",
     )
     sync_isolated_profile_links(normalized, final_dir, default_dir)
-    clear_profile_quota_exhaustion(normalized, profile_id)
+    clear_profile_quota_exhaustion(normalized, profile_id, home=home)
     should_activate = activate or was_matched_active
     if should_activate:
-        write_active_profile_marker(normalized, profile_id)
+        write_active_profile_marker(normalized, profile_id, home=home)
     return SavedAccountProfile(
         normalized,
         profile_id,
@@ -613,6 +723,7 @@ def finalize_staged_account_profile(
         final_dir,
         (),
         staged_info.fingerprint,
+        _quota_key_from_seed(normalized, staged_info.quota_account_seed),
     )
 
 
@@ -635,7 +746,7 @@ def activate_account_profile(
         ).signed_in:
             return False
     else:
-        target_dir = isolated_profiles_directory(normalized) / clean_id
+        target_dir = isolated_profiles_directory(normalized, home=home) / clean_id
         if not is_promoted_profile_dir(target_dir):
             return False
         resolved_target = target_dir.resolve()
@@ -644,7 +755,7 @@ def activate_account_profile(
             normalized, resolved_target, is_default=False, home=home
         ).signed_in:
             return False
-    write_active_profile_marker(normalized, clean_id)
+    write_active_profile_marker(normalized, clean_id, home=home)
     return True
 
 
@@ -658,15 +769,17 @@ def delete_account_profile(harness_key: str, profile_id: str, *, home: Path | No
         SIGNED_OUT_PROFILE_ID,
     ):
         return False
-    if not (target_dir := isolated_profiles_directory(normalized) / clean_id).is_dir():
+    if not (target_dir := isolated_profiles_directory(normalized, home=home) / clean_id).is_dir():
         return False
     was_active = active_account_profile_id(normalized, home=home) == clean_id
     remove_isolated_profile_storage(normalized, target_dir, home=home)
-    clear_profile_quota_exhaustion(normalized, clean_id)
+    clear_profile_quota_exhaustion(normalized, clean_id, home=home)
     if was_active:
         remaining = list_account_profiles(normalized, home=home)
         write_active_profile_marker(
-            normalized, remaining[0].profile_id if remaining else SIGNED_OUT_PROFILE_ID
+            normalized,
+            remaining[0].profile_id if remaining else SIGNED_OUT_PROFILE_ID,
+            home=home,
         )
     return True
 
@@ -680,13 +793,15 @@ def sign_out_active_profile(harness_key: str, *, home: Path | None = None) -> bo
         return False
     if active_id != "default":
         return delete_account_profile(normalized, active_id, home=home)
-    clear_profile_quota_exhaustion(normalized, "default")
+    clear_profile_quota_exhaustion(normalized, "default", home=home)
     remaining = [
         profile
         for profile in list_account_profiles(normalized, home=home)
         if profile.profile_id != "default"
     ]
     write_active_profile_marker(
-        normalized, remaining[0].profile_id if remaining else SIGNED_OUT_PROFILE_ID
+        normalized,
+        remaining[0].profile_id if remaining else SIGNED_OUT_PROFILE_ID,
+        home=home,
     )
     return True

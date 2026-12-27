@@ -12,7 +12,7 @@ import shutil
 import sys
 from collections.abc import Sequence
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, ClassVar, cast
 
@@ -36,8 +36,11 @@ from forersi.workflow_runtimes.quota_recovery import (
     ROLLING_QUOTA_KEYWORDS,
     effective_quota_auto_resume_enabled,
     inspect_paused_session_quota_state,
+    is_controlled_operator_stop_reason,
     read_saved_paused_at_epoch,
+    set_quota_auto_resume_enabled,
 )
+from forersi.workflow_runtimes.subworkflows import resolve_enclosing_parent_session_dir
 from forersi.workflow_runtimes.task import HarnessBudget, Task
 from forersi.workflow_runtimes.task_state import (
     TaskBudgets,
@@ -60,33 +63,32 @@ from .i18n import (
     COLOR_BLUE,
     COLOR_SKY,
     PauseDiagnostic,
+    display_harness_badge,
     summarize_pause_reason,
     translate,
 )
 from .subworkflow_sessions import InnerSessionSummary, file_stat_signature
-from .team_snapshot import QuotaNoticeSnapshot
+from .team_snapshot import OAuthPoolSummarySnapshot, QuotaNoticeSnapshot
 
-ACTIONABLE_PAUSE_KINDS: tuple[str, ...] = ("quota", "auth", "budget", "deadline", "fault")
+_ACTIONABLE_PAUSE_KINDS: tuple[str, ...] = ("quota", "auth", "budget", "deadline", "fault")
 
 __all__ = [
-    "ACTIONABLE_PAUSE_KINDS",
     "PauseAlertResolution",
     "PauseAlertTarget",
-    "PauseBarSpec",
-    "PauseDetailContext",
     "PauseDetailModal",
     "build_pause_bar_spec",
-    "compute_exhausted_budget_axes",
+    "build_pause_detail_copy_text",
+    "build_pause_detail_modal",
     "copy_to_clipboard_nonblocking",
     "diagnose_session_pause",
     "extend_paused_session_budget",
     "format_global_alert_metadata",
-    "format_pause_detail_copy_text",
-    "load_pause_detail_context",
     "render_overview_pause_card",
     "resolve_pause_alert_targets",
+    "resolve_pause_detail_target",
     "resolve_sidebar_budget_attention",
     "sync_task_store_usage",
+    "toggle_pause_alert_autoresume",
 ]
 
 
@@ -111,7 +113,7 @@ class PauseAlertResolution:
 
 
 @dataclass(frozen=True, slots=True)
-class PauseBarSpec:
+class _PauseBarSpec:
     """Widget-neutral visual and button specification for `#pause-bar`."""
 
     headline: str
@@ -123,7 +125,7 @@ class PauseBarSpec:
 
 
 @dataclass(frozen=True, slots=True)
-class PauseDetailContext:
+class _PauseDetailContext:
     """On-demand full diagnostic payload assembled off-thread when opening `PauseDetailModal`."""
 
     target: PauseAlertTarget
@@ -161,6 +163,7 @@ def diagnose_session_pause(
         and paused_at is not None
         and paused_at > 0.0
         and "per-harness budget reached" not in lower_raw
+        and not is_controlled_operator_stop_reason(compact_raw)
         and any(kw in lower_raw for kw in ROLLING_QUOTA_KEYWORDS)
     ):
         _, det_reset, switched_ready = inspect_paused_session_quota_state(
@@ -199,7 +202,7 @@ def _resolve_target_budget_axes(
         and viewed_budgets is not None
         and target_directory.resolve() == viewed_directory.resolve()
     ):
-        return compute_exhausted_budget_axes(budgets=viewed_budgets, usage=viewed_usage)
+        return _compute_exhausted_budget_axes(budgets=viewed_budgets, usage=viewed_usage)
     child_revision = Task(target_directory, auto_start_clock=False).current_task
     child_constraints = (
         child_revision.task_submission.constraints if child_revision is not None else None
@@ -257,7 +260,7 @@ def resolve_pause_alert_targets(
         else viewed_auto_resume
     )
     root_accepts_child_alerts = root_live or (
-        root_diagnostic is not None and root_diagnostic.kind in ACTIONABLE_PAUSE_KINDS
+        root_diagnostic is not None and root_diagnostic.kind in _ACTIONABLE_PAUSE_KINDS
     )
     child_hit = (
         resolve_child_pause_diagnostic(
@@ -291,7 +294,7 @@ def resolve_pause_alert_targets(
     if (
         not root_live
         and root_diagnostic is not None
-        and root_diagnostic.kind in ACTIONABLE_PAUSE_KINDS
+        and root_diagnostic.kind in _ACTIONABLE_PAUSE_KINDS
     ):
         global_target = PauseAlertTarget(
             root_directory,
@@ -309,11 +312,32 @@ def resolve_pause_alert_targets(
     elif root_live and child_target is not None:
         global_target = child_target
 
+    viewed_resolved = viewed_directory.resolve()
+    viewed_is_subworkflow = resolve_enclosing_parent_session_dir(viewed_resolved) is not None
+    viewed_inner_entry = (
+        None
+        if is_root_view
+        else next(
+            (child for child in inner_sessions if child.directory.resolve() == viewed_resolved),
+            None,
+        )
+    )
+    viewed_actionable = (
+        True
+        if is_root_view
+        else (
+            False
+            if viewed_is_subworkflow
+            else (viewed_inner_entry.actionable if viewed_inner_entry is not None else True)
+        )
+    )
+
     active_target: PauseAlertTarget | None = None
     if (
-        not viewed_live
+        viewed_actionable
+        and not viewed_live
         and viewed_diagnostic is not None
-        and viewed_diagnostic.kind in ACTIONABLE_PAUSE_KINDS
+        and viewed_diagnostic.kind in _ACTIONABLE_PAUSE_KINDS
     ):
         active_target = PauseAlertTarget(
             viewed_directory,
@@ -333,7 +357,7 @@ def resolve_pause_alert_targets(
     elif (
         not root_live
         and root_diagnostic is not None
-        and root_diagnostic.kind in ACTIONABLE_PAUSE_KINDS
+        and root_diagnostic.kind in _ACTIONABLE_PAUSE_KINDS
     ):
         active_target = PauseAlertTarget(
             root_directory,
@@ -370,7 +394,7 @@ def build_pause_bar_spec(
     target: PauseAlertTarget,
     *,
     language: UiLanguage,
-) -> PauseBarSpec:
+) -> _PauseBarSpec:
     """Build localized text, colors, and 1-click recovery labels for `#pause-bar` in pure memory."""
     diagnostic = target.diagnostic
     is_chinese = language == "zh"
@@ -429,7 +453,7 @@ def build_pause_bar_spec(
         if (diagnostic.has_more_detail or target.is_delegated)
         else None
     )
-    return PauseBarSpec(
+    return _PauseBarSpec(
         headline=headline,
         detail=detail,
         primary_label=primary_label,
@@ -493,7 +517,7 @@ async def extend_paused_session_budget(
         total_cost = target_usage.total.cost_usd
         total_tokens = target_usage.total.total_tokens
         constraint_updates: dict[str, object] = {}
-        cost_exhausted, token_exhausted = compute_exhausted_budget_axes(
+        cost_exhausted, token_exhausted = _compute_exhausted_budget_axes(
             budgets=target_budgets,
             usage=target_usage,
         )
@@ -569,6 +593,7 @@ def resolve_sidebar_budget_attention(
     root_diag: PauseDiagnostic | None,
     child_diag: PauseDiagnostic | None,
     quota_notices: Sequence[QuotaNoticeSnapshot],
+    oauth_pools: Sequence[OAuthPoolSummarySnapshot] = (),
 ) -> str:
     """Return sidebar attention tag (`'auth'`, `'ready'`, `'action'`, or `''`) for `账号与预算`."""
     for diagnostic in (root_diag, child_diag):
@@ -580,7 +605,25 @@ def resolve_sidebar_budget_attention(
             return "ready" if diagnostic.quota_reset_due else "action"
         if diagnostic.kind in ("budget", "deadline"):
             return "action"
-    if any(not notice.active_fallbacks for notice in quota_notices):
+    for notice in quota_notices:
+        if notice.active_fallbacks:
+            continue
+        badge = display_harness_badge(notice.harness)
+        pool = next(
+            (
+                p
+                for p in oauth_pools
+                if p.harness == notice.harness or display_harness_badge(p.harness) == badge
+            ),
+            None,
+        )
+        if (
+            pool is not None
+            and pool.enabled_count >= 2
+            and pool.healthy_count > 0
+            and not notice.whole_harness
+        ):
+            continue
         return "action"
     return ""
 
@@ -646,7 +689,7 @@ def resolve_child_pause_diagnostic(
             language=language,
             auto_resume_enabled=child_auto_resume,
         )
-        if diagnostic is not None and diagnostic.kind in ACTIONABLE_PAUSE_KINDS:
+        if diagnostic is not None and diagnostic.kind in _ACTIONABLE_PAUSE_KINDS:
             return (child_directory, diagnostic, child_auto_resume)
     return None
 
@@ -662,7 +705,7 @@ def sync_task_store_usage(task_store: Task, usage: SessionUsageSummary) -> None:
     )
 
 
-def compute_exhausted_budget_axes(
+def _compute_exhausted_budget_axes(
     *,
     budgets: TaskBudgets,
     usage: SessionUsageSummary,
@@ -698,7 +741,94 @@ def compute_exhausted_budget_axes(
 # -------------------------------------------------------------------------
 
 
-def load_pause_detail_context(target: PauseAlertTarget) -> PauseDetailContext:
+def resolve_pause_detail_target(
+    resolution: PauseAlertResolution,
+    *,
+    viewed_directory: Path,
+    viewed_diagnostic: PauseDiagnostic | None,
+    viewed_auto_resume: bool,
+) -> PauseAlertTarget | None:
+    """Resolve the best available `PauseAlertTarget` for on-demand diagnostic inspection."""
+    if resolution.active_bar_target is not None:
+        return resolution.active_bar_target
+    if resolution.global_alert_target is not None:
+        return resolution.global_alert_target
+    if viewed_diagnostic is not None:
+        return PauseAlertTarget(
+            viewed_directory,
+            viewed_diagnostic,
+            is_delegated=False,
+            auto_resume_enabled=viewed_auto_resume,
+        )
+    return None
+
+
+async def build_pause_detail_modal(
+    target: PauseAlertTarget,
+    *,
+    language: UiLanguage,
+    actionable: bool,
+) -> PauseDetailModal:
+    """Load `_PauseDetailContext` off-thread and build `PauseDetailModal` for `target`."""
+    spec = build_pause_bar_spec(target, language=language)
+    primary_lbl = (
+        spec.primary_label
+        if (target.diagnostic.kind in _ACTIONABLE_PAUSE_KINDS and actionable)
+        else None
+    )
+    context = await asyncio.to_thread(_load_pause_detail_context, target)
+    return PauseDetailModal(
+        context,
+        primary_label=primary_lbl,
+        language=language,
+    )
+
+
+def build_pause_detail_copy_text(target: PauseAlertTarget, language: UiLanguage) -> str:
+    """Load pause diagnostic context synchronously and format plain-text clipboard payload."""
+    return _format_pause_detail_copy_text(_load_pause_detail_context(target), language)
+
+
+async def toggle_pause_alert_autoresume(
+    resolution: PauseAlertResolution,
+    *,
+    viewed_directory: Path,
+    viewed_auto_resume: bool,
+) -> tuple[Path, bool, PauseAlertResolution]:
+    """Toggle `auto_resume_on_quota_reset` off-thread and return `(target_dir, enabled, alerts)`."""
+    target = resolution.active_bar_target
+    target_directory = (
+        target.session_directory.resolve() if target is not None else viewed_directory.resolve()
+    )
+    current_enabled = target.auto_resume_enabled if target is not None else viewed_auto_resume
+    new_enabled = not current_enabled
+    await asyncio.to_thread(set_quota_auto_resume_enabled, target_directory, new_enabled)
+    if target is None:
+        return (target_directory, new_enabled, resolution)
+    updated_target = replace(target, auto_resume_enabled=new_enabled)
+    updated_resolution = PauseAlertResolution(
+        active_bar_target=updated_target,
+        global_alert_target=(
+            updated_target
+            if (
+                resolution.global_alert_target is not None
+                and resolution.global_alert_target.session_directory.resolve() == target_directory
+            )
+            else resolution.global_alert_target
+        ),
+        child_target=(
+            updated_target
+            if (
+                resolution.child_target is not None
+                and resolution.child_target.session_directory.resolve() == target_directory
+            )
+            else resolution.child_target
+        ),
+    )
+    return (target_directory, new_enabled, updated_resolution)
+
+
+def _load_pause_detail_context(target: PauseAlertTarget) -> _PauseDetailContext:
     """Resolve offending member and trailing `workflow.log` error excerpt once on modal open."""
     session_dir = target.session_directory.resolve()
     diagnostic = target.diagnostic
@@ -722,7 +852,7 @@ def load_pause_detail_context(target: PauseAlertTarget) -> PauseDetailContext:
         if (log_path is not None and diagnostic.kind == "fault")
         else ""
     )
-    return PauseDetailContext(
+    return _PauseDetailContext(
         target=target,
         actor_member=actor_member,
         log_path=log_path,
@@ -1001,7 +1131,7 @@ def copy_to_clipboard_nonblocking(app: Any, payload: str) -> None:
         spawn_fn(_copy_to_system_clipboard_async(payload))
 
 
-def format_pause_detail_copy_text(context: PauseDetailContext, language: UiLanguage) -> str:
+def _format_pause_detail_copy_text(context: _PauseDetailContext, language: UiLanguage) -> str:
     """Assemble clean plain-text diagnostic summary for 1-click OSC 52 clipboard copy."""
     target = context.target
     diag = target.diagnostic
@@ -1105,7 +1235,7 @@ class PauseDetailModal(ModalScreen[str | None]):
 
     def __init__(
         self,
-        context: PauseDetailContext,
+        context: _PauseDetailContext,
         *,
         primary_label: str | None,
         language: UiLanguage,
@@ -1115,7 +1245,7 @@ class PauseDetailModal(ModalScreen[str | None]):
         self.context = context
         self.primary_label = primary_label
         self.language = language
-        self.copy_payload = format_pause_detail_copy_text(context, language)
+        self.copy_payload = _format_pause_detail_copy_text(context, language)
 
     def _tr(self, key: str) -> str:
         """Translate `key` into `self.language`."""

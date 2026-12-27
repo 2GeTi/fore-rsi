@@ -526,8 +526,18 @@ def bake_comet_box(
             if right_budget >= 4:
                 trimmed_r = Text(header_right, no_wrap=True)
                 trimmed_r.truncate(right_budget - 3, overflow="ellipsis")
-                header_right = trimmed_r.plain
-                right_text = Text(f" {header_right} {horiz}", no_wrap=True)
+                clean_r = trimmed_r.plain
+                if clean_r.endswith("…"):
+                    stem_r = clean_r[:-1].rstrip("-_./ ")
+                    clean_r = f"{stem_r}…" if stem_r else ""
+                else:
+                    clean_r = clean_r.rstrip("-_./ ")
+                header_right = clean_r
+                right_text = (
+                    Text(f" {header_right} {horiz}", no_wrap=True)
+                    if header_right
+                    else Text("", no_wrap=True)
+                )
             else:
                 header_right = ""
                 right_text = Text("", no_wrap=True)

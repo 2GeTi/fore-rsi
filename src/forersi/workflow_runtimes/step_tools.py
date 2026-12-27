@@ -22,6 +22,7 @@ if TYPE_CHECKING:
     from forersi.workflow_runtimes.base_agent import BaseAgent
 
 __all__ = [
+    "MAX_PROGRESS_CONTINUATION_GRANTS",
     "ExpectedToolCalls",
     "InboxMessage",
     "StepCallOutcome",
@@ -66,9 +67,12 @@ type ToolSubmissionStatus = Literal["submitted", "not_submitted", "exceed_limit_
 type StepCallOutcome = ToolSubmissionStatus | Literal["interrupted"]
 
 
+MAX_PROGRESS_CONTINUATION_GRANTS = 6
+
+
 @dataclass
 class StepToolCalls:
-    """Track accepted tool calls and `ToolError` rejections during one attempt of a workflow step."""
+    """Track accepted tool calls, idle streaks, and `ToolError` rejections across a workflow step."""
 
     expected: ExpectedToolCalls
     attempt_number: int
@@ -76,6 +80,11 @@ class StepToolCalls:
     successful_tools: set[str] = field(default_factory=set)
     outcome: StepCallOutcome | None = None
     tool_errors: list[tuple[str, str]] = field(default_factory=list)
+    idle_attempts: int = 1
+    continuation_grants: int = 0
+    attempt_baseline_calls: int = 0
+    attempt_baseline_conversation: str = ""
+    attempt_baseline_tools: int = 0
 
     def has_expected_tool_calls(self) -> bool:
         """Return whether `successful_tools` satisfies `expected`."""
@@ -382,7 +391,7 @@ async def send_team_message(
 ) -> dict[str, object]:
     """Send a 1-to-1 `scope="member"` note when a specific teammate's concrete action is required.
 
-    Worker roles (`Explorer`, `Experimenter`, `Maintainer`, `Curator`) support `scope="member"`
+    Worker roles (`Explorer`, `Experimenter`, `Maintainer`, `Knowledge`) support `scope="member"`
     exclusively (`target="<workgroup>/<agent>"` or unambiguous `"<agent>"`), keeping routine
     progress, falsifications, promotions, and evaluation pre-syncs at zero chat messages (write
     shared technical truth to `record.md`, `shared/target_profile.md`, or

@@ -76,7 +76,9 @@ rsi-default = "forersi.workflows.rsi.default.workflow:RsiDefaultWorkflow"
 forersi-maintain = "forersi.workflows.maintain.default.workflow:ForersiMaintainWorkflow"
 sidecar-watchdog = "forersi.workflows.sidecar.watchdog.workflow:SidecarWatchdogWorkflow"
 sidecar-checker = "forersi.workflows.sidecar.checker.workflow:SidecarCheckerWorkflow"
-sidecar-knowledge = "forersi.workflows.sidecar.knowledge.workflow:SidecarKnowledgeWorkflow"
+sidecar-knowledge-live = "forersi.workflows.sidecar.knowledge.live.workflow:SidecarKnowledgeLiveWorkflow"
+sidecar-knowledge-distill = "forersi.workflows.sidecar.knowledge.distill.workflow:SidecarKnowledgeDistillWorkflow"
+sidecar-knowledge-survey = "forersi.workflows.sidecar.knowledge.survey.workflow:SidecarKnowledgeSurveyWorkflow"
 
 [dependency-groups]
 dev = [
@@ -96,12 +98,13 @@ namespaces = false
 [tool.setuptools.package-data]
 "*" = [
     "README.md",
+    "common_prompts/**/*.j2",
     "prompts/**/*.j2",
 ]
 "forersi" = ["py.typed"]
 "forersi.reporting" = ["templates/*.j2"]
 "forersi.ui.tui" = ["assets/*.png"]
-"forersi.workflow_runtimes" = ["templates/knowledge_base/*.md"]
+"forersi.workflow_runtimes" = ["templates/knowledge/*.md"]
 "forersi.workflows.principles" = ["*.j2", "*.md"]
 "forersi.agent_runtimes.pi" = ["context_window.ts", "ipc.ts", "login.ts", "tool_mcp.ts"]
 "forersi.agent_runtimes.claude_code" = [

@@ -162,7 +162,10 @@ _RUNTIME_INJECTED_TEMPLATE_VARS: frozenset[str] = frozenset(
         "session_dir",
         "shared_dir",
         "workspace_dir",
-        "knowledge_base_dir",
+        "knowledge_dir",
+        "knowledge_store",
+        "session_knowledge",
+        "mounted_knowledge",
         "role_name",
         "agent_id",
         "turn_index",
@@ -336,47 +339,92 @@ def summarize_companion_turn_gates(
     only_sidecar_dirs: Sequence[Path],
     prefixes: Sequence[str],
     continuity_kind: ConversationContinuityKind = "per_invocation_blind_reset",
+    is_companion: bool = True,
+    registered_step_tools: Sequence[str] = (),
 ) -> StateGraphSummary | None:
-    """Summarize companion sidecar `ExpectedToolCalls` gates into a `StateGraphSummary`."""
+    """Summarize `ExpectedToolCalls` or `step_models` turn gates into a `StateGraphSummary`."""
     gates = [
         member_val
         for _, member_val in inspect.getmembers(lead_cls)
         if isinstance(member_val, ExpectedToolCalls)
     ]
-    if not gates:
+    if gates:
+        gates.sort(key=lambda item: item.step)
+    elif registered_step_tools:
+        gates = [
+            ExpectedToolCalls(step=tool_name, tools=frozenset({tool_name}))
+            for tool_name in registered_step_tools
+        ]
+    else:
         return None
-    gates.sort(key=lambda item: item.step)
 
     step_templates: list[str] = []
+    seen_tpls: set[str] = set()
     for root in only_sidecar_dirs:
         for prefix in prefixes:
             role_dir = root / prefix
             if role_dir.is_dir():
                 for j2_path in sorted(role_dir.glob("*.j2")):
-                    if j2_path.name != "system.j2":
-                        step_templates.append(j2_path.relative_to(root).as_posix())
+                    if j2_path.name != "system.j2" and not j2_path.name.startswith("_"):
+                        rel = j2_path.relative_to(root).as_posix()
+                        if rel not in seen_tpls:
+                            seen_tpls.add(rel)
+                            step_templates.append(rel)
 
     default_tpl = step_templates[0] if len(step_templates) == 1 else f"{prefixes[0]}/system.j2"
+    scope_prefix = (
+        f"Companion `{sidecar_name}`" if is_companion else f"`{sidecar_name}` `{role_name}`"
+    )
     is_reset = continuity_kind != "continuous_with_watermark_rotation"
+
+    def _match_gate_template(idx: int, gate: ExpectedToolCalls) -> str:
+        if len(step_templates) == 1:
+            return step_templates[0]
+        tokens = {
+            tok
+            for raw in (gate.step, *gate.tools)
+            for tok in re.split(r"[^a-z0-9]+", raw.lower())
+            if tok and tok not in {"submit", "complete", "check", "verify", "turn", "rsi"}
+        }
+        best_tpl: str | None = None
+        best_score = 0
+        for tpl in step_templates:
+            stem_tokens = {tok for tok in re.split(r"[^a-z0-9]+", Path(tpl).stem.lower()) if tok}
+            score = len(tokens & stem_tokens)
+            if score > best_score:
+                best_score = score
+                best_tpl = tpl
+        if best_tpl is not None:
+            return best_tpl
+        if len(step_templates) == len(gates):
+            return step_templates[idx]
+        return default_tpl
+
+    allowed_all = tuple(gate.step for gate in gates)
     steps = tuple(
         StateStepSummary(
             state=gate.step,
-            template=default_tpl,
-            purpose=f"Companion `{sidecar_name}` turn gated by `{', '.join(sorted(gate.tools))}`.",
+            template=_match_gate_template(idx, gate),
+            purpose=f"{scope_prefix} turn gated by `{', '.join(sorted(gate.tools))}`.",
             exit_tools=tuple(sorted(gate.tools)),
-            allowed_next=(gate.step,),
+            allowed_next=allowed_all if len(gates) > 1 else (gate.step,),
             require_all_exit_tools=gate.require_all,
-            is_reset_origin=is_reset,
+            is_reset_origin=(
+                is_reset
+                if idx == 0
+                else ((is_reset and len(gates) == 1) or "pass" not in gate.step)
+            ),
         )
-        for gate in gates
+        for idx, gate in enumerate(gates)
     )
+    reset_origins = tuple(step.state for step in steps if step.is_reset_origin) or (steps[0].state,)
     return StateGraphSummary(
         graph_name=f"{sidecar_name}/{role_name.lower()}",
         role_name=role_name,
-        reset_origins=tuple(step.state for step in steps),
+        reset_origins=reset_origins,
         steps=steps,
         source_workflow=sidecar_name,
-        is_companion=True,
+        is_companion=is_companion,
     )
 
 
@@ -766,7 +814,9 @@ def _discover_known_mcp_tool_universe() -> frozenset[str]:
         if not root.is_dir():
             continue
         for py_file in root.rglob("*.py"):
-            if "knowledge_base" in py_file.parts or "workflow_check" in py_file.parts:
+            if "knowledge" in py_file.parts and sub != "workflows":
+                continue
+            if "workflow_check" in py_file.parts:
                 continue
             with suppress(OSError, UnicodeError):
                 src = py_file.read_text(encoding="utf-8")
@@ -2534,8 +2584,7 @@ def _collect_workflow_python_modules(
         resolved_pkg = package_dir.resolve()
         seen_dirs.add(resolved_pkg)
         for p in sorted(resolved_pkg.rglob("*.py")):
-            if "knowledge_base" not in p.parts:
-                py_files.append(p.resolve())
+            py_files.append(p.resolve())
 
     for base_cls in inspect.getmro(type(workflow_obj)):
         if base_cls in (object, BaseWorkflow):

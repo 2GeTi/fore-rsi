@@ -1,0 +1,22 @@
+{#
+SPDX-License-Identifier: Apache-2.0
+SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
+#}
+
+{% include "principles/periodic_principles_refresh.j2" -%}
+{% if steering_feedback %}
+Operator steering update:
+{{ steering_feedback }}
+
+{% endif -%}
+Phase 2 (`AUTHOR_KNOWLEDGE`): run `<15s` probes and author or revise 9-section knowledge cards in place inside `{{ target_knowledge_dir }}` (index: `{{ target_index_path }}`; task requirements: `{{ operator_intent_path }}`{% if local_operator_intent_path is defined and local_operator_intent_path %}; standalone survey intent: `{{ local_operator_intent_path }}`{% endif %}; guides: {{ principle_paths | human_list(code=true) }}).
+
+- Screened topics: {{ screened_topics | human_list(code=true) }}
+- Cloned repositories (`{{ repos_cache_dir }}`): {{ cached_repos | human_list(empty="none", code=true) }}
+- Unpacked literature (`{{ literature_cache_dir }}`): {{ cached_literature | human_list(empty="none", code=true) }}
+- Credibility & `<15s` probe plan: {{ credibility_and_probe_plan }}
+{% if paired_overlay_dir %}- Paired local companion overlay directory (write private `<category>/<slug>/` companion files here by absolute path; keep `<category>/<slug>.md` and `index.md` solely in `{{ target_knowledge_dir }}`): `{{ paired_overlay_dir }}`
+{% endif %}
+1. Execute exit-`0` `<15s` local probes (`python3 -B`, pairing asymmetric forward verification with concrete boundary counterexamples, and removing any temporary scratch outside `{{ target_knowledge_dir }}`{% if paired_overlay_dir %} and `{{ paired_overlay_dir }}`{% endif %} afterward) to verify core mechanisms and boundary cliffs against `{{ repos_cache_dir }}` and `{{ literature_cache_dir }}`.
+2. Edit `{{ target_knowledge_dir }}` in place: execute write-time belief revision first (revising, merging, or `rm`-ing any existing card disproved or narrowed by primary code or your `<15s` probes and updating dependent `../<category>/<slug>.md` links), and author atomic, invariant-scoped pure-cognitive 9-section `<category>/<slug>.md` cards (bounded Section-5 provenance + host-parameterized invariants + three-tier Section-2/6 cross-platform applicability; pinned code coordinates in `<category>/<slug>/code_refs.md`{% if paired_overlay_dir %} or private `{{ paired_overlay_dir }}/<category>/<slug>/local_code_refs.md`{% endif %} alongside `<category>/<slug>/verify_probe.py` or kernels with zero `ln -s` symlinks or public local-path leaks).
+3. Explain what your probes and cross-source checks confirmed or falsified in plain prose, then call `{{ tool }}` in this same turn.

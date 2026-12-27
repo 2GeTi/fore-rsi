@@ -210,7 +210,7 @@ forersi stop --session sglang-throughput`,
     vCh1: "1. 启动会话",
     vCh2: "2. 并行探索",
     vCh3: "3. 主干合流",
-    vCh4: "4. 团队与知识库",
+    vCh4: "4. 团队与知识",
     tuiWp: "工作进展",
     tuiTerm: "终端",
     sbWorkspace: "工作区",
@@ -220,7 +220,7 @@ forersi stop --session sglang-throughput`,
     tabCurve: "进展曲线",
     tabTeam: "Agent 团队",
     tabOverview: "概览",
-    tabKnowledge: "任务知识库",
+    tabKnowledge: "知识",
     tabCost: "成本与用量",
     wd1: "◈ 巡查报告 #1 / 阶段进展审视",
     wd2: "◈ 巡查报告 #2 / 主干合流建议",
@@ -391,6 +391,7 @@ window.FORERSI_WALKTHROUGH = {
       ["✓ coordinator", "gpt-5.4", "Coordinating budgets & branch merge", "#cbd5e1"],
       ["● watchdog-1", "gpt-5.4 (high)", "Monitoring live progress & anomalies (2 reviews)", "#a78bfa"],
       ["✓ checker-1", "claude-opus-4-6", "Checking proposals, full files & parity", "#52b788"],
+      ["✓ knowledge-1", "gpt-5.4", "Curated 3 verified 9-section articles in knowledge/", "#52b788"],
       ["✓ explorer-1", "gpt-5.4", "Concluded #4 variable-width supergraph", "#52b788"],
       ["● explorer-2", "gpt-5.4", "Testing #3 prefill MoE reduction", "#60a5fa"],
       ["✓ explorer-4", "claude-opus-4-6", "Merged #1 + #4 into unified trunk #5", "#52b788"],
@@ -412,13 +413,13 @@ window.FORERSI_WALKTHROUGH = {
     cmd: "forersi --session sglang-throughput \\\n  --workflow task-inference \\\n  --model gpt-5.4 \\\n  --task tasks/inference/sglang-throughput_zh.md",
     logs: [
       "✓ 已校验本地 Agent 凭据与隔离工作区环境",
-      "✓ 多角色团队已就绪：1 Coordinator、4 Explorer、1 Checker、2 Experimenter、1 Watchdog",
+      "✓ 多角色团队已就绪：1 Coordinator、4 Explorer、1 Checker、2 Experimenter、1 Watchdog、1 Knowledge",
       "✓ 共享权重与热评测环境准备完毕，正在打开工作进展视图…",
     ],
     tabExp: "探索图",
     tabCurve: "进展曲线",
     tabTeam: "Agent 团队",
-    dTabs: ["概览", "节点 #5", "任务知识库 (3)", "成本与用量"],
+    dTabs: ["概览", "节点 #5", "知识 (3)", "成本与用量"],
     mhA: ["✓ 1 已成熟", "● 3 实验中", "○ 0 未采纳", "工作流: task-inference / 估算成本 $38.40 / 96.2M Token"],
     mhB: ["✓ 3 已成熟", "● 1 实验中", "○ 1 未采纳", "工作流: task-inference / 估算成本 $86.10 / 221.5M Token"],
     mhC: ["✓ 4 已成熟", "● 1 实验中", "○ 1 未采纳", "工作流: task-inference / 估算成本 $112.60 / 294.0M Token"],
@@ -445,6 +446,7 @@ window.FORERSI_WALKTHROUGH = {
       ["✓ coordinator", "gpt-5.4", "统筹资源预算与分支合流进度", "#cbd5e1"],
       ["● watchdog-1", "gpt-5.4 (high)", "跨分支巡检与异常纠偏（2 份报告）", "#a78bfa"],
       ["✓ checker-1", "claude-opus-4-6", "独立盲审候选方案、完整源码与评测条件", "#52b788"],
+      ["✓ knowledge-1", "gpt-5.4", "已整理 3 篇经核验的九小节知识条目至 knowledge/", "#52b788"],
       ["✓ explorer-1", "gpt-5.4", "已完成 #4 变宽验证超级图结项", "#52b788"],
       ["● explorer-2", "gpt-5.4", "正在跟进 #3 预填充 MoE 归约实验", "#60a5fa"],
       ["✓ explorer-4", "claude-opus-4-6", "将 #1 与 #4 合流为主干 #5", "#52b788"],
@@ -504,6 +506,7 @@ window.FORERSI_SCENARIOS = [
       ["checkers", [["checker-1", true, "review"]]],
       ["experimenters", [["experimenter-1", true, "slot-0"], ["experimenter-2", true, "slot-1"]]],
       ["watchdogs", [["watchdog-1", true, "2 rev"]]],
+      ["knowledge", [["knowledge-1", true, "3 art"]]],
     ],
     team: {
       cols: {
@@ -514,6 +517,7 @@ window.FORERSI_SCENARIOS = [
         ["✓ coordinator", "gpt-5.4", { en: "Coordinating budgets & branch merge", zh: "统筹资源预算与分支合流" }, "#253349"],
         ["● watchdog-1", "gpt-5.4 (high)", { en: "Monitoring live progress (2 reviews)", zh: "跨分支巡检与异常纠偏 (2 份报告)" }, "#5b4699"],
         ["✓ checker-1", "claude-opus-4-6", { en: "Checking proposals & test parity", zh: "独立核查候选方案与样本一致性" }, "#1f6f43"],
+        ["✓ knowledge-1", "gpt-5.4", { en: "Curated 3 verified articles in knowledge/", zh: "整理 3 篇经核验知识条目至 knowledge/" }, "#1f6f43"],
       ],
       c1: [
         ["✓ explorer-1", "gpt-5.4", { en: "Concluded #4 CUDA supergraph", zh: "完成 #4 变宽验证超级图结项" }, "#1f6f43"],
@@ -584,18 +588,18 @@ window.FORERSI_SCENARIOS = [
         notes: {
           en: [
             "Measured a 1.2% throughput regression at concurrency 16 due to lower MoE grouped-GEMM occupancy on small slices.",
-            "Retired cleanly and recorded in Task knowledge so later branches favor decode-aware dynamic pacing.",
+            "Retired cleanly and recorded in Knowledge so later branches favor decode-aware dynamic pacing.",
           ],
           zh: [
             "实验测得并发 16 吞吐回退 1.2%，原因是固定窄分块降低了 MoE 分组矩阵乘的算力利用率。",
-            "按实验结论归档为未采纳，并将原因记入知识库供后续分支参考。",
+            "按实验结论归档为未采纳，并将失效前提记入知识目录供后续分支核对。",
           ],
         },
         file: "explorations/2-static-2k-chunk/conclusion.md",
         diff: [
           ["h", "@@ Branch Conclusion: Not Adopted @@"],
           ["d", "- chunk_prefill_size = 2048  # c16: 218.9 tok/s (-1.2%)"],
-          ["a", "+ Recorded MoE occupancy floor in knowledge_base/"],
+          ["a", "+ Recorded MoE occupancy floor in knowledge/"],
         ],
       },
       {
@@ -760,6 +764,7 @@ window.FORERSI_SCENARIOS = [
       ["checkers", [["checker-1", false, "review"]]],
       ["experimenters", [["experimenter-1", false, "cpu-4t"]]],
       ["watchdogs", [["watchdog-1", false, "4 rev"]]],
+      ["knowledge", [["knowledge-1", false, "3 art"]]],
     ],
     team: {
       cols: {
@@ -978,6 +983,7 @@ window.FORERSI_SCENARIOS = [
       ["checkers", [["checker-1", false, "review"]]],
       ["experimenters", [["experimenter-1", false, "cpu-4t"]]],
       ["watchdogs", [["watchdog-1", false, "2 rev"]]],
+      ["knowledge", [["knowledge-1", false, "3 art"]]],
     ],
     team: {
       cols: {
@@ -1223,10 +1229,10 @@ window.FORERSI_SCENARIOS = [
         title: { en: "#0: Snapshot of Built-in Inference Workflow", zh: "#0：内置 Inference 工作流起始快照" },
         notes: {
           en: [
-            "Registered workflow.py, prompts/, and knowledge_base/ as #0 and inspected prior session logs to identify recurring cold-start and multi-change bundling waste.",
+            "Registered workflow.py, prompts/, and README.md as #0 and inspected prior session logs to identify recurring cold-start and multi-change bundling waste.",
           ],
           zh: [
-            "将 workflow.py、prompts/ 与 knowledge_base/ 登记为 #0，并通过分析前序运行记录定位冷启动重测与多改动混绑等共性耗时瓶颈。",
+            "将 workflow.py、prompts/ 与 README.md 登记为 #0，并通过分析前序运行记录定位冷启动重测与多改动混绑等共性耗时瓶颈。",
           ],
         },
         file: "workspaces/0-inference-baseline/workflow.py",
@@ -1326,12 +1332,12 @@ window.FORERSI_SCENARIOS = [
     },
     knowledge: {
       en: [
-        ["meta-knowledge/hooks-over-prompt-walls.md", "Enforce deterministic measurement invariants in workflow.py validation hooks while keeping standing role prompts concise."],
-        ["meta-knowledge/warm-screening-funnel.md", "Preparing a shared warm harness once up front lets Explorers discard weak ideas in seconds before full benchmarks."],
+        ["architecture/hooks-over-prompt-walls.md", "Enforce deterministic measurement invariants in workflow.py validation hooks while keeping standing role prompts concise."],
+        ["evaluation/warm-screening-funnel.md", "Preparing a shared warm harness once up front lets Explorers discard weak ideas in seconds before full benchmarks."],
       ],
       zh: [
-        ["meta-knowledge/hooks-over-prompt-walls.md", "确定性的数据与状态校验应放在 workflow.py 钩子中执行，让常驻提示词保持简明清晰。"],
-        ["meta-knowledge/warm-screening-funnel.md", "开局一次性备好跨分支共享热环境，能用轻量快筛低成本排除无效改动。"],
+        ["architecture/hooks-over-prompt-walls.md", "确定性的数据与状态校验应放在 workflow.py 钩子中执行，让常驻提示词保持简明清晰。"],
+        ["evaluation/warm-screening-funnel.md", "开局一次性备好跨分支共享热环境，能用轻量快筛低成本排除无效改动。"],
       ],
     },
     cost: {

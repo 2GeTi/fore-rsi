@@ -23,7 +23,11 @@ from forersi.config import WorkflowConfig
 from forersi.reporting import BASELINE_ID
 from forersi.workflow_runtimes.agent_scheduler import AgentAllocation, infer_model_family
 from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent
-from forersi.workflow_runtimes.subworkflows import subworkflows_directory
+from forersi.workflow_runtimes.sidebar_panes import sync_workflow_sidebar_panes
+from forersi.workflow_runtimes.subworkflows import (
+    reclaim_disabled_subworkflow_if_empty,
+    subworkflows_directory,
+)
 from forersi.workflow_runtimes.task import TaskRevision, TaskSubmission
 from forersi.workflow_runtimes.turn_errors import (
     AgentQuotaExhaustedError,
@@ -36,6 +40,8 @@ from forersi.workflow_runtimes.workspace_provisioning import remove_provisioned_
 from .checker import (
     CheckerAgent,
     ConclusionValidator,
+    KnowledgeCheckVerdict,
+    KnowledgeReviewSpec,
     PublicationCandidateSpec,
     PublicationCheck,
     provision_verification_workspace,
@@ -108,7 +114,7 @@ class AttachedCheckerSidecar:
         rubber-stamp drift:
 
             ensure_started() + sync_with_parent()
-                --> provision isolated verification checkout(s) for #1+
+                --> provision isolated verification checkout(s) for #0..#N
                 --> execute_with_failover(acquire cross-family Checker -> verify_publication_batch)
                 --> record_review_duration() --> remove verification checkout(s) in finally
         """
@@ -121,19 +127,18 @@ class AttachedCheckerSidecar:
         try:
             for spec in specs:
                 verify_ws: Path | None = None
-                if not spec.is_baseline and spec.exploration_id != BASELINE_ID:
-                    item = pool.get(spec.exploration_id)
-                    if item.code_workspace_path and Path(item.code_workspace_path).is_dir():
-                        self.verification_seq += 1
-                        verify_ws = await asyncio.to_thread(
-                            provision_verification_workspace,
-                            sub_wf.workspaces_directory,
-                            Path(item.code_workspace_path),
-                            sequence_number=self.verification_seq,
-                            exploration_id=spec.exploration_id,
-                        )
-                        if verify_ws is not None:
-                            provisioned_dirs.append(verify_ws)
+                item = pool.get(spec.exploration_id)
+                if item.code_workspace_path and Path(item.code_workspace_path).is_dir():
+                    self.verification_seq += 1
+                    verify_ws = await asyncio.to_thread(
+                        provision_verification_workspace,
+                        sub_wf.workspaces_directory,
+                        Path(item.code_workspace_path),
+                        sequence_number=self.verification_seq,
+                        exploration_id=spec.exploration_id,
+                    )
+                    if verify_ws is not None:
+                        provisioned_dirs.append(verify_ws)
                 enriched_specs.append(replace(spec, verification_workspace=verify_ws))
 
             t0 = monotonic()
@@ -171,6 +176,21 @@ class AttachedCheckerSidecar:
             checker.agent_runtime.agent_config.model,
         )
 
+    async def review_knowledge_turn(
+        self,
+        spec: KnowledgeReviewSpec,
+        *,
+        author: BaseAgent | None = None,
+    ) -> tuple[KnowledgeCheckVerdict, str, str | None]:
+        """Run a fresh cross-family blind `Checker` verification on a `knowledge-1` turn diff."""
+        await self.ensure_started()
+        await self.sync_with_parent(self.parent.task.current_task)
+        checker, verdict = await self.execute_with_failover(
+            author=author,
+            run_fn=lambda c: c.verify_knowledge_turn(spec),
+        )
+        return verdict, checker.get_full_name(), checker.agent_runtime.agent_config.model
+
     async def close(self, *, completed: bool = False) -> None:
         """Shut down the resident `SidecarCheckerWorkflow` cleanly when parent exits."""
         self.closing = True
@@ -207,8 +227,70 @@ class AttachedCheckerSidecar:
     # Sidecar startup, parent sync, cross-family leasing, and telemetry
     # ------------------------------------------------------------------
 
+    async def ensure_ready_if_enabled(
+        self,
+        revision: TaskRevision | None = None,
+    ) -> SidecarCheckerWorkflow | None:
+        """Initialize `<session>/subworkflows/sidecar-checker/` at 0 LLM tokens when `Checker` is enabled.
+
+        Called by `TaskDefaultWorkflow.run_workflow` upon task activation and across task/overlay
+        revision hooks so `sidecar-checker` (`checker-1` sleeping) is immediately visible in the
+        left sidebar without spawning any LLM CLI process until a blind review is requested.
+        """
+        active_rev = revision or self.parent.task.current_task
+        if (
+            active_rev is None
+            or self.closing
+            or self.parent.shutting_down
+            or self.parent.stop_requested.is_set()
+            or self.parent.task.should_stop
+        ):
+            return None
+        submission = build_checker_sidecar_submission(self.parent, active_rev)
+        if not any(
+            alloc.quota != 0
+            for alloc in submission.agent_team.roles.get(CheckerAgent.role_name, ())
+        ):
+            if self.subworkflow is not None or self.runner_task is not None:
+                await self.sync_with_parent(active_rev)
+                await self._stop_and_reclaim_if_disabled(
+                    reason="Checker role disabled on parent session"
+                )
+            return None
+        return await self.ensure_started()
+
+    async def _stop_and_reclaim_if_disabled(self, *, reason: str) -> None:
+        """Stop an idle attached `SidecarCheckerWorkflow` on zero quota and reclaim empty shells."""
+        async with self.start_lock:
+            async with self.pool_condition:
+                if self.busy_checkers or self._unconstructed_spawns > 0:
+                    return
+            sub_wf = self.subworkflow
+            runner_task = self.runner_task
+            if sub_wf is not None:
+                sub_wf.attached_close_event.set()
+                sub_wf.request_operator_stop(reason)
+            if runner_task is not None and not runner_task.done():
+                with suppress(TimeoutError, asyncio.CancelledError, OSError, RuntimeError):
+                    await asyncio.wait_for(runner_task, timeout=10.0)
+                if not runner_task.done():
+                    runner_task.cancel()
+                    await asyncio.gather(runner_task, return_exceptions=True)
+            self.runner_task = None
+            self.subworkflow = None
+            self.synced_revision_number = -1
+            self.synced_checker_allocations = ()
+            self.synced_prompts_dirs = ()
+            await reclaim_disabled_subworkflow_if_empty(
+                self.parent.session_directory,
+                ATTACHED_SIDECAR_NAME,
+                terminal_session_name=(
+                    self.parent.terminal_session_name if self.parent.active_workspace_id else None
+                ),
+            )
+
     async def ensure_started(self) -> SidecarCheckerWorkflow:
-        """Lazily start `<session>/subworkflows/sidecar-checker/` on first verification demand."""
+        """Start or reuse `<session>/subworkflows/sidecar-checker/` at 0 idle LLM tokens."""
         async with self.start_lock:
             revision = self.parent.task.current_task
             if revision is None:
@@ -294,6 +376,20 @@ class AttachedCheckerSidecar:
                         sub_wf.effective_team_roles(new_sub.agent_team.roles),
                         constraints=active_rev.task_submission.constraints,
                     )
+                    if not any(a.quota != 0 for a in next_checker_allocs):
+                        zeroed_checkers = [
+                            a.model_copy(update={"quota": 0})
+                            for a in (
+                                next_checker_allocs or effective.get(CheckerAgent.role_name, ())
+                            )
+                        ]
+                        effective[CheckerAgent.role_name] = zeroed_checkers or [
+                            AgentAllocation(
+                                model=self.parent.config.entry_model or "gpt-5.4",
+                                effort=self.parent.config.entry_effort or "medium",
+                                quota=0,
+                            )
+                        ]
                     async with sub_wf.agent_scheduler.role_quota_update(
                         effective,
                         auto_compact_tokens=new_sub.agent_team.effective_auto_compact_tokens,
@@ -326,6 +422,8 @@ class AttachedCheckerSidecar:
                             next_name = group.allocate_successor_member_name(prior_name)
                             if next_name not in group.saved_member_names:
                                 group.saved_member_names.append(next_name)
+            sub_wf.publish_agent_states()
+            await sync_workflow_sidebar_panes(sub_wf)
 
     async def acquire_checker(self, *, author: BaseAgent | None = None) -> CheckerAgent:
         """Lease a cross-family `CheckerAgent` up to active `Checker` quota."""
@@ -502,9 +600,18 @@ class AttachedCheckerSidecar:
 
     async def release_checker(self, checker: CheckerAgent) -> None:
         """Release a leased `CheckerAgent` and wake queued verification callers."""
+        became_idle = False
         async with self.pool_condition:
             self.busy_checkers.discard(checker)
+            became_idle = not self.busy_checkers and self._unconstructed_spawns == 0
             self.pool_condition.notify_all()
+        if (
+            became_idle
+            and not self.closing
+            and self.subworkflow is not None
+            and not any(a.quota != 0 for a in self.synced_checker_allocations)
+        ):
+            await self.ensure_ready_if_enabled()
 
     async def _retire_faulted_checker_seat(
         self,
@@ -519,10 +626,9 @@ class AttachedCheckerSidecar:
         next_name = checker_group.allocate_successor_member_name(prior_name)
         if next_name not in checker_group.saved_member_names:
             checker_group.saved_member_names.append(next_name)
-        if sub_wf.checkpoint.checker_name == prior_name:
-            sub_wf.checkpoint.checker_name = next_name
         if prior_name in checker_group.agents:
             await checker_group.discard_member(checker, forget_saved_name=True)
+        await sub_wf.persist_checker_seat_rotation(prior_name, next_name)
 
     async def execute_with_failover[T](
         self,
@@ -576,17 +682,18 @@ class AttachedCheckerSidecar:
                 await asyncio.sleep(2.0)
             except AgentQuotaExhaustedError as quota_err:
                 before_replace: Callable[[], None] | None = None
+                rotated_pair: list[tuple[str, str]] = []
                 if checker is not None:
 
                     def assign_checker_successor(
                         prior_name: str = checker.agent_name,
                         checker_group: Workgroup = checker.workgroup,
+                        sink: list[tuple[str, str]] = rotated_pair,
                     ) -> None:
                         next_name = checker_group.allocate_successor_member_name(prior_name)
                         if next_name not in checker_group.saved_member_names:
                             checker_group.saved_member_names.append(next_name)
-                        if sub_wf.checkpoint.checker_name == prior_name:
-                            sub_wf.checkpoint.checker_name = next_name
+                        sink.append((prior_name, next_name))
 
                     before_replace = assign_checker_successor
 
@@ -598,6 +705,9 @@ class AttachedCheckerSidecar:
                     before_replace=before_replace,
                 ):
                     raise
+                if rotated_pair:
+                    prior_n, next_n = rotated_pair[-1]
+                    await sub_wf.persist_checker_seat_rotation(prior_n, next_n)
             except RuntimeError as rt_err:
                 workflow_stopping = (
                     self.closing or sub_wf.shutting_down or sub_wf.stop_requested.is_set()
@@ -674,17 +784,79 @@ class AttachedCheckerSidecar:
                 self.fast_approval_streak = 0
 
 
+_KERNEL_INFERENCE_OR_RSI_KEYWORDS: tuple[str, ...] = (
+    "sglang",
+    "vllm",
+    "tensorrt",
+    "triton",
+    "cuda",
+    "rocm",
+    "maca",
+    "cutlass",
+    "flashinfer",
+    "tilelang",
+    "speculative decoding",
+    "kv cache",
+    "kv-cache",
+    "kernel",
+    "recursive self-improvement",
+    "算子",
+    "推理引擎",
+    "投机解码",
+)
+
+
+def _is_opus_model(model: str | None) -> bool:
+    """Return `True` when `model` selects an Anthropic Claude Opus variant."""
+    return "opus" in (model or "").strip().lower()
+
+
+def _is_kernel_inference_or_rsi_task(
+    parent: TaskPoolWorkflow,
+    submission: TaskSubmission,
+) -> bool:
+    """Return `True` when `parent` or `submission` targets kernels, LLM serving, or RSI evolution."""
+    wf_low = (parent.workflow_name or "").strip().lower()
+    if "inference" in wf_low or "rsi" in wf_low:
+        return True
+    mounted_tokens = {
+        str(entry).strip().lower()
+        for entry in (*getattr(parent, "knowledge", ()), *getattr(parent, "skills", ()))
+    }
+    if any("inference" in tok or "rsi" in tok for tok in mounted_tokens):
+        return True
+    haystack = " ".join((submission.goal, *submission.task_comments)).lower()
+    return any(keyword in haystack for keyword in _KERNEL_INFERENCE_OR_RSI_KEYWORDS)
+
+
 def build_checker_sidecar_submission(
     parent: TaskPoolWorkflow,
     revision: TaskRevision,
 ) -> TaskSubmission:
-    """Derive a budget-neutral `TaskSubmission` for `SidecarCheckerWorkflow` from `parent`."""
+    """Derive a budget-neutral `TaskSubmission` for `SidecarCheckerWorkflow` strictly within authorized `team_roles`."""
     parent_sub = revision.task_submission
-    effective_roles = parent.effective_team_roles(parent_sub.agent_team.roles)
-    live_companion_checker = parent.agent_scheduler.companion_allocations.get("Checker", ())
-    source_checker = live_companion_checker or effective_roles.get("Checker", ())
-    checker_allocs = [a for a in source_checker if a.quota != 0]
+    effective_roles = parent.effective_revision_team_roles(revision)
+    source_checker = list(effective_roles.get("Checker", ()))
+    had_nonzero_source_checker = any(a.quota != 0 for a in source_checker)
+    required_roles = set(getattr(parent, "required_team_role_names", ()))
+    explicitly_disabled_checker = (
+        bool(source_checker)
+        and not had_nonzero_source_checker
+        and ("Checker" not in required_roles)
+    )
+    checker_allocs = [
+        a.model_copy(update={"specialty": "", "skills": (), "knowledge": ()})
+        for a in source_checker
+        if a.quota != 0
+    ]
     default_harness = canonical_harness_name(parent.default_agent_config.harness)
+
+    def alloc_family(alloc: AgentAllocation) -> str:
+        return infer_model_family(
+            canonical_harness_name(alloc.harness) if alloc.harness is not None else default_harness,
+            alloc.model,
+        )
+
     explorer_allocs = [a for a in effective_roles.get("Explorer", ()) if a.quota != 0]
     target_parallel = 1
     if explorer_allocs:
@@ -694,42 +866,112 @@ def build_checker_sidecar_submission(
             else sum(int(a.quota) for a in explorer_allocs)
         )
         target_parallel = min(MAX_ON_DEMAND_PARALLEL_CHECKERS, max(1, parallel_explorers))
+
+    author_allocs = [
+        a
+        for author_role in ("Explorer", "Supervisor", "Maintainer", "Knowledge")
+        for a in effective_roles.get(author_role, ())
+        if a.quota != 0
+    ]
+    authorized_donors = [
+        a
+        for donor_role in (
+            "Explorer",
+            "Supervisor",
+            "Maintainer",
+            "Knowledge",
+            "Watchdog",
+            "Experimenter",
+        )
+        for a in effective_roles.get(donor_role, ())
+        if a.quota != 0
+    ]
+    avoid_opus = _is_kernel_inference_or_rsi_task(parent, parent_sub)
+
+    if avoid_opus and checker_allocs:
+        non_opus_checkers = [a for a in checker_allocs if not _is_opus_model(a.model)]
+        has_non_opus_donor = any(not _is_opus_model(a.model) for a in authorized_donors)
+        if non_opus_checkers:
+            checker_allocs = non_opus_checkers
+        elif has_non_opus_donor:
+            checker_allocs = []
+
+    eligible_donors = [
+        a for a in authorized_donors if not (avoid_opus and _is_opus_model(a.model))
+    ] or authorized_donors
+    author_families = list(
+        dict.fromkeys(alloc_family(a) for a in (author_allocs or eligible_donors))
+    )
+
     if not checker_allocs:
-        active_donors = [
-            a
-            for fallback_role in ("Explorer", "Supervisor", "Watchdog", "Experimenter")
-            for a in effective_roles.get(fallback_role, ())
-            if a.quota != 0
-        ]
-        if active_donors:
-            primary_family = infer_model_family(
-                canonical_harness_name(active_donors[0].harness)
-                if active_donors[0].harness is not None
-                else default_harness,
-                active_donors[0].model,
+        if not explicitly_disabled_checker and eligible_donors:
+            primary_family = (
+                author_families[0] if author_families else alloc_family(eligible_donors[0])
             )
             cross_seeds: list[AgentAllocation] = []
             same_seed: list[AgentAllocation] = []
             seen_families: set[str] = set()
-            for cand in active_donors:
-                fam = infer_model_family(
-                    canonical_harness_name(cand.harness)
-                    if cand.harness is not None
-                    else default_harness,
-                    cand.model,
-                )
+            for cand in eligible_donors:
+                fam = alloc_family(cand)
                 if fam in seen_families:
                     continue
                 seen_families.add(fam)
                 seed = cand.model_copy(
-                    update={"quota": 1, "specialty": "", "skills": (), "knowledge_bases": ()}
+                    update={"quota": 1, "specialty": "", "skills": (), "knowledge": ()}
                 )
                 if fam != primary_family:
                     cross_seeds.append(seed)
                 else:
                     same_seed.append(seed)
-            ordered_seeds = [*cross_seeds, *same_seed]
+            ordered_seeds = cross_seeds or same_seed
             checker_allocs = ordered_seeds[: max(1, target_parallel)]
+    elif author_families:
+        checker_families = list(dict.fromkeys(alloc_family(a) for a in checker_allocs))
+        if len(author_families) == 1 and set(checker_families) <= {author_families[0]}:
+            only_author_family = author_families[0]
+            cross_seeds = []
+            seen_cross_families: set[str] = set()
+            for cand in eligible_donors:
+                fam = alloc_family(cand)
+                if fam == only_author_family or fam in seen_cross_families:
+                    continue
+                seen_cross_families.add(fam)
+                cross_seeds.append(
+                    cand.model_copy(
+                        update={"quota": 1, "specialty": "", "skills": (), "knowledge": ()}
+                    )
+                )
+            if cross_seeds:
+                preserved_total = (
+                    target_parallel
+                    if any(a.quota == "unlimited" for a in checker_allocs)
+                    else max(sum(int(a.quota) for a in checker_allocs), 1)
+                )
+                chosen = cross_seeds[: max(1, min(len(cross_seeds), preserved_total))]
+                quotas = [1] * len(chosen)
+                for idx in range(max(0, preserved_total - len(chosen))):
+                    quotas[idx % len(quotas)] += 1
+                checker_allocs = [
+                    seed.model_copy(update={"quota": q})
+                    for seed, q in zip(chosen, quotas, strict=True)
+                ]
+        elif len(author_families) >= 2 and len(checker_families) == 1:
+            sole_checker_family = checker_families[0]
+            extra_cross = next(
+                (cand for cand in eligible_donors if alloc_family(cand) != sole_checker_family),
+                None,
+            )
+            if extra_cross is not None:
+                checker_allocs.append(
+                    extra_cross.model_copy(
+                        update={"quota": 1, "specialty": "", "skills": (), "knowledge": ()}
+                    )
+                )
+                target_parallel = max(
+                    target_parallel,
+                    min(MAX_ON_DEMAND_PARALLEL_CHECKERS, len(checker_allocs)),
+                )
+
     if (
         explorer_allocs
         and not all(a.elastic_slots is False for a in checker_allocs)
@@ -756,9 +998,15 @@ def build_checker_sidecar_submission(
     ordered_donors = sorted(
         (
             donor
-            for donor_role, donor_allocs in effective_roles.items()
-            if donor_role not in ("Coordinator", "Checker")
-            for donor in donor_allocs
+            for donor in (
+                *source_checker,
+                *(
+                    d
+                    for donor_role, donor_allocs in effective_roles.items()
+                    if donor_role not in ("Coordinator", "Checker")
+                    for d in donor_allocs
+                ),
+            )
         ),
         key=lambda d: 0 if d.quota != 0 else 1,
     )
@@ -772,9 +1020,7 @@ def build_checker_sidecar_submission(
             continue
         seen_models.add(donor_key)
         checker_allocs.append(
-            donor.model_copy(
-                update={"quota": 0, "specialty": "", "skills": (), "knowledge_bases": ()}
-            )
+            donor.model_copy(update={"quota": 0, "specialty": "", "skills": (), "knowledge": ()})
         )
     sidecar_team = parent_sub.agent_team.model_copy(
         update={"roles": {CheckerAgent.role_name: checker_allocs}}

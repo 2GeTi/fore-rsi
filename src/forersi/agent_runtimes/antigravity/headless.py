@@ -25,6 +25,7 @@ from .auth_gate import (
     ensure_agy_headless_auth,
     invalidate_agy_headless_auth,
     is_agy_session_auth_error,
+    write_agy_auth_stamp,
 )
 from .customizations import resolve_agy_model_args, sanitize_composer_prompt
 from .ephemeral import format_agy_stream_user_input
@@ -160,6 +161,8 @@ async def run_agy_headless_turn_loop(runtime: AntigravityAgentRuntime) -> None:
                     if is_agy_session_auth_error(runtime.failure):
                         invalidate_agy_headless_auth(executable, environment=env)
                         runtime.notify_auth_required(True)
+                    elif runtime.failure is None and rc == 0:
+                        write_agy_auth_stamp(executable, status="ok", environment=env)
                 if runtime.failure is not None or (
                     not runtime.has_ready_steers and not runtime.queue
                 ):

@@ -31,7 +31,12 @@ from pathlib import Path
 
 from loguru import logger
 
-from forersi.agent_runtimes.base_runtime import AGENT_STATE_METADATA_KEY, member_pane_key
+from forersi.agent_runtimes.base_runtime import (
+    AGENT_STATE_METADATA_KEY,
+    AGENT_TOOL_CALLS_METADATA_KEY,
+    member_pane_key,
+    parse_member_pane_key,
+)
 from forersi.agent_runtimes.saved_transcript import (
     discover_saved_members,
     member_transcript_signature,
@@ -49,6 +54,7 @@ from forersi.utils.terminal import (
     PANE_FOCUS_SUBSCRIPTIONS,
     can_subscribe_terminal_events,
     ensure_terminal_pane,
+    remove_terminal_pane,
     subscribe_terminal_events,
 )
 from forersi.workflow_runtimes.quota_recovery import quota_auto_resume_preference
@@ -580,26 +586,36 @@ class RemoteSessionMirror:
         workflow_state = str(record.get("state") or WorkflowState.STOPPED.value)
         session_live = workflow_state == WorkflowState.RUNNING.value
         language = read_ui_language(ui_language_path())
-        saved_pairs = await asyncio.to_thread(discover_saved_members, self.mirror_directory)
-        roster = resolve_external_session_member_roster(
-            self.mirror_directory,
-            workflow_state=workflow_state,
-            session_live=session_live,
-            saved_pairs=saved_pairs,
-        )
+
+        def _load_mirror_roster() -> tuple[
+            set[tuple[str, str]],
+            list[tuple[str, str, str, str, str, int]],
+        ]:
+            pairs = discover_saved_members(self.mirror_directory)
+            resolved_roster = resolve_external_session_member_roster(
+                self.mirror_directory,
+                workflow_state=workflow_state,
+                session_live=session_live,
+                saved_pairs=pairs,
+            )
+            return (pairs, resolved_roster)
+
+        saved_pairs, roster = await asyncio.to_thread(_load_mirror_roster)
         console_environment: dict[str, str] = {
             "TERM": os.environ.get("TERM") or "xterm-256color",
         }
         if self.entry_archive_path is not None:
             console_environment["PYTHONPATH"] = str(self.entry_archive_path)
         working_directory = self.mirror_directory
+        active_pane_keys: set[str] = set()
 
         for (
             workgroup_name,
             agent_name,
             member_state,
             model_badge,
-            *_,
+            _transcript_path,
+            tool_calls,
         ) in roster:
             pane_key = member_pane_key(workgroup_name, agent_name)
             existing_pane = panes_by_key.get(pane_key)
@@ -610,10 +626,12 @@ class RemoteSessionMirror:
             )
             if (
                 (workgroup_name, agent_name) not in saved_pairs
+                and existing_pane is None
                 and not is_live_coordinator
-                and not (session_live and member_state == "running")
+                and member_state == "retired"
             ):
                 continue
+            active_pane_keys.add(pane_key)
             is_pane_viewed = bool(existing_pane_id and existing_pane_id in viewed_pane_ids)
             attach_live_now = bool(is_live_coordinator and is_pane_viewed)
             hydrate_full_dormant = (not session_live) or is_pane_viewed
@@ -633,6 +651,7 @@ class RemoteSessionMirror:
                 hydrate_full_dormant,
                 member_state,
                 model_badge,
+                tool_calls,
                 language,
                 transcript_signature,
             )
@@ -650,6 +669,7 @@ class RemoteSessionMirror:
                 "forersi_group_order": workgroup_order(workgroup_name),
                 "forersi_member": agent_name,
                 AGENT_STATE_METADATA_KEY: member_state,
+                AGENT_TOOL_CALLS_METADATA_KEY: str(max(0, int(tool_calls))),
             }
             try:
                 if attach_live_now:
@@ -695,6 +715,20 @@ class RemoteSessionMirror:
                     workgroup_name,
                     agent_name,
                     error,
+                )
+
+        for managed_key, (_, terminal_id, is_dormant) in panes_by_key.items():
+            if not is_dormant or managed_key in active_pane_keys:
+                continue
+            parsed_pair = parse_member_pane_key(managed_key)
+            if parsed_pair is None or parsed_pair in saved_pairs:
+                continue
+            self.member_pane_signatures.pop(parsed_pair, None)
+            with suppress(OSError, subprocess.CalledProcessError):
+                await remove_terminal_pane(
+                    self.local_session_name,
+                    key=managed_key,
+                    terminal_id=terminal_id,
                 )
 
     async def run_sync_loop(self) -> None:

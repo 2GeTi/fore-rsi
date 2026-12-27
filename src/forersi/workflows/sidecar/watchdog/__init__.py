@@ -8,12 +8,8 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from .attach import ATTACHED_WATCHDOG_SIDECAR_NAME, run_attached_watchdog_sidecar
-    from .watchdog_loop import (
-        AuditorAgent,
-        CoordinatorAgent,
-        WatchdogDecision,
-        WatchdogWakePolicy,
-    )
+    from .checkpoint import WatchdogWakePolicy
+    from .tools import AuditorAgent, CoordinatorAgent, WatchdogDecision
     from .workflow import SidecarWatchdogWorkflow
 
 PACKAGE_DIR = Path(__file__).resolve().parent
@@ -42,8 +38,12 @@ def __getattr__(name: str) -> object:
         from . import attach
 
         return getattr(attach, name)
-    if name in ("AuditorAgent", "CoordinatorAgent", "WatchdogDecision", "WatchdogWakePolicy"):
-        from . import watchdog_loop
+    if name == "WatchdogWakePolicy":
+        from .checkpoint import WatchdogWakePolicy
 
-        return getattr(watchdog_loop, name)
+        return WatchdogWakePolicy
+    if name in ("AuditorAgent", "CoordinatorAgent", "WatchdogDecision"):
+        from . import tools
+
+        return getattr(tools, name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

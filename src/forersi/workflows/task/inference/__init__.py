@@ -6,16 +6,16 @@
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from forersi.workflow_runtimes.knowledge import resolve_builtin_knowledge_base_dir
+from forersi.workflow_runtimes.knowledge import resolve_builtin_knowledge_dir
 
 PROMPTS_DIR = Path(__file__).with_name("prompts")
-KNOWLEDGE_BASE_DIR = resolve_builtin_knowledge_base_dir("task-inference")
+KNOWLEDGE_DIR = resolve_builtin_knowledge_dir("inference")
 
 if TYPE_CHECKING:
     from .workflow import TaskInferenceWorkflow
 
 __all__ = [
-    "KNOWLEDGE_BASE_DIR",
+    "KNOWLEDGE_DIR",
     "PROMPTS_DIR",
     "TaskInferenceWorkflow",
 ]

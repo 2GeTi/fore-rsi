@@ -331,7 +331,7 @@ class ReferenceRealitySnapshot:
             lines.append("- Lineage SQLite: none (`lineage.sqlite3` absent)")
         lines.append(
             f"- `shared/` files: `{len(self.shared_files)}` | "
-            f"`knowledge_base/` entries: `{self.knowledge_entries_count}`"
+            f"`knowledge/` entries: `{self.knowledge_entries_count}`"
         )
         if self.shared_python_syntax_errors:
             for err in self.shared_python_syntax_errors:

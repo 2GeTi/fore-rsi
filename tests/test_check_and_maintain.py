@@ -191,7 +191,7 @@ def stage_zero_api_check_clis(bin_dir: Path, invocations_log: Path) -> dict[str,
 def test_all_builtin_workflows_and_broken_overlay_static_contract_check(
     isolated_forersi_sandbox: ForersiSandbox,
 ) -> None:
-    """Verify all 7 built-in workflows pass Layer-1 checks and real broken custom packages fail."""
+    """Verify all 9 built-in workflows pass Layer-1 checks and real broken custom packages fail."""
     unrelated_cwd = isolated_forersi_sandbox.root / "unrelated_cwd"
     unrelated_cwd.mkdir(parents=True, exist_ok=True)
     write_private_text(unrelated_cwd / "AGENTS.md", "# Unrelated directory\n")
@@ -227,8 +227,12 @@ def test_all_builtin_workflows_and_broken_overlay_static_contract_check(
             )
 
     td = bundles["task-default"]
-    assert td.companion_workflows == ("sidecar-checker", "sidecar-watchdog")
-    assert {"Checker", "Watchdog"}.issubset(td.mcp_schemas)
+    assert td.companion_workflows == (
+        "sidecar-checker",
+        "sidecar-watchdog",
+        "sidecar-knowledge-live",
+    )
+    assert {"Checker", "Watchdog", "Knowledge"}.issubset(td.mcp_schemas)
     assert td.call_site_bindings
     assert td.window_byte_profiles
     assert td.capacity_profiles
@@ -329,10 +333,10 @@ async def test_workflow_check_detach_cli_readonly_sandbox_and_tui_inspector(
         write_private_text(
             ref_dir / "shared" / "operator_intent.md", "# Charter\nUse `agy` backend.\n"
         )
-        (ref_dir / "knowledge_base" / "knowledge").mkdir(parents=True, exist_ok=True)
+        (ref_dir / "knowledge" / "algorithms").mkdir(parents=True, exist_ok=True)
         write_private_text(
-            ref_dir / "knowledge_base" / "knowledge" / "bounds.md",
-            "# Tested Bounds\nSingle-pass greedy sweep plateaus at 0.81 on condition A.\n",
+            ref_dir / "knowledge" / "algorithms" / "bounds.md",
+            "# Tested Bounds\n\nSingle-pass greedy sweep plateaus at 0.81 on condition A.\n",
         )
         seed_pool = ExplorationPool(ref_dir)
         seed_pool.add(
@@ -363,7 +367,7 @@ async def test_workflow_check_detach_cli_readonly_sandbox_and_tui_inspector(
         before_out = snapshot_tree_stats(isolated_forersi_sandbox.output_dir)
 
         # 1. With `--task` naming `--harness agy`, `forersi check --detach` selects `agy`, passes full
-        #    `--reference/shared/` and `knowledge_base/` files, snapshots `lineage.sqlite3` via sandbox
+        #    `--reference/shared/` and `knowledge/` files, snapshots `lineage.sqlite3` via sandbox
         #    byte-copy, reports USD cost, and mutates 0 bytes or directory timestamps in `--reference`.
         agy_res = isolated_forersi_sandbox.run_cli(
             [

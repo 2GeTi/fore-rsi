@@ -706,7 +706,7 @@ def extract_revision_units_and_deploy(rev_path: Path) -> tuple[dict[str, str], s
                     bits.append(f"{k}: {v}")
                 if len(bits) >= 2:
                     break
-            deploy_summary = " · ".join(bits)
+            deploy_summary = ", ".join(bits)
     elif isinstance(dep_res, str):
         deploy_summary = " ".join(dep_res.split())
     return units_out, deploy_summary
@@ -854,16 +854,32 @@ def format_resource_value(raw: object) -> str:
 
 
 def compact_unit_spec(spec: str, max_chars: int = 76) -> str:
-    """Trim a verbose unit specification to a concise single-line summary."""
+    """Trim a verbose unit specification at a clean clause or word boundary."""
     cleaned = " ".join(spec.split())
     if len(cleaned) <= max_chars:
         return cleaned
-    return f"{cleaned[: max_chars - 1].rstrip()}…"
+    budget = max(1, max_chars - 1)
+    window = cleaned[:budget]
+    min_cut = max_chars // 2
+    cut = -1
+    for sep in (", ", "; ", " "):
+        pos = window.rfind(sep)
+        if pos >= min_cut:
+            cut = pos
+            break
+    stem = (window[:cut] if cut > 0 else window).rstrip(" ,;:/-(")
+    if " " in stem:
+        head, last_tok = stem.rsplit(" ", 1)
+        if last_tok.isdigit() and len(head) >= min_cut:
+            stem = head.rstrip(" ,;:/-(")
+    if stem.count("(") > stem.count(")") and len(stem) + 2 <= max_chars:
+        return f"{stem}…)"
+    return f"{stem}…"
 
 
 def short_agent_name(raw_owner: str) -> str:
     """Extract the bare member name from `'experimenters/experimenter-2'`."""
     cleaned = raw_owner.strip()
     if "/" in cleaned:
-        return cleaned.rsplit("/", 1)[-1].strip()
+        cleaned = cleaned.rsplit("/", 1)[-1].strip()
     return cleaned

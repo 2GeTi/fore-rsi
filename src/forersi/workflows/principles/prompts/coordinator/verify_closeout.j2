@@ -2,7 +2,7 @@
 SPDX-License-Identifier: Apache-2.0
 SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 #}
-The team and blind `Checker` are proposing to wrap up session `{{ session_directory.name }}`{% if candidate_id %} on candidate `#{{ candidate_id }}`{% endif %}. Final delivery hooks and `TaskStop` are waiting on your firsthand check so we never close early with missing deliverables, proxy metrics, or uncleaned clutter:
+The team and blind `Checker` are proposing to conclude session `{{ session_directory.name }}`{% if candidate_id %} on candidate `#{{ candidate_id }}`{% endif %}. Final delivery hooks and `TaskStop` wait on your firsthand sign-off:
 
 {{ primary_summary }}
 {% if candidate_context %}
@@ -18,6 +18,6 @@ Open watchpoints recorded in `{{ coordinator_register_path }}` (verify every ite
 {% for wp in open_watchpoints %}- {{ wp }}
 {% endfor %}{%- endif %}
 
-Please re-read `shared/operator_intent.md` end to end and check every requirement, deliverable path, target condition, and quality bar directly against the real files and `artifacts/` on disk:
-1. Confirm that every requested deliverable exists on disk, runs cleanly, and meets the user's real goal rather than stopping at an intermediate milestone or proxy metric, that the final codebase and `shared/` directory are clean and free of leftover debug clutter, and that any visual, UI, chart, or bilingual documentation deliverables were inspected firsthand as real rendered assets and natural human prose.
-2. Right before settling, speak openly in plain everyday prose (matching the task's language, keeping any remaining external user-owned actions separate from team deliverables without empty status boxes, and never running silent tool chains) to walk through the governing principles and firsthand on-disk evidence against the user's complete end-to-end intent, and call `complete_closeout_verification(approved=..., summary=..., ...)` in this same turn: pass `approved=True` with `inspected_primary_paths` when the deliverable genuinely fulfills the user's request, or pass `approved=False` with concrete `followup_directions` naming the exact missing deliverable or gap so the team finishes the job cleanly in this session.
+Re-read `shared/operator_intent.md` in full and check every requirement, deliverable path, target condition, and quality bar directly against real files and raw `artifacts/` on disk:
+1. Confirm every requested deliverable exists on disk, runs cleanly without proxy shortcuts or debug clutter, and has real rendered assets and natural human prose verified firsthand whenever visuals or bilingual docs are part of the task.
+2. Explain your causal closeout verification plainly in visible prose matching the task's language, then call `complete_closeout_verification(approved=..., summary=..., ...)` in this same turn (`approved=True` with `inspected_primary_paths` when complete, or `approved=False` with concrete `followup_directions` naming the exact remaining gap).

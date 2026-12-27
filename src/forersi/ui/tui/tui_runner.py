@@ -29,6 +29,7 @@ __all__ = [
     "OUTER_AGENT_HOST_ENV_PREFIX",
     "OUTER_MULTIPLEXER_ENV_VARS",
     "TuiRunner",
+    "active_terminal_session_name",
     "inside_forersi_pane",
     "nested_forersi_blocked",
     "sanitized_terminal_env",
@@ -164,6 +165,34 @@ def inside_forersi_pane() -> bool:
         return Path(socket_path).resolve().is_relative_to(user_state_dir().resolve())
     except OSError:
         return False
+
+
+def active_terminal_session_name(fallback_session_name: str) -> str:
+    """Resolve the authoritative `forersi-terminal` session name inside a managed viewer pane.
+
+    Called by `WorkProgressApp`, `sidebar_controls`, `InnerSessionPaneRegistry`,
+    `work_progress_runner`, and `budget_accounts`. Prefers explicit `HERDR_SESSION`, then derives
+    `<terminal_session>` directly from `HERDR_SOCKET_PATH` (`<user_state_dir>/sessions/<name>/herdr.sock`)
+    so `--ssh` remote mirror sessions (`ssh-<host>-<session>`) and aliased session directories
+    always address the owning terminal server rather than `root_session_directory.name`.
+    """
+    if explicit := (os.environ.get("HERDR_SESSION") or "").strip():
+        return explicit
+    if socket_raw := (os.environ.get("HERDR_SOCKET_PATH") or "").strip():
+        socket_path = Path(socket_raw)
+        sessions_root = user_state_dir() / "sessions"
+        if socket_path.parent.parent == sessions_root and socket_path.parent.name:
+            return socket_path.parent.name
+        try:
+            resolved_socket = socket_path.resolve()
+            if (
+                resolved_socket.parent.parent == sessions_root.resolve()
+                and resolved_socket.parent.name
+            ):
+                return resolved_socket.parent.name
+        except OSError:
+            pass
+    return fallback_session_name
 
 
 def nested_forersi_blocked() -> bool:

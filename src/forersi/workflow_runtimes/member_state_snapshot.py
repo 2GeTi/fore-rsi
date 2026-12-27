@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Single-owner member state snapshot assembly, `agent_states.json` publishing, and pane badge sync."""
+"""Single-owner member state snapshot assembly and `runtime/agent_states.json` publishing."""
 
 from __future__ import annotations
 
@@ -11,18 +11,34 @@ import sqlite3
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from pathlib import Path
-from subprocess import CalledProcessError
 from typing import TYPE_CHECKING
 
+from forersi.agent_runtimes.account_profiles import (
+    ISOLATED_PROFILE_HARNESSES,
+    SIGNED_OUT_PROFILE_ID,
+    describe_session_auth,
+    list_account_profiles,
+    normalize_member_base_seat,
+    select_member_session_api_key,
+)
 from forersi.agent_runtimes.base_runtime import (
     PAUSED_PANE_STATES,
     PRESERVED_PAUSE_MEMBER_STATES,
     TERMINAL_PANE_STATES,
 )
+from forersi.agent_runtimes.quota_monitor import is_profile_quota_healthy
+from forersi.agent_runtimes.session_profiles import (
+    describe_session_oauth_pool,
+    is_member_mid_conversation,
+    resolve_member_session_oauth_profile_id,
+    summarize_session_oauth_pool_health,
+)
 from forersi.agent_runtimes.usage_store import parse_member_seat_and_generation
 from forersi.config import AgentConfig
 from forersi.utils.paths import write_private_text
-from forersi.workflow_runtimes.turn1_briefing import should_rotate_conversation
+from forersi.workflow_runtimes.session_location import owns_native_harness_storage
+from forersi.workflow_runtimes.task_state import normalize_budget_harness_key
+from forersi.workflow_runtimes.turn1_briefing import check_boundary_rotation_due
 
 if TYPE_CHECKING:
     from forersi.workflow_runtimes.base_agent import BaseAgent
@@ -37,7 +53,6 @@ __all__ = [
     "publish_workflow_agent_states",
     "read_preserved_pause_member_states",
     "resolve_effective_member_state",
-    "sync_workflow_sidebar_panes",
 ]
 
 
@@ -96,11 +111,14 @@ def build_member_state_entry(
     effort: str | None = None,
     specialty: str | None = None,
     skills: Sequence[str] = (),
-    knowledge_bases: Sequence[str] = (),
+    knowledge: Sequence[str] = (),
     active_subagents: int = 0,
     max_subagents: int = AgentConfig.DEFAULT_MAX_SUBAGENTS,
     native_session_id: str | None = None,
     transcript_path: str | None = None,
+    tool_calls: int = 0,
+    account_profile: str | None = None,
+    account_label: str | None = None,
     compaction_events: int = 0,
     rotation_recommended: bool = False,
     paused_all: bool = False,
@@ -118,7 +136,7 @@ def build_member_state_entry(
         specialty.strip() if isinstance(specialty, str) and specialty.strip() else None
     )
     clean_skills = list(dict.fromkeys(str(s).strip() for s in skills if str(s).strip()))
-    clean_kbs = list(dict.fromkeys(str(kb).strip() for kb in knowledge_bases if str(kb).strip()))
+    clean_kbs = list(dict.fromkeys(str(kb).strip() for kb in knowledge if str(kb).strip()))
     return {
         "workgroup": workgroup,
         "agent": agent_name,
@@ -135,11 +153,14 @@ def build_member_state_entry(
         "effort": effort,
         "specialty": clean_specialty,
         "skills": clean_skills,
-        "knowledge_bases": clean_kbs,
+        "knowledge": clean_kbs,
         "active_subagents": 0 if inactive_all else active_subagents,
         "max_subagents": max_subagents,
         "native_session_id": native_session_id,
         "transcript_path": transcript_path,
+        "tool_calls": max(0, int(tool_calls)),
+        "account_profile": account_profile,
+        "account_label": account_label,
         "compaction_events": compaction_events,
         "rotation_recommended": False if inactive_all else rotation_recommended,
     }
@@ -157,21 +178,48 @@ def build_live_member_state_entry(
     runtime = agent.agent_runtime
     model, effort = runtime.model_selection()
     files = runtime.conversation_files()
+    workgroup = agent.workgroup.workgroup_name
+    member_key = f"{workgroup}/{agent.agent_name}"
+    tool_calls = max(
+        0,
+        workflow.member_tool_call_counts.get(member_key, runtime.desired_pane_tool_calls),
+    )
     state_val = resolve_effective_member_state(workflow, agent)
     rotation_due = (not inactive_all) and (
-        should_rotate_conversation(
-            compaction_events=agent.observed_compaction_events,
-            latest_prompt_tokens=agent.last_observed_prompt_tokens,
-            auto_compact_tokens=runtime.effective_auto_compact_tokens(),
-            call_count=agent.observed_call_count,
-        )
-        is not None
+        agent.evaluate_window_lifecycle_decision().should_recycle
+        if runtime.operator_chat_owned
+        else (check_boundary_rotation_due(agent, at_node_boundary=True) is not None)
     )
     tracker = agent.active_turn_work
     turn_started = (
         round(float(tracker.activity_slice_start), 3)
         if (not inactive_all and tracker is not None and tracker.attempt_active)
         else None
+    )
+    active_items = agent.active_usage_node_ids()
+    mid_conv = is_member_mid_conversation(
+        member_state=state_val,
+        active_item_ids=active_items,
+        has_saved_conversation=runtime.has_saved_conversation(),
+        turn_active=runtime.turn_active,
+        inactive_all=inactive_all,
+    )
+    actively_executing = not inactive_all and (
+        runtime.turn_active or state_val in ("running", "queued")
+    )
+    launched_pid = (
+        runtime.launched_profile_stamp[0]
+        if (mid_conv and runtime.launched_profile_stamp is not None)
+        else None
+    )
+    acct_profile, acct_label = _describe_member_bound_account(
+        runtime.harness_name,
+        workflow.session_directory,
+        agent.workgroup.workgroup_name,
+        agent.agent_name,
+        default_model=model,
+        launched_profile_id=launched_pid,
+        actively_executing=actively_executing,
     )
     return build_member_state_entry(
         workgroup=agent.workgroup.workgroup_name,
@@ -182,16 +230,19 @@ def build_live_member_state_entry(
         state=state_val,
         step=agent.active_step_name,
         turn_started_at_seconds=turn_started,
-        item_ids=agent.active_usage_node_ids(),
+        item_ids=active_items,
         model=model,
         effort=effort,
         specialty=agent.specialty or None,
         skills=[s.slug for s in agent.mounted_skills()],
-        knowledge_bases=[kb.slug for kb in agent.mounted_knowledge_bases()],
+        knowledge=list(agent.mounted_knowledge_specs()),
         active_subagents=agent.active_subagent_count(),
         max_subagents=agent.effective_max_subagents(),
         native_session_id=runtime.native_session_id(),
         transcript_path=str(files[-1]) if files else None,
+        tool_calls=tool_calls,
+        account_profile=acct_profile,
+        account_label=acct_label,
         compaction_events=agent.observed_compaction_events,
         rotation_recommended=rotation_due,
         paused_all=paused_all,
@@ -326,35 +377,41 @@ def build_saved_member_state_entry(
             if not requested or skill.slug in requested or skill.name in requested
         ]
     mounts_kbs = (
-        role_cls.mounts_session_knowledge_bases
-        if role_cls is not None
-        else (role_name != "Checker")
+        role_cls.mounts_session_knowledge if role_cls is not None else (role_name != "Checker")
     )
     saved_kbs: list[str] = []
-    if mounts_kbs and workflow.session_knowledge_bases:
-        requested_kbs = (
-            set(role_cfg.knowledge_bases)
-            if (role_cfg is not None and role_cfg.knowledge_bases)
-            else set()
-        )
-        requested_kbs_lower = {item.lower() for item in requested_kbs}
-        saved_kbs = [
-            kb.slug
-            for kb in workflow.session_knowledge_bases
-            if not requested_kbs
-            or kb.slug in requested_kbs
-            or kb.name in requested_kbs
-            or kb.slug.lower() in requested_kbs_lower
-            or kb.name.lower() in requested_kbs_lower
-        ]
+    if mounts_kbs and workflow.session_knowledge:
+        if role_cfg is not None and role_cfg.knowledge:
+            saved_kbs = list(role_cfg.knowledge)
+        else:
+            saved_kbs = [kb.slug for kb in workflow.session_knowledge]
     transcript_files = list_saved_member_transcript_files(
         workflow.session_directory, workgroup, agent_name
+    )
+    tool_calls = max(
+        0,
+        workflow.member_tool_call_counts.get(f"{workgroup}/{agent_name}", 0),
     )
     max_subagents = (
         generic_role_cfg.max_subagents
         if (generic_role_cfg is not None and generic_role_cfg.max_subagents is not None)
         else AgentConfig.DEFAULT_MAX_SUBAGENTS
     )
+    preserved_acct = (
+        _read_preserved_member_account(workflow.runtime_directory, workgroup, agent_name)
+        if state in ("retired", "failed")
+        else None
+    )
+    if preserved_acct is not None:
+        acct_profile, acct_label = preserved_acct
+    else:
+        acct_profile, acct_label = _describe_member_bound_account(
+            harness_name,
+            workflow.session_directory,
+            workgroup,
+            agent_name,
+            default_model=model_val,
+        )
     return build_member_state_entry(
         workgroup=workgroup,
         agent_name=agent_name,
@@ -368,9 +425,12 @@ def build_saved_member_state_entry(
         effort=effort_val,
         specialty=generic_role_cfg.specialty if generic_role_cfg is not None else None,
         skills=saved_skills,
-        knowledge_bases=saved_kbs,
+        knowledge=saved_kbs,
         max_subagents=max_subagents,
         transcript_path=str(transcript_files[-1]) if transcript_files else None,
+        tool_calls=tool_calls,
+        account_profile=acct_profile,
+        account_label=acct_label,
         paused_all=paused_all,
         completed_all=completed_all,
     )
@@ -488,7 +548,7 @@ def publish_workflow_agent_states(
         and workflow.prior_state.value == "completed"
     )
     effective_completed = completed_all or is_completed_standby
-    effective_paused = paused_all and not effective_completed
+    effective_paused = (paused_all or workflow.standby) and not effective_completed
     inactive_all = effective_paused or effective_completed
     if workflow.storage_abandoned or (workflow.shutting_down and not inactive_all):
         return
@@ -565,7 +625,7 @@ def publish_workflow_agent_states(
                     **extra_entry,
                     "state": "failed" if prior_preserved == "failed" else "retired",
                 }
-            elif prior_preserved in ("quota_exhausted", "auth_required", "failed"):
+            elif prior_preserved in PRESERVED_PAUSE_MEMBER_STATES:
                 extra_entry = {**extra_entry, "state": prior_preserved}
             live_keys.add(extra_key)
             members.append(extra_entry)
@@ -614,10 +674,9 @@ def publish_workflow_agent_states(
                         if effective_completed:
                             if entry.get("state") != "failed":
                                 entry["state"] = "retired"
-                        elif (
-                            effective_paused
-                            and entry.get("state") not in PRESERVED_PAUSE_MEMBER_STATES
-                        ):
+                        elif (effective_paused or workflow.standby) and entry.get(
+                            "state"
+                        ) not in PRESERVED_PAUSE_MEMBER_STATES:
                             entry["state"] = "paused"
                         if inactive_all:
                             entry["step"] = None
@@ -625,9 +684,15 @@ def publish_workflow_agent_states(
                             entry["item_ids"] = []
                             entry["active_subagents"] = 0
                             entry["rotation_recommended"] = False
-                        live_keys.add(
-                            (str(entry.get("workgroup") or ""), str(entry.get("agent") or ""))
-                        )
+                        entry_wg = str(entry.get("workgroup") or "")
+                        entry_ag = str(entry.get("agent") or "")
+                        cached_tc = workflow.member_tool_call_counts.get(f"{entry_wg}/{entry_ag}")
+                        raw_tc = entry.get("tool_calls")
+                        if cached_tc is not None:
+                            entry["tool_calls"] = max(0, int(cached_tc))
+                        elif not isinstance(raw_tc, int) or isinstance(raw_tc, bool):
+                            entry["tool_calls"] = 0
+                        live_keys.add((entry_wg, entry_ag))
                         members.append(entry)
 
     if inactive_all and not members:
@@ -649,16 +714,31 @@ def publish_workflow_agent_states(
                         entry["item_ids"] = []
                         entry["active_subagents"] = 0
                         entry["rotation_recommended"] = False
-                paused_payload = (
-                    json.dumps(
-                        {
-                            "members": raw_members,
-                            "role_activity_kinds": workflow.declared_role_activity_kinds(),
-                        },
-                        ensure_ascii=False,
+                        entry_wg = str(entry.get("workgroup") or "")
+                        entry_ag = str(entry.get("agent") or "")
+                        cached_tc = workflow.member_tool_call_counts.get(f"{entry_wg}/{entry_ag}")
+                        raw_tc = entry.get("tool_calls")
+                        if cached_tc is not None:
+                            entry["tool_calls"] = max(0, int(cached_tc))
+                        elif not isinstance(raw_tc, int) or isinstance(raw_tc, bool):
+                            entry["tool_calls"] = 0
+                paused_obj: dict[str, object] = {
+                    "members": raw_members,
+                    "role_activity_kinds": workflow.declared_role_activity_kinds(),
+                }
+                preserved_pools = (
+                    _collect_session_oauth_pools_summary(
+                        workflow.session_directory,
+                        raw_members,
                     )
-                    + "\n"
+                    if owns_native_harness_storage(workflow.session_directory)
+                    else {}
                 )
+                if preserved_pools:
+                    paused_obj["oauth_pools"] = preserved_pools
+                elif isinstance(existing.get("oauth_pools"), dict) and existing["oauth_pools"]:
+                    paused_obj["oauth_pools"] = existing["oauth_pools"]
+                paused_payload = json.dumps(paused_obj, ensure_ascii=False) + "\n"
                 write_private_text(states_file, paused_payload)
                 st = states_file.stat()
                 workflow.last_published_states_entry = (
@@ -673,6 +753,21 @@ def publish_workflow_agent_states(
     }
     if not shutdown_inactive and workflow.auth_required_harnesses:
         payload_obj["auth_required_harnesses"] = sorted(workflow.auth_required_harnesses)
+    oauth_pools_summary = (
+        _collect_session_oauth_pools_summary(
+            workflow.session_directory,
+            members,
+        )
+        if owns_native_harness_storage(workflow.session_directory)
+        else {}
+    )
+    if not oauth_pools_summary and states_file.is_file():
+        with suppress(OSError, UnicodeError, json.JSONDecodeError):
+            prior_disk = json.loads(states_file.read_text(encoding="utf-8"))
+            if isinstance(prior_disk, dict) and isinstance(prior_disk.get("oauth_pools"), dict):
+                oauth_pools_summary = prior_disk["oauth_pools"]
+    if oauth_pools_summary:
+        payload_obj["oauth_pools"] = oauth_pools_summary
     if not inactive_all:
         if quota_notices := workflow.agent_scheduler.quota_notices_snapshot():
             payload_obj["quota_notices"] = quota_notices
@@ -702,94 +797,6 @@ def publish_workflow_agent_states(
         write_private_text(states_file, payload)
         new_st = states_file.stat()
         workflow.last_published_states_entry = ((new_st.st_mtime_ns, new_st.st_size), payload)
-
-
-async def sync_workflow_sidebar_panes(
-    workflow: BaseWorkflow,
-    *,
-    include_live_panes: bool = False,
-) -> None:
-    """Synchronize terminal sidebar `forersi_state` badges for live and uninstantiated saved panes."""
-    if include_live_panes:
-        for group in tuple(workflow.workgroups.values()):
-            for agent in tuple(group.agents.values()):
-                if agent.agent_runtime.pane_id is None or workflow.shutting_down:
-                    continue
-                await agent.agent_runtime.publish_agent_state_to_pane(
-                    resolve_effective_member_state(workflow, agent)
-                )
-
-    if not workflow.active_workspace_id or workflow.shutting_down:
-        return
-    if workflow.standby:
-        if workflow.prior_state is not None and workflow.prior_state.value == "completed":
-            from forersi.agent_runtimes.saved_transcript import discover_saved_members
-
-            raw_states = {
-                pair: "retired" for pair in discover_saved_members(workflow.session_directory)
-            }
-            for pair, st in read_preserved_pause_member_states(workflow.runtime_directory).items():
-                if st == "failed":
-                    raw_states[pair] = "failed"
-        else:
-            raw_states = {pair: "paused" for pair in workflow.paused_checkpoint_members()}
-            raw_states.update(read_preserved_pause_member_states(workflow.runtime_directory))
-    else:
-        raw_states = dict(workflow.saved_live_member_states())
-    if not raw_states:
-        return
-
-    from forersi.agent_runtimes.base_runtime import (
-        AGENT_STATE_METADATA_KEY,
-        member_pane_key,
-    )
-
-    desired_by_key: dict[str, str] = {}
-    for (wg_name, ag_name), desired_state in raw_states.items():
-        group = workflow.workgroups.workgroups_by_name.get(wg_name)
-        if group is not None and ag_name in group.agents:
-            continue
-        base_key = member_pane_key(wg_name, ag_name)
-        pane_key = (
-            f"forersi.inner.{workflow.subworkflow_pane_prefix}.{base_key}"
-            if workflow.subworkflow_pane_prefix
-            else base_key
-        )
-        desired_by_key[pane_key] = desired_state
-    if not desired_by_key:
-        return
-
-    from forersi.utils.terminal import list_terminal_panes, report_terminal_metadata
-
-    with suppress(OSError, ValueError, RuntimeError, CalledProcessError):
-        panes = await list_terminal_panes(workflow.terminal_session_name)
-        if not panes:
-            return
-        updates = []
-        for pane in panes:
-            managed_key = pane.get("managed_key")
-            pane_id = pane.get("pane_id")
-            if not isinstance(managed_key, str) or not isinstance(pane_id, str) or not pane_id:
-                continue
-            target_state = desired_by_key.get(managed_key)
-            if not target_state:
-                continue
-            tokens = pane.get("tokens")
-            current_state = (
-                tokens.get(AGENT_STATE_METADATA_KEY) if isinstance(tokens, Mapping) else None
-            )
-            if current_state == target_state:
-                continue
-            updates.append(
-                report_terminal_metadata(
-                    workflow.terminal_session_name,
-                    "pane",
-                    pane_id,
-                    {AGENT_STATE_METADATA_KEY: target_state},
-                )
-            )
-        if updates:
-            await asyncio.gather(*updates, return_exceptions=True)
 
 
 def _project_team_member_listing(
@@ -823,7 +830,7 @@ def _project_team_member_listing(
     mounted_skills = (
         [str(s) for s in raw_skills if str(s).strip()] if isinstance(raw_skills, list) else []
     )
-    raw_kbs = entry.get("knowledge_bases")
+    raw_kbs = entry.get("knowledge")
     mounted_kbs = (
         [str(kb) for kb in raw_kbs if str(kb).strip()] if isinstance(raw_kbs, list) else []
     )
@@ -836,7 +843,7 @@ def _project_team_member_listing(
         "model": entry.get("model"),
         "specialty": entry.get("specialty"),
         "skills": mounted_skills,
-        "knowledge_bases": mounted_kbs,
+        "knowledge": mounted_kbs,
         "state": state_val,
         "active_step": entry.get("step"),
         "active_node_ids": active_nodes,
@@ -844,6 +851,13 @@ def _project_team_member_listing(
         "max_subagents": entry.get("max_subagents"),
         "native_session_id": entry.get("native_session_id"),
         "transcript_path": entry.get("transcript_path"),
+        "tool_calls": (
+            max(0, int(raw_tc))
+            if isinstance(raw_tc := entry.get("tool_calls"), int) and not isinstance(raw_tc, bool)
+            else 0
+        ),
+        "account_profile": entry.get("account_profile"),
+        "account_label": entry.get("account_label"),
     }
     if include_self:
         projected["is_self"] = is_self
@@ -873,3 +887,178 @@ def _schedule_pane_badge_updates(
     task = loop.create_task(_apply())
     workflow.auth_badge_sync_tasks.add(task)
     task.add_done_callback(workflow.auth_badge_sync_tasks.discard)
+
+
+def _read_preserved_member_account(
+    runtime_directory: Path,
+    workgroup_name: str,
+    agent_name: str,
+) -> tuple[str, str | None] | None:
+    """Read `(account_profile, account_label)` recorded on disk before a member retired."""
+    states_file = runtime_directory / "agent_states.json"
+    if not states_file.is_file():
+        return None
+    with suppress(OSError, UnicodeError, json.JSONDecodeError):
+        loaded = json.loads(states_file.read_text(encoding="utf-8"))
+        raw_members = loaded.get("members") if isinstance(loaded, dict) else None
+        if isinstance(raw_members, list):
+            for entry in raw_members:
+                if (
+                    isinstance(entry, dict)
+                    and entry.get("workgroup") == workgroup_name
+                    and entry.get("agent") == agent_name
+                    and isinstance(entry.get("account_profile"), str)
+                    and entry["account_profile"].strip()
+                ):
+                    lbl = (
+                        entry["account_label"].strip()
+                        if isinstance(entry.get("account_label"), str)
+                        and entry["account_label"].strip()
+                        else None
+                    )
+                    return (entry["account_profile"].strip(), lbl)
+    return None
+
+
+def _describe_member_bound_account(
+    harness_key: str,
+    workflow_directory: Path | None,
+    workgroup_name: str,
+    agent_name: str,
+    *,
+    default_model: str | None = None,
+    launched_profile_id: str | None = None,
+    actively_executing: bool = False,
+) -> tuple[str | None, str | None]:
+    """Return non-secret `(account_profile_id, display_label)` for `agent_states.json` and TUI."""
+    if workflow_directory is not None and not owns_native_harness_storage(workflow_directory):
+        return (None, None)
+    normalized = normalize_budget_harness_key(harness_key)
+    auth_snap = describe_session_auth(normalized, workflow_directory, default_model=default_model)
+    if auth_snap.mode == "api_key" and auth_snap.healthy_keys:
+        entry = select_member_session_api_key(
+            normalized,
+            workflow_directory,
+            workgroup_name,
+            agent_name,
+            default_model=default_model,
+        )
+        if entry is not None:
+            return (f"api_key:{entry.fingerprint[:8]}", f"API {entry.masked_tail}")
+        return ("api_key:exhausted", "API key")
+    if normalized not in ISOLATED_PROFILE_HARNESSES:
+        return ("default", None)
+
+    all_profiles = list_account_profiles(normalized)
+    profiles_by_id = {p.profile_id: p for p in all_profiles}
+    resolved_id: str | None = None
+    if launched_profile_id and launched_profile_id != SIGNED_OUT_PROFILE_ID:
+        if actively_executing:
+            resolved_id = launched_profile_id
+        else:
+            pool = describe_session_oauth_pool(normalized, workflow_directory)
+            enabled_ids = {p.profile_id for p in pool.enabled_profiles}
+            launched_prof = profiles_by_id.get(launched_profile_id)
+            if (
+                launched_prof is not None
+                and launched_profile_id in enabled_ids
+                and is_profile_quota_healthy(
+                    normalized,
+                    launched_prof,
+                    model=default_model,
+                )
+            ):
+                resolved_id = launched_profile_id
+
+    if not resolved_id:
+        resolved_id = resolve_member_session_oauth_profile_id(
+            normalized,
+            workflow_directory,
+            workgroup_name,
+            agent_name,
+            default_model=default_model,
+        )
+    if not resolved_id or resolved_id == SIGNED_OUT_PROFILE_ID:
+        return (None, None)
+    matched = profiles_by_id.get(resolved_id)
+    label = matched.label if (matched is not None and matched.label) else resolved_id
+    return (resolved_id, label)
+
+
+def _collect_session_oauth_pools_summary(
+    session_directory: Path,
+    members: Sequence[Mapping[str, object]],
+) -> dict[str, dict[str, object]]:
+    """Summarize non-secret enabled OAuth profiles and active seat bindings for `agent_states.json`."""
+    summary: dict[str, dict[str, object]] = {}
+    active_harnesses = {
+        normalize_budget_harness_key(raw)
+        for m in members
+        if (raw := str(m.get("harness") or "").strip())
+    }
+    for harness in sorted(ISOLATED_PROFILE_HARNESSES):
+        if harness not in active_harnesses:
+            continue
+        if describe_session_auth(harness, session_directory).mode == "api_key":
+            continue
+        pool = describe_session_oauth_pool(harness, session_directory)
+        if not pool.enabled_profiles:
+            continue
+        health = summarize_session_oauth_pool_health(harness, session_directory)
+        enabled_by_fp = {
+            p.fingerprint: p.profile_id for p in pool.enabled_profiles if p.fingerprint
+        }
+        seat_bindings: dict[str, str] = {}
+        for seat_key, lease in pool.seat_leases.items():
+            resolved_lease_pid = (
+                enabled_by_fp.get(lease.fingerprint, lease.profile_id)
+                if lease.fingerprint
+                else lease.profile_id
+            )
+            if resolved_lease_pid:
+                seat_bindings[seat_key] = resolved_lease_pid
+        for include_terminal in (False, True):
+            for m in members:
+                raw_member_harness = str(m.get("harness") or "").strip()
+                if (
+                    not raw_member_harness
+                    or normalize_budget_harness_key(raw_member_harness) != harness
+                ):
+                    continue
+                is_term = str(m.get("state") or "") in TERMINAL_PANE_STATES
+                if is_term != include_terminal:
+                    continue
+                pid_raw = m.get("account_profile")
+                if (
+                    not isinstance(pid_raw, str)
+                    or not pid_raw.strip()
+                    or pid_raw.startswith("api_key:")
+                ):
+                    continue
+                pid_clean = pid_raw.strip()
+                wg = str(m.get("workgroup") or "").strip()
+                ag = str(m.get("agent") or "").strip()
+                if not ag:
+                    continue
+                key = f"{wg}/{ag}".lower() if wg else ag.lower()
+                _, _, _, base_full = normalize_member_base_seat(wg, ag)
+                if not include_terminal:
+                    seat_bindings[key] = pid_clean
+                    seat_bindings[base_full] = pid_clean
+                else:
+                    seat_bindings.setdefault(key, pid_clean)
+                    seat_bindings.setdefault(base_full, pid_clean)
+        summary[harness] = {
+            "restrict_profiles": pool.restrict_profiles,
+            "enabled_count": health.enabled_count,
+            "total_saved_count": health.total_saved_count,
+            "healthy_count": health.healthy_count,
+            "cooling_count": health.cooling_count,
+            "earliest_reset_eta": health.earliest_reset_eta,
+            "enabled_profiles": [
+                {"profile_id": p.profile_id, "label": p.label} for p in pool.enabled_profiles
+            ],
+            "assignments": dict(pool.assignments),
+            "seat_bindings": seat_bindings,
+        }
+    return summary

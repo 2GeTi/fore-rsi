@@ -13,11 +13,13 @@ filename constants shared between `workflow_runtimes` (`ExplorationPool`, `Sessi
 from __future__ import annotations
 
 import math
+import re
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field
 from decimal import Decimal
+from statistics import median
 from typing import TYPE_CHECKING, Literal
 
 from forersi.workflow_runtimes.types import BASELINE_ID
@@ -56,6 +58,7 @@ __all__ = [
     "format_declared_expected_vs_parents",
     "format_improvement_percent",
     "format_landmark_number",
+    "format_node_expectation_reconciliation",
     "format_recorded_measurement_comparisons",
     "group_measurements",
     "improvement_percent",
@@ -65,6 +68,7 @@ __all__ = [
     "node_references_token",
     "relative_improvement_percent",
     "resolve_parent_metric_anchors",
+    "summarize_longitudinal_expectation_calibration",
 ]
 
 
@@ -1174,3 +1178,368 @@ def format_recorded_measurement_comparisons(
                 + ", ".join(unmatched[:4])
             )
     return rows, alignment_notes
+
+
+_SEAT_ROTATION_RE = re.compile(r"^([a-z0-9_]+-\d+)(?:-(\d+))?$")
+
+
+def _normalize_seat_base(member_name: str | None) -> str:
+    """Collapse rotated member names (`explorers/explorer-2-3`) to their canonical seat (`explorer-2`)."""
+    raw = (member_name or "").strip().rsplit("/", 1)[-1].strip()
+    if not raw:
+        return "unattributed"
+    match = _SEAT_ROTATION_RE.fullmatch(raw)
+    return match.group(1) if match is not None else raw
+
+
+def _resolve_actual_benchmark_span(
+    item: ExplorationItem,
+    *,
+    load_override: float | None = None,
+    eval_override: float | None = None,
+) -> tuple[int, float | None, float | None, int]:
+    """Return `(benchmark_seconds, load_seconds, active_eval_seconds, outer_wall_seconds)`."""
+    load_s = load_override if load_override is not None else item.startup_load_seconds
+    eval_s = eval_override if eval_override is not None else item.active_eval_seconds
+    wall_s = item.current_experiment_seconds()
+    if load_s is not None or eval_s is not None:
+        clean_load = max(0.0, float(load_s or 0.0))
+        clean_eval = max(0.0, float(eval_s or 0.0))
+        span = round(clean_load + clean_eval)
+        if span > 0:
+            return span, clean_load, clean_eval, wall_s
+    return (
+        wall_s,
+        (float(load_s) if load_s is not None else None),
+        (float(eval_s) if eval_s is not None else None),
+        wall_s,
+    )
+
+
+def _collect_node_expectation_deltas(
+    item: ExplorationItem,
+    items_by_id: Mapping[str, ExplorationItem],
+    baselines_by_key: Mapping[ComparisonKey, MeasuredBaseline | None],
+) -> list[tuple[str, str, str, float, float, str | None, float | None, float | None]]:
+    """Collect `(condition, metric, unit, expected_val, actual_val, anchor_id, expected_pct, actual_pct)`."""
+    if item.exploration_id == BASELINE_ID or not item.target_metrics or not item.measurements:
+        return []
+    meas_by_pair = {
+        (m.condition.strip().lower(), m.metric.strip().lower()): m
+        for m in item.measurements
+        if m.status in ("valid", "reference") and m.value is not None
+    }
+    deltas: list[tuple[str, str, str, float, float, str | None, float | None, float | None]] = []
+    for tm in item.target_metrics:
+        if tm.expected_value is None:
+            continue
+        pair = (tm.condition.strip().lower(), tm.metric.strip().lower())
+        m = meas_by_pair.get(pair)
+        if m is None or m.value is None:
+            continue
+        m_key = comparison_key(m)
+        allow_ref = m.status == "reference"
+        p_sum = resolve_parent_metric_anchors(
+            item,
+            m_key,
+            items_by_id,
+            same_run_controls=m.parents,
+            allow_reference=allow_ref,
+            candidate_is_reference=allow_ref,
+        )
+        sp = p_sum.strongest_parent
+        base = baselines_by_key.get(m_key)
+        anchor_id: str | None = None
+        anchor_val: float | None = None
+        if sp is not None:
+            anchor_id = sp.resolved_id
+            anchor_val = sp.value
+        elif base is not None:
+            anchor_id = base.source.exploration_id
+            anchor_val = base.value
+        exp_val = float(tm.expected_value)
+        act_val = float(m.value)
+        exp_pct: float | None = None
+        act_pct: float | None = None
+        if anchor_val is not None and anchor_val != 0.0:
+            sign = 1.0 if m.direction == "higher" else -1.0
+            exp_pct = sign * (exp_val - anchor_val) / abs(anchor_val) * 100.0
+            act_pct = sign * (act_val - anchor_val) / abs(anchor_val) * 100.0
+        deltas.append(
+            (m.condition, m.metric, m.unit, exp_val, act_val, anchor_id, exp_pct, act_pct)
+        )
+    return deltas
+
+
+def format_node_expectation_reconciliation(
+    item: ExplorationItem,
+    items_by_id: Mapping[str, ExplorationItem],
+    baselines_by_key: Mapping[ComparisonKey, MeasuredBaseline | None],
+    *,
+    exec_mode_override: str | None = None,
+    load_seconds_override: float | None = None,
+    active_eval_seconds_override: float | None = None,
+    max_metrics: int = 4,
+) -> list[str]:
+    """Format concise dual-dimension (effect vs strongest parent + runtime) pre-run vs actual lines.
+
+    Called by `telemetry_header._build_inspected_nodes_lines` (for `Checker` and `Watchdog` Screen 1)
+    and `ExplorerPoolDriver` (`CONCLUDE_EXPLORATION`) so reviewers see objective prediction accuracy
+    without adding workflow steps or prompt bloat.
+    """
+    if item.exploration_id == BASELINE_ID:
+        return []
+    lines: list[str] = []
+    deltas = _collect_node_expectation_deltas(item, items_by_id, baselines_by_key)
+    prioritized_deltas = sorted(
+        enumerate(deltas),
+        key=lambda pair: (
+            0
+            if (
+                pair[1][6] is None
+                or pair[1][7] is None
+                or abs(pair[1][6]) > 0.05
+                or abs(pair[1][7] - pair[1][6]) > 0.05
+            )
+            else 1,
+            pair[0],
+        ),
+    )
+    ordered_deltas = [entry for _, entry in prioritized_deltas]
+    for cond, metric, unit, exp_val, act_val, anchor_id, exp_pct, act_pct in ordered_deltas[
+        :max_metrics
+    ]:
+        usuf = f" {unit}" if unit else ""
+        exp_txt = f"{format_landmark_number(exp_val)}{usuf}"
+        act_txt = f"{format_landmark_number(act_val)}{usuf}"
+        if anchor_id is not None and exp_pct is not None and act_pct is not None:
+            gap_pp = act_pct - exp_pct
+            lines.append(
+                f"effect `{cond} / {metric}`: expected {exp_txt} "
+                f"({format_improvement_percent(exp_pct)} vs #{anchor_id}) -> "
+                f"actual {act_txt} ({format_improvement_percent(act_pct)} vs #{anchor_id}; "
+                f"{gap_pp:+.2f} pp vs expected)"
+            )
+        else:
+            diff_txt = format_landmark_number(act_val - exp_val, signed=True)
+            lines.append(
+                f"effect `{cond} / {metric}`: expected {exp_txt} -> "
+                f"actual {act_txt} ({diff_txt}{usuf} vs expected)"
+            )
+    if len(ordered_deltas) > max_metrics:
+        rem = ordered_deltas[max_metrics:]
+        held_parity = sum(
+            1
+            for _, _, _, _, _, _, ep, ap in rem
+            if ep is not None and ap is not None and abs(ep) <= 0.05 and abs(ap - ep) <= 0.05
+        )
+        other_rem = len(rem) - held_parity
+        rem_bits: list[str] = []
+        if other_rem > 0:
+            rem_bits.append(f"+{other_rem} additional moving target(s)")
+        if held_parity > 0:
+            rem_bits.append(f"{held_parity} parity guardrail(s) held")
+        if rem_bits:
+            lines.append("effect: " + ", ".join(rem_bits))
+
+    bench_s, load_s, eval_s, wall_s = _resolve_actual_benchmark_span(
+        item,
+        load_override=load_seconds_override,
+        eval_override=active_eval_seconds_override,
+    )
+    exec_mode = (exec_mode_override or item.execution_mode or "").strip()
+    pre_parts: list[str] = []
+    if item.expected_duration_seconds is not None:
+        pre_parts.append(f"explorer predicted {item.expected_duration_seconds}s")
+    if item.estimated_seconds is not None:
+        pre_parts.append(f"calibrated estimate {item.estimated_seconds}s")
+    if bench_s > 0 and pre_parts:
+        detail_bits: list[str] = []
+        if exec_mode:
+            detail_bits.append(exec_mode)
+        if load_s is not None or eval_s is not None:
+            detail_bits.append(
+                f"load {round(float(load_s or 0.0), 1):g}s + eval {round(float(eval_s or 0.0), 1):g}s"
+            )
+        if wall_s > bench_s + 30:
+            detail_bits.append(f"outer lease {wall_s}s")
+        ref_pre = (
+            item.expected_duration_seconds
+            if item.expected_duration_seconds is not None
+            else item.estimated_seconds
+        )
+        if ref_pre and ref_pre > 0:
+            diff_s = bench_s - int(ref_pre)
+            diff_pct = round(diff_s / float(ref_pre) * 100.0)
+            detail_bits.append(f"{diff_s:+d}s / {diff_pct:+d}%")
+        detail_txt = f" ({'; '.join(detail_bits)})" if detail_bits else ""
+        lines.append(f"duration: {', '.join(pre_parts)} -> actual {bench_s}s{detail_txt}")
+    return lines
+
+
+def summarize_longitudinal_expectation_calibration(
+    items: Sequence[ExplorationItem],
+    items_by_id: Mapping[str, ExplorationItem],
+    baselines_by_key: Mapping[ComparisonKey, MeasuredBaseline | None],
+    *,
+    hardware_leases: Sequence[Mapping[str, object]] = (),
+    now_epoch: float | None = None,
+    active_elapsed_seconds: float | None = None,
+) -> str:
+    """Summarize longitudinal pre-run vs actual effect and duration trajectories across seats and waves.
+
+    Aggregates both `mature` and `retired` (`publish=false`) measured nodes so `Watchdog` identifies
+    seats with habitual over-claiming or physical-modeling bias across multiple rounds and spots
+    runaway in-flight benchmark durations at zero extra wake triggers.
+    """
+    node_records: list[
+        tuple[float, str, str, str, float | None, float | None, int | None, int | None]
+    ] = []
+    for idx, item in enumerate(items):
+        eid = (item.exploration_id or "").strip()
+        if (
+            not eid
+            or eid == BASELINE_ID
+            or item.reused_from is not None
+            or item.status == "rejected"
+        ):
+            continue
+        has_usable = any(
+            m.status in ("valid", "reference") and m.value is not None for m in item.measurements
+        )
+        if not has_usable or item.status == "experimenting":
+            continue
+        deltas = _collect_node_expectation_deltas(item, items_by_id, baselines_by_key)
+        pct_pairs = [
+            (ep, ap) for _, _, _, _, _, _, ep, ap in deltas if ep is not None and ap is not None
+        ]
+        pos_pairs = [(ep, ap) for ep, ap in pct_pairs if ep > 0.05]
+        chosen_pairs = pos_pairs if pos_pairs else pct_pairs
+        exp_med = float(median(ep for ep, _ in chosen_pairs)) if chosen_pairs else None
+        act_med = float(median(ap for _, ap in chosen_pairs)) if chosen_pairs else None
+        pre_dur = (
+            int(item.expected_duration_seconds)
+            if item.expected_duration_seconds is not None
+            else (int(item.estimated_seconds) if item.estimated_seconds is not None else None)
+        )
+        act_dur, _, _, _ = _resolve_actual_benchmark_span(item)
+        order_key = (
+            float(item.completed_at_seconds)
+            if item.completed_at_seconds is not None
+            else (
+                float(item.measured_at_seconds)
+                if item.measured_at_seconds is not None
+                else float(item.evaluation_step or idx)
+            )
+        )
+        seat = _normalize_seat_base(item.explorer_name)
+        node_records.append(
+            (
+                order_key,
+                eid,
+                seat,
+                item.status,
+                exp_med,
+                act_med,
+                pre_dur,
+                act_dur if act_dur > 0 else None,
+            )
+        )
+
+    overrun_clauses: list[str] = []
+    for row in hardware_leases:
+        if bool(row.get("co_lease_standby")):
+            continue
+        lid = str(row.get("item_id") or "").strip().lstrip("#")
+        if not lid:
+            continue
+        raw_est = row.get("estimated_seconds")
+        est_s = (
+            int(raw_est)
+            if isinstance(raw_est, int | float)
+            and not isinstance(raw_est, bool)
+            and int(raw_est) > 0
+            else None
+        )
+        l_item = items_by_id.get(lid)
+        ref_s = est_s or (
+            l_item.expected_duration_seconds
+            if l_item is not None and l_item.expected_duration_seconds is not None
+            else None
+        )
+        if ref_s is None or ref_s <= 0:
+            continue
+        live_s: float | None = None
+        raw_el = row.get("started_at_elapsed")
+        raw_ep = row.get("started_at_epoch")
+        if (
+            active_elapsed_seconds is not None
+            and isinstance(raw_el, int | float)
+            and not isinstance(raw_el, bool)
+            and float(raw_el) >= 0.0
+        ):
+            live_s = max(0.0, float(active_elapsed_seconds) - float(raw_el))
+        elif (
+            now_epoch is not None
+            and isinstance(raw_ep, int | float)
+            and not isinstance(raw_ep, bool)
+            and float(raw_ep) > 0.0
+        ):
+            live_s = max(0.0, float(now_epoch) - float(raw_ep))
+        if live_s is not None and live_s >= max(float(ref_s) * 1.35, float(ref_s) + 120.0):
+            overrun_clauses.append(
+                f"`#{lid}` running {round(live_s)}s vs {ref_s}s estimate ({live_s / ref_s:.1f}x)"
+            )
+
+    if not node_records and not overrun_clauses:
+        return ""
+
+    node_records.sort(key=lambda r: r[0])
+    by_seat: dict[
+        str, list[tuple[float, str, str, str, float | None, float | None, int | None, int | None]]
+    ] = defaultdict(list)
+    for rec in node_records:
+        by_seat[rec[2]].append(rec)
+
+    seat_clauses: list[str] = []
+    for seat in sorted(by_seat):
+        recs = by_seat[seat]
+        mat_n = sum(1 for r in recs if r[3] == "mature")
+        ret_n = sum(1 for r in recs if r[3] == "retired")
+        eff_recs = [(r[4], r[5]) for r in recs if r[4] is not None and r[5] is not None]
+        dur_recs = [(r[6], r[7]) for r in recs if r[6] is not None and r[7] is not None]
+        bits = [f"{len(recs)} measured ({mat_n} mature, {ret_n} retired)"]
+        if eff_recs:
+            s_exp = float(median(e for e, _ in eff_recs))
+            s_act = float(median(a for _, a in eff_recs))
+            over_n = sum(1 for e, a in eff_recs if (e - a) >= 0.75)
+            over_tag = f", shortfall >=0.75pp on {over_n}/{len(eff_recs)}" if over_n > 0 else ""
+            bits.append(
+                f"effect median expected {format_improvement_percent(s_exp)} vs actual "
+                f"{format_improvement_percent(s_act)}{over_tag}"
+            )
+        if dur_recs:
+            d_pre = round(float(median(p for p, _ in dur_recs)))
+            d_act = round(float(median(a for _, a in dur_recs)))
+            bits.append(f"duration median {d_pre}s -> {d_act}s")
+        seat_clauses.append(f"`{seat}` [{'; '.join(bits)}]")
+
+    wave_tags: list[str] = []
+    for _, eid, _, st, exp_m, act_m, pre_d, act_d in node_records[-5:]:
+        w_bits = [st]
+        if exp_m is not None and act_m is not None:
+            w_bits.append(
+                f"exp {format_improvement_percent(exp_m)} -> act {format_improvement_percent(act_m)}"
+            )
+        if pre_d is not None and act_d is not None:
+            w_bits.append(f"{pre_d}s->{act_d}s")
+        wave_tags.append(f"`#{eid}` ({', '.join(w_bits)})")
+
+    sections: list[str] = []
+    if seat_clauses:
+        sections.append("by seat: " + "; ".join(seat_clauses))
+    if wave_tags:
+        sections.append("recent wave: " + ", ".join(wave_tags))
+    if overrun_clauses:
+        sections.append("in-flight runtime overrun: " + ", ".join(overrun_clauses))
+    return " | ".join(sections)

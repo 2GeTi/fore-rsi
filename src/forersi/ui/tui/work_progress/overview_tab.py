@@ -33,6 +33,7 @@ from forersi.reporting.chart_layout import (
     resolve_effective_y_mode,
     supported_chart_y_modes,
 )
+from forersi.workflow_runtimes.deterministic_evaluator import AUTO_EVAL_AGENT_NAME
 from forersi.workflow_runtimes.exploration_pool import format_minute_duration
 
 from .charts_view import CHART_Y_MODE_OPTIONS
@@ -52,7 +53,6 @@ from .detail_widgets import (
     summarize_goal_preview,
     summarize_lead_text,
 )
-from .exploration_graph import STATUS_GLYPHS
 from .i18n import (
     COLOR_AMBER,
     COLOR_BLUE,
@@ -68,13 +68,12 @@ from .i18n import (
     gain_tier_styles,
     localize_system_summary,
     localize_workgroup_name,
+    provisional_step_label,
     resolve_node_display_color,
 )
 from .pause_recovery import render_overview_pause_card
-from .resource_status import (
-    InnerExperimentPulse,
-    read_inner_experiment_pulse,
-)
+from .resource_status import InnerExperimentPulse
+from .team_snapshot import effective_member_state
 
 if TYPE_CHECKING:
     from forersi.workflow_runtimes.exploration_pool import ExplorationItem
@@ -121,21 +120,13 @@ def render_overview_view(details: ProgressDetails) -> RenderableType:
     pause_diag = app.current_pause_diagnostic()
     pause_target = app.resolve_pause_alerts().active_bar_target
     diag_for_overview = pause_target.diagnostic if pause_target is not None else pause_diag
-    if not goal and not items and not app.root_inner_sessions and diag_for_overview is None:
+    is_root = getattr(app, "is_root_view", True)
+    inner_sessions = getattr(app, "root_inner_sessions", ()) if is_root else ()
+    if not goal and not items and not inner_sessions and diag_for_overview is None:
         return Text(app.empty_message(), style="dim")
 
     active_conditions = active_benchmark_conditions(details)
-    is_root = getattr(app, "is_root_view", True)
-    inner_pulse = (
-        (
-            app.inner_experiment_pulse
-            if getattr(app, "inner_experiment_pulse_polled", False)
-            else read_inner_experiment_pulse(app.session_directory)
-        )
-        if is_root
-        else None
-    )
-    inner_sessions = getattr(app, "root_inner_sessions", ()) if is_root else ()
+    inner_pulse = app.inner_experiment_pulse if is_root else None
     prenode_rows = tuple(active_prenode_activities(details))
     static_section_sig = tuple(
         (k, v)
@@ -145,13 +136,24 @@ def render_overview_view(details: ProgressDetails) -> RenderableType:
     baseline_sig = tuple(
         (key, base.value, base.source.exploration_id) for key, base in sorted(app.baselines.items())
     )
+    acct_sig = (
+        app.team_snapshot.oauth_pools,
+        tuple(
+            (m.workgroup, m.agent, m.account_profile, m.account_label)
+            for m in app.team_snapshot.members
+        ),
+    )
     static_key = (
+        app.session_directory,
+        is_root,
         app.language,
         details.available_content_width(),
         goal,
         diag_for_overview,
+        tuple(app.report_paths),
         tuple(items),
         baseline_sig,
+        acct_sig,
         inner_pulse,
         inner_sessions,
         prenode_rows,
@@ -178,7 +180,7 @@ def render_overview_view(details: ProgressDetails) -> RenderableType:
         if pending_cleanup:
             if head_parts:
                 head_parts.append(Text(""))
-            warn = Text()
+            warn = ProseText()
             warn.append(
                 f"! {app.tr('Experiment cleanup unconfirmed')}  ",
                 style=f"bold {COLOR_ROSE}",
@@ -311,37 +313,69 @@ def render_overview_view(details: ProgressDetails) -> RenderableType:
                     )
 
                 fixed_w = max_name_w + max_wf_w + max_prog_w + open_w
-                col_gap = 2 if fixed_w + 16 + 22 <= avail_w else 1
-                node_budget = max(10, avail_w - fixed_w - 4 * (col_gap * 2))
-                sess_table = Table(
-                    box=None,
-                    pad_edge=False,
-                    show_header=False,
-                    padding=(0, col_gap),
-                    expand=False,
-                )
-                for _ in range(5):
-                    sess_table.add_column(no_wrap=True)
-                for (
-                    name_cell,
-                    wf_cell,
-                    chain,
-                    clean_nm,
-                    is_live,
-                    prog_cell,
-                    open_cell,
-                ) in prepared_rows:
-                    node_cell = Text(no_wrap=True)
-                    if chain:
-                        node_cell.append(chain, style=f"bold {COLOR_BLUE}" if is_live else "dim")
-                        rem = node_budget - display_cell_len(chain) - 1
-                        if clean_nm and rem >= 4:
-                            nm_snip, _ = summarize_lead_text(clean_nm, rem)
-                            node_cell.append(f" {nm_snip}", style="" if is_live else "dim")
-                    else:
-                        node_cell.append("—", style="dim")
-                    sess_table.add_row(name_cell, wf_cell, node_cell, prog_cell, open_cell)
-                head_parts.append(MaxWidthBlock(sess_table, max_width=avail_w))
+                if avail_w < 68 or fixed_w + 8 > avail_w:
+                    for s_idx, (
+                        name_cell,
+                        wf_cell,
+                        chain,
+                        _clean_nm,
+                        is_live,
+                        prog_cell,
+                        open_cell,
+                    ) in enumerate(prepared_rows):
+                        if s_idx > 0:
+                            head_parts.append(Text(""))
+                        top_grid = Table.grid(expand=False)
+                        name_budget = max(12, avail_w - open_w - 2)
+                        name_fitted = name_cell.copy()
+                        name_fitted.no_wrap = True
+                        name_fitted.truncate(name_budget, overflow="ellipsis", pad=True)
+                        top_grid.add_column(width=name_budget, no_wrap=True)
+                        top_grid.add_column(width=open_w, justify="right", no_wrap=True)
+                        top_grid.add_row(name_fitted, open_cell)
+                        head_parts.append(top_grid)
+                        sub_line = ProseText("    ")
+                        sub_line.append_text(prog_cell)
+                        if wf_cell.plain != "—":
+                            sub_line.append(f"  {wf_cell.plain}", style="dim")
+                        if chain:
+                            sub_line.append("  ")
+                            sub_line.append(chain, style=f"bold {COLOR_BLUE}" if is_live else "dim")
+                        head_parts.append(MaxWidthBlock(sub_line, max_width=avail_w))
+                else:
+                    col_gap = 2 if fixed_w + 16 + 22 <= avail_w else 1
+                    node_budget = max(10, avail_w - fixed_w - 4 * (col_gap * 2))
+                    sess_table = Table(
+                        box=None,
+                        pad_edge=False,
+                        show_header=False,
+                        padding=(0, col_gap),
+                        expand=False,
+                    )
+                    for _ in range(5):
+                        sess_table.add_column(no_wrap=True)
+                    for (
+                        name_cell,
+                        wf_cell,
+                        chain,
+                        clean_nm,
+                        is_live,
+                        prog_cell,
+                        open_cell,
+                    ) in prepared_rows:
+                        node_cell = Text(no_wrap=True)
+                        if chain:
+                            node_cell.append(
+                                chain, style=f"bold {COLOR_BLUE}" if is_live else "dim"
+                            )
+                            rem = node_budget - display_cell_len(chain) - 1
+                            if clean_nm and rem >= 4:
+                                nm_snip, _ = summarize_lead_text(clean_nm, rem)
+                                node_cell.append(f" {nm_snip}", style="" if is_live else "dim")
+                        else:
+                            node_cell.append("—", style="dim")
+                        sess_table.add_row(name_cell, wf_cell, node_cell, prog_cell, open_cell)
+                    head_parts.append(MaxWidthBlock(sess_table, max_width=avail_w))
 
         # Section 4: Complete exploration progress ordered by status and distinguished by color.
         tail_parts = []
@@ -375,7 +409,7 @@ def format_subworkflow_progress_text(
     mature_count: int,
     knowledge_count: int,
 ) -> str:
-    """Format localized `<state> · <N> nodes (<M> mature) · <K> articles` subworkflow summary."""
+    """Format localized `<state>  <N> nodes (<M> mature)  <K> articles` subworkflow summary."""
     state_labels = {
         "running": tr("Running"),
         "stopped": tr("Paused"),
@@ -394,24 +428,58 @@ def format_subworkflow_progress_text(
         progress_parts.append(counts_text)
     if knowledge_count > 0:
         progress_parts.append(tr("{count} articles").format(count=knowledge_count))
-    return " · ".join(progress_parts)
+    return "  ".join(progress_parts)
 
 
-def build_measurement_color_legend(tr: Callable[[str], str]) -> Text:
-    """Build a quiet 1-line color legend (`有效提升`, `快筛参考`, `回退/失败`) for metric tables."""
-    legend = Text(no_wrap=True)
-    for idx, (color, key) in enumerate(
-        (
-            (COLOR_GREEN, "Improved"),
-            (COLOR_AMBER, "Screen reference"),
-            (COLOR_ROSE, "Regressed / failed"),
-        )
-    ):
+def build_measurement_color_legend(
+    tr: Callable[[str], str],
+    *,
+    max_width: int | None = None,
+) -> Text:
+    """Build a quiet color legend (`有效提升`, `快筛参考`, `回退/失败`), compacting or wrapping when narrow."""
+    full_specs = (
+        (COLOR_GREEN, tr("Improved")),
+        (COLOR_AMBER, tr("Screen reference")),
+        (COLOR_ROSE, tr("Regressed / failed")),
+    )
+    compact_specs = (
+        (COLOR_GREEN, tr("Improved")),
+        (COLOR_AMBER, tr("Screen")),
+        (COLOR_ROSE, tr("Regressed")),
+    )
+
+    def _assemble_single(specs: tuple[tuple[str, str], ...], sep: str) -> Text:
+        out = Text(no_wrap=True)
+        for idx, (color, lbl) in enumerate(specs):
+            if idx > 0:
+                out.append(sep)
+            out.append("● ", style=color)
+            out.append(lbl, style="dim")
+        return out
+
+    full_line = _assemble_single(full_specs, "   ")
+    if max_width is None or display_cell_len(full_line.plain) <= max_width:
+        return full_line
+    for specs, sep in ((full_specs, "  "), (compact_specs, "  "), (compact_specs, " ")):
+        cand = _assemble_single(specs, sep)
+        if display_cell_len(cand.plain) <= max_width:
+            return cand
+
+    wrapped = Text(no_wrap=True)
+    cur_w = 0
+    for idx, (color, lbl) in enumerate(compact_specs):
+        item_w = 2 + display_cell_len(lbl)
         if idx > 0:
-            legend.append("   ")
-        legend.append("● ", style=color)
-        legend.append(tr(key), style="dim")
-    return legend
+            if cur_w + 2 + item_w <= max_width:
+                wrapped.append("  ")
+                cur_w += 2
+            else:
+                wrapped.append("\n  ")
+                cur_w = 0
+        wrapped.append("● ", style=color)
+        wrapped.append(lbl, style="dim")
+        cur_w += item_w
+    return wrapped
 
 
 def render_inner_experiment_pulse(
@@ -494,7 +562,7 @@ def render_inner_experiment_pulse(
         for row in pulse.frontier_metrics:
             unit_short = compact_metric_unit(row.unit) or row.unit
             unit_suffix = f" {unit_short}" if unit_short else ""
-            label_txt = f"{row.condition} · {row.metric}" if row.condition else row.metric
+            label_txt = f"{row.condition} / {row.metric}" if row.condition else row.metric
             base_str = (
                 f"{format_overview_number(row.baseline_value)}{unit_suffix}"
                 if row.baseline_value is not None
@@ -514,7 +582,7 @@ def render_inner_experiment_pulse(
                 if row.best_new_item_id and row.best_new_value is not None:
                     mark = "✓" if row.best_new_mature else "◌"
                     new_val = format_overview_number(row.best_new_value)
-                    node_cell.append(" · ", style="dim")
+                    node_cell.append("  ", style="dim")
                     node_cell.append(
                         f"{app.tr('new')} {mark} #{row.best_new_item_id} ({new_val})",
                         style=Style(
@@ -570,11 +638,13 @@ def render_inner_experiment_pulse(
         for feed in pulse.active_feed[:5]:
             line = Text(no_wrap=True)
             if feed.status == "experimenting":
-                glyph, st_lbl, st_color = "●", app.tr("Running"), COLOR_SKY
-            elif feed.status == "pending_confirmation" or feed.has_valid_measurements:
-                glyph, st_lbl, st_color = "◌", app.tr("Awaiting review"), COLOR_GREEN
+                glyph, st_lbl, st_color = "●", app.tr("Experimenting"), COLOR_SKY
+            elif feed.status == "pending_confirmation":
+                glyph, st_lbl, st_color = "◌", app.tr("Queued for review"), COLOR_SKY
+            elif feed.has_valid_measurements:
+                glyph, st_lbl, st_color = "◌", app.tr("Awaiting conclusion"), COLOR_SKY
             elif feed.status == "queued_for_experiment":
-                glyph, st_lbl, st_color = "◷", app.tr("Queued"), COLOR_AMBER
+                glyph, st_lbl, st_color = "◷", app.tr("Queued for experiment"), COLOR_AMBER
             else:
                 glyph, st_lbl, st_color = "●", app.tr("Exploring"), "dim"
             line.append(
@@ -588,9 +658,11 @@ def render_inner_experiment_pulse(
             if feed.leased_units:
                 meta_bits.append(", ".join(feed.leased_units))
             if feed.owner:
-                meta_bits.append(feed.owner)
+                meta_bits.append(
+                    app.tr("0-token eval") if feed.owner == AUTO_EVAL_AGENT_NAME else feed.owner
+                )
             if meta_bits:
-                line.append(f" ({' · '.join(meta_bits)})", style="dim")
+                line.append(f" ({', '.join(meta_bits)})", style="dim")
             line.append("  ")
             rem = max(12, avail_w - display_cell_len(line.plain))
             title_snip, _ = summarize_lead_text(" ".join(feed.name.split()), rem)
@@ -627,26 +699,57 @@ def build_chart_kind_selector(
     *,
     active_kind: str,
     tr: Callable[[str], str],
+    max_width: int | None = None,
 ) -> Text:
-    """Build clickable `[● Milestones chart]  [○ Trajectory chart]` right-aligned selector."""
-    selector = Text(no_wrap=True)
-    for idx, (kind_val, label_key) in enumerate(
-        (("milestones", "Milestones chart"), ("search", "Trajectory chart"))
-    ):
-        if idx > 0:
-            selector.append("  ")
-        selected = active_kind == kind_val
-        dot = "● " if selected else "○ "
-        selector.append(
-            f"[{dot}{tr(label_key)}]",
-            style=Style(
-                color=COLOR_BLUE if selected else None,
-                bold=selected,
-                dim=not selected,
-                meta={"@click": f"app.set_chart_kind({kind_val!r})"},
-            ),
-        )
-    return selector
+    """Build clickable `[● Milestones chart]  [○ Trajectory chart]` selector, compacting when narrow."""
+
+    def _assemble_pair(pairs: tuple[tuple[str, str], ...], sep: str) -> Text:
+        out = Text(no_wrap=True)
+        for idx, (kind_val, lbl) in enumerate(pairs):
+            if idx > 0:
+                out.append(sep)
+            selected = active_kind == kind_val
+            dot = "● " if selected else "○ "
+            out.append(
+                f"[{dot}{lbl}]",
+                style=Style(
+                    color=COLOR_BLUE if selected else None,
+                    bold=selected,
+                    dim=not selected,
+                    meta={"@click": f"app.set_chart_kind({kind_val!r})"},
+                ),
+            )
+        return out
+
+    full_pairs = (
+        ("milestones", tr("Milestones chart")),
+        ("search", tr("Trajectory chart")),
+    )
+    full_line = _assemble_pair(full_pairs, "  ")
+    if max_width is None or display_cell_len(full_line.plain) <= max_width:
+        return full_line
+
+    short_pairs = (
+        ("milestones", tr("Milestones:").rstrip(":：")),
+        ("search", tr("Trajectory")),
+    )
+    for pairs, sep in ((short_pairs, "  "), (short_pairs, " ")):
+        cand = _assemble_pair(pairs, sep)
+        if display_cell_len(cand.plain) <= max_width:
+            return cand
+
+    other_kind = "search" if active_kind == "milestones" else "milestones"
+    active_short = dict(short_pairs).get(active_kind, tr("Milestones:"))
+    cycle = Text(no_wrap=True)
+    cycle.append(
+        f"[● {active_short} ⇄]",
+        style=Style(
+            color=COLOR_BLUE,
+            bold=True,
+            meta={"@click": f"app.set_chart_kind({other_kind!r})"},
+        ),
+    )
+    return cycle
 
 
 def build_chart_y_mode_selector(
@@ -709,19 +812,20 @@ def render_overview_measurements(
         app.tr("Benchmark comparison"),
         section_key="overview:benchmark",
     )
-    legend = build_measurement_color_legend(app.tr)
+    sub_row_budget = max(16, avail_width - 2)
+    full_legend = build_measurement_color_legend(app.tr)
     y_selector = build_chart_y_mode_selector(
         active_y_mode=effective_header_y_mode,
         supported_modes=frozenset(any_supported_modes),
         tr=app.tr,
         is_zh=is_zh,
     )
-    selector = build_chart_kind_selector(active_kind=active_kind, tr=app.tr)
-    controls = Text.assemble(y_selector, "   ", selector, no_wrap=True)
+    full_selector = build_chart_kind_selector(active_kind=active_kind, tr=app.tr)
+    controls = Text.assemble(y_selector, "   ", full_selector, no_wrap=True)
     single_row_width = (
         display_cell_len(bench_heading.plain)
         + 3
-        + display_cell_len(legend.plain)
+        + display_cell_len(full_legend.plain)
         + 3
         + display_cell_len(controls.plain)
     )
@@ -735,7 +839,7 @@ def render_overview_measurements(
     if inline_legend:
         header_bar.add_row(
             bench_heading,
-            Text.assemble(legend, "   ", controls, no_wrap=True),
+            Text.assemble(full_legend, "   ", controls, no_wrap=True),
         )
     elif controls_fit_header:
         header_bar.add_row(bench_heading, controls)
@@ -746,10 +850,16 @@ def render_overview_measurements(
         return blocks
     if not controls_fit_header:
         blocks.append(Text.assemble("  ", y_selector, no_wrap=True))
-        blocks.append(Text.assemble("  ", selector, no_wrap=True))
+        narrow_selector = build_chart_kind_selector(
+            active_kind=active_kind,
+            tr=app.tr,
+            max_width=sub_row_budget,
+        )
+        blocks.append(Text.assemble("  ", narrow_selector, no_wrap=True))
     if not inline_legend:
+        narrow_legend = build_measurement_color_legend(app.tr, max_width=sub_row_budget)
         legend_line = Text("  ", no_wrap=True)
-        legend_line.append_text(legend)
+        legend_line.append_text(narrow_legend)
         blocks.append(legend_line)
 
     # Stage: reuse Y-mode-independent node labels, metric labels, and ancestor-gain tiers across
@@ -758,6 +868,8 @@ def render_overview_measurements(
         (key, base.value, base.source.exploration_id) for key, base in sorted(app.baselines.items())
     )
     skel_key = (
+        app.session_directory,
+        getattr(app, "is_root_view", True),
         app.language,
         avail_width,
         tuple(items),
@@ -799,16 +911,18 @@ def render_overview_measurements(
                 else None
             )
 
-    metric_col_cap = 28 if avail_width < 96 else 36
-    metric_col_width = min(metric_col_cap, max(18, skel.max_metric_cells))
+    table_budget = max(24, avail_width - 2)
+    is_narrow_table = avail_width < 52 or table_budget < 48
+    metric_col_cap = 18 if avail_width < 52 else (28 if avail_width < 96 else 36)
+    metric_col_floor = 12 if is_narrow_table else 18
+    metric_col_width = min(metric_col_cap, max(metric_col_floor, skel.max_metric_cells))
 
     baseline_label_cells = max(
         display_cell_len(f"#{BASELINE_ID}"),
         display_cell_len(app.tr("Baseline")),
     )
     max_baseline_val_cells = baseline_label_cells
-    max_cand_val_cells = 14
-    table_budget = max(44, avail_width - 2)
+    max_cand_val_cells = 10 if is_narrow_table else 14
     dash_cell = Text("—", style="dim", no_wrap=True)
 
     conditions: list[_BenchmarkCondition] = []
@@ -843,17 +957,35 @@ def render_overview_measurements(
             )
         )
 
-    baseline_col_width = min(20, max(10, baseline_label_cells, max_baseline_val_cells))
-    cand_col_min_width = min(22, max(14, max_cand_val_cells))
+    baseline_col_width = min(
+        max(8, table_budget - metric_col_floor - 2) if is_narrow_table else 20,
+        20,
+        max(8 if is_narrow_table else 10, baseline_label_cells, max_baseline_val_cells),
+    )
+    if is_narrow_table:
+        metric_col_width = min(
+            metric_col_width,
+            max(metric_col_floor, table_budget - baseline_col_width - 2),
+        )
+    cand_col_min_width = min(22, max(10 if is_narrow_table else 14, max_cand_val_cells))
     cand_col_slot = cand_col_min_width + 2  # +2 for inter-column gap
 
-    node_col_width = min(36, max(16, skel.node_label_cells))
+    node_col_cap = min(18, max(10, table_budget - 14)) if is_narrow_table else 36
+    node_col_floor = 10 if is_narrow_table else 16
+    node_col_width = min(node_col_cap, max(node_col_floor, skel.node_label_cells))
     inline_node_labels = skel.inline_node_labels
     stacked_metric_labels = skel.stacked_metric_labels
     items_by_id = skel.items_by_id
     metric_header_cells = skel.metric_header_cells
     metric_value_col_width = min(
-        22, max(12, max_cand_val_cells, max_baseline_val_cells, metric_header_cells)
+        max(10, table_budget - node_col_width - 2) if is_narrow_table else 22,
+        22,
+        max(
+            10 if is_narrow_table else 12,
+            max_cand_val_cells,
+            max_baseline_val_cells,
+            metric_header_cells,
+        ),
     )
     max_metric_cols = max(1, (table_budget - node_col_width - 2) // (metric_value_col_width + 2))
 
@@ -861,14 +993,20 @@ def render_overview_measurements(
         baseline_span = (baseline_col_width + 2) if cond.baseline_item is not None else 0
         return max(1, (table_budget - (metric_col_width + 2) - baseline_span) // cand_col_slot)
 
+    def columns_fit_pane(cond: _BenchmarkCondition) -> bool:
+        if not cond.candidate_items:
+            return True
+        baseline_span = (baseline_col_width + 2) if cond.baseline_item is not None else 0
+        return (table_budget - (metric_col_width + 2) - baseline_span) >= cand_col_min_width
+
     for cond_idx, cond in enumerate(conditions):
         if cond_idx > 0:
             blocks.append(Text(""))
         if single_condition:
-            blocks.append(Text(f"  ◆ {cond.name}", style=f"bold {COLOR_BLUE}"))
+            blocks.append(ProseText(f"  ◆\u00a0{cond.name}", style=f"bold {COLOR_BLUE}"))
         else:
             cond_heading, cond_expanded = details.collapsible_section_heading(
-                f"◆ {cond.name}",
+                f"◆\u00a0{cond.name}",
                 section_key=f"overview:benchmark:{cond.name}",
                 indent="  ",
             )
@@ -877,7 +1015,7 @@ def render_overview_measurements(
                 continue
         column_chunks = math.ceil(max(1, len(cond.candidate_items)) / candidate_columns(cond))
         row_chunks = math.ceil(max(1, len(cond.metric_rows)) / max_metric_cols)
-        if row_chunks < column_chunks:
+        if not columns_fit_pane(cond) or row_chunks < column_chunks:
             blocks.extend(
                 _render_nodes_as_rows(
                     details,
@@ -1470,7 +1608,7 @@ def _format_overview_node_label(
     """Format a clickable `#ID` plus compact name, stacked for column headers or inline for rows."""
     app = details.app
     eid = item.exploration_id or ""
-    status = app.display_status(item)
+    status = app.node_visual(item).status
     muted = eid == BASELINE_ID or status in ("retired", "rejected")
     node_color = resolve_node_display_color(
         item,
@@ -1495,52 +1633,70 @@ def _format_overview_node_label(
     return label
 
 
-def active_prenode_activities(details: ProgressDetails) -> list[tuple[str, str]]:
-    """Return `(actor_label, activity_text)` for live members working before registering a `#ID` node."""
+def active_prenode_activities(
+    details: ProgressDetails,
+) -> list[tuple[str, str, tuple[str, str] | None]]:
+    """Return `(actor_label, activity_text, provisional_target)` for active or blocked pre-node seats."""
     app = details.app
-    if not app.show_live_progress:
+    if app.is_completed_session:
         return []
-    rows: list[tuple[str, str]] = []
-    for member in app.team_snapshot.members:
-        if member.state != "running" or not member.step:
+    live = app.show_live_progress
+    pnodes = app.provisional_nodes
+    provisional_keys = {(p.workgroup, p.agent) for p in pnodes}
+    members_by_key = {(m.workgroup, m.agent): m for m in app.team_snapshot.members}
+    rows: list[tuple[str, str, tuple[str, str] | None]] = []
+
+    for pnode in pnodes:
+        eff_state = effective_member_state(pnode.state, live=live, completed=False)
+        if not live and eff_state not in ("quota_exhausted", "auth_required"):
             continue
-        if member.step in (
-            "study_framework",
-            "study_primary",
-            "study_environment",
-            "prepare_baseline",
-            "check_reference_adoption",
-            "adopt_reference",
-            "select_direction",
-            "resume_guidance",
-        ):
-            wg_label = localize_workgroup_name(member.workgroup, app.language, role=member.role)
-            actor = f"{wg_label} ({member.agent})"
-            activity = app.team_graph.describe_member_activity(member, "running")
-            rows.append((actor, activity))
+        wg_label = localize_workgroup_name(pnode.workgroup, app.language, role=pnode.role)
+        actor = f"{wg_label} ({pnode.agent})"
+        matched_member = members_by_key.get((pnode.workgroup, pnode.agent))
+        activity = (
+            app.team_graph.describe_member_activity(matched_member, eff_state)
+            if matched_member is not None
+            else provisional_step_label(pnode.step, app.language)
+        )
+        rows.append((actor, activity, (pnode.workgroup, pnode.agent)))
+
+    if live:
+        for member in app.team_snapshot.members:
+            if (
+                (member.workgroup, member.agent) in provisional_keys
+                or member.state != "running"
+                or not member.step
+                or member.item_ids
+            ):
+                continue
+            if member.step in ("study_environment", "check_reference_adoption", "resume_guidance"):
+                wg_label = localize_workgroup_name(member.workgroup, app.language, role=member.role)
+                actor = f"{wg_label} ({member.agent})"
+                activity = app.team_graph.describe_member_activity(member, "running")
+                rows.append((actor, activity, None))
     return rows
 
 
 def render_overview_explorations(
     details: ProgressDetails,
     items: list[ExplorationItem],
-    prenode_rows: Sequence[tuple[str, str]] = (),
+    prenode_rows: Sequence[tuple[str, str, tuple[str, str] | None]] = (),
 ) -> list[RenderableType]:
     """Render all exploration branches ordered by status priority and distinguished by color."""
     app = details.app
     status_counts: dict[str, int] = defaultdict(int)
     for item in items:
-        status_counts[app.display_status(item)] += 1
+        status_counts[app.node_visual(item).status] += 1
 
     subtitle_parts = [app.tr("{count} nodes").format(count=len(items))]
     for status_key in OVERVIEW_STATUS_ORDER:
         count = status_counts.get(status_key, 0)
         if count:
-            subtitle_parts.append(f"{count} {app.exploration_status_label(status_key)}")
+            subtitle_parts.append(f"{count} {app.status_bucket_label(status_key)}")
     exp_heading, exp_expanded = details.collapsible_section_heading(
         app.tr("Explorations"),
         section_key="overview:explorations",
-        subtitle=" · ".join(subtitle_parts),
+        subtitle="  ".join(subtitle_parts),
     )
     blocks: list[RenderableType] = [exp_heading]
     if not exp_expanded:
@@ -1551,13 +1707,16 @@ def render_overview_explorations(
         key=lambda it: (
             0
             if it.exploration_id == BASELINE_ID
-            else OVERVIEW_STATUS_PRIORITY.get(app.display_status(it), 99),
+            else OVERVIEW_STATUS_PRIORITY.get(app.node_visual(it).status, 99),
         ),
     )
     primary_items: list[ExplorationItem] = []
     unadopted_items: list[ExplorationItem] = []
     for it in ordered_items:
-        if it.exploration_id != BASELINE_ID and app.display_status(it) in ("retired", "rejected"):
+        if it.exploration_id != BASELINE_ID and app.node_visual(it).status in (
+            "retired",
+            "rejected",
+        ):
             unadopted_items.append(it)
         else:
             primary_items.append(it)
@@ -1577,11 +1736,19 @@ def render_overview_explorations(
             append_overview_branch_rows(details, blocks, unadopted_items)
     elif ordered_items:
         append_overview_branch_rows(details, blocks, ordered_items)
-    for actor, activity in prenode_rows:
-        row = Text("  ")
-        row.append("◌ ", style=COLOR_BLUE)
-        row.append(actor, style=f"bold {COLOR_BLUE}")
-        row.append(f"  ·  {activity}", style="dim")
+    for actor, activity, prov_target in prenode_rows:
+        row = ProseText("  ")
+        row.append("∷ " if prov_target is not None else "◌ ", style=COLOR_BLUE)
+        click_meta = (
+            {"@click": f"app.jump_to_provisional({prov_target[0]!r}, {prov_target[1]!r})"}
+            if prov_target is not None
+            else None
+        )
+        row.append(
+            actor,
+            style=Style(color=COLOR_BLUE, bold=True, meta=click_meta),
+        )
+        row.append(f"   {activity}", style="dim")
         blocks.append(MaxWidthBlock(row, max_width=PROSE_MAX_WIDTH))
 
     return blocks
@@ -1594,17 +1761,13 @@ def append_overview_branch_rows(
 ) -> None:
     """Append formatted exploration rows onto `blocks` with smart vertical rhythm."""
     app = details.app
-    items_by_id = app.items_by_id or {
-        it.exploration_id: it for it in app.items if it.exploration_id is not None
-    }
     prev_had_body = False
     for idx, item in enumerate(branch_items):
         eid = item.exploration_id or ""
-        status = app.display_status(item)
-        color = resolve_node_display_color(
-            item, status, baselines=app.baselines, items_by_id=items_by_id
-        )
-        glyph = STATUS_GLYPHS.get(status, "◦")
+        vis = app.node_visual(item)
+        status = vis.status
+        color = vis.color
+        glyph = vis.glyph
         muted = status in ("retired", "rejected")
         target_tab = (
             "experiment"
@@ -1620,7 +1783,7 @@ def append_overview_branch_rows(
         prev_had_body = has_body
 
         glyph_style = "dim" if muted else (color if color != "default" else COLOR_BLUE)
-        row = Text("  ")
+        row = ProseText("  ")
         row.append(f"{glyph} ", style=glyph_style)
         row.append(
             f"#{eid}",
@@ -1649,7 +1812,7 @@ def append_overview_branch_rows(
                 else " ".join(f"#{pid}" for pid in parents[:2]) + " …"
             )
             meta_parts.append(f"← {lineage}")
-        if owner_badge := compact_node_owner_badge(app, item, max_cells=32):
+        if owner_badge := compact_node_owner_badge(app, item, max_cells=38, include_account=True):
             meta_parts.append(owner_badge)
         if node_sessions := app.node_inner_sessions.get(eid):
             any_live = any(sess.live for sess in node_sessions)
@@ -1670,19 +1833,22 @@ def append_overview_branch_rows(
                 )
             )
 
-        timings = app.resolve_item_phase_timings(item, status=status)
+        subphase = vis.subphase
+        timings = app.resolve_item_phase_timings(item, status=status, subphase=subphase)
         # Single-channel status rule: leading glyph (`✓` mature, `●` active, `○` retired) and
         # session-wide `#pause-bar` already encode primary status & pause state; append text only
-        # when a specific sub-phase (`queued`, `running`, `awaiting review`, or `blocked`)
-        # adds genuinely new information.
+        # when a specific sub-phase (`queued_for_experiment`, `experimenting`, `reviewing`,
+        # `queued_for_review`, `awaiting_conclusion`, `awaiting_quota`, or `blocked`) adds truth.
         phase_qualifier = ""
         if status == "experimenting":
             if timings.estimated_experiment_seconds and not has_body:
-                phase_qualifier = app.tr("Running · est. {duration}").format(
+                phase_qualifier = app.tr("Running (est. {duration})").format(
                     duration=format_minute_duration(timings.estimated_experiment_seconds)
                 )
             else:
                 phase_qualifier = app.status_phase_label(status)
+        elif subphase is not None:
+            phase_qualifier = vis.label
         elif status in ("queued_for_experiment", "pending_confirmation", "blocked"):
             phase_qualifier = app.status_phase_label(status)
         if phase_qualifier:
@@ -1693,7 +1859,7 @@ def append_overview_branch_rows(
         row.append("   ", style="dim")
         for idx, part in enumerate(meta_parts):
             if idx > 0:
-                row.append(" · ", style="dim")
+                row.append("  ", style="dim")
             if isinstance(part, Text):
                 row.append_text(part)
             else:
@@ -1743,7 +1909,7 @@ def format_overview_item_summary(
     if raw_note:
         snippet, truncated = summarize_lead_text(raw_note, OVERVIEW_NOTE_CELLS)
         if summary:
-            summary.append(" · ", style="dim")
+            summary.append("  ", style="dim")
         summary.append(snippet, style="dim" if muted else "")
         if truncated:
             summary.append("  ")
@@ -1768,7 +1934,7 @@ def format_overview_item_summary(
             strip_markdown_inline(item.branch_stop_reason), OVERVIEW_NOTE_CELLS
         )
         if summary:
-            summary.append(" · ", style="dim")
+            summary.append("  ", style="dim")
         summary.append(snippet, style="dim")
         return summary
     return summary if summary else None

@@ -70,6 +70,7 @@ __all__ = [
     "read_parent_outer_session_dir",
     "resolve_effective_session_budget_and_usage",
     "resolve_session_reference_directory",
+    "resolve_session_workflow_and_external_refs",
     "write_parent_outer_session_pointer",
 ]
 
@@ -690,3 +691,40 @@ def read_checkpoint_json(session_dir: Path) -> dict[str, object]:
         if isinstance(raw, dict):
             return {str(k): v for k, v in raw.items()}
     return {}
+
+
+def resolve_session_workflow_and_external_refs(
+    session_dir: Path,
+    *,
+    checkpoint_data: Mapping[str, object] | None = None,
+    workflow_name: str = "",
+) -> tuple[str, tuple[str, ...]]:
+    """Resolve `(canonical_workflow_name, session_external_primary_references)` from `session_dir`."""
+    ckpt = checkpoint_data if checkpoint_data is not None else read_checkpoint_json(session_dir)
+    raw_refs = ckpt.get("external_primary_references")
+    ext_refs = (
+        tuple(r.strip() for r in raw_refs if isinstance(r, str) and r.strip())
+        if isinstance(raw_refs, list)
+        else ()
+    )
+    clean_wf = workflow_name.strip().lower()
+    if not clean_wf:
+        rec = read_session_workflow_record(session_dir)
+        if isinstance(rec, Mapping):
+            clean_wf = (
+                str(rec.get("workflow_name") or rec.get("workflow_spec") or "").strip().lower()
+            )
+    if not clean_wf:
+        if (
+            "external_primary_references" in ckpt
+            or "planned_slices" in ckpt
+            or "maintainer_name" in ckpt
+        ):
+            clean_wf = "forersi-maintain"
+        elif (
+            "managed_inner_sessions" in ckpt
+            or "supervisor_review_number" in ckpt
+            or "active_inner_session" in ckpt
+        ):
+            clean_wf = "rsi-default"
+    return clean_wf, ext_refs

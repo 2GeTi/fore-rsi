@@ -8,9 +8,8 @@ from __future__ import annotations
 import asyncio
 import re
 from collections import OrderedDict, defaultdict
-from datetime import datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Literal, cast
 
 from rich.console import Group, RenderableType
 from rich.markdown import Markdown
@@ -24,19 +23,22 @@ from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.widgets import ContentSwitcher, Tab, Tabs
 
 from forersi.workflow_runtimes.exploration_pool import ExplorationItem
-from forersi.workflow_runtimes.knowledge_base import HTML_COMMENT_RE
+from forersi.workflow_runtimes.knowledge_store import HTML_COMMENT_RE
 from forersi.workflow_runtimes.types import BASELINE_ID
 
 from .cost_tab import render_cost_view
+from .dag_layout import ProvisionalNode
 from .detail_widgets import (
     PROSE_MAX_WIDTH,
     TABLE_MAX_WIDTH,
     CleanMarkdown,
     DisclosureBody,
     MaxWidthBlock,
+    OverviewNoteBlock,
     ProseText,
     SelectableBody,
     clean_inline_latex,
+    format_action_button,
     format_inline_code_title,
     normalize_prose_markdown,
     read_companion_preview,
@@ -47,16 +49,24 @@ from .detail_widgets import (
     summarize_lead_text,
     syntax_theme_for_light,
 )
-from .i18n import COLOR_BLUE, localize_knowledge_category, localize_workgroup_name
+from .i18n import COLOR_AMBER, COLOR_BLUE, localize_knowledge_category, localize_workgroup_name
 from .node_tabs import (
     clean_inline_record_markdown,
     render_experiments_view,
     render_proposal_view,
+    render_provisional_proposal_view,
 )
+from .node_timing import provisional_timing_signature
 from .overview_tab import OVERVIEW_NOTE_CELLS, active_prenode_activities, render_overview_view
+from .sidecar_graphs import (
+    CheckerVerdictNode,
+    KnowledgeCardNode,
+    WatchdogAuditNode,
+    extract_watchdog_review_number,
+)
 
 if TYPE_CHECKING:
-    from forersi.workflow_runtimes.knowledge_base import KnowledgeEntry
+    from forersi.workflow_runtimes.knowledge_store import CompanionAsset, KnowledgeEntry
     from forersi.workflow_runtimes.shared_docs import SharedDocEntry
 
     from .app import WorkProgressApp
@@ -145,6 +155,7 @@ class ProgressDetails(Vertical):
         self.pinned_session_tab = True
         self.section_states: dict[str, bool] = {}
         self.expanded_knowledge_keys: set[str] = set()
+        self.expanded_knowledge_asset_keys: set[str] = set()
         self.expanded_shared_keys: set[str] = set()
         self.toggled_shared_keys: set[str] = set()
         self.file_cache: dict[Path, tuple[int, int, str, RenderableType | None]] = {}
@@ -172,7 +183,7 @@ class ProgressDetails(Vertical):
                 Tab(self.app.tr("Overview"), id="overview-tab"),
                 Tab(self.app.tr("Cost & usage"), id="cost-tab"),
                 Tab(self.app.tr("Message space"), id="shared-tab"),
-                Tab(self.app.tr("Task knowledge"), id="knowledge-tab"),
+                Tab(self.app.tr("Knowledge"), id="knowledge-tab"),
                 Tab(self.app.tr("Proposal"), id="proposal-tab"),
                 Tab(self.app.tr("Experiments"), id="experiment"),
                 Tab(self.app.tr("Watchdog report"), id="watchdog-tab"),
@@ -204,6 +215,12 @@ class ProgressDetails(Vertical):
     def toggle_section(self, section_key: str, *, default: bool = True) -> None:
         """Flip the expanded/collapsed state of `section_key`."""
         self.section_states[section_key] = not self.section_states.get(section_key, default)
+
+    def discard_entry_companion_keys(self, entry_key: str) -> None:
+        """Clear expanded companion-file disclosure keys belonging to `entry_key`."""
+        prefix = f"{entry_key}::asset::"
+        for key in [k for k in self.expanded_knowledge_asset_keys if k.startswith(prefix)]:
+            self.expanded_knowledge_asset_keys.discard(key)
 
     def scroll_active_home(self) -> None:
         """Reset scroll position of the currently active tab pane without animation."""
@@ -272,23 +289,38 @@ class ProgressDetails(Vertical):
     def sync_tabs_for_selection(self, *, node_clicked: bool = False) -> None:
         """Update visible tabs and active tab selection to match `self.app.selected`."""
         selected = self.app.selected
-        is_watchdog = isinstance(selected, Path)
-        has_item = isinstance(selected, ExplorationItem)
+        is_watchdog = self.app.selected_watchdog_report is not None
+        is_provisional = isinstance(selected, ProvisionalNode)
+        has_item = self.app.selected_exploration_item is not None
+        has_proposal = has_item or is_provisional
+        is_knowledge_node = isinstance(selected, KnowledgeCardNode) or (
+            isinstance(selected, CheckerVerdictNode) and selected.verdict == "knowledge_verified"
+        )
         has_shared = bool(self.app.shared_entries)
-        has_knowledge = bool(self.app.knowledge_entries or self.app.meta_knowledge_entries)
+        has_knowledge = bool(self.app.knowledge_entries)
 
         self.query_one("#overview-tab", Tab).display = True
         self.query_one("#cost-tab", Tab).display = True
         self.query_one("#shared-tab", Tab).display = has_shared
         self.query_one("#knowledge-tab", Tab).display = has_knowledge
-        self.query_one("#proposal-tab", Tab).display = has_item
+        self.query_one("#proposal-tab", Tab).display = has_proposal
         self.query_one("#experiment", Tab).display = has_item
         self.query_one("#watchdog-tab", Tab).display = is_watchdog
 
         if node_clicked:
-            if is_watchdog:
+            if is_knowledge_node and has_knowledge:
+                self.pinned_session_tab = True
+                self.tab = "knowledge-tab"
+            elif is_watchdog and not has_item:
                 self.pinned_session_tab = False
                 self.tab = "watchdog-tab"
+            elif has_item and is_watchdog:
+                self.pinned_session_tab = False
+                if self.tab not in ("proposal-tab", "experiment", "watchdog-tab"):
+                    self.tab = "watchdog-tab"
+            elif is_provisional:
+                self.pinned_session_tab = False
+                self.tab = "proposal-tab"
             elif has_item:
                 self.pinned_session_tab = False
                 self.tab = self.node_tab
@@ -301,9 +333,9 @@ class ProgressDetails(Vertical):
             or (self.tab == "knowledge-tab" and has_knowledge)
         ):
             pass
-        elif (not is_watchdog and not has_item) or (
+        elif (not is_watchdog and not has_proposal) or (
             self.pinned_session_tab
-            and (bool(self.app.task_goal) or self.app.has_task_report or not has_item)
+            and (bool(self.app.task_goal) or self.app.has_task_report or not has_proposal)
         ):
             if (
                 self.tab not in ("overview-tab", "cost-tab")
@@ -311,8 +343,13 @@ class ProgressDetails(Vertical):
                 and not (self.tab == "knowledge-tab" and has_knowledge)
             ):
                 self.tab = "overview-tab"
+        elif has_item and is_watchdog:
+            if self.tab not in ("proposal-tab", "experiment", "watchdog-tab"):
+                self.tab = "watchdog-tab"
         elif is_watchdog:
             self.tab = "watchdog-tab"
+        elif is_provisional:
+            self.tab = "proposal-tab"
         else:
             self.tab = self.node_tab
 
@@ -322,11 +359,16 @@ class ProgressDetails(Vertical):
                 tabs.active = self.tab
 
     def on_resize(self, event: events.Resize) -> None:
-        """Reflow responsive `Overview` and `Experiments` tables only when the pane width changes."""
+        """Reflow responsive `Overview`, `Cost & usage`, `Proposal`, and `Experiments` views on resize."""
         if event.size.width <= 0 or event.size.width == self.last_resize_width:
             return
         self.last_resize_width = event.size.width
-        if self.is_mounted and self.tab in ("overview-tab", "experiment"):
+        if self.is_mounted and self.tab in (
+            "overview-tab",
+            "cost-tab",
+            "proposal-tab",
+            "experiment",
+        ):
             self.show_selection()
 
     def available_content_width(self) -> int:
@@ -336,7 +378,7 @@ class ProgressDetails(Vertical):
         scrollbar so right-aligned table columns never lose their last cell to the scrollbar.
         """
         raw_width = self.size.width or self.app.size.width or TABLE_MAX_WIDTH
-        return max(72, raw_width - 5)
+        return max(32, raw_width - 5)
 
     def show_selection(self) -> None:
         """Switch `#detail-switcher` to the active tab and refresh its body only if changed."""
@@ -348,6 +390,8 @@ class ProgressDetails(Vertical):
         if switcher.current != pane_id:
             switcher.current = pane_id
 
+        is_root = self.app.is_root_view
+        session_scope = (self.app.session_directory, is_root)
         section_sig = tuple(sorted(self.section_states.items()))
         charts_view = getattr(self.app, "charts_view", None)
         active_chart_kind = getattr(charts_view, "chart_kind", "milestones")
@@ -368,22 +412,34 @@ class ProgressDetails(Vertical):
             avail_width = self.available_content_width()
             prenode_sig = tuple(active_prenode_activities(self))
             active_timing_sig = self.app.active_nodes_timing_signature(include_minutes=True)
+            acct_sig = (
+                self.app.team_snapshot.oauth_pools,
+                tuple(
+                    (m.workgroup, m.agent, m.account_profile, m.account_label)
+                    for m in self.app.team_snapshot.members
+                ),
+            )
             sig = (
+                session_scope,
                 lang,
                 avail_width,
                 self.app.task_goal,
                 self.app.workflow_state,
                 self.app.stop_reason,
                 self.app.task_stop,
+                self.app.show_live_progress,
+                round(self.app.usage_summary.active_seconds or 0.0) // 60,
                 pause_sig,
                 self.app.has_task_report,
+                tuple(self.app.report_paths),
                 self.app.session_progress,
                 prenode_sig,
                 active_timing_sig,
                 tuple(self.app.items),
-                self.app.root_inner_sessions,
-                getattr(self.app, "inner_experiment_pulse", None),
+                self.app.root_inner_sessions if is_root else (),
+                getattr(self.app, "inner_experiment_pulse", None) if is_root else None,
                 baseline_sig,
+                acct_sig,
                 active_chart_kind,
                 active_y_mode,
                 section_sig,
@@ -402,24 +458,40 @@ class ProgressDetails(Vertical):
         if self.tab == "cost-tab":
             usage = self.app.usage_summary
             hb_sig = tuple(sorted(self.app.task_budgets.harness_budgets.items()))
+            members_sig = tuple(
+                (m.workgroup, m.agent, m.role, m.harness, m.models, m.usage) for m in usage.members
+            )
+            node_titles_sig = tuple(
+                (it.exploration_id, it.name, it.reused_from) for it in self.app.items
+            )
             sig = (
+                session_scope,
                 lang,
+                self.available_content_width(),
                 usage.total,
                 tuple(usage.by_harness.items()),
+                tuple(usage.by_role.items()),
+                tuple(usage.by_model.items()),
                 self.app.task_budgets.time_budget,
                 self.app.task_budgets.token_budget,
                 self.app.task_budgets.cost_budget,
                 hb_sig,
+                self.app.team_snapshot.quota_notices,
+                self.app.team_snapshot.oauth_pools,
+                tuple(
+                    (m.workgroup, m.agent, m.account_profile, m.account_label)
+                    for m in self.app.team_snapshot.members
+                ),
                 self.app.workflow_state,
                 self.app.stop_reason,
                 pause_sig,
                 usage.experiment_seconds,
                 usage.experiment_unit_seconds,
                 round(usage.active_seconds or 0.0),
-                len(usage.members),
+                members_sig,
                 tuple(usage.by_node.items()),
+                node_titles_sig,
                 usage.unpriced_models,
-                self.app.task_budgets,
                 getattr(self.app, "resource_telemetry", None),
                 self.app.active_nodes_timing_signature(include_minutes=True),
                 section_sig,
@@ -436,6 +508,7 @@ class ProgressDetails(Vertical):
                 if self.is_shared_entry_expanded(entry)
             )
             sig = (
+                session_scope,
                 lang,
                 tuple(self.app.shared_entries),
                 frozenset(self.expanded_shared_keys),
@@ -447,25 +520,34 @@ class ProgressDetails(Vertical):
                 self.update_pane_if_changed(pane_id, body_id, sig, self.render_shared_view())
             return
 
-        # Mode 1d: Session-wide `Knowledge` & `Meta-knowledge` (`<session>/knowledge_base/`).
+        # Mode 1d: Session-wide `Knowledge` (`<session>/knowledge/` & mounted packages).
         if self.tab == "knowledge-tab":
             expanded_sigs = tuple(
                 (
                     key,
-                    self.file_cache.get(entry.path, (0, 0))[0],
+                    self.file_cache.get(entry.path, (0, 0))[:2],
                     tuple(
-                        (asset, self.file_cache.get(asset, (0, 0))[0])
-                        for asset in entry.list_asset_files()
+                        (
+                            asset.relative_path,
+                            asset.origin,
+                            asset_key in self.expanded_knowledge_asset_keys,
+                            self.file_cache.get(asset.path, (0, 0))[:2]
+                            if asset_key in self.expanded_knowledge_asset_keys
+                            else (asset.mtime_ns, asset.size_bytes),
+                        )
+                        for asset in entry.companion_assets
+                        for asset_key in (_companion_asset_key(key, asset.relative_path),)
                     ),
                 )
-                for entry in (*self.app.knowledge_entries, *self.app.meta_knowledge_entries)
+                for entry in self.app.knowledge_entries
                 if (key := entry.unique_key) in self.expanded_knowledge_keys
             )
             sig = (
+                session_scope,
                 lang,
                 tuple(self.app.knowledge_entries),
-                tuple(self.app.meta_knowledge_entries),
                 frozenset(self.expanded_knowledge_keys),
+                frozenset(self.expanded_knowledge_asset_keys),
                 expanded_sigs,
                 section_sig,
             )
@@ -473,33 +555,49 @@ class ProgressDetails(Vertical):
                 self.update_pane_if_changed(pane_id, body_id, sig, self.render_knowledge_view())
             return
 
-        # Mode 2: Watchdog Markdown review selected from `ExplorationGraph`.
-        if isinstance(selected, Path):
-            number = (
-                self.app.report_paths.index(selected) + 1
-                if selected in self.app.report_paths
+        # Mode 2: Watchdog or standalone Checker Markdown review selected from `ExplorationGraph`.
+        selected_report = self.app.selected_watchdog_report
+        if selected_report is not None and (
+            self.tab == "watchdog-tab" or self.app.selected_exploration_item is None
+        ):
+            fallback_idx = (
+                self.app.report_paths.index(selected_report) + 1
+                if selected_report in self.app.report_paths
                 else 1
             )
-            cached = self.file_cache.get(selected)
+            number = (
+                selected.review_number
+                if isinstance(selected, WatchdogAuditNode)
+                else (
+                    selected.review_number
+                    if (
+                        isinstance(selected, CheckerVerdictNode)
+                        and selected.review_number is not None
+                    )
+                    else extract_watchdog_review_number(selected_report, fallback=fallback_idx)
+                )
+            )
+            report_title_key = (
+                "Review report" if self.app.is_checker_report_view else "Watchdog report"
+            )
+            cached = self.file_cache.get(selected_report)
+            stamp_subtitle = self.app.report_timestamps.get(selected_report, "")
             sig = (
+                session_scope,
                 lang,
-                selected,
+                selected_report,
                 number,
+                report_title_key,
+                stamp_subtitle,
+                tuple(self.app.report_paths),
                 cached[:2] if cached else None,
                 self.read_error,
                 section_sig,
             )
             if self.pane_signatures.get(pane_id) == sig:
                 return
-            stamp_subtitle = ""
-            try:
-                stamp_subtitle = datetime.fromtimestamp(selected.stat().st_mtime).strftime(
-                    "%m-%d %H:%M"
-                )
-            except OSError:
-                stamp_subtitle = ""
             header = section_heading(
-                f"{self.app.tr('Watchdog report')} #{number}",
+                f"{self.app.tr(report_title_key)} #{number}",
                 stamp_subtitle,
             )
             if self.read_error:
@@ -517,36 +615,92 @@ class ProgressDetails(Vertical):
             self.update_pane_if_changed(pane_id, body_id, sig, Group(header, Text(""), review_body))
             return
 
-        # Mode 3: Exploration node (`Proposal` or `Experiments` tab).
-        if not isinstance(selected, ExplorationItem):
-            self.update_pane_if_changed(pane_id, body_id, (lang, None), Text(""))
-            return
-        item = selected
-
-        status_label = self.app.exploration_status_label(self.app.display_status(item), item)
-        blocker = self.app.item_blocker(item)
-        timings_sig = self.app.resolve_item_phase_timings(item).display_signature()
-        if self.tab == "experiment":
-            baseline_sig = tuple(
-                (key, base.value, base.source.exploration_id)
-                for key, base in self.app.baselines.items()
-            )
-            parent_id_set = set(item.parent_exploration_ids) | {BASELINE_ID}
-            parent_items_sig = tuple(
-                it for it in self.app.items if it.exploration_id in parent_id_set
+        # Mode 2b: Provisional pre-node authoring seat selected from `ExplorationGraph`.
+        if isinstance(selected, ProvisionalNode):
+            elapsed_s, has_elapsed = self.app.resolve_provisional_timing(selected)
+            member_usage = next(
+                (
+                    m
+                    for m in self.app.usage_summary.members
+                    if m.agent == selected.agent
+                    and (not selected.workgroup or m.workgroup == selected.workgroup)
+                ),
+                None,
             )
             sig = (
+                session_scope,
                 lang,
                 self.available_content_width(),
+                selected,
+                self.app.show_live_progress,
+                self.app.is_completed_session,
+                provisional_timing_signature(elapsed_s, has_elapsed=has_elapsed),
+                member_usage.usage if member_usage is not None else None,
+                section_sig,
+            )
+            if self.pane_signatures.get(pane_id) != sig:
+                self.update_pane_if_changed(
+                    pane_id,
+                    body_id,
+                    sig,
+                    render_provisional_proposal_view(
+                        self,
+                        selected,
+                        elapsed_seconds=elapsed_s,
+                        has_elapsed=has_elapsed,
+                    ),
+                )
+            return
+
+        # Mode 3: Exploration node (`Proposal` or `Experiments` tab).
+        item = self.app.selected_exploration_item
+        if item is None:
+            self.update_pane_if_changed(pane_id, body_id, (session_scope, lang, None), Text(""))
+            return
+
+        vis = self.app.node_visual(item)
+        status_label = vis.label
+        blocker = vis.blocker
+        timings_sig = self.app.resolve_item_phase_timings(
+            item,
+            status=vis.status,
+            subphase=vis.subphase,
+        ).display_signature()
+        avail_width = self.available_content_width()
+        eff_baselines = self.app.effective_baselines
+        eff_items_by_id = self.app.effective_items_by_id
+        baseline_sig = tuple(
+            (key, base.value, base.source.exploration_id)
+            for key, base in sorted(eff_baselines.items())
+        )
+        parent_id_set = set(item.parent_exploration_ids) | {BASELINE_ID}
+        parent_items_sig = tuple(it for eid, it in eff_items_by_id.items() if eid in parent_id_set)
+        node_usage_sig = (
+            self.app.usage_summary.by_node.get(item.exploration_id)
+            if item.exploration_id is not None
+            else None
+        )
+        node_sessions_sig = self.app.node_inner_sessions.get(item.exploration_id or "", ())
+        acct_sig = (
+            self.app.team_snapshot.oauth_pools,
+            tuple(
+                (m.workgroup, m.agent, m.account_profile, m.account_label)
+                for m in self.app.team_snapshot.members
+            ),
+        )
+        if self.tab == "experiment":
+            sig = (
+                session_scope,
+                lang,
+                avail_width,
                 item,
                 status_label,
                 timings_sig,
                 baseline_sig,
                 parent_items_sig,
-                self.app.usage_summary.by_node.get(item.exploration_id)
-                if item.exploration_id is not None
-                else None,
-                self.app.node_inner_sessions.get(item.exploration_id or "", ()),
+                node_usage_sig,
+                node_sessions_sig,
+                acct_sig,
                 section_sig,
             )
             if self.pane_signatures.get(pane_id) != sig:
@@ -558,16 +712,19 @@ class ProgressDetails(Vertical):
         record_path = self.item_record_path(item)
         record_cached = self.file_cache.get(record_path) if record_path is not None else None
         sig = (
+            session_scope,
             lang,
+            avail_width,
             item,
+            acct_sig,
             status_label,
             blocker,
             timings_sig,
+            baseline_sig,
+            parent_items_sig,
             self.app.team_snapshot.members,
-            self.app.usage_summary.by_node.get(item.exploration_id)
-            if item.exploration_id is not None
-            else None,
-            self.app.node_inner_sessions.get(item.exploration_id or "", ()),
+            node_usage_sig,
+            node_sessions_sig,
             record_cached[:2] if record_cached else None,
             section_sig,
         )
@@ -588,24 +745,27 @@ class ProgressDetails(Vertical):
         await self.refresh_file()
 
     # ------------------------------------------------------------------
-    # `Message space` (`shared/`) and `Task knowledge` (`knowledge_base/`)
+    # `Message space` (`shared/`) and `Knowledge` (`knowledge/`)
     # ------------------------------------------------------------------
 
     def render_knowledge_view(self) -> RenderableType:
-        """Render expandable session `knowledge` and `meta-knowledge` entries."""
+        """Render expandable session `knowledge/` and mounted knowledge package articles."""
         knowledge_entries: list[KnowledgeEntry] = self.app.knowledge_entries
-        meta_entries: list[KnowledgeEntry] = self.app.meta_knowledge_entries
-        if not knowledge_entries and not meta_entries:
+        if not knowledge_entries:
             return Text(self.app.tr("No knowledge entries yet"), style="dim")
 
+        session_entries = [e for e in knowledge_entries if e.source == "session"]
+        mounted_entries = [e for e in knowledge_entries if e.source != "session"]
         parts: list[RenderableType] = []
         sections = (
-            ("kb:knowledge", "Domain knowledge", knowledge_entries),
-            ("kb:meta", "Meta-knowledge", meta_entries),
+            ("kb:session", "Session knowledge", session_entries),
+            ("kb:mounted", "Mounted knowledge", mounted_entries),
         )
-        for sec_key, label_key, entries in sections:
-            if not entries:
-                continue
+        active_sections = [(k, lbl, items) for k, lbl, items in sections if items]
+        if len(active_sections) == 1:
+            active_sections = [("kb:all", "Knowledge", active_sections[0][2])]
+
+        for sec_key, label_key, entries in active_sections:
             if parts:
                 parts.append(Text(""))
             sec_heading, sec_expanded = self.collapsible_section_heading(
@@ -657,19 +817,33 @@ class ProgressDetails(Vertical):
         indent: str,
         show_category_badge: bool,
     ) -> None:
-        """Append expandable knowledge article headers and previews/bodies onto `parts`."""
+        """Append expandable knowledge article headers, default-collapsed companion rows, and collapse pills."""
         for idx, entry in enumerate(entries):
             if idx > 0:
                 parts.append(Text(""))
             entry_key = entry.unique_key
             expanded = entry_key in self.expanded_knowledge_keys
-            assets = entry.list_asset_files()
-            files_tag = self.app.tr("+{count} files").format(count=len(assets)) if assets else ""
-            pkg_tag = (
-                entry.package_name
-                if entry.source == "builtin" and entry.package_name
-                else (self.app.tr("Session entry") if entry.source == "session" else "")
-            )
+            companion_assets = entry.companion_assets
+            local_asset_count = sum(1 for asset in companion_assets if asset.origin == "local")
+            if not companion_assets:
+                files_tag = ""
+            elif entry.package_origin not in ("local", "user", "session") and local_asset_count > 0:
+                files_tag = self.app.tr("{count} files ({local_count} local)").format(
+                    count=len(companion_assets),
+                    local_count=local_asset_count,
+                )
+            elif len(companion_assets) == 1:
+                files_tag = self.app.tr("1 file")
+            else:
+                files_tag = self.app.tr("{count} files").format(count=len(companion_assets))
+
+            if entry.source == "session":
+                pkg_tag = self.app.tr("Session entry")
+            elif entry.package_origin in ("local", "user"):
+                local_lbl = self.app.tr("local")
+                pkg_tag = f"{entry.package_name} ({local_lbl})" if entry.package_name else local_lbl
+            else:
+                pkg_tag = entry.package_name
             badge_bits: list[str] = []
             if pkg_tag:
                 badge_bits.append(pkg_tag)
@@ -679,7 +853,7 @@ class ProgressDetails(Vertical):
                 )
             if files_tag:
                 badge_bits.append(files_tag)
-            badge = " · ".join(badge_bits)
+            badge = "  ".join(badge_bits)
             parts.append(
                 self.collapsible_header(
                     entry.title,
@@ -694,50 +868,118 @@ class ProgressDetails(Vertical):
                     entry.path, fallback=entry.summary, title=entry.title
                 )
                 doc_sig = self.file_cache.get(entry.path, (0, 0))[:2]
-                if not assets:
-                    parts.append(
-                        DisclosureBody(
-                            body,
-                            max_width=PROSE_MAX_WIDTH,
-                            cache_key=("kb", entry_key, doc_sig, self.app.language),
-                            cache_store=self.disclosed_lines_cache,
-                        )
-                    )
-                else:
-                    expanded_blocks: list[RenderableType] = [
-                        MaxWidthBlock(body, max_width=PROSE_MAX_WIDTH)
-                    ]
-                    assets_root = entry.assets_directory.resolve()
+                expanded_blocks: list[RenderableType] = [
+                    MaxWidthBlock(body, max_width=PROSE_MAX_WIDTH)
+                ]
+                asset_sigs: list[tuple[str, str, bool, int, int]] = []
+                if companion_assets:
                     expanded_blocks.append(Text(""))
                     expanded_blocks.append(
                         Text(
-                            self.app.tr("Companion files ({count})").format(count=len(assets)),
+                            self.app.tr("Companion files ({count})").format(
+                                count=len(companion_assets)
+                            ),
                             style="bold",
                         )
                     )
-                    asset_sigs: list[tuple[str, int, int]] = []
-                    for asset in assets:
-                        rel_asset = asset.relative_to(assets_root).as_posix()
-                        expanded_blocks.append(Text(f"• {rel_asset}", style="cyan"))
-                        cached_asset = self.file_cache.get(asset)
-                        if cached_asset is not None and cached_asset[3] is not None:
-                            asset_sigs.append((rel_asset, cached_asset[0], cached_asset[1]))
-                            expanded_blocks.append(
-                                MaxWidthBlock(cached_asset[3], max_width=TABLE_MAX_WIDTH)
+                    for asset in companion_assets:
+                        asset_key = _companion_asset_key(entry_key, asset.relative_path)
+                        asset_expanded = asset_key in self.expanded_knowledge_asset_keys
+                        origin_lbl, stats_lbl = self.companion_asset_meta_badge(asset)
+                        expanded_blocks.append(
+                            self.render_companion_asset_header(
+                                asset.relative_path,
+                                expanded=asset_expanded,
+                                action=f"app.toggle_knowledge_asset({asset_key!r})",
+                                origin_label=origin_lbl,
+                                is_local=(asset.origin == "local"),
+                                stats_label=stats_lbl,
                             )
-                    parts.append(
-                        DisclosureBody(
-                            Group(*expanded_blocks),
-                            cache_key=(
-                                "kb_assets",
-                                entry_key,
-                                doc_sig,
-                                tuple(asset_sigs),
-                                self.app.language,
-                            ),
-                            cache_store=self.disclosed_lines_cache,
                         )
+                        if asset_expanded:
+                            cached_asset = self.file_cache.get(asset.path)
+                            is_md_asset = asset.path.suffix.lower() in (".md", ".markdown")
+                            asset_max_w = PROSE_MAX_WIDTH if is_md_asset else TABLE_MAX_WIDTH
+                            if cached_asset is None:
+                                asset_sigs.append(
+                                    (
+                                        asset.relative_path,
+                                        asset.origin,
+                                        True,
+                                        asset.mtime_ns,
+                                        asset.size_bytes,
+                                    )
+                                )
+                                asset_preview: RenderableType = Text(
+                                    self.app.tr("Loading file…"),
+                                    style="dim",
+                                )
+                            elif cached_asset[3] is None:
+                                asset_sigs.append(
+                                    (
+                                        asset.relative_path,
+                                        asset.origin,
+                                        True,
+                                        cached_asset[0],
+                                        cached_asset[1],
+                                    )
+                                )
+                                asset_preview = Text(
+                                    f"({self.app.tr('Empty file')})",
+                                    style="dim",
+                                )
+                            else:
+                                asset_sigs.append(
+                                    (
+                                        asset.relative_path,
+                                        asset.origin,
+                                        True,
+                                        cached_asset[0],
+                                        cached_asset[1],
+                                    )
+                                )
+                                asset_preview = cached_asset[3]
+                            collapse_file_btn = format_action_button(
+                                f"▲ {self.app.tr('Collapse file')}",
+                                action=f"app.collapse_knowledge_asset({asset_key!r})",
+                            )
+                            expanded_blocks.append(
+                                OverviewNoteBlock(
+                                    Group(asset_preview, Text(""), collapse_file_btn),
+                                    max_width=asset_max_w,
+                                    rail_text="  │ ",
+                                )
+                            )
+                        else:
+                            asset_sigs.append(
+                                (
+                                    asset.relative_path,
+                                    asset.origin,
+                                    False,
+                                    asset.mtime_ns,
+                                    asset.size_bytes,
+                                )
+                            )
+                expanded_blocks.append(Text(""))
+                expanded_blocks.append(
+                    format_action_button(
+                        f"▲ {self.app.tr('Collapse entry')}",
+                        action=f"app.collapse_knowledge_entry({entry_key!r})",
                     )
+                )
+                parts.append(
+                    DisclosureBody(
+                        Group(*expanded_blocks),
+                        cache_key=(
+                            "kb_entry",
+                            entry_key,
+                            doc_sig,
+                            tuple(asset_sigs),
+                            self.app.language,
+                        ),
+                        cache_store=self.disclosed_lines_cache,
+                    )
+                )
             elif entry.summary:
                 cleaned_summary = strip_markdown_inline(entry.summary)
                 snippet, _ = summarize_lead_text(cleaned_summary, OVERVIEW_NOTE_CELLS)
@@ -748,6 +990,66 @@ class ProgressDetails(Vertical):
                         indent=f"{indent}  ",
                     )
                 )
+
+    def companion_asset_meta_badge(self, asset: CompanionAsset) -> tuple[str, str]:
+        """Format `(origin_label, stats_label)` purely from off-thread `CompanionAsset` fields."""
+        origin_label = self.app.tr(asset.origin)
+        size_str = _format_companion_byte_size(asset.size_bytes)
+        if asset.line_count is None:
+            stats_label = self.app.tr("binary ({size})").format(size=size_str)
+        elif asset.line_count == 1:
+            stats_label = (
+                self.app.tr("1 line ({size})").format(size=size_str).replace("1 ", "1\u00a0", 1)
+            )
+        else:
+            prefix = f"{asset.line_count} "
+            stats_label = (
+                self.app.tr("{count} lines ({size})")
+                .format(count=asset.line_count, size=size_str)
+                .replace(prefix, f"{asset.line_count}\u00a0", 1)
+            )
+        return (origin_label, stats_label)
+
+    def render_companion_asset_header(
+        self,
+        relative_path: str,
+        *,
+        expanded: bool,
+        action: str,
+        origin_label: str,
+        is_local: bool,
+        stats_label: str,
+    ) -> ProseText:
+        """Build a clean single-line `▸ code_refs.md  公开  28 行 (1.1 KB)` disclosure header."""
+        click_meta = {"@click": action}
+        link_style = Style(color=COLOR_BLUE, bold=expanded, meta=click_meta)
+        icon = "▾" if expanded else "▸"
+        header = ProseText(justify="left")
+        header.append(f"{icon}\u00a0{relative_path}", style=link_style)
+        origin_style = (
+            Style(color=COLOR_AMBER, bold=True, meta=click_meta)
+            if is_local
+            else Style(dim=True, meta=click_meta)
+        )
+        header.append(f"  {origin_label}", style=origin_style)
+        header.append(f"  {stats_label}", style=Style(dim=True, meta=click_meta))
+        return header
+
+    def scroll_knowledge_anchor_if_above(
+        self,
+        header_action: str,
+        *,
+        before_scroll_y: float,
+    ) -> None:
+        """Smoothly keep a collapsed knowledge card or companion file header in view."""
+        pane = self.query_one("#knowledge-pane", VerticalScroll)
+        body = self.query_one("#knowledge-body", SelectableBody)
+        target_line = body.find_action_line(header_action)
+        if target_line is None or before_scroll_y <= target_line:
+            return
+        desired_y = max(0, target_line - 1)
+        pane.scroll_to(y=desired_y, animate=False)
+        self.app.call_after_refresh(lambda: pane.scroll_to(y=desired_y, animate=False))
 
     def is_shared_entry_expanded(self, entry: SharedDocEntry) -> bool:
         """Return whether `entry` is expanded (`shared/messages/global.md` opens by default)."""
@@ -803,13 +1105,13 @@ class ProgressDetails(Vertical):
                 wg_name = localize_workgroup_name(
                     group.removeprefix("workgroup:"), self.app.language
                 )
-                heading = self.app.tr("Workgroup · {name}").format(name=wg_name)
+                heading = self.app.tr("Workgroup {name}").format(name=wg_name)
             elif group == "messages (direct)":
                 heading = self.app.tr("Direct messages")
             elif folder_key := folder_label_keys.get(group):
                 heading = self.app.tr(folder_key)
             elif self.app.language == "zh":
-                heading = self.app.tr("Shared module · {name}").format(name=group)
+                heading = self.app.tr("Shared module {name}").format(name=group)
             else:
                 heading = group
             group_heading, group_expanded = self.collapsible_section_heading(
@@ -838,12 +1140,12 @@ class ProgressDetails(Vertical):
                     if entry.is_message_channel:
                         body = self.render_disclosed_message_channel(
                             entry.path,
-                            fallback=self.app.tr("Loading report…"),
+                            fallback=self.app.tr("Loading file…"),
                         )
                     else:
                         body = self.render_disclosed_document(
                             entry.path,
-                            fallback=self.app.tr("Loading report…"),
+                            fallback=self.app.tr("Loading file…"),
                             title=entry.title if entry.is_markdown else None,
                         )
                     max_w = PROSE_MAX_WIDTH if entry.is_markdown else TABLE_MAX_WIDTH
@@ -874,7 +1176,7 @@ class ProgressDetails(Vertical):
         return Group(*parts)
 
     def render_disclosed_message_channel(self, path: Path, *, fallback: str) -> RenderableType:
-        """Format an expanded message channel newest-first with localized `sender → target · time` headers."""
+        """Format an expanded message channel newest-first with localized `sender → target   time` headers."""
         cached = self.file_cache.get(path)
         raw_source = cached[2] if (cached is not None and cached[3] is not None) else ""
         if not raw_source.strip():
@@ -898,7 +1200,7 @@ class ProgressDetails(Vertical):
             body_start = match.end()
             body_end = matches[idx + 1].start() if idx + 1 < total else len(source)
             body = source[body_start:body_end].strip()
-            header = f"#### {sender} → {target}  ·  {stamp}"
+            header = f"#### {sender} → {target}   {stamp}"
             formatted_messages.append(f"{header}\n\n{body}" if body else header)
 
         formatted_messages.reverse()
@@ -910,8 +1212,14 @@ class ProgressDetails(Vertical):
     ) -> RenderableType:
         """Render a cached preview, omitting a leading Markdown heading that repeats the title."""
         cached = self.file_cache.get(path)
-        if cached is None or cached[3] is None:
+        if cached is None:
             return Text(fallback, style="dim")
+        if cached[3] is None:
+            return (
+                Text(fallback, style="dim")
+                if fallback and fallback != self.app.tr("Loading file…")
+                else Text(f"({self.app.tr('Empty file')})", style="dim")
+            )
         if title is None:
             return cached[3]
 
@@ -983,7 +1291,7 @@ class ProgressDetails(Vertical):
         default_expanded: bool = True,
         indent: str = "",
         action: str | None = None,
-    ) -> tuple[Text, bool]:
+    ) -> tuple[ProseText, bool]:
         """Build a clickable `▍ ▾/▸ Title   subtitle` major section header and return `(heading, expanded)`."""
         expanded = self.is_section_expanded(section_key, default=default_expanded)
         resolved_action = (
@@ -993,14 +1301,14 @@ class ProgressDetails(Vertical):
         )
         icon = "▾" if expanded else "▸"
         clean_title = clean_inline_latex(title.replace("`", ""))
-        heading = Text(indent)
+        heading = ProseText(indent, justify="left")
         if not indent:
             heading.append(
-                "▍ ",
+                "▍\u00a0",
                 style=Style(color=COLOR_BLUE, bold=True, meta={"@click": resolved_action}),
             )
             heading.append(
-                f"{icon} ",
+                f"{icon}\u00a0",
                 style=Style(color=COLOR_BLUE, meta={"@click": resolved_action}),
             )
             heading.append(
@@ -1009,7 +1317,7 @@ class ProgressDetails(Vertical):
             )
         else:
             heading.append(
-                f"{icon} {clean_title}",
+                f"{icon}\u00a0{clean_title}",
                 style=Style(
                     color=COLOR_BLUE,
                     bold=expanded,
@@ -1028,13 +1336,13 @@ class ProgressDetails(Vertical):
         action: str,
         badge: str = "",
         indent: str = "",
-    ) -> Text:
+    ) -> ProseText:
         """Build a clean minimal `▸/▾ Title  badge` clickable disclosure header."""
         link_style = Style(color=COLOR_BLUE, bold=expanded, meta={"@click": action})
         code_style = Style(color=COLOR_BLUE, bold=True, meta={"@click": action})
         icon = "▾" if expanded else "▸"
-        header = Text(indent)
-        header.append(f"{icon} ", style=link_style)
+        header = ProseText(indent, justify="left")
+        header.append(f"{icon}\u00a0", style=link_style)
         header.append_text(
             format_inline_code_title(title, base_style=link_style, code_style=code_style)
         )
@@ -1044,9 +1352,8 @@ class ProgressDetails(Vertical):
 
     def item_record_path(self, item: ExplorationItem) -> Path | None:
         """Return `<session>/explorations/<id>-<name>/record.md` for `item`, or `None`."""
-        if item.exploration_id is None:
-            return None
-        return self.app.pool.exploration_record_path(item.exploration_id, name=item.name)
+        resolved = self.app.resolve_item_record_path(item)
+        return resolved[0] if resolved is not None else None
 
     def cached_markdown(self, source: str) -> Markdown:
         """Return an LRU-cached `CleanMarkdown` instance for `source` across node switches."""
@@ -1069,48 +1376,53 @@ class ProgressDetails(Vertical):
         allow_binary: bool = False,
         record_item: ExplorationItem | None = None,
     ) -> tuple[bool, str]:
-        """Update `self.file_cache[path]` off-thread when `(mtime_ns, size)` changes."""
-        try:
-            stat = path.stat()
-            signature = (stat.st_mtime_ns, stat.st_size)
-        except OSError:
-            removed = self.file_cache.pop(path, None) is not None
-            return (removed, "")
-
+        """Stat, read, and parse `path` off-thread when `(mtime_ns, size)` changes."""
         cached = self.file_cache.get(path)
-        if cached is not None and cached[:2] == signature:
-            return (False, "")
-
+        prev_signature = cached[:2] if cached is not None else None
         is_light = not self.app.current_theme.dark
 
-        def load_and_parse() -> tuple[str, RenderableType | None, tuple[str, Markdown] | None]:
+        def stat_and_parse() -> tuple[
+            Literal["missing", "unchanged", "loaded"],
+            tuple[int, int] | None,
+            str,
+            RenderableType | None,
+            tuple[str, Markdown] | None,
+        ]:
+            try:
+                st = path.stat()
+                sig = (st.st_mtime_ns, st.st_size)
+            except OSError:
+                return ("missing", None, "", None, None)
+            if prev_signature is not None and sig == prev_signature:
+                return ("unchanged", sig, "", None, None)
+
             if allow_binary:
                 raw_text, is_binary = read_companion_preview(path, root)
                 if is_binary:
                     return (
+                        "loaded",
+                        sig,
                         "",
-                        CleanMarkdown(f"*({stat.st_size:,} bytes binary file)*"),
+                        CleanMarkdown(f"*({st.st_size:,} bytes binary file)*"),
                         None,
                     )
             else:
                 raw_text = read_document(path, root)
             stripped_text = raw_text.strip()
             if not stripped_text:
-                return (raw_text, None, None)
+                return ("loaded", sig, raw_text, None, None)
             if record_item is not None:
                 cleaned_record = clean_inline_record_markdown(
                     raw_text,
-                    exploration_id=record_item.exploration_id,
-                    name=record_item.name,
-                    description=record_item.description,
+                    item=record_item,
                 )
                 norm_record = normalize_prose_markdown(cleaned_record)
                 prewarmed_record = (
                     (norm_record, CleanMarkdown(norm_record)) if norm_record.strip() else None
                 )
-                return (raw_text, None, prewarmed_record)
+                return ("loaded", sig, raw_text, None, prewarmed_record)
             if path.suffix.lower() in (".md", ".markdown"):
-                return (raw_text, CleanMarkdown(stripped_text), None)
+                return ("loaded", sig, raw_text, CleanMarkdown(stripped_text), None)
             lexer = SYNTAX_LEXERS_BY_SUFFIX.get(path.suffix.lower(), "text")
             code_lines = stripped_text.splitlines()
             max_preview_lines = 240
@@ -1123,6 +1435,8 @@ class ProgressDetails(Vertical):
             else:
                 preview_text = stripped_text
             return (
+                "loaded",
+                sig,
                 raw_text,
                 Syntax(
                     preview_text,
@@ -1135,7 +1449,14 @@ class ProgressDetails(Vertical):
             )
 
         try:
-            text, rendered_doc, prewarmed = await asyncio.to_thread(load_and_parse)
+            outcome, signature, text, rendered_doc, prewarmed = await asyncio.to_thread(
+                stat_and_parse
+            )
+            if outcome == "missing" or signature is None:
+                removed = self.file_cache.pop(path, None) is not None
+                return (removed, "")
+            if outcome == "unchanged":
+                return (False, "")
             if prewarmed is not None:
                 norm_key, md_obj = prewarmed
                 self.markdown_cache[norm_key] = md_obj
@@ -1149,37 +1470,42 @@ class ProgressDetails(Vertical):
             return (True, str(exc))
 
     async def refresh_file(self) -> None:
-        """Load expanded shared/knowledge/record entries or Watchdog Markdown when changed."""
+        """Load expanded shared/knowledge/record entries or Watchdog/Checker Markdown when changed."""
         if self.tab == "shared-tab":
             await self.refresh_expanded_shared_files()
             return
         if self.tab == "knowledge-tab":
             await self.refresh_expanded_knowledge_files()
             return
-        selected = self.app.selected
-        if isinstance(selected, ExplorationItem):
-            if self.tab == "proposal-tab":
-                record_path = self.item_record_path(selected)
-                if record_path is not None:
-                    changed, _ = await self.cache_markdown_file(
-                        record_path,
-                        self.app.pool.directory.resolve(),
-                        record_item=selected,
-                    )
-                    if changed and self.app.selected == selected and self.tab == "proposal-tab":
-                        self.show_selection()
+        selected_report = self.app.selected_watchdog_report
+        if selected_report is not None and (
+            self.tab == "watchdog-tab" or self.app.selected_exploration_item is None
+        ):
+            changed, error = await self.cache_markdown_file(
+                selected_report, self.app.watchdog_reports.directory
+            )
+            if self.app.selected_watchdog_report != selected_report:
+                return
+            if changed or error != self.read_error:
+                self.read_error = error
+                self.show_selection()
             return
-        if not isinstance(selected, Path):
-            return
-
-        changed, error = await self.cache_markdown_file(
-            selected, self.app.watchdog_reports.directory
-        )
-        if self.app.selected != selected:
-            return
-        if changed or error != self.read_error:
-            self.read_error = error
-            self.show_selection()
+        selected_item = self.app.selected_exploration_item
+        if selected_item is not None and self.tab == "proposal-tab":
+            resolved_rec = self.app.resolve_item_record_path(selected_item)
+            if resolved_rec is not None:
+                record_path, record_root = resolved_rec
+                changed, _ = await self.cache_markdown_file(
+                    record_path,
+                    record_root,
+                    record_item=selected_item,
+                )
+                if (
+                    changed
+                    and self.app.selected_exploration_item == selected_item
+                    and self.tab == "proposal-tab"
+                ):
+                    self.show_selection()
 
     async def refresh_expanded_shared_files(self) -> None:
         """Load and cache any expanded `Message space` documents or files when changed."""
@@ -1193,19 +1519,23 @@ class ProgressDetails(Vertical):
             self.show_selection()
 
     async def refresh_expanded_knowledge_files(self) -> None:
-        """Load and cache any expanded session knowledge Markdown and companion files when changed."""
-        all_entries = (*self.app.knowledge_entries, *self.app.meta_knowledge_entries)
+        """Load and cache expanded knowledge Markdown articles and only explicitly expanded companion files."""
         updated = False
-        for entry in all_entries:
+        for entry in self.app.knowledge_entries:
             entry_key = entry.unique_key
             if entry_key not in self.expanded_knowledge_keys:
                 continue
             entry_root = entry.path.parent.parent.resolve()
             changed, _ = await self.cache_markdown_file(entry.path, entry_root)
             updated = updated or changed
-            for asset in entry.list_asset_files():
+            for asset in entry.companion_assets:
+                asset_key = _companion_asset_key(entry_key, asset.relative_path)
+                if asset_key not in self.expanded_knowledge_asset_keys:
+                    continue
                 asset_changed, _ = await self.cache_markdown_file(
-                    asset, entry_root, allow_binary=True
+                    asset.path,
+                    asset.containment_root,
+                    allow_binary=True,
                 )
                 updated = updated or asset_changed
         if updated and self.tab == "knowledge-tab":
@@ -1257,10 +1587,24 @@ def format_shared_entry_title(details: ProgressDetails, entry: SharedDocEntry) -
     return entry.audience
 
 
+def _companion_asset_key(entry_key: str, relative_path: str) -> str:
+    """Build a collision-free disclosure key for one companion file under `entry_key`."""
+    return f"{entry_key}::asset::{relative_path}"
+
+
+def _format_companion_byte_size(size_bytes: int) -> str:
+    """Format byte size concisely with non-breaking unit spaces (`780\u00a0B`, `1.4\u00a0KB`)."""
+    if size_bytes < 1024:
+        return f"{size_bytes}\u00a0B"
+    if size_bytes < 1024 * 1024:
+        return f"{size_bytes / 1024:.1f}\u00a0KB"
+    return f"{size_bytes / (1024 * 1024):.1f}\u00a0MB"
+
+
 def format_shared_entry_badge(details: ProgressDetails, entry: SharedDocEntry) -> str:
     """Build a concise `Message space` metadata badge with file-type tags and message timestamps."""
     app = details.app
-    size_part = entry.badge.rpartition(" · ")[2].strip() or entry.badge
+    size_part = entry.badge.rpartition("  ")[2].strip() or entry.badge
     bits: list[str] = []
     if entry.is_message_channel:
         if entry.message_count > 0:
@@ -1278,4 +1622,4 @@ def format_shared_entry_badge(details: ProgressDetails, entry: SharedDocEntry) -
             bits.append(entry.key)
     if size_part:
         bits.append(size_part)
-    return " · ".join(bits)
+    return "  ".join(bits)

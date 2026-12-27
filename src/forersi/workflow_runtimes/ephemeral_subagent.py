@@ -23,6 +23,7 @@ from forersi.agent_runtimes.ephemeral import (
     EphemeralSubagentResult,
 )
 from forersi.agent_runtimes.pricing import estimate_call_cost, load_pricing_overrides
+from forersi.agent_runtimes.tool_output_folding import fold_oversized_text
 from forersi.agent_runtimes.usage import TokenUsage
 from forersi.config import ReasoningEffort
 from forersi.utils.paths import write_private_text
@@ -148,14 +149,22 @@ async def delegate_subagent(
             f"Ephemeral `{result.harness}` subagent timed out after {timeout_seconds}s; "
             f"partial transcript saved to {transcript_path}."
         )
-    return {
+    folded_output, spill_path = fold_oversized_text(
+        result.output,
+        log_directory=caller.agent_runtime.tool_output_spill_directory(),
+        tool_name=f"delegate_subagent-{result.harness}",
+    )
+    payload: dict[str, object] = {
         "harness": result.harness,
         "model": result.model,
-        "output": result.output,
+        "output": folded_output,
         "total_tokens": call_usage.total_tokens,
         "cost_usd": round(call_usage.cost_usd, 6),
         "transcript_path": str(transcript_path),
     }
+    if spill_path is not None:
+        payload["full_output_path"] = str(spill_path)
+    return payload
 
 
 def record_ephemeral_subagent_usage(

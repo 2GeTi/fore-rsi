@@ -51,7 +51,7 @@ class AgentConfig:
     auto_compact_tokens: int = AUTO_COMPACT_TOKENS
     specialty: str = ""
     skills: tuple[str, ...] = ()
-    knowledge_bases: tuple[str, ...] = ()
+    knowledge: tuple[str, ...] = ()
 
 
 @dataclass
@@ -79,7 +79,7 @@ class WorkflowConfig:
     STOP_POLL_INTERVAL_SECONDS: ClassVar[float] = 0.1
     STOP_TIMEOUT_SECONDS: ClassVar[float] = 30.0
 
-    # Built-in workflow (rsi-default, task-default, task-inference, forersi-maintain, sidecar-watchdog, sidecar-checker, sidecar-knowledge), workflow directory, .py file, plugin, or module:ClassName target.
+    # Built-in workflow (rsi-default, task-default, task-inference, forersi-maintain, sidecar-watchdog, sidecar-checker, sidecar-knowledge-live, sidecar-knowledge-distill, sidecar-knowledge-survey), workflow directory, .py file, plugin, or module:ClassName target.
     workflow_name: Annotated[str, arg(name="workflow", prefix_name=False)] = DEFAULT_WORKFLOW_NAME
     # Markdown task file or built-in starter task (house-prices-cpu, house-prices-cpu_zh). Omit to describe the task in the conversation.
     task: Annotated[Path | None, arg(prefix_name=False, help_behavior_hint="")] = None
@@ -93,10 +93,15 @@ class WorkflowConfig:
         tuple[str, ...],
         arg(name="skill", prefix_name=False, help_behavior_hint=""),
     ] = ()
-    # Optional read-only knowledge package name(s), category folder(s), or directory path(s) snapshotted into the session.
-    knowledge_bases: Annotated[
+    # Optional read-only knowledge package name(s), `<pkg>/<category>` slice(s), or directory path(s) snapshotted into the session.
+    knowledge: Annotated[
         tuple[str, ...],
         arg(name="knowledge", prefix_name=False, help_behavior_hint=""),
+    ] = ()
+    # Optional isolated OAuth account profile ID(s), `[<harness>:]<profile_id>[,...]` subset, or `[<harness>:]<seat>=<profile_id>` bindings enabled for this session.
+    account_profiles: Annotated[
+        tuple[str, ...],
+        arg(name="account-profile", prefix_name=False, help_behavior_hint=""),
     ] = ()
     # Agent CLI backend: pi, codex, claude, or agy.
     harness: Annotated[str | None, arg(prefix_name=False, help_behavior_hint="(default: pi)")] = (
@@ -147,7 +152,7 @@ class WorkflowConfig:
                     normalized_skills.append(cleaned)
         self.skills = tuple(normalized_skills)
         normalized_kbs: list[str] = []
-        for entry in self.knowledge_bases:
+        for entry in self.knowledge:
             parts = (
                 (entry,)
                 if "," not in entry or Path(entry).expanduser().exists()
@@ -157,7 +162,14 @@ class WorkflowConfig:
                 cleaned = part.strip()
                 if cleaned and cleaned not in normalized_kbs:
                     normalized_kbs.append(cleaned)
-        self.knowledge_bases = tuple(normalized_kbs)
+        self.knowledge = tuple(normalized_kbs)
+        normalized_profiles: list[str] = []
+        for entry in self.account_profiles:
+            for part in entry.split(";"):
+                cleaned = part.strip()
+                if cleaned and cleaned not in normalized_profiles:
+                    normalized_profiles.append(cleaned)
+        self.account_profiles = tuple(normalized_profiles)
 
     @property
     def harness_or_default(self) -> str:
