@@ -103,8 +103,8 @@ class CodexAgentRuntime(AgentRuntime):
 
     Member startup & turn lifecycle:
         AgentRuntime.open_runtime() --> open_conversation()
-            --> launch `CodexAppServer` with `-c mcp_servers.forersi.*` and developer instructions
-            --> server.open_member() --> register thread in SQLite index
+            --> launch `CodexAppServer` with `-c mcp_servers.forersi.*`
+            --> server.open_member() with developer instructions --> register thread in SQLite index
             --> name thread & persist empty history
             --> attach TUI pane (`codex --remote ... resume <thread_id>`)
         send_message(mode) --> register_input(client_id) --> `thread/queue/add` or `turn/start`
@@ -270,7 +270,7 @@ class CodexAgentRuntime(AgentRuntime):
         """Resolve the native CLI for startup, standby checks, and native-thread cleanup.
 
         Windows npm/pnpm/Yarn shims invoke `cmd.exe`, whose 8,191-char limit and quote parsing
-        corrupt `-c developer_instructions=...` and `-c mcp_servers.forersi.*`. Unwrap package
+        can corrupt `-c mcp_servers.forersi.*`. Unwrap package
         manager shims to their bundled `codex.exe`, then prefer a native `codex.exe` on `PATH`
         before falling back to a standalone `.cmd`/`.bat` wrapper.
         """
@@ -370,7 +370,7 @@ class CodexAgentRuntime(AgentRuntime):
             raise
 
     async def start_app_server(self) -> CodexAppServer:
-        """Launch this member's `CodexAppServer` with its MCP bridge and developer instructions."""
+        """Launch this member's `CodexAppServer` with its MCP bridge."""
         if self.app_server is not None:
             raise RuntimeError("This runtime already owns a Codex app-server.")
         writable_roots = [str(directory) for directory in self.accessible_directories()]
@@ -413,11 +413,9 @@ class CodexAgentRuntime(AgentRuntime):
         ):
             default_home.mkdir(mode=0o700, parents=True, exist_ok=True)
             settings.extend(["-c", f"sqlite_home={json.dumps(str(default_home))}"])
-        if (effective_prompt := self.effective_system_prompt()) is not None:
-            settings.extend(["-c", f"developer_instructions={json.dumps(effective_prompt)}"])
         self.launched_max_subagents = self.agent_config.max_subagents
         self.launched_context_settings = self.agent_config.auto_compact_tokens
-        self.launched_system_prompt = effective_prompt
+        self.launched_system_prompt = self.effective_system_prompt()
         self.launched_directories = self.accessible_directories()
         self.launched_skill_directories = self.skill_directories
         self.acknowledge_profile_reload()
@@ -896,6 +894,7 @@ class CodexAgentRuntime(AgentRuntime):
         """
         thread = await server.open_member(
             thread_id=existing,
+            developer_instructions=self.launched_system_prompt,
             model=self.agent_config.model,
             effort=self.agent_config.effort,
             auto_compact_tokens=self.agent_config.auto_compact_tokens,
