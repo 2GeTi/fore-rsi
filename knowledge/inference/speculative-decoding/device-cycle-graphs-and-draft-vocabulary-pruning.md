@@ -3,98 +3,89 @@ SPDX-License-Identifier: Apache-2.0
 SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 -->
 
-# Multi-Step Device-Cycle Draft Graphs and Frequency-Sorted Vocabulary Pruning Cut Speculative Overhead
+# Multi-Step Device-Cycle Draft Graphs, Vocabulary Pruning, and Lockstep LM-Head Gathers Cut Speculative Overhead
 
-Launching $K$ separate Python host steps and projecting hidden states across a 152,000-token vocabulary on every draft step makes multi-step speculative drafting nearly as slow as target decoding. Unrolling all $K$ autoregressive draft steps inside one device-resident graph cycle with device-side pointer advancement and pruning the draft language-modeling head to the top-$V_{\text{draft}}$ frequent tokens cuts draft latency by 2x to 4x while preserving target output distribution exactness.
+Launching $K$ separate Python host steps, projecting hidden states across a 152,000-token vocabulary on every draft step, or triggering mid-traffic lazy graph captures and full-ring output reductions makes multi-step speculative drafting nearly as slow as target decoding. Unrolling $K$-step device-resident draft graphs with read-only sparse-attention seed protection, pruning or lockstep-gathering distributed LM-head projections with associative 64-bit argmax keys, and precapturing metadata glue graphs before releasing unreserved allocator cache cut speculative overhead by 2x to 4x while preserving bit-exact greedy and stochastic target distributions.
 
 ## Motivation
 
-Lightweight single-layer speculative drafters (EAGLE-3 [2] and DeepSeek Multi-Token Prediction [4]) shrink the draft backbone from over 60 layers down to 1 or 2 decoder layers. Once the draft transformer layer itself takes only 0.15 to 0.35 ms, two disproportionate fixed sinks dominate multi-step drafting cost [1, 5]:
+Lightweight single-layer speculative drafters such as EAGLE-3 [2] and DeepSeek Multi-Token Prediction / NextN [4] shrink the draft backbone from over 40 to 60 layers down to 1 decoder layer. Once the draft layer itself takes only 0.15 to 0.35 ms, four structural sinks and correctness hazards dominate multi-step ($K = 4$ or $K = 5$) speculative serving [1, 5]:
 
-1. Host-to-device step launch and synchronization: running a $K = 4$ or $K = 5$ step Python loop on the CPU either launches dozens of small eager kernels per draft step or forces CPU-GPU round-trips to advance token positions and KV cache slot indices between consecutive draft steps [5].
-2. Full-vocabulary draft projection bandwidth: for hidden dimension $d = 4096$ and full vocabulary size $V = 152\,064$ in BF16, reading the draft projection matrix $W_{\text{head}} \in \mathbb{R}^{V \times d}$ streams 1.24 GiB of HBM per draft step (4.98 GiB across 4 steps), costing 0.40 to 0.90 ms per step and exceeding the runtime of the draft attention and FFN layer itself [1].
-
-Because target-model speculative rejection sampling guarantees exact mathematical recovery of the target distribution $p_{\text{target}}(x)$ for arbitrary draft proposal distributions $q_{\text{draft}}(x)$ [3], restricting the draft head to a frequency-ranked subset of size $V_{\text{draft}} \ll V$ with deterministic `vocab_map` ID translation preserves lossless generation quality while slashing HBM reads proportionally to $V_{\text{draft}} / V$ [1].
+- Host bubbles and lazy glue-graph stalls: Python draft loops add inter-step launch gaps [5], while lazy mid-traffic `MetadataGlueGraph` captures stall streams for 27 to 52 ms and exhaust driver HBM if `empty_cache()` is omitted.
+- Vocabulary head and collective traffic: an unsharded 152,064-token BF16 head streams 1.24 GiB per step [1], whereas DP-grouped `all_reduce` doubles ring bytes, crosses slow dual-root host bridges at $G = 8$, and deadlocks if 0-row ranks skip the call.
+- Sparse-seed overwrites perturbing MoE: overwriting 4 historical sparse-attention seed columns on $\ge 2048$-token sequences passes teacher-forced mean KL (0.0209) yet alters rejected-draft MoE routing and Grouped-GEMM batch counts $|\mathcal{T}_e|$, truncating greedy chains.
+- Broken 64-bit argmax masks and SIMT loops: XORing negative 32-bit float bits with `0xFFFFFFFF` instead of `0x7FFFFFFF` clears IEEE-754 sign bit 31 and ranks negative logits above positive logits, while unbounded data-dependent SIMT loops can hang 64-lane wavefront reconvergence.
 
 ## Applicability
 
-Use multi-step device-cycle draft graphs [5] and frequency-pruned draft vocabularies [1] on EAGLE, MTP, or NextN speculative serving pipelines where $V \ge 64\,000$ and active batch size $B$ sits in the memory-bandwidth-bound decode regime ($B \le 64$), verifying $s_q = K + 1$ query tokens per sequence in one grouped target pass:
+Deploy device-cycle draft graphs [5], frequency-pruned draft heads (FR-Spec [1]) or PCIe-island-aligned lockstep DP LM-head `all_gather` with signed 64-bit argmax reduction, read-only sparse-seed protection, and boot-time metadata-graph precapture across EAGLE, MTP, and NextN serving pipelines:
 
 ```text
-Step 0 accepted token + hidden state --> Single K-step device supergraph (in-graph pos/slot advance)
-                                     --> Pruned V_draft LM Head + int32 vocab_map[draft_id]
-                                     --> Target s_q = K + 1 grouped verification (100% lossless)
+Boot precapture  --> Capture all verify/draft MetadataGlueGraph shapes + torch.cuda.empty_cache()
+K-step drafting  --> Device supergraph (in-graph pos/slot advance + read-only >=2048 sparse seeds)
+LM Head & Argmax --> Single-GPU/unsharded: top-V_draft head + int32 vocab_map[draft_id]
+                 --> Sharded DP-LM-head: lockstep P2P-island all_gather + 0x7FFFFFFF int64 topk1
+Target verify    --> Grouped s_q = K + 1 pass (100% distribution-exact / 0-ULP greedy parity)
 ```
 
-Tune $V_{\text{draft}}$ against the target workload's cumulative token coverage curve: 16K to 32K tokens typically cover 94% to 98% of natural-language chat tokens [1], whereas multilingual or heavy hexadecimal and code-identifier workloads require 32K to 48K tokens (or a workload-warmed token union) so out-of-subset forced rejections do not erase the projection bandwidth savings.
+### Three-Tier Cross-Platform Applicability Scope
+
+- Tier 1 universal core: lossless pruned-vocabulary rejection sampling [1, 3], in-graph pointer advancement [5], read-only historical sparse seeds, group-uniform padded lockstep all-gather, signed 64-bit argmax packing, and post-precapture `empty_cache()` hold across CUDA, ROCm, MACA, SGLang, vLLM, and TensorRT-LLM.
+- Tier 2 recalibrated parameters: probe Zipf coverage $c(V')$ for $V_{\text{draft}}$ (16K..32K chat vs 32K..48K code [1]), host-bridge vs P2P bandwidth for `lm_head` group size $G$ (4 on dual-root PCIe vs 8 on NVSwitch), and compute-unit count $N_{\text{CU}}$ for the $G m > \lfloor N_{\text{CU}} / 10 \rfloor$ argmax split threshold.
+- Tier 3 compiler and runtime specifics: replace data-dependent Triton `while` loops with pre-counted scalar-bound loops on 64-lane wavefront backends, and route same-node DP control broadcasts over local `ipc://` Unix domain sockets.
 
 ## Principles and Analysis
 
-### Lossless Speedup Equation Under Vocabulary-Pruned Acceptance Decay
+### Vocabulary-Pruned Speedup Equation
 
-Let $T_{\text{target}}(K + 1)$ denote target verification step latency on $s_q = K + 1$ query tokens per sequence, $T_{\text{layer}}^{\text{draft}}$ denote single-step draft backbone time, and $T_{\text{head}}(V') = \text{bytes}(V', d) / \beta_{\text{mem}} + \tau_{\text{head}}$ denote memory-bound draft head latency on active vocabulary size $V' \le V$ at effective HBM bandwidth $\beta_{\text{mem}}$ and launch floor $\tau_{\text{head}}$. Let $\tau_{\text{host}}$ denote per-step host dispatch bubble eliminated when device-graph fusion indicator $\mathbb{I}_{\text{fused}} \in \{0, 1\}$ equals 1 [5].
-
-Suppose the full-vocabulary drafter achieves conditional token acceptance rate $\alpha_0 \in (0, 1)$, and restricting draft proposals to subset $\mathcal{S}_{V'} \subset \{0, \dots, V - 1\}$ retains probability mass coverage $c(V') = \mathbb{P}_{x \sim p_{\text{target}}}(x \in \mathcal{S}_{V'}) \in (0, 1]$ [1]. Because any target token $x \notin \mathcal{S}_{V'}$ has pruned draft probability $q_{V'}(x) = 0$ and rejects cleanly during verification (sampling from the residual distribution $(p_{\text{target}} - q_{V'})_+$ at zero accuracy loss [3]), the effective acceptance rate scales as $\alpha(V') \approx \alpha_0 \cdot c(V')$ [1]. Expected accepted output tokens per verification cycle across $K$ chained draft steps equal [3]:
+With target verification time $T_{\text{target}}(K + 1)$, draft backbone time $T_{\text{layer}}^{\text{draft}}$, memory-bound draft head time $T_{\text{head}}(V') = 2 V' d / \beta_{\text{mem}} + \tau_{\text{head}}$, host launch bubble $\tau_{\text{host}}$ (zeroed when $\mathbb{I}_{\text{fused}} = 1$), base acceptance $\alpha_0$, and pruned subset probability coverage $c(V') = \mathbb{P}_{x \sim p_{\text{target}}}(x \in \mathcal{S}_{V'})$ [1, 3]:
 
 $$
-\Omega(\alpha, K) = \sum_{j=0}^K \alpha^j = \frac{1 - \alpha^{K+1}}{1 - \alpha}
+\Omega(\alpha, K) = \frac{1 - \alpha^{K+1}}{1 - \alpha}, \qquad R(V', K, \mathbb{I}_{\text{fused}}) = \frac{\Omega\big(\alpha_0 c(V'),\, K\big)}{T_{\text{target}}(K + 1) + K \Big(T_{\text{layer}}^{\text{draft}} + T_{\text{head}}(V') + (1 - \mathbb{I}_{\text{fused}})\tau_{\text{host}}\Big)}
 $$
 
-Dividing expected generated tokens $\Omega(\alpha_0 c(V'), K)$ by total cycle wall time yields net wall-clock throughput per sequence:
+On unsharded draft heads ($V = 152\,064$), slicing to top-32,768 tokens retains $c(V') \approx 96.5\%$ under Zipf exponent $s \in [1.12, 1.20]$ while cutting draft head HBM reads by 78.5% [1].
+
+### Lockstep Island-Aligned LM-Head Gathers and Signed 64-Bit Argmax Keys
+
+When vocabulary-parallel sharding is active across $G$-GPU DP groups (`--enable-dp-lm-head`), each rank already holds $V / G$ rows across all 6 projections per cycle (1 verify plus 5 draft). Dispatching `all_gather_into_tensor` strictly on a group-uniform padded batch predicate while 0-row idle ranks pad zeros locally prevents collective-split deadlocks and halves ring traffic from $2 \frac{G - 1}{G} S$ in all-reduce down to $\frac{G - 1}{G} S$. Aligning $G = 4$ with physical 4-GPU P2P islands avoids traversing slow 33.2 GB/s cross-socket host bridges.
+
+To extract the exact minimum-index tie-broken argmax across vocabulary shards in one associative `int64` reduction, map IEEE-754 binary32 float bits (`int32` view) and global vocabulary index into a signed 64-bit integer:
 
 $$
-R(V', K, \mathbb{I}_{\text{fused}}) = \frac{\Omega\big(\alpha_0 c(V'),\, K\big)}{T_{\text{target}}(K + 1) + K \Big(T_{\text{layer}}^{\text{draft}} + T_{\text{head}}(V') + (1 - \mathbb{I}_{\text{fused}})\tau_{\text{host}}\Big)}
+\mathrm{key}(x, \mathrm{idx}) = \Big(\big(\mathrm{bits}(x) \oplus (0\text{x7FFFFFFF} \cdot \mathbb{I}[\mathrm{bits}(x) < 0])\big) \ll 32\Big) \;\Big|\; \big((\sim \mathrm{idx}) \ \& \ 0\text{xFFFFFFFF}\big)
 $$
 
-Comparing total cycle latency $T_{\text{cycle}}(V)$ against $T_{\text{cycle}}(V')$ gives the exact vocabulary-pruning breakeven condition: shrinking $V \to V'$ accelerates end-to-end serving if and only if the relative cycle-time reduction exceeds the relative acceptance-length drop [1]:
+XORing negative sign-magnitude 32-bit floats solely with `0x7FFFFFFF` preserves sign bit 31 while inverting magnitude bits 30..0 so larger negative floats map to less-negative signed integers. Wrongly XORing negative 32-bit float bits with `0xFFFFFFFF` clears sign bit 31 from 1 to 0, mapping $-0.25$ (`0xBE800000`) to positive integer $+1\,098\,907\,647$ and ranking $-0.25 > 2.5$ ($+1\,075\,838\,976$). Switching column-split factor $S_{\text{split}}$ from 10 tiles of 4,096 columns to 5 tiles of 8,192 columns once $G \cdot m_{\max} > \lfloor N_{\text{CU}} / 10 \rfloor$ (10 rows on 104 CUs, 13 rows on 132 SMs) halves cross-shard winner gather payloads without tail-wave serialization.
 
-$$
-\frac{K \big(T_{\text{head}}(V) - T_{\text{head}}(V') + \tau_{\text{host}}\big)}{T_{\text{cycle}}(V)} > 1 - \frac{\Omega\big(\alpha_0 c(V'), K\big)}{\Omega(\alpha_0, K)}
-$$
+### Read-Only Sparse-Seed Invariance and Post-Precapture Driver Memory Headroom
 
-Under Zipf's rank-frequency power law $p_{(r)} \propto r^{-s}$ with exponent $s \in [1.12, 1.20]$ on BPE tokenizers, keeping only the top $V' / V = 20\%$ most frequent tokens (32K out of 152K) retains $c(V') \approx 96.5\%$ of token mass while cutting draft head HBM traffic by 79% [1].
+In hybrid sparse-attention layers ($K_{\text{sparse}} = 2048$, 2,051 seed columns), draft steps advance sequence length past 2,048 without running a full prefill index pass. Overwriting 4 historical seed columns on full ($\ge 2048$-token) rows during drafting leaves accepted greedy tokens seemingly intact on short checks (`mean_top5_kl = 0.0209`), yet shifts attention scores on rejected draft tokens. Changed hidden states route those rejected tokens to different experts during the next target verification pass ($s_q = 6$), perturbing per-expert Grouped-GEMM batch counts $|\mathcal{T}_e|$ on neighboring accepted tokens by 1 LSB and truncating multi-hundred-step greedy reasoning chains. Keeping full historical seed buffers 100% read-only during draft steps and anchoring column 0 strictly on all-negative seedless rows preserves bit-exact greedy trajectories.
 
-### In-Graph Device-Side Pointer Advancement Without CPU Sync
-
-Standard CUDA Graph capture freezes scalar Python integers passed at capture time. To unroll $K$ autoregressive draft steps inside one captured device supergraph without returning to Python between step $j$ and step $j + 1$ [5]:
-
-1. Store sequence lengths, token positions, and KV output cache slot indices strictly as persistent 1-D `int32` device tensors inside the shared graph buffer pool.
-2. At the end of draft step $j \in \{0, \dots, K - 2\}$, launch a single-block fused device epilogue kernel that translates the local argmax token through `vocab_map`, increments device position and sequence-length tensors by 1 in place, and advances KV write slots within pre-reserved contiguous page locations (`EagleDraftCudaGraphRunner` [5]).
+Precapturing all 90 verification and 24 draft-extend `MetadataGlueGraph` batch shapes at server boot eliminates mid-benchmark 27 to 52 ms device-synchronization capture stalls. Calling `torch.cuda.empty_cache()` immediately after precapture alongside recurrent-slot-bounded KV sizing returns unreserved caching-allocator segments to the GPU driver for first-request native module loading.
 
 ## Method and Implementation
 
-The companion directory `device-cycle-graphs-and-draft-vocabulary-pruning/` contains the complete Zipf-calibrated speculative throughput optimizer, algebraic distribution invariance verifier, and heavy-tail falsification probe:
-
-- Throughput optimizer and lossless pruned-vocabulary verifier: [draft_cycle_vocab.py](./device-cycle-graphs-and-draft-vocabulary-pruning/draft_cycle_vocab.py)
-- Sub-second Zipf sweet-spot and heavy-tail sign-flip probe: [verify_probe.py](./device-cycle-graphs-and-draft-vocabulary-pruning/verify_probe.py)
-
-The self-contained core cycle throughput evaluator and exact pruned-vocabulary marginal distribution verifier are shown below:
+Upstream module coordinates are documented in [code_refs.md](./device-cycle-graphs-and-draft-vocabulary-pruning/code_refs.md). The companion module [draft_cycle_vocab.py](./device-cycle-graphs-and-draft-vocabulary-pruning/draft_cycle_vocab.py) and sub-second probe [verify_probe.py](./device-cycle-graphs-and-draft-vocabulary-pruning/verify_probe.py) verify Zipf vocabulary-pruning optimization, lossless residual rejection sampling, order-preserving `0x7FFFFFFF` signed 64-bit argmax packing versus the `0xFFFFFFFF` sign-bit-31 inversion bug, 4-GPU P2P versus 8-GPU cross-bridge LM-head gather latency, and read-only sparse-seed protection:
 
 ```python
-"""Core pruned-vocabulary cycle throughput model and lossless residual rejection check."""
-
 from __future__ import annotations
 
 import numpy as np
 
 
-def evaluate_pruned_cycle_tps(
+def pack_order_preserving_f32_argmax_i64(
+    values_f32: np.ndarray,
+    indices_i32: np.ndarray,
     *,
-    draft_vocab_size: int,
-    draft_steps: int,
-    base_acceptance: float,
-    vocab_coverage: float,
-    hidden_dim: int = 4096,
-    hbm_bw_bytes_per_s: float = 2.0e12,
-    target_verify_ms: float = 5.92,
-    draft_layer_ms: float = 0.22,
-) -> tuple[float, float]:
-    """Return `(expected_tokens, tokens_per_second)` for a fused K-step device-cycle graph."""
-    alpha = max(0.0, min(0.999, base_acceptance * vocab_coverage))
-    expected_tokens = (1.0 - alpha ** (draft_steps + 1)) / (1.0 - alpha)
-    head_ms = (float(draft_vocab_size * hidden_dim * 2) / hbm_bw_bytes_per_s) * 1e3 + 0.025
-    cycle_ms = target_verify_ms + float(draft_steps) * (draft_layer_ms + head_ms)
-    return expected_tokens, (expected_tokens / cycle_ms) * 1e3
+    use_buggy_full_xor: bool = False,
+) -> np.ndarray:
+    """Pack `(float32, index)` into associative signed `int64` keys breaking ties to lowest index."""
+    bits_i32 = values_f32.astype(np.float32).view(np.int32)
+    neg_mask = np.int32(-1) if use_buggy_full_xor else np.int32(0x7FFFFFFF)
+    ordered_hi = np.where(bits_i32 < 0, bits_i32 ^ neg_mask, bits_i32).astype(np.int64)
+    tie_lo = (~indices_i32.astype(np.int64)) & np.int64(0xFFFFFFFF)
+    return (ordered_hi << np.int64(32)) | tie_lo
 
 
 def verify_pruned_draft_lossless(
@@ -113,63 +104,69 @@ def verify_pruned_draft_lossless(
     return accepted + reject_prob * (residual / float(np.sum(residual)))
 ```
 
-Run the companion falsification probe from the repository root to verify both the 32K/152K speedup sweet spot and the heavy-tail rare-identifier sign-flip boundary:
+Run the standalone falsification probe in under 1 second:
 
 ```bash
-python3 knowledge/inference/speculative-decoding/device-cycle-graphs-and-draft-vocabulary-pruning/verify_probe.py
+python3 -B knowledge/inference/speculative-decoding/device-cycle-graphs-and-draft-vocabulary-pruning/verify_probe.py
+```
+
+Expected output confirms the 32K/152K Zipf speedup sweet spot, heavy-tail rare-token sign flip, lossless marginal recovery, signed `int64` argmax monotonicity across negative, zero, and positive boundaries (versus the `0xFFFFFFFF` sign-bit-31 inversion ranking $-0.25 > 2.5$), and read-only sparse-seed MoE batch invariance:
+
+```text
+Device-cycle draft graph, FR-Spec pruning & lockstep LM-head argmax probe passed
 ```
 
 ## Experimental Setup
 
-Zhao et al. (FR-Spec [1]) and Li et al. (EAGLE-3 [2]) benchmarked frequency-ranked draft head slicing and multi-step CUDA-graphed draft loops on Qwen2.5 (152,064 tokens) and Llama-3 (128,256 tokens), integrated in SGLang's speculative EAGLE worker and multi-step draft graph runner [5].
-
-### Baseline Credibility and Conditional Premises
-
-Two physical premises govern FR-Spec vocabulary pruning gains [1]. First, draft head slicing pays off primarily at low-to-medium batch sizes ($B \in [1, 32]$) where the $V \times d$ matrix multiplication has arithmetic intensity $I \approx B < I_{\text{ridge}}$ and sits on the HBM bandwidth roof; at large batch sizes ($B \ge 128$) where the projection shifts onto the Tensor-Core compute roof or where target MoE verification consumes over 88% of cycle time, draft head share shrinks. Second, ranking `vocab_map` solely from English Wikipedia frequencies under-covers CJK, LaTeX math, or domain code identifiers; build `vocab_map` from the union of general pretraining frequencies and a warm token histogram from the target deployment domain [1].
+Frequency-ranked draft vocabulary slicing (FR-Spec [1]) and multi-step feature-level autoregressive drafting (EAGLE-3 [2]) were evaluated on Qwen2.5 (152,064 tokens) and Llama-3 (128,256 tokens) in SGLang [5]. Lockstep 4-GPU P2P-island LM-head all-gather, wave-adaptive `0x7FFFFFFF` signed 64-bit argmax reduction, read-only sparse-attention seed protection ($\ge 2048$ tokens), SIMT scalar-bound draft loop guards, and 90-verify plus 24-extend `MetadataGlueGraph` boot precapture with allocator cache release were verified on a 24-GPU $3 \times 8$ 1P2D serving cluster. Two 8-GPU decode nodes ran TP16/EP16/DP16 across dual 4-GPU P2P islands bridged by a 33.2 GB/s host interconnect on 64 GiB 104-CU 64-lane-wavefront GPUs. The cluster served a W8A8 hybrid MoE model ($V = 152\,064$) with 5-step NextN speculative decoding, top-k 1, and 6 draft tokens on 30-problem 5-shot GSM8K and 1,792 single-turn 3,072-input / 1,024-output requests.
 
 ## Results and Boundaries
 
-Combining $K$-step device-cycle graph unrolling [5] with $V_{\text{draft}} = 32\,768$ frequency pruning [1] eliminates both host launch bubbles and 78.5% of draft head bandwidth:
+Combining device-cycle draft graph unrolling, vocabulary pruning or island-aligned lockstep LM-head `all_gather_into_tensor` plus `int64` argmax, read-only sparse-seed protection, and metadata glue-graph precapture eliminates host stalls, projection bottlenecks, and greedy chain truncation:
 
-| Draft Configuration ($V = 152\,064, K = 4$) | Draft Head HBM Read / Cycle | Host Launch Bubbles | Token Coverage $c(V')$ | Net Decode Speedup |
-| --- | --- | --- | --- | --- |
-| Eager Python loop + full 152K head | 4.98 GiB | $4 \times \tau_{\text{host}}$ | 100.0% | $1.00\times$ (speculative baseline) |
-| Device-cycle graph + full 152K head | 4.98 GiB | 0 (1 supergraph) | 100.0% | $1.12\times$ to $1.18\times$ |
-| Device-cycle graph + top-32K head (FR-Spec) | 1.07 GiB (-78.5%) | 0 (1 supergraph) | 95% to 97% | $1.32\times$ to $1.45\times$ |
-| Over-pruned 4K head on heavy-tail UUID/code | 0.13 GiB (-97.3%) | 0 | Below 30% (collapses $\Omega$) | Below $0.85\times$ (net regression) |
+| Speculative Draft & LM-Head Mechanism | Baseline Configuration | Verified Result & Boundary | Physical Cause |
+| --- | --- | --- | --- |
+| Device-cycle graph + top-32K FR-Spec head ($K=4$, unsharded) [1, 5] | Eager Python loop + full 152K head (4.98 GiB/cycle) | 1.07 GiB/cycle (-78.5%), 1.32x..1.45x decode speedup | Eliminates host bubbles + 78.5% HBM reads at 96% coverage |
+| Lockstep 4-GPU P2P `all_gather` LM-head + `0x7FFFFFFF` `int64` `topk1` | 8-GPU cross-bridge ring / `all_reduce` + 2-stage argmax | 1.82..2.21 ms vs 1.91..2.48 ms across 6 steps/cycle, -0.34 GB graph HBM | Avoids 33.2 GB/s host bridge and halves collective bytes |
+| Read-only >=2,048 sparse seeds (<0 seedless anchor only) | Overwriting 4 seed cols (mean KL 0.0209, GSM8K 28/30 = 93.3%) | GSM8K 29/30 (96.7%), acceptance 4.817 tokens | Prevents rejected-draft MoE expert batch-size perturbation |
+| 90 + 24 `MetadataGlueGraph` boot precapture + `empty_cache()` | Lazy mid-traffic capture (27..52 ms sync stalls); missing `empty_cache()` OOM | 0 mid-run capture stalls (2,512/2,512 graph hits), 0 module-load OOM | Front-loads graph capture and returns unreserved HBM to driver |
+| Scalar-bound `for` loop in 64-lane draft KV location kernel | Data-dependent `while` loop (wavefront reconvergence hang) | Deterministic completion across all bs=1..128 buckets | Uniform scalar loop bound guarantees 64-lane SIMT reconvergence |
+| Over-pruned 4K head on heavy-tail code/UUIDs (counterexample) | Full or top-32K/48K domain-warmed `vocab_map` | Below 30% coverage collapses $\Omega$, under 0.85x net regression | Forced verification rejections outweigh HBM projection savings |
 
-### Crossover Against Target-Model Vocabulary-Parallel Sharding
+### Three-Tier Boundary Summary
 
-When the draft model runs under Tensor Parallelism $TP = 4$ or $8$ where the full 152K `VocabParallelEmbedding` and output head are already sharded to 19K to 38K rows per GPU (finishing in under 0.10 ms plus one tiny collective over top local candidates), slicing further to 8K rows saves under 0.05 ms while risking coverage loss. Vocabulary pruning yields its largest net wins on unsharded single-GPU or data-parallel draft heads (such as 16-way data-parallel plus expert-parallel MoE deployments where every rank holds an unsharded draft head).
+- Tier 1 universal crossovers: deploy FR-Spec vocabulary slicing on unsharded single-GPU or DP draft heads ($B \le 32$), whereas under vocabulary-parallel sharding (`--enable-dp-lm-head` or TP $\ge 4$, $V / G \le 38\text{K}$ rows) retain 100% full-vocabulary coverage via lockstep `all_gather_into_tensor` and 64-bit argmax.
+- Tier 2 hardware recalibration: match `lm_head` DP group size $G$ to intra-island high-bandwidth P2P domains ($G = 4$ on dual-root PCIe, $G = 8$ on full-bisection switches), switch argmax split tiles at $G m_{\max} = \lfloor N_{\text{CU}} / 10 \rfloor$, and warm `vocab_map` histograms on domain CJK or code tokens.
+- Tier 3 graph lifecycle bounds: recapture `EAGLEDraftCudaGraphRunner` and `MetadataGlueGraph` in lockstep during hot-reload transactions ([in-process-binding-radius-hot-reload](../compiler-runtime/in-process-binding-radius-hot-reload.md)). Call `torch.cuda.empty_cache()` right after boot capture when static memory fraction is 0.82 or higher.
 
 ## Pitfalls and Troubleshooting
 
-### Forgetting `vocab_map` Remapping Before Target Verification
+### Corrupting Target MoE Verification via Rejected-Draft Sparse-Seed Overwrites
 
-When the pruned draft head emits a local argmax index $d_{\text{local}} \in [0, V_{\text{draft}} - 1]$, passing that index directly into target token embeddings without translating through `vocab_map` feeds mismatched token IDs to the target verifier whenever the subset is frequency-sorted rather than an identity prefix [1]. Translate `d_full = vocab_map[d_local]` inside the draft epilogue kernel before target embedding lookup, and scatter pruned probabilities into `q_full[vocab_map]` during stochastic rejection sampling [1, 3].
+Mutating 4 historical sparse-attention seed columns on $\ge 2048$-token sequences during drafting passes teacher-forced mean KL checks (0.0209) because teacher forcing never feeds rejected draft tokens into a grouped MoE verification step. In live greedy speculative decoding, altered rejected-draft routing changes Grouped-GEMM per-expert token counts $|\mathcal{T}_e|$ on accepted tokens, truncating reasoning chains and dropping 30-problem GSM8K from 96.7% to 93.3%. Keep historical seeds strictly read-only during draft steps.
 
-### Leaving Draft KV Slot Pointers Unrolled Back After Partial Rejection
+### Branching Collective Dispatch on Rank-Local `m == 0` or Clearing Sign Bit 31 in `int64` Argmax
 
-If the $K = 4$ device-cycle graph writes speculative KV entries at positions $L + 1$ through $L + 4$ and target verification accepts only 2 draft tokens plus 1 bonus token (new verified length $L + 3$), the next cycle must overwrite slot $L + 4$ cleanly rather than advancing from $L + 5$ and leaving a corrupted KV hole at $L + 4$ [5]. Anchor every cycle's initial write offset explicitly to `verified_seq_len`.
+Dispatching LM-head all-gather on local row count `m > 0` instead of a group-uniform padded batch predicate causes idle DP ranks to skip the collective while busy peers block forever. Equally, XORing negative 32-bit float views with `0xFFFFFFFF` instead of `0x7FFFFFFF` when packing logit and inverted-index pairs into signed 64-bit integers clears IEEE-754 sign bit 31 from 1 to 0, mapping negative floats into large positive integers and ranking negative logits such as $-0.25$ above positive logits such as $2.5$.
 
-### Desynchronizing Draft Cycle Graphs During Live Hot-Rebinding
+### Omitting `vocab_map` Translation or Post-Rejection KV Write-Slot Rollback
 
-Updating a draft attention kernel or `vocab_map` buffer without recapturing `EagleDraftCudaGraphRunner` replays stale frozen pointers [5] (see [in-process-binding-radius-hot-reload](../compiler-runtime/in-process-binding-radius-hot-reload.md)). Tear down and recapture draft cycle graphs in lockstep with target verification graphs.
+Feeding local pruned argmax IDs $d_{\text{local}} \in [0, V_{\text{draft}} - 1]$ into target embeddings without `d_full = vocab_map[d_local]` scrambles token IDs [1], while advancing draft KV write slots from $L + K + 1$ instead of `verified_seq_len` after partial rejection leaves uninitialized KV holes [5].
 
-### Reopening Dynamic Frequency Cache Updates on Domain Shifts
+### Exhausting Unreserved Driver HBM After Precapturing Hundreds of CUDA Graphs
 
-If live serving traffic shifts from English chat to Python or SQL code generation mid-day, a static boot-time 32K `vocab_map` can drop token coverage from 96% to 84%. Because the pruned draft head matrix occupies only 256 MiB at $32\,768 \times 4096$ in BF16, a background host thread can recompute the top-32K active token IDs from a sliding request-token histogram and copy gathered weight rows into the pre-allocated device slab in place without changing captured buffer addresses.
+Precapturing 114+ decode and metadata glue graphs expands PyTorch's reserved caching-allocator pool close to 100% of free HBM. Without an immediate `torch.cuda.empty_cache()` call after precapture, the GPU driver's native binary loader (`cuModuleLoad`) fails with out-of-memory on the very first live request's lazy Triton kernel load even when gigabytes of PyTorch cached blocks sit unused.
 
 ## Related Work
 
-Leviathan, Kalman, and Matias [3] proved exact distribution-preserving speculative rejection sampling; Li et al. [2] introduced multi-step feature-level autoregressive drafting in EAGLE-3; DeepSeek-V3 [4] introduced native Multi-Token Prediction (MTP) heads; and Zhao et al. [1] formalized frequency-ranked draft head slicing in FR-Spec.
+Leviathan, Kalman, and Matias [3] proved exact distribution-preserving speculative rejection sampling; Li et al. [2] introduced multi-step feature-level autoregressive drafting in EAGLE-3; DeepSeek-V3 [4] introduced Multi-Token Prediction (MTP / NextN) heads; and Zhao et al. [1] formalized frequency-ranked draft head slicing in FR-Spec.
 
-Within `knowledge/inference/`, size dynamic tree and step budgets alongside [expected-speedup-adaptive-draft-trees-and-fused-rejection](../speculative-decoding/expected-speedup-adaptive-draft-trees-and-fused-rejection.md), match captured batch buckets with [workload-aligned-cuda-graph-bucketing-and-pool-lifetimes](../compiler-runtime/workload-aligned-cuda-graph-bucketing-and-pool-lifetimes.md), and verify output distribution parity via [critical-path-roofline-and-teacher-forced-kl-verification](../measurement-simulation/critical-path-roofline-and-teacher-forced-kl-verification.md).
+Within `knowledge/inference/`, size dynamic draft trees and acceptance budgets with [expected-speedup-adaptive-draft-trees-and-fused-rejection](../speculative-decoding/expected-speedup-adaptive-draft-trees-and-fused-rejection.md), pair multi-token verification with hybrid recurrent commits in [chunked-linear-attention-and-hybrid-prefix-checkpoints](../attention-state/chunked-linear-attention-and-hybrid-prefix-checkpoints.md), align graph pool lifetimes via [workload-aligned-cuda-graph-bucketing-and-pool-lifetimes](../compiler-runtime/workload-aligned-cuda-graph-bucketing-and-pool-lifetimes.md), and certify numerical fidelity with [critical-path-roofline-and-teacher-forced-kl-verification](../measurement-simulation/critical-path-roofline-and-teacher-forced-kl-verification.md).
 
 ## References
 
-- [1] Weilin Zhao et al., "FR-Spec: Accelerating Large-Vocabulary Language Models via Frequency-Ranked Speculative Sampling," Section 3 (`Frequency-Ranked Speculative Sampling`), [arXiv:2502.14856](https://arxiv.org/abs/2502.14856) (2025).
-- [2] Yuhui Li, Fangyun Wei, Chao Zhang, and Hongyang Zhang, "EAGLE-3: Scaling up Inference Acceleration of Large Language Models via Training-Time Test," Section 3, [arXiv:2503.01840](https://arxiv.org/abs/2503.01840) (2025).
-- [3] Yaniv Leviathan, Matan Kalman, and Yossi Matias, "Fast Inference from Transformers via Speculative Decoding," Proceedings of ICML, PMLR 202, pp. 19274-19286 (2023), Theorem 1 and Equation 1, [arXiv:2211.17192](https://arxiv.org/abs/2211.17192).
-- [4] DeepSeek-AI, "DeepSeek-V3 Technical Report," Section 2.2 (`Multi-Token Prediction`), [arXiv:2412.19437](https://arxiv.org/abs/2412.19437) (2024).
-- [5] SGLang speculative EAGLE worker and multi-step draft CUDA-graph runner, [sgl-project/sglang@75fada63 (eagle_worker_v2.py)](https://github.com/sgl-project/sglang/blob/75fada63/python/sglang/srt/speculative/eagle_worker_v2.py) and [sgl-project/sglang@75fada63 (eagle_draft_cuda_graph_runner.py)](https://github.com/sgl-project/sglang/blob/75fada63/python/sglang/srt/speculative/eagle_draft_cuda_graph_runner.py).
+- [1] Weilin Zhao et al., "FR-Spec: Accelerating Large-Vocabulary Language Models via Frequency-Ranked Speculative Sampling" (2025), Section 3 frequency-ranked draft head subsetting. [arXiv:2502.14856](https://arxiv.org/abs/2502.14856)
+- [2] Yuhui Li, Fangyun Wei, Chao Zhang, and Hongyang Zhang, "EAGLE-3: Scaling up Inference Acceleration of Large Language Models via Training-Time Test" (2025), Section 3 multi-step feature drafting. [arXiv:2503.01840](https://arxiv.org/abs/2503.01840)
+- [3] Yaniv Leviathan, Matan Kalman, and Yossi Matias, "Fast Inference from Transformers via Speculative Decoding," Proceedings of ICML, PMLR 202, pp. 19274-19286 (2023), Theorem 1 lossless residual rejection sampling. [arXiv:2211.17192](https://arxiv.org/abs/2211.17192)
+- [4] DeepSeek-AI, "DeepSeek-V3 Technical Report" (2024), Section 2.2 Multi-Token Prediction (`MTP`). [arXiv:2412.19437](https://arxiv.org/abs/2412.19437)
+- [5] SGLang Speculative EAGLE/NextN Worker, Multi-Step Draft CUDA-Graph Runner, and Vocabulary-Parallel Logits Processor (`eagle_worker_v2.py` and `logits_processor.py`). [sgl-project/sglang@75fada63 (eagle_worker_v2.py)](https://github.com/sgl-project/sglang/blob/75fada63/python/sglang/srt/speculative/eagle_worker_v2.py); [sgl-project/sglang@75fada63 (logits_processor.py)](https://github.com/sgl-project/sglang/blob/75fada63/python/sglang/srt/layers/logits_processor.py)

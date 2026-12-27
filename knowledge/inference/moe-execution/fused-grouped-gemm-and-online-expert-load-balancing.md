@@ -3,150 +3,205 @@ SPDX-License-Identifier: Apache-2.0
 SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 -->
 
-# Tile-Aligned Grouped GEMMs and Online Expert Load Balancing Eliminate MoE Straggler Stalls
+# Tile-Aligned Grouped GEMMs, Roofline-Gated Expert Load Balancing, and BF16-Parity Fused Quantization Optimize MoE Serving
 
-Routing sparse Mixture-of-Experts (MoE) tokens onto static 1-to-1 expert-to-GPU placements suffers from both Tensor-Core M-tile padding waste on cold experts and 2x to 4x straggler stalls on hot domain experts waiting at the AllToAll combine barrier. Fusing permutation with masked and contiguous Grouped GEMM schedules and replicating hot experts across ranks via sliding-window Expert Parallelism Load Balancing (`EPLB`) cuts tail expert load toward the cluster mean without altering router weights.
+Routing sparse Mixture-of-Experts (MoE) tokens onto static placements suffers from Tensor-Core tile-padding waste at low token density and hot-expert straggler stalls at high concurrency, while replicating experts indiscriminately in the weight-bandwidth-bound regime or skipping intermediate BF16 rounding in fused dynamic quantization degrades decode throughput and long-chain greedy accuracy. Combining density-switched Grouped GEMMs, Roofline-gated Expert Parallelism Load Balancing (`EPLB`), loop-hoisted router gating, and BF16-parity fused SwiGLU dynamic quantization maximizes MoE efficiency without numerical drift.
 
 ## Motivation
 
-Modern frontier models (DeepSeek-V3 [1], Qwen3-235B-A22B, GLM-5, MiMo) route each token to top-$k$ ($k = 8$) out of $E = 128$ to 256 fine-grained routed experts distributed across $R$ Expert-Parallel (EP) GPUs ($E / R$ local experts per rank). Two coupled inefficiencies prevent naive EP execution from scaling linearly:
+Modern frontier models such as DeepSeek-V3 [1], Qwen3-235B-A22B, GLM-5, and MiMo route each token to top-$k$ ($k = 8$) out of $E = 128$ to 288 fine-grained routed experts distributed across $R$ Expert-Parallel (EP) GPUs ($E_{\text{local}} = E / R$ experts per rank). Four coupled physical bottlenecks govern MoE efficiency and accuracy:
 
-1. Small-M tile padding inflation inside Grouped GEMM: when $B \cdot s_q = 64$ tokens on a rank fan out across 32 local experts with $k = 8$, average tokens per local expert is $\bar{m} = 16$, with half of active experts receiving 1 to 7 tokens. Hardware Tensor-Core `WGMMA` and `MFMA` tiles require row alignment $B_M \in \{64, 128\}$ (or 16 to 32 on masked decode kernels [3, 5]); padding every 2-token expert up to a 128-row GEMM tile wastes over 80% of Tensor-Core cycles on zero-padded rows.
-2. Cross-rank hot-expert skew (AllToAll barrier stragglers): even well-trained routers exhibit sharp domain skew at inference time (for example Python coding or CJK prompts sending $3.5\times$ average traffic to syntax experts stacked on GPU rank 2). Because EP `combine` waits for the slowest rank ($\max_r L_r$), rank 2 runs at $3.2\times$ load while the remaining GPUs sit idle at the AllToAll barrier [1, 2].
+- Small-M tile padding inflation: when $M = 48$ tokens on a rank fan out across 18 to 32 local experts, many active experts receive 1 to 7 tokens, so padding every active expert to $B_M = 128$ rows wastes over 80% of matrix cycles [3, 5].
+- High-batch skew vs low-batch weight tax: hot experts stall AllToAll barriers at $\bar{m} \ge 32$ [1, 2], whereas at $\bar{m} \in [1, 12] \ll M_{\text{ridge}}$ masked GEMMs skip empty experts and replication forces extra weight HBM reads.
+- Greedy chain drift from approximate quant: skipping intermediate `bfloat16` truncation or zero-row scale floors passes mean teacher-forced KL checks below 0.024 yet causes 1-LSB flips that truncate long greedy chains [6].
+- Redundant router wavefront reductions: accumulating unbiased activation sums inside all $K = 8$ sequential top-$k$ iterations executes $3K + 1 = 25$ full-width wavefront reductions per token instead of $2K + 1 = 17$.
 
 ## Applicability
 
-Combine tile-adaptive MoE kernel dispatch [3, 5] (switching from masked small-$M$ decode kernels at low token density to contiguous M-aligned DeepGEMM grouped tiles on prefill) with zero-retraining online `EPLB` replica rebalancing [1, 2] across all multi-GPU EP deployments ($R \ge 4$):
+Pair density-switched Grouped GEMMs [3, 5], Roofline-gated `EPLB` replication [1, 2], loop-hoisted router gating, and BF16-parity fused dynamic quantization across multi-GPU EP deployments ($R \ge 4$):
 
 ```text
-Token-to-expert counts c[0..E-1]
-  --> 1. Kernel dispatch: mean m_e < 16 -> small-M masked/persistent MoE kernel
-                          mean m_e >= 32 -> contiguous M-aligned Grouped GEMM (DeepGEMM)
-  --> 2. Online EPLB: allocate N_slots = E + N_redundant physical slots proportionally to EMA counts
-                      pack replicas across R ranks via LPT greedy balance -> split traffic 1 / r_e
+Token-to-expert counts c[0..E-1] & per-expert density m_bar
+  --> 1. Kernel dispatch: m_bar < 16 -> device-masked small-M MoE kernel (skips m_e == 0)
+                          m_bar >= 32 -> contiguous M-aligned Grouped GEMM (DeepGEMM)
+  --> 2. Roofline-gated EPLB: enable redundant slots N_red > 0 only when straggler compute
+                              savings exceed added unique-weight HBM reads (m_bar >= m_breakeven)
+  --> 3. Router & activation: hoist score gather outside K-loop (2K+1 reductions); apply explicit
+                              bf16 rounding + 1e-10 zero-row clamp in fused SwiGLU INT8 quant
 ```
 
-Reserve $N_{\text{red}} \in [R, 2R]$ redundant expert slots (1 to 2 extra expert weight slabs per GPU, adding 6% to 12% expert weight HBM) whenever live expert max-to-mean load ratio $\max_r L_r / \bar{L}$ exceeds 1.25.
+### Three-Tier Cross-Platform Applicability Scope
+
+- Tier 1 universal core: ragged tile-padding math, whole-token round-robin across `EPLB` replicas [1, 2], low-batch weight-bandwidth amplification below $M_{\text{ridge}}$, $2K + 1$ loop-hoisted router reductions, and $\Pi_{\text{bf16}}$ intermediate rounding in fused quantization hold across CUDA, ROCm, and MACA as well as SGLang, vLLM, and TensorRT-LLM.
+- Tier 2 recalibrated parameters: probe the Grouped-GEMM Roofline ridge row count $M_{\text{ridge}} = \frac{1}{2} I_{\text{ridge}} \, b_{\text{weight}}$ with hardware ridge intensity $I_{\text{ridge}} = \pi_{\text{peak}} / \beta_{\text{HBM}}$ and weight byte width $b_{\text{weight}}$ (around 120 to 160 rows on W8A8/FP8 GPUs), compute-unit count $N_{\text{CU}}$ for the $M \ge 2 N_{\text{CU}}$ dual-row router crossover, and warp or wavefront width $W_{\text{lane}} \in \{32, 64\}$.
+- Tier 3 library specifics: keep FP32 router comparisons instead of 64-bit integer `tl.max` keys on 64-lane SIMT compilers, stay within 256-to-288 single-warp RDMA dispatch template limits, and verify `max_int8_diff == 0` on padded zero rows [6].
 
 ## Principles and Analysis
 
-### Ragged Grouped GEMM Tile-Padding Waste Equation
+### Ragged Grouped GEMM Tile Padding and Roofline Gate for `EPLB` Replication
 
-Suppose $E_{\text{local}}$ experts on one rank receive token counts $m_1, m_2, \dots, m_{E_{\text{local}}} \ge 0$ with total routed token-expert pairs $M_{\text{tot}} = \sum_{e=1}^{E_{\text{local}}} m_e$. A block-aligned Grouped GEMM kernel [3, 4] pads each non-empty expert ($m_e > 0$) up to hardware tile multiple $B_M$:
-
-$$
-M_{\text{padded}}(B_M) = \sum_{e : m_e > 0} B_M \left\lceil \frac{m_e}{B_M} \right\rceil \ge M_{\text{tot}} + B_M \cdot |\{e : 0 < m_e < B_M\}| - \sum_{0 < m_e < B_M} m_e
-$$
-
-Two distinct hardware bottlenecks are governed by mean expert density $\bar{m} = M_{\text{tot}} / E_{\text{local}}$:
-
-- Decode and low-density regime ($\bar{m} < 16$): most touched experts receive $1 \le m_e \le 12$ tokens, so $B_M = 128$ inflates effective rows by $8\times$ to $20\times$, and HBM weight reads of unique touched experts $|\{e : m_e > 0\}| \cdot S_{\text{expert}}$ dominate runtime. Use a masked small-$M$ persistent MoE kernel ($B_M = 16$ [3, 5]) that skips untouched experts (`m_e == 0`) via device-side `masked_m` predicates without CPU synchronization.
-- Prefill and high-density regime ($\bar{m} \ge 64$): $M_{\text{padded}}(64) / M_{\text{tot}} < 1.35$, placing execution on the Tensor-Core compute roof where contiguous $B_M = 64$ or 128 grouped GEMM reaches 85% to 92% peak FP8 or INT8 throughput [3].
-
-### DeepSeek `EPLB` Redundant Expert Replication and LPT Rank Packing
-
-Because MoE experts are stateless pure functions $y = f_e(x)$ whose outputs sum linearly as $\sum_{e \in \text{TopK}(x)} w_e f_e(x)$, placing $r_e \ge 1$ identical weight copies of hot expert $e$ on distinct GPUs and routing whole tokens round-robin across its $r_e$ physical replicas (`load_per_replica(e) = c_e / r_e`) preserves exact mathematical output with zero fine-tuning [1, 2].
-
-Given exponentially smoothed expert activation counts $c_0, \dots, c_{E-1}$ over a sliding window and $S_{\text{phys}} = E + N_{\text{red}}$ total physical slots across $R$ ranks ($S_{\text{phys}} / R$ slots per rank) [2]:
-
-1. Greedy max-quotient replica allocation: initialize $r_e = 1$ for all $e \in \{0, \dots, E-1\}$; for each of the $N_{\text{red}}$ extra slots, pick $e^\star = \arg\max_e (c_e / r_e)$ and increment $r_{e^\star} \leftarrow r_{e^\star} + 1$, minimizing $\max_e (c_e / r_e)$ globally.
-2. Capacity-constrained Longest-Processing-Time (LPT) rank packing: sort all $S_{\text{phys}}$ physical expert replicas descending by expected replica load $\tilde{c}_i = c_{e(i)} / r_{e(i)}$, and assign each replica to the GPU rank $r \in \{0, \dots, R-1\}$ that still has fewer than $S_{\text{phys}} / R$ slots and minimal cumulative load $L_r$:
+Suppose $E_{\text{local}}$ experts on rank $r$ receive token counts $m_1, \dots, m_{E_{\text{local}}} \ge 0$ with $M_{\text{tot}} = \sum_{e=1}^{E_{\text{local}}} m_e$. Padding each active expert ($m_e > 0$) to hardware tile multiple $B_M$ executes [3, 4]:
 
 $$
-\text{Speedup}_{\text{EP}} = \frac{\max_{0 \le r < R} L_r^{\text{static}}}{\max_{0 \le r < R} L_r^{\text{EPLB}}}
+M_{\text{padded}}(B_M) = \sum_{e : m_e > 0} B_M \left\lceil \frac{m_e}{B_M} \right\rceil
 $$
 
-On multi-node deployments, hierarchical two-stage `EPLB` [2] packs expert groups across nodes first so hot experts keep local replicas inside every node (cutting inter-node RDMA AllToAll volume), then balances individual GPUs inside each node over intra-node links.
+Given sliding-window activation counts $c_0, \dots, c_{E-1}$ and $S_{\text{phys}} = E + N_{\text{red}}$ physical slots across $R$ ranks, DeepSeek `EPLB` [1, 2] allocates replica counts $r_e \ge 1$ by greedy max-quotient selection $e^\star = \arg\max_e (c_e / r_e)$ and packs replicas via capacity-constrained Longest-Processing-Time (LPT) assignment.
+
+Whether $N_{\text{red}} > 0$ accelerates or slows execution depends on per-expert density $\bar{m}$ relative to the hardware ridge point $M_{\text{ridge}} = \frac{1}{2} I_{\text{ridge}} \, b_{\text{weight}}$. Let $S_{\text{expert}} \approx 3 \, d \, d_{\text{ff}} \, b_{\text{weight}}$ denote one SwiGLU expert's total weight byte footprint across its gate, up, and down projections, $\beta_{\text{HBM}}$ denote effective HBM bandwidth, and $U_r(N_{\text{red}}) = |\{s \in \text{slots}(r) : m_s > 0\}|$ denote unique non-empty physical expert slots on rank $r$ in a single step:
+
+$$
+T_{\text{MoE}}^{\text{step}}(N_{\text{red}}) \approx \max_{0 \le r < R} \left( \frac{U_r(N_{\text{red}}) \, S_{\text{expert}}}{\beta_{\text{HBM}}} + \frac{6 \, d \, d_{\text{ff}} \sum_{s \in \text{slots}(r)} M_{\text{padded}}(m_s, B_M)}{\pi_{\text{peak}}} \right)
+$$
+
+Here $d$ and $d_{\text{ff}}$ are hidden and intermediate dimensions, $6 \, d \, d_{\text{ff}}$ counts the FLOPs per padded token row across the three SwiGLU projections, and $\pi_{\text{peak}}$ is Tensor-Core throughput. In high-density prefill or large-batch decode ($\bar{m} \ge 32$), almost all $E / R$ local experts are already non-empty ($U_r(0) \approx E / R$) and the compute term dominates, so `EPLB` collapses straggler skew $\max_r L_r / \bar{L}$ from above 3.0x to below 1.15x [2].
+
+In low-batch speculative decode ($B_{\text{rank}} \le 8, s_q = 6 \implies M = 48, \bar{m} \approx 2.5 \ll M_{\text{ridge}}$), splitting a hot expert with 6 tokens across 3 replicas leaves 2 tokens on the primary rank (saving zero weight reads there) while flipping 2 remote replica slots from 0 to 2 tokens. Across 42 layers, $\max_r U_r$ rises from 17..18 to 20..22 unique weight slabs per GPU, adding 1.4 to 1.6 ms of exposed HBM weight reads per cycle. Gate physical replication ($N_{\text{red}} > 0$) on live density exceeding the Roofline breakeven, and use zero-HBM pure LPT permutation (`redundant_experts_per_rank = 0`) below breakeven.
+
+### Bit-Exact BF16-Parity Fused SwiGLU Quantization and $2K+1$ Loop-Hoisted Router Gating
+
+In the reference two-kernel W8A8 MoE activation pipeline, clamped SwiGLU applies upper clamp $L = 10.0$ on gate $g \in \mathbb{R}^{d_{\text{ff}}}$ and symmetric $[-L, L]$ clamp on up-projection $u \in \mathbb{R}^{d_{\text{ff}}}$, materializing an intermediate `bfloat16` tensor before dynamic per-token INT8 quantization. Skipping that intermediate `bfloat16` rounding inside a single-pass FP32 fused kernel perturbs values by up to $2^{-8}$ relative error; whenever $a_j \cdot 127 / \max_r |a_r|$ sits within $2^{-8}$ of a half-integer $m + 0.5$, rounding flips the INT8 output by $\pm 1$ LSB, while an all-zero padded CUDA Graph row ($\max_r |a_r| = 0$) produces $0 / 0 = \mathrm{NaN}$ if unguarded [6].
+
+Applying explicit in-register `bfloat16` rounding projection $\Pi_{\text{bf16}}$ and a $10^{-10}$ row-maximum floor inside the fused kernel achieves `max_int8_diff == 0` across every regular, outlier-clamped, and zero-padded row while eliminating the intermediate HBM round-trip:
+
+$$
+a_j = \Pi_{\text{bf16}}\!\left(\frac{\min(g_j, L)}{1 + \exp(-\min(g_j, L))} \cdot \mathrm{clip}(u_j, -L, L)\right), \qquad s = \frac{\max\!\left(\max_{1 \le r \le d_{\text{ff}}} |a_r|,\; 10^{-10}\right)}{127}
+$$
+
+$$
+q_j = \mathrm{round}_{\text{even}}\!\left(\frac{a_j}{s}\right) \in [-127, 127]
+$$
+
+Similarly, in biased sigmoid or softmax top-$k$ router gating ($E \le 512$), keep score comparisons in IEEE FP32 and hoist unbiased score extraction outside the $K$-iteration argmax loop. Select the $K$ winning expert indices using $2K$ reductions for max value and argmax mask, gather the $K$ raw winning scores once from registers, and run 1 final normalization sum. This layout executes $2K + 1$ wavefront reductions per row instead of $3K + 1$ and switches to a 2-row shared-bias CTA once $M \ge 2 N_{\text{CU}}$.
 
 ## Method and Implementation
 
-The companion directory packages the Grouped-GEMM tile efficiency analyzer, DeepSeek `EPLB` max-quotient replicator and LPT rank packer, and exact replicated MoE verifier in [moe_eplb.py](./fused-grouped-gemm-and-online-expert-load-balancing/moe_eplb.py) alongside its sub-second falsification probe in [verify_probe.py](./fused-grouped-gemm-and-online-expert-load-balancing/verify_probe.py). The core max-quotient replication and LPT rank packing algorithm runs on the host every few thousand steps at zero per-step synchronization cost [2]:
+Upstream module coordinates are documented in [code_refs.md](./fused-grouped-gemm-and-online-expert-load-balancing/code_refs.md). The companion directory provides the Grouped-GEMM tile-efficiency model, Roofline-gated `EPLB` balancer, and bit-exact BF16-parity fused SwiGLU INT8 quantizer in [moe_eplb.py](./fused-grouped-gemm-and-online-expert-load-balancing/moe_eplb.py) alongside its sub-second falsification probe in [verify_probe.py](./fused-grouped-gemm-and-online-expert-load-balancing/verify_probe.py):
 
 ```python
 from __future__ import annotations
 
+from dataclasses import dataclass
+
 import numpy as np
 
 
-def pack_eplb_replicas(
-    expert_counts: np.ndarray,
-    *,
-    num_ranks: int,
-    redundant_per_rank: int = 2,
-) -> tuple[tuple[int, ...], tuple[tuple[int, ...], ...]]:
-    """Allocate `num_ranks * redundant_per_rank` hot replicas and LPT-pack slots across ranks."""
-    num_experts = len(expert_counts)
-    replicas = [1] * num_experts
-    for _ in range(num_ranks * redundant_per_rank):
-        hot_e = max(range(num_experts), key=lambda e: float(expert_counts[e]) / replicas[e])
-        replicas[hot_e] += 1
+@dataclass(frozen=True, slots=True)
+class EplbPlacementPlan:
+    """Physical expert-replica placement across `num_ranks` GPUs and load-imbalance metrics."""
+    replica_counts: tuple[int, ...]
+    rank_to_logical_experts: tuple[tuple[int, ...], ...]
+    static_max_over_mean: float = 1.0
+    balanced_max_over_mean: float = 1.0
+    straggler_speedup: float = 1.0
 
-    slots_per_rank = (num_experts // num_ranks) + redundant_per_rank
-    items = sorted(
-        ((float(expert_counts[e]) / replicas[e], e) for e in range(num_experts) for _ in range(replicas[e])),
-        reverse=True,
+
+def quantize_swiglu_bf16_parity_int8(
+    gate_fp32: np.ndarray, up_fp32: np.ndarray, *, clamp_limit: float = 10.0, simulate_skip_bf16_round: bool = False
+) -> tuple[np.ndarray, np.ndarray]:
+    """Fused clamped SwiGLU + dynamic per-token INT8 quant with 0-ULP two-step BF16 parity."""
+    g_c = np.minimum(gate_fp32.astype(np.float32), np.float32(clamp_limit))
+    u_c = np.clip(up_fp32.astype(np.float32), np.float32(-clamp_limit), np.float32(clamp_limit))
+    act = (g_c / (np.float32(1.0) + np.exp(-g_c))) * u_c
+    if not simulate_skip_bf16_round:
+        u32 = act.view(np.uint32)
+        bias = np.uint32(0x7FFF) + ((u32 >> np.uint32(16)) & np.uint32(1))
+        act = (((u32 + bias) >> np.uint32(16)) << np.uint32(16)).view(np.float32)
+    row_amax = np.maximum(np.max(np.abs(act), axis=-1, keepdims=True), np.float32(1e-10))
+    q_int8 = np.clip(np.rint(act * (np.float32(127.0) / row_amax)), -127, 127).astype(np.int8)
+    return q_int8, (row_amax / np.float32(127.0)).squeeze(-1)
+
+
+def evaluate_eplb_roofline_step_us(
+    step_selected_experts: np.ndarray,
+    plan: EplbPlacementPlan,
+    *,
+    expert_weight_mib: float = 25.0,
+    hbm_bw_gbps: float = 1450.0,
+    ridge_tokens_per_expert: float = 140.0,
+) -> tuple[float, float]:
+    """Return `(static_step_us, replicated_step_us)` via whole-token round-robin across replicas."""
+    num_ranks, num_experts = len(plan.rank_to_logical_experts), len(plan.replica_counts)
+    per_rank_static = num_experts // num_ranks
+    weight_load_us = (expert_weight_mib * 1048576.0) / (hbm_bw_gbps * 1e3)
+    compute_us_per_tok = weight_load_us / ridge_tokens_per_expert
+    flat_choices = step_selected_experts.reshape(-1)
+    logical_counts = np.bincount(flat_choices, minlength=num_experts)
+    static_us = max(
+        int(np.sum(logical_counts[r * per_rank_static : (r + 1) * per_rank_static] > 0)) * weight_load_us
+        + int(np.sum(logical_counts[r * per_rank_static : (r + 1) * per_rank_static])) * compute_us_per_tok
+        for r in range(num_ranks)
     )
-    rank_loads = [0.0] * num_ranks
-    rank_slots: list[list[int]] = [[] for _ in range(num_ranks)]
-    for share, log_e in items:
-        eligible = [r for r in range(num_ranks) if len(rank_slots[r]) < slots_per_rank]
-        dst = min(eligible, key=lambda r: rank_loads[r])
-        rank_slots[dst].append(log_e)
-        rank_loads[dst] += share
-    return tuple(replicas), tuple(tuple(s) for s in rank_slots)
+    locations: dict[int, list[tuple[int, int]]] = {}
+    for r_idx, slots in enumerate(plan.rank_to_logical_experts):
+        for s_idx, log_e in enumerate(slots):
+            locations.setdefault(log_e, []).append((r_idx, s_idx))
+    rep_slot_counts = [[0] * len(plan.rank_to_logical_experts[r]) for r in range(num_ranks)]
+    rr_cursor = [0] * num_experts
+    for log_e in flat_choices:
+        e_int = int(log_e)
+        dst_r, dst_s = locations[e_int][rr_cursor[e_int] % len(locations[e_int])]
+        rr_cursor[e_int] += 1
+        rep_slot_counts[dst_r][dst_s] += 1
+    rep_us = max(
+        sum(1 for c in row if c > 0) * weight_load_us + sum(row) * compute_us_per_tok for row in rep_slot_counts
+    )
+    return static_us, rep_us
 ```
 
-Run the standalone falsification probe to confirm $>95\%$ padding waste of $B_M = 128$ on sparse decode, $>2.8\times$ straggler speedup collapsing max-to-mean skew from $3.2\times$ below $1.15\times$, and $<10^{-13}$ MoE output parity:
+Execute the standalone probe to verify sparse $B_M = 128$ padding waste, high-density `EPLB` straggler speedup, low-density weight-bandwidth negative transfer when $\bar{m} \ll M_{\text{ridge}}$, 0-ULP BF16-parity SwiGLU INT8 quantization versus 1-LSB approximate flips and zero-row NaN guards, and $2K+1$ loop-hoisted router parity:
 
 ```bash
-python3 knowledge/inference/moe-execution/fused-grouped-gemm-and-online-expert-load-balancing/verify_probe.py
+python3 -B knowledge/inference/moe-execution/fused-grouped-gemm-and-online-expert-load-balancing/verify_probe.py
+```
+
+Expected output confirms sub-second verification across all positive and negative regimes:
+
+```text
+MoE Grouped-GEMM, Roofline-EPLB & BF16-parity quant probe passed
 ```
 
 ## Experimental Setup
 
-DeepGEMM [3] and `EPLB` [1, 2] power DeepSeek-V3 production inference (256 routed experts plus 1 shared expert across EP clusters), integrated alongside fused Triton MoE kernels in SGLang [5]. MegaBlocks [4] established block-sparse dropless MoE Grouped GEMM without capacity-factor token dropping.
-
-### Baseline Credibility and Conditional Premises
-
-Two physical costs bound `EPLB` reconfiguration frequency. First, migrating or replicating an expert across ranks requires copying `(W_gate_up, W_down)` weights (45 to 90 MiB per expert in FP8 on DeepSeek-V3 [1]) over P2P interconnect or from host DRAM. Triggering weight migration every few seconds thrashes HBM bandwidth; accumulate device-side `expert_counts` asynchronously and execute background weight staging plus atomic routing-table swaps every 3 to 10 minutes. Second, at single-request concurrency ($B = 1$, top-8), only 8 experts fire globally across 16 GPUs, so at least 8 GPUs receive zero experts regardless of placement. `EPLB` pays off in batched serving where total dispatched token-expert pairs satisfy $B \cdot s_q \cdot k \ge 4 R$.
+DeepGEMM [3] and `EPLB` [1, 2] were validated on DeepSeek-V3 production clusters (256 routed experts plus 1 shared expert), alongside fused Triton MoE kernels in SGLang [5]. Low-batch speculative decode `EPLB` negative-transfer boundaries, loop-hoisted $2K+1$ router gating, and BF16-parity fused SwiGLU dynamic INT8 quantization [6] were evaluated on a 24-GPU $3 \times 8$ 1P2D cluster. Two 8-GPU decode nodes ran TP16/EP16/DP16 on 64 GiB 104-CU 64-lane-wavefront GPUs at 1.39 to 1.52 TB/s active weight bandwidth. The cluster served a 42-MoE-layer W8A8 model with 288 routed experts top-8, 1 shared expert, clamp limit 10.0, and 5-step speculative decoding (`max_tokens = 2048` reasoning limit) on 30-problem 5-shot GSM8K and 1,792 single-turn 3,072-input / 1,024-output requests.
 
 ## Results and Boundaries
 
-Pairing density-switched Grouped GEMM kernels with sliding-window `EPLB` replication removes both local padding waste and cluster straggler bubbles:
+Matching kernel tile schedules, `EPLB` replication gates, and exact intermediate quantization rounding to each physical regime eliminates padding waste, straggler stalls, and greedy chain truncation:
 
-| MoE Workload Regime ($E = 256, k = 8, R = 16$) | Contiguous $B_M=128$ + Static 1:1 EP | Masked/Contiguous Switch + `EPLB` (+2 slots/GPU) | Bottleneck Eliminated |
+| MoE Regime & Mechanism ($E = 256\text{..}288, k = 8, R = 16$) | Naive or Unchecked Baseline | Calibrated Implementation | Verified Net Effect & Boundary |
 | --- | --- | --- | --- |
-| Sparse decode ($B = 8, \bar{m} = 2.5$) | $<6\%$ GEMM row util | $2.1\times\text{ to }3.0\times$ faster MoE kernel [3, 5] | Eliminates 128-row zero-padding & untouched loads |
-| Domain-skewed batch decode ($B = 64$, code traffic) | Max/Mean = $3.1\times$ (68% GPU idle) | Max/Mean = $1.12\times$ ($+2.4\times$ MoE throughput) [2] | Eliminates single-rank hot-expert straggler |
-| Prefill (4,096 tokens/rank, $\bar{m} = 128$) | Max/Mean = $2.4\times$ | $>88\%$ FP8 TOPS + balanced ranks [3] | Saturates Tensor Cores evenly across all 16 GPUs |
+| Sparse decode tile selection ($B_{\text{rank}} = 8, \bar{m} = 2.5$) | Contiguous $B_M = 128$ (under 6% row util) | Device-masked $B_M = 16$ MoE kernel [3, 5] | 2.1x to 3.0x faster MoE compute; skips `m_e == 0` weights |
+| High-batch skewed `EPLB` ($B \ge 64$ compute-bound) | Static 1:1 EP ($\text{Max/Mean} = 3.1\times$) | `EPLB` +2 slots/GPU ($\text{Max/Mean} = 1.12\times$) [2] | +2.4x MoE throughput under domain skew |
+| Low-batch decode `EPLB` ($\bar{m} \in [1, 12] \ll M_{\text{ridge}} \approx 140$) | Replicating 288 to 352 physical slots (+4/GPU) | Keep 1:1 288 logical slots (0 redundant copies) | Replication raises touched slabs from 17..18 to 20..22/GPU and regresses c=32 by -2.97% |
+| Fused SwiGLU + INT8 dynamic quant across 45 FFN layers | Skip BF16 round (mean KL 0.024, `k3_kl_max` 46.7, GSM8K 28/30) | In-register $\Pi_{\text{bf16}}$ + 1e-10 zero-row floor | `max_int8_diff == 0` on all shapes, GSM8K 29/30 (96.67%) restored |
+| Loop-hoisted $2K+1$ FP32 router + dual-row bias ($M \ge 2 N_{\text{CU}}$) | In-loop $3K+1$ reductions (148 shuffles/row) | Out-of-loop 8-way score gather (0.0 weight diff) | Shuffles drop -32.4% (100/row) below 208 rows and -71.6% (42/row) at $M \ge 208$ |
 
-### Crossover When Redundant Expert Weight HBM Crowds Out KV Cache
+### Three-Tier Boundary Summary
 
-Adding $r_{\text{red}}$ redundant expert slots per rank consumes $\Delta S_{\text{HBM}} = r_{\text{red}} \cdot S_{\text{expert}} \cdot N_{\text{MoE\_layers}}$ (for example 2 slots at 68 MiB across 58 layers equals 7.7 GiB per GPU). On tight-HBM nodes running 64K-context batches where surrendering 7.7 GiB of KV cache drops maximum concurrency by 25%, cap $r_{\text{red}} = 1$ or run pure LPT permutation repacking (`redundant_per_rank = 0`, costing zero extra HBM bytes) first to separate co-habiting hot experts across distinct GPUs.
+- Tier 1 universal crossovers: enable physical expert replication ($N_{\text{red}} > 0$) only when per-expert density $\bar{m}$ approaches $M_{\text{ridge}}$ or single-rank compute skew exceeds extra sibling weight-load latency, and retain explicit `bfloat16` intermediate rounding in fused dynamic quantization.
+- Tier 2 hardware recalibration: measure $M_{\text{ridge}}$ locally (around 140 rows on W8A8/FP8 104-to-132-CU GPUs), bound redundant weight memory $\Delta S_{\text{HBM}} = r_{\text{red}} S_{\text{expert}} N_{\text{MoE}}$ against KV pool headroom, and switch router CTAs to dual-row bias sharing at $M = 2 N_{\text{CU}}$.
+- Tier 3 library bounds: keep physical expert counts within 256-to-288 single-warp RDMA dispatch template limits, and avoid BF16 global `atomic_add` reductions in MoE `down_proj` epilogues on large prefill buckets.
 
 ## Pitfalls and Troubleshooting
 
-### Synchronizing `expert_token_counts.cpu()` Inside the Forward Pass
+### Deploying Redundant Expert Replication in Weight-Bandwidth-Bound Low-Batch Decode
 
-Calling `.cpu()` or `torch.nonzero()` on token-to-expert histograms during forward execution breaks CUDA Graph capture and stalls the GPU stream for 50 to 150 microseconds per MoE layer (3 to 9 ms per step across 58 layers). Pass device `masked_m` counts directly to the masked Grouped GEMM kernel [3, 5] and read the accumulated `eplb_histogram` asynchronously once every few thousand steps.
+Assuming `EPLB` replication always helps whenever total cluster tokens exceed $4 R$ overlooks device-masked zero-expert skipping. When each local expert averages $\bar{m} \le 12 \ll M_{\text{ridge}}$ tokens, splitting 6 hot tokens across 3 GPUs forces all 3 GPUs to read the full expert weight matrix from HBM instead of 1 GPU, slowing decode by roughly 3%. Disable physical replication (`redundant_experts_per_rank = 0`) in low-batch bandwidth-bound decode.
 
-### Router Score Tie-Breaking Drift Between BF16 and IEEE FP32
+### Trusting Teacher-Forced Mean KL Alone on Approximate Fused Quantization
 
-Computing sigmoid or softmax router gating scores in BF16 (7 mantissa bits) causes tie shifts across different batch padding sizes, flipping top-8 expert selection. Cast the compact `[N_tokens, 256]` router projection output immediately to `float32` before sigmoid/softmax, group scoring, and top-$k$ selection (costing under 15 microseconds).
+Teacher-forced top-5 mean probability drift averages over fixed prompt tokens, diluting isolated `k3_kl_max > 45` half-integer rounding spikes below 0.025 while leaving padded zero-row division-by-zero unexercised [6]. Always test fused quantization kernels against the exact two-step BF16 reference (`max_int8_diff == 0`) on inputs containing clamp outliers, half-integer boundaries, and all-zero padded rows, followed by multi-problem long-chain greedy generation.
 
-### Splitting Single-Token Weights Across Replicas Instead of Routing Whole Tokens
+### Synchronizing `expert_token_counts.cpu()` or Splitting Single Tokens Across Replicas
 
-When token $x$ selects logical expert $e$ holding $r_e = 3$ physical replicas, never send $x$ to all 3 replicas with weight $w_e / 3$ (which triples AllToAll communication bytes and GEMM compute). Route each individual token $x$ to a single replica `reps[token_global_idx % r_e]` carrying its full weight $w_e$ [2].
-
-### Reopening Hierarchical Node-First `EPLB` on Multi-Node Clusters
-
-When EP16 or EP32 spans 2 to 4 physical nodes connected by 400 Gbps RDMA (an order of magnitude slower than intra-node NVLink), flat LPT packing across all 32 GPUs sends over 75% of tokens across inter-node RDMA links. Enable `EPLB`'s hierarchical node-first packing [2] so hot experts retain local replicas inside every node.
+Calling `.cpu()` or `torch.nonzero()` on expert histograms inside forward execution breaks device graph capture and stalls streams by 50 to 150 $\mu$s per layer. Pass device `masked_m` counts directly to masked Grouped GEMM [3, 5], read EPLB histograms asynchronously every few minutes, and route whole tokens round-robin (`reps[idx % r_e]`) rather than splitting one token across $r_e$ replicas [2].
 
 ## Related Work
 
-GShard and Switch Transformer relied on lossy capacity-factor token dropping; Gale et al. [4] eliminated token dropping via block-sparse matrix multiplication in MegaBlocks; and DeepSeek-V3 [1, 2, 3] combined fine-grained FP8 grouped GEMMs with online `EPLB` replication during inference.
+Gale et al. [4] eliminated capacity-factor token dropping via block-sparse matrix multiplication in MegaBlocks, while DeepSeek-V3 [1, 2, 3] introduced fine-grained FP8/INT8 grouped GEMMs and online `EPLB` replication, integrated with Triton MoE and quantization kernels in SGLang [5, 6].
 
-Within `knowledge/inference/`, overlap EP AllToAll dispatch and combine behind shared-expert compute using [shape-routed-collectives-and-moe-dispatch-overlap](../parallelism-communication/shape-routed-collectives-and-moe-dispatch-overlap.md), quantize expert weights cleanly with [outlier-rotation-and-hessian-aware-block-quantization](../quantization/outlier-rotation-and-hessian-aware-block-quantization.md), and bound speculative width $W$ to avoid MoE unique-expert amplification in [expected-speedup-adaptive-draft-trees-and-fused-rejection](../speculative-decoding/expected-speedup-adaptive-draft-trees-and-fused-rejection.md).
+Within `knowledge/inference/`, overlap non-cooperative dual-stream AllToAll dispatch and combine with immediate IBGDA doorbells and $O(1)$ graph-pool reuse in [shape-routed-collectives-and-moe-dispatch-overlap](../parallelism-communication/shape-routed-collectives-and-moe-dispatch-overlap.md), suppress static weight outliers via [outlier-rotation-and-hessian-aware-block-quantization](../quantization/outlier-rotation-and-hessian-aware-block-quantization.md), certify lossless numerics with [critical-path-roofline-and-teacher-forced-kl-verification](../measurement-simulation/critical-path-roofline-and-teacher-forced-kl-verification.md), and bound speculative tree width $W$ to control unique-expert fan-out in [expected-speedup-adaptive-draft-trees-and-fused-rejection](../speculative-decoding/expected-speedup-adaptive-draft-trees-and-fused-rejection.md).
 
 ## References
 
@@ -154,4 +209,5 @@ Within `knowledge/inference/`, overlap EP AllToAll dispatch and combine behind s
 - [2] DeepSeek-AI Expert Parallelism Load Balancer (`rebalance_experts` global and hierarchical LPT packing). [deepseek-ai/EPLB@d52c72d5 (eplb.py)](https://github.com/deepseek-ai/EPLB/blob/d52c72d5/eplb.py)
 - [3] DeepSeek-AI Contiguous and Masked FP8 Grouped GEMM Kernels. [deepseek-ai/DeepGEMM@09e7d8e7 (sm90_fp8_gemm_1d2d.cuh)](https://github.com/deepseek-ai/DeepGEMM/blob/09e7d8e7/deep_gemm/include/deep_gemm/impls/sm90_fp8_gemm_1d2d.cuh)
 - [4] Trevor Gale, Deepak Narayanan, Cliff Young, and Matei Zaharia, "MegaBlocks: Efficient Sparse Training with Mixture-of-Experts," Proceedings of MLSys (2023). [arXiv:2211.15841](https://arxiv.org/abs/2211.15841)
-- [5] SGLang Fused Triton MoE Grouped GEMM Kernels (`fused_moe_kernel`). [sgl-project/sglang@75fada63 (fused_moe_triton_kernels.py)](https://github.com/sgl-project/sglang/blob/75fada63/python/sglang/kernels/ops/moe/fused_moe_triton_kernels.py)
+- [5] SGLang Fused Triton MoE Grouped GEMM and Biased Top-K Router Kernels (`fused_moe_kernel`, `moe_fused_gate`). [sgl-project/sglang@75fada63 (fused_moe_triton_kernels.py)](https://github.com/sgl-project/sglang/blob/75fada63/python/sglang/kernels/ops/moe/fused_moe_triton_kernels.py)
+- [6] Dynamic Per-Token INT8 Activation Quantization and Clamped SwiGLU Fused Kernel Reference (`int8_kernel.py` and `int8_quant_kernels.cu`). [sgl-project/sglang@75fada63 (python/sglang/kernels/ops/quantization/int8_kernel.py)](https://github.com/sgl-project/sglang/blob/75fada63/python/sglang/kernels/ops/quantization/int8_kernel.py); [MetaX-MACA/mcoplib@39511c53 (op/sglang/csrc/quantization/int8_quant_kernels.cu)](https://github.com/MetaX-MACA/mcoplib/blob/39511c53/op/sglang/csrc/quantization/int8_quant_kernels.cu)

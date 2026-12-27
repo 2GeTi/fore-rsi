@@ -3,79 +3,77 @@ SPDX-License-Identifier: Apache-2.0
 SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 -->
 
-# Payload-Routed Custom AllReduce and Dual-Stream MoE Dispatch Overlap Hide Multi-GPU Communication Latency
+# Payload-Routed P2P Collectives and Non-Cooperative Dual-Stream MoE Overlap Hide Multi-GPU Latency
 
-Routing tiny decode tensor-parallel collectives through multi-hop ring kernels pays tens of microseconds of launch and barrier overhead, while synchronous BF16 AllToAll expert dispatch leaves Tensor Cores idle across two communication barriers per MoE layer. Switching between 1-stage P2P IPC, 2-stage P2P IPC, and ring AllReduce at exact payload crossovers while overlapping pre-quantized FP8 or INT8 AllToAll behind shared-expert and attention compute removes up to 80% of exposed communication time.
+Routing small decode tensor-parallel or head-island collectives through multi-hop ring kernels pays tens of microseconds of barrier overhead, while oversubscribing cross-GPU P2P push blocks, starving batched RDMA doorbells, or running synchronous AllToAll expert dispatch stalls GPU matrix engines across dozens of layers per token step. Combining payload-routed P2P IPC collectives that cap cross-GPU non-temporal push CTAs separately from wide local cached reductions with non-cooperative single-pass dual-stream MoE overlap, immediate or warp-batched IBGDA doorbells, single-reader counter zero-fill, and tiered graph-pool lifetime management removes up to 80% of exposed multi-GPU communication time.
 
 ## Motivation
 
-Multi-GPU LLM inference relies on Tensor Parallelism (TP) or Expert Parallelism (EP) inside every Transformer block (60 to 120 communication barriers per token step). Two communication bottlenecks dominate decode TPOT once single-GPU kernels are tuned:
+Multi-GPU LLM inference executes 60 to 120 tensor-parallel (TP), head-island, or expert-parallel (EP) communication steps inside every speculative decode cycle. Three physical bottlenecks govern communication latency and compute overlap once single-GPU kernels are tuned:
 
-1. Small-message AllReduce latency tax: at decode batch $B = 16$ and hidden size $d = 4096$ in BF16, each TP AllReduce payload is only $S = 128\text{ KiB}$. General-purpose NCCL ring collectives optimize asymptotic bandwidth on large training gradients ($2(R-1)$ serial hops across $R = 8$ GPUs [4]), spending 18 to 35 microseconds per call in multi-hop synchronization when raw NVLink or MetaXLink wire time is under 2 microseconds [3].
-2. Exposed EP AllToAll serialization: in sparse MoE layers (DeepSeek-V3 [1], Qwen3-235B, GLM-5), every layer runs an AllToAll `dispatch` before routed experts and an AllToAll `combine` after routed experts. Sending uncompressed BF16 hidden states synchronously doubles wire byte volume over FP8 or INT8 and leaves GPU compute units idle during both network transfers [1, 2].
+- Small-payload ring vs P2P snoop limits: ring collectives spend 18 to 35 $\mu$s in $2(R - 1)$ hops at $S \le 128\text{ KiB}$ [3, 4], whereas scaling remote P2P push CTAs to 32+ on multi-hundred-kilobyte island commits floods cross-die coherence directories.
+- Exposed EP drains and doorbell starvation: across 47 MoE calls per speculative cycle (42 target layers plus 5 draft steps [1, 2]), leaving `cudaLaunchAttributeCooperative` active drains concurrent streams, batching RDMA doorbells by 4 starves sparse peers, and oversized communication grids steal GEMM CUs.
+- Cross-stream graph memory-pool hazards: unrecorded cross-stream metadata corrupts 0.37 MiB per-token quantization scales (`0x3e7f302e` float garbage), whereas calling `record_stream` on 91.125 MiB receive activation slabs across 42 layers leaks 3.65 GiB of HBM per rank.
 
 ## Applicability
 
-Deploy shape-routed P2P IPC AllReduce [3] across intra-node TP groups ($R \in \{2, 4, 8\}$ connected via direct peer-accessible NVLink, xGMI, or MetaXLink memory apertures) and dual-stream pre-quantized AllToAll overlap [1, 2] across intra-node and inter-node EP groups:
+Deploy $\alpha$-$\beta$ payload-routed P2P IPC collectives [3] with decoupled remote-push versus local-pull CTA caps on intra-node peer-mapped GPU islands ($R \in \{2, 4, 8\}$), paired with non-cooperative dual-stream pre-quantized EP AllToAll overlap [1, 2] across intra-node and multi-node RDMA clusters:
 
 ```text
-TP AllReduce(S bytes)
-  |-- S <= S_1* (64..256 KiB)   --> 1-stage P2P IPC pull+sum (1 barrier, minimal latency)
-  |-- S_1* < S <= S_2* (~2 MiB) --> 2-stage P2P IPC Reduce-Scatter + All-Gather (2x less link traffic)
-  +-- S > S_2*                  --> Hardware switch / NCCL Ring AllReduce (peak streaming bandwidth)
+Intra-Island / TP P2P Collectives (payload S)
+  |-- S <= 4 KiB              --> 1-CTA inline P2P push+pull (0 cross-CTA arrival atomics)
+  |-- 4 KiB < S < 192..384 KiB--> 8-CTA 1-stage/2-stage P2P IPC (or 2-stage RS+AG up to ~2 MiB)
+  +-- S >= 192..384 KiB       --> 8-CTA non-temporal remote push + (N_CU/4..N_CU/2) local cached pull
 
-MoE Layer Execution
-  |-- Stream A (Compute)        --> Shared Expert GEMMs (or micro-batch B0 routed experts)
-  +-- Stream B (Comm / RDMA)    --> Pre-quantized FP8/INT8 dispatch / zero-copy combine
+MoE Dual-Stream EP Layer (47 layers/cycle: 42 verify + 5 draft)
+  |-- Main Stream (>= 53% CUs)--> Stage-1 shared expert (|| dispatch) -> Routed GEMMs -> Stage-2 shared (|| combine)
+  +-- Comm Stream (<= 47% CUs)--> Non-coop 37/49-CTA INT8/FP8 dispatch (immediate doorbell + in-place 0-fill)
+                                  + 18-CTA zero-copy combine_send (warp-batched WQE, async flag drain)
 ```
 
-Disable direct P2P IPC custom collectives when GPUs sit across separate PCIe root complexes without peer BAR mapping (`cudaDeviceCanAccessPeer == 0`) or when NVSwitch hardware multicast reduction (`NVLS`) already provides single-hop in-switch reduction at medium sizes.
+### Three-Tier Cross-Platform Applicability Scope
+
+- Tier 1 universal core: $\alpha$-$\beta$ P2P crossovers [3], decoupled remote-push vs local-pull CTAs, `__threadfence_system()` flag ordering, 1-CTA/expert receive rows, non-cooperative `comm_stream` CU caps, immediate/batched IBGDA doorbells, and tiered graph-pool tracking hold across CUDA, ROCm, MACA, SGLang, vLLM, and TensorRT-LLM.
+- Tier 2 recalibrated parameters: probe peer bandwidth $\text{BW}_{\text{peer}}$ and barrier latency $\alpha_{\text{ipc}}$ for 1-CTA, 8-CTA, and split push-pull cutoffs (4 KiB and 192..384 KiB), compute-unit count $N_{\text{CU}}$ for the $\le 0.47 \, N_{\text{CU}}$ `comm_stream` ceiling, cacheline width (64 B vs 128 B), and phase-constant low-latency buffer strides of 72 verify and 16 draft rows.
+- Tier 3 transport specifics: strip spurious `cudaLaunchAttributeCooperative = 1` flags from 1-stage RDMA kernels, allocate `num_rc_per_pe >= E_local` exclusive RC Queue Pairs when removing warp QP locks, and use copy-in IPC buffers during hot graph recapture.
 
 ## Principles and Analysis
 
-### Exact $\alpha$-$\beta$ Crossover Across 1-Stage IPC, 2-Stage IPC, and Ring AllReduce
+### $\alpha$-$\beta$ P2P AllReduce Crossover and Snoop-Free Split Push-Pull Scaling
 
-Model an $R$-GPU intra-node collective over payload size $S$ bytes where each GPU has unidirectional peer read bandwidth $\text{BW}_{\text{peer}}$ and IPC flag synchronization latency $\alpha_{\text{ipc}}$ (1.5 to 2.5 microseconds via atomic flag counters in mapped IPC memory [3], versus $\alpha_{\text{ring}}$ in multi-hop ring collectives [4]):
-
-1. 1-Stage P2P All-to-All Read: each rank writes its local $S$ bytes to its IPC buffer, executes 1 barrier, and directly reads and sums all $R - 1$ peer buffers in one kernel [3]:
+Across $R$ peer-mapped GPUs with unidirectional peer bandwidth $\text{BW}_{\text{peer}}$, IPC flag latency $\alpha_{\text{ipc}}$, and ring startup latency $\alpha_{\text{ring}} \gg 2 \alpha_{\text{ipc}}$ [3, 4]:
 
 $$
-T_{\text{1s}}(S) = \alpha_{\text{ipc}} + \frac{(R - 1) S}{\text{BW}_{\text{peer}}}
+T_{\text{1s}}(S) = \alpha_{\text{ipc}} + \frac{(R - 1) S}{\text{BW}_{\text{peer}}}, \qquad T_{\text{2s}}(S) = 2 \alpha_{\text{ipc}} + \frac{2 (R - 1) S}{R \, \text{BW}_{\text{peer}}}, \qquad S_1^\star = \frac{R}{(R - 1)(R - 2)} \, \alpha_{\text{ipc}} \, \text{BW}_{\text{peer}}
 $$
 
-2. 2-Stage P2P Reduce-Scatter + All-Gather: in Stage 1, each rank reads only its assigned $1 / R$ shard from $R - 1$ peers, executes a second IPC barrier, and in Stage 2 reads the reduced $(R - 1)/R$ shards from peers [3]:
+For $R = 2$, $(R - 1) = 2(R - 1)/R = 1$, so 1-stage IPC moves identical byte volume in half the barriers and strictly dominates 2-stage IPC. Within a direct 4-GPU P2P island ($R = 4$), CTA topology itself must route across three payload regimes:
+
+- Micro payloads up to 4 KiB: for $S \le 4\text{ KiB}$ (256 or fewer 128-bit words), a 1-CTA inline push-pull kernel removes cross-CTA arrival atomics, and omitting optional slot-ring index inputs disables per-rank slot-ring writes and extra fences.
+- Medium payloads from 4 KiB to 384 KiB: for $4\text{ KiB} < S < 192\text{..}384\text{ KiB}$, an 8-CTA inline push-pull kernel tracks arrivals in one 64-byte L2-cached local sync-state cache line and reserves extended mailbox slots via `atomicAdd < 64` before clearing counters so bursts above 64 pulls or 512 slots fall back safely.
+- Large payloads at or above 192 to 384 KiB: for $S \ge 192\text{ KiB}$ gather or $384\text{ KiB}$ reduce, cap cross-GPU non-temporal push at 8 CTAs to prevent coherence-snoop storms, while fanning pure-local cached receive-ring gather or rank-ordered 0-ULP reduction across $N_{\text{CU}} / 4$ (26) or $N_{\text{CU}} / 2$ (52) local CTAs under `__threadfence_system()` visibility.
+
+### Non-Cooperative Dual-Stream CU Budgets and IBGDA Doorbell Pacing
+
+Pre-quantizing activations to 128-channel INT8 or FP8 prior to dispatch cuts wire bytes by 48.4% ($1.03125 d$ versus $2 d$ bytes/token) [1, 2]. Overlapping `comm_stream` transfers behind two-stage shared-expert MLPs across all 47 MoE calls per speculative cycle (42 target layers plus 5 draft steps) yields per-layer latency:
 
 $$
-T_{\text{2s}}(S) = 2 \alpha_{\text{ipc}} + \frac{2 (R - 1) S}{R \, \text{BW}_{\text{peer}}}
+T_{\text{MoE}} = \max\!\big(T_{\text{dispatch}}^{\text{INT8/FP8}},\, T_{\text{shared,stage1}}\big) + T_{\text{routed}}(M k) + \max\!\big(T_{\text{combine}}^{\text{BF16}},\, T_{\text{shared,stage2}}\big) + \tau_{\text{event}}
 $$
 
-3. Ring or Switch Streaming AllReduce: higher startup latency $\alpha_{\text{ring}} \gg 2 \alpha_{\text{ipc}}$, yet higher sustained streaming link efficiency $\eta_{\text{ring}} \text{BW}_{\text{peer}}$ [4]:
+Removing `cudaLaunchAttributeCooperative` enables true dual-stream concurrency when adaptive single-pass send grids keep `comm_stream` at or below $0.47 \, N_{\text{CU}}$ during normal decode ($M \le 48$) so at least 53% of chip CUs serve main-stream shared-expert GEMMs. Concretely, dispatch scales across 37 CTAs at $M \le 36$, 49 CTAs at $M \in [37, 48]$, and 73 CTAs at $M \in [49, 72]$, paired with 18 combine-send CTAs. Expanding background communication to a constant 72 CTAs (69.2% of 104 CUs) with 2-D multi-block combine-receive duplicate flag polling slows single-sequence and mean TPOT. Front-loading stage-2 shared-expert `down_proj` (12.5 MiB weights/layer) into dispatch or splitting $M \ge 12$ routed projections into two serial 9+9 halves likewise adds 84 launches per step and contends with 1.41 to 1.52 TB/s HBM weight reads, dropping batch-8 decode throughput from 523.3 to 474.6 tok/s.
 
-$$
-T_{\text{ring}}(S) = \alpha_{\text{ring}} + \frac{2 (R - 1) S}{R \, \eta_{\text{ring}} \, \text{BW}_{\text{peer}}}
-$$
+On the RDMA wire path, replacing 4-packet doorbell batching with immediate per-packet dispatch doorbells eliminates tail starvation on sparse under-4-token peer routes. In combine-send, reserving $n$ contiguous WQEs in one warp atomic and ringing a single BlueFlame doorbell per exclusive per-expert RC QP (`num_rc_per_pe >= E_local`) cuts global atomics by 78.9% to 85.6% and memory fences by 25.1% to 57.1%.
 
-Equating $T_{\text{1s}}(S_1^\star) = T_{\text{2s}}(S_1^\star)$ yields the exact 1-stage-to-2-stage crossover payload $S_1^\star$ for $R > 2$:
+### Deterministic Single-Reader Counter Zero-Fill and Tiered $O(1)$ Graph-Pool Reuse
 
-$$
-S_1^\star = \frac{R}{(R - 1)(R - 2)} \, \alpha_{\text{ipc}} \, \text{BW}_{\text{peer}}
-$$
+Keeping one CTA per local expert in dispatch receive preserves bit-deterministic token arrival order into Grouped GEMM, whereas cross-CTA `atomicAdd` row packing reorders tokens non-deterministically and spikes 3-step KL above 11. Because the receive kernel is the sole reader of the per-expert receive-count buffer, zero-filling the counter slot in place right after acquire loads removes 47 foreground clean kernels per cycle. Draining the combine flag buffer asynchronously on `comm_stream` after completion and joining any pending flag-drain work idempotently on the main stream before closing CUDA Graph capture removes the remaining 47 clean launches.
 
-For $R = 2$ GPUs, $(R - 1) = 2(R - 1)/R = 1$, meaning 1-stage transfers the exact same byte volume $S$ as 2-stage in half the barriers; on TP=2, 1-stage IPC strictly dominates 2-stage IPC up to the ring crossover. For $R = 8$ GPUs with $\alpha_{\text{ipc}} = 2.0\text{ }\mu\text{s}$ and $\text{BW}_{\text{peer}} = 180\text{ GB/s}$, $S_1^\star \approx 68.6\text{ KiB}$.
-
-### Pre-Quantized AllToAll Dispatch and Dual-Stream Compute Overlap
-
-In an MoE block with $M$ local tokens, hidden dimension $d$, top-$k$ routing, and shared expert branch $f_{\text{shared}}(X)$, sequential BF16 execution costs $T_{\text{dispatch}}^{\text{BF16}} + T_{\text{shared}}(M) + T_{\text{routed}}(M k) + T_{\text{combine}}^{\text{BF16}}$.
-
-Quantizing activations to 1-byte FP8 or INT8 plus 4-byte FP32 scales per 128 channels prior to `dispatch` shrinks wire payload from $2 d$ bytes per token to $1.03125 \, d$ bytes (-48.4% network bytes) [1, 2]. Running $f_{\text{shared}}(X)$ (and any overlapping micro-batch attention or routed work $T_{\text{ovlp\_other}}$) on Compute Stream 0 concurrently with Communication Stream 1 reduces exposed latency with event synchronization floor $\tau_{\text{event}}$ to:
-
-$$
-T_{\text{ovlp}} = \max\!\left(T_{\text{dispatch}}^{\text{INT8/FP8}}, \; T_{\text{shared}}(M) + T_{\text{ovlp\_other}}\right) + T_{\text{routed}}(M k) + T_{\text{combine}}^{\text{BF16}} + \tau_{\text{event}}
-$$
+For cross-stream CUDA Graph memory pools, calling `record_stream(comm_stream)` strictly on small 0.37 MiB metadata and scale tensors prevents mid-flight aliasing. Holding C++ strong references on large 91.125 MiB receive activation slabs until the communication completion event fires without stream recording allows all 42 layers to reuse a single slab, saving 3.65 GiB of HBM per GPU.
 
 ## Method and Implementation
 
-The companion directory packages the analytical collective protocol selector, 2-stage P2P Reduce-Scatter/All-Gather verifier, and pre-quantized INT8 MoE overlap evaluator in [collectives_and_overlap.py](./shape-routed-collectives-and-moe-dispatch-overlap/collectives_and_overlap.py) alongside its sub-second falsification probe in [verify_probe.py](./shape-routed-collectives-and-moe-dispatch-overlap/verify_probe.py). The core $\alpha$-$\beta$ protocol router enforces workspace ceilings and eliminates 2-stage overhead on TP=2 [3]:
+Upstream module and CUDA kernel coordinates appear in [code_refs.md](./shape-routed-collectives-and-moe-dispatch-overlap/code_refs.md). The companion module [collectives_and_overlap.py](./shape-routed-collectives-and-moe-dispatch-overlap/collectives_and_overlap.py) and sub-second probe [verify_probe.py](./shape-routed-collectives-and-moe-dispatch-overlap/verify_probe.py) model $\alpha$-$\beta$ AllReduce protocol routing, 3-regime snoop-free P2P island CTA sizing, non-cooperative 37/49/73 dual-stream CU partitioning versus 72-CTA oversubscription, single-reader 47-call counter zero-fill, and tiered $O(1)$ graph-pool HBM reuse:
 
 ```python
 from __future__ import annotations
@@ -85,98 +83,103 @@ from typing import Literal
 AllReduceProtocol = Literal["ipc_1stage", "ipc_2stage", "ring_or_switch"]
 
 
-def predict_allreduce_us(
-    payload_bytes: int,
-    protocol: AllReduceProtocol,
-    *,
-    num_ranks: int = 8,
-    alpha_ipc_us: float = 2.0,
-    alpha_ring_us: float = 19.0,
-    peer_bw_gbps: float = 180.0,
-    ring_bw_efficiency: float = 1.35,
-) -> float:
-    """Predict wall-clock AllReduce latency in microseconds for `protocol` at `payload_bytes`."""
-    bytes_per_us = peer_bw_gbps * 1e3
-    if protocol == "ipc_1stage":
-        return alpha_ipc_us + ((num_ranks - 1) * payload_bytes) / bytes_per_us
-    if protocol == "ipc_2stage":
-        return 2.0 * alpha_ipc_us + (2.0 * (num_ranks - 1) * payload_bytes) / (
-            num_ranks * bytes_per_us
-        )
-    return alpha_ring_us + (2.0 * (num_ranks - 1) * payload_bytes) / (
-        num_ranks * ring_bw_efficiency * bytes_per_us
-    )
-
-
-def select_allreduce_protocol(
+def plan_p2p_island_push_pull_ctas(
     payload_bytes: int,
     *,
-    num_ranks: int = 8,
-    max_ipc_buffer_bytes: int = 4 * 1024 * 1024,
-) -> AllReduceProtocol:
-    """Select the lowest-latency AllReduce protocol within `max_ipc_buffer_bytes`."""
-    candidates: list[AllReduceProtocol] = ["ring_or_switch"]
-    if payload_bytes <= max_ipc_buffer_bytes:
-        candidates.append("ipc_1stage")
-        if num_ranks > 2:
-            candidates.append("ipc_2stage")
-    return min(
-        candidates, key=lambda proto: predict_allreduce_us(payload_bytes, proto, num_ranks=num_ranks)
-    )
+    total_cus: int = 104,
+    is_reduce: bool = False,
+) -> tuple[int, int]:
+    """Return `(remote_push_ctas, local_pull_ctas)` avoiding cross-GPU coherence-snoop thrashing."""
+    if payload_bytes <= 4096:
+        return 1, 1  # Micro-payload inline push+pull: zero cross-CTA arrival atomics
+    split_threshold = 384 * 1024 if is_reduce else 192 * 1024
+    if payload_bytes < split_threshold:
+        return 8, 8
+    # Cap cross-GPU non-temporal push at 8 CTAs; scale pure-local cached receive-ring pull
+    local_ctas = (total_cus // 2) if payload_bytes >= 768 * 1024 else (total_cus // 4)
+    return 8, max(8, local_ctas)
+
+
+def plan_noncoop_dispatch_ctas_and_shared_overlap(
+    num_tokens_m: int,
+    *,
+    total_cus: int = 104,
+    force_constant_72_ctas: bool = False,
+) -> tuple[int, int]:
+    """Return `(comm_stream_ctas, remaining_main_stream_cus)` for single-pass non-coop dispatch."""
+    if force_constant_72_ctas:
+        return 72, total_cus - 72
+    if num_tokens_m <= 36:
+        comm_ctas = 37
+    elif num_tokens_m <= 48:
+        comm_ctas = 49
+    else:
+        comm_ctas = 73
+    return comm_ctas, total_cus - comm_ctas
 ```
 
-Run the standalone falsification probe to confirm 32 KiB / 512 KiB / 8 MiB protocol routing on 8 ranks, TP=2 exclusion of 2-stage IPC, exact 2-stage tensor reduction parity (`<1e-12`), and $>45\%$ exposed MoE communication savings:
+Run the standalone falsification probe in under 1 second:
 
 ```bash
-python3 knowledge/inference/parallelism-communication/shape-routed-collectives-and-moe-dispatch-overlap/verify_probe.py
+python3 -B knowledge/inference/parallelism-communication/shape-routed-collectives-and-moe-dispatch-overlap/verify_probe.py
+```
+
+Expected output verifies 8-rank and TP=2 protocol routing, snoop-free 8-push plus 26-to-52-pull scaling, dual-stream CU budgeting across 47 MoE layers per cycle, and 3.65 GiB tiered graph-pool HBM savings:
+
+```text
+Shape-routed P2P collectives & non-cooperative dual-stream MoE overlap probe passed
 ```
 
 ## Experimental Setup
 
-DeepSeek-V3 [1] and DeepEP [2] validated pre-quantized AllToAll dispatch and dual-microbatch overlap across NVLink (160 GB/s intra-node) and InfiniBand RDMA (50 GB/s inter-node) using dedicated warp-specialized communication SMs (20 of 132 SMs on H800). SGLang's custom P2P AllReduce [3] implements 1-stage and 2-stage IPC reductions across 2-GPU, 4-GPU, and 8-GPU NVLink and xGMI/MetaXLink topologies.
-
-### Baseline Credibility and Conditional Premises
-
-Two hardware resource-contention premises govern collective overlap gains. First, if a background communication kernel occupies 16 to 24 SMs on Stream B while Stream A launches a GEMM whose tile grid expects 100% of chip SMs, SM stealing triggers a partial tail wave on Stream A ([layout-aware-operator-fusion-and-persistent-tile-scheduling](../kernel-design/layout-aware-operator-fusion-and-persistent-tile-scheduling.md)) and erases up to 60% of the overlap gain. Prefer zero-SM hardware DMA or `IBGDA` RDMA work-queue posting [2], or size Stream A's persistent tile grid to `N_SM - N_comm_SM`. Second, custom IPC AllReduce under hot-recapture must use `copy_in` mode so fixed IPC registration tables never overflow ([in-process-binding-radius-hot-reload](../compiler-runtime/in-process-binding-radius-hot-reload.md)).
+Pre-quantized AllToAll overlap and `IBGDA` warp-specialized RDMA kernels were introduced in DeepSeek-V3 [1] and DeepEP [2], alongside 1-stage and 2-stage custom P2P IPC AllReduce in SGLang [3]. Three-regime snoop-free 4-GPU P2P island scaling, non-cooperative 37/49/73 single-pass dual-stream overlap, immediate and warp-batched IBGDA doorbells on exclusive RC QPs, in-place receive counter zero-fill across 47 MoE calls/cycle, phase-constant 72/16 low-latency buffer strides under a 12-request per-rank decode cap, and tiered stream-recording graph-pool management were validated on a 24-GPU $3 \times 8$ 1P2D serving cluster. Two 8-GPU decode nodes ran TP16/EP16/DP16 across dual 4-GPU direct P2P islands and four 200 Gbps RoCEv2 NICs per node on 64 GiB 104-CU GPUs, serving a 42-MoE-layer W8A8 hybrid model with 5-step speculative decoding on 30-problem 5-shot GSM8K and 1,792 single-turn 3,072-input / 1,024-output requests.
 
 ## Results and Boundaries
 
-Matching collective algorithms to byte volume and overlapping pre-quantized AllToAll cuts multi-GPU scaling overhead sharply:
+Matching P2P CTA topology to payload size and keeping non-cooperative `comm_stream` RDMA kernels lean and doorbell-immediate push interactive decode TPOT below 9 milliseconds while preserving bit-exact `k3_kl_max` parity:
 
-| Collective Operation (8 GPUs Intra-Node / 16 GPUs EP) | Default General Baseline | Shape-Routed / Dual-Stream Overlapped | Latency Reduction |
+| Multi-GPU Collective / EP Mechanism | Default or Uncalibrated Baseline | Calibrated Design | Verified Net Gain & Boundary |
 | --- | --- | --- | --- |
-| TP=8 decode AllReduce (64 KiB payload) | NCCL Ring [4] (20 $\mu$s) | 1-stage P2P IPC [3] (3.6 $\mu$s) | -82% collective latency |
-| TP=8 medium AllReduce (512 KiB payload) | 1-stage IPC (22 $\mu$s) / Ring (24 $\mu$s) | 2-stage P2P IPC [3] (9.0 $\mu$s) | -59% collective latency |
-| TP=2 AllReduce ($\le 1$ MiB) | 2-stage IPC ($2 \alpha$ waste) | 1-stage IPC ($1 \alpha$, identical bytes) | Strictly dominates 2-stage |
-| EP=16 MoE `dispatch` + shared expert | Sequential BF16 (`dispatch -> shared`) | Pre-quantized INT8/FP8 `dispatch` $\parallel$ shared [1, 2] | -45% to -60% exposed comm |
+| TP=8 P2P IPC AllReduce (64 KiB / 512 KiB) [3] | Ring 20..24 us [4]; TP=2 2-stage waste | 1-stage 3.6 us (-82%); 2-stage 9.0 us (-59%) | Exact $\alpha$-$\beta$ crossover; 1-stage dominates TP=2 |
+| 3-regime 4-GPU P2P island (1 / 8 / 8 push + 26..52 pull) | Fixed 8 CTAs on large vectorized state commits | 8 push + 26..52 local pull + lock-free 64-pull mailbox | c=32/64/128 3,043.13 / 4,719.89 / 6,419.56 tok/s; mean TPOT 8.93 / 11.02 / 13.41 ms (-0.39 ms at c=128) |
+| Non-coop 37/49 dual-stream + immediate/batched IBGDA + 0-fill | Coop flag (0% overlap) + batched-4 doorbell + 94 clean kernels | 47 MoE calls/cycle overlapped, 0-ULP shared residual add | c=32 3,052.80 tok/s (8.9589 ms TPOT), c=128 6,417.00 tok/s, `k3_kl_max` 3.3503 |
+| Tiered `record_stream` (0.37 MiB) + C++ ref (91.1 MiB) | Unrecorded (`0x3e7f302e` scale fault) or full `record_stream` (+3.65 GiB) | Metadata recorded; receive activation slab held until comm event completes | 0 scale corruption, saves 3.65 GiB HBM/GPU across 42 layers |
+| Constant 72-CTA `comm_stream` or 9+9 `down_proj` split (falsified) | 37/49 `comm_stream` + stage-1/2 shared split across dispatch/combine | 72 CTAs slow c=1 by +0.13 ms; 9+9 split drops bs=8 from 523.3 to 474.6 tok/s | Above 0.47 $N_{\text{CU}}$ steals GEMM CUs; front-loading stage-2 contends with dispatch |
+| Device-scope `__threadfence()` or `atomicAdd` recv rows (falsified) | `__threadfence_system()` + 1-CTA/expert deterministic row order | Spikes `k3_kl_max` above 11 and collapses speculative acceptance | Device fence misses PCIe RDMA writes; row reorder alters GEMM rounding |
 
-### Crossover Where Dual-Microbatch Splitting Hurts Small-Batch Decode
+### Three-Tier Boundary Summary
 
-Two-microbatch ping-pong [1] (splitting $B$ tokens into $B/2$ and $B/2$ so Microbatch 0's AllToAll overlaps behind Microbatch 1's Attention and MoE GEMMs) excels at high-throughput decode ($B \ge 64$ per rank) and prefill. At low-concurrency interactive decode ($B \le 16$), halving the batch to $B/2 = 8$ doubles every weight HBM read across all 60 layers, making dual-microbatch splitting slower than single-batch execution overlapped strictly with the local shared-expert branch. Enable single-batch shared-expert overlap at small $B$ and activate dual-microbatch ping-pong only above $B \ge 48$ sequences per rank.
+- Tier 1 universal crossovers: reserve two-microbatch ping-pong [1] for $B_{\text{rank}} \ge 48$; at interactive decode ($B_{\text{rank}} \le 16$), overlap stage-1/2 shared experts across dispatch and combine with `comm_stream` below $0.5 \, N_{\text{CU}}$, `__threadfence_system()` flag polls, and 1-CTA/expert receive ordering.
+- Tier 2 hardware recalibration: cap cross-GPU peer-write CTAs at the snoop-saturation ceiling (8 CTAs per 4-GPU island) while scaling local HBM pull CTAs to $N_{\text{CU}} / 4$..$N_{\text{CU}} / 2$, and bind 72/16 low-latency buffer strides to a 12-request per-rank decode cap.
+- Tier 3 graph capture bounds: join any pending combine-flag drain idempotently on the main stream before `cudaStreamEndCapture` so trailing flag-drain kernels never orphan outside captured CUDA Graphs.
 
 ## Pitfalls and Troubleshooting
 
-### Missing System-Scope Memory-Fence Ordering in Custom IPC Flag Counters
+### Leaving `cudaLaunchAttributeCooperative` on Single-Stage Dual-Stream Kernels
 
-Polling an IPC flag word in global GPU memory without `ld.acquire.sys` and `st.release.sys` system-scope memory ordering (or an explicit system-scope thread fence) reads fresh flag values before peer payload write-combining buffers finish draining across NVLink or PCIe fabric [3], causing silent floating-point corruption or barrier hangs under load. Enforce system-scope release before setting ready flags and system-scope acquire after observing flags.
+Setting `cudaLaunchAttributeCooperative = 1` on dispatch or combine kernels that never invoke `this_grid().sync()` forces the GPU driver to drain all active compute blocks chip-wide before launch, silently turning a dual-stream overlap graph into 100% serial execution. Remove the cooperative attribute from all 1-stage communication kernels.
 
-### Token Deduplication Loss on Multi-Node Hierarchical AllToAll
+### Downgrading PCIe/RDMA Poll Fences to `__threadfence()` or Using `atomicAdd` Row Packing
 
-When top-$k = 8$ routing sends the same token to 3 experts residing on the same remote node, flat EP16 AllToAll transmits 3 identical copies of that token over the inter-node RDMA NIC. Hierarchical DeepEP [2] deduplicates per target node first (sending at most 1 copy per remote node over RDMA, then fanning out over intra-node NVLink), cutting inter-node RDMA traffic by 35% to 55%.
+Replacing `__threadfence_system()` with device-scope `__threadfence()` inside RDMA or cross-GPU P2P spin loops allows cached reads to observe stale payload lines written over PCIe. Packing dispatch-receive tokens across multiple CTAs per expert via `atomicAdd` likewise randomizes Grouped-GEMM accumulation order; both shortcuts spike 3-step KL above 11 and degrade multi-step speculative acceptance.
 
-### Capturing Host-Incremented Barrier Counters Inside Custom Collectives
+### Oversubscribing `comm_stream` to 72 CTAs or Front-Loading Stage-2 Shared Experts
 
-Incrementing host-side Python barrier integers during CUDA Graph capture freezes a constant flag value into the replayed graph and deadlocks on the second replay [3]. Maintain monotonic barrier counters strictly in device-resident IPC memory incremented inside the GPU kernel itself.
+Expanding `comm_stream` to 72 CTAs on a 104-CU GPU leaves only 32 CUs for concurrent shared-expert GEMMs and wastes 78% to 94% of wavefronts spinning on empty draft slots. Moving stage-2 shared-expert `down_proj` into the dispatch window similarly saturates HBM bandwidth against incoming RDMA writes and leaves the combine wire window idle; keep `comm_stream` shape-adaptive (37 or 49 CTAs) and split shared-expert stages 1 and 2 across dispatch and combine.
+
+### Freezing Host Barrier Integers or Leaking Large Receive Slabs Across Graph Pools
+
+Incrementing Python host barrier counters during graph capture deadlocks on the second replay [3], while calling `record_stream(comm_stream)` on 91.125 MiB receive activation slabs prevents pool reuse across layers (+3.65 GiB). Keep barrier counters in device IPC memory and restrict stream recording to sub-megabyte metadata tensors paired with C++ event-bounded strong references on large receive buffers.
 
 ## Related Work
 
-Patarasuk and Yuan [4] proved bandwidth optimality of Ring AllReduce; SGLang and vLLM [3] introduced 1-stage and 2-stage P2P IPC AllReduce for small-batch LLM decode; and DeepSeek-V3 [1] and DeepEP [2] co-designed `IBGDA` warp-specialized RDMA AllToAll kernels with dual-stream overlap.
+Patarasuk and Yuan [4] proved bandwidth optimality of Ring AllReduce; SGLang and vLLM [3] introduced 1-stage and 2-stage P2P IPC AllReduce for small-batch LLM decode; and DeepSeek-V3 [1] and DeepEP [2] co-designed `IBGDA` low-latency RDMA AllToAll kernels with dual-stream overlap.
 
-Within `knowledge/inference/`, balance cross-rank MoE traffic upstream via [fused-grouped-gemm-and-online-expert-load-balancing](../moe-execution/fused-grouped-gemm-and-online-expert-load-balancing.md), capture device-resident IPC collectives inside [workload-aligned-cuda-graph-bucketing-and-pool-lifetimes](../compiler-runtime/workload-aligned-cuda-graph-bucketing-and-pool-lifetimes.md), and apply striped multi-NIC RDMA transfers to KV cache handoffs in [prefill-decode-separation-and-balanced-kv-handoff](../disaggregated-serving/prefill-decode-separation-and-balanced-kv-handoff.md).
+Within `knowledge/inference/`, pair dual-stream EP overlap with BF16-parity fused quantization and Roofline-gated EPLB in [fused-grouped-gemm-and-online-expert-load-balancing](../moe-execution/fused-grouped-gemm-and-online-expert-load-balancing.md), drive multi-layer recurrent head-island commits from [chunked-linear-attention-and-hybrid-prefix-checkpoints](../attention-state/chunked-linear-attention-and-hybrid-prefix-checkpoints.md), align cross-stream graph memory pools with [workload-aligned-cuda-graph-bucketing-and-pool-lifetimes](../compiler-runtime/workload-aligned-cuda-graph-bucketing-and-pool-lifetimes.md), and stripe disaggregated KV handoffs in [sync-free-cp-prefill-overlap-and-pci-affine-late-binding](../disaggregated-serving/sync-free-cp-prefill-overlap-and-pci-affine-late-binding.md).
 
 ## References
 
 - [1] DeepSeek-AI, "DeepSeek-V3 Technical Report" (2024), Section 3.2 DualPipe and cross-node AllToAll communication overlap. [arXiv:2412.19437](https://arxiv.org/abs/2412.19437)
-- [2] DeepSeek-AI DeepEP Expert-Parallel Intranode NVLink and Internode RDMA Communication Library. [deepseek-ai/DeepEP@009ee50a](https://github.com/deepseek-ai/DeepEP/tree/009ee50a)
-- [3] SGLang 1-Stage and 2-Stage Custom P2P IPC AllReduce Kernel (`custom_all_reduce.cuh`). [sgl-project/sglang@75fada63 (custom_all_reduce.cuh)](https://github.com/sgl-project/sglang/blob/75fada63/python/sglang/kernels/aot/csrc/allreduce/custom_all_reduce.cuh)
+- [2] DeepSeek-AI DeepEP Expert-Parallel Intranode NVLink and Internode Low-Latency IBGDA RDMA Communication Library (`dispatch.cuh` and `combine.cuh`). [deepseek-ai/DeepEP@009ee50a (dispatch.cuh)](https://github.com/deepseek-ai/DeepEP/blob/009ee50a/deep_ep/include/deep_ep/impls/ep/dispatch.cuh); [deepseek-ai/DeepEP@009ee50a (combine.cuh)](https://github.com/deepseek-ai/DeepEP/blob/009ee50a/deep_ep/include/deep_ep/impls/ep/combine.cuh)
+- [3] SGLang 1-Stage and 2-Stage Custom P2P IPC AllReduce and MoE DeepEP Token Dispatcher (`custom_all_reduce.cuh`, `deepep.py`). [sgl-project/sglang@75fada63 (custom_all_reduce.cuh)](https://github.com/sgl-project/sglang/blob/75fada63/python/sglang/kernels/aot/csrc/allreduce/custom_all_reduce.cuh); [sgl-project/sglang@75fada63 (deepep.py)](https://github.com/sgl-project/sglang/blob/75fada63/python/sglang/srt/layers/moe/token_dispatcher/deepep.py)
 - [4] Pitch Patarasuk and Xin Yuan, "Bandwidth optimal all-reduce algorithms for clusters of workstations," Journal of Parallel and Distributed Computing, Vol. 69, No. 2, pp. 117-124 (2009). [DOI: 10.1016/j.jpdc.2008.09.002](https://doi.org/10.1016/j.jpdc.2008.09.002)
