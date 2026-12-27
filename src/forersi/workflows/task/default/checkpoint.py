@@ -16,7 +16,10 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from forersi.agent_runtimes.usage_store import decode_member_entry
+from forersi.agent_runtimes.usage_store import (
+    decode_member_entry,
+    parse_member_seat_and_generation,
+)
 from forersi.config import WorkflowConfig
 from forersi.utils.paths import write_private_text
 from forersi.workflow_runtimes.deterministic_evaluator import (
@@ -213,6 +216,7 @@ def load_checkpoint(session_directory: Path) -> TaskDefaultWorkflowCheckpoint:
                 discovered |= scan_harness_members(subdir)
 
     known_explorers = {slot.explorer_name for slot in checkpoint.explorer_pool_slots}
+    latest_by_role_seat: dict[tuple[str, str, int], tuple[int, str]] = {}
     for workgroup_name, agent_name in sorted(discovered):
         if agent_name == "coordinator":
             checkpoint.agent_name_counters["coordinator"] = max(
@@ -229,16 +233,27 @@ def load_checkpoint(session_directory: Path) -> TaskDefaultWorkflowCheckpoint:
             and checkpoint.coordinator_name is None
         ):
             checkpoint.coordinator_name = agent_name
-        elif not has_file:
+        elif not has_file and f"{workgroup_name}/{agent_name}" not in checkpoint.retired_records:
+            role_prefix, seat_num, gen_num = parse_member_seat_and_generation(agent_name)
+            if seat_num >= 1:
+                seat_key = (workgroup_name, role_prefix, seat_num)
+                prior = latest_by_role_seat.get(seat_key)
+                if prior is None or (gen_num, agent_name) > prior:
+                    latest_by_role_seat[seat_key] = (gen_num, agent_name)
+
+    if not has_file:
+        for (workgroup_name, role_prefix, _), (_, agent_name) in sorted(
+            latest_by_role_seat.items()
+        ):
             if (
                 workgroup_name == EXPERIMENTERS_WORKGROUP_NAME
-                and agent_name.startswith("experimenter-")
+                and role_prefix == "experimenter"
                 and agent_name not in checkpoint.experimenter_pool_agents
             ):
                 checkpoint.experimenter_pool_agents.append(agent_name)
             elif (
                 workgroup_name == EXPLORERS_WORKGROUP_NAME
-                and agent_name.startswith("explorer-")
+                and role_prefix == "explorer"
                 and agent_name not in known_explorers
             ):
                 known_explorers.add(agent_name)

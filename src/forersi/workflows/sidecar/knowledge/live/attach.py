@@ -15,6 +15,7 @@ from loguru import logger
 from forersi.agent_runtimes import canonical_harness_name
 from forersi.config import WorkflowConfig
 from forersi.workflow_runtimes.agent_scheduler import AgentAllocation, infer_model_family
+from forersi.workflow_runtimes.seat_roster import is_opus_model
 from forersi.workflow_runtimes.shared_docs import probe_network_reachability
 from forersi.workflow_runtimes.sidebar_panes import sync_workflow_sidebar_panes
 from forersi.workflow_runtimes.subworkflows import (
@@ -29,7 +30,6 @@ from forersi.workflow_runtimes.task_state import (
 )
 from forersi.workflows.sidecar.checker.attach import (
     _is_kernel_inference_or_rsi_task,
-    _is_opus_model,
     build_checker_sidecar_submission,
 )
 
@@ -468,14 +468,10 @@ class AttachedKnowledgeLiveSidecar:
                             sub_wf.task.publish_task(new_sub)
                         self._synced_revision_number = active_rev.revision_number
                         self._synced_role_allocations = next_allocs
-                        if (
-                            group := sub_wf.workgroups.workgroups_by_name.get(
-                                sub_wf.lead_workgroup_name
-                            )
-                        ) is not None:
-                            for member in list(group.members_of_role(KnowledgeAgent)):
-                                if not member.is_starting:
-                                    await sub_wf.retire_member_if_over_quota(member)
+                        await sub_wf.retire_over_quota_workgroup_seats(
+                            sub_wf.lead_workgroup_name,
+                            KnowledgeAgent,
+                        )
             await sub_wf.agent_scheduler.sync_exhaustion_from(self.parent.agent_scheduler)
             sub_wf.publish_agent_states()
             await sync_workflow_sidebar_panes(sub_wf)
@@ -641,7 +637,7 @@ def build_knowledge_live_sidecar_submission(
         if not donors:
             return None
         chosen_donor = next(
-            (a for a in donors if not (avoid_opus and _is_opus_model(a.model))),
+            (a for a in donors if not (avoid_opus and is_opus_model(a.model))),
             donors[0],
         )
         raw_allocs = [
@@ -735,7 +731,7 @@ def build_knowledge_live_sidecar_submission(
             if a.quota != 0
         ]
         eligible_donors = [
-            a for a in authorized_donors if not (avoid_opus and _is_opus_model(a.model))
+            a for a in authorized_donors if not (avoid_opus and is_opus_model(a.model))
         ] or authorized_donors
         cross_checker = next(
             (cand for cand in eligible_donors if alloc_family(cand) != kb_fam),

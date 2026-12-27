@@ -185,11 +185,7 @@ class SidecarWatchdogWorkflow(
     async def after_lead_subflow(self) -> None:
         """Retire `watchdog-*` seats cleanly if disabled on the parent session mid-turn."""
         if self.attached_parent is not None and not self._has_active_role_quota(AuditorAgent):
-            if (
-                group := self.workgroups.workgroups_by_name.get(self.lead_workgroup_name)
-            ) is not None:
-                for member in list(group.agents.values()):
-                    await self.retire_member_if_over_quota(member)
+            await self.retire_over_quota_workgroup_seats(self.lead_workgroup_name, AuditorAgent)
             self.publish_agent_states()
             await sync_workflow_sidebar_panes(self)
 
@@ -739,9 +735,7 @@ class SidecarWatchdogWorkflow(
                 self.checkpoint.pending_wake_reasons.append("task_revision_updated")
 
         await self.agent_scheduler.sync_exhaustion_from(parent.agent_scheduler)
-        if (group := self.workgroups.workgroups_by_name.get(self.lead_workgroup_name)) is not None:
-            for member in list(group.agents.values()):
-                await self.retire_member_if_over_quota(member)
+        await self.retire_over_quota_workgroup_seats(self.lead_workgroup_name, AuditorAgent)
         self.publish_agent_states()
         await sync_workflow_sidebar_panes(self)
         if disabled_on_parent:

@@ -30,7 +30,14 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
+from forersi.agent_runtimes.base_runtime import (
+    COMPLETED_WORKFLOW_TOKENS,
+    PAUSED_PANE_STATES,
+    TERMINAL_PANE_STATES,
+)
+from forersi.agent_runtimes.saved_transcript import discover_saved_members
 from forersi.agent_runtimes.usage_store import (
+    infer_role_name,
     parse_member_seat_and_generation,
     split_member_reference,
 )
@@ -51,10 +58,14 @@ from forersi.workflow_runtimes.knowledge_store import (
     parse_knowledge_markdown,
     resolve_session_knowledge_directory,
 )
+from forersi.workflow_runtimes.seat_roster import (
+    read_saved_role_quota_caps,
+    reconcile_checkpoint_seat_rosters,
+)
 from forersi.workflow_runtimes.session_location import read_session_workflow_record
 from forersi.workflow_runtimes.shared_docs import count_cached_corpus_entries
 from forersi.workflow_runtimes.subworkflows import resolve_enclosing_parent_session_dir
-from forersi.workflow_runtimes.task_state import TASK_DIR_NAME
+from forersi.workflow_runtimes.task_state import TASK_DIR_NAME, read_task_stop
 from forersi.workflow_runtimes.telemetry_header import resolve_cache_subdirs
 
 from .i18n import (
@@ -348,6 +359,20 @@ def extract_watchdog_review_number(report_path: Path, *, fallback: int = 1) -> i
     return fallback
 
 
+def _is_session_completed(target_dir: Path) -> bool:
+    """Return `True` when `target_dir` recorded a completed workflow state or natural stop."""
+    rec = read_session_workflow_record(target_dir)
+    raw_state = (rec.get("state") or rec.get("status") or "") if isinstance(rec, Mapping) else ""
+    state_token = str(raw_state).strip().lower()
+    if state_token in COMPLETED_WORKFLOW_TOKENS:
+        return True
+    with suppress(OSError, ValueError):
+        stop = read_task_stop(target_dir)
+        if stop is not None and stop.is_natural_completion:
+            return True
+    return False
+
+
 def read_companion_sidecar_bundle(
     session_directory: Path,
     *,
@@ -355,9 +380,11 @@ def read_companion_sidecar_bundle(
     language: UiLanguage,
 ) -> CompanionSidecarBundle:
     """Read attached `subworkflows/sidecar-*` states for projection into a parent `AgentTeamSnapshot`."""
-    sub_root = session_directory.resolve() / WorkflowConfig.SUBWORKFLOWS_DIR_NAME
+    resolved_parent = session_directory.resolve()
+    sub_root = resolved_parent / WorkflowConfig.SUBWORKFLOWS_DIR_NAME
     if not sub_root.is_dir():
         return CompanionSidecarBundle()
+    parent_completed = _is_session_completed(resolved_parent)
 
     is_zh = language == "zh"
     raw_members: list[tuple[str, Mapping[str, Any]]] = []
@@ -381,33 +408,122 @@ def read_companion_sidecar_bundle(
             continue
         family, _ = classified
         sub_name = sub_dir.name
-        states = read_json_file_dict(
-            sub_dir / WorkflowConfig.RUNTIME_DIR_NAME / "agent_states.json"
-        )
-        if isinstance(states, Mapping) and isinstance(mem_list := states.get("members"), list):
-            for raw_m in mem_list:
-                if not isinstance(raw_m, Mapping):
-                    continue
-                wg = str(raw_m.get("workgroup") or "")
-                ag = str(raw_m.get("agent") or "")
-                if wg == "global" or not wg or not ag:
-                    continue
-                raw_members.append((sub_name, raw_m))
-                if (
-                    wg == "checkers"
-                    and str(raw_m.get("state") or "") in ("running", "queued")
-                    and str(raw_m.get("step") or "")
-                    not in ("check_knowledge", "check_reference_adoption")
-                ):
-                    raw_ids = raw_m.get("item_ids")
-                    if isinstance(raw_ids, list):
-                        clean_ids = tuple(str(x) for x in raw_ids if x is not None and str(x))
-                        if clean_ids:
-                            active_checker_items[ag] = clean_ids
-
         ckpt = read_json_file_dict(
             sub_dir / WorkflowConfig.RUNTIME_DIR_NAME / "workflow" / "checkpoint.json"
         )
+        states = read_json_file_dict(
+            sub_dir / WorkflowConfig.RUNTIME_DIR_NAME / "agent_states.json"
+        )
+        raw_mem_entries: list[Mapping[str, Any]] = [
+            raw_m
+            for raw_m in (
+                states.get("members", ())
+                if isinstance(states, Mapping) and isinstance(states.get("members"), list)
+                else ()
+            )
+            if isinstance(raw_m, Mapping)
+        ]
+        sub_recorded_pairs = {
+            (str(m.get("workgroup") or "").strip(), str(m.get("agent") or "").strip())
+            for m in raw_mem_entries
+            if str(m.get("workgroup") or "").strip() and str(m.get("agent") or "").strip()
+        }
+        sub_discovered = discover_saved_members(sub_dir)
+        sub_active_ckpt, sub_retired_ckpt = (
+            reconcile_checkpoint_seat_rosters(
+                ckpt,
+                discovered_pairs=sub_discovered,
+                recorded_state_pairs=sub_recorded_pairs,
+                role_quota_caps=read_saved_role_quota_caps(sub_dir),
+            )
+            if isinstance(ckpt, Mapping)
+            else (set(), set())
+        )
+        parent_states = read_json_file_dict(
+            resolved_parent / WorkflowConfig.RUNTIME_DIR_NAME / "agent_states.json"
+        )
+        parent_any_live = any(
+            isinstance(pm, Mapping)
+            and str(pm.get("state") or "ready") not in (PAUSED_PANE_STATES | TERMINAL_PANE_STATES)
+            for pm in (
+                parent_states.get("members", ())
+                if isinstance(parent_states, Mapping)
+                and isinstance(parent_states.get("members"), list)
+                else ()
+            )
+        )
+        sub_any_live = parent_any_live or any(
+            str(m.get("state") or "ready") not in (PAUSED_PANE_STATES | TERMINAL_PANE_STATES)
+            for m in raw_mem_entries
+            if m.get("workgroup") and m.get("agent")
+        )
+        sub_completed = parent_completed or _is_session_completed(sub_dir)
+        seen_sub_pairs: set[tuple[str, str]] = set()
+        for raw_m in raw_mem_entries:
+            wg = str(raw_m.get("workgroup") or "").strip()
+            ag = str(raw_m.get("agent") or "").strip()
+            if wg == "global" or not wg or not ag or (wg, ag) in seen_sub_pairs:
+                continue
+            seen_sub_pairs.add((wg, ag))
+            entry_to_add: Mapping[str, Any] = raw_m
+            if (
+                str(raw_m.get("state") or "") == "retired"
+                and not sub_completed
+                and (wg, ag) in sub_active_ckpt
+                and (wg, ag) not in sub_retired_ckpt
+            ):
+                entry_to_add = {
+                    **raw_m,
+                    "state": "sleeping" if sub_any_live else "paused",
+                }
+            elif (
+                not sub_any_live
+                and not sub_completed
+                and (wg, ag) in sub_retired_ckpt
+                and str(raw_m.get("state") or "") != "failed"
+            ):
+                entry_to_add = {**raw_m, "state": "retired"}
+            raw_members.append((sub_name, entry_to_add))
+            if (
+                wg == "checkers"
+                and str(entry_to_add.get("state") or "") in ("running", "queued")
+                and str(entry_to_add.get("step") or "")
+                not in ("check_knowledge", "check_reference_adoption")
+            ):
+                raw_ids = entry_to_add.get("item_ids")
+                if isinstance(raw_ids, list):
+                    clean_ids = tuple(str(x) for x in raw_ids if x is not None and str(x))
+                    if clean_ids:
+                        active_checker_items[ag] = clean_ids
+        extra_sub_pairs = sorted(
+            (
+                sub_discovered
+                | ((sub_active_ckpt - sub_retired_ckpt) if not sub_completed else set())
+            )
+            - seen_sub_pairs
+        )
+        for wg, ag in extra_sub_pairs:
+            if wg == "global" or not wg or not ag:
+                continue
+            is_active_seat = (
+                not sub_completed
+                and (wg, ag) in sub_active_ckpt
+                and (wg, ag) not in sub_retired_ckpt
+            )
+            synth_state = (
+                ("sleeping" if sub_any_live else "paused") if is_active_seat else "retired"
+            )
+            raw_members.append(
+                (
+                    sub_name,
+                    {
+                        "workgroup": wg,
+                        "agent": ag,
+                        "role": infer_role_name(f"{wg}/{ag}", {}),
+                        "state": synth_state,
+                    },
+                )
+            )
         if family == "watchdog":
             pub_list = _read_published_report_names(session_directory)
             latest_rev = int(ckpt.get("review_number") or 0) if isinstance(ckpt, Mapping) else 0

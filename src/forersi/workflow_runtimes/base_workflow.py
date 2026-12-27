@@ -881,18 +881,32 @@ class BaseWorkflow(ABC):
         _ = paused_all
         return ()
 
-    def saved_workgroup_member_names(self, workgroup_name: str) -> tuple[str, ...]:
-        """Return saved member names belonging to `workgroup_name` awaiting lazy re-instantiation."""
+    def owns_workgroup_member_names_externally(self, workgroup_name: str) -> bool:
+        """Return `True` when `workgroup_name` owns seat names per slot rather than scalar `saved_agent_names`."""
+        _ = workgroup_name
+        return False
+
+    def bound_unspawned_member_names(self, workgroup_name: str) -> tuple[str, ...]:
+        """Return persisted or slot-bound unspawned member names reserved in `workgroup_name`."""
         group = self.workgroups.workgroups_by_name.get(workgroup_name)
         if group is None:
             return ()
+        scalar_names = (
+            ()
+            if self.owns_workgroup_member_names_externally(workgroup_name)
+            else tuple(group.saved_agent_names.values())
+        )
         return tuple(
             dict.fromkeys(
                 name
-                for name in (*group.saved_member_names, *group.saved_agent_names.values())
-                if name
+                for name in (*group.saved_member_names, *scalar_names)
+                if name and not group.is_member_retired(name)
             )
         )
+
+    def saved_workgroup_member_names(self, workgroup_name: str) -> tuple[str, ...]:
+        """Return saved member names belonging to `workgroup_name` awaiting lazy re-instantiation."""
+        return self.bound_unspawned_member_names(workgroup_name)
 
     def logical_workgroup_names(self) -> tuple[str, ...]:
         """Return registered and uninstantiated logical workgroup names owned by this workflow."""
@@ -2769,7 +2783,9 @@ class BaseWorkflow(ABC):
         editor_ms = getattr(runtime, "last_editor_change_unix_ms", None)
         if isinstance(editor_ms, int | float) and not isinstance(editor_ms, bool) and editor_ms > 0:
             latest_in_ms = (
-                max(int(latest_in_ms), int(editor_ms)) if latest_in_ms is not None else int(editor_ms)
+                max(int(latest_in_ms), int(editor_ms))
+                if latest_in_ms is not None
+                else int(editor_ms)
             )
         if latest_in_ms is None or latest_in_ms <= 0:
             return False
@@ -3151,15 +3167,19 @@ class BaseWorkflow(ABC):
             workspaces = json.loads(ws_res.stdout).get("result", {}).get("workspaces", ())
             if not any(ws.get("workspace_id") == workspace_id for ws in workspaces):
                 return
+            explicit_paused = self.paused_checkpoint_members() if paused else set()
             paused_set = (
                 (
-                    self.paused_checkpoint_members()
+                    explicit_paused
                     or await asyncio.to_thread(discover_saved_members, self.session_directory)
                 )
                 if paused
                 else set()
             )
-            preserved_states = read_preserved_pause_member_states(self.runtime_directory)
+            preserved_states = read_preserved_pause_member_states(
+                self.runtime_directory,
+                active_paused_members=explicit_paused,
+            )
             if not paused:
                 preserved_states = {
                     pair: st for pair, st in preserved_states.items() if st == "failed"

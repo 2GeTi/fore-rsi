@@ -15,6 +15,10 @@ from typing import TYPE_CHECKING, Any
 from loguru import logger
 
 from forersi.agent_runtimes import canonical_harness_name, find_saved_member_harnesses
+from forersi.agent_runtimes.saved_transcript import (
+    discover_saved_members,
+    list_saved_member_transcript_files,
+)
 from forersi.config import WorkflowConfig
 from forersi.reporting import (
     BASELINE_ID,
@@ -350,13 +354,16 @@ class ExplorerPoolDriver:
                                 expected_wait_seconds=expected_wait,
                             )
                 if slot.agent is None and not slot.saved_agent_name:
-                    with suppress(FileNotFoundError):
-                        bound_item = self.workflow.exploration_pool.get(slot.active_item_id)
-                        slot.saved_agent_name = (
-                            bound_item.explorer_name or f"explorer-{slot.slot_index + 1}"
-                        )
-                    if not slot.saved_agent_name:
-                        slot.saved_agent_name = f"explorer-{slot.slot_index + 1}"
+                    bound_explorer_name: str | None = None
+                    if slot.active_item_id:
+                        with suppress(FileNotFoundError):
+                            bound_explorer_name = self.workflow.exploration_pool.get(
+                                slot.active_item_id
+                            ).explorer_name
+                    slot.saved_agent_name = self.resolve_slot_seat_name(
+                        slot.slot_index,
+                        bound_explorer_name,
+                    )
                 self.workflow.publish_agent_states()
                 if slot.agent is None:
                     await sync_workflow_sidebar_panes(self.workflow)
@@ -441,11 +448,16 @@ class ExplorerPoolDriver:
                         agent = await self.ensure_slot_agent(slot, workspace_id)
                     await agent.apply_pending_seat_account_switch()
             except AgentQuotaExhaustedError as quota_err:
-                if quota_err.agent is not None:
-                    await self.workflow.agent_scheduler.report_quota_exhausted(
-                        quota_err.agent,
-                        reason=str(quota_err),
+                startup_agent = (
+                    quota_err.agent if isinstance(quota_err.agent, ExplorerAgent) else None
+                )
+                if startup_agent is not None:
+                    await self.handle_explorer_quota_failover(
+                        slot,
+                        startup_agent,
+                        quota_err,
                     )
+                    continue
                 locked_family = self._locked_slot_model_family(slot)
                 if self.workflow.agent_scheduler.has_healthy_role_quota(
                     ExplorerAgent,
@@ -868,6 +880,36 @@ class ExplorerPoolDriver:
                 elastic_waiting += min(wait_cnt, bucket_headroom)
         return min(total_headroom, elastic_waiting)
 
+    def resolve_slot_seat_name(
+        self,
+        slot_index: int,
+        explicit_name: str | None = None,
+    ) -> str:
+        """Resolve the active or next non-retired `Explorer` seat name for `slot_index`."""
+        group = self.workflow.workgroups.ensure(EXPLORERS_WORKGROUP_NAME)
+        prefix = f"{EXPLORERS_WORKGROUP_NAME}/"
+        for full_key, raw_paths in self.workflow.checkpoint.retired_records.items():
+            if full_key.startswith(prefix) and full_key not in group.retired_records:
+                group.retired_records[full_key] = tuple(Path(p) for p in raw_paths)
+        clean_explicit = (explicit_name or "").strip()
+        if clean_explicit and not group.is_member_retired(clean_explicit):
+            return clean_explicit
+        historical_names = tuple(
+            ag_name
+            for wg_name, ag_name in discover_saved_members(self.workflow.session_directory)
+            if wg_name == EXPLORERS_WORKGROUP_NAME
+        )
+        if clean_explicit:
+            return group.allocate_successor_member_name(
+                clean_explicit,
+                historical_names=historical_names,
+            )
+        return group.resolve_logical_seat_member_name(
+            "explorer",
+            slot_index + 1,
+            historical_names=historical_names,
+        )
+
     def active_slot_agent_names(self) -> list[str]:
         """Return logical `Explorer` seat names across live workers and 0-token waiting/sleeping slots."""
         desired = self.desired_active_slots() if self.workflow.task.current_task is not None else 0
@@ -888,7 +930,7 @@ class ExplorerPoolDriver:
                 ):
                     chosen = slot.agent.agent_name
                 elif is_active_logical:
-                    chosen = slot.saved_agent_name or f"explorer-{slot.slot_index + 1}"
+                    chosen = self.resolve_slot_seat_name(slot.slot_index, slot.saved_agent_name)
                 else:
                     continue
                 if chosen and chosen not in names:
@@ -897,11 +939,11 @@ class ExplorerPoolDriver:
             saved_slots = list(self.workflow.checkpoint.explorer_pool_slots)
             for idx, saved in enumerate(saved_slots):
                 if not saved.dormant or saved.item_id is not None or idx < desired:
-                    chosen = saved.explorer_name or f"explorer-{idx + 1}"
+                    chosen = self.resolve_slot_seat_name(idx, saved.explorer_name)
                     if chosen and chosen not in names:
                         names.append(chosen)
             for idx in range(len(saved_slots), desired):
-                chosen = f"explorer-{idx + 1}"
+                chosen = self.resolve_slot_seat_name(idx)
                 if chosen not in names:
                     names.append(chosen)
         group = self.workflow.workgroups.workgroups_by_name.get(EXPLORERS_WORKGROUP_NAME)
@@ -922,7 +964,7 @@ class ExplorerPoolDriver:
             name = (
                 slot.agent.agent_name
                 if slot.agent is not None
-                else (slot.saved_agent_name or f"explorer-{slot.slot_index + 1}")
+                else self.resolve_slot_seat_name(slot.slot_index, slot.saved_agent_name)
             )
             is_spawned = (
                 (
@@ -1508,7 +1550,7 @@ class ExplorerPoolDriver:
             restored_saved_name = (
                 None
                 if (saved.dormant and item_id is None)
-                else (saved.explorer_name or f"explorer-{idx + 1}")
+                else self.resolve_slot_seat_name(idx, saved.explorer_name)
             )
             self.slots.append(
                 ExplorerSlot(
@@ -1548,15 +1590,19 @@ class ExplorerPoolDriver:
                     free_slot.active_item_id = eid
                     free_slot.state = step
                     if not free_slot.saved_agent_name:
-                        free_slot.saved_agent_name = (
-                            item.explorer_name or f"explorer-{free_slot.slot_index + 1}"
+                        free_slot.saved_agent_name = self.resolve_slot_seat_name(
+                            free_slot.slot_index,
+                            item.explorer_name,
                         )
                 else:
                     next_idx = len(self.slots)
                     self.slots.append(
                         ExplorerSlot(
                             slot_index=next_idx,
-                            saved_agent_name=(item.explorer_name or f"explorer-{next_idx + 1}"),
+                            saved_agent_name=self.resolve_slot_seat_name(
+                                next_idx,
+                                item.explorer_name,
+                            ),
                             state=step,
                             active_item_id=eid,
                         )
@@ -1564,12 +1610,13 @@ class ExplorerPoolDriver:
                 claimed_items.add(eid)
 
     def _trim_idle_slots(self, max_slots: int) -> None:
-        """Trim unbound, agentless trailing overflow slots and return any held directions."""
+        """Trim unbound, agentless trailing overflow slots, archive saved transcripts, and return directions."""
         cap = max(1, int(max_slots))
         current_task: asyncio.Task[Any] | None = None
         with suppress(RuntimeError):
             current_task = asyncio.current_task()
         returned_any = False
+        exp_group = self.workflow.workgroups.workgroups_by_name.get(EXPLORERS_WORKGROUP_NAME)
         while len(self.slots) > cap:
             tail = self.slots[-1]
             slot_lock = self._slot_locks.get(tail.slot_index)
@@ -1584,6 +1631,35 @@ class ExplorerPoolDriver:
             ):
                 break
             self.slots.pop()
+            if tail.saved_agent_name:
+                files = tuple(
+                    list_saved_member_transcript_files(
+                        self.workflow.session_directory,
+                        EXPLORERS_WORKGROUP_NAME,
+                        tail.saved_agent_name,
+                    )
+                )
+                has_history = bool(files) or bool(
+                    find_saved_member_harnesses(
+                        self.workflow.session_directory,
+                        EXPLORERS_WORKGROUP_NAME,
+                        tail.saved_agent_name,
+                    )
+                )
+                if has_history:
+                    target_group = exp_group or self.workflow.workgroups.ensure(
+                        EXPLORERS_WORKGROUP_NAME
+                    )
+                    exp_group = target_group
+                    target_group.consume_saved_member_name(tail.saved_agent_name)
+                    full_key = f"{EXPLORERS_WORKGROUP_NAME}/{tail.saved_agent_name}"
+                    merged = tuple(
+                        dict.fromkeys((*target_group.retired_records.get(full_key, ()), *files))
+                    )
+                    target_group.retired_records[full_key] = merged
+                    self.workflow.checkpoint.retired_records[full_key] = [str(p) for p in merged]
+                elif exp_group is not None:
+                    exp_group.consume_saved_member_name(tail.saved_agent_name)
             if self._return_direction(tail):
                 returned_any = True
             self._slot_tasks.pop(tail.slot_index, None)
@@ -2683,7 +2759,7 @@ class ExplorerPoolDriver:
         expected_name = (
             slot.agent.agent_name
             if slot.agent is not None
-            else (slot.saved_agent_name or f"explorer-{slot.slot_index + 1}")
+            else self.resolve_slot_seat_name(slot.slot_index, slot.saved_agent_name)
         )
         return group.has_saved_inbox_for(
             expected_name,
@@ -2889,13 +2965,19 @@ class ExplorerPoolDriver:
             or agent.state in (AgentState.RETIRED, AgentState.FAILED)
         ):
             return False
-        await agent.workgroup.discard_member(agent, forget_saved_name=True)
+        await agent.workgroup.discard_member(
+            agent,
+            forget_saved_name=clear_saved_name,
+            record_retired=clear_saved_name,
+        )
         slot.agent = None
         slot.preferred_settings = None
         slot.preferred_profile = None
         if clear_saved_name:
             slot.saved_agent_name = None
         self.workflow.save_checkpoint()
+        self.workflow.publish_agent_states()
+        await sync_workflow_sidebar_panes(self.workflow)
         self.wake_all(reconsider_parked=False)
         return True
 
@@ -2919,10 +3001,16 @@ class ExplorerPoolDriver:
         )
         slot.preferred_profile = (agent.specialty, cfg.skills, cfg.knowledge)
         preserved_name = agent.agent_name
-        await agent.workgroup.discard_member(agent, forget_saved_name=False)
+        await agent.workgroup.discard_member(
+            agent,
+            forget_saved_name=False,
+            record_retired=False,
+        )
         slot.agent = None
         slot.saved_agent_name = preserved_name
         self.workflow.save_checkpoint()
+        self.workflow.publish_agent_states()
+        await sync_workflow_sidebar_panes(self.workflow)
         self.wake_all(reconsider_parked=False)
         return True
 
@@ -2949,6 +3037,7 @@ class ExplorerPoolDriver:
             prior_short_name = (
                 prior_agent.agent_name if prior_agent is not None else slot.saved_agent_name
             )
+            prior_files: tuple[Path, ...] = ()
             if prior_agent is not None:
                 prior_model_label = (
                     prior_agent.agent_runtime.model_selection()[0]
@@ -2961,6 +3050,29 @@ class ExplorerPoolDriver:
                     prior_full,
                 )
                 slot.agent = None
+            elif prior_short_name:
+                prior_files = tuple(
+                    await asyncio.to_thread(
+                        list_saved_member_transcript_files,
+                        self.workflow.session_directory,
+                        EXPLORERS_WORKGROUP_NAME,
+                        prior_short_name,
+                    )
+                )
+                has_saved_harness = bool(prior_files) or bool(
+                    find_saved_member_harnesses(
+                        self.workflow.session_directory,
+                        EXPLORERS_WORKGROUP_NAME,
+                        prior_short_name,
+                    )
+                )
+                if has_saved_harness:
+                    group = self.workflow.workgroups.ensure(EXPLORERS_WORKGROUP_NAME)
+                    group.consume_saved_member_name(prior_short_name)
+                    full_key = f"{EXPLORERS_WORKGROUP_NAME}/{prior_short_name}"
+                    group.retired_records[full_key] = tuple(
+                        dict.fromkeys((*group.retired_records.get(full_key, ()), *prior_files))
+                    )
             if prior_short_name:
                 clear_pending_turn1_briefing(
                     self.workflow.workflow_runtime_directory,
@@ -2972,6 +3084,7 @@ class ExplorerPoolDriver:
                 slot.saved_agent_name = None
             elif prior_short_name and (
                 prior_agent is not None
+                or bool(prior_files)
                 or bool(
                     find_saved_member_harnesses(
                         self.workflow.session_directory,
@@ -3102,7 +3215,10 @@ class ExplorerPoolDriver:
             return False
         prior_full_name = agent.get_full_name()
         keep_seat = (
-            family_still_configured or slot.slot_index < self.workflow.authorized_explorer_slots()
+            slot.slot_index < self.workflow.authorized_explorer_slots()
+            or (slot.active_item_id is not None and family_still_configured)
+            or self.primary_study_owner_slot == slot.slot_index
+            or self.baseline_claim_owner_slot == slot.slot_index
         )
         if keep_seat:
             if slot.active_item_id is not None and family_still_configured:
@@ -3357,7 +3473,10 @@ class ExplorerPoolDriver:
                 workspace_id=workspace_id,
                 is_entry_agent=False,
                 initial_state=initial_state,
-                saved_agent_name=slot.saved_agent_name or f"explorer-{slot.slot_index + 1}",
+                saved_agent_name=self.resolve_slot_seat_name(
+                    slot.slot_index,
+                    slot.saved_agent_name,
+                ),
                 preferred_settings=pref_settings,
                 preferred_profile=pref_profile,
                 required_family=locked_family,
@@ -3439,6 +3558,7 @@ class ExplorerPoolDriver:
                         slots_to_replace.append(slot)
         if retired_any:
             self._trim_idle_slots(self.workflow.authorized_explorer_slots())
+            self.workflow.save_checkpoint()
             self.workflow.publish_agent_states()
             self.wake_all(reconsider_parked=False)
 
@@ -3479,6 +3599,7 @@ class ExplorerPoolDriver:
     ) -> None:
         """Report quota depletion on `agent`; fail over onto backup quota or pause `agent` in place."""
         prior_full_name = agent.get_full_name()
+        workgroup = agent.workgroup
 
         def preserve_slot_on_pause() -> None:
             if self.primary_study_owner_slot == slot.slot_index:
@@ -3489,9 +3610,19 @@ class ExplorerPoolDriver:
         prior_short = agent.agent_name
         successor_short = ""
         failover_briefing: Turn1Briefing | None = None
+        had_saved_history = False
 
         async def assign_slot_successor_before_replace() -> None:
-            nonlocal successor_short, failover_briefing
+            nonlocal successor_short, failover_briefing, had_saved_history
+            prior_files = agent.agent_runtime.conversation_files() or tuple(
+                await asyncio.to_thread(
+                    list_saved_member_transcript_files,
+                    self.workflow.session_directory,
+                    workgroup.workgroup_name,
+                    prior_short,
+                )
+            )
+            had_saved_history = prior_short in workgroup.agents or bool(prior_files)
             if slot.active_item_id is not None:
                 failover_briefing = await asyncio.to_thread(
                     self.build_quota_failover_briefing,
@@ -3499,19 +3630,31 @@ class ExplorerPoolDriver:
                     prior_member=prior_full_name,
                     reason=str(error),
                 )
-            else:
+            elif had_saved_history:
                 failover_briefing = await asyncio.to_thread(
                     build_default_boundary_briefing,
                     agent,
                     kind="boundary",
                 )
             slot.agent = None
-            successor_short = agent.workgroup.allocate_successor_member_name(prior_short)
-            slot.saved_agent_name = successor_short
+            if had_saved_history:
+                workgroup.consume_saved_member_name(prior_short)
+                if prior_short not in workgroup.agents and prior_files:
+                    workgroup.retired_records[prior_full_name] = tuple(
+                        dict.fromkeys(
+                            (*workgroup.retired_records.get(prior_full_name, ()), *prior_files)
+                        )
+                    )
+                successor_short = workgroup.allocate_successor_member_name(prior_short)
+                slot.saved_agent_name = successor_short
+            else:
+                successor_short = prior_short
+                slot.saved_agent_name = prior_short
 
         locked_family = self._locked_slot_model_family(slot)
+        live_to_discard = agent if prior_short in workgroup.agents else None
         replaced = await self.workflow.resolve_quota_exhaustion(
-            agent,
+            live_to_discard,
             error,
             required_roles=(ExplorerAgent,),
             required_family=locked_family,
@@ -3524,9 +3667,9 @@ class ExplorerPoolDriver:
                 self.workflow.publish_agent_states()
                 return
             raise error
-        if successor_short:
-            if moved_inbox := agent.workgroup.saved_inboxes.pop(prior_short, None):
-                agent.workgroup.stash_saved_inbox(successor_short, moved_inbox, prepend=True)
+        if had_saved_history and successor_short and successor_short != prior_short:
+            if moved_inbox := workgroup.saved_inboxes.pop(prior_short, None):
+                workgroup.stash_saved_inbox(successor_short, moved_inbox, prepend=True)
             await asyncio.to_thread(
                 persist_rotation_seat_heritage,
                 agent,

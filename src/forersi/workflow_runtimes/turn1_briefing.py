@@ -45,6 +45,8 @@ from forersi.workflows.principles import read_core_principles_text
 
 if TYPE_CHECKING:
     from forersi.workflow_runtimes.base_agent import BaseAgent
+    from forersi.workflow_runtimes.base_workflow import BaseWorkflow
+    from forersi.workflow_runtimes.workgroup import Workgroup
 
 BRIEFINGS_DIR_NAME = "briefings"
 MAX_TURN1_BRIEFING_BYTES = 32_768
@@ -114,6 +116,7 @@ __all__ = [
     "read_planned_rotation_counts",
     "render_turn1_briefing_markdown",
     "retire_agent_onto_successor_seat",
+    "retire_unspawned_member_onto_successor_seat",
     "rotate_agent_conversation",
     "write_pending_turn1_briefing",
 ]
@@ -538,22 +541,36 @@ async def retire_agent_onto_successor_seat(
     """Archive `agent` as `RETIRED` in its workgroup and arm a 4D Turn-1 handoff onto its `-2/-3/-4` successor seat."""
     import asyncio
 
+    from forersi.agent_runtimes.saved_transcript import discover_saved_members
     from forersi.workflow_runtimes.seat_heritage import persist_rotation_seat_heritage
 
     wg = agent.workgroup
+    workflow = agent.base_workflow
     prior_short = agent.agent_name
     prior_full = agent.get_full_name()
     role_name = agent.role_name
     is_non_blind = role_name != "Checker"
-    runtime_dir = agent.base_workflow.workflow_runtime_directory
+    runtime_dir = workflow.workflow_runtime_directory
     effective_briefing = (
         (briefing or build_default_boundary_briefing(agent, kind="boundary"))
         if is_non_blind
         else None
     )
-    successor_name = wg.allocate_successor_member_name(prior_short)
+    discovered = await asyncio.to_thread(discover_saved_members, workflow.session_directory)
+    historical_wg_names = tuple(
+        ag_name for wg_name, ag_name in discovered if wg_name == wg.workgroup_name
+    )
+    successor_name = wg.allocate_successor_member_name(
+        prior_short,
+        historical_names=historical_wg_names,
+    )
     successor_full = f"{wg.workgroup_name}/{successor_name}"
     await wg.discard_member(agent, forget_saved_name=True)
+    if (
+        not workflow.owns_workgroup_member_names_externally(wg.workgroup_name)
+        and successor_name not in wg.saved_member_names
+    ):
+        wg.saved_member_names.append(successor_name)
     if is_non_blind:
         if moved_inbox := wg.saved_inboxes.pop(prior_short, None):
             wg.stash_saved_inbox(successor_name, moved_inbox, prepend=True)
@@ -576,12 +593,89 @@ async def retire_agent_onto_successor_seat(
             ledger_member=prior_full,
         )
     logger.info(
-        "Retired {} at clean boundary ({}) onto successor seat {} with pending Turn-1 briefing.",
+        "Retired {} at clean boundary ({}) onto successor seat {}{}.",
         prior_full,
         reason,
         successor_full,
+        " with pending Turn-1 briefing" if is_non_blind else "",
     )
     return successor_name
+
+
+def retire_unspawned_member_onto_successor_seat(
+    workflow: BaseWorkflow,
+    workgroup: Workgroup,
+    prior_short_name: str,
+    *,
+    role_name: str,
+    reason: str,
+    briefing: Turn1Briefing | None = None,
+    kind: BriefingKind = "kick",
+    force_advance: bool = False,
+) -> str:
+    """Archive an uninstantiated seat's saved history into `retired_records` and arm its `-2/-3` successor."""
+    from forersi.agent_runtimes import find_saved_member_harnesses
+    from forersi.agent_runtimes.saved_transcript import (
+        discover_saved_members,
+        list_saved_member_transcript_files,
+    )
+
+    session_dir = workflow.session_directory
+    wg_name = workgroup.workgroup_name
+    prior_short = prior_short_name.strip()
+    prior_full = f"{wg_name}/{prior_short}"
+    files = tuple(list_saved_member_transcript_files(session_dir, wg_name, prior_short))
+    has_history = bool(files) or bool(
+        find_saved_member_harnesses(session_dir, wg_name, prior_short)
+    )
+    should_advance = force_advance or has_history or workgroup.is_member_retired(prior_short)
+
+    if should_advance:
+        workgroup.consume_saved_member_name(prior_short)
+        if workgroup.saved_agent_names.get(role_name) == prior_short:
+            workgroup.saved_agent_names.pop(role_name, None)
+        if has_history:
+            merged_files = tuple(
+                dict.fromkeys((*workgroup.retired_records.get(prior_full, ()), *files))
+            )
+            workgroup.retired_records[prior_full] = merged_files
+            ckpt = getattr(workflow, "checkpoint", None)
+            retired_map = getattr(ckpt, "retired_records", None)
+            if isinstance(retired_map, dict):
+                retired_map[prior_full] = [str(p) for p in merged_files]
+        historical_wg_names = tuple(
+            ag_name
+            for disc_wg, ag_name in discover_saved_members(session_dir)
+            if disc_wg == wg_name
+        )
+        next_short = workgroup.allocate_successor_member_name(
+            prior_short,
+            historical_names=historical_wg_names,
+        )
+        if moved_inbox := workgroup.saved_inboxes.pop(prior_short, None):
+            workgroup.stash_saved_inbox(next_short, moved_inbox, prepend=True)
+    else:
+        next_short = prior_short
+
+    if not workflow.owns_workgroup_member_names_externally(wg_name):
+        if next_short not in workgroup.saved_member_names:
+            workgroup.saved_member_names.append(next_short)
+        if workgroup.saved_agent_names.get(role_name) in (None, prior_short):
+            workgroup.saved_agent_names[role_name] = next_short
+
+    if role_name != "Checker":
+        write_pending_turn1_briefing(
+            workflow.workflow_runtime_directory,
+            f"{wg_name}/{next_short}",
+            kind=kind,
+            reason=reason,
+            role=role_name,
+            slot_reserved=True,
+            briefing=briefing,
+            predecessor_member=prior_full if next_short != prior_short else None,
+            ledger_member=prior_full,
+        )
+    return next_short
 
 
 async def rotate_agent_conversation(

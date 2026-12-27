@@ -16,7 +16,6 @@ from pathlib import Path
 from time import monotonic
 from typing import ClassVar, Literal, cast
 
-from forersi.agent_runtimes import find_saved_member_harnesses
 from forersi.agent_runtimes.usage import (
     SessionUsageSummary,
     TokenUsage,
@@ -59,6 +58,7 @@ from forersi.workflow_runtimes.session_monitor import (
     collect_target_accessible_directories,
     resolve_monitored_session_target,
 )
+from forersi.workflow_runtimes.sidebar_panes import sync_workflow_sidebar_panes
 from forersi.workflow_runtimes.subworkflows import discover_session_subworkflows
 from forersi.workflow_runtimes.task import Task, TaskRevision
 from forersi.workflow_runtimes.task_pool_workflow import (
@@ -84,7 +84,7 @@ from forersi.workflow_runtimes.task_state import (
 from forersi.workflow_runtimes.turn1_briefing import (
     KickDirective,
     Turn1Briefing,
-    write_pending_turn1_briefing,
+    retire_unspawned_member_onto_successor_seat,
 )
 from forersi.workflow_runtimes.turn_errors import first_recoverable_fault
 from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
@@ -1669,28 +1669,17 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
             if resolved_saved is None:
                 return False
             saved_short = saved_by_full[resolved_saved]
-            prior_full = f"{self.lead_workgroup_name}/{saved_short}"
-            next_short = saved_short
-            if find_saved_member_harnesses(
-                self.session_directory,
-                self.lead_workgroup_name,
+            next_short = await asyncio.to_thread(
+                retire_unspawned_member_onto_successor_seat,
+                self,
+                group,
                 saved_short,
-            ):
-                next_short = group.allocate_successor_member_name(saved_short)
-                if moved_inbox := group.saved_inboxes.pop(saved_short, None):
-                    group.stash_saved_inbox(next_short, moved_inbox, prepend=True)
-            self.set_saved_lead_agent_name(next_short)
-            group.saved_agent_names[SupervisorAgent.role_name] = next_short
-            write_pending_turn1_briefing(
-                self.workflow_runtime_directory,
-                f"{self.lead_workgroup_name}/{next_short}",
-                kind=briefing.kind,
+                role_name=SupervisorAgent.role_name,
                 reason=reason,
-                role=SupervisorAgent.role_name,
-                slot_reserved=True,
                 briefing=briefing,
-                ledger_member=prior_full,
+                kind=briefing.kind,
             )
+            self.set_saved_lead_agent_name(next_short)
             self.checkpoint.pending_feedback = (
                 f"Outer Watchdog (`{sender}`) triggered an anti-corruption reset: {reason}"
             )
@@ -1698,6 +1687,8 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
                 self.checkpoint.pending_wake_reasons.append("watchdog_kick_respawn")
             self.mark_prenode_cycle_settled()
             self.save_checkpoint()
+            self.publish_agent_states()
+            await sync_workflow_sidebar_panes(self)
             self.operator_interrupt.set()
             return True
         kicked = await member.kick_and_respawn(

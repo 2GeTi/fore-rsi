@@ -855,35 +855,13 @@ class SidecarCheckerWorkflow(
             steer=True,
         )
 
-    async def persist_checker_seat_rotation(
-        self,
-        prior_name: str,
-        next_name: str,
-    ) -> None:
-        """Advance `checkpoint.checker_name` and flush `checkpoint.json` under `_steering_lock`."""
+    async def record_active_checker_seats(self) -> None:
+        """Persist all active and reserved `checkers` workgroup seats atomically under `_steering_lock`."""
         async with self._steering_lock:
-            if self.checkpoint.checker_name in (None, prior_name):
-                self.checkpoint.checker_name = next_name
             snapshot = self.snapshot_checkpoint_for_save()
             if snapshot is not None:
                 await asyncio.to_thread(self.flush_checkpoint_snapshot, snapshot)
-
-    async def record_active_checker_name(
-        self,
-        agent_name: str,
-        active_names: frozenset[str],
-    ) -> None:
-        """Persist `checkpoint.checker_name` under `_steering_lock` when attached slots spawn."""
-        async with self._steering_lock:
-            if (
-                self.checkpoint.checker_name is not None
-                and self.checkpoint.checker_name in active_names
-            ):
-                return
-            self.checkpoint.checker_name = agent_name
-            snapshot = self.snapshot_checkpoint_for_save()
-            if snapshot is not None:
-                await asyncio.to_thread(self.flush_checkpoint_snapshot, snapshot)
+        self.publish_agent_states()
 
     async def acquire_steering_context(
         self,

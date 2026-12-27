@@ -17,7 +17,7 @@ import asyncio
 import inspect
 import json
 from abc import abstractmethod
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from contextlib import suppress
 from pathlib import Path
 from typing import Any, ClassVar, Literal, cast
@@ -27,7 +27,11 @@ from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from forersi.agent_runtimes import canonical_harness_name, find_saved_member_harnesses
-from forersi.agent_runtimes.saved_transcript import list_saved_member_transcript_files
+from forersi.agent_runtimes.saved_transcript import (
+    discover_saved_members,
+    list_saved_member_transcript_files,
+)
+from forersi.agent_runtimes.usage_store import parse_member_seat_and_generation
 from forersi.config import WorkflowConfig
 from forersi.utils.paths import write_private_text
 from forersi.utils.prompt_renderer import merge_prompts
@@ -49,6 +53,7 @@ from forersi.workflow_runtimes.exploration_pool import (
 from forersi.workflow_runtimes.member_state_snapshot import build_saved_member_state_entry
 from forersi.workflow_runtimes.run_state import WorkflowState
 from forersi.workflow_runtimes.seat_heritage import persist_rotation_seat_heritage
+from forersi.workflow_runtimes.seat_roster import reconcile_checkpoint_seat_rosters
 from forersi.workflow_runtimes.session_location import rebase_session_internal_path
 from forersi.workflow_runtimes.sidebar_panes import sync_workflow_sidebar_panes
 from forersi.workflow_runtimes.step_tools import StepModelValidator
@@ -112,6 +117,7 @@ class LeadCheckerCheckpoint(BaseModel):
     agent_name_counters: dict[str, int] = Field(default_factory=dict)
     coordinator_name: str | None = None
     checker_name: str | None = None
+    workgroup_members: dict[str, list[str]] | None = None
     pending_feedback: str | None = None
     pending_wake_reasons: list[str] = Field(default_factory=list)
     pending_agent_inboxes: dict[str, list[InboxNoticeCheckpoint]] = Field(default_factory=dict)
@@ -633,9 +639,9 @@ class LeadCheckerPoolWorkflow[
         if not self.has_owned_exploration_pool():
             self.release_unowned_empty_exploration_pool()
         if self.resume or self.standby:
-            self.restore_saved_checkpoint()
             if self.task.current_task is not None and not self.subworkflow_reparse_task:
                 await self.apply_saved_task_quotas(self.task.current_task)
+            self.restore_saved_checkpoint()
 
         needs_operator_update = (
             bool(workspace_id)
@@ -745,6 +751,17 @@ class LeadCheckerPoolWorkflow[
         self.was_activated = True
         self.can_clear_task_stop = False
         self.task.start_clock()
+        for wg_name, role_cls in dict.fromkeys(
+            (
+                (self.lead_workgroup_name, self.lead_role_cls),
+                (self.checker_workgroup_name, self.checker_role_cls),
+            )
+        ):
+            await self.retire_over_quota_workgroup_seats(
+                wg_name,
+                role_cls,
+                persist_checkpoint=False,
+            )
         self.save_checkpoint()
         self.publish_agent_states()
         await sync_workflow_sidebar_panes(self)
@@ -870,7 +887,10 @@ class LeadCheckerPoolWorkflow[
         group = self.workgroups.ensure(workgroup_name)
         prior_names = [m.agent_name for m in group.members_of_role(role_cls)]
         await group.reactivate_members(self)
-        for existing_member in list(group.members_of_role(role_cls)):
+        for existing_member in sorted(
+            list(group.members_of_role(role_cls)),
+            key=self._over_quota_retirement_order,
+        ):
             if existing_member.agent_runtime.closed or existing_member.state.is_terminal:
                 await group.discard_member(existing_member)
                 continue
@@ -1051,14 +1071,45 @@ class LeadCheckerPoolWorkflow[
             }
         )
 
-    async def retire_member_if_over_quota(self, member: BaseAgent) -> bool:
+    def _over_quota_retirement_order(self, member: BaseAgent) -> tuple[int, int]:
+        """Sort zero-limit/depleted slots first and highest logical seat numbers first."""
+        slot = self.agent_scheduler.active_agents.get(member)
+        zero_or_exhausted = 0
+        if slot is not None:
+            role_cls, settings = slot
+            limit = self.agent_scheduler.quotas.get(role_cls, {}).get(settings, 0)
+            if limit == 0 or self.agent_scheduler.is_pair_exhausted(settings[0], settings[1]):
+                zero_or_exhausted = -1
+        _, seat_num, _ = parse_member_seat_and_generation(member.agent_name)
+        return (zero_or_exhausted, -seat_num)
+
+    async def retire_member_if_over_quota(
+        self,
+        member: BaseAgent,
+        *,
+        persist_checkpoint: bool = True,
+    ) -> bool:
         """Retire an idle over-quota lead or checker member, preserving 4D handoff onto `-2/-3` when lead quota remains."""
         if not member.can_retire_if_over_quota():
             return False
         prior_name = member.agent_name
         prior_full = member.get_full_name()
         role_cls = type(member)
-        if member.role_name != "Checker" and self.agent_scheduler.has_healthy_role_quota(role_cls):
+        workgroup = member.workgroup
+        max_cap = self.agent_scheduler.max_concurrent_role(role_cls)
+        live_count = sum(
+            1
+            for peer in workgroup.members_of_role(role_cls)
+            if not peer.agent_runtime.closed and not peer.state.is_terminal
+        )
+        needs_replacement_seat = max_cap == "unlimited" or (
+            int(max_cap) > 0 and (live_count - 1) < int(max_cap)
+        )
+        if (
+            member.role_name != "Checker"
+            and needs_replacement_seat
+            and self.agent_scheduler.has_healthy_role_quota(role_cls)
+        ):
             successor_name = await retire_agent_onto_successor_seat(
                 member,
                 reason=f"Live backend/model switch from {prior_full}",
@@ -1066,10 +1117,151 @@ class LeadCheckerPoolWorkflow[
             )
             if self.saved_lead_agent_name == prior_name:
                 self.set_saved_lead_agent_name(successor_name)
-            member.workgroup.saved_agent_names[member.role_name] = successor_name
-            self.save_checkpoint()
+            workgroup.saved_agent_names[member.role_name] = successor_name
+            if successor_name not in workgroup.saved_member_names:
+                workgroup.saved_member_names.append(successor_name)
+            if persist_checkpoint:
+                self.save_checkpoint()
             return True
-        return await member.retire_if_over_quota()
+        retired = await member.retire_if_over_quota()
+        if retired:
+            if workgroup.saved_agent_names.get(member.role_name) == prior_name:
+                workgroup.saved_agent_names.pop(member.role_name, None)
+            if (
+                member.role_name == "Checker"
+                and needs_replacement_seat
+                and self.agent_scheduler.has_healthy_role_quota(role_cls)
+            ):
+                successor_name = workgroup.allocate_successor_member_name(prior_name)
+                if successor_name not in workgroup.saved_member_names:
+                    workgroup.saved_member_names.append(successor_name)
+                if self.checkpoint.checker_name == prior_name:
+                    self.checkpoint.checker_name = successor_name
+            if persist_checkpoint:
+                self.save_checkpoint()
+        return retired
+
+    async def retire_over_quota_workgroup_seats(
+        self,
+        workgroup_name: str,
+        role_cls: type[BaseAgent],
+        *,
+        exclude_members: Collection[BaseAgent] = (),
+        sync_extra_tools: bool = False,
+        persist_checkpoint: bool = True,
+    ) -> bool:
+        """Retire idle over-quota `role_cls` members and trim/archive excess unspawned `saved_member_names`."""
+        group = self.workgroups.workgroups_by_name.get(workgroup_name)
+        if group is None:
+            return False
+        excluded = set(exclude_members)
+        idle_members = [
+            member
+            for member in list(group.members_of_role(role_cls))
+            if member not in excluded
+            and not member.is_starting
+            and not member.agent_runtime.closed
+            and not member.state.is_terminal
+            and member.state != AgentState.RUNNING
+        ]
+        mutated = False
+        for member in sorted(idle_members, key=self._over_quota_retirement_order):
+            if sync_extra_tools:
+                member.sync_extra_role_tools(self.extra_role_tools(member))
+            if await self.retire_member_if_over_quota(member, persist_checkpoint=False):
+                mutated = True
+
+        role_prefix = role_cls.role_name.lower()
+        cap = self._configured_role_quota_cap(role_cls)
+        if cap is not None:
+            cap_int = max(0, int(cap))
+            live_names = {
+                member.agent_name
+                for member in group.members_of_role(role_cls)
+                if not member.agent_runtime.closed and not member.state.is_terminal
+            }
+            unspawned_candidates: list[str] = [
+                name
+                for name in list(group.saved_member_names)
+                if name not in live_names
+                and not group.is_member_retired(name)
+                and parse_member_seat_and_generation(name)[0] == role_prefix
+            ]
+            role_saved = group.saved_agent_names.get(role_cls.role_name)
+            if (
+                role_saved
+                and role_saved not in live_names
+                and role_saved not in unspawned_candidates
+                and not group.is_member_retired(role_saved)
+                and parse_member_seat_and_generation(role_saved)[0] == role_prefix
+            ):
+                unspawned_candidates.append(role_saved)
+            unspawned = sorted(
+                unspawned_candidates,
+                key=lambda name: parse_member_seat_and_generation(name)[1],
+                reverse=True,
+            )
+            excess = max(0, len(live_names) + len(unspawned) - cap_int)
+            for trimmed_name in unspawned[:excess]:
+                group.consume_saved_member_name(trimmed_name)
+                if group.saved_agent_names.get(role_cls.role_name) == trimmed_name:
+                    group.saved_agent_names.pop(role_cls.role_name, None)
+                files = tuple(
+                    await asyncio.to_thread(
+                        list_saved_member_transcript_files,
+                        self.session_directory,
+                        group.workgroup_name,
+                        trimmed_name,
+                    )
+                )
+                has_history = bool(files) or bool(
+                    await asyncio.to_thread(
+                        find_saved_member_harnesses,
+                        self.session_directory,
+                        group.workgroup_name,
+                        trimmed_name,
+                    )
+                )
+                if has_history:
+                    full_key = f"{group.workgroup_name}/{trimmed_name}"
+                    merged_files = tuple(
+                        dict.fromkeys((*group.retired_records.get(full_key, ()), *files))
+                    )
+                    group.retired_records[full_key] = merged_files
+                    self.checkpoint.retired_records[full_key] = [str(p) for p in merged_files]
+                if (
+                    self.checkpoint.workgroup_members
+                    and group.workgroup_name in self.checkpoint.workgroup_members
+                ):
+                    self.checkpoint.workgroup_members[group.workgroup_name] = [
+                        m
+                        for m in self.checkpoint.workgroup_members[group.workgroup_name]
+                        if m != trimmed_name
+                    ]
+                mutated = True
+
+        if mutated:
+            remaining = [
+                name
+                for name in group.active_member_names(
+                    dormant_agents=frozenset(self.agent_scheduler.dormant_agents)
+                )
+                if parse_member_seat_and_generation(name)[0] == role_prefix
+            ]
+            next_primary = remaining[0] if remaining else None
+            if next_primary is not None:
+                group.saved_agent_names[role_cls.role_name] = next_primary
+            else:
+                group.saved_agent_names.pop(role_cls.role_name, None)
+            if workgroup_name == self.lead_workgroup_name and role_cls is self.lead_role_cls:
+                setattr(self.checkpoint, self.lead_checkpoint_field, next_primary)
+            if workgroup_name == self.checker_workgroup_name and role_cls is self.checker_role_cls:
+                self.checkpoint.checker_name = next_primary
+            if persist_checkpoint:
+                self.save_checkpoint()
+            else:
+                self.snapshot_checkpoint_for_save()
+        return mutated
 
     async def failover_exhausted_agent(
         self,
@@ -1083,12 +1275,31 @@ class LeadCheckerPoolWorkflow[
         prior_full = exhausted_agent.get_full_name() if exhausted_agent is not None else ""
         successor_name = ""
         failover_briefing: Turn1Briefing | None = None
+        had_saved_history = False
 
         async def assign_successor_before_replace() -> None:
-            nonlocal successor_name, failover_briefing
+            nonlocal successor_name, failover_briefing, had_saved_history
             if exhausted_agent is None:
                 return
-            successor_name = exhausted_agent.workgroup.allocate_successor_member_name(prior_name)
+            workgroup = exhausted_agent.workgroup
+            prior_files = exhausted_agent.agent_runtime.conversation_files() or tuple(
+                await asyncio.to_thread(
+                    list_saved_member_transcript_files,
+                    self.session_directory,
+                    workgroup.workgroup_name,
+                    prior_name,
+                )
+            )
+            had_saved_history = prior_name in workgroup.agents or bool(prior_files)
+            if not had_saved_history:
+                successor_name = prior_name
+                return
+            workgroup.consume_saved_member_name(prior_name)
+            if prior_name not in workgroup.agents and prior_files:
+                workgroup.retired_records[prior_full] = tuple(
+                    dict.fromkeys((*workgroup.retired_records.get(prior_full, ()), *prior_files))
+                )
+            successor_name = workgroup.allocate_successor_member_name(prior_name)
             if exhausted_agent.role_name != "Checker":
                 failover_briefing = await asyncio.to_thread(
                     self.build_quota_failover_briefing,
@@ -1097,17 +1308,23 @@ class LeadCheckerPoolWorkflow[
                 )
             if self.saved_lead_agent_name == prior_name:
                 setattr(self.checkpoint, self.lead_checkpoint_field, successor_name)
-                exhausted_agent.workgroup.saved_agent_names[exhausted_agent.role_name] = (
-                    successor_name
-                )
+                workgroup.saved_agent_names[exhausted_agent.role_name] = successor_name
             if self.checkpoint.checker_name == prior_name:
                 self.checkpoint.checker_name = successor_name
-                exhausted_agent.workgroup.saved_agent_names[exhausted_agent.role_name] = (
-                    successor_name
-                )
+                workgroup.saved_agent_names[exhausted_agent.role_name] = successor_name
+            if successor_name not in workgroup.saved_member_names:
+                workgroup.saved_member_names.append(successor_name)
 
+        live_to_discard = (
+            exhausted_agent
+            if (
+                exhausted_agent is not None
+                and exhausted_agent.agent_name in exhausted_agent.workgroup.agents
+            )
+            else None
+        )
         replaced = await self.resolve_quota_exhaustion(
-            exhausted_agent,
+            live_to_discard,
             error,
             required_roles=required_roles,
             before_replace=assign_successor_before_replace,
@@ -1116,8 +1333,10 @@ class LeadCheckerPoolWorkflow[
             if (
                 exhausted_agent is not None
                 and exhausted_agent.role_name != "Checker"
+                and had_saved_history
                 and prior_name
                 and successor_name
+                and successor_name != prior_name
             ):
                 if moved_inbox := exhausted_agent.workgroup.saved_inboxes.pop(prior_name, None):
                     exhausted_agent.workgroup.stash_saved_inbox(
@@ -1256,14 +1475,47 @@ class LeadCheckerPoolWorkflow[
                 planned=False,
             )
         else:
-            successor_name = workgroup.allocate_successor_member_name(prior_name)
+            workgroup.consume_saved_member_name(prior_name)
+            discovered = await asyncio.to_thread(discover_saved_members, self.session_directory)
+            historical_wg_names = tuple(
+                ag_name for wg_name, ag_name in discovered if wg_name == workgroup.workgroup_name
+            )
+            successor_name = workgroup.allocate_successor_member_name(
+                prior_name,
+                historical_names=historical_wg_names,
+            )
             if prior_name in workgroup.agents:
                 await workgroup.discard_member(checker, forget_saved_name=True)
+            else:
+                prior_full = checker.get_full_name()
+                prior_files = checker.agent_runtime.conversation_files() or tuple(
+                    await asyncio.to_thread(
+                        list_saved_member_transcript_files,
+                        self.session_directory,
+                        workgroup.workgroup_name,
+                        prior_name,
+                    )
+                )
+                if prior_files or await asyncio.to_thread(
+                    find_saved_member_harnesses,
+                    self.session_directory,
+                    workgroup.workgroup_name,
+                    prior_name,
+                ):
+                    workgroup.retired_records[prior_full] = tuple(
+                        dict.fromkeys(
+                            (*workgroup.retired_records.get(prior_full, ()), *prior_files)
+                        )
+                    )
+        if successor_name not in workgroup.saved_member_names:
+            workgroup.saved_member_names.append(successor_name)
         if self.checkpoint.checker_name in (None, prior_name):
             self.checkpoint.checker_name = successor_name
-        workgroup.saved_agent_names[self.checker_role_cls.role_name] = successor_name
+        if workgroup.saved_agent_names.get(self.checker_role_cls.role_name) in (None, prior_name):
+            workgroup.saved_agent_names[self.checker_role_cls.role_name] = successor_name
         self.save_checkpoint()
         self.publish_agent_states()
+        await sync_workflow_sidebar_panes(self)
 
     # ------------------------------------------------------------------
     # Standby, operator steering, stop handling, and checkpoint helpers
@@ -1273,18 +1525,32 @@ class LeadCheckerPoolWorkflow[
         """Return the running idle state (`'waiting'` or `'sleeping'`) for an uninstantiated lead member."""
         return "sleeping"
 
+    def _configured_role_quota_cap(self, role_cls: type[BaseAgent]) -> int | None:
+        """Return configured concurrent seat cap (`None` for unlimited, `0` when disabled) for `role_cls`."""
+        if self.task.current_task is not None:
+            raw_role = self.task.current_task.task_submission.agent_team.roles.get(
+                role_cls.role_name
+            )
+            if raw_role and not any(alloc.quota != 0 for alloc in raw_role):
+                return 0
+            effective = self.effective_revision_team_roles(self.task.current_task)
+            active_allocs = [
+                alloc for alloc in effective.get(role_cls.role_name, ()) if alloc.quota != 0
+            ]
+            if not active_allocs:
+                return 0
+            if any(alloc.quota == "unlimited" for alloc in active_allocs):
+                return None
+            return sum(int(alloc.quota) for alloc in active_allocs)
+        max_cap = self.agent_scheduler.max_concurrent_role(role_cls)
+        return None if max_cap == "unlimited" else max(0, int(max_cap))
+
     def _has_active_role_quota(self, role_cls: type[BaseAgent]) -> bool:
         """Return `True` when `role_cls` currently holds at least one non-zero quota allocation."""
         if self.task.current_task is None:
             return False
-        raw_role = self.task.current_task.task_submission.agent_team.roles.get(role_cls.role_name)
-        if raw_role and not any(alloc.quota != 0 for alloc in raw_role):
-            return False
-        effective = self.effective_revision_team_roles(self.task.current_task)
-        if not any(alloc.quota != 0 for alloc in effective.get(role_cls.role_name, ())):
-            return False
-        max_cap = self.agent_scheduler.max_concurrent_role(role_cls)
-        return max_cap == "unlimited" or int(max_cap) > 0
+        cap = self._configured_role_quota_cap(role_cls)
+        return cap is None or cap > 0
 
     def _is_retired_member_name(self, workgroup_name: str, agent_name: str) -> bool:
         """Return `True` when `(workgroup_name, agent_name)` is recorded in `retired_records`."""
@@ -1292,7 +1558,7 @@ class LeadCheckerPoolWorkflow[
         if full_key in self.checkpoint.retired_records:
             return True
         group = self.workgroups.workgroups_by_name.get(workgroup_name)
-        return group is not None and full_key in group.retired_records
+        return group is not None and group.is_member_retired(agent_name)
 
     def _has_saved_member_history(self, workgroup_name: str, agent_name: str) -> bool:
         """Return `True` when `(workgroup_name, agent_name)` owns saved transcripts on disk."""
@@ -1305,71 +1571,166 @@ class LeadCheckerPoolWorkflow[
             )
         )
 
+    def _saved_role_member_names(
+        self,
+        workgroup_name: str,
+        role_cls: type[BaseAgent],
+    ) -> tuple[str, ...]:
+        """Return ordered non-retired live and saved member names for `(workgroup_name, role_cls)`."""
+        role_prefix = role_cls.role_name.lower()
+        dormant = frozenset(self.agent_scheduler.dormant_agents)
+        collected: list[str] = []
+        group = self.workgroups.workgroups_by_name.get(workgroup_name)
+        if group is not None:
+            for member in group.members_of_role(role_cls):
+                if (not member.state.is_terminal or member in dormant) and not (
+                    self._is_retired_member_name(workgroup_name, member.agent_name)
+                ):
+                    collected.append(member.agent_name)
+            for candidate in group.saved_member_names:
+                if parse_member_seat_and_generation(candidate)[0] == role_prefix and not (
+                    self._is_retired_member_name(workgroup_name, candidate)
+                ):
+                    collected.append(candidate)
+            role_saved = group.saved_agent_names.get(role_cls.role_name)
+            if role_saved and not self._is_retired_member_name(workgroup_name, role_saved):
+                collected.append(role_saved)
+
+        if self.checkpoint.workgroup_members:
+            for candidate in self.checkpoint.workgroup_members.get(workgroup_name, ()):
+                clean_cand = str(candidate).strip()
+                if (
+                    clean_cand
+                    and parse_member_seat_and_generation(clean_cand)[0] == role_prefix
+                    and not self._is_retired_member_name(workgroup_name, clean_cand)
+                ):
+                    collected.append(clean_cand)
+
+        if (
+            workgroup_name == self.lead_workgroup_name
+            and role_cls is self.lead_role_cls
+            and (saved_lead := self.saved_lead_agent_name)
+            and not self._is_retired_member_name(workgroup_name, saved_lead)
+        ):
+            collected.append(saved_lead)
+        if (
+            workgroup_name == self.checker_workgroup_name
+            and role_cls is self.checker_role_cls
+            and (saved_ck := self.checkpoint.checker_name)
+            and not self._is_retired_member_name(workgroup_name, saved_ck)
+        ):
+            collected.append(saved_ck)
+
+        ordered = sorted(
+            dict.fromkeys(collected),
+            key=lambda name: (
+                parse_member_seat_and_generation(name)[1],
+                parse_member_seat_and_generation(name)[2],
+                parse_member_seat_and_generation(name)[0],
+            ),
+        )
+        return tuple(ordered)
+
     def _default_unspawned_lead_name(self) -> str | None:
         """Return the reserved lead member name before Turn-1 instantiation when lead quota is active."""
         if not self._has_active_role_quota(self.lead_role_cls):
             return None
-        if self.saved_lead_agent_name:
-            if self._is_retired_member_name(self.lead_workgroup_name, self.saved_lead_agent_name):
-                return None
-            return self.saved_lead_agent_name
-        lead_group = self.workgroups.workgroups_by_name.get(self.lead_workgroup_name)
-        if lead_group is not None and lead_group.agents:
+        saved_leads = self._saved_role_member_names(self.lead_workgroup_name, self.lead_role_cls)
+        if saved_leads:
+            return saved_leads[0]
+        lead_group = self.workgroups.ensure(self.lead_workgroup_name)
+        if lead_group.agents:
             return None
-        return f"{self.lead_role_cls.role_name.lower()}-1"
+        lead_prefix = f"{self.lead_workgroup_name}/"
+        for full_key, raw_paths in self.checkpoint.retired_records.items():
+            if full_key.startswith(lead_prefix) and full_key not in lead_group.retired_records:
+                lead_group.retired_records[full_key] = tuple(
+                    Path(rebase_session_internal_path(p, self.session_directory)) for p in raw_paths
+                )
+        historical_names = tuple(
+            ag_name
+            for wg_name, ag_name in discover_saved_members(self.session_directory)
+            if wg_name == self.lead_workgroup_name
+        )
+        return lead_group.resolve_logical_seat_member_name(
+            self.lead_role_cls.role_name.lower(),
+            1,
+            historical_names=historical_names,
+        )
 
-    def _effective_unspawned_lead_name(self) -> str | None:
-        """Return the checkpointed or active 0-token unspawned lead member name."""
-        if not self._has_active_role_quota(self.lead_role_cls):
-            return None
-        if saved := self.saved_lead_agent_name:
-            if self._is_retired_member_name(self.lead_workgroup_name, saved):
-                return None
-            return saved
-        if self.enclosing_parent_workflow is not None or (
-            self.task.current_task is not None and not self.standby
+    def _effective_active_role_member_names(
+        self,
+        workgroup_name: str,
+        role_cls: type[BaseAgent],
+        *,
+        allow_attached_default: bool = False,
+    ) -> tuple[str, ...]:
+        """Return active saved/live member names within current role quota for `(workgroup_name, role_cls)`."""
+        if not self._has_active_role_quota(role_cls):
+            return ()
+        saved = self._saved_role_member_names(workgroup_name, role_cls)
+        if saved:
+            cap = self._configured_role_quota_cap(role_cls)
+            return saved[:cap] if (cap is not None and cap >= 0) else saved
+        if (
+            allow_attached_default
+            and (
+                self.enclosing_parent_workflow is not None
+                or (self.task.current_task is not None and not self.standby)
+            )
+            and (default_lead := self._default_unspawned_lead_name())
         ):
-            return self._default_unspawned_lead_name()
-        return None
-
-    def _effective_unspawned_checker_name(self, *, lead_name: str | None) -> str | None:
-        """Return `checkpoint.checker_name` when active and distinct from `(lead_workgroup_name, lead_name)`."""
-        checker_name = self.checkpoint.checker_name
-        if not checker_name or not self._has_active_role_quota(self.checker_role_cls):
-            return None
-        if (self.checker_workgroup_name, checker_name) == (self.lead_workgroup_name, lead_name):
-            return None
-        if self._is_retired_member_name(self.checker_workgroup_name, checker_name):
-            return None
-        return checker_name
+            return (default_lead,)
+        return ()
 
     def saved_live_member_states(self) -> dict[tuple[str, str], str]:
-        """Return `(workgroup_name, agent_name) -> state` for active uninstantiated members."""
+        """Return `(workgroup_name, agent_name) -> state` for all active uninstantiated members."""
         if self.prior_state == WorkflowState.COMPLETED and not self.active_event.is_set():
             return {}
         states: dict[tuple[str, str], str] = {}
         if self.checkpoint.coordinator_name:
             states[self.config.GLOBAL_WORKGROUP_NAME, self.checkpoint.coordinator_name] = "ready"
-        lead_name = self._effective_unspawned_lead_name()
-        if lead_name:
-            states[self.lead_workgroup_name, lead_name] = self.lead_saved_idle_state()
-        if checker_name := self._effective_unspawned_checker_name(lead_name=lead_name):
-            states[self.checker_workgroup_name, checker_name] = "sleeping"
+        lead_idle = self.lead_saved_idle_state()
+        for lead_name in self._effective_active_role_member_names(
+            self.lead_workgroup_name,
+            self.lead_role_cls,
+            allow_attached_default=True,
+        ):
+            states[self.lead_workgroup_name, lead_name] = lead_idle
+        if (self.checker_workgroup_name, self.checker_role_cls) != (
+            self.lead_workgroup_name,
+            self.lead_role_cls,
+        ):
+            for checker_name in self._effective_active_role_member_names(
+                self.checker_workgroup_name,
+                self.checker_role_cls,
+            ):
+                states.setdefault((self.checker_workgroup_name, checker_name), "sleeping")
         return states
 
     def saved_workgroup_member_names(self, workgroup_name: str) -> tuple[str, ...]:
         """Return saved or reserved lead/checker member names awaiting lazy instantiation."""
         names = list(super().saved_workgroup_member_names(workgroup_name))
         if workgroup_name == self.lead_workgroup_name:
-            if lead_name := self._default_unspawned_lead_name():
-                names.append(lead_name)
-        elif (
-            workgroup_name == self.checker_workgroup_name
-            and self._effective_unspawned_checker_name(
-                lead_name=self._effective_unspawned_lead_name()
+            names.extend(
+                self._effective_active_role_member_names(
+                    self.lead_workgroup_name,
+                    self.lead_role_cls,
+                    allow_attached_default=True,
+                )
             )
-        ):
-            names.append(cast("str", self.checkpoint.checker_name))
+            if not names and (lead_name := self._default_unspawned_lead_name()):
+                names.append(lead_name)
+        if workgroup_name == self.checker_workgroup_name and (
+            self.checker_workgroup_name,
+            self.checker_role_cls,
+        ) != (self.lead_workgroup_name, self.lead_role_cls):
+            names.extend(
+                self._effective_active_role_member_names(
+                    self.checker_workgroup_name,
+                    self.checker_role_cls,
+                )
+            )
         return tuple(dict.fromkeys(name for name in names if name))
 
     def logical_workgroup_names(self) -> tuple[str, ...]:
@@ -1393,70 +1754,70 @@ class LeadCheckerPoolWorkflow[
         if self.prior_state == WorkflowState.COMPLETED and not self.active_event.is_set():
             return ()
         entries: list[dict[str, object]] = []
-        lead_name = self._effective_unspawned_lead_name()
-        lead_group = self.workgroups.workgroups_by_name.get(self.lead_workgroup_name)
-        if lead_name:
-            if lead_group is None or lead_name not in lead_group.agents:
-                obs_cid = getattr(self.checkpoint, "observing_candidate_id", None)
-                item_ids = (str(obs_cid),) if isinstance(obs_cid, str) and obs_cid else ()
+        seen_pairs: set[tuple[str, str]] = set()
+        obs_cid = getattr(self.checkpoint, "observing_candidate_id", None)
+        lead_item_ids = (str(obs_cid),) if isinstance(obs_cid, str) and obs_cid else ()
+        role_specs: list[tuple[str, type[BaseAgent], str, tuple[str, ...], bool]] = [
+            (
+                self.lead_workgroup_name,
+                self.lead_role_cls,
+                self.lead_saved_idle_state(),
+                lead_item_ids,
+                True,
+            ),
+        ]
+        if (self.checker_workgroup_name, self.checker_role_cls) != (
+            self.lead_workgroup_name,
+            self.lead_role_cls,
+        ):
+            role_specs.append(
+                (self.checker_workgroup_name, self.checker_role_cls, "sleeping", (), False)
+            )
+
+        for wg_name, role_cls, idle_state, item_ids, allow_default in role_specs:
+            group = self.workgroups.workgroups_by_name.get(wg_name)
+            active_names = self._effective_active_role_member_names(
+                wg_name,
+                role_cls,
+                allow_attached_default=allow_default,
+            )
+            active_set = set(active_names)
+            for member_name in active_names:
+                if (wg_name, member_name) in seen_pairs:
+                    continue
+                if group is not None and member_name in group.agents:
+                    continue
+                seen_pairs.add((wg_name, member_name))
                 entries.append(
                     build_saved_member_state_entry(
                         self,
-                        workgroup=self.lead_workgroup_name,
-                        agent_name=lead_name,
-                        role_name=self.lead_role_cls.role_name,
-                        state=self.lead_saved_idle_state(),
+                        workgroup=wg_name,
+                        agent_name=member_name,
+                        role_name=role_cls.role_name,
+                        state=idle_state,
                         item_ids=item_ids,
                         paused_all=paused_all,
                     )
                 )
-        elif (
-            (saved_lead := self.saved_lead_agent_name)
-            and (lead_group is None or saved_lead not in lead_group.agents)
-            and not self._is_retired_member_name(self.lead_workgroup_name, saved_lead)
-            and self._has_saved_member_history(self.lead_workgroup_name, saved_lead)
-        ):
-            entries.append(
-                build_saved_member_state_entry(
-                    self,
-                    workgroup=self.lead_workgroup_name,
-                    agent_name=saved_lead,
-                    role_name=self.lead_role_cls.role_name,
-                    state="retired",
-                    paused_all=paused_all,
-                )
-            )
-        checker_group = self.workgroups.workgroups_by_name.get(self.checker_workgroup_name)
-        if checker_name := self._effective_unspawned_checker_name(lead_name=lead_name):
-            if checker_group is None or checker_name not in checker_group.agents:
-                entries.append(
-                    build_saved_member_state_entry(
-                        self,
-                        workgroup=self.checker_workgroup_name,
-                        agent_name=checker_name,
-                        role_name=self.checker_role_cls.role_name,
-                        state="sleeping",
-                        paused_all=paused_all,
+            for saved_member in self._saved_role_member_names(wg_name, role_cls):
+                if saved_member in active_set or (wg_name, saved_member) in seen_pairs:
+                    continue
+                if group is not None and saved_member in group.agents:
+                    continue
+                if not self._is_retired_member_name(
+                    wg_name, saved_member
+                ) and self._has_saved_member_history(wg_name, saved_member):
+                    seen_pairs.add((wg_name, saved_member))
+                    entries.append(
+                        build_saved_member_state_entry(
+                            self,
+                            workgroup=wg_name,
+                            agent_name=saved_member,
+                            role_name=role_cls.role_name,
+                            state="retired",
+                            paused_all=paused_all,
+                        )
                     )
-                )
-        elif (
-            (saved_checker := self.checkpoint.checker_name)
-            and (self.checker_workgroup_name, saved_checker)
-            != (self.lead_workgroup_name, lead_name or self.saved_lead_agent_name)
-            and (checker_group is None or saved_checker not in checker_group.agents)
-            and not self._is_retired_member_name(self.checker_workgroup_name, saved_checker)
-            and self._has_saved_member_history(self.checker_workgroup_name, saved_checker)
-        ):
-            entries.append(
-                build_saved_member_state_entry(
-                    self,
-                    workgroup=self.checker_workgroup_name,
-                    agent_name=saved_checker,
-                    role_name=self.checker_role_cls.role_name,
-                    state="retired",
-                    paused_all=paused_all,
-                )
-            )
         return entries
 
     def paused_checkpoint_members(self) -> set[tuple[str, str]]:
@@ -1466,10 +1827,14 @@ class LeadCheckerPoolWorkflow[
         paused: set[tuple[str, str]] = set()
         if self.checkpoint.coordinator_name:
             paused.add((self.config.GLOBAL_WORKGROUP_NAME, self.checkpoint.coordinator_name))
-        if lead_name := self.saved_lead_agent_name:
+        for lead_name in self._effective_active_role_member_names(
+            self.lead_workgroup_name, self.lead_role_cls
+        ):
             paused.add((self.lead_workgroup_name, lead_name))
-        if self.checkpoint.checker_name:
-            paused.add((self.checker_workgroup_name, self.checkpoint.checker_name))
+        for checker_name in self._effective_active_role_member_names(
+            self.checker_workgroup_name, self.checker_role_cls
+        ):
+            paused.add((self.checker_workgroup_name, checker_name))
         return paused
 
     def compaction_reanchor_paths(self, agent: BaseAgent) -> tuple[Path, ...]:
@@ -1545,7 +1910,7 @@ class LeadCheckerPoolWorkflow[
             detected_reason = check_boundary_rotation_due(
                 agent,
                 expected_wait_seconds=expected_wait_seconds,
-                at_node_boundary=True,
+                at_node_boundary=at_node_boundary,
             )
             if detected_reason is None:
                 return False
@@ -1571,12 +1936,15 @@ class LeadCheckerPoolWorkflow[
             reason=effective_reason or f"compactions={agent.observed_compaction_events}",
             briefing=relay_briefing,
         )
+        if successor_name not in workgroup.saved_member_names:
+            workgroup.saved_member_names.append(successor_name)
         if role_name == self.lead_role_cls.role_name and self.saved_lead_agent_name in (
             None,
             prior_name,
         ):
             self.set_saved_lead_agent_name(successor_name)
-        workgroup.saved_agent_names[role_name] = successor_name
+        if workgroup.saved_agent_names.get(role_name) in (None, prior_name):
+            workgroup.saved_agent_names[role_name] = successor_name
         if pending_acct_switch:
             from forersi.agent_runtimes.session_profiles import bind_member_session_oauth_lease
 
@@ -1931,10 +2299,13 @@ class LeadCheckerPoolWorkflow[
         """Apply updated role quotas, retire idle over-quota members, and wake idle lead only on requirement deltas."""
         self.sync_knowledge_policy_on_revision(previous, revision)
         await self.apply_saved_task_quotas(revision)
-        for wg_name in dict.fromkeys((self.lead_workgroup_name, self.checker_workgroup_name)):
-            if (group := self.workgroups.workgroups_by_name.get(wg_name)) is not None:
-                for member in tuple(group.agents.values()):
-                    await self.retire_member_if_over_quota(member)
+        for wg_name, role_cls in dict.fromkeys(
+            (
+                (self.lead_workgroup_name, self.lead_role_cls),
+                (self.checker_workgroup_name, self.checker_role_cls),
+            )
+        ):
+            await self.retire_over_quota_workgroup_seats(wg_name, role_cls)
         self.publish_agent_states()
         await sync_workflow_sidebar_panes(self)
         if callable(notify_kb := getattr(self, "notify_knowledge_curation_progress", None)):
@@ -1948,6 +2319,27 @@ class LeadCheckerPoolWorkflow[
             self.checkpoint.pending_wake_reasons.append("task_revision_updated")
         self.save_checkpoint()
         self.notify_operator_interrupt()
+
+    async def on_standby_external_task_revision(self, revision: TaskRevision) -> None:
+        """Apply externally persisted `TaskRevision` quota changes and trim unspawned seats in `standby`."""
+        prior_revision = (
+            self.task.task_revisions[-2] if len(self.task.task_revisions) >= 2 else None
+        )
+        self.sync_knowledge_policy_on_revision(prior_revision, revision)
+        await self.apply_saved_task_quotas(revision)
+        for wg_name, role_cls in dict.fromkeys(
+            (
+                (self.lead_workgroup_name, self.lead_role_cls),
+                (self.checker_workgroup_name, self.checker_role_cls),
+            )
+        ):
+            await self.retire_over_quota_workgroup_seats(
+                wg_name,
+                role_cls,
+                persist_checkpoint=not self.standby,
+            )
+        self.publish_agent_states(paused_all=self.standby)
+        await sync_workflow_sidebar_panes(self)
 
     async def on_external_task_revision(self, revision: TaskRevision) -> None:
         """Apply externally persisted `TaskRevision` updates (such as live UI budget/model edits)."""
@@ -1975,6 +2367,129 @@ class LeadCheckerPoolWorkflow[
                 shared_cache=self.shared_cache,
             )
 
+    def _reconcile_restored_workgroup_seats(self) -> None:
+        """Reconcile modern and legacy `checkpoint.json` workgroup seats via `reconcile_checkpoint_seat_rosters`."""
+        role_workgroups = tuple(
+            dict.fromkeys(
+                (
+                    (self.lead_workgroup_name, self.lead_role_cls),
+                    (self.checker_workgroup_name, self.checker_role_cls),
+                )
+            )
+        )
+        role_quota_caps: dict[str, int | None] | None = None
+        if self.task.current_task is not None and not self.subworkflow_reparse_task:
+            role_quota_caps = {
+                role_cls.role_name.lower(): self._configured_role_quota_cap(role_cls)
+                for _, role_cls in role_workgroups
+            }
+        discovered = (
+            discover_saved_members(self.session_directory)
+            if self.checkpoint.workgroup_members is None
+            else set()
+        )
+        active_pairs, retired_pairs = reconcile_checkpoint_seat_rosters(
+            self.checkpoint.model_dump(mode="json"),
+            discovered_pairs=discovered,
+            role_quota_caps=role_quota_caps,
+        )
+        for wg_name, ag_name in retired_pairs:
+            if wg_name == self.config.GLOBAL_WORKGROUP_NAME:
+                continue
+            group = self.workgroups.ensure(wg_name)
+            group.consume_saved_member_name(ag_name)
+            full_key = f"{wg_name}/{ag_name}"
+            if full_key not in group.retired_records:
+                files = tuple(
+                    list_saved_member_transcript_files(self.session_directory, wg_name, ag_name)
+                )
+                if files or self._has_saved_member_history(wg_name, ag_name):
+                    merged_files = tuple(
+                        dict.fromkeys((*group.retired_records.get(full_key, ()), *files))
+                    )
+                    group.retired_records[full_key] = merged_files
+                    self.checkpoint.retired_records[full_key] = [str(p) for p in merged_files]
+            if self.checkpoint.workgroup_members and wg_name in self.checkpoint.workgroup_members:
+                self.checkpoint.workgroup_members[wg_name] = [
+                    m for m in self.checkpoint.workgroup_members[wg_name] if m != ag_name
+                ]
+            if wg_name == self.lead_workgroup_name and self.saved_lead_agent_name == ag_name:
+                setattr(self.checkpoint, self.lead_checkpoint_field, None)
+            if wg_name == self.checker_workgroup_name and self.checkpoint.checker_name == ag_name:
+                self.checkpoint.checker_name = None
+
+        grouped_active: dict[str, list[str]] = {}
+        for wg_name, ag_name in active_pairs:
+            if wg_name != self.config.GLOBAL_WORKGROUP_NAME:
+                grouped_active.setdefault(wg_name, []).append(ag_name)
+        for wg_name, names in grouped_active.items():
+            group = self.workgroups.ensure(wg_name)
+            ordered = sorted(
+                dict.fromkeys(names),
+                key=lambda name: (
+                    parse_member_seat_and_generation(name)[1],
+                    parse_member_seat_and_generation(name)[2],
+                    parse_member_seat_and_generation(name)[0],
+                ),
+            )
+            for member_name in ordered:
+                if (
+                    not group.is_member_retired(member_name)
+                    and member_name not in group.saved_member_names
+                ):
+                    group.saved_member_names.append(member_name)
+
+        for wg_name, role_cls in role_workgroups:
+            group = self.workgroups.workgroups_by_name.get(wg_name)
+            role_prefix = role_cls.role_name.lower()
+            first_match = (
+                next(
+                    (
+                        name
+                        for name in group.active_member_names()
+                        if parse_member_seat_and_generation(name)[0] == role_prefix
+                    ),
+                    None,
+                )
+                if group is not None
+                else None
+            )
+            if first_match is not None:
+                assert group is not None
+                group.saved_agent_names[role_cls.role_name] = first_match
+                if wg_name == self.lead_workgroup_name and role_cls is self.lead_role_cls:
+                    self.set_saved_lead_agent_name(first_match)
+                if wg_name == self.checker_workgroup_name and role_cls is self.checker_role_cls:
+                    self.checkpoint.checker_name = first_match
+            else:
+                if group is not None:
+                    group.saved_agent_names.pop(role_cls.role_name, None)
+                if wg_name == self.lead_workgroup_name and role_cls is self.lead_role_cls:
+                    setattr(self.checkpoint, self.lead_checkpoint_field, None)
+                if wg_name == self.checker_workgroup_name and role_cls is self.checker_role_cls:
+                    self.checkpoint.checker_name = None
+
+    def _calibrate_scheduler_seat_counters(self) -> None:
+        """Align `agent_scheduler.agent_name_counters` with active/saved logical seat indices."""
+        seats_by_prefix: dict[str, set[int]] = {}
+        for wg_name, group in tuple(self.workgroups.items()):
+            if wg_name == self.config.GLOBAL_WORKGROUP_NAME:
+                if group.saved_agent_names.get(self.coordinator_role_cls.role_name):
+                    role_low = self.coordinator_role_cls.role_name.lower()
+                    self.agent_scheduler.agent_name_counters[role_low] = max(
+                        self.agent_scheduler.agent_name_counters.get(role_low, 0),
+                        1,
+                    )
+                continue
+            for member_name in group.active_member_names(
+                dormant_agents=frozenset(self.agent_scheduler.dormant_agents)
+            ):
+                prefix, seat_num, _ = parse_member_seat_and_generation(member_name)
+                if prefix and seat_num >= 1:
+                    seats_by_prefix.setdefault(prefix, set()).add(seat_num)
+        for prefix, active_seats in seats_by_prefix.items():
+            self.agent_scheduler.agent_name_counters[prefix] = max(active_seats)
+
     def restore_saved_checkpoint(self) -> None:
         """Restore saved member names, counters, interrupted confirmations, transcripts, and inboxes."""
         self.checkpoint = cast(
@@ -1988,18 +2503,6 @@ class LeadCheckerPoolWorkflow[
                         status=self.recover_interrupted_confirmation_status(item),
                     )
         self.agent_scheduler.agent_name_counters.update(self.checkpoint.agent_name_counters)
-        if self.checkpoint.coordinator_name:
-            self.workgroups.global_workgroup.saved_agent_names[
-                self.coordinator_role_cls.role_name
-            ] = self.checkpoint.coordinator_name
-        if lead_name := self.saved_lead_agent_name:
-            self.workgroups.ensure(self.lead_workgroup_name).saved_agent_names[
-                self.lead_role_cls.role_name
-            ] = lead_name
-        if self.checkpoint.checker_name:
-            self.workgroups.ensure(self.checker_workgroup_name).saved_agent_names[
-                self.checker_role_cls.role_name
-            ] = self.checkpoint.checker_name
         for member_name, paths in self.checkpoint.retired_records.items():
             workgroup_name, separator, _ = member_name.partition("/")
             group = (
@@ -2011,6 +2514,12 @@ class LeadCheckerPoolWorkflow[
                 Path(rebase_session_internal_path(record_path, self.session_directory))
                 for record_path in paths
             )
+        if self.checkpoint.coordinator_name:
+            self.workgroups.global_workgroup.saved_agent_names[
+                self.coordinator_role_cls.role_name
+            ] = self.checkpoint.coordinator_name
+        self._reconcile_restored_workgroup_seats()
+        self._calibrate_scheduler_seat_counters()
         self.workgroups.restore_pending_inboxes(self.checkpoint.pending_agent_inboxes)
         self.after_checkpoint_restored()
 
@@ -2027,27 +2536,72 @@ class LeadCheckerPoolWorkflow[
         }
         for group in tuple(self.workgroups.values()):
             for name, paths in tuple(group.retired_records.items()):
-                if paths:
+                wg_part, sep, ag_part = name.partition("/")
+                wg_name = wg_part.strip() if sep and wg_part.strip() else group.workgroup_name
+                ag_name = ag_part.strip() if sep else name.strip()
+                if paths or (
+                    wg_name
+                    and ag_name
+                    and find_saved_member_harnesses(self.session_directory, wg_name, ag_name)
+                ):
                     existing_paths = retired_records.get(name, [])
                     retired_records[name] = list(
                         dict.fromkeys(
                             (*existing_paths, *(str(record_path) for record_path in paths))
                         )
                     )
-        coordinator_role = self.coordinator_role_cls.role_name
-        self.checkpoint = self.checkpoint.model_copy(
-            update={
-                "agent_name_counters": dict(self.agent_scheduler.agent_name_counters),
-                "coordinator_name": self.workgroups.global_workgroup.saved_agent_names.get(
-                    coordinator_role,
-                    self.checkpoint.coordinator_name,
-                ),
-                "pending_agent_inboxes": self.workgroups.snapshot_pending_inboxes(),
-                "retired_records": retired_records,
-                "coordinator_decision_log": list(self.coordinator_decision_log),
-                "coordinator_open_watchpoints": list(self.coordinator_open_watchpoints),
-            }
+        self._calibrate_scheduler_seat_counters()
+        workgroup_members = self.workgroups.snapshot_member_names(
+            exclude_workgroups=(self.config.GLOBAL_WORKGROUP_NAME,),
         )
+        lead_prefix = self.lead_role_cls.role_name.lower()
+        lead_members = [
+            name
+            for name in workgroup_members.get(self.lead_workgroup_name, ())
+            if parse_member_seat_and_generation(name)[0] == lead_prefix
+        ]
+        next_lead_name = (
+            lead_members[0]
+            if lead_members
+            else (
+                saved_lead
+                if (saved_lead := self.saved_lead_agent_name)
+                and f"{self.lead_workgroup_name}/{saved_lead}" not in retired_records
+                else None
+            )
+        )
+        checker_prefix = self.checker_role_cls.role_name.lower()
+        checker_members = [
+            name
+            for name in workgroup_members.get(self.checker_workgroup_name, ())
+            if parse_member_seat_and_generation(name)[0] == checker_prefix
+        ]
+        next_checker_name = (
+            checker_members[0]
+            if checker_members
+            else (
+                saved_ck
+                if (saved_ck := self.checkpoint.checker_name)
+                and f"{self.checker_workgroup_name}/{saved_ck}" not in retired_records
+                else None
+            )
+        )
+        coordinator_role = self.coordinator_role_cls.role_name
+        checkpoint_updates: dict[str, object] = {
+            "agent_name_counters": dict(self.agent_scheduler.agent_name_counters),
+            "coordinator_name": self.workgroups.global_workgroup.saved_agent_names.get(
+                coordinator_role,
+                self.checkpoint.coordinator_name,
+            ),
+            self.lead_checkpoint_field: next_lead_name,
+            "checker_name": next_checker_name,
+            "workgroup_members": workgroup_members,
+            "pending_agent_inboxes": self.workgroups.snapshot_pending_inboxes(),
+            "retired_records": retired_records,
+            "coordinator_decision_log": list(self.coordinator_decision_log),
+            "coordinator_open_watchpoints": list(self.coordinator_open_watchpoints),
+        }
+        self.checkpoint = self.checkpoint.model_copy(update=checkpoint_updates)
         return self.checkpoint
 
     def flush_checkpoint_snapshot(self, snapshot: CheckpointT) -> None:

@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Collection, Iterator, Mapping, Sequence
 from contextlib import AsyncExitStack, suppress
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -17,6 +17,7 @@ from forersi.agent_runtimes import canonical_harness_name
 from forersi.agent_runtimes.usage_store import (
     next_seat_member_name,
     parse_member_seat_and_generation,
+    split_member_reference,
 )
 from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent
 from forersi.workflow_runtimes.shared_docs import MESSAGES_DIR_NAME
@@ -77,27 +78,166 @@ class Workgroup:
         """Return active and dormant members of `role` currently registered in this workgroup."""
         return [agent for agent in tuple(self.agents.values()) if isinstance(agent, role)]
 
+    def is_member_retired(self, agent_name: str) -> bool:
+        """Return `True` when `agent_name` is already archived in `self.retired_records`."""
+        _, bare_name = split_member_reference(agent_name)
+        target = bare_name or agent_name.strip()
+        if not target:
+            return False
+        return (
+            f"{self.workgroup_name}/{target}" in self.retired_records
+            or target in self.retired_records
+        )
+
+    def active_member_names(
+        self,
+        *,
+        dormant_agents: Collection[BaseAgent] = (),
+    ) -> tuple[str, ...]:
+        """Return live and reserved non-retired member names in logical `(seat, generation)` order."""
+        dormant_set = set(dormant_agents)
+        candidates: list[str] = [
+            name
+            for name, agent in tuple(self.agents.items())
+            if (not agent.state.is_terminal or agent in dormant_set)
+            and not self.is_member_retired(name)
+        ]
+        for saved_name in (*self.saved_member_names, *self.saved_agent_names.values()):
+            if saved_name and not self.is_member_retired(saved_name):
+                candidates.append(saved_name)
+        return tuple(sorted(dict.fromkeys(candidates), key=_member_seat_sort_key))
+
     def peek_saved_member_name(self, role_prefix: str) -> str | None:
-        """Return the earliest unused saved member name matching `role_prefix` without removing it."""
-        for candidate in self.saved_member_names:
-            if candidate in self.agents:
+        """Return the earliest unused non-retired saved member name matching `role_prefix`."""
+        for candidate in sorted(self.saved_member_names, key=_member_seat_sort_key):
+            if candidate in self.agents or self.is_member_retired(candidate):
                 continue
             if parse_member_seat_and_generation(candidate)[0] == role_prefix:
                 return candidate
         return None
 
-    def allocate_successor_member_name(self, prior_name: str) -> str:
+    def allocate_successor_member_name(
+        self,
+        prior_name: str,
+        *,
+        historical_names: Collection[str] = (),
+    ) -> str:
         """Return the next seat-preserving successor name (`explorer-9` -> `explorer-9-2`)."""
         retired_short = {
             full_key.partition("/")[2] or full_key for full_key in self.retired_records
+        }
+        historical_clean = {
+            split_member_reference(name)[1] or name.strip()
+            for name in historical_names
+            if name and name.strip()
         }
         occupied = {
             *self.agents.keys(),
             *self.saved_member_names,
             *self.saved_agent_names.values(),
             *retired_short,
+            *historical_clean,
         }
         return next_seat_member_name(prior_name, occupied)
+
+    def resolve_logical_seat_member_name(
+        self,
+        role_prefix: str,
+        seat_number: int,
+        *,
+        historical_names: Collection[str] = (),
+    ) -> str:
+        """Resolve the active or next non-retired generation name for `(role_prefix, seat_number)`."""
+        base_name = f"{role_prefix}-{seat_number}"
+        for live_name, member in tuple(self.agents.items()):
+            if (
+                member.state != AgentState.FAILED
+                and not self.is_member_retired(live_name)
+                and parse_member_seat_and_generation(live_name)[:2] == (role_prefix, seat_number)
+            ):
+                return live_name
+        for saved_name in (*self.saved_member_names, *self.saved_agent_names.values()):
+            if (
+                saved_name
+                and not self.is_member_retired(saved_name)
+                and parse_member_seat_and_generation(saved_name)[:2] == (role_prefix, seat_number)
+            ):
+                return saved_name
+        retired_short = {
+            full_key.partition("/")[2] or full_key for full_key in self.retired_records
+        }
+        historical_clean = {
+            split_member_reference(name)[1] or name.strip()
+            for name in historical_names
+            if name and name.strip()
+        }
+        seat_retired = any(
+            parse_member_seat_and_generation(existing)[:2] == (role_prefix, seat_number)
+            for existing in (*retired_short, *historical_clean)
+        )
+        if not seat_retired:
+            return base_name
+        return self.allocate_successor_member_name(
+            base_name,
+            historical_names=historical_clean,
+        )
+
+    def allocate_role_member_name(
+        self,
+        role_prefix: str,
+        *,
+        active_peer_names: Collection[str] = (),
+        historical_names: Collection[str] = (),
+    ) -> str:
+        """Allocate `<role>-<k>` or `<role>-<k>-<gen>` on the lowest vacant logical seat `k >= 1`."""
+        retired_short = {
+            full_key.partition("/")[2] or full_key for full_key in self.retired_records
+        }
+        active_names: set[str] = {
+            name
+            for name, member in tuple(self.agents.items())
+            if member.state != AgentState.FAILED and not self.is_member_retired(name)
+        }
+        for saved_name in (*self.saved_member_names, *self.saved_agent_names.values()):
+            if saved_name and not self.is_member_retired(saved_name):
+                active_names.add(saved_name)
+        for peer_name in active_peer_names:
+            _, bare_peer = split_member_reference(peer_name)
+            clean_peer = bare_peer or peer_name.strip()
+            if clean_peer:
+                active_names.add(clean_peer)
+
+        active_seats: set[int] = set()
+        for candidate in active_names:
+            cand_prefix, cand_seat, _ = parse_member_seat_and_generation(candidate)
+            if cand_prefix == role_prefix and cand_seat >= 1:
+                active_seats.add(cand_seat)
+
+        vacant_seat = 1
+        while vacant_seat in active_seats:
+            vacant_seat += 1
+
+        historical_clean = {
+            split_member_reference(name)[1] or name.strip()
+            for name in historical_names
+            if name and name.strip()
+        }
+        occupied = {
+            *self.agents.keys(),
+            *self.saved_member_names,
+            *self.saved_agent_names.values(),
+            *active_names,
+            *retired_short,
+            *historical_clean,
+        }
+        base_seat_name = f"{role_prefix}-{vacant_seat}"
+        seat_had_history = any(
+            parse_member_seat_and_generation(existing)[:2] == (role_prefix, vacant_seat)
+            for existing in occupied
+        )
+        if not seat_had_history:
+            return base_seat_name
+        return next_seat_member_name(base_seat_name, occupied)
 
     def consume_saved_member_name(self, agent_name: str) -> None:
         """Remove `agent_name` from `self.saved_member_names` once member startup succeeds."""
@@ -367,7 +507,11 @@ class Workgroup:
 
     async def reactivate_members(self, workflow: BaseWorkflow) -> bool:
         """Reactivate dormant `RETIRED` or quota-recovered `is_paused_like` members in place."""
-        await self.discard_failed_members()
+        await self.discard_failed_members(
+            external_slot_ownership=workflow.owns_workgroup_member_names_externally(
+                self.workgroup_name
+            )
+        )
         for agent in tuple(self.agents.values()):
             if agent.agent_runtime.closed:
                 await self.discard_member(agent)
@@ -414,7 +558,7 @@ class Workgroup:
                 self.saved_member_names.remove(agent.agent_name)
         prior_files = agent.agent_runtime.conversation_files()
         try:
-            await agent.close()
+            await agent.close(retire=record_retired)
         finally:
             if unread := agent.take_inbox():
                 self.stash_saved_inbox(agent.agent_name, unread, prepend=True)
@@ -426,7 +570,11 @@ class Workgroup:
                 )
             self.agents.pop(agent.agent_name, None)
 
-    async def discard_failed_members(self) -> list[BaseAgent]:
+    async def discard_failed_members(
+        self,
+        *,
+        external_slot_ownership: bool = False,
+    ) -> list[BaseAgent]:
         """Close and remove any `FAILED` members, assigning seat-preserving successor names."""
         failed = [
             agent for agent in tuple(self.agents.values()) if agent.state == AgentState.FAILED
@@ -434,15 +582,20 @@ class Workgroup:
         if not failed:
             return []
         successor_by_role: dict[str, str] = {}
+        successor_members: list[str] = []
         for agent in failed:
+            next_name = self.allocate_successor_member_name(agent.agent_name)
+            if not external_slot_ownership:
+                successor_members.append(next_name)
             if self.saved_agent_names.get(agent.role_name) == agent.agent_name:
-                successor_by_role[agent.role_name] = self.allocate_successor_member_name(
-                    agent.agent_name
-                )
+                successor_by_role[agent.role_name] = next_name
         results = await asyncio.gather(
             *(self.discard_member(agent, forget_saved_name=True) for agent in failed),
             return_exceptions=True,
         )
+        for next_name in successor_members:
+            if next_name not in self.saved_member_names:
+                self.saved_member_names.append(next_name)
         for role_key, next_name in successor_by_role.items():
             self.saved_agent_names.setdefault(role_key, next_name)
         for result in results:
@@ -616,12 +769,56 @@ class Workgroups(Mapping[str, Workgroup]):
                 restored.append(item)
             group.stash_saved_inbox(member_name, restored)
 
+    def snapshot_member_names(
+        self,
+        *,
+        exclude_workgroups: Collection[str] = (),
+    ) -> dict[str, list[str]]:
+        """Snapshot live and reserved non-retired member names per workgroup for `checkpoint.json`."""
+        excluded = set(exclude_workgroups)
+        dormant = frozenset(self.workflow.agent_scheduler.dormant_agents)
+        snapshots: dict[str, list[str]] = {}
+        for wg_name, group in tuple(self.workgroups_by_name.items()):
+            if wg_name in excluded:
+                continue
+            names = list(group.active_member_names(dormant_agents=dormant))
+            if names:
+                snapshots[wg_name] = names
+        return snapshots
+
+    def restore_member_names(
+        self,
+        workgroup_members: Mapping[str, Sequence[str]],
+    ) -> None:
+        """Restore checkpointed active workgroup member names into `Workgroup.saved_member_names`."""
+        for wg_name, raw_names in workgroup_members.items():
+            clean_wg = wg_name.strip()
+            if not clean_wg:
+                continue
+            group = self.ensure(clean_wg)
+            valid_names = [
+                clean_name
+                for raw in raw_names
+                if (clean_name := str(raw).strip())
+                and not group.is_member_retired(clean_name)
+                and clean_name not in group.agents
+            ]
+            for member_name in sorted(dict.fromkeys(valid_names), key=_member_seat_sort_key):
+                if member_name not in group.saved_member_names:
+                    group.saved_member_names.append(member_name)
+
     def clear_pending_inboxes(self) -> None:
         """Clear saved and live unread agent inbox buffers when a workflow concludes."""
         for group in tuple(self.values()):
             group.saved_inboxes.clear()
             for agent in tuple(group.agents.values()):
                 agent.clear_pending_inbox()
+
+
+def _member_seat_sort_key(agent_name: str) -> tuple[int, int, str]:
+    """Order workgroup member names by `(seat_number, generation, role_prefix)`."""
+    prefix, seat, generation = parse_member_seat_and_generation(agent_name)
+    return (seat, generation, prefix)
 
 
 def _seat_matches_member_identity(

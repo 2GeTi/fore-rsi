@@ -18,7 +18,11 @@ from typing import TYPE_CHECKING, Any
 
 from loguru import logger
 
-from forersi.agent_runtimes import canonical_harness_name
+from forersi.agent_runtimes import canonical_harness_name, find_saved_member_harnesses
+from forersi.agent_runtimes.saved_transcript import (
+    discover_saved_members,
+    list_saved_member_transcript_files,
+)
 from forersi.reporting import (
     BASELINE_ID,
     comparable_groups,
@@ -502,6 +506,7 @@ class ExperimentLeaseTable:
                         except AgentQuotaExhaustedError as quota_err:
                             live_ag = self._live_worker_agents.get(worker_index)
                             agent = await self.handle_experimenter_quota_failover(
+                                worker_index,
                                 live_ag,
                                 quota_err,
                             )
@@ -530,6 +535,7 @@ class ExperimentLeaseTable:
                     except AgentQuotaExhaustedError as quota_err:
                         live_ag = self._live_worker_agents.get(worker_index)
                         agent = await self.handle_experimenter_quota_failover(
+                            worker_index,
                             live_ag,
                             quota_err,
                         )
@@ -742,7 +748,11 @@ class ExperimentLeaseTable:
                 agent = await self.ensure_worker_agent(worker_index, workspace_id, agent)
             except AgentQuotaExhaustedError as quota_err:
                 live_ag = self._live_worker_agents.get(worker_index)
-                agent = await self.handle_experimenter_quota_failover(live_ag, quota_err)
+                agent = await self.handle_experimenter_quota_failover(
+                    worker_index,
+                    live_ag,
+                    quota_err,
+                )
                 state = ExperimenterStep.AWAIT_QUEUE
                 continue
             for adopted_eid in self.owned_lease_ids_for_worker(
@@ -1144,9 +1154,15 @@ class ExperimentLeaseTable:
                     fault_guard.reset()
                     raise
             except AgentQuotaExhaustedError as quota_err:
-                self._release_untracked_turn_claims(agent)
-                self._requeue_unreported_runs_for_owner(agent.agent_name)
-                agent = await self.handle_experimenter_quota_failover(agent, quota_err)
+                live_ag = self._live_worker_agents.get(worker_index)
+                if agent is not None and (live_ag is agent or quota_err.agent is agent):
+                    self._release_untracked_turn_claims(agent)
+                    self._requeue_unreported_runs_for_owner(agent.agent_name)
+                agent = await self.handle_experimenter_quota_failover(
+                    worker_index,
+                    live_ag,
+                    quota_err,
+                )
                 state = ExperimenterStep.AWAIT_QUEUE
             except RuntimeError as rt_err:
                 if is_closed_runtime_turn_race(
@@ -1555,12 +1571,76 @@ class ExperimentLeaseTable:
         return close_queue_wait(self, exploration_id)
 
     def snapshot_agent_names(self) -> list[str]:
-        """Return active/saved `Experimenter` member names for `checkpoint.json`."""
+        """Return slot-indexed active and saved `Experimenter` member names for `checkpoint.json`."""
         group = self.workflow.workgroups.workgroups_by_name.get(EXPERIMENTERS_WORKGROUP_NAME)
-        if group is None:
-            return list(self.saved_agent_names)
-        names = [m.agent_name for m in group.members_of_role(ExperimenterAgent)]
-        return names or list(self.saved_agent_names)
+        highest_idx = max(
+            len(self.saved_agent_names) - 1,
+            max(self._live_worker_agents, default=-1),
+        )
+        merged: list[str] = []
+        seen: set[str] = set()
+        for idx in range(highest_idx + 1):
+            live_member = self._live_worker_agents.get(idx)
+            resolved_name = ""
+            if (
+                live_member is not None
+                and not live_member.agent_runtime.closed
+                and not live_member.state.is_terminal
+                and (group is None or not group.is_member_retired(live_member.agent_name))
+            ):
+                resolved_name = live_member.agent_name
+            elif idx < len(self.saved_agent_names):
+                saved_name = self.saved_agent_names[idx]
+                if saved_name and (group is None or not group.is_member_retired(saved_name)):
+                    resolved_name = saved_name
+            if resolved_name and resolved_name in seen:
+                resolved_name = ""
+            if resolved_name:
+                seen.add(resolved_name)
+            merged.append(resolved_name)
+        if group is not None:
+            for member in group.members_of_role(ExperimenterAgent):
+                if (
+                    not member.agent_runtime.closed
+                    and not member.state.is_terminal
+                    and not group.is_member_retired(member.agent_name)
+                    and member.agent_name not in seen
+                ):
+                    seen.add(member.agent_name)
+                    merged.append(member.agent_name)
+        while merged and not merged[-1]:
+            merged.pop()
+        return merged
+
+    def _resolve_worker_seat_name(
+        self,
+        worker_index: int,
+        explicit_name: str | None = None,
+    ) -> str:
+        """Resolve the active or next non-retired `Experimenter` seat name for `worker_index`."""
+        group = self.workflow.workgroups.ensure(EXPERIMENTERS_WORKGROUP_NAME)
+        prefix = f"{EXPERIMENTERS_WORKGROUP_NAME}/"
+        for full_key, raw_paths in self.workflow.checkpoint.retired_records.items():
+            if full_key.startswith(prefix) and full_key not in group.retired_records:
+                group.retired_records[full_key] = tuple(Path(p) for p in raw_paths)
+        clean_explicit = (explicit_name or "").strip()
+        if clean_explicit and not group.is_member_retired(clean_explicit):
+            return clean_explicit
+        historical_names = tuple(
+            ag_name
+            for wg_name, ag_name in discover_saved_members(self.workflow.session_directory)
+            if wg_name == EXPERIMENTERS_WORKGROUP_NAME
+        )
+        if clean_explicit:
+            return group.allocate_successor_member_name(
+                clean_explicit,
+                historical_names=historical_names,
+            )
+        return group.resolve_logical_seat_member_name(
+            "experimenter",
+            worker_index + 1,
+            historical_names=historical_names,
+        )
 
     def _expected_worker_seat_name(self, worker_index: int) -> str:
         """Resolve the deterministic logical seat name (`experimenter-1`, `experimenter-1-2`, ...) for `worker_index`."""
@@ -1572,11 +1652,14 @@ class ExperimentLeaseTable:
         ):
             return live.agent_name
         if worker_index < len(self.saved_agent_names) and self.saved_agent_names[worker_index]:
-            return self.saved_agent_names[worker_index]
+            return self._resolve_worker_seat_name(
+                worker_index,
+                self.saved_agent_names[worker_index],
+            )
         ckpt_names = self.workflow.checkpoint.experimenter_pool_agents
         if worker_index < len(ckpt_names) and ckpt_names[worker_index]:
-            return ckpt_names[worker_index]
-        return f"experimenter-{worker_index + 1}"
+            return self._resolve_worker_seat_name(worker_index, ckpt_names[worker_index])
+        return self._resolve_worker_seat_name(worker_index)
 
     def _worker_has_saved_inbox(self, worker_index: int) -> bool:
         """Return whether `EXPERIMENTERS_WORKGROUP_NAME.saved_inboxes` holds unread mail for `worker_index`."""
@@ -1595,7 +1678,11 @@ class ExperimentLeaseTable:
     def active_slot_agent_names(self) -> list[str]:
         """Return logical `Experimenter` seat names across live workers and 0-token waiting slots."""
         has_experimenter = self.workflow.has_team_experimenter()
-        if not has_experimenter and not self.active_leases:
+        has_llm_leases = any(
+            lease.interrupted or not is_deterministic_lease(lease)
+            for lease in self.active_leases.values()
+        )
+        if not has_experimenter and not has_llm_leases:
             return []
         max_exp = self.workflow.authorized_experimenter_slots() if has_experimenter else 0
         desired_workers = min(max_exp, max(1, len(self.resource_units))) if max_exp > 0 else 0
@@ -1605,8 +1692,9 @@ class ExperimentLeaseTable:
             len(self.saved_agent_names),
             len(ckpt_names),
             (max(self._live_worker_agents) + 1) if self._live_worker_agents else 0,
-            1 if self.active_leases else 0,
+            1 if has_llm_leases else 0,
         )
+        group = self.workflow.workgroups.ensure(EXPERIMENTERS_WORKGROUP_NAME)
         names: list[str] = []
         for idx in range(slot_bound):
             live = self._live_worker_agents.get(idx)
@@ -1617,24 +1705,30 @@ class ExperimentLeaseTable:
             ):
                 chosen = live.agent_name
             elif idx < len(self.saved_agent_names) and self.saved_agent_names[idx]:
-                chosen = self.saved_agent_names[idx]
-            elif idx < len(ckpt_names) and ckpt_names[idx]:
-                chosen = ckpt_names[idx]
-            elif idx < desired_workers or (idx == 0 and self.active_leases):
-                chosen = f"experimenter-{idx + 1}"
+                chosen = self._resolve_worker_seat_name(idx, self.saved_agent_names[idx])
+            elif (
+                idx < len(ckpt_names)
+                and ckpt_names[idx]
+                and not group.is_member_retired(ckpt_names[idx])
+                and (
+                    idx < desired_workers
+                    or any(lease.owner == ckpt_names[idx] for lease in self.active_leases.values())
+                )
+            ):
+                chosen = self._resolve_worker_seat_name(idx, ckpt_names[idx])
+            elif idx < desired_workers or (idx == 0 and has_llm_leases):
+                chosen = self._resolve_worker_seat_name(idx)
             else:
                 continue
             if chosen and chosen not in names:
                 names.append(chosen)
-        group = self.workflow.workgroups.workgroups_by_name.get(EXPERIMENTERS_WORKGROUP_NAME)
-        if group is not None:
-            for member in group.members_of_role(ExperimenterAgent):
-                if (
-                    not member.agent_runtime.closed
-                    and member.state not in (AgentState.RETIRED, AgentState.FAILED)
-                    and member.agent_name not in names
-                ):
-                    names.append(member.agent_name)
+        for member in group.members_of_role(ExperimenterAgent):
+            if (
+                not member.agent_runtime.closed
+                and member.state not in (AgentState.RETIRED, AgentState.FAILED)
+                and member.agent_name not in names
+            ):
+                names.append(member.agent_name)
         return names
 
     def _prepare_idle_infra_snapshot(
@@ -2368,10 +2462,21 @@ class ExperimentLeaseTable:
         self.proactive_infra_settled_eval_count = int(
             self.workflow.checkpoint.proactive_infra_settled_eval_count or 0
         )
-        self.saved_agent_names = list(self.workflow.checkpoint.experimenter_pool_agents)
+        self.saved_agent_names = [
+            self._resolve_worker_seat_name(idx, raw_name) if raw_name else ""
+            for idx, raw_name in enumerate(self.workflow.checkpoint.experimenter_pool_agents)
+        ]
         self.sync_units_from_revision()
         restore_checkpoint_leases_and_queue(self)
         self.deterministic.restore_from_checkpoint(self.workflow.checkpoint.deterministic_scheduler)
+        if (
+            self.workflow.task.current_task is not None
+            and not self.workflow.subworkflow_reparse_task
+        ):
+            max_exp = self.workflow.authorized_experimenter_slots()
+            desired_workers = min(max_exp, max(1, len(self.resource_units))) if max_exp > 0 else 0
+            if self._trim_unspawned_over_quota_saved_names(desired_workers):
+                self.workflow.checkpoint.experimenter_pool_agents = list(self.saved_agent_names)
 
     @staticmethod
     def _configured_units_for_revision(revision: TaskRevision | None) -> dict[str, str]:
@@ -3533,6 +3638,58 @@ class ExperimentLeaseTable:
             self.workflow.publish_agent_states()
             return created
 
+    def _trim_unspawned_over_quota_saved_names(self, desired_workers: int) -> bool:
+        """Trim and archive unspawned trailing `saved_agent_names` slots above `desired_workers`."""
+        trimmed_any = False
+        exp_group = self.workflow.workgroups.workgroups_by_name.get(EXPERIMENTERS_WORKGROUP_NAME)
+        for w_idx in range(len(self.saved_agent_names) - 1, desired_workers - 1, -1):
+            live_on_slot = self._live_worker_agents.get(w_idx)
+            if (
+                live_on_slot is not None
+                and not live_on_slot.agent_runtime.closed
+                and not live_on_slot.state.is_terminal
+            ):
+                continue
+            saved_name = self.saved_agent_names[w_idx]
+            if not saved_name:
+                continue
+            if any(lease.owner == saved_name for lease in self.active_leases.values()):
+                continue
+            self.saved_agent_names[w_idx] = ""
+            files = tuple(
+                list_saved_member_transcript_files(
+                    self.workflow.session_directory,
+                    EXPERIMENTERS_WORKGROUP_NAME,
+                    saved_name,
+                )
+            )
+            has_history = bool(files) or bool(
+                find_saved_member_harnesses(
+                    self.workflow.session_directory,
+                    EXPERIMENTERS_WORKGROUP_NAME,
+                    saved_name,
+                )
+            )
+            if has_history:
+                target_group = exp_group or self.workflow.workgroups.ensure(
+                    EXPERIMENTERS_WORKGROUP_NAME
+                )
+                exp_group = target_group
+                target_group.consume_saved_member_name(saved_name)
+                full_key = f"{EXPERIMENTERS_WORKGROUP_NAME}/{saved_name}"
+                merged = tuple(
+                    dict.fromkeys((*target_group.retired_records.get(full_key, ()), *files))
+                )
+                target_group.retired_records[full_key] = merged
+                self.workflow.checkpoint.retired_records[full_key] = [str(p) for p in merged]
+            elif exp_group is not None:
+                exp_group.consume_saved_member_name(saved_name)
+            trimmed_any = True
+        if trimmed_any:
+            while self.saved_agent_names and not self.saved_agent_names[-1]:
+                self.saved_agent_names.pop()
+        return trimmed_any
+
     async def rotate_over_quota_idle_agents(self) -> None:
         """Retire all idle over-quota `Experimenter` workers first, then spawn eligible replacements.
 
@@ -3578,6 +3735,13 @@ class ExperimentLeaseTable:
                     retired_any = True
                     if workspace_id is not None and preserve_seat:
                         workers_to_replace.append(w_idx)
+
+        if await asyncio.to_thread(
+            self._trim_unspawned_over_quota_saved_names,
+            desired_workers,
+        ):
+            retired_any = True
+
         if retired_any:
             while self.saved_agent_names and not self.saved_agent_names[-1]:
                 self.saved_agent_names.pop()
@@ -3607,74 +3771,105 @@ class ExperimentLeaseTable:
 
     async def handle_experimenter_quota_failover(
         self,
+        worker_index: int,
         agent: ExperimenterAgent | None,
         error: AgentQuotaExhaustedError,
     ) -> None:
-        """Fail over onto backup quota when available, or pause `agent` in place with its leases intact."""
-        prior_short = agent.agent_name if agent is not None else ""
-        prior_full = agent.get_full_name() if agent is not None else ""
+        """Fail over `worker_index` onto backup quota when available, or pause with leases intact."""
+        target_agent = (
+            error.agent if isinstance(error.agent, ExperimenterAgent) else None
+        ) or agent
+        prior_short = target_agent.agent_name if target_agent is not None else ""
+        prior_full = target_agent.get_full_name() if target_agent is not None else ""
         successor_short = ""
         failover_briefing: Turn1Briefing | None = None
+        had_saved_history = False
 
         async def assign_worker_successor_before_replace() -> None:
-            nonlocal successor_short, failover_briefing
-            if agent is None:
+            nonlocal successor_short, failover_briefing, had_saved_history
+            if target_agent is None:
                 return
-            cfg = agent.agent_runtime.agent_config
-            prior_slot = self.workflow.agent_scheduler.active_agents.get(agent)
+            workgroup = target_agent.workgroup
+            prior_files = target_agent.agent_runtime.conversation_files() or tuple(
+                await asyncio.to_thread(
+                    list_saved_member_transcript_files,
+                    self.workflow.session_directory,
+                    workgroup.workgroup_name,
+                    prior_short,
+                )
+            )
+            had_saved_history = prior_short in workgroup.agents or bool(prior_files)
+            cfg = target_agent.agent_runtime.agent_config
+            prior_slot = self.workflow.agent_scheduler.active_agents.get(target_agent)
             prior_settings: ModelSettings = (
                 prior_slot[1]
                 if prior_slot is not None
                 else (canonical_harness_name(cfg.harness), cfg.model, cfg.effort)
             )
             has_owned = any(lease.owner == prior_short for lease in self.active_leases.values())
-            failover_briefing = (
-                self._build_lease_handoff_briefing(agent)
-                if has_owned
-                else await asyncio.to_thread(
-                    build_default_boundary_briefing,
-                    agent,
-                    kind="boundary",
+            if had_saved_history or has_owned:
+                failover_briefing = (
+                    self._build_lease_handoff_briefing(target_agent)
+                    if has_owned
+                    else await asyncio.to_thread(
+                        build_default_boundary_briefing,
+                        target_agent,
+                        kind="boundary",
+                    )
                 )
-            )
-            matched_worker_idx: int | None = None
             for w_idx, live in list(self._live_worker_agents.items()):
-                if live is agent:
-                    matched_worker_idx = w_idx
+                if live is target_agent:
                     self._live_worker_agents.pop(w_idx, None)
-            if matched_worker_idx is None:
-                matched_worker_idx = next(
-                    (
-                        idx
-                        for idx, saved in enumerate(self.saved_agent_names)
-                        if saved == prior_short
-                    ),
-                    0,
-                )
-            successor_short = agent.workgroup.allocate_successor_member_name(prior_short)
-            self._set_worker_saved_agent_name(matched_worker_idx, successor_short)
-            self._preferred_worker_settings[matched_worker_idx] = (
+            if had_saved_history:
+                workgroup.consume_saved_member_name(prior_short)
+                if prior_short not in workgroup.agents and prior_files:
+                    full_key = target_agent.get_full_name()
+                    workgroup.retired_records[full_key] = tuple(
+                        dict.fromkeys((*workgroup.retired_records.get(full_key, ()), *prior_files))
+                    )
+                successor_short = workgroup.allocate_successor_member_name(prior_short)
+            else:
+                successor_short = prior_short
+            if successor_short:
+                self._set_worker_saved_agent_name(worker_index, successor_short)
+            self._preferred_worker_settings[worker_index] = (
                 prior_settings,
-                (agent.specialty, cfg.skills, cfg.knowledge),
+                (target_agent.specialty, cfg.skills, cfg.knowledge),
             )
-            for lease in self.active_leases.values():
-                if lease.owner == prior_short:
-                    lease.owner = successor_short
+            if successor_short and successor_short != prior_short:
+                for lease in self.active_leases.values():
+                    if lease.owner == prior_short:
+                        lease.owner = successor_short
 
+        live_to_discard = (
+            target_agent
+            if (
+                target_agent is not None
+                and target_agent.agent_name in target_agent.workgroup.agents
+            )
+            else None
+        )
         if not await self.workflow.resolve_quota_exhaustion(
-            agent,
+            live_to_discard,
             error,
             required_roles=(ExperimenterAgent,),
             before_replace=assign_worker_successor_before_replace,
         ):
             raise error
-        if agent is not None:
-            if prior_short and successor_short:
-                if moved_inbox := agent.workgroup.saved_inboxes.pop(prior_short, None):
-                    agent.workgroup.stash_saved_inbox(successor_short, moved_inbox, prepend=True)
+        if target_agent is not None:
+            if (
+                had_saved_history
+                and prior_short
+                and successor_short
+                and successor_short != prior_short
+            ):
+                if moved_inbox := target_agent.workgroup.saved_inboxes.pop(prior_short, None):
+                    target_agent.workgroup.stash_saved_inbox(
+                        successor_short, moved_inbox, prepend=True
+                    )
                 await asyncio.to_thread(
                     persist_rotation_seat_heritage,
-                    agent,
+                    target_agent,
                     predecessor_member=prior_full,
                     target_agent_name=successor_short,
                 )
@@ -3683,7 +3878,7 @@ class ExperimentLeaseTable:
                     f"{EXPERIMENTERS_WORKGROUP_NAME}/{successor_short}",
                     kind="boundary",
                     reason=f"Quota failover from {prior_full}: {error}",
-                    role=agent.role_name,
+                    role=target_agent.role_name,
                     slot_reserved=True,
                     briefing=failover_briefing,
                     predecessor_member=prior_full,
@@ -3744,7 +3939,11 @@ class ExperimentLeaseTable:
             return None, agent
         except AgentQuotaExhaustedError as quota_err:
             live_ag = agent if self._live_worker_agents.get(worker_index) is agent else None
-            next_ag = await self.handle_experimenter_quota_failover(live_ag, quota_err)
+            next_ag = await self.handle_experimenter_quota_failover(
+                worker_index,
+                live_ag,
+                quota_err,
+            )
             return None, next_ag
         except AgentTurnError as turn_err:
             if is_conversation_local_turn_fault(

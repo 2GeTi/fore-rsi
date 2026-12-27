@@ -40,7 +40,6 @@ from forersi.agent_runtimes.base_runtime import (
 from forersi.agent_runtimes.saved_transcript import (
     discover_saved_members,
     member_transcript_signature,
-    resolve_external_session_member_roster,
     sync_dormant_member_pane,
     workgroup_order,
 )
@@ -59,6 +58,7 @@ from forersi.utils.terminal import (
 )
 from forersi.workflow_runtimes.quota_recovery import quota_auto_resume_preference
 from forersi.workflow_runtimes.run_state import WorkflowState
+from forersi.workflow_runtimes.seat_roster import resolve_external_session_member_roster
 from forersi.workflow_runtimes.session_location import (
     discover_managed_inner_session_dirs,
     session_logical_name,

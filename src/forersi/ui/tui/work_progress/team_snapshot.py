@@ -16,6 +16,7 @@ from forersi.agent_runtimes.account_profiles import (
     normalize_member_base_seat,
 )
 from forersi.agent_runtimes.base_runtime import (
+    PAUSED_PANE_STATES,
     TERMINAL_PANE_STATES,
     resolve_inactive_member_state,
 )
@@ -28,6 +29,7 @@ from forersi.config import UiLanguage
 from forersi.reporting import BASELINE_ID, ComparisonKey, MeasuredBaseline
 from forersi.workflow_runtimes.deterministic_evaluator import AUTO_EVAL_AGENT_NAME
 from forersi.workflow_runtimes.exploration_pool import ExplorationItem, SessionProgress
+from forersi.workflow_runtimes.seat_roster import reconcile_checkpoint_seat_rosters
 
 from .canvas_view import LINE_DOWN, LINE_LEFT, LINE_RIGHT, LINE_UP
 from .dag_layout import STATUS_GLYPHS, ProvisionalNode
@@ -219,6 +221,7 @@ def build_agent_team_snapshot(
     phase_timing_context: SessionPhaseTimingContext | None = None,
     fallback_tool_calls: Mapping[tuple[str, str], int] | None = None,
     discovered_saved_members: Mapping[tuple[str, str], tuple[str, str]] | None = None,
+    role_quota_caps: Mapping[str, int | None] | None = None,
     companion_bundle: CompanionSidecarBundle | None = None,
     context_cards: Sequence[TeamContextCard] = (),
     extra_state_maps: Sequence[Mapping[str, Any]] = (),
@@ -354,6 +357,36 @@ def build_agent_team_snapshot(
                     if m_prefix:
                         known_wg_by_prefix[m_prefix] = m_wg
 
+    raw_list: Sequence[Any] = (
+        raw_states.get("members", ())
+        if isinstance(raw_states, Mapping) and isinstance(raw_states.get("members"), list)
+        else ()
+    )
+    recorded_state_pairs = {
+        (str(entry.get("workgroup") or "").strip(), str(entry.get("agent") or "").strip())
+        for entry in raw_list
+        if isinstance(entry, Mapping)
+        and str(entry.get("workgroup") or "").strip()
+        and str(entry.get("agent") or "").strip()
+    }
+    active_ckpt_pairs, retired_ckpt_pairs = (
+        reconcile_checkpoint_seat_rosters(
+            raw_checkpoint,
+            discovered_pairs=tuple(discovered_saved_members or ()),
+            recorded_state_pairs=recorded_state_pairs,
+            role_quota_caps=role_quota_caps,
+            synthesize_from_counters=(not discovered_saved_members),
+        )
+        if isinstance(raw_checkpoint, Mapping)
+        else (set(), set())
+    )
+    if retired_ckpt_pairs:
+        for ret_pair in retired_ckpt_pairs:
+            if ret_pair in saved_members:
+                if raw_list:
+                    saved_members.pop(ret_pair, None)
+                else:
+                    saved_members[ret_pair] = (saved_members[ret_pair][0], "retired")
     observing_cid: str | None = None
     active_maint_cid: str | None = None
     closeout_cid: str | None = None
@@ -417,123 +450,103 @@ def build_agent_team_snapshot(
             str(maint_cid_raw) not in settled_item_ids
         ):
             active_maint_cid = str(maint_cid_raw)
-        for ck_key, ck_val in raw_checkpoint.items():
-            if ck_key.endswith("_name") and isinstance(ck_val, str) and ck_val.strip():
-                role_stem = ck_key.removesuffix("_name")
-                wg_hint, bare_ag = split_member_reference(ck_val)
-                ag_name = bare_ag or ck_val.strip()
-                ag_prefix, _, _ = parse_member_seat_and_generation(ag_name)
-                wg_name = (
-                    wg_hint
-                    or known_wg_by_prefix.get(ag_prefix)
-                    or (
-                        "global"
-                        if role_stem == "coordinator"
-                        else ("knowledge" if role_stem == "knowledge" else f"{role_stem}s")
+        for wg_clean, ag_clean in sorted(
+            active_ckpt_pairs,
+            key=lambda pair: (pair[0], _member_number_key(pair[1])),
+        ):
+            ag_prefix, _, _ = parse_member_seat_and_generation(ag_clean)
+            resolved_wg = (
+                known_wg_by_prefix.get(ag_prefix, wg_clean)
+                if wg_clean == f"{ag_prefix}s"
+                else wg_clean
+            )
+            role_title = infer_role_name(f"{resolved_wg}/{ag_clean}", {})
+            saved_members[resolved_wg, ag_clean] = (role_title, "paused")
+            if role_title == "Supervisor":
+                raw_sup_stage = str(raw_checkpoint.get("current_stage") or "").strip()
+                sup_stage_low = raw_sup_stage.lower()
+                if closeout_due:
+                    if closeout_cid:
+                        checkpoint_agent_items.setdefault(ag_clean, closeout_cid)
+                    slot_meta.setdefault(ag_clean, ("await_closeout", closeout_cid))
+                elif sup_stage_low == "blind_check":
+                    blind_cid = (
+                        raw_blind_cid
+                        or (live_checker_cids[0] if live_checker_cids else None)
+                        or observing_cid
+                        or (pending_confirm_ids[0] if pending_confirm_ids else None)
+                        or (mature_non_base_ids[-1] if mature_non_base_ids else None)
+                        or ("0" if has_baseline_zero else None)
                     )
+                    if blind_cid:
+                        checkpoint_agent_items.setdefault(ag_clean, blind_cid)
+                    slot_meta.setdefault(ag_clean, ("blind_check", blind_cid))
+                elif sup_stage_low == "sleep_monitor_inner" or observing_cid:
+                    if observing_cid:
+                        checkpoint_agent_items.setdefault(ag_clean, observing_cid)
+                    eff_sup_stage = (
+                        "sleep_monitor_inner"
+                        if (sup_stage_low == "sleep_monitor_inner" or not raw_sup_stage)
+                        else raw_sup_stage
+                    )
+                    slot_meta.setdefault(ag_clean, (eff_sup_stage, observing_cid))
+                elif raw_sup_stage:
+                    slot_meta.setdefault(ag_clean, (raw_sup_stage, None))
+                elif raw_member_states.get(ag_clean) in ("quota_exhausted", "auth_required"):
+                    sup_stage = "bootstrap_baseline" if not items else "diagnose_inner"
+                    slot_meta.setdefault(ag_clean, (sup_stage, None))
+            elif role_title == "Maintainer":
+                raw_maint_stage = str(raw_checkpoint.get("current_stage") or "").strip()
+                maint_stage_low = raw_maint_stage.lower()
+                has_pending_cycle = bool(
+                    isinstance(raw_cycle := raw_checkpoint.get("pending_cycle_state"), Mapping)
+                    and raw_cycle
                 )
-                role_title = infer_role_name(ag_prefix or role_stem, {})
-                saved_members[wg_name, ag_name] = (role_title, "paused")
-                if role_stem == "supervisor":
-                    raw_sup_stage = str(raw_checkpoint.get("current_stage") or "").strip()
-                    sup_stage_low = raw_sup_stage.lower()
-                    if closeout_due:
-                        if closeout_cid:
-                            checkpoint_agent_items.setdefault(ag_name, closeout_cid)
-                        slot_meta.setdefault(ag_name, ("await_closeout", closeout_cid))
-                    elif sup_stage_low == "blind_check":
-                        blind_cid = (
-                            raw_blind_cid
-                            or (live_checker_cids[0] if live_checker_cids else None)
-                            or observing_cid
-                            or (pending_confirm_ids[0] if pending_confirm_ids else None)
-                            or (mature_non_base_ids[-1] if mature_non_base_ids else None)
-                            or ("0" if has_baseline_zero else None)
-                        )
-                        if blind_cid:
-                            checkpoint_agent_items.setdefault(ag_name, blind_cid)
-                        slot_meta.setdefault(ag_name, ("blind_check", blind_cid))
-                    elif sup_stage_low == "sleep_monitor_inner" or observing_cid:
-                        if observing_cid:
-                            checkpoint_agent_items.setdefault(ag_name, observing_cid)
-                        eff_sup_stage = (
-                            "sleep_monitor_inner"
-                            if (sup_stage_low == "sleep_monitor_inner" or not raw_sup_stage)
-                            else raw_sup_stage
-                        )
-                        slot_meta.setdefault(ag_name, (eff_sup_stage, observing_cid))
-                    elif raw_sup_stage:
-                        slot_meta.setdefault(ag_name, (raw_sup_stage, None))
-                    elif raw_member_states.get(ag_name) in ("quota_exhausted", "auth_required"):
-                        sup_stage = "bootstrap_baseline" if not items else "diagnose_inner"
-                        slot_meta.setdefault(ag_name, (sup_stage, None))
-                elif role_stem == "maintainer":
-                    raw_maint_stage = str(raw_checkpoint.get("current_stage") or "").strip()
-                    maint_stage_low = raw_maint_stage.lower()
-                    has_pending_cycle = bool(
-                        isinstance(raw_cycle := raw_checkpoint.get("pending_cycle_state"), Mapping)
-                        and raw_cycle
+                if closeout_due:
+                    if closeout_cid:
+                        checkpoint_agent_items.setdefault(ag_clean, closeout_cid)
+                    slot_meta.setdefault(ag_clean, ("await_closeout", closeout_cid))
+                elif maint_stage_low == "blind_check":
+                    blind_maint_cid = (
+                        raw_blind_cid
+                        or (live_checker_cids[0] if live_checker_cids else None)
+                        or active_maint_cid
+                        or (pending_confirm_ids[0] if pending_confirm_ids else None)
+                        or (mature_non_base_ids[-1] if mature_non_base_ids else None)
+                        or ("0" if has_baseline_zero else None)
                     )
-                    if closeout_due:
-                        if closeout_cid:
-                            checkpoint_agent_items.setdefault(ag_name, closeout_cid)
-                        slot_meta.setdefault(ag_name, ("await_closeout", closeout_cid))
-                    elif maint_stage_low == "blind_check":
-                        blind_maint_cid = (
-                            raw_blind_cid
-                            or (live_checker_cids[0] if live_checker_cids else None)
-                            or active_maint_cid
-                            or (pending_confirm_ids[0] if pending_confirm_ids else None)
-                            or (mature_non_base_ids[-1] if mature_non_base_ids else None)
-                            or ("0" if has_baseline_zero else None)
-                        )
-                        if blind_maint_cid:
-                            checkpoint_agent_items.setdefault(ag_name, blind_maint_cid)
-                        slot_meta.setdefault(ag_name, ("blind_check", blind_maint_cid))
-                    elif maint_stage_low == "await_instruction":
-                        if active_maint_cid:
-                            checkpoint_agent_items.setdefault(ag_name, active_maint_cid)
-                        slot_meta.setdefault(ag_name, ("await_instruction", active_maint_cid))
-                    elif active_maint_cid:
-                        checkpoint_agent_items.setdefault(ag_name, active_maint_cid)
-                        eff_maint_stage = (
-                            "await_instruction"
-                            if (not has_pending_cycle and maint_stage_low == "settle_turn")
-                            else (raw_maint_stage or None)
-                        )
-                        slot_meta.setdefault(ag_name, (eff_maint_stage, active_maint_cid))
-                    elif (
-                        has_pending_cycle
-                        and raw_maint_stage
+                    if blind_maint_cid:
+                        checkpoint_agent_items.setdefault(ag_clean, blind_maint_cid)
+                    slot_meta.setdefault(ag_clean, ("blind_check", blind_maint_cid))
+                elif maint_stage_low == "await_instruction":
+                    if active_maint_cid:
+                        checkpoint_agent_items.setdefault(ag_clean, active_maint_cid)
+                    slot_meta.setdefault(ag_clean, ("await_instruction", active_maint_cid))
+                elif active_maint_cid:
+                    checkpoint_agent_items.setdefault(ag_clean, active_maint_cid)
+                    eff_maint_stage = (
+                        "await_instruction"
+                        if (not has_pending_cycle and maint_stage_low == "settle_turn")
+                        else (raw_maint_stage or None)
+                    )
+                    slot_meta.setdefault(ag_clean, (eff_maint_stage, active_maint_cid))
+                elif (
+                    has_pending_cycle
+                    and raw_maint_stage
+                    and maint_stage_low not in ("settle_turn", "blind_check", "await_instruction")
+                ):
+                    slot_meta.setdefault(ag_clean, (raw_maint_stage, None))
+                elif raw_member_states.get(ag_clean) in ("quota_exhausted", "auth_required"):
+                    maint_stage = (
+                        raw_maint_stage
+                        if raw_maint_stage
                         and maint_stage_low
                         not in ("settle_turn", "blind_check", "await_instruction")
-                    ):
-                        slot_meta.setdefault(ag_name, (raw_maint_stage, None))
-                    elif raw_member_states.get(ag_name) in ("quota_exhausted", "auth_required"):
-                        maint_stage = (
-                            raw_maint_stage
-                            if raw_maint_stage
-                            and maint_stage_low
-                            not in ("settle_turn", "blind_check", "await_instruction")
-                            else "scope_and_design"
-                        )
-                        slot_meta.setdefault(ag_name, (maint_stage, None))
-            elif ck_key.endswith("_pool_agents"):
-                role_stem = ck_key.removesuffix("_pool_agents")
-                default_wg = "knowledge" if role_stem == "knowledge" else f"{role_stem}s"
-                names = (
-                    list(ck_val.keys())
-                    if isinstance(ck_val, Mapping)
-                    else (ck_val if isinstance(ck_val, list) else [])
-                )
-                for raw_ag in names:
-                    if raw_ag and str(raw_ag).strip():
-                        ag_clean = str(raw_ag).strip()
-                        ag_prefix, _, _ = parse_member_seat_and_generation(ag_clean)
-                        wg_name = known_wg_by_prefix.get(ag_prefix, default_wg)
-                        role_title = infer_role_name(ag_prefix or role_stem, {})
-                        saved_members[wg_name, ag_clean] = (role_title, "paused")
-            elif ck_key.endswith("_orders") and isinstance(ck_val, list):
+                        else "scope_and_design"
+                    )
+                    slot_meta.setdefault(ag_clean, (maint_stage, None))
+        for ck_key, ck_val in raw_checkpoint.items():
+            if ck_key.endswith("_orders") and isinstance(ck_val, list):
                 for order in ck_val:
                     if not isinstance(order, Mapping):
                         continue
@@ -580,7 +593,10 @@ def build_agent_team_snapshot(
                 if is_dormant_entry and item_id is None:
                     continue
                 slot_meta[ex] = (None if (is_parked_entry and item_id is None) else stage, item_id)
-                if not is_dormant_entry or item_id is not None:
+                if (not is_dormant_entry or item_id is not None) and (
+                    "explorers",
+                    ex,
+                ) not in retired_ckpt_pairs:
                     saved_members["explorers", ex] = ("Explorer", "paused")
         if isinstance(ready_list := raw_checkpoint.get("pending_conclusion_items"), list):
             for raw_id in ready_list:
@@ -879,6 +895,16 @@ def build_agent_team_snapshot(
                     if isinstance(raw_entry, Mapping):
                         raw_members_with_source.append(("", raw_entry, True))
 
+    any_live_raw_state = any(
+        str(entry.get("state") or "ready") not in (PAUSED_PANE_STATES | TERMINAL_PANE_STATES)
+        for sub_src, entry, _ in raw_members_with_source
+        if not sub_src and entry.get("workgroup") and entry.get("agent")
+    )
+    all_raw_terminal = bool(raw_list) and all(
+        str(entry.get("state") or "") in TERMINAL_PANE_STATES
+        for entry in raw_list
+        if isinstance(entry, Mapping) and entry.get("workgroup") and entry.get("agent")
+    )
     unconsolidated: list[tuple[AgentMemberSnapshot, bool]] = []
     for sub_name, raw, from_sidecar in raw_members_with_source:
         wg = str(raw.get("workgroup") or "")
@@ -895,6 +921,22 @@ def build_agent_team_snapshot(
             auth_harnesses.add(raw["harness"].strip())
         if not wg or not ag or not role or (wg, ag) in seen:
             continue
+        if (
+            not sub_name
+            and state == "retired"
+            and not all_raw_terminal
+            and (wg, ag) in active_ckpt_pairs
+            and (wg, ag) not in retired_ckpt_pairs
+        ):
+            state = "sleeping" if any_live_raw_state else "paused"
+        elif (
+            not sub_name
+            and not any_live_raw_state
+            and not all_raw_terminal
+            and (wg, ag) in retired_ckpt_pairs
+            and state != "failed"
+        ):
+            state = "retired"
         seen.add((wg, ag))
         stage, slot_item_id = slot_meta.get(ag, (None, None))
         exp_item_ids, units, monitoring_gpu = resolve_exp_leases(ag)
@@ -1042,7 +1084,11 @@ def build_agent_team_snapshot(
         )
 
     if saved_members:
-        live_default = "sleeping" if unconsolidated else None
+        has_live_member = any(
+            existing.state not in (PAUSED_PANE_STATES | TERMINAL_PANE_STATES)
+            for existing, _ in unconsolidated
+        )
+        live_default = "sleeping" if has_live_member else None
         wg_uniform_models: dict[str, tuple[str | None, str | None]] = {}
         by_wg_models: dict[str, set[tuple[str | None, str | None]]] = {}
         for existing, _ in unconsolidated:
