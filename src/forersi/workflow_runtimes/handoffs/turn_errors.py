@@ -57,6 +57,7 @@ EMPTY_GIT_TREE_SHA = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 __all__ = [
     "BURST_RATE_LIMIT_RE",
     "CONTEXT_OVERFLOW_RE",
+    "DETERMINISTIC_MODEL_ARG_RE",
     "EMPTY_GIT_TREE_SHA",
     "GENERIC_QUOTA_EXCEEDED_RE",
     "INVALID_API_KEY_RE",
@@ -115,8 +116,19 @@ INVALID_MODEL_RE = re.compile(
     r"|\bmodel\s+['\"]?[^\s'\"]+['\"]?\s+(?:does not exist|is not found|not found)\b"
     r"|\b(?:unknown|unrecognized)\s+model\b"
     r"|not recognized as a known model"
+    r"|\binvalid model selection\b"
     r"|do not have access to (?:the )?model\b"
     r"|\bis not available on the [^\n]{1,60} plan\b",
+    re.IGNORECASE,
+)
+
+DETERMINISTIC_MODEL_ARG_RE = re.compile(
+    r"--effort is not supported for model\b"
+    r"|\bconflicts with --effort\b"
+    r"|\bhas no [\"']?[a-z0-9_-]+[\"']? effort\b"
+    r"|\b(?:invalid|unsupported)\s+(?:reasoning[\s_]+)?effort\b"
+    r"|\b(?:invalid|unsupported)\s+thinking\s+level\b"
+    r"|\binvalid value\b[^\n]{0,60}\bfor '--(?:effort|thinking)'",
     re.IGNORECASE,
 )
 
@@ -177,7 +189,8 @@ _PREEMPT_CANCEL_TURN_RE = re.compile(
     re.IGNORECASE,
 )
 _UNRECOGNIZED_MODEL_TOKEN_RE = re.compile(
-    r"--model\s+['\"]?([^'\"\s)]+)['\"]?"
+    r"--model\s+['\"]([^'\"]+)['\"]"
+    r"|--model\s+([^\s)]+)"
     r"|\bmodel\s+['\"]?([^'\"\s:]+)['\"]?\s+is not recognized as a known model\b",
     re.IGNORECASE,
 )
@@ -310,7 +323,7 @@ def classify_turn_error(
         )
     if CONTEXT_OVERFLOW_RE.search(detail):
         return AgentContextOverflowError(f"{agent_label} context window exceeded: {detail}"), 0.0
-    if NON_RETRYABLE_TURN_RE.search(detail):
+    if NON_RETRYABLE_TURN_RE.search(detail) or DETERMINISTIC_MODEL_ARG_RE.search(detail):
         return AgentNonRetryableTurnError(f"{agent_label} turn aborted: {detail}"), 0.0
     invalid_model_hit = bool(INVALID_MODEL_RE.search(detail))
     if (
@@ -359,7 +372,9 @@ def _is_transient_builtin_model_catalog_miss(
     candidate = (configured_model or "").strip()
     if not candidate:
         if token_match := _UNRECOGNIZED_MODEL_TOKEN_RE.search(detail):
-            candidate = (token_match.group(1) or token_match.group(2) or "").strip()
+            candidate = (
+                token_match.group(1) or token_match.group(2) or token_match.group(3) or ""
+            ).strip()
         elif label_match := _AGENT_LABEL_MODEL_RE.search(agent_label):
             candidate = label_match.group(1).strip()
     return is_known_agy_model(candidate)
@@ -434,13 +449,19 @@ def is_conversation_local_turn_fault(
         return True
     detail = str(error).strip()
     if isinstance(error, AgentNonRetryableTurnError):
-        if _GLOBAL_LOCATION_OR_ACCESS_ABORT_RE.search(
-            detail
-        ) or _OPERATOR_INTERACTIVE_ABORT_RE.search(detail):
+        if (
+            _GLOBAL_LOCATION_OR_ACCESS_ABORT_RE.search(detail)
+            or _OPERATOR_INTERACTIVE_ABORT_RE.search(detail)
+            or DETERMINISTIC_MODEL_ARG_RE.search(detail)
+        ):
             return False
         return bool(model_verified or not INVALID_MODEL_RE.search(detail))
     if include_exhausted_transient and isinstance(error, AgentTransientTurnError):
-        if INVALID_API_KEY_RE.search(detail) or SESSION_AUTH_EXPIRED_RE.search(detail):
+        if (
+            INVALID_API_KEY_RE.search(detail)
+            or SESSION_AUTH_EXPIRED_RE.search(detail)
+            or DETERMINISTIC_MODEL_ARG_RE.search(detail)
+        ):
             return False
         if _GLOBAL_LOCATION_OR_ACCESS_ABORT_RE.search(detail):
             return False

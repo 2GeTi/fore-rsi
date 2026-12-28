@@ -12,8 +12,10 @@ from collections.abc import Iterable, Mapping, Sequence
 from contextlib import suppress
 from hashlib import sha256
 from pathlib import Path
+from typing import cast
 
 from forersi.agent_runtimes.account_profiles import (
+    GEMINI_FLASH_TIER_TOKENS,
     default_harness_config_dir,
     isolated_profiles_directory,
     resolve_host_home,
@@ -21,10 +23,11 @@ from forersi.agent_runtimes.account_profiles import (
 )
 from forersi.agent_runtimes.base_runtime import LOOPBACK_MCP_TIMEOUT_SECONDS
 from forersi.agent_runtimes.lifecycle.context_window import resolve_auto_compact_tokens
-from forersi.config import AgentConfig
+from forersi.config import AgentConfig, ReasoningEffort
 from forersi.sessions.location import is_isolated_session_cwd
 from forersi.utils.paths import remove_directory_tree, write_private_text
 
+from .auth_gate import read_cached_agy_models
 from .native_status import agy_python_command, status_line_settings
 
 __all__ = [
@@ -33,11 +36,15 @@ __all__ = [
     "AGY_STANDALONE_BUILTIN_MODELS",
     "AGY_SUFFIXED_EFFORT_FAMILIES",
     "agy_base_environment",
+    "agy_healthy_family_model_slugs",
+    "agy_model_supported_efforts",
+    "canonicalize_agy_model_slug",
     "cleanup_agy_mcp_server_caches",
     "ensure_agy_mcp_server_name",
     "is_known_agy_model",
     "materialize_agy_ephemeral_workspace",
     "materialize_agy_member_workspace",
+    "normalize_and_validate_agy_model_effort",
     "read_user_statusline_config",
     "refresh_agy_member_rules_and_skills",
     "resolve_agy_model_args",
@@ -71,20 +78,440 @@ AGY_STANDALONE_BUILTIN_MODELS: frozenset[str] = frozenset(
         "gemini-2.5-flash-lite",
     }
 )
+_AGY_DISPLAY_NAME_ALIASES: dict[str, str] = {
+    "gemini neon": "gemini-4-neon",
+    "gemini 4 neon": "gemini-4-neon",
+    "gemini carbon": "gemini-4-carbon",
+    "gemini 4 carbon": "gemini-4-carbon",
+    "gemini helium": "gemini-helium",
+    "gemini 4 helium": "gemini-helium",
+    "gemini hydrogen": "gemini-4-hydrogen",
+    "gemini 4 hydrogen": "gemini-4-hydrogen",
+    "orchestrator neon": "gemini-pro-orchestrator-neon",
+    "orchestrator (neon)": "gemini-pro-orchestrator-neon",
+    "gemini pro orchestrator neon": "gemini-pro-orchestrator-neon",
+    "orchestrator carbon": "gemini-pro-orchestrator",
+    "orchestrator (carbon)": "gemini-pro-orchestrator",
+    "orchestrator": "gemini-pro-orchestrator",
+    "gemini pro orchestrator": "gemini-pro-orchestrator",
+    "claude sonnet 5.5": "claude-sonnet-5-5",
+    "claude sonnet 5-5": "claude-sonnet-5-5",
+    "claude-sonnet-5.5": "claude-sonnet-5-5",
+    "claude opus 5.5": "claude-opus-5-5",
+    "claude opus 5-5": "claude-opus-5-5",
+    "claude-opus-5.5": "claude-opus-5-5",
+}
+_AGY_EMBEDDED_EFFORT_PAREN_RE = re.compile(
+    r"\s*\(\s*(low|medium|high|xhigh)\s*\)\s*$",
+    re.IGNORECASE,
+)
+_AGY_EMBEDDED_EFFORT_DELIM_RE = re.compile(
+    r"^(.*?)(?:\s*·\s*|\s+)(low|medium|high|xhigh)\s*$",
+    re.IGNORECASE,
+)
+_AGY_SUFFIXED_SLUG_RE = re.compile(r"^(.+)-(low|medium|high|xhigh)$", re.IGNORECASE)
+_AGY_API_KEY_DEFAULT_SLUGS: tuple[str, ...] = ("gemini-2.5-pro", "gemini-2.5-flash")
+_AGY_SUPPORTED_EFFORTS: frozenset[str] = frozenset({"low", "medium", "high", "xhigh"})
+_AGY_FOREIGN_PROVIDER_PREFIXES: tuple[str, ...] = (
+    "openai-codex/",
+    "google-ai-ultra/",
+    "google-gemini-cli/",
+    "openrouter/",
+    "deepseek/",
+    "anthropic/",
+    "openai/",
+    "google/",
+    "moonshot/",
+    "moonshotai/",
+    "kimi-coding/",
+    "github-copilot/",
+    "xai/",
+)
+_AGY_FOREIGN_MODEL_PREFIXES: tuple[str, ...] = (
+    "gpt-4",
+    "gpt-5",
+    "gpt-6",
+    "gpt-daybreak",
+    "o1",
+    "o3",
+    "o4",
+    "codex-",
+    "deepseek-",
+    "kimi-",
+    "qwen",
+    "glm-",
+    "minimax-",
+    "grok-",
+    "llama-",
+)
 
 
-def is_known_agy_model(model: str | None) -> bool:
-    """Return whether `model` is a valid built-in Antigravity family, tier slug, or Gemini ID."""
-    cleaned = (model or "").strip().lower()
-    if not cleaned:
-        return False
-    if cleaned in AGY_STANDALONE_BUILTIN_MODELS or cleaned in AGY_SUFFIXED_EFFORT_FAMILIES:
+def _is_agy_flash_slug(slug: str) -> bool:
+    """Return whether `slug` belongs to Antigravity's `Gemini Flash` physical quota bucket."""
+    tokens = set(re.findall(r"[a-z0-9]+", slug.lower()))
+    return bool(tokens & GEMINI_FLASH_TIER_TOKENS)
+
+
+def _looks_like_foreign_non_agy_model(lowered: str) -> bool:
+    """Return whether `lowered` is clearly a foreign-backend slug rather than an Antigravity model."""
+    if lowered.startswith(_AGY_FOREIGN_PROVIDER_PREFIXES):
         return True
-    for family, supported_tiers in AGY_SUFFIXED_EFFORT_FAMILIES.items():
-        prefix = f"{family}-"
-        if cleaned.startswith(prefix) and cleaned[len(prefix) :] in supported_tiers:
-            return True
+    if lowered.startswith("gpt-oss"):
+        return False
+    return lowered.startswith(_AGY_FOREIGN_MODEL_PREFIXES)
+
+
+def _effective_agy_catalog(
+    *,
+    home: Path | None = None,
+    include_cached: bool = True,
+) -> tuple[dict[str, frozenset[str]], frozenset[str], dict[str, str]]:
+    """Merge built-in `agy` families/standalones with cached `agy models` rows if present."""
+    if not include_cached:
+        return (
+            AGY_SUFFIXED_EFFORT_FAMILIES,
+            AGY_STANDALONE_BUILTIN_MODELS,
+            _AGY_DISPLAY_NAME_ALIASES,
+        )
+    families: dict[str, set[str]] = {
+        fam: set(tiers) for fam, tiers in AGY_SUFFIXED_EFFORT_FAMILIES.items()
+    }
+    standalones: set[str] = set(AGY_STANDALONE_BUILTIN_MODELS)
+    aliases: dict[str, str] = dict(_AGY_DISPLAY_NAME_ALIASES)
+
+    for raw_id, raw_label in read_cached_agy_models(home=home):
+        clean_id = raw_id.strip().lower()
+        clean_label = " ".join(raw_label.strip().lower().split())
+        if not clean_id:
+            continue
+        if suffix_match := _AGY_SUFFIXED_SLUG_RE.match(clean_id):
+            fam_slug = suffix_match.group(1)
+            tier = suffix_match.group(2)
+            families.setdefault(fam_slug, set()).add(tier)
+            if clean_label:
+                aliases[clean_label] = clean_id
+                stripped_label = _AGY_EMBEDDED_EFFORT_PAREN_RE.sub("", clean_label).strip()
+                if stripped_label and stripped_label not in aliases:
+                    aliases[stripped_label] = fam_slug
+        else:
+            standalones.add(clean_id)
+            if clean_label:
+                aliases[clean_label] = clean_id
+
+    return (
+        {fam: frozenset(tiers) for fam, tiers in families.items()},
+        frozenset(standalones),
+        aliases,
+    )
+
+
+def _read_agy_custom_model_ids(*, home: Path | None = None) -> frozenset[str]:
+    """Read custom model identifiers declared across active, default, and isolated `settings.json`."""
+    candidates: list[Path] = [
+        resolve_profile_config_dir("antigravity", home=home) / "settings.json",
+        default_harness_config_dir("antigravity", home=home) / "settings.json",
+    ]
+    profiles_dir = isolated_profiles_directory("antigravity", home=home)
+    if profiles_dir.is_dir():
+        with suppress(OSError):
+            for entry_dir in profiles_dir.iterdir():
+                if entry_dir.is_dir():
+                    candidates.append(entry_dir / "settings.json")
+    found: set[str] = set()
+    seen_paths: set[Path] = set()
+    for path in candidates:
+        if path in seen_paths or not path.is_file():
+            continue
+        seen_paths.add(path)
+        try:
+            parsed = json.loads(path.read_bytes())
+        except (OSError, json.JSONDecodeError):
+            continue
+        if not isinstance(parsed, dict):
+            continue
+        for key in ("customModels", "custom_models", "models"):
+            raw = parsed.get(key)
+            if isinstance(raw, dict):
+                for entry_key in raw:
+                    if isinstance(entry_key, str) and entry_key.strip():
+                        found.add(entry_key.strip().lower())
+            elif isinstance(raw, list):
+                for item in raw:
+                    if isinstance(item, str) and item.strip():
+                        found.add(item.strip().lower())
+                    elif isinstance(item, dict):
+                        for field_key in ("id", "model", "name"):
+                            val = item.get(field_key)
+                            if isinstance(val, str) and val.strip():
+                                found.add(val.strip().lower())
+    return frozenset(found)
+
+
+def canonicalize_agy_model_slug(
+    model: str | None,
+    *,
+    home: Path | None = None,
+    include_cached: bool = True,
+) -> tuple[str | None, str | None]:
+    """Normalize an Antigravity slug or display name into `(canonical_slug, embedded_effort)`.
+
+    Returns `(None, None)` when `model` does not match any known Antigravity family, suffixed
+    tier slug, standalone built-in model, or cached `agy models` display name.
+    """
+    raw = " ".join((model or "").strip().split())
+    if not raw:
+        return None, None
+    families, standalones, aliases = _effective_agy_catalog(
+        home=home,
+        include_cached=include_cached,
+    )
+    lowered = raw.lower()
+
+    # Exact alias match first (preserves `Orchestrator (Neon)` and live display labels).
+    if lowered in aliases:
+        mapped = aliases[lowered]
+        if suffix_match := _AGY_SUFFIXED_SLUG_RE.match(mapped):
+            fam_slug, tier = suffix_match.group(1), suffix_match.group(2)
+            if fam_slug in families:
+                return fam_slug, tier
+        return mapped, None
+
+    if lowered in standalones:
+        return lowered, None
+    if lowered in families:
+        return lowered, None
+
+    # Direct suffixed slug match (e.g. `gemini-4-neon-high`, `claude-sonnet-5-5-medium`).
+    if suffix_match := _AGY_SUFFIXED_SLUG_RE.match(lowered):
+        fam_slug, tier = suffix_match.group(1), suffix_match.group(2)
+        if fam_slug in families:
+            return fam_slug, tier
+
+    # Display name with embedded effort suffix (e.g. `Gemini 4 Carbon (High)`, `Gemini Neon · medium`).
+    embedded_effort: str | None = None
+    stripped = lowered
+    if paren_match := _AGY_EMBEDDED_EFFORT_PAREN_RE.search(stripped):
+        embedded_effort = paren_match.group(1).lower()
+        stripped = _AGY_EMBEDDED_EFFORT_PAREN_RE.sub("", stripped).strip()
+    elif delim_match := _AGY_EMBEDDED_EFFORT_DELIM_RE.match(stripped):
+        candidate_head = delim_match.group(1).strip()
+        if candidate_head in aliases or candidate_head in families or candidate_head in standalones:
+            embedded_effort = delim_match.group(2).lower()
+            stripped = candidate_head
+
+    mapped_base = aliases.get(stripped, stripped)
+    if mapped_base in families:
+        return mapped_base, embedded_effort
+    if mapped_base in standalones and embedded_effort is None:
+        return mapped_base, None
+    return None, None
+
+
+def agy_healthy_family_model_slugs(
+    family: str,
+    *,
+    is_api_key: bool = False,
+    home: Path | None = None,
+) -> tuple[str, ...]:
+    """Return canonical non-Opus `agy` model slugs matching the exact physical quota `family`."""
+    clean_family = family.strip().lower()
+    if is_api_key:
+        if "gemini" in clean_family:
+            return _AGY_API_KEY_DEFAULT_SLUGS
+        return ()
+
+    families, _, _ = _effective_agy_catalog(home=home)
+    ordered_families = list(dict.fromkeys((*AGY_SUFFIXED_EFFORT_FAMILIES.keys(), *families.keys())))
+    if "claude" in clean_family or "3p" in clean_family:
+        return tuple(
+            slug for slug in ordered_families if slug.startswith("claude-") and "opus" not in slug
+        )
+    if "flash" in clean_family:
+        preferred_flash = ("gemini-helium", "gemini-4-hydrogen")
+        return tuple(
+            dict.fromkeys(
+                [
+                    *(slug for slug in preferred_flash if slug in families),
+                    *(
+                        slug
+                        for slug in ordered_families
+                        if slug.startswith("gemini-") and _is_agy_flash_slug(slug)
+                    ),
+                ]
+            )
+        )
+    if "gemini" in clean_family:
+        preferred_pro = ("gemini-4-neon", "gemini-4-carbon")
+        return tuple(
+            dict.fromkeys(
+                [
+                    *(slug for slug in preferred_pro if slug in families),
+                    *(
+                        slug
+                        for slug in ordered_families
+                        if slug.startswith("gemini-") and not _is_agy_flash_slug(slug)
+                    ),
+                ]
+            )
+        )
+    return ()
+
+
+def agy_model_supported_efforts(
+    model: str | None,
+    *,
+    home: Path | None = None,
+) -> frozenset[str] | None:
+    """Return supported effort tiers for `model` (`frozenset()` if standalone, `None` if unknown)."""
+    canonical, _ = canonicalize_agy_model_slug(model, home=home)
+    if canonical is None:
+        return None
+    families, standalones, _ = _effective_agy_catalog(home=home)
+    if canonical in families:
+        return families[canonical]
+    if canonical in standalones:
+        return frozenset()
+    return None
+
+
+def is_known_agy_model(model: str | None, *, home: Path | None = None) -> bool:
+    """Return whether `model` is an exact executable Antigravity slug (never a display label)."""
+    raw = (model or "").strip()
+    if not raw or any(ch.isspace() for ch in raw):
+        return False
+    lowered = raw.lower()
+    families, standalones, _ = _effective_agy_catalog(home=home)
+    if lowered in standalones or lowered in families:
+        return True
+    if suffix_match := _AGY_SUFFIXED_SLUG_RE.match(lowered):
+        fam_slug, tier = suffix_match.group(1), suffix_match.group(2)
+        return fam_slug in families and tier in families[fam_slug]
     return False
+
+
+def normalize_and_validate_agy_model_effort(
+    model: str,
+    effort: ReasoningEffort | None,
+    *,
+    default_effort: ReasoningEffort | None = None,
+    api_key_mode: bool = False,
+    allowed_models: Iterable[str] = (),
+    home: Path | None = None,
+) -> tuple[str, ReasoningEffort | None]:
+    """Canonicalize an Antigravity `(model, effort)` allocation and reject unsupported combinations.
+
+    Called by `normalize_and_validate_harness_model_effort` at `submit_task` intake before pricing
+    and backend readiness checks. Always normalizes known display names into executable slugs,
+    forbids `--effort` on standalone or Gemini API models, and rejects space-containing display
+    labels, invalid effort levels, and obvious foreign-backend slugs. Enforces strict live-catalog
+    membership only when cached `agy models` rows are present (never blocking unlisted/newly
+    released models under `AGY_ADC_AUTH=true`, cold OAuth caches, or explicit CLI `--model`).
+    """
+    cleaned_raw = " ".join((model or "").strip().split())
+    if not cleaned_raw:
+        raise ValueError("Antigravity model name cannot be empty.")
+
+    cached_rows = read_cached_agy_models(home=home)
+    families, standalones, _ = _effective_agy_catalog(home=home)
+    canonical, embedded_effort = canonicalize_agy_model_slug(cleaned_raw, home=home)
+
+    if canonical is not None and canonical in families:
+        if api_key_mode and canonical.startswith("claude-"):
+            raise ValueError(
+                f"Antigravity is running in GEMINI_API_KEY mode, which does not serve third-party "
+                f"model {cleaned_raw!r}. Choose a Gemini API model such as `gemini-2.5-pro`."
+            )
+        supported = families[canonical]
+        if effort is not None:
+            if embedded_effort is not None and effort != embedded_effort:
+                raise ValueError(
+                    f"Antigravity model {cleaned_raw!r} embeds effort {embedded_effort!r}, "
+                    f"which conflicts with effort={effort!r}."
+                )
+            if effort not in supported:
+                supported_text = ", ".join(sorted(supported))
+                raise ValueError(
+                    f"Antigravity model {canonical!r} does not support effort {effort!r} "
+                    f"(supported: {supported_text})."
+                )
+            return canonical, effort
+        if embedded_effort is not None:
+            if embedded_effort not in supported:
+                supported_text = ", ".join(sorted(supported))
+                raise ValueError(
+                    f"Antigravity model {canonical!r} does not support effort {embedded_effort!r} "
+                    f"(supported: {supported_text})."
+                )
+            return canonical, cast(ReasoningEffort, embedded_effort)
+        if default_effort is not None and default_effort in supported:
+            return canonical, default_effort
+        fallback_tier = "high" if "high" in supported else "medium"
+        return canonical, cast(ReasoningEffort, fallback_tier)
+
+    if canonical is not None and canonical in standalones:
+        if effort is not None:
+            raise ValueError(
+                f"Antigravity standalone model {canonical!r} does not support `--effort` "
+                f"(got effort={effort!r}); omit `effort` or set it to null."
+            )
+        return canonical, None
+
+    lowered = cleaned_raw.lower()
+    if any(ch.isspace() for ch in cleaned_raw):
+        valid_slugs = [
+            *agy_healthy_family_model_slugs("Gemini", is_api_key=api_key_mode, home=home),
+            *(
+                ()
+                if api_key_mode
+                else agy_healthy_family_model_slugs("Claude 3P", is_api_key=False, home=home)
+            ),
+        ]
+        slug_hint = ", ".join(f"`{slug}`" for slug in valid_slugs) or "`gemini-4-neon`"
+        raise ValueError(
+            f"Model {cleaned_raw!r} looks like a display label rather than an executable "
+            f"Antigravity (`agy`) slug. Use a canonical slug (for example: {slug_hint})."
+        )
+
+    if api_key_mode:
+        if lowered.startswith(("gemini-", "gemma-")):
+            if effort is not None:
+                raise ValueError(
+                    f"Antigravity Gemini API model {lowered!r} does not support `--effort` "
+                    f"(got effort={effort!r}); omit `effort` or set it to null."
+                )
+            return lowered, None
+        raise ValueError(
+            f"Antigravity is running in GEMINI_API_KEY mode, which does not serve model "
+            f"{cleaned_raw!r}. Choose a Gemini API model such as `gemini-2.5-pro`."
+        )
+
+    if effort is not None and effort not in _AGY_SUPPORTED_EFFORTS:
+        supported_text = ", ".join(sorted(_AGY_SUPPORTED_EFFORTS))
+        raise ValueError(
+            f"Antigravity does not support effort {effort!r} (supported: {supported_text})."
+        )
+
+    allowed_lower = {m.strip().lower() for m in allowed_models if m and m.strip()}
+    custom_models = _read_agy_custom_model_ids(home=home)
+    if lowered in allowed_lower or lowered in custom_models:
+        return cleaned_raw, effort
+
+    # Without a live `agy models` table (e.g. `AGY_ADC_AUTH=true` or warm auth probe cache),
+    # block clearly foreign slugs while letting valid newly released single-token `agy` IDs pass
+    # without synthesizing an unsupported `--effort`.
+    if not cached_rows and not _looks_like_foreign_non_agy_model(lowered):
+        return cleaned_raw, effort
+
+    valid_slugs = [
+        *agy_healthy_family_model_slugs("Gemini", is_api_key=False, home=home),
+        *agy_healthy_family_model_slugs("Gemini Flash", is_api_key=False, home=home),
+        *agy_healthy_family_model_slugs("Claude 3P", is_api_key=False, home=home),
+    ]
+    slug_hint = ", ".join(f"`{slug}`" for slug in valid_slugs) or "`gemini-4-neon`"
+    raise ValueError(
+        f"Model {cleaned_raw!r} is not a recognized Antigravity (`agy`) model slug. "
+        f"Use a canonical `agy` slug from a healthy family (for example: {slug_hint})."
+    )
 
 
 def agy_base_environment(
@@ -102,24 +529,33 @@ def agy_base_environment(
 
 
 def resolve_agy_model_args(model: str | None, effort: str | None) -> list[str]:
-    """Build `agy` `--model` / `--effort` flags, mapping suffixed tier families cleanly."""
+    """Build `agy` `--model` / `--effort` flags, normalizing display names and suffixed/standalone models."""
     clean_model = (model or "").strip()
     clean_effort = (effort or "").strip().lower()
-    if clean_model in AGY_SUFFIXED_EFFORT_FAMILIES:
-        supported = AGY_SUFFIXED_EFFORT_FAMILIES[clean_model]
-        tier = clean_effort
+    if not clean_model:
+        return ["--effort", clean_effort] if clean_effort else []
+
+    families, standalones, _ = _effective_agy_catalog()
+    canonical, embedded_effort = canonicalize_agy_model_slug(clean_model)
+
+    if canonical is not None and canonical in families:
+        supported = families[canonical]
+        tier = clean_effort or embedded_effort or ""
         if tier in {"max", "xhigh"} and "xhigh" not in supported:
             tier = "high"
         elif tier == "max":
             tier = "xhigh"
         if tier not in supported:
             tier = "high" if "high" in supported else "medium"
-        return ["--model", f"{clean_model}-{tier}"]
-    if clean_model.endswith(AGY_EFFORT_SUFFIXES):
-        return ["--model", clean_model]
-    args: list[str] = []
-    if clean_model:
-        args.extend(["--model", clean_model])
+        return ["--model", f"{canonical}-{tier}"]
+
+    if canonical is not None and canonical in standalones:
+        return ["--model", canonical]
+
+    if clean_model.lower().endswith(AGY_EFFORT_SUFFIXES):
+        return ["--model", clean_model.lower()]
+
+    args: list[str] = ["--model", clean_model]
     if clean_effort:
         args.extend(["--effort", clean_effort])
     return args

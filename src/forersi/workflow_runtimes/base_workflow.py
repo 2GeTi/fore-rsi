@@ -30,6 +30,10 @@ from forersi.agent_runtimes.account_profiles import (
     resolve_profile_config_dir,
     select_member_session_api_key,
 )
+from forersi.agent_runtimes.authentication import (
+    default_harness_effort,
+    default_harness_model,
+)
 from forersi.agent_runtimes.base_runtime import AgentRuntime
 from forersi.agent_runtimes.lifecycle.cache_lifecycle import (
     EndpointCacheSamplePool,
@@ -283,8 +287,19 @@ class BaseWorkflow(ABC):
     ) -> None:
         """Initialize workflow settings, storage paths, MCP hosting, role scheduling, and workgroups."""
         self.config = config
-        self.default_agent_config = AgentConfig(harness=config.harness_or_default)
         self.session_directory = session_directory.resolve()
+        default_model = default_harness_model(
+            config.harness_or_default,
+            session_directory=self.session_directory,
+        )
+        default_effort = (
+            default_harness_effort(config.harness_or_default) if default_model is not None else None
+        )
+        self.default_agent_config = AgentConfig(
+            harness=config.harness_or_default,
+            model=default_model,
+            effort=default_effort,
+        )
         self.runtime_directory = self.session_directory / WorkflowConfig.RUNTIME_DIR_NAME
         self.workflow_runtime_directory = (
             self.runtime_directory / WorkflowConfig.WORKFLOW_RUNTIME_DIR_NAME
@@ -708,16 +723,24 @@ class BaseWorkflow(ABC):
         or mounts it as a zero-PTY dormant pane in standby when `dormant=True`.
         """
         target_group = workgroup if workgroup is not None else self.workgroups.global_workgroup
-        has_cli_override = (
-            self.config.entry_model is not None or self.config.entry_effort is not None
+        entry_model = (
+            self.config.entry_model
+            if self.config.entry_model is not None
+            else self.default_agent_config.model
         )
+        entry_effort = (
+            self.config.entry_effort
+            if self.config.entry_effort is not None
+            else (self.default_agent_config.effort if self.config.entry_model is None else None)
+        )
+        has_entry_override = entry_model is not None or entry_effort is not None
         entry_config = (
             replace(
                 self.default_agent_config,
-                model=self.config.entry_model,
-                effort=self.config.entry_effort,
+                model=entry_model,
+                effort=entry_effort,
             )
-            if has_cli_override
+            if has_entry_override
             else None
         )
         headless_only = not workspace_id
@@ -1604,9 +1627,7 @@ class BaseWorkflow(ABC):
         """Persist one completed `[started_clock, ended_clock]` turn/segment interval to `activity.jsonl`."""
         target_runtime = self.activity_log_runtime_directory()
         clean_pre_clock = (
-            max(0.0, float(pre_clock_seconds))
-            if math.isfinite(float(pre_clock_seconds))
-            else 0.0
+            max(0.0, float(pre_clock_seconds)) if math.isfinite(float(pre_clock_seconds)) else 0.0
         )
         if target_runtime is None or (ended_clock <= started_clock and clean_pre_clock <= 0.0):
             return

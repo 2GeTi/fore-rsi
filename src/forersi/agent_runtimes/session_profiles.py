@@ -1066,11 +1066,7 @@ def summarize_session_model_family_readiness(
     ordered_harnesses = tuple(
         dict.fromkeys(
             (
-                *(
-                    (norm_default,)
-                    if norm_default in _ALL_REMOTE_HARNESS_KEYS
-                    else ()
-                ),
+                *((norm_default,) if norm_default in _ALL_REMOTE_HARNESS_KEYS else ()),
                 *_ALL_REMOTE_HARNESS_KEYS,
             )
         )
@@ -1102,7 +1098,9 @@ def summarize_session_model_family_readiness(
             continue
         short_harness = "agy" if harness_key == "antigravity" else harness_key
         if harness_key == "antigravity":
-            entry_agy_model = entry_model if (norm_default == "antigravity" and entry_model) else None
+            entry_agy_model = (
+                entry_model if (norm_default == "antigravity" and entry_model) else None
+            )
             entry_agy_family = (
                 classify_harness_model_quota_family("antigravity", entry_agy_model, home=home)
                 if entry_agy_model
@@ -1110,15 +1108,24 @@ def summarize_session_model_family_readiness(
             )
             gemini_probe = (
                 entry_agy_model
-                if entry_agy_model and entry_agy_family != "Claude"
+                if entry_agy_model and entry_agy_family == "Gemini"
                 else "gemini-4-neon-high"
+            )
+            gemini_flash_probe = (
+                entry_agy_model
+                if entry_agy_model and entry_agy_family == "Gemini Flash"
+                else "gemini-4-hydrogen-high"
             )
             claude_probe = (
                 entry_agy_model
                 if entry_agy_model and entry_agy_family == "Claude"
                 else "claude-sonnet-5-5-high"
             )
-            probe_models: tuple[str | None, ...] = (gemini_probe, claude_probe)
+            probe_models: tuple[str | None, ...] = (
+                gemini_probe,
+                gemini_flash_probe,
+                claude_probe,
+            )
         elif harness_key == "codex":
             probe_models = (
                 entry_model if (norm_default == "codex" and entry_model) else "gpt-5.4",
@@ -1141,7 +1148,11 @@ def summarize_session_model_family_readiness(
             continue
         if health.family_pools:
             for fam in health.family_pools:
-                fam_label = "Claude 3P" if (harness_key == "antigravity" and fam.family == "Claude") else fam.family
+                fam_label = (
+                    "Claude 3P"
+                    if (harness_key == "antigravity" and fam.family == "Claude")
+                    else fam.family
+                )
                 rows.append(
                     (
                         short_harness,
@@ -1176,6 +1187,106 @@ def summarize_session_model_family_readiness(
     return tuple(rows)
 
 
+def _healthy_family_canonical_slugs(
+    short_harness: str,
+    family: str,
+    *,
+    is_api_key: bool,
+    default_harness: str | None = None,
+    entry_model: str | None = None,
+    home: Path | None = None,
+) -> tuple[str, ...]:
+    """Return canonical executable non-Opus model slugs for one healthy `(harness, family)` row."""
+    from forersi.agent_runtimes.account_profiles import (
+        CLAUDE_DEFAULT_SONNET_KEY,
+        CODEX_DEFAULT_MAIN_KEY,
+        GOOGLE_AI_ULTRA_POOL_KEY,
+        resolve_effective_harness_model,
+    )
+
+    clean_family = family.strip().lower()
+    if "opus" in clean_family:
+        return ()
+
+    norm_default = normalize_budget_harness_key(default_harness) if default_harness else ""
+    clean_entry = (entry_model or "").strip()
+    if short_harness == "agy":
+        from forersi.agent_runtimes.antigravity.customizations import agy_healthy_family_model_slugs
+
+        return agy_healthy_family_model_slugs(family, is_api_key=is_api_key, home=home)
+
+    if short_harness == "codex":
+        if "spark" in clean_family:
+            return ("gpt-5.3-codex-spark",)
+        configured = resolve_effective_harness_model("codex", None, home=home)
+        slugs: list[str] = []
+        if norm_default == "codex" and clean_entry and "spark" not in clean_entry.lower():
+            slugs.append(clean_entry)
+        if (
+            configured
+            and configured != CODEX_DEFAULT_MAIN_KEY
+            and "*" not in configured
+            and classify_harness_model_quota_family("codex", configured, home=home).lower()
+            == clean_family
+        ):
+            slugs.append(configured)
+        if not slugs:
+            slugs.append("gpt-5.4")
+        return tuple(dict.fromkeys(slugs))
+
+    if short_harness == "claude":
+        if "haiku" in clean_family:
+            return ("claude-haiku-4-5",)
+        configured = resolve_effective_harness_model("claude", None, home=home)
+        slugs = []
+        if (
+            norm_default == "claude"
+            and clean_entry
+            and "opus" not in clean_entry.lower()
+            and "haiku" not in clean_entry.lower()
+        ):
+            slugs.append(clean_entry)
+        if (
+            configured
+            and configured != CLAUDE_DEFAULT_SONNET_KEY
+            and "*" not in configured
+            and "opus" not in configured.lower()
+            and "haiku" not in configured.lower()
+        ):
+            slugs.append(configured)
+        if not slugs:
+            slugs.append("claude-sonnet-4-6")
+        return tuple(dict.fromkeys(slugs))
+
+    if short_harness == "pi":
+        configured = resolve_effective_harness_model("pi", None, home=home)
+        slugs = []
+        if norm_default == "pi" and clean_entry and "opus" not in clean_entry.lower():
+            slugs.append(clean_entry)
+        if (
+            configured
+            and configured != GOOGLE_AI_ULTRA_POOL_KEY
+            and "*" not in configured
+            and "opus" not in configured.lower()
+            and classify_harness_model_quota_family("pi", configured, home=home).lower()
+            == clean_family
+        ):
+            slugs.append(configured)
+        if "google ultra" in clean_family:
+            slugs.extend(("google-ai-ultra/gemini-4-neon", "google-ai-ultra/gemini-4-hydrogen"))
+        elif "google flash" in clean_family:
+            slugs.append("google/gemini-2.5-flash")
+        elif "google pro" in clean_family:
+            slugs.append("google/gemini-2.5-pro")
+        elif "spark" in clean_family:
+            slugs.append("openai-codex/gpt-5.3-codex-spark")
+        elif "codex" in clean_family:
+            slugs.append("openai-codex/gpt-5.4")
+        return tuple(dict.fromkeys(slugs))
+
+    return ()
+
+
 def format_session_model_family_readiness_line(
     session_directory: Path | None = None,
     *,
@@ -1184,7 +1295,7 @@ def format_session_model_family_readiness_line(
     home: Path | None = None,
     now: float | None = None,
 ) -> str | None:
-    """Format a compact one-line model-family pool readiness summary for `Coordinator` intake."""
+    """Format a compact one-line model-family pool readiness summary with canonical executable slugs."""
     rows = summarize_session_model_family_readiness(
         session_directory,
         default_harness=default_harness,
@@ -1198,12 +1309,27 @@ def format_session_model_family_readiness_line(
     unavailable_bits: list[str] = []
     for short_harness, family, healthy_n, enabled_n, reset_eta, is_api_key in rows:
         if healthy_n > 0:
-            tag = (
-                f"{short_harness} {family} ({healthy_n} key{'s' if healthy_n != 1 else ''})"
+            count_part = (
+                f"{healthy_n} key{'s' if healthy_n != 1 else ''}"
                 if is_api_key
-                else f"{short_harness} {family} ({healthy_n}/{enabled_n} healthy)"
+                else f"{healthy_n}/{enabled_n} healthy"
             )
-            healthy_bits.append(tag)
+            slugs = _healthy_family_canonical_slugs(
+                short_harness,
+                family,
+                is_api_key=is_api_key,
+                default_harness=default_harness,
+                entry_model=entry_model,
+                home=home,
+            )
+            if slugs:
+                slug_text = ", ".join(f"`{slug}`" for slug in slugs)
+                detail = f"{count_part}; slugs: {slug_text}"
+            elif "opus" in family.lower():
+                detail = f"{count_part}; opt-in only"
+            else:
+                detail = count_part
+            healthy_bits.append(f"{short_harness} {family} ({detail})")
         else:
             if is_api_key and enabled_n == 0:
                 unavailable_bits.append(f"{short_harness} {family} (unavailable on API key)")
@@ -1222,7 +1348,8 @@ def format_session_model_family_readiness_line(
     return (
         "- Signed-in model-family pool health: "
         + "; ".join(parts)
-        + " (assign active roles strictly to healthy families, and do not select Opus models unless explicitly requested by the user)."
+        + " (use exact canonical slugs from healthy families above in `AgentAllocation.model`; "
+        "do not select Opus models unless explicitly requested by the user)."
     )
 
 
@@ -3927,7 +4054,8 @@ def _hydrate_remote_harness_pool_view(
         )
         for fp in (
             raw_family_pools
-            if isinstance(raw_family_pools, Sequence) and not isinstance(raw_family_pools, str | bytes)
+            if isinstance(raw_family_pools, Sequence)
+            and not isinstance(raw_family_pools, str | bytes)
             else ()
         )
         if isinstance(fp, Mapping) and str(fp.get("family") or "").strip()
@@ -4315,9 +4443,11 @@ def apply_account_pool_action(
         wg = str(action_payload.get("workgroup") or "").strip()
         if not (active_ag := str(action_payload.get("active_agent") or "").strip()):
             return (False, False, 0)
+
         def _opt_field(key: str) -> str | None:
             val = action_payload.get(key)
             return str(val).strip() if isinstance(val, str) and val.strip() else None
+
         seat_session_name = str(action_payload.get("seat_session_name") or "").strip()
         target_seat_dir = owning_dir
         if seat_session_name:

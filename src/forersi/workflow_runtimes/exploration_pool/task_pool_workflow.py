@@ -35,8 +35,11 @@ from pydantic import Field, ValidationError
 from forersi.agent_runtimes import canonical_harness_name, get_agent_runtime_class
 from forersi.agent_runtimes.authentication import (
     STANDBY_HARNESS_MODELS,
+    default_effort_for_harness_model,
+    default_harness_allocation_model,
     default_harness_effort,
     has_fast_local_harness_credentials,
+    normalize_and_validate_harness_model_effort,
 )
 from forersi.agent_runtimes.base_runtime import member_pane_key
 from forersi.agent_runtimes.tools.tool_mcp import register_agent_tool
@@ -176,6 +179,7 @@ __all__ = [
     "enqueue_coordinator_event",
     "format_operator_steering_directive",
     "is_task_charter_intent_source",
+    "normalize_and_validate_team_allocations",
     "operator_intent_digest",
     "operator_intent_file_path",
     "record_operator_intent",
@@ -720,18 +724,26 @@ class TaskPoolWorkflow(BaseWorkflow):
         allocations = roles.get(role)
         if not allocations:
             donor = next((a for group in roles.values() for a in group if a.quota != 0), None)
-            roles[role] = [
-                donor.model_copy(
+            if donor is not None:
+                fallback_alloc = donor.model_copy(
                     update={"quota": quota, "specialty": "", "skills": (), "knowledge": ()}
                 )
-                if donor is not None
-                else AgentAllocation(
-                    model=self.config.entry_model or "gpt-5.4",
+            else:
+                fallback_model = self.config.entry_model or default_harness_allocation_model(
+                    self.config.harness_or_default,
+                    session_directory=self.session_directory,
+                )
+                fallback_alloc = AgentAllocation(
+                    model=fallback_model,
                     effort=self.config.entry_effort
-                    or default_harness_effort(self.config.harness_or_default),
+                    or default_effort_for_harness_model(
+                        self.config.harness_or_default,
+                        fallback_model,
+                        session_directory=self.session_directory,
+                    ),
                     quota=quota,
                 )
-            ]
+            roles[role] = [fallback_alloc]
             return
 
         updated = list(allocations)
@@ -2776,7 +2788,13 @@ class BaseCoordinatorAgent(BaseAgent):
             self.workflow.config.entry_model or self.workflow.default_agent_config.model
         )
         effective_entry_effort = (
-            self.workflow.config.entry_effort or self.workflow.default_agent_config.effort
+            self.workflow.config.entry_effort
+            if self.workflow.config.entry_effort is not None
+            else (
+                self.workflow.default_agent_config.effort
+                if self.workflow.config.entry_model is None
+                else None
+            )
         )
         startup_intake_block = await asyncio.to_thread(
             _build_startup_intake_context,
@@ -2908,9 +2926,13 @@ def _build_startup_intake_context(
     model_desc = (
         f"`{default_model}`"
         if default_model
-        else "harness native default (`AgentAllocation.model` is required in `submit_task`: set a concrete model from a healthy signed-in family below)"
+        else "harness native default (`AgentAllocation.model` is required in `submit_task`: pick an exact canonical slug from a healthy signed-in family below)"
     )
-    effort_desc = f"`{default_effort}`" if default_effort else "default (omit `effort` to inherit)"
+    effort_desc = (
+        f"`{default_effort}` (omit `effort` in `submit_task` to inherit)"
+        if default_effort
+        else "default (omit `effort` to inherit)"
+    )
     lines: list[str] = [
         "Pre-verified startup environment snapshot (no exploratory shell sweep needed):",
         f"- Host CPUs: `{os.cpu_count() or 1}` logical core(s); Python: `{sys.executable}`; "
@@ -3149,6 +3171,46 @@ def scrub_unauthorized_quota_switches(
     return updated_sub, cleaned_effective
 
 
+def normalize_and_validate_team_allocations(
+    workflow: TaskPoolWorkflow,
+    roles: Mapping[str, Sequence[AgentAllocation]],
+    *,
+    error_prefix: str = "Task declaration was not accepted",
+) -> dict[str, list[AgentAllocation]]:
+    """Canonicalize and validate every `(harness, model, effort)` tuple in `roles` before admission.
+
+    Called by `commit_coordinator_task_submission` and Layer-2 inner submission validation so
+    display names normalize into executable canonical slugs, standalone models never inherit
+    unsupported `--effort`, and unrecognized models or invalid effort tiers fail cleanly in-turn
+    with `ToolError` regardless of whether `cost_budget` is set.
+    """
+    allowed_entry_models = (workflow.config.entry_model,) if workflow.config.entry_model else ()
+    normalized_roles: dict[str, list[AgentAllocation]] = {}
+    for role_name, allocations in roles.items():
+        cleaned_allocs: list[AgentAllocation] = []
+        for alloc in allocations:
+            norm_h = canonical_harness_name(alloc.harness or workflow.config.harness_or_default)
+            try:
+                norm_model, norm_effort = normalize_and_validate_harness_model_effort(
+                    norm_h,
+                    alloc.model,
+                    alloc.effort,
+                    default_effort=workflow.config.entry_effort,
+                    allowed_models=allowed_entry_models,
+                    session_directory=workflow.session_directory,
+                )
+            except ValueError as error:
+                raise ToolError(f"{error_prefix}: role {role_name!r}: {error}") from error
+            if norm_model != alloc.model or norm_effort != alloc.effort:
+                cleaned_allocs.append(
+                    alloc.model_copy(update={"model": norm_model, "effort": norm_effort})
+                )
+            else:
+                cleaned_allocs.append(alloc)
+        normalized_roles[role_name] = cleaned_allocs
+    return normalized_roles
+
+
 async def commit_coordinator_task_submission(
     workflow: TaskPoolWorkflow,
     task_submission: TaskSubmission,
@@ -3156,7 +3218,7 @@ async def commit_coordinator_task_submission(
     *,
     before_backend_check: Callable[[], None] | None = None,
 ) -> tuple[TaskRevision | None, TaskRevision]:
-    """Validate pricing, custom pre-checks, and backend auth, then commit quotas and `TaskRevision`."""
+    """Validate model/effort pairs, pricing, custom pre-checks, and backend auth, then commit quotas."""
     # Break import cycle with quota_recovery -> workflow_runtimes.
     from forersi.workflow_runtimes.handoffs.quota_recovery import quota_auto_resume_preference
 
@@ -3189,29 +3251,21 @@ async def commit_coordinator_task_submission(
         disk_auto_resume=disk_auto_resume,
     )
 
-    def _fill_default_effort(alloc: AgentAllocation) -> AgentAllocation:
-        if alloc.effort is not None:
-            return alloc
-        norm_h = canonical_harness_name(alloc.harness or workflow.config.harness_or_default)
-        resolved_eff = workflow.config.entry_effort or default_harness_effort(norm_h)
-        return alloc.model_copy(update={"effort": resolved_eff})
-
+    normalized_declared_roles = normalize_and_validate_team_allocations(
+        workflow,
+        task_submission.agent_team.roles,
+    )
+    effective_roles = normalize_and_validate_team_allocations(
+        workflow,
+        effective_roles,
+    )
     task_submission = task_submission.model_copy(
         update={
             "agent_team": task_submission.agent_team.model_copy(
-                update={
-                    "roles": {
-                        rname: [_fill_default_effort(a) for a in rallocs]
-                        for rname, rallocs in task_submission.agent_team.roles.items()
-                    }
-                }
+                update={"roles": normalized_declared_roles}
             )
         }
     )
-    effective_roles = {
-        rname: [_fill_default_effort(a) for a in rallocs]
-        for rname, rallocs in effective_roles.items()
-    }
 
     if workflow.task.current_task is None:
         if disk_auto_resume is not None:

@@ -28,7 +28,10 @@ from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from forersi.agent_runtimes import canonical_harness_name, find_saved_member_harnesses
-from forersi.agent_runtimes.authentication import default_harness_effort
+from forersi.agent_runtimes.authentication import (
+    default_effort_for_harness_model,
+    default_harness_allocation_model,
+)
 from forersi.agent_runtimes.usage.saved_transcript import (
     discover_saved_members,
     list_saved_member_transcript_files,
@@ -550,11 +553,19 @@ class LeadCheckerPoolWorkflow[
                     update={"quota": 1, "specialty": "", "skills": (), "knowledge": ()}
                 )
             else:
+                fallback_model = self.config.entry_model or default_harness_allocation_model(
+                    self.config.harness_or_default,
+                    session_directory=self.session_directory,
+                )
                 allocation_kwargs: dict[str, object] = {
-                    "model": self.config.entry_model or "gpt-5.4",
+                    "model": fallback_model,
                     "effort": (
                         self.config.entry_effort
-                        or default_harness_effort(self.config.harness_or_default)
+                        or default_effort_for_harness_model(
+                            self.config.harness_or_default,
+                            fallback_model,
+                            session_directory=self.session_directory,
+                        )
                     ),
                     "quota": 1,
                 }

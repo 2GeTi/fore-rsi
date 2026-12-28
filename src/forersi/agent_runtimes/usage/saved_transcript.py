@@ -1110,13 +1110,13 @@ def normalize_model_and_effort(
         if not effort:
             effort = match.group(1).lower()
         text = EMBEDDED_EFFORT_PAREN_RE.sub("", text).strip()
-    lower = text.lower()
-    if lower in ("gemini 4 neon", "gemini-4-neon"):
-        text = "gemini-4-neon"
-    elif lower in ("gemini 4 hydrogen", "gemini-4-hydrogen"):
-        text = "gemini-4-hydrogen"
-    elif lower in ("gemini 4 carbon", "gemini-4-carbon"):
-        text = "gemini-4-carbon"
+    from forersi.agent_runtimes.antigravity.customizations import canonicalize_agy_model_slug
+
+    canonical_agy, embedded_agy_effort = canonicalize_agy_model_slug(text, include_cached=False)
+    if canonical_agy is not None:
+        text = canonical_agy
+        if not effort and embedded_agy_effort:
+            effort = embedded_agy_effort
     elif suffix_match := EMBEDDED_EFFORT_SUFFIX_RE.match(text):
         if not effort:
             effort = suffix_match.group(2).lower()

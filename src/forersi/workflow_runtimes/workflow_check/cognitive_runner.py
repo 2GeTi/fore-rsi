@@ -15,6 +15,7 @@ from typing import Any
 from mcp.server.mcpserver.exceptions import ToolError
 
 from forersi.agent_runtimes import canonical_harness_name, get_agent_runtime_class
+from forersi.agent_runtimes.authentication import default_harness_model
 from forersi.agent_runtimes.ephemeral import EphemeralSubagentResult
 from forersi.agent_runtimes.usage.pricing import estimate_call_cost
 from forersi.config import AgentConfig, CanonicalHarness, Config
@@ -108,6 +109,8 @@ async def run_workflow_cognitive_check(
     raw_model = effective_config.workflow.entry_model
     clean_model = raw_model.strip() if (raw_model and raw_model.strip()) else None
     harness = await resolve_check_harness(effective_config, task_text=task_text)
+    if clean_model is None:
+        clean_model = default_harness_model(harness)
     runtime_cls = get_agent_runtime_class(harness)
     binary = await runtime_cls.ensure_installed()
     started_at = time.monotonic()

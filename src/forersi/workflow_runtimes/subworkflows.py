@@ -27,7 +27,10 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 from forersi.agent_runtimes import canonical_harness_name, get_agent_runtime_class
 from forersi.agent_runtimes.account_profiles import classify_profile_quota_or_auth_fault
-from forersi.agent_runtimes.authentication import default_harness_effort
+from forersi.agent_runtimes.authentication import (
+    default_effort_for_harness_model,
+    default_harness_allocation_model,
+)
 from forersi.agent_runtimes.ephemeral import (
     DEFAULT_EPHEMERAL_TIMEOUT_SECONDS,
     EphemeralSubagentResult,
@@ -1024,12 +1027,20 @@ async def publish_attached_sidecar_submission(
             a.model_copy(update={"quota": 0})
             for a in (role_allocs or effective.get(zero_preserve_role, ()))
         ]
+        fallback_model = parent.config.entry_model or default_harness_allocation_model(
+            parent.config.harness_or_default,
+            session_directory=parent.session_directory,
+        )
         effective[zero_preserve_role] = zeroed or [
             AgentAllocation(
-                model=parent.config.entry_model or "gpt-5.4",
+                model=fallback_model,
                 effort=(
                     parent.config.entry_effort
-                    or default_harness_effort(parent.config.harness_or_default)
+                    or default_effort_for_harness_model(
+                        parent.config.harness_or_default,
+                        fallback_model,
+                        session_directory=parent.session_directory,
+                    )
                 ),
                 quota=0,
             )
@@ -1071,7 +1082,9 @@ def resolve_sidecar_target_session_dir(
     elif enclosing is not None and not persisted_refs:
         resolved = enclosing
     else:
-        raw_target = (getattr(ckpt, "target_session", None) or "").strip() if ckpt is not None else ""
+        raw_target = (
+            (getattr(ckpt, "target_session", None) or "").strip() if ckpt is not None else ""
+        )
         if raw_target:
             _, _, cand = resolve_monitored_session_target(sibling_root, raw_target)
             if cand.is_dir() or not persisted_refs:

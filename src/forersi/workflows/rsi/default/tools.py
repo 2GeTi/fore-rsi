@@ -20,7 +20,10 @@ from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from forersi.agent_runtimes import canonical_harness_name
-from forersi.agent_runtimes.authentication import default_harness_effort
+from forersi.agent_runtimes.authentication import (
+    default_effort_for_harness_model,
+    default_harness_allocation_model,
+)
 from forersi.agent_runtimes.session_profiles import seed_child_session_oauth_profiles
 from forersi.agent_runtimes.tools.tool_mcp import register_agent_tool
 from forersi.config import AgentConfig, ReasoningEffort, WorkflowConfig, user_pricing_path
@@ -58,6 +61,7 @@ from forersi.workflow_runtimes.exploration_pool.task_pool_workflow import (
     BaseCoordinatorAgent,
     SubmissionFileInput,
     TaskSubmissionInput,
+    normalize_and_validate_team_allocations,
     record_task_submission_intent,
     resolve_coordinator_task_submission,
     scrub_unauthorized_quota_switches,
@@ -334,18 +338,7 @@ class CoordinatorAgent(BaseCoordinatorAgent):
                     )
                 except ValidationError as error:
                     raise ToolError(str(error)) from error
-                filled_allocs: list[AgentAllocation] = []
-                for alloc in entry.allocations:
-                    if alloc.effort is None:
-                        norm_h = canonical_harness_name(
-                            alloc.harness or workflow.config.harness_or_default
-                        )
-                        resolved_eff = workflow.config.entry_effort or default_harness_effort(
-                            norm_h
-                        )
-                        alloc = alloc.model_copy(update={"effort": resolved_eff})
-                    filled_allocs.append(alloc)
-                validated_role_map[entry.role] = filled_allocs
+                validated_role_map[entry.role] = list(entry.allocations)
             probe_inner_sub = parsed_outer_sub.model_copy(
                 update={
                     "agent_team": AgentTeam(
@@ -1502,6 +1495,14 @@ async def _validate_and_snapshot_inner_submission(
         raw_roles,
         disk_auto_resume=disk_auto_resume,
     )
+    scrubbed_roles = normalize_and_validate_team_allocations(
+        workflow,
+        scrubbed_roles,
+        error_prefix="Inner task declaration was not accepted",
+    )
+    scrubbed_sub = scrubbed_sub.model_copy(
+        update={"agent_team": scrubbed_sub.agent_team.model_copy(update={"roles": scrubbed_roles})}
+    )
 
     outer_rev = workflow.task.current_task
     has_cost_budget = bool(
@@ -1675,6 +1676,14 @@ async def stage_managed_inner_session_files(
             fallback_harness or workflow.config.harness or workflow.default_agent_config.harness
         )
         raw_fallback = next((list(allocs) for allocs in outer_roles.values() if allocs), None)
+        resolved_fallback_model = (
+            fallback_model
+            or workflow.config.entry_model
+            or default_harness_allocation_model(
+                resolved_harness,
+                session_directory=workflow.session_directory,
+            )
+        )
         fallback_alloc = (
             [
                 alloc.model_copy(update={"specialty": "", "skills": (), "knowledge": ()})
@@ -1684,11 +1693,15 @@ async def stage_managed_inner_session_files(
             else [
                 AgentAllocation(
                     harness=resolved_harness,
-                    model=fallback_model or workflow.config.entry_model or "gpt-5.4",
+                    model=resolved_fallback_model,
                     effort=(
                         fallback_effort
                         or workflow.config.entry_effort
-                        or default_harness_effort(resolved_harness)
+                        or default_effort_for_harness_model(
+                            resolved_harness,
+                            resolved_fallback_model,
+                            session_directory=workflow.session_directory,
+                        )
                     ),
                     quota=1,
                 )

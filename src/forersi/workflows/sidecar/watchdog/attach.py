@@ -13,7 +13,10 @@ from typing import TYPE_CHECKING, Any
 from loguru import logger
 
 from forersi.agent_runtimes import canonical_harness_name
-from forersi.agent_runtimes.authentication import default_harness_effort
+from forersi.agent_runtimes.authentication import (
+    default_effort_for_harness_model,
+    default_harness_allocation_model,
+)
 from forersi.config import WorkflowConfig
 from forersi.workflow_runtimes._run_settlement import drain_tasks_uncancelled
 from forersi.workflow_runtimes.agent_scheduler import AgentAllocation
@@ -313,11 +316,20 @@ def build_watchdog_sidecar_submission(
                 )
             )
     if not auditor_allocs:
+        fallback_model = parent.config.entry_model or default_harness_allocation_model(
+            default_harness,
+            session_directory=parent.session_directory,
+        )
         auditor_allocs.append(
             AgentAllocation(
                 harness=default_harness,
-                model=parent.config.entry_model or "gpt-5.4",
-                effort=parent.config.entry_effort or default_harness_effort(default_harness),
+                model=fallback_model,
+                effort=parent.config.entry_effort
+                or default_effort_for_harness_model(
+                    default_harness,
+                    fallback_model,
+                    session_directory=parent.session_directory,
+                ),
                 quota=0,
             )
         )

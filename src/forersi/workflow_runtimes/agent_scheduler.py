@@ -31,7 +31,7 @@ from forersi.agent_runtimes.account_profiles import (
     resolve_effective_harness_model,
     resolve_quota_exhaustion_key,
 )
-from forersi.agent_runtimes.authentication import default_harness_effort
+from forersi.agent_runtimes.authentication import default_effort_for_harness_model
 from forersi.agent_runtimes.quota_monitor import (
     query_depleted_profile_reset_at,
     schedule_session_pool_quota_probe,
@@ -863,7 +863,11 @@ class AgentScheduler:
                     else self.default_harness
                 )
                 refreshed_models.add((norm_harness, allocation.model))
-                eff = allocation.effort or default_harness_effort(norm_harness)
+                eff = allocation.effort or default_effort_for_harness_model(
+                    norm_harness,
+                    allocation.model,
+                    session_directory=self.session_directory,
+                )
                 key: ModelSettings = (norm_harness, allocation.model, eff)
                 prior = merged_role.get(key, 0)
                 if prior == "unlimited" or allocation.quota == "unlimited":
@@ -1161,7 +1165,11 @@ class AgentScheduler:
                     if alloc.harness is not None
                     else self.default_harness
                 )
-                eff = alloc.effort or default_harness_effort(norm_harness)
+                eff = alloc.effort or default_effort_for_harness_model(
+                    norm_harness,
+                    alloc.model,
+                    session_directory=self.session_directory,
+                )
                 settings = (norm_harness, alloc.model, eff)
                 if settings in seen or self.is_pair_exhausted(norm_harness, alloc.model):
                     continue

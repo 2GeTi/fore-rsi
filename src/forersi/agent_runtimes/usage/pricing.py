@@ -248,12 +248,17 @@ def load_pi_catalog_pricing() -> dict[str, ModelPricing]:
 
 
 def pricing_slug_candidates(model: str) -> tuple[str, ...]:
-    """Return normalized slug candidates for `model`, including effort-stripped and CLI aliases."""
+    """Return normalized slug candidates for `model`, including effort-stripped, display-name, and CLI aliases."""
+    from forersi.agent_runtimes.antigravity.customizations import canonicalize_agy_model_slug
+
     base = normalize_model_slug(model)
     if not base:
         return ()
-    stripped = EFFORT_SUFFIX_RE.sub("", base)
     ordered: list[str] = [base]
+    canonical_agy, _ = canonicalize_agy_model_slug(model, include_cached=False)
+    if canonical_agy and canonical_agy not in ordered:
+        ordered.append(canonical_agy)
+    stripped = EFFORT_SUFFIX_RE.sub("", base)
     if stripped and stripped != base:
         ordered.append(stripped)
     if alias := SHORTHAND_MODEL_ALIASES.get(stripped or base):
