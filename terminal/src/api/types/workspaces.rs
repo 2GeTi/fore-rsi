@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use super::common::AgentStatus;
 use crate::cli::projection::{cli_params, Field};
-use crate::cli::workspace_bindings as bindings;
+use crate::cli::workspace::bindings;
 
 cli_params! {
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

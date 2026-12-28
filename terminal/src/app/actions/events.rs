@@ -4,11 +4,11 @@ use std::time::Instant;
 
 use tracing::warn;
 
-use super::super::api_helpers::pane_agent_status;
 use super::super::state::{
     AgentNotificationDelivery, AppState, Mode, PendingAgentNotification, ToastKind,
     ToastNotification, ToastTarget,
 };
+use crate::app::api::helpers::pane_agent_status;
 use crate::detect::{Agent, AgentState};
 use crate::events::AppEvent;
 use crate::layout::PaneId;
@@ -50,18 +50,18 @@ pub fn notification_sound_for_state_change(
     suppress_active_tab_notifications: bool,
     prev_state: AgentState,
     new_state: AgentState,
-) -> Option<crate::sound::Sound> {
+) -> Option<crate::host_term::sound::Sound> {
     if new_state == prev_state {
         return None;
     }
 
     match new_state {
-        AgentState::Blocked => Some(crate::sound::Sound::Request),
+        AgentState::Blocked => Some(crate::host_term::sound::Sound::Request),
         AgentState::Idle
             if is_background_completion_transition(prev_state, new_state)
                 && !suppress_active_tab_notifications =>
         {
-            Some(crate::sound::Sound::Done)
+            Some(crate::host_term::sound::Sound::Done)
         }
         _ => None,
     }
@@ -247,7 +247,8 @@ impl AppState {
                 seq,
                 session_ref,
             } => {
-                if crate::agent_resume::is_reserved_native_state_source(&source, &agent_label) {
+                if crate::agent_meta::resume::is_reserved_native_state_source(&source, &agent_label)
+                {
                     self.update_terminal_state(pane_id, |terminal| {
                         terminal.set_agent_session_ref(source, agent_label, session_ref, seq)
                     })
@@ -357,7 +358,7 @@ impl AppState {
                 seq,
                 ..
             } => {
-                if crate::agent_resume::is_official_agent_source(&source, &agent_label) {
+                if crate::agent_meta::resume::is_official_agent_source(&source, &agent_label) {
                     Vec::new()
                 } else {
                     self.update_terminal_state(pane_id, |terminal| {
@@ -880,8 +881,8 @@ impl AppState {
             .or_else(|| change.previous_agent_label.clone())?;
         let known_agent = change.known_agent.or(change.previous_known_agent);
         let kind = client_notification_kind.unwrap_or(match sound {
-            Some(crate::sound::Sound::Request) => ToastKind::NeedsAttention,
-            Some(crate::sound::Sound::Done) | None => ToastKind::Finished,
+            Some(crate::host_term::sound::Sound::Request) => ToastKind::NeedsAttention,
+            Some(crate::host_term::sound::Sound::Done) | None => ToastKind::Finished,
         });
         let workspace_id = self.workspaces[ws_idx].id.clone();
 
@@ -1013,7 +1014,7 @@ fn is_completion_transition(change: &EffectiveStateChange) -> bool {
 fn notification_sound_for_effective_state_change(
     suppress_active_tab_notifications: bool,
     change: &EffectiveStateChange,
-) -> Option<crate::sound::Sound> {
+) -> Option<crate::host_term::sound::Sound> {
     notification_sound_for_state_change(
         suppress_active_tab_notifications,
         change.previous_state,
@@ -1047,11 +1048,11 @@ fn toast_event_text(kind: ToastKind) -> &'static str {
 fn sound_for_toast_kind(
     kind: ToastKind,
     suppress_active_tab_notifications: bool,
-) -> Option<crate::sound::Sound> {
+) -> Option<crate::host_term::sound::Sound> {
     match kind {
-        ToastKind::NeedsAttention => Some(crate::sound::Sound::Request),
+        ToastKind::NeedsAttention => Some(crate::host_term::sound::Sound::Request),
         ToastKind::Finished if !suppress_active_tab_notifications => {
-            Some(crate::sound::Sound::Done)
+            Some(crate::host_term::sound::Sound::Done)
         }
         ToastKind::Finished | ToastKind::Info => None,
     }

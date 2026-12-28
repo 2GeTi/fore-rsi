@@ -31,14 +31,19 @@ from pathlib import Path
 from typing import BinaryIO, Literal, cast
 
 from forersi.config import WorkflowConfig
-from forersi.utils.paths import try_lock_file_nonblocking, unlock_file, write_private_text
-from forersi.workflow_runtimes.task_state import normalize_budget_harness_key
+from forersi.utils.paths import (
+    read_json_object,
+    read_text_optional,
+    try_lock_file_nonblocking,
+    unlock_file,
+    write_private_text,
+)
+from forersi.workflow_runtimes.exploration_pool.task_state import normalize_budget_harness_key
 
 from .inspection import (
     CLAUDE_SECRET_ENV_KEYS,
     PI_AMBIENT_KEY_ENV_VARS,
     default_harness_config_dir,
-    read_json_dict,
     state_root_for_home,
 )
 from .provisioning import (
@@ -61,7 +66,6 @@ __all__ = [
     "configure_session_oauth_mode",
     "describe_session_auth",
     "deterministic_member_slot_index",
-    "evict_api_key_probe_cache",
     "has_explicit_env_credentials",
     "infer_enclosing_session_dir",
     "invalidate_cached_private_json",
@@ -71,7 +75,6 @@ __all__ = [
     "normalize_member_base_seat",
     "parse_member_seat_and_generation",
     "parse_session_api_keys_input",
-    "quarantine_session_api_key",
     "read_cached_private_json",
     "resolve_owning_pool_session_dir",
     "select_ephemeral_session_api_key",
@@ -502,23 +505,37 @@ def match_seat_assignment[T](
     base_agent: str,
     base_full_seat: str,
     session_scope: str = "",
+    node_label: str = "",
 ) -> T | None:
-    """Look up the most specific explicit assignment matching a member seat, role, or group."""
+    """Look up the most specific explicit assignment matching a node, session scope, seat, or role."""
     if not assignments:
         return None
     full_exact = f"{clean_group}/{clean_agent}" if clean_group else clean_agent
     role_prefix = parse_member_seat_and_generation(base_agent)[0]
+    clean_node = node_label.strip().lower()
+    clean_scope = session_scope.strip().lower()
+    node_selectors = (
+        (
+            f"{clean_node}:{full_exact}",
+            f"{clean_node}:{base_full_seat}",
+            f"{clean_node}:{clean_agent}",
+            f"{clean_node}:{base_agent}",
+        )
+        if clean_node
+        else ()
+    )
     scoped_selectors = (
         (
-            f"{session_scope}:{full_exact}",
-            f"{session_scope}:{base_full_seat}",
-            f"{session_scope}:{clean_agent}",
-            f"{session_scope}:{base_agent}",
+            f"{clean_scope}:{full_exact}",
+            f"{clean_scope}:{base_full_seat}",
+            f"{clean_scope}:{clean_agent}",
+            f"{clean_scope}:{base_agent}",
         )
-        if session_scope
+        if clean_scope
         else ()
     )
     for selector in (
+        *node_selectors,
         *scoped_selectors,
         full_exact,
         base_full_seat,
@@ -683,7 +700,7 @@ def materialize_session_key_home(
             write_private_text(config_toml, 'cli_auth_credentials_store = "file"\n')
         auth_file = slot_dir / "auth.json"
         desired_auth = json.dumps({"OPENAI_API_KEY": entry.secret}, indent=2) + "\n"
-        if not auth_file.is_file() or _read_text_safe(auth_file) != desired_auth:
+        if (read_text_optional(auth_file) or "") != desired_auth:
             write_private_text(auth_file, desired_auth)
         return slot_dir
 
@@ -695,7 +712,7 @@ def materialize_session_key_home(
         provider_key = "moonshotai" if entry.provider == "moonshot" else entry.provider
         if provider_key == "moonshotai":
             default_prov = str(
-                read_json_dict(slot_dir / "settings.json").get("defaultProvider") or ""
+                (read_json_object(slot_dir / "settings.json") or {}).get("defaultProvider") or ""
             ).strip()
             if default_prov == "moonshotai-cn":
                 provider_key = "moonshotai-cn"
@@ -708,7 +725,7 @@ def materialize_session_key_home(
             )
             + "\n"
         )
-        if not auth_file.is_file() or _read_text_safe(auth_file) != desired_auth:
+        if (read_text_optional(auth_file) or "") != desired_auth:
             write_private_text(auth_file, desired_auth)
         return slot_dir
 
@@ -760,54 +777,6 @@ def session_key_launch_overrides(
     if auth_mode == "oauth":
         return unsets_pi
     return {"PI_API_KEYS": None}
-
-
-def quarantine_session_api_key(
-    harness_key: str,
-    session_directory: Path | None,
-    entry: SessionApiKeyEntry,
-    *,
-    http_status: int,
-    kind: Literal["quota_exhausted", "unauthorized", "forbidden"],
-    reason: str,
-) -> bool:
-    """Record `entry` into `<session>/runtime/harnesses/<harness>/api_keys.json` `disabled_keys`.
-
-    Returns `True` when at least one healthy sibling key remains active in the session pool so
-    affected member slots can immediately reload onto a working key without pausing the session.
-    """
-    if session_directory is None:
-        return False
-    normalized = normalize_budget_harness_key(harness_key)
-    snapshot = describe_session_auth(normalized, session_directory)
-    if snapshot.mode != "api_key" or not snapshot.all_keys:
-        return False
-    target_session = resolve_owning_pool_session_dir(normalized, session_directory)
-    updated_disabled = dict(snapshot.disabled_keys)
-    updated_disabled[entry.fingerprint] = DisabledKeyRecord(
-        fingerprint=entry.fingerprint,
-        http_status=http_status,
-        kind=kind,
-        reason=reason.strip()[:240],
-        disabled_at=time.time(),
-    )
-    configure_session_api_keys(
-        normalized,
-        target_session,
-        snapshot.all_keys,
-        disabled_keys=updated_disabled,
-        assignments=snapshot.assignments,
-    )
-    evict_api_key_probe_cache()
-    refreshed = describe_session_auth(normalized, target_session)
-    return bool(refreshed.healthy_keys)
-
-
-def evict_api_key_probe_cache(*, home: Path | None = None) -> None:
-    """Clear cached 1-token probe digests so subsequent auth checks query fresh provider status."""
-    cache_file = state_root_for_home(home) / "account_profiles" / API_KEY_PROBE_CACHE_FILENAME
-    with suppress(OSError):
-        cache_file.unlink(missing_ok=True)
 
 
 def resolve_owning_pool_session_dir(
@@ -968,7 +937,7 @@ def mutate_locked_private_json(
                 if time.monotonic() >= deadline:
                     raise TimeoutError(f"Timed out acquiring file lock for {target_file}")
                 time.sleep(random.uniform(0.005, 0.015))
-            before = dict(read_json_dict(target_file))
+            before = dict(read_json_object(target_file) or {})
             payload = json.loads(json.dumps(before))
             yield payload
             if payload != before or not target_file.is_file():
@@ -1159,8 +1128,11 @@ def _infer_pi_default_provider(
     if default_model and default_model.strip():
         candidates.append(default_model.strip())
     if session_directory is not None:
-        wf_record = read_json_dict(
-            session_directory / WorkflowConfig.RUNTIME_DIR_NAME / WorkflowConfig.SESSION_RECORD_NAME
+        wf_record = (
+            read_json_object(
+                session_directory / WorkflowConfig.RUNTIME_DIR_NAME / WorkflowConfig.SESSION_RECORD_NAME
+            )
+            or {}
         )
         if entry_m := str(wf_record.get("entry_model") or "").strip():
             candidates.append(entry_m)
@@ -1184,7 +1156,7 @@ def _infer_pi_default_provider(
         if lowered.startswith(("gpt-", "o3", "o4", "codex")):
             return "openai"
 
-    pi_settings = read_json_dict(resolve_profile_config_dir("pi") / "settings.json")
+    pi_settings = read_json_object(resolve_profile_config_dir("pi") / "settings.json") or {}
     raw_default = str(pi_settings.get("defaultProvider") or "").strip().lower()
     mapped_default = _PI_PROVIDER_ALIASES.get(raw_default, raw_default)
     if mapped_default in _PI_SUPPORTED_PROVIDERS:
@@ -1260,10 +1232,3 @@ def _ensure_private_permissions(path: Path) -> None:
         with suppress(OSError):
             if (path.stat().st_mode & 0o777) != 0o600:
                 os.chmod(path, 0o600)
-
-
-def _read_text_safe(path: Path) -> str:
-    """Read UTF-8 text from `path`, returning `''` on OS/decode errors."""
-    with suppress(OSError, UnicodeError):
-        return path.read_text(encoding="utf-8")
-    return ""

@@ -19,16 +19,17 @@ from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from forersi.agent_runtimes import canonical_harness_name
+from forersi.agent_runtimes.authentication import default_harness_effort
 from forersi.agent_runtimes.session_profiles import seed_child_session_oauth_profiles
-from forersi.agent_runtimes.tool_mcp import register_agent_tool
+from forersi.agent_runtimes.tools.tool_mcp import register_agent_tool
 from forersi.config import AgentConfig, ReasoningEffort, WorkflowConfig, user_pricing_path
 from forersi.reporting import BASELINE_ID
 from forersi.sessions.manager import find_terminal_session, stop_workflow_and_terminal
+from forersi.utils.math_text import contains_cjk
 from forersi.utils.paths import write_private_text
 from forersi.utils.prompt_renderer import merge_prompts
-from forersi.utils.text import contains_cjk
 from forersi.workflow_runtimes.base_agent import BaseAgent, ExpectedToolCalls
-from forersi.workflow_runtimes.experiment_report import ExperimentMetricResult, MetricTarget
+from forersi.workflow_runtimes.evaluation.report import ExperimentMetricResult, MetricTarget
 from forersi.workflow_runtimes.exploration_pool import (
     ACTIVE_EXPLORATION_STATUSES,
     EXPLORATION_DB_FILENAME,
@@ -39,24 +40,11 @@ from forersi.workflow_runtimes.exploration_pool import (
     ExplorationSubmission,
     validate_and_select_parent_anchors,
 )
-from forersi.workflow_runtimes.hygiene import check_workflow_hygiene
-from forersi.workflow_runtimes.lead_checker_workflow import (
+from forersi.workflow_runtimes.exploration_pool.lead_checker_workflow import (
     steer_lead_member_tool,
     submit_lead_checker_task,
 )
-from forersi.workflow_runtimes.loader import (
-    copy_workflow_tree,
-    discover_builtin_workflows,
-    load_workflow_class,
-    load_workflow_class_from_directory,
-)
-from forersi.workflow_runtimes.oversight_spend import write_parent_outer_session_pointer
-from forersi.workflow_runtimes.session_monitor import (
-    derive_session_checkin_horizon_seconds,
-    filter_non_report_primary_paths,
-    resolve_monitored_session_target,
-)
-from forersi.workflow_runtimes.task import (
+from forersi.workflow_runtimes.exploration_pool.task import (
     AgentAllocation,
     AgentTeam,
     Task,
@@ -65,25 +53,36 @@ from forersi.workflow_runtimes.task import (
     find_unpriced_budget_models,
     write_discovered_landmarks,
 )
-from forersi.workflow_runtimes.task_pool_workflow import (
+from forersi.workflow_runtimes.exploration_pool.task_pool_workflow import (
     BaseCoordinatorAgent,
     SubmissionFileInput,
     TaskSubmissionInput,
     resolve_coordinator_task_submission,
-    resume_pool_workflow,
     scrub_unauthorized_quota_switches,
-    stop_pool_workflow,
 )
-from forersi.workflow_runtimes.task_state import CADENCE_CONSTRAINT_FIELDS
-from forersi.workflow_runtimes.telemetry_header import (
+from forersi.workflow_runtimes.exploration_pool.task_state import CADENCE_CONSTRAINT_FIELDS
+from forersi.workflow_runtimes.loader import (
+    copy_workflow_tree,
+    discover_builtin_workflows,
+    load_workflow_class,
+    load_workflow_class_from_directory,
+)
+from forersi.workflow_runtimes.monitoring.budget_pacing import write_parent_outer_session_pointer
+from forersi.workflow_runtimes.monitoring.session_monitor import (
+    derive_session_checkin_horizon_seconds,
+    filter_non_report_primary_paths,
+    resolve_monitored_session_target,
+)
+from forersi.workflow_runtimes.monitoring.status_header import (
     collect_session_telemetry_metrics,
     summarize_full_evaluation_durations,
 )
+from forersi.workflow_runtimes.standards import PRINCIPLES_DIR, resolve_principle_paths
 from forersi.workflow_runtimes.types import RequiredText
 from forersi.workflow_runtimes.workflow_check import verify_workflow_contracts
+from forersi.workflow_runtimes.workflow_check.hygiene import check_workflow_hygiene
 from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 from forersi.workflow_runtimes.workgroup import Workgroup
-from forersi.workflows.principles import PRINCIPLES_DIR, resolve_principle_paths
 from forersi.workflows.sidecar.watchdog.wakeup_monitor import WATCHDOG_CAUSAL_RESET_FILENAME
 from forersi.workflows.task.default.workflow import find_hot_switch_incompatible_overrides
 
@@ -274,8 +273,6 @@ class CoordinatorAgent(BaseCoordinatorAgent):
             coordinator_tools=(
                 self.submit_task,
                 self.steer_supervisor,
-                self.resume_workflow,
-                self.stop_workflow,
             ),
         )
 
@@ -369,21 +366,14 @@ class CoordinatorAgent(BaseCoordinatorAgent):
             workflow.checkpoint.auto_launch_inner_session = bool(auto_launch_inner_session)
         workflow.save_checkpoint()
         workflow.sync_outer_operator_intent_to_inner()
-        clean_scout_focus = " ".join((knowledge_scout_focus or "").split()) or None
-        if flush_knowledge_curation or clean_scout_focus is not None:
-            workflow.request_knowledge_curation_flush(
-                reason="Coordinator requested live knowledge curation or blind-spot scouting.",
-                scout_focus=clean_scout_focus,
-                flush_unsettled_batch=bool(flush_knowledge_curation),
-                target_layer=knowledge_target_layer,
-            )
-        else:
-            workflow.notify_knowledge_curation_progress()
         return {
             **result,
-            "knowledge_curation_flushed": bool(flush_knowledge_curation),
-            "knowledge_scout_focus": clean_scout_focus,
-            "knowledge_target_layer": knowledge_target_layer,
+            **workflow.apply_coordinator_knowledge_curation_directive(
+                reason="Coordinator requested live knowledge curation or blind-spot scouting.",
+                flush_knowledge_curation=flush_knowledge_curation,
+                knowledge_scout_focus=knowledge_scout_focus,
+                target_layer=knowledge_target_layer,
+            ),
         }
 
     async def steer_supervisor(
@@ -401,22 +391,6 @@ class CoordinatorAgent(BaseCoordinatorAgent):
             expanded_checks=expanded_checks,
             workflow=workflow,
         )
-
-    async def resume_workflow(self, *, workflow: RsiDefaultWorkflow) -> dict[str, int]:
-        """Resume a paused `rsi-default` session."""
-        rev = await resume_pool_workflow(workflow)
-        await workflow.activate_from_coordinator()
-        return {"resumed_revision_number": rev.revision_number}
-
-    async def stop_workflow(
-        self,
-        reason: str,
-        *,
-        finish_task: bool = False,
-        workflow: RsiDefaultWorkflow,
-    ) -> dict[str, object]:
-        """Pause or conclude `rsi-default`."""
-        return stop_pool_workflow(workflow, reason, finish_task=finish_task)
 
 
 class SupervisorAgent(BaseAgent):
@@ -452,24 +426,8 @@ class SupervisorAgent(BaseAgent):
         super().__init__(agent_name, workgroup, agent_config, workflow=workflow, tools=tools)
         self.refresh_system_prompt()
 
-    def refresh_system_prompt(self) -> None:
-        """Render `common/system.j2` + `supervisor/system.j2` with mounted seat knowledge and skills."""
-        prompt = merge_prompts(
-            [
-                self.workflow.render_role_prompt("common/system.j2", {"role_name": self.role_name}),
-                self.workflow.render_role_prompt(
-                    "supervisor/system.j2",
-                    {
-                        "role_name": self.role_name,
-                        "member_specialty": self.specialty,
-                        "principle_paths": supervisor_principle_file_paths(),
-                        "mounted_skills": self.mounted_skills(),
-                        **self.seat_prompt_knowledge_context(self.workflow.knowledge_store),
-                    },
-                ),
-            ]
-        )
-        self.update_system_prompt(prompt)
+    def extra_system_prompt_context(self) -> dict[str, object]:
+        return {"principle_paths": supervisor_principle_file_paths()}
 
     def active_usage_node_ids(self) -> tuple[str, ...]:
         """Expose the active unsettled or blind-checked candidate ID for `agent_states.json` and usage."""
@@ -1364,13 +1322,13 @@ def _snapshot_inner_skills_and_knowledge_sync(
     inner_dir: Path | None,
 ) -> None:
     """Resolve and optionally snapshot inner skills and knowledge packages on a worker thread."""
-    from forersi.workflow_runtimes.knowledge import (
+    from forersi.workflow_runtimes.knowledge.resolver import (
         ResolvedKnowledge,
         is_knowledge_package_dir,
         resolve_knowledge_specs,
         snapshot_session_knowledge,
     )
-    from forersi.workflow_runtimes.skills import (
+    from forersi.workflow_runtimes.knowledge.skills import (
         resolve_skill_specs,
         snapshot_session_skills,
     )
@@ -1455,7 +1413,7 @@ def _snapshot_outer_mounts_for_inner_parse_task_sync(
 ) -> None:
     """Snapshot outer CLI-mounted skills and non-`workflows` knowledge into `inner_dir`."""
     if workflow.session_skills:
-        from forersi.workflow_runtimes.skills import (
+        from forersi.workflow_runtimes.knowledge.skills import (
             resolve_skill_specs,
             snapshot_session_skills,
         )
@@ -1471,7 +1429,7 @@ def _snapshot_outer_mounts_for_inner_parse_task_sync(
         kb for kb in workflow.session_knowledge if kb.slug != "workflows" and kb.name != "workflows"
     ]
     if extra_outer_kbs:
-        from forersi.workflow_runtimes.knowledge import (
+        from forersi.workflow_runtimes.knowledge.resolver import (
             ResolvedKnowledge,
             is_knowledge_package_dir,
             snapshot_session_knowledge,
@@ -1503,7 +1461,7 @@ async def _validate_and_snapshot_inner_submission(
     inner_dir: Path | None = None,
 ) -> tuple[TaskSubmission, dict[str, list[AgentAllocation]]]:
     """Enforce quota scrubbing, pricing, backend readiness, and skill/knowledge snapshots on `inner_submission`."""
-    from forersi.workflow_runtimes.quota_recovery import quota_auto_resume_preference
+    from forersi.workflow_runtimes.handoffs.quota_recovery import quota_auto_resume_preference
 
     disk_auto_resume = (
         True
@@ -1677,7 +1635,11 @@ async def stage_managed_inner_session_files(
                 AgentAllocation(
                     harness=resolved_harness,
                     model=fallback_model or workflow.config.entry_model or "gpt-5.4",
-                    effort=fallback_effort or workflow.config.entry_effort or "medium",
+                    effort=(
+                        fallback_effort
+                        or workflow.config.entry_effort
+                        or default_harness_effort(resolved_harness)
+                    ),
                     quota=1,
                 )
             ]
@@ -1845,7 +1807,7 @@ def derive_inner_verification_horizon_seconds(
 
 
 def supervisor_principle_file_paths() -> tuple[Path, ...]:
-    """Return deduplicated on-disk `workflows/principles/` files (using repo `docs/code-style.md` when available)."""
+    """Return deduplicated on-disk `workflow_runtimes/standards/` files (using repo `docs/code-style.md` when available)."""
     repo_root = next(
         (
             cand.resolve()

@@ -36,7 +36,7 @@ from uuid import uuid4
 from loguru import logger
 from pydantic import BaseModel, ConfigDict, Field
 
-from forersi.agent_runtimes.usage import format_token_count, format_usd
+from forersi.agent_runtimes.usage.summary import format_token_count, format_usd
 from forersi.config import WorkflowConfig
 from forersi.reporting import BASELINE_ID
 from forersi.utils.paths import replace_path, write_private_text
@@ -45,23 +45,22 @@ from forersi.workflow_runtimes.exploration_pool import (
     EXPLORATION_DB_FILENAME,
     EXPLORATIONS_DIR_NAME,
 )
-from forersi.workflow_runtimes.oversight_spend import (
-    compute_oversight_spend_breakdown,
-    format_oversight_split_clause,
-    resolve_effective_session_budget_and_usage,
-)
-from forersi.workflow_runtimes.state_graph import StateGraph, StepSpec
-from forersi.workflow_runtimes.step_tools import ExpectedToolCalls
-from forersi.workflow_runtimes.telemetry_header import build_global_situation_snapshot
-from forersi.workflow_runtimes.turn_errors import (
+from forersi.workflow_runtimes.handoffs.turn_errors import (
     TURN_RUNTIME_EXCEPTIONS,
     AgentKickedTurnError,
     AgentQuotaExhaustedError,
     AgentStepSubmissionError,
 )
+from forersi.workflow_runtimes.monitoring.budget_pacing import (
+    compute_oversight_spend_breakdown,
+    format_oversight_split_clause,
+    resolve_effective_session_budget_and_usage,
+)
+from forersi.workflow_runtimes.monitoring.status_header import build_session_overview
+from forersi.workflow_runtimes.state_graph import ExpectedToolCalls, StateGraph, StepSpec
 
 if TYPE_CHECKING:
-    from forersi.workflow_runtimes.task_pool_workflow import (
+    from forersi.workflow_runtimes.exploration_pool.task_pool_workflow import (
         BaseCoordinatorAgent,
         TaskPoolWorkflow,
     )
@@ -749,7 +748,7 @@ async def _dispatch_coordinator_event_turn(
         "coordinator_register_path": coordinator_register_path(workflow.session_directory),
         "open_watchpoints": tuple(workflow.coordinator_open_watchpoints),
         "recent_decisions": tuple(workflow.coordinator_decision_log[-6:]),
-        "situation_snapshot": build_global_situation_snapshot(workflow),
+        "situation_snapshot": build_session_overview(workflow),
         "events": [ev.model_dump() for ev in events],
         "primary_summary": primary_summary,
         "candidate_id": candidate_id,
@@ -781,7 +780,7 @@ async def _maybe_auto_rotate_idle_coordinator(
     workflow: TaskPoolWorkflow,
     coordinator: BaseCoordinatorAgent,
 ) -> None:
-    """Losslessly rotate `Coordinator` after `>= 3` compactions refill 85% window during 60s operator idle."""
+    """Losslessly rotate `Coordinator` at the post-2-compaction 55% watermark during 60s operator idle."""
     await workflow.poll_operator_chat_lifecycle()
     trigger = coordinator.evaluate_window_lifecycle_decision().reason
     if trigger is None:

@@ -9,7 +9,7 @@ impl App {
         id: String,
         mut params: AgentViewSetParams,
     ) -> String {
-        if let Err(message) = crate::app::agent_view::validate_agent_view(&mut params) {
+        if let Err(message) = crate::app::agents::view::validate_agent_view(&mut params) {
             return encode_error(id, "invalid_agent_view", message);
         }
         let source = params.source.clone();
@@ -31,7 +31,7 @@ impl App {
         params: AgentViewClearParams,
     ) -> String {
         let source = match params.source {
-            Some(source) => match crate::app::agent_view::validate_agent_view_source(&source) {
+            Some(source) => match crate::app::agents::view::validate_agent_view_source(&source) {
                 Ok(source) => Some(source),
                 Err(message) => return encode_error(id, "invalid_agent_view", message),
             },

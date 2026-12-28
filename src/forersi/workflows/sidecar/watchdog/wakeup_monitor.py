@@ -23,24 +23,25 @@ from forersi.workflow_runtimes.exploration_pool import (
     EXPLORATIONS_DIR_NAME,
     ExplorationItem,
     ExplorationPool,
-    is_zero_hardware_local_retirement,
+    has_local_probe_disproof,
+    is_unprobed_draft_retirement,
 )
-from forersi.workflow_runtimes.inflight_pulse import (
-    MemberInFlightPulse,
-    read_agent_state_rows,
-)
-from forersi.workflow_runtimes.lead_checker_workflow import (
+from forersi.workflow_runtimes.exploration_pool.lead_checker_workflow import (
     CHECKPOINT_FILENAME,
     LeadCheckerPoolWorkflow,
 )
-from forersi.workflow_runtimes.run_state import WorkflowState
-from forersi.workflow_runtimes.session_monitor import (
+from forersi.workflow_runtimes.knowledge.shared_docs import SHARED_DIR_NAME
+from forersi.workflow_runtimes.monitoring.activity_pulse import (
+    MemberInFlightPulse,
+    read_agent_state_rows,
+)
+from forersi.workflow_runtimes.monitoring.session_monitor import (
     derive_session_checkin_horizon_seconds,
     read_active_explorer_slot_count,
 )
-from forersi.workflow_runtimes.shared_docs import SHARED_DIR_NAME
+from forersi.workflow_runtimes.monitoring.status_header import collect_session_telemetry_metrics
 from forersi.workflow_runtimes.state_graph import discover_workflow_state_graphs
-from forersi.workflow_runtimes.telemetry_header import collect_session_telemetry_metrics
+from forersi.workflow_runtimes.types import WorkflowState
 from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 
 from .checkpoint import (
@@ -261,8 +262,8 @@ async def wait_for_watchdog_anomaly(
                     f"inflight_zero_probe_high_spend({pulse.member},tokens={pulse.active_tokens},writes={pulse.write_calls})"
                 )
 
-        # Stage: Priority-0 evaluation throughput & idle-unit circuit breakers (never muted).
-        if items:
+        # Stage: Priority-0 evaluation throughput, idle-unit, & structural imbalance circuit breakers (never muted).
+        if items or pulses:
             q_metrics = await asyncio.to_thread(
                 collect_session_telemetry_metrics,
                 target_dir,
@@ -300,7 +301,7 @@ async def wait_for_watchdog_anomaly(
             if cold_start_baseline:
                 reasons.append("baseline_settled")
 
-        # Stage: Target pool settlements and anomaly streaks.
+        # Stage: Target pool settlements, local-probe counter-evidence flushes, and anomaly streaks.
         if items:
             target_slots = read_active_explorer_slot_count(target_dir)
             hardware_settled_candidates = [
@@ -308,19 +309,42 @@ async def wait_for_watchdog_anomaly(
                 for it in items
                 if it.exploration_id != BASELINE_ID
                 and it.status in ("mature", "retired", "rejected")
-                and (inner_dir is not None or not is_zero_hardware_local_retirement(it))
+                and (inner_dir is not None or not is_unprobed_draft_retirement(it))
             ]
             settled_delta = len(hardware_settled_candidates) - ckpt.seen_settled_candidate_count
+            newly_settled_slice = (
+                hardware_settled_candidates[ckpt.seen_settled_candidate_count :]
+                if settled_delta > 0
+                else []
+            )
+            probe_counter_evidence = [
+                it
+                for it in newly_settled_slice
+                if has_local_probe_disproof(it)
+                and (
+                    "knowledge/" in it.causal_notes
+                    or ".md" in it.causal_notes
+                    or "target_profile" in it.causal_notes
+                )
+            ]
+            if probe_counter_evidence and parent is not None:
+                flush_fn = getattr(parent, "request_knowledge_curation_flush", None)
+                if callable(flush_fn):
+                    flush_fn(
+                        reason="local_probe_disproof_counter_evidence",
+                        flush_unsettled_batch=True,
+                    )
             effective_batch = (
                 max(policy.settle_batch_size, 2)
                 if target_slots >= 6
                 else max(1, policy.settle_batch_size)
             )
-            if settled_delta >= effective_batch and not in_quiet_window:
-                newly_settled = hardware_settled_candidates[ckpt.seen_settled_candidate_count :]
+            if (settled_delta >= effective_batch and not in_quiet_window) or probe_counter_evidence:
                 ckpt.seen_settled_candidate_count = len(hardware_settled_candidates)
                 settled_tags = ",".join(
-                    f"#{it.exploration_id}:{it.status}" for it in newly_settled if it.exploration_id
+                    f"#{it.exploration_id}:{it.status}"
+                    for it in newly_settled_slice
+                    if it.exploration_id
                 )
                 reasons.append(f"candidate_nodes_settled({settled_tags})")
 
@@ -762,6 +786,38 @@ def _evaluate_queue_circuit_breakers(
             )
     elif non_def_q <= 1:
         ckpt.seen_queue_backlog_watermark = 0
+
+    uses_eval = bool(int(q_metrics.get("uses_eval_pool") or 0))
+    if uses_eval:
+        elapsed_s = int(q_metrics.get("elapsed_seconds") or 0)
+        formal_evals = int(q_metrics.get("formal_evaluations") or 0)
+        tot_cost = float(q_metrics.get("total_cost_usd") or 0.0)
+        off_pct = float(q_metrics.get("off_node_spend_share_pct") or 0.0)
+        hw_idle_pct = float(q_metrics.get("eval_hardware_idle_pct") or 0.0)
+        total_u = int(q_metrics.get("experiment_resource_units") or 0)
+        if formal_evals == 0:
+            zero_bucket = max(int(tot_cost // 4.0), elapsed_s // 900)
+            if zero_bucket >= 1 and zero_bucket > ckpt.seen_zero_eval_burn_watermark:
+                ckpt.seen_zero_eval_burn_watermark = zero_bucket
+                reasons.append(
+                    f"zero_eval_burn_imbalance(formal_evals=0,cost=${tot_cost:.2f},elapsed={elapsed_s}s)"
+                )
+        else:
+            ckpt.seen_zero_eval_burn_watermark = 0
+
+        imb_bucket = int(tot_cost // 5.0) + (elapsed_s // 900)
+        if (
+            elapsed_s >= 900
+            and tot_cost >= 4.0
+            and off_pct >= 75.0
+            and (total_u == 0 or hw_idle_pct > 90.0)
+            and imb_bucket > ckpt.seen_off_node_imbalance_watermark
+        ):
+            ckpt.seen_off_node_imbalance_watermark = imb_bucket
+            reasons.append(
+                f"off_node_idle_hardware_imbalance(off_node={off_pct:.0f}%,"
+                f"hw_idle={hw_idle_pct:.0f}%,cost=${tot_cost:.2f})"
+            )
     return reasons
 
 

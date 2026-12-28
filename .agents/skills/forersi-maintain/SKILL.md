@@ -10,7 +10,7 @@ Root `AGENTS.md` is already loaded in every `fore-rsi` session; do not duplicate
 - Python, Rust, and `.j2` prompts: [docs/code-style.md](../../../docs/code-style.md)
 - Reader-facing docs (load matching language; check both on bilingual edits): [docs/doc-style.md](../../../docs/doc-style.md) or [docs/doc-style_zh.md](../../../docs/doc-style_zh.md)
 - Pass 0 to Pass 4 self-review and PR review: [docs/code-review.md](../../../docs/code-review.md)
-- Cross-layer workflow principles: [src/forersi/workflows/principles/](../../../src/forersi/workflows/principles/)
+- Cross-layer workflow principles: [src/forersi/workflow_runtimes/standards/](../../../src/forersi/workflow_runtimes/standards/)
 
 ## Shared 3-Step Maintenance Loop
 

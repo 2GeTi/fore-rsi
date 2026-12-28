@@ -128,7 +128,7 @@ mod notification_cli {
 
     pub(super) fn body() -> Field<Option<String>> {
         Field::new(None)
-            .input(crate::cli::workspace_bindings::optional_text("body", "TEXT").order(0))
+            .input(crate::cli::workspace::bindings::optional_text("body", "TEXT").order(0))
     }
 
     pub(super) fn position() -> Field<Option<ToastHerdrPosition>> {

@@ -10,10 +10,16 @@ import re
 __all__ = [
     "CODE_SPAN_OR_FENCE_RE",
     "clean_inline_latex",
+    "contains_cjk",
     "is_likely_math_dollar_span",
     "render_latex_math",
     "render_markdown_math",
 ]
+
+
+def contains_cjk(text: str) -> bool:
+    """Return whether `text` contains any CJK Unified Ideograph character."""
+    return any("\u4e00" <= char <= "\u9fff" for char in text)
 
 CODE_SPAN_OR_FENCE_RE = re.compile(r"(````[\s\S]*?````|```[\s\S]*?```|`[^`\n]+`)")
 LATEX_DISPLAY_DOLLAR_RE = re.compile(r"\$\$([\s\S]+?)\$\$")

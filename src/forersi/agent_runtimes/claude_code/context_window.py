@@ -13,7 +13,7 @@ from forersi.agent_runtimes.account_profiles import (
     CLAUDE_SECRET_ENV_KEYS,
     default_harness_config_dir,
 )
-from forersi.agent_runtimes.context_window import (
+from forersi.agent_runtimes.lifecycle.context_window import (
     infer_model_context_capacity,
     normalize_model_slug,
 )

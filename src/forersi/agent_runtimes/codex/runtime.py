@@ -18,6 +18,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
 
+from loguru import logger
 from mcp.server.mcpserver.exceptions import ToolError
 from websockets.exceptions import WebSocketException
 
@@ -26,22 +27,20 @@ from forersi.agent_runtimes.account_profiles import (
     default_harness_config_dir,
     describe_session_auth,
     harness_launch_environment_overrides,
+    inspect_profile_directory,
     materialize_session_key_home,
     resolve_profile_config_dir,
-    select_ephemeral_session_api_key,
-    session_key_launch_overrides,
 )
 from forersi.agent_runtimes.authentication import (
-    CANCELLED_SIGN_IN,
     prompt_login_choice,
     prompt_secret,
     run_interactive_login,
-    run_isolated_or_default_sign_in,
 )
 from forersi.agent_runtimes.base_runtime import (
     LOOPBACK_MCP_TIMEOUT_SECONDS,
     AgentRuntime,
     MessageDeliveryMode,
+    resolve_ephemeral_subagent_auth,
 )
 from forersi.agent_runtimes.codex.app_server import (
     CodexAppServer,
@@ -54,14 +53,17 @@ from forersi.agent_runtimes.codex.app_server import (
 from forersi.agent_runtimes.codex.threads import (
     CodexThread,
     archive_member_thread,
+    discard_member_thread,
     find_mirrored_codex_rollouts,
     member_record_files,
     member_thread_id,
     open_thread_index,
     reconcile_codex_relocated_storage,
+    recorded_member_sqlite_home,
     register_subagent_thread,
     remove_codex_workflow_storage,
     resolve_recorded_codex_home,
+    sanitize_codex_thread_encrypted_content,
     snapshot_codex_member_thread,
     snapshot_codex_portable_storage,
 )
@@ -72,14 +74,12 @@ from forersi.agent_runtimes.ephemeral import (
     run_headless_cli,
 )
 from forersi.agent_runtimes.installation import find_installed_cli, get_or_install_cli
-from forersi.agent_runtimes.pricing import int_field
-from forersi.agent_runtimes.session_profiles import (
-    probe_session_oauth_pool_login,
-    select_ephemeral_session_oauth_profile,
-)
-from forersi.agent_runtimes.tool_mcp import AgentTool, ToolMcpHost
+from forersi.agent_runtimes.session_profiles import probe_session_oauth_pool_login
+from forersi.agent_runtimes.tools.tool_mcp import AgentTool, ToolMcpHost
+from forersi.agent_runtimes.usage.pricing import int_field
 from forersi.config import AgentConfig, ReasoningEffort
-from forersi.workflow_runtimes.skills import stage_merged_codex_home
+from forersi.utils.paths import read_unique_lines, write_private_text
+from forersi.workflow_runtimes.knowledge.skills import stage_merged_codex_home
 
 __all__ = [
     "CodexAgentRuntime",
@@ -160,6 +160,7 @@ class CodexAgentRuntime(AgentRuntime):
         self.launched_auto_compact_tokens: int | None = None
         self.last_native_config: dict[str, Any] | None = None
         self.last_codex_home: Path | None = None
+        self.last_profile_home: Path | None = None
         self.launched_system_prompt: str | None = None
         self.launched_directories: tuple[Path, ...] = self.accessible_directories()
         self.launched_skill_directories: tuple[Path, ...] = self.skill_directories
@@ -227,28 +228,13 @@ class CodexAgentRuntime(AgentRuntime):
         session_dir: Path | None = None,
     ) -> bool:
         """Return non-interactively whether `codex` is installed and authenticated."""
-        executable = cls.find_executable()
-        if executable is None:
-            return False
-        try:
-            if (
-                keys_ok := await cls.check_session_api_keys_ready(
-                    model=model, session_dir=session_dir
-                )
-            ) is not None:
-                return keys_ok
-            return await cls._has_session_oauth_login(
-                executable, model=model, session_dir=session_dir
-            )
-        except (
-            OSError,
-            ValueError,
-            TimeoutError,
-            WebSocketException,
-            CodexAppServerError,
-            SystemExit,
-        ):
-            return False
+        return await cls._can_open_session_standby(
+            cls.find_executable(),
+            lambda exe: cls._has_session_oauth_login(exe, model=model, session_dir=session_dir),
+            model=model,
+            session_dir=session_dir,
+            extra_exceptions=(ValueError, TimeoutError, WebSocketException, CodexAppServerError),
+        )
 
     @classmethod
     def default_bin_directory(cls) -> Path:
@@ -291,15 +277,13 @@ class CodexAgentRuntime(AgentRuntime):
         session_dir: Path | None = None,
     ) -> None:
         """Probe Codex account/provider readiness and run `codex login` if unauthenticated."""
-        if await cls.verify_session_api_keys_or_exit(model=model, session_dir=session_dir):
-            return
-        if await cls._has_session_oauth_login(executable, model=model, session_dir=session_dir):
-            return
-        if not await run_isolated_or_default_sign_in(
-            "codex",
-            lambda env: cls.interactive_sign_in(executable, environment=env, model=model),
-        ):
-            raise SystemExit(CANCELLED_SIGN_IN)
+        await cls._ensure_session_or_interactive_auth(
+            executable,
+            lambda exe: cls._has_session_oauth_login(exe, model=model, session_dir=session_dir),
+            harness_key="codex",
+            model=model,
+            session_dir=session_dir,
+        )
 
     @classmethod
     async def interactive_sign_in(
@@ -398,7 +382,12 @@ class CodexAgentRuntime(AgentRuntime):
             self.skill_directories,
             isolate_skills=True,
         )
-        default_home = default_harness_config_dir("codex")
+        resolved_profile_home = profile_home.resolve()
+        self.last_profile_home = resolved_profile_home
+        self._prepare_cross_workspace_resume_if_needed(
+            profile_home=resolved_profile_home,
+            isolated_home=isolated_home,
+        )
         settings = [
             *self.NON_INTERACTIVE_SETTINGS,
             "-c",
@@ -409,10 +398,10 @@ class CodexAgentRuntime(AgentRuntime):
         ]
         if (
             "CODEX_SQLITE_HOME" not in os.environ
-            and isolated_home.resolve() != default_home.resolve()
+            and isolated_home.resolve() != resolved_profile_home
         ):
-            default_home.mkdir(mode=0o700, parents=True, exist_ok=True)
-            settings.extend(["-c", f"sqlite_home={json.dumps(str(default_home))}"])
+            resolved_profile_home.mkdir(mode=0o700, parents=True, exist_ok=True)
+            settings.extend(["-c", f"sqlite_home={json.dumps(str(resolved_profile_home))}"])
         self.launched_max_subagents = self.agent_config.max_subagents
         self.launched_context_settings = self.agent_config.auto_compact_tokens
         self.launched_system_prompt = self.effective_system_prompt()
@@ -526,16 +515,110 @@ class CodexAgentRuntime(AgentRuntime):
             await self.open_conversation()
         return True
 
+    def _clear_thread_handles(self) -> None:
+        self.thread = None
+        self.saved_thread_id = None
+        self.launched_auto_compact_tokens = None
+        with suppress(OSError):
+            self.get_agent_file_path(".workspace-scope").unlink(missing_ok=True)
+
+    def _prepare_cross_workspace_resume_if_needed(
+        self,
+        *,
+        profile_home: Path,
+        isolated_home: Path,
+    ) -> None:
+        """Strip foreign-Workspace `encrypted_content` before resuming an existing thread on a new account."""
+        id_record = self.get_agent_file_path(".id")
+        try:
+            existing_tid = member_thread_id(self.workflow_directory, id_record)
+        except (OSError, ValueError, sqlite3.Error):
+            existing_tid = None
+        current_scope = _codex_workspace_scope_id(profile_home)
+        scope_file = self.get_agent_file_path(".workspace-scope")
+        if existing_tid is not None:
+            prior_scope = (
+                scope_file.read_text(encoding="utf-8", errors="replace").strip()
+                if scope_file.is_file()
+                else ""
+            )
+            prior_sqlite = None
+            with suppress(OSError, sqlite3.Error):
+                prior_sqlite = recorded_member_sqlite_home(self.workflow_directory, id_record)
+            sqlite_switched = False
+            if prior_sqlite is not None:
+                with suppress(OSError):
+                    sqlite_switched = prior_sqlite.resolve() != profile_home.resolve()
+            scope_switched = bool(prior_scope and current_scope and prior_scope != current_scope)
+            if scope_switched or (sqlite_switched and not prior_scope):
+                stem = id_record.name.split(".", 1)[0]
+                sub_ids = read_unique_lines(
+                    self.harness_dir(self.workflow_directory) / f"{stem}.subagent-ids"
+                )
+                sanitize_codex_thread_encrypted_content(
+                    (existing_tid, *sub_ids),
+                    homes=(
+                        profile_home,
+                        isolated_home,
+                        default_harness_config_dir("codex"),
+                        self.harness_dir(self.workflow_directory),
+                    ),
+                    sqlite_homes=(
+                        profile_home,
+                        *([prior_sqlite] if prior_sqlite is not None else []),
+                    ),
+                )
+        if current_scope:
+            try:
+                write_private_text(scope_file, current_scope + "\n")
+            except OSError as error:
+                logger.warning("Failed to persist Codex workspace scope {}: {}", scope_file, error)
+
+    async def _sanitize_active_thread_after_encrypted_content_error(self) -> None:
+        """Strip `encrypted_content` and close `app_server` when OpenAI rejects foreign ciphertext."""
+        tid = self.native_session_id()
+        if not tid:
+            return
+        id_record = self.get_agent_file_path(".id")
+        stem = id_record.name.split(".", 1)[0]
+        sub_ids = read_unique_lines(
+            self.harness_dir(self.workflow_directory) / f"{stem}.subagent-ids"
+        )
+        homes: list[Path] = [
+            default_harness_config_dir("codex"),
+            self.harness_dir(self.workflow_directory),
+        ]
+        if self.last_profile_home is not None:
+            homes.insert(0, self.last_profile_home)
+        if self.last_codex_home is not None:
+            homes.insert(0, self.last_codex_home)
+        await asyncio.to_thread(
+            sanitize_codex_thread_encrypted_content,
+            (tid, *sub_ids),
+            homes=tuple(homes),
+            sqlite_homes=tuple(homes),
+        )
+        await self.close_app_server()
+
     async def archive_active_conversation(self) -> bool:
         """Archive the active Codex thread and clear in-memory thread handles."""
         archived = archive_member_thread(
             self.workflow_directory,
             self.get_agent_file_path(".id"),
         )
-        self.thread = None
-        self.saved_thread_id = None
-        self.launched_auto_compact_tokens = None
+        self._clear_thread_handles()
         return archived
+
+    async def _unlink_empty_turn1_records(self) -> bool:
+        """Delete an empty Turn-1 Codex thread binding without writing `codex_thread_history`."""
+        await self.close_app_server()
+        removed = await asyncio.to_thread(
+            discard_member_thread,
+            self.workflow_directory,
+            self.get_agent_file_path(".id"),
+        )
+        self._clear_thread_handles()
+        return removed
 
     async def preempt_and_steer(
         self,
@@ -653,6 +736,10 @@ class CodexAgentRuntime(AgentRuntime):
             raise RuntimeError("Submit a Codex message before waiting for settle.")
         try:
             await server.wait_for_settle()
+        except CodexAppServerError as error:
+            if _is_encrypted_content_rejection(error):
+                await asyncio.shield(self._sanitize_active_thread_after_encrypted_content_error())
+            raise
         finally:
             # Disarm the submitted step before copying its rollout. Another input may
             # arrive while the workflow still has its lingering-turn helper running.
@@ -1047,39 +1134,24 @@ class CodexAgentRuntime(AgentRuntime):
             if item != resolved_cwd:
                 add_dir_args.extend(["--add-dir", str(item)])
         sandbox_mode = "read-only" if read_only else "danger-full-access"
-        shard_seed = f"{cwd}:{prompt[:256]}"
-        auth_mode, key_entry, session_dir = select_ephemeral_session_api_key(
+        key_entry, session_dir, effective_profile, key_overrides = resolve_ephemeral_subagent_auth(
             "codex",
-            (context_scope_root, cwd, *extra_directories),
-            shard_seed=shard_seed,
-            default_model=model,
-        )
-        effective_profile = (
-            profile_id
-            if profile_id is not None
-            else (
-                select_ephemeral_session_oauth_profile(
-                    "codex",
-                    (context_scope_root, cwd, *extra_directories),
-                    shard_seed=shard_seed,
-                    default_model=model,
-                )[0]
-                if key_entry is None
-                else None
-            )
+            cwd=cwd,
+            context_scope_root=context_scope_root,
+            extra_directories=extra_directories,
+            prompt=prompt,
+            model=model,
+            profile_id=profile_id,
         )
         codex_home = (
             materialize_session_key_home("codex", session_dir, key_entry)
             if key_entry is not None
             else resolve_profile_config_dir("codex", effective_profile)
         )
-        key_overrides = session_key_launch_overrides(
-            "codex", session_dir, entry=key_entry, auth_mode=auth_mode
-        )
-        default_home = default_harness_config_dir("codex")
+        resolved_codex_home = codex_home.resolve()
         native = await read_codex_effective_config(
             executable,
-            codex_home=codex_home,
+            codex_home=resolved_codex_home,
             cwd=resolved_cwd,
         )
         context_overrides = codex_context_config_overrides(
@@ -1114,8 +1186,9 @@ class CodexAgentRuntime(AgentRuntime):
             )
             env_overrides["CODEX_HOME"] = str(merged_home)
             context_args.extend(["-c", "allow_symlinked_codex_home=true"])
-            if "CODEX_SQLITE_HOME" not in os.environ and default_home.exists():
-                context_args.extend(["-c", f"sqlite_home={json.dumps(str(default_home))}"])
+            if "CODEX_SQLITE_HOME" not in os.environ:
+                resolved_codex_home.mkdir(mode=0o700, parents=True, exist_ok=True)
+                context_args.extend(["-c", f"sqlite_home={json.dumps(str(resolved_codex_home))}"])
             cmd = [
                 str(executable),
                 "exec",
@@ -1351,3 +1424,30 @@ def check_local_codex_auth(
     ):
         return True
     return None
+
+
+def _codex_workspace_scope_id(profile_home: Path) -> str:
+    """Return a deterministic OpenAI Workspace or credential digest for `profile_home`."""
+    auth_file = profile_home / "auth.json"
+    if auth_file.is_file():
+        with suppress(OSError, ValueError):
+            auth = json.loads(auth_file.read_bytes())
+            if isinstance(auth, dict):
+                tokens = auth.get("tokens")
+                if isinstance(tokens, dict):
+                    account_id = str(tokens.get("account_id") or "").strip()
+                    if account_id:
+                        return f"ws:{account_id}"
+    is_default = True
+    with suppress(OSError):
+        is_default = profile_home.resolve() == default_harness_config_dir("codex").resolve()
+    digest = inspect_profile_directory("codex", profile_home, is_default=is_default).fingerprint
+    return f"fp:{digest}" if digest else ""
+
+
+def _is_encrypted_content_rejection(error: BaseException) -> bool:
+    """Return whether `error` indicates a cross-Workspace `encrypted_content` 400 API rejection."""
+    detail = str(error).lower()
+    return "encrypted_content" in detail or (
+        "encrypted" in detail and ("reasoning" in detail or "decrypt" in detail or "400" in detail)
+    )

@@ -10,7 +10,7 @@ from typing import Literal
 from pydantic import ConfigDict, Field
 
 from forersi.workflow_runtimes.agent_scheduler import AgentAllocation
-from forersi.workflow_runtimes.lead_checker_workflow import (
+from forersi.workflow_runtimes.exploration_pool.lead_checker_workflow import (
     CHECKERS_WORKGROUP_NAME,
     CHECKPOINT_FILENAME,
     LeadCheckerCheckpoint,

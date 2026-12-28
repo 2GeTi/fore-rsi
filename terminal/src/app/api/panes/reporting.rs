@@ -1,14 +1,14 @@
 //! Agent state, session reference, resume command, sequenced metadata/token reporting, and authority release.
 
-use super::super::super::api_helpers::{
-    detect_state_from_api, normalize_metadata_source, normalize_metadata_tokens,
-    normalize_metadata_ttl, normalize_reported_agent_label, MAX_METADATA_TOKEN_KEYS_PER_RESOURCE,
-};
 use super::super::responses::{encode_error, encode_success};
 use super::pane_not_found;
 use crate::api::types::{
     PaneClearAgentAuthorityParams, PaneReleaseAgentParams, PaneReportAgentParams,
     PaneReportAgentSessionParams, PaneReportMetadataParams, ResponseResult,
+};
+use crate::app::api::helpers::{
+    detect_state_from_api, normalize_metadata_source, normalize_metadata_tokens,
+    normalize_metadata_ttl, normalize_reported_agent_label, MAX_METADATA_TOKEN_KEYS_PER_RESOURCE,
 };
 use crate::app::App;
 use crate::layout::PaneId;
@@ -31,7 +31,7 @@ impl App {
         let report_is_newer = self
             .pane_terminal(ws_idx, pane_id)
             .is_some_and(|terminal| terminal.hook_report_is_newer(&params.source, params.seq));
-        let session_ref = crate::agent_resume::session_ref_from_report(
+        let session_ref = crate::agent_meta::resume::session_ref_from_report(
             &params.source,
             &agent_label,
             params.agent_session_id,
@@ -76,7 +76,7 @@ impl App {
         let report_is_newer = self
             .pane_terminal(ws_idx, pane_id)
             .is_some_and(|terminal| terminal.hook_report_is_newer(&params.source, params.seq));
-        let session_ref = crate::agent_resume::session_ref_from_report(
+        let session_ref = crate::agent_meta::resume::session_ref_from_report(
             &params.source,
             &agent_label,
             params.agent_session_id,
@@ -88,7 +88,7 @@ impl App {
             source: params.source.clone(),
             agent_label: agent_label.clone(),
             seq: params.seq,
-            session_start_source: crate::agent_resume::normalize_session_start_source(
+            session_start_source: crate::agent_meta::resume::normalize_session_start_source(
                 params.session_start_source,
             ),
         });
@@ -238,7 +238,7 @@ impl App {
                     "metadata_sequence_source_limit",
                     format!(
                         "pane metadata may track at most {} sequenced sources",
-                        crate::metadata_tokens::MAX_SEQUENCE_SOURCES
+                        crate::agent_meta::metadata_tokens::MAX_SEQUENCE_SOURCES
                     ),
                 );
             }
@@ -322,7 +322,7 @@ impl App {
         &self,
         ws_idx: usize,
         pane_id: PaneId,
-        session_ref: Option<&crate::agent_resume::AgentSessionRef>,
+        session_ref: Option<&crate::agent_meta::resume::AgentSessionRef>,
     ) -> bool {
         session_ref.is_none_or(|session_ref| {
             self.pane_terminal(ws_idx, pane_id)
@@ -399,5 +399,5 @@ fn invalid_agent(id: String) -> String {
 }
 
 fn validate_optional_resume_argv(argv: Option<&[String]>) -> Result<(), String> {
-    argv.map_or(Ok(()), crate::agent_resume::validate_resume_argv)
+    argv.map_or(Ok(()), crate::agent_meta::resume::validate_resume_argv)
 }

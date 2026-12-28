@@ -15,7 +15,16 @@ from forersi.config import AgentConfig, CanonicalHarness, WorkflowConfig
 
 if TYPE_CHECKING:
     from forersi.agent_runtimes.base_runtime import AgentRuntime
-    from forersi.agent_runtimes.tool_mcp import AgentTool, ToolMcpHost
+    from forersi.agent_runtimes.lifecycle.cache_lifecycle import (
+        CacheGapSample,
+        EndpointCacheSamplePool,
+        VendorCacheProfile,
+        WindowLifecycleDecision,
+        calibrate_effective_cache_horizon,
+        evaluate_window_lifecycle,
+        resolve_vendor_cache_profile,
+    )
+    from forersi.agent_runtimes.tools.tool_mcp import AgentTool, ToolMcpHost
 
 AGENT_ENTRY_POINTS: dict[CanonicalHarness, str] = {
     "pi": "forersi.agent_runtimes.pi:PiAgentRuntime",
@@ -33,15 +42,15 @@ HARNESS_STORAGE_DIRS: dict[CanonicalHarness, str] = {
 
 LAZY_RUNTIME_EXPORTS: dict[str, str] = {
     "AgentRuntime": "forersi.agent_runtimes.base_runtime:AgentRuntime",
-    "AgentTool": "forersi.agent_runtimes.tool_mcp:AgentTool",
-    "CacheGapSample": "forersi.agent_runtimes.cache_lifecycle:CacheGapSample",
-    "EndpointCacheSamplePool": "forersi.agent_runtimes.cache_lifecycle:EndpointCacheSamplePool",
-    "ToolMcpHost": "forersi.agent_runtimes.tool_mcp:ToolMcpHost",
-    "VendorCacheProfile": "forersi.agent_runtimes.cache_lifecycle:VendorCacheProfile",
-    "WindowLifecycleDecision": "forersi.agent_runtimes.cache_lifecycle:WindowLifecycleDecision",
-    "calibrate_effective_cache_horizon": "forersi.agent_runtimes.cache_lifecycle:calibrate_effective_cache_horizon",
-    "evaluate_window_lifecycle": "forersi.agent_runtimes.cache_lifecycle:evaluate_window_lifecycle",
-    "resolve_vendor_cache_profile": "forersi.agent_runtimes.cache_lifecycle:resolve_vendor_cache_profile",
+    "AgentTool": "forersi.agent_runtimes.tools.tool_mcp:AgentTool",
+    "CacheGapSample": "forersi.agent_runtimes.lifecycle.cache_lifecycle:CacheGapSample",
+    "EndpointCacheSamplePool": "forersi.agent_runtimes.lifecycle.cache_lifecycle:EndpointCacheSamplePool",
+    "ToolMcpHost": "forersi.agent_runtimes.tools.tool_mcp:ToolMcpHost",
+    "VendorCacheProfile": "forersi.agent_runtimes.lifecycle.cache_lifecycle:VendorCacheProfile",
+    "WindowLifecycleDecision": "forersi.agent_runtimes.lifecycle.cache_lifecycle:WindowLifecycleDecision",
+    "calibrate_effective_cache_horizon": "forersi.agent_runtimes.lifecycle.cache_lifecycle:calibrate_effective_cache_horizon",
+    "evaluate_window_lifecycle": "forersi.agent_runtimes.lifecycle.cache_lifecycle:evaluate_window_lifecycle",
+    "resolve_vendor_cache_profile": "forersi.agent_runtimes.lifecycle.cache_lifecycle:resolve_vendor_cache_profile",
 }
 
 __all__ = [
@@ -151,7 +160,7 @@ def find_saved_member_harnesses(
 
     found = probe_candidate_name(agent_name)
     if not found and include_seat_lineage:
-        from forersi.agent_runtimes.usage_store import parse_member_seat_and_generation
+        from forersi.agent_runtimes.usage.store import parse_member_seat_and_generation
 
         prefix, seat_num, gen_num = parse_member_seat_and_generation(agent_name)
         predecessors: list[str] = []

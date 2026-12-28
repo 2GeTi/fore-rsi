@@ -138,7 +138,7 @@ def report_status() -> None:
         snapshot["cost_usd"] = total_usd
 
     status_path = Path(raw_status) if (raw_status := os.environ.get(STATUS_FILE_ENV)) else None
-    previous_snapshot = read_existing_json(status_path) if status_path is not None else None
+    previous_snapshot = _read_json_file(status_path) if status_path is not None else None
     snapshot_changed = snapshot != previous_snapshot
 
     if status_path is not None and snapshot_changed:
@@ -209,7 +209,7 @@ def stage_windows_runner(directory: Path) -> Path:
             temporary_path = Path(temporary.name)
             temporary.write(content)
         with suppress(PermissionError):
-            replace_path_with_retry(temporary_path, runner_path)
+            _replace_path(temporary_path, runner_path)
     finally:
         if temporary_path is not None:
             with suppress(OSError):
@@ -221,13 +221,11 @@ STATUS_HEARTBEAT_INTERVAL_SECONDS = 1.5
 SETTLED_SILENCE_AFTER_SECONDS = 3.5
 
 
-def read_existing_json(path: Path) -> dict[str, object] | None:
-    """Read `path` as a JSON object when present, returning `None` on missing or corrupt files."""
-    if not path.is_file():
-        return None
+def _read_json_file(path: Path) -> dict[str, object] | None:
+    """Read `path` as a JSON object when present (stdlib-only for standalone `-I -S` hook)."""
     try:
         parsed = json.loads(path.read_bytes())
-    except (OSError, ValueError):
+    except (FileNotFoundError, OSError, ValueError):
         return None
     return parsed if isinstance(parsed, dict) else None
 
@@ -303,15 +301,15 @@ def write_atomic_text(path: Path, text: str) -> None:
             temporary_path = Path(output.name)
             output.write(text)
         os.chmod(temporary_path, 0o600)
-        replace_path_with_retry(temporary_path, path)
+        _replace_path(temporary_path, path)
     finally:
         if temporary_path is not None:
             with suppress(OSError):
                 temporary_path.unlink(missing_ok=True)
 
 
-def replace_path_with_retry(source: Path, destination: Path) -> None:
-    """Atomically replace `destination` with `source`, retrying transient Windows sharing locks."""
+def _replace_path(source: Path, destination: Path) -> None:
+    """Atomically replace `destination` with `source` (stdlib-only retry for standalone `-I -S` hook)."""
     for retry_delay in (*WINDOWS_REPLACE_RETRY_DELAYS_SECONDS, None):
         try:
             source.replace(destination)

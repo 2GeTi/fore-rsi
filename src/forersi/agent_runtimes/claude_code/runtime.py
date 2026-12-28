@@ -27,22 +27,20 @@ from forersi.agent_runtimes.account_profiles import (
     find_claude_cli,
     harness_launch_environment_overrides,
     resolve_profile_config_dir,
-    select_ephemeral_session_api_key,
     session_key_launch_overrides,
 )
 from forersi.agent_runtimes.authentication import (
-    CANCELLED_SIGN_IN,
     cached_account_auth_probe,
     prompt_login_choice,
     run_auth_probe,
     run_interactive_login,
-    run_isolated_or_default_sign_in,
 )
 from forersi.agent_runtimes.base_runtime import (
     LOOPBACK_MCP_TIMEOUT_SECONDS,
     AgentRuntime,
     MessageDeliveryMode,
     PromptStartTimeout,
+    resolve_ephemeral_subagent_auth,
 )
 from forersi.agent_runtimes.claude_code.context_window import (
     build_claude_ancestor_exclude_patterns,
@@ -76,15 +74,12 @@ from forersi.agent_runtimes.installation import (
     get_or_install_cli,
     resolve_cli_executable,
 )
-from forersi.agent_runtimes.pricing import float_field, int_field
-from forersi.agent_runtimes.session_profiles import (
-    probe_session_oauth_pool_login,
-    select_ephemeral_session_oauth_profile,
-)
-from forersi.agent_runtimes.tool_mcp import (
+from forersi.agent_runtimes.session_profiles import probe_session_oauth_pool_login
+from forersi.agent_runtimes.tools.tool_mcp import (
     AgentTool,
     ToolMcpHost,
 )
+from forersi.agent_runtimes.usage.pricing import float_field, int_field
 from forersi.config import AgentConfig, ReasoningEffort
 from forersi.utils.paths import append_unique_lines, stage_runtime_asset, write_private_text
 
@@ -232,15 +227,13 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         session_dir: Path | None = None,
     ) -> None:
         """Check `claude auth status --json` (or 1-token session keys) across the session pool and guide interactive login."""
-        if await cls.verify_session_api_keys_or_exit(model=model, session_dir=session_dir):
-            return
-        if await cls._has_session_oauth_login(executable, model=model, session_dir=session_dir):
-            return
-        if not await run_isolated_or_default_sign_in(
-            "claude",
-            lambda env: cls.interactive_sign_in(executable, environment=env, model=model),
-        ):
-            raise SystemExit(CANCELLED_SIGN_IN)
+        await cls._ensure_session_or_interactive_auth(
+            executable,
+            lambda exe: cls._has_session_oauth_login(exe, model=model, session_dir=session_dir),
+            harness_key="claude",
+            model=model,
+            session_dir=session_dir,
+        )
 
     @classmethod
     async def interactive_sign_in(
@@ -274,20 +267,12 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         session_dir: Path | None = None,
     ) -> bool:
         """Return non-interactively whether `claude` is installed and signed in."""
-        if (executable := find_claude_cli()) is None:
-            return False
-        try:
-            if (
-                keys_ok := await cls.check_session_api_keys_ready(
-                    model=model, session_dir=session_dir
-                )
-            ) is not None:
-                return keys_ok
-            return await cls._has_session_oauth_login(
-                executable, model=model, session_dir=session_dir
-            )
-        except (OSError, SystemExit):
-            return False
+        return await cls._can_open_session_standby(
+            find_claude_cli(),
+            lambda exe: cls._has_session_oauth_login(exe, model=model, session_dir=session_dir),
+            model=model,
+            session_dir=session_dir,
+        )
 
     # -------------------------------------------------------------------------
     # Core member lifecycle (launch command, prompt dispatch, settlement)
@@ -348,7 +333,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         if self.agent_config.effort is not None:
             options.extend(["--effort", self.agent_config.effort])
         if self.skill_directories:
-            from forersi.workflow_runtimes.skills import ensure_claude_skill_plugin_dir
+            from forersi.workflow_runtimes.knowledge.skills import ensure_claude_skill_plugin_dir
 
             skill_plugin_dir = ensure_claude_skill_plugin_dir(self.skill_directories)
             if skill_plugin_dir is not None:
@@ -407,10 +392,8 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
             system_prompt=self.effective_system_prompt()
         )
         options = ["-p", "--output-format", "stream-json", "--verbose", *common_options]
-        if instructions.is_file() and (
-            role_body := instructions.read_text(encoding="utf-8").strip()
-        ):
-            options.extend(["--append-system-prompt", role_body])
+        if instructions.is_file() and instructions.stat().st_size > 0:
+            options.extend(["--append-system-prompt-file", str(instructions)])
         return [str(executable), *self.tool_mcp_args(), *options], profile
 
     async def run_headless_turn_loop(self) -> None:
@@ -714,6 +697,23 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         session_file.unlink(missing_ok=True)
         self.conversation_id = None
         return had_session
+
+    async def _unlink_empty_turn1_records(self) -> bool:
+        """Delete an empty Turn-1 `.session` and zero-output `.jsonl` without recording history."""
+        session_file = self.get_agent_file_path(".session")
+        removed = session_file.is_file()
+        if removed:
+            with suppress(OSError, ValueError):
+                parsed = json.loads(session_file.read_text(encoding="utf-8"))
+                if isinstance(parsed, dict) and isinstance(cid := parsed.get("id"), str) and cid:
+                    owned = session_directory(self.get_agent_file_path("")) / f"{cid.strip()}.jsonl"
+                    raw_link = parsed.get("transcript_link")
+                    if isinstance(raw_link, str) and raw_link:
+                        Path(raw_link).unlink(missing_ok=True)
+                    owned.unlink(missing_ok=True)
+        session_file.unlink(missing_ok=True)
+        self.conversation_id = None
+        return removed
 
     async def preempt_and_steer(
         self,
@@ -1338,34 +1338,16 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         """Execute `claude -p --output-format json --no-session-persistence`."""
         resolved_cwd = cwd.resolve()
         scope_root = (context_scope_root or resolved_cwd).expanduser().resolve()
-        shard_seed = f"{cwd}:{prompt[:256]}"
-        auth_mode, key_entry, session_dir = select_ephemeral_session_api_key(
+        _, _, effective_profile, key_overrides = resolve_ephemeral_subagent_auth(
             "claude",
-            (context_scope_root, cwd, *extra_directories),
-            shard_seed=shard_seed,
-            default_model=model,
-        )
-        effective_profile = (
-            profile_id
-            if profile_id is not None
-            else (
-                select_ephemeral_session_oauth_profile(
-                    "claude",
-                    (context_scope_root, cwd, *extra_directories),
-                    shard_seed=shard_seed,
-                    default_model=model,
-                )[0]
-                if key_entry is None
-                else None
-            )
+            cwd=cwd,
+            context_scope_root=context_scope_root,
+            extra_directories=extra_directories,
+            prompt=prompt,
+            model=model,
+            profile_id=profile_id,
         )
         profile = resolve_profile_config_dir("claude", effective_profile).resolve()
-        key_overrides = session_key_launch_overrides(
-            "claude",
-            session_dir,
-            entry=key_entry,
-            auth_mode=auth_mode,
-        )
         selected_model, auto_compact_window, context_env = resolve_claude_launch_context(
             profile,
             resolved_cwd,
@@ -1379,7 +1361,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
             disallowed.extend(["Bash", "Write", "Edit", "MultiEdit", "NotebookEdit"])
         skill_plugin_dir: Path | None = None
         if not read_only and skill_directories:
-            from forersi.workflow_runtimes.skills import ensure_claude_skill_plugin_dir
+            from forersi.workflow_runtimes.knowledge.skills import ensure_claude_skill_plugin_dir
 
             skill_plugin_dir = ensure_claude_skill_plugin_dir(skill_directories)
         extra_candidates = (

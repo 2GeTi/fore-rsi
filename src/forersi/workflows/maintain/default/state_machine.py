@@ -16,21 +16,21 @@ from pydantic import ValidationError
 
 from forersi.utils.prompt_renderer import format_human_list
 from forersi.workflow_runtimes.exploration_pool import ExplorationItem
-from forersi.workflow_runtimes.hygiene import EXCLUDED_WALK_DIRECTORIES
-from forersi.workflow_runtimes.state_graph import StateGraph, StepSpec
-from forersi.workflow_runtimes.telemetry_header import (
-    build_checker_telemetry_header,
-    write_workflow_telemetry_summary,
-)
-from forersi.workflow_runtimes.turn1_briefing import (
+from forersi.workflow_runtimes.handoffs.briefing import (
     TURN1_DISK_VERIFICATION_CONTRACT,
     Turn1Briefing,
     VerifiedFact,
 )
-from forersi.workflow_runtimes.working_register import (
+from forersi.workflow_runtimes.handoffs.register import (
     match_sensitive_principle_paths,
     working_register_path,
 )
+from forersi.workflow_runtimes.monitoring.status_header import (
+    build_checker_header,
+    write_workflow_telemetry_summary,
+)
+from forersi.workflow_runtimes.state_graph import StateGraph, StepSpec
+from forersi.workflow_runtimes.workflow_check.hygiene import EXCLUDED_WALK_DIRECTORIES
 from forersi.workflows.rsi.change_ledger import run_git_query
 
 from .tools import PlannedMaintenanceSlice
@@ -191,7 +191,7 @@ def build_maintain_blind_check_header(
     candidate_ids = (
         [candidate.exploration_id] if candidate is not None and candidate.exploration_id else ()
     )
-    base_header = build_checker_telemetry_header(
+    base_header = build_checker_header(
         workflow.session_directory,
         candidate_ids=candidate_ids,
     )

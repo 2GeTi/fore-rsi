@@ -10,15 +10,14 @@ from pathlib import Path
 
 from forersi.utils.paths import write_private_text
 from forersi.workflow_runtimes.agent_scheduler import AgentAllocation
-from forersi.workflow_runtimes.experiment_report import ExperimentMetricResult, MetricTarget
+from forersi.workflow_runtimes.evaluation.report import ExperimentMetricResult, MetricTarget
 from forersi.workflow_runtimes.exploration_pool import ExplorationItem, ExplorationPool
-from forersi.workflow_runtimes.git_lineage import (
+from forersi.workflow_runtimes.exploration_pool.git_lineage import (
     materialize_snapshot_ref_readonly,
     resolve_node_snapshot_ref,
     snapshot_portable_git_lineage,
 )
-from forersi.workflow_runtimes.shared_docs import SharedDocs
-from forersi.workflow_runtimes.task import (
+from forersi.workflow_runtimes.exploration_pool.task import (
     AgentTeam,
     ExperimentResources,
     Resource,
@@ -26,11 +25,12 @@ from forersi.workflow_runtimes.task import (
     TaskConstraints,
     TaskSubmission,
 )
-from forersi.workflow_runtimes.workspace_provisioning import (
+from forersi.workflow_runtimes.knowledge.shared_docs import SharedDocs
+from forersi.workflow_runtimes.workspaces.provisioning import (
     compute_workspace_fingerprint,
     provision_workspace_checkout,
 )
-from forersi.workflow_runtimes.workspace_reclamation import (
+from forersi.workflow_runtimes.workspaces.reclamation import (
     WorkspaceReplacement,
     reclaim_retired_workspaces,
 )

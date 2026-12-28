@@ -24,6 +24,12 @@ from loguru import logger
 from forersi.cli.validation import RESUME_OVERRIDE_OPTIONS, supplied_option_names
 from forersi.config import Config, LoggingConfig, WorkflowConfig
 from forersi.logging import setup_logging
+from forersi.sessions.location import (
+    cleanup_session_agent_working_directories,
+    ensure_saved_session_agent_working_directory,
+    resolve_local_workflow_spec_dir,
+    split_workflow_spec_class_suffix,
+)
 from forersi.sessions.manager import (
     bind_session_storage,
     find_terminal_session,
@@ -32,17 +38,11 @@ from forersi.sessions.manager import (
     stop_workflow_and_terminal,
     unbind_session_storage,
 )
+from forersi.sessions.portability import rebase_relocated_session_directory
 from forersi.utils.paths import resolve_project_path, write_private_text
 from forersi.utils.process import process_create_time
 from forersi.utils.terminal import run_terminal, terminal_attached_clients
-from forersi.workflow_runtimes.run_state import WorkflowState
-from forersi.workflow_runtimes.session_location import (
-    cleanup_session_agent_working_directories,
-    ensure_saved_session_agent_working_directory,
-    resolve_local_workflow_spec_dir,
-    split_workflow_spec_class_suffix,
-)
-from forersi.workflow_runtimes.session_portability import rebase_relocated_session_directory
+from forersi.workflow_runtimes.types import WorkflowState
 from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 
 if TYPE_CHECKING:
@@ -109,7 +109,7 @@ async def run_new_workflow(config: Config, terminal: TuiRunner, arguments: Seque
         runtime_class = get_agent_runtime_class(config.workflow.harness_or_default)
         executable = await runtime_class.ensure_installed() if needs_runtime else Path()
         if (task := config.workflow.task) is not None:
-            from forersi.workflow_runtimes.starter_tasks import (
+            from forersi.workflow_runtimes.exploration_pool.starter_tasks import (
                 builtin_task_name_for_path,
                 resolve_task_path,
             )
@@ -261,7 +261,7 @@ async def resume_existing_workflow(
             return True
 
         if not standby:
-            from forersi.workflow_runtimes.quota_recovery import activate_due_quota_profile
+            from forersi.workflow_runtimes.handoffs.quota_recovery import activate_due_quota_profile
 
             activate_due_quota_profile(session_dir)
 
@@ -306,11 +306,11 @@ async def resume_existing_workflow(
                 )
                 server_ready = True
             if not can_standby:
-                from forersi.agent_runtimes.saved_transcript import (
+                from forersi.agent_runtimes.usage.saved_transcript import (
                     discover_saved_members,
                     mount_saved_member_panes,
                 )
-                from forersi.workflow_runtimes.seat_roster import (
+                from forersi.workflow_runtimes.handoffs.roster import (
                     resolve_external_session_member_roster,
                 )
 
@@ -341,7 +341,7 @@ async def resume_existing_workflow(
         else:
             from forersi.agent_runtimes import canonical_harness_name
             from forersi.agent_runtimes.account_profiles import has_explicit_env_credentials
-            from forersi.workflow_runtimes.task import Task
+            from forersi.workflow_runtimes.exploration_pool.task import Task
 
             needs_runtime = workflow_requires_agent_runtime(workflow_spec)
             default_harness = canonical_harness_name(merged_workflow.harness_or_default)
@@ -509,7 +509,7 @@ async def start_interactive_host(
     log_path = (config.logging.file or WorkflowRunner.host_log_path(session_dir)).expanduser()
     log_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     boot_log_path = log_path.with_name(".workflow-boot.log")
-    from forersi.workflow_runtimes.quota_recovery import detached_recovery_process_env
+    from forersi.workflow_runtimes.handoffs.quota_recovery import detached_recovery_process_env
 
     host_env = detached_recovery_process_env(
         extra={HOST_CONFIG_ENV_VAR: serialize_host_config(config)},
@@ -646,7 +646,7 @@ async def run_interactive_host(
     arguments: Sequence[str],
 ) -> None:
     """Run or resume the selected workflow inside `workspace_id` from the detached host subprocess."""
-    from forersi.ui.tui.work_progress.work_progress_runtime import (
+    from forersi.ui.tui.work_progress.runtime import (
         consume_staged_runtime_pythonpath,
     )
     from forersi.workflow_runtimes.loader import create_workflow_runner
@@ -675,7 +675,7 @@ async def run_interactive_host(
     explicit_elastic_slots = bool({"--elastic-slots", "--no-elastic-slots"} & supplied_options)
     resume = mode in ("resume", "standby")
     if mode == "resume":
-        from forersi.workflow_runtimes.quota_recovery import activate_due_quota_profile
+        from forersi.workflow_runtimes.handoffs.quota_recovery import activate_due_quota_profile
 
         activate_due_quota_profile(session_dir)
     if resume:
@@ -691,7 +691,7 @@ async def run_interactive_host(
             default_cache_dir=config.cache_dir if "--cache-dir" in supplied_options else None,
         )
     elif (task := config.workflow.task) is not None:
-        from forersi.workflow_runtimes.starter_tasks import (
+        from forersi.workflow_runtimes.exploration_pool.starter_tasks import (
             builtin_task_name_for_path,
             resolve_task_path,
         )
@@ -746,7 +746,7 @@ async def run_interactive_host(
     finally:
         await stop_unattached_terminal_on_host_exit(config.session, session_dir)
         if await terminal_attached_clients(config.session) in (0, None):
-            from forersi.workflow_runtimes.quota_recovery import (
+            from forersi.workflow_runtimes.handoffs.quota_recovery import (
                 spawn_detached_quota_resume_watcher,
             )
 

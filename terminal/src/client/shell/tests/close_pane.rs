@@ -20,23 +20,27 @@ fn close_state(confirm: bool, tab_count: usize) -> ClientShellState {
 }
 
 fn click(state: &mut ClientShellState, rect: Rect) -> ClientShellInput {
-    state.handle_raw_events(vec![crate::raw_input::RawInputEvent::Mouse(MouseEvent {
-        kind: MouseEventKind::Down(MouseButton::Left),
-        column: rect.x,
-        row: rect.y,
-        modifiers: KeyModifiers::empty(),
-    })])
+    state.handle_raw_events(vec![crate::input::raw_input::RawInputEvent::Mouse(
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: rect.x,
+            row: rect.y,
+            modifiers: KeyModifiers::empty(),
+        },
+    )])
 }
 
 fn request_close(state: &mut ClientShellState, menu: bool) -> ClientShellInput {
     if menu {
         let pane = state.hits.panes[0].rect;
-        state.handle_raw_events(vec![crate::raw_input::RawInputEvent::Mouse(MouseEvent {
-            kind: MouseEventKind::Down(MouseButton::Right),
-            column: pane.x + 1,
-            row: pane.y,
-            modifiers: KeyModifiers::empty(),
-        })]);
+        state.handle_raw_events(vec![crate::input::raw_input::RawInputEvent::Mouse(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Right),
+                column: pane.x + 1,
+                row: pane.y,
+                modifiers: KeyModifiers::empty(),
+            },
+        )]);
         state.compose(106, 24).unwrap();
         let index = match state.overlay.as_ref() {
             Some(ClientShellOverlay::ContextMenu(menu)) => menu

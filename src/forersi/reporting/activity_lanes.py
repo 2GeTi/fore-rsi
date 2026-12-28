@@ -22,7 +22,6 @@ external `workflow.py` files:
 from __future__ import annotations
 
 import hashlib
-import json
 import pkgutil
 import sqlite3
 import threading
@@ -33,13 +32,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Literal
 
-from forersi.agent_runtimes.usage import (
-    SessionUsageSummary,
-    TokenUsage,
-    collect_session_usage,
-    read_fast_initial_session_usage,
-)
-from forersi.agent_runtimes.usage_store import (
+from forersi.agent_runtimes.usage.store import (
     AGENT_NUMBER_SUFFIX_RE,
     infer_role_name,
     localize_role_noun,
@@ -47,23 +40,33 @@ from forersi.agent_runtimes.usage_store import (
     stat_sig,
     workgroup_rank,
 )
+from forersi.agent_runtimes.usage.summary import (
+    SessionUsageSummary,
+    TokenUsage,
+    collect_session_usage,
+    read_fast_initial_session_usage,
+)
 from forersi.config import WorkflowConfig
-from forersi.workflow_runtimes.activity_log import (
+from forersi.sessions.location import (
+    discover_managed_inner_session_dirs,
+    session_logical_name,
+)
+from forersi.utils.paths import read_json_object
+from forersi.workflow_runtimes.evaluation.ladder import AUTO_EVAL_AGENT_NAME
+from forersi.workflow_runtimes.exploration_pool import ExplorationItem, ExplorationPool
+from forersi.workflow_runtimes.exploration_pool.task import (
+    ActiveClockWindow,
+    read_task_active_windows,
+)
+from forersi.workflow_runtimes.exploration_pool.task_state import read_latest_task_revision
+from forersi.workflow_runtimes.loader import discover_builtin_workflows
+from forersi.workflow_runtimes.monitoring.activity_log import (
     ACTIVITY_LOG_FILENAME,
     ActivityRecord,
     normalize_role_activity_kind,
     read_activity_records,
 )
-from forersi.workflow_runtimes.deterministic_evaluator import AUTO_EVAL_AGENT_NAME
-from forersi.workflow_runtimes.exploration_pool import ExplorationItem, ExplorationPool
-from forersi.workflow_runtimes.loader import discover_builtin_workflows
-from forersi.workflow_runtimes.session_location import (
-    discover_managed_inner_session_dirs,
-    session_logical_name,
-)
 from forersi.workflow_runtimes.subworkflows import discover_session_subworkflows
-from forersi.workflow_runtimes.task import ActiveClockWindow, read_task_active_windows
-from forersi.workflow_runtimes.task_state import read_latest_task_revision
 from forersi.workflow_runtimes.types import RoleActivityKind
 
 type NodeLifecycleOutcome = Literal["mature", "retired", "rejected", "active"]
@@ -701,7 +704,7 @@ def _read_declared_role_kinds_and_states(
     role_kinds: dict[str, RoleActivityKind] = {"Coordinator": "coordinating"}
     member_entries: list[Mapping[str, Any]] = []
 
-    wf_meta = _read_json_object(session_dir / WorkflowConfig.RUNTIME_DIR_NAME / "workflow.json")
+    wf_meta = read_json_object(session_dir / WorkflowConfig.RUNTIME_DIR_NAME / "workflow.json")
     if isinstance(wf_meta, Mapping):
         builtins = discover_builtin_workflows()
         for raw_key in (wf_meta.get("workflow_spec"), wf_meta.get("workflow_name")):
@@ -721,7 +724,7 @@ def _read_declared_role_kinds_and_states(
         ),
     ]
     for sdir in scan_dirs:
-        raw_states = _read_json_object(sdir / WorkflowConfig.RUNTIME_DIR_NAME / "agent_states.json")
+        raw_states = read_json_object(sdir / WorkflowConfig.RUNTIME_DIR_NAME / "agent_states.json")
         if not isinstance(raw_states, Mapping):
             continue
         if isinstance(raw_map := raw_states.get("role_activity_kinds"), Mapping):
@@ -1063,17 +1066,6 @@ def _bound_lane_pool_count(
         result.insert(insert_pos, folded_lane)
 
     return result[:max_lanes]
-
-
-def _read_json_object(path: Path) -> dict[str, Any] | None:
-    """Read a UTF-8 JSON object from `path`, returning `None` when missing or malformed."""
-    if not path.is_file():
-        return None
-    with suppress(OSError, UnicodeError, json.JSONDecodeError):
-        parsed = json.loads(path.read_text(encoding="utf-8"))
-        if isinstance(parsed, dict):
-            return parsed
-    return None
 
 
 def _visual_timeline_digest(

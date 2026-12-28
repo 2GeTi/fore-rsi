@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import os
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -23,29 +24,51 @@ from forersi.agent_runtimes.account_profiles import (
     harness_launch_environment_overrides,
     resolve_host_home,
     resolve_profile_config_dir,
-    select_ephemeral_session_api_key,
-    session_key_launch_overrides,
 )
 from forersi.agent_runtimes.base_runtime import (
     AgentRuntime,
     MessageDeliveryMode,
+    resolve_ephemeral_subagent_auth,
 )
-from forersi.agent_runtimes.context_window import resolve_auto_compact_tokens
 from forersi.agent_runtimes.ephemeral import (
     DEFAULT_EPHEMERAL_TIMEOUT_SECONDS,
     EphemeralSubagentResult,
     terminate_ephemeral_tree,
 )
 from forersi.agent_runtimes.installation import get_or_install_cli
-from forersi.agent_runtimes.session_profiles import select_ephemeral_session_oauth_profile
+from forersi.agent_runtimes.lifecycle.context_window import resolve_auto_compact_tokens
 
 if TYPE_CHECKING:
-    from forersi.agent_runtimes.windows_job import WindowsProcessJob
-from forersi.agent_runtimes.tool_mcp import AgentTool, ToolMcpHost
+    from forersi.agent_runtimes.lifecycle.windows_job import WindowsProcessJob
+from forersi.agent_runtimes.antigravity.telemetry.record_file import (
+    agy_member_conversations_dir,
+    bind_agy_member_conversations,
+    reconcile_agy_relocated_storage,
+    remove_agy_workflow_storage,
+    snapshot_agy_active_conversation,
+    snapshot_agy_portable_storage,
+)
+from forersi.agent_runtimes.antigravity.telemetry.usage import (
+    AgySubagentCursor,
+    find_agy_transcript,
+    record_agy_conversation_cost,
+)
+from forersi.agent_runtimes.antigravity.telemetry.webhook_events import (
+    ACTIVE_TURN_STATES,
+    SETTLED_COMPOSER_STATES,
+    mount_agy_webhook_routes,
+    sync_agy_status_from_disk,
+)
+from forersi.agent_runtimes.tools.tool_mcp import AgentTool, ToolMcpHost
 from forersi.config import AgentConfig, ReasoningEffort
-from forersi.utils.paths import append_unique_lines, write_private_text
-from forersi.utils.terminal import run_terminal
-from forersi.workflow_runtimes.session_location import is_isolated_session_cwd
+from forersi.sessions.location import is_isolated_session_cwd
+from forersi.utils.paths import (
+    append_unique_lines,
+    is_link_or_junction,
+    unlink_link_or_junction,
+    write_private_text,
+)
+from forersi.utils.terminal import call_terminal_rpc_or_stdin, run_terminal
 
 from .auth_gate import (
     can_open_agy_standby,
@@ -67,25 +90,6 @@ from .headless import run_agy_headless_turn_loop, stop_agy_headless_turn
 from .native_status import (
     stage_agy_script,
     status_line_environment,
-)
-from .record_file import (
-    agy_member_conversations_dir,
-    bind_agy_member_conversations,
-    reconcile_agy_relocated_storage,
-    remove_agy_workflow_storage,
-    snapshot_agy_active_conversation,
-    snapshot_agy_portable_storage,
-)
-from .usage import (
-    AgySubagentCursor,
-    find_agy_transcript,
-    record_agy_conversation_cost,
-)
-from .webhook_events import (
-    ACTIVE_TURN_STATES,
-    SETTLED_COMPOSER_STATES,
-    mount_agy_webhook_routes,
-    sync_agy_status_from_disk,
 )
 
 __all__ = [
@@ -535,10 +539,10 @@ class AntigravityAgentRuntime(AgentRuntime):
                         f"(state={self.agent_state!r})."
                     )
             try:
-                await run_terminal(
-                    ["agent", "prompt", target, prompt_text, "--require-idle"],
+                await call_terminal_rpc_or_stdin(
                     self.terminal_session_name,
-                    capture_output=True,
+                    "agent.prompt",
+                    {"target": target, "text": prompt_text, "require_idle": True},
                 )
                 return
             except subprocess.CalledProcessError as error:
@@ -596,6 +600,24 @@ class AntigravityAgentRuntime(AgentRuntime):
         )
         if has_active_db:
             return
+        if not adc_enabled:
+            target_store = candidate_stores[0]
+            homes_root = target_store.parents[2] if len(target_store.parents) >= 3 else None
+            if homes_root is not None and homes_root.name == "homes" and homes_root.is_dir():
+                for sibling_store in sorted(
+                    homes_root.glob("*/.gemini/antigravity-cli/conversations")
+                ):
+                    if sibling_store == target_store:
+                        continue
+                    copied_any = False
+                    for suffix in (".db", ".db-wal", ".db-shm", ".pb"):
+                        src_file = sibling_store / f"{saved_id}{suffix}"
+                        if src_file.is_file():
+                            target_store.mkdir(mode=0o700, parents=True, exist_ok=True)
+                            shutil.copy2(src_file, target_store / src_file.name)
+                            copied_any = True
+                    if copied_any:
+                        return
         owned_conv_dir = agy_member_conversations_dir(self.id_file) / saved_id
         legacy_conv_dir = host_gem / "antigravity" / "conversations"
         had_materialized_transcript = (
@@ -628,23 +650,38 @@ class AntigravityAgentRuntime(AgentRuntime):
         """Archive the active `.id` into `.history-ids` so the next turn opens a clean session."""
         return self.archive_active_id_file(self.native_session_id())
 
+    def _clear_active_id_state(self, watermark_files: Sequence[Path]) -> None:
+        self.id_file.unlink(missing_ok=True)
+        self.status_file.unlink(missing_ok=True)
+        self.conversation_id = None
+        self.transcript_published = False
+        self.expected_launch_id = None
+        self.subagents.reset_watermark(watermark_files)
+
     def archive_active_id_file(self, current_id: str | None = None) -> bool:
         """Sync owned conversations, append `current_id` to `.history-ids`, and unlink `.id`."""
         resolved_id = current_id if current_id is not None else self.native_session_id()
         self.sync_owned_conversations(resolved_id)
         with suppress(OSError):
             self.snapshot_active_conversation()
-        archived = False
         if resolved_id is not None:
             self.record_history_id(resolved_id)
-            archived = True
-        self.id_file.unlink(missing_ok=True)
-        self.status_file.unlink(missing_ok=True)
-        self.conversation_id = None
-        self.transcript_published = False
-        self.expected_launch_id = None
-        self.subagents.reset_watermark(self.conversation_files())
-        return archived
+        self._clear_active_id_state(self.conversation_files())
+        return resolved_id is not None
+
+    async def _unlink_empty_turn1_records(self) -> bool:
+        """Delete an empty Turn-1 `.id` shell without appending a zero-output UUID to `.history-ids`."""
+        resolved_id = self.native_session_id()
+        removed = self.id_file.is_file() or resolved_id is not None
+        if resolved_id is not None:
+            owned_dir = agy_member_conversations_dir(self.id_file) / resolved_id
+            with suppress(OSError):
+                if is_link_or_junction(owned_dir):
+                    unlink_link_or_junction(owned_dir)
+                elif owned_dir.is_dir():
+                    shutil.rmtree(owned_dir, ignore_errors=True)
+        self._clear_active_id_state(())
+        return removed
 
     async def preempt_and_steer(
         self,
@@ -1330,11 +1367,18 @@ class AntigravityAgentRuntime(AgentRuntime):
                     await asyncio.sleep(0.05)
 
             # The PTY can synchronously call back into a hook that needs self.changed.
-            args = ["agent", "prompt", target, sanitize_composer_prompt(raw_message)]
+            rpc_params: dict[str, object] = {
+                "target": target,
+                "text": sanitize_composer_prompt(raw_message),
+            }
             if not steering:
-                args.append("--require-idle")
+                rpc_params["require_idle"] = True
             try:
-                await run_terminal(args, self.terminal_session_name, capture_output=True)
+                await call_terminal_rpc_or_stdin(
+                    self.terminal_session_name,
+                    "agent.prompt",
+                    rpc_params,
+                )
             except (OSError, subprocess.CalledProcessError) as error:
                 detail = str(error)
                 if isinstance(error, subprocess.CalledProcessError):
@@ -1474,37 +1518,20 @@ class AntigravityAgentRuntime(AgentRuntime):
             auto_compact_tokens=auto_compact_tokens,
         )
         if os.environ.get("AGY_ADC_AUTH", "").strip().lower() != "true":
-            shard_seed = f"{cwd}:{prompt[:256]}"
-            auth_mode, key_entry, session_dir = select_ephemeral_session_api_key(
+            _, _, effective_profile, key_overrides = resolve_ephemeral_subagent_auth(
                 "antigravity",
-                (context_scope_root, cwd, *extra_directories),
-                shard_seed=shard_seed,
-                default_model=resolved_model,
-            )
-            effective_profile = (
-                profile_id
-                if profile_id is not None
-                else (
-                    select_ephemeral_session_oauth_profile(
-                        "antigravity",
-                        (context_scope_root, cwd, *extra_directories),
-                        shard_seed=shard_seed,
-                        default_model=resolved_model,
-                    )[0]
-                    if key_entry is None
-                    else None
-                )
+                cwd=cwd,
+                context_scope_root=context_scope_root,
+                extra_directories=extra_directories,
+                prompt=prompt,
+                model=resolved_model,
+                profile_id=profile_id,
             )
             environment = apply_harness_profile_environment(
                 "antigravity",
                 environment,
                 profile_id=effective_profile,
-                extra_overrides=session_key_launch_overrides(
-                    "antigravity",
-                    session_dir,
-                    entry=key_entry,
-                    auth_mode=auth_mode,
-                ),
+                extra_overrides=key_overrides,
             )
         return await run_agy_ephemeral_subagent(
             executable,

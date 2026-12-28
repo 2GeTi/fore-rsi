@@ -203,16 +203,16 @@ super().__init__(
 
 跨工作组传递长篇评测结果或代码改动时，把内容写进磁盘文件并在下一轮提示词里传文件路径，不要把整段聊天记录塞进另一个角色的上下文。回环 MCP 工具、`delegate_subagent` 与 Pi 原生工具钩子会自动将超过 16 KB 的超长输出折叠为头部、关键诊断行与尾部摘要，并将完整原始输出写入 `<session>/runtime/tool_outputs/`（自动按 128 个文件或 64 MB 上限滚动回收）；Codex、Claude Code 与 Antigravity 则由回环 MCP 折叠配合各自原生 CLI 的终端输出限长。
 
-当工作单元结清或即将进入下游等待时，调用 `await author.rotate_conversation_if_needed()`（池化席位调用 `retire_agent_onto_successor_seat`）。ForeRSI 统一解析 Codex `config.toml`、Claude `settings.json`、Pi `settings.json` 与 `models.json`、Antigravity、隔离账号目录及会话密钥池的真实端点，将各厂商与自建 SGLang 或 vLLM 显存池的缓存保留画像同 `UsageStore` 采集的 `(idle_gap_seconds, cache_read_ratio)` 前缀命中记录结合判断：快速迭代或长缓存后端上的精干热窗口（以及短等待期间零 PTY 的无头 RPC 与 WebSocket 粘性进程）直接保留复用热状态；跨单元累积过重历史噪音的窗口，或预计等待超过有效缓存寿命且重开新窗口更省输入费用的重窗口，则在干净边界归档切换。首轮、正常换班、配额切换、自动压缩与任务更新这些锚点回合会完整送达激活态 `shared/operator_intent.md`、上一棒最终定案问答或结论以及完整多流工作记录，未发生压缩或新指令的普通中间步则只附轻量磁盘路径指针。中途纠偏 `kick_and_respawn` 会物理隔离中毒推理，独立盲审 `Checker` 始终保持零历史白纸状态：
+当工作单元在小步干净边界结清时，调用 `await author.rotate_conversation_if_needed()`（池化席位调用 `retire_agent_onto_successor_seat`）。ForeRSI 在未压缩与第 1 次压缩后保留热对话窗口（第 1 次压缩仅走同窗 `_live_heritage.md` 轻量重锚）以最大化服务端 KV 缓存命中，待满 2 次自动压缩且上下文回涨至 55% 水位时才在干净边界切换到 `-2`、`-3` 继任席位（并将席位已换班与候选方案未采纳在模型、调度和界面文案上完全解耦）。首轮、满 2 次压缩后 55% 水位换班、跨模型配额切换、同席位压缩与任务更新这些锚点回合会投递小于 12 KB 且前缀稳定的单一信息源简报，配合最新世代倒序置顶并附全世代目录的跨棒次记录（完整保留无人工发言期间 `Coordinator` 的自治轮次）以及完整多流工作记录；同模型原地换号与 `preempt_steer` 则保持在途会话不重置且不重复注入 `Turn1Briefing`。中途纠偏 `kick_and_respawn` 物理隔离偏航推理，独立盲审 `Checker` 始终保持零历史白纸状态：
 
 | 切换时机 | `<session>/runtime/` 下的持久化档案 | 自动继承内容 |
 | --- | --- | --- |
 | 同席位自动压缩 | `workflow/heritage/<workgroup>--<seat_base>_live_heritage.md` | 压缩前最后一次定案问答或步骤结论、跨棒次行号跨度、激活态 `shared/operator_intent.md` 与完整工作记录重锚注入 |
-| 正常边界换班、长等待前换窗与配额耗尽切换 | `briefings/<seat>_shift_heritage.md`、`briefings/<seat_base>_lineage_heritage.md`、`registers/<seat>.md` | 上一棒完整可见问答、跨 `-1..-k` 全棒次关键决策与已证伪死路、完整席位持久工作记录及实时 `shared/` 现场 |
+| 满 2 次压缩后 55% 水位干净边界换班与跨模型配额切换 | `briefings/<seat>_shift_heritage.md`、`briefings/<seat_base>_lineage_heritage.md`、`registers/<seat>.md` | 上一棒完整可见问答、最新世代倒序置顶的全棒次（`-k..-1`）目录与关键决策和已证伪死路、完整席位持久工作记录及小于 12 KB 的单一信息源现场指针 |
 
 ## 基于 `TaskDefaultWorkflow` 定制领域工作流
 
-如果任务符合多路并行探索、实验评测与盲审晋级的模式，直接继承 `TaskDefaultWorkflow` 就能复用整套工作池。子类自带双源调研流程，一边结合 `SharedCache` 中的外部源码与论文全文，一边深入阅读已挂载 `knowledge/` 知识包的九小节正文卡片与同名目录配套探针，不再停留在 `index.md` 索引表面。所有角色都会把知识卡片、配套脚本、技能手册、论文、上游或第三方库以及前序结论当作待验证假设，先在当前代码上用 15 秒内的本地探针检验前提，遇到反证时交由 `sidecar-knowledge-live` 原地修正。非合流分支立项前先对父节点跑一次 15 秒内的只读探针，核清目标路径是否可达或瓶颈占比后，再锁定单一内聚的机制假设。改完代码排入评测队列前，也会先同时核验目标收益与非目标回归边界。`ExplorationPool` 会根据结构化提交字段直接生成 3 KB 以内的紧凑 `record.md`，省去手写草稿文件。子类同时自带同主多单异步共租、秒级 JSON 评测交单与 `shared/` 探针约定，只需少量代码就能叠加领域提示词、知识包与提交校验：
+如果任务符合多路并行探索、实验评测与盲审晋级的模式，直接继承 `TaskDefaultWorkflow` 就能复用整套工作池。子类自带双源调研流程，一边结合 `SharedCache` 中的外部源码与论文全文，一边深入阅读已挂载 `knowledge/` 知识包的九小节正文卡片与同名目录配套探针，不再停留在 `index.md` 索引表面。所有角色都会把知识卡片、配套脚本、技能手册、论文、上游或第三方库以及前序结论当作待验证假设，先在当前代码上用 15 秒内的本地探针检验前提，遇到反证时交由 `sidecar-knowledge-live` 原地修正。非合流分支进入 `SELECT_DIRECTION` 时即获得预分配的轻量 CoW 独立工作区用于核对前提，锁定单一内聚机制后直接转入正式实现与探针核验，并在节点退役导出 `workspace.patch` 后自动回收大体积 CoW 临时目录。`ExplorationPool` 会根据结构化提交字段直接生成 8 KB 以内的 `record.md`，完整保留 `causal_notes` 与被证伪知识卡路径。子类同时自带按需可选的多层分作用域 `EvaluationLadder`、同主多单异步共租、秒级 JSON 评测交单与 `shared/` 探针约定，只需少量代码就能叠加领域提示词、知识包与提交校验：
 
 ```python
 from pathlib import Path
@@ -256,7 +256,7 @@ class KernelTaskWorkflow(TaskDefaultWorkflow):
 
 放在 `PACKAGE_DIR / "prompts"` 下的模板可通过 `{% extends "task-default/explorer/exploration.j2" %}` 按需覆盖指定模板块。在 `task-default`（`#0` 基线就绪、`--reference` 导入及主干或垫脚石节点晋升 `mature`）与 `forersi-maintain` 候选工作树中，ForeRSI 会按跨语言结构复杂度中立扫描 Python、Rust、Go、Java、Kotlin、Scala、C#、Swift、TypeScript、JavaScript、C/C++/CUDA、Zig、Ruby、Lua 与 SQL 源码，自动生成小于 4 KB 的 `shared/codebase_hotspots.md` 符号起止行号地图供各角色按 `Lstart-Lend` 直接跳读。内置现场简报与首屏热索引汇总前沿节点相对 `#0` 的净增删行数、最大修改模块体量、实验周转耗时比、`TaskConstraints` 中的合流与重学动态参数、在途候选相对自身最强父节点的预期净增幅、待合流的垫脚石节点、头号未闭合瓶颈占比以及已证伪死路三元组。
 
-团队根据具体任务的启动与运行耗时结构自主演进 `shared/` 评测管线。实验角色在环境准备阶段登记参数化的 `DeterministicEvalContract` 后，运行时会以只读权限和 SHA-256 摘要锁定评测脚本与参考真值文件。待测批次先在硬件租约外并行完成亚秒级预检，语法或构建报错的坏单当场退回返修。通过预检的共租批次自动按驻留拓扑亲和度重排，匹配当前热服务的热加载与温热复用候选优先连测，冷启动候选按相同拓扑聚类接力。单节点一跑完立即无缝切入下一节点，同时在后台异步结算 `experiment_report.json`。无基建故障、无点对点协助请求且成熟前沿无大跃迁时，实验角色保持零空闲 Token 休眠；需要多步交互评测的任务则平滑回退由实验角色接管。在无独占常驻服务、评测单元空闲且快筛不超过 60 秒的场景下，探索席位调用 `evaluation_mode="screen"` 会在进程内直接完成只读快筛，跑赢且未改码的候选可当轮直通正式评测。所有衍生候选仍须完成全量正式评测并通过跨家族独立盲审后方可晋升 `mature`。
+团队可按具体任务的启动与运行耗时结构配置按需可选的多层 `EvaluationLadder`（`DeterministicEvalContract.ladder`）：完整评测本就很快时直接跑单层 `canonical` 正式评测，免去 `#0` 重复双跑；完整评测昂贵或可拆解为独立子问题时，可配置 15 秒内微基准探针、带明确适用范围 `scope`（如 `invsqrt`、`dqi`、`prefill`、`fold-0`）的分方向快筛与顶层 `canonical` 正式评测。常规评测命令默认直通零 Token 的 `DeterministicEvalScheduler`，以只读权限和 SHA-256 摘要锁定评测脚本与参考真值文件，在硬件租约外亚秒级退回语法或构建坏单，按驻留拓扑亲和度重排共租批次并在后台秒级结算 `experiment_report.json`，让实验角色在平时保持零空闲 Token 休眠。在无独占常驻服务、评测单元空闲且快筛不超过 60 秒的场景下，探索席位可在进程内直接完成只读快筛并将未改码优胜方案当轮直通正式评测。晋升全局工况领跑的 `mature` 节点须具备对齐的 `canonical` 正式数据与跨家族盲审通过，分作用域局部胜出则可按正交垫脚石（`adopted_conditions=[]`）保留在成熟谱系中供后续合流。
 
 在旧父节点上验证通过的正交子模块突破、正确性或评测保真度修复、可复用评测诊断工具，以及高上限新求解范式的干净首版地基，均可通过空 `adopted_conditions` 晋升为 `mature` 垫脚石节点保留在成熟谱系中，而不会覆盖正式工况的最高分领跑节点。起点菜单 `starting_anchors` 与 `explorations/frontier_brief.md` 会将未并入主干的垫脚石和带可复用资产的已结算节点单列出来，直到被新晋主干合流吸纳。
 

@@ -452,7 +452,7 @@ impl HeadlessServer {
     }
 
     fn render_and_stream_with_graphics_limit(&mut self, graphics_frame_limit: usize) {
-        let full_started = crate::render_prof::timer();
+        let full_started = crate::ui::render_prof::timer();
         let render_targets = render_targets(&self.clients, self.foreground_client_id);
 
         if render_targets.is_empty() {
@@ -473,7 +473,7 @@ impl HeadlessServer {
                 );
             }
             self.app.full_redraw_pending = false;
-            crate::render_prof::duration_since("full_render.total", full_started);
+            crate::ui::render_prof::duration_since("full_render.total", full_started);
             debug!(
                 cols,
                 rows, resize_panes, "updated geometry with no attached clients"
@@ -584,7 +584,7 @@ impl HeadlessServer {
                     .get(&client_id)
                     .is_some_and(|client| client.shell_surface_active)
             {
-                let render_started = crate::render_prof::timer();
+                let render_started = crate::ui::render_prof::timer();
                 let render_cell_size = if cell_size.is_known() {
                     cell_size
                 } else {
@@ -600,7 +600,7 @@ impl HeadlessServer {
                     &shell_graphics_delivery,
                     client_id,
                 );
-                crate::render_prof::duration_since(
+                crate::ui::render_prof::duration_since(
                     "full_render.render_tab_surface_virtual",
                     render_started,
                 );
@@ -612,7 +612,7 @@ impl HeadlessServer {
                         }
                         if matches!(
                             reason,
-                            crate::server::client_shell::SurfaceRenderDeferred::Changed
+                            crate::server::client_io::shell::SurfaceRenderDeferred::Changed
                         ) {
                             self.app.render_dirty.request_generic();
                         }
@@ -737,7 +737,7 @@ impl HeadlessServer {
             let mut surface_parts = None;
             let frame = match mode {
                 ClientConnectionMode::ClientShell => {
-                    let crate::server::client_shell::RenderedPaneSurface {
+                    let crate::server::client_io::shell::RenderedPaneSurface {
                         frame,
                         panes,
                         splits,
@@ -778,16 +778,16 @@ impl HeadlessServer {
                         }
                         continue;
                     }
-                    let render_started = crate::render_prof::timer();
+                    let render_started = crate::ui::render_prof::timer();
                     let (buffer, cursor) =
                         crate::server::render_stream::render_terminal_virtual(runtime, area);
-                    crate::render_prof::duration_since(
+                    crate::ui::render_prof::duration_since(
                         "full_render.render_terminal_virtual",
                         render_started,
                     );
-                    let hyperlinks_started = crate::render_prof::timer();
+                    let hyperlinks_started = crate::ui::render_prof::timer();
                     let hyperlinks = runtime.visible_hyperlinks(area);
-                    crate::render_prof::duration_since(
+                    crate::ui::render_prof::duration_since(
                         "full_render.visible_hyperlinks",
                         hyperlinks_started,
                     );
@@ -801,13 +801,16 @@ impl HeadlessServer {
                         }
                         continue;
                     }
-                    let frame_started = crate::render_prof::timer();
+                    let frame_started = crate::ui::render_prof::timer();
                     let frame = FrameData::from_ratatui_buffer_with_hyperlinks(
                         &buffer,
                         cursor,
                         &hyperlinks,
                     );
-                    crate::render_prof::duration_since("full_render.frame_build", frame_started);
+                    crate::ui::render_prof::duration_since(
+                        "full_render.frame_build",
+                        frame_started,
+                    );
                     frame
                 }
             };
@@ -830,7 +833,7 @@ impl HeadlessServer {
                 continue;
             };
             let Some(writer) = client.writer.as_ref().cloned() else {
-                crate::render_prof::event("full_render.writer_missing");
+                crate::ui::render_prof::event("full_render.writer_missing");
                 continue;
             };
             let has_graphics = surface_parts
@@ -862,7 +865,7 @@ impl HeadlessServer {
                 };
             let Some(mut prepared) = prepared else {
                 client.clear_deferred_render();
-                crate::render_prof::event("full_render.skip_identical");
+                crate::ui::render_prof::event("full_render.skip_identical");
                 continue;
             };
             let max = if has_graphics {
@@ -903,7 +906,7 @@ impl HeadlessServer {
                             client.render_state.request_repaint();
                             client.defer_full_render();
                         } else {
-                            crate::render_prof::event("full_render.serialize_oversized");
+                            crate::ui::render_prof::event("full_render.serialize_oversized");
                         }
                         continue;
                     };
@@ -937,13 +940,13 @@ impl HeadlessServer {
                         client_id,
                         claimed, max, "skipping oversized frame for client"
                     );
-                    crate::render_prof::event("full_render.serialize_oversized");
+                    crate::ui::render_prof::event("full_render.serialize_oversized");
                     continue;
                 }
                 Err(err) => {
                     warn!(client_id, err = %err, "failed to serialize frame");
                     broken_clients.push(client_id);
-                    crate::render_prof::event("full_render.serialize_error");
+                    crate::ui::render_prof::event("full_render.serialize_error");
                     continue;
                 }
             };
@@ -983,7 +986,7 @@ impl HeadlessServer {
                     } else {
                         client.clear_deferred_render();
                     }
-                    crate::render_prof::event("full_render.sent");
+                    crate::ui::render_prof::event("full_render.sent");
                 }
                 Err(std::sync::mpsc::TrySendError::Full(_)) => {
                     client.defer_full_render();
@@ -1005,7 +1008,7 @@ impl HeadlessServer {
         // keep responsive peers on the global full-render path while it waits
         // for its render slot to drain.
         self.app.full_redraw_pending = false;
-        crate::render_prof::duration_since("full_render.total", full_started);
+        crate::ui::render_prof::duration_since("full_render.total", full_started);
         debug!(cols, rows, foreground_client_id = ?self.foreground_client_id, "rendered virtual frame(s)");
     }
 }

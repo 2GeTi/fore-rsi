@@ -2,7 +2,6 @@
 
 use bytes::Bytes;
 
-use super::super::super::api_helpers::encode_api_keys;
 use super::super::responses::{encode_error, encode_success};
 use super::pane_not_found;
 use crate::api::types::{
@@ -11,6 +10,7 @@ use crate::api::types::{
     PaneSelectionReadParams, PaneSendInputParams, PaneSendKeysParams, PaneSendTextParams,
     PaneTarget, PaneTextPoint, PaneTextRange, ResponseResult,
 };
+use crate::app::api::helpers::encode_api_keys;
 use crate::app::App;
 
 // ---------------------------------------------------------------------------
@@ -63,7 +63,7 @@ impl App {
             }
             return pane_not_found(id, &params.pane_id);
         };
-        let snapshot = crate::app::api_helpers::read_terminal_snapshot(
+        let snapshot = crate::app::api::helpers::read_terminal_snapshot(
             pane,
             params.source,
             params.format,
@@ -146,7 +146,7 @@ impl App {
         {
             return Err(("stale_content", "pane content changed".to_owned()));
         }
-        let selection = crate::selection::Selection::absolute_range(
+        let selection = crate::input::selection::Selection::absolute_range(
             pane_id,
             (params.anchor.row, params.anchor.col),
             (params.cursor.row, params.cursor.col),
@@ -235,7 +235,7 @@ impl App {
                 let width = runtime
                     .terminal_dimensions()
                     .map_or(1, |(cols, _)| cols.max(1));
-                let selection = crate::selection::Selection::absolute_range(
+                let selection = crate::input::selection::Selection::absolute_range(
                     pane_id,
                     (params.cursor.row, 0),
                     (params.cursor.row, width.saturating_sub(1)),
@@ -249,10 +249,10 @@ impl App {
                 };
                 let col = match params.motion {
                     PaneCopyMotion::LineEnd => {
-                        crate::copy_mode::last_character_col(&text).unwrap_or(0)
+                        crate::input::copy_mode::last_character_col(&text).unwrap_or(0)
                     }
                     PaneCopyMotion::FirstNonBlank => {
-                        crate::copy_mode::first_non_blank_col(&text).unwrap_or(0)
+                        crate::input::copy_mode::first_non_blank_col(&text).unwrap_or(0)
                     }
                     _ => unreachable!(),
                 };
@@ -621,14 +621,13 @@ impl App {
         let Some(runtime) = self.lookup_runtime_sender(ws_idx, pane_id) else {
             return pane_not_found(id, &params.pane_id);
         };
-        let bytes = match super::super::super::api_helpers::encode_api_input(
-            runtime,
-            &params.text,
-            &params.keys,
-        ) {
-            Ok(bytes) => bytes,
-            Err(key) => return encode_error(id, "invalid_key", format!("unsupported key {key}")),
-        };
+        let bytes =
+            match crate::app::api::helpers::encode_api_input(runtime, &params.text, &params.keys) {
+                Ok(bytes) => bytes,
+                Err(key) => {
+                    return encode_error(id, "invalid_key", format!("unsupported key {key}"))
+                }
+            };
         if let Err(err) = runtime.validate_input_submission(&bytes) {
             return encode_error(id, "pane_send_failed", err.to_string());
         }

@@ -14,7 +14,10 @@ Run a zero-context blind verification on a `knowledge-1` (`{{ mode }}`) turn upd
 {% if overlay_knowledge_dir %}- Paired local companion overlay directory (`@local/` entries in diff): `{{ overlay_knowledge_dir }}`
 {% endif %}- Unified turn diff (`before_files -> after_files`): `{{ diff_file_path }}`
 - Added ({{ added_paths | length }}): {{ added_paths | human_list(empty="none", code=true) }} | Modified ({{ modified_paths | length }}): {{ modified_paths | human_list(empty="none", code=true) }} | Deleted ({{ deleted_paths | length }}): {{ deleted_paths | human_list(empty="none", code=true) }}
-{% if touched_files %}- Full post-edit files to read end to end:
+{% if probe_precheck_error %}- Deterministic `<15s` companion probe / tree failure (MUST reject until fixed): {{ probe_precheck_error }}
+{% elif executed_companion_probes %}- Deterministic `<15s` companion probes executed by runtime (`python3 -B`, exit `0`): {{ executed_companion_probes | human_list(code=true) }}
+{% else %}- Deterministic `<15s` companion probes executed by runtime: none (run a `<15s` `python3 -B` verification probe yourself and reject any unbenchmarked scouted/survey card or quantitative parameter table lacking a passing `<15s` probe)
+{% endif %}{% if touched_files %}- Full post-edit files to read end to end:
 {% for fpath in touched_files %}  - `{{ fpath }}`
 {% endfor %}{% endif %}{% if dossier_path %}- Structured `0..N` multi-role empirical & blind-spot dossier on disk: `{{ dossier_path }}`
 {% endif %}{% if evidence_paths %}- Primary evidence roots (`explorations/`, `artifacts/`, or `cache/{repos,literature}/`):

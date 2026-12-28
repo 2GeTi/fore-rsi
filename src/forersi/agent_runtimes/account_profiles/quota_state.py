@@ -20,8 +20,10 @@ from contextlib import suppress
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
-from forersi.utils.paths import write_private_text
-from forersi.workflow_runtimes.task_state import normalize_budget_harness_key
+from loguru import logger
+
+from forersi.utils.paths import read_json_object, write_private_text
+from forersi.workflow_runtimes.exploration_pool.task_state import normalize_budget_harness_key
 
 from .inspection import (
     ISOLATED_PROFILE_HARNESSES,
@@ -38,11 +40,16 @@ __all__ = [
     "AGY_GEMINI_FLASH_POOL_KEY",
     "AGY_GEMINI_PRO_POOL_KEY",
     "BURST_RATE_LIMIT_RE",
+    "CLAUDE_DEFAULT_POOL_KEY",
+    "CODEX_SPARK_POOL_KEY",
+    "CODEX_SPARK_TIER_TOKENS",
+    "CODEX_STANDARD_POOL_KEY",
     "GEMINI_FLASH_TIER_TOKENS",
     "GENERIC_QUOTA_EXCEEDED_RE",
     "GOOGLE_AI_ULTRA_MODELS",
     "GOOGLE_AI_ULTRA_POOL_KEY",
     "INVALID_API_KEY_RE",
+    "PI_DEFAULT_POOL_KEY",
     "QUOTA_EXHAUSTED_RE",
     "QUOTA_RESET_ETA_RE",
     "SESSION_AUTH_EXPIRED_RE",
@@ -69,6 +76,11 @@ WILD_MODEL_KEY = "*"
 AGY_GEMINI_PRO_POOL_KEY = "antigravity-gemini-pro/*"
 AGY_GEMINI_FLASH_POOL_KEY = "antigravity-gemini-flash/*"
 AGY_3P_POOL_KEY = "antigravity-3p/*"
+CODEX_STANDARD_POOL_KEY = "codex-standard/*"
+CODEX_SPARK_POOL_KEY = "codex-spark/*"
+CODEX_SPARK_TIER_TOKENS: frozenset[str] = frozenset({"spark", "bengalfox"})
+CLAUDE_DEFAULT_POOL_KEY = "claude-default/*"
+PI_DEFAULT_POOL_KEY = "pi-default/*"
 GEMINI_FLASH_TIER_TOKENS: frozenset[str] = frozenset({"flash", "lite", "helium", "hydrogen"})
 GOOGLE_AI_ULTRA_POOL_KEY = "google-ai-ultra/*"
 GOOGLE_AI_ULTRA_MODELS: frozenset[str] = frozenset(
@@ -294,6 +306,16 @@ def _is_agy_gemini_flash_model_key(model_key: str) -> bool:
     return bool(tokens & GEMINI_FLASH_TIER_TOKENS)
 
 
+def _is_codex_spark_model_key(model_key: str) -> bool:
+    """Return whether `model_key` belongs to OpenAI Codex's independent `Codex Spark` bucket."""
+    if model_key == CODEX_SPARK_POOL_KEY:
+        return True
+    if model_key == CODEX_STANDARD_POOL_KEY:
+        return False
+    tokens = set(re.findall(r"[a-z0-9]+", model_key.lower()))
+    return bool(tokens & CODEX_SPARK_TIER_TOKENS)
+
+
 def resolve_quota_exhaustion_key(
     harness_key: str,
     model: str | None,
@@ -305,10 +327,10 @@ def resolve_quota_exhaustion_key(
     """Resolve the persisted per-profile exhaustion key from configured/live model and error text.
 
     Separates independent model-family quota pools on multi-family subscriptions (`antigravity`
-    Gemini Pro `gemini-pro-*` vs Gemini Flash `gemini-flash-*` vs third-party Claude `3p-*`, and
-    `pi` `google-ai-ultra/*` vs other providers) so hitting one bucket cools only that account's
-    matching bucket without cross-blocking sibling buckets. Maps `auth_expired=True` unconditionally
-    to `WILD_MODEL_KEY` (`'*'`) so expired OAuth grants rotate all seats sharing that account.
+    Gemini Pro vs Gemini Flash vs third-party Claude `3p-*`, `codex` standard `codex-standard/*` vs
+    `codex-spark/*`, `claude` tier/default pools, and `pi` provider pools) so hitting one bucket
+    cools only that account's matching bucket without cross-blocking sibling buckets. Reserves
+    `WILD_MODEL_KEY` (`'*'`) strictly for `auth_expired=True` whole-account credential expiry.
     """
     if auth_expired:
         return WILD_MODEL_KEY
@@ -320,10 +342,10 @@ def resolve_quota_exhaustion_key(
         if (configured_key == WILD_MODEL_KEY and live_key and live_key != WILD_MODEL_KEY)
         else configured_key
     )
+    lowered_reason = reason.lower()
+    reason_tokens = set(re.findall(r"[a-z0-9]+", lowered_reason))
     if normalized == "antigravity":
         if effective_key == WILD_MODEL_KEY:
-            lowered_reason = reason.lower()
-            reason_tokens = set(re.findall(r"[a-z0-9]+", lowered_reason))
             if "claude" in lowered_reason or "anthropic" in lowered_reason or "3p" in reason_tokens:
                 return AGY_3P_POOL_KEY
             if reason_tokens & GEMINI_FLASH_TIER_TOKENS:
@@ -338,10 +360,24 @@ def resolve_quota_exhaustion_key(
                 else AGY_GEMINI_PRO_POOL_KEY
             )
         return effective_key
+    if normalized == "codex":
+        if effective_key == WILD_MODEL_KEY:
+            return (
+                CODEX_SPARK_POOL_KEY
+                if _is_codex_spark_model_key(lowered_reason)
+                else CODEX_STANDARD_POOL_KEY
+            )
+        return CODEX_SPARK_POOL_KEY if _is_codex_spark_model_key(effective_key) else effective_key
+    if normalized == "claude":
+        if effective_key == WILD_MODEL_KEY:
+            matched_tiers = [t for t in ("opus", "sonnet", "haiku") if t in reason_tokens]
+            if len(matched_tiers) == 1:
+                return f"claude-{matched_tiers[0]}/*"
+            return CLAUDE_DEFAULT_POOL_KEY
+        return effective_key
     if normalized == "pi":
         if live_key.startswith("google/"):
             return live_key
-        lowered_reason = reason.lower()
         if (
             configured_key == GOOGLE_AI_ULTRA_POOL_KEY
             or configured_key.startswith("google-ai-ultra/")
@@ -350,6 +386,23 @@ def resolve_quota_exhaustion_key(
             or "google-ai-ultra" in lowered_reason
         ):
             return GOOGLE_AI_ULTRA_POOL_KEY
+        if effective_key == WILD_MODEL_KEY:
+            for provider_prefix in (
+                "openai-codex",
+                "openrouter",
+                "deepseek",
+                "kimi-coding",
+                "anthropic",
+                "openai",
+                "google",
+                "moonshotai",
+            ):
+                if provider_prefix in lowered_reason:
+                    return f"{provider_prefix}/*"
+            return PI_DEFAULT_POOL_KEY
+        return effective_key
+    if effective_key == WILD_MODEL_KEY:
+        return f"{normalized}-default/*"
     return effective_key
 
 
@@ -369,7 +422,17 @@ def models_match_quota_key(configured_model: str | None, recorded_key: str) -> b
     if recorded_normalized == WILD_MODEL_KEY or configured_normalized == recorded_normalized:
         return True
     if configured_normalized == WILD_MODEL_KEY:
-        return recorded_normalized not in (AGY_3P_POOL_KEY, AGY_GEMINI_FLASH_POOL_KEY)
+        if recorded_normalized in (
+            AGY_3P_POOL_KEY,
+            AGY_GEMINI_FLASH_POOL_KEY,
+            CODEX_SPARK_POOL_KEY,
+        ) or _is_codex_spark_model_key(recorded_normalized):
+            return False
+        return not (
+            recorded_normalized.startswith(("claude-",))
+            and recorded_normalized not in (CLAUDE_DEFAULT_POOL_KEY,)
+            and recorded_normalized.endswith("/*")
+        )
     if provider_pool_matches_model(recorded_normalized, configured_normalized) or (
         provider_pool_matches_model(configured_normalized, recorded_normalized)
     ):
@@ -631,14 +694,14 @@ def read_raw_quota_file(
         if (cached := QUOTA_STATE_CACHE.get(path)) and cached[:2] == signature:
             QUOTA_STATE_CACHE.move_to_end(path)
             return cached[2]
-    with suppress(OSError, UnicodeError, json.JSONDecodeError):
-        if isinstance(parsed := json.loads(path.read_text(encoding="utf-8")), dict):
-            with _QUOTA_STATE_CACHE_LOCK:
-                QUOTA_STATE_CACHE[path] = (*signature, parsed)
-                QUOTA_STATE_CACHE.move_to_end(path)
-                while len(QUOTA_STATE_CACHE) > _MAX_QUOTA_STATE_CACHE_ENTRIES:
-                    QUOTA_STATE_CACHE.popitem(last=False)
-            return parsed
+    parsed = read_json_object(path)
+    if parsed is not None:
+        with _QUOTA_STATE_CACHE_LOCK:
+            QUOTA_STATE_CACHE[path] = (*signature, parsed)
+            QUOTA_STATE_CACHE.move_to_end(path)
+            while len(QUOTA_STATE_CACHE) > _MAX_QUOTA_STATE_CACHE_ENTRIES:
+                QUOTA_STATE_CACHE.popitem(last=False)
+        return parsed
     return {}
 
 
@@ -710,7 +773,7 @@ def persist_quota_state(
     path = quota_state_path(normalized_harness, home=home)
     with _QUOTA_STATE_CACHE_LOCK:
         QUOTA_STATE_CACHE.pop(path, None)
-    with suppress(OSError):
+    try:
         if not profiles_map:
             path.unlink(missing_ok=True)
             return
@@ -724,6 +787,8 @@ def persist_quota_state(
             QUOTA_STATE_CACHE.move_to_end(path)
             while len(QUOTA_STATE_CACHE) > _MAX_QUOTA_STATE_CACHE_ENTRIES:
                 QUOTA_STATE_CACHE.popitem(last=False)
+    except OSError as error:
+        logger.warning("Failed to persist quota cooldown state at {}: {}", path, error)
 
 
 def valid_epoch(value: object, *, after: float = 0.0) -> float | None:
@@ -757,6 +822,18 @@ def provider_pool_matches_model(pool_key: str, model_key: str) -> bool:
         ) and _is_agy_gemini_flash_model_key(model_key)
     if pool_key == AGY_3P_POOL_KEY:
         return _is_agy_3p_model_key(model_key)
+    if pool_key == CODEX_SPARK_POOL_KEY:
+        return _is_codex_spark_model_key(model_key)
+    if pool_key == CODEX_STANDARD_POOL_KEY:
+        return not _is_codex_spark_model_key(model_key)
+    if pool_key == CLAUDE_DEFAULT_POOL_KEY:
+        tokens = set(re.findall(r"[a-z0-9]+", model_key))
+        return "claude" in model_key or bool(tokens & {"opus", "sonnet", "haiku"})
+    if pool_key in ("claude-opus/*", "claude-sonnet/*", "claude-haiku/*"):
+        tier = pool_key.removeprefix("claude-").removesuffix("/*")
+        return tier in set(re.findall(r"[a-z0-9]+", model_key))
+    if pool_key == PI_DEFAULT_POOL_KEY:
+        return model_key == WILD_MODEL_KEY
     if model_key.startswith(pool_key[:-1]):
         return True
     if "/" not in model_key and (shared_models := PROVIDER_SHARED_POOL_MODELS.get(pool_key)):

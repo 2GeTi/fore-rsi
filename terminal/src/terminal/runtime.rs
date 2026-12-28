@@ -4,7 +4,7 @@ use std::sync::{
 };
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::render_signal::RenderSignal;
+use crate::ui::render_signal::RenderSignal;
 
 use bytes::Bytes;
 use ratatui::{layout::Rect, Frame};
@@ -90,8 +90,8 @@ impl TerminalRuntime {
     pub fn from_handoff_fd(
         import: crate::handoff_runtime::ImportedHandoffRuntime,
         scrollback_limit_bytes: usize,
-        host_terminal_theme: crate::terminal_theme::TerminalTheme,
-        host_terminal_appearance: Option<crate::terminal_theme::HostAppearance>,
+        host_terminal_theme: crate::host_term::theme::TerminalTheme,
+        host_terminal_appearance: Option<crate::host_term::theme::HostAppearance>,
         events: mpsc::Sender<AppEvent>,
         render_notify: Arc<Notify>,
         render_dirty: Arc<RenderSignal>,
@@ -116,8 +116,8 @@ impl TerminalRuntime {
         cols: u16,
         cwd: std::path::PathBuf,
         scrollback_limit_bytes: usize,
-        host_terminal_theme: crate::terminal_theme::TerminalTheme,
-        host_terminal_appearance: Option<crate::terminal_theme::HostAppearance>,
+        host_terminal_theme: crate::host_term::theme::TerminalTheme,
+        host_terminal_appearance: Option<crate::host_term::theme::HostAppearance>,
         shell_config: crate::pane::PaneShellConfig<'_>,
         launch_env: &crate::pane::PaneLaunchEnv,
         events: mpsc::Sender<AppEvent>,
@@ -149,8 +149,8 @@ impl TerminalRuntime {
         cols: u16,
         cwd: std::path::PathBuf,
         scrollback_limit_bytes: usize,
-        host_terminal_theme: crate::terminal_theme::TerminalTheme,
-        host_terminal_appearance: Option<crate::terminal_theme::HostAppearance>,
+        host_terminal_theme: crate::host_term::theme::TerminalTheme,
+        host_terminal_appearance: Option<crate::host_term::theme::HostAppearance>,
         shell_config: crate::pane::PaneShellConfig<'_>,
         launch_env: &crate::pane::PaneLaunchEnv,
         initial_history_ansi: Option<&str>,
@@ -187,8 +187,8 @@ impl TerminalRuntime {
         launch_env: &crate::pane::PaneLaunchEnv,
         agent_detection: crate::pane::AgentDetection,
         scrollback_limit_bytes: usize,
-        host_terminal_theme: crate::terminal_theme::TerminalTheme,
-        host_terminal_appearance: Option<crate::terminal_theme::HostAppearance>,
+        host_terminal_theme: crate::host_term::theme::TerminalTheme,
+        host_terminal_appearance: Option<crate::host_term::theme::HostAppearance>,
         events: mpsc::Sender<AppEvent>,
         render_notify: Arc<Notify>,
         render_dirty: Arc<RenderSignal>,
@@ -222,8 +222,8 @@ impl TerminalRuntime {
         launch_env: &crate::pane::PaneLaunchEnv,
         agent_detection: crate::pane::AgentDetection,
         scrollback_limit_bytes: usize,
-        host_terminal_theme: crate::terminal_theme::TerminalTheme,
-        host_terminal_appearance: Option<crate::terminal_theme::HostAppearance>,
+        host_terminal_theme: crate::host_term::theme::TerminalTheme,
+        host_terminal_appearance: Option<crate::host_term::theme::HostAppearance>,
         events: mpsc::Sender<AppEvent>,
         render_notify: Arc<Notify>,
         render_dirty: Arc<RenderSignal>,
@@ -246,13 +246,13 @@ impl TerminalRuntime {
         .map(Self::new)
     }
 
-    pub fn apply_host_terminal_theme(&self, theme: crate::terminal_theme::TerminalTheme) {
+    pub fn apply_host_terminal_theme(&self, theme: crate::host_term::theme::TerminalTheme) {
         self.0.apply_host_terminal_theme(theme);
     }
 
     pub fn apply_host_terminal_appearance(
         &self,
-        appearance: Option<crate::terminal_theme::HostAppearance>,
+        appearance: Option<crate::host_term::theme::HostAppearance>,
     ) {
         self.0.apply_host_terminal_appearance(appearance);
     }
@@ -442,7 +442,10 @@ impl TerminalRuntime {
         self.0.snapshot_history()
     }
 
-    pub fn extract_selection(&self, selection: &crate::selection::Selection) -> Option<String> {
+    pub fn extract_selection(
+        &self,
+        selection: &crate::input::selection::Selection,
+    ) -> Option<String> {
         self.0.extract_selection(selection)
     }
 

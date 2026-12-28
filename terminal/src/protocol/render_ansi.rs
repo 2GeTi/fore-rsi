@@ -94,8 +94,8 @@ impl BlitEncoder {
             || prev.is_some_and(|p| p.width != frame.width || p.height != frame.height);
         let clear_before_full_redraw = previous_frame.is_none();
         let prof_stats =
-            crate::render_prof::enabled().then(|| compute_prof_blit_stats(frame, prev, full));
-        let prof_started = crate::render_prof::timer();
+            crate::ui::render_prof::enabled().then(|| compute_prof_blit_stats(frame, prev, full));
+        let prof_started = crate::ui::render_prof::timer();
         let mut bytes = Vec::new();
         let mut next_last_visible_cursor = self.last_visible_cursor;
         let mut next_last_cursor_shape = self.last_cursor_shape;
@@ -110,15 +110,15 @@ impl BlitEncoder {
             suppress_visible_cursor,
         );
         if let Some(stats) = prof_stats {
-            crate::render_prof::duration_since("ansi_encode.total", prof_started);
-            crate::render_prof::counter("ansi_encode.bytes", bytes.len() as u64);
-            crate::render_prof::counter("ansi_encode.scanned_cells", stats.scanned_cells);
-            crate::render_prof::counter("ansi_encode.changed_cells", stats.changed_cells);
-            crate::render_prof::counter("ansi_encode.changed_runs", stats.changed_runs);
+            crate::ui::render_prof::duration_since("ansi_encode.total", prof_started);
+            crate::ui::render_prof::counter("ansi_encode.bytes", bytes.len() as u64);
+            crate::ui::render_prof::counter("ansi_encode.scanned_cells", stats.scanned_cells);
+            crate::ui::render_prof::counter("ansi_encode.changed_cells", stats.changed_cells);
+            crate::ui::render_prof::counter("ansi_encode.changed_runs", stats.changed_runs);
             if full {
-                crate::render_prof::event("ansi_encode.full");
+                crate::ui::render_prof::event("ansi_encode.full");
             } else {
-                crate::render_prof::event("ansi_encode.partial");
+                crate::ui::render_prof::event("ansi_encode.partial");
             }
         }
         EncodedBlit {

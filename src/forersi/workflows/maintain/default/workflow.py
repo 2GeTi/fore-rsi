@@ -14,29 +14,26 @@ from pathlib import Path
 from typing import ClassVar, Literal
 
 from forersi.agent_runtimes import canonical_harness_name
-from forersi.agent_runtimes.usage_store import resolve_canonical_member_target
 from forersi.config import WorkflowConfig
 from forersi.reporting import BASELINE_ID
 from forersi.utils.paths import prune_covered_directories
 from forersi.workflow_runtimes.agent_scheduler import AgentAllocation
-from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent
-from forersi.workflow_runtimes.lead_checker_workflow import LeadCheckerPoolWorkflow
-from forersi.workflow_runtimes.sidebar_panes import sync_workflow_sidebar_panes
-from forersi.workflow_runtimes.task import (
+from forersi.workflow_runtimes.base_agent import BaseAgent
+from forersi.workflow_runtimes.exploration_pool.lead_checker_workflow import LeadCheckerPoolWorkflow
+from forersi.workflow_runtimes.exploration_pool.task import (
     TaskRevision,
     check_team_backends_ready,
     find_unpriced_budget_models,
 )
-from forersi.workflow_runtimes.turn1_briefing import (
+from forersi.workflow_runtimes.handoffs.briefing import (
     KickDirective,
     Turn1Briefing,
     VerifiedFact,
-    retire_unspawned_member_onto_successor_seat,
 )
-from forersi.workflow_runtimes.turn_errors import snapshot_git_workspace_patch
-from forersi.workflow_runtimes.watchdog_reports import WatchdogReports
-from forersi.workflow_runtimes.workspace_patches import archive_retired_workspace
-from forersi.workflow_runtimes.workspace_provisioning import (
+from forersi.workflow_runtimes.handoffs.turn_errors import snapshot_git_workspace_patch
+from forersi.workflow_runtimes.monitoring.watchdog_reports import WatchdogReports
+from forersi.workflow_runtimes.workspaces.patches import archive_retired_workspace
+from forersi.workflow_runtimes.workspaces.provisioning import (
     compute_workspace_fingerprint,
     remove_provisioned_workspace,
 )
@@ -108,11 +105,6 @@ class ForersiMaintainWorkflow(
         cache_directory: Path | None = None,
     ) -> None:
         super().__init__(config, session_directory, cache_directory=cache_directory)
-        self.watchdog_sidecar_running = False
-        self.watchdog_wake = asyncio.Event()
-        self._watchdog_wake_reasons: list[str] = []
-        self._watchdog_urgent_reasons: set[str] = set()
-        self._watchdog_accountability_queue: list[tuple[str, str]] = []
         self.knowledge_live_sidecar = AttachedKnowledgeLiveSidecar(self)
 
     async def run_lead_subflow(self, workspace_id: str) -> None:
@@ -383,131 +375,6 @@ class ForersiMaintainWorkflow(
         await self.apply_saved_task_quotas(revision)
         return True
 
-    def mark_watchdog_sidecar_running(self, *, running: bool) -> None:
-        """Record whether the attached `sidecar-watchdog` subworkflow is currently running."""
-        self.watchdog_sidecar_running = running
-
-    def request_watchdog_review(self, reason: str, *, urgent: bool = False) -> None:
-        """Wake attached `sidecar-watchdog` on a blind `Checker` directional rejection or drift fault."""
-        cleaned = reason.strip()
-        if cleaned:
-            if cleaned not in self._watchdog_wake_reasons:
-                self._watchdog_wake_reasons.append(cleaned)
-            if urgent:
-                self._watchdog_urgent_reasons.add(cleaned)
-        self.watchdog_wake.set()
-
-    def consume_watchdog_wake_reasons(self) -> tuple[str, ...]:
-        """Drain pending explicit anomaly wake reasons for attached `sidecar-watchdog`."""
-        self.watchdog_wake.clear()
-        reasons = tuple(self._watchdog_wake_reasons)
-        self._watchdog_wake_reasons.clear()
-        return reasons
-
-    def consume_watchdog_urgent_reasons(self) -> frozenset[str]:
-        """Drain explicit wake reasons marked `urgent=True` since the last Watchdog poll."""
-        urgent_set = frozenset(self._watchdog_urgent_reasons)
-        self._watchdog_urgent_reasons.clear()
-        return urgent_set
-
-    def record_checker_directional_rejection(self, exploration_id: str, reason: str) -> None:
-        """Queue a `premise_or_bloat` `Checker` rejection for `Watchdog` missed-interception review."""
-        self._watchdog_accountability_queue.append((exploration_id, reason))
-        if self.watchdog_sidecar_running:
-            self.request_watchdog_review(
-                f"Blind Checker rejected maintenance candidate #{exploration_id} on "
-                "premise_or_bloat; check joint accountability.",
-                urgent=True,
-            )
-
-    def consume_watchdog_accountability_faults(
-        self,
-        observed_node_ids: Sequence[str],
-    ) -> list[tuple[str, str]]:
-        """Pop `(node_id, reason)` pairs where `Watchdog` previously passed `node_id` via `observe`."""
-        observed = set(observed_node_ids)
-        matched = [pair for pair in self._watchdog_accountability_queue if pair[0] in observed]
-        self._watchdog_accountability_queue.clear()
-        return matched
-
-    async def execute_watchdog_steers(
-        self,
-        steers: Mapping[str, str],
-        *,
-        sender: str,
-        preempt: bool = True,
-    ) -> list[str]:
-        """Deliver `Watchdog` guidance via queued `inbox` or urgent `preempt_and_steer`."""
-        delivered: list[str] = []
-        queued_for_next_turn = False
-        group = self.workgroups.ensure(self.lead_workgroup_name)
-        live_members = tuple(
-            m
-            for m in group.members_of_role(MaintainerAgent)
-            if not m.agent_runtime.closed
-            and m.state not in (AgentState.RETIRED, AgentState.FAILED)
-            and m.role_name in self.watchdog_preemptable_role_names
-        )
-        members_by_full = {m.get_full_name(): m for m in live_members}
-        saved_names = self.saved_workgroup_member_names(self.lead_workgroup_name)
-        saved_by_full = {
-            f"{self.lead_workgroup_name}/{short_name}": short_name
-            for short_name in saved_names
-            if f"{self.lead_workgroup_name}/{short_name}" not in members_by_full
-        }
-        root_wf = self.team_root_workflow()
-        for raw_target, text in steers.items():
-            target = raw_target.strip().strip("\"'`").strip()
-            matched_full = resolve_canonical_member_target(target, tuple(members_by_full))
-            member = members_by_full.get(matched_full) if matched_full is not None else None
-            if member is not None:
-                full_name = member.get_full_name()
-                if preempt:
-                    steered_in_turn = await member.preempt_and_steer(text, sender=sender)
-                    delivered.append(full_name)
-                    if not steered_in_turn:
-                        queued_for_next_turn = True
-                else:
-                    root_wf.shared_docs.append_message(
-                        sender=sender,
-                        scope="member",
-                        audience=full_name,
-                        message=text,
-                    )
-                    if await self.deliver_agent_notice(
-                        member,
-                        text,
-                        sender=sender,
-                        steer=False,
-                        recipient=full_name,
-                    ):
-                        delivered.append(full_name)
-                        queued_for_next_turn = True
-                continue
-
-            if not preempt and saved_by_full:
-                resolved_saved = resolve_canonical_member_target(target, tuple(saved_by_full))
-                if resolved_saved is not None:
-                    saved_short = saved_by_full[resolved_saved]
-                    root_wf.shared_docs.append_message(
-                        sender=sender,
-                        scope="member",
-                        audience=resolved_saved,
-                        message=text,
-                    )
-                    group.stash_saved_inbox(
-                        saved_short,
-                        [{"sender": sender, "message": text, "recipient": resolved_saved}],
-                    )
-                    delivered.append(resolved_saved)
-                    queued_for_next_turn = True
-        if queued_for_next_turn:
-            if "watchdog_queued_steer" not in self.checkpoint.pending_wake_reasons:
-                self.checkpoint.pending_wake_reasons.append("watchdog_queued_steer")
-            self.save_checkpoint()
-            self.notify_operator_interrupt()
-        return delivered
-
     async def execute_watchdog_kick(
         self,
         target_member: str,
@@ -520,28 +387,9 @@ class ForersiMaintainWorkflow(
     ) -> bool:
         """Execute `<1s` `kick_and_respawn` on `Maintainer` when `Watchdog` flags Priority-0 drift."""
         _ = requires_restudy
-        target = target_member.strip().strip("\"'`").strip()
-        group = self.workgroups.ensure(self.lead_workgroup_name)
-        live_members = tuple(
-            m
-            for m in group.members_of_role(MaintainerAgent)
-            if not m.agent_runtime.closed
-            and m.state not in (AgentState.RETIRED, AgentState.FAILED)
-            and m.role_name in self.watchdog_preemptable_role_names
-        )
-        members_by_full = {m.get_full_name(): m for m in live_members}
-        matched_full = resolve_canonical_member_target(target, tuple(members_by_full))
-        member = members_by_full.get(matched_full) if matched_full is not None else None
-        saved_short: str | None = None
-        if member is None:
-            saved_names = self.saved_workgroup_member_names(self.lead_workgroup_name)
-            saved_by_full = {
-                f"{self.lead_workgroup_name}/{short_name}": short_name for short_name in saved_names
-            }
-            resolved_saved = resolve_canonical_member_target(target, tuple(saved_by_full))
-            if resolved_saved is None:
-                return False
-            saved_short = saved_by_full[resolved_saved]
+        group, member, saved_short = self._resolve_lead_watchdog_kick_target(target_member)
+        if member is None and saved_short is None:
+            return False
 
         cid = (
             (
@@ -632,22 +480,12 @@ class ForersiMaintainWorkflow(
                             self.exploration_pool.update(cid, status="exploring")
             else:
                 await self._retire_kicked_candidate(None, reason=reason, sender=sender)
-            next_short = await asyncio.to_thread(
-                retire_unspawned_member_onto_successor_seat,
-                self,
+            await self._retire_unspawned_lead_watchdog_kick(
                 group,
                 saved_short,
-                role_name=MaintainerAgent.role_name,
-                reason=reason,
                 briefing=briefing,
-                kind=briefing.kind,
+                reason=reason,
             )
-            self.set_saved_lead_agent_name(next_short)
-            self.mark_prenode_cycle_settled()
-            self.save_checkpoint()
-            self.publish_agent_states()
-            await sync_workflow_sidebar_panes(self)
-            self.operator_interrupt.set()
             return True
 
         kicked = await member.kick_and_respawn(
@@ -685,32 +523,16 @@ class ForersiMaintainWorkflow(
         reason: str,
     ) -> dict[str, object]:
         """Invalidate flawed measurements, demote bad `mature` candidates, or update role quotas."""
-        invalidated, demoted = await asyncio.to_thread(
-            self._apply_watchdog_pool_mutations,
-            invalidate_node_ids=invalidate_node_ids,
-            demote_mature_node_ids=demote_mature_node_ids,
-            reason=reason,
-        )
         if role_quotas.get("Watchdog") == 0:
             self.checkpoint.watchdog_auto_allocation = None
-        updated_quotas = await self.apply_watchdog_role_quotas(
-            role_quotas,
-            required_role_names=(MaintainerAgent.role_name, CheckerAgent.role_name),
+        return await self._execute_lead_watchdog_pool_repair(
+            invalidate_node_ids=invalidate_node_ids,
+            demote_mature_node_ids=demote_mature_node_ids,
+            role_quotas=role_quotas,
+            reason=reason,
+            active_id_attr="active_candidate_id",
+            on_demoted=lambda: asyncio.to_thread(refresh_maintenance_codebase_hotspots, self),
         )
-        if invalidated or demoted or updated_quotas:
-            await asyncio.to_thread(self.save_checkpoint)
-            if demoted:
-                await asyncio.to_thread(refresh_maintenance_codebase_hotspots, self)
-            if demoted or updated_quotas:
-                self.notify_knowledge_curation_progress()
-            if updated_quotas:
-                self.watchdog_wake.set()
-            self.operator_interrupt.set()
-        return {
-            "invalidated_node_ids": invalidated,
-            "demoted_mature_node_ids": demoted,
-            "updated_role_quotas": updated_quotas,
-        }
 
     def apply_watchdog_exploration_policy(
         self,
@@ -723,86 +545,13 @@ class ForersiMaintainWorkflow(
     ) -> dict[str, int]:
         """Persist Watchdog-tuned knowledge and reflection cadences on `ForersiMaintainCheckpoint`."""
         _ = (max_inflight_syntheses, min_non_merge_nodes_between_syntheses, impasse_restudy_streak)
-        applied: dict[str, int] = {}
-        if knowledge_curation_interval is not None:
-            clean_kb = max(0, int(knowledge_curation_interval))
-            self.checkpoint.knowledge_curation_interval_override = clean_kb
-            applied["knowledge_curation_interval"] = clean_kb
-        if watchdog_reflection_interval is not None:
-            clean_wd = max(0, int(watchdog_reflection_interval))
-            self.checkpoint.watchdog_reflection_interval_override = clean_wd
-            applied["watchdog_reflection_interval"] = clean_wd
-        if not applied:
-            return {}
-        rev = self.task.current_task
-        self.checkpoint.exploration_policy_revision = rev.revision_number if rev is not None else 1
-        self.save_checkpoint()
-        if "knowledge_curation_interval" in applied:
-            self.notify_knowledge_curation_progress()
-        self.request_report_refresh()
+        applied = self._apply_watchdog_cadence_overrides(
+            knowledge_curation_interval=knowledge_curation_interval,
+            watchdog_reflection_interval=watchdog_reflection_interval,
+        )
+        if applied:
+            self.request_report_refresh()
         return applied
-
-    def notify_knowledge_curation_progress(self) -> None:
-        """Wake `AttachedKnowledgeLiveSidecar` to check settled maintenance candidates."""
-        if not self.shutting_down:
-            self.knowledge_live_sidecar.notify_progress()
-
-    def request_knowledge_curation_flush(
-        self,
-        *,
-        reason: str = "",
-        scout_focus: str | None = None,
-        flush_unsettled_batch: bool = True,
-    ) -> None:
-        """Request an immediate `AttachedKnowledgeLiveSidecar` curation flush and/or scout."""
-        _ = reason
-        if self.shutting_down:
-            return
-        if flush_unsettled_batch:
-            self.knowledge_live_sidecar.request_flush(scout_focus=scout_focus)
-        elif scout_focus and scout_focus.strip():
-            self.knowledge_live_sidecar.request_scout(scout_focus)
-
-    def _apply_watchdog_pool_mutations(
-        self,
-        *,
-        invalidate_node_ids: Sequence[str],
-        demote_mature_node_ids: Sequence[str],
-        reason: str,
-    ) -> tuple[list[str], list[str]]:
-        """Mutate `ExplorationPool` entries synchronously off the asyncio event loop."""
-        invalidated: list[str] = []
-        demoted: list[str] = []
-        for raw_id in invalidate_node_ids:
-            eid = raw_id.strip().lstrip("#")
-            if eid and eid != BASELINE_ID:
-                with suppress(FileNotFoundError):
-                    self.exploration_pool.invalidate_measurements(
-                        eid,
-                        f"Watchdog invalidated measurements: {reason}",
-                    )
-                    invalidated.append(eid)
-                    if (
-                        self.checkpoint.active_candidate_id == eid
-                        and self.exploration_pool.get(eid).status != "mature"
-                    ):
-                        self.checkpoint.active_candidate_id = None
-        for raw_id in demote_mature_node_ids:
-            eid = raw_id.strip().lstrip("#")
-            if eid and eid != BASELINE_ID:
-                with suppress(FileNotFoundError):
-                    item = self.exploration_pool.get(eid)
-                    if item.status == "mature":
-                        self.exploration_pool.update(
-                            eid,
-                            status="retired",
-                            adopted_conditions=[],
-                            branch_stop_reason=f"Demoted by Watchdog: {reason}",
-                        )
-                        demoted.append(eid)
-                        if self.checkpoint.active_candidate_id == eid:
-                            self.checkpoint.active_candidate_id = None
-        return invalidated, demoted
 
     async def _select_auto_watchdog_allocation(
         self,

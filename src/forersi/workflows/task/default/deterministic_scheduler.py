@@ -40,8 +40,7 @@ from forersi.reporting import (
     group_measurements,
 )
 from forersi.utils.paths import write_private_text
-from forersi.workflow_runtimes.activity_log import ActivityRecord, append_activity_record
-from forersi.workflow_runtimes.deterministic_evaluator import (
+from forersi.workflow_runtimes.evaluation.ladder import (
     AUTO_EVAL_AGENT_NAME,
     DETERMINISTIC_EVAL_LOG_RELPATH,
     MAX_AFFINITY_BYPASS_COUNT,
@@ -61,7 +60,15 @@ from forersi.workflow_runtimes.deterministic_evaluator import (
     seal_readonly_integrity_manifest,
     unlock_shared_readonly_paths,
 )
-from forersi.workflow_runtimes.experiment_report import (
+from forersi.workflow_runtimes.evaluation.metrics import (
+    ComparisonKey,
+    _select_item_key_measurement,
+    comparison_key,
+    compute_ancestors_map,
+    format_recorded_measurement_comparisons,
+    resolve_parent_metric_anchors,
+)
+from forersi.workflow_runtimes.evaluation.report import (
     EXPERIMENT_REPORT_FILENAME,
     ExecutionMode,
     ExperimentMetricResult,
@@ -69,14 +76,15 @@ from forersi.workflow_runtimes.experiment_report import (
     ParentMetricValue,
 )
 from forersi.workflow_runtimes.exploration_pool import ExplorationItem
-from forersi.workflow_runtimes.metric_comparisons import compute_ancestors_map
-from forersi.workflow_runtimes.task_state import read_reference_landmarks
+from forersi.workflow_runtimes.exploration_pool.task_state import read_reference_landmarks
+from forersi.workflow_runtimes.monitoring.activity_log import ActivityRecord, append_activity_record
 
 from .checkpoint import (
     EXPERIMENTERS_WORKGROUP_NAME,
     EXPLORERS_WORKGROUP_NAME,
     DeterministicSchedulerCheckpoint,
     EvaluationMode,
+    is_canonical_evaluation_mode,
 )
 from .experiment_timing import (
     calibrate_experiment_duration_estimate,
@@ -294,38 +302,70 @@ class DeterministicEvalScheduler:
         }
         return (total_units - len(dirty_units)) >= max(1, needed)
 
-    def estimated_fast_screen_seconds(self) -> float | None:
-        """Return empirical median `screen` seconds or `contract.declared_screen_seconds`."""
-        if self.contract is None or not self.contract.command_for("screen"):
+    def estimated_fast_screen_seconds(
+        self,
+        evaluation_mode: EvaluationMode = "screen",
+        *,
+        explorer_expected_seconds: int | None = None,
+        target_scopes: Sequence[str | None] = (),
+        topology_key: str | None = None,
+    ) -> float | None:
+        """Return empirical 4D-bucket rung median, explicit candidate duration, or `declared_seconds`."""
+        if (
+            self.contract is None
+            or self.contract.is_canonical_mode(evaluation_mode)
+            or not self.contract.command_for(evaluation_mode)
+        ):
             return None
+        rung = self.contract.resolve_rung(evaluation_mode)
+        eff_scopes = tuple(target_scopes) if target_scopes else ((rung.scope,) if rung else ())
         pool_items = self.workflow.exploration_pool.list()
         calibrated, has_screen_history = calibrate_experiment_duration_estimate(
             pool_items,
-            "screen",
+            evaluation_mode,
+            explorer_expected_seconds=explorer_expected_seconds,
+            target_scopes=eff_scopes,
+            topology_key=topology_key,
         )
         if has_screen_history:
             return float(calibrated)
-        if self.contract.declared_screen_seconds is not None:
-            return float(self.contract.declared_screen_seconds)
-        return None
+        if explorer_expected_seconds is not None and int(explorer_expected_seconds) > 0:
+            return float(explorer_expected_seconds)
+        return self.contract.declared_seconds_for(evaluation_mode)
 
     def can_run_inline_fast_screen(
         self,
         exploration_id: str,
         *,
+        evaluation_mode: EvaluationMode = "screen",
         required_units: int = 1,
     ) -> bool:
-        """Return `True` when non-exclusive `t_screen <= 60s` fast-screen can execute in-process."""
+        """Return `True` when non-exclusive `t_rung <= 60s` ladder rung can execute in-process."""
         eid = exploration_id.strip()
         if (
             eid == BASELINE_ID
             or self._shared_rw_lock.has_writer_or_waiting
-            or not self.can_evaluate(eid, evaluation_mode="screen")
+            or self.contract is None
+            or self.contract.is_canonical_mode(evaluation_mode)
+            or not self.can_evaluate(eid, evaluation_mode=evaluation_mode)
         ):
             return False
-        if self.contract is None or self.contract.exclusive_service:
+        if self.contract.exclusive_service:
             return False
-        screen_sec = self.estimated_fast_screen_seconds()
+        exp_dur: int | None = None
+        item_scopes: tuple[str | None, ...] = ()
+        item_topo: str | None = None
+        with suppress(FileNotFoundError):
+            cand_item = self.workflow.exploration_pool.get(eid)
+            exp_dur = cand_item.expected_duration_seconds
+            item_scopes = tuple(tm.scope for tm in cand_item.target_metrics if tm.scope)
+            item_topo = cand_item.topology_key
+        screen_sec = self.estimated_fast_screen_seconds(
+            evaluation_mode,
+            explorer_expected_seconds=exp_dur,
+            target_scopes=item_scopes,
+            topology_key=item_topo,
+        )
         if screen_sec is None or screen_sec > MAX_INLINE_FAST_SCREEN_SECONDS:
             return False
         needed = max(1, min(int(required_units or 1), max(1, len(self.table.resource_units))))
@@ -408,20 +448,7 @@ class DeterministicEvalScheduler:
                 continue
 
             pop_active_lease_and_advance_standby(self.table, eid)
-            with suppress(FileNotFoundError):
-                item = self.workflow.exploration_pool.get(eid)
-                if item.status in ("experimenting", "queued_for_experiment"):
-                    if item.status == "experimenting":
-                        self.workflow.exploration_pool.update(
-                            eid,
-                            status="queued_for_experiment",
-                            estimated_seconds=None,
-                        )
-                    self.table.open_queue_wait(eid)
-                    if eid not in self.table.fifo_queue:
-                        self.table.fifo_queue.appendleft(eid)
-                else:
-                    self.table.queued_modes.pop(eid, None)
+            self._requeue_unsettled_item_to_front(eid, register_wave_entry=False)
         cleanup_orphan_eval_tmp_dirs(self.workflow.runtime_directory, preserved_live_ids)
         for qid in self.table.fifo_queue:
             self._ensure_wave_entry(qid)
@@ -490,7 +517,9 @@ class DeterministicEvalScheduler:
         owner_id: str | None = None,
     ) -> ReadonlyIntegrityManifest:
         """Validate remote cleanup rules, seal read-only paths under write lock, and arm 0-token waves."""
-        commands = [cmd for cmd in (contract.screen_command, contract.full_command) if cmd]
+        commands = [
+            cmd for cmd in contract.all_commands() if cmd and cmd != contract.precheck_command
+        ]
         remote_units = find_units_requiring_cleanup_command(
             self.table.resource_units.keys(),
             self.table.resource_units,
@@ -585,21 +614,7 @@ class DeterministicEvalScheduler:
             )
             if ok:
                 pop_active_lease_and_advance_standby(self.table, eid)
-                with suppress(FileNotFoundError):
-                    item = self.workflow.exploration_pool.get(eid)
-                    if item.status in ("experimenting", "queued_for_experiment"):
-                        if item.status == "experimenting":
-                            self.workflow.exploration_pool.update(
-                                eid,
-                                status="queued_for_experiment",
-                                estimated_seconds=None,
-                            )
-                        self.table.open_queue_wait(eid)
-                        if eid not in self.table.fifo_queue:
-                            self.table.fifo_queue.appendleft(eid)
-                            self._ensure_wave_entry(eid)
-                    else:
-                        self.table.queued_modes.pop(eid, None)
+                self._requeue_unsettled_item_to_front(eid)
                 self.workflow.save_checkpoint()
                 self.workflow.publish_agent_states()
                 self.table.notify_queue()
@@ -697,23 +712,10 @@ class DeterministicEvalScheduler:
             if need_precheck:
                 outcomes = await asyncio.gather(
                     *(
-                        run_candidate_wave_precheck(
-                            contract=contract,
-                            session_directory=self.workflow.session_directory,
-                            shared_directory=self.workflow.shared_directory,
-                            item_directory=self.workflow.exploration_pool.item_directory(
-                                eid, item.name
-                            ),
-                            workspace_path=(
-                                Path(item.code_workspace_path).resolve()
-                                if item.code_workspace_path
-                                and Path(item.code_workspace_path).is_dir()
-                                else None
-                            ),
-                            parent_workspace_path=self._resolve_primary_parent_workspace(item),
-                            exploration_id=eid,
+                        self._run_item_precheck(
+                            contract,
+                            item,
                             evaluation_mode=self.table.queued_modes.get(eid, "full"),
-                            experiment_spec=item.experiment_spec,
                             resident_topology=(topo_key or None) if uses_res_topo else None,
                         )
                         for eid, item, _, topo_key in need_precheck
@@ -847,11 +849,12 @@ class DeterministicEvalScheduler:
         exploration_id: str,
         *,
         explorer_name: str,
+        evaluation_mode: EvaluationMode = "screen",
         required_units: int = 1,
         rounds_used_after: int = 1,
         max_rounds_in_turn: int = 4,
     ) -> dict[str, object] | None:
-        """Execute a non-exclusive `t_screen <= 60s` read-only fast screen in-process for `Explorer`."""
+        """Execute a non-exclusive `t_rung <= 60s` read-only ladder screen in-process for `Explorer`."""
         eid = exploration_id.strip()
         try:
             pre_item = self.workflow.exploration_pool.get(eid)
@@ -861,6 +864,7 @@ class DeterministicEvalScheduler:
         contract = self.contract
         if contract is None or not self.can_run_inline_fast_screen(
             eid,
+            evaluation_mode=evaluation_mode,
             required_units=required_units,
         ):
             return None
@@ -868,16 +872,20 @@ class DeterministicEvalScheduler:
         inline_owner = f"{EXPLORERS_WORKGROUP_NAME}/{explorer_name}"
         needed = max(1, min(int(required_units or 1), max(1, len(self.table.resource_units))))
         async with self._wave_dispatch_lock:
-            if not self.can_run_inline_fast_screen(eid, required_units=needed):
+            if not self.can_run_inline_fast_screen(
+                eid,
+                evaluation_mode=evaluation_mode,
+                required_units=needed,
+            ):
                 return None
             chosen_units = list(self.table.free_units()[:needed])
-            self.table.queued_modes[eid] = "screen"
+            self.table.queued_modes[eid] = evaluation_mode
             try:
                 lease = self.table.claim_units(
                     eid,
                     owner=inline_owner,
                     resource_ids=chosen_units,
-                    note="0-token inline read-only fast-screen",
+                    note=f"0-token inline read-only ladder ({evaluation_mode})",
                     experimenter_model=None,
                     is_inline_fast_screen=True,
                 )
@@ -891,21 +899,10 @@ class DeterministicEvalScheduler:
             self.table.release_item_lease(eid, requeue=True)
             return None
         item_dir = self.workflow.exploration_pool.item_directory(eid, item.name)
-        ws_path = (
-            Path(item.code_workspace_path).resolve()
-            if item.code_workspace_path and Path(item.code_workspace_path).is_dir()
-            else None
-        )
-        precheck = await run_candidate_wave_precheck(
-            contract=contract,
-            session_directory=self.workflow.session_directory,
-            shared_directory=self.workflow.shared_directory,
-            item_directory=item_dir,
-            workspace_path=ws_path,
-            parent_workspace_path=self._resolve_primary_parent_workspace(item),
-            exploration_id=eid,
-            evaluation_mode="screen",
-            experiment_spec=item.experiment_spec,
+        precheck = await self._run_item_precheck(
+            contract,
+            item,
+            evaluation_mode=evaluation_mode,
             resident_topology=None,
         )
         if precheck.is_infra_fault:
@@ -925,7 +922,7 @@ class DeterministicEvalScheduler:
                 "exploration_id": eid,
                 "status": "exploring",
                 "inline_fast_screen": True,
-                "evaluation_mode": "screen",
+                "evaluation_mode": evaluation_mode,
                 "bounced": True,
                 "bounce_reason": precheck.bounce_reason or "Rejected by pre-check.",
                 "next_guidance": (
@@ -955,7 +952,7 @@ class DeterministicEvalScheduler:
                 lease=lease,
                 item=item,
                 item_dir=item_dir,
-                evaluation_mode="screen",
+                evaluation_mode=evaluation_mode,
                 planned_exec=planned_exec,
                 resident_topology=None,
                 topology_key=precheck.topology_key,
@@ -1024,7 +1021,7 @@ class DeterministicEvalScheduler:
                 "exploration_id": eid,
                 "status": "exploring",
                 "inline_fast_screen": True,
-                "evaluation_mode": "screen",
+                "evaluation_mode": evaluation_mode,
                 "bounced": True,
                 "bounce_reason": result.reason,
                 "artifacts_log": str(item_dir / DETERMINISTIC_EVAL_LOG_RELPATH),
@@ -1070,7 +1067,7 @@ class DeterministicEvalScheduler:
         comparison_lines = await asyncio.to_thread(self._format_settled_item_comparisons, eid)
         remaining_screens = max(0, max_rounds_in_turn - rounds_used_after)
         refine_clause = (
-            f"refine code and run another inline `evaluation_mode='screen'` ({remaining_screens} "
+            f"refine code and run another inline `evaluation_mode={evaluation_mode!r}` ({remaining_screens} "
             "inline round(s) remaining in this turn), "
             if remaining_screens > 0
             else "inline screen rounds for this turn are now complete, so "
@@ -1079,7 +1076,7 @@ class DeterministicEvalScheduler:
             "exploration_id": eid,
             "status": "exploring",
             "inline_fast_screen": True,
-            "evaluation_mode": "screen",
+            "evaluation_mode": evaluation_mode,
             "inline_rounds_used": rounds_used_after,
             "inline_rounds_remaining": remaining_screens,
             "early_stopped": result.early_stopped,
@@ -1195,30 +1192,17 @@ class DeterministicEvalScheduler:
 
         outcomes = await asyncio.gather(
             *(
-                run_candidate_wave_precheck(
-                    contract=contract,
-                    session_directory=self.workflow.session_directory,
-                    shared_directory=self.workflow.shared_directory,
-                    item_directory=self.workflow.exploration_pool.item_directory(eid, item.name),
-                    workspace_path=(
-                        Path(item.code_workspace_path).resolve()
-                        if item.code_workspace_path and Path(item.code_workspace_path).is_dir()
-                        else None
-                    ),
-                    parent_workspace_path=self._resolve_primary_parent_workspace(item),
-                    exploration_id=eid,
-                    evaluation_mode=lease_mode,
-                    experiment_spec=item.experiment_spec,
-                    resident_topology=anchor_topo or None,
-                )
-                for eid, item, _ in targets
-                for lease_mode in (
-                    (
+                self._run_item_precheck(
+                    contract,
+                    item,
+                    evaluation_mode=(
                         self.table.active_leases[eid].evaluation_mode
                         if eid in self.table.active_leases
                         else self.table.queued_modes.get(eid, "full")
                     ),
+                    resident_topology=anchor_topo or None,
                 )
+                for eid, item, _ in targets
             )
         )
         bounced = False
@@ -1420,7 +1404,7 @@ class DeterministicEvalScheduler:
                 prior_elapsed_s = float(active_lease.elapsed_seconds()) if reattaching_pid else 0.0
                 if (
                     eid == BASELINE_ID
-                    and eval_mode == "screen"
+                    and not is_canonical_evaluation_mode(eval_mode, contract)
                     and item.status != "experimenting"
                     and any(m.status == "valid" for m in item.measurements)
                 ):
@@ -1446,6 +1430,7 @@ class DeterministicEvalScheduler:
                     ) = await self._auto_calibrate_baseline_screen_on_leased_units(
                         contract=contract,
                         unit_group=unit_group,
+                        calibration_mode=eval_mode,
                         reattach_pid=cal_reattach_pid,
                         prior_elapsed_seconds=prior_elapsed_s,
                     )
@@ -1533,26 +1518,28 @@ class DeterministicEvalScheduler:
                 if result.kind == "settled":
                     self._consecutive_unknown_crashes = 0
                     cal_rows: list[ExperimentMetricResult] = []
-                    cal_cmd = ""
-                    if (
-                        eid == BASELINE_ID
-                        and eval_mode == "full"
-                        and contract.screen_command
-                        and (
-                            contract.screen_command != contract.full_command
-                            or contract.declared_screen_seconds is not None
-                            or "FRSI_EVALUATION_MODE" in contract.screen_command
-                            or "{evaluation_mode}" in contract.screen_command
+                    cal_cmds: list[str] = []
+                    cal_rungs = (
+                        contract.calibration_rungs_for_baseline()
+                        if (
+                            eid == BASELINE_ID and is_canonical_evaluation_mode(eval_mode, contract)
                         )
-                    ):
+                        else ()
+                    )
+                    if cal_rungs:
                         try:
-                            (
-                                cal_rows,
-                                cal_cmd,
-                            ) = await self._auto_calibrate_baseline_screen_on_leased_units(
-                                contract=contract,
-                                unit_group=unit_group,
-                            )
+                            for cal_rung in cal_rungs:
+                                (
+                                    rung_rows,
+                                    rung_cmd,
+                                ) = await self._auto_calibrate_baseline_screen_on_leased_units(
+                                    contract=contract,
+                                    unit_group=unit_group,
+                                    calibration_mode=cal_rung.rung_id,
+                                )
+                                cal_rows.extend(rung_rows)
+                                if rung_cmd and rung_cmd not in cal_cmds:
+                                    cal_cmds.append(rung_cmd)
                         except asyncio.CancelledError:
                             cur_l = self.table.active_leases.get(eid)
                             keep_lease = bool(
@@ -1590,7 +1577,7 @@ class DeterministicEvalScheduler:
                         eid,
                         started_monotonic=started_mono,
                         baseline_reference_rows=cal_rows,
-                        baseline_reference_cmd=cal_cmd,
+                        baseline_reference_cmd="; ".join(cal_cmds),
                     )
                     if self.fault_reason is not None or (
                         cur_lease_after_run is not None and cur_lease_after_run.interrupted
@@ -1872,18 +1859,8 @@ class DeterministicEvalScheduler:
             self.workflow.explorers.wake_all()
         except (ValueError, OSError, RuntimeError) as err:
             self.table.restore_unreported_standby_wait(eid)
-            with suppress(FileNotFoundError):
-                item = self.workflow.exploration_pool.get(eid)
-                if item.status == "experimenting" and eid not in self.table.active_leases:
-                    self.workflow.exploration_pool.update(
-                        eid,
-                        status="queued_for_experiment",
-                        estimated_seconds=None,
-                    )
-                    self.table.open_queue_wait(eid)
-                    if eid not in self.table.fifo_queue:
-                        self.table.fifo_queue.appendleft(eid)
-                        self._ensure_wave_entry(eid)
+            if eid not in self.table.active_leases:
+                self._requeue_unsettled_item_to_front(eid, only_if_experimenting=True)
             self.workflow.publish_agent_states()
             self._trip_eval_fault(f"Deterministic report validation failed on `#{eid}`: {err}")
 
@@ -2010,10 +1987,11 @@ class DeterministicEvalScheduler:
         *,
         contract: DeterministicEvalContract,
         unit_group: tuple[str, ...],
+        calibration_mode: EvaluationMode = "screen",
         reattach_pid: int | None = None,
         prior_elapsed_seconds: float = 0.0,
     ) -> tuple[list[ExperimentMetricResult], str]:
-        """Run `#0` fast-screen calibration on leased units; returns rows for `record_baseline_reference_measurements`."""
+        """Run `#0` non-canonical ladder calibration on leased units when distinct from canonical `#0`."""
         try:
             base_item = self.workflow.exploration_pool.get(BASELINE_ID)
         except FileNotFoundError:
@@ -2024,103 +2002,46 @@ class DeterministicEvalScheduler:
         if not base_rep_file.is_file() and not has_settled_base:
             return [], ""
         base_lease = self.table.active_leases.get(BASELINE_ID)
+        eff_lease = base_lease or ActiveExperimentLease(
+            item_id=BASELINE_ID,
+            owner=AUTO_EVAL_AGENT_NAME,
+            units=unit_group,
+            unit_descriptions={},
+            evaluation_mode=calibration_mode,
+        )
         group_label = ",".join(unit_group)
         resident_topo = self.resident_topology_by_group.get(group_label)
         topo_key = resident_topo or "default"
         calib_dir = (self.workflow.runtime_directory / "eval_tmp" / "baseline_screen_cal").resolve()
-        ws_path = (
-            Path(base_item.code_workspace_path).resolve()
-            if base_item.code_workspace_path and Path(base_item.code_workspace_path).is_dir()
-            else None
-        )
         planned_cal_exec: ExecutionMode = (
             "warm_reuse" if (contract.supports_warm_reuse and bool(resident_topo)) else "cold_start"
         )
-        if base_lease is not None and contract.cleanup_command:
-            base_lease.cleanup_command = render_contract_cleanup_command(
-                contract.cleanup_command,
-                session_directory=self.workflow.session_directory,
-                shared_directory=self.workflow.shared_directory,
-                item_directory=calib_dir,
-                workspace_path=ws_path,
-                exploration_id=BASELINE_ID,
-                evaluation_mode="screen",
-                leased_units=unit_group,
-                resident_topology=resident_topo,
-                expected_execution_mode=planned_cal_exec,
-                topology_key=topo_key,
-                milestone_file=contract.milestone_file,
-            )
-
-        def _bind_cal_pid(pid: int) -> None:
-            if base_lease is not None:
-                base_lease.pid = pid
-            self.workflow.publish_agent_states()
-
-        async def _run_cal_cleanup(
-            rendered_cleanup_cmd: str,
-            cleanup_reason: str,
-        ) -> tuple[bool, str]:
-            ok, summary, _ = await run_lease_cleanup_command(
-                self.workflow.session_directory,
-                self.workflow.runtime_directory,
-                BASELINE_ID,
-                rendered_cleanup_cmd,
-                reason=f"baseline_screen_calibration:{cleanup_reason}",
-            )
-            return ok, summary
-
-        def _on_cal_cleanup_result(ok: bool, detail: str, rendered_cmd: str) -> None:
-            if base_lease is not None and rendered_cmd:
-                base_lease.cleanup_command = rendered_cmd
-            if not ok:
-                self._quarantine_dirty_lease(
-                    BASELINE_ID,
-                    reason="baseline_screen_calibration",
-                    cleanup_detail=detail,
-                    rendered_cleanup=rendered_cmd,
-                )
-                self._trip_eval_fault(
-                    f"Baseline `#0` fast-screen calibration cleanup failed: {detail}"
-                )
-
+        cal_rung = contract.resolve_rung(calibration_mode)
+        eff_rung_id = cal_rung.rung_id if cal_rung is not None else calibration_mode
+        eff_scope = contract.scope_for(calibration_mode)
         if reattach_pid is None:
             await asyncio.to_thread(shutil.rmtree, calib_dir, True)
         await asyncio.to_thread(calib_dir.mkdir, 0o700, True, True)
-        cal_started_clock = self.workflow.sample_active_work_clock()
-        self.workflow.begin_member_active_work(
-            (BASELINE_ID,),
-            started_at_elapsed=cal_started_clock,
-        )
         preserved_on_cancel = False
         try:
-            await self._shared_rw_lock.acquire_read()
-            try:
-                screen_res = await execute_deterministic_evaluation(
-                    contract=contract,
-                    manifest=self.readonly_manifest,
-                    session_directory=self.workflow.session_directory,
-                    shared_directory=self.workflow.shared_directory,
-                    runtime_directory=self.workflow.runtime_directory,
-                    item_directory=calib_dir,
-                    workspace_path=ws_path,
-                    exploration_id=BASELINE_ID,
-                    evaluation_mode="screen",
-                    leased_units=unit_group,
-                    planned_execution_mode=planned_cal_exec,
-                    resident_topology=resident_topo,
-                    topology_key=topo_key,
-                    inline=False,
-                    reattach_pid=reattach_pid,
-                    prior_elapsed_seconds=prior_elapsed_seconds,
-                    on_pid_started=_bind_cal_pid,
-                    should_abort=lambda: self._should_abort_run(BASELINE_ID, inline=False),
-                    preserve_process_on_cancel=self._should_preserve_process_on_cancel,
-                    run_cleanup_fn=_run_cal_cleanup,
-                    on_cleanup_result=_on_cal_cleanup_result,
-                )
-            finally:
-                self._shared_rw_lock.release_read()
+            cal_item = base_item.model_copy(update={"target_metrics": []})
+            screen_res, _, _ = await self._execute_leased_deterministic_run(
+                contract=contract,
+                lease=eff_lease,
+                item=cal_item,
+                item_dir=calib_dir,
+                evaluation_mode=calibration_mode,
+                planned_exec=planned_cal_exec,
+                resident_topology=resident_topo,
+                topology_key=topo_key,
+                inline=False,
+                activity_workgroup=EXPERIMENTERS_WORKGROUP_NAME,
+                activity_agent=AUTO_EVAL_AGENT_NAME,
+                activity_role="Experimenter",
+                activity_step="auto_eval_screen_calibration",
+                reattach_pid=reattach_pid,
+                prior_elapsed_seconds=prior_elapsed_seconds,
+            )
 
             if screen_res.cleanup_ran or not screen_res.settled_topology_key:
                 self.resident_topology_by_group.pop(group_label, None)
@@ -2152,45 +2073,68 @@ class DeterministicEvalScheduler:
             screen_sub = ExperimentReportSubmission.model_validate_json(
                 await asyncio.to_thread(rep_file.read_text, "utf-8")
             )
-            full_rows: Sequence[ExperimentMetricResult]
-            if base_rep_file.is_file():
-                full_sub = ExperimentReportSubmission.model_validate_json(
+            full_rows: Sequence[ExperimentMetricResult] = (
+                ExperimentReportSubmission.model_validate_json(
                     await asyncio.to_thread(base_rep_file.read_text, "utf-8")
-                )
-                full_rows = full_sub.measurements
-            else:
-                full_rows = base_item.measurements
+                ).measurements
+                if base_rep_file.is_file()
+                else base_item.measurements
+            )
             valid_conditions = {m.condition for m in full_rows if m.status == "valid"}
             covered_pairs = {
                 (m.condition, m.metric)
                 for m in full_rows
                 if m.status in ("valid", "reference") and m.value is not None
             }
-            cal_dst = base_dir / _ARTIFACTS_DIR_NAME / "baseline_screen_calibration"
+            canonical_metric_values = {
+                (m.metric.strip().lower(), m.unit.strip().lower(), f"{float(m.value):.6g}")
+                for m in full_rows
+                if m.status == "valid" and m.value is not None
+            }
+            safe_rung_dir = "".join(
+                ch if ch.isalnum() or ch in "-_." else "_" for ch in eff_rung_id
+            )
+            rel_cal_dir = (
+                "baseline_screen_calibration"
+                if safe_rung_dir in ("", "screen")
+                else f"baseline_calibration_{safe_rung_dir}"
+            )
+            cal_dst = base_dir / _ARTIFACTS_DIR_NAME / rel_cal_dir
             if (cal_src := calib_dir / _ARTIFACTS_DIR_NAME).is_dir():
                 await asyncio.to_thread(shutil.rmtree, cal_dst, True)
                 await asyncio.to_thread(shutil.copytree, cal_src, cal_dst)
             extra_rows: list[ExperimentMetricResult] = []
             for row in screen_sub.measurements:
-                if row.value is None or row.status == "failed":
-                    continue
                 if (
-                    row.condition,
-                    row.metric,
-                ) in covered_pairs or row.condition in valid_conditions:
+                    row.value is None
+                    or row.status == "failed"
+                    or (row.condition, row.metric) in covered_pairs
+                    or row.condition in valid_conditions
+                ):
+                    continue
+                row_scope = (row.scope or eff_scope or "global").strip().lower()
+                if (
+                    row_scope == "global"
+                    and (
+                        row.metric.strip().lower(),
+                        row.unit.strip().lower(),
+                        f"{float(row.value):.6g}",
+                    )
+                    in canonical_metric_values
+                ):
                     continue
                 ev = row.evidence.strip()
                 if ev.startswith("artifacts/"):
-                    ev = f"artifacts/baseline_screen_calibration/{ev.removeprefix('artifacts/')}"
+                    ev = f"artifacts/{rel_cal_dir}/{ev.removeprefix('artifacts/')}"
                 elif ev and not Path(ev).is_absolute() and (cal_dst / ev).exists():
-                    ev = f"artifacts/baseline_screen_calibration/{ev}"
+                    ev = f"artifacts/{rel_cal_dir}/{ev}"
                 extra_rows.append(
                     row.model_copy(
                         update={
                             "status": "reference",
-                            "evidence": (
-                                ev or "artifacts/baseline_screen_calibration/deterministic_eval.log"
-                            ),
+                            "rung_id": row.rung_id or eff_rung_id,
+                            "scope": row.scope or (eff_scope if eff_scope != "global" else None),
+                            "evidence": (ev or f"artifacts/{rel_cal_dir}/deterministic_eval.log"),
                         }
                     )
                 )
@@ -2202,35 +2146,70 @@ class DeterministicEvalScheduler:
                 and is_pid_alive(base_lease.pid)
             )
             if preserved_on_cancel and base_lease is not None:
-                base_lease.evaluation_mode = "screen"
-                base_lease.note = "0-token #0 fast-screen calibration"
+                base_lease.evaluation_mode = calibration_mode
+                base_lease.note = f"0-token #0 ladder calibration ({eff_rung_id})"
             raise
         except (OSError, ValueError, RuntimeError) as cal_err:
             logger.debug("Skipped optional #0 fast-screen auto-calibration: {}", cal_err)
             return [], ""
         finally:
-            if (
-                base_lease is not None
-                and not preserved_on_cancel
-                and not is_pid_alive(base_lease.pid)
-            ):
-                base_lease.pid = None
-            cal_ended_clock = self.workflow.sample_active_work_clock()
-            self.workflow.end_member_active_work_span(
-                BASELINE_ID,
-                ended_at_elapsed=cal_ended_clock,
-            )
-            self._record_eval_activity_span(
-                workgroup=EXPERIMENTERS_WORKGROUP_NAME,
-                agent=AUTO_EVAL_AGENT_NAME,
-                role="Experimenter",
-                step="auto_eval_screen_calibration",
-                exploration_id=BASELINE_ID,
-                started_clock=cal_started_clock,
-                ended_clock=cal_ended_clock,
-            )
             if not preserved_on_cancel:
                 await asyncio.to_thread(shutil.rmtree, calib_dir, True)
+
+    def _requeue_unsettled_item_to_front(
+        self,
+        exploration_id: str,
+        *,
+        register_wave_entry: bool = True,
+        only_if_experimenting: bool = False,
+    ) -> None:
+        with suppress(FileNotFoundError):
+            item = self.workflow.exploration_pool.get(exploration_id)
+            eligible = (
+                item.status == "experimenting"
+                if only_if_experimenting
+                else item.status in ("experimenting", "queued_for_experiment")
+            )
+            if eligible:
+                if item.status == "experimenting":
+                    self.workflow.exploration_pool.update(
+                        exploration_id,
+                        status="queued_for_experiment",
+                        estimated_seconds=None,
+                    )
+                self.table.open_queue_wait(exploration_id)
+                if exploration_id not in self.table.fifo_queue:
+                    self.table.fifo_queue.appendleft(exploration_id)
+                    if register_wave_entry:
+                        self._ensure_wave_entry(exploration_id)
+            elif not only_if_experimenting:
+                self.table.queued_modes.pop(exploration_id, None)
+
+    async def _run_item_precheck(
+        self,
+        contract: DeterministicEvalContract,
+        item: ExplorationItem,
+        *,
+        evaluation_mode: EvaluationMode,
+        resident_topology: str | None,
+    ) -> CandidatePrecheckOutcome:
+        eid = item.exploration_id or ""
+        return await run_candidate_wave_precheck(
+            contract=contract,
+            session_directory=self.workflow.session_directory,
+            shared_directory=self.workflow.shared_directory,
+            item_directory=self.workflow.exploration_pool.item_directory(eid, item.name),
+            workspace_path=(
+                Path(item.code_workspace_path).resolve()
+                if item.code_workspace_path and Path(item.code_workspace_path).is_dir()
+                else None
+            ),
+            parent_workspace_path=self._resolve_primary_parent_workspace(item),
+            exploration_id=eid,
+            evaluation_mode=evaluation_mode,
+            experiment_spec=item.experiment_spec,
+            resident_topology=resident_topology,
+        )
 
     def _resolve_primary_parent_workspace(self, item: ExplorationItem) -> Path | None:
         parent_id = item.provisioned_from_parent_id or (
@@ -2243,6 +2222,25 @@ class DeterministicEvalScheduler:
             if parent_item.code_workspace_path and Path(parent_item.code_workspace_path).is_dir():
                 return Path(parent_item.code_workspace_path).resolve()
         return None
+
+    def _resolve_ancestor_evidence_path(
+        self,
+        anc_id: str,
+        anc_item: ExplorationItem,
+        raw_evidence: str,
+    ) -> str:
+        ref_dir = self.workflow.exploration_pool.item_directory(anc_id, anc_item.name)
+        raw_ev = raw_evidence.strip()
+        ev_base, _, ev_tail = raw_ev.partition("#")
+        ev_frag = f"#{ev_tail}" if "#" in raw_ev else ""
+        if ev_base.strip() and not Path(ev_base.strip()).is_absolute():
+            cand_ev = (ref_dir / ev_base.strip()).resolve()
+            if cand_ev.exists():
+                return f"{cand_ev}{ev_frag}"
+            if (ref_dir / EXPERIMENT_REPORT_FILENAME).is_file():
+                return str((ref_dir / EXPERIMENT_REPORT_FILENAME).resolve())
+            return f"exploration #{anc_id} recorded measurement"
+        return raw_ev or f"exploration #{anc_id}"
 
     def _build_ancestor_baselines_map(
         self,
@@ -2257,134 +2255,77 @@ class DeterministicEvalScheduler:
         if not cand_ancestors:
             return {}
 
-        node_metrics_by_id: dict[
-            str, dict[tuple[str, str, str], tuple[ExperimentMetricResult, ParentMetricValue]]
-        ] = {}
-        node_failed_keys_by_id: dict[str, set[tuple[str, str, str]]] = {}
-        ordered_keys: list[tuple[str, str, str]] = []
-        seen_keys: set[tuple[str, str, str]] = set()
-
+        ordered_keys: list[ComparisonKey] = []
+        seen_triples: set[tuple[str, str, str]] = set()
         for anc_id in cand_ancestors:
-            ref_item = items_by_id.get(anc_id)
-            if ref_item is None:
+            if (ref_item := items_by_id.get(anc_id)) is None:
                 continue
-            ref_dir = self.workflow.exploration_pool.item_directory(anc_id, ref_item.name)
-            failed_current = {
-                (m.condition, m.metric, m.unit)
-                for m in ref_item.measurements
-                if m.status == "failed"
-            }
-            node_failed_keys_by_id[anc_id] = failed_current
-            per_node: dict[
-                tuple[str, str, str], tuple[ExperimentMetricResult, ParentMetricValue]
-            ] = {}
-
-            def _prioritized_rows(
-                rows: Sequence[ExperimentMetricResult],
-            ) -> list[ExperimentMetricResult]:
-                valid_rows = [r for r in rows if r.status == "valid" and r.value is not None]
-                ref_rows = [r for r in rows if r.status == "reference" and r.value is not None]
-                return [*valid_rows, *ref_rows]
-
-            candidate_rows = [
-                *_prioritized_rows(ref_item.measurements),
-                *(
-                    row
-                    for st in reversed(ref_item.prior_stage_evaluations)
-                    for row in _prioritized_rows(st.measurements)
-                ),
-            ]
-            for row in candidate_rows:
-                if row.value is None:
-                    continue
-                key = (row.condition, row.metric, row.unit)
-                if key in per_node or key in failed_current:
-                    continue
-                raw_ev = row.evidence.strip()
-                ev_base, _, ev_tail = raw_ev.partition("#")
-                ev_frag = f"#{ev_tail}" if "#" in raw_ev else ""
-                resolved_ev = raw_ev
-                if ev_base.strip() and not Path(ev_base.strip()).is_absolute():
-                    cand_ev = (ref_dir / ev_base.strip()).resolve()
-                    if cand_ev.exists():
-                        resolved_ev = f"{cand_ev}{ev_frag}"
-                    elif (ref_dir / EXPERIMENT_REPORT_FILENAME).is_file():
-                        resolved_ev = str((ref_dir / EXPERIMENT_REPORT_FILENAME).resolve())
-                    else:
-                        resolved_ev = f"exploration #{anc_id} recorded measurement"
-                per_node[key] = (
-                    row,
-                    ParentMetricValue(
-                        exploration_id=anc_id,
-                        value=float(row.value),
-                        evidence=resolved_ev or f"exploration #{anc_id}",
-                    ),
-                )
-                if key not in seen_keys:
-                    seen_keys.add(key)
-                    ordered_keys.append(key)
-            node_metrics_by_id[anc_id] = per_node
-
-        def _rank_hit(hit: tuple[ExperimentMetricResult, ParentMetricValue]) -> tuple[int, float]:
-            m_row, pmv = hit
-            return (
-                1 if m_row.status == "valid" else 0,
-                pmv.value if m_row.direction == "higher" else -pmv.value,
+            rows = (
+                *ref_item.measurements,
+                *(r for st in reversed(ref_item.prior_stage_evaluations) for r in st.measurements),
             )
+            for row in rows:
+                if row.value is not None and row.status in ("valid", "reference"):
+                    triple = (row.condition, row.metric, row.unit)
+                    if triple not in seen_triples:
+                        seen_triples.add(triple)
+                        ordered_keys.append(comparison_key(row))
 
         mapping: dict[tuple[str, str, str], tuple[ParentMetricValue, ...]] = {}
-        for key in ordered_keys:
-            resolved_for_key: list[ParentMetricValue] = []
+        base_item = items_by_id.get(BASELINE_ID) if BASELINE_ID in cand_ancestors else None
+        for ckey in ordered_keys:
+            resolved_rows: list[ParentMetricValue] = []
             used_ids: set[str] = set()
-            if BASELINE_ID in cand_ancestors and (
-                base_hit := node_metrics_by_id.get(BASELINE_ID, {}).get(key)
+            if (
+                base_item is not None
+                and (
+                    base_hit := _select_item_key_measurement(
+                        base_item,
+                        ckey,
+                        allow_reference=True,
+                    )
+                )
+                is not None
             ):
-                resolved_for_key.append(base_hit[1])
+                resolved_rows.append(
+                    ParentMetricValue(
+                        exploration_id=BASELINE_ID,
+                        value=base_hit[0],
+                        evidence=self._resolve_ancestor_evidence_path(
+                            BASELINE_ID,
+                            base_item,
+                            base_hit[2],
+                        ),
+                    )
+                )
                 used_ids.add(BASELINE_ID)
 
-            for direct_pid in dict.fromkeys(cand.parent_exploration_ids):
-                if not direct_pid or direct_pid == BASELINE_ID:
+            summary = resolve_parent_metric_anchors(
+                cand,
+                ckey,
+                items_by_id,
+                allow_reference=True,
+            )
+            for anchor in summary.anchors:
+                if anchor.resolved_id in used_ids:
                     continue
-                direct_item = items_by_id.get(direct_pid)
-                if direct_item is None:
+                anc_item = items_by_id.get(anchor.resolved_id)
+                if anc_item is None:
                     continue
-                chosen_hit = node_metrics_by_id.get(direct_pid, {}).get(key)
-                if chosen_hit is None and key not in node_failed_keys_by_id.get(direct_pid, set()):
-                    frontier_ids = [
-                        pid
-                        for pid in dict.fromkeys(direct_item.parent_exploration_ids)
-                        if pid and pid != BASELINE_ID
-                    ]
-                    visited: set[str] = {direct_pid}
-                    while frontier_ids and chosen_hit is None:
-                        next_frontier: list[str] = []
-                        hop_hits: list[tuple[ExperimentMetricResult, ParentMetricValue]] = []
-                        for anc_id in frontier_ids:
-                            if anc_id in visited or anc_id == BASELINE_ID:
-                                continue
-                            visited.add(anc_id)
-                            anc_item = items_by_id.get(anc_id)
-                            if anc_item is None:
-                                continue
-                            if hit := node_metrics_by_id.get(anc_id, {}).get(key):
-                                hop_hits.append(hit)
-                            elif key not in node_failed_keys_by_id.get(anc_id, set()):
-                                next_frontier.extend(
-                                    p
-                                    for p in dict.fromkeys(anc_item.parent_exploration_ids)
-                                    if p and p != BASELINE_ID and p not in visited
-                                )
-                        if hop_hits:
-                            chosen_hit = max(hop_hits, key=_rank_hit)
-                        else:
-                            frontier_ids = next_frontier
-
-                if chosen_hit is not None and chosen_hit[1].exploration_id not in used_ids:
-                    used_ids.add(chosen_hit[1].exploration_id)
-                    resolved_for_key.append(chosen_hit[1])
-
-            if resolved_for_key:
-                mapping[key] = tuple(resolved_for_key)
+                used_ids.add(anchor.resolved_id)
+                resolved_rows.append(
+                    ParentMetricValue(
+                        exploration_id=anchor.resolved_id,
+                        value=anchor.value,
+                        evidence=self._resolve_ancestor_evidence_path(
+                            anchor.resolved_id,
+                            anc_item,
+                            anchor.evidence,
+                        ),
+                    )
+                )
+            if resolved_rows:
+                mapping[(ckey[0], ckey[1], ckey[2])] = tuple(resolved_rows)
         return mapping
 
     @staticmethod
@@ -2427,10 +2368,6 @@ class DeterministicEvalScheduler:
         )
 
     def _format_settled_item_comparisons(self, exploration_id: str) -> list[str]:
-        from forersi.workflow_runtimes.metric_comparisons import (
-            format_recorded_measurement_comparisons,
-        )
-
         pool_items = self.workflow.exploration_pool.list()
         items_by_id = {it.exploration_id: it for it in pool_items if it.exploration_id}
         item = items_by_id.get(exploration_id)
@@ -2461,7 +2398,7 @@ class DeterministicEvalScheduler:
             item = self.workflow.exploration_pool.get(eid)
         if (
             eid == BASELINE_ID
-            and lease.evaluation_mode == "screen"
+            and not is_canonical_evaluation_mode(lease.evaluation_mode, self.contract)
             and item is not None
             and item.status != "experimenting"
         ):

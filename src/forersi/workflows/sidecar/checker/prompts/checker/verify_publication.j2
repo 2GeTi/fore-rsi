@@ -25,7 +25,10 @@ Shared reference-frame files on disk (open before author prose):
 {% endif %}{% if cand.parent_coordinates %}- Parent & baseline coordinates: {{ cand.parent_coordinates | join("; ") }}
 {% endif %}{% if cand.changed_files_summary %}- Changed files ({{ cand.changed_files_summary }}):
 {% if cand.changed_file_coordinates %}{% for row in cand.changed_file_coordinates %}  - {{ row }}
-{% endfor %}{% endif %}{% endif %}- Raw `artifacts/`: `{{ cand.artifacts_dir }}` ({{ cand.artifacts_inventory }})
+{% endfor %}{% endif %}{% endif %}{% if cand.baseline_changed_files_summary %}- Cumulative `#0 -> #{{ cand.exploration_id }}` diff ({{ cand.baseline_changed_files_summary }}):
+{% if cand.baseline_changed_file_coordinates %}{% for row in cand.baseline_changed_file_coordinates %}  - {{ row }}
+{% endfor %}{% endif %}{% endif %}{% if cand.execution_mode %}- Execution launch mode: `{{ cand.execution_mode }}`{% if cand.warm_hygiene_summary %} (warm-state receipt: {{ cand.warm_hygiene_summary }}){% elif cand.warm_hygiene_required %} (warm-state receipt required in `experiment_report.json`; pass `warm_state_hygiene_verified=true` only after verifying clean flush and workload conservation){% endif %}
+{% endif %}- Raw `artifacts/`: `{{ cand.artifacts_dir }}` ({{ cand.artifacts_inventory_text | default(cand.artifacts_inventory | join(", ") if cand.artifacts_inventory else "empty") }})
 - Experiment report JSON: `{{ cand.experiment_report_json_path }}`
 {% endfor %}
 
@@ -35,6 +38,6 @@ Shared reference-frame files on disk (open before author prose):
 
 ### Verdict Contract
 1. Inspect `{{ operator_intent_path }}`, shared reference-frame files, complete modified/caller modules, and raw `artifacts/` (running cheap `<3-10s` probes or required holdout checks) before opening author claims.
-2. Verify `#0` workload parity, Screen-1 `pre-run expectation vs actual reconciliation`, strongest-parent net contribution (`adopted_conditions` vs `adopted_conditions=[]`), and full requirement closure when `is_finish=true`, choosing `rejection_kind='premise_or_bloat'` vs `'prose_only'` per your `Checker` charter.
+2. Verify `#0` workload parity, warm-reuse / hot-reload mutable cache or KV state-flush hygiene and workload output conservation (`warm_state_hygiene` receipt + raw `artifacts/`, setting `warm_state_hygiene_verified=true` when approving `warm_reuse` or `hot_reload` candidates), Screen-1 `pre-run expectation vs actual reconciliation`, strongest-parent net contribution (global `adopted_conditions` require aligned canonical `status='valid'` measurements; scoped ladder wins promote strictly with `adopted_conditions=[]` as orthogonal stepping stones), and full requirement closure when `is_finish=true`, choosing `rejection_kind='premise_or_bloat'` vs `'prose_only'` per your `Checker` charter.
 3. Explain your independent causal reconstruction plainly in visible prose, then invoke `{{ tool }}` in this same turn with concise `independent_reconstruction` and `reason` summaries.
 {% block extra_publication_verification_guidance %}{% endblock %}

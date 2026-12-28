@@ -16,27 +16,44 @@ import asyncio
 import json
 import re
 import sqlite3
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from contextlib import suppress
 from dataclasses import dataclass
+from datetime import UTC, datetime
+from itertools import count
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
-from forersi.config import WorkflowConfig
+from forersi.agent_runtimes import canonical_harness_name, get_agent_runtime_class
+from forersi.agent_runtimes.account_profiles import classify_profile_quota_or_auth_fault
+from forersi.agent_runtimes.authentication import default_harness_effort
+from forersi.agent_runtimes.ephemeral import (
+    DEFAULT_EPHEMERAL_TIMEOUT_SECONDS,
+    EphemeralSubagentResult,
+)
+from forersi.agent_runtimes.tools.tool_output_folding import fold_oversized_text
+from forersi.agent_runtimes.usage.pricing import estimate_call_cost, load_pricing_overrides
+from forersi.agent_runtimes.usage.summary import TokenUsage
+from forersi.config import ReasoningEffort, WorkflowConfig
 from forersi.utils.paths import remove_directory_tree, write_private_text
-from forersi.workflow_runtimes.run_state import WorkflowState
+from forersi.workflow_runtimes.types import RequiredText, WorkflowState
 
 if TYPE_CHECKING:
-    from forersi.agent_runtimes.usage import SessionUsageSummary
+    from forersi.agent_runtimes.usage.summary import SessionUsageSummary
+    from forersi.workflow_runtimes.base_agent import BaseAgent
     from forersi.workflow_runtimes.base_workflow import BaseWorkflow
     from forersi.workflow_runtimes.exploration_pool import ExplorationItem
 
 __all__ = [
+    "EphemeralSubagentResult",
     "SubworkflowBinding",
     "SubworkflowResult",
+    "await_attached_sidecar_ready",
     "build_subworkflow_result",
+    "delegate_subagent",
     "discover_session_subworkflows",
     "materialize_subworkflow_task",
+    "publish_attached_sidecar_submission",
     "read_persisted_session_references",
     "reclaim_disabled_subworkflow_if_empty",
     "remove_subworkflow_binding",
@@ -44,7 +61,9 @@ __all__ = [
     "resolve_resumable_subworkflow_name",
     "resolve_root_owning_session_dir",
     "resolve_session_sibling_root",
+    "resolve_sidecar_target_session_dir",
     "resolve_subworkflow_target",
+    "stop_and_reclaim_attached_sidecar",
     "subworkflow_has_recorded_history",
     "subworkflows_directory",
     "subworkflows_record_path",
@@ -274,11 +293,11 @@ def remove_subworkflow_binding(session_directory: Path, name: str) -> None:
 
 def subworkflow_has_recorded_history(subworkflow_directory: Path) -> bool:
     """Return `True` when `subworkflow_directory` owns saved transcripts, spend, or published outputs."""
-    from forersi.agent_runtimes.saved_transcript import discover_saved_members
-    from forersi.agent_runtimes.usage import read_saved_session_usage
+    from forersi.agent_runtimes.usage.saved_transcript import discover_saved_members
+    from forersi.agent_runtimes.usage.summary import read_saved_session_usage
     from forersi.workflow_runtimes.exploration_pool import ExplorationPool
-    from forersi.workflow_runtimes.knowledge_store import KnowledgeStore
-    from forersi.workflow_runtimes.watchdog_reports import WatchdogReports
+    from forersi.workflow_runtimes.knowledge.store import KnowledgeStore
+    from forersi.workflow_runtimes.monitoring.watchdog_reports import WatchdogReports
 
     resolved = subworkflow_directory.resolve()
     if not resolved.is_dir():
@@ -348,10 +367,10 @@ async def reclaim_disabled_subworkflow_if_empty(
     Preserves `subworkflows/<subworkflow_name>/` as a stopped historical subworkflow whenever any
     conversation transcript, token usage, Watchdog/Checker report, or knowledge batch exists.
     """
-    from forersi.workflow_runtimes.session_location import (
+    from forersi.sessions.location import (
         cleanup_session_agent_working_directories,
     )
-    from forersi.workflow_runtimes.sidebar_panes import evict_inner_subworkflow_panes
+    from forersi.workflow_runtimes.monitoring.sidebar_panes import evict_inner_subworkflow_panes
 
     clean_name = subworkflow_name.strip()
     if not clean_name:
@@ -375,6 +394,66 @@ async def reclaim_disabled_subworkflow_if_empty(
 
     await asyncio.to_thread(_purge_on_disk)
     return True
+
+
+async def stop_and_reclaim_attached_sidecar(
+    *,
+    parent: Any,
+    subworkflow: Any,
+    runner_task: asyncio.Task[Any] | None,
+    subworkflow_name: str,
+    reason: str,
+) -> None:
+    """Stop an attached sidecar subworkflow and reclaim its directory if zero history exists."""
+    if subworkflow is not None:
+        subworkflow.attached_close_event.set()
+        subworkflow.request_operator_stop(reason)
+    if runner_task is not None and not runner_task.done():
+        with suppress(TimeoutError, asyncio.CancelledError, OSError, RuntimeError):
+            await asyncio.wait_for(runner_task, timeout=10.0)
+        if not runner_task.done():
+            runner_task.cancel()
+            await asyncio.gather(runner_task, return_exceptions=True)
+    await reclaim_disabled_subworkflow_if_empty(
+        parent.session_directory,
+        subworkflow_name,
+        terminal_session_name=(
+            parent.terminal_session_name if parent.active_workspace_id else None
+        ),
+    )
+
+
+async def await_attached_sidecar_ready(
+    *,
+    parent: Any,
+    runner_task: asyncio.Task[Any],
+    get_subworkflow: Callable[[], Any],
+    is_closing: Callable[[], bool],
+    sidecar_name: str,
+    raise_on_stop: bool,
+) -> Any:
+    """Wait up to 30s for an attached sidecar's `attached_ready` event or cancel cleanly on stop."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + 30.0
+    while True:
+        sub_wf = get_subworkflow()
+        if sub_wf is not None and sub_wf.attached_ready.is_set():
+            return sub_wf
+        if is_closing() or parent.shutting_down or parent.stop_requested.is_set():
+            if not runner_task.done():
+                runner_task.cancel()
+                await asyncio.gather(runner_task, return_exceptions=True)
+            if raise_on_stop:
+                raise asyncio.CancelledError(f"`{sidecar_name}` startup cancelled on parent stop.")
+            return None
+        if runner_task.done():
+            runner_task.result()
+            if raise_on_stop:
+                raise RuntimeError(f"`{sidecar_name}` exited before becoming ready.")
+            return None
+        if loop.time() >= deadline:
+            raise TimeoutError(f"Timed out waiting for `{sidecar_name}` startup.")
+        await asyncio.sleep(0.02)
 
 
 # ----------------------------------------------------------------------
@@ -562,7 +641,7 @@ def build_subworkflow_result(
 def summarize_subworkflow_outcome(session_directory: Path, fallback_reason: str = "") -> str:
     """Extract a concise 1-line outcome summary from a subworkflow's pool and knowledge directory."""
     from forersi.workflow_runtimes.exploration_pool import ExplorationPool
-    from forersi.workflow_runtimes.knowledge_store import KnowledgeStore
+    from forersi.workflow_runtimes.knowledge.store import KnowledgeStore
 
     latest_mature_summary = ""
     mature_count = 0
@@ -673,6 +752,89 @@ def read_persisted_session_references(session_directory: Path) -> tuple[str, ...
     return tuple(persisted)
 
 
+async def publish_attached_sidecar_submission(
+    parent: Any,
+    sub_wf: Any,
+    *,
+    new_submission: Any,
+    constraints: Any,
+    zero_preserve_role: str,
+) -> None:
+    """Apply `new_submission` role quotas (preserving explicit `quota=0` roles) onto an attached sidecar."""
+    from forersi.workflow_runtimes.agent_scheduler import AgentAllocation
+
+    sub_wf.cached_standby_targets = parent.cached_standby_targets
+    effective = await sub_wf.with_standby_harness_allocations(
+        sub_wf.effective_team_roles(new_submission.agent_team.roles),
+        constraints=constraints,
+    )
+    role_allocs = tuple(new_submission.agent_team.roles.get(zero_preserve_role, ()))
+    if not any(a.quota != 0 for a in role_allocs):
+        zeroed = [
+            a.model_copy(update={"quota": 0})
+            for a in (role_allocs or effective.get(zero_preserve_role, ()))
+        ]
+        effective[zero_preserve_role] = zeroed or [
+            AgentAllocation(
+                model=parent.config.entry_model or "gpt-5.4",
+                effort=(
+                    parent.config.entry_effort
+                    or default_harness_effort(parent.config.harness_or_default)
+                ),
+                quota=0,
+            )
+        ]
+    async with sub_wf.agent_scheduler.role_quota_update(
+        effective,
+        auto_compact_tokens=new_submission.agent_team.effective_auto_compact_tokens,
+        elastic_slots=new_submission.agent_team.elastic_slots,
+    ):
+        sub_wf.task.publish_task(new_submission)
+
+
+def resolve_sidecar_target_session_dir(
+    workflow: Any,
+    *,
+    persist_checkpoint: bool = True,
+    fallback_own_session: bool = True,
+) -> Path | None:
+    """Resolve attached parent, `--reference`, enclosing parent, or checkpoint `target_session`."""
+    from forersi.workflow_runtimes.monitoring.session_monitor import (
+        resolve_monitored_session_target,
+    )
+
+    if workflow.attached_parent is not None:
+        return workflow.attached_parent.session_directory.resolve()
+    own_dir = workflow.session_directory
+    enclosing = resolve_enclosing_parent_session_dir(own_dir)
+    sibling_root = enclosing.parent if enclosing is not None else own_dir.parent
+    persisted_refs = read_persisted_session_references(own_dir) or tuple(
+        r.strip() for r in workflow.config.references if r and r.strip()
+    )
+    ckpt = getattr(workflow, "checkpoint", None)
+    resolved: Path | None = None
+    if workflow.reference_sessions:
+        _, _, resolved = resolve_monitored_session_target(
+            sibling_root,
+            str(workflow.reference_sessions[0].directory),
+        )
+    elif enclosing is not None and not persisted_refs:
+        resolved = enclosing
+    else:
+        raw_target = (getattr(ckpt, "target_session", None) or "").strip() if ckpt is not None else ""
+        if raw_target:
+            _, _, cand = resolve_monitored_session_target(sibling_root, raw_target)
+            if cand.is_dir() or not persisted_refs:
+                resolved = cand
+        if resolved is None and persisted_refs:
+            _, _, resolved = resolve_monitored_session_target(sibling_root, persisted_refs[0])
+    if resolved is not None:
+        if persist_checkpoint and ckpt is not None and hasattr(ckpt, "target_session"):
+            ckpt.target_session = str(resolved)
+        return resolved
+    return own_dir.resolve() if fallback_own_session else None
+
+
 def subworkflows_directory(session_directory: Path) -> Path:
     """Return `<session_directory>/subworkflows` holding nested subworkflow session directories."""
     return session_directory.resolve() / WorkflowConfig.SUBWORKFLOWS_DIR_NAME
@@ -685,3 +847,210 @@ def subworkflows_record_path(session_directory: Path) -> Path:
         / WorkflowConfig.RUNTIME_DIR_NAME
         / WorkflowConfig.SUBWORKFLOWS_RECORD_NAME
     )
+
+
+EPHEMERAL_DIR_NAME = "ephemeral_subagents"
+SUBAGENT_SEQ = count(1)
+
+
+async def delegate_subagent(
+    prompt: RequiredText,
+    harness: Literal["agy", "codex", "claude", "pi"] | None = None,
+    model: str | None = None,
+    effort: ReasoningEffort | None = None,
+    working_directory: str | None = None,
+    timeout_seconds: int = DEFAULT_EPHEMERAL_TIMEOUT_SECONDS,
+    *,
+    caller: BaseAgent,
+) -> dict[str, object]:
+    """Run an isolated one-shot ephemeral subagent on `agy`, `codex`, `claude`, or `pi`.
+
+    Defaults `harness` (and omitted `model`/`effort` on the same backend) to the calling agent's
+    configured runtime. Prefer your CLI's built-in subagent tool when available; use
+    `delegate_subagent` when your CLI has no native subagent tool (such as `pi`), when a subtask
+    needs another CLI backend, or when overriding `model` and `effort`. Counts toward
+    `max_subagents`, kills hung runs after `timeout_seconds`, and attributes token/cost usage.
+    """
+    from mcp.server.mcpserver.exceptions import ToolError
+
+    if timeout_seconds < 1:
+        raise ToolError("timeout_seconds must be at least 1 second.")
+    caller_cfg = caller.agent_runtime.agent_config
+    requested_harness = harness if harness is not None else caller_cfg.harness
+    try:
+        canonical = canonical_harness_name(requested_harness)
+    except ValueError as error:
+        raise ToolError(str(error)) from error
+    runtime_class = get_agent_runtime_class(canonical)
+    if not runtime_class.supports_ephemeral_subagent:
+        raise ToolError(
+            f"Harness {requested_harness!r} does not expose a headless ephemeral subagent mode; "
+            "pass `harness='agy'`, `'codex'`, `'claude'`, or `'pi'`."
+        )
+
+    cwd = (
+        Path(working_directory).expanduser().resolve()
+        if working_directory
+        else caller.base_workflow.agent_working_directory
+    )
+    if not cwd.is_dir():
+        raise ToolError(f"working_directory does not exist or is not a directory: {cwd}")
+    session_root = caller.base_workflow.session_directory.resolve()
+    scope_root = (
+        cwd
+        if (working_directory and cwd.is_relative_to(session_root))
+        else caller.base_workflow.context_scope_root
+    )
+
+    clean_model = model.strip() if model and model.strip() else None
+    effective_effort = effort
+    if harness is None:
+        if clean_model is None and caller_cfg.model and caller_cfg.model.strip():
+            clean_model = caller_cfg.model.strip()
+        if effective_effort is None:
+            effective_effort = caller_cfg.effort
+    short_harness = runtime_class.harness_name
+    if not await runtime_class.ensure_ephemeral_standby(
+        model=clean_model,
+        session_dir=caller.base_workflow.session_directory,
+    ):
+        if any(
+            member.agent_runtime.harness_name == short_harness
+            for workgroup in caller.base_workflow.workgroups.values()
+            for member in workgroup.agents.values()
+        ):
+            caller.base_workflow.set_harness_auth_required(short_harness, True)
+        raise ToolError(
+            f"Target subagent harness {canonical!r} is not installed or signed in on this host"
+            + (f" for model {clean_model!r}." if clean_model else ".")
+        )
+    executable = await runtime_class.ensure_installed()
+
+    try:
+        async with caller.acquire_subagent_slot():
+            result = await runtime_class.run_ephemeral_subagent_with_failover(
+                executable,
+                prompt=prompt,
+                cwd=cwd,
+                model=clean_model,
+                effort=effective_effort,
+                timeout_seconds=float(timeout_seconds),
+                extra_directories=caller.agent_runtime.accessible_directories(),
+                skill_directories=caller.mounted_skill_directories(),
+                auto_compact_tokens=caller.agent_runtime.agent_config.auto_compact_tokens,
+                context_scope_root=scope_root,
+            )
+    except ToolError as error:
+        _, is_auth_fault = classify_profile_quota_or_auth_fault(str(error))
+        if is_auth_fault:
+            caller.base_workflow.set_harness_auth_required(short_harness, True)
+        raise
+    if not result.timed_out:
+        caller.base_workflow.set_harness_auth_required(short_harness, False)
+
+    transcript_path = write_ephemeral_audit_log(
+        caller,
+        prompt=prompt,
+        cwd=cwd,
+        result=result,
+        timeout_seconds=timeout_seconds if result.timed_out else None,
+    )
+    call_usage = record_ephemeral_subagent_usage(caller, result)
+    if result.timed_out:
+        raise ToolError(
+            f"Ephemeral `{result.harness}` subagent timed out after {timeout_seconds}s; "
+            f"partial transcript saved to {transcript_path}."
+        )
+    folded_output, spill_path = fold_oversized_text(
+        result.output,
+        log_directory=caller.agent_runtime.tool_output_spill_directory(),
+        tool_name=f"delegate_subagent-{result.harness}",
+    )
+    payload: dict[str, object] = {
+        "harness": result.harness,
+        "model": result.model,
+        "output": folded_output,
+        "total_tokens": call_usage.total_tokens,
+        "cost_usd": round(call_usage.cost_usd, 6),
+        "transcript_path": str(transcript_path),
+    }
+    if spill_path is not None:
+        payload["full_output_path"] = str(spill_path)
+    return payload
+
+
+def record_ephemeral_subagent_usage(
+    caller: BaseAgent,
+    result: EphemeralSubagentResult,
+) -> TokenUsage:
+    """Fold `result` into `<session>/runtime/usage.json` and `caller`'s active `by_node_usage`."""
+    input_tokens = max(0, result.input_tokens)
+    cache_read_tokens = max(0, result.cache_read_tokens)
+    cache_write_tokens = max(0, result.cache_write_tokens)
+    output_tokens = max(0, result.output_tokens)
+    total_tokens = input_tokens + cache_read_tokens + cache_write_tokens + output_tokens
+    if total_tokens == 0 and not (result.provider_cost_usd and result.provider_cost_usd > 0.0):
+        return TokenUsage()
+
+    overrides = load_pricing_overrides()
+    clean_model = result.model.strip() if result.model and result.model.strip() else None
+    model_label = clean_model or f"{result.harness}:default"
+    cost_usd, is_priced = estimate_call_cost(
+        clean_model,
+        input_tokens=input_tokens,
+        cache_read_tokens=cache_read_tokens,
+        cache_write_tokens=cache_write_tokens,
+        output_tokens=output_tokens,
+        provider_cost_usd=result.provider_cost_usd,
+        custom_pricing=overrides,
+    )
+    call_usage = TokenUsage(
+        turns=1,
+        input_tokens=input_tokens,
+        cache_read_tokens=cache_read_tokens,
+        cache_write_tokens=cache_write_tokens,
+        output_tokens=output_tokens,
+        cost_usd=cost_usd,
+        priced_tokens=total_tokens if is_priced else 0,
+        unpriced_tokens=0 if is_priced else total_tokens,
+    )
+    caller.base_workflow.record_ephemeral_member_usage(
+        caller,
+        harness=result.harness,
+        model_label=model_label,
+        call_usage=call_usage,
+        node_ids=tuple(caller.active_usage_node_ids()),
+    )
+    return call_usage
+
+
+def write_ephemeral_audit_log(
+    caller: BaseAgent,
+    *,
+    prompt: str,
+    cwd: Path,
+    result: EphemeralSubagentResult,
+    timeout_seconds: int | None = None,
+) -> Path:
+    """Persist a readable Markdown audit record for an ephemeral subagent invocation."""
+    seq = next(SUBAGENT_SEQ)
+    stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+    log_dir = caller.base_workflow.runtime_directory / EPHEMERAL_DIR_NAME
+    log_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    path = log_dir / f"{stamp}-{seq:04d}-{caller.agent_name}-{result.harness}.md"
+    status_line = (
+        f"- Status: `[TIMED OUT after {timeout_seconds}s]`\n"
+        if timeout_seconds is not None
+        else "- Status: `completed`\n"
+    )
+    body = (
+        f"# Ephemeral Subagent ({result.harness})\n\n"
+        f"- Caller: `{caller.get_full_name()}` ({caller.role_name})\n"
+        f"- Model: `{result.model or 'default'}`\n"
+        f"{status_line}"
+        f"- Working directory: `{cwd}`\n\n"
+        f"## Prompt\n\n{prompt.strip()}\n\n"
+        f"## Output\n\n{result.output.strip()}\n"
+    )
+    write_private_text(path, body)
+    return path

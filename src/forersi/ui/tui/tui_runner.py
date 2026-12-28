@@ -14,8 +14,8 @@ from collections.abc import Mapping
 from pathlib import Path
 
 from forersi.config import user_config_dir, user_state_dir
-from forersi.ui.tui.work_progress.work_progress_runner import ensure_work_progress_pane
-from forersi.ui.tui.work_progress.work_progress_runtime import prepare_progress_runtime
+from forersi.ui.tui.work_progress.runner import ensure_work_progress_pane
+from forersi.ui.tui.work_progress.runtime import prepare_progress_runtime
 from forersi.utils.terminal import (
     call_terminal_rpc,
     run_terminal,
@@ -171,7 +171,7 @@ def active_terminal_session_name(fallback_session_name: str) -> str:
     """Resolve the authoritative `forersi-terminal` session name inside a managed viewer pane.
 
     Called by `WorkProgressApp`, `sidebar_controls`, `InnerSessionPaneRegistry`,
-    `work_progress_runner`, and `budget_accounts`. Prefers explicit `HERDR_SESSION`, then derives
+    `work_progress.runner`, and `budget_accounts`. Prefers explicit `HERDR_SESSION`, then derives
     `<terminal_session>` directly from `HERDR_SOCKET_PATH` (`<user_state_dir>/sessions/<name>/herdr.sock`)
     so `--ssh` remote mirror sessions (`ssh-<host>-<session>`) and aliased session directories
     always address the owning terminal server rather than `root_session_directory.name`.

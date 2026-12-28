@@ -20,14 +20,14 @@ from time import monotonic
 from loguru import logger
 
 from forersi.config import Config, session_index_path
-from forersi.utils.paths import resolve_project_path
-from forersi.utils.terminal import run_terminal, terminal_attached_clients
-from forersi.workflow_runtimes.run_state import WorkflowState
-from forersi.workflow_runtimes.session_location import (
+from forersi.sessions.location import (
     cleanup_session_agent_working_directories,
     is_relocated_session_directory,
     is_valid_terminal_session_name,
 )
+from forersi.utils.paths import resolve_project_path
+from forersi.utils.terminal import run_terminal, terminal_attached_clients
+from forersi.workflow_runtimes.types import WorkflowState
 from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 
 __all__ = [
@@ -183,7 +183,9 @@ async def stop_inactive_session(name: str, output_dir: Path) -> bool:
 
     terminal_session = await find_terminal_session(name)
     await stop_workflow_and_terminal(name, output_dir, terminal_session, best_effort=True)
-    from forersi.workflow_runtimes.quota_recovery import spawn_detached_quota_resume_watcher
+    from forersi.workflow_runtimes.handoffs.quota_recovery import (
+        spawn_detached_quota_resume_watcher,
+    )
 
     spawn_detached_quota_resume_watcher(name, session_dir)
     return True

@@ -525,7 +525,7 @@ impl App {
             return Err(pane_not_found(id, &target.pane_id));
         };
         if self.protected_close_targets().contains(&public_pane_id) {
-            return Err(crate::app::workflow_panes::close_error(id));
+            return Err(crate::app::agents::workflow_panes::close_error(id));
         }
         self.close_resolved_pane(id, ws_idx, pane_id, public_pane_id)
     }

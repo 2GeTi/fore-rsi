@@ -72,7 +72,7 @@ async def main(args: Sequence[str] | None = None) -> None:
 
     # Import session host and TUI modules only on the interactive/detached workflow launch route.
     from forersi.sessions.host import resume_existing_workflow, run_new_workflow
-    from forersi.ui.tui.work_progress.work_progress_runtime import (
+    from forersi.ui.tui.work_progress.runtime import (
         consume_staged_runtime_pythonpath,
     )
 
@@ -83,15 +83,15 @@ async def main(args: Sequence[str] | None = None) -> None:
         stop_inactive_session,
         stop_session,
     )
+    from forersi.sessions.portability import (
+        ResolvedSessionTarget,
+        inspect_cli_session_target,
+        materialize_cli_session_target,
+    )
     from forersi.ui.tui.host_terminal import maybe_handoff_to_gpu_terminal
     from forersi.ui.tui.tui_runner import (
         TuiRunner,
         nested_forersi_blocked,
-    )
-    from forersi.workflow_runtimes.session_portability import (
-        ResolvedSessionTarget,
-        inspect_cli_session_target,
-        materialize_cli_session_target,
     )
     from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 
@@ -226,7 +226,7 @@ async def dispatch_workflow_check(
     """
     from forersi.logging import setup_logging
     from forersi.sessions.manager import read_session_bindings
-    from forersi.workflow_runtimes.session_portability import inspect_cli_session_target
+    from forersi.sessions.portability import inspect_cli_session_target
     from forersi.workflow_runtimes.workflow_check import (
         format_walkthrough_terminal_report,
         run_workflow_cognitive_check,
@@ -340,7 +340,7 @@ async def dispatch_local_session_action(
         stop_session,
         unbind_session_storage,
     )
-    from forersi.workflow_runtimes.session_portability import inspect_cli_session_target
+    from forersi.sessions.portability import inspect_cli_session_target
 
     setup_logging(config.logging)
     if config.session_action == "list":

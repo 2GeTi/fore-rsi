@@ -4,20 +4,24 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{json, Map, Value};
 
-use super::claude_settings::{
-    install as install_claude_settings, uninstall as uninstall_claude_settings,
-};
 use super::command::hook_command;
 #[cfg(windows)]
 use super::command::powershell_encoded_hook_command;
 #[cfg(not(windows))]
 use super::command::shell_single_quote;
-use super::config_edit::{
+use super::config_file::claude_settings::{
+    install as install_claude_settings, uninstall as uninstall_claude_settings,
+};
+use super::config_file::config_edit::{
     build_codex_config_with_hooks, build_kimi_config_with_hooks, ensure_command_hook,
     ensure_direct_command_hook, ensure_flat_command_hook, ensure_hermes_plugin_enabled,
     ensure_hooks_object, ensure_simple_command_hook, hooks_object_if_present,
     remove_direct_hook_commands, remove_flat_command_hook, remove_hermes_plugin_enabled,
     remove_hook_commands, remove_kimi_config_block, remove_simple_command_hook,
+};
+use super::config_file::opencode_config::{
+    add_cli_plugin, add_tui_plugin, remove_cli_plugin, remove_tui_plugin,
+    validate_tui_plugin_config,
 };
 use super::config_file::{check_config_targets, write_config};
 use super::env::{
@@ -27,10 +31,6 @@ use super::env::{
 };
 use super::file_ops::{
     make_executable, remove_dir_all_if_exists, remove_file_if_exists, remove_legacy_bash_hook_file,
-};
-use super::opencode_config::{
-    add_cli_plugin, add_tui_plugin, remove_cli_plugin, remove_tui_plugin,
-    validate_tui_plugin_config,
 };
 use super::types::{
     AntigravityCliInstallPaths, AntigravityCliUninstallResult, ClaudeInstallPaths,

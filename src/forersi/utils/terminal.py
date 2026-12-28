@@ -24,13 +24,13 @@ from forersi.config import Config, read_ui_language, ui_language_path, user_stat
 from forersi.utils.process import BACKGROUND_PROCESS_FLAGS, read_stream_line
 
 __all__ = [
-    "ARGV_DORMANT_TEXT_CHAR_CAP",
     "DORMANT_JSON_WIRE_BYTE_CAP",
     "MAX_RPC_REQUEST_BYTES",
     "PANE_FOCUS_EVENTS",
     "PANE_FOCUS_SUBSCRIPTIONS",
     "PaneLocation",
     "call_terminal_rpc",
+    "call_terminal_rpc_or_stdin",
     "can_subscribe_terminal_events",
     "clamp_dormant_text_to_json_budget",
     "ensure_terminal_pane",
@@ -61,7 +61,6 @@ MAX_IDLE_RPC_CONNECTIONS = 8
 RPC_STREAM_READ_LIMIT_BYTES = 16 * 1024 * 1024
 MAX_RPC_REQUEST_BYTES = 64 * 1024 * 1024
 DORMANT_JSON_WIRE_BYTE_CAP = 48 * 1024 * 1024
-ARGV_DORMANT_TEXT_CHAR_CAP = 16_384
 _OSC_777_FOLD_PREFIX = "\x1b]777;fold;"
 _OSC_777_FOLD_RE = re.compile(r"\x1b\]777;fold;\d+;[A-Za-z0-9+/=]*\x07")
 _TRAILING_PARTIAL_CSI_RE = re.compile(r"\x1b(?:\[[0-9;:?]*)?$")
@@ -194,6 +193,41 @@ async def call_terminal_rpc(
     return None
 
 
+async def call_terminal_rpc_or_stdin(
+    session: str,
+    method: str,
+    params: Mapping[str, object] | None = None,
+) -> dict[str, object]:
+    """Invoke `method` over `herdr.sock`, falling back to `herdr api call` over `stdin` (zero `argv` bloat)."""
+    rpc_result = await call_terminal_rpc(session, method, params)
+    if rpc_result is not None:
+        return rpc_result
+    req_id = f"stdin-r{next(REQUEST_SEQUENCE)}"
+    payload = json.dumps(
+        {"id": req_id, "method": method, "params": dict(params or {})},
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    proc = await run_terminal(
+        ["api", "call"],
+        session,
+        capture_output=True,
+        stdin_text=payload + "\n",
+    )
+    parsed = json.loads(proc.stdout or "{}")
+    if isinstance(parsed, dict) and "error" in parsed:
+        err = parsed["error"]
+        message = err.get("message", "") if isinstance(err, dict) else str(err)
+        raise subprocess.CalledProcessError(
+            1,
+            [Config.TERMINAL_EXECUTABLE_NAME, method],
+            output=proc.stdout,
+            stderr=str(message),
+        )
+    result = parsed.get("result") if isinstance(parsed, dict) else None
+    return result if isinstance(result, dict) else {}
+
+
 def can_subscribe_terminal_events(session: str) -> bool:
     """Return whether `session` supports real-time Unix-socket `events.subscribe` streaming."""
     if os.name == "nt":
@@ -277,6 +311,7 @@ async def run_terminal(
     *,
     capture_output: bool = False,
     env: Mapping[str, str] | None = None,
+    stdin_text: str | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """Execute a non-interactive ForeRSI terminal control command and verify exit status `0`.
 
@@ -304,18 +339,22 @@ async def run_terminal(
         await close_terminal_rpc_session(arguments[-1])
 
     command = terminal_command(arguments, session)
+    stdin_bytes = stdin_text.encode("utf-8") if stdin_text is not None else None
+    stdin_stream = (
+        asyncio.subprocess.PIPE if stdin_bytes is not None else asyncio.subprocess.DEVNULL
+    )
     stdout_stream = asyncio.subprocess.PIPE if capture_output else asyncio.subprocess.DEVNULL
     stderr_stream = asyncio.subprocess.PIPE if capture_output else asyncio.subprocess.DEVNULL
     process = await asyncio.create_subprocess_exec(
         *command,
         env=env,
-        stdin=asyncio.subprocess.DEVNULL,
+        stdin=stdin_stream,
         stdout=stdout_stream,
         stderr=stderr_stream,
         creationflags=BACKGROUND_PROCESS_FLAGS,
     )
     try:
-        stdout, stderr = await process.communicate()
+        stdout, stderr = await process.communicate(stdin_bytes)
     except (Exception, asyncio.CancelledError):
         # Control subcommands never own interactive TTY state; kill and drain pipes before propagating.
         if process.returncode is None:
@@ -352,7 +391,7 @@ async def ensure_terminal_pane(
     """Create, reuse, activate, or suspend the terminal pane identified by `key`.
 
     Called by `AgentRuntime`, `saved_transcript.mount_saved_member_panes`, and
-    `work_progress_runner.ensure_work_progress_pane`. Uses persistent Unix-socket JSON-RPC on POSIX
+    `work_progress.runner.ensure_work_progress_pane`. Uses persistent Unix-socket JSON-RPC on POSIX
     when `herdr.sock` is live (including large `dormant_text` payloads without OS `ARG_MAX` limits)
     and falls back to CLI invocation otherwise.
     """
@@ -387,36 +426,8 @@ async def ensure_terminal_pane(
         )
         rpc_params["dormant_text"] = dormant_text
 
-    rpc_result = await call_terminal_rpc(terminal_session_name, "pane.ensure", rpc_params)
-    if rpc_result is not None:
-        pane = cast(PaneLocation, rpc_result["pane"])
-    else:
-        arguments = [
-            "pane",
-            "ensure",
-            "--key",
-            key,
-            "--cwd",
-            str(working_directory),
-            "--label",
-            label,
-        ]
-        if workspace_id is not None:
-            arguments.extend(["--workspace", workspace_id])
-        if dormant:
-            arguments.append("--dormant")
-        if dormant_text is not None:
-            # Clamp CLI argv fallback below Windows CreateProcess 32 KiB cap on whole-line boundaries.
-            clipped = clip_dormant_text_for_argv(dormant_text, ARGV_DORMANT_TEXT_CHAR_CAP)
-            arguments.extend(["--dormant-text", clipped])
-        for name, value in set_env.items():
-            arguments.extend(["--env", f"{name}={value}"])
-        for name in unset_env:
-            arguments.extend(["--unset-env", name])
-        if command:
-            arguments.extend(["--", *command])
-        result = await run_terminal(arguments, terminal_session_name, capture_output=True)
-        pane = json.loads(result.stdout)["result"]["pane"]
+    rpc_result = await call_terminal_rpc_or_stdin(terminal_session_name, "pane.ensure", rpc_params)
+    pane = cast(PaneLocation, rpc_result["pane"])
     if tokens:
         await report_terminal_metadata(terminal_session_name, "pane", pane["pane_id"], tokens)
     return pane
@@ -430,7 +441,7 @@ async def report_terminal_metadata(
 ) -> None:
     """Attach `forersi`-scoped `key=value` metadata tokens to a terminal `pane` or `workspace`."""
     id_field = "pane_id" if resource == "pane" else "workspace_id"
-    rpc_result = await call_terminal_rpc(
+    await call_terminal_rpc_or_stdin(
         session,
         f"{resource}.report_metadata",
         {
@@ -439,12 +450,6 @@ async def report_terminal_metadata(
             "tokens": dict(tokens),
         },
     )
-    if rpc_result is not None:
-        return
-    arguments = [resource, "report-metadata", resource_id, "--source", "forersi"]
-    for key, value in tokens.items():
-        arguments.extend(["--token", f"{key}={value}"])
-    await run_terminal(arguments, session, capture_output=True)
 
 
 async def remove_terminal_pane(
@@ -696,56 +701,6 @@ def clamp_dormant_text_to_json_budget(
     if trailing_newline:
         assembled.append("")
     return "\n".join(assembled)
-
-
-def clip_dormant_text_for_argv(
-    dormant_text: str,
-    max_chars: int = ARGV_DORMANT_TEXT_CHAR_CAP,
-) -> str:
-    """Clip `dormant_text` to `max_chars` preserving line-0 header, Turn-1 head, and latest tail."""
-    if len(dormant_text) <= max_chars:
-        return dormant_text
-    lines = dormant_text.splitlines()
-    if not lines:
-        return ""
-    header_count = 2 if len(lines) >= 2 and not lines[1] else 1
-    header_lines = lines[:header_count]
-    body_lines = lines[header_count:]
-    header_block = "\n".join(header_lines)
-    remaining_budget = max_chars - len(header_block) - 2
-    if remaining_budget <= 0 or not body_lines:
-        return header_lines[0][:max_chars]
-
-    notice = "\x1b[0;2m…\x1b[0m"
-    head_cap = remaining_budget // 5 if remaining_budget >= 240 else 0
-    selected_head: list[str] = []
-    head_chars = 0
-    head_end = 0
-    while head_end < len(body_lines) and head_cap > 0:
-        addition = len(body_lines[head_end]) + 1
-        if head_chars + addition > head_cap:
-            break
-        selected_head.append(body_lines[head_end])
-        head_chars += addition
-        head_end += 1
-
-    tail_budget = remaining_budget - head_chars - (len(notice) + 1 if selected_head else 0)
-    selected_tail: list[str] = []
-    used_chars = 0
-    for idx in range(len(body_lines) - 1, head_end - 1, -1):
-        line = body_lines[idx]
-        addition = len(line) + 1
-        if used_chars + addition > tail_budget:
-            if not selected_tail and tail_budget > 0 and not line.startswith("\x1b]777;fold;"):
-                selected_tail.append(line[-tail_budget:])
-            break
-        selected_tail.append(line)
-        used_chars += addition
-    selected_tail.reverse()
-
-    if selected_head and (len(selected_head) + len(selected_tail)) < len(body_lines):
-        return "\n".join([*header_lines, *selected_head, notice, *selected_tail]) + "\n"
-    return "\n".join([*header_lines, *selected_head, *selected_tail]) + "\n"
 
 
 async def open_keepalive_rpc_connection(socket_path: Path) -> TerminalRpcConnection:

@@ -99,7 +99,7 @@ pub(crate) fn agent_panel_entries_from(
                 })
         })
         .collect();
-    crate::app::agent_view::apply_agent_view(app, &mut entries);
+    crate::app::agents::view::apply_agent_view(app, &mut entries);
     entries
 }
 

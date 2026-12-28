@@ -32,19 +32,27 @@ from pathlib import Path
 from loguru import logger
 
 from forersi.agent_runtimes.base_runtime import (
+    AGENT_SEAT_TOOL_CALLS_METADATA_KEY,
     AGENT_STATE_METADATA_KEY,
     AGENT_TOOL_CALLS_METADATA_KEY,
     member_pane_key,
     parse_member_pane_key,
 )
-from forersi.agent_runtimes.saved_transcript import (
+from forersi.agent_runtimes.session_profiles import REMOTE_ACCOUNT_CONTROL_FILENAME
+from forersi.agent_runtimes.usage.saved_transcript import (
     discover_saved_members,
     member_transcript_signature,
     sync_dormant_member_pane,
     workgroup_order,
 )
+from forersi.agent_runtimes.usage.store import parse_member_seat_and_generation
 from forersi.config import WorkflowConfig, read_ui_language, ui_language_path, user_state_dir
+from forersi.sessions.location import (
+    discover_managed_inner_session_dirs,
+    session_logical_name,
+)
 from forersi.sessions.manager import unbind_session_storage
+from forersi.sessions.portability import rebase_relocated_session_directory
 from forersi.sessions.remote_responder import INNER_MIRROR_PREFIX, REMOTE_PROTOCOL_PREFIX
 from forersi.utils.paths import remove_directory_tree, replace_path, write_private_bytes
 from forersi.utils.process import read_stream_line
@@ -56,15 +64,10 @@ from forersi.utils.terminal import (
     remove_terminal_pane,
     subscribe_terminal_events,
 )
-from forersi.workflow_runtimes.quota_recovery import quota_auto_resume_preference
-from forersi.workflow_runtimes.run_state import WorkflowState
-from forersi.workflow_runtimes.seat_roster import resolve_external_session_member_roster
-from forersi.workflow_runtimes.session_location import (
-    discover_managed_inner_session_dirs,
-    session_logical_name,
-)
-from forersi.workflow_runtimes.session_portability import rebase_relocated_session_directory
-from forersi.workflow_runtimes.task_state import TASK_DIR_NAME, TASK_STOP_FILENAME
+from forersi.workflow_runtimes.exploration_pool.task_state import TASK_DIR_NAME, TASK_STOP_FILENAME
+from forersi.workflow_runtimes.handoffs.quota_recovery import quota_auto_resume_preference
+from forersi.workflow_runtimes.handoffs.roster import resolve_external_session_member_roster
+from forersi.workflow_runtimes.types import WorkflowState
 from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 
 __all__ = [
@@ -83,6 +86,7 @@ MAX_PROTOCOL_FRAME_BYTES = 134_217_728
 REMOTE_HANDSHAKE_TIMEOUT_SECONDS = 60.0
 LOCAL_VIEWER_TRANSIENT_RUNTIME_FILES: frozenset[str] = frozenset(
     {
+        ".account-control.jsonl",
         ".client-kitty",
         ".client-light",
         ".client-ssh",
@@ -527,6 +531,30 @@ class RemoteSessionMirror:
                     }
                 )
 
+            account_outbox = (
+                target_root / WorkflowConfig.RUNTIME_DIR_NAME / REMOTE_ACCOUNT_CONTROL_FILENAME
+            )
+            if account_outbox.is_file():
+                try:
+                    raw_lines = account_outbox.read_text(
+                        encoding="utf-8", errors="replace"
+                    ).splitlines()
+                except OSError:
+                    raw_lines = []
+                account_outbox.unlink(missing_ok=True)
+                for raw_line in raw_lines:
+                    cleaned = raw_line.strip()
+                    if not cleaned:
+                        continue
+                    payload_b64 = base64.b64encode(cleaned.encode("utf-8")).decode("ascii")
+                    await self.send_command(
+                        {
+                            "cmd": "account_control",
+                            "subworkflow": subworkflow_name,
+                            "payload_b64": payload_b64,
+                        }
+                    )
+
     async def refresh_member_panes(self, changed_paths: set[str]) -> None:
         """Schedule non-blocking sidebar pane hydration when transcripts or states change."""
         if self.mounted_workspace_id is None:
@@ -629,6 +657,11 @@ class RemoteSessionMirror:
             return (pairs, resolved_roster)
 
         saved_pairs, roster = await asyncio.to_thread(_load_mirror_roster)
+        seat_steps_by_key: dict[tuple[str, str, int], int] = defaultdict(int)
+        for wg_item, ag_item, _, _, _, tc_item in roster:
+            pref, s_num, _ = parse_member_seat_and_generation(ag_item)
+            if s_num > 0 and tc_item > 0:
+                seat_steps_by_key[wg_item, pref, s_num] += int(tc_item)
         console_environment: dict[str, str] = {
             "TERM": os.environ.get("TERM") or "xterm-256color",
         }
@@ -672,6 +705,12 @@ class RemoteSessionMirror:
                     agent_name,
                     is_zh=(language == "zh"),
                 )
+            pref, s_num, _ = parse_member_seat_and_generation(agent_name)
+            seat_steps = (
+                seat_steps_by_key.get((workgroup_name, pref, s_num), max(0, int(tool_calls)))
+                if s_num > 0
+                else max(0, int(tool_calls))
+            )
             member_signature = (
                 session_live,
                 is_live_coordinator,
@@ -680,6 +719,7 @@ class RemoteSessionMirror:
                 member_state,
                 model_badge,
                 tool_calls,
+                seat_steps,
                 language,
                 transcript_signature,
             )
@@ -698,6 +738,7 @@ class RemoteSessionMirror:
                 "forersi_member": agent_name,
                 AGENT_STATE_METADATA_KEY: member_state,
                 AGENT_TOOL_CALLS_METADATA_KEY: str(max(0, int(tool_calls))),
+                AGENT_SEAT_TOOL_CALLS_METADATA_KEY: str(max(0, int(seat_steps))),
             }
             try:
                 if attach_live_now:

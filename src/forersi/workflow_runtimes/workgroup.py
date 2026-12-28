@@ -14,14 +14,14 @@ from typing import TYPE_CHECKING
 from pydantic import BaseModel, ConfigDict
 
 from forersi.agent_runtimes import canonical_harness_name
-from forersi.agent_runtimes.usage_store import (
+from forersi.agent_runtimes.usage.store import (
     next_seat_member_name,
     parse_member_seat_and_generation,
     split_member_reference,
 )
 from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent
-from forersi.workflow_runtimes.shared_docs import MESSAGES_DIR_NAME
-from forersi.workflow_runtimes.step_tools import (
+from forersi.workflow_runtimes.knowledge.shared_docs import MESSAGES_DIR_NAME
+from forersi.workflow_runtimes.state_graph import (
     InboxMessage,
     coalesce_inbox_messages,
     is_direct_oversight_sender,
@@ -277,65 +277,14 @@ class Workgroup:
         extra_reserved_names: Sequence[str] = (),
     ) -> bool:
         """Return whether `saved_inboxes` holds at least one eligible unread notice for `agent_name`."""
-        if (saved := self.saved_inboxes.get(agent_name)) and any(
-            self._should_keep_saved_notice(agent_name, m) for m in saved
-        ):
-            return True
-        if not role_prefix or not self.saved_inboxes:
-            return False
-        if not (agent_name == role_prefix or agent_name.startswith(f"{role_prefix}-")):
-            return False
-        reserved_names = {
-            *self.agents.keys(),
-            *self.saved_member_names,
-            *self.saved_agent_names.values(),
-            *extra_reserved_names,
-        }
-        reserved_seats = {
-            (prefix, seat_num)
-            for name in reserved_names
-            for prefix, seat_num, _ in (parse_member_seat_and_generation(name),)
-            if prefix and seat_num >= 1
-        }
-        _, target_seat, _ = parse_member_seat_and_generation(agent_name)
-        matching_candidates: list[tuple[bool, str]] = []
-        for candidate_name in tuple(self.saved_inboxes):
-            if candidate_name == agent_name or candidate_name in reserved_names:
-                continue
-            cand_prefix, cand_seat, _ = parse_member_seat_and_generation(candidate_name)
-            if cand_prefix != role_prefix:
-                continue
-            cross_seat = cand_seat >= 1 and target_seat >= 1 and cand_seat != target_seat
-            if cross_seat and (cand_prefix, cand_seat) in reserved_seats:
-                continue
-            matching_candidates.append((cross_seat, candidate_name))
-        matching_candidates.sort(key=lambda pair: pair[0])
-
-        for cross_seat, candidate_name in matching_candidates:
-            orphaned = self.saved_inboxes.get(candidate_name)
-            if not orphaned:
-                continue
-            if not cross_seat:
-                if any(self._should_keep_saved_notice(agent_name, item) for item in orphaned):
-                    return True
-                continue
-            for item in orphaned:
-                has_coalesce = bool(str(item.get("coalesce_key") or "").strip())
-                raw_recipient = str(item.get("recipient") or "").strip()
-                if raw_recipient and not has_coalesce:
-                    rec_wg, sep, rec_member = raw_recipient.partition("/")
-                    if not _seat_matches_member_identity(
-                        workgroup_name=self.workgroup_name,
-                        agent_name=agent_name,
-                        candidate_workgroup=rec_wg.strip() if sep else None,
-                        candidate_member=rec_member.strip() if sep else raw_recipient,
-                    ):
-                        continue
-                if has_coalesce or is_direct_oversight_sender(
-                    str(item.get("sender") or "workflow")
-                ):
-                    return True
-        return False
+        return bool(
+            self._collect_saved_inbox(
+                agent_name,
+                role_prefix=role_prefix,
+                extra_reserved_names=extra_reserved_names,
+                consume=False,
+            )
+        )
 
     def pop_saved_inbox(
         self,
@@ -345,8 +294,31 @@ class Workgroup:
         extra_reserved_names: Sequence[str] = (),
     ) -> list[InboxMessage]:
         """Pop unread inbox notices for `agent_name`, falling back to retired same-role failover buffers."""
-        if saved := self.saved_inboxes.pop(agent_name, None):
-            return [m for m in saved if self._should_keep_saved_notice(agent_name, m)]
+        return self._collect_saved_inbox(
+            agent_name,
+            role_prefix=role_prefix,
+            extra_reserved_names=extra_reserved_names,
+            consume=True,
+        )
+
+    def _collect_saved_inbox(
+        self,
+        agent_name: str,
+        *,
+        role_prefix: str | None = None,
+        extra_reserved_names: Sequence[str] = (),
+        consume: bool,
+    ) -> list[InboxMessage]:
+        """Inspect (`consume=False`) or pop (`consume=True`) unread notices for `agent_name`."""
+        direct = (
+            self.saved_inboxes.pop(agent_name, None)
+            if consume
+            else self.saved_inboxes.get(agent_name)
+        )
+        if direct:
+            kept = [m for m in direct if self._should_keep_saved_notice(agent_name, m)]
+            if kept or consume:
+                return kept
         if not role_prefix or not self.saved_inboxes:
             return []
         if not (agent_name == role_prefix or agent_name.startswith(f"{role_prefix}-")):
@@ -364,26 +336,32 @@ class Workgroup:
             if prefix and seat_num >= 1
         }
         _, target_seat, _ = parse_member_seat_and_generation(agent_name)
-        matching_candidates: list[tuple[bool, str]] = []
-        for candidate_name in tuple(self.saved_inboxes):
-            if candidate_name in reserved_names:
-                continue
-            cand_prefix, cand_seat, _ = parse_member_seat_and_generation(candidate_name)
-            if cand_prefix != role_prefix:
-                continue
-            cross_seat = cand_seat >= 1 and target_seat >= 1 and cand_seat != target_seat
-            if cross_seat and (cand_prefix, cand_seat) in reserved_seats:
-                continue
-            matching_candidates.append((cross_seat, candidate_name))
-        matching_candidates.sort(key=lambda pair: pair[0])
+        matching_candidates = sorted(
+            (
+                (cand_seat >= 1 and target_seat >= 1 and cand_seat != target_seat, cand_name)
+                for cand_name in tuple(self.saved_inboxes)
+                if cand_name != agent_name and cand_name not in reserved_names
+                for cand_prefix, cand_seat, _ in (parse_member_seat_and_generation(cand_name),)
+                if cand_prefix == role_prefix
+                and not (
+                    cand_seat >= 1
+                    and target_seat >= 1
+                    and cand_seat != target_seat
+                    and (cand_prefix, cand_seat) in reserved_seats
+                )
+            ),
+            key=lambda pair: pair[0],
+        )
 
         for cross_seat, candidate_name in matching_candidates:
             orphaned = self.saved_inboxes.get(candidate_name)
             if not orphaned:
-                self.saved_inboxes.pop(candidate_name, None)
+                if consume:
+                    self.saved_inboxes.pop(candidate_name, None)
                 continue
             if not cross_seat:
-                self.saved_inboxes.pop(candidate_name, None)
+                if consume:
+                    self.saved_inboxes.pop(candidate_name, None)
                 eligible = [
                     item for item in orphaned if self._should_keep_saved_notice(agent_name, item)
                 ]
@@ -414,10 +392,11 @@ class Workgroup:
                     eligible.append(item)
                 elif not cand_retired:
                     retained.append(item)
-            if retained:
-                self.saved_inboxes[candidate_name] = retained
-            else:
-                self.saved_inboxes.pop(candidate_name, None)
+            if consume:
+                if retained:
+                    self.saved_inboxes[candidate_name] = retained
+                else:
+                    self.saved_inboxes.pop(candidate_name, None)
             if eligible:
                 return eligible
         return []
@@ -785,27 +764,6 @@ class Workgroups(Mapping[str, Workgroup]):
             if names:
                 snapshots[wg_name] = names
         return snapshots
-
-    def restore_member_names(
-        self,
-        workgroup_members: Mapping[str, Sequence[str]],
-    ) -> None:
-        """Restore checkpointed active workgroup member names into `Workgroup.saved_member_names`."""
-        for wg_name, raw_names in workgroup_members.items():
-            clean_wg = wg_name.strip()
-            if not clean_wg:
-                continue
-            group = self.ensure(clean_wg)
-            valid_names = [
-                clean_name
-                for raw in raw_names
-                if (clean_name := str(raw).strip())
-                and not group.is_member_retired(clean_name)
-                and clean_name not in group.agents
-            ]
-            for member_name in sorted(dict.fromkeys(valid_names), key=_member_seat_sort_key):
-                if member_name not in group.saved_member_names:
-                    group.saved_member_names.append(member_name)
 
     def clear_pending_inboxes(self) -> None:
         """Clear saved and live unread agent inbox buffers when a workflow concludes."""

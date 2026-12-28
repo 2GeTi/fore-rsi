@@ -20,10 +20,10 @@ from forersi.agent_runtimes.account_profiles import (
     resolve_profile_config_dir,
 )
 from forersi.agent_runtimes.base_runtime import LOOPBACK_MCP_TIMEOUT_SECONDS
-from forersi.agent_runtimes.context_window import resolve_auto_compact_tokens
+from forersi.agent_runtimes.lifecycle.context_window import resolve_auto_compact_tokens
 from forersi.config import AgentConfig
+from forersi.sessions.location import is_isolated_session_cwd
 from forersi.utils.paths import remove_directory_tree, write_private_text
-from forersi.workflow_runtimes.session_location import is_isolated_session_cwd
 
 from .native_status import agy_python_command, status_line_settings
 
@@ -360,7 +360,7 @@ def write_agy_skills_manifest(
     """Write or remove `.agents/skills.json` for `skill_directories`; return `True` if written."""
     skills_path = agents_root / "skills.json"
     if skill_directories:
-        from forersi.workflow_runtimes.skills import build_antigravity_skills_manifest
+        from forersi.workflow_runtimes.knowledge.skills import build_antigravity_skills_manifest
 
         manifest = build_antigravity_skills_manifest(skill_directories)
         if manifest is not None:

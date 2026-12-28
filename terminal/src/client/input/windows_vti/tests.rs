@@ -546,14 +546,15 @@ fn windows_input_handoff_keeps_input_while_the_client_queue_is_full() {
             panic!("expected retained Windows input events");
         };
         assert_eq!(events.len(), 1, "logical input batches must stay separate");
-        shortcut_preserved |= crate::client::clipboard_images::should_bridge_clipboard_image_events(
-            &events,
-            true,
-            Some((
-                crossterm::event::KeyCode::Char('v'),
-                crossterm::event::KeyModifiers::CONTROL,
-            )),
-        );
+        shortcut_preserved |=
+            crate::client::clipboard::images::should_bridge_clipboard_image_events(
+                &events,
+                true,
+                Some((
+                    crossterm::event::KeyCode::Char('v'),
+                    crossterm::event::KeyModifiers::CONTROL,
+                )),
+            );
         delivered.extend(events);
     }
     assert_eq!(delivered, expected);
@@ -1609,10 +1610,12 @@ fn vti_us_international_dead_key_only_emits_composed_text() {
         events
             .into_iter()
             .flat_map(|event| match event.to_raw_input_event() {
-                crate::raw_input::RawInputEvent::Key(key) => {
+                crate::input::raw_input::RawInputEvent::Key(key) => {
                     crate::pane::test_encode_key_for_app(format!("\x1b[>{flags}u").as_bytes(), key)
                 }
-                crate::raw_input::RawInputEvent::Text(text) => text.as_str().as_bytes().to_vec(),
+                crate::input::raw_input::RawInputEvent::Text(text) => {
+                    text.as_str().as_bytes().to_vec()
+                }
                 _ => panic!("unexpected event while encoding dead-key input"),
             })
             .collect()
@@ -1737,7 +1740,7 @@ fn vti_win32_input_mode_non_us_shifted_text_preserves_generated_text() {
         ]
     );
 
-    let crate::raw_input::RawInputEvent::Key(key) = events[0].to_raw_input_event() else {
+    let crate::input::raw_input::RawInputEvent::Key(key) = events[0].to_raw_input_event() else {
         panic!("expected translated key");
     };
     assert_eq!(crate::pane::test_encode_key_for_app(b"", key.clone()), b"/");
@@ -1840,7 +1843,7 @@ fn vti_native_layout_text_and_command_modifiers_encode_by_role() {
         let [event] = events.as_slice() else {
             panic!("{name}: expected one translated event, got {events:?}");
         };
-        let crate::raw_input::RawInputEvent::Key(key) = event.to_raw_input_event() else {
+        let crate::input::raw_input::RawInputEvent::Key(key) = event.to_raw_input_event() else {
             panic!("{name}: expected translated key");
         };
 

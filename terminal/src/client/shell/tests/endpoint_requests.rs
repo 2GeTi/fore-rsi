@@ -70,7 +70,7 @@ impl crate::client::endpoint::EndpointTransport for TestTransport {
 fn local_selection_is_scheduled_ahead_of_a_full_event_queue() {
     use crate::client::{
         endpoint::{EndpointNegotiation, EndpointRegistry},
-        endpoint_commands::EndpointCommands,
+        host::endpoint_commands::EndpointCommands,
         ClientLoopEvent,
     };
     let mut endpoints = EndpointRegistry::new(
@@ -105,7 +105,7 @@ fn local_selection_is_scheduled_ahead_of_a_full_event_queue() {
 #[test]
 fn stale_queued_request_is_cancelled_without_blocking_the_current_generation() {
     use crate::client::endpoint::{EndpointNegotiation, EndpointRegistry};
-    use crate::client::endpoint_commands::EndpointCommands;
+    use crate::client::host::endpoint_commands::EndpointCommands;
 
     let (mut state, actions) = pending_popup();
     let stale_id = request_id(&actions).to_owned();
@@ -174,7 +174,7 @@ fn failed_selection_copy_does_not_send_terminal_input() {
     let mut state = ClientShellState::new(ClientShellConfig::from_config(&Config::default()));
     state.set_snapshot(Box::new(snapshot()));
     state.set_pane_surface(surface());
-    state.selection = Some(crate::selection::Selection::absolute_range(
+    state.selection = Some(crate::input::selection::Selection::absolute_range(
         "pane_1".into(),
         (0, 0),
         (0, 2),

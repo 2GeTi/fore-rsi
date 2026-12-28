@@ -182,7 +182,7 @@ setup(
                 "src/forersi/agent_runtimes/pi/ipc.ts",
                 "src/forersi/agent_runtimes/pi/context_window.ts",
                 "src/forersi/agent_runtimes/pi/login.ts",
-                "src/forersi/agent_runtimes/tool_stdio.py",
+                "src/forersi/agent_runtimes/tools/tool_stdio.py",
                 "src/forersi/agent_runtimes/antigravity/agy_launch.py",
                 "src/forersi/agent_runtimes/antigravity/native_status.py",
                 "src/forersi/agent_runtimes/antigravity/turn_events.py",

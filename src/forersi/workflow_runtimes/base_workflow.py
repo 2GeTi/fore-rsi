@@ -10,6 +10,7 @@ import hashlib
 import inspect
 import json
 import os
+import re
 import sqlite3
 import time
 from abc import ABC, abstractmethod
@@ -18,7 +19,7 @@ from contextlib import suppress
 from dataclasses import dataclass, replace
 from pathlib import Path
 from subprocess import CalledProcessError
-from typing import TYPE_CHECKING, ClassVar, Literal, TypeVar
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, TypeVar
 
 from loguru import logger
 
@@ -29,12 +30,17 @@ from forersi.agent_runtimes.account_profiles import (
     select_member_session_api_key,
 )
 from forersi.agent_runtimes.base_runtime import AgentRuntime
-from forersi.agent_runtimes.cache_lifecycle import (
+from forersi.agent_runtimes.lifecycle.cache_lifecycle import (
     EndpointCacheSamplePool,
     resolve_vendor_cache_profile,
 )
 from forersi.agent_runtimes.session_profiles import resolve_member_session_oauth_profile_id
-from forersi.agent_runtimes.usage import (
+from forersi.agent_runtimes.usage.store import (
+    parse_member_seat_and_generation,
+    resolve_canonical_member_target,
+    stat_sig,
+)
+from forersi.agent_runtimes.usage.summary import (
     MemberUsage,
     SessionUsageSummary,
     TokenUsage,
@@ -46,16 +52,24 @@ from forersi.agent_runtimes.usage import (
     read_saved_session_usage,
     save_session_usage,
 )
-from forersi.agent_runtimes.usage_store import resolve_canonical_member_target, stat_sig
 from forersi.config import AgentConfig, ReasoningEffort, WorkflowConfig
+from forersi.sessions.location import (
+    read_session_workflow_record,
+    resolve_session_agent_working_directory,
+)
 from forersi.utils.paths import (
     prune_covered_directories,
+    read_json_object,
     resolve_project_path,
     write_private_text,
 )
-from forersi.workflow_runtimes.activity_log import ActivityRecord, append_activity_record
+from forersi.utils.prompt_renderer import render_prompt_from_dirs
 from forersi.workflow_runtimes.base_agent import AgentState
-from forersi.workflow_runtimes.knowledge import (
+from forersi.workflow_runtimes.handoffs.briefing import (
+    HandoffSection,
+    has_pending_turn1_briefing,
+)
+from forersi.workflow_runtimes.knowledge.resolver import (
     ResolvedKnowledge,
     SnapshottedKnowledge,
     discover_available_knowledge,
@@ -66,24 +80,12 @@ from forersi.workflow_runtimes.knowledge import (
     session_knowledge_snapshots_root,
     snapshot_session_knowledge,
 )
-from forersi.workflow_runtimes.member_state_snapshot import (
-    list_workflow_team_members,
-    publish_workflow_agent_states,
-    read_preserved_pause_member_states,
-    resolve_effective_member_state,
-)
-from forersi.workflow_runtimes.run_state import WorkflowState
-from forersi.workflow_runtimes.session_location import (
-    read_session_workflow_record,
-    resolve_session_agent_working_directory,
-)
-from forersi.workflow_runtimes.shared_docs import (
+from forersi.workflow_runtimes.knowledge.shared_docs import (
     SharedDocs,
     SharedVisibilityScope,
     normalize_team_message_newlines,
 )
-from forersi.workflow_runtimes.sidebar_panes import sync_workflow_sidebar_panes
-from forersi.workflow_runtimes.skills import (
+from forersi.workflow_runtimes.knowledge.skills import (
     ResolvedSkill,
     SnapshottedSkill,
     discover_available_skills,
@@ -92,26 +94,30 @@ from forersi.workflow_runtimes.skills import (
     session_skills_root,
     snapshot_session_skills,
 )
-from forersi.workflow_runtimes.turn1_briefing import (
-    HandoffSection,
-    has_pending_turn1_briefing,
+from forersi.workflow_runtimes.monitoring.activity_log import ActivityRecord, append_activity_record
+from forersi.workflow_runtimes.monitoring.member_snapshot import (
+    list_workflow_team_members,
+    publish_workflow_agent_states,
+    read_preserved_pause_member_states,
+    resolve_effective_member_state,
 )
-from forersi.workflow_runtimes.types import BASELINE_ID, RoleActivityKind
-from forersi.workflow_runtimes.workspace_provisioning import (
+from forersi.workflow_runtimes.monitoring.sidebar_panes import sync_workflow_sidebar_panes
+from forersi.workflow_runtimes.types import BASELINE_ID, RoleActivityKind, WorkflowState
+from forersi.workflow_runtimes.workspaces.provisioning import (
     prune_git_common_dir,
     prune_git_worktrees,
 )
 
 if TYPE_CHECKING:
-    from forersi.agent_runtimes.tool_mcp import AgentTool, ToolMcpHost
-    from forersi.agent_runtimes.usage_store import PromptTokenTrace
+    from forersi.agent_runtimes.tools.tool_mcp import AgentTool, ToolMcpHost
+    from forersi.agent_runtimes.usage.store import PromptTokenTrace
     from forersi.workflow_runtimes.agent_scheduler import AgentScheduler
     from forersi.workflow_runtimes.base_agent import BaseAgent
     from forersi.workflow_runtimes.exploration_pool import ExplorationItem, ExplorationPool
-    from forersi.workflow_runtimes.knowledge_store import KnowledgeStore
+    from forersi.workflow_runtimes.exploration_pool.task import TaskSubmission
+    from forersi.workflow_runtimes.handoffs.turn_errors import AgentQuotaExhaustedError
+    from forersi.workflow_runtimes.knowledge.store import KnowledgeStore
     from forersi.workflow_runtimes.subworkflows import SubworkflowResult
-    from forersi.workflow_runtimes.task import TaskSubmission
-    from forersi.workflow_runtimes.turn_errors import AgentQuotaExhaustedError
     from forersi.workflow_runtimes.workgroup import Workgroup, Workgroups
 
 __all__ = [
@@ -316,7 +322,7 @@ class BaseWorkflow(ABC):
         self.session_knowledge: tuple[SnapshottedKnowledge, ...] = ()
         self.custom_knowledge_dirs: tuple[Path, ...] = ()
         self._unsnapshotted_custom_kb_dirs: tuple[Path, ...] = ()
-        from forersi.agent_runtimes.tool_mcp import ToolMcpHost
+        from forersi.agent_runtimes.tools.tool_mcp import ToolMcpHost
         from forersi.workflow_runtimes.agent_scheduler import AgentScheduler
         from forersi.workflow_runtimes.workgroup import Workgroups
 
@@ -344,6 +350,7 @@ class BaseWorkflow(ABC):
         self.member_tool_call_counts: dict[str, int] = self._load_persisted_member_tool_calls()
         self._saved_tool_calls_warmed = False
         self.shutting_down = False
+        self.host_stopping = False
         self.pausing_on_shutdown = False
         self.storage_abandoned = False
         self.stop_reason: str | None = None
@@ -639,12 +646,26 @@ class BaseWorkflow(ABC):
     async def after_run_teardown(self) -> None:
         """Run optional post-close report or usage publication after all member runtimes close."""
 
+    def _is_host_stopping(self) -> bool:
+        """Return `True` when `forersi stop` / `forersi delete` marked this host or its enclosing parent."""
+        if self.host_stopping:
+            return True
+        parent = self.enclosing_parent_workflow
+        if parent is not None and parent._is_host_stopping():
+            self.host_stopping = True
+            return True
+        stop_marker = self.runtime_directory / f".stop-{os.getpid()}"
+        if stop_marker.is_file():
+            self.host_stopping = True
+            return True
+        return False
+
     async def run(self, workspace_id: str) -> WorkflowState:
         """Execute `run_workflow`, drain `subflow_tasks`, and close all agent sessions concurrently.
 
         Called by `WorkflowRunner.run` while `self.tool_mcp_host` is serving role tools.
         """
-        from forersi.workflow_runtimes.turn_errors import extract_turn_faults
+        from forersi.workflow_runtimes.handoffs.turn_errors import extract_turn_faults
 
         outcome: WorkflowState | None = None
         failed = False
@@ -664,10 +685,16 @@ class BaseWorkflow(ABC):
                 try:
                     outcome = await self.run_workflow(workspace_id)
                 except BaseException as error:
-                    failed = True
+                    is_cancel = isinstance(error, asyncio.CancelledError)
+                    if is_cancel:
+                        self._is_host_stopping()
+                        if not self.standby:
+                            outcome = WorkflowState.STOPPED
+                    else:
+                        failed = True
+                        if not self.stop_reason:
+                            self.stop_reason = self.describe_unhandled_failure(error)
                     self.shutting_down = True
-                    if not self.stop_reason and not isinstance(error, asyncio.CancelledError):
-                        self.stop_reason = self.describe_unhandled_failure(error)
                     raise
                 finally:
                     self.shutting_down = True
@@ -680,9 +707,10 @@ class BaseWorkflow(ABC):
                     await self.close_workflow()
         except BaseException as error:
             self.shutting_down = True
-            if not self.stop_reason and not isinstance(error, asyncio.CancelledError):
+            is_cancel = isinstance(error, asyncio.CancelledError)
+            if not is_cancel and not self.stop_reason:
                 self.stop_reason = self.describe_unhandled_failure(error)
-            turn_faults = extract_turn_faults(error)
+            turn_faults = () if is_cancel else extract_turn_faults(error)
             if turn_faults:
                 failed = False
                 paused_on_fault = True
@@ -692,10 +720,11 @@ class BaseWorkflow(ABC):
                 logger.error("Workflow paused on runtime/quota fault: {}", self.stop_reason)
                 self.on_turn_fault_pause(self.stop_reason)
             else:
-                failed = True
+                failed = not is_cancel
                 raise
         finally:
             self.shutting_down = True
+            host_stopping = self._is_host_stopping()
             self.flush_pending_usage()
             final_paused = (
                 failed
@@ -732,7 +761,7 @@ class BaseWorkflow(ABC):
                     with suppress(OSError, sqlite3.Error, asyncio.CancelledError):
                         await self.portable_snapshot_task
                 with suppress(OSError, sqlite3.Error):
-                    from forersi.workflow_runtimes.session_snapshots import (
+                    from forersi.sessions.snapshots import (
                         snapshot_portable_harness_storage,
                     )
 
@@ -746,7 +775,8 @@ class BaseWorkflow(ABC):
                         paused_all=final_paused,
                         completed_all=not final_paused,
                     )
-                await self.mount_post_run_transcript_panes(workspace_id, paused=final_paused)
+                if not host_stopping and self.enclosing_parent_workflow is None:
+                    await self.mount_post_run_transcript_panes(workspace_id, paused=final_paused)
             await self.after_run_teardown()
         return outcome or WorkflowState.COMPLETED
 
@@ -1068,7 +1098,9 @@ class BaseWorkflow(ABC):
     def workflow_accessible_directories(self) -> tuple[Path, ...]:
         """Return deduplicated host directories all roles in this workflow may access outside `Path.cwd()`."""
         # Break import cycle with session_monitor -> base_workflow.
-        from forersi.workflow_runtimes.session_monitor import collect_target_accessible_directories
+        from forersi.workflow_runtimes.monitoring.session_monitor import (
+            collect_target_accessible_directories,
+        )
 
         pool = getattr(self, "exploration_pool", None)
         candidates: list[Path] = [
@@ -1112,6 +1144,21 @@ class BaseWorkflow(ABC):
         """
         return {}
 
+    def render_role_prompt(
+        self,
+        template: str,
+        context: Mapping[str, Any] | None = None,
+        *,
+        exploration_id: str | None = None,
+    ) -> str:
+        """Render `template` from `prompts_dirs` with `context`."""
+        _ = exploration_id
+        return render_prompt_from_dirs(
+            template,
+            self.prompts_dirs,
+            dict(context) if context is not None else {},
+        )
+
     @classmethod
     def resolve_coupled_inner_workflow_spec(
         cls,
@@ -1129,8 +1176,8 @@ class BaseWorkflow(ABC):
         import sqlite3
 
         from forersi.workflow_runtimes.exploration_pool import ExplorationPool
-        from forersi.workflow_runtimes.task import Task
-        from forersi.workflow_runtimes.watchdog_reports import WatchdogReports
+        from forersi.workflow_runtimes.exploration_pool.task import Task
+        from forersi.workflow_runtimes.monitoring.watchdog_reports import WatchdogReports
 
         try:
             ExplorationPool(session_directory, read_only=True).read_progress()
@@ -1243,7 +1290,7 @@ class BaseWorkflow(ABC):
             ):
                 return None
             return fallback_cfg
-        from forersi.agent_runtimes.usage_store import parse_member_seat_and_generation
+        from forersi.agent_runtimes.usage.store import parse_member_seat_and_generation
 
         _, seat_num, _ = parse_member_seat_and_generation(agent_name)
         slot_number: int | None = seat_num if seat_num >= 1 else None
@@ -1385,13 +1432,13 @@ class BaseWorkflow(ABC):
             ACTIVE_EXPLORATION_STATUSES,
             ExplorationPool,
         )
-        from forersi.workflow_runtimes.knowledge_store import (
+        from forersi.workflow_runtimes.exploration_pool.task import Task
+        from forersi.workflow_runtimes.knowledge.store import (
             KnowledgeStore,
             discover_persisted_session_knowledge_roots,
         )
-        from forersi.workflow_runtimes.task import Task
         from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
-        from forersi.workflow_runtimes.workspace_reclamation import (
+        from forersi.workflow_runtimes.workspaces.reclamation import (
             reclaim_retired_workspaces,
         )
 
@@ -1404,6 +1451,7 @@ class BaseWorkflow(ABC):
             elapsed_clock=lambda: task.elapsed_seconds,
         )
         pool.clear_open_active_work_spans()
+        worker_stop_reason = redact_worker_budget_figures(stop.reason)
         for item in pool.list():
             if item.exploration_id and item.status in ACTIVE_EXPLORATION_STATUSES:
                 baseline_ok = not item.experiment_spec or any(
@@ -1412,7 +1460,9 @@ class BaseWorkflow(ABC):
                 status = (
                     "mature" if item.exploration_id == BASELINE_ID and baseline_ok else "retired"
                 )
-                pool.update(item.exploration_id, status=status, branch_stop_reason=stop.reason)
+                pool.update(
+                    item.exploration_id, status=status, branch_stop_reason=worker_stop_reason
+                )
         await cls.cleanup_stopped_session_resources(
             session_directory,
             reason=f"Workflow finalized (operator): {stop.reason}",
@@ -1428,12 +1478,14 @@ class BaseWorkflow(ABC):
                 WorkflowRunner.runtime_directory(session_directory)
                 / WorkflowConfig.SESSION_RECORD_NAME
             )
-            if record_path.is_file():
-                with suppress(OSError, UnicodeError, json.JSONDecodeError):
-                    record = json.loads(record_path.read_text(encoding="utf-8"))
+            try:
+                record = read_json_object(record_path)
+                if record is not None:
                     record["state"] = WorkflowState.STOPPED.value
                     record["stop_reason"] = stop.reason
                     write_private_text(record_path, json.dumps(record, indent=2) + "\n")
+            except OSError as error:
+                logger.warning("Failed to finalize workflow record at {}: {}", record_path, error)
             persisted_roots = discover_persisted_session_knowledge_roots(session_directory)
             package_roots = persisted_roots or tuple(getattr(cls, "knowledge_dirs", ()))
             assert task.current_task is not None
@@ -1824,7 +1876,7 @@ class BaseWorkflow(ABC):
         if not configured_model or not configured_model.strip():
             return True
         from forersi.agent_runtimes.account_profiles import models_match_quota_key
-        from forersi.agent_runtimes.pricing import pricing_slug_candidates
+        from forersi.agent_runtimes.usage.pricing import pricing_slug_candidates
 
         configured_slugs = set(pricing_slug_candidates(configured_model))
         for recorded in recorded_models:
@@ -1982,8 +2034,8 @@ class BaseWorkflow(ABC):
     ) -> bool:
         """Queue `message` into `agent`'s inbox by default, or steer mid-turn only when `steer=True`."""
         from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent
-        from forersi.workflow_runtimes.step_tools import format_direct_speaker_note
-        from forersi.workflow_runtimes.turn_errors import TURN_RUNTIME_EXCEPTIONS
+        from forersi.workflow_runtimes.handoffs.turn_errors import TURN_RUNTIME_EXCEPTIONS
+        from forersi.workflow_runtimes.state_graph import format_direct_speaker_note
 
         sender_label = BaseAgent.sender_label(sender)
         if steer and agent.state == AgentState.RUNNING:
@@ -2336,6 +2388,59 @@ class BaseWorkflow(ABC):
         """Return `agent`'s published state, surfacing `'auth_required'` on entry/Coordinator and resting waits."""
         return resolve_effective_member_state(self, agent)
 
+    def accumulated_seat_tool_calls(self, workgroup_name: str, agent_name: str) -> int:
+        """Sum recorded `member_tool_call_counts` across all rotated shifts of `(workgroup_name, agent_name)`."""
+        prefix, seat_num, _ = parse_member_seat_and_generation(agent_name)
+        if seat_num <= 0:
+            return max(0, self.member_tool_call_counts.get(f"{workgroup_name}/{agent_name}", 0))
+        total = 0
+        wg_prefix = f"{workgroup_name}/"
+        for full_key, count in self.member_tool_call_counts.items():
+            if not full_key.startswith(wg_prefix):
+                continue
+            cand_ag = full_key[len(wg_prefix) :]
+            c_pref, c_seat, _ = parse_member_seat_and_generation(cand_ag)
+            if c_pref == prefix and c_seat == seat_num and count > 0:
+                total += int(count)
+        return total
+
+    def effective_sidebar_wait_target(
+        self,
+        agent: BaseAgent,
+        state: str | None = None,
+    ) -> str:
+        """Return a compact language-neutral wait target code (`eval:#12`, `review`, `inner`, etc.)."""
+        if self.shutting_down or self.standby:
+            return ""
+        eff_state = state if state is not None else self.effective_sidebar_state(agent)
+        if eff_state not in ("waiting", "queued", "sleeping"):
+            return ""
+        if eff_state == "queued":
+            return "slot"
+        role_name = agent.role_name
+        if role_name == "Supervisor":
+            return "inner"
+        if eff_state != "waiting":
+            return ""
+        if role_name == "Checker":
+            return "review"
+        if role_name == "Experimenter":
+            return "eval"
+        if role_name == "Knowledge":
+            return "curation"
+        active_ids = agent.active_usage_node_ids()
+        if active_ids:
+            nid = active_ids[0]
+            pool = self.active_work_pool()
+            if pool is not None:
+                with suppress(FileNotFoundError, sqlite3.Error):
+                    item = pool.get(nid)
+                    if item.status in ("queued_for_experiment", "experimenting"):
+                        return f"eval:#{nid}"
+                    if item.status == "pending_confirmation":
+                        return f"review:#{nid}"
+        return ""
+
     def set_harness_auth_required(self, harness_name: str, required: bool) -> None:
         """Update live sign-in-required status for `harness_name` and refresh Coordinator/sidebar badges."""
         key = normalize_short_harness(harness_name)
@@ -2391,12 +2496,10 @@ class BaseWorkflow(ABC):
             / WorkflowConfig.RUNTIME_DIR_NAME
             / WorkflowConfig.SESSION_RECORD_NAME
         )
-        if not record_path.is_file():
-            return
-        with suppress(OSError, UnicodeError, json.JSONDecodeError):
-            record = json.loads(record_path.read_text(encoding="utf-8"))
+        try:
+            record = read_json_object(record_path)
             if (
-                isinstance(record, dict)
+                record is not None
                 and record.get("state") == WorkflowState.RUNNING.value
                 and record.get("stopping_mode") != mode
             ):
@@ -2404,6 +2507,8 @@ class BaseWorkflow(ABC):
                     return
                 record["stopping_mode"] = mode
                 write_private_text(record_path, json.dumps(record, indent=2) + "\n")
+        except OSError as error:
+            logger.warning("Failed to update stopping mode at {}: {}", record_path, error)
 
     async def resolve_quota_exhaustion(
         self,
@@ -2614,7 +2719,7 @@ class BaseWorkflow(ABC):
         async def run_snapshot() -> None:
             try:
                 # Break import cycle with session_snapshots -> agent_runtimes.
-                from forersi.workflow_runtimes.session_snapshots import (
+                from forersi.sessions.snapshots import (
                     snapshot_portable_harness_storage,
                 )
 
@@ -2643,14 +2748,23 @@ class BaseWorkflow(ABC):
         self.pending_usage_summary = None
         if self.storage_abandoned:
             return SessionUsageSummary()
-        with suppress(OSError):
-            # Break import cycle with session_snapshots -> agent_runtimes.
-            from forersi.workflow_runtimes.session_snapshots import (
-                snapshot_portable_harness_storage,
-            )
+        now = time.monotonic()
+        if self.last_portable_snapshot_at is None or (now - self.last_portable_snapshot_at) >= 5.0:
+            with suppress(OSError):
+                # Break import cycle with session_snapshots -> agent_runtimes.
+                from forersi.sessions.snapshots import (
+                    snapshot_portable_harness_storage,
+                )
 
-            snapshot_portable_harness_storage(self.session_directory)
-            self.last_portable_snapshot_at = time.monotonic()
+                snapshot_portable_harness_storage(self.session_directory)
+                self.last_portable_snapshot_at = time.monotonic()
+        if (
+            active_seconds is None
+            and items is None
+            and self.cached_usage_summary is not None
+            and (time.monotonic() - self.last_usage_written_at) < 1.5
+        ):
+            return self.cached_usage_summary
         summary = self.collect_usage(active_seconds=active_seconds, items=items)
         if not summary.is_empty:
             save_session_usage(self.session_directory, summary)
@@ -2710,8 +2824,8 @@ class BaseWorkflow(ABC):
         include_saved: bool = False,
     ) -> bool:
         """Refresh `self.member_tool_call_counts` and live pane step badges off the `asyncio` event loop."""
-        from forersi.agent_runtimes.saved_transcript import discover_saved_members
-        from forersi.workflow_runtimes.inflight_pulse import count_member_tool_calls
+        from forersi.agent_runtimes.usage.saved_transcript import discover_saved_members
+        from forersi.workflow_runtimes.monitoring.activity_pulse import count_member_tool_calls
 
         live_targets: list[tuple[str, str, BaseAgent, tuple[Path, ...]]] = []
         for group in tuple(self.workgroups.values()):
@@ -2744,6 +2858,9 @@ class BaseWorkflow(ABC):
 
         session_dir = self.session_directory
 
+        persisted_counts = dict(self.member_tool_call_counts)
+        already_warmed = self._saved_tool_calls_warmed
+
         def _compute_off_loop() -> dict[tuple[str, str], int]:
             computed: dict[tuple[str, str], int] = {}
             live_pairs: set[tuple[str, str]] = set()
@@ -2759,6 +2876,11 @@ class BaseWorkflow(ABC):
             if include_saved:
                 all_saved = known_saved_pairs | discover_saved_members(session_dir)
                 for wg_name, ag_name in all_saved - live_pairs:
+                    member_key = f"{wg_name}/{ag_name}"
+                    if already_warmed and member_key in persisted_counts:
+                        continue
+                    if persisted_counts.get(member_key, 0) > 0:
+                        continue
                     computed[wg_name, ag_name] = count_member_tool_calls(
                         session_dir,
                         wg_name,
@@ -2771,24 +2893,36 @@ class BaseWorkflow(ABC):
 
         computed_counts = await asyncio.to_thread(_compute_off_loop)
         snapshot_dirty = False
-        pane_updates: list[tuple[BaseAgent, int]] = []
+        pane_updates: list[tuple[BaseAgent, int, int]] = []
         live_agent_by_pair = {(wg, ag): agent for wg, ag, agent, _ in live_targets}
         for (wg_name, ag_name), steps in computed_counts.items():
             member_key = f"{wg_name}/{ag_name}"
             if self.member_tool_call_counts.get(member_key) != steps:
                 self.member_tool_call_counts[member_key] = steps
                 snapshot_dirty = True
+        for (wg_name, ag_name), steps in computed_counts.items():
             live_agent = live_agent_by_pair.get((wg_name, ag_name))
             if live_agent is not None:
                 runtime = live_agent.agent_runtime
+                seat_steps = self.accumulated_seat_tool_calls(wg_name, ag_name)
                 runtime.desired_pane_tool_calls = steps
-                if runtime.pane_id is not None and runtime.current_pane_tool_calls != steps:
-                    pane_updates.append((live_agent, steps))
+                runtime.desired_pane_seat_tool_calls = seat_steps
+                if runtime.pane_id is not None and (
+                    runtime.current_pane_tool_calls != steps
+                    or runtime.current_pane_seat_tool_calls != seat_steps
+                ):
+                    pane_updates.append((live_agent, steps, seat_steps))
         if include_saved:
             self._saved_tool_calls_warmed = True
         if pane_updates:
             await asyncio.gather(
-                *(ag.agent_runtime.publish_tool_calls_to_pane(steps) for ag, steps in pane_updates),
+                *(
+                    ag.agent_runtime.publish_tool_calls_to_pane(
+                        steps,
+                        seat_tool_calls=seat_steps,
+                    )
+                    for ag, steps, seat_steps in pane_updates
+                ),
                 return_exceptions=True,
             )
         return snapshot_dirty
@@ -2942,6 +3076,7 @@ class BaseWorkflow(ABC):
         enforcement, and publishes `<session>/runtime/subworkflows.json` so `Work progress`
         displays the run directly with 1-click drill-down.
         """
+        from forersi.workflow_runtimes.exploration_pool.task import Task, TaskSubmission
         from forersi.workflow_runtimes.subworkflows import (
             SubworkflowBinding,
             build_subworkflow_result,
@@ -2952,7 +3087,6 @@ class BaseWorkflow(ABC):
             summarize_subworkflow_outcome,
             upsert_subworkflow_binding,
         )
-        from forersi.workflow_runtimes.task import Task, TaskSubmission
         from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 
         workflow_cls, workflow_spec = resolve_subworkflow_target(workflow)
@@ -3078,8 +3212,10 @@ class BaseWorkflow(ABC):
                 and child_task_store.current_task is not None
                 and not runner.workflow.subworkflow_reparse_task
             ):
-                with suppress(OSError):
+                try:
                     write_private_text(digest_file, f"{current_task_digest}\n")
+                except OSError as error:
+                    logger.warning("Failed to persist subworkflow task digest {}: {}", digest_file, error)
             runner.workflow.parent_usage_listener = None
             runner.workflow.parent_auth_listener = None
             summary = summarize_subworkflow_outcome(
@@ -3165,7 +3301,7 @@ class BaseWorkflow(ABC):
             return
         session_name = self.terminal_session_name
         try:
-            from forersi.agent_runtimes.saved_transcript import (
+            from forersi.agent_runtimes.usage.saved_transcript import (
                 discover_saved_members,
                 mount_saved_member_panes,
             )
@@ -3216,6 +3352,19 @@ class BaseWorkflow(ABC):
             )
         except (OSError, ValueError, RuntimeError, CalledProcessError) as exc:
             logger.warning("Skipping post-run transcript pane mount for {}: {}", session_name, exc)
+
+
+def redact_worker_budget_figures(text: str) -> str:
+    """Strip explicit USD dollar figures from worker-visible `branch_stop_reason` strings."""
+    if not text or ("$" not in text and "USD" not in text):
+        return text
+    without_parens = re.sub(r"\s*\([^()\n]*(?:\$\d|\bUSD\b)[^()\n]*\)", "", text)
+    redacted = re.sub(
+        r"(?:<=|>=|<|>|~)?\$\d[\d,]*(?:\.\d+)?(?:\s*USD)?|\b\d[\d,]*(?:\.\d+)?\s*USD\b",
+        "configured budget",
+        without_parens,
+    )
+    return " ".join(redacted.split()).strip()
 
 
 def monotonic_max_token_usage(left: TokenUsage, right: TokenUsage) -> TokenUsage:

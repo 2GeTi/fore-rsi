@@ -16,18 +16,22 @@ from collections.abc import Mapping
 from contextlib import suppress
 from pathlib import Path
 
+from loguru import logger
+
 from forersi.utils.paths import (
+    exclusive_file_lock,
     is_link_or_junction,
     link_directory,
     link_or_copy_shared_file,
     merge_and_link_shared_subdir,
+    read_json_object,
     remove_directory_tree,
     unlink_link_or_junction,
     write_private_bytes,
     write_private_text,
 )
 from forersi.utils.process import BACKGROUND_PROCESS_FLAGS
-from forersi.workflow_runtimes.task_state import normalize_budget_harness_key
+from forersi.workflow_runtimes.exploration_pool.task_state import normalize_budget_harness_key
 
 from .inspection import (
     AGY_FILE_TOKEN_FILENAME,
@@ -46,7 +50,6 @@ from .inspection import (
     inspect_profile_directory,
     parse_agy_oauth_token_dict,
     read_desktop_agy_oauth_payload,
-    read_json_dict,
     resolve_host_home,
     state_root_for_home,
 )
@@ -158,7 +161,7 @@ def active_account_profile_stamp(
     if (cached := PROFILE_STAMP_CACHE.get(marker)) and cached[:2] == signature:
         raw_id, generation, marker_ns = cached[2]
     else:
-        data = read_json_dict(marker)
+        data = read_json_object(marker) or {}
         raw_id = (
             "default"
             if normalized not in ISOLATED_PROFILE_HARNESSES
@@ -198,6 +201,11 @@ def resolve_effective_profile_id(normalized: str, profile_id: str | None, home: 
     )
 
 
+def _provisioning_lock_path(normalized_harness: str, *, home: Path | None = None) -> Path:
+    """Return the cross-process lock file serializing profile links and wrapper-home mutations."""
+    return harness_profiles_root(normalized_harness, home=home) / ".provisioning.lock"
+
+
 def write_active_profile_marker(
     normalized_harness: str,
     profile_id: str,
@@ -205,16 +213,19 @@ def write_active_profile_marker(
     home: Path | None = None,
 ) -> None:
     """Atomically bump `generation` in `active.json` and evict cached auth probes."""
-    marker = harness_profiles_root(normalized_harness, home=home) / ACTIVE_MARKER_FILENAME
-    raw_gen = read_json_dict(marker).get("generation")
-    next_gen = int(raw_gen) + 1 if isinstance(raw_gen, int) and not isinstance(raw_gen, bool) else 1
-    payload = {"profile_id": profile_id, "generation": next_gen, "updated_at": time.time()}
-    write_private_text(marker, json.dumps(payload, separators=(",", ":")) + "\n")
-    PROFILE_STAMP_CACHE.pop(marker, None)
-    state_dir = state_root_for_home(home)
-    for cache_name in (AUTH_PROBE_CACHE_FILENAME, "agy_headless_auth.json"):
-        with suppress(OSError):
-            (state_dir / cache_name).unlink(missing_ok=True)
+    with exclusive_file_lock(_provisioning_lock_path(normalized_harness, home=home)):
+        marker = harness_profiles_root(normalized_harness, home=home) / ACTIVE_MARKER_FILENAME
+        raw_gen = (read_json_object(marker) or {}).get("generation")
+        next_gen = (
+            int(raw_gen) + 1 if isinstance(raw_gen, int) and not isinstance(raw_gen, bool) else 1
+        )
+        payload = {"profile_id": profile_id, "generation": next_gen, "updated_at": time.time()}
+        write_private_text(marker, json.dumps(payload, separators=(",", ":")) + "\n")
+        PROFILE_STAMP_CACHE.pop(marker, None)
+        state_dir = state_root_for_home(home)
+        for cache_name in (AUTH_PROBE_CACHE_FILENAME, "agy_headless_auth.json"):
+            with suppress(OSError):
+                (state_dir / cache_name).unlink(missing_ok=True)
 
 
 def resolve_profile_config_dir(
@@ -235,12 +246,18 @@ def resolve_profile_config_dir(
             return resolved_isolated
     if normalized == "antigravity":
         for conv_subdir in ("conversations", "brain"):
-            with suppress(OSError):
-                (default_dir / conv_subdir).mkdir(mode=0o700, parents=True, exist_ok=True)
+            target_subdir = default_dir / conv_subdir
+            try:
+                target_subdir.mkdir(mode=0o700, parents=True, exist_ok=True)
+            except OSError as error:
+                logger.warning("Could not create antigravity directory {}: {}", target_subdir, error)
     elif normalized == "codex":
         for session_subdir in ("sessions", "archived_sessions"):
-            with suppress(OSError):
-                (default_dir / session_subdir).mkdir(mode=0o700, parents=True, exist_ok=True)
+            target_subdir = default_dir / session_subdir
+            try:
+                target_subdir.mkdir(mode=0o700, parents=True, exist_ok=True)
+            except OSError as error:
+                logger.warning("Could not create codex directory {}: {}", target_subdir, error)
     return default_dir
 
 
@@ -339,10 +356,11 @@ def remove_isolated_profile_storage(
     normalized = normalize_budget_harness_key(harness_key)
     if normalized == "claude" and profile_dir.is_dir():
         run_claude_isolated_logout(profile_dir, home=home)
-    if normalized == "antigravity":
-        _remove_agy_wrapper_home(profile_dir.name, home=home)
-    _unlink_direct_links(profile_dir)
-    remove_directory_tree(profile_dir, ignore_errors=True)
+    with exclusive_file_lock(_provisioning_lock_path(normalized, home=home)):
+        if normalized == "antigravity":
+            _remove_agy_wrapper_home(profile_dir.name, home=home)
+        _unlink_direct_links(profile_dir)
+        remove_directory_tree(profile_dir, ignore_errors=True)
 
 
 def run_claude_isolated_logout(profile_dir: Path, *, home: Path | None = None) -> None:
@@ -375,19 +393,26 @@ def seed_default_agy_file_token(default_dir: Path, *, home: Path | None = None) 
     existing host sign-ins remain active while staying completely decoupled from subsequent Desktop
     `Antigravity.app` Keychain switches.
     """
-    file_token = default_dir / AGY_FILE_TOKEN_FILENAME
-    if file_token.is_file():
-        return
-    with suppress(OSError):
-        if (
-            default_dir.resolve() == default_harness_config_dir("antigravity", home=home).resolve()
-            and (payload := read_desktop_agy_oauth_payload(home=home)) is not None
-        ):
-            write_private_bytes(file_token, payload[0])
+    with exclusive_file_lock(_provisioning_lock_path("antigravity", home=home)):
+        file_token = default_dir / AGY_FILE_TOKEN_FILENAME
+        if file_token.is_file():
             return
-        unified_token = default_dir / AGY_UNIFIED_TOKEN_FILENAME
-        if unified_token.is_file() and parse_agy_oauth_token_dict(read_json_dict(unified_token))[0]:
-            write_private_bytes(file_token, unified_token.read_bytes())
+        try:
+            if (
+                default_dir.resolve()
+                == default_harness_config_dir("antigravity", home=home).resolve()
+                and (payload := read_desktop_agy_oauth_payload(home=home)) is not None
+            ):
+                write_private_bytes(file_token, payload[0])
+                return
+            unified_token = default_dir / AGY_UNIFIED_TOKEN_FILENAME
+            if (
+                unified_token.is_file()
+                and parse_agy_oauth_token_dict(read_json_object(unified_token) or {})[0]
+            ):
+                write_private_bytes(file_token, unified_token.read_bytes())
+        except OSError as error:
+            logger.warning("Could not seed antigravity OAuth file token {}: {}", file_token, error)
 
 
 def ensure_agy_onboarding_complete(profile_dir: Path) -> None:
@@ -400,11 +425,13 @@ def ensure_agy_onboarding_complete(profile_dir: Path) -> None:
     onboarding_path = profile_dir / "cache" / "onboarding.json"
     if onboarding_path.is_file() and not onboarding_path.is_symlink():
         return
-    with suppress(OSError):
+    try:
         write_private_text(
             onboarding_path,
             json.dumps({"onboardingComplete": True}, indent=2) + "\n",
         )
+    except OSError as error:
+        logger.warning("Could not write antigravity onboarding marker {}: {}", onboarding_path, error)
 
 
 def ensure_agy_wrapper_home(
@@ -423,60 +450,75 @@ def ensure_agy_wrapper_home(
     tokens and GCP project caches per profile.
     """
     real_home = resolve_host_home(home).resolve()
-    wrapper_home = (
-        harness_profiles_root("antigravity", home=real_home) / "homes" / profile_id
-    ).resolve()
-    wrapper_home.mkdir(mode=0o700, parents=True, exist_ok=True)
-    is_signed_out = profile_id == SIGNED_OUT_PROFILE_ID
+    with exclusive_file_lock(_provisioning_lock_path("antigravity", home=real_home)):
+        wrapper_home = (
+            harness_profiles_root("antigravity", home=real_home) / "homes" / profile_id
+        ).resolve()
+        wrapper_home.mkdir(mode=0o700, parents=True, exist_ok=True)
+        is_signed_out = profile_id == SIGNED_OUT_PROFILE_ID
 
-    if not is_signed_out and real_home.is_dir():
-        for base_dot in (".config", ".local", ".cache"):
-            with suppress(OSError):
-                (real_home / base_dot).mkdir(mode=0o700, parents=True, exist_ok=True)
-        expected_names: set[str] = {".gemini"}
-        with suppress(OSError):
-            for entry in real_home.iterdir():
+        if not is_signed_out and real_home.is_dir():
+            for base_dot in (".config", ".local", ".cache"):
+                try:
+                    (real_home / base_dot).mkdir(mode=0o700, parents=True, exist_ok=True)
+                except OSError as error:
+                    logger.debug("Skipped creating host dir {}: {}", real_home / base_dot, error)
+            expected_names: set[str] = {".gemini"}
+            try:
+                home_entries = list(real_home.iterdir())
+            except OSError as error:
+                logger.warning("Failed to list host home {} for agy wrapper: {}", real_home, error)
+                home_entries = []
+            for entry in home_entries:
                 if entry.name == ".gemini":
                     continue
                 expected_names.add(entry.name)
                 target = wrapper_home / entry.name
-                with suppress(OSError):
+                try:
                     if entry.is_dir():
                         link_directory(target, entry, replace_stale=True)
                     elif entry.is_file() or entry.is_symlink():
                         link_or_copy_shared_file(target, entry)
+                except OSError as error:
+                    logger.debug("Skipped linking host home entry {} -> {}: {}", entry, target, error)
             for existing in list(wrapper_home.iterdir()):
                 if existing.name not in expected_names and is_link_or_junction(existing):
                     unlink_link_or_junction(existing)
 
-    gem_wrap = wrapper_home / ".gemini"
-    if is_link_or_junction(gem_wrap):
-        unlink_link_or_junction(gem_wrap)
-    gem_wrap.mkdir(mode=0o700, parents=True, exist_ok=True)
+        gem_wrap = wrapper_home / ".gemini"
+        if is_link_or_junction(gem_wrap):
+            unlink_link_or_junction(gem_wrap)
+        gem_wrap.mkdir(mode=0o700, parents=True, exist_ok=True)
 
-    real_gem = real_home / ".gemini"
-    if not is_signed_out and real_gem.is_dir():
-        with suppress(OSError):
-            for entry in real_gem.iterdir():
+        real_gem = real_home / ".gemini"
+        if not is_signed_out and real_gem.is_dir():
+            try:
+                gem_entries = list(real_gem.iterdir())
+            except OSError as error:
+                logger.warning("Failed to list {} for agy wrapper: {}", real_gem, error)
+                gem_entries = []
+            for entry in gem_entries:
                 if (
-                    entry.name in ("antigravity-cli", "antigravity", "antigravity-unified-session")
+                    entry.name
+                    in ("antigravity-cli", "antigravity", "antigravity-unified-session")
                     or "oauth-token" in entry.name
                 ):
                     continue
                 target = gem_wrap / entry.name
-                with suppress(OSError):
+                try:
                     if entry.is_dir():
                         link_directory(target, entry, replace_stale=True)
                     elif entry.is_file() or entry.is_symlink():
                         link_or_copy_shared_file(target, entry)
+                except OSError as error:
+                    logger.warning("Failed to link .gemini entry {} -> {}: {}", entry, target, error)
 
-    profile_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-    if not is_signed_out:
-        default_dir = default_harness_config_dir("antigravity", home=real_home)
-        sync_isolated_profile_links("antigravity", profile_dir, default_dir)
-    with suppress(OSError):
+        profile_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if not is_signed_out:
+            default_dir = default_harness_config_dir("antigravity", home=real_home)
+            sync_isolated_profile_links("antigravity", profile_dir, default_dir)
         link_directory(gem_wrap / "antigravity-cli", profile_dir.resolve(), replace_stale=True)
-    return wrapper_home
+        return wrapper_home
 
 
 def sync_isolated_profile_links(harness_key: str, profile_dir: Path, default_dir: Path) -> None:
@@ -484,51 +526,86 @@ def sync_isolated_profile_links(harness_key: str, profile_dir: Path, default_dir
     with suppress(OSError):
         if profile_dir.resolve() == default_dir.resolve():
             return
-    profile_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-    shared_dirs: tuple[str, ...] = ()
-    shared_files: tuple[str, ...] = ()
-    if harness_key == "antigravity":
-        for conv_subdir in ("conversations", "brain"):
-            with suppress(OSError):
-                merge_and_link_shared_subdir(
-                    profile_dir / conv_subdir,
-                    default_dir / conv_subdir,
-                )
-        shared_dirs = ("builtin", "plugin_bin", "plugin_cli_shims", "plugin_data")
-        _sync_sanitized_agy_settings(profile_dir / "settings.json", default_dir / "settings.json")
-        ensure_agy_onboarding_complete(profile_dir)
-    elif harness_key == "codex":
-        for session_subdir in ("sessions", "archived_sessions"):
-            with suppress(OSError):
-                merge_and_link_shared_subdir(
-                    profile_dir / session_subdir,
-                    default_dir / session_subdir,
-                )
-        shared_dirs = ("skills", "rules", "memories", "memories_v2", "plugins", "packages")
-        shared_files = ("AGENTS.md", "hooks.json", "herdr-agent-state.sh")
-        _sync_codex_config_toml(profile_dir / "config.toml", default_dir / "config.toml")
-    elif harness_key == "pi":
-        shared_dirs = ("bin", "skills", "extensions", "prompts")
-        shared_files = ("settings.json", "models.json", "models-store.json", "trust.json")
-    elif harness_key == "claude":
-        shared_dirs = ("skills", "hooks", "plugins", "agents", "commands")
-        shared_files = ("CLAUDE.md",)
-        _sync_sanitized_claude_settings(
-            profile_dir / "settings.json", default_dir / "settings.json"
-        )
-    for name in shared_dirs:
-        if (default_dir / name).is_dir():
-            with suppress(OSError):
-                link_directory(profile_dir / name, default_dir / name, replace_stale=True)
-    for name in shared_files:
-        if (default_dir / name).is_file():
-            with suppress(OSError):
-                link_or_copy_shared_file(profile_dir / name, default_dir / name)
+    normalized = normalize_budget_harness_key(harness_key)
+    lock_file = default_dir.parent / f".forersi-{normalized}-profile-links.lock"
+    with exclusive_file_lock(lock_file):
+        profile_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        shared_dirs: tuple[str, ...] = ()
+        shared_files: tuple[str, ...] = ()
+        if normalized == "antigravity":
+            for conv_subdir in ("conversations", "brain"):
+                try:
+                    merge_and_link_shared_subdir(
+                        profile_dir / conv_subdir,
+                        default_dir / conv_subdir,
+                    )
+                except OSError as error:
+                    logger.warning(
+                        "Failed to link shared antigravity subdir {} -> {}: {}",
+                        profile_dir / conv_subdir,
+                        default_dir / conv_subdir,
+                        error,
+                    )
+            shared_dirs = ("builtin", "plugin_bin", "plugin_cli_shims", "plugin_data")
+            _sync_sanitized_agy_settings(
+                profile_dir / "settings.json", default_dir / "settings.json"
+            )
+            ensure_agy_onboarding_complete(profile_dir)
+        elif normalized == "codex":
+            for session_subdir in ("sessions", "archived_sessions"):
+                try:
+                    merge_and_link_shared_subdir(
+                        profile_dir / session_subdir,
+                        default_dir / session_subdir,
+                    )
+                except OSError as error:
+                    logger.warning(
+                        "Failed to link shared codex subdir {} -> {}: {}",
+                        profile_dir / session_subdir,
+                        default_dir / session_subdir,
+                        error,
+                    )
+            shared_dirs = ("skills", "rules", "memories", "memories_v2", "plugins", "packages")
+            shared_files = ("AGENTS.md", "hooks.json", "herdr-agent-state.sh")
+            _sync_codex_config_toml(profile_dir / "config.toml", default_dir / "config.toml")
+        elif normalized == "pi":
+            shared_dirs = ("bin", "skills", "extensions", "prompts")
+            shared_files = ("settings.json", "models.json", "models-store.json", "trust.json")
+        elif normalized == "claude":
+            shared_dirs = ("skills", "hooks", "plugins", "agents", "commands")
+            shared_files = ("CLAUDE.md",)
+            _sync_sanitized_claude_settings(
+                profile_dir / "settings.json", default_dir / "settings.json"
+            )
+        for name in shared_dirs:
+            if (default_dir / name).is_dir():
+                try:
+                    link_directory(profile_dir / name, default_dir / name, replace_stale=True)
+                except OSError as error:
+                    logger.warning(
+                        "Failed to link shared {} dir {} -> {}: {}",
+                        normalized,
+                        profile_dir / name,
+                        default_dir / name,
+                        error,
+                    )
+        for name in shared_files:
+            if (default_dir / name).is_file():
+                try:
+                    link_or_copy_shared_file(profile_dir / name, default_dir / name)
+                except OSError as error:
+                    logger.warning(
+                        "Failed to link shared {} file {} -> {}: {}",
+                        normalized,
+                        profile_dir / name,
+                        default_dir / name,
+                        error,
+                    )
 
 
 def _sync_sanitized_agy_settings(target_path: Path, source_path: Path) -> None:
     """Mirror non-API-key Antigravity `settings.json` keys so isolated OAuth profiles stay active."""
-    if not (parsed := read_json_dict(source_path)):
+    if not (parsed := read_json_object(source_path)):
         with suppress(OSError):
             target_path.unlink(missing_ok=True)
         return
@@ -538,13 +615,15 @@ def _sync_sanitized_agy_settings(target_path: Path, source_path: Path) -> None:
         if not (key == "modelProvider" and str(val).strip().lower() == "gemini")
     }
     formatted = json.dumps(sanitized, indent=2, ensure_ascii=False) + "\n"
-    with suppress(OSError):
+    try:
         if (
             not target_path.is_file()
             or target_path.is_symlink()
             or target_path.read_text(encoding="utf-8") != formatted
         ):
             write_private_text(target_path, formatted)
+    except OSError as error:
+        logger.warning("Failed to sync sanitized agy settings to {}: {}", target_path, error)
 
 
 def _sync_codex_config_toml(target_path: Path, source_path: Path) -> None:
@@ -568,13 +647,15 @@ def _sync_codex_config_toml(target_path: Path, source_path: Path) -> None:
             ):
                 write_private_text(target_path, rewritten)
             return
-    with suppress(OSError):
+    try:
         link_or_copy_shared_file(target_path, source_path)
+    except OSError as error:
+        logger.warning("Failed to link codex config {} -> {}: {}", source_path, target_path, error)
 
 
 def _sync_sanitized_claude_settings(target_path: Path, source_path: Path) -> None:
     """Mirror non-secret Claude `settings.json` keys so isolated OAuth profiles are not shadowed."""
-    if not (parsed := read_json_dict(source_path)):
+    if not (parsed := read_json_object(source_path)):
         with suppress(OSError):
             target_path.unlink(missing_ok=True)
         return
@@ -588,13 +669,15 @@ def _sync_sanitized_claude_settings(target_path: Path, source_path: Path) -> Non
         else:
             sanitized.pop("env", None)
     formatted = json.dumps(sanitized, indent=2, ensure_ascii=False) + "\n"
-    with suppress(OSError):
+    try:
         if (
             not target_path.is_file()
             or target_path.is_symlink()
             or target_path.read_text(encoding="utf-8") != formatted
         ):
             write_private_text(target_path, formatted)
+    except OSError as error:
+        logger.warning("Failed to sync sanitized claude settings to {}: {}", target_path, error)
 
 
 def harness_profiles_root(harness_key: str, *, home: Path | None = None) -> Path:

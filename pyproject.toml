@@ -104,8 +104,8 @@ namespaces = false
 "forersi" = ["py.typed"]
 "forersi.reporting" = ["templates/*.j2"]
 "forersi.ui.tui" = ["assets/*.png"]
-"forersi.workflow_runtimes" = ["templates/knowledge/*.md"]
-"forersi.workflows.principles" = ["*.j2", "*.md"]
+"forersi.workflow_runtimes.knowledge" = ["templates/*.md"]
+"forersi.workflow_runtimes.standards" = ["*.j2", "*.md"]
 "forersi.agent_runtimes.pi" = ["context_window.ts", "ipc.ts", "login.ts", "tool_mcp.ts"]
 "forersi.agent_runtimes.claude_code" = [
     "turn_events/.claude-plugin/plugin.json",

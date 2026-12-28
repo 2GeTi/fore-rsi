@@ -109,13 +109,14 @@ def build_prompt_environment(search_dirs: Sequence[str | Path]):
         builtin_prompts = declaration.package_dir / "prompts"
         if builtin_prompts.is_dir():
             prefixed[declaration.workflow_name] = FileSystemLoader(builtin_prompts)
-    principles_dir = Path(__file__).resolve().parent.parent / "workflows" / "principles"
+    runtimes_dir = Path(__file__).resolve().parent.parent / "workflow_runtimes"
+    principles_dir = runtimes_dir / "standards"
     fallback_paths = list(paths)
     if principles_dir.is_dir():
         prefixed["principles"] = FileSystemLoader(principles_dir)
-        shared_prompts_dir = (principles_dir / "prompts").resolve()
-        if shared_prompts_dir.is_dir() and shared_prompts_dir not in fallback_paths:
-            fallback_paths.append(shared_prompts_dir)
+    shared_prompts_dir = (runtimes_dir / "prompts").resolve()
+    if shared_prompts_dir.is_dir() and shared_prompts_dir not in fallback_paths:
+        fallback_paths.append(shared_prompts_dir)
     environment = Environment(
         loader=ChoiceLoader([FileSystemLoader(fallback_paths), PrefixLoader(prefixed)]),
         undefined=StrictUndefined,
@@ -323,6 +324,16 @@ def format_single_wake_reason(raw_reason: str) -> str:
             return (
                 "the evaluation queue accumulated significant backlog pressure needing batch "
                 f"co-leasing or queue triage ({detail})"
+            )
+        if head in ("zero_eval_burn_imbalance", "inner_zero_eval_burn"):
+            return (
+                "significant time or budget burned with zero formal evaluations completed "
+                f"({detail})"
+            )
+        if head in ("off_node_idle_hardware_imbalance", "inner_process_imbalance"):
+            return (
+                "input-output structural imbalance detected (high off-node overhead or >90% "
+                f"evaluation hardware idle rate: {detail})"
             )
         readable_head = head.replace("_", " ")
         return f"{readable_head} ({detail})" if detail else readable_head
@@ -658,7 +669,9 @@ def format_human_inner_context(value: object) -> str:
     counts = val.get("counts")
     usage = val.get("usage")
     rotations = val.get("planned_context_rotations")
+    kicks = val.get("kick_respawns")
     resets = val.get("stateful_role_resets")
+    convs = val.get("agent_conversations")
     stat_bits: list[str] = []
     if isinstance(counts, Mapping) and counts:
         stat_bits.append("node counts: " + format_human_kv(counts))
@@ -666,8 +679,27 @@ def format_human_inner_context(value: object) -> str:
         stat_bits.append("usage: " + format_human_kv(usage))
     if isinstance(rotations, Mapping) and rotations:
         stat_bits.append("context rotations: " + format_human_kv(rotations))
+    if isinstance(kicks, Mapping) and kicks:
+        stat_bits.append("kick respawns: " + format_human_kv(kicks))
     if isinstance(resets, Mapping) and resets:
         stat_bits.append("role resets: " + format_human_kv(resets))
+    if isinstance(convs, Sequence) and not isinstance(convs, (str, bytes)) and convs:
+        seg_entries: list[str] = []
+        total_segs = 0
+        for row in convs:
+            if not isinstance(row, Mapping):
+                continue
+            m_name = str(row.get("member") or "").strip()
+            seg_n = row.get("conversation_count")
+            if m_name and isinstance(seg_n, int) and not isinstance(seg_n, bool) and seg_n > 0:
+                total_segs += seg_n
+                if seg_n >= 2 or len(convs) <= 6:
+                    seg_entries.append(f"`{m_name}`={seg_n}")
+        if total_segs > 0:
+            seg_detail = f" ({', '.join(seg_entries[:8])})" if seg_entries else ""
+            stat_bits.append(
+                f"session segments: {total_segs} across {len(convs)} seat(s){seg_detail}"
+            )
     if stat_bits:
         lines.append("Activity: " + "; ".join(stat_bits) + ".")
 

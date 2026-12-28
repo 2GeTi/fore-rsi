@@ -147,7 +147,7 @@ def validate_config(config: Config, arguments: Sequence[str]) -> None:
             raise SystemExit(2)
         if config.session is not None:
             # Lazy import to keep `--help`/`--version` CLI startup lightweight.
-            from forersi.workflow_runtimes.session_location import (
+            from forersi.sessions.location import (
                 is_valid_terminal_session_name,
             )
 
@@ -167,7 +167,7 @@ def validate_config(config: Config, arguments: Sequence[str]) -> None:
 
     if config.ssh is None and config.session is not None:
         # Lazy import to keep `--help`/`--version` CLI startup lightweight.
-        from forersi.workflow_runtimes.session_location import is_valid_terminal_session_name
+        from forersi.sessions.location import is_valid_terminal_session_name
 
         cleaned_session = config.session.strip()
         if not cleaned_session:
@@ -211,8 +211,8 @@ def validate_config(config: Config, arguments: Sequence[str]) -> None:
     if config.workflow.references:
         # Lazy imports to keep CLI startup fast when `--reference` is not supplied.
         from forersi.sessions.manager import read_session_bindings
+        from forersi.sessions.portability import inspect_cli_session_target
         from forersi.utils.paths import resolve_project_path
-        from forersi.workflow_runtimes.session_portability import inspect_cli_session_target
 
         bindings = read_session_bindings()
         explicit_output_dir = "--output-dir" in supplied_options
@@ -264,7 +264,7 @@ def validate_config(config: Config, arguments: Sequence[str]) -> None:
     # Stage 2: verify task file existence and pluggable workflow / harness names early.
     if config.workflow.task is not None:
         # Lazy import to keep `--help`/`--version` CLI startup lightweight.
-        from forersi.workflow_runtimes.starter_tasks import (
+        from forersi.workflow_runtimes.exploration_pool.starter_tasks import (
             available_builtin_task_names,
             resolve_task_path,
         )
@@ -300,7 +300,7 @@ def validate_config(config: Config, arguments: Sequence[str]) -> None:
 
     if config.workflow.skills:
         # Lazy import to keep `--help`/`--version` CLI startup lightweight when `--skill` is omitted.
-        from forersi.workflow_runtimes.skills import resolve_skill_specs
+        from forersi.workflow_runtimes.knowledge.skills import resolve_skill_specs
 
         try:
             resolved_skills = resolve_skill_specs(
@@ -314,7 +314,7 @@ def validate_config(config: Config, arguments: Sequence[str]) -> None:
 
     if config.workflow.knowledge:
         # Lazy import to keep `--help`/`--version` CLI startup lightweight when `--knowledge` is omitted.
-        from forersi.workflow_runtimes.knowledge import resolve_knowledge_specs
+        from forersi.workflow_runtimes.knowledge.resolver import resolve_knowledge_specs
 
         try:
             resolved_kbs = resolve_knowledge_specs(

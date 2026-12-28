@@ -21,20 +21,15 @@ from jinja2 import nodes as jnodes
 
 from forersi.workflow_runtimes.base_agent import BaseAgent
 from forersi.workflow_runtimes.base_workflow import BaseWorkflow
-from forersi.workflow_runtimes.telemetry_header import build_zero_prose_telemetry_header
+from forersi.workflow_runtimes.monitoring.status_header import build_status_header
 
 from .models import (
     ContextDocument,
-    ContinuousWindowByteProfile,
-    ConversationContinuityKind,
-    PromptCallSiteBinding,
     PromptCrossSection,
     ReferenceRealitySnapshot,
-    RoleLifecycleSummary,
     StateGraphSummary,
 )
 from .static_contracts import (
-    audit_rendered_prompt_tool_drift,
     collect_template_chain_asts,
     get_cached_prompt_environment,
 )
@@ -44,12 +39,10 @@ __all__ = [
     "build_prompt_growth_markdown",
     "clear_cross_section_caches",
     "collect_check_context_documents",
-    "profile_continuous_window_growth",
     "render_call_site_cross_sections",
     "snapshot_reference_reality_in_sandbox",
 ]
 
-_STICKY_STATIC_VIOLATION_BYTES = 4_096
 _MAX_SINGLE_DOCUMENT_BYTES = 64 * 1024
 _EXCLUDED_SHARED_DIRS: frozenset[str] = frozenset(
     {".git", "__pycache__", ".pytest_cache", ".ruff_cache", ".venv", "venv", "node_modules"}
@@ -132,7 +125,6 @@ class CompanionSidecarSpec:
     branches_checked: int = 0
     graph_summary: StateGraphSummary | None = None
     package_dir: Path | None = None
-    call_site_bindings: tuple[PromptCallSiteBinding, ...] = ()
 
 
 class _ProbedAttrDict(dict[str, Any]):
@@ -189,11 +181,10 @@ def render_call_site_cross_sections(
     role_schemas: Mapping[str, Mapping[str, Mapping[str, Any]]],
     role_prefixes: Mapping[str, Sequence[str]],
     state_graphs: Sequence[StateGraphSummary],
-    call_site_bindings: Sequence[PromptCallSiteBinding],
     companion_specs: Sequence[CompanionSidecarSpec] = (),
     uses_resident_coordinator: bool = True,
 ) -> tuple[tuple[PromptCrossSection, ...], list[str], list[str]]:
-    """Render 100% unfolded prompt cross-sections bound to real call-site overrides & audit tools."""
+    """Render 100% unfolded prompt cross-sections for `workflow_obj` and companion sidecars."""
     sections: list[PromptCrossSection] = []
     violations: list[str] = []
     advisories: list[str] = []
@@ -208,14 +199,6 @@ def render_call_site_cross_sections(
         sys_prompt = (getattr(agent, "system_prompt", None) or "").strip()
         if sys_prompt:
             r_schemas = role_schemas.get(role_name, {})
-            v_list, a_list = audit_rendered_prompt_tool_drift(
-                f"{workflow_name}::{role_name}::system_prompt",
-                sys_prompt,
-                r_schemas,
-                workflow_all_role_schemas=role_schemas,
-            )
-            violations.extend(v_list)
-            advisories.extend(a_list)
             sections.append(
                 PromptCrossSection(
                     role_name=role_name,
@@ -260,7 +243,6 @@ def render_call_site_cross_sections(
         search_dirs=prompts_dirs,
         role_schemas=role_schemas,
         role_prefixes=role_prefixes,
-        bindings=call_site_bindings,
         step_meta=step_meta,
         include_prefixes=primary_include_prefixes,
         skip_templates=skip_coord,
@@ -285,7 +267,6 @@ def render_call_site_cross_sections(
             search_dirs=comp.prompts_dirs,
             role_schemas=c_schemas,
             role_prefixes=c_prefixes,
-            bindings=comp.call_site_bindings,
             step_meta=c_steps,
             include_prefixes=frozenset(comp.prompt_prefixes),
             skip_templates=(),
@@ -294,15 +275,6 @@ def render_call_site_cross_sections(
         sections.extend(c_sec)
         violations.extend(c_v)
         advisories.extend(c_a)
-
-    _check_orphan_registered_tools(
-        workflow_name=workflow_name,
-        role_schemas=role_schemas,
-        state_graphs=state_graphs,
-        sections=sections,
-        bindings=(*call_site_bindings, *(b for c in companion_specs for b in c.call_site_bindings)),
-        advisories=advisories,
-    )
 
     return (
         tuple(sections),
@@ -320,7 +292,6 @@ def _render_template_roots(
     search_dirs: Sequence[Path],
     role_schemas: Mapping[str, Mapping[str, Mapping[str, Any]]],
     role_prefixes: Mapping[str, Sequence[str]],
-    bindings: Sequence[PromptCallSiteBinding],
     step_meta: Mapping[str, tuple[str, tuple[str, ...]]],
     include_prefixes: frozenset[str] | None,
     skip_templates: Sequence[str],
@@ -335,17 +306,12 @@ def _render_template_roots(
         for pfx in pfxs:
             prefix_to_role[pfx] = r_name
 
-    by_tpl: dict[str, list[PromptCallSiteBinding]] = defaultdict(list)
-    for b in bindings:
-        by_tpl[b.template_name].append(b)
-
     all_tools_flat: dict[str, Mapping[str, Any]] = {}
     for t_map in (all_role_schemas or role_schemas).values():
         all_tools_flat.update(t_map)
 
     sections: list[PromptCrossSection] = []
     violations: list[str] = []
-    advisories: list[str] = []
     seen_tpls: set[str] = set()
     skip_set = set(skip_templates)
 
@@ -359,35 +325,19 @@ def _render_template_roots(
                 continue
             seen_tpls.add(rel_name)
 
-            tpl_bindings = by_tpl.get(rel_name, [])
             is_shared_common = pfx in ("common", "principles")
-            role_name = (
-                "Team"
-                if is_shared_common
-                else (
-                    tpl_bindings[0].role_name
-                    if tpl_bindings
-                    else prefix_to_role.get(pfx, pfx or "Team")
-                )
-            )
+            role_name = "Team" if is_shared_common else prefix_to_role.get(pfx, pfx or "Team")
             r_schemas = all_tools_flat if is_shared_common else role_schemas.get(role_name)
             st_name, st_tools = step_meta.get(rel_name, (None, ()))
-            if st_name is None and tpl_bindings and tpl_bindings[0].step_name:
-                st_name = tpl_bindings[0].step_name
             exp_tools = st_tools or (tuple(sorted(r_schemas)) if r_schemas else ())
 
-            merged_overrides: dict[str, Any] = {}
-            for b in tpl_bindings:
-                merged_overrides.update(b.literal_overrides)
-            call_loc = tpl_bindings[0].source_location if tpl_bindings else None
-
             shape = _get_ast_shape_profile(env, rel_name)
-            variants: list[tuple[str, Mapping[str, Any]]] = [
-                ("call_site_default", merged_overrides)
-            ]
-            probed_bools = [k for k in shape.bool_flags if k not in merged_overrides][:2]
+            variants: list[tuple[str, Mapping[str, Any]]] = [("default", {})]
+            probed_bools = list(shape.bool_flags)[:4]
+            if "menu_mode" in shape.bool_flags and "menu_mode" not in probed_bools:
+                probed_bools.append("menu_mode")
             if probed_bools:
-                alt = dict(merged_overrides)
+                alt: dict[str, Any] = {}
                 for bk in probed_bools:
                     target_truthy = not bool(shape.filter_defaults.get(bk, False))
                     if not target_truthy:
@@ -435,25 +385,16 @@ def _render_template_roots(
                         overrides=v_overrides,
                     ).strip()
                 except Exception as err:
-                    if v_label == "call_site_default":
+                    if v_label == "default":
                         violations.append(
                             f"[{scope_name}::{rel_name} ({v_label})] Jinja2 render failed: {err}"
                         )
                     continue
-                if v_label == "call_site_default":
+                if v_label == "default":
                     rendered_default = rendered
                 elif not rendered or rendered == rendered_default:
                     continue
 
-                if r_schemas is not None and not is_shared_common:
-                    v_list, a_list = audit_rendered_prompt_tool_drift(
-                        f"{scope_name}::{rel_name}::{v_label}",
-                        rendered,
-                        r_schemas,
-                        workflow_all_role_schemas=all_role_schemas or role_schemas,
-                    )
-                    violations.extend(v_list)
-                    advisories.extend(a_list)
                 sections.append(
                     PromptCrossSection(
                         role_name=role_name,
@@ -462,10 +403,9 @@ def _render_template_roots(
                         step_name=st_name,
                         expected_tools=exp_tools,
                         rendered_text=rendered,
-                        call_site_location=call_loc,
                     )
                 )
-    return sections, violations, advisories
+    return sections, violations, []
 
 
 def _render_bound_template(
@@ -541,7 +481,7 @@ def _render_bound_template(
         "exploration_id": "0",
     }
     if "telemetry_header" in shape.undeclared:
-        defaults["telemetry_header"] = build_zero_prose_telemetry_header(
+        defaults["telemetry_header"] = build_status_header(
             telemetry_target,
             wake_reasons=("scheduled_adaptive_checkin",),
         )
@@ -928,207 +868,26 @@ def _build_loop_placeholder(var_name: str, attr_paths: set[str]) -> list[Any]:
     return [entry] if attr_paths else [f"<{var_name}_item>"]
 
 
-def _check_orphan_registered_tools(
-    *,
-    workflow_name: str,
-    role_schemas: Mapping[str, Mapping[str, Mapping[str, Any]]],
-    state_graphs: Sequence[StateGraphSummary],
-    sections: Sequence[PromptCrossSection],
-    bindings: Sequence[PromptCallSiteBinding],
-    advisories: list[str],
-) -> None:
-    gate_tools = {t for g in state_graphs for st in g.steps for t in st.exit_tools}
-    text_by_role: dict[str, list[str]] = defaultdict(list)
-    for sec in sections:
-        text_by_role[sec.role_name].append(sec.rendered_text)
-    for b in bindings:
-        for v in b.literal_overrides.values():
-            if isinstance(v, str):
-                text_by_role[b.role_name].append(v)
-
-    for role_name, schemas in sorted(role_schemas.items()):
-        corpus = "\n".join((*text_by_role.get(role_name, ()), *text_by_role.get("Team", ())))
-        if not corpus:
-            continue
-        for tool_name in sorted(schemas):
-            if tool_name in gate_tools or tool_name in _PLATFORM_RUNTIME_TOOLS:
-                continue
-            if tool_name not in corpus:
-                advisories.append(
-                    f"[{workflow_name}::{role_name}] Registered MCP tool `{tool_name}` is never "
-                    "referenced in any rendered prompt or dynamic call-site variable of this role."
-                )
-
-
-# ---------------------------------------------------------------------------
-# Turn 1..4 Continuous-Window Prompt Byte Growth Profiler
-# ---------------------------------------------------------------------------
-
-
-def profile_continuous_window_growth(
-    *,
-    workflow_obj: BaseWorkflow,
-    workflow_name: str,
-    task_path: Path,
-    prompts_dirs: Sequence[Path],
-    role_schemas: Mapping[str, Mapping[str, Mapping[str, Any]]],
-    call_site_bindings: Sequence[PromptCallSiteBinding],
-    role_lifecycles: Sequence[RoleLifecycleSummary],
-) -> tuple[tuple[ContinuousWindowByteProfile, ...], list[str], list[str]]:
-    """Simulate Turn 1..4 prompt byte growth on continuous-window role templates."""
-    resolved = tuple(Path(p).resolve() for p in prompts_dirs if Path(p).is_dir())
-    if not resolved or not call_site_bindings:
-        return (), [], []
-    env = get_cached_prompt_environment(resolved)
-    cont_by_role: dict[str, ConversationContinuityKind] = {
-        lc.role_name: lc.continuity_kind for lc in role_lifecycles
-    }
-
-    profiles: list[ContinuousWindowByteProfile] = []
-    violations: list[str] = []
-    advisories: list[str] = []
-    seen_pairs: set[tuple[str, str]] = set()
-
-    for b in call_site_bindings:
-        pair = (b.role_name, b.template_name)
-        if pair in seen_pairs or Path(b.template_name).name in ("system.j2", "_shared.j2"):
-            continue
-        if b.template_name.startswith(("common/", "principles/")):
-            continue
-        cont = cont_by_role.get(b.role_name, "continuous_session_resident")
-        if cont in (
-            "per_invocation_blind_reset",
-            "ephemeral_subagent",
-            "unconditional_per_turn_reset",
-        ):
-            continue
-        seen_pairs.add(pair)
-
-        r_schemas = role_schemas.get(b.role_name, {})
-        turn_texts: list[str] = []
-        turn_sizes: list[int] = []
-        for turn_idx in (1, 2, 3, 4):
-            t_overrides = dict(b.literal_overrides)
-            for k in b.passed_keys:
-                low = k.lower()
-                if low in ("turn", "turn_index", "turn_number", "round_index", "step_index"):
-                    t_overrides[k] = turn_idx
-                elif "first_turn" in low or "is_cold_start" in low or "is_initial" in low:
-                    t_overrides[k] = turn_idx == 1
-                elif "compaction_reanchor_due" in low:
-                    t_overrides.setdefault(k, False)
-            for sticky_key in b.sticky_true_booleans:
-                t_overrides[sticky_key] = True
-            for guard_key in b.negated_latch_guards:
-                t_overrides[guard_key] = turn_idx == 1
-            with suppress(Exception):
-                txt = _render_bound_template(
-                    env=env,
-                    template_rel=b.template_name,
-                    workflow_obj=workflow_obj,
-                    task_path=task_path,
-                    role_schemas=r_schemas,
-                    preferred_tools=(),
-                    overrides=t_overrides,
-                ).strip()
-                turn_texts.append(txt)
-                turn_sizes.append(len(txt.encode("utf-8")))
-
-        if len(turn_sizes) != 4:
-            continue
-
-        t2_paras = {p.strip() for p in turn_texts[1].split("\n\n") if len(p.strip()) >= 80}
-        t3_paras = {p.strip() for p in turn_texts[2].split("\n\n") if len(p.strip()) >= 80}
-        t4_paras = {p.strip() for p in turn_texts[3].split("\n\n") if len(p.strip()) >= 80}
-        repeated_bytes = sum(len(p.encode("utf-8")) for p in (t2_paras & t3_paras & t4_paras))
-
-        sticky_delta_bytes = 0
-        if b.sticky_true_booleans:
-            off_ov = dict(b.literal_overrides)
-            on_ov = dict(b.literal_overrides)
-            for sk in b.sticky_true_booleans:
-                off_ov[sk] = False
-                on_ov[sk] = True
-            with suppress(Exception):
-                off_b = len(
-                    _render_bound_template(
-                        env=env,
-                        template_rel=b.template_name,
-                        workflow_obj=workflow_obj,
-                        task_path=task_path,
-                        role_schemas=r_schemas,
-                        preferred_tools=(),
-                        overrides=off_ov,
-                    )
-                    .strip()
-                    .encode("utf-8")
-                )
-                on_b = len(
-                    _render_bound_template(
-                        env=env,
-                        template_rel=b.template_name,
-                        workflow_obj=workflow_obj,
-                        task_path=task_path,
-                        role_schemas=r_schemas,
-                        preferred_tools=(),
-                        overrides=on_ov,
-                    )
-                    .strip()
-                    .encode("utf-8")
-                )
-                sticky_delta_bytes = max(0, on_b - off_b)
-
-        profiles.append(
-            ContinuousWindowByteProfile(
-                role_name=b.role_name,
-                template_name=b.template_name,
-                source_location=b.source_location,
-                continuity_kind=cont,
-                turn_bytes=(turn_sizes[0], turn_sizes[1], turn_sizes[2], turn_sizes[3]),
-                repeated_static_bytes=repeated_bytes,
-                sticky_uncompacted_keys=b.sticky_true_booleans,
-            )
-        )
-
-        if (
-            sticky_delta_bytes > _STICKY_STATIC_VIOLATION_BYTES
-            and cont != "continuous_with_watermark_rotation"
-        ):
-            violations.append(
-                f"[{workflow_name}::{b.template_name}] ({b.source_location}) Continuous role "
-                f"`{b.role_name}` passes sticky-True flag(s) `{list(b.sticky_true_booleans)}` "
-                f"re-injecting {sticky_delta_bytes:,} B (> {_STICKY_STATIC_VIOLATION_BYTES:,} B) of "
-                "uncompacted static prose on every Turn 2+ without watermark rotation."
-            )
-        elif repeated_bytes > 8_192 and cont != "continuous_with_watermark_rotation":
-            advisories.append(
-                f"[{workflow_name}::{b.template_name}] Continuous role `{b.role_name}` repeats "
-                f"{repeated_bytes:,} B of identical static instructions across Turns 2..4."
-            )
-    return tuple(profiles), violations, advisories
-
-
 def build_prompt_growth_markdown(
     workflow_name: str,
-    profiles: Sequence[ContinuousWindowByteProfile],
+    sections: Sequence[PromptCrossSection],
 ) -> str:
-    """Format `cross_sections/prompt_growth.md` summarizing Turn 1..4 continuous-window bytes."""
+    """Format `cross_sections/prompt_growth.md` summarizing rendered prompt byte footprints."""
     lines = [
-        f"# Continuous-Window Prompt Byte Growth Profile (`{workflow_name}`)",
+        f"# Rendered Prompt Byte Profile (`{workflow_name}`)",
         "",
-        "| Role | Template | Call Site | Continuity | Turn 1 | Turn 2 | Turn 3 | Turn 4 | Repeated Static (T2..4) | Sticky Flags |",
-        "| :--- | :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: | :--- |",
+        "| Role | Template | Variant | Bytes | Lines |",
+        "| :--- | :--- | :--- | ---: | ---: |",
     ]
-    if not profiles:
-        lines.append("| (none) | — | — | — | 0 B | 0 B | 0 B | 0 B | 0 B | — |")
+    if not sections:
+        lines.append("| (none) | — | — | 0 B | 0 |")
     else:
-        for p in profiles:
-            t1, t2, t3, t4 = p.turn_bytes
-            sticky = ", ".join(f"`{k}`" for k in p.sticky_uncompacted_keys) or "—"
+        for sec in sections:
+            raw_b = len(sec.rendered_text.encode("utf-8"))
+            raw_l = len(sec.rendered_text.splitlines()) or 1
             lines.append(
-                f"| `{p.role_name}` | `{p.template_name}` | `{p.source_location}` | "
-                f"`{p.continuity_kind}` | {t1:,} B | {t2:,} B | {t3:,} B | {t4:,} B | "
-                f"{p.repeated_static_bytes:,} B | {sticky} |"
+                f"| `{sec.role_name}` | `{sec.template_name}` | `{sec.variant_label}` | "
+                f"{raw_b:,} B | {raw_l:,} |"
             )
     return "\n".join(lines) + "\n"
 

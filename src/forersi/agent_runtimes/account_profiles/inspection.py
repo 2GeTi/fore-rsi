@@ -21,7 +21,8 @@ from typing import Any
 
 from forersi.agent_runtimes.installation import find_installed_cli, resolve_cli_executable
 from forersi.config import user_state_dir
-from forersi.workflow_runtimes.task_state import normalize_budget_harness_key
+from forersi.utils.paths import read_json_object
+from forersi.workflow_runtimes.exploration_pool.task_state import normalize_budget_harness_key
 
 __all__ = [
     "AGY_FILE_TOKEN_FILENAME",
@@ -51,7 +52,6 @@ __all__ = [
     "parse_agy_oauth_token_file",
     "profile_config",
     "read_desktop_agy_oauth_payload",
-    "read_json_dict",
     "resolve_harness_cli_installed",
     "resolve_host_home",
     "state_root_for_home",
@@ -307,7 +307,7 @@ def parse_agy_oauth_token_file(token_path: Path) -> tuple[bool, str, str, str]:
     """Parse `(has_oauth, email, access_token, refresh_token)` from one Antigravity token JSON file."""
     if not token_path.is_file():
         return (False, "", "", "")
-    return parse_agy_oauth_token_dict(read_json_dict(token_path))
+    return parse_agy_oauth_token_dict(read_json_object(token_path) or {})
 
 
 def read_desktop_agy_oauth_payload(
@@ -486,7 +486,7 @@ def inspect_profile_directory(
         )
 
     if normalized == "codex":
-        auth_data = read_json_dict(config_dir / "auth.json")
+        auth_data = read_json_object(config_dir / "auth.json") or {}
         raw_tokens = auth_data.get("tokens")
         token_map = raw_tokens if isinstance(raw_tokens, Mapping) else {}
         has_oauth = str(auth_data.get("auth_mode") or "").strip().lower() == "chatgpt" or any(
@@ -515,7 +515,7 @@ def inspect_profile_directory(
         account_file = claude_account_file_for_dir(
             resolved_home, profile_dir=config_dir, is_default=is_default
         )
-        raw_account = read_json_dict(account_file).get("oauthAccount")
+        raw_account = (read_json_object(account_file) or {}).get("oauthAccount")
         oauth = raw_account if isinstance(raw_account, dict) else {}
         account_uuid = str(oauth.get("accountUuid") or "").strip()
         email = str(oauth.get("emailAddress") or "").strip()
@@ -538,7 +538,7 @@ def inspect_profile_directory(
             has_oauth or has_api_key, has_oauth, has_api_key, email, digest, quota_seed
         )
 
-    parsed = read_json_dict(config_dir / "auth.json")
+    parsed = read_json_object(config_dir / "auth.json") or {}
     has_ambient_key = bool(
         is_default and any(ambient.get(key, "").strip() for key in PI_AMBIENT_KEY_ENV_VARS)
     )
@@ -573,8 +573,8 @@ def _inspect_agy_profile_directory(
 
     if is_default and not has_oauth:
         state_dir = state_root_for_home(resolved_home if explicit_home else None)
-        agy_stamp = read_json_dict(state_dir / "agy_headless_auth.json")
-        probe_cache = read_json_dict(state_dir / AUTH_PROBE_CACHE_FILENAME)
+        agy_stamp = read_json_object(state_dir / "agy_headless_auth.json") or {}
+        probe_cache = read_json_object(state_dir / AUTH_PROBE_CACHE_FILENAME) or {}
         resolved_cfg = config_dir.expanduser()
         with suppress(OSError):
             resolved_cfg = resolved_cfg.resolve()
@@ -746,15 +746,6 @@ def infer_harnesses_from_quota_text(
     return tuple(ordered)
 
 
-def read_json_dict(path: Path) -> dict[str, object]:
-    """Read `path` as a JSON dictionary, returning `{}` when absent or malformed."""
-    if path.is_file():
-        with suppress(OSError, UnicodeError, json.JSONDecodeError):
-            if isinstance(parsed := json.loads(path.read_text(encoding="utf-8")), dict):
-                return parsed
-    return {}
-
-
 def read_log_head_and_tail(
     log_path: Path, *, head_bytes: int = 32768, tail_bytes: int = 65536
 ) -> str:
@@ -897,7 +888,7 @@ def configured_pi_providers(
 ) -> frozenset[str]:
     """Return lowercase Pi provider IDs with configured credentials in `config_dir` / `environment`."""
     found: set[str] = set()
-    parsed = read_json_dict(config_dir / "auth.json")
+    parsed = read_json_object(config_dir / "auth.json") or {}
     for raw_provider, raw_cred in parsed.items():
         provider = str(raw_provider).strip().lower()
         if not provider or not raw_cred:
@@ -961,7 +952,7 @@ def adapt_pi_google_model_provider(
     )
     cleaned = model.strip() if model and model.strip() else None
     if cleaned is None:
-        settings = read_json_dict(effective_dir / "settings.json")
+        settings = read_json_object(effective_dir / "settings.json") or {}
         default_provider = str(settings.get("defaultProvider") or "").strip().lower()
         default_model = str(settings.get("defaultModel") or "").strip()
         if default_model:

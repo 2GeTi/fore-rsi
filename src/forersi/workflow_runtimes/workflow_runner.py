@@ -26,19 +26,7 @@ from forersi.config import (
     WorkflowConfig,
     user_state_dir,
 )
-from forersi.utils.paths import (
-    remove_directory_tree,
-    resolve_project_path,
-    write_private_text,
-)
-from forersi.utils.process import process_create_time
-from forersi.workflow_runtimes.base_workflow import ReferenceSession
-from forersi.workflow_runtimes.loader import (
-    archive_prior_session_workflow,
-    canonicalize_workflow_spec,
-)
-from forersi.workflow_runtimes.run_state import WorkflowState
-from forersi.workflow_runtimes.session_location import (
+from forersi.sessions.location import (
     cleanup_session_agent_working_directories,
     is_directory_usable_for_cache,
     is_foreign_os_path,
@@ -50,20 +38,33 @@ from forersi.workflow_runtimes.session_location import (
     rebase_workflow_spec,
     resolve_session_agent_working_directory,
 )
-from forersi.workflow_runtimes.session_portability import (
+from forersi.sessions.portability import (
     rebase_relocated_session_directory,
     resolve_cli_session_target,
 )
-from forersi.workflow_runtimes.session_snapshots import (
+from forersi.sessions.snapshots import (
     snapshot_portable_session_assets,
+)
+from forersi.utils.paths import (
+    read_json_object,
+    remove_directory_tree,
+    resolve_project_path,
+    write_private_text,
+)
+from forersi.utils.process import process_create_time
+from forersi.workflow_runtimes.base_workflow import ReferenceSession
+from forersi.workflow_runtimes.loader import (
+    archive_prior_session_workflow,
+    canonicalize_workflow_spec,
 )
 from forersi.workflow_runtimes.subworkflows import (
     resolve_enclosing_parent_session_dir,
     resolve_session_sibling_root,
 )
+from forersi.workflow_runtimes.types import WorkflowState
 
 if TYPE_CHECKING:
-    from forersi.agent_runtimes.tool_mcp import ToolMcpHost
+    from forersi.agent_runtimes.tools.tool_mcp import ToolMcpHost
     from forersi.workflow_runtimes.base_workflow import BaseWorkflow
 
 __all__ = [
@@ -224,7 +225,7 @@ class WorkflowRunner:
         self.workflow.standby = standby
         if resume and not standby:
             # Break import cycle with workflow_runtimes.task.
-            from forersi.workflow_runtimes.task import Task
+            from forersi.workflow_runtimes.exploration_pool.task import Task
 
             task_store = getattr(self.workflow, "task", None)
             if isinstance(task_store, Task) and task_store.current_task is not None:
@@ -261,8 +262,14 @@ class WorkflowRunner:
         """Transition a standby host to active `RUNNING` in `runtime/workflow.json` once resumed."""
         self.workflow.standby = False
         self.workflow.stop_reason = None
-        with suppress(OSError):
+        try:
             self.workflow.cache_directory.mkdir(parents=True, exist_ok=True)
+        except OSError as error:
+            logger.warning(
+                "Could not ensure shared cache directory {}: {}",
+                self.workflow.cache_directory,
+                error,
+            )
         if self.host_process is not None:
             self.write_session_record(WorkflowState.RUNNING, self.host_process)
 
@@ -313,6 +320,8 @@ class WorkflowRunner:
         except BaseException as error:
             if isinstance(error, asyncio.CancelledError):
                 self.host_cancelled = True
+                if stop_request.exists():
+                    self.workflow.host_stopping = True
             # Invariant: never recreate `runtime/workflow.json` if the session directory was deleted
             # or superseded by another host while this process was shutting down.
             if not self.workflow.storage_abandoned and self.record_path.is_file():
@@ -454,21 +463,20 @@ class WorkflowRunner:
             try:
                 session = WorkflowRunner.read_workflow_session(session_directory)
             except (OSError, ValueError, TypeError, KeyError) as error:
-                with suppress(OSError, ValueError):
-                    raw = json.loads(record_path.read_text(encoding="utf-8"))
-                    if (
-                        isinstance(raw, dict)
-                        and isinstance(raw.get("session_name"), str)
-                        and isinstance(raw.get("workflow_name"), str)
-                    ):
-                        sessions.append(
-                            {
-                                "session_name": session_directory.name,
-                                "workflow_name": raw["workflow_name"],
-                                "state": "incompatible",
-                            }
-                        )
-                        continue
+                raw = read_json_object(record_path)
+                if (
+                    raw is not None
+                    and isinstance(raw.get("session_name"), str)
+                    and isinstance(raw.get("workflow_name"), str)
+                ):
+                    sessions.append(
+                        {
+                            "session_name": session_directory.name,
+                            "workflow_name": raw["workflow_name"],
+                            "state": "incompatible",
+                        }
+                    )
+                    continue
                 logger.warning("Skipping unreadable workflow record {}: {}", record_path, error)
                 continue
             if session is not None:
@@ -528,11 +536,7 @@ class WorkflowRunner:
             record_file = (
                 cls.runtime_directory(session_directory) / WorkflowConfig.SESSION_RECORD_NAME
             )
-            with suppress(OSError, UnicodeError, json.JSONDecodeError):
-                if record_file.is_file():
-                    parsed = json.loads(record_file.read_text(encoding="utf-8"))
-                    if isinstance(parsed, dict):
-                        effective_record = parsed
+            effective_record = read_json_object(record_file)
         if isinstance(effective_record, Mapping):
             saved_name = effective_record.get("workflow_name")
             if isinstance(saved_name, str) and saved_name.strip():
@@ -543,27 +547,25 @@ class WorkflowRunner:
                 / WorkflowConfig.WORKFLOW_RUNTIME_DIR_NAME
                 / "checkpoint.json"
             )
-            with suppress(OSError, UnicodeError, json.JSONDecodeError):
-                if checkpoint_file.is_file():
-                    checkpoint = json.loads(checkpoint_file.read_text(encoding="utf-8"))
-                    if isinstance(checkpoint, dict):
-                        if (
-                            "active_inner_session" in checkpoint
-                            or "managed_inner_sessions" in checkpoint
-                        ):
-                            return "rsi-default"
-                        if "processed_node_ids" in checkpoint and "knowledge_name" in checkpoint:
-                            return "sidecar-knowledge-live"
-                        if "survey_screening_completed" in checkpoint:
-                            return "sidecar-knowledge-survey"
-                        if "target_knowledge_dir" in checkpoint and "knowledge_name" in checkpoint:
-                            return "sidecar-knowledge-distill"
-                        if "active_candidate_id" in checkpoint:
-                            return "forersi-maintain"
-                        if "verification_number" in checkpoint:
-                            return "sidecar-checker"
-                        if "target_session" in checkpoint:
-                            return "sidecar-watchdog"
+            checkpoint = read_json_object(checkpoint_file)
+            if checkpoint is not None:
+                if (
+                    "active_inner_session" in checkpoint
+                    or "managed_inner_sessions" in checkpoint
+                ):
+                    return "rsi-default"
+                if "processed_node_ids" in checkpoint and "knowledge_name" in checkpoint:
+                    return "sidecar-knowledge-live"
+                if "survey_screening_completed" in checkpoint:
+                    return "sidecar-knowledge-survey"
+                if "target_knowledge_dir" in checkpoint and "knowledge_name" in checkpoint:
+                    return "sidecar-knowledge-distill"
+                if "active_candidate_id" in checkpoint:
+                    return "forersi-maintain"
+                if "verification_number" in checkpoint:
+                    return "sidecar-checker"
+                if "target_session" in checkpoint:
+                    return "sidecar-watchdog"
         return WorkflowConfig.LEGACY_SAVED_WORKFLOW_FALLBACK
 
     @classmethod
@@ -635,13 +637,11 @@ class WorkflowRunner:
         record_file = (
             WorkflowRunner.runtime_directory(session_directory) / WorkflowConfig.SESSION_RECORD_NAME
         )
-        with suppress(OSError, UnicodeError, json.JSONDecodeError):
-            if record_file.is_file():
-                record = json.loads(record_file.read_text(encoding="utf-8"))
-                if isinstance(record, dict):
-                    remote_name = record.get("remote_session_name")
-                    if isinstance(remote_name, str) and remote_name.strip():
-                        return remote_name.strip()
+        record = read_json_object(record_file)
+        if record is not None:
+            remote_name = record.get("remote_session_name")
+            if isinstance(remote_name, str) and remote_name.strip():
+                return remote_name.strip()
         return session_directory.name
 
     @staticmethod
@@ -748,7 +748,7 @@ class WorkflowRunner:
         """Return sorted creation-only flags (`--harness`, `--task`, `--workflow`, `--reference`) that conflict with `record_path`."""
         # Break import cycle with agent_runtimes and session_portability.
         from forersi.agent_runtimes import canonical_harness_name
-        from forersi.workflow_runtimes.session_portability import inspect_cli_session_target
+        from forersi.sessions.portability import inspect_cli_session_target
 
         record = json.loads(record_path.read_text(encoding="utf-8"))
         session_root = record_path.parent.parent.resolve()
@@ -780,8 +780,8 @@ class WorkflowRunner:
             if canonical_harness_name(requested.harness_or_default) != saved_harness:
                 conflicts.append("--harness")
         if "--task" in supplied_options:
-            from forersi.workflow_runtimes.session_location import PORTABLE_TASK_FILENAME
-            from forersi.workflow_runtimes.starter_tasks import (
+            from forersi.sessions.location import PORTABLE_TASK_FILENAME
+            from forersi.workflow_runtimes.exploration_pool.starter_tasks import (
                 builtin_task_name_for_path,
                 resolve_task_path,
             )
@@ -899,7 +899,7 @@ class WorkflowRunner:
             if reference_failed or tuple(requested_dirs) != saved_references:
                 conflicts.append("--reference")
         if "--skill" in supplied_options:
-            from forersi.workflow_runtimes.skills import (
+            from forersi.workflow_runtimes.knowledge.skills import (
                 load_snapshotted_session_skills,
                 resolve_skill_specs,
             )
@@ -925,7 +925,7 @@ class WorkflowRunner:
                 if requested_skill_slugs != saved_skill_slugs:
                     conflicts.append("--skill")
         if "--knowledge" in supplied_options:
-            from forersi.workflow_runtimes.knowledge import (
+            from forersi.workflow_runtimes.knowledge.resolver import (
                 load_snapshotted_session_knowledge,
                 resolve_knowledge_specs,
             )
@@ -1294,7 +1294,7 @@ class WorkflowRunner:
                 write_private_text(record_path, json.dumps(record, indent=2) + "\n")
             return settled_state
 
-        from forersi.workflow_runtimes.quota_recovery import stop_detached_recovery_helpers
+        from forersi.workflow_runtimes.handoffs.quota_recovery import stop_detached_recovery_helpers
 
         stop_detached_recovery_helpers(session_dir)
 
@@ -1330,9 +1330,13 @@ class WorkflowRunner:
         stop_markers: list[Path] = []
         for pid, _ in targets:
             stop_marker = record_path.with_name(f".stop-{pid}")
-            with suppress(OSError):
+            try:
                 write_private_text(stop_marker, "stop\n")
                 stop_markers.append(stop_marker)
+            except OSError as error:
+                if not best_effort:
+                    raise
+                logger.warning("Failed to write stop marker {}: {}", stop_marker, error)
 
         for pid, created_at in targets:
             try:
@@ -1392,24 +1396,25 @@ class WorkflowRunner:
         stop_detached_recovery_helpers(session_dir)
 
         if best_effort:
-            with suppress(OSError, UnicodeError, json.JSONDecodeError, ValueError):
-                if record_path.is_file():
-                    settled_record = json.loads(record_path.read_text(encoding="utf-8"))
-                    if isinstance(settled_record, dict) and (
-                        settled_record.get("state") == WorkflowState.RUNNING.value
-                        or "pid" in settled_record
-                        or "standby_pid" in settled_record
+            try:
+                settled_record = read_json_object(record_path)
+                if settled_record is not None and (
+                    settled_record.get("state") == WorkflowState.RUNNING.value
+                    or "pid" in settled_record
+                    or "standby_pid" in settled_record
+                ):
+                    if settled_record.get("state") == WorkflowState.RUNNING.value:
+                        settled_record["state"] = WorkflowState.STOPPED.value
+                    for field_name in (
+                        "pid",
+                        "process_created_at",
+                        "standby_pid",
+                        "standby_created_at",
                     ):
-                        if settled_record.get("state") == WorkflowState.RUNNING.value:
-                            settled_record["state"] = WorkflowState.STOPPED.value
-                        for field_name in (
-                            "pid",
-                            "process_created_at",
-                            "standby_pid",
-                            "standby_created_at",
-                        ):
-                            settled_record.pop(field_name, None)
-                        write_private_text(record_path, json.dumps(settled_record, indent=2) + "\n")
+                        settled_record.pop(field_name, None)
+                    write_private_text(record_path, json.dumps(settled_record, indent=2) + "\n")
+            except OSError as error:
+                logger.warning("Failed to persist stopped state to {}: {}", record_path, error)
             return WorkflowState.STOPPED
 
         final_record = json.loads(record_path.read_text(encoding="utf-8"))
@@ -1491,14 +1496,16 @@ class WorkflowRunner:
                         p for p in sorted(sub_root.iterdir()) if p.is_dir() and not p.is_symlink()
                     )
         # Break import cycle with exploration_pool and workspace_provisioning.
+        from forersi.sessions.location import owns_native_harness_storage
         from forersi.workflow_runtimes.exploration_pool import (
             EXPLORATION_DB_FILENAME,
             EXPLORATIONS_DIR_NAME,
             ExplorationPool,
         )
-        from forersi.workflow_runtimes.git_lineage import cleanup_deleted_session_git_refs
-        from forersi.workflow_runtimes.session_location import owns_native_harness_storage
-        from forersi.workflow_runtimes.workspace_provisioning import (
+        from forersi.workflow_runtimes.exploration_pool.git_lineage import (
+            cleanup_deleted_session_git_refs,
+        )
+        from forersi.workflow_runtimes.workspaces.provisioning import (
             prune_git_common_dir,
             resolve_git_common_dir,
         )
@@ -1626,10 +1633,12 @@ class WorkflowRunner:
                 ownership_deadline = monotonic() + 2.0
                 while True:
                     await asyncio.sleep(WorkflowConfig.STOP_POLL_INTERVAL_SECONDS)
-                    if os.name == "nt" and stop_request.exists():
-                        if not workflow.cancelling():
-                            workflow.cancel()
-                        return
+                    if stop_request.exists():
+                        self.workflow.host_stopping = True
+                        if os.name == "nt":
+                            if not workflow.cancelling():
+                                workflow.cancel()
+                            return
                     now = monotonic()
                     if now < ownership_deadline:
                         continue
@@ -1692,7 +1701,7 @@ class WorkflowRunner:
     ) -> None:
         """Atomically write `runtime/workflow.json` with session identity, paths, config, and host PID."""
         # Break import cycle with workflow_runtimes.task.
-        from forersi.workflow_runtimes.task import Task
+        from forersi.workflow_runtimes.exploration_pool.task import Task
 
         workflow_config = self.workflow.config
         task_store = getattr(self.workflow, "task", None)
@@ -1812,7 +1821,7 @@ class WorkflowRunner:
         )
         if state == WorkflowState.RUNNING and not standby and process is not None:
             # Break import cycle with quota_recovery -> workflow_runtimes.
-            from forersi.workflow_runtimes.quota_recovery import (
+            from forersi.workflow_runtimes.handoffs.quota_recovery import (
                 spawn_detached_host_guardian,
                 stop_detached_recovery_helpers,
             )

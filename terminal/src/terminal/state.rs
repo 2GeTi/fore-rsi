@@ -22,7 +22,7 @@ pub struct HookAuthority {
     pub message: Option<String>,
     #[serde(skip, default = "Instant::now")]
     pub reported_at: Instant,
-    pub session_ref: Option<crate::agent_resume::AgentSessionRef>,
+    pub session_ref: Option<crate::agent_meta::resume::AgentSessionRef>,
 }
 
 #[cfg(unix)]
@@ -36,10 +36,10 @@ pub(crate) struct HandoffAgentState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct SuppressedFullLifecycleHookReport {
     agent_label: String,
-    session_ref: Option<crate::agent_resume::AgentSessionRef>,
+    session_ref: Option<crate::agent_meta::resume::AgentSessionRef>,
     observed_at: Instant,
     reason: FullLifecycleHookSuppressionReason,
-    replacement_session_ref: Option<crate::agent_resume::AgentSessionRef>,
+    replacement_session_ref: Option<crate::agent_meta::resume::AgentSessionRef>,
     pending_replacement_report: Option<PendingFullLifecycleHookReport>,
 }
 
@@ -64,7 +64,7 @@ enum FullLifecycleHookReportRoute {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct StaleFullLifecycleHookSession {
     agent_label: String,
-    session_ref: crate::agent_resume::AgentSessionRef,
+    session_ref: crate::agent_meta::resume::AgentSessionRef,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -112,7 +112,7 @@ pub struct TerminalStateMutation {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct AgentNameOwner {
     agent_label: String,
-    session_ref: Option<crate::agent_resume::AgentSessionRef>,
+    session_ref: Option<crate::agent_meta::resume::AgentSessionRef>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -135,9 +135,9 @@ pub struct TerminalState {
     fallback_observed_at: Option<Instant>,
     pub hook_authority: Option<HookAuthority>,
     pub agent_metadata: HashMap<String, AgentMetadata>,
-    pub metadata_tokens: crate::metadata_tokens::MetadataTokens,
-    pub persisted_agent_session: Option<crate::agent_resume::PersistedAgentSession>,
-    reported_resume: Option<crate::agent_resume::ReportedAgentResume>,
+    pub metadata_tokens: crate::agent_meta::metadata_tokens::MetadataTokens,
+    pub persisted_agent_session: Option<crate::agent_meta::resume::PersistedAgentSession>,
+    reported_resume: Option<crate::agent_meta::resume::ReportedAgentResume>,
     reported_resume_revision: u64,
     pub terminal_title: Option<String>,
     pub manual_label: Option<String>,
@@ -145,7 +145,7 @@ pub struct TerminalState {
     agent_name_owner: Option<AgentNameOwner>,
     managed_agent: Option<ManagedAgent>,
     codex_prompt_ready: bool,
-    managed_agent_launch_session: Option<crate::agent_resume::PersistedAgentSession>,
+    managed_agent_launch_session: Option<crate::agent_meta::resume::PersistedAgentSession>,
     hook_report_sequences: HashMap<String, u64>,
     suppressed_full_lifecycle_hook_reports: HashMap<String, SuppressedFullLifecycleHookReport>,
     stale_full_lifecycle_hook_sessions: HashMap<String, Vec<StaleFullLifecycleHookSession>>,
@@ -164,7 +164,7 @@ pub struct TerminalState {
     pub respawn_shell_on_exit: bool,
     recent_agent_process_exit: Option<RecentAgentProcessExit>,
     agent_process_acquisition_pending: bool,
-    pub pending_agent_resume_plan: Option<crate::agent_resume::AgentResumePlan>,
+    pub pending_agent_resume_plan: Option<crate::agent_meta::resume::AgentResumePlan>,
     pub restore_error: Option<String>,
     pub dormant: bool,
     pub dormant_text: Option<String>,
@@ -275,7 +275,7 @@ impl TerminalState {
             fallback_observed_at: None,
             hook_authority: None,
             agent_metadata: HashMap::new(),
-            metadata_tokens: crate::metadata_tokens::MetadataTokens::default(),
+            metadata_tokens: crate::agent_meta::metadata_tokens::MetadataTokens::default(),
             persisted_agent_session: None,
             reported_resume: None,
             reported_resume_revision: 0,
@@ -734,7 +734,7 @@ impl TerminalState {
 
     pub fn with_pending_agent_resume_plan(
         mut self,
-        plan: crate::agent_resume::AgentResumePlan,
+        plan: crate::agent_meta::resume::AgentResumePlan,
     ) -> Self {
         self.pending_agent_resume_plan = Some(plan);
         self
@@ -806,7 +806,7 @@ impl TerminalState {
         let newer_custom_authority = process_exited
             && self.hook_authority.as_ref().is_some_and(|authority| {
                 crate::detect::parse_agent_label(&authority.agent_label) == agent
-                    && !crate::agent_resume::is_official_agent_source(
+                    && !crate::agent_meta::resume::is_official_agent_source(
                         &authority.source,
                         &authority.agent_label,
                     )
@@ -933,7 +933,7 @@ impl TerminalState {
                 .hook_authority
                 .as_ref()
                 .filter(|authority| {
-                    crate::agent_resume::is_official_agent_source(
+                    crate::agent_meta::resume::is_official_agent_source(
                         &authority.source,
                         &authority.agent_label,
                     ) && crate::detect::parse_agent_label(&authority.agent_label) == agent
@@ -947,7 +947,7 @@ impl TerminalState {
                 })
                 .or_else(|| {
                     self.persisted_agent_session.as_ref().and_then(|session| {
-                        (crate::agent_resume::is_official_agent_source(
+                        (crate::agent_meta::resume::is_official_agent_source(
                             &session.source,
                             &session.agent,
                         ) && crate::detect::parse_agent_label(&session.agent) == agent)
@@ -1002,12 +1002,15 @@ impl TerminalState {
                 let agent_label = crate::detect::agent_label(agent);
                 let mut cleared_metadata_sources = Vec::new();
                 self.agent_metadata.retain(|source, metadata| {
-                    let official_metadata = crate::agent_resume::is_official_agent_source(
+                    let official_metadata = crate::agent_meta::resume::is_official_agent_source(
                         &metadata.source,
                         agent_label,
                     ) || metadata.applies_to_source.as_deref().is_some_and(
                         |applies_to| {
-                            crate::agent_resume::is_official_agent_source(applies_to, agent_label)
+                            crate::agent_meta::resume::is_official_agent_source(
+                                applies_to,
+                                agent_label,
+                            )
                         },
                     );
                     let matches_agent =
@@ -1049,7 +1052,7 @@ impl TerminalState {
         {
             let durable_session = self.hook_authority.as_ref().and_then(|authority| {
                 authority.session_ref.as_ref().map(|session_ref| {
-                    crate::agent_resume::PersistedAgentSession {
+                    crate::agent_meta::resume::PersistedAgentSession {
                         source: authority.source.clone(),
                         agent: authority.agent_label.clone(),
                         session_ref: session_ref.clone(),
@@ -1115,7 +1118,7 @@ impl TerminalState {
         agent_label: String,
         state: AgentState,
         message: Option<String>,
-        session_ref: Option<crate::agent_resume::AgentSessionRef>,
+        session_ref: Option<crate::agent_meta::resume::AgentSessionRef>,
         seq: Option<u64>,
     ) -> Option<TerminalStateMutation> {
         self.set_hook_authority_at(
@@ -1135,7 +1138,7 @@ impl TerminalState {
         agent_label: String,
         state: AgentState,
         message: Option<String>,
-        session_ref: Option<crate::agent_resume::AgentSessionRef>,
+        session_ref: Option<crate::agent_meta::resume::AgentSessionRef>,
         seq: Option<u64>,
         now: Instant,
     ) -> Option<TerminalStateMutation> {
@@ -1342,7 +1345,7 @@ impl TerminalState {
         &mut self,
         source: String,
         agent_label: String,
-        session_ref: Option<crate::agent_resume::AgentSessionRef>,
+        session_ref: Option<crate::agent_meta::resume::AgentSessionRef>,
         reason: FullLifecycleHookSuppressionReason,
         observed_at: Instant,
     ) {
@@ -1365,7 +1368,7 @@ impl TerminalState {
         agent_label: &str,
         state: AgentState,
         message: Option<&str>,
-        session_ref: &Option<crate::agent_resume::AgentSessionRef>,
+        session_ref: &Option<crate::agent_meta::resume::AgentSessionRef>,
         seq: Option<u64>,
         reported_at: Instant,
     ) -> FullLifecycleHookReportRoute {
@@ -1495,7 +1498,7 @@ impl TerminalState {
         &self,
         source: &str,
         agent_label: &str,
-        session_ref: &Option<crate::agent_resume::AgentSessionRef>,
+        session_ref: &Option<crate::agent_meta::resume::AgentSessionRef>,
     ) -> bool {
         if !crate::detect::full_lifecycle_hook_authority(source, agent_label) {
             return false;
@@ -1515,7 +1518,7 @@ impl TerminalState {
         &self,
         source: &str,
         agent_label: &str,
-        session_ref: &Option<crate::agent_resume::AgentSessionRef>,
+        session_ref: &Option<crate::agent_meta::resume::AgentSessionRef>,
     ) -> bool {
         if !crate::detect::full_lifecycle_hook_authority(source, agent_label) {
             return false;
@@ -1538,7 +1541,7 @@ impl TerminalState {
         &self,
         source: &str,
         agent_label: &str,
-        session_ref: &Option<crate::agent_resume::AgentSessionRef>,
+        session_ref: &Option<crate::agent_meta::resume::AgentSessionRef>,
     ) -> bool {
         let Some(authority) = self.hook_authority.as_ref() else {
             return false;
@@ -1561,8 +1564,8 @@ impl TerminalState {
         &self,
         source: &str,
         agent_label: &str,
-        session_ref: &crate::agent_resume::AgentSessionRef,
-    ) -> Option<crate::agent_resume::AgentSessionRef> {
+        session_ref: &crate::agent_meta::resume::AgentSessionRef,
+    ) -> Option<crate::agent_meta::resume::AgentSessionRef> {
         let authority = self.hook_authority.as_ref()?;
         if !crate::detect::full_lifecycle_hook_authority(&authority.source, &authority.agent_label)
             || authority.source != source
@@ -1660,7 +1663,7 @@ impl TerminalState {
         for (source, agent_label, session_ref, pending) in validated_replacement_sessions {
             self.forget_stale_full_lifecycle_hook_session(&source, &agent_label, &session_ref);
             self.reconcile_agent_name_owner(&agent_label, Some(&session_ref));
-            self.persisted_agent_session = Some(crate::agent_resume::PersistedAgentSession {
+            self.persisted_agent_session = Some(crate::agent_meta::resume::PersistedAgentSession {
                 source: source.clone(),
                 agent: agent_label,
                 session_ref,
@@ -1676,7 +1679,7 @@ impl TerminalState {
         &mut self,
         source: String,
         agent_label: String,
-        session_ref: crate::agent_resume::AgentSessionRef,
+        session_ref: crate::agent_meta::resume::AgentSessionRef,
     ) {
         let stale_session = StaleFullLifecycleHookSession {
             agent_label,
@@ -1698,7 +1701,7 @@ impl TerminalState {
         &mut self,
         source: &str,
         agent_label: &str,
-        session_ref: &crate::agent_resume::AgentSessionRef,
+        session_ref: &crate::agent_meta::resume::AgentSessionRef,
     ) {
         let remove_source = self
             .stale_full_lifecycle_hook_sessions
@@ -1735,7 +1738,7 @@ impl TerminalState {
     ) -> Option<(
         String,
         String,
-        crate::agent_resume::AgentSessionRefKind,
+        crate::agent_meta::resume::AgentSessionRefKind,
         String,
     )> {
         if let Some(authority) = self.hook_authority.as_ref() {
@@ -1770,22 +1773,22 @@ impl TerminalState {
         &self,
         source: &str,
         agent_label: &str,
-        session_ref: &crate::agent_resume::AgentSessionRef,
+        session_ref: &crate::agent_meta::resume::AgentSessionRef,
         session_start_source: Option<&str>,
-    ) -> Option<crate::agent_resume::AgentSessionRef> {
+    ) -> Option<crate::agent_meta::resume::AgentSessionRef> {
         self.current_session_identity_for_persistence().and_then(
             |(current_source, current_agent, current_kind, current_value)| {
                 (current_source == source
                     && current_agent == agent_label
-                    && current_kind == crate::agent_resume::AgentSessionRefKind::Id
-                    && session_ref.kind == crate::agent_resume::AgentSessionRefKind::Id
+                    && current_kind == crate::agent_meta::resume::AgentSessionRefKind::Id
+                    && session_ref.kind == crate::agent_meta::resume::AgentSessionRefKind::Id
                     && current_value != session_ref.value
                     && !Self::session_report_allows_session_replacement(
                         source,
                         agent_label,
                         session_start_source,
                     ))
-                .then_some(crate::agent_resume::AgentSessionRef {
+                .then_some(crate::agent_meta::resume::AgentSessionRef {
                     kind: current_kind,
                     value: current_value,
                 })
@@ -1797,7 +1800,7 @@ impl TerminalState {
         &self,
         source: &str,
         agent_label: &str,
-        session_ref: &crate::agent_resume::AgentSessionRef,
+        session_ref: &crate::agent_meta::resume::AgentSessionRef,
     ) -> bool {
         self.hook_authority.is_none()
             && (source, agent_label) == ("herdr:mastracode", "mastracode")
@@ -1807,8 +1810,9 @@ impl TerminalState {
                 .is_some_and(|session| {
                     session.source == source
                         && session.agent == agent_label
-                        && session.session_ref.kind == crate::agent_resume::AgentSessionRefKind::Id
-                        && session_ref.kind == crate::agent_resume::AgentSessionRefKind::Id
+                        && session.session_ref.kind
+                            == crate::agent_meta::resume::AgentSessionRefKind::Id
+                        && session_ref.kind == crate::agent_meta::resume::AgentSessionRefKind::Id
                         && session.session_ref.value != session_ref.value
                 })
     }
@@ -1866,14 +1870,14 @@ impl TerminalState {
 
     pub fn set_persisted_agent_session(
         &mut self,
-        session: crate::agent_resume::PersistedAgentSession,
+        session: crate::agent_meta::resume::PersistedAgentSession,
     ) {
         self.persisted_agent_session = Some(session);
     }
 
     pub fn set_managed_agent_launch_session(
         &mut self,
-        session: crate::agent_resume::PersistedAgentSession,
+        session: crate::agent_meta::resume::PersistedAgentSession,
     ) {
         self.persisted_agent_session = Some(session.clone());
         self.managed_agent_launch_session = Some(session);
@@ -1883,7 +1887,7 @@ impl TerminalState {
         &mut self,
         source: String,
         agent_label: String,
-        session_ref: Option<crate::agent_resume::AgentSessionRef>,
+        session_ref: Option<crate::agent_meta::resume::AgentSessionRef>,
         seq: Option<u64>,
     ) -> Option<TerminalStateMutation> {
         self.set_agent_session_ref_for_session_start(source, agent_label, session_ref, seq, None)
@@ -1893,7 +1897,7 @@ impl TerminalState {
         &mut self,
         source: String,
         agent_label: String,
-        session_ref: Option<crate::agent_resume::AgentSessionRef>,
+        session_ref: Option<crate::agent_meta::resume::AgentSessionRef>,
         seq: Option<u64>,
         session_start_source: Option<String>,
     ) -> Option<TerminalStateMutation> {
@@ -2037,8 +2041,9 @@ impl TerminalState {
                     |(current_source, current_agent, current_kind, current_value)| {
                         current_source == source
                             && current_agent == agent_label
-                            && current_kind == crate::agent_resume::AgentSessionRefKind::Id
-                            && session_ref.kind == crate::agent_resume::AgentSessionRefKind::Id
+                            && current_kind == crate::agent_meta::resume::AgentSessionRefKind::Id
+                            && session_ref.kind
+                                == crate::agent_meta::resume::AgentSessionRefKind::Id
                             && current_value != session_ref.value
                     },
                 );
@@ -2099,7 +2104,7 @@ impl TerminalState {
             self.hook_authority = None;
         }
         self.reconcile_agent_name_owner(&agent_label, Some(&session_ref));
-        let persisted_session = crate::agent_resume::PersistedAgentSession {
+        let persisted_session = crate::agent_meta::resume::PersistedAgentSession {
             source,
             agent: agent_label,
             session_ref,
@@ -2138,7 +2143,7 @@ impl TerminalState {
         &self,
         source: &str,
         agent_label: &str,
-        session_ref: &crate::agent_resume::AgentSessionRef,
+        session_ref: &crate::agent_meta::resume::AgentSessionRef,
         session_start_source: Option<&str>,
     ) -> bool {
         (source, agent_label) != ("herdr:grok", "grok")
@@ -2150,7 +2155,7 @@ impl TerminalState {
         &self,
         source: &str,
         agent_label: &str,
-        session_ref: &Option<crate::agent_resume::AgentSessionRef>,
+        session_ref: &Option<crate::agent_meta::resume::AgentSessionRef>,
     ) -> bool {
         session_ref.as_ref().is_some_and(|session_ref| {
             self.foreground_agent_confirms_session_owner(source, agent_label, session_ref)
@@ -2161,13 +2166,13 @@ impl TerminalState {
         &self,
         source: &str,
         agent_label: &str,
-        session_ref: &crate::agent_resume::AgentSessionRef,
+        session_ref: &crate::agent_meta::resume::AgentSessionRef,
     ) -> bool {
         let Some(detected_agent) = self.detected_agent else {
             return false;
         };
         crate::detect::parse_agent_label(agent_label) == Some(detected_agent)
-            && crate::agent_resume::plan(source, agent_label, session_ref).is_some()
+            && crate::agent_meta::resume::plan(source, agent_label, session_ref).is_some()
     }
 
     fn accept_hook_report(&mut self, source: &str, seq: Option<u64>) -> bool {
@@ -2351,7 +2356,7 @@ impl TerminalState {
 
     pub fn session_ref_is_current(
         &self,
-        session_ref: &crate::agent_resume::AgentSessionRef,
+        session_ref: &crate::agent_meta::resume::AgentSessionRef,
     ) -> bool {
         self.current_session_identity_for_persistence()
             .is_some_and(|(_, _, kind, value)| {
@@ -2401,7 +2406,7 @@ impl TerminalState {
                 .or_insert(seq);
             *last = (*last).max(seq);
         }
-        let resume = crate::agent_resume::ReportedAgentResume {
+        let resume = crate::agent_meta::resume::ReportedAgentResume {
             source: source.to_string(),
             agent: agent_label.to_string(),
             argv,
@@ -2413,7 +2418,7 @@ impl TerminalState {
         true
     }
 
-    pub fn reported_resume(&self) -> Option<&crate::agent_resume::ReportedAgentResume> {
+    pub fn reported_resume(&self) -> Option<&crate::agent_meta::resume::ReportedAgentResume> {
         self.reported_resume.as_ref()
     }
 
@@ -2439,11 +2444,17 @@ impl TerminalState {
         }
     }
 
-    pub fn restore_reported_resume(&mut self, resume: crate::agent_resume::ReportedAgentResume) {
+    pub fn restore_reported_resume(
+        &mut self,
+        resume: crate::agent_meta::resume::ReportedAgentResume,
+    ) {
         self.set_reported_resume(Some(resume));
     }
 
-    fn set_reported_resume(&mut self, resume: Option<crate::agent_resume::ReportedAgentResume>) {
+    fn set_reported_resume(
+        &mut self,
+        resume: Option<crate::agent_meta::resume::ReportedAgentResume>,
+    ) {
         if self.reported_resume != resume {
             self.reported_resume = resume;
             self.reported_resume_revision += 1;
@@ -2815,7 +2826,7 @@ impl TerminalState {
     fn reconcile_agent_name_owner(
         &mut self,
         agent_label: &str,
-        session_ref: Option<&crate::agent_resume::AgentSessionRef>,
+        session_ref: Option<&crate::agent_meta::resume::AgentSessionRef>,
     ) {
         if self.agent_name.is_none() {
             return;
@@ -2933,10 +2944,10 @@ mod tests {
         agent: Agent,
         source: &str,
         agent_label: &str,
-        session_ref: crate::agent_resume::AgentSessionRef,
+        session_ref: crate::agent_meta::resume::AgentSessionRef,
     ) {
         terminal.set_detected_state(Some(agent), terminal.fallback_state);
-        terminal.set_persisted_agent_session(crate::agent_resume::PersistedAgentSession {
+        terminal.set_persisted_agent_session(crate::agent_meta::resume::PersistedAgentSession {
             source: source.into(),
             agent: agent_label.into(),
             session_ref,
@@ -3071,11 +3082,14 @@ mod tests {
             Duration::from_millis(10),
             Duration::from_millis(20),
         );
-        timed_out.set_managed_agent_launch_session(crate::agent_resume::PersistedAgentSession {
-            source: "herdr:codex".into(),
-            agent: "codex".into(),
-            session_ref: crate::agent_resume::AgentSessionRef::id("codex-session").unwrap(),
-        });
+        timed_out.set_managed_agent_launch_session(
+            crate::agent_meta::resume::PersistedAgentSession {
+                source: "herdr:codex".into(),
+                agent: "codex".into(),
+                session_ref: crate::agent_meta::resume::AgentSessionRef::id("codex-session")
+                    .unwrap(),
+            },
+        );
         assert!(timed_out.reconcile_managed_agent_at(now + Duration::from_millis(20), false));
         assert_eq!(timed_out.agent_name, None);
         assert_eq!(timed_out.managed_agent_kind(), None);
@@ -3104,7 +3118,8 @@ mod tests {
             Agent::Pi,
             "herdr:pi",
             "pi",
-            crate::agent_resume::AgentSessionRef::path(test_session_path("root.jsonl")).unwrap(),
+            crate::agent_meta::resume::AgentSessionRef::path(test_session_path("root.jsonl"))
+                .unwrap(),
         );
         terminal.set_hook_authority(
             "herdr:pi".into(),
@@ -3147,7 +3162,7 @@ mod tests {
             Agent::Omp,
             "herdr:omp",
             "omp",
-            crate::agent_resume::AgentSessionRef::id("omp-root").unwrap(),
+            crate::agent_meta::resume::AgentSessionRef::id("omp-root").unwrap(),
         );
         terminal.set_hook_authority(
             "herdr:omp".into(),
@@ -3187,7 +3202,7 @@ mod tests {
             let mutation = terminal.set_agent_session_ref(
                 source.into(),
                 label.into(),
-                crate::agent_resume::AgentSessionRef::id(session_id),
+                crate::agent_meta::resume::AgentSessionRef::id(session_id),
                 Some(1),
             );
 
@@ -3218,7 +3233,8 @@ mod tests {
         ] {
             let mut terminal = test_terminal();
             terminal.set_detected_state(Some(agent), AgentState::Idle);
-            let session_ref = crate::agent_resume::AgentSessionRef::id(format!("{label}-root"));
+            let session_ref =
+                crate::agent_meta::resume::AgentSessionRef::id(format!("{label}-root"));
 
             let session = terminal.set_agent_session_ref_for_session_start(
                 source.into(),
@@ -3269,7 +3285,7 @@ mod tests {
             let mut terminal = test_terminal();
             terminal.set_detected_state(Some(agent), AgentState::Idle);
             let first_ref =
-                crate::agent_resume::AgentSessionRef::id(format!("{label}-root")).unwrap();
+                crate::agent_meta::resume::AgentSessionRef::id(format!("{label}-root")).unwrap();
             let first = terminal.set_agent_session_ref_for_session_start(
                 source.into(),
                 label.into(),
@@ -3291,7 +3307,8 @@ mod tests {
 
             terminal.set_detected_state(Some(agent), AgentState::Working);
             let replacement_ref =
-                crate::agent_resume::AgentSessionRef::id(format!("{label}-replacement")).unwrap();
+                crate::agent_meta::resume::AgentSessionRef::id(format!("{label}-replacement"))
+                    .unwrap();
             let replacement = terminal.set_agent_session_ref_for_session_start(
                 source.into(),
                 label.into(),
@@ -3328,7 +3345,8 @@ mod tests {
 
             terminal.set_detected_state(None, AgentState::Unknown);
             let background_ref =
-                crate::agent_resume::AgentSessionRef::id(format!("{label}-background")).unwrap();
+                crate::agent_meta::resume::AgentSessionRef::id(format!("{label}-background"))
+                    .unwrap();
             let background_replacement = terminal.set_agent_session_ref_for_session_start(
                 source.into(),
                 label.into(),
@@ -3382,14 +3400,14 @@ mod tests {
                 "pi".into(),
                 AgentState::Idle,
                 None,
-                crate::agent_resume::AgentSessionRef::path(old_session),
+                crate::agent_meta::resume::AgentSessionRef::path(old_session),
                 Some(10),
             );
 
             let session_report = terminal.set_agent_session_ref_for_session_start(
                 "herdr:pi".into(),
                 "pi".into(),
-                crate::agent_resume::AgentSessionRef::path(new_session.clone()),
+                crate::agent_meta::resume::AgentSessionRef::path(new_session.clone()),
                 Some(11),
                 Some(reason.into()),
             );
@@ -3405,7 +3423,7 @@ mod tests {
                 "pi".into(),
                 AgentState::Working,
                 None,
-                crate::agent_resume::AgentSessionRef::path(new_session.clone()),
+                crate::agent_meta::resume::AgentSessionRef::path(new_session.clone()),
                 Some(12),
             );
 
@@ -3416,7 +3434,7 @@ mod tests {
             assert_eq!(terminal.state, AgentState::Working);
             assert_eq!(
                 terminal.hook_authority.as_ref().unwrap().session_ref,
-                crate::agent_resume::AgentSessionRef::path(new_session)
+                crate::agent_meta::resume::AgentSessionRef::path(new_session)
             );
         }
     }
@@ -3432,14 +3450,14 @@ mod tests {
             "pi".into(),
             AgentState::Idle,
             None,
-            crate::agent_resume::AgentSessionRef::path(session_a.clone()),
+            crate::agent_meta::resume::AgentSessionRef::path(session_a.clone()),
             Some(10),
         );
 
         terminal.set_agent_session_ref_for_session_start(
             "herdr:pi".into(),
             "pi".into(),
-            crate::agent_resume::AgentSessionRef::path(session_b.clone()),
+            crate::agent_meta::resume::AgentSessionRef::path(session_b.clone()),
             Some(11),
             Some("new".into()),
         );
@@ -3448,14 +3466,14 @@ mod tests {
             "pi".into(),
             AgentState::Idle,
             None,
-            crate::agent_resume::AgentSessionRef::path(session_b.clone()),
+            crate::agent_meta::resume::AgentSessionRef::path(session_b.clone()),
             Some(12),
         );
 
         let resumed = terminal.set_agent_session_ref_for_session_start(
             "herdr:pi".into(),
             "pi".into(),
-            crate::agent_resume::AgentSessionRef::path(session_a.clone()),
+            crate::agent_meta::resume::AgentSessionRef::path(session_a.clone()),
             Some(13),
             Some("resume".into()),
         );
@@ -3464,7 +3482,7 @@ mod tests {
             "pi".into(),
             AgentState::Working,
             None,
-            crate::agent_resume::AgentSessionRef::path(session_a.clone()),
+            crate::agent_meta::resume::AgentSessionRef::path(session_a.clone()),
             Some(14),
         );
 
@@ -3473,7 +3491,7 @@ mod tests {
         assert_eq!(terminal.state, AgentState::Working);
         assert_eq!(
             terminal.hook_authority.as_ref().unwrap().session_ref,
-            crate::agent_resume::AgentSessionRef::path(session_a)
+            crate::agent_meta::resume::AgentSessionRef::path(session_a)
         );
 
         let late_session_b = terminal.set_hook_authority_with_session_ref(
@@ -3481,7 +3499,7 @@ mod tests {
             "pi".into(),
             AgentState::Idle,
             None,
-            crate::agent_resume::AgentSessionRef::path(session_b),
+            crate::agent_meta::resume::AgentSessionRef::path(session_b),
             Some(15),
         );
         assert!(late_session_b.is_none());
@@ -3494,17 +3512,17 @@ mod tests {
         let old_session = test_session_path("pi-startup-old.jsonl");
         let new_session = test_session_path("pi-startup-new.jsonl");
         terminal.set_detected_state(Some(Agent::Pi), AgentState::Idle);
-        terminal.set_persisted_agent_session(crate::agent_resume::PersistedAgentSession {
+        terminal.set_persisted_agent_session(crate::agent_meta::resume::PersistedAgentSession {
             source: "herdr:pi".into(),
             agent: "pi".into(),
-            session_ref: crate::agent_resume::AgentSessionRef::path(old_session)
+            session_ref: crate::agent_meta::resume::AgentSessionRef::path(old_session)
                 .expect("test session path should be valid"),
         });
 
         let startup = terminal.set_agent_session_ref_for_session_start(
             "herdr:pi".into(),
             "pi".into(),
-            crate::agent_resume::AgentSessionRef::path(new_session.clone()),
+            crate::agent_meta::resume::AgentSessionRef::path(new_session.clone()),
             Some(11),
             Some("startup".into()),
         );
@@ -3515,7 +3533,7 @@ mod tests {
             Some((
                 "herdr:pi".into(),
                 "pi".into(),
-                crate::agent_resume::AgentSessionRefKind::Path,
+                crate::agent_meta::resume::AgentSessionRefKind::Path,
                 new_session,
             ))
         );
@@ -3533,21 +3551,21 @@ mod tests {
                 Agent::Pi,
                 "herdr:pi",
                 "pi",
-                crate::agent_resume::AgentSessionRef::path(old_session.clone()).unwrap(),
+                crate::agent_meta::resume::AgentSessionRef::path(old_session.clone()).unwrap(),
             );
             terminal.set_hook_authority_with_session_ref(
                 "herdr:pi".into(),
                 "pi".into(),
                 AgentState::Idle,
                 None,
-                crate::agent_resume::AgentSessionRef::path(old_session.clone()),
+                crate::agent_meta::resume::AgentSessionRef::path(old_session.clone()),
                 Some(10),
             );
 
             let session_report = terminal.set_agent_session_ref_for_session_start(
                 "herdr:pi".into(),
                 "pi".into(),
-                crate::agent_resume::AgentSessionRef::path(new_session.clone()),
+                crate::agent_meta::resume::AgentSessionRef::path(new_session.clone()),
                 Some(11),
                 reason.map(str::to_string),
             );
@@ -3556,7 +3574,7 @@ mod tests {
                 "pi".into(),
                 AgentState::Working,
                 None,
-                crate::agent_resume::AgentSessionRef::path(new_session),
+                crate::agent_meta::resume::AgentSessionRef::path(new_session),
                 Some(12),
             );
 
@@ -3565,7 +3583,7 @@ mod tests {
             assert_eq!(terminal.state, AgentState::Idle);
             assert_eq!(
                 terminal.hook_authority.as_ref().unwrap().session_ref,
-                crate::agent_resume::AgentSessionRef::path(old_session),
+                crate::agent_meta::resume::AgentSessionRef::path(old_session),
                 "{reason:?} must not replace the current Pi session"
             );
         }
@@ -3582,14 +3600,14 @@ mod tests {
             "omp".into(),
             AgentState::Working,
             None,
-            crate::agent_resume::AgentSessionRef::path(old_session.clone()),
+            crate::agent_meta::resume::AgentSessionRef::path(old_session.clone()),
             Some(10),
         );
 
         let session_report = terminal.set_agent_session_ref_for_session_start(
             "herdr:omp".into(),
             "omp".into(),
-            crate::agent_resume::AgentSessionRef::path(new_session.clone()),
+            crate::agent_meta::resume::AgentSessionRef::path(new_session.clone()),
             Some(11),
             Some("resume".into()),
         );
@@ -3602,7 +3620,7 @@ mod tests {
                 .as_ref()
                 .unwrap()
                 .session_ref,
-            crate::agent_resume::AgentSessionRef::path(new_session.clone()).unwrap()
+            crate::agent_meta::resume::AgentSessionRef::path(new_session.clone()).unwrap()
         );
 
         let blocked = terminal.set_hook_authority_with_session_ref(
@@ -3610,7 +3628,7 @@ mod tests {
             "omp".into(),
             AgentState::Blocked,
             Some("waiting".into()),
-            crate::agent_resume::AgentSessionRef::path(new_session.clone()),
+            crate::agent_meta::resume::AgentSessionRef::path(new_session.clone()),
             Some(12),
         );
 
@@ -3618,7 +3636,7 @@ mod tests {
         assert_eq!(terminal.state, AgentState::Blocked);
         assert_eq!(
             terminal.hook_authority.as_ref().unwrap().session_ref,
-            crate::agent_resume::AgentSessionRef::path(new_session)
+            crate::agent_meta::resume::AgentSessionRef::path(new_session)
         );
 
         let stale = terminal.set_hook_authority_with_session_ref(
@@ -3626,7 +3644,7 @@ mod tests {
             "omp".into(),
             AgentState::Working,
             None,
-            crate::agent_resume::AgentSessionRef::path(old_session),
+            crate::agent_meta::resume::AgentSessionRef::path(old_session),
             Some(13),
         );
 
@@ -3646,7 +3664,7 @@ mod tests {
             "pi".into(),
             AgentState::Working,
             None,
-            crate::agent_resume::AgentSessionRef::path(session_path.clone()),
+            crate::agent_meta::resume::AgentSessionRef::path(session_path.clone()),
             Some(20),
         );
 
@@ -3664,7 +3682,7 @@ mod tests {
             "pi".into(),
             AgentState::Working,
             None,
-            crate::agent_resume::AgentSessionRef::path(session_path),
+            crate::agent_meta::resume::AgentSessionRef::path(session_path),
             Some(21),
         );
 
@@ -3682,14 +3700,15 @@ mod tests {
             Agent::Pi,
             "herdr:pi",
             "pi",
-            crate::agent_resume::AgentSessionRef::path(test_session_path("one.jsonl")).unwrap(),
+            crate::agent_meta::resume::AgentSessionRef::path(test_session_path("one.jsonl"))
+                .unwrap(),
         );
         terminal.set_hook_authority_with_session_ref(
             "herdr:pi".into(),
             "pi".into(),
             AgentState::Working,
             None,
-            crate::agent_resume::AgentSessionRef::path(test_session_path("one.jsonl")),
+            crate::agent_meta::resume::AgentSessionRef::path(test_session_path("one.jsonl")),
             Some(20),
         );
 
@@ -3698,7 +3717,7 @@ mod tests {
             "pi".into(),
             AgentState::Idle,
             None,
-            crate::agent_resume::AgentSessionRef::path(test_session_path("two.jsonl")),
+            crate::agent_meta::resume::AgentSessionRef::path(test_session_path("two.jsonl")),
             Some(21),
         );
 
@@ -3725,7 +3744,7 @@ mod tests {
             "pi".into(),
             AgentState::Working,
             None,
-            crate::agent_resume::AgentSessionRef::path(old_session.clone()),
+            crate::agent_meta::resume::AgentSessionRef::path(old_session.clone()),
             Some(1000),
         );
         let process_exit_seen_at = Instant::now() + Duration::from_secs(1);
@@ -3764,7 +3783,7 @@ mod tests {
             "pi".into(),
             AgentState::Working,
             None,
-            crate::agent_resume::AgentSessionRef::path(old_session),
+            crate::agent_meta::resume::AgentSessionRef::path(old_session),
             Some(500),
         );
         let fresh_new = terminal.set_hook_authority_with_session_ref(
@@ -3772,7 +3791,7 @@ mod tests {
             "pi".into(),
             AgentState::Working,
             None,
-            crate::agent_resume::AgentSessionRef::path(new_session.clone()),
+            crate::agent_meta::resume::AgentSessionRef::path(new_session.clone()),
             Some(501),
         );
 
@@ -3782,7 +3801,7 @@ mod tests {
             .set_agent_session_ref_for_session_start(
                 "herdr:pi".into(),
                 "pi".into(),
-                crate::agent_resume::AgentSessionRef::path(new_session),
+                crate::agent_meta::resume::AgentSessionRef::path(new_session),
                 Some(400),
                 Some("startup".into()),
             )
@@ -3802,7 +3821,7 @@ mod tests {
             "pi".into(),
             AgentState::Working,
             None,
-            crate::agent_resume::AgentSessionRef::path(session_path.clone()),
+            crate::agent_meta::resume::AgentSessionRef::path(session_path.clone()),
             Some(1000),
             now,
         );
@@ -3821,7 +3840,7 @@ mod tests {
             "pi".into(),
             AgentState::Idle,
             None,
-            crate::agent_resume::AgentSessionRef::path(session_path.clone()),
+            crate::agent_meta::resume::AgentSessionRef::path(session_path.clone()),
             Some(1001),
             now + Duration::from_millis(2),
         );
@@ -3830,7 +3849,7 @@ mod tests {
             "pi".into(),
             AgentState::Idle,
             None,
-            crate::agent_resume::AgentSessionRef::path(session_path.clone()),
+            crate::agent_meta::resume::AgentSessionRef::path(session_path.clone()),
             None,
             now + Duration::from_millis(3),
         );
@@ -3839,14 +3858,14 @@ mod tests {
             "pi".into(),
             AgentState::Working,
             None,
-            crate::agent_resume::AgentSessionRef::path(session_path.clone()),
+            crate::agent_meta::resume::AgentSessionRef::path(session_path.clone()),
             Some(2001),
             now + Duration::from_millis(4),
         );
         let startup = terminal.set_agent_session_ref_for_session_start(
             "herdr:pi".into(),
             "pi".into(),
-            crate::agent_resume::AgentSessionRef::path(session_path),
+            crate::agent_meta::resume::AgentSessionRef::path(session_path),
             Some(2000),
             Some("startup".into()),
         );
@@ -3881,14 +3900,14 @@ mod tests {
             Agent::Pi,
             "herdr:pi",
             "pi",
-            crate::agent_resume::AgentSessionRef::path(old_session.clone()).unwrap(),
+            crate::agent_meta::resume::AgentSessionRef::path(old_session.clone()).unwrap(),
         );
         terminal.set_hook_authority_at(
             "herdr:pi".into(),
             "pi".into(),
             AgentState::Working,
             None,
-            crate::agent_resume::AgentSessionRef::path(old_session),
+            crate::agent_meta::resume::AgentSessionRef::path(old_session),
             Some(1000),
             now,
         );
@@ -3915,7 +3934,7 @@ mod tests {
             "pi".into(),
             AgentState::Working,
             None,
-            crate::agent_resume::AgentSessionRef::path(shared_session.clone()),
+            crate::agent_meta::resume::AgentSessionRef::path(shared_session.clone()),
             Some(500),
             now + Duration::from_millis(3),
         );
@@ -3942,7 +3961,7 @@ mod tests {
             .set_agent_session_ref_for_session_start(
                 "herdr:pi".into(),
                 "pi".into(),
-                crate::agent_resume::AgentSessionRef::path(shared_session),
+                crate::agent_meta::resume::AgentSessionRef::path(shared_session),
                 Some(100),
                 Some("startup".into()),
             )
@@ -3963,7 +3982,7 @@ mod tests {
             "pi".into(),
             AgentState::Working,
             None,
-            crate::agent_resume::AgentSessionRef::path(session_path.clone()),
+            crate::agent_meta::resume::AgentSessionRef::path(session_path.clone()),
             Some(1000),
             process_exit_at - Duration::from_millis(1),
         );
@@ -3998,7 +4017,7 @@ mod tests {
         let startup = terminal.set_agent_session_ref_for_session_start(
             "herdr:pi".into(),
             "pi".into(),
-            crate::agent_resume::AgentSessionRef::path(session_path),
+            crate::agent_meta::resume::AgentSessionRef::path(session_path),
             Some(2000),
             Some("startup".into()),
         );
@@ -4018,7 +4037,7 @@ mod tests {
             "pi".into(),
             AgentState::Working,
             None,
-            crate::agent_resume::AgentSessionRef::path(old_session),
+            crate::agent_meta::resume::AgentSessionRef::path(old_session),
             Some(1000),
             now,
         );
@@ -4037,7 +4056,7 @@ mod tests {
             "pi".into(),
             AgentState::Working,
             None,
-            crate::agent_resume::AgentSessionRef::path(new_session.clone()),
+            crate::agent_meta::resume::AgentSessionRef::path(new_session.clone()),
             Some(500),
             now + Duration::from_millis(2),
         );
@@ -4066,7 +4085,7 @@ mod tests {
         let fresh_new = terminal.set_agent_session_ref_for_session_start(
             "herdr:pi".into(),
             "pi".into(),
-            crate::agent_resume::AgentSessionRef::path(new_session),
+            crate::agent_meta::resume::AgentSessionRef::path(new_session),
             Some(400),
             Some("startup".into()),
         );
@@ -4087,7 +4106,7 @@ mod tests {
             "pi".into(),
             AgentState::Working,
             None,
-            crate::agent_resume::AgentSessionRef::path(old_session),
+            crate::agent_meta::resume::AgentSessionRef::path(old_session),
             Some(1000),
             now,
         );
@@ -4148,7 +4167,7 @@ mod tests {
             .set_agent_session_ref_for_session_start(
                 "herdr:pi".into(),
                 "pi".into(),
-                crate::agent_resume::AgentSessionRef::path(test_session_path(
+                crate::agent_meta::resume::AgentSessionRef::path(test_session_path(
                     "fresh-after-nosession-process-exit.jsonl",
                 )),
                 Some(600),
@@ -4177,7 +4196,7 @@ mod tests {
             .set_agent_session_ref_for_session_start(
                 "herdr:mastracode".into(),
                 "mastracode".into(),
-                crate::agent_resume::AgentSessionRef::id("mastracode-old"),
+                crate::agent_meta::resume::AgentSessionRef::id("mastracode-old"),
                 Some(20),
                 Some("startup".into()),
             )
@@ -4186,7 +4205,7 @@ mod tests {
         let replacement = terminal.set_agent_session_ref_for_session_start(
             "herdr:mastracode".into(),
             "mastracode".into(),
-            crate::agent_resume::AgentSessionRef::id("mastracode-new"),
+            crate::agent_meta::resume::AgentSessionRef::id("mastracode-new"),
             Some(21),
             Some("startup".into()),
         );
@@ -4211,7 +4230,7 @@ mod tests {
             "omp".into(),
             AgentState::Working,
             None,
-            crate::agent_resume::AgentSessionRef::id("omp-old"),
+            crate::agent_meta::resume::AgentSessionRef::id("omp-old"),
             Some(1000),
             now,
         );
@@ -4230,7 +4249,7 @@ mod tests {
             "omp".into(),
             AgentState::Working,
             None,
-            crate::agent_resume::AgentSessionRef::id("omp-old"),
+            crate::agent_meta::resume::AgentSessionRef::id("omp-old"),
             Some(500),
         );
         assert!(stale.is_none());
@@ -4258,7 +4277,7 @@ mod tests {
             .set_agent_session_ref_for_session_start(
                 "herdr:omp".into(),
                 "omp".into(),
-                crate::agent_resume::AgentSessionRef::id("omp-new"),
+                crate::agent_meta::resume::AgentSessionRef::id("omp-new"),
                 Some(400),
                 Some("startup".into()),
             )
@@ -4268,7 +4287,7 @@ mod tests {
             "omp".into(),
             AgentState::Working,
             None,
-            crate::agent_resume::AgentSessionRef::id("omp-new"),
+            crate::agent_meta::resume::AgentSessionRef::id("omp-new"),
             Some(500),
         );
 
@@ -4311,7 +4330,8 @@ mod tests {
             Agent::Pi,
             "herdr:pi",
             "pi",
-            crate::agent_resume::AgentSessionRef::path(test_session_path("root.jsonl")).unwrap(),
+            crate::agent_meta::resume::AgentSessionRef::path(test_session_path("root.jsonl"))
+                .unwrap(),
         );
         terminal.set_hook_authority(
             "herdr:pi".into(),
@@ -4446,7 +4466,7 @@ mod tests {
             Agent::OpenCode,
             "herdr:opencode",
             "opencode",
-            crate::agent_resume::AgentSessionRef::id("opencode-root").unwrap(),
+            crate::agent_meta::resume::AgentSessionRef::id("opencode-root").unwrap(),
         );
         terminal.set_hook_authority_at(
             "herdr:opencode".into(),
@@ -4511,7 +4531,7 @@ mod tests {
             Agent::Kimi,
             "herdr:kimi",
             "kimi",
-            crate::agent_resume::AgentSessionRef::id("kimi-root").unwrap(),
+            crate::agent_meta::resume::AgentSessionRef::id("kimi-root").unwrap(),
         );
         terminal.set_hook_authority_at(
             "herdr:kimi".into(),
@@ -4548,7 +4568,7 @@ mod tests {
             Agent::Kilo,
             "herdr:kilo",
             "kilo",
-            crate::agent_resume::AgentSessionRef::id("kilo-root").unwrap(),
+            crate::agent_meta::resume::AgentSessionRef::id("kilo-root").unwrap(),
         );
         terminal.set_hook_authority_at(
             "herdr:kilo".into(),
@@ -4763,7 +4783,8 @@ mod tests {
             Agent::Pi,
             "herdr:pi",
             "pi",
-            crate::agent_resume::AgentSessionRef::path(test_session_path("root.jsonl")).unwrap(),
+            crate::agent_meta::resume::AgentSessionRef::path(test_session_path("root.jsonl"))
+                .unwrap(),
         );
         terminal.set_hook_authority_at(
             "herdr:pi".into(),
@@ -5083,7 +5104,8 @@ mod tests {
             Agent::Pi,
             "herdr:pi",
             "pi",
-            crate::agent_resume::AgentSessionRef::path(test_session_path("root.jsonl")).unwrap(),
+            crate::agent_meta::resume::AgentSessionRef::path(test_session_path("root.jsonl"))
+                .unwrap(),
         );
         terminal.set_hook_authority(
             "herdr:pi".into(),
@@ -5118,7 +5140,7 @@ mod tests {
             Agent::Pi,
             "herdr:pi",
             "pi",
-            crate::agent_resume::AgentSessionRef::path(session_path.clone()).unwrap(),
+            crate::agent_meta::resume::AgentSessionRef::path(session_path.clone()).unwrap(),
         );
         let mutation = terminal
             .set_hook_authority_with_session_ref(
@@ -5126,7 +5148,7 @@ mod tests {
                 "pi".into(),
                 AgentState::Working,
                 None,
-                crate::agent_resume::AgentSessionRef::path(session_path.clone()),
+                crate::agent_meta::resume::AgentSessionRef::path(session_path.clone()),
                 Some(20),
             )
             .expect("accepted report");
@@ -5139,7 +5161,7 @@ mod tests {
                 .and_then(|authority| authority.session_ref.as_ref())
                 .map(|session_ref| (&session_ref.kind, session_ref.value.as_str())),
             Some((
-                &crate::agent_resume::AgentSessionRefKind::Path,
+                &crate::agent_meta::resume::AgentSessionRefKind::Path,
                 session_path.as_str()
             ))
         );
@@ -5155,14 +5177,14 @@ mod tests {
             Agent::Pi,
             "herdr:pi",
             "pi",
-            crate::agent_resume::AgentSessionRef::path(session_path.clone()).unwrap(),
+            crate::agent_meta::resume::AgentSessionRef::path(session_path.clone()).unwrap(),
         );
         terminal.set_hook_authority_with_session_ref(
             "herdr:pi".into(),
             "pi".into(),
             AgentState::Working,
             None,
-            crate::agent_resume::AgentSessionRef::path(session_path.clone()),
+            crate::agent_meta::resume::AgentSessionRef::path(session_path.clone()),
             Some(20),
         );
 
@@ -5171,7 +5193,7 @@ mod tests {
             "pi".into(),
             AgentState::Working,
             None,
-            crate::agent_resume::AgentSessionRef::path(new_session_path),
+            crate::agent_meta::resume::AgentSessionRef::path(new_session_path),
             Some(19),
         );
 
@@ -5195,14 +5217,14 @@ mod tests {
             Agent::Pi,
             "herdr:pi",
             "pi",
-            crate::agent_resume::AgentSessionRef::path(session_path.clone()).unwrap(),
+            crate::agent_meta::resume::AgentSessionRef::path(session_path.clone()).unwrap(),
         );
         terminal.set_hook_authority_with_session_ref(
             "herdr:pi".into(),
             "pi".into(),
             AgentState::Working,
             None,
-            crate::agent_resume::AgentSessionRef::path(session_path),
+            crate::agent_meta::resume::AgentSessionRef::path(session_path),
             Some(20),
         );
 
@@ -5234,7 +5256,7 @@ mod tests {
             .set_agent_session_ref(
                 "herdr:claude".into(),
                 "claude".into(),
-                crate::agent_resume::AgentSessionRef::id("claude-session"),
+                crate::agent_meta::resume::AgentSessionRef::id("claude-session"),
                 Some(20),
             )
             .expect("initial session should be accepted");
@@ -5242,7 +5264,7 @@ mod tests {
         let mutation = terminal.set_agent_session_ref(
             "herdr:claude".into(),
             "claude".into(),
-            crate::agent_resume::AgentSessionRef::id("nested-session"),
+            crate::agent_meta::resume::AgentSessionRef::id("nested-session"),
             Some(21),
         );
 
@@ -5267,7 +5289,7 @@ mod tests {
             .set_agent_session_ref(
                 "herdr:claude".into(),
                 "claude".into(),
-                crate::agent_resume::AgentSessionRef::id("claude-session"),
+                crate::agent_meta::resume::AgentSessionRef::id("claude-session"),
                 Some(20),
             )
             .expect("initial session should be accepted");
@@ -5275,7 +5297,7 @@ mod tests {
         let mutation = terminal.set_agent_session_ref_for_session_start(
             "herdr:claude".into(),
             "claude".into(),
-            crate::agent_resume::AgentSessionRef::id("nested-session"),
+            crate::agent_meta::resume::AgentSessionRef::id("nested-session"),
             Some(21),
             Some("startup".into()),
         );
@@ -5298,7 +5320,7 @@ mod tests {
                 .set_agent_session_ref(
                     "herdr:claude".into(),
                     "claude".into(),
-                    crate::agent_resume::AgentSessionRef::id("claude-session"),
+                    crate::agent_meta::resume::AgentSessionRef::id("claude-session"),
                     Some(20),
                 )
                 .expect("initial session should be accepted");
@@ -5308,7 +5330,7 @@ mod tests {
                 .set_agent_session_ref_for_session_start(
                     "herdr:claude".into(),
                     "claude".into(),
-                    crate::agent_resume::AgentSessionRef::id(&next_session),
+                    crate::agent_meta::resume::AgentSessionRef::id(&next_session),
                     Some(21),
                     Some(session_start_source.into()),
                 )
@@ -5337,7 +5359,7 @@ mod tests {
                 .set_agent_session_ref(
                     "herdr:codex".into(),
                     "codex".into(),
-                    crate::agent_resume::AgentSessionRef::id("codex-session"),
+                    crate::agent_meta::resume::AgentSessionRef::id("codex-session"),
                     Some(20),
                 )
                 .expect("initial session should be accepted");
@@ -5347,7 +5369,7 @@ mod tests {
                 .set_agent_session_ref_for_session_start(
                     "herdr:codex".into(),
                     "codex".into(),
-                    crate::agent_resume::AgentSessionRef::id(&next_session),
+                    crate::agent_meta::resume::AgentSessionRef::id(&next_session),
                     Some(21),
                     Some(session_start_source.into()),
                 )
@@ -5373,7 +5395,7 @@ mod tests {
                 .set_agent_session_ref(
                     "herdr:qwen".into(),
                     "qwen".into(),
-                    crate::agent_resume::AgentSessionRef::id("qwen-session"),
+                    crate::agent_meta::resume::AgentSessionRef::id("qwen-session"),
                     Some(20),
                 )
                 .expect("initial session should be accepted");
@@ -5383,7 +5405,7 @@ mod tests {
                 .set_agent_session_ref_for_session_start(
                     "herdr:qwen".into(),
                     "qwen".into(),
-                    crate::agent_resume::AgentSessionRef::id(&next_session),
+                    crate::agent_meta::resume::AgentSessionRef::id(&next_session),
                     Some(21),
                     Some(session_start_source.into()),
                 )
@@ -5407,7 +5429,7 @@ mod tests {
             .set_agent_session_ref(
                 "herdr:qwen".into(),
                 "qwen".into(),
-                crate::agent_resume::AgentSessionRef::id("qwen-parent"),
+                crate::agent_meta::resume::AgentSessionRef::id("qwen-parent"),
                 Some(20),
             )
             .expect("initial session should be accepted");
@@ -5415,7 +5437,7 @@ mod tests {
         let mutation = terminal.set_agent_session_ref_for_session_start(
             "herdr:qwen".into(),
             "qwen".into(),
-            crate::agent_resume::AgentSessionRef::id("qwen-branch"),
+            crate::agent_meta::resume::AgentSessionRef::id("qwen-branch"),
             Some(21),
             Some("branch".into()),
         );
@@ -5437,7 +5459,7 @@ mod tests {
             .set_agent_session_ref(
                 "herdr:grok".into(),
                 "grok".into(),
-                crate::agent_resume::AgentSessionRef::id("grok-old"),
+                crate::agent_meta::resume::AgentSessionRef::id("grok-old"),
                 Some(20),
             )
             .expect("initial session should be accepted");
@@ -5446,7 +5468,7 @@ mod tests {
             .set_agent_session_ref_for_session_start(
                 "herdr:grok".into(),
                 "grok".into(),
-                crate::agent_resume::AgentSessionRef::id("grok-new"),
+                crate::agent_meta::resume::AgentSessionRef::id("grok-new"),
                 Some(21),
                 Some("new".into()),
             )
@@ -5470,7 +5492,7 @@ mod tests {
             .set_agent_session_ref_for_session_start(
                 "herdr:opencode".into(),
                 "opencode".into(),
-                crate::agent_resume::AgentSessionRef::id("opencode-visible"),
+                crate::agent_meta::resume::AgentSessionRef::id("opencode-visible"),
                 None,
                 Some("select".into()),
             )
@@ -5479,7 +5501,7 @@ mod tests {
         let mutation = terminal.set_agent_session_ref_for_session_start(
             "herdr:opencode".into(),
             "opencode".into(),
-            crate::agent_resume::AgentSessionRef::id("opencode-attached-client"),
+            crate::agent_meta::resume::AgentSessionRef::id("opencode-attached-client"),
             Some(21),
             Some("new".into()),
         );
@@ -5502,7 +5524,7 @@ mod tests {
             .set_agent_session_ref_for_session_start(
                 "herdr:opencode".into(),
                 "opencode".into(),
-                crate::agent_resume::AgentSessionRef::id("opencode-visible"),
+                crate::agent_meta::resume::AgentSessionRef::id("opencode-visible"),
                 None,
                 Some("select".into()),
             )
@@ -5511,7 +5533,7 @@ mod tests {
         let mutation = terminal.set_agent_session_ref_for_session_start(
             "herdr:opencode".into(),
             "opencode".into(),
-            crate::agent_resume::AgentSessionRef::id("opencode-attached-client"),
+            crate::agent_meta::resume::AgentSessionRef::id("opencode-attached-client"),
             Some(21),
             Some("resume".into()),
         );
@@ -5532,7 +5554,7 @@ mod tests {
         let startup_selection = terminal.set_agent_session_ref_for_session_start(
             "herdr:opencode".into(),
             "opencode".into(),
-            crate::agent_resume::AgentSessionRef::id("opencode-startup-selection"),
+            crate::agent_meta::resume::AgentSessionRef::id("opencode-startup-selection"),
             None,
             Some("select".into()),
         );
@@ -5573,7 +5595,7 @@ mod tests {
             .set_agent_session_ref_for_session_start(
                 "herdr:opencode".into(),
                 "opencode".into(),
-                crate::agent_resume::AgentSessionRef::id("opencode-reselected"),
+                crate::agent_meta::resume::AgentSessionRef::id("opencode-reselected"),
                 None,
                 Some("select".into()),
             )
@@ -5598,7 +5620,7 @@ mod tests {
     #[test]
     fn opencode_child_prompt_reports_with_root_id_preserve_lifecycle_authority() {
         let mut terminal = test_terminal();
-        let root = crate::agent_resume::AgentSessionRef::id("opencode-root").unwrap();
+        let root = crate::agent_meta::resume::AgentSessionRef::id("opencode-root").unwrap();
         anchor_full_lifecycle_session(
             &mut terminal,
             Agent::OpenCode,
@@ -5642,7 +5664,7 @@ mod tests {
             "opencode".into(),
             AgentState::Blocked,
             None,
-            crate::agent_resume::AgentSessionRef::id("opencode-other-root"),
+            crate::agent_meta::resume::AgentSessionRef::id("opencode-other-root"),
             Some(24),
         );
         assert!(foreign_child_prompt.is_none());
@@ -5652,9 +5674,9 @@ mod tests {
     #[test]
     fn opencode_tui_selection_reanchors_full_lifecycle_authority() {
         let mut terminal = test_terminal();
-        let old_session = crate::agent_resume::AgentSessionRef::id("opencode-newer").unwrap();
+        let old_session = crate::agent_meta::resume::AgentSessionRef::id("opencode-newer").unwrap();
         let selected_session =
-            crate::agent_resume::AgentSessionRef::id("opencode-selected-older").unwrap();
+            crate::agent_meta::resume::AgentSessionRef::id("opencode-selected-older").unwrap();
         anchor_full_lifecycle_session(
             &mut terminal,
             Agent::OpenCode,
@@ -5673,7 +5695,7 @@ mod tests {
             )
             .expect("initial session should own lifecycle state");
         let attached_session =
-            crate::agent_resume::AgentSessionRef::id("opencode-attached-client").unwrap();
+            crate::agent_meta::resume::AgentSessionRef::id("opencode-attached-client").unwrap();
         let attached = terminal.set_hook_authority_with_session_ref(
             "herdr:opencode".into(),
             "opencode".into(),
@@ -5763,7 +5785,7 @@ mod tests {
         assert_eq!(terminal.state, AgentState::Working);
 
         let final_session =
-            crate::agent_resume::AgentSessionRef::id("opencode-final-selection").unwrap();
+            crate::agent_meta::resume::AgentSessionRef::id("opencode-final-selection").unwrap();
         terminal
             .set_agent_session_ref_for_session_start(
                 "herdr:opencode".into(),
@@ -5793,7 +5815,7 @@ mod tests {
             .set_agent_session_ref_for_session_start(
                 "herdr:pi".into(),
                 "pi".into(),
-                crate::agent_resume::AgentSessionRef::id("pi-old"),
+                crate::agent_meta::resume::AgentSessionRef::id("pi-old"),
                 Some(20),
                 Some("new".into()),
             )
@@ -5804,7 +5826,7 @@ mod tests {
             .set_agent_session_ref_for_session_start(
                 "herdr:pi".into(),
                 "pi".into(),
-                crate::agent_resume::AgentSessionRef::id("pi-new"),
+                crate::agent_meta::resume::AgentSessionRef::id("pi-new"),
                 Some(21),
                 Some("new".into()),
             )
@@ -5832,7 +5854,7 @@ mod tests {
                 .set_agent_session_ref_for_session_start(
                     "herdr:opencode".into(),
                     "opencode".into(),
-                    crate::agent_resume::AgentSessionRef::id(session),
+                    crate::agent_meta::resume::AgentSessionRef::id(session),
                     None,
                     Some("select".into()),
                 )
@@ -5858,7 +5880,7 @@ mod tests {
             .set_agent_session_ref_for_session_start(
                 "herdr:opencode".into(),
                 "opencode".into(),
-                crate::agent_resume::AgentSessionRef::id("opencode-old"),
+                crate::agent_meta::resume::AgentSessionRef::id("opencode-old"),
                 None,
                 Some("select".into()),
             )
@@ -5869,7 +5891,7 @@ mod tests {
         let mutation = terminal.set_agent_session_ref_for_session_start(
             "herdr:opencode".into(),
             "opencode".into(),
-            crate::agent_resume::AgentSessionRef::id("opencode-other"),
+            crate::agent_meta::resume::AgentSessionRef::id("opencode-other"),
             Some(21),
             None,
         );
@@ -5891,7 +5913,7 @@ mod tests {
             .set_agent_session_ref(
                 "herdr:droid".into(),
                 "droid".into(),
-                crate::agent_resume::AgentSessionRef::id("droid-session"),
+                crate::agent_meta::resume::AgentSessionRef::id("droid-session"),
                 Some(20),
             )
             .expect("initial session should be accepted");
@@ -5899,7 +5921,7 @@ mod tests {
         let mutation = terminal.set_agent_session_ref_for_session_start(
             "herdr:claude".into(),
             "claude".into(),
-            crate::agent_resume::AgentSessionRef::id("claude-session"),
+            crate::agent_meta::resume::AgentSessionRef::id("claude-session"),
             Some(21),
             Some("resume".into()),
         );
@@ -5918,17 +5940,17 @@ mod tests {
     #[test]
     fn grok_new_session_does_not_replace_a_different_owner() {
         let mut terminal = test_terminal();
-        terminal.set_persisted_agent_session(crate::agent_resume::PersistedAgentSession {
+        terminal.set_persisted_agent_session(crate::agent_meta::resume::PersistedAgentSession {
             source: "herdr:claude".into(),
             agent: "claude".into(),
-            session_ref: crate::agent_resume::AgentSessionRef::id("claude-session").unwrap(),
+            session_ref: crate::agent_meta::resume::AgentSessionRef::id("claude-session").unwrap(),
         });
         terminal.set_detected_state(Some(Agent::Grok), AgentState::Idle);
 
         let mutation = terminal.set_agent_session_ref_for_session_start(
             "herdr:grok".into(),
             "grok".into(),
-            crate::agent_resume::AgentSessionRef::id("grok-session"),
+            crate::agent_meta::resume::AgentSessionRef::id("grok-session"),
             Some(21),
             Some("new".into()),
         );
@@ -5948,18 +5970,21 @@ mod tests {
     fn foreground_agent_session_replaces_stale_different_owner_session_ref() {
         for session_start_source in ["resume", "startup"] {
             let mut terminal = test_terminal();
-            terminal.set_persisted_agent_session(crate::agent_resume::PersistedAgentSession {
-                source: "herdr:codex".into(),
-                agent: "codex".into(),
-                session_ref: crate::agent_resume::AgentSessionRef::id("codex-session").unwrap(),
-            });
+            terminal.set_persisted_agent_session(
+                crate::agent_meta::resume::PersistedAgentSession {
+                    source: "herdr:codex".into(),
+                    agent: "codex".into(),
+                    session_ref: crate::agent_meta::resume::AgentSessionRef::id("codex-session")
+                        .unwrap(),
+                },
+            );
             terminal.set_detected_state(Some(Agent::Claude), AgentState::Idle);
 
             let mutation = terminal
                 .set_agent_session_ref_for_session_start(
                     "herdr:claude".into(),
                     "claude".into(),
-                    crate::agent_resume::AgentSessionRef::id("claude-session"),
+                    crate::agent_meta::resume::AgentSessionRef::id("claude-session"),
                     Some(21),
                     Some(session_start_source.into()),
                 )
@@ -5984,17 +6009,20 @@ mod tests {
     fn foreground_agent_session_requires_lifecycle_source_to_replace_different_owner() {
         for session_start_source in [None, Some("other")] {
             let mut terminal = test_terminal();
-            terminal.set_persisted_agent_session(crate::agent_resume::PersistedAgentSession {
-                source: "herdr:codex".into(),
-                agent: "codex".into(),
-                session_ref: crate::agent_resume::AgentSessionRef::id("codex-session").unwrap(),
-            });
+            terminal.set_persisted_agent_session(
+                crate::agent_meta::resume::PersistedAgentSession {
+                    source: "herdr:codex".into(),
+                    agent: "codex".into(),
+                    session_ref: crate::agent_meta::resume::AgentSessionRef::id("codex-session")
+                        .unwrap(),
+                },
+            );
             terminal.set_detected_state(Some(Agent::Claude), AgentState::Idle);
 
             let mutation = terminal.set_agent_session_ref_for_session_start(
                 "herdr:claude".into(),
                 "claude".into(),
-                crate::agent_resume::AgentSessionRef::id("claude-session"),
+                crate::agent_meta::resume::AgentSessionRef::id("claude-session"),
                 Some(21),
                 session_start_source.map(str::to_string),
             );
@@ -6019,17 +6047,22 @@ mod tests {
         for session_start_source in ["startup", "resume"] {
             for detected_agent in [None, Some(Agent::Codex)] {
                 let mut terminal = test_terminal();
-                terminal.set_persisted_agent_session(crate::agent_resume::PersistedAgentSession {
-                    source: "herdr:codex".into(),
-                    agent: "codex".into(),
-                    session_ref: crate::agent_resume::AgentSessionRef::id("codex-session").unwrap(),
-                });
+                terminal.set_persisted_agent_session(
+                    crate::agent_meta::resume::PersistedAgentSession {
+                        source: "herdr:codex".into(),
+                        agent: "codex".into(),
+                        session_ref: crate::agent_meta::resume::AgentSessionRef::id(
+                            "codex-session",
+                        )
+                        .unwrap(),
+                    },
+                );
                 terminal.set_detected_state(detected_agent, AgentState::Idle);
 
                 let mutation = terminal.set_agent_session_ref_for_session_start(
                     "herdr:claude".into(),
                     "claude".into(),
-                    crate::agent_resume::AgentSessionRef::id("claude-session"),
+                    crate::agent_meta::resume::AgentSessionRef::id("claude-session"),
                     Some(21),
                     Some(session_start_source.into()),
                 );
@@ -6053,17 +6086,17 @@ mod tests {
     #[test]
     fn custom_session_report_does_not_replace_different_owner_session_ref() {
         let mut terminal = test_terminal();
-        terminal.set_persisted_agent_session(crate::agent_resume::PersistedAgentSession {
+        terminal.set_persisted_agent_session(crate::agent_meta::resume::PersistedAgentSession {
             source: "herdr:codex".into(),
             agent: "codex".into(),
-            session_ref: crate::agent_resume::AgentSessionRef::id("codex-session").unwrap(),
+            session_ref: crate::agent_meta::resume::AgentSessionRef::id("codex-session").unwrap(),
         });
         terminal.set_detected_state(Some(Agent::Claude), AgentState::Idle);
 
         let mutation = terminal.set_agent_session_ref_for_session_start(
             "custom:claude".into(),
             "claude".into(),
-            crate::agent_resume::AgentSessionRef::id("claude-session"),
+            crate::agent_meta::resume::AgentSessionRef::id("claude-session"),
             Some(21),
             Some("resume".into()),
         );
@@ -6088,7 +6121,7 @@ mod tests {
             Agent::OpenCode,
             "herdr:opencode",
             "opencode",
-            crate::agent_resume::AgentSessionRef::id("opencode-session").unwrap(),
+            crate::agent_meta::resume::AgentSessionRef::id("opencode-session").unwrap(),
         );
         terminal
             .set_hook_authority_at(
@@ -6096,7 +6129,7 @@ mod tests {
                 "opencode".into(),
                 AgentState::Working,
                 None,
-                crate::agent_resume::AgentSessionRef::id("opencode-session"),
+                crate::agent_meta::resume::AgentSessionRef::id("opencode-session"),
                 Some(20),
                 now + Duration::from_millis(1),
             )
@@ -6115,7 +6148,7 @@ mod tests {
             .set_agent_session_ref_for_session_start(
                 "herdr:codex".into(),
                 "codex".into(),
-                crate::agent_resume::AgentSessionRef::id("codex-session"),
+                crate::agent_meta::resume::AgentSessionRef::id("codex-session"),
                 Some(21),
                 Some("startup".into()),
             )
@@ -6128,7 +6161,7 @@ mod tests {
             Some((
                 "herdr:codex".into(),
                 "codex".into(),
-                crate::agent_resume::AgentSessionRefKind::Id,
+                crate::agent_meta::resume::AgentSessionRefKind::Id,
                 "codex-session".into()
             ))
         );
@@ -6137,7 +6170,7 @@ mod tests {
             "opencode".into(),
             AgentState::Working,
             None,
-            crate::agent_resume::AgentSessionRef::id("opencode-session"),
+            crate::agent_meta::resume::AgentSessionRef::id("opencode-session"),
             Some(22),
         );
         assert!(late_old_session.is_none());
@@ -6147,7 +6180,7 @@ mod tests {
             .set_agent_session_ref_for_session_start(
                 "herdr:opencode".into(),
                 "opencode".into(),
-                crate::agent_resume::AgentSessionRef::id("opencode-new-session"),
+                crate::agent_meta::resume::AgentSessionRef::id("opencode-new-session"),
                 None,
                 Some("select".into()),
             )
@@ -6157,7 +6190,7 @@ mod tests {
             "opencode".into(),
             AgentState::Working,
             None,
-            crate::agent_resume::AgentSessionRef::id("opencode-new-session"),
+            crate::agent_meta::resume::AgentSessionRef::id("opencode-new-session"),
             Some(24),
         );
         assert!(fresh_session.is_some());
@@ -6170,7 +6203,7 @@ mod tests {
             .set_agent_session_ref(
                 "herdr:droid".into(),
                 "droid".into(),
-                crate::agent_resume::AgentSessionRef::id("droid-session"),
+                crate::agent_meta::resume::AgentSessionRef::id("droid-session"),
                 Some(20),
             )
             .expect("initial session should be accepted");
@@ -6180,7 +6213,7 @@ mod tests {
             "pi".into(),
             AgentState::Working,
             None,
-            crate::agent_resume::AgentSessionRef::path("/tmp/pi-session.jsonl"),
+            crate::agent_meta::resume::AgentSessionRef::path("/tmp/pi-session.jsonl"),
             Some(21),
         );
 
@@ -6203,7 +6236,7 @@ mod tests {
             .set_agent_session_ref(
                 "herdr:claude".into(),
                 "claude".into(),
-                crate::agent_resume::AgentSessionRef::id("claude-session"),
+                crate::agent_meta::resume::AgentSessionRef::id("claude-session"),
                 Some(20),
             )
             .expect("initial session should be accepted");
@@ -6212,7 +6245,7 @@ mod tests {
             .set_agent_session_ref(
                 "herdr:claude".into(),
                 "claude".into(),
-                crate::agent_resume::AgentSessionRef::id("claude-session"),
+                crate::agent_meta::resume::AgentSessionRef::id("claude-session"),
                 Some(21),
             )
             .expect("same session should be accepted");
@@ -6229,7 +6262,7 @@ mod tests {
             Agent::OpenCode,
             "herdr:opencode",
             "opencode",
-            crate::agent_resume::AgentSessionRef::id("opencode-session").unwrap(),
+            crate::agent_meta::resume::AgentSessionRef::id("opencode-session").unwrap(),
         );
         terminal
             .set_hook_authority_with_session_ref(
@@ -6237,7 +6270,7 @@ mod tests {
                 "opencode".into(),
                 AgentState::Working,
                 None,
-                crate::agent_resume::AgentSessionRef::id("opencode-session"),
+                crate::agent_meta::resume::AgentSessionRef::id("opencode-session"),
                 Some(20),
             )
             .expect("initial session should be accepted");
@@ -6247,7 +6280,7 @@ mod tests {
             "opencode".into(),
             AgentState::Blocked,
             Some("needs approval".into()),
-            crate::agent_resume::AgentSessionRef::id("nested-session"),
+            crate::agent_meta::resume::AgentSessionRef::id("nested-session"),
             Some(21),
         );
 
@@ -6271,7 +6304,7 @@ mod tests {
             .set_agent_session_ref(
                 "herdr:claude".into(),
                 "claude".into(),
-                crate::agent_resume::AgentSessionRef::id("claude-session"),
+                crate::agent_meta::resume::AgentSessionRef::id("claude-session"),
                 Some(20),
             )
             .expect("initial session should be accepted");
@@ -6282,7 +6315,7 @@ mod tests {
         let mutation = terminal.set_agent_session_ref(
             "herdr:claude".into(),
             "claude".into(),
-            crate::agent_resume::AgentSessionRef::id("new-session"),
+            crate::agent_meta::resume::AgentSessionRef::id("new-session"),
             Some(21),
         );
 
@@ -6305,14 +6338,14 @@ mod tests {
             Agent::Pi,
             "herdr:pi",
             "pi",
-            crate::agent_resume::AgentSessionRef::path(session_path.clone()).unwrap(),
+            crate::agent_meta::resume::AgentSessionRef::path(session_path.clone()).unwrap(),
         );
         terminal.set_hook_authority_with_session_ref(
             "herdr:pi".into(),
             "pi".into(),
             AgentState::Working,
             None,
-            crate::agent_resume::AgentSessionRef::path(session_path),
+            crate::agent_meta::resume::AgentSessionRef::path(session_path),
             Some(20),
         );
 
@@ -6517,7 +6550,8 @@ mod tests {
             Agent::Pi,
             "herdr:pi",
             "pi",
-            crate::agent_resume::AgentSessionRef::path(test_session_path("first.jsonl")).unwrap(),
+            crate::agent_meta::resume::AgentSessionRef::path(test_session_path("first.jsonl"))
+                .unwrap(),
         );
         terminal
             .set_hook_authority_at(
@@ -6525,7 +6559,7 @@ mod tests {
                 "pi".into(),
                 AgentState::Working,
                 None,
-                crate::agent_resume::AgentSessionRef::path(test_session_path("first.jsonl")),
+                crate::agent_meta::resume::AgentSessionRef::path(test_session_path("first.jsonl")),
                 Some(20),
                 Instant::now(),
             )
@@ -6542,7 +6576,7 @@ mod tests {
                 "pi".into(),
                 AgentState::Idle,
                 None,
-                crate::agent_resume::AgentSessionRef::path(test_session_path("second.jsonl")),
+                crate::agent_meta::resume::AgentSessionRef::path(test_session_path("second.jsonl")),
                 Some(22),
                 Instant::now(),
             )
@@ -6562,10 +6596,10 @@ mod tests {
     #[test]
     fn release_agent_clears_matching_restored_session_ref_before_detection() {
         let mut terminal = test_terminal();
-        terminal.set_persisted_agent_session(crate::agent_resume::PersistedAgentSession {
+        terminal.set_persisted_agent_session(crate::agent_meta::resume::PersistedAgentSession {
             source: "herdr:hermes".into(),
             agent: "hermes".into(),
-            session_ref: crate::agent_resume::AgentSessionRef::id("hermes-session").unwrap(),
+            session_ref: crate::agent_meta::resume::AgentSessionRef::id("hermes-session").unwrap(),
         });
 
         let mutation = terminal
@@ -6580,10 +6614,10 @@ mod tests {
     #[test]
     fn release_agent_preserves_foreign_persisted_session_ref() {
         let mut terminal = test_terminal();
-        terminal.set_persisted_agent_session(crate::agent_resume::PersistedAgentSession {
+        terminal.set_persisted_agent_session(crate::agent_meta::resume::PersistedAgentSession {
             source: "herdr:claude".into(),
             agent: "claude".into(),
-            session_ref: crate::agent_resume::AgentSessionRef::id("claude-session").unwrap(),
+            session_ref: crate::agent_meta::resume::AgentSessionRef::id("claude-session").unwrap(),
         });
         terminal.set_detected_state(Some(Agent::Pi), AgentState::Idle);
 
@@ -6606,8 +6640,9 @@ mod tests {
     fn process_exit_clears_matching_persisted_session_ref() {
         let mut terminal = test_terminal();
         let session_ref =
-            crate::agent_resume::AgentSessionRef::path(test_session_path("pi.jsonl")).unwrap();
-        terminal.set_persisted_agent_session(crate::agent_resume::PersistedAgentSession {
+            crate::agent_meta::resume::AgentSessionRef::path(test_session_path("pi.jsonl"))
+                .unwrap();
+        terminal.set_persisted_agent_session(crate::agent_meta::resume::PersistedAgentSession {
             source: "herdr:pi".into(),
             agent: "pi".into(),
             session_ref: session_ref.clone(),
@@ -6640,10 +6675,10 @@ mod tests {
     #[test]
     fn process_exit_preserves_foreign_persisted_session_ref() {
         let mut terminal = test_terminal();
-        terminal.set_persisted_agent_session(crate::agent_resume::PersistedAgentSession {
+        terminal.set_persisted_agent_session(crate::agent_meta::resume::PersistedAgentSession {
             source: "herdr:claude".into(),
             agent: "claude".into(),
-            session_ref: crate::agent_resume::AgentSessionRef::id("claude-session").unwrap(),
+            session_ref: crate::agent_meta::resume::AgentSessionRef::id("claude-session").unwrap(),
         });
         terminal.set_detected_state(Some(Agent::Pi), AgentState::Working);
 
@@ -6672,10 +6707,10 @@ mod tests {
         let mut terminal = test_terminal();
         terminal.respawn_shell_on_exit = true;
         terminal.set_agent_name("codex".into());
-        terminal.set_persisted_agent_session(crate::agent_resume::PersistedAgentSession {
+        terminal.set_persisted_agent_session(crate::agent_meta::resume::PersistedAgentSession {
             source: "herdr:codex".into(),
             agent: "codex".into(),
-            session_ref: crate::agent_resume::AgentSessionRef::id("codex-session").unwrap(),
+            session_ref: crate::agent_meta::resume::AgentSessionRef::id("codex-session").unwrap(),
         });
         terminal.set_detected_state(Some(Agent::Codex), AgentState::Idle);
         terminal.set_detected_agent_process_at(Agent::Codex, Instant::now());
@@ -6731,7 +6766,7 @@ mod tests {
             "claude".into(),
             AgentState::Working,
             None,
-            crate::agent_resume::AgentSessionRef::id("claude-session"),
+            crate::agent_meta::resume::AgentSessionRef::id("claude-session"),
             Some(20),
         );
 
@@ -6759,14 +6794,14 @@ mod tests {
             Agent::Kimi,
             "herdr:kimi",
             "kimi",
-            crate::agent_resume::AgentSessionRef::id("kimi-session").unwrap(),
+            crate::agent_meta::resume::AgentSessionRef::id("kimi-session").unwrap(),
         );
         terminal.set_hook_authority_with_session_ref(
             "herdr:kimi".into(),
             "kimi".into(),
             AgentState::Working,
             None,
-            crate::agent_resume::AgentSessionRef::id("kimi-session"),
+            crate::agent_meta::resume::AgentSessionRef::id("kimi-session"),
             Some(20),
         );
 
@@ -6781,10 +6816,11 @@ mod tests {
     #[test]
     fn detected_agent_disappearance_preserves_matching_persisted_session_ref() {
         let mut terminal = test_terminal();
-        terminal.set_persisted_agent_session(crate::agent_resume::PersistedAgentSession {
+        terminal.set_persisted_agent_session(crate::agent_meta::resume::PersistedAgentSession {
             source: "herdr:opencode".into(),
             agent: "opencode".into(),
-            session_ref: crate::agent_resume::AgentSessionRef::id("opencode-session").unwrap(),
+            session_ref: crate::agent_meta::resume::AgentSessionRef::id("opencode-session")
+                .unwrap(),
         });
 
         let first =
@@ -6800,10 +6836,10 @@ mod tests {
     #[test]
     fn initial_unknown_detection_preserves_restored_session_ref() {
         let mut terminal = test_terminal();
-        terminal.set_persisted_agent_session(crate::agent_resume::PersistedAgentSession {
+        terminal.set_persisted_agent_session(crate::agent_meta::resume::PersistedAgentSession {
             source: "herdr:hermes".into(),
             agent: "hermes".into(),
-            session_ref: crate::agent_resume::AgentSessionRef::id("hermes-session").unwrap(),
+            session_ref: crate::agent_meta::resume::AgentSessionRef::id("hermes-session").unwrap(),
         });
 
         let mutation = terminal.set_detected_state_with_mutation(None, AgentState::Unknown);
@@ -6820,7 +6856,8 @@ mod tests {
             Agent::Pi,
             "herdr:pi",
             "pi",
-            crate::agent_resume::AgentSessionRef::path(test_session_path("root.jsonl")).unwrap(),
+            crate::agent_meta::resume::AgentSessionRef::path(test_session_path("root.jsonl"))
+                .unwrap(),
         );
         terminal.set_hook_authority(
             "herdr:pi".into(),
@@ -6851,7 +6888,8 @@ mod tests {
             Agent::Pi,
             "herdr:pi",
             "pi",
-            crate::agent_resume::AgentSessionRef::path(test_session_path("root.jsonl")).unwrap(),
+            crate::agent_meta::resume::AgentSessionRef::path(test_session_path("root.jsonl"))
+                .unwrap(),
         );
         terminal.set_hook_authority(
             "herdr:pi".into(),

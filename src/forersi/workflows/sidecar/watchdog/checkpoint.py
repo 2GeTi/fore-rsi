@@ -11,7 +11,7 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from forersi.agent_runtimes.usage import TokenUsage, format_token_count, format_usd
+from forersi.agent_runtimes.usage.summary import TokenUsage, format_token_count, format_usd
 from forersi.workflow_runtimes.exploration_pool import (
     ExplorationItem,
     compute_settled_since_primary_advance,
@@ -19,27 +19,27 @@ from forersi.workflow_runtimes.exploration_pool import (
     count_trailing_zero_hardware_retirements,
     measure_self_retire_escalation,
 )
-from forersi.workflow_runtimes.inflight_pulse import (
-    InFlightWakeCriteria,
-    MemberInFlightPulse,
-)
-from forersi.workflow_runtimes.lead_checker_workflow import (
+from forersi.workflow_runtimes.exploration_pool.lead_checker_workflow import (
     CHECKPOINT_FILENAME,
     LeadCheckerCheckpoint,
 )
-from forersi.workflow_runtimes.oversight_spend import (
+from forersi.workflow_runtimes.exploration_pool.task_state import (
+    read_no_external_benchmarks_confirmed,
+    read_reference_landmarks,
+)
+from forersi.workflow_runtimes.monitoring.activity_pulse import (
+    InFlightWakeCriteria,
+    MemberInFlightPulse,
+)
+from forersi.workflow_runtimes.monitoring.budget_pacing import (
     collect_richer_session_usage,
     compute_oversight_spend_breakdown,
     resolve_session_workflow_and_external_refs,
 )
-from forersi.workflow_runtimes.session_monitor import (
+from forersi.workflow_runtimes.monitoring.session_monitor import (
     count_settled_candidates_behind_external_reference,
     count_trailing_non_mature_candidates,
     read_active_explorer_slot_count,
-)
-from forersi.workflow_runtimes.task_state import (
-    read_no_external_benchmarks_confirmed,
-    read_reference_landmarks,
 )
 from forersi.workflow_runtimes.types import SingleLineText
 
@@ -63,6 +63,8 @@ _ROLLBACK_WATERMARK_FIELDS: set[str] = {
     "seen_closed_door_streak_watermark",
     "seen_idle_queue_gap_watermark",
     "seen_queue_backlog_watermark",
+    "seen_zero_eval_burn_watermark",
+    "seen_off_node_imbalance_watermark",
     "seen_experiment_blocker",
     "seen_target_settled_turns",
     "seen_inner_watchdog_stopped_state",
@@ -273,6 +275,8 @@ class SidecarWatchdogCheckpoint(LeadCheckerCheckpoint):
     seen_closed_door_streak_watermark: int = 0
     seen_idle_queue_gap_watermark: int = 0
     seen_queue_backlog_watermark: int = 0
+    seen_zero_eval_burn_watermark: int = 0
+    seen_off_node_imbalance_watermark: int = 0
     seen_experiment_blocker: str = ""
     seen_target_settled_turns: int = 0
     seen_inner_watchdog_stopped_state: str = ""

@@ -328,14 +328,14 @@ impl ClientPaneInputEvent {
         })
     }
 
-    pub(crate) fn to_raw_input_event(&self) -> crate::raw_input::RawInputEvent {
+    pub(crate) fn to_raw_input_event(&self) -> crate::input::raw_input::RawInputEvent {
         self.to_raw_input_event_with_windows_source(cfg!(any(windows, test)))
     }
 
     fn to_raw_input_event_with_windows_source(
         &self,
         attach_windows_source: bool,
-    ) -> crate::raw_input::RawInputEvent {
+    ) -> crate::input::raw_input::RawInputEvent {
         match self {
             Self::Key {
                 code,
@@ -368,11 +368,11 @@ impl ClientPaneInputEvent {
                 }
                 #[cfg(not(any(windows, test)))]
                 let _ = (attach_windows_source, windows_record);
-                crate::raw_input::RawInputEvent::Key(key)
+                crate::input::raw_input::RawInputEvent::Key(key)
             }
-            Self::TextCommit(text) => {
-                crate::raw_input::RawInputEvent::Text(crate::input::TextCommit::new(text.clone()))
-            }
+            Self::TextCommit(text) => crate::input::raw_input::RawInputEvent::Text(
+                crate::input::TextCommit::new(text.clone()),
+            ),
             Self::Mouse {
                 kind,
                 position,
@@ -383,21 +383,21 @@ impl ClientPaneInputEvent {
                     ClientMousePosition::Cell { column, row }
                     | ClientMousePosition::Pixels { column, row, .. } => (*column, *row),
                 };
-                crate::raw_input::RawInputEvent::Mouse(crossterm::event::MouseEvent {
+                crate::input::raw_input::RawInputEvent::Mouse(crossterm::event::MouseEvent {
                     kind: kind.to_crossterm(),
                     column,
                     row,
                     modifiers: crossterm::event::KeyModifiers::from_bits_truncate(*modifiers),
                 })
             }
-            Self::Paste(text) => crate::raw_input::RawInputEvent::Paste(text.clone()),
+            Self::Paste(text) => crate::input::raw_input::RawInputEvent::Paste(text.clone()),
         }
     }
 }
 
 #[cfg(any(windows, test))]
 impl ClientInputEvent {
-    pub(crate) fn to_raw_input_event(&self) -> crate::raw_input::RawInputEvent {
+    pub(crate) fn to_raw_input_event(&self) -> crate::input::raw_input::RawInputEvent {
         match self {
             Self::Key {
                 code,
@@ -420,33 +420,33 @@ impl ClientInputEvent {
                 key = key
                     .with_repeat_count(*repeat_count)
                     .with_kind(kind.to_crossterm());
-                crate::raw_input::RawInputEvent::Key(key)
+                crate::input::raw_input::RawInputEvent::Key(key)
             }
-            Self::TextCommit(text) => {
-                crate::raw_input::RawInputEvent::Text(crate::input::TextCommit::new(text.clone()))
-            }
+            Self::TextCommit(text) => crate::input::raw_input::RawInputEvent::Text(
+                crate::input::TextCommit::new(text.clone()),
+            ),
             Self::Mouse {
                 kind,
                 column,
                 row,
                 modifiers,
-            } => crate::raw_input::RawInputEvent::Mouse(crossterm::event::MouseEvent {
+            } => crate::input::raw_input::RawInputEvent::Mouse(crossterm::event::MouseEvent {
                 kind: kind.to_crossterm(),
                 column: *column,
                 row: *row,
                 modifiers: crossterm::event::KeyModifiers::from_bits_truncate(*modifiers),
             }),
-            Self::Paste { text } => crate::raw_input::RawInputEvent::Paste(text.clone()),
-            Self::FocusGained => crate::raw_input::RawInputEvent::OuterFocusGained,
-            Self::FocusLost => crate::raw_input::RawInputEvent::OuterFocusLost,
+            Self::Paste { text } => crate::input::raw_input::RawInputEvent::Paste(text.clone()),
+            Self::FocusGained => crate::input::raw_input::RawInputEvent::OuterFocusGained,
+            Self::FocusLost => crate::input::raw_input::RawInputEvent::OuterFocusLost,
             Self::HostDefaultColor { kind, color } => {
-                crate::raw_input::RawInputEvent::HostDefaultColor {
+                crate::input::raw_input::RawInputEvent::HostDefaultColor {
                     kind: match kind {
                         ClientHostDefaultColorKind::Foreground => {
-                            crate::terminal_theme::DefaultColorKind::Foreground
+                            crate::host_term::theme::DefaultColorKind::Foreground
                         }
                         ClientHostDefaultColorKind::Background => {
-                            crate::terminal_theme::DefaultColorKind::Background
+                            crate::host_term::theme::DefaultColorKind::Background
                         }
                     },
                     color: (*color).into(),
@@ -623,8 +623,8 @@ pub struct ClientHostColor {
     pub b: u8,
 }
 
-impl From<crate::terminal_theme::RgbColor> for ClientHostColor {
-    fn from(color: crate::terminal_theme::RgbColor) -> Self {
+impl From<crate::host_term::theme::RgbColor> for ClientHostColor {
+    fn from(color: crate::host_term::theme::RgbColor) -> Self {
         Self {
             r: color.r,
             g: color.g,
@@ -633,7 +633,7 @@ impl From<crate::terminal_theme::RgbColor> for ClientHostColor {
     }
 }
 
-impl From<ClientHostColor> for crate::terminal_theme::RgbColor {
+impl From<ClientHostColor> for crate::host_term::theme::RgbColor {
     fn from(color: ClientHostColor) -> Self {
         Self {
             r: color.r,
@@ -2139,12 +2139,14 @@ mod tests {
         let ClientMessage::ClientShellPaneInput { events, .. } = decoded else {
             panic!("expected targeted semantic input");
         };
-        let crate::raw_input::RawInputEvent::Key(semantic) = events[0].to_raw_input_event() else {
+        let crate::input::raw_input::RawInputEvent::Key(semantic) = events[0].to_raw_input_event()
+        else {
             panic!("expected semantic key");
         };
         assert_eq!(semantic.shifted_codepoint, Some('L' as u32));
         assert_eq!(semantic.kind, crossterm::event::KeyEventKind::Release);
-        let crate::raw_input::RawInputEvent::Key(key) = events[1].to_raw_input_event() else {
+        let crate::input::raw_input::RawInputEvent::Key(key) = events[1].to_raw_input_event()
+        else {
             panic!("expected Windows key");
         };
         assert_eq!(key.code, crossterm::event::KeyCode::Char('7'));
@@ -2172,7 +2174,7 @@ mod tests {
                 control_key_state: 0x0030,
             }),
         };
-        let crate::raw_input::RawInputEvent::Key(key) =
+        let crate::input::raw_input::RawInputEvent::Key(key) =
             event.to_raw_input_event_with_windows_source(false)
         else {
             panic!("pane dead key should remain a key");
@@ -2212,11 +2214,12 @@ mod tests {
                     },
                 },
             };
-            let crate::raw_input::RawInputEvent::Key(key) = event.to_raw_input_event() else {
+            let crate::input::raw_input::RawInputEvent::Key(key) = event.to_raw_input_event()
+            else {
                 panic!("captured input should remain a key");
             };
             let pane_event = ClientPaneInputEvent::from_terminal_key(key).expect("pane key");
-            let crate::raw_input::RawInputEvent::Key(key) =
+            let crate::input::raw_input::RawInputEvent::Key(key) =
                 pane_event.to_raw_input_event_with_windows_source(false)
             else {
                 panic!("remote input should remain a key");
@@ -2252,7 +2255,8 @@ mod tests {
                 ..
             }
         ));
-        let crate::raw_input::RawInputEvent::Key(roundtripped) = event.to_raw_input_event() else {
+        let crate::input::raw_input::RawInputEvent::Key(roundtripped) = event.to_raw_input_event()
+        else {
             panic!("pane key should remain a key");
         };
 

@@ -390,7 +390,7 @@ fn selection_copy_cursor_and_search_hide_only_the_highlighted_images() {
     state.set_pane_surface(surface);
     state.compose(106, 20).unwrap();
     assert!(state.enter_copy_mode(&mut ClientShellInput::default()));
-    state.selection = Some(crate::selection::Selection::absolute_range(
+    state.selection = Some(crate::input::selection::Selection::absolute_range(
         "pane_1".into(),
         (0, 0),
         (0, 0),

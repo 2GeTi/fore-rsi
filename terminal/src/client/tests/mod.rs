@@ -42,7 +42,7 @@ fn resize_poll_loop_keeps_polling_through_a_transient_zero_grid() {
     .into_iter();
     let mut signals = vec![true, false].into_iter();
 
-    super::terminal_geometry::resize_poll_loop_with(
+    crate::client::host::terminal_geometry::resize_poll_loop_with(
         resize_tx,
         (80, 24, 8, 16, true),
         move |_| match samples.next() {
@@ -85,7 +85,7 @@ fn resize_poll_loop_detaches_once_on_a_real_terminal_failure() {
     ]
     .into_iter();
 
-    super::terminal_geometry::resize_poll_loop_with(
+    crate::client::host::terminal_geometry::resize_poll_loop_with(
         resize_tx,
         (80, 24, 8, 16, true),
         move |_| {
@@ -474,23 +474,22 @@ fn write_host_terminal_theme_query_emits_osc_queries() {
     write_host_terminal_theme_query_for_session(&mut output, false).unwrap();
     assert_eq!(
         output,
-        crate::terminal_theme::host_terminal_theme_query_sequence(
+        crate::host_term::theme::host_terminal_theme_query_sequence(
             crate::platform::should_query_host_terminal_palette(),
         )
         .as_bytes()
     );
-    assert!(
-        !output
-            .windows(crate::terminal_theme::HOST_COLOR_SCHEME_QUERY_SEQUENCE.len())
-            .any(|window| window
-                == crate::terminal_theme::HOST_COLOR_SCHEME_QUERY_SEQUENCE.as_bytes())
-    );
+    assert!(!output
+        .windows(crate::host_term::theme::HOST_COLOR_SCHEME_QUERY_SEQUENCE.len())
+        .any(
+            |window| window == crate::host_term::theme::HOST_COLOR_SCHEME_QUERY_SEQUENCE.as_bytes()
+        ));
 
     let mut ssh_output = Vec::new();
     write_host_terminal_theme_query_for_session(&mut ssh_output, true).unwrap();
     assert_eq!(
         ssh_output,
-        crate::terminal_theme::HOST_COLOR_QUERY_SEQUENCE.as_bytes()
+        crate::host_term::theme::HOST_COLOR_QUERY_SEQUENCE.as_bytes()
     );
 }
 
@@ -502,21 +501,19 @@ fn write_host_color_scheme_report_mode_emits_mode_sequences() {
 
     let mut expected = Vec::new();
     expected.extend_from_slice(
-        crate::terminal_theme::HOST_COLOR_SCHEME_REPORT_ENABLE_SEQUENCE.as_bytes(),
+        crate::host_term::theme::HOST_COLOR_SCHEME_REPORT_ENABLE_SEQUENCE.as_bytes(),
     );
     expected.extend_from_slice(
-        crate::terminal_theme::HOST_COLOR_SCHEME_REPORT_DISABLE_SEQUENCE.as_bytes(),
+        crate::host_term::theme::HOST_COLOR_SCHEME_REPORT_DISABLE_SEQUENCE.as_bytes(),
     );
     assert_eq!(output, expected);
 }
 
 #[test]
 fn color_scheme_change_event_requests_host_theme_query() {
-    let events = crate::raw_input::parse_raw_input_bytes_sync(b"\x1b[?997;1n");
+    let events = crate::input::raw_input::parse_raw_input_bytes_sync(b"\x1b[?997;1n");
 
-    assert!(crate::raw_input::events_require_host_terminal_theme_query(
-        &events
-    ));
+    assert!(crate::input::raw_input::events_require_host_terminal_theme_query(&events));
 }
 
 #[test]
@@ -546,15 +543,15 @@ fn cell_size_fallback_prefers_reported_then_previous_size() {
 
 #[test]
 fn reported_cell_size_is_taken_from_host_cell_size_events() {
-    let events = crate::raw_input::parse_raw_input_bytes_sync(b"\x1b[?997;1n");
+    let events = crate::input::raw_input::parse_raw_input_bytes_sync(b"\x1b[?997;1n");
     assert_eq!(
-        super::terminal_geometry::reported_cell_size_from_events(&events),
+        crate::client::host::terminal_geometry::reported_cell_size_from_events(&events),
         None
     );
 
-    let events = crate::raw_input::parse_raw_input_bytes_sync(b"\x1b[6;21;10t\x1b[6;18;9t");
+    let events = crate::input::raw_input::parse_raw_input_bytes_sync(b"\x1b[6;21;10t\x1b[6;18;9t");
     assert_eq!(
-        super::terminal_geometry::reported_cell_size_from_events(&events),
+        crate::client::host::terminal_geometry::reported_cell_size_from_events(&events),
         Some((9, 18))
     );
 }
@@ -591,7 +588,7 @@ fn terminal_restore_postlude_disables_color_scheme_reports_when_enabled() {
 
     let mut expected = Vec::new();
     expected.extend_from_slice(
-        crate::terminal_theme::HOST_COLOR_SCHEME_REPORT_DISABLE_SEQUENCE.as_bytes(),
+        crate::host_term::theme::HOST_COLOR_SCHEME_REPORT_DISABLE_SEQUENCE.as_bytes(),
     );
     expected.extend_from_slice(b"\x1b[?25h\x1b[0 q");
     assert_eq!(output, expected);
@@ -693,7 +690,7 @@ fn client_error_display_connection_lost() {
 fn sound_from_notify_message_maps_done() {
     assert_eq!(
         sound_from_notify_message("agent done"),
-        Some(crate::sound::Sound::Done)
+        Some(crate::host_term::sound::Sound::Done)
     );
 }
 
@@ -701,7 +698,7 @@ fn sound_from_notify_message_maps_done() {
 fn sound_from_notify_message_maps_attention() {
     assert_eq!(
         sound_from_notify_message("agent attention"),
-        Some(crate::sound::Sound::Request)
+        Some(crate::host_term::sound::Sound::Request)
     );
 }
 

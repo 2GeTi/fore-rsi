@@ -15,19 +15,21 @@ from loguru import logger
 from forersi.agent_runtimes import canonical_harness_name
 from forersi.config import WorkflowConfig
 from forersi.workflow_runtimes.agent_scheduler import AgentAllocation, infer_model_family
-from forersi.workflow_runtimes.seat_roster import is_opus_model
-from forersi.workflow_runtimes.shared_docs import probe_network_reachability
-from forersi.workflow_runtimes.sidebar_panes import sync_workflow_sidebar_panes
-from forersi.workflow_runtimes.subworkflows import (
-    read_persisted_session_references,
-    reclaim_disabled_subworkflow_if_empty,
-    subworkflows_directory,
-)
-from forersi.workflow_runtimes.task import TaskRevision, TaskSubmission
-from forersi.workflow_runtimes.task_state import (
+from forersi.workflow_runtimes.exploration_pool.task import TaskRevision, TaskSubmission
+from forersi.workflow_runtimes.exploration_pool.task_state import (
     knowledge_curation_requests_path,
     pop_knowledge_curation_request,
     resolve_exploration_cadence_policy,
+)
+from forersi.workflow_runtimes.handoffs.roster import is_opus_model
+from forersi.workflow_runtimes.knowledge.shared_docs import probe_network_reachability
+from forersi.workflow_runtimes.monitoring.sidebar_panes import sync_workflow_sidebar_panes
+from forersi.workflow_runtimes.subworkflows import (
+    await_attached_sidecar_ready,
+    publish_attached_sidecar_submission,
+    read_persisted_session_references,
+    stop_and_reclaim_attached_sidecar,
+    subworkflows_directory,
 )
 from forersi.workflows.sidecar.checker.attach import (
     _is_kernel_inference_or_rsi_task,
@@ -45,8 +47,8 @@ from .workflow import (
 
 if TYPE_CHECKING:
     from forersi.workflow_runtimes.base_workflow import BaseWorkflow
+    from forersi.workflow_runtimes.exploration_pool.task_pool_workflow import TaskPoolWorkflow
     from forersi.workflow_runtimes.subworkflows import SubworkflowResult
-    from forersi.workflow_runtimes.task_pool_workflow import TaskPoolWorkflow
     from forersi.workflows.sidecar.checker.attach import AttachedCheckerSidecar
 
 __all__ = [
@@ -457,35 +459,13 @@ class AttachedKnowledgeLiveSidecar:
                         active_rev.revision_number != self._synced_revision_number
                         or next_allocs != self._synced_role_allocations
                     ):
-                        sub_wf.cached_standby_targets = self.parent.cached_standby_targets
-                        effective = await sub_wf.with_standby_harness_allocations(
-                            sub_wf.effective_team_roles(new_sub.agent_team.roles),
+                        await publish_attached_sidecar_submission(
+                            self.parent,
+                            sub_wf,
+                            new_submission=new_sub,
                             constraints=active_rev.task_submission.constraints,
+                            zero_preserve_role=KnowledgeAgent.role_name,
                         )
-                        if not any(
-                            a.quota != 0
-                            for a in new_sub.agent_team.roles.get(KnowledgeAgent.role_name, ())
-                        ):
-                            zeroed_kb_eff = [
-                                a.model_copy(update={"quota": 0})
-                                for a in (
-                                    new_sub.agent_team.roles.get(KnowledgeAgent.role_name, ())
-                                    or effective.get(KnowledgeAgent.role_name, ())
-                                )
-                            ]
-                            effective[KnowledgeAgent.role_name] = zeroed_kb_eff or [
-                                AgentAllocation(
-                                    model=self.parent.config.entry_model or "gpt-5.4",
-                                    effort=self.parent.config.entry_effort or "medium",
-                                    quota=0,
-                                )
-                            ]
-                        async with sub_wf.agent_scheduler.role_quota_update(
-                            effective,
-                            auto_compact_tokens=new_sub.agent_team.effective_auto_compact_tokens,
-                            elastic_slots=new_sub.agent_team.elastic_slots,
-                        ):
-                            sub_wf.task.publish_task(new_sub)
                         self._synced_revision_number = active_rev.revision_number
                         self._synced_role_allocations = next_allocs
                         await sub_wf.retire_over_quota_workgroup_seats(
@@ -504,6 +484,8 @@ class AttachedKnowledgeLiveSidecar:
         self.wake_event.set()
         sub_wf = self.subworkflow
         if sub_wf is not None:
+            if self.parent._is_host_stopping():
+                sub_wf.host_stopping = True
             sub_wf.attached_close_event.set()
             if completed:
                 sub_wf.notify_operator_interrupt()
@@ -511,7 +493,7 @@ class AttachedKnowledgeLiveSidecar:
                 sub_wf.request_operator_stop("Parent session closing")
         if self.runner_task is not None and not self.runner_task.done():
             with suppress(TimeoutError, asyncio.CancelledError, OSError, RuntimeError):
-                await asyncio.wait_for(self.runner_task, timeout=10.0)
+                await asyncio.wait_for(self.runner_task, timeout=1.5)
             if not self.runner_task.done():
                 self.runner_task.cancel()
                 await asyncio.gather(self.runner_task, return_exceptions=True)
@@ -521,35 +503,29 @@ class AttachedKnowledgeLiveSidecar:
     async def _stop_and_reclaim_if_disabled(self, *, reason: str) -> None:
         """Stop the attached `SidecarKnowledgeLiveWorkflow` when disabled and reclaim empty shells."""
         async with self._start_lock:
-            sub_wf = self.subworkflow
-            runner_task = self.runner_task
-            if sub_wf is not None:
-                sub_wf.attached_close_event.set()
-                sub_wf.request_operator_stop(reason)
-            if runner_task is not None and not runner_task.done():
-                with suppress(TimeoutError, asyncio.CancelledError, OSError, RuntimeError):
-                    await asyncio.wait_for(runner_task, timeout=10.0)
-                if not runner_task.done():
-                    runner_task.cancel()
-                    await asyncio.gather(runner_task, return_exceptions=True)
+            await stop_and_reclaim_attached_sidecar(
+                parent=self.parent,
+                subworkflow=self.subworkflow,
+                runner_task=self.runner_task,
+                subworkflow_name=ATTACHED_KNOWLEDGE_LIVE_SIDECAR_NAME,
+                reason=reason,
+            )
             self.runner_task = None
             self.subworkflow = None
             self._synced_revision_number = 0
             self._synced_role_allocations = ((), ())
             self._synced_prompts_dirs = ()
-            await reclaim_disabled_subworkflow_if_empty(
-                self.parent.session_directory,
-                ATTACHED_KNOWLEDGE_LIVE_SIDECAR_NAME,
-                terminal_session_name=(
-                    self.parent.terminal_session_name if self.parent.active_workspace_id else None
-                ),
-            )
 
     async def _ensure_started(self) -> SidecarKnowledgeLiveWorkflow | None:
         """Start `<session>/subworkflows/sidecar-knowledge-live/` at 0 LLM tokens when enabled."""
         async with self._start_lock:
             revision = self.parent.task.current_task
-            if revision is None or self.closing:
+            if (
+                revision is None
+                or self.closing
+                or self.parent.shutting_down
+                or self.parent.stop_requested.is_set()
+            ):
                 return None
             if (
                 self.subworkflow is not None
@@ -589,23 +565,25 @@ class AttachedKnowledgeLiveSidecar:
                     configure_workflow=configure,
                 )
             )
-            loop = asyncio.get_running_loop()
-            deadline = loop.time() + 30.0
-            while True:
-                if self.subworkflow is not None and self.subworkflow.attached_ready.is_set():
-                    self._synced_revision_number = revision.revision_number
-                    self._synced_role_allocations = (
-                        tuple(submission.agent_team.roles.get(KnowledgeAgent.role_name, ())),
-                        tuple(submission.agent_team.roles.get("Checker", ())),
-                    )
-                    self._synced_prompts_dirs = prompts_dirs
-                    return self.subworkflow
-                if self.runner_task.done():
-                    self.runner_task.result()
-                    return None
-                if loop.time() >= deadline:
-                    raise TimeoutError("Timed out waiting for `sidecar-knowledge-live` startup.")
-                await asyncio.sleep(0.02)
+            ready_wf = await await_attached_sidecar_ready(
+                parent=self.parent,
+                runner_task=self.runner_task,
+                get_subworkflow=lambda: self.subworkflow,
+                is_closing=lambda: self.closing,
+                sidecar_name=ATTACHED_KNOWLEDGE_LIVE_SIDECAR_NAME,
+                raise_on_stop=False,
+            )
+            if ready_wf is None:
+                self.runner_task = None
+                self.subworkflow = None
+                return None
+            self._synced_revision_number = revision.revision_number
+            self._synced_role_allocations = (
+                tuple(submission.agent_team.roles.get(KnowledgeAgent.role_name, ())),
+                tuple(submission.agent_team.roles.get("Checker", ())),
+            )
+            self._synced_prompts_dirs = prompts_dirs
+            return ready_wf
 
 
 def _is_foundation_primary_study_in_progress(parent: TaskPoolWorkflow) -> bool:

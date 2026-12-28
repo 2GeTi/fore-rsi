@@ -21,29 +21,29 @@ import pytest
 from forersi import BaseWorkflow, WorkflowConfig, WorkflowState
 from forersi.config import user_state_dir
 from forersi.reporting.activity_lanes import extract_session_activity_timeline
+from forersi.sessions.location import (
+    HOST_LOCATION_MARKER_NAME,
+    current_host_name,
+    is_relocated_session_directory,
+)
 from forersi.sessions.manager import (
     bind_session_storage,
     read_session_bindings,
     stop_inactive_session,
 )
+from forersi.sessions.portability import rebase_relocated_session_directory
 from forersi.sessions.remote_mirror import (
     RemoteSessionMirror,
     local_mirror_identity,
     read_next_protocol_frame,
 )
 from forersi.sessions.remote_responder import REMOTE_HOST_RESOURCES_RELATIVE_PATH
-from forersi.ui.tui.work_progress.resource_status import read_resource_telemetry
+from forersi.ui.tui.work_progress.session.resource_status import read_resource_telemetry
 from forersi.utils.paths import write_private_text
 from forersi.utils.terminal import run_terminal, terminal_attached_clients
 from forersi.workflow_runtimes import WorkflowRunner
 from forersi.workflow_runtimes.exploration_pool import ExplorationItem, ExplorationPool
-from forersi.workflow_runtimes.session_location import (
-    HOST_LOCATION_MARKER_NAME,
-    current_host_name,
-    is_relocated_session_directory,
-)
-from forersi.workflow_runtimes.session_portability import rebase_relocated_session_directory
-from forersi.workflow_runtimes.task import Task
+from forersi.workflow_runtimes.exploration_pool.task import Task
 
 from .conftest import SANDBOX_ID_ENV, ForersiSandbox, wait_until_async
 from .test_stores_and_git_lineage import build_sample_submission, init_git_repo
@@ -475,9 +475,7 @@ async def test_remote_session_mirror_batch_atomic_deltas_and_control_forwarding(
             mirrored_inner_stop = inner_mirror_dir / "runtime" / "task" / "stop.json"
             assert mirrored_inner_stop.is_file()
             mirrored_inner_stop.unlink()
-            newer_inner_stop = (
-                '{"cause":"condition","reason":"Inner goal met","revision_number":2,"evidence":"ok"}\n'
-            )
+            newer_inner_stop = '{"cause":"condition","reason":"Inner goal met","revision_number":2,"evidence":"ok"}\n'
             write_private_text(inner_runtime / "task" / "stop.json", newer_inner_stop)
             await mirror.forward_local_controls()
             stale_clear_acks: list[str] = []
@@ -565,7 +563,8 @@ async def test_remote_session_mirror_batch_atomic_deltas_and_control_forwarding(
             try:
                 async with asyncio.timeout(10.0):
                     while (
-                        tail_record not in mirrored_inner_activity.read_text(encoding="utf-8")[-512:]
+                        tail_record
+                        not in mirrored_inner_activity.read_text(encoding="utf-8")[-512:]
                     ):
                         frame = await read_next_protocol_frame(
                             mirror.process,

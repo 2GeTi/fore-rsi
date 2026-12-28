@@ -21,6 +21,7 @@ import asyncio
 import hashlib
 import json
 import os
+import sqlite3
 import sys
 import traceback
 import weakref
@@ -33,9 +34,9 @@ from jinja2 import TemplateError
 from loguru import logger
 from mcp.server.mcpserver.exceptions import ToolError
 
-from forersi.agent_runtimes import canonical_harness_name, find_saved_member_harnesses
-from forersi.agent_runtimes.tool_mcp import AgentTool
-from forersi.agent_runtimes.usage_store import (
+from forersi.agent_runtimes import canonical_harness_name
+from forersi.agent_runtimes.tools.tool_mcp import AgentTool
+from forersi.agent_runtimes.usage.store import (
     parse_member_seat_and_generation,
     resolve_canonical_member_target,
 )
@@ -47,35 +48,7 @@ from forersi.reporting import (
     group_measurements,
 )
 from forersi.reporting.frontier_lineage import rank_mature_frontier_nodes
-from forersi.utils.prompt_renderer import render_prompt_from_dirs
-from forersi.workflow_runtimes import HandoffSection
-from forersi.workflow_runtimes.agent_scheduler import AgentAllocation
-from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent
-from forersi.workflow_runtimes.codebase_hotspots import write_codebase_hotspots
-from forersi.workflow_runtimes.coordinator_loop import run_resident_coordinator_loop
-from forersi.workflow_runtimes.experiment_report import ExperimentReport
-from forersi.workflow_runtimes.exploration_pool import (
-    ACTIVE_EXPLORATION_STATUSES,
-    ExplorationItem,
-    ExplorationPool,
-    ExplorationSubmission,
-)
-from forersi.workflow_runtimes.exploration_pool import (
-    record_markdown as render_exploration_record_markdown,
-)
-from forersi.workflow_runtimes.knowledge import (
-    snapshot_session_knowledge,
-)
-from forersi.workflow_runtimes.loader import (
-    append_workflow_transition_history,
-    archive_prior_session_workflow,
-    evict_dynamic_workflow_package,
-)
-from forersi.workflow_runtimes.member_state_snapshot import build_saved_member_state_entry
-from forersi.workflow_runtimes.metric_comparisons import evaluate_landmark_gaps
-from forersi.workflow_runtimes.oversight_spend import resolve_effective_session_budget_and_usage
-from forersi.workflow_runtimes.run_state import WorkflowState
-from forersi.workflow_runtimes.session_location import (
+from forersi.sessions.location import (
     PORTABLE_ACTIVE_WORKFLOW_DIR_NAME,
     PORTABLE_WORKFLOW_DIR_NAME,
     read_session_workflow_record,
@@ -83,52 +56,77 @@ from forersi.workflow_runtimes.session_location import (
     resolve_archived_workflow_source,
     resolve_local_workflow_spec_dir,
 )
-from forersi.workflow_runtimes.shared_docs import (
-    CODEBASE_HOTSPOTS_FILENAME,
-    NETWORK_REACHABILITY_ENV_VAR,
+from forersi.utils.prompt_renderer import render_prompt_from_dirs
+from forersi.workflow_runtimes import HandoffSection
+from forersi.workflow_runtimes.agent_scheduler import AgentAllocation
+from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent
+from forersi.workflow_runtimes.base_workflow import redact_worker_budget_figures
+from forersi.workflow_runtimes.coordinator_loop import run_resident_coordinator_loop
+from forersi.workflow_runtimes.evaluation.metrics import evaluate_landmark_gaps
+from forersi.workflow_runtimes.evaluation.report import ExperimentReport
+from forersi.workflow_runtimes.exploration_pool import (
+    ACTIVE_EXPLORATION_STATUSES,
+    ExplorationItem,
+    ExplorationSubmission,
 )
-from forersi.workflow_runtimes.sidebar_panes import sync_workflow_sidebar_panes
-from forersi.workflow_runtimes.skills import snapshot_session_skills
-from forersi.workflow_runtimes.task import Task, TaskRevision, TaskStop
-from forersi.workflow_runtimes.task_pool_workflow import (
+from forersi.workflow_runtimes.exploration_pool import (
+    record_markdown as render_exploration_record_markdown,
+)
+from forersi.workflow_runtimes.exploration_pool.task import TaskRevision, TaskStop
+from forersi.workflow_runtimes.exploration_pool.task_pool_workflow import (
     SESSION_RECOVERY_COALESCE_KEY,
     TaskPoolWorkflow,
     operator_intent_file_path,
     record_operator_intent,
 )
-from forersi.workflow_runtimes.task_state import (
-    DEFAULT_IMPASSE_RESTUDY_STREAK,
+from forersi.workflow_runtimes.exploration_pool.task_state import (
     DEFAULT_KNOWLEDGE_CURATION_INTERVAL,
-    DEFAULT_MAX_INFLIGHT_SYNTHESES,
-    DEFAULT_MIN_NON_MERGE_NODES_BETWEEN_SYNTHESES,
-    DEFAULT_WATCHDOG_REFLECTION_INTERVAL,
     ExplorationCadencePolicy,
-    is_cadence_override_superseded,
     read_reference_landmarks,
-    read_task_cadence_revisions,
+    resolve_exploration_cadence_policy,
 )
-from forersi.workflow_runtimes.turn1_briefing import (
+from forersi.workflow_runtimes.handoffs.briefing import (
     KickDirective,
     Turn1Briefing,
     VerifiedFact,
     retire_unspawned_member_onto_successor_seat,
 )
-from forersi.workflow_runtimes.turn_errors import (
+from forersi.workflow_runtimes.handoffs.turn_errors import (
     archive_and_reset_git_workspace,
     snapshot_git_workspace_patch,
 )
+from forersi.workflow_runtimes.knowledge.resolver import (
+    snapshot_session_knowledge,
+)
+from forersi.workflow_runtimes.knowledge.shared_docs import (
+    CODEBASE_HOTSPOTS_FILENAME,
+    NETWORK_REACHABILITY_ENV_VAR,
+)
+from forersi.workflow_runtimes.knowledge.skills import snapshot_session_skills
+from forersi.workflow_runtimes.loader import (
+    append_workflow_transition_history,
+    archive_prior_session_workflow,
+    evict_dynamic_workflow_package,
+)
+from forersi.workflow_runtimes.monitoring.budget_pacing import (
+    resolve_effective_session_budget_and_usage,
+)
+from forersi.workflow_runtimes.monitoring.member_snapshot import build_saved_member_state_entry
+from forersi.workflow_runtimes.monitoring.sidebar_panes import sync_workflow_sidebar_panes
+from forersi.workflow_runtimes.types import WorkflowState
 from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
-from forersi.workflow_runtimes.workspace_change_ledger import (
+from forersi.workflow_runtimes.workspaces.change_summary import (
     collect_workspace_file_deltas,
     collect_workspace_numstat_lines,
     resolve_clean_parent_git_commit,
 )
-from forersi.workflow_runtimes.workspace_provisioning import (
+from forersi.workflow_runtimes.workspaces.hotspots import write_codebase_hotspots
+from forersi.workflow_runtimes.workspaces.provisioning import (
     compute_workspace_fingerprint,
     is_git_working_tree_dirty,
     resolve_git_head,
 )
-from forersi.workflow_runtimes.workspace_reclamation import (
+from forersi.workflow_runtimes.workspaces.reclamation import (
     reclaim_retired_workspaces,
 )
 from forersi.workflows.sidecar.checker.attach import AttachedCheckerSidecar
@@ -175,6 +173,10 @@ from .promotion_hooks import (
     MAX_MATURE_PROMOTION_HOOK_TIMEOUT_SECONDS,
     MaturePromotionHookRunner,
     execute_default_mature_promotion_hook,
+)
+from .reference_adoption import (
+    import_reference_session_knowledge,
+    is_uncalibrated_shell_target_profile,
 )
 from .state_machine import ExperimenterStep, ExplorerSlot, ExplorerStep
 from .tools import CoordinatorAgent, ExperimenterAgent, ExplorerAgent
@@ -271,12 +273,6 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         self.rolled_back_overlays: weakref.WeakSet[type[TaskDefaultWorkflow]] = weakref.WeakSet()
         self.syncing_overlay_team = False
         self.overlay_resync_task: asyncio.Task[None] | None = None
-
-        self.watchdog_wake = asyncio.Event()
-        self.watchdog_wake_reasons: list[str] = []
-        self.watchdog_urgent_reasons: set[str] = set()
-        self.watchdog_accountability_queue: list[tuple[str, str]] = []
-        self.watchdog_sidecar_running = False
         self.promotion_hooks = MaturePromotionHookRunner(self)
 
         self.checker_sidecar = AttachedCheckerSidecar(
@@ -407,6 +403,8 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         self.experiments.sync_units_from_revision()
         self.sync_exploration_policy_from_revision()
         self._reconcile_unspawned_pool_quotas()
+        if self.reference_sessions:
+            await asyncio.to_thread(import_reference_session_knowledge, self)
         await self._ensure_codebase_hotspots_if_ready()
         self.task.start_clock()
         self.save_checkpoint()
@@ -491,10 +489,16 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             await self.promotion_hooks.drain()
             await self.experiments.deterministic.drain_settlements()
             concluding_completed = self.is_concluding_as_completed(active_exc)
-            await self.knowledge_live_sidecar.close(completed=concluding_completed)
-            await self.checker_sidecar.close(completed=concluding_completed)
+            await asyncio.gather(
+                self.knowledge_live_sidecar.close(completed=concluding_completed),
+                self.checker_sidecar.close(completed=concluding_completed),
+                return_exceptions=True,
+            )
+            settled_outcome: Literal[WorkflowState.STOPPED] | None = None
+            if active_exc is None or cancelled_hard_stop:
+                settled_outcome = await self.finalize_run_outcome()
 
-        return await self.finalize_run_outcome()
+        return settled_outcome
 
     def refresh_codebase_hotspots(self) -> Path | None:
         """Refresh `shared/codebase_hotspots.md` from the top-ranked `mature` frontier checkout (or `#0`)."""
@@ -551,6 +555,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             if not active_lease.interrupted:
                 self.experiments.active_leases.pop(active_eid, None)
         self.experiments.fifo_queue.clear()
+        worker_reason = redact_worker_budget_figures(reason)
         for item in self.exploration_pool.list():
             if item.exploration_id and item.status in ACTIVE_EXPLORATION_STATUSES:
                 baseline_ok = item.exploration_id == BASELINE_ID and (
@@ -559,9 +564,10 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                 self.exploration_pool.update(
                     item.exploration_id,
                     status="mature" if baseline_ok else "retired",
-                    branch_stop_reason=reason,
+                    branch_stop_reason=worker_reason,
                 )
         self.workgroups.clear_pending_inboxes()
+        await self.explorers.release_all_scratch_workspaces()
         await asyncio.to_thread(
             reclaim_retired_workspaces,
             self.exploration_pool,
@@ -609,42 +615,10 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         )
 
     @classmethod
-    async def finalize_paused_session_stop(cls, session_directory: Path, reason: str) -> None:
-        """Finalize an already-paused session offline from `forersi stop` or the UI."""
-        task = Task(session_directory, auto_start_clock=False)
-        if task.current_task is None:
-            return
-        stop = task.record_operator_stop(reason.strip())
-        pool = ExplorationPool(
-            session_directory,
-            elapsed_clock=lambda: task.elapsed_seconds,
-        )
-        pool.clear_open_active_work_spans()
-        for item in pool.list():
-            if item.exploration_id and item.status in ACTIVE_EXPLORATION_STATUSES:
-                baseline_ok = item.exploration_id == BASELINE_ID and (
-                    not item.experiment_spec or any(m.status == "valid" for m in item.measurements)
-                )
-                pool.update(
-                    item.exploration_id,
-                    status="mature" if baseline_ok else "retired",
-                    branch_stop_reason=stop.reason,
-                )
-        await cls.cleanup_stopped_session_resources(
-            session_directory,
-            reason=f"Workflow finalized (operator): {stop.reason}",
-            retire=True,
-        )
+    def _reset_paused_stop_checkpoint(cls, session_directory: Path) -> None:
         ckpt = load_checkpoint(session_directory)
         ckpt.pending_agent_inboxes.clear()
         save_checkpoint(session_directory, ckpt)
-        await asyncio.to_thread(
-            cls.finalize_stopped_pool_artifacts,
-            session_directory,
-            pool,
-            task.current_task.task_submission.goal,
-            stop.reason,
-        )
 
     # ------------------------------------------------------------------
     # Read-only session, quota, TUI, telemetry, and briefing queries
@@ -761,13 +735,20 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         self.checkpoint.baseline_measured_profile_sha256 = self._current_target_profile_sha256()
 
     def refresh_baseline_profile_calibration(self) -> bool:
-        """Latch `target_profile_baseline_calibrated` once `target_profile.md` is written or updated after `#0` is measured."""
+        """Latch `target_profile_baseline_calibrated` once a non-shell `target_profile.md` is written after `#0`."""
+        if is_uncalibrated_shell_target_profile(self.target_profile_path):
+            self.checkpoint.target_profile_baseline_calibrated = False
+            return False
         if self.checkpoint.target_profile_baseline_calibrated:
             return True
         if self.checkpoint.baseline_measured_profile_sha256 is None:
             return False
         current_sha = self._current_target_profile_sha256()
-        if current_sha and current_sha != self.checkpoint.baseline_measured_profile_sha256:
+        if (
+            current_sha
+            and current_sha != self.checkpoint.baseline_measured_profile_sha256
+            and current_sha != self.checkpoint.inherited_target_profile_sha256
+        ):
             self.checkpoint.target_profile_baseline_calibrated = True
             return True
         return False
@@ -799,80 +780,30 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             else max(1, int(raw_cap))
         )
 
-    def remaining_budget_ratio(self) -> float | None:
-        """Return the tightest remaining `(time, token, cost)` ratio in `[0.0, 1.0]`, or `None` if unbounded."""
-        eff = resolve_effective_session_budget_and_usage(
-            self.session_directory,
-            own_usage=self.cached_usage_summary,
-            active_seconds=self.task.elapsed_seconds,
-        )
-        budgets = eff.budgets
-        combined = eff.combined_usage.total
-        ratios: list[float] = []
-        if budgets.time_budget and budgets.time_budget > 0:
-            ratios.append(
-                max(0.0, 1.0 - (eff.effective_elapsed_seconds / float(budgets.time_budget)))
-            )
-        if budgets.token_budget and budgets.token_budget > 0:
-            ratios.append(max(0.0, 1.0 - (combined.total_tokens / float(budgets.token_budget))))
-        if budgets.cost_budget and budgets.cost_budget > 0:
-            ratios.append(max(0.0, 1.0 - (combined.cost_usd / float(budgets.cost_budget))))
-        return min(ratios) if ratios else None
-
     def effective_exploration_policy(self) -> ExplorationCadencePolicy:
         """Resolve active synthesis concurrency, merge spacing, impasse-restudy, and knowledge thresholds."""
         rev = self.task.current_task
-        constraints = rev.task_submission.constraints if rev is not None else None
-        base_max = (
-            int(constraints.max_inflight_syntheses)
-            if constraints is not None
-            else DEFAULT_MAX_INFLIGHT_SYNTHESES
+        ckpt_data = self.checkpoint.model_dump(mode="json")
+        policy = resolve_exploration_cadence_policy(
+            self.session_directory,
+            revision_payload=rev.task_submission.model_dump(mode="json") if rev is not None else None,
+            revision_number=rev.revision_number if rev is not None else 0,
+            checkpoint_data=ckpt_data,
         )
-        base_gap = (
-            int(constraints.min_non_merge_nodes_between_syntheses)
-            if constraints is not None
-            else DEFAULT_MIN_NON_MERGE_NODES_BETWEEN_SYNTHESES
-        )
-        base_streak = (
-            int(constraints.impasse_restudy_streak)
-            if constraints is not None
-            else DEFAULT_IMPASSE_RESTUDY_STREAK
-        )
-        base_kb = (
-            int(constraints.knowledge_curation_interval)
-            if (constraints is not None and constraints.knowledge_curation_interval is not None)
-            else max(DEFAULT_KNOWLEDGE_CURATION_INTERVAL, self.authorized_explorer_slots())
-        )
-        base_wd = (
-            int(constraints.watchdog_reflection_interval)
-            if constraints is not None
-            else DEFAULT_WATCHDOG_REFLECTION_INTERVAL
-        )
-        ovr_max = self.checkpoint.max_inflight_syntheses_override
-        ovr_gap = self.checkpoint.min_non_merge_nodes_between_syntheses_override
-        ovr_streak = self.checkpoint.impasse_restudy_streak_override
-        ovr_kb = self.checkpoint.knowledge_curation_interval_override
-        ovr_wd = self.checkpoint.watchdog_reflection_interval_override
-        eff_max = max(0, int(ovr_max)) if ovr_max is not None else max(0, base_max)
-        eff_gap = max(0, int(ovr_gap)) if ovr_gap is not None else max(0, base_gap)
-        eff_streak = max(1, int(ovr_streak)) if ovr_streak is not None else max(1, base_streak)
-        eff_kb = max(0, int(ovr_kb)) if ovr_kb is not None else max(0, base_kb)
-        eff_wd = max(0, int(ovr_wd)) if ovr_wd is not None else max(0, base_wd)
-        has_overrides = (
-            (ovr_max is not None and eff_max != base_max)
-            or (ovr_gap is not None and eff_gap != base_gap)
-            or (ovr_streak is not None and eff_streak != base_streak)
-            or (ovr_kb is not None and eff_kb != base_kb)
-            or (ovr_wd is not None and eff_wd != base_wd)
-        )
-        return ExplorationCadencePolicy(
-            max_inflight_syntheses=eff_max,
-            min_non_merge_nodes_between_syntheses=eff_gap,
-            impasse_restudy_streak=eff_streak,
-            knowledge_curation_interval=eff_kb,
-            watchdog_reflection_interval=eff_wd,
-            has_overrides=has_overrides,
-        )
+        if self.checkpoint.knowledge_curation_interval_override is None and (
+            rev is None or rev.task_submission.constraints.knowledge_curation_interval is None
+        ):
+            dyn_kb = max(DEFAULT_KNOWLEDGE_CURATION_INTERVAL, self.authorized_explorer_slots())
+            if dyn_kb != policy.knowledge_curation_interval:
+                return ExplorationCadencePolicy(
+                    max_inflight_syntheses=policy.max_inflight_syntheses,
+                    min_non_merge_nodes_between_syntheses=policy.min_non_merge_nodes_between_syntheses,
+                    impasse_restudy_streak=policy.impasse_restudy_streak,
+                    knowledge_curation_interval=dyn_kb,
+                    watchdog_reflection_interval=policy.watchdog_reflection_interval,
+                    has_overrides=policy.has_overrides,
+                )
+        return policy
 
     def sync_exploration_policy_from_revision(
         self,
@@ -881,103 +812,17 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         current: TaskRevision | None = None,
     ) -> None:
         """Preserve Watchdog cadence overrides across unrelated revisions while yielding to explicit `TaskConstraints` edits."""
-        rev = current or self.task.current_task
-        if rev is None:
-            return
-        ckpt = self.checkpoint
-        has_any_override = (
-            ckpt.max_inflight_syntheses_override is not None
-            or ckpt.min_non_merge_nodes_between_syntheses_override is not None
-            or ckpt.impasse_restudy_streak_override is not None
-            or ckpt.knowledge_curation_interval_override is not None
-            or ckpt.watchdog_reflection_interval_override is not None
-        )
-        if not has_any_override:
-            ckpt.exploration_policy_revision = 0
-            return
-
-        policy_rev = int(ckpt.exploration_policy_revision or 0)
-        recorded_rev = (
-            next(
-                (
-                    candidate
-                    for candidate in self.task.task_revisions
-                    if candidate.revision_number == policy_rev
-                ),
-                previous,
-            )
-            if policy_rev > 0
-            else previous
-        )
-        recorded_c = recorded_rev.task_submission.constraints if recorded_rev is not None else None
-        curr_c = rev.task_submission.constraints
-        explicit_revs = read_task_cadence_revisions(self.session_directory)
-        eff_policy_rev = (
-            policy_rev
-            if policy_rev > 0
-            else (previous.revision_number if previous is not None else 0)
-        )
-        if is_cadence_override_superseded(
-            "max_inflight_syntheses",
-            policy_revision=eff_policy_rev,
-            latest_revision=rev.revision_number,
-            current_value=curr_c.max_inflight_syntheses,
-            recorded_value=recorded_c.max_inflight_syntheses if recorded_c is not None else None,
-            explicit_cadence_revisions=explicit_revs,
-        ):
-            ckpt.max_inflight_syntheses_override = None
-        if is_cadence_override_superseded(
-            "min_non_merge_nodes_between_syntheses",
-            policy_revision=eff_policy_rev,
-            latest_revision=rev.revision_number,
-            current_value=curr_c.min_non_merge_nodes_between_syntheses,
-            recorded_value=(
-                recorded_c.min_non_merge_nodes_between_syntheses if recorded_c is not None else None
+        self._sync_checkpoint_cadence_overrides(
+            (
+                "max_inflight_syntheses",
+                "min_non_merge_nodes_between_syntheses",
+                "impasse_restudy_streak",
+                "knowledge_curation_interval",
+                "watchdog_reflection_interval",
             ),
-            explicit_cadence_revisions=explicit_revs,
-        ):
-            ckpt.min_non_merge_nodes_between_syntheses_override = None
-        if is_cadence_override_superseded(
-            "impasse_restudy_streak",
-            policy_revision=eff_policy_rev,
-            latest_revision=rev.revision_number,
-            current_value=curr_c.impasse_restudy_streak,
-            recorded_value=recorded_c.impasse_restudy_streak if recorded_c is not None else None,
-            explicit_cadence_revisions=explicit_revs,
-        ):
-            ckpt.impasse_restudy_streak_override = None
-        if is_cadence_override_superseded(
-            "knowledge_curation_interval",
-            policy_revision=eff_policy_rev,
-            latest_revision=rev.revision_number,
-            current_value=curr_c.knowledge_curation_interval,
-            recorded_value=(
-                recorded_c.knowledge_curation_interval if recorded_c is not None else None
-            ),
-            explicit_cadence_revisions=explicit_revs,
-            has_recorded_revision=recorded_c is not None,
-        ):
-            ckpt.knowledge_curation_interval_override = None
-        if is_cadence_override_superseded(
-            "watchdog_reflection_interval",
-            policy_revision=eff_policy_rev,
-            latest_revision=rev.revision_number,
-            current_value=curr_c.watchdog_reflection_interval,
-            recorded_value=(
-                recorded_c.watchdog_reflection_interval if recorded_c is not None else None
-            ),
-            explicit_cadence_revisions=explicit_revs,
-        ):
-            ckpt.watchdog_reflection_interval_override = None
-
-        still_has_override = (
-            ckpt.max_inflight_syntheses_override is not None
-            or ckpt.min_non_merge_nodes_between_syntheses_override is not None
-            or ckpt.impasse_restudy_streak_override is not None
-            or ckpt.knowledge_curation_interval_override is not None
-            or ckpt.watchdog_reflection_interval_override is not None
+            previous=previous,
+            current=current,
         )
-        ckpt.exploration_policy_revision = rev.revision_number if still_has_override else 0
 
     def apply_watchdog_exploration_policy(
         self,
@@ -989,58 +834,23 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         watchdog_reflection_interval: int | None = None,
     ) -> dict[str, int]:
         """Atomically persist Watchdog-tuned synthesis, restudy, knowledge, and reflection cadence overrides."""
-        applied: dict[str, int] = {}
-        if max_inflight_syntheses is not None:
-            clean_max = max(0, int(max_inflight_syntheses))
-            self.checkpoint.max_inflight_syntheses_override = clean_max
-            applied["max_inflight_syntheses"] = clean_max
-        if min_non_merge_nodes_between_syntheses is not None:
-            clean_gap = max(0, int(min_non_merge_nodes_between_syntheses))
-            self.checkpoint.min_non_merge_nodes_between_syntheses_override = clean_gap
-            applied["min_non_merge_nodes_between_syntheses"] = clean_gap
-        if impasse_restudy_streak is not None:
-            clean_streak = max(1, int(impasse_restudy_streak))
-            self.checkpoint.impasse_restudy_streak_override = clean_streak
-            applied["impasse_restudy_streak"] = clean_streak
-        if knowledge_curation_interval is not None:
-            clean_kb = max(0, int(knowledge_curation_interval))
-            self.checkpoint.knowledge_curation_interval_override = clean_kb
-            applied["knowledge_curation_interval"] = clean_kb
-        if watchdog_reflection_interval is not None:
-            clean_wd = max(0, int(watchdog_reflection_interval))
-            self.checkpoint.watchdog_reflection_interval_override = clean_wd
-            applied["watchdog_reflection_interval"] = clean_wd
-        if not applied:
-            return {}
-        rev = self.task.current_task
-        self.checkpoint.exploration_policy_revision = rev.revision_number if rev is not None else 1
-        self.save_checkpoint()
-        if "knowledge_curation_interval" in applied:
-            self.notify_knowledge_curation_progress()
-        self.explorers.wake_all()
-        self.request_report_refresh()
+        applied = self._apply_watchdog_cadence_overrides(
+            max_inflight_syntheses=max_inflight_syntheses,
+            min_non_merge_nodes_between_syntheses=min_non_merge_nodes_between_syntheses,
+            impasse_restudy_streak=impasse_restudy_streak,
+            knowledge_curation_interval=knowledge_curation_interval,
+            watchdog_reflection_interval=watchdog_reflection_interval,
+            persist_synthesis_fields=True,
+        )
+        if applied:
+            self.explorers.wake_all()
+            self.request_report_refresh()
         return applied
 
-    def notify_knowledge_curation_progress(self) -> None:
-        """Wake `AttachedKnowledgeLiveSidecar` to check settled nodes and bounded scouting triggers."""
-        if not self.shutting_down:
-            self.knowledge_live_sidecar.notify_progress()
-
-    def request_knowledge_curation_flush(
-        self,
-        *,
-        reason: str = "",
-        scout_focus: str | None = None,
-        flush_unsettled_batch: bool = True,
-    ) -> None:
-        """Request an immediate `AttachedKnowledgeLiveSidecar` curation flush and/or blind-spot scout."""
-        _ = reason
-        if self.shutting_down:
-            return
-        if flush_unsettled_batch:
-            self.knowledge_live_sidecar.request_flush(scout_focus=scout_focus)
-        elif scout_focus and scout_focus.strip():
-            self.knowledge_live_sidecar.request_scout(scout_focus)
+    def on_coordinator_resumed(self) -> None:
+        """Wake `Explorer` and `Experimenter` pools after `Coordinator.resume_workflow`."""
+        self.explorers.wake_all()
+        self.experiments.notify_queue()
 
     def _iter_active_saved_member_specs(
         self,
@@ -1048,93 +858,69 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         """Collect `(workgroup, agent_name, role_name, live_state, step, item_ids)` across active slots."""
         specs: list[tuple[str, str, str, str, str | None, tuple[str, ...]]] = []
         seen: set[tuple[str, str]] = set()
-        if self.explorers.slots:
-            desired_exp_slots = (
-                self.explorers.desired_active_slots() if self.task.current_task is not None else 0
+        desired_exp_slots = (
+            self.explorers.desired_active_slots() if self.task.current_task is not None else 0
+        )
+
+        def add_explorer_spec(
+            explorer_name: str,
+            step_val: str | None,
+            is_waiting: bool,
+            active_id: str | None,
+        ) -> None:
+            pair = (EXPLORERS_WORKGROUP_NAME, explorer_name)
+            if not explorer_name or pair in seen:
+                return
+            seen.add(pair)
+            specs.append(
+                (
+                    EXPLORERS_WORKGROUP_NAME,
+                    explorer_name,
+                    ExplorerAgent.role_name,
+                    "waiting" if is_waiting else "sleeping",
+                    step_val if is_waiting else None,
+                    (active_id,) if active_id else (),
+                )
             )
+
+        if self.explorers.slots:
             for slot in tuple(self.explorers.slots):
                 if slot.agent is not None:
                     if slot.agent.state in (AgentState.RETIRED, AgentState.FAILED):
                         continue
                     explorer_name = slot.agent.agent_name
                 else:
-                    is_active_logical = (
+                    if not (
                         bool(slot.saved_agent_name)
                         or slot.active_item_id is not None
                         or slot.slot_index < desired_exp_slots
                         or self.explorers.primary_study_owner_slot == slot.slot_index
                         or self.explorers.baseline_claim_owner_slot == slot.slot_index
-                    )
-                    if not is_active_logical:
+                    ):
                         continue
                     explorer_name = self.explorers.resolve_slot_seat_name(
                         slot.slot_index,
                         slot.saved_agent_name,
                     )
-                pair = (EXPLORERS_WORKGROUP_NAME, explorer_name)
-                if pair in seen:
-                    continue
-                seen.add(pair)
-                step_val = str(slot.state)
-                is_waiting = slot.is_waiting_externally
-                live_state = "waiting" if is_waiting else "sleeping"
-                item_ids = (slot.active_item_id,) if slot.active_item_id else ()
-                specs.append(
-                    (
-                        EXPLORERS_WORKGROUP_NAME,
-                        explorer_name,
-                        ExplorerAgent.role_name,
-                        live_state,
-                        step_val if is_waiting else None,
-                        item_ids,
-                    )
+                add_explorer_spec(
+                    explorer_name,
+                    str(slot.state),
+                    slot.is_waiting_externally,
+                    slot.active_item_id,
                 )
         else:
-            desired_exp_slots = (
-                self.explorers.desired_active_slots() if self.task.current_task is not None else 0
-            )
             saved_slots = list(self.checkpoint.explorer_pool_slots)
             for idx, saved in enumerate(saved_slots):
                 if saved.dormant and saved.item_id is None and idx >= desired_exp_slots:
                     continue
-                explorer_name = self.explorers.resolve_slot_seat_name(idx, saved.explorer_name)
-                if not explorer_name:
-                    continue
-                pair = (EXPLORERS_WORKGROUP_NAME, explorer_name)
-                if pair in seen:
-                    continue
-                seen.add(pair)
-                is_waiting = ExplorerSlot.is_checkpoint_waiting_externally(
-                    saved.step_state, saved.item_id
-                )
-                live_state = "waiting" if is_waiting else "sleeping"
-                item_ids = (saved.item_id,) if saved.item_id else ()
-                specs.append(
-                    (
-                        EXPLORERS_WORKGROUP_NAME,
-                        explorer_name,
-                        ExplorerAgent.role_name,
-                        live_state,
-                        saved.step_state if is_waiting else None,
-                        item_ids,
-                    )
+                add_explorer_spec(
+                    self.explorers.resolve_slot_seat_name(idx, saved.explorer_name),
+                    saved.step_state,
+                    ExplorerSlot.is_checkpoint_waiting_externally(saved.step_state, saved.item_id),
+                    saved.item_id,
                 )
             for idx in range(len(saved_slots), desired_exp_slots):
-                explorer_name = self.explorers.resolve_slot_seat_name(idx)
-                pair = (EXPLORERS_WORKGROUP_NAME, explorer_name)
-                if pair in seen:
-                    continue
-                seen.add(pair)
-                specs.append(
-                    (
-                        EXPLORERS_WORKGROUP_NAME,
-                        explorer_name,
-                        ExplorerAgent.role_name,
-                        "sleeping",
-                        None,
-                        (),
-                    )
-                )
+                add_explorer_spec(self.explorers.resolve_slot_seat_name(idx), None, False, None)
 
         if self.has_team_experimenter() or bool(self.experiments.active_leases):
             exp_names = self.experiments.active_slot_agent_names() or list(
@@ -1415,6 +1201,18 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             for eid, sec in tuple(self.experiments.node_queued_seconds.items())
             if sec > 0.0
         }
+        select_direction_anchors = {
+            (
+                slot.agent.agent_name
+                if slot.agent is not None
+                else self.explorers.resolve_slot_seat_name(slot.slot_index, slot.saved_agent_name)
+            ): (slot.scratch_parent_id or slot.continuation_parent_id)
+            for slot in tuple(self.explorers.slots)
+            if slot.active_item_id is None
+            and slot.state == ExplorerStep.SELECT_DIRECTION
+            and not slot.no_viable_direction_parked
+            and (slot.scratch_parent_id or slot.continuation_parent_id)
+        }
         meta: dict[str, object] = {
             "explorer_slots": [active_explorers, max_auth],
             "pending_explorer_slots": max(0, desired - len(self.explorers.slots)),
@@ -1423,6 +1221,9 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             "node_queued_seconds": node_queued,
             "pending_conclusion_ids": pending_conclusions,
             "experiment_authors": authors,
+            "select_direction_anchors": {
+                k: v for k, v in select_direction_anchors.items() if k and v
+            },
             "hardware_leases": hardware_leases,
             "experiment_resource_units": len(self.experiments.resource_units),
             "free_experiment_units": len(self.experiments.free_units()),
@@ -1586,11 +1387,13 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
     # ------------------------------------------------------------------
 
     def live_protected_workspace_ids(self) -> set[str]:
-        """Protect bound Explorer slots, active experiment leases, and in-flight promotion hooks."""
+        """Protect bound Explorer slots, scratch parent anchors, active experiment leases, and promotion hooks."""
         protected = super().live_protected_workspace_ids()
         for slot in tuple(self.explorers.slots):
             if slot.active_item_id:
                 protected.add(slot.active_item_id)
+            if slot.scratch_workspace_path and slot.scratch_parent_id:
+                protected.add(slot.scratch_parent_id)
         protected.update(tuple(self.experiments.active_leases.keys()))
         protected.update(tuple(self.promotion_hooks.in_flight_tasks.keys()))
         return protected
@@ -1608,136 +1411,85 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             agent_name,
             preferred_harness=preferred_harness,
         )
-        if preferred_harness is not None:
+        if preferred_harness is not None or role_name not in (
+            ExplorerAgent.role_name,
+            ExperimenterAgent.role_name,
+        ):
             return base_cfg
-        if role_name == ExplorerAgent.role_name:
-            matched_slot = next(
-                (
-                    s
-                    for s in tuple(self.explorers.slots)
-                    if self.explorers.resolve_slot_seat_name(s.slot_index, s.saved_agent_name)
-                    == agent_name
-                ),
-                None,
+        is_explorer = role_name == ExplorerAgent.role_name
+        role_cls = ExplorerAgent if is_explorer else ExperimenterAgent
+        role_quotas = self.agent_scheduler.quotas.get(role_cls, {})
+        first_healthy = next(
+            (
+                s
+                for s, lim in tuple(role_quotas.items())
+                if lim != 0 and not self.agent_scheduler.is_pair_exhausted(s[0], s[1])
+            ),
+            None,
+        )
+        if not is_explorer:
+            if first_healthy is None:
+                return base_cfg
+            return AgentConfig(
+                harness=first_healthy[0],
+                model=first_healthy[1],
+                effort=first_healthy[2],
+                max_subagents=base_cfg.max_subagents if base_cfg is not None else None,
+                auto_compact_tokens=self.agent_scheduler.auto_compact_tokens,
+                specialty=base_cfg.specialty if base_cfg is not None else "",
+                skills=base_cfg.skills if base_cfg is not None else (),
+                knowledge=base_cfg.knowledge if base_cfg is not None else (),
             )
-            role_quotas = self.agent_scheduler.quotas.get(ExplorerAgent, {})
-            has_configured_quotas = any(s[1] is not None for s in tuple(role_quotas))
-            if matched_slot is not None or has_configured_quotas:
-                pref_settings = (
-                    matched_slot.preferred_settings if matched_slot is not None else None
-                )
-                if (
-                    pref_settings is None
-                    and matched_slot is not None
-                    and matched_slot.active_item_id
-                ):
-                    with suppress(FileNotFoundError):
-                        bound_item = self.exploration_pool.get(matched_slot.active_item_id)
-                        if bound_item.explorer_model:
-                            pref_settings = next(
-                                (
-                                    settings
-                                    for settings, lim in tuple(role_quotas.items())
-                                    if lim != 0 and settings[1] == bound_item.explorer_model
-                                ),
-                                None,
-                            )
-                if pref_settings is None and base_cfg is not None:
-                    pref_settings = (
-                        canonical_harness_name(base_cfg.harness),
-                        base_cfg.model,
-                        base_cfg.effort,
+        slot = next(
+            (
+                s
+                for s in tuple(self.explorers.slots)
+                if self.explorers.resolve_slot_seat_name(s.slot_index, s.saved_agent_name)
+                == agent_name
+            ),
+            None,
+        )
+        if slot is None and not any(s[1] is not None for s in tuple(role_quotas)):
+            return base_cfg
+        pref = slot.preferred_settings if slot is not None else None
+        if pref is None and slot is not None and slot.active_item_id:
+            with suppress(FileNotFoundError):
+                if m := self.exploration_pool.get(slot.active_item_id).explorer_model:
+                    pref = next(
+                        (s for s, lim in tuple(role_quotas.items()) if lim != 0 and s[1] == m),
+                        None,
                     )
-                chosen_settings = (
-                    pref_settings
-                    if (
-                        pref_settings is not None
-                        and role_quotas.get(pref_settings, 0) != 0
-                        and not self.agent_scheduler.is_pair_exhausted(
-                            pref_settings[0], pref_settings[1]
-                        )
-                    )
-                    else next(
-                        (
-                            settings
-                            for settings, lim in tuple(role_quotas.items())
-                            if lim != 0
-                            and not self.agent_scheduler.is_pair_exhausted(settings[0], settings[1])
-                        ),
-                        pref_settings,
-                    )
-                )
-                if chosen_settings is not None and chosen_settings[1] is not None:
-                    pref_profile = (
-                        matched_slot.preferred_profile if matched_slot is not None else None
-                    )
-                    return AgentConfig(
-                        harness=chosen_settings[0],
-                        model=chosen_settings[1],
-                        effort=chosen_settings[2],
-                        max_subagents=base_cfg.max_subagents if base_cfg is not None else None,
-                        auto_compact_tokens=self.agent_scheduler.auto_compact_tokens,
-                        specialty=(
-                            pref_profile[0]
-                            if pref_profile is not None
-                            else (base_cfg.specialty if base_cfg is not None else "")
-                        ),
-                        skills=(
-                            pref_profile[1]
-                            if pref_profile is not None
-                            else (base_cfg.skills if base_cfg is not None else ())
-                        ),
-                        knowledge=(
-                            pref_profile[2]
-                            if pref_profile is not None
-                            else (base_cfg.knowledge if base_cfg is not None else ())
-                        ),
-                    )
-        elif role_name == ExperimenterAgent.role_name:
-            role_quotas = self.agent_scheduler.quotas.get(ExperimenterAgent, {})
-            chosen_exp = next(
-                (
-                    settings
-                    for settings, lim in tuple(role_quotas.items())
-                    if lim != 0
-                    and not self.agent_scheduler.is_pair_exhausted(settings[0], settings[1])
-                ),
-                None,
+        if pref is None and base_cfg is not None:
+            pref = (canonical_harness_name(base_cfg.harness), base_cfg.model, base_cfg.effort)
+        chosen = (
+            pref
+            if (
+                pref is not None
+                and role_quotas.get(pref, 0) != 0
+                and not self.agent_scheduler.is_pair_exhausted(pref[0], pref[1])
             )
-            if chosen_exp is not None:
-                return AgentConfig(
-                    harness=chosen_exp[0],
-                    model=chosen_exp[1],
-                    effort=chosen_exp[2],
-                    max_subagents=base_cfg.max_subagents if base_cfg is not None else None,
-                    auto_compact_tokens=self.agent_scheduler.auto_compact_tokens,
-                    specialty=base_cfg.specialty if base_cfg is not None else "",
-                    skills=base_cfg.skills if base_cfg is not None else (),
-                    knowledge=base_cfg.knowledge if base_cfg is not None else (),
-                )
-        return base_cfg
+            else (first_healthy or pref)
+        )
+        if chosen is None or chosen[1] is None:
+            return base_cfg
+        prof = slot.preferred_profile if slot is not None else None
+        return AgentConfig(
+            harness=chosen[0],
+            model=chosen[1],
+            effort=chosen[2],
+            max_subagents=base_cfg.max_subagents if base_cfg is not None else None,
+            auto_compact_tokens=self.agent_scheduler.auto_compact_tokens,
+            specialty=prof[0] if prof is not None else (base_cfg.specialty if base_cfg else ""),
+            skills=prof[1] if prof is not None else (base_cfg.skills if base_cfg else ()),
+            knowledge=prof[2] if prof is not None else (base_cfg.knowledge if base_cfg else ()),
+        )
 
     def save_checkpoint(self) -> None:
         """Atomically persist `<session>/runtime/workflow/checkpoint.json`."""
         if self.standby or self.storage_abandoned:
             return
         self.task.flush_elapsed()
-        retired_records: dict[str, list[str]] = {
-            name: list(paths) for name, paths in self.checkpoint.retired_records.items()
-        }
-        for group in tuple(self.workgroups.values()):
-            for name, paths in tuple(group.retired_records.items()):
-                wg_part, sep, ag_part = name.partition("/")
-                wg_name = wg_part.strip() if sep and wg_part.strip() else group.workgroup_name
-                ag_name = ag_part.strip() if sep else name.strip()
-                if paths or (
-                    wg_name
-                    and ag_name
-                    and find_saved_member_harnesses(self.session_directory, wg_name, ag_name)
-                ):
-                    retired_records[name] = list(
-                        dict.fromkeys((*retired_records.get(name, ()), *(str(p) for p in paths)))
-                    )
+        retired_records = self._collect_checkpoint_retired_records(self.checkpoint.retired_records)
         self.checkpoint = self.checkpoint.model_copy(
             update={
                 "agent_name_counters": dict(self.agent_scheduler.agent_name_counters),
@@ -1891,24 +1643,10 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
     def restore_saved_state(self) -> None:
         """Restore `checkpoint.json`, member counters, retired transcripts, and subflow drivers."""
         self.checkpoint = load_checkpoint(self.session_directory)
-        self.coordinator_decision_log = list(self.checkpoint.coordinator_decision_log)
-        self.coordinator_open_watchpoints = list(self.checkpoint.coordinator_open_watchpoints)
-        self.agent_scheduler.agent_name_counters.update(self.checkpoint.agent_name_counters)
-        if self.checkpoint.coordinator_name:
-            self.workgroups.global_workgroup.saved_agent_names[CoordinatorAgent.role_name] = (
-                self.checkpoint.coordinator_name
-            )
-        for member_name, paths in self.checkpoint.retired_records.items():
-            wg_name, sep, _ = member_name.partition("/")
-            group = (
-                self.workgroups.global_workgroup
-                if not sep or wg_name == self.config.GLOBAL_WORKGROUP_NAME
-                else self.workgroups.ensure(wg_name)
-            )
-            group.retired_records[member_name] = tuple(
-                Path(rebase_session_internal_path(p, self.session_directory)) for p in paths
-            )
-        self.workgroups.restore_pending_inboxes(self.checkpoint.pending_agent_inboxes)
+        self._restore_common_checkpoint_fields(
+            self.checkpoint,
+            coordinator_role_name=CoordinatorAgent.role_name,
+        )
         if self.has_baseline_item():
             with suppress(FileNotFoundError):
                 if self.exploration_pool.get(BASELINE_ID).status == "mature":
@@ -2046,52 +1784,6 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         self.explorers.wake_all()
         self.experiments.mark_proactive_infra_dirty()
         self.save_checkpoint()
-
-    def mark_watchdog_sidecar_running(self, *, running: bool) -> None:
-        """Record whether the attached `sidecar-watchdog` subworkflow is active."""
-        self.watchdog_sidecar_running = running
-
-    def request_watchdog_review(self, reason: str, *, urgent: bool = False) -> None:
-        """Wake `sidecar-watchdog` on an explicit anomaly signal (`Checker` drift, lease or hook fault)."""
-        cleaned = reason.strip()
-        if cleaned:
-            if cleaned not in self.watchdog_wake_reasons:
-                self.watchdog_wake_reasons.append(cleaned)
-            if urgent:
-                self.watchdog_urgent_reasons.add(cleaned)
-        self.watchdog_wake.set()
-
-    def consume_watchdog_wake_reasons(self) -> tuple[str, ...]:
-        """Drain pending explicit anomaly wake reasons for `sidecar-watchdog`."""
-        self.watchdog_wake.clear()
-        reasons = tuple(self.watchdog_wake_reasons)
-        self.watchdog_wake_reasons.clear()
-        return reasons
-
-    def consume_watchdog_urgent_reasons(self) -> frozenset[str]:
-        """Drain explicit wake reasons marked `urgent=True` since the last Watchdog poll."""
-        urgent_set = frozenset(self.watchdog_urgent_reasons)
-        self.watchdog_urgent_reasons.clear()
-        return urgent_set
-
-    def record_checker_directional_rejection(self, exploration_id: str, reason: str) -> None:
-        """Queue a directional/bloat rejection for Watchdog missed-interception joint accountability."""
-        self.watchdog_accountability_queue.append((exploration_id, reason))
-        if self.watchdog_sidecar_running:
-            self.request_watchdog_review(
-                f"Checker rejected node #{exploration_id} on premise_or_bloat; check joint accountability.",
-                urgent=True,
-            )
-
-    def consume_watchdog_accountability_faults(
-        self,
-        observed_node_ids: Sequence[str],
-    ) -> list[tuple[str, str]]:
-        """Pop `(node_id, reason)` pairs where `Watchdog` previously passed `node_id` via `observe`."""
-        observed = set(observed_node_ids)
-        matched = [pair for pair in self.watchdog_accountability_queue if pair[0] in observed]
-        self.watchdog_accountability_queue.clear()
-        return matched
 
     def notify_team_message_received(
         self,
@@ -2635,8 +2327,6 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         reason: str,
     ) -> dict[str, object]:
         """Apply verified measurement invalidation (with lease teardown), `mature` demotion, or quota repair."""
-        invalidated: list[str] = []
-        demoted: list[str] = []
         for raw_id in invalidate_node_ids:
             eid = raw_id.strip().lstrip("#")
             if eid and eid != BASELINE_ID:
@@ -2647,24 +2337,11 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                         eid,
                         invalidation_reason=reason,
                     )
-                    self.exploration_pool.invalidate_measurements(
-                        eid,
-                        f"Watchdog invalidated measurements: {reason}",
-                    )
-                    invalidated.append(eid)
-        for raw_id in demote_mature_node_ids:
-            eid = raw_id.strip().lstrip("#")
-            if eid and eid != BASELINE_ID:
-                with suppress(FileNotFoundError):
-                    item = self.exploration_pool.get(eid)
-                    if item.status == "mature":
-                        self.exploration_pool.update(
-                            eid,
-                            status="retired",
-                            adopted_conditions=[],
-                            branch_stop_reason=f"Demoted by Watchdog: {reason}",
-                        )
-                        demoted.append(eid)
+        invalidated, demoted = self._apply_watchdog_pool_mutations(
+            invalidate_node_ids=invalidate_node_ids,
+            demote_mature_node_ids=demote_mature_node_ids,
+            reason=reason,
+        )
         updated_quotas = await self.apply_watchdog_role_quotas(
             role_quotas,
             required_role_names=self.required_team_role_names,
@@ -3333,6 +3010,25 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             raise WorkflowValidationError(
                 "Provide a non-empty `experiment_summary` in `experiment_report.json` before submitting."
             )
+        eff_exec_mode = report.execution_mode or item.execution_mode
+        has_comparable_rows = any(
+            m.status in ("valid", "reference") and m.value is not None
+            for m in report.measurements
+        )
+        has_failed_rows = any(m.status == "failed" for m in report.measurements)
+        if (
+            item.exploration_id != BASELINE_ID
+            and eff_exec_mode in ("warm_reuse", "hot_reload")
+            and has_comparable_rows
+            and not has_failed_rows
+            and report.warm_state_hygiene is None
+        ):
+            raise WorkflowValidationError(
+                f"Completed `{eff_exec_mode}` report on `#{item.exploration_id}` must include "
+                "`warm_state_hygiene` (`mutable_state_flushed=true`, `flushed_surfaces=[...]`, "
+                "`cached_hit_residual=0.0`, `expected_workload_units`, `observed_workload_units`, "
+                "and local `artifacts/...` `evidence`) proving resident state flush and workload conservation."
+            )
         valid_rows = [m for m in report.measurements if m.status == "valid"]
         if valid_rows:
             if any(m.value is None or not m.evidence.strip() for m in valid_rows):
@@ -3488,6 +3184,51 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         """
         return await execute_default_mature_promotion_hook(self, item)
 
+    def effective_sidebar_wait_target(
+        self,
+        agent: BaseAgent,
+        state: str | None = None,
+    ) -> str:
+        """Resolve specific node/stage wait target tokens (`eval:#12`, `review:#12`, `review`, `eval`)."""
+        if self.shutting_down or self.standby:
+            return ""
+        eff_state = state if state is not None else self.effective_sidebar_state(agent)
+        if eff_state not in ("waiting", "queued", "sleeping"):
+            return ""
+        for slot in tuple(self.explorers.slots):
+            if slot.agent is agent:
+                nid = slot.active_item_id
+                if slot.state == ExplorerStep.AWAIT_EXPERIMENT and nid:
+                    return f"eval:#{nid}"
+                if slot.state == ExplorerStep.BLIND_CHECK and nid:
+                    return f"review:#{nid}"
+                if eff_state == "queued":
+                    return "slot"
+                break
+        if agent.role_name == "Experimenter" and eff_state in ("waiting", "queued"):
+            if self.experiments.fifo_queue:
+                return f"eval:#{self.experiments.fifo_queue[0]}"
+            if self.experiments.active_leases:
+                first_eid = next(iter(self.experiments.active_leases))
+                return f"eval:#{first_eid}"
+            return "eval"
+        if agent.role_name == "Checker" and eff_state in ("waiting", "queued"):
+            with suppress(OSError, sqlite3.Error):
+                for it in self.exploration_pool.list():
+                    if it.exploration_id and it.status == "pending_confirmation":
+                        return f"review:#{it.exploration_id}"
+            return "review"
+        return super().effective_sidebar_wait_target(agent, eff_state)
+
+    def record_node_queued_wait(self, exploration_id: str, wait_seconds: float) -> None:
+        """Credit lock-queue wait seconds onto `self.experiments.node_queued_seconds[exploration_id]`."""
+        if not exploration_id or wait_seconds <= 0.0:
+            return
+        self.experiments.node_queued_seconds[exploration_id] = round(
+            self.experiments.node_queued_seconds.get(exploration_id, 0.0) + float(wait_seconds),
+            3,
+        )
+
     def extra_prompt_context(self) -> dict[str, object]:
         """Return workflow-scoped Jinja2 variables merged into `render_role_prompt`."""
         intent_file = operator_intent_file_path(self.session_directory)
@@ -3495,7 +3236,6 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         return {
             "session_directory": self.session_directory,
             "workspaces_directory": self.workspaces_directory,
-            "overview_report_path": self.overview_report_path,
             "frontier_brief_path": self.frontier_brief_path,
             "pool_directory": self.exploration_pool.directory.resolve(),
             "shared_directory": self.shared_directory,
@@ -3558,6 +3298,10 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             **self.active_prompt_context(exploration_id),
             **(context or {}),
         }
+        if template.startswith(("coordinator/", "watchdog/", "supervisor/")):
+            merged.setdefault("overview_report_path", self.overview_report_path)
+        else:
+            merged.pop("overview_report_path", None)
         if template.startswith("coordinator/"):
             merged.setdefault("global_situation_snapshot", self.global_situation_snapshot())
             merged.setdefault("discoverable_skills", self.discoverable_optional_skills())

@@ -19,7 +19,8 @@ from tempfile import TemporaryDirectory
 from urllib.parse import quote
 
 from forersi.agent_runtimes.account_profiles import QUOTA_RESET_ETA_RE, compact_reset_eta
-from forersi.agent_runtimes.usage import (
+from forersi.agent_runtimes.usage.store import localize_role_noun
+from forersi.agent_runtimes.usage.summary import (
     SessionUsageSummary,
     TokenUsage,
     collect_session_usage,
@@ -27,11 +28,10 @@ from forersi.agent_runtimes.usage import (
     format_usd,
     session_overhead_usage,
 )
-from forersi.agent_runtimes.usage_store import localize_role_noun
 from forersi.config import WorkflowConfig
+from forersi.utils.math_text import contains_cjk
 from forersi.utils.paths import replace_path, write_private_text
 from forersi.utils.prompt_renderer import render_prompt
-from forersi.utils.text import contains_cjk
 from forersi.workflow_runtimes.exploration_pool import (
     ACTIVE_EXPLORATION_STATUSES,
     PROGRESS_FILENAME,
@@ -42,18 +42,23 @@ from forersi.workflow_runtimes.exploration_pool import (
     format_seconds,
     summarize_execution_efficiency,
 )
-from forersi.workflow_runtimes.knowledge_store import KnowledgeEntry, KnowledgeStore
-from forersi.workflow_runtimes.oversight_spend import resolve_effective_session_budget_and_usage
-from forersi.workflow_runtimes.quota_recovery import (
+from forersi.workflow_runtimes.exploration_pool.task import TaskBudgets
+from forersi.workflow_runtimes.exploration_pool.task_state import (
+    ReferenceLandmark,
+    read_reference_landmarks,
+)
+from forersi.workflow_runtimes.handoffs.quota_recovery import (
     AUTH_STOP_KEYWORDS,
     ROLLING_QUOTA_KEYWORDS,
     is_controlled_operator_stop_reason,
     is_parent_controlled_sidecar_stop_reason,
     parse_quota_stop_actor_and_model,
 )
-from forersi.workflow_runtimes.task import TaskBudgets
-from forersi.workflow_runtimes.task_state import ReferenceLandmark, read_reference_landmarks
-from forersi.workflow_runtimes.watchdog_reports import WatchdogReports
+from forersi.workflow_runtimes.knowledge.store import KnowledgeEntry, KnowledgeStore
+from forersi.workflow_runtimes.monitoring.budget_pacing import (
+    resolve_effective_session_budget_and_usage,
+)
+from forersi.workflow_runtimes.monitoring.watchdog_reports import WatchdogReports
 
 from . import (
     BASELINE_ID,
@@ -145,6 +150,35 @@ def write_task_report(
         current_elapsed_seconds=usage.active_seconds,
     )
     groups = comparable_groups(items, groups)
+    canonical_base_sigs = {
+        (
+            obs.measurement.metric.strip().lower(),
+            obs.measurement.unit.strip().lower(),
+            f"{float(obs.measurement.value):.6g}",
+        )
+        for obs_list in groups.values()
+        for obs in obs_list
+        if obs.exploration_id == BASELINE_ID
+        and obs.measurement.status == "valid"
+        and obs.measurement.value is not None
+    }
+    groups = {
+        k: obs_list
+        for k, obs_list in groups.items()
+        if any(obs.exploration_id != BASELINE_ID for obs in obs_list)
+        or any(obs.measurement.status == "valid" for obs in obs_list)
+        or not all(
+            obs.measurement.value is not None
+            and not (obs.measurement.scope and obs.measurement.scope.strip().lower() != "global")
+            and (
+                obs.measurement.metric.strip().lower(),
+                obs.measurement.unit.strip().lower(),
+                f"{float(obs.measurement.value):.6g}",
+            )
+            in canonical_base_sigs
+            for obs in obs_list
+        )
+    }
     is_zh = contains_cjk(goal)
     paused = bool(outcome)
     explorations = build_report_exploration_rows(
@@ -214,8 +248,13 @@ def write_task_report(
             explorations,
             leader_ids=leader_ids,
         )
-        metric_progress = build_metric_progress_rows(catalog_entries, is_zh=is_zh)
-        has_external_landmarks = any(bool(row.get("external")) for row in metric_progress)
+        canonical_catalog = [e for e in catalog_entries if e.is_canonical_series]
+        scoped_catalog = [e for e in catalog_entries if not e.is_canonical_series]
+        metric_progress = build_metric_progress_rows(canonical_catalog, is_zh=is_zh)
+        scoped_ladder_progress = build_metric_progress_rows(scoped_catalog, is_zh=is_zh)
+        has_external_landmarks = any(
+            bool(row.get("external")) for row in (*metric_progress, *scoped_ladder_progress)
+        )
         eff_budget = resolve_effective_session_budget_and_usage(directory, own_usage=usage)
         efficiency_cost = build_efficiency_cost_context(
             usage,
@@ -252,6 +291,7 @@ def write_task_report(
                 "operator_blocker": operator_blocker,
                 "latest_watchdog": latest_watchdog,
                 "metric_progress": metric_progress,
+                "scoped_ladder_progress": scoped_ladder_progress,
                 "has_external_landmarks": has_external_landmarks,
                 "efficiency_cost": efficiency_cost,
                 "explorations": displayed_explorations,
@@ -576,7 +616,10 @@ def build_metric_progress_rows(
     for entry in entries:
         arrow = "↑" if entry.direction == "higher" else "↓"
         unit_lbl = f" ({entry.unit})" if entry.unit else ""
-        label = f"{entry.condition} · {entry.metric}{unit_lbl} {arrow}"
+        scope_prefix = (
+            f"[{entry.scope}] " if entry.scope and entry.scope.lower() != "global" else ""
+        )
+        label = f"{scope_prefix}{entry.condition} · {entry.metric}{unit_lbl} {arrow}"
 
         if entry.baseline_value is not None:
             src_note = (

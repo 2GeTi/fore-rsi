@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import sqlite3
@@ -21,7 +22,8 @@ from forersi.agent_runtimes.account_profiles import (
     default_harness_config_dir,
     resolve_profile_config_dir,
 )
-from forersi.agent_runtimes.usage_store import mirror_transcript_file
+from forersi.agent_runtimes.usage.store import mirror_transcript_file
+from forersi.sessions.location import owns_native_harness_storage
 from forersi.sessions.manager import (
     immediate_sqlite_transaction,
     open_session_index,
@@ -29,17 +31,18 @@ from forersi.sessions.manager import (
 )
 from forersi.utils.paths import (
     append_unique_lines,
+    exclusive_file_lock,
     is_link_or_junction,
     read_unique_lines,
     write_private_text,
 )
-from forersi.workflow_runtimes.session_location import owns_native_harness_storage
 
 __all__ = [
     "CODEX_THREAD_TABLES",
     "CodexThread",
     "archive_member_thread",
     "dir_tree_sig_matches",
+    "discard_member_thread",
     "find_codex_home_rollouts",
     "find_mirrored_codex_rollouts",
     "member_record_files",
@@ -47,9 +50,11 @@ __all__ = [
     "member_thread_id",
     "open_thread_index",
     "reconcile_codex_relocated_storage",
+    "recorded_member_sqlite_home",
     "register_subagent_thread",
     "remove_codex_workflow_storage",
     "resolve_recorded_codex_home",
+    "sanitize_codex_thread_encrypted_content",
     "snapshot_codex_dir_tree_sig",
     "snapshot_codex_member_thread",
     "snapshot_codex_portable_storage",
@@ -136,6 +141,142 @@ class CodexThread:
         ).get(self.id, ())
 
 
+def recorded_member_sqlite_home(workflow: Path, record: Path) -> Path | None:
+    """Return the persisted `sqlite_home` for `(workflow, record.name)` in `codex_threads`, if any."""
+    with (
+        open_thread_index() as index,
+        closing(
+            index.execute(
+                "SELECT sqlite_home FROM codex_threads WHERE workflow = ? AND member = ?",
+                (str(workflow), record.name),
+            )
+        ) as cursor,
+    ):
+        row = cursor.fetchone()
+    if row is None or not row[0]:
+        return None
+    return Path(str(row[0])).expanduser()
+
+
+def _strip_encrypted_content_fields(payload: object) -> bool:
+    """Recursively drop OpenAI Workspace-bound `encrypted_content` keys while preserving `summary`."""
+    mutated = False
+    if isinstance(payload, dict):
+        if "encrypted_content" in payload:
+            payload.pop("encrypted_content", None)
+            if payload.get("type") == "reasoning" and not isinstance(payload.get("summary"), list):
+                payload["summary"] = []
+            mutated = True
+        for value in payload.values():
+            if _strip_encrypted_content_fields(value):
+                mutated = True
+    elif isinstance(payload, list):
+        for entry in payload:
+            if _strip_encrypted_content_fields(entry):
+                mutated = True
+    return mutated
+
+
+def sanitize_codex_thread_encrypted_content(
+    thread_ids: Sequence[str],
+    *,
+    homes: Sequence[Path],
+    sqlite_homes: Sequence[Path] = (),
+) -> int:
+    """Strip foreign-Workspace `encrypted_content` from Codex rollout `.jsonl` files and cached SQLite projections.
+
+    Called before `thread/resume` when an active Codex seat switches across OpenAI Workspaces or
+    isolated profiles (and reactively if an API turn rejects `encrypted_content` with HTTP 400).
+    Preserves plaintext `reasoning.summary` items intact so conversation continuity survives without
+    400 decryption failures, and clears cached `thread_history_*.sqlite` byte-offset projections so
+    `codex app-server` re-projects the sanitized rollout cleanly.
+    """
+    clean_ids = tuple(dict.fromkeys(tid.strip() for tid in thread_ids if tid and tid.strip()))
+    if not clean_ids:
+        return 0
+    candidate_files: list[Path] = []
+    seen_resolved: set[Path] = set()
+    for raw_home in homes:
+        if not raw_home.is_dir():
+            continue
+        matched = find_codex_home_rollouts(raw_home, clean_ids)
+        for tid in clean_ids:
+            for path in matched.get(tid, ()):
+                if path.suffix != ".jsonl" or not path.is_file():
+                    continue
+                with suppress(OSError):
+                    resolved_file = path.resolve()
+                    if resolved_file not in seen_resolved:
+                        seen_resolved.add(resolved_file)
+                        candidate_files.append(resolved_file)
+        mirrored = find_mirrored_codex_rollouts(raw_home / "sessions", clean_ids)
+        for path in mirrored:
+            if path.suffix != ".jsonl" or not path.is_file():
+                continue
+            with suppress(OSError):
+                resolved_file = path.resolve()
+                if resolved_file not in seen_resolved:
+                    seen_resolved.add(resolved_file)
+                    candidate_files.append(resolved_file)
+
+    stripped_files = 0
+    for rollout_file in candidate_files:
+        lock_path = rollout_file.parent / f".{rollout_file.name}.forersi.lock"
+        with suppress(OSError, TimeoutError), exclusive_file_lock(lock_path):
+            raw_text = rollout_file.read_text(encoding="utf-8", errors="replace")
+            if "encrypted_content" not in raw_text:
+                continue
+            rewritten_lines: list[str] = []
+            file_changed = False
+            for line in raw_text.splitlines():
+                if "encrypted_content" not in line:
+                    rewritten_lines.append(line)
+                    continue
+                try:
+                    parsed = json.loads(line)
+                except json.JSONDecodeError:
+                    rewritten_lines.append(line)
+                    continue
+                if _strip_encrypted_content_fields(parsed):
+                    file_changed = True
+                    rewritten_lines.append(json.dumps(parsed, ensure_ascii=False))
+                else:
+                    rewritten_lines.append(line)
+            if file_changed:
+                write_private_text(rollout_file, "\n".join(rewritten_lines) + "\n")
+                stripped_files += 1
+
+    seen_sqlite_dirs: set[Path] = set()
+    for raw_sq in (*sqlite_homes, *homes):
+        with suppress(OSError):
+            resolved_sq = raw_sq.resolve()
+            if not resolved_sq.is_dir() or resolved_sq in seen_sqlite_dirs:
+                continue
+            seen_sqlite_dirs.add(resolved_sq)
+            for history_db in resolved_sq.glob("thread_history_*.sqlite"):
+                if not history_db.is_file():
+                    continue
+                with suppress(sqlite3.Error, OSError):
+                    conn = sqlite3.connect(str(history_db), timeout=5.0)
+                    try:
+                        conn.execute("PRAGMA busy_timeout = 5000")
+                        placeholders = ", ".join("?" for _ in clean_ids)
+                        with conn:
+                            for table_name in (
+                                "thread_items",
+                                "thread_turns",
+                                "thread_history_projection_state",
+                            ):
+                                with suppress(sqlite3.Error):
+                                    conn.execute(
+                                        f"DELETE FROM {table_name} WHERE thread_id IN ({placeholders})",
+                                        clean_ids,
+                                    )
+                    finally:
+                        conn.close()
+    return stripped_files
+
+
 def member_thread_id(workflow: Path, record: Path) -> str | None:
     """Return the bound Codex `thread_id` when both `open_thread_index()` and `record` agree."""
     with (
@@ -153,6 +294,23 @@ def member_thread_id(workflow: Path, record: Path) -> str | None:
     if saved != registered:
         raise ValueError(f"Codex member binding does not match the registered workflow: {record}")
     return registered
+
+
+def discard_member_thread(workflow: Path, record: Path) -> bool:
+    """Delete an unverified zero-output Turn-1 thread binding without recording history."""
+    removed = record.is_file()
+    with (
+        open_thread_index(write=True) as index,
+        closing(
+            index.execute(
+                "DELETE FROM codex_threads WHERE workflow = ? AND member = ?",
+                (str(workflow), record.name),
+            )
+        ) as cursor,
+    ):
+        removed = removed or (cursor.rowcount > 0)
+    record.unlink(missing_ok=True)
+    return removed
 
 
 def archive_member_thread(workflow: Path, record: Path) -> bool:

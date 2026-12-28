@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use super::{
-    api_helpers::{pane_agent_status, tab_attention_priority},
+    api::helpers::{pane_agent_status, tab_attention_priority},
     App, Mode,
 };
 use crate::api::types::{EventData, EventEnvelope, EventKind};

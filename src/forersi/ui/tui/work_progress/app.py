@@ -27,8 +27,8 @@ from textual.screen import ModalScreen
 from textual.timer import Timer
 from textual.widgets import Button, Static, Tab, Tabs
 
-from forersi.agent_runtimes.usage import SessionUsageSummary
-from forersi.agent_runtimes.usage_store import parse_member_seat_and_generation
+from forersi.agent_runtimes.usage.store import parse_member_seat_and_generation
+from forersi.agent_runtimes.usage.summary import SessionUsageSummary
 from forersi.config import (
     UiLanguage,
     WorkflowConfig,
@@ -41,28 +41,27 @@ from forersi.reporting import (
     Observation,
 )
 from forersi.ui.tui.tui_runner import active_terminal_session_name, inside_forersi_pane
-from forersi.workflow_runtimes.deterministic_evaluator import AUTO_EVAL_AGENT_NAME
-from forersi.workflow_runtimes.exploration_pool import (
-    ExplorationItem,
-    ExplorationPool,
-    SessionProgress,
+from forersi.ui.tui.work_progress.budget.modal import BudgetHarnessModal, BudgetModalOutcome
+from forersi.ui.tui.work_progress.graphs.agent_team_graph import AgentTeamGraph
+from forersi.ui.tui.work_progress.graphs.canvas_view import (
+    HORIZONTAL_WHEEL_CELLS,
+    CanvasPanScrollView,
 )
-from forersi.workflow_runtimes.knowledge_store import KnowledgeEntry
-from forersi.workflow_runtimes.quota_recovery import spawn_detached_session_resume
-from forersi.workflow_runtimes.run_state import WorkflowState
-from forersi.workflow_runtimes.shared_docs import SharedDocEntry
-from forersi.workflow_runtimes.subworkflows import resolve_enclosing_parent_session_dir
-from forersi.workflow_runtimes.task_state import TaskBudgets, TaskStop
-from forersi.workflow_runtimes.watchdog_reports import WatchdogReports
-from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
-
-from .agent_team_graph import AgentTeamGraph
-from .brand_logo import EmptyBrandState
-from .budget_modal import BudgetHarnessModal, BudgetModalOutcome
-from .canvas_view import HORIZONTAL_WHEEL_CELLS, CanvasPanScrollView
-from .charts_view import ProgressChartsView, client_ssh_active, hide_charts_overlay
-from .dag_layout import GraphNode, ProvisionalNode, nodes_equal
-from .detail_widgets import (
+from forersi.ui.tui.work_progress.graphs.charts_view import (
+    ProgressChartsView,
+    client_ssh_active,
+    hide_charts_overlay,
+)
+from forersi.ui.tui.work_progress.graphs.dag_layout import GraphNode, ProvisionalNode, nodes_equal
+from forersi.ui.tui.work_progress.graphs.exploration_graph import ExplorationGraph
+from forersi.ui.tui.work_progress.graphs.sidecar_graphs import (
+    CheckerVerdictNode,
+    KnowledgeCardNode,
+    SidecarViewProjection,
+    WatchdogAuditNode,
+)
+from forersi.ui.tui.work_progress.panels.brand_logo import EmptyBrandState
+from forersi.ui.tui.work_progress.panels.detail_widgets import (
     WORK_PROGRESS_APP_CSS,
     ProgressDivider,
     ProgressPanels,
@@ -70,44 +69,9 @@ from .detail_widgets import (
     resolve_tui_theme_config,
     set_active_syntax_light_theme,
 )
-from .details import SESSION_TABS, ProgressDetails
-from .exploration_graph import ExplorationGraph
-from .i18n import (
-    COLOR_BLUE,
-    COLOR_SKY,
-    STATUS_STYLES,
-    DisplayStatus,
-    PauseDiagnostic,
-    localize_knowledge_category,
-    translate,
-)
-from .inner_session_panes import InnerSessionPaneRegistry
-from .node_timing import (
-    LiveActiveClock,
-    NodePhaseTimings,
-    SessionPhaseTimingContext,
-    resolve_node_phase_timings,
-    resolve_provisional_elapsed_seconds,
-)
-from .pause_recovery import (
-    PauseAlertResolution,
-    PauseAlertTarget,
-    PauseDetailModal,
-    build_pause_detail_copy_text,
-    build_pause_detail_modal,
-    copy_to_clipboard_nonblocking,
-    extend_paused_session_budget,
-    resolve_pause_detail_target,
-    resolve_sidebar_budget_attention,
-    toggle_pause_alert_autoresume,
-)
-from .resource_status import InnerExperimentPulse, ResourceTelemetrySnapshot
-from .scrollbar import install_thin_scrollbar
-from .session_snapshot import (
-    SessionPollCache,
-    SessionViewSnapshot,
-)
-from .sidebar_controls import (
+from forersi.ui.tui.work_progress.panels.details import SESSION_TABS, ProgressDetails
+from forersi.ui.tui.work_progress.panels.scrollbar import install_thin_scrollbar
+from forersi.ui.tui.work_progress.panels.sidebar_controls import (
     MastheadTabLabelsSig,
     SidebarControlTuple,
     available_masthead_cost_columns,
@@ -131,18 +95,40 @@ from .sidebar_controls import (
     terminate_root_session,
     write_coordinator_rotate_request,
 )
-from .sidecar_graphs import (
-    CheckerVerdictNode,
-    KnowledgeCardNode,
-    SidecarViewProjection,
-    WatchdogAuditNode,
+from forersi.ui.tui.work_progress.session.inner_panes import InnerSessionPaneRegistry
+from forersi.ui.tui.work_progress.session.node_timing import (
+    LiveActiveClock,
+    NodePhaseTimings,
+    SessionPhaseTimingContext,
+    resolve_node_phase_timings,
+    resolve_provisional_elapsed_seconds,
 )
-from .subworkflow_sessions import (
+from forersi.ui.tui.work_progress.session.pause_recovery import (
+    PauseAlertResolution,
+    PauseAlertTarget,
+    PauseDetailModal,
+    build_pause_detail_copy_text,
+    build_pause_detail_modal,
+    copy_to_clipboard_nonblocking,
+    extend_paused_session_budget,
+    resolve_pause_detail_target,
+    resolve_sidebar_budget_attention,
+    toggle_pause_alert_autoresume,
+)
+from forersi.ui.tui.work_progress.session.resource_status import (
+    InnerExperimentPulse,
+    ResourceTelemetrySnapshot,
+)
+from forersi.ui.tui.work_progress.session.snapshot import (
+    SessionPollCache,
+    SessionViewSnapshot,
+)
+from forersi.ui.tui.work_progress.session.subworkflows import (
     InnerSessionSummary,
     NodeInnerSession,
     file_stat_signature,
 )
-from .team_snapshot import (
+from forersi.ui.tui.work_progress.session.team_snapshot import (
     AgentTeamSnapshot,
     NodeStatusProjection,
     NodeVisualState,
@@ -150,8 +136,32 @@ from .team_snapshot import (
     build_node_status_projection,
     item_matches_provisional_seat,
 )
-from .work_progress_runner import enclosing_viewer_pane_alive
-from .work_progress_runtime import (
+from forersi.workflow_runtimes.evaluation.ladder import AUTO_EVAL_AGENT_NAME
+from forersi.workflow_runtimes.exploration_pool import (
+    ExplorationItem,
+    ExplorationPool,
+    SessionProgress,
+)
+from forersi.workflow_runtimes.exploration_pool.task_state import TaskBudgets, TaskStop
+from forersi.workflow_runtimes.handoffs.quota_recovery import spawn_detached_session_resume
+from forersi.workflow_runtimes.knowledge.shared_docs import SharedDocEntry
+from forersi.workflow_runtimes.knowledge.store import KnowledgeEntry
+from forersi.workflow_runtimes.monitoring.watchdog_reports import WatchdogReports
+from forersi.workflow_runtimes.subworkflows import resolve_enclosing_parent_session_dir
+from forersi.workflow_runtimes.types import WorkflowState
+from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
+
+from .i18n import (
+    COLOR_BLUE,
+    COLOR_SKY,
+    STATUS_STYLES,
+    DisplayStatus,
+    PauseDiagnostic,
+    localize_knowledge_category,
+    translate,
+)
+from .runner import enclosing_viewer_pane_alive
+from .runtime import (
     progress_runtime_stamp_path,
     resolve_active_progress_runtime,
 )
@@ -192,7 +202,7 @@ MARKDOWN_CONSOLE_THEME = Theme(
 class WorkProgressApp(App[str | None], inherit_bindings=False):
     """Render the upper exploration/team/chart canvas and lower session/node detail tabs.
 
-    Launched inside the `Work progress` terminal pane by `work_progress_runner.run_embedded_page()`.
+    Launched inside the `Work progress` terminal pane by `work_progress.runner.run_embedded_page()`.
     Delegates all background SQLite, JSON, usage, and telemetry reads to `SessionPollCache`,
     displays live cost/quota badges in `#masthead` and `#pause-bar`, syncs the shared UI language
     preference (`~/.config/forersi/ui-language`), and forwards mouse text selections to OSC 52.
@@ -707,7 +717,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
                         zoom_btn = Button(Text(btn_label), id=btn_id, action=btn_action)
                         zoom_btn.can_focus = False
                         yield zoom_btn
-                toggle_btn = Button(Text("[▼]"), id="toggle-details")
+                toggle_btn = Button(self._details_toggle_label(), id="toggle-details")
                 toggle_btn.can_focus = False
                 yield toggle_btn
             yield ProgressDetails()
@@ -2318,6 +2328,8 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
     def apply_language(self, language: UiLanguage) -> None:
         """Update all static headings and tab titles to `language` and schedule off-thread re-poll."""
         self.language = language
+        with suppress(NoMatches, WrongType):
+            self.query_one("#toggle-details", Button).label = self._details_toggle_label()
         self._refresh_local_node_projection()
         self.sync_tab_labels()
         self.update_pause_action_bar()
@@ -2569,12 +2581,18 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             self.split_ratio = upper / available
         self.apply_split()
 
+    def _details_toggle_label(self) -> Text:
+        """Return the unified `[▴ 收起]` / `[▸ 展开]` fold indicator for `#toggle-details`."""
+        icon = "▴" if self.details_visible else "▸"
+        word = self.tr("Collapse" if self.details_visible else "Expand")
+        return Text(f"[{icon} {word}]")
+
     @on(Button.Pressed, "#toggle-details")
     async def action_toggle_details(self) -> None:
         """Collapse or expand the lower `#details` pane via the divider button."""
         self.details_visible = not self.details_visible
         button = self.query_one("#toggle-details", Button)
-        button.label = Text("[▼]" if self.details_visible else "[▲]")
+        button.label = self._details_toggle_label()
         self.query_one(ProgressDivider).disabled = not self.details_visible
         self.apply_split()
         if self.details_visible:

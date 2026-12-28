@@ -1,5 +1,5 @@
 use super::command::*;
-use super::config_edit::*;
+use super::config_file::config_edit::*;
 use super::env::*;
 use super::file_ops::*;
 use super::registry::*;
@@ -2760,7 +2760,8 @@ fn opencode_v2_install_status_and_uninstall_preserve_cli_preferences() {
     fs::remove_file(&entry).unwrap();
     assert_eq!(status(), IntegrationStatusKind::Outdated);
     install_opencode().unwrap();
-    super::opencode_config::remove_cli_plugin(&dir, OPENCODE_V2_TUI_PLUGIN_SPEC).unwrap();
+    super::config_file::opencode_config::remove_cli_plugin(&dir, OPENCODE_V2_TUI_PLUGIN_SPEC)
+        .unwrap();
     assert_eq!(status(), IntegrationStatusKind::Outdated);
     install_opencode().unwrap();
     uninstall_opencode().unwrap();
@@ -2933,7 +2934,8 @@ fn opencode_status_requires_the_tui_plugin_and_config_entry() {
     fs::remove_file(&installed.tui_plugin_path).unwrap();
     assert_eq!(status(), IntegrationStatusKind::Outdated);
     fs::write(&installed.tui_plugin_path, OPENCODE_TUI_PLUGIN_ASSET).unwrap();
-    super::opencode_config::remove_tui_plugin(&opencode_dir, OPENCODE_TUI_PLUGIN_SPEC).unwrap();
+    super::config_file::opencode_config::remove_tui_plugin(&opencode_dir, OPENCODE_TUI_PLUGIN_SPEC)
+        .unwrap();
     assert_eq!(status(), IntegrationStatusKind::Outdated);
 
     std::env::remove_var("HOME");

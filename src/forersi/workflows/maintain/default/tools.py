@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, ClassVar, Literal
 from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from forersi.agent_runtimes.tool_mcp import register_agent_tool
+from forersi.agent_runtimes.tools.tool_mcp import register_agent_tool
 from forersi.config import AgentConfig
 from forersi.reporting import BASELINE_ID
 from forersi.utils.prompt_renderer import merge_prompts
@@ -25,26 +25,24 @@ from forersi.workflow_runtimes.exploration_pool import (
     ExplorationSubmission,
     validate_and_select_parent_anchors,
 )
-from forersi.workflow_runtimes.lead_checker_workflow import (
+from forersi.workflow_runtimes.exploration_pool.lead_checker_workflow import (
     steer_lead_member_tool,
     submit_lead_checker_task,
 )
-from forersi.workflow_runtimes.session_monitor import filter_non_report_primary_paths
-from forersi.workflow_runtimes.task_pool_workflow import (
+from forersi.workflow_runtimes.exploration_pool.task_pool_workflow import (
     BaseCoordinatorAgent,
     SubmissionFileInput,
     TaskSubmissionInput,
     operator_intent_file_path,
     resolve_coordinator_task_submission,
-    resume_pool_workflow,
-    stop_pool_workflow,
 )
-from forersi.workflow_runtimes.turn1_briefing import check_boundary_rotation_due
+from forersi.workflow_runtimes.handoffs.briefing import check_boundary_rotation_due
+from forersi.workflow_runtimes.monitoring.session_monitor import filter_non_report_primary_paths
+from forersi.workflow_runtimes.monitoring.watchdog_reports import WatchdogReports
+from forersi.workflow_runtimes.standards import resolve_principle_paths
 from forersi.workflow_runtimes.types import RequiredText
-from forersi.workflow_runtimes.watchdog_reports import WatchdogReports
 from forersi.workflow_runtimes.workgroup import Workgroup
-from forersi.workflow_runtimes.workspace_provisioning import compute_workspace_fingerprint
-from forersi.workflows.principles import resolve_principle_paths
+from forersi.workflow_runtimes.workspaces.provisioning import compute_workspace_fingerprint
 from forersi.workflows.rsi.change_ledger import run_git_query
 
 from .worktree import (
@@ -296,8 +294,6 @@ class CoordinatorAgent(BaseCoordinatorAgent):
                 self.submit_task,
                 self.steer_maintainer,
                 self.authorize_remote_pr_actions,
-                self.resume_workflow,
-                self.stop_workflow,
             ),
         )
 
@@ -335,20 +331,14 @@ class CoordinatorAgent(BaseCoordinatorAgent):
                 "and `knowledge_curation_interval > 0`)."
             ),
         )
-        clean_scout_focus = " ".join((knowledge_scout_focus or "").split()) or None
-        if flush_knowledge_curation or clean_scout_focus is not None:
-            workflow.request_knowledge_curation_flush(
-                reason="Coordinator requested live knowledge curation or blind-spot scouting.",
-                scout_focus=clean_scout_focus,
-                flush_unsettled_batch=bool(flush_knowledge_curation),
-            )
-        else:
-            workflow.notify_knowledge_curation_progress()
         return {
             **result,
             "allow_remote_pr_actions": workflow.checkpoint.allow_remote_pr_actions,
-            "knowledge_curation_flushed": bool(flush_knowledge_curation),
-            "knowledge_scout_focus": clean_scout_focus,
+            **workflow.apply_coordinator_knowledge_curation_directive(
+                reason="Coordinator requested live knowledge curation or blind-spot scouting.",
+                flush_knowledge_curation=flush_knowledge_curation,
+                knowledge_scout_focus=knowledge_scout_focus,
+            ),
         }
 
     async def authorize_remote_pr_actions(
@@ -392,23 +382,6 @@ class CoordinatorAgent(BaseCoordinatorAgent):
             workflow=workflow,
         )
 
-    async def resume_workflow(self, *, workflow: ForersiMaintainWorkflow) -> dict[str, object]:
-        """Resume execution of a paused, stopped, or standby `forersi-maintain` session."""
-        revision = await resume_pool_workflow(workflow)
-        await workflow.activate_from_coordinator()
-        workflow.notify_operator_interrupt()
-        return {"resumed": True, "revision_number": revision.revision_number}
-
-    async def stop_workflow(
-        self,
-        reason: RequiredText,
-        *,
-        finish_task: bool = False,
-        workflow: ForersiMaintainWorkflow,
-    ) -> dict[str, object]:
-        """Pause (`finish_task=False`) or conclude (`finish_task=True`) the `forersi-maintain` session."""
-        return stop_pool_workflow(workflow, reason, finish_task=finish_task)
-
 
 class MaintainerAgent(BaseAgent):
     """Primary Infrastructure-layer maintainer executing `MAINTAIN_STATE_GRAPH` with slice relay."""
@@ -436,24 +409,6 @@ class MaintainerAgent(BaseAgent):
         tools = [register_agent_tool(create_maintenance_candidate, maintainer=self)]
         super().__init__(agent_name, workgroup, agent_config, workflow=workflow, tools=tools)
         self.refresh_system_prompt()
-
-    def refresh_system_prompt(self) -> None:
-        """Render `common/system.j2` + `maintainer/system.j2` with mounted seat knowledge and skills."""
-        prompt = merge_prompts(
-            [
-                self.workflow.render_role_prompt("common/system.j2", {"role_name": self.role_name}),
-                self.workflow.render_role_prompt(
-                    "maintainer/system.j2",
-                    {
-                        "role_name": self.role_name,
-                        "member_specialty": self.specialty,
-                        "mounted_skills": self.mounted_skills(),
-                        **self.seat_prompt_knowledge_context(self.workflow.knowledge_store),
-                    },
-                ),
-            ]
-        )
-        self.update_system_prompt(prompt)
 
     def active_usage_node_ids(self) -> tuple[str, ...]:
         """Attribute maintainer token spend and team state to the active or blind-checked candidate."""
@@ -829,7 +784,7 @@ def validate_slice_execution(
     has_verified_probe = any(
         not NOOP_REPRO_COMMAND_RE.search(cmd) and cmd in commands for cmd in probes
     )
-    rotation_due = check_boundary_rotation_due(maintainer, at_node_boundary=True) is not None
+    rotation_due = check_boundary_rotation_due(maintainer) is not None
 
     if report.action == "next_slice":
         if planned_ids and not remaining_slices:

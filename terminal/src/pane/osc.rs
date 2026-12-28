@@ -770,28 +770,28 @@ pub(super) fn should_restore_host_terminal_theme(
 
 pub(super) fn write_host_terminal_theme(
     terminal: &mut crate::ghostty::Terminal,
-    theme: crate::terminal_theme::TerminalTheme,
+    theme: crate::host_term::theme::TerminalTheme,
 ) {
     write_host_terminal_theme_selective(terminal, theme, true, true);
 }
 
 pub(super) fn write_host_terminal_theme_selective(
     terminal: &mut crate::ghostty::Terminal,
-    theme: crate::terminal_theme::TerminalTheme,
+    theme: crate::host_term::theme::TerminalTheme,
     foreground: bool,
     background: bool,
 ) {
     if foreground {
         write_host_default_color(
             terminal,
-            crate::terminal_theme::DefaultColorKind::Foreground,
+            crate::host_term::theme::DefaultColorKind::Foreground,
             theme.foreground,
         );
     }
     if background {
         write_host_default_color(
             terminal,
-            crate::terminal_theme::DefaultColorKind::Background,
+            crate::host_term::theme::DefaultColorKind::Background,
             theme.background,
         );
     }
@@ -799,13 +799,13 @@ pub(super) fn write_host_terminal_theme_selective(
 
 fn write_host_default_color(
     terminal: &mut crate::ghostty::Terminal,
-    kind: crate::terminal_theme::DefaultColorKind,
-    color: Option<crate::terminal_theme::RgbColor>,
+    kind: crate::host_term::theme::DefaultColorKind,
+    color: Option<crate::host_term::theme::RgbColor>,
 ) {
     let sequence = if let Some(color) = color {
-        crate::terminal_theme::osc_set_default_color_sequence(kind, color)
+        crate::host_term::theme::osc_set_default_color_sequence(kind, color)
     } else {
-        crate::terminal_theme::osc_reset_default_color_sequence(kind).to_string()
+        crate::host_term::theme::osc_reset_default_color_sequence(kind).to_string()
     };
     terminal.write(sequence.as_bytes());
 }
@@ -901,7 +901,7 @@ mod tests {
 
     fn pane_default_theme(
         pane: &super::super::GhosttyPaneTerminal,
-    ) -> crate::terminal_theme::TerminalTheme {
+    ) -> crate::host_term::theme::TerminalTheme {
         let mut core = pane.core.lock().unwrap();
         let super::super::terminal::GhosttyPaneCore {
             terminal,
@@ -910,13 +910,13 @@ mod tests {
         } = &mut *core;
         render_state.update(terminal).unwrap();
         let colors = render_state.colors().unwrap();
-        crate::terminal_theme::TerminalTheme {
-            foreground: Some(crate::terminal_theme::RgbColor {
+        crate::host_term::theme::TerminalTheme {
+            foreground: Some(crate::host_term::theme::RgbColor {
                 r: colors.foreground.r,
                 g: colors.foreground.g,
                 b: colors.foreground.b,
             }),
-            background: Some(crate::terminal_theme::RgbColor {
+            background: Some(crate::host_term::theme::RgbColor {
                 r: colors.background.r,
                 g: colors.background.g,
                 b: colors.background.b,
@@ -1431,13 +1431,13 @@ mod tests {
         let pane = super::super::GhosttyPaneTerminal::new(terminal, tx).unwrap();
         let pane_id = PaneId::from_raw(1);
         let shell_pid = 7;
-        let host_theme = crate::terminal_theme::TerminalTheme {
-            foreground: Some(crate::terminal_theme::RgbColor {
+        let host_theme = crate::host_term::theme::TerminalTheme {
+            foreground: Some(crate::host_term::theme::RgbColor {
                 r: 0xaa,
                 g: 0xbb,
                 b: 0xcc,
             }),
-            background: Some(crate::terminal_theme::RgbColor {
+            background: Some(crate::host_term::theme::RgbColor {
                 r: 0x11,
                 g: 0x22,
                 b: 0x33,
@@ -1453,7 +1453,7 @@ mod tests {
         }
         assert_eq!(
             pane_default_theme(&pane).background,
-            Some(crate::terminal_theme::RgbColor {
+            Some(crate::host_term::theme::RgbColor {
                 r: 0xdd,
                 g: 0xee,
                 b: 0xff,

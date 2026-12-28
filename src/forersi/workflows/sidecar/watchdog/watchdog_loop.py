@@ -17,24 +17,15 @@ from forersi.reporting import BASELINE_ID
 from forersi.utils.paths import write_private_text
 from forersi.utils.prompt_renderer import merge_prompts
 from forersi.workflow_runtimes.exploration_pool import ExplorationItem
-from forersi.workflow_runtimes.inflight_pulse import (
-    MemberInFlightPulse,
-    read_agent_state_rows,
-    read_pool_items_safe,
-)
-from forersi.workflow_runtimes.run_state import WorkflowState
-from forersi.workflow_runtimes.task_pool_workflow import operator_intent_file_path
-from forersi.workflow_runtimes.telemetry_header import (
-    build_zero_prose_telemetry_header,
-    collect_session_telemetry_metrics,
-)
-from forersi.workflow_runtimes.turn1_briefing import (
+from forersi.workflow_runtimes.exploration_pool.task_pool_workflow import operator_intent_file_path
+from forersi.workflow_runtimes.handoffs.briefing import (
     DeadEndAutopsy,
     Turn1Briefing,
     VerifiedFact,
     write_pending_turn1_briefing,
 )
-from forersi.workflow_runtimes.turn_errors import (
+from forersi.workflow_runtimes.handoffs.register import append_working_register_reminder
+from forersi.workflow_runtimes.handoffs.turn_errors import (
     AgentKickedTurnError,
     AgentQuotaExhaustedError,
     AgentStepSubmissionError,
@@ -43,11 +34,20 @@ from forersi.workflow_runtimes.turn_errors import (
     is_conversation_local_turn_fault,
     isolate_local_worker_fault,
 )
-from forersi.workflow_runtimes.watchdog_reports import WatchdogReports
+from forersi.workflow_runtimes.monitoring.activity_pulse import (
+    MemberInFlightPulse,
+    read_agent_state_rows,
+    read_pool_items_safe,
+)
+from forersi.workflow_runtimes.monitoring.status_header import (
+    build_status_header,
+    collect_session_telemetry_metrics,
+)
+from forersi.workflow_runtimes.monitoring.watchdog_reports import WatchdogReports
+from forersi.workflow_runtimes.standards import resolve_principle_paths
+from forersi.workflow_runtimes.types import WorkflowState
 from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
-from forersi.workflow_runtimes.working_register import append_working_register_reminder
-from forersi.workflow_runtimes.workspace_change_ledger import compute_session_tree_review_digest
-from forersi.workflows.principles import resolve_principle_paths
+from forersi.workflow_runtimes.workspaces.change_summary import compute_session_tree_review_digest
 
 from .checkpoint import (
     capture_applied_interventions,
@@ -259,7 +259,7 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
             )
 
             header = await asyncio.to_thread(
-                build_zero_prose_telemetry_header,
+                build_status_header,
                 target_dir,
                 pulses=pulses,
                 wake_reasons=effective_wake_reasons,
@@ -274,7 +274,7 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
                     inner_target_dir,
                 )
                 inner_telemetry_header = await asyncio.to_thread(
-                    build_zero_prose_telemetry_header,
+                    build_status_header,
                     inner_target_dir,
                     pulses=inner_pulses,
                     companion_session_directory=target_dir,
@@ -567,12 +567,10 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
                 horizon_seconds=resolved_horizon,
                 wake_reasons=wake_reasons,
             )
-            auditor.note_unit_settled_in_window()
             workflow.save_checkpoint()
             await workflow.rotate_lead_if_needed(
                 auditor,
                 allow_active_worktree_relay=True,
-                expected_wait_seconds=float(resolved_horizon or 0.0),
             )
         finally:
             if not decision_applied and not suppress_watermark_rollback:
@@ -643,7 +641,7 @@ async def maybe_rotate_watchdog_causally(
             kind="kick",
             attribution_categories=("stochastic_worker_drift",),
             clarified_stage_goal=(
-                "Re-read `workflows/principles/` and `shared/operator_intent.md`, inspect modified "
+                "Re-read `workflow_runtimes/standards/` and `shared/operator_intent.md`, inspect modified "
                 "workspace modules and call chains in full, and open raw `artifacts/` and execution "
                 "logs directly before every audit verdict."
             ),

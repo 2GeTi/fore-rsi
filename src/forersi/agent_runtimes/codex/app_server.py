@@ -24,7 +24,7 @@ from forersi.agent_runtimes.account_profiles import (
     resolve_profile_config_dir,
 )
 from forersi.agent_runtimes.codex.threads import CodexThread
-from forersi.agent_runtimes.context_window import infer_model_context_capacity
+from forersi.agent_runtimes.lifecycle.context_window import infer_model_context_capacity
 from forersi.config import AgentConfig
 from forersi.utils.process import (
     BACKGROUND_PROCESS_FLAGS,

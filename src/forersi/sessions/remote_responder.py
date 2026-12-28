@@ -110,6 +110,7 @@ EXCLUDED_DIRECTORY_NAMES: frozenset[str] = frozenset(
 )
 EXCLUDED_FILE_NAMES: frozenset[str] = frozenset(
     {
+        ".account-control.jsonl",
         ".client-kitty",
         ".client-light",
         ".client-ssh",
@@ -229,7 +230,7 @@ def run_remote_stdio_responder(encoded_argument: str | None = None) -> None:
 
     if mode == "resume_and_stream":
         _, effective_state, _ = reconcile_remote_workflow_record(
-            read_json_dictionary(record_file),
+            _read_json(record_file),
             session_directory=session_directory,
         )
         if effective_state != "running":
@@ -266,6 +267,8 @@ def run_remote_stdio_responder(encoded_argument: str | None = None) -> None:
     known_signatures: dict[str, tuple[int, ...]] = {}
     streamed_offsets: dict[str, tuple[int, int, int, int, int]] = {}
     codex_rollout_cache: dict[str, tuple[Path | None, float]] = {}
+    refresh_remote_account_pools_snapshot(session_directory)
+    last_account_snapshot_at = time.monotonic()
     host_resources_bytes = _serialize_host_resources(session_directory)
     last_host_sample_at = time.monotonic()
     initial_updates, initial_appends, initial_removed = collect_session_delta(
@@ -309,6 +312,9 @@ def run_remote_stdio_responder(encoded_argument: str | None = None) -> None:
         if now_monotonic - last_host_sample_at >= HOST_RESOURCES_POLL_INTERVAL_SECONDS:
             host_resources_bytes = _serialize_host_resources(session_directory)
             last_host_sample_at = now_monotonic
+        if now_monotonic - last_account_snapshot_at >= 30.0:
+            refresh_remote_account_pools_snapshot(session_directory, background=True)
+            last_account_snapshot_at = now_monotonic
         updates, appends, removed = collect_session_delta(
             session_directory,
             known_signatures,
@@ -698,7 +704,7 @@ def read_append_stream_chunks(
 
 def discover_remote_managed_inner_directories(session_directory: Path) -> list[tuple[str, Path]]:
     """Return up to 2 recent managed inner `(session_name, directory)` pairs for outer RSI sessions."""
-    ckpt = read_json_dictionary(session_directory / "runtime" / "workflow" / "checkpoint.json")
+    ckpt = _read_json(session_directory / "runtime" / "workflow" / "checkpoint.json")
     if not ckpt:
         return []
     refs: list[str] = []
@@ -866,7 +872,7 @@ def collect_codex_virtual_entries(
         workflow_keys = {str(workflow_root), str(workflow_root.resolve())}
         owns_native_storage = not is_remote_relocated_session_directory(
             workflow_root,
-            read_json_dictionary(workflow_root / "runtime" / "workflow.json") or {},
+            _read_json(workflow_root / "runtime" / "workflow.json") or {},
         )
         matched_member_threads: dict[str, list[str]] = {}
         matched_subagent_threads: dict[str, list[str]] = {}
@@ -1050,14 +1056,14 @@ def collect_external_agy_and_claude_entries(
     claude_profile_roots: list[Path] = []
     claude_account_root = remote_user_state_directory() / "account_profiles" / "claude"
     active_claude_id = str(
-        read_json_dictionary(claude_account_root / "active.json").get("profile_id") or ""
+        _read_json(claude_account_root / "active.json").get("profile_id") or ""
     ).strip()
     if active_claude_id and active_claude_id not in ("default", "none"):
         cand_active_claude = claude_account_root / "profiles" / active_claude_id
         if cand_active_claude.is_dir():
             claude_profile_roots.append(cand_active_claude)
     env_claude_dir = os.environ.get("CLAUDE_CONFIG_DIR", "").strip()
-    if env_claude_dir and not remote_is_foreign_os_path(env_claude_dir):
+    if env_claude_dir and not _is_foreign_os_path(env_claude_dir):
         cand_env_claude = Path(env_claude_dir).expanduser()
         if cand_env_claude.is_dir() and cand_env_claude not in claude_profile_roots:
             claude_profile_roots.append(cand_env_claude)
@@ -1075,7 +1081,7 @@ def collect_external_agy_and_claude_entries(
     for workflow_root, root_prefix in workflow_roots:
         if is_remote_relocated_session_directory(
             workflow_root,
-            read_json_dictionary(workflow_root / "runtime" / "workflow.json") or {},
+            _read_json(workflow_root / "runtime" / "workflow.json") or {},
         ):
             continue
 
@@ -1166,7 +1172,7 @@ def collect_external_agy_and_claude_entries(
                     stem = session_file.name.split(".", 1)[0]
                     if not stem.startswith("member-"):
                         continue
-                    parsed_sess = read_json_dictionary(session_file)
+                    parsed_sess = _read_json(session_file)
                     if parsed_sess:
                         claude_bindings.append((stem, parsed_sess))
 
@@ -1187,7 +1193,7 @@ def collect_external_agy_and_claude_entries(
                 candidate_paths: list[Path] = []
                 bound_link_present = False
                 for idx, link_str in enumerate(all_links):
-                    if not link_str or remote_is_foreign_os_path(link_str):
+                    if not link_str or _is_foreign_os_path(link_str):
                         continue
                     link_cand = Path(link_str).expanduser()
                     if link_cand not in candidate_paths:
@@ -1199,7 +1205,7 @@ def collect_external_agy_and_claude_entries(
                 if not bound_link_present:
                     raw_profile = str(parsed.get("native_profile") or "").strip()
                     search_profiles: list[Path] = []
-                    if raw_profile and not remote_is_foreign_os_path(raw_profile):
+                    if raw_profile and not _is_foreign_os_path(raw_profile):
                         search_profiles.append(Path(raw_profile).expanduser())
                     for fb_prof in claude_profile_roots:
                         if fb_prof not in search_profiles:
@@ -1380,7 +1386,7 @@ def build_file_signature(
                 parts.extend([wal_stat.st_mtime_ns, wal_stat.st_size])
     elif is_workflow_record_relative_parts(relative_parts):
         _, effective_state, standby_live = reconcile_remote_workflow_record(
-            read_json_dictionary(full_path),
+            _read_json(full_path),
             session_directory=full_path.parent.parent,
         )
         parts.extend(
@@ -1402,7 +1408,7 @@ def read_syncable_file_bytes(
         if full_path.name == "lineage.sqlite3":
             return snapshot_sqlite_database_bytes(full_path)
         if is_workflow_record_relative_parts(relative_parts):
-            raw_record = read_json_dictionary(full_path)
+            raw_record = _read_json(full_path)
             if not raw_record:
                 return full_path.read_bytes() if file_size <= MAX_SYNCED_FILE_BYTES else None
             target_session_dir = full_path.parent.parent
@@ -1488,7 +1494,7 @@ def handle_remote_control_command(
 
     if command_kind == "stop_request":
         stop_mode = "finish" if command_message.get("mode") == "finish" else "pause"
-        raw_record = read_json_dictionary(record_file)
+        raw_record = _read_json(record_file)
         _, effective_state, standby_live = reconcile_remote_workflow_record(
             raw_record,
             session_directory=target_workflow_dir,
@@ -1503,7 +1509,7 @@ def handle_remote_control_command(
                     [
                         remote_python,
                         "-m",
-                        "forersi.workflow_runtimes.quota_recovery",
+                        "forersi.workflow_runtimes.handoffs.quota_recovery",
                         "--finalize-paused-stop",
                         str(target_workflow_dir),
                     ],
@@ -1539,7 +1545,7 @@ def handle_remote_control_command(
                 target_workflow_dir / "runtime" / ".stop-request", f"{stop_mode}\n".encode()
             )
     elif command_kind == "resume_request":
-        raw_record = read_json_dictionary(record_file)
+        raw_record = _read_json(record_file)
         _, _, standby_live = reconcile_remote_workflow_record(
             raw_record,
             session_directory=target_workflow_dir,
@@ -1586,7 +1592,7 @@ def handle_remote_control_command(
         )
         should_clear = True
         if (has_cause or has_revision) and stop_file.is_file():
-            current_stop = read_json_dictionary(stop_file)
+            current_stop = _read_json(stop_file)
             if (has_cause and current_stop.get("cause") != expected_cause) or (
                 has_revision and current_stop.get("revision_number") != expected_revision
             ):
@@ -1601,6 +1607,69 @@ def handle_remote_control_command(
             record_file=record_file,
             command_message=command_message,
         )
+    elif command_kind == "account_control":
+        payload_b64 = str(command_message.get("payload_b64") or "").strip()
+        if payload_b64:
+            raw_record = _read_json(record_file)
+            remote_python = resolve_workflow_record_python(
+                raw_record,
+                session_directory=target_workflow_dir,
+            )
+            with suppress(OSError, subprocess.SubprocessError):
+                subprocess.run(
+                    [
+                        remote_python,
+                        "-m",
+                        "forersi.agent_runtimes.session_profiles",
+                        "--apply-account-control",
+                        str(target_workflow_dir),
+                        payload_b64,
+                    ],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    timeout=30.0,
+                    check=False,
+                    creationflags=REMOTE_SUBPROCESS_CREATIONFLAGS,
+                )
+
+
+def refresh_remote_account_pools_snapshot(
+    session_directory: Path,
+    *,
+    background: bool = False,
+) -> None:
+    """Invoke `forersi.agent_runtimes.session_profiles --snapshot-remote-accounts` on the remote host."""
+    record_file = session_directory / "runtime" / "workflow.json"
+    raw_record = _read_json(record_file)
+    remote_python = resolve_workflow_record_python(
+        raw_record,
+        session_directory=session_directory,
+    )
+    argv = [
+        remote_python,
+        "-m",
+        "forersi.agent_runtimes.session_profiles",
+        "--snapshot-remote-accounts",
+        str(session_directory),
+    ]
+    with suppress(OSError, subprocess.SubprocessError):
+        if background:
+            subprocess.Popen(
+                argv,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=REMOTE_SUBPROCESS_CREATIONFLAGS,
+            )
+        else:
+            subprocess.run(
+                argv,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                timeout=5.0,
+                check=False,
+                creationflags=REMOTE_SUBPROCESS_CREATIONFLAGS,
+            )
 
 
 def resolve_target_workflow_directory(
@@ -1657,7 +1726,7 @@ def apply_remote_workflow_preferences(
     prior_stat = None
     with suppress(OSError):
         prior_stat = record_file.stat()
-    parsed_record = read_json_dictionary(record_file)
+    parsed_record = _read_json(record_file)
     _, effective_state, _ = reconcile_remote_workflow_record(
         parsed_record,
         session_directory=record_file.parent.parent,
@@ -1721,7 +1790,7 @@ def apply_remote_workflow_preferences(
                 [
                     remote_python,
                     "-m",
-                    "forersi.workflow_runtimes.quota_recovery",
+                    "forersi.workflow_runtimes.handoffs.quota_recovery",
                     "--set-auto-resume",
                     session_name,
                     str(session_directory),
@@ -1749,14 +1818,14 @@ def is_remote_relocated_session_directory(
     probe_roots = (resolved, root_session) if is_subworkflow else (resolved,)
     has_root_marker = False
     for root in probe_roots:
-        marker_data = read_json_dictionary(root / "runtime" / ".host-location.json")
+        marker_data = _read_json(root / "runtime" / ".host-location.json")
         if marker_data and isinstance(marker_data.get("host_location"), str):
             if root == root_session:
                 has_root_marker = True
             if marker_data["host_location"] != f"{current_hostname}:{root}":
                 return True
     root_record = (
-        read_json_dictionary(root_session / "runtime" / "workflow.json") or {}
+        _read_json(root_session / "runtime" / "workflow.json") or {}
         if is_subworkflow
         else raw_record
     )
@@ -1778,7 +1847,7 @@ def detect_remote_unmarked_relocation(
 ) -> bool:
     """Infer cross-directory or cross-host relocation on the remote host when `.host-location.json` is absent."""
     runtime_dir = session_root / "runtime"
-    subworkflows_payload = read_json_dictionary(runtime_dir / "subworkflows.json")
+    subworkflows_payload = _read_json(runtime_dir / "subworkflows.json")
     raw_subworkflows = (
         subworkflows_payload.get("subworkflows") if isinstance(subworkflows_payload, dict) else None
     )
@@ -1837,13 +1906,13 @@ def detect_remote_unmarked_relocation(
         claude_marker = "/runtime/harnesses/claude/"
         with suppress(OSError):
             for session_file in claude_dir.glob("member-*.session"):
-                parsed_session = read_json_dictionary(session_file)
+                parsed_session = _read_json(session_file)
                 if not isinstance(parsed_session, dict):
                     continue
                 raw_link = str(parsed_session.get("transcript_link") or "").strip()
                 if not raw_link:
                     continue
-                if remote_is_foreign_os_path(raw_link):
+                if _is_foreign_os_path(raw_link):
                     return True
                 link_path = Path(raw_link).expanduser()
                 if link_path.is_symlink():
@@ -1891,7 +1960,7 @@ def detect_remote_unmarked_relocation(
                     ):
                         return True
 
-    active_payload = read_json_dictionary(runtime_dir / "active_workflow.json")
+    active_payload = _read_json(runtime_dir / "active_workflow.json")
     if isinstance(active_payload, dict):
         effective_key = (
             "workflow_dir" if active_payload.get("status") == "active" else "fallback_dir"
@@ -1964,7 +2033,7 @@ def remote_path_is_inside(candidate: Path, root: Path) -> bool:
         return False
 
 
-def remote_is_foreign_os_path(raw_path: str) -> bool:
+def _is_foreign_os_path(raw_path: str) -> bool:
     """Return whether `raw_path` uses another OS family's path syntax."""
     if os.name != "nt":
         return "\\" in raw_path or (
@@ -2010,7 +2079,7 @@ def remote_path_has_session_internal_marker(raw_path: str, session_root: Path) -
 def remote_is_usable_cache_dir(raw_cache: str) -> bool:
     """Return whether `raw_cache` is a native-OS path whose nearest existing ancestor is writable."""
     cleaned = raw_cache.strip()
-    if not cleaned or remote_is_foreign_os_path(cleaned):
+    if not cleaned or _is_foreign_os_path(cleaned):
         return False
     candidate = Path(cleaned).expanduser()
     if not candidate.is_absolute():
@@ -2158,7 +2227,7 @@ def list_remote_sessions_table(explicit_output_dir: str | None) -> list[list[str
         if not root_directory.is_dir():
             continue
         for child_directory in sorted(root_directory.iterdir()):
-            record_data = read_json_dictionary(child_directory / "runtime" / "workflow.json")
+            record_data = _read_json(child_directory / "runtime" / "workflow.json")
             if not record_data:
                 continue
             name = child_directory.name
@@ -2413,14 +2482,13 @@ def snapshot_sqlite_database_bytes(database_path: Path) -> bytes:
             temp_database_path.unlink(missing_ok=True)
 
 
-def read_json_dictionary(json_path: Path) -> dict[str, object]:
-    """Read `json_path` as a JSON object dictionary, returning `{}` on missing or corrupt data."""
-    with suppress(OSError, UnicodeError, json.JSONDecodeError):
-        if json_path.is_file():
-            parsed = json.loads(json_path.read_text(encoding="utf-8"))
-            if isinstance(parsed, dict):
-                return parsed
-    return {}
+def _read_json(json_path: Path) -> dict[str, object]:
+    """Read `json_path` as a JSON object dictionary, returning `{}` on missing or malformed data."""
+    try:
+        parsed = json.loads(json_path.read_text(encoding="utf-8"))
+    except (FileNotFoundError, IsADirectoryError, UnicodeError, json.JSONDecodeError):
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
 
 
 def write_atomic_remote_bytes(destination: Path, data: bytes) -> None:

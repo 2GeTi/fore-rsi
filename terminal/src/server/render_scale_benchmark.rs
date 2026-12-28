@@ -56,7 +56,7 @@ impl RenderPipeline {
         app.state.pane_scrollbars = true;
 
         let mut client = ClientShellState::new(ClientShellConfig::from_config(config));
-        client.set_snapshot(Box::new(super::client_shell::snapshot(
+        client.set_snapshot(Box::new(crate::server::client_io::shell::snapshot(
             &app,
             "bench-boot",
             1,
@@ -82,7 +82,7 @@ impl RenderPipeline {
                 workspace_index,
                 tab_index: self.app.state.workspaces[workspace_index].active_tab_index(),
             });
-        let rendered = super::client_shell::render_pane_surface(
+        let rendered = crate::server::client_io::shell::render_pane_surface(
             &mut self.app,
             target,
             Rect::new(0, 0, surface_size.cols, surface_size.rows),
@@ -263,7 +263,7 @@ fn profile_snapshot_encoding(
             }
         }
         let started = Instant::now();
-        let (template, completions) = super::client_shell::snapshot_with_completions(
+        let (template, completions) = crate::server::client_io::shell::snapshot_with_completions(
             &pipeline.app,
             "bench-boot",
             1,
@@ -343,7 +343,7 @@ fn print_token_rule_profiles() {
                 }
                 pipeline
                     .client
-                    .set_snapshot(Box::new(super::client_shell::snapshot(
+                    .set_snapshot(Box::new(crate::server::client_io::shell::snapshot(
                         &pipeline.app,
                         "bench-boot",
                         1,
@@ -484,7 +484,7 @@ fn print_surface_damage_profiles() {
     for pane_count in [1, 15] {
         let mut pipeline = RenderPipeline::new(active_panes(pane_count));
         pipeline.render_once();
-        let rendered = super::client_shell::render_pane_surface(
+        let rendered = crate::server::client_io::shell::render_pane_surface(
             &mut pipeline.app,
             Some(crate::ui::TabSurfaceTarget {
                 workspace_index: 0,
@@ -536,7 +536,7 @@ fn print_surface_reuse_profiles() {
         for count in [1, 15] {
             let mut pipeline = RenderPipeline::new(build(count));
             pipeline.render_once();
-            let rendered = super::client_shell::render_pane_surface(
+            let rendered = crate::server::client_io::shell::render_pane_surface(
                 &mut pipeline.app,
                 Some(crate::ui::TabSurfaceTarget {
                     workspace_index: 0,

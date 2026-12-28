@@ -20,6 +20,14 @@ from textual.timer import Timer
 from textual.widgets import ContentSwitcher, Static, Tab, Tabs
 
 from forersi.config import Config, UiLanguage, read_ui_language, ui_language_path
+from forersi.ui.tui.work_progress.panels.detail_widgets import (
+    FORERSI_ANSI_LIGHT_THEME,
+    SelectableBody,
+    install_forersi_ansi_themes,
+    resolve_tui_theme_config,
+    set_active_syntax_light_theme,
+)
+from forersi.ui.tui.work_progress.panels.scrollbar import install_thin_scrollbar
 from forersi.utils.paths import write_private_text
 from forersi.workflow_runtimes.workflow_check import (
     WorkflowCheckBundle,
@@ -28,14 +36,6 @@ from forersi.workflow_runtimes.workflow_check import (
 )
 
 from ..work_progress.app import MARKDOWN_CONSOLE_THEME
-from ..work_progress.detail_widgets import (
-    FORERSI_ANSI_LIGHT_THEME,
-    SelectableBody,
-    install_forersi_ansi_themes,
-    resolve_tui_theme_config,
-    set_active_syntax_light_theme,
-)
-from ..work_progress.scrollbar import install_thin_scrollbar
 from .tab_views import (
     build_contracts_renderable,
     build_sections_renderables,

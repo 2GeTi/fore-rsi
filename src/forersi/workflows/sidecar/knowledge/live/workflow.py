@@ -7,17 +7,17 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import ClassVar
 
 from loguru import logger
+from pydantic import Field
 
 from forersi.config import WorkflowConfig
 from forersi.reporting import BASELINE_ID
-from forersi.workflow_runtimes.base_agent import BaseAgent
 from forersi.workflow_runtimes.exploration_pool import (
     EXPLORATION_DB_FILENAME,
     EXPLORATIONS_DIR_NAME,
@@ -26,28 +26,28 @@ from forersi.workflow_runtimes.exploration_pool import (
     compute_settled_since_primary_advance,
     count_trailing_closed_door_candidates,
 )
-from forersi.workflow_runtimes.oversight_spend import resolve_session_workflow_and_external_refs
-from forersi.workflow_runtimes.run_state import WorkflowState
-from forersi.workflow_runtimes.shared_docs import probe_network_reachability
-from forersi.workflow_runtimes.subworkflows import read_persisted_session_references
-from forersi.workflow_runtimes.task_state import (
+from forersi.workflow_runtimes.exploration_pool.task_state import (
     read_no_external_benchmarks_confirmed,
     read_reference_landmarks,
     resolve_exploration_cadence_policy,
 )
-from forersi.workflow_runtimes.telemetry_header import resolve_cache_subdirs
+from forersi.workflow_runtimes.knowledge.shared_docs import probe_network_reachability
+from forersi.workflow_runtimes.monitoring.budget_pacing import (
+    resolve_session_workflow_and_external_refs,
+)
+from forersi.workflow_runtimes.monitoring.status_header import resolve_cache_subdirs
+from forersi.workflow_runtimes.subworkflows import read_persisted_session_references
+from forersi.workflow_runtimes.types import WorkflowState
 from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 
 from ..agents import (
-    KNOWLEDGE_WORKGROUP_NAME,
     KnowledgeAgent,
-    KnowledgeCoordinatorAgent,
+    KnowledgeCheckpointBase,
     KnowledgeTurnOutcome,
     KnowledgeWorkflowBase,
 )
 from ..dossier import collect_settled_empirical_node_ids, write_empirical_dossier
 from . import COMMON_PROMPTS_DIR, PROMPTS_DIR
-from .checkpoint import SidecarKnowledgeLiveCheckpoint
 
 __all__ = [
     "OPENING_PROFILE_SCOUT_SIGNATURE",
@@ -58,6 +58,15 @@ __all__ = [
     "normalize_scout_focus",
     "scout_focus_signature",
 ]
+
+
+class SidecarKnowledgeLiveCheckpoint(KnowledgeCheckpointBase):
+    """Durable checkpoint persisted at `<sidecar>/runtime/workflow/checkpoint.json`."""
+
+    processed_node_ids: list[str] = Field(default_factory=list)
+    scouted_trigger_signatures: list[str] = Field(default_factory=list)
+    pending_scout_focuses: list[str] = Field(default_factory=list)
+    failed_node_attempts: dict[str, int] = Field(default_factory=dict)
 
 OPENING_PROFILE_SCOUT_SIGNATURE = "opening_profile"
 
@@ -97,15 +106,7 @@ class SidecarKnowledgeLiveWorkflow(
 
     workflow_name = "sidecar-knowledge-live"
     prompts_dirs: ClassVar[tuple[Path, ...]] = (PROMPTS_DIR, COMMON_PROMPTS_DIR)
-    agent_roles: ClassVar[Mapping[str, type[BaseAgent]]] = {
-        KnowledgeCoordinatorAgent.role_name: KnowledgeCoordinatorAgent,
-        KnowledgeAgent.role_name: KnowledgeAgent,
-    }
     checkpoint_cls = SidecarKnowledgeLiveCheckpoint
-    lead_role_cls = KnowledgeAgent
-    checker_role_cls = KnowledgeAgent
-    lead_workgroup_name = KNOWLEDGE_WORKGROUP_NAME
-    checker_workgroup_name = KNOWLEDGE_WORKGROUP_NAME
     knowledge_review_mode = "live"
     session_concluded_reason = "Live knowledge curation concluded."
 

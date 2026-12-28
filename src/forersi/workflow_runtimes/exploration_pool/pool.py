@@ -26,7 +26,7 @@ from urllib.parse import quote
 from loguru import logger
 
 from forersi.utils.paths import remove_directory_tree, replace_path, write_private_text
-from forersi.workflow_runtimes.experiment_report import (
+from forersi.workflow_runtimes.evaluation.report import (
     EXPERIMENT_REPORT_FILENAME,
     EXPERIMENT_REPORT_MARKDOWN_FILENAME,
     RetryEvaluationRecord,
@@ -70,7 +70,10 @@ from forersi.workflow_runtimes.exploration_pool.sqlite_store import (
     validate_exploration_schema,
     validate_parent_links,
 )
-from forersi.workflow_runtimes.task_state import ReferenceLandmark, read_reference_landmarks
+from forersi.workflow_runtimes.exploration_pool.task_state import (
+    ReferenceLandmark,
+    read_reference_landmarks,
+)
 from forersi.workflow_runtimes.types import BASELINE_ID
 
 __all__ = [
@@ -701,6 +704,7 @@ class ExplorationPool:
             "experiment_duration_seconds": None,
             "experiment_unit_seconds": None,
             "execution_mode": None,
+            "topology_key": "default",
             "startup_load_seconds": None,
             "active_eval_seconds": None,
             "profile_paths": [],
@@ -734,6 +738,7 @@ class ExplorationPool:
                     measured_at_seconds=item.measured_at_seconds,
                     evaluation_step=item.evaluation_step,
                     execution_mode=item.execution_mode,
+                    topology_key=item.topology_key or "default",
                     startup_load_seconds=item.startup_load_seconds,
                     active_eval_seconds=item.active_eval_seconds,
                     profile_paths=list(item.profile_paths),

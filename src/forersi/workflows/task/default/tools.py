@@ -13,17 +13,15 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
 from mcp.server.mcpserver.exceptions import ToolError
-from pydantic import BaseModel, ConfigDict, Field, FiniteFloat, ValidationError
+from pydantic import ConfigDict, Field, ValidationError
 
-from forersi.agent_runtimes.tool_mcp import register_agent_tool
+from forersi.agent_runtimes.tools.tool_mcp import register_agent_tool
 from forersi.config import AgentConfig
 from forersi.reporting import BASELINE_ID
 from forersi.utils.paths import write_private_text
-from forersi.utils.prompt_renderer import merge_prompts
 from forersi.workflow_runtimes.base_agent import BaseAgent
-from forersi.workflow_runtimes.codebase_hotspots import write_codebase_hotspots
-from forersi.workflow_runtimes.deterministic_evaluator import DeterministicEvalContract
-from forersi.workflow_runtimes.experiment_report import (
+from forersi.workflow_runtimes.evaluation.ladder import DeterministicEvalContract
+from forersi.workflow_runtimes.evaluation.report import (
     EXPERIMENT_REPORT_FILENAME,
     EXPERIMENT_REPORT_MARKDOWN_FILENAME,
     ExecutionMode,
@@ -42,41 +40,47 @@ from forersi.workflow_runtimes.exploration_pool import (
     summarize_synthesis_cadence,
     validate_and_select_parent_anchors,
 )
-from forersi.workflow_runtimes.shared_docs import probe_network_reachability
-from forersi.workflow_runtimes.task_pool_workflow import (
+from forersi.workflow_runtimes.exploration_pool.models import (
+    NODE_PREFIX_PATH_RE,
+    looks_like_local_file_path_description,
+)
+from forersi.workflow_runtimes.exploration_pool.task import ReferenceBenchmark
+from forersi.workflow_runtimes.exploration_pool.task_pool_workflow import (
     BaseCoordinatorAgent,
     SubmissionFileInput,
     TaskSubmissionInput,
     commit_coordinator_task_submission,
     record_operator_intent,
     resolve_coordinator_task_submission,
-    resume_pool_workflow,
-    stop_pool_workflow,
 )
-from forersi.workflow_runtimes.task_state import (
+from forersi.workflow_runtimes.exploration_pool.task_state import (
     ReferenceLandmark,
     read_no_external_benchmarks_confirmed,
     read_reference_landmarks,
     write_discovered_landmarks,
 )
-from forersi.workflow_runtimes.turn_errors import (
+from forersi.workflow_runtimes.handoffs.turn_errors import (
     AgentTurnError,
     is_conversation_local_turn_fault,
 )
-from forersi.workflow_runtimes.types import RequiredText
+from forersi.workflow_runtimes.knowledge.shared_docs import probe_network_reachability
 from forersi.workflow_runtimes.workgroup import Workgroup
-from forersi.workflow_runtimes.workspace_provisioning import compute_workspace_fingerprint
-from forersi.workflow_runtimes.workspace_reclamation import (
+from forersi.workflow_runtimes.workspaces.hotspots import write_codebase_hotspots
+from forersi.workflow_runtimes.workspaces.provisioning import compute_workspace_fingerprint
+from forersi.workflow_runtimes.workspaces.reclamation import (
     WorkspaceReplacement,
+    promote_provisioned_workspace,
     provision_workspace_from_parent,
+    reclaim_retired_workspaces,
     resolve_parent_checkout_source,
 )
 
-from ._description_path_guard import (
-    NODE_PREFIX_PATH_RE,
-    looks_like_local_file_path_description,
+from .checkpoint import (
+    EvaluationMode,
+    NextAction,
+    TargetProfileStudyMode,
+    is_canonical_evaluation_mode,
 )
-from .checkpoint import EvaluationMode, NextAction, TargetProfileStudyMode
 from .experiment_timing import (
     has_overlapping_active_runner,
     resolve_tracked_lease_duration_targets,
@@ -93,6 +97,7 @@ from .reference_adoption import (
     ReferenceNodeSelection,
     commit_reference_adoption,
     format_adoption_plan_for_review,
+    is_uncalibrated_shell_target_profile,
     plan_reference_adoption,
 )
 from .state_machine import ExperimenterStep, ExplorerSlot, ExplorerStep, PendingConclusionSubmission
@@ -110,6 +115,51 @@ __all__ = [
 ]
 
 DOMAIN_TOOL_ERRORS = (ValidationError, ValueError, OSError, RuntimeError)
+_SINGLE_ANCHOR_BRANCH_GUIDANCE = (
+    "Branch from a single verified anchor (the current score leader, a specialist or leaner "
+    "earlier `mature` node, an unabsorbed `mature` stepping stone, or `#0`) and submit a "
+    "fresh-mechanism exploration in this same turn instead."
+)
+
+
+def _normalize_and_validate_external_refs(
+    external_refs: Sequence[str] | None,
+    *,
+    is_baseline: bool,
+) -> list[str]:
+    """Normalize `external_refs` and reject local workspace/session paths masquerading as external sources."""
+    cleaned = [" ".join(r.split()) for r in (external_refs or ()) if str(r).strip()]
+    if not is_baseline and cleaned:
+        invalid = [r for r in cleaned if not is_genuine_external_reference(r)]
+        if invalid:
+            raise ValueError(
+                f"`external_refs` entries {invalid} look like local workspace, session, or "
+                "container paths rather than external primary sources. Pass external URLs "
+                "(`https://...`), paper IDs (`arxiv:...`, `doi:...`, `openreview:...`), external "
+                "repositories (`<org>/<repo>`, `github.com/...`), or `SharedCache` paths under "
+                "`cache/repos/...` and `cache/literature/...` (leave `external_refs=[]` when no "
+                "external source applies)."
+            )
+    return cleaned
+
+
+def _clean_supersede_ids(
+    raw_ids: Sequence[str] | None,
+    *,
+    exclude_eid: str | None = None,
+) -> tuple[str, ...]:
+    excluded = {BASELINE_ID}
+    if exclude_eid:
+        excluded.add(exclude_eid.strip().lstrip("#"))
+    return tuple(
+        dict.fromkeys(
+            clean_id
+            for raw_id in (raw_ids or ())
+            if isinstance(raw_id, str)
+            and (clean_id := raw_id.strip().lstrip("#"))
+            and clean_id not in excluded
+        )
+    )
 
 type MetricDirection = Literal["higher", "lower"]
 type ReferenceLandmarkKind = Literal[
@@ -120,40 +170,13 @@ type ReferenceLandmarkKind = Literal[
 ]
 
 
-class DiscoveredReferenceLandmark(BaseModel):
+class DiscoveredReferenceLandmark(ReferenceBenchmark):
     """Calibrated external reference anchor persisted to `<session>/shared/reference_landmarks.json`."""
 
     model_config = ConfigDict(extra="forbid")
-
     condition: str = Field(
         default="default",
         description="Evaluation condition matching `#0` (`ExperimentMetricResult.condition`).",
-    )
-    metric: RequiredText = Field(
-        description="Metric name matching `#0` (`ExperimentMetricResult.metric`).",
-    )
-    label: RequiredText = Field(
-        description="Display label for the external open-source floor, official reference, target, or bound.",
-    )
-    value: FiniteFloat = Field(
-        description="External reference value converted to the exact unit and protocol of `#0`.",
-    )
-    unit: str = Field(default="", description="Metric unit matching `#0`.")
-    direction: MetricDirection | None = Field(
-        default=None,
-        description="Optimization direction (`'higher'` or `'lower'`) matching `#0`.",
-    )
-    kind: ReferenceLandmarkKind = Field(
-        default="leaderboard_target",
-        description="Anchor role: `'oss_floor'`, `'official_reference'`, `'leaderboard_target'`, or `'theoretical_bound'`.",
-    )
-    source_ref: str = Field(
-        default="",
-        description="Primary source path or identifier (for example `cache/repos/<repo>` or paper/spec ref).",
-    )
-    reproducible_in_env: bool | None = Field(
-        default=None,
-        description="Whether this anchor is directly reproducible under the current task protocol and hardware.",
     )
 
 
@@ -177,8 +200,6 @@ class CoordinatorAgent(BaseCoordinatorAgent):
                 self.submit_task,
                 self.request_exploration_direction,
                 self.relay_experiment_result,
-                self.resume_workflow,
-                self.stop_workflow,
             ),
         )
 
@@ -221,22 +242,16 @@ class CoordinatorAgent(BaseCoordinatorAgent):
         await workflow.activate_from_coordinator()
         if previous is not None:
             await workflow.on_coordinator_task_revised(previous, revision)
-        clean_scout_focus = " ".join((knowledge_scout_focus or "").split()) or None
-        if flush_knowledge_curation or clean_scout_focus is not None:
-            workflow.request_knowledge_curation_flush(
-                reason=f"coordinator_revision_{revision.revision_number}",
-                scout_focus=clean_scout_focus,
-                flush_unsettled_batch=bool(flush_knowledge_curation),
-            )
-        else:
-            workflow.notify_knowledge_curation_progress()
         return {
             "revision_number": revision.revision_number,
             "operator_intent_path": str(
                 (workflow.session_directory / "shared" / "operator_intent.md").resolve()
             ),
-            "knowledge_curation_flushed": bool(flush_knowledge_curation),
-            "knowledge_scout_focus": clean_scout_focus,
+            **workflow.apply_coordinator_knowledge_curation_directive(
+                reason=f"coordinator_revision_{revision.revision_number}",
+                flush_knowledge_curation=flush_knowledge_curation,
+                knowledge_scout_focus=knowledge_scout_focus,
+            ),
         }
 
     async def request_exploration_direction(
@@ -304,24 +319,6 @@ class CoordinatorAgent(BaseCoordinatorAgent):
         except DOMAIN_TOOL_ERRORS as error:
             raise ToolError(str(error)) from error
         return {"settled_experiment_id": eid}
-
-    async def resume_workflow(self, *, workflow: TaskDefaultWorkflow) -> dict[str, int]:
-        """Resume a paused `TaskDefaultWorkflow` session."""
-        rev = await resume_pool_workflow(workflow)
-        await workflow.activate_from_coordinator()
-        workflow.explorers.wake_all()
-        workflow.experiments.notify_queue()
-        return {"resumed_revision_number": rev.revision_number}
-
-    async def stop_workflow(
-        self,
-        reason: str,
-        *,
-        finish_task: bool = False,
-        workflow: TaskDefaultWorkflow,
-    ) -> dict[str, object]:
-        """Pause (`finish_task=False`) or conclude (`finish_task=True`) the active session."""
-        return stop_pool_workflow(workflow, reason, finish_task=finish_task)
 
 
 class ExplorerAgent(BaseAgent):
@@ -399,29 +396,6 @@ class ExplorerAgent(BaseAgent):
     # ------------------------------------------------------------------
     # Prompt refresh and step-gated MCP tool mutations
     # ------------------------------------------------------------------
-
-    def refresh_system_prompt(self, *, exploration_id: str | None = None) -> None:
-        """Render `common/system.j2` + `explorer/system.j2` across active/node-pinned overlays."""
-        prompt = merge_prompts(
-            [
-                self.workflow.render_role_prompt(
-                    "common/system.j2",
-                    {"role_name": self.role_name},
-                    exploration_id=exploration_id,
-                ),
-                self.workflow.render_role_prompt(
-                    "explorer/system.j2",
-                    {
-                        "role_name": self.role_name,
-                        "member_specialty": self.specialty,
-                        "mounted_skills": self.mounted_skills(),
-                        **self.seat_prompt_knowledge_context(self.workflow.knowledge_store),
-                    },
-                    exploration_id=exploration_id,
-                ),
-            ]
-        )
-        self.update_system_prompt(prompt)
 
     def on_inbox_message(self, *, sender: BaseAgent | None) -> None:
         """Wake `ExplorerPoolDriver` when a direct peer or oversight notice arrives."""
@@ -503,67 +477,53 @@ class ExplorerAgent(BaseAgent):
             self.workflow.request_report_refresh()
         next_round = self.workflow.checkpoint.study_rounds + 1
         self.workflow.checkpoint.study_rounds = next_round
-
-        if continue_study:
-            if orthogonal_parallel_tracks is not None and orthogonal_parallel_tracks >= 1:
-                self.workflow.checkpoint.suggested_orthogonal_tracks = int(
-                    orthogonal_parallel_tracks
-                )
-            self.step_next_state = ExplorerStep.STUDY_PRIMARY
-            self.workflow.save_checkpoint()
-            out: dict[str, object] = {
-                "completed_study_mode": study_mode,
-                "continue_study": True,
-                "study_rounds": next_round,
-                "next_step": str(ExplorerStep.STUDY_PRIMARY),
-                "summary": cleaned_summary,
-            }
-            if landmarks_count is not None:
-                out["reference_landmarks_path"] = str(self.workflow.reference_landmarks_path)
-                out["landmarks_recorded"] = landmarks_count
-            return out
-
-        if study_mode == "calibrate_baseline":
-            self.workflow.checkpoint.target_profile_baseline_calibrated = True
-        elif study_mode == "refresh_reference_ceiling":
-            self.workflow.checkpoint.inherited_target_profile_sha256 = ""
-            self.workflow.checkpoint.target_profile_baseline_calibrated = True
-        elif study_mode == "restudy_impasse":
-            self.workflow.checkpoint.impasse_restudy_pending = False
-        self.workflow.refresh_baseline_profile_calibration()
         if orthogonal_parallel_tracks is not None and orthogonal_parallel_tracks >= 1:
             self.workflow.checkpoint.suggested_orthogonal_tracks = int(orthogonal_parallel_tracks)
 
-        has_baseline = self.workflow.has_baseline_item()
-        slot_index = self.bound_slot.slot_index if self.bound_slot is not None else None
-        baseline_claimed_by_peer = self.workflow.explorers.baseline_claim_owner_slot not in (
-            None,
-            slot_index,
-        )
-        if not has_baseline and not baseline_claimed_by_peer and self.workflow.reference_sessions:
-            self.step_next_state = ExplorerStep.ADOPT_REFERENCE
-            if slot_index is not None:
-                self.workflow.explorers.baseline_claim_owner_slot = slot_index
-        elif not has_baseline and not baseline_claimed_by_peer:
-            self.step_next_state = ExplorerStep.PREPARE_BASELINE
-            if slot_index is not None:
-                self.workflow.explorers.baseline_claim_owner_slot = slot_index
+        if continue_study:
+            self.step_next_state = ExplorerStep.STUDY_PRIMARY
         else:
-            self.step_next_state = ExplorerStep.SELECT_DIRECTION
-            self.workflow.explorers.wake_all()
+            if study_mode == "calibrate_baseline":
+                self.workflow.checkpoint.target_profile_baseline_calibrated = True
+            elif study_mode == "refresh_reference_ceiling":
+                self.workflow.checkpoint.inherited_target_profile_sha256 = ""
+                self.workflow.checkpoint.target_profile_baseline_calibrated = True
+            elif study_mode == "restudy_impasse":
+                self.workflow.checkpoint.impasse_restudy_pending = False
+            self.workflow.refresh_baseline_profile_calibration()
+
+            has_baseline = self.workflow.has_baseline_item()
+            slot_index = self.bound_slot.slot_index if self.bound_slot is not None else None
+            peer_owns_base = self.workflow.explorers.baseline_claim_owner_slot not in (
+                None,
+                slot_index,
+            )
+            if not has_baseline and not peer_owns_base:
+                self.step_next_state = (
+                    ExplorerStep.ADOPT_REFERENCE
+                    if self.workflow.reference_sessions
+                    else ExplorerStep.PREPARE_BASELINE
+                )
+                if slot_index is not None:
+                    self.workflow.explorers.baseline_claim_owner_slot = slot_index
+            else:
+                self.step_next_state = ExplorerStep.SELECT_DIRECTION
+                self.workflow.explorers.wake_all()
+
         self.workflow.save_checkpoint()
-        self.workflow.notify_knowledge_curation_progress()
-        settled_out: dict[str, object] = {
+        if not continue_study:
+            self.workflow.notify_knowledge_curation_progress()
+        out: dict[str, object] = {
             "completed_study_mode": study_mode,
-            "continue_study": False,
+            "continue_study": bool(continue_study),
             "study_rounds": next_round,
             "next_step": str(self.step_next_state),
             "summary": cleaned_summary,
         }
         if landmarks_count is not None:
-            settled_out["reference_landmarks_path"] = str(self.workflow.reference_landmarks_path)
-            settled_out["landmarks_recorded"] = landmarks_count
-        return settled_out
+            out["reference_landmarks_path"] = str(self.workflow.reference_landmarks_path)
+            out["landmarks_recorded"] = landmarks_count
+        return out
 
     async def request_primary_study(self, knowledge_gap: str) -> dict[str, object]:
         """Claim single-writer `STUDY_PRIMARY` from `SELECT_DIRECTION` when another slot does not hold it."""
@@ -582,6 +542,7 @@ class ExplorerAgent(BaseAgent):
                 "message": "Another slot already holds single-writer STUDY_PRIMARY; choose an orthogonal mechanism instead.",
             }
         if self.bound_slot is not None:
+            await self.workflow.explorers.release_slot_scratch_workspace(self.bound_slot)
             self.workflow.explorers.primary_study_owner_slot = self.bound_slot.slot_index
             self.bound_slot.study_mode = "self_requested"
             self.bound_slot.feedback = cleaned
@@ -597,6 +558,7 @@ class ExplorerAgent(BaseAgent):
         self.require_tool_submission("report_no_viable_direction")
         cleaned_reason = reason.strip()
         if self.bound_slot is not None:
+            await self.workflow.explorers.release_slot_scratch_workspace(self.bound_slot)
             # Consume a declined requested direction so queued follow-ups are not blocked behind it.
             self.bound_slot.suggested_direction = None
             next_step = self.workflow.explorers.resolve_all_parked_impasse(
@@ -683,7 +645,14 @@ class ExplorerAgent(BaseAgent):
         self.workflow.experiments.notify_queue()
         if committed_ids:
             self.workflow.checkpoint.baseline_settled = True
-            if not self.workflow.target_profile_path.is_file():
+            profile_sha = self.workflow._current_target_profile_sha256()
+            self.workflow.checkpoint.inherited_target_profile_sha256 = profile_sha
+            self.workflow.checkpoint.baseline_measured_profile_sha256 = profile_sha
+            needs_opening_calibration = (
+                not self.workflow.target_profile_path.is_file()
+                or is_uncalibrated_shell_target_profile(self.workflow.target_profile_path)
+            )
+            if needs_opening_calibration:
                 self.workflow.checkpoint.target_profile_baseline_calibrated = False
                 if self.bound_slot is not None:
                     self.bound_slot.study_mode = "calibrate_baseline"
@@ -765,7 +734,7 @@ class ExplorerAgent(BaseAgent):
                 node_roots=node_roots,
             ):
                 raise ValueError(
-                    "`description` looks like a local file path rather than a plain-language "
+                    "`description` looks like a bare local file path rather than a plain-language "
                     "proposal summary. Pass a concise 2-4 sentence plain-text summary of the "
                     "bottleneck, mechanism change, quantitative expected net gain, and ceiling "
                     "directly in `description` (and record probe findings in `probe_summary`)."
@@ -785,18 +754,10 @@ class ExplorerAgent(BaseAgent):
                 else None
             )
             clean_family = " ".join(mechanism_family.split())[:120]
-            clean_refs = [" ".join(r.split()) for r in (external_refs or []) if str(r).strip()]
-            if not is_baseline and clean_refs:
-                invalid_refs = [r for r in clean_refs if not is_genuine_external_reference(r)]
-                if invalid_refs:
-                    raise ValueError(
-                        f"`external_refs` entries {invalid_refs} look like local workspace, "
-                        "session, or container paths rather than external primary sources. Pass "
-                        "external URLs (`https://...`), paper IDs (`arxiv:...`, `doi:...`, "
-                        "`openreview:...`), external repositories (`<org>/<repo>`, `github.com/...`), "
-                        "or `SharedCache` paths under `cache/repos/...` and `cache/literature/...` "
-                        "(leave `external_refs=[]` when no external source applies)."
-                    )
+            clean_refs = _normalize_and_validate_external_refs(
+                external_refs,
+                is_baseline=is_baseline,
+            )
             normalized_units = self._validate_requested_experiment_units(
                 required_units,
                 is_baseline=is_baseline,
@@ -949,25 +910,50 @@ class ExplorerAgent(BaseAgent):
             ),
             task_revision_number=rev_num,
         )
-        self._retire_superseded_queued_items(validated_supersede_ids, superseded_by_id=eid)
-        target_ws = (
+        await self._retire_superseded_queued_items(validated_supersede_ids, superseded_by_id=eid)
+        explicit_ws = (
             Path(code_workspace_path).expanduser().resolve()
             if (code_workspace_path and Path(code_workspace_path).expanduser().is_dir())
-            else (
-                self.workflow.workspaces_directory / f"{eid}-{slugify_workspace_label(sub.name)}"
-            ).resolve()
+            else None
         )
-        if not target_ws.exists() and has_parent_source:
-            provisioned_ok = await asyncio.to_thread(
-                provision_workspace_from_parent,
-                self.workflow.exploration_pool,
-                chosen_parent,
-                target_ws,
-            )
-            if not provisioned_ok:
-                target_ws.mkdir(mode=0o700, parents=True, exist_ok=True)
-        elif not target_ws.exists():
-            target_ws.mkdir(mode=0o700, parents=True, exist_ok=True)
+        scratch_ws = (
+            Path(slot.scratch_workspace_path).resolve() if slot.scratch_workspace_path else None
+        )
+        default_target_ws = (
+            self.workflow.workspaces_directory / f"{eid}-{slugify_workspace_label(sub.name)}"
+        ).resolve()
+        if explicit_ws is not None and (scratch_ws is None or explicit_ws != scratch_ws):
+            target_ws = explicit_ws
+            await self.workflow.explorers.release_slot_scratch_workspace(slot)
+        else:
+            target_ws = default_target_ws
+            promoted_scratch = False
+            if (
+                scratch_ws is not None
+                and scratch_ws.is_dir()
+                and slot.scratch_parent_id == chosen_parent
+                and not target_ws.exists()
+            ):
+                promoted_scratch = await asyncio.to_thread(
+                    promote_provisioned_workspace,
+                    scratch_ws,
+                    target_ws,
+                )
+                if promoted_scratch:
+                    self.workflow.explorers.clear_slot_scratch_workspace_binding(slot)
+            if not promoted_scratch:
+                await self.workflow.explorers.release_slot_scratch_workspace(slot)
+                if not target_ws.exists() and has_parent_source:
+                    provisioned_ok = await asyncio.to_thread(
+                        provision_workspace_from_parent,
+                        self.workflow.exploration_pool,
+                        chosen_parent,
+                        target_ws,
+                    )
+                    if not provisioned_ok:
+                        target_ws.mkdir(mode=0o700, parents=True, exist_ok=True)
+                elif not target_ws.exists():
+                    target_ws.mkdir(mode=0o700, parents=True, exist_ok=True)
 
         self.workflow.exploration_pool.update(
             eid,
@@ -1098,21 +1084,13 @@ class ExplorerAgent(BaseAgent):
         if mechanism_family is not None:
             updates["mechanism_family"] = " ".join(mechanism_family.split())[:120]
         if external_refs is not None:
-            cleaned_update_refs = [" ".join(r.split()) for r in external_refs if str(r).strip()]
-            if eid != BASELINE_ID and cleaned_update_refs:
-                invalid_refs = [
-                    r for r in cleaned_update_refs if not is_genuine_external_reference(r)
-                ]
-                if invalid_refs:
-                    raise ToolError(
-                        f"`external_refs` entries {invalid_refs} look like local workspace, "
-                        "session, or container paths rather than external primary sources. Pass "
-                        "external URLs (`https://...`), paper IDs (`arxiv:...`, `doi:...`, "
-                        "`openreview:...`), external repositories (`<org>/<repo>`, `github.com/...`), "
-                        "or `SharedCache` paths under `cache/repos/...` and `cache/literature/...` "
-                        "(leave `external_refs=[]` when no external source applies)."
-                    )
-            updates["external_refs"] = cleaned_update_refs
+            try:
+                updates["external_refs"] = _normalize_and_validate_external_refs(
+                    external_refs,
+                    is_baseline=(eid == BASELINE_ID),
+                )
+            except ValueError as error:
+                raise ToolError(str(error)) from error
         if reusable_contributions is not None:
             updates["reusable_contributions"] = [
                 " ".join(entry.split()) for entry in reusable_contributions if str(entry).strip()
@@ -1132,26 +1110,19 @@ class ExplorerAgent(BaseAgent):
                 if (item_id := (existing_item.exploration_id or "").strip())
             }
             if is_multi_parent_synthesis(updated_parents, items_by_id):
-                cleaned_sup_for_update = tuple(
-                    dict.fromkeys(
-                        clean_id
-                        for raw_sup_id in (supersede_queued_ids or ())
-                        if (clean_id := str(raw_sup_id).strip().lstrip("#"))
-                        and clean_id != eid
-                        and clean_id != BASELINE_ID
-                    )
-                )
-                was_already_merge = is_multi_parent_synthesis(
-                    item.parent_exploration_ids,
-                    items_by_id,
-                )
                 self._enforce_synthesis_cadence_guard(
                     updated_parents,
                     pool_items=pool_items_now,
                     items_by_id=items_by_id,
-                    superseded_queued_ids=cleaned_sup_for_update,
+                    superseded_queued_ids=_clean_supersede_ids(
+                        supersede_queued_ids,
+                        exclude_eid=eid,
+                    ),
                     exclude_exploration_id=eid,
-                    check_cadence_limits=not was_already_merge,
+                    check_cadence_limits=not is_multi_parent_synthesis(
+                        item.parent_exploration_ids,
+                        items_by_id,
+                    ),
                 )
             updates["parent_exploration_ids"] = updated_parents
         current_fp: str | None = None
@@ -1218,16 +1189,10 @@ class ExplorerAgent(BaseAgent):
             raise ToolError(str(error)) from error
 
         if supersede_queued_ids:
-            cleaned_sup = tuple(
-                dict.fromkeys(
-                    clean_id
-                    for raw_sup_id in supersede_queued_ids
-                    if (clean_id := str(raw_sup_id).strip().lstrip("#"))
-                    and clean_id != eid
-                    and clean_id != BASELINE_ID
-                )
+            await self._retire_superseded_queued_items(
+                _clean_supersede_ids(supersede_queued_ids, exclude_eid=eid),
+                superseded_by_id=eid,
             )
-            self._retire_superseded_queued_items(cleaned_sup, superseded_by_id=eid)
         has_unarchived_attempt = bool(
             item.status == "exploring"
             and not item.cleanup_pending
@@ -1239,22 +1204,22 @@ class ExplorerAgent(BaseAgent):
             )
         )
         if has_experiment and self.workflow.has_team_experimenter():
+            is_canon_mode = is_canonical_evaluation_mode(
+                evaluation_mode,
+                self.workflow.experiments.deterministic.contract,
+            )
             has_verified_screen_for_current_fp = bool(
                 has_unarchived_attempt
                 and matches_verified_checkout
                 and any(m.status != "failed" and m.value is not None for m in item.measurements)
             )
             archive_mode: Literal["retry", "advance"] | None = (
-                (
-                    "advance"
-                    if (evaluation_mode == "full" and has_verified_screen_for_current_fp)
-                    else "retry"
-                )
+                ("advance" if (is_canon_mode and has_verified_screen_for_current_fp) else "retry")
                 if has_unarchived_attempt
                 else None
             )
             if (
-                evaluation_mode == "full"
+                is_canon_mode
                 and not matches_verified_checkout
                 and self._inline_screen_rounds_in_turn > 0
                 and item.prior_stage_evaluations
@@ -1262,9 +1227,10 @@ class ExplorerAgent(BaseAgent):
                 updates["prior_stage_evaluations"] = []
             if (
                 eid != BASELINE_ID
-                and evaluation_mode == "screen"
+                and not is_canon_mode
                 and self.workflow.experiments.deterministic.can_run_inline_fast_screen(
                     eid,
+                    evaluation_mode=evaluation_mode,
                     required_units=normalized_units,
                 )
             ):
@@ -1291,6 +1257,7 @@ class ExplorerAgent(BaseAgent):
                         await self.workflow.experiments.deterministic.execute_inline_fast_screen(
                             eid,
                             explorer_name=self.agent_name,
+                            evaluation_mode=evaluation_mode,
                             required_units=normalized_units,
                             rounds_used_after=self._inline_screen_rounds_in_turn + 1,
                             max_rounds_in_turn=4,
@@ -1683,10 +1650,7 @@ class ExplorerAgent(BaseAgent):
                 existing_txt = "+".join(f"#{p}" for p in existing_parents)
                 raise ToolError(
                     f"Multi-parent synthesis ({cand_txt}) is already covered by `#{existing_id}` "
-                    f"({existing_txt}, status=`{existing.status}`). Branch from a single verified "
-                    "anchor (the current score leader, a specialist or leaner earlier `mature` "
-                    "node, an unabsorbed `mature` stepping stone, or `#0`) and submit a "
-                    "fresh-mechanism exploration in this same turn instead."
+                    f"({existing_txt}, status=`{existing.status}`). {_SINGLE_ANCHOR_BRANCH_GUIDANCE}"
                 )
 
         if not check_cadence_limits:
@@ -1702,46 +1666,29 @@ class ExplorerAgent(BaseAgent):
         if max_merges == 0:
             raise ToolError(
                 "Multi-parent synthesis is currently paused for this session "
-                "(`max_inflight_syntheses=0`). Branch from a single verified anchor (the current "
-                "score leader, a specialist or leaner earlier `mature` node, an unabsorbed "
-                "`mature` stepping stone, or `#0`) and submit a fresh-mechanism exploration in "
-                "this same turn instead."
+                f"(`max_inflight_syntheses=0`). {_SINGLE_ANCHOR_BRANCH_GUIDANCE}"
             )
+        active_tags = ", ".join(
+            f"`#{mid}` ({'+'.join('#' + p for p in mparents)}, `{mstatus}`)"
+            for mid, mparents, mstatus in cadence.active_merges
+        )
         if cadence.active_merge_count >= max_merges:
-            active_tags = ", ".join(
-                f"`#{mid}` ({'+'.join('#' + p for p in mparents)}, `{mstatus}`)"
-                for mid, mparents, mstatus in cadence.active_merges
-            )
             raise ToolError(
-                f"Search-tree synthesis cap reached: {cadence.active_merge_count}/"
-                f"{max_merges} multi-parent merges are already in flight "
-                f"({active_tags}). Branch from a single verified anchor (the current score "
-                "leader, a specialist or leaner earlier `mature` node, an unabsorbed `mature` "
-                "stepping stone, or `#0`) and submit a fresh-mechanism exploration in this same "
-                "turn instead."
+                f"Search-tree synthesis cap reached: {cadence.active_merge_count}/{max_merges} "
+                f"multi-parent merges are already in flight ({active_tags}). "
+                f"{_SINGLE_ANCHOR_BRANCH_GUIDANCE}"
             )
         if (
             min_spacing > 0
             and cadence.last_merge_id is not None
             and cadence.non_merge_nodes_since_last_merge < min_spacing
         ):
-            active_clause = (
-                "; active merges: "
-                + ", ".join(
-                    f"`#{mid}` ({'+'.join('#' + p for p in mparents)}, `{mstatus}`)"
-                    for mid, mparents, mstatus in cadence.active_merges
-                )
-                if cadence.active_merges
-                else ""
-            )
+            active_clause = f"; active merges: {active_tags}" if active_tags else ""
             raise ToolError(
-                f"Search-tree synthesis spacing requires at least {min_spacing} "
-                f"non-merge exploration node(s) between consecutive multi-parent merges, but only "
+                f"Search-tree synthesis spacing requires at least {min_spacing} non-merge "
+                f"exploration node(s) between consecutive multi-parent merges, but only "
                 f"{cadence.non_merge_nodes_since_last_merge} non-merge node(s) have opened since "
-                f"merge `#{cadence.last_merge_id}`{active_clause}. Branch from a single verified "
-                "anchor (the current score leader, a specialist or leaner earlier `mature` node, "
-                "an unabsorbed `mature` stepping stone, or `#0`) and submit a fresh-mechanism "
-                "exploration in this same turn instead."
+                f"merge `#{cadence.last_merge_id}`{active_clause}. {_SINGLE_ANCHOR_BRANCH_GUIDANCE}"
             )
 
     def _validate_requested_experiment_units(
@@ -1781,13 +1728,14 @@ class ExplorerAgent(BaseAgent):
             )
         return normalized
 
-    def _retire_superseded_queued_items(
+    async def _retire_superseded_queued_items(
         self,
         supersede_ids: Sequence[str],
         *,
         superseded_by_id: str,
     ) -> None:
         """Retire unstarted, unleased `queued_for_experiment` items superseded by `#superseded_by_id`."""
+        retired_any = False
         for sup_id in supersede_ids:
             if not sup_id or sup_id in (superseded_by_id, BASELINE_ID):
                 continue
@@ -1802,6 +1750,15 @@ class ExplorerAgent(BaseAgent):
                         reason=f"Superseded by #{superseded_by_id}",
                         retire=True,
                     )
+                    retired_any = True
+        if retired_any:
+            await asyncio.to_thread(
+                reclaim_retired_workspaces,
+                self.workflow.exploration_pool,
+                self.workflow.workspaces_directory,
+                protected_parent_ids=self.workflow.live_protected_workspace_ids(),
+                shared_cache=self.workflow.shared_cache,
+            )
 
 
 class ExperimenterAgent(BaseAgent):
@@ -1909,47 +1866,24 @@ class ExperimenterAgent(BaseAgent):
     # Prompt refresh and MCP tool mutations
     # ------------------------------------------------------------------
 
-    def refresh_system_prompt(self) -> None:
-        """Render `common/system.j2` + `experimenter/system.j2`."""
-        role_context = {"role_name": self.role_name}
-        prompt = merge_prompts(
-            [
-                self.workflow.render_role_prompt("common/system.j2", role_context),
-                self.workflow.render_role_prompt(
-                    "experimenter/system.j2",
-                    {
-                        **role_context,
-                        "member_specialty": self.specialty,
-                        "mounted_skills": self.mounted_skills(),
-                        **self.seat_prompt_knowledge_context(self.workflow.knowledge_store),
-                    },
-                ),
-            ]
-        )
-        self.update_system_prompt(prompt)
-
     async def complete_environment_study(
         self,
         resource_units: dict[str, str] | None = None,
         summary: str = "",
         *,
+        infra_ready: bool | None = None,
         evaluation_contract: DeterministicEvalContract | None = None,
         clear_evaluation_contract: bool = False,
-        infra_ready: bool | None = None,
     ) -> dict[str, object]:
         """Complete `STUDY_ENVIRONMENT` after writing `shared/experiment_runbook.md`.
 
-        Pass `evaluation_contract` whenever the task's `screen` and/or `full` evaluation runs via
-        a standard `--workspace` / `FRSI_*` parameterized command in `shared/` so the runtime's
-        0-token deterministic affinity-wave runner and read-only integrity guard execute routine
-        batches without waking LLM polling turns (or pass `clear_evaluation_contract=True` when
+        Pass `evaluation_contract` whenever the task's `EvaluationLadder` (`ladder={"rungs": [...]}`)
+        runs via a standard `--workspace` / `FRSI_*` parameterized command in `shared/` so the
+        runtime's 0-token `DeterministicEvalScheduler` and read-only integrity guard execute
+        routine batches without waking LLM turns (or pass `clear_evaluation_contract=True` when
         custom interactive `Experimenter` orchestration is required). When updating
         `resource_units`, describe only objective hardware or concurrency topology (never transient
-        node IDs or frontier scores). Pass `infra_ready=False` during idle
-        `proactive_frontier_infra` turns whenever any applicable `#0` fast-screen reference
-        baseline, mounted diagnostic output, warm-reuse/live-reload harness, or fast replay fixture
-        remains unverified or outdated for the current frontier; pass `infra_ready=True` only once
-        every applicable artifact is verified on disk for the current frontier.
+        node IDs or frontier scores).
         """
         self.require_tool_submission("complete_environment_study")
         if not self.workflow.runbook_path.is_file():
@@ -2353,6 +2287,10 @@ class ExperimenterAgent(BaseAgent):
             self.workflow.exploration_pool.list(),
             lease=lease,
             explorer_expected_seconds=item.expected_duration_seconds,
+            target_conditions=[tm.condition for tm in item.target_metrics],
+            target_scopes=[tm.scope for tm in item.target_metrics],
+            topology_key=lease.topology_key,
+            required_units=item.required_units,
             execution_mode=execution_mode,
             previous_execution_mode=prev_exec_mode,
             explicit_estimated_seconds=estimated_seconds,

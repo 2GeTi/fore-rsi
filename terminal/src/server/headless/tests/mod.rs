@@ -3620,7 +3620,7 @@ fn client_shell_host_theme_follows_foreground_client() {
     );
     assert_eq!(
         server.app.state.host_terminal_appearance,
-        Some(crate::terminal_theme::HostAppearance::Dark)
+        Some(crate::host_term::theme::HostAppearance::Dark)
     );
     assert!(server.app.state.host_terminal_appearance_explicit);
 
@@ -3651,15 +3651,15 @@ fn client_shell_host_theme_follows_foreground_client() {
     );
     assert_eq!(
         server.app.state.host_terminal_appearance,
-        Some(crate::terminal_theme::HostAppearance::Light)
+        Some(crate::host_term::theme::HostAppearance::Light)
     );
     assert!(!server.app.state.host_terminal_appearance_explicit);
 }
 
 #[tokio::test]
 async fn foreground_switch_coalesces_pending_appearance_before_releasing_colors() {
+    use crate::host_term::theme::{HostAppearance, RgbColor, TerminalTheme};
     use crate::terminal::{TerminalId, TerminalRuntime};
-    use crate::terminal_theme::{HostAppearance, RgbColor, TerminalTheme};
 
     for incoming in [Some(HostAppearance::Dark), None] {
         let mut server = test_headless_server();
@@ -3722,7 +3722,7 @@ async fn foreground_switch_coalesces_pending_appearance_before_releasing_colors(
 
 #[test]
 fn pending_host_appearance_is_released_by_headless_deadline() {
-    use crate::terminal_theme::{HostAppearance, RgbColor, TerminalTheme};
+    use crate::host_term::theme::{HostAppearance, RgbColor, TerminalTheme};
 
     let mut server = test_headless_server();
     server.app.set_host_terminal_theme(TerminalTheme {
@@ -4687,10 +4687,11 @@ fn windows_shutdown_probe_preserves_panes_and_agent_sessions() {
         let terminal = server.app.state.terminals.get_mut(&terminal_id).unwrap();
         terminal.respawn_shell_on_exit = true;
         terminal.set_agent_name("codex".into());
-        terminal.set_persisted_agent_session(crate::agent_resume::PersistedAgentSession {
+        terminal.set_persisted_agent_session(crate::agent_meta::resume::PersistedAgentSession {
             source: "herdr:codex".into(),
             agent: "codex".into(),
-            session_ref: crate::agent_resume::AgentSessionRef::id("previous-session").unwrap(),
+            session_ref: crate::agent_meta::resume::AgentSessionRef::id("previous-session")
+                .unwrap(),
         });
         server.app.save_session_now();
         // Leave both the extra pane and new resume identity unsaved. The real
@@ -4704,10 +4705,11 @@ fn windows_shutdown_probe_preserves_panes_and_agent_sessions() {
             .terminals
             .get_mut(&terminal_id)
             .unwrap()
-            .set_persisted_agent_session(crate::agent_resume::PersistedAgentSession {
+            .set_persisted_agent_session(crate::agent_meta::resume::PersistedAgentSession {
                 source: "herdr:codex".into(),
                 agent: "codex".into(),
-                session_ref: crate::agent_resume::AgentSessionRef::id("shutdown-session").unwrap(),
+                session_ref: crate::agent_meta::resume::AgentSessionRef::id("shutdown-session")
+                    .unwrap(),
             });
         server.host_shutdown_probe = || true;
         let death = || AppEvent::PaneDied {
@@ -5775,7 +5777,7 @@ async fn headless_scheduled_tasks_start_pending_agent_resume_without_foreground_
         .terminals
         .get_mut(&terminal_id)
         .expect("test terminal should exist")
-        .pending_agent_resume_plan = Some(crate::agent_resume::AgentResumePlan {
+        .pending_agent_resume_plan = Some(crate::agent_meta::resume::AgentResumePlan {
         agent: "codex".into(),
         argv: vec!["/bin/sh".into(), "-c".into(), "sleep 5".into()],
         dedupe_key: "herdr:codex\0codex\0Id\0codex-session".into(),
@@ -7427,8 +7429,9 @@ fn api_resume_argv_is_ignored_when_its_session_report_is_refused() {
     completion_guard_api_report(&mut server, report("session-b"));
 
     let terminal = &server.app.state.terminals[&terminal_id];
-    assert!(terminal
-        .session_ref_is_current(&crate::agent_resume::AgentSessionRef::id("session-a").unwrap()));
+    assert!(terminal.session_ref_is_current(
+        &crate::agent_meta::resume::AgentSessionRef::id("session-a").unwrap()
+    ));
     assert_eq!(
         terminal.reported_resume().unwrap().argv,
         vec!["claude", "--resume", "session-a"]
@@ -7507,7 +7510,7 @@ fn completion_guard_api_startup_blocker_respects_suppression() {
 
 #[test]
 fn completion_guard_api_session_replacement_does_not_notify_finished() {
-    use crate::agent_resume::{AgentSessionRef, PersistedAgentSession};
+    use crate::agent_meta::resume::{AgentSessionRef, PersistedAgentSession};
     use crate::detect::{Agent, AgentState};
     use api::types::{Method, PaneAgentState, PaneReportAgentParams, PaneReportAgentSessionParams};
     use protocol::SemanticNotificationKind::Finished;
@@ -7703,10 +7706,10 @@ fn stale_api_agent_report_does_not_forward_done_sound() {
         .terminals
         .get_mut(&terminal_id)
         .unwrap()
-        .set_persisted_agent_session(crate::agent_resume::PersistedAgentSession {
+        .set_persisted_agent_session(crate::agent_meta::resume::PersistedAgentSession {
             source: "herdr:pi".into(),
             agent: "pi".into(),
-            session_ref: crate::agent_resume::AgentSessionRef::path(
+            session_ref: crate::agent_meta::resume::AgentSessionRef::path(
                 std::env::current_dir()
                     .unwrap()
                     .join("headless-pi-session.jsonl")
@@ -7785,7 +7788,7 @@ fn stale_api_agent_report_does_not_forward_done_sound() {
 /// bypass cannot be reintroduced.
 #[test]
 fn no_handle_internal_event_bypass_in_module() {
-    let source = include_str!("../../headless.rs");
+    let source = include_str!("../mod.rs");
 
     // Find all lines containing handle_internal_event
     let mut bypass_lines: Vec<String> = Vec::new();

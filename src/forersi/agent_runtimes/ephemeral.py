@@ -25,7 +25,7 @@ from forersi.utils.process import (
 )
 
 if TYPE_CHECKING:
-    from .windows_job import WindowsProcessJob
+    from forersi.agent_runtimes.lifecycle.windows_job import WindowsProcessJob
 
 __all__ = [
     "DEFAULT_EPHEMERAL_TIMEOUT_SECONDS",
@@ -219,7 +219,7 @@ async def spawn_headless_tree(
     job = None
     creationflags = BACKGROUND_PROCESS_FLAGS
     if os.name == "nt":
-        from . import windows_job
+        from forersi.agent_runtimes.lifecycle import windows_job
 
         job = windows_job.WindowsProcessJob()
         creationflags |= windows_job.CREATE_SUSPENDED

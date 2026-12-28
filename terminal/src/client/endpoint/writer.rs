@@ -487,7 +487,7 @@ mod tests {
         let input = (0..128)
             .map(|index| format!("{index:04}: ordered input burst\n"))
             .collect::<String>();
-        let mut framer = crate::raw_input::RawInputByteFramer::for_host_input();
+        let mut framer = crate::input::raw_input::RawInputByteFramer::for_host_input();
         let mut expected = Vec::new();
         for data in framer.push(input.as_bytes()) {
             let message = ClientMessage::Input { data };

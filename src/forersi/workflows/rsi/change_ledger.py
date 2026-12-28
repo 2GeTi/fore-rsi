@@ -16,15 +16,15 @@ from pathlib import Path
 
 from forersi.utils.process import BACKGROUND_PROCESS_FLAGS
 from forersi.workflow_runtimes.base_workflow import BaseWorkflow
-from forersi.workflow_runtimes.hygiene import EXCLUDED_WALK_DIRECTORIES
-from forersi.workflow_runtimes.knowledge import resolve_knowledge_specs
-from forersi.workflow_runtimes.knowledge_store import KNOWLEDGE_DIR_NAME
+from forersi.workflow_runtimes.knowledge.resolver import resolve_knowledge_specs
+from forersi.workflow_runtimes.knowledge.store import KNOWLEDGE_DIR_NAME
 from forersi.workflow_runtimes.loader import (
     collect_workflow_files,
     discover_builtin_workflows,
     load_workflow_class_from_directory,
 )
-from forersi.workflow_runtimes.workspace_provisioning import is_git_working_tree_dirty
+from forersi.workflow_runtimes.workflow_check.hygiene import EXCLUDED_WALK_DIRECTORIES
+from forersi.workflow_runtimes.workspaces.provisioning import is_git_working_tree_dirty
 
 __all__ = [
     "JINJA_EXTENDS_RE",

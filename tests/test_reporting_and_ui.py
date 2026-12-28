@@ -11,15 +11,15 @@ import pytest
 
 from forersi.reporting.frontier_brief import write_frontier_brief
 from forersi.reporting.task_report import write_task_report
-from forersi.ui.tui.work_progress.agent_team_graph import AgentTeamGraph
 from forersi.ui.tui.work_progress.app import WorkProgressApp
-from forersi.ui.tui.work_progress.budget_modal import BudgetHarnessModal
-from forersi.ui.tui.work_progress.exploration_graph import ExplorationGraph
-from forersi.ui.tui.work_progress.team_snapshot import build_agent_team_snapshot
+from forersi.ui.tui.work_progress.budget.modal import BudgetHarnessModal
+from forersi.ui.tui.work_progress.graphs.agent_team_graph import AgentTeamGraph
+from forersi.ui.tui.work_progress.graphs.exploration_graph import ExplorationGraph
+from forersi.ui.tui.work_progress.session.team_snapshot import build_agent_team_snapshot
 from forersi.utils.paths import write_private_text
-from forersi.workflow_runtimes.experiment_report import ExperimentMetricResult
+from forersi.workflow_runtimes.evaluation.report import ExperimentMetricResult
 from forersi.workflow_runtimes.exploration_pool import ExplorationItem, ExplorationPool
-from forersi.workflow_runtimes.task import Task
+from forersi.workflow_runtimes.exploration_pool.task import Task
 
 from .conftest import ForersiSandbox
 from .test_stores_and_git_lineage import build_sample_submission

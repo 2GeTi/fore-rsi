@@ -5,11 +5,11 @@
 
 Centralizes all per-node experiment lifecycle timing decisions for `TaskDefaultWorkflow`:
   1. `calibrate_experiment_duration_estimate`: immutable pre-run rolling 7-run median runtime
-     baseline stratified strictly by `(evaluation_mode, execution_mode)` using mode-isolated
-     `startup_load_seconds` (`cold_start` vs `hot_reload` / `warm_reuse`, never cross-bleeding
-     warm startup times into cold boots or cold boots into warm runs) plus complete-sweep
-     `active_eval_seconds` (`screen` vs `full`), keeping Explorer's raw `expected_duration_seconds`
-     untouched on `ExplorationItem`.
+     baseline stratified strictly by `(rung, scope, execution_mode, topology_key)` using
+     mode-and-topology-isolated `startup_load_seconds` (`cold_start` vs `hot_reload` /
+     `warm_reuse`, never cross-bleeding warm startup times into cold boots or cold boots into warm
+     runs) plus complete-sweep `active_eval_seconds`, honoring Explorer's explicit
+     `expected_duration_seconds` whenever the exact 4D bucket lacks sufficient completed sweeps.
   2. `resolve_tracked_lease_duration_targets`: resolves `(calibrated_baseline_seconds,
      live_target_seconds)` on `claim_experiment` / `track_experiment` so wall-clock polling and
      mid-run `remaining_seconds` updates never ratchet or overwrite the persisted pre-run
@@ -32,17 +32,18 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
 from forersi.reporting import BASELINE_ID
-from forersi.workflow_runtimes.experiment_report import (
+from forersi.workflow_runtimes.evaluation.report import (
     ExecutionMode,
     ExperimentMetricResult,
 )
 from forersi.workflow_runtimes.exploration_pool import ExplorationItem
-from forersi.workflow_runtimes.task import project_wall_epoch_to_active_clock
+from forersi.workflow_runtimes.exploration_pool.task import project_wall_epoch_to_active_clock
 
+from .checkpoint import is_canonical_evaluation_mode
 from .state_machine import ActiveExperimentLease, CompletedUnreportedRun
 
 if TYPE_CHECKING:
-    from forersi.workflow_runtimes.experiment_report import ExperimentReportSubmission
+    from forersi.workflow_runtimes.evaluation.report import ExperimentReportSubmission
 
     from .checkpoint import EvaluationMode
     from .experimenter_driver import ExperimentLeaseTable
@@ -63,15 +64,46 @@ __all__ = [
 
 @dataclass(frozen=True, slots=True)
 class _HistoricalTimingSample:
-    """One completed evaluation stage or node timing observation ordered chronologically."""
+    """One completed evaluation stage or node timing observation stratified by 4D bucket keys."""
 
     order_key: float
-    eval_mode: EvaluationMode
+    eval_mode: str
+    is_canonical: bool
+    scope_signature: tuple[str, ...]
+    condition_signature: tuple[str, ...]
+    topology_key: str
+    required_units: int
     exec_mode: ExecutionMode | None
     load_seconds: float | None
     active_eval_seconds: float | None
     benchmark_seconds: int
     complete_sweep: bool
+
+
+def _normalize_condition_signature(conditions: Sequence[str]) -> tuple[str, ...]:
+    return tuple(sorted({c.strip().lower() for c in conditions if str(c).strip()}))
+
+
+def _normalize_topology_key(topology_key: str | None) -> str:
+    cleaned = (topology_key or "").strip().lower()
+    return cleaned or "default"
+
+
+def _normalize_scope_signature(
+    scopes: Sequence[str | None],
+    *,
+    eval_mode: str = "",
+) -> tuple[str, ...]:
+    extracted = {str(s).strip().lower() for s in scopes if s is not None and str(s).strip()}
+    if not extracted:
+        norm_mode = (eval_mode or "").strip().lower()
+        if ":" in norm_mode:
+            _, _, mode_scope = norm_mode.partition(":")
+            if mode_scope.strip():
+                extracted.add(mode_scope.strip())
+    if not extracted:
+        return ("global",)
+    return tuple(sorted(extracted))
 
 
 def _collect_historical_timing_samples(
@@ -83,7 +115,9 @@ def _collect_historical_timing_samples(
     def record_observation(
         *,
         order_key: float,
+        required_units: int,
         exec_mode: ExecutionMode | None,
+        topology_key: str | None,
         load_s: float | None,
         eval_s: float | None,
         wall_s: int,
@@ -94,7 +128,18 @@ def _collect_historical_timing_samples(
         ]
         if not usable:
             return
-        eval_mode: EvaluationMode = "full" if any(m.status == "valid" for m in usable) else "screen"
+        is_canon = any(m.status == "valid" for m in usable)
+        explicit_rung = next(
+            (m.rung_id.strip().lower() for m in usable if m.rung_id and m.rung_id.strip()),
+            "",
+        )
+        eval_mode = explicit_rung or ("full" if is_canon else "screen")
+        scope_sig = _normalize_scope_signature(
+            [m.scope for m in usable],
+            eval_mode=eval_mode,
+        )
+        cond_sig = _normalize_condition_signature([m.condition for m in usable])
+        norm_topo = _normalize_topology_key(topology_key)
         has_failed_row = any(m.status == "failed" for m in measurements)
         clean_load = float(load_s) if (load_s is not None and float(load_s) >= 0.0) else None
         clean_eval = float(eval_s) if (eval_s is not None and float(eval_s) > 0.0) else None
@@ -110,6 +155,11 @@ def _collect_historical_timing_samples(
             _HistoricalTimingSample(
                 order_key=order_key,
                 eval_mode=eval_mode,
+                is_canonical=is_canon,
+                scope_signature=scope_sig,
+                condition_signature=cond_sig,
+                topology_key=norm_topo,
+                required_units=max(1, int(required_units or 1)),
                 exec_mode=exec_mode,
                 load_seconds=clean_load,
                 active_eval_seconds=clean_eval if not has_failed_row else None,
@@ -121,6 +171,7 @@ def _collect_historical_timing_samples(
     for idx, item in enumerate(items):
         if item.reused_from or item.status == "rejected":
             continue
+        req_units = max(1, int(item.required_units or 1))
         for stage in item.prior_stage_evaluations:
             order_key = (
                 float(stage.measured_at_seconds)
@@ -129,7 +180,9 @@ def _collect_historical_timing_samples(
             )
             record_observation(
                 order_key=order_key,
+                required_units=req_units,
                 exec_mode=stage.execution_mode,
+                topology_key=stage.topology_key,
                 load_s=stage.startup_load_seconds,
                 eval_s=stage.active_eval_seconds,
                 wall_s=stage.effective_duration_seconds(),
@@ -145,7 +198,9 @@ def _collect_historical_timing_samples(
         )
         record_observation(
             order_key=cur_order,
+            required_units=req_units,
             exec_mode=item.execution_mode,
+            topology_key=item.topology_key,
             load_s=item.startup_load_seconds,
             eval_s=item.active_eval_seconds,
             wall_s=item.current_experiment_seconds(),
@@ -159,18 +214,22 @@ def _collect_historical_timing_samples(
 def _resolve_expected_startup_load(
     ordered_samples: Sequence[_HistoricalTimingSample],
     execution_mode: ExecutionMode | None,
+    *,
+    topology_key: str = "default",
 ) -> tuple[float | None, bool]:
-    """Resolve `(startup_load_median, load_mode_matched)` without cross-bleeding cold and warm loads.
+    """Resolve `(startup_load_median, load_mode_matched)` isolated by `(exec_mode, topology_key)`.
 
-    Enforces strict physical isolation between cold launches (`cold_start`) and resident warm/hot
-    launches (`hot_reload`, `warm_reuse`):
-      - Warm/hot targets use only `hot_reload` / `warm_reuse` load samples, defaulting to `0.0`
-        startup load on the first warm/hot run after cold boots rather than inheriting `cold_start`
-        startup times.
-      - Explicit `cold_start` targets use only `cold_start` load samples (or legacy `untyped_loads`
-        when zero classified runs exist yet); when the session only has warm/hot load samples so
-        far, returns `(None, False)` so a `2s` hot-reload load is never mistaken for a cold boot.
+    Prefers same-`topology_key` load samples before falling back across topologies within the same
+    launch family, while enforcing strict physical isolation between cold launches (`cold_start`)
+    and resident warm/hot launches (`hot_reload`, `warm_reuse`).
     """
+    norm_topo = _normalize_topology_key(topology_key)
+
+    def _select_pool(pool: Sequence[_HistoricalTimingSample]) -> Sequence[_HistoricalTimingSample]:
+        topo_matched = [s for s in pool if s.topology_key == norm_topo and s.load_seconds is not None]
+        return topo_matched if topo_matched else pool
+
+    working_samples = _select_pool(ordered_samples)
     by_exec: dict[ExecutionMode, list[float]] = {
         "cold_start": [],
         "hot_reload": [],
@@ -178,14 +237,16 @@ def _resolve_expected_startup_load(
     }
     untyped_loads: list[float] = []
     latest_exec_mode: ExecutionMode | None = None
-    has_classified_load = False
+    has_classified_load = any(
+        s.exec_mode is not None and s.load_seconds is not None for s in ordered_samples
+    )
     for sample in ordered_samples:
         if sample.exec_mode is not None:
             latest_exec_mode = sample.exec_mode
+    for sample in working_samples:
         if sample.load_seconds is None:
             continue
         if sample.exec_mode is not None:
-            has_classified_load = True
             by_exec[sample.exec_mode].append(sample.load_seconds)
         else:
             untyped_loads.append(sample.load_seconds)
@@ -197,21 +258,36 @@ def _resolve_expected_startup_load(
             return float(statistics.median(exact)), True
         warm_pool = [
             s.load_seconds
-            for s in ordered_samples
+            for s in working_samples
             if s.load_seconds is not None and s.exec_mode in ("hot_reload", "warm_reuse")
         ][-7:]
+        if not warm_pool:
+            warm_pool = [
+                s.load_seconds
+                for s in ordered_samples
+                if s.load_seconds is not None and s.exec_mode in ("hot_reload", "warm_reuse")
+            ][-7:]
         if warm_pool:
             return float(statistics.median(warm_pool)), True
-        # First warm/hot run (explicit or inferred from latest warm/hot run) avoids cold boot load.
         return 0.0, True
 
     if target_exec == "cold_start":
         cold_recent = by_exec["cold_start"][-7:]
+        if not cold_recent:
+            cold_recent = [
+                s.load_seconds
+                for s in ordered_samples
+                if s.load_seconds is not None and s.exec_mode == "cold_start"
+            ][-7:]
         if cold_recent:
             return float(statistics.median(cold_recent)), True
-        if not has_classified_load and untyped_loads:
-            return float(statistics.median(untyped_loads[-7:])), True
-        # Never bleed warm/hot load samples into a cold_start estimate when cold load is unmeasured.
+        fallback_untyped = untyped_loads or [
+            s.load_seconds
+            for s in ordered_samples
+            if s.load_seconds is not None and s.exec_mode is None
+        ]
+        if not has_classified_load and fallback_untyped:
+            return float(statistics.median(fallback_untyped[-7:])), True
         return None, False
 
     if untyped_loads:
@@ -225,101 +301,173 @@ def calibrate_experiment_duration_estimate(
     *,
     execution_mode: ExecutionMode | None = None,
     explorer_expected_seconds: int | None = None,
+    target_conditions: Sequence[str] = (),
+    target_scopes: Sequence[str | None] = (),
+    topology_key: str | None = None,
+    required_units: int | None = None,
 ) -> tuple[int, bool]:
-    """Return `(estimated_seconds, has_same_mode_history)` stratified by `(evaluation_mode, execution_mode)`.
+    """Return `(estimated_seconds, has_same_bucket_history)` stratified by `(rung, scope, exec_mode, topology_key)`.
 
-    Called by `ExperimentLeaseTable.claim_units`, `restore_checkpoint_leases_and_queue`, and
-    `resolve_tracked_lease_duration_targets`. Combines the rolling 7-run median of mode-isolated
-    `startup_load_seconds` for the target `execution_mode` (`cold_start` vs `hot_reload` /
-    `warm_reuse`) with the rolling 7-run median of complete-sweep `active_eval_seconds` for the
-    requested `evaluation_mode` (`screen` vs `full`), excluding early-aborted partial sweeps with
-    `"failed"` rows and post-exit lease-poll slack while leaving `ExplorationItem.expected_duration_seconds`
-    intact.
+    Calibration priority:
+      1. When the exact 4D bucket `(rung, scope, exec_mode, topology_key)` (plus `target_conditions`
+         and `required_units` when specified) already holds sufficient complete-sweep observations
+         (`>= 2` samples when `explorer_expected_seconds > 0` was explicitly declared, or `>= 1`
+         sample when omitted), returns that exact bucket's rolling 7-run median so repeated sweeps
+         on the same workload anchor to ground-truth measurements.
+      2. When `explorer_expected_seconds > 0` is explicitly declared and the exact 4D bucket lacks
+         sufficient empirical sweeps (for example, moving from a `142s` scoped sub-problem to a
+         `480s` full circuit or a heavier topology), preserves `explorer_expected_seconds` directly
+         without bleeding unrelated short-bucket medians across scopes or topologies.
+      3. When `explorer_expected_seconds` is omitted and the exact 4D bucket is empty, relaxes
+         gracefully across `(rung, scope)` -> `(rung)` -> scaled cross-rung fallback.
     """
     ordered = _collect_historical_timing_samples(items)
-    load_est, load_matched = _resolve_expected_startup_load(ordered, execution_mode)
-
-    def active_eval_recent(mode: EvaluationMode) -> list[float]:
-        return [
-            s.active_eval_seconds
-            for s in ordered
-            if s.eval_mode == mode and s.active_eval_seconds is not None
-        ][-7:]
-
-    def whole_run_recent(
-        mode: EvaluationMode,
-        *,
-        exec_family: Literal["cold", "warm"] | None = None,
-    ) -> list[int]:
-        def matches_family(sample_exec: ExecutionMode | None) -> bool:
-            if exec_family is None:
-                return True
-            if exec_family == "cold":
-                return sample_exec == "cold_start" or (
-                    sample_exec is None and not any(s.exec_mode is not None for s in ordered)
-                )
-            return sample_exec in ("hot_reload", "warm_reuse")
-
-        complete = [
-            s.benchmark_seconds
-            for s in ordered
-            if s.eval_mode == mode and s.complete_sweep and matches_family(s.exec_mode)
-        ][-7:]
-        if complete or exec_family is not None:
-            return complete
-        return [
-            s.benchmark_seconds for s in ordered if s.eval_mode == mode and s.benchmark_seconds > 0
-        ][-7:]
-
+    norm_mode = (evaluation_mode or "full").strip().lower() or "full"
+    target_is_canon = is_canonical_evaluation_mode(norm_mode)
+    target_scope_sig = _normalize_scope_signature(target_scopes, eval_mode=norm_mode)
+    target_cond_sig = _normalize_condition_signature(target_conditions)
+    target_topo = _normalize_topology_key(topology_key)
+    target_units = max(1, int(required_units)) if required_units is not None else None
+    has_explicit_pred = explorer_expected_seconds is not None and int(explorer_expected_seconds) > 0
+    has_any_classified_exec = any(s.exec_mode is not None for s in ordered)
     target_family: Literal["cold", "warm"] | None = (
         "cold"
         if execution_mode == "cold_start"
         else ("warm" if execution_mode in ("hot_reload", "warm_reuse") else None)
     )
 
-    same_eval = active_eval_recent(evaluation_mode)
-    if same_eval and (load_matched or target_family is None):
-        eval_med = float(statistics.median(same_eval))
-        combined = (load_est if load_est is not None else 0.0) + eval_med
-        return max(1, round(combined)), True
+    def _matches_exec_family(
+        sample_exec: ExecutionMode | None,
+        family: Literal["cold", "warm"] | None,
+    ) -> bool:
+        if family is None:
+            return True
+        if family == "cold":
+            return sample_exec == "cold_start" or (
+                sample_exec is None and not has_any_classified_exec
+            )
+        return sample_exec in ("hot_reload", "warm_reuse")
 
-    if target_family is not None:
-        family_whole = whole_run_recent(evaluation_mode, exec_family=target_family)
-        if family_whole:
-            return max(1, round(statistics.median(family_whole))), True
-        # When switching to `cold_start` after only warm/hot runs, `same_eval` measures only active
-        # scoring without cold load: honor Explorer's pre-run prediction if higher than bare eval,
-        # otherwise avoid fabricating history (`has_same_mode_history=False`) so explicit cold
-        # estimates are respected.
-        if same_eval and target_family == "cold":
-            eval_floor = max(1, round(float(statistics.median(same_eval))))
-            if (
-                explorer_expected_seconds is not None
-                and int(explorer_expected_seconds) > eval_floor
-            ):
-                return int(explorer_expected_seconds), False
-            return eval_floor, False
+    def _matches_rung(sample: _HistoricalTimingSample) -> bool:
+        if sample.eval_mode == norm_mode:
+            return True
+        if ":" in norm_mode or ":" in sample.eval_mode:
+            return False
+        if norm_mode in ("full", "canonical"):
+            return sample.is_canonical
+        if norm_mode == "screen":
+            return not sample.is_canonical
+        return False
 
-    if target_family is None:
-        same_whole = whole_run_recent(evaluation_mode)
-        if same_whole:
-            return max(1, round(statistics.median(same_whole))), True
+    exact_4d_pool = [
+        s
+        for s in ordered
+        if _matches_rung(s)
+        and s.scope_signature == target_scope_sig
+        and s.topology_key == target_topo
+        and _matches_exec_family(s.exec_mode, target_family)
+        and (not target_cond_sig or s.condition_signature == target_cond_sig)
+        and (target_units is None or s.required_units == target_units)
+    ]
+    load_est, load_matched = _resolve_expected_startup_load(
+        ordered,
+        execution_mode,
+        topology_key=target_topo,
+    )
 
-    if explorer_expected_seconds is not None and int(explorer_expected_seconds) > 0:
-        return max(1, int(explorer_expected_seconds)), False
+    def _estimate_from_pool(
+        pool: Sequence[_HistoricalTimingSample],
+        *,
+        min_samples: int,
+    ) -> int | None:
+        eval_vals = [
+            s.active_eval_seconds
+            for s in pool
+            if s.complete_sweep and s.active_eval_seconds is not None
+        ][-7:]
+        if len(eval_vals) >= min_samples and (load_matched or target_family is None):
+            combined = (load_est if load_est is not None else 0.0) + float(
+                statistics.median(eval_vals)
+            )
+            return max(1, round(combined))
+        whole_vals = [
+            s.benchmark_seconds
+            for s in pool
+            if s.complete_sweep and _matches_exec_family(s.exec_mode, target_family)
+        ][-7:]
+        if not whole_vals and target_family is None:
+            whole_vals = [s.benchmark_seconds for s in pool if s.benchmark_seconds > 0][-7:]
+        if len(whole_vals) >= min_samples:
+            return max(1, round(statistics.median(whole_vals)))
+        return None
 
-    other_mode: EvaluationMode = "screen" if evaluation_mode == "full" else "full"
-    scale = 2.5 if evaluation_mode == "full" else 0.4
-    floor_s = 60 if evaluation_mode == "full" else 15
-    other_eval = active_eval_recent(other_mode)
+    min_exact_samples = 2 if has_explicit_pred else 1
+    if (exact_est := _estimate_from_pool(exact_4d_pool, min_samples=min_exact_samples)) is not None:
+        return exact_est, True
+
+    if has_explicit_pred:
+        return max(1, int(explorer_expected_seconds or 1)), False
+
+    def _filter_relaxed_pool(
+        pool: Sequence[_HistoricalTimingSample],
+    ) -> list[_HistoricalTimingSample]:
+        scoped = [s for s in pool if s.scope_signature == target_scope_sig]
+        working = scoped if scoped else list(pool)
+        topo_matched = [s for s in working if s.topology_key == target_topo]
+        if topo_matched:
+            working = topo_matched
+        if target_cond_sig:
+            exact_cond = [
+                s
+                for s in working
+                if s.condition_signature == target_cond_sig
+                and (target_units is None or s.required_units == target_units)
+            ]
+            if exact_cond:
+                return exact_cond
+            cond_only = [s for s in working if s.condition_signature == target_cond_sig]
+            if cond_only:
+                return cond_only
+        if target_units is not None:
+            unit_matched = [s for s in working if s.required_units == target_units]
+            if unit_matched:
+                return unit_matched
+        return working
+
+    mode_pool = _filter_relaxed_pool([s for s in ordered if _matches_rung(s)])
+    if (relaxed_est := _estimate_from_pool(mode_pool, min_samples=1)) is not None:
+        return relaxed_est, True
+    if target_family == "cold":
+        cold_eval_only = [
+            s.active_eval_seconds for s in mode_pool if s.active_eval_seconds is not None
+        ][-7:]
+        if cold_eval_only:
+            return max(1, round(float(statistics.median(cold_eval_only)))), False
+
+    other_pool = [
+        s
+        for s in ordered
+        if s.is_canonical != target_is_canon and s.scope_signature == target_scope_sig
+    ] or [s for s in ordered if s.is_canonical != target_is_canon]
+    scale = 2.5 if target_is_canon else 0.4
+    floor_s = 60 if target_is_canon else 15
+    other_eval = [s.active_eval_seconds for s in other_pool if s.active_eval_seconds is not None][
+        -7:
+    ]
     if other_eval and (load_matched or target_family is None):
         scaled_eval = float(statistics.median(other_eval)) * scale
         total = (load_est if load_est is not None else 0.0) + scaled_eval
         return max(floor_s, round(total)), False
-    other_whole = whole_run_recent(other_mode, exec_family=target_family)
+    other_whole = [
+        s.benchmark_seconds
+        for s in other_pool
+        if s.complete_sweep and _matches_exec_family(s.exec_mode, target_family)
+    ][-7:]
+    if not other_whole and target_family is None:
+        other_whole = [s.benchmark_seconds for s in other_pool if s.benchmark_seconds > 0][-7:]
     if other_whole:
         return max(floor_s, round(statistics.median(other_whole) * scale)), False
-    return (60 if evaluation_mode == "screen" else 180), False
+    return (180 if target_is_canon else 60), False
 
 
 def resolve_tracked_lease_duration_targets(
@@ -327,8 +475,13 @@ def resolve_tracked_lease_duration_targets(
     *,
     lease: ActiveExperimentLease,
     explorer_expected_seconds: int | None = None,
+    target_conditions: Sequence[str] = (),
+    target_scopes: Sequence[str | None] = (),
+    topology_key: str | None = None,
+    required_units: int | None = None,
     execution_mode: ExecutionMode | None = None,
     previous_execution_mode: ExecutionMode | None = None,
+    previous_topology_key: str | None = None,
     explicit_estimated_seconds: int | None = None,
     remaining_seconds: int | None = None,
     now_monotonic: float | None = None,
@@ -338,10 +491,10 @@ def resolve_tracked_lease_duration_targets(
 
     Keeps two orthogonal timing roles strictly separated:
       1. `calibrated_baseline_seconds` (`lease.estimated_seconds` & `ExplorationItem.estimated_seconds`):
-         the immutable pre-run / launch-mode baseline for `(evaluation_mode, execution_mode)`.
-         Recalculates ONLY when `lease.estimated_seconds is None`, when `execution_mode` newly
-         arrives or changes from `previous_execution_mode`, or when no same-mode history exists yet
-         and `Experimenter` supplies an initial `explicit_estimated_seconds`. Never ratchets upward
+         the immutable pre-run / launch-mode baseline for `(rung, scope, execution_mode, topology_key)`.
+         Recalculates ONLY when `lease.estimated_seconds is None`, when `execution_mode` or
+         `topology_key` newly arrives or changes, or when no same-bucket history exists yet and
+         `Experimenter` supplies an initial `explicit_estimated_seconds`. Never ratchets upward
          with elapsed wall-clock polling so `Watchdog` overrun detection and post-run duration
          reconciliation always compare against the true pre-run baseline.
       2. `live_target_seconds` (`lease.live_target_seconds`): optional mid-run dynamic completion
@@ -350,17 +503,35 @@ def resolve_tracked_lease_duration_targets(
          `ExplorationItem.estimated_seconds`.
     """
     eff_exec_mode = execution_mode if execution_mode is not None else lease.execution_mode
-    mode_changed = execution_mode is not None and execution_mode != previous_execution_mode
+    eff_topo = _normalize_topology_key(
+        topology_key if topology_key is not None else lease.topology_key
+    )
+    prev_topo = (
+        _normalize_topology_key(previous_topology_key)
+        if previous_topology_key is not None
+        else eff_topo
+    )
+    mode_changed = (
+        execution_mode is not None and execution_mode != previous_execution_mode
+    ) or (previous_topology_key is not None and eff_topo != prev_topo)
     calibrated, has_same_mode_history = calibrate_experiment_duration_estimate(
         items,
         lease.evaluation_mode,
         execution_mode=eff_exec_mode,
         explorer_expected_seconds=explorer_expected_seconds,
+        target_conditions=target_conditions,
+        target_scopes=target_scopes,
+        topology_key=eff_topo,
+        required_units=required_units,
+    )
+    has_explicit_explorer_pred = (
+        explorer_expected_seconds is not None and int(explorer_expected_seconds) > 0
     )
 
     if lease.estimated_seconds is None or mode_changed:
         if (
             not has_same_mode_history
+            and not has_explicit_explorer_pred
             and explicit_estimated_seconds is not None
             and int(explicit_estimated_seconds) > 0
         ):
@@ -369,6 +540,7 @@ def resolve_tracked_lease_duration_targets(
             baseline_s = calibrated
     elif (
         not has_same_mode_history
+        and not has_explicit_explorer_pred
         and explicit_estimated_seconds is not None
         and int(explicit_estimated_seconds) > 0
     ):
@@ -387,7 +559,7 @@ def resolve_tracked_lease_duration_targets(
     elif (
         explicit_estimated_seconds is not None
         and int(explicit_estimated_seconds) > baseline_s
-        and has_same_mode_history
+        and (has_same_mode_history or has_explicit_explorer_pred)
     ):
         live_target = int(explicit_estimated_seconds)
 
@@ -621,7 +793,7 @@ def restore_checkpoint_leases_and_queue(table: ExperimentLeaseTable) -> None:
             item = workflow.exploration_pool.get(eid)
             is_preserved_baseline_screen_cal = (
                 eid == BASELINE_ID
-                and saved.evaluation_mode == "screen"
+                and not is_canonical_evaluation_mode(saved.evaluation_mode)
                 and not saved.co_lease_standby
                 and not saved.is_inline_fast_screen
                 and (saved.pid is not None or bool(saved.cleanup_command))
@@ -678,6 +850,10 @@ def restore_checkpoint_leases_and_queue(table: ExperimentLeaseTable) -> None:
                         mode,
                         execution_mode=exec_mode,
                         explorer_expected_seconds=item.expected_duration_seconds,
+                        target_conditions=[tm.condition for tm in item.target_metrics],
+                        target_scopes=[tm.scope for tm in item.target_metrics],
+                        topology_key=saved.topology_key or item.topology_key,
+                        required_units=item.required_units,
                     )[0]
                 )
             )

@@ -23,8 +23,8 @@ from forersi.config import AgentConfig, WorkflowConfig
 from forersi.workflow_runtimes import loader
 from forersi.workflow_runtimes.base_agent import BaseAgent
 from forersi.workflow_runtimes.base_workflow import BaseWorkflow, ReferenceSession
-from forersi.workflow_runtimes.hygiene import check_workflow_hygiene
 from forersi.workflow_runtimes.state_graph import discover_workflow_state_graphs
+from forersi.workflow_runtimes.workflow_check.hygiene import check_workflow_hygiene
 from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 
 from .cross_sections import (
@@ -32,38 +32,27 @@ from .cross_sections import (
     build_prompt_growth_markdown,
     clear_cross_section_caches,
     collect_check_context_documents,
-    profile_continuous_window_growth,
     render_call_site_cross_sections,
     snapshot_reference_reality_in_sandbox,
 )
 from .models import (
-    CapacityBoundaryProfile,
-    LatchClosureFinding,
     LifecycleEntrypoint,
     ReferenceRealitySnapshot,
-    RoleLifecycleSummary,
     StateGraphSummary,
-    WakeupSubscriptionFact,
     WorkflowCheckBundle,
 )
 from .static_contracts import (
     WorkflowIntrospectionUnit,
-    analyze_async_blocking_chains,
-    analyze_state_latches,
     clear_static_contract_caches,
     cluster_lifecycle_entrypoints,
     collect_first_party_import_closure,
     extract_and_lint_mcp_schemas,
-    extract_lifecycle_and_wakeups,
-    extract_prompt_call_site_bindings,
     format_display_path,
     get_cached_prompt_environment,
     infer_role_continuity_policy,
     match_role_for_graph,
-    probe_capacity_functions,
     summarize_companion_turn_gates,
     summarize_state_graph,
-    verify_call_site_template_variables,
     verify_state_graph,
     verify_workflow_templates_ast,
 )
@@ -237,10 +226,6 @@ def build_navigation_index_markdown(
     workflow_name: str,
     workflow_spec: str,
     entrypoints: Sequence[LifecycleEntrypoint],
-    capacity_profiles: Sequence[CapacityBoundaryProfile],
-    latch_findings: Sequence[LatchClosureFinding],
-    role_lifecycles: Sequence[RoleLifecycleSummary],
-    wakeup_subscriptions: Sequence[WakeupSubscriptionFact],
     companion_sidecars: Sequence[str],
     coupled_inner_name: str | None,
     reference_snapshot: ReferenceRealitySnapshot | None,
@@ -250,7 +235,7 @@ def build_navigation_index_markdown(
     lines: list[str] = [
         f"# Mounted Workflow Navigation Index: `{workflow_name}` (`{workflow_spec}`)",
         "",
-        "- Mounted source layout: `workflow/` (target package), `inherited/` (MRO base workflows & principles), "
+        "- Mounted source layout: `workflow/` (target package), `inherited/` (MRO base workflows & standards), "
         "`runtime_deps/` (direct runtime modules), `sidecars/` (companion sidecars), "
         "`coupled_inner/` (when outer supervises inner), `cross_sections/` (100% unfolded prompts + "
         "`prompt_growth.md`), and `context/` (`--task` / `--reference` files). Use `grep -n` to confirm "
@@ -274,62 +259,8 @@ def build_navigation_index_markdown(
                 f"- `{ep.stage}` | `{ep.qualname}` -> `{ep.mounted_location}` — {ep.summary}"
             )
 
-    if capacity_profiles:
-        lines.extend(
-            (
-                "",
-                "## Slot-Capacity Boundary Valuation Table",
-                "",
-                "| Function | Scenario | Active Slots | Status | Inputs |",
-                "| :--- | :--- | ---: | :--- | :--- |",
-            )
-        )
-        for cap in capacity_profiles[:6]:
-            for r in cap.rows:
-                lines.append(
-                    f"| `{cap.function_name}` (`{cap.source_location}`) | `{r.scenario}` | "
-                    f"`{r.active_slots}` | `{r.finding_kind}` | `{r.inputs_repr}` |"
-                )
-
-    if latch_findings:
-        lines.extend(
-            (
-                "",
-                "## State-Latch Read/Write Closure Matrix",
-                "",
-                "| Latch | Status | Reads | Writes | Detail |",
-                "| :--- | :--- | ---: | ---: | :--- |",
-            )
-        )
-        for lf in latch_findings[:18]:
-            lines.append(
-                f"| `{lf.owner_name}.{lf.field_name}` | `{lf.status}` | "
-                f"{len(lf.read_locations)} | {len(lf.write_locations)} | {lf.detail[:110]} |"
-            )
-
-    if role_lifecycles:
-        lines.extend(
-            (
-                "",
-                "## Role Conversation Continuity & Wakeup Matrix",
-                "",
-                "| Controller | Continuity | Driver | Wakeup Triggers |",
-                "| :--- | :--- | :--- | :--- |",
-            )
-        )
-        wakes_by_ctrl: dict[str, list[str]] = {}
-        for w in wakeup_subscriptions:
-            wakes_by_ctrl.setdefault(w.controller_id, []).append(
-                f"`{w.signal_family}` @ `{w.source_location}`"
-            )
-        for lc in role_lifecycles[:14]:
-            w_str = ", ".join(wakes_by_ctrl.get(lc.controller_id, ())[:3]) or "turn_loop"
-            lines.append(
-                f"| `{lc.controller_id}` | `{lc.continuity_kind}` | `{lc.concurrency_driver}` | {w_str} |"
-            )
-
     if advisories:
-        lines.extend(("", "## Layer-1 Static Advisories to Verify in Source", ""))
+        lines.extend(("", "## Layer-1 Advisories to Verify in Source", ""))
         for adv in advisories[:10]:
             lines.append(f"- {adv}")
 
@@ -650,84 +581,6 @@ def _verify_loaded_workflow(
     all_units = (
         (*own_units, *coupled_verif.units) if coupled_verif is not None else tuple(own_units)
     )
-    lifecycles, wakeups = (
-        extract_lifecycle_and_wakeups(all_units) if layer_prefix != "inner" else ((), ())
-    )
-
-    bindings = extract_prompt_call_site_bindings(
-        workflow_obj=workflow_obj,
-        package_dir=package_dir,
-        state_graphs=graph_summaries,
-        role_schemas=role_schemas,
-        role_prefixes=role_prefixes,
-        role_lifecycles=lifecycles,
-    )
-    injected_keys: set[str] = {
-        "session_directory",
-        "workspaces_directory",
-        "shared_directory",
-        "shared_docs",
-        "shared_cache",
-        "reference_sessions",
-        "knowledge_store",
-        "session_knowledge",
-        "mounted_knowledge",
-        "overview_report_path",
-        "frontier_brief_path",
-        "operator_intent_path",
-    }
-    for ctx_hook in ("active_prompt_context", "extra_prompt_context"):
-        hook_fn = getattr(workflow_obj, ctx_hook, None)
-        if callable(hook_fn):
-            with suppress(Exception):
-                raw_ctx = hook_fn()
-                if isinstance(raw_ctx, Mapping):
-                    injected_keys.update(str(k) for k in raw_ctx)
-
-    var_v, var_a = verify_call_site_template_variables(
-        workflow_name,
-        prompts_dirs,
-        bindings,
-        workflow_injected_keys=frozenset(injected_keys),
-    )
-    violations.extend(var_v)
-    advisories.extend(var_a)
-
-    latches, latch_v = analyze_state_latches(
-        workflow_name=workflow_name,
-        workflow_obj=workflow_obj,
-        package_dir=package_dir,
-        runtime_dep_files=runtime_deps,
-        call_site_bindings=bindings,
-    )
-    violations.extend(latch_v)
-
-    cap_profiles = probe_capacity_functions(
-        workflow_obj=workflow_obj,
-        package_dir=package_dir,
-        runtime_dep_files=runtime_deps,
-    )
-    for cp in cap_profiles:
-        for r in cp.rows:
-            if r.finding_kind in ("idle_starvation", "exceeds_configured_max"):
-                violations.append(
-                    f"[{workflow_name}::capacity::{cp.function_name}] ({cp.source_location}) "
-                    f"{r.scenario}: {r.detail}"
-                )
-            elif r.finding_kind == "mid_run_peer_collapse":
-                advisories.append(
-                    f"[{workflow_name}::capacity::{cp.function_name}] ({cp.source_location}) "
-                    f"{r.scenario}: {r.detail}"
-                )
-
-    async_chains, async_v, async_a = analyze_async_blocking_chains(
-        workflow_name=workflow_name,
-        workflow_obj=workflow_obj,
-        package_dir=package_dir,
-        runtime_dep_files=runtime_deps,
-    )
-    violations.extend(async_v)
-    advisories.extend(async_a)
 
     sections, sec_v, sec_a = render_call_site_cross_sections(
         workflow_obj=workflow_obj,
@@ -738,25 +591,12 @@ def _verify_loaded_workflow(
         role_schemas=role_schemas,
         role_prefixes=role_prefixes,
         state_graphs=graph_summaries,
-        call_site_bindings=bindings,
         companion_specs=companion_specs,
         uses_resident_coordinator=uses_resident_coord,
     )
     violations.extend(sec_v)
     advisories.extend(sec_a)
-
-    growth_profiles, gr_v, gr_a = profile_continuous_window_growth(
-        workflow_obj=workflow_obj,
-        workflow_name=workflow_name,
-        task_path=sandbox_task_path,
-        prompts_dirs=prompts_dirs,
-        role_schemas=role_schemas,
-        call_site_bindings=bindings,
-        role_lifecycles=lifecycles,
-    )
-    violations.extend(gr_v)
-    advisories.extend(gr_a)
-    growth_md = build_prompt_growth_markdown(workflow_name, growth_profiles)
+    growth_md = build_prompt_growth_markdown(workflow_name, sections)
 
     def _mount_rel(py_path: Path) -> str:
         res = py_path.resolve()
@@ -798,10 +638,6 @@ def _verify_loaded_workflow(
         workflow_name=workflow_name,
         workflow_spec=workflow_spec,
         entrypoints=entrypoints,
-        capacity_profiles=cap_profiles,
-        latch_findings=latches,
-        role_lifecycles=lifecycles,
-        wakeup_subscriptions=wakeups,
         companion_sidecars=companion_names,
         coupled_inner_name=inner_name,
         reference_snapshot=ref_snapshot,
@@ -820,11 +656,6 @@ def _verify_loaded_workflow(
         branches_checked=br_checked,
         mcp_schemas=role_schemas,
         state_graphs=tuple(graph_summaries),
-        call_site_bindings=bindings,
-        window_byte_profiles=growth_profiles,
-        latch_findings=latches,
-        capacity_profiles=cap_profiles,
-        async_blocking_chains=async_chains,
         lifecycle_entrypoints=entrypoints,
         cross_sections=sections,
         violations=dedup_v,
@@ -834,8 +665,6 @@ def _verify_loaded_workflow(
         task_text=(task_text if (user_task_path or inline_task_text) else None),
         task_path=user_task_path,
         context_documents=ctx_docs,
-        role_lifecycles=lifecycles,
-        wakeup_subscriptions=wakeups,
         navigation_index_markdown=index_md,
         prompt_growth_markdown=growth_md,
     )
@@ -885,7 +714,7 @@ def _collect_inherited_package_dirs(
                     if parent not in seen and parent.is_dir():
                         seen.add(parent)
                         dirs.append(parent)
-    principles_dir = Path(__file__).resolve().parents[2] / "workflows" / "principles"
+    principles_dir = Path(__file__).resolve().parents[1] / "standards"
     if principles_dir.is_dir() and principles_dir.resolve() not in seen:
         dirs.append(principles_dir.resolve())
     return tuple(dirs)
@@ -1088,13 +917,6 @@ def _mount_companion_sidecars(
                         is_companion=True,
                         registered_step_tools=tuple(inst.registered_step_models.values()),
                     )
-                sc_bindings = extract_prompt_call_site_bindings(
-                    workflow_obj=sidecar_obj,
-                    package_dir=sidecar_pkg_dir,
-                    state_graphs=(g_sum,) if g_sum is not None else (),
-                    role_schemas={sc_role_name: schemas},
-                    role_prefixes={sc_role_name: pfxs},
-                )
                 mounted.append(
                     CompanionSidecarSpec(
                         role_name=sc_role_name,
@@ -1107,7 +929,6 @@ def _mount_companion_sidecars(
                         branches_checked=br_c,
                         graph_summary=g_sum,
                         package_dir=sidecar_pkg_dir,
-                        call_site_bindings=sc_bindings,
                     )
                 )
     return tuple(mounted), violations, advisories

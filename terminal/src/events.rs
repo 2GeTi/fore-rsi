@@ -43,7 +43,7 @@ pub enum AppEvent {
         state: AgentState,
         message: Option<String>,
         seq: Option<u64>,
-        session_ref: Option<crate::agent_resume::AgentSessionRef>,
+        session_ref: Option<crate::agent_meta::resume::AgentSessionRef>,
     },
     /// Agent session identity was reported without state authority.
     AgentSessionReported {
@@ -51,7 +51,7 @@ pub enum AppEvent {
         source: String,
         agent_label: String,
         seq: Option<u64>,
-        session_ref: Option<crate::agent_resume::AgentSessionRef>,
+        session_ref: Option<crate::agent_meta::resume::AgentSessionRef>,
         session_start_source: Option<String>,
     },
     /// A reporter supplied the command that resumes its own session.

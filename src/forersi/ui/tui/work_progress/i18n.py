@@ -21,8 +21,8 @@ from forersi.agent_runtimes.account_profiles import (
     match_seat_assignment,
     normalize_member_base_seat,
 )
-from forersi.agent_runtimes.saved_transcript import normalize_model_and_effort
-from forersi.agent_runtimes.usage_store import (
+from forersi.agent_runtimes.usage.saved_transcript import normalize_model_and_effort
+from forersi.agent_runtimes.usage.store import (
     infer_role_name,
     localize_role_noun,
     split_member_reference,
@@ -36,14 +36,14 @@ from forersi.reporting import (
     improvement_percent,
     relative_improvement_percent,
 )
-from forersi.utils.text import contains_cjk
-from forersi.workflow_runtimes.deterministic_evaluator import AUTO_EVAL_AGENT_NAME
-from forersi.workflow_runtimes.experiment_report import ExperimentMetricResult
+from forersi.utils.math_text import contains_cjk
+from forersi.workflow_runtimes.evaluation.ladder import AUTO_EVAL_AGENT_NAME
+from forersi.workflow_runtimes.evaluation.report import ExperimentMetricResult
 from forersi.workflow_runtimes.exploration_pool import (
     ExplorationItem,
     ExplorationItemStatus,
 )
-from forersi.workflow_runtimes.quota_recovery import (
+from forersi.workflow_runtimes.handoffs.quota_recovery import (
     AUTH_STOP_KEYWORDS,
     QUOTA_AUTO_RESUME_GRACE_SECONDS,
     ROLLING_QUOTA_KEYWORDS,
@@ -1353,14 +1353,14 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Awaiting instruction": "待新指令",
     "Awaiting quota": "等配额恢复",
     "Awaiting slot": "等调度槽位",
-    "{item} queued for experiment": "{item} 排队等实验",
-    "{item} queued for review": "{item} 待盲审",
+    "{item} queued for experiment": "等 {item} 评测",
+    "{item} queued for review": "等 {item} 盲审",
     "{item} awaiting conclusion": "{item} 已测待结项",
     "{item} awaiting instruction": "{item} 待新指令",
     "{item} awaiting slot": "{item} 等调度槽位",
-    "Awaiting experiment queue": "待命等实验队列",
-    "Awaiting review queue": "待命等盲审任务",
-    "Awaiting curation batch": "待命等知识整理",
+    "Awaiting experiment queue": "等评测队列",
+    "Awaiting review queue": "等盲审",
+    "Awaiting curation batch": "等知识整理",
     "Oversight standby": "巡检静默待命",
     "Pending explorers (×{count})": "待启动探索者（×{count}）",
     "Starts once baseline #0 is registered": "基线 #0 登记通过后启动",
@@ -1397,11 +1397,11 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "sub {active}/{limit}": "子代理 {active}/{limit}",
     "sub {active}": "子代理 {active}",
     "Queued {item}": "{item} 排队中",
-    "Awaiting {item} eval": "等待 {item} 实验",
-    "Awaiting {item} review": "等待 {item} 盲审",
-    "Waiting on {item} experiment": "等待 {item} 实验结果",
-    "Waiting on {item} review": "等待 {item} 盲审结果",
-    "Waiting on {item} closeout": "等待 {item} 结项确认",
+    "Awaiting {item} eval": "等 {item} 评测",
+    "Awaiting {item} review": "等 {item} 盲审",
+    "Waiting on {item} experiment": "等 {item} 评测",
+    "Waiting on {item} review": "等 {item} 盲审",
+    "Waiting on {item} closeout": "等 {item} 结项",
     "Monitoring {item}": "监控 {item} 实验",
     "Monitoring {item} inner run": "观察 {item} 内层运行",
     "Monitoring inner run": "观察内层运行",
@@ -1410,8 +1410,9 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Sign in required": "需登录",
     "Sign in required ({harnesses})": "需登录（{harnesses}）",
     "Idle": "休眠",
-    "Retired": "已退役",
-    "retired": "已退役",
+    "Shift ended": "已换班",
+    "Retired": "已换班",
+    "retired": "已换班",
     "Finished": "已结束",
     "{count} reviews": "已发 {count} 份报告",
     "Team": "负责组",
@@ -1531,7 +1532,10 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Slots {busy}/{online}": "槽位 {busy}/{online}",
     "Inner experiments ({name})": "内层实验 ({name})",
     "Compacted {count}x (press R to refresh)": "已压缩 {count} 次（按 R 刷新）",
+    "Context ceiling reached (press R to refresh)": "上下文已达上限（按 R 刷新）",
+    "Refresh {agent} conversation (1 compaction)?": "原位刷新 {agent} 对话会话（已压缩 1 次）？",
     "Refresh {agent} conversation ({count} compactions)?": "原位刷新 {agent} 对话会话（已压缩 {count} 次）？",
+    "Refresh {agent} conversation (context ceiling reached)?": "原位刷新 {agent} 对话会话（上下文已达上限）？",
     "Replaces the degraded context window in place while deterministically carrying over all verbatim user prompts, recent visible replies, and live session ledgers.": (
         "原位替换多次压缩老化的对话窗口，自动零改写带入本场全部用户原话、近期完整可见问答与实时工作记录。"
     ),
@@ -1542,6 +1546,7 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Details [d]": "详情 [d]",
     "Pause & fault diagnostics": "异常与暂停诊断",
     "Show full reason": "展开完整原因",
+    "Expand": "展开",
     "Collapse": "收起",
     "Copy details": "复制详情",
     "Copy [c]": "复制 [c]",

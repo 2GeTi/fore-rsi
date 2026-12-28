@@ -14,7 +14,7 @@ pub(crate) struct PopupPaneState {
     pub height: Option<crate::popup_size::PopupSize>,
 }
 
-use crate::terminal_theme::{HostAppearance, TerminalTheme};
+use crate::host_term::theme::{HostAppearance, TerminalTheme};
 use crate::workspace::Workspace;
 
 // ---------------------------------------------------------------------------
@@ -751,7 +751,7 @@ pub struct AgentNotificationDelivery {
     pub kind: ToastKind,
     pub toast: Option<ToastNotification>,
     pub client_notification: Option<ToastNotification>,
-    pub sound: Option<crate::sound::Sound>,
+    pub sound: Option<crate::host_term::sound::Sound>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

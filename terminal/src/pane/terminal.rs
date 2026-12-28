@@ -206,7 +206,7 @@ pub(crate) struct GhosttyPaneCore {
     pub kitty_keyboard: KittyKeyboardTracker,
     pub initial_default_foreground: Option<crate::ghostty::RgbColor>,
     pub initial_default_background: Option<crate::ghostty::RgbColor>,
-    pub host_terminal_theme: crate::terminal_theme::TerminalTheme,
+    pub host_terminal_theme: crate::host_term::theme::TerminalTheme,
     pub transient_default_color_owner_pgid: Option<u32>,
     pub default_color_tracker: DefaultColorOscTracker,
     pub default_color_event_tracker: DefaultColorEventTracker,
@@ -540,7 +540,10 @@ impl PaneTerminal {
         self.ghostty.recent_unwrapped_ansi_snapshot(lines)
     }
 
-    pub fn extract_selection(&self, selection: &crate::selection::Selection) -> Option<String> {
+    pub fn extract_selection(
+        &self,
+        selection: &crate::input::selection::Selection,
+    ) -> Option<String> {
         self.ghostty.extract_selection(selection)
     }
 
@@ -592,13 +595,13 @@ impl PaneTerminal {
         self.ghostty.kitty_image_fingerprints(image_ids)
     }
 
-    pub fn apply_host_terminal_theme(&self, theme: crate::terminal_theme::TerminalTheme) {
+    pub fn apply_host_terminal_theme(&self, theme: crate::host_term::theme::TerminalTheme) {
         self.ghostty.apply_host_terminal_theme(theme);
     }
 
     pub fn apply_host_terminal_appearance(
         &self,
-        appearance: Option<crate::terminal_theme::HostAppearance>,
+        appearance: Option<crate::host_term::theme::HostAppearance>,
     ) -> Option<Bytes> {
         self.ghostty.apply_host_terminal_appearance(appearance)
     }
@@ -1192,7 +1195,7 @@ impl GhosttyPaneTerminal {
                 kitty_keyboard: KittyKeyboardTracker::default(),
                 initial_default_foreground,
                 initial_default_background,
-                host_terminal_theme: crate::terminal_theme::TerminalTheme::default(),
+                host_terminal_theme: crate::host_term::theme::TerminalTheme::default(),
                 transient_default_color_owner_pgid: None,
                 default_color_tracker: DefaultColorOscTracker::default(),
                 default_color_event_tracker: DefaultColorEventTracker::default(),
@@ -1216,7 +1219,7 @@ impl GhosttyPaneTerminal {
         }
     }
 
-    pub fn apply_host_terminal_theme(&self, theme: crate::terminal_theme::TerminalTheme) {
+    pub fn apply_host_terminal_theme(&self, theme: crate::host_term::theme::TerminalTheme) {
         if let Ok(mut core) = self.core.lock() {
             let foreground_unowned = !core.child_default_foreground_changed;
             let background_unowned = !core.child_default_background_changed;
@@ -1250,12 +1253,12 @@ impl GhosttyPaneTerminal {
 
     pub fn apply_host_terminal_appearance(
         &self,
-        appearance: Option<crate::terminal_theme::HostAppearance>,
+        appearance: Option<crate::host_term::theme::HostAppearance>,
     ) -> Option<Bytes> {
         let mut core = self.core.lock().ok()?;
         let color_scheme = appearance.map(|appearance| match appearance {
-            crate::terminal_theme::HostAppearance::Dark => crate::ghostty::ColorScheme::Dark,
-            crate::terminal_theme::HostAppearance::Light => crate::ghostty::ColorScheme::Light,
+            crate::host_term::theme::HostAppearance::Dark => crate::ghostty::ColorScheme::Dark,
+            crate::host_term::theme::HostAppearance::Light => crate::ghostty::ColorScheme::Light,
         });
         let previous = core.terminal.set_color_scheme(color_scheme);
 
@@ -1357,7 +1360,7 @@ impl GhosttyPaneTerminal {
         bytes: &[u8],
         _response_writer: &mpsc::Sender<Bytes>,
     ) -> ProcessBytesResult {
-        crate::render_prof::counter("pty.bytes", bytes.len() as u64);
+        crate::ui::render_prof::counter("pty.bytes", bytes.len() as u64);
         let Ok(mut core) = self.core.lock() else {
             error!(pane = pane_id.raw(), "ghostty core lock poisoned in reader");
             return ProcessBytesResult {
@@ -1410,7 +1413,7 @@ impl GhosttyPaneTerminal {
             .terminal
             .mode_get(crate::ghostty::MODE_SYNCHRONIZED_OUTPUT)
             .unwrap_or(false);
-        let write_started = crate::render_prof::timer();
+        let write_started = crate::ui::render_prof::timer();
         self.write_pty_bytes_with_ordered_responses(
             &mut core,
             bytes,
@@ -1429,7 +1432,7 @@ impl GhosttyPaneTerminal {
             .next_back();
         #[cfg(windows)]
         windows_recent_fallback::update_after_write(&mut core);
-        crate::render_prof::duration_since("pty.ghostty_write", write_started);
+        crate::ui::render_prof::duration_since("pty.ghostty_write", write_started);
 
         let has_kitty_graphics_sequence =
             crate::kitty_graphics::is_enabled() && contains_kitty_graphics_sequence(bytes);
@@ -1448,9 +1451,9 @@ impl GhosttyPaneTerminal {
         }
         // Intermediate synchronized-frame positions must not become settled cursors.
         if CURSOR_POSITION_SETTLE_ENABLED && !synchronized_output {
-            let cursor_started = crate::render_prof::timer();
+            let cursor_started = crate::ui::render_prof::timer();
             let cursor_after_write = current_cursor_state(&mut core);
-            crate::render_prof::duration_since("pty.cursor_state_update", cursor_started);
+            crate::ui::render_prof::duration_since("pty.cursor_state_update", cursor_started);
             core.cursor_settle_state
                 .observe(cursor_after_write, Instant::now());
         }
@@ -1469,13 +1472,13 @@ impl GhosttyPaneTerminal {
             CURSOR_POSITION_SETTLE_ENABLED,
         );
         if request_render {
-            crate::render_prof::event("pty.request_render");
+            crate::ui::render_prof::event("pty.request_render");
         }
         if render_delay.is_some() {
-            crate::render_prof::event("pty.request_render_delayed");
+            crate::ui::render_prof::event("pty.request_render_delayed");
         }
         if synchronized_output {
-            crate::render_prof::event("pty.synchronized_output_suppressed");
+            crate::ui::render_prof::event("pty.synchronized_output_suppressed");
         }
         ProcessBytesResult {
             request_render,
@@ -2305,7 +2308,10 @@ impl GhosttyPaneTerminal {
             .flatten()
     }
 
-    pub fn extract_selection(&self, selection: &crate::selection::Selection) -> Option<String> {
+    pub fn extract_selection(
+        &self,
+        selection: &crate::input::selection::Selection,
+    ) -> Option<String> {
         self.core
             .lock()
             .ok()
@@ -2619,24 +2625,27 @@ fn ghostty_collect_dirty_patch(
     area_width: u16,
     area_height: u16,
 ) -> TerminalDirtyPatchOutcome {
-    let prof_started = crate::render_prof::timer();
+    let prof_started = crate::ui::render_prof::timer();
     macro_rules! finish {
         ($outcome:expr) => {{
             let outcome = $outcome;
             if let Some(started) = prof_started {
-                crate::render_prof::duration("dirty_collect.total", started.elapsed());
+                crate::ui::render_prof::duration("dirty_collect.total", started.elapsed());
                 match &outcome {
                     TerminalDirtyPatchOutcome::Clean => {
-                        crate::render_prof::event("dirty_collect.clean");
+                        crate::ui::render_prof::event("dirty_collect.clean");
                     }
                     TerminalDirtyPatchOutcome::Fallback => {
-                        crate::render_prof::event("dirty_collect.fallback");
+                        crate::ui::render_prof::event("dirty_collect.fallback");
                     }
                     TerminalDirtyPatchOutcome::Patch(patch) => {
-                        crate::render_prof::event("dirty_collect.patch");
-                        crate::render_prof::counter("dirty_collect.rows", patch.rows.len() as u64);
+                        crate::ui::render_prof::event("dirty_collect.patch");
+                        crate::ui::render_prof::counter(
+                            "dirty_collect.rows",
+                            patch.rows.len() as u64,
+                        );
                         let cells = patch.rows.iter().map(|(_, cells)| cells.len() as u64).sum();
-                        crate::render_prof::counter("dirty_collect.cells", cells);
+                        crate::ui::render_prof::counter("dirty_collect.cells", cells);
                     }
                 }
             }
@@ -2645,7 +2654,7 @@ fn ghostty_collect_dirty_patch(
     }
     macro_rules! fallback {
         ($reason:literal) => {{
-            crate::render_prof::event(concat!("dirty_fallback.", $reason));
+            crate::ui::render_prof::event(concat!("dirty_fallback.", $reason));
             finish!(TerminalDirtyPatchOutcome::Fallback);
         }};
     }
@@ -3093,7 +3102,7 @@ fn ghostty_set_scroll_offset_from_bottom(
 
 fn ghostty_extract_selection(
     core: &mut GhosttyPaneCore,
-    selection: &crate::selection::Selection,
+    selection: &crate::input::selection::Selection,
 ) -> Result<String, crate::ghostty::Error> {
     let ((start_row, start_col), (end_row, end_col)) = selection.ordered_cells();
     core.terminal
@@ -3487,7 +3496,9 @@ fn osc_rgb_response(command: &str, r: u8, g: u8, b: u8) -> Bytes {
     Bytes::from(format!("\x1b]{command};rgb:{r:04x}/{g:04x}/{b:04x}\x1b\\"))
 }
 
-fn host_theme_color_to_ghostty(color: crate::terminal_theme::RgbColor) -> crate::ghostty::RgbColor {
+fn host_theme_color_to_ghostty(
+    color: crate::host_term::theme::RgbColor,
+) -> crate::ghostty::RgbColor {
     crate::ghostty::RgbColor {
         r: color.r,
         g: color.g,
@@ -3518,7 +3529,7 @@ fn mark_child_default_color_changed(
 
 fn ghostty_default_fg(
     color: crate::ghostty::RgbColor,
-    host_theme: crate::terminal_theme::TerminalTheme,
+    host_theme: crate::host_term::theme::TerminalTheme,
     initial_default_foreground: Option<crate::ghostty::RgbColor>,
 ) -> Option<Color> {
     if let Some(host_foreground) = host_theme.foreground {
@@ -3536,7 +3547,7 @@ fn ghostty_default_fg(
 
 fn ghostty_default_bg(
     color: crate::ghostty::RgbColor,
-    host_theme: crate::terminal_theme::TerminalTheme,
+    host_theme: crate::host_term::theme::TerminalTheme,
     initial_default_background: Option<crate::ghostty::RgbColor>,
 ) -> Option<Color> {
     if let Some(host_background) = host_theme.background {
@@ -3552,8 +3563,8 @@ fn ghostty_default_bg(
     }
 }
 
-fn terminal_theme_color(color: crate::ghostty::RgbColor) -> crate::terminal_theme::RgbColor {
-    crate::terminal_theme::RgbColor {
+fn terminal_theme_color(color: crate::ghostty::RgbColor) -> crate::host_term::theme::RgbColor {
+    crate::host_term::theme::RgbColor {
         r: color.r,
         g: color.g,
         b: color.b,
@@ -4667,13 +4678,13 @@ mod tests {
         {
             let mut core = pane.core.lock().unwrap();
             core.transient_default_color_owner_pgid = Some(42);
-            core.host_terminal_theme = crate::terminal_theme::TerminalTheme {
-                foreground: Some(crate::terminal_theme::RgbColor {
+            core.host_terminal_theme = crate::host_term::theme::TerminalTheme {
+                foreground: Some(crate::host_term::theme::RgbColor {
                     r: 0xaa,
                     g: 0xbb,
                     b: 0xcc,
                 }),
-                background: Some(crate::terminal_theme::RgbColor {
+                background: Some(crate::host_term::theme::RgbColor {
                     r: 0x11,
                     g: 0x22,
                     b: 0x33,
@@ -4694,13 +4705,13 @@ mod tests {
         {
             let mut core = pane.core.lock().unwrap();
             core.transient_default_color_owner_pgid = Some(42);
-            core.host_terminal_theme = crate::terminal_theme::TerminalTheme {
-                foreground: Some(crate::terminal_theme::RgbColor {
+            core.host_terminal_theme = crate::host_term::theme::TerminalTheme {
+                foreground: Some(crate::host_term::theme::RgbColor {
                     r: 0xaa,
                     g: 0xbb,
                     b: 0xcc,
                 }),
-                background: Some(crate::terminal_theme::RgbColor {
+                background: Some(crate::host_term::theme::RgbColor {
                     r: 0x11,
                     g: 0x22,
                     b: 0x33,
@@ -5475,8 +5486,8 @@ mod tests {
         let pane_id = PaneId::from_raw(1);
         pane.process_pty_bytes(pane_id, 0, b"\x1b[>5u", &tx);
 
-        let mut events = crate::raw_input::parse_raw_input_bytes_sync(b"\x1b\x06");
-        let crate::raw_input::RawInputEvent::Key(key) = events.remove(0) else {
+        let mut events = crate::input::raw_input::parse_raw_input_bytes_sync(b"\x1b\x06");
+        let crate::input::raw_input::RawInputEvent::Key(key) = events.remove(0) else {
             panic!("expected key event");
         };
         let encoded = pane.encode_terminal_key(key);
@@ -5890,7 +5901,7 @@ mod tests {
             .scroll_metrics()
             .expect("scroll metrics after initial scroll");
         let mut selection =
-            crate::selection::Selection::anchor(PaneId::from_raw(1), 0, 0, Some(metrics));
+            crate::input::selection::Selection::anchor(PaneId::from_raw(1), 0, 0, Some(metrics));
         selection.drag(5, 2, Rect::new(0, 0, 8, 3), Some(metrics));
 
         pane.scroll_reset();
@@ -6521,7 +6532,7 @@ mod tests {
         let pane_id = PaneId::from_raw(1);
 
         assert!(pane
-            .apply_host_terminal_appearance(Some(crate::terminal_theme::HostAppearance::Dark))
+            .apply_host_terminal_appearance(Some(crate::host_term::theme::HostAppearance::Dark))
             .is_none());
         let query = pane.process_pty_bytes(pane_id, 0, b"\x1b[?996n", &tx);
         assert_eq!(
@@ -6531,10 +6542,12 @@ mod tests {
 
         pane.process_pty_bytes(pane_id, 0, b"\x1b[?2031h", &tx);
         assert!(pane
-            .apply_host_terminal_appearance(Some(crate::terminal_theme::HostAppearance::Dark))
+            .apply_host_terminal_appearance(Some(crate::host_term::theme::HostAppearance::Dark))
             .is_none());
         assert_eq!(
-            pane.apply_host_terminal_appearance(Some(crate::terminal_theme::HostAppearance::Light)),
+            pane.apply_host_terminal_appearance(Some(
+                crate::host_term::theme::HostAppearance::Light
+            )),
             Some(Bytes::from_static(b"\x1b[?997;2n"))
         );
 
@@ -6542,12 +6555,12 @@ mod tests {
         let unknown_query = pane.process_pty_bytes(pane_id, 0, b"\x1b[?996n", &tx);
         assert!(unknown_query.terminal_responses.is_empty());
         assert!(pane
-            .apply_host_terminal_appearance(Some(crate::terminal_theme::HostAppearance::Dark))
+            .apply_host_terminal_appearance(Some(crate::host_term::theme::HostAppearance::Dark))
             .is_none());
 
         pane.process_pty_bytes(pane_id, 0, b"\x1bc", &tx);
         assert!(pane
-            .apply_host_terminal_appearance(Some(crate::terminal_theme::HostAppearance::Light))
+            .apply_host_terminal_appearance(Some(crate::host_term::theme::HostAppearance::Light))
             .is_none());
         assert!(rx.try_recv().is_err());
     }
@@ -6590,8 +6603,8 @@ mod tests {
                 let terminal = crate::ghostty::Terminal::new(20, 5, 0).unwrap();
                 let pane = GhosttyPaneTerminal::new(terminal, tx.clone()).unwrap();
                 let pane_id = PaneId::from_raw(1);
-                pane.apply_host_terminal_theme(crate::terminal_theme::TerminalTheme {
-                    background: Some(crate::terminal_theme::RgbColor {
+                pane.apply_host_terminal_theme(crate::host_term::theme::TerminalTheme {
+                    background: Some(crate::host_term::theme::RgbColor {
                         r: 0,
                         g: 0x2b,
                         b: 0x36,
@@ -6699,9 +6712,9 @@ mod tests {
         let terminal = crate::ghostty::Terminal::new(20, 5, 0).unwrap();
         let pane = GhosttyPaneTerminal::new(terminal, tx.clone()).unwrap();
         let pane_id = PaneId::from_raw(1);
-        pane.apply_host_terminal_theme(crate::terminal_theme::TerminalTheme {
+        pane.apply_host_terminal_theme(crate::host_term::theme::TerminalTheme {
             foreground: None,
-            background: Some(crate::terminal_theme::RgbColor {
+            background: Some(crate::host_term::theme::RgbColor {
                 r: 0x00,
                 g: 0x2b,
                 b: 0x36,
@@ -6731,9 +6744,9 @@ mod tests {
         let result = pane.process_pty_bytes(pane_id, 0, b"\x1b]11;#112233\x07", &tx);
         assert!(result.terminal_responses.is_empty());
 
-        pane.apply_host_terminal_theme(crate::terminal_theme::TerminalTheme {
+        pane.apply_host_terminal_theme(crate::host_term::theme::TerminalTheme {
             foreground: None,
-            background: Some(crate::terminal_theme::RgbColor {
+            background: Some(crate::host_term::theme::RgbColor {
                 r: 0xaa,
                 g: 0xbb,
                 b: 0xcc,
@@ -6757,9 +6770,9 @@ mod tests {
         let pane_id = PaneId::from_raw(1);
 
         pane.process_pty_bytes(pane_id, 0, b"\x1b]11;#112233\x07", &tx);
-        pane.apply_host_terminal_theme(crate::terminal_theme::TerminalTheme {
+        pane.apply_host_terminal_theme(crate::host_term::theme::TerminalTheme {
             foreground: None,
-            background: Some(crate::terminal_theme::RgbColor {
+            background: Some(crate::host_term::theme::RgbColor {
                 r: 0xaa,
                 g: 0xbb,
                 b: 0xcc,
@@ -6799,8 +6812,8 @@ mod tests {
         let terminal = crate::ghostty::Terminal::new(20, 5, 0).unwrap();
         let pane = GhosttyPaneTerminal::new(terminal, tx.clone()).unwrap();
         let pane_id = PaneId::from_raw(1);
-        pane.apply_host_terminal_theme(crate::terminal_theme::TerminalTheme {
-            background: Some(crate::terminal_theme::RgbColor {
+        pane.apply_host_terminal_theme(crate::host_term::theme::TerminalTheme {
+            background: Some(crate::host_term::theme::RgbColor {
                 r: 0x00,
                 g: 0x2b,
                 b: 0x36,
@@ -6921,9 +6934,9 @@ mod tests {
         let terminal = crate::ghostty::Terminal::new(20, 5, 0).unwrap();
         let pane = GhosttyPaneTerminal::new(terminal, tx.clone()).unwrap();
         let pane_id = PaneId::from_raw(1);
-        pane.apply_host_terminal_theme(crate::terminal_theme::TerminalTheme {
+        pane.apply_host_terminal_theme(crate::host_term::theme::TerminalTheme {
             foreground: None,
-            background: Some(crate::terminal_theme::RgbColor {
+            background: Some(crate::host_term::theme::RgbColor {
                 r: 0x00,
                 g: 0x2b,
                 b: 0x36,
@@ -6949,9 +6962,9 @@ mod tests {
         let pane = GhosttyPaneTerminal::new(terminal, tx.clone()).unwrap();
         let pane_id = PaneId::from_raw(1);
         pane.apply_host_terminal_theme(
-            crate::terminal_theme::TerminalTheme::default().with_palette_color(
+            crate::host_term::theme::TerminalTheme::default().with_palette_color(
                 0,
-                crate::terminal_theme::RgbColor {
+                crate::host_term::theme::RgbColor {
                     r: 0x11,
                     g: 0x22,
                     b: 0x33,
@@ -6976,12 +6989,12 @@ mod tests {
         let terminal = crate::ghostty::Terminal::new(20, 5, 0).unwrap();
         let pane = GhosttyPaneTerminal::new(terminal, tx.clone()).unwrap();
         let pane_id = PaneId::from_raw(1);
-        let mut theme = crate::terminal_theme::TerminalTheme::default();
+        let mut theme = crate::host_term::theme::TerminalTheme::default();
         let mut queries = String::new();
         for index in 0..=u8::MAX {
             theme = theme.with_palette_color(
                 index,
-                crate::terminal_theme::RgbColor {
+                crate::host_term::theme::RgbColor {
                     r: index,
                     g: 0x22,
                     b: 0x33,
@@ -7011,9 +7024,9 @@ mod tests {
         let pane = GhosttyPaneTerminal::new(terminal, tx.clone()).unwrap();
         let pane_id = PaneId::from_raw(1);
         pane.apply_host_terminal_theme(
-            crate::terminal_theme::TerminalTheme::default().with_palette_color(
+            crate::host_term::theme::TerminalTheme::default().with_palette_color(
                 7,
-                crate::terminal_theme::RgbColor {
+                crate::host_term::theme::RgbColor {
                     r: 0x11,
                     g: 0x22,
                     b: 0x33,
@@ -7023,9 +7036,9 @@ mod tests {
         pane.process_pty_bytes(pane_id, 0, b"\x1b]4;7;rgb:aa/bb/cc\x1b\\", &tx);
 
         pane.apply_host_terminal_theme(
-            crate::terminal_theme::TerminalTheme::default().with_palette_color(
+            crate::host_term::theme::TerminalTheme::default().with_palette_color(
                 7,
-                crate::terminal_theme::RgbColor {
+                crate::host_term::theme::RgbColor {
                     r: 0x44,
                     g: 0x55,
                     b: 0x66,
@@ -7102,9 +7115,9 @@ mod tests {
         let pane = GhosttyPaneTerminal::new(terminal, tx.clone()).unwrap();
         let pane_id = PaneId::from_raw(1);
         let color = current_palette_color(&pane, 0);
-        pane.apply_host_terminal_theme(crate::terminal_theme::TerminalTheme {
+        pane.apply_host_terminal_theme(crate::host_term::theme::TerminalTheme {
             foreground: None,
-            background: Some(crate::terminal_theme::RgbColor {
+            background: Some(crate::host_term::theme::RgbColor {
                 r: 0x00,
                 g: 0x2b,
                 b: 0x36,
@@ -7133,9 +7146,9 @@ mod tests {
         let terminal = crate::ghostty::Terminal::new(20, 5, 0).unwrap();
         let pane = GhosttyPaneTerminal::new(terminal, tx.clone()).unwrap();
         let pane_id = PaneId::from_raw(1);
-        pane.apply_host_terminal_theme(crate::terminal_theme::TerminalTheme {
+        pane.apply_host_terminal_theme(crate::host_term::theme::TerminalTheme {
             foreground: None,
-            background: Some(crate::terminal_theme::RgbColor {
+            background: Some(crate::host_term::theme::RgbColor {
                 r: 0x00,
                 g: 0x2b,
                 b: 0x36,
@@ -7158,13 +7171,13 @@ mod tests {
         let terminal = crate::ghostty::Terminal::new(20, 5, 0).unwrap();
         let pane = GhosttyPaneTerminal::new(terminal, tx.clone()).unwrap();
         let pane_id = PaneId::from_raw(1);
-        pane.apply_host_terminal_theme(crate::terminal_theme::TerminalTheme {
-            foreground: Some(crate::terminal_theme::RgbColor {
+        pane.apply_host_terminal_theme(crate::host_term::theme::TerminalTheme {
+            foreground: Some(crate::host_term::theme::RgbColor {
                 r: 0x65,
                 g: 0x7b,
                 b: 0x83,
             }),
-            background: Some(crate::terminal_theme::RgbColor {
+            background: Some(crate::host_term::theme::RgbColor {
                 r: 0xfd,
                 g: 0xf6,
                 b: 0xe3,
@@ -7261,8 +7274,8 @@ mod tests {
         let terminal = crate::ghostty::Terminal::new(20, 5, 0).unwrap();
         let pane = GhosttyPaneTerminal::new(terminal, tx.clone()).unwrap();
         let pane_id = PaneId::from_raw(1);
-        pane.apply_host_terminal_theme(crate::terminal_theme::TerminalTheme {
-            foreground: Some(crate::terminal_theme::RgbColor {
+        pane.apply_host_terminal_theme(crate::host_term::theme::TerminalTheme {
+            foreground: Some(crate::host_term::theme::RgbColor {
                 r: 0x65,
                 g: 0x7b,
                 b: 0x83,
@@ -7286,8 +7299,8 @@ mod tests {
         let terminal = crate::ghostty::Terminal::new(20, 5, 0).unwrap();
         let pane = GhosttyPaneTerminal::new(terminal, tx.clone()).unwrap();
         let pane_id = PaneId::from_raw(1);
-        pane.apply_host_terminal_theme(crate::terminal_theme::TerminalTheme {
-            foreground: Some(crate::terminal_theme::RgbColor {
+        pane.apply_host_terminal_theme(crate::host_term::theme::TerminalTheme {
+            foreground: Some(crate::host_term::theme::RgbColor {
                 r: 0x65,
                 g: 0x7b,
                 b: 0x83,
@@ -7312,8 +7325,8 @@ mod tests {
         let terminal = crate::ghostty::Terminal::new(20, 5, 0).unwrap();
         let pane = GhosttyPaneTerminal::new(terminal, tx.clone()).unwrap();
         let pane_id = PaneId::from_raw(1);
-        pane.apply_host_terminal_theme(crate::terminal_theme::TerminalTheme {
-            foreground: Some(crate::terminal_theme::RgbColor {
+        pane.apply_host_terminal_theme(crate::host_term::theme::TerminalTheme {
+            foreground: Some(crate::host_term::theme::RgbColor {
                 r: 0x65,
                 g: 0x7b,
                 b: 0x83,
@@ -7338,13 +7351,13 @@ mod tests {
         let terminal = crate::ghostty::Terminal::new(20, 5, 0).unwrap();
         let pane = GhosttyPaneTerminal::new(terminal, tx.clone()).unwrap();
         let pane_id = PaneId::from_raw(1);
-        pane.apply_host_terminal_theme(crate::terminal_theme::TerminalTheme {
-            foreground: Some(crate::terminal_theme::RgbColor {
+        pane.apply_host_terminal_theme(crate::host_term::theme::TerminalTheme {
+            foreground: Some(crate::host_term::theme::RgbColor {
                 r: 0x65,
                 g: 0x7b,
                 b: 0x83,
             }),
-            background: Some(crate::terminal_theme::RgbColor {
+            background: Some(crate::host_term::theme::RgbColor {
                 r: 0xfd,
                 g: 0xf6,
                 b: 0xe3,
@@ -7372,9 +7385,9 @@ mod tests {
         let terminal = crate::ghostty::Terminal::new(20, 5, 0).unwrap();
         let pane = GhosttyPaneTerminal::new(terminal, tx.clone()).unwrap();
         let pane_id = PaneId::from_raw(1);
-        pane.apply_host_terminal_theme(crate::terminal_theme::TerminalTheme {
+        pane.apply_host_terminal_theme(crate::host_term::theme::TerminalTheme {
             foreground: None,
-            background: Some(crate::terminal_theme::RgbColor {
+            background: Some(crate::host_term::theme::RgbColor {
                 r: 0xfd,
                 g: 0xf6,
                 b: 0xe3,
@@ -7403,8 +7416,8 @@ mod tests {
         let terminal = crate::ghostty::Terminal::new(20, 5, 0).unwrap();
         let pane = GhosttyPaneTerminal::new(terminal, tx.clone()).unwrap();
         let pane_id = PaneId::from_raw(1);
-        pane.apply_host_terminal_theme(crate::terminal_theme::TerminalTheme {
-            foreground: Some(crate::terminal_theme::RgbColor {
+        pane.apply_host_terminal_theme(crate::host_term::theme::TerminalTheme {
+            foreground: Some(crate::host_term::theme::RgbColor {
                 r: 0xfd,
                 g: 0xf6,
                 b: 0xe3,
@@ -7434,9 +7447,9 @@ mod tests {
         let terminal = crate::ghostty::Terminal::new(20, 5, 0).unwrap();
         let pane = GhosttyPaneTerminal::new(terminal, tx.clone()).unwrap();
         let pane_id = PaneId::from_raw(1);
-        pane.apply_host_terminal_theme(crate::terminal_theme::TerminalTheme {
+        pane.apply_host_terminal_theme(crate::host_term::theme::TerminalTheme {
             foreground: None,
-            background: Some(crate::terminal_theme::RgbColor {
+            background: Some(crate::host_term::theme::RgbColor {
                 r: 0xfd,
                 g: 0xf6,
                 b: 0xe3,
@@ -7465,13 +7478,13 @@ mod tests {
         let (tx, _rx) = mpsc::channel(4);
         let terminal = crate::ghostty::Terminal::new(20, 5, 0).unwrap();
         let pane = GhosttyPaneTerminal::new(terminal, tx).unwrap();
-        let host_theme = crate::terminal_theme::TerminalTheme {
-            foreground: Some(crate::terminal_theme::RgbColor {
+        let host_theme = crate::host_term::theme::TerminalTheme {
+            foreground: Some(crate::host_term::theme::RgbColor {
                 r: 0xaa,
                 g: 0xbb,
                 b: 0xcc,
             }),
-            background: Some(crate::terminal_theme::RgbColor {
+            background: Some(crate::host_term::theme::RgbColor {
                 r: 0x11,
                 g: 0x22,
                 b: 0x33,
@@ -7504,13 +7517,13 @@ mod tests {
         let (tx, _rx) = mpsc::channel(4);
         let terminal = crate::ghostty::Terminal::new(20, 5, 0).unwrap();
         let pane = GhosttyPaneTerminal::new(terminal, tx).unwrap();
-        let host_theme = crate::terminal_theme::TerminalTheme {
-            foreground: Some(crate::terminal_theme::RgbColor {
+        let host_theme = crate::host_term::theme::TerminalTheme {
+            foreground: Some(crate::host_term::theme::RgbColor {
                 r: 0xaa,
                 g: 0xbb,
                 b: 0xcc,
             }),
-            background: Some(crate::terminal_theme::RgbColor {
+            background: Some(crate::host_term::theme::RgbColor {
                 r: 0x11,
                 g: 0x22,
                 b: 0x33,
@@ -7542,13 +7555,13 @@ mod tests {
         let (tx, _rx) = mpsc::channel(4);
         let terminal = crate::ghostty::Terminal::new(20, 5, 0).unwrap();
         let pane = GhosttyPaneTerminal::new(terminal, tx).unwrap();
-        let host_theme = crate::terminal_theme::TerminalTheme {
-            foreground: Some(crate::terminal_theme::RgbColor {
+        let host_theme = crate::host_term::theme::TerminalTheme {
+            foreground: Some(crate::host_term::theme::RgbColor {
                 r: 0xaa,
                 g: 0xbb,
                 b: 0xcc,
             }),
-            background: Some(crate::terminal_theme::RgbColor {
+            background: Some(crate::host_term::theme::RgbColor {
                 r: 0x11,
                 g: 0x22,
                 b: 0x33,
@@ -7580,13 +7593,13 @@ mod tests {
         let (tx, _rx) = mpsc::channel(4);
         let terminal = crate::ghostty::Terminal::new(20, 5, 0).unwrap();
         let pane = GhosttyPaneTerminal::new(terminal, tx).unwrap();
-        let host_theme = crate::terminal_theme::TerminalTheme {
-            foreground: Some(crate::terminal_theme::RgbColor {
+        let host_theme = crate::host_term::theme::TerminalTheme {
+            foreground: Some(crate::host_term::theme::RgbColor {
                 r: 0xaa,
                 g: 0xbb,
                 b: 0xcc,
             }),
-            background: Some(crate::terminal_theme::RgbColor {
+            background: Some(crate::host_term::theme::RgbColor {
                 r: 0x11,
                 g: 0x22,
                 b: 0x33,

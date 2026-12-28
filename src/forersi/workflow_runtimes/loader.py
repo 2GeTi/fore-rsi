@@ -37,12 +37,17 @@ from pkgutil import resolve_name
 from typing import TYPE_CHECKING
 
 from forersi.config import Config, WorkflowConfig
-from forersi.utils.paths import resolve_project_path, write_private_text
-from forersi.workflow_runtimes.knowledge_store import KNOWLEDGE_DIR_NAME
-from forersi.workflow_runtimes.session_location import (
+from forersi.sessions.location import (
     looks_like_workflow_path_spec,
     split_workflow_spec_class_suffix,
 )
+from forersi.utils.paths import (
+    read_json_object,
+    read_jsonl_objects,
+    resolve_project_path,
+    write_private_text,
+)
+from forersi.workflow_runtimes.knowledge.store import KNOWLEDGE_DIR_NAME
 
 if TYPE_CHECKING:
     from forersi.workflow_runtimes.base_workflow import BaseWorkflow
@@ -735,15 +740,10 @@ def archive_prior_session_workflow(
         key=lambda entry: (parse_archive_sequence(entry.name), entry.name),
     )
     max_seq = max((parse_archive_sequence(entry.name) for entry in existing_archives), default=0)
-    if history_path.is_file():
-        with suppress(OSError, UnicodeError):
-            for raw_line in history_path.read_text(encoding="utf-8").splitlines():
-                if not raw_line.strip():
-                    continue
-                with suppress(json.JSONDecodeError):
-                    parsed = json.loads(raw_line)
-                    if isinstance(parsed, dict) and isinstance(parsed.get("sequence"), int):
-                        max_seq = max(max_seq, int(parsed["sequence"]))
+    for parsed in read_jsonl_objects(history_path):
+        raw_seq = parsed.get("sequence")
+        if isinstance(raw_seq, int) and not isinstance(raw_seq, bool):
+            max_seq = max(max_seq, raw_seq)
     seq = max_seq + 1
     archived_dir_str: str | None = None
     if prev_dir is not None:
@@ -763,18 +763,15 @@ def archive_prior_session_workflow(
         else None
     )
     if switched_at_elapsed is None:
-        elapsed_file = runtime_dir / "task" / "elapsed.json"
-        if elapsed_file.is_file():
-            with suppress(OSError, UnicodeError, json.JSONDecodeError):
-                parsed_elapsed = json.loads(elapsed_file.read_text(encoding="utf-8"))
-                if isinstance(parsed_elapsed, dict):
-                    raw_elapsed = parsed_elapsed.get("elapsed_seconds")
-                    if (
-                        isinstance(raw_elapsed, int | float)
-                        and not isinstance(raw_elapsed, bool)
-                        and raw_elapsed >= 0
-                    ):
-                        switched_at_elapsed = round(float(raw_elapsed), 3)
+        parsed_elapsed = read_json_object(runtime_dir / "task" / "elapsed.json")
+        if parsed_elapsed is not None:
+            raw_elapsed = parsed_elapsed.get("elapsed_seconds")
+            if (
+                isinstance(raw_elapsed, int | float)
+                and not isinstance(raw_elapsed, bool)
+                and raw_elapsed >= 0
+            ):
+                switched_at_elapsed = round(float(raw_elapsed), 3)
 
     entry: dict[str, object] = {
         "sequence": seq,
@@ -831,27 +828,21 @@ def append_workflow_transition_history(
 def detect_active_session_workflow_spec(session_dir: Path) -> str | None:
     """Return the currently active overlay directory or workflow spec recorded in `session_dir`."""
     runtime_dir = session_dir / WorkflowConfig.RUNTIME_DIR_NAME
-    active_file = runtime_dir / "active_workflow.json"
-    if active_file.is_file():
-        with suppress(OSError, UnicodeError, json.JSONDecodeError):
-            parsed = json.loads(active_file.read_text(encoding="utf-8"))
-            if isinstance(parsed, dict):
-                wf_dir = (
-                    parsed.get("workflow_dir")
-                    if parsed.get("status") == "active"
-                    else parsed.get("fallback_dir")
-                )
-                if isinstance(wf_dir, str) and wf_dir.strip():
-                    return wf_dir.strip()
-    record_file = runtime_dir / WorkflowConfig.SESSION_RECORD_NAME
-    if record_file.is_file():
-        with suppress(OSError, UnicodeError, json.JSONDecodeError):
-            parsed = json.loads(record_file.read_text(encoding="utf-8"))
-            if isinstance(parsed, dict):
-                for key in ("workflow_spec", "workflow_name"):
-                    val = parsed.get(key)
-                    if isinstance(val, str) and val.strip():
-                        return val.strip()
+    parsed_active = read_json_object(runtime_dir / "active_workflow.json")
+    if parsed_active is not None:
+        wf_dir = (
+            parsed_active.get("workflow_dir")
+            if parsed_active.get("status") == "active"
+            else parsed_active.get("fallback_dir")
+        )
+        if isinstance(wf_dir, str) and wf_dir.strip():
+            return wf_dir.strip()
+    parsed_record = read_json_object(runtime_dir / WorkflowConfig.SESSION_RECORD_NAME)
+    if parsed_record is not None:
+        for key in ("workflow_spec", "workflow_name"):
+            val = parsed_record.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
     return None
 
 

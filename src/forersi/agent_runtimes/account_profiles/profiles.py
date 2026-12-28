@@ -16,8 +16,8 @@ from dataclasses import dataclass, replace
 from hashlib import sha256
 from pathlib import Path
 
-from forersi.utils.paths import write_private_bytes, write_private_text
-from forersi.workflow_runtimes.task_state import normalize_budget_harness_key
+from forersi.utils.paths import read_json_object, write_private_bytes, write_private_text
+from forersi.workflow_runtimes.exploration_pool.task_state import normalize_budget_harness_key
 
 from .inspection import (
     AGY_FILE_TOKEN_FILENAME,
@@ -37,7 +37,6 @@ from .inspection import (
     inspect_profile_directory,
     parse_agy_oauth_token_dict,
     read_desktop_agy_oauth_payload,
-    read_json_dict,
     resolve_harness_cli_installed,
     resolve_host_home,
     state_root_for_home,
@@ -134,7 +133,7 @@ def inspect_local_harness_account(
         else info.signed_in
     )
     explicit_label = str(
-        read_json_dict(config_dir / PROFILE_METADATA_FILENAME).get("label") or ""
+        (read_json_object(config_dir / PROFILE_METADATA_FILENAME) or {}).get("label") or ""
     ).strip()
     if "@" in info.identity:
         label = info.identity
@@ -314,7 +313,7 @@ def list_account_profiles(
             )
             if not info.signed_in:
                 continue
-            metadata = read_json_dict(resolved_entry / PROFILE_METADATA_FILENAME)
+            metadata = read_json_object(resolved_entry / PROFILE_METADATA_FILENAME) or {}
             raw_saved = metadata.get("saved_at")
             saved_at = (
                 float(raw_saved)
@@ -434,7 +433,7 @@ def pi_profile_model_tier(profile: SavedAccountProfile, target_model: str | None
     elif raw.lower().startswith("gemini"):
         requested_provider = "google-ai-ultra"
     elif not raw:
-        settings = read_json_dict(profile.config_directory / "settings.json")
+        settings = read_json_object(profile.config_directory / "settings.json") or {}
         requested_provider = str(settings.get("defaultProvider") or "").strip().lower()
     else:
         requested_provider = ""
@@ -666,7 +665,10 @@ def finalize_staged_account_profile(
                 if entry_dir.is_dir()
                 and entry_dir.resolve() != final_dir
                 and is_promoted_profile_dir(entry_dir)
-                and str(read_json_dict(entry_dir / PROFILE_METADATA_FILENAME).get("label") or "")
+                and str(
+                    (read_json_object(entry_dir / PROFILE_METADATA_FILENAME) or {}).get("label")
+                    or ""
+                )
                 .strip()
                 .lower()
                 == target_label_key
@@ -675,7 +677,7 @@ def finalize_staged_account_profile(
         )
 
     prior_label = (
-        str(read_json_dict(matched_dir / PROFILE_METADATA_FILENAME).get("label") or "").strip()
+        str((read_json_object(matched_dir / PROFILE_METADATA_FILENAME) or {}).get("label") or "").strip()
         if matched_dir
         else ""
     )
@@ -698,7 +700,7 @@ def finalize_staged_account_profile(
     label = f"acct-{count + 1}" if label in ("account", "chatgpt") else label
     if not explicit_custom and not prior_label and "@" not in label:
         existing_labels = {
-            str(read_json_dict(entry / PROFILE_METADATA_FILENAME).get("label") or "").strip()
+            str((read_json_object(entry / PROFILE_METADATA_FILENAME) or {}).get("label") or "").strip()
             for entry in promoted_dirs
         }
         if default_info.signed_in and not same_as_default and default_info.identity:

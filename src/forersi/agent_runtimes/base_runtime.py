@@ -12,7 +12,7 @@ import sys
 import time
 from abc import ABC, abstractmethod
 from collections import deque
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import AsyncExitStack, suppress
 from dataclasses import replace
 from pathlib import Path
@@ -41,18 +41,11 @@ from forersi.agent_runtimes.account_profiles import (
     record_profile_quota_exhausted,
     resolve_profile_config_dir,
     resolve_quota_exhaustion_key,
+    select_ephemeral_session_api_key,
     select_member_session_api_key,
     session_key_launch_overrides,
     session_member_credential_tag,
 )
-from forersi.agent_runtimes.cache_lifecycle import (
-    CacheGapSample,
-    EndpointCacheSamplePool,
-    VendorCacheProfile,
-    calibrate_effective_cache_horizon,
-    resolve_vendor_cache_profile,
-)
-from forersi.agent_runtimes.context_window import resolve_auto_compact_tokens
 from forersi.agent_runtimes.ephemeral import (
     DEFAULT_EPHEMERAL_TIMEOUT_SECONDS,
     EphemeralSubagentError,
@@ -60,8 +53,15 @@ from forersi.agent_runtimes.ephemeral import (
     merge_ephemeral_results,
     unpriced_budget_model_error,
 )
-from forersi.agent_runtimes.pane_activation import get_pane_activation_manager
-from forersi.agent_runtimes.pricing import resolve_model_pricing
+from forersi.agent_runtimes.lifecycle.cache_lifecycle import (
+    CacheGapSample,
+    EndpointCacheSamplePool,
+    VendorCacheProfile,
+    calibrate_effective_cache_horizon,
+    resolve_vendor_cache_profile,
+)
+from forersi.agent_runtimes.lifecycle.context_window import resolve_auto_compact_tokens
+from forersi.agent_runtimes.lifecycle.pane_activation import get_pane_activation_manager
 from forersi.agent_runtimes.quota_monitor import schedule_session_pool_quota_probe
 from forersi.agent_runtimes.session_profiles import (
     bind_member_session_oauth_lease,
@@ -69,12 +69,14 @@ from forersi.agent_runtimes.session_profiles import (
     resolve_member_session_oauth_profile_id,
     select_ephemeral_session_oauth_profile,
 )
-from forersi.agent_runtimes.tool_mcp import (
+from forersi.agent_runtimes.tools.tool_mcp import (
     AgentTool,
     ToolMcpHost,
     create_tool_mcp,
 )
+from forersi.agent_runtimes.usage.pricing import resolve_model_pricing
 from forersi.config import AgentConfig, ReasoningEffort, WorkflowConfig
+from forersi.sessions.location import CONTEXT_SCOPE_ROOT_ENV
 from forersi.utils.paths import prune_covered_directories
 from forersi.utils.terminal import (
     PaneLocation,
@@ -85,13 +87,14 @@ from forersi.utils.terminal import (
     run_terminal,
     terminal_executable,
 )
-from forersi.workflow_runtimes.session_location import CONTEXT_SCOPE_ROOT_ENV
-from forersi.workflow_runtimes.task_state import normalize_budget_harness_key
+from forersi.workflow_runtimes.exploration_pool.task_state import normalize_budget_harness_key
 
 type MessageDeliveryMode = Literal["queue", "steer"]
 
 AGENT_STATE_METADATA_KEY = "forersi_state"
 AGENT_TOOL_CALLS_METADATA_KEY = "forersi_tool_calls"
+AGENT_SEAT_TOOL_CALLS_METADATA_KEY = "forersi_seat_tool_calls"
+AGENT_WAIT_TARGET_METADATA_KEY = "forersi_wait_target"
 LOOPBACK_MCP_TIMEOUT_SECONDS = 86_400
 _MIN_HEADLESS_DAEMON_KEEPALIVE_SECONDS = 15.0
 _MAX_HEADLESS_DAEMON_KEEPALIVE_SECONDS = 1_800.0
@@ -158,6 +161,7 @@ __all__ = [
     "PromptStartTimeout",
     "member_pane_key",
     "parse_member_pane_key",
+    "resolve_ephemeral_subagent_auth",
     "resolve_inactive_member_state",
 ]
 
@@ -297,8 +301,11 @@ class AgentRuntime(ABC):
         self.awaiting_background_tasks = False
         self.preempt_lock = asyncio.Lock()
         self.current_pane_state = "ready"
+        self.current_pane_wait_target = ""
         self.current_pane_tool_calls = 0
         self.desired_pane_tool_calls = 0
+        self.current_pane_seat_tool_calls = 0
+        self.desired_pane_seat_tool_calls = 0
         self.step_completed = False
         self.step_completed_at: float | None = None
         self.last_stream_activity_at = 0.0
@@ -854,6 +861,27 @@ class AgentRuntime(ABC):
     async def archive_active_conversation(self) -> bool:
         """Archive the active member session/thread record into history before opening a clean session."""
         return False
+
+    async def _unlink_empty_turn1_records(self) -> bool:
+        """Delete an empty zero-output Turn-1 shell binding without recording a history generation."""
+        return False
+
+    async def discard_empty_turn1_shell(self) -> bool:
+        """Purge an unverified zero-output Turn-1 `429`/auth shell so failover retries Turn 1 cleanly on `-1`."""
+        if self.closed:
+            return False
+        files = self.conversation_files()
+        if files and await asyncio.to_thread(transcript_has_assistant_activity, files):
+            return False
+        async with self.lifecycle, self.message_lock:
+            files = self.conversation_files()
+            if files and await asyncio.to_thread(transcript_has_assistant_activity, files):
+                return False
+            await self.prepare_for_conversation_reset()
+            removed = await self._unlink_empty_turn1_records()
+            self.last_prompt_accepted = False
+            self.pending_missing_session_briefing_reason = None
+            return removed
 
     async def reset_conversation(self) -> bool:
         """Archive the active native conversation so the next turn starts from clean zero context.
@@ -1548,18 +1576,67 @@ class AgentRuntime(ABC):
         _ = model, session_dir
         return False
 
+    @classmethod
+    async def _can_open_session_standby(
+        cls,
+        executable: Path | None,
+        oauth_probe: Callable[[Path], Awaitable[bool]],
+        *,
+        model: str | None = None,
+        session_dir: Path | None = None,
+        extra_exceptions: tuple[type[BaseException], ...] = (),
+    ) -> bool:
+        """Shared standby check probing session API keys first, then `oauth_probe(executable)`."""
+        if executable is None:
+            return False
+        try:
+            if (
+                keys_ok := await cls.check_session_api_keys_ready(
+                    model=model,
+                    session_dir=session_dir,
+                )
+            ) is not None:
+                return keys_ok
+            return await oauth_probe(executable)
+        except (OSError, SystemExit, *extra_exceptions):
+            return False
+
+    @classmethod
+    async def _ensure_session_or_interactive_auth(
+        cls,
+        executable: Path,
+        oauth_probe: Callable[[Path], Awaitable[bool]],
+        *,
+        harness_key: str,
+        model: str | None = None,
+        session_dir: Path | None = None,
+        sign_in_fn: Callable[[dict[str, str]], Awaitable[bool]] | None = None,
+    ) -> None:
+        """Shared session-key -> session-OAuth-pool -> isolated/default interactive sign-in guard."""
+        from forersi.agent_runtimes.authentication import (
+            CANCELLED_SIGN_IN,
+            run_isolated_or_default_sign_in,
+        )
+
+        if await cls.verify_session_api_keys_or_exit(model=model, session_dir=session_dir):
+            return
+        if await oauth_probe(executable):
+            return
+        effective_sign_in = sign_in_fn or (
+            lambda env: cls.interactive_sign_in(executable, environment=env, model=model)
+        )
+        if not await run_isolated_or_default_sign_in(harness_key, effective_sign_in):
+            raise SystemExit(CANCELLED_SIGN_IN)
+
     async def publish_agent_state_to_pane(
         self,
         state: str,
         *,
         tool_calls: int | None = None,
+        seat_tool_calls: int | None = None,
+        wait_target: str | None = None,
     ) -> None:
-        """Publish `state` (and latest `tool_calls`) to the terminal sidebar badge and schedule idle hibernation.
-
-        Called by `BaseAgent.set_state` and `sync_workflow_sidebar_panes`. Serialized by
-        `self.pane_state_lock` so rapid transitions (`running` -> `sleeping` -> `retired`) and tool
-        step counts arrive at the terminal server in exact order.
-        """
+        """Publish `state`, `tool_calls`, accumulated `seat_tool_calls`, and `wait_target` to the sidebar."""
         async with self.pane_state_lock:
             self.current_pane_state = state
             target_steps = max(
@@ -1567,11 +1644,25 @@ class AgentRuntime(ABC):
                 int(self.desired_pane_tool_calls if tool_calls is None else tool_calls),
             )
             self.desired_pane_tool_calls = target_steps
+            target_seat_steps = max(
+                target_steps,
+                int(
+                    self.desired_pane_seat_tool_calls
+                    if seat_tool_calls is None
+                    else seat_tool_calls
+                ),
+            )
+            self.desired_pane_seat_tool_calls = target_seat_steps
+            resolved_wait = (
+                (wait_target or "").strip() if state in ("waiting", "queued", "sleeping") else ""
+            )
+            self.current_pane_wait_target = resolved_wait
             if state in QUIESCENT_PANE_STATES:
                 self.turn_in_progress = False
             if self.pane_id is None:
                 return
             self.current_pane_tool_calls = target_steps
+            self.current_pane_seat_tool_calls = target_seat_steps
             try:
                 await report_terminal_metadata(
                     self.terminal_session_name,
@@ -1580,6 +1671,8 @@ class AgentRuntime(ABC):
                     {
                         AGENT_STATE_METADATA_KEY: state,
                         AGENT_TOOL_CALLS_METADATA_KEY: str(target_steps),
+                        AGENT_SEAT_TOOL_CALLS_METADATA_KEY: str(target_seat_steps),
+                        AGENT_WAIT_TARGET_METADATA_KEY: resolved_wait,
                     },
                 )
             except (OSError, subprocess.CalledProcessError) as error:
@@ -1596,25 +1689,41 @@ class AgentRuntime(ABC):
             elif state != "ready":
                 get_pane_activation_manager(self.terminal_session_name).notify_member_idle(self)
 
-    async def publish_tool_calls_to_pane(self, tool_calls: int) -> None:
-        """Publish an updated `forersi_tool_calls` integer badge to `self.pane_id` mid-turn.
-
-        Called by `BaseWorkflow.poll_operator_chat_lifecycle` whenever a live member executes new
-        tools during an in-flight turn. Serialized by `self.pane_state_lock` and elided when the
-        pane is not yet mounted or already displays `tool_calls`.
-        """
+    async def publish_tool_calls_to_pane(
+        self,
+        tool_calls: int,
+        *,
+        seat_tool_calls: int | None = None,
+    ) -> None:
+        """Publish updated `forersi_tool_calls` and `forersi_seat_tool_calls` integer badges mid-turn."""
         target_steps = max(0, int(tool_calls))
         async with self.pane_state_lock:
             self.desired_pane_tool_calls = target_steps
-            if self.pane_id is None or target_steps == self.current_pane_tool_calls:
+            target_seat_steps = max(
+                target_steps,
+                int(
+                    self.desired_pane_seat_tool_calls
+                    if seat_tool_calls is None
+                    else seat_tool_calls
+                ),
+            )
+            self.desired_pane_seat_tool_calls = target_seat_steps
+            if self.pane_id is None or (
+                target_steps == self.current_pane_tool_calls
+                and target_seat_steps == self.current_pane_seat_tool_calls
+            ):
                 return
             self.current_pane_tool_calls = target_steps
+            self.current_pane_seat_tool_calls = target_seat_steps
             try:
                 await report_terminal_metadata(
                     self.terminal_session_name,
                     "pane",
                     self.pane_id,
-                    {AGENT_TOOL_CALLS_METADATA_KEY: str(target_steps)},
+                    {
+                        AGENT_TOOL_CALLS_METADATA_KEY: str(target_steps),
+                        AGENT_SEAT_TOOL_CALLS_METADATA_KEY: str(target_seat_steps),
+                    },
                 )
             except (OSError, subprocess.CalledProcessError) as error:
                 logger.warning(
@@ -2006,7 +2115,7 @@ class AgentRuntime(ABC):
         force_full_text: bool = False,
     ) -> PaneLocation:
         """Create or update this member's zero-PTY dormant sidebar pane with its saved transcript."""
-        from forersi.agent_runtimes.saved_transcript import (
+        from forersi.agent_runtimes.usage.saved_transcript import (
             member_transcript_signature,
             normalize_transcript_model_label,
             sync_dormant_member_pane,
@@ -2014,13 +2123,22 @@ class AgentRuntime(ABC):
         )
 
         target_steps = max(0, int(self.desired_pane_tool_calls))
+        target_seat_steps = max(target_steps, int(self.desired_pane_seat_tool_calls))
         self.current_pane_tool_calls = target_steps
+        self.current_pane_seat_tool_calls = target_seat_steps
+        resolved_wait = (
+            self.current_pane_wait_target
+            if initial_state in ("waiting", "queued", "sleeping")
+            else ""
+        )
         pane_metadata = {
             "forersi_group": self.workgroup_name,
             "forersi_group_order": workgroup_order(self.workgroup_name),
             "forersi_member": self.agent_name,
             AGENT_STATE_METADATA_KEY: initial_state,
             AGENT_TOOL_CALLS_METADATA_KEY: str(target_steps),
+            AGENT_SEAT_TOOL_CALLS_METADATA_KEY: str(target_seat_steps),
+            AGENT_WAIT_TARGET_METADATA_KEY: resolved_wait,
         }
         if self.inner_session_name:
             pane_metadata["forersi_inner_session"] = self.inner_session_name
@@ -2116,16 +2234,25 @@ class AgentRuntime(ABC):
         Records `self.failed_pane_id` whenever a brand-new pane is created so
         `rollback_failed_start` can remove an orphaned pane if startup fails before completion.
         """
-        from forersi.agent_runtimes.saved_transcript import workgroup_order
+        from forersi.agent_runtimes.usage.saved_transcript import workgroup_order
 
         target_steps = max(0, int(self.desired_pane_tool_calls))
+        target_seat_steps = max(target_steps, int(self.desired_pane_seat_tool_calls))
         self.current_pane_tool_calls = target_steps
+        self.current_pane_seat_tool_calls = target_seat_steps
+        resolved_wait = (
+            self.current_pane_wait_target
+            if initial_state in ("waiting", "queued", "sleeping")
+            else ""
+        )
         pane_metadata = {
             "forersi_group": self.workgroup_name,
             "forersi_group_order": workgroup_order(self.workgroup_name),
             "forersi_member": self.agent_name,
             AGENT_STATE_METADATA_KEY: initial_state,
             AGENT_TOOL_CALLS_METADATA_KEY: str(target_steps),
+            AGENT_SEAT_TOOL_CALLS_METADATA_KEY: str(target_seat_steps),
+            AGENT_WAIT_TARGET_METADATA_KEY: resolved_wait,
         }
         if self.inner_session_name:
             pane_metadata["forersi_inner_session"] = self.inner_session_name
@@ -2724,6 +2851,87 @@ def parse_member_pane_key(pane_key: str) -> tuple[str, str] | None:
     if not sep or not raw_group or not raw_agent or "/" in raw_agent:
         return None
     return (unquote(raw_group), unquote(raw_agent))
+
+
+def transcript_has_assistant_activity(paths: Sequence[Path]) -> bool:
+    """Return `True` when any JSONL transcript in `paths` contains assistant output or tool calls."""
+    for path in paths:
+        if not path.is_file():
+            continue
+        with suppress(OSError), path.open("r", encoding="utf-8", errors="replace") as handle:
+            for raw_line in handle:
+                stripped = raw_line.strip()
+                if not stripped.startswith("{"):
+                    continue
+                with suppress(ValueError):
+                    entry = json.loads(stripped)
+                    if not isinstance(entry, dict):
+                        continue
+                    rtype = entry.get("type") or entry.get("event")
+                    if rtype in ("PLANNER_RESPONSE", "step_update"):
+                        return True
+                    if (
+                        rtype == "response_item"
+                        and isinstance(p := entry.get("payload"), dict)
+                        and (
+                            p.get("type") in ("function_call", "custom_tool_call")
+                            or (
+                                p.get("type") == "message"
+                                and p.get("role") in ("assistant", "agent")
+                            )
+                        )
+                    ):
+                        return True
+                    msg = entry.get("message") if isinstance(entry.get("message"), dict) else entry
+                    if msg.get("role") in ("assistant", "agent"):
+                        content = msg.get("content")
+                        if (isinstance(content, str) and content.strip()) or (
+                            isinstance(content, list) and bool(content)
+                        ):
+                            return True
+    return False
+
+
+def resolve_ephemeral_subagent_auth(
+    harness_key: str,
+    *,
+    cwd: Path,
+    context_scope_root: Path | None,
+    extra_directories: Sequence[Path],
+    prompt: str,
+    model: str | None,
+    profile_id: str | None,
+) -> tuple[SessionApiKeyEntry | None, Path | None, str | None, dict[str, str | None]]:
+    """Resolve `(key_entry, session_dir, effective_profile_id, key_overrides)` for ephemeral turns."""
+    shard_seed = f"{cwd}:{prompt[:256]}"
+    scope_paths = (context_scope_root, cwd, *extra_directories)
+    auth_mode, key_entry, session_dir = select_ephemeral_session_api_key(
+        harness_key,
+        scope_paths,
+        shard_seed=shard_seed,
+        default_model=model,
+    )
+    effective_profile = (
+        profile_id
+        if profile_id is not None
+        else (
+            select_ephemeral_session_oauth_profile(
+                harness_key,
+                scope_paths,
+                shard_seed=shard_seed,
+                default_model=model,
+            )[0]
+            if key_entry is None
+            else None
+        )
+    )
+    key_overrides = session_key_launch_overrides(
+        harness_key,
+        session_dir,
+        entry=key_entry,
+        auth_mode=auth_mode,
+    )
+    return key_entry, session_dir, effective_profile, key_overrides
 
 
 def tail_has_closing_assistant_reply(path: Path, *, max_bytes: int = 32768) -> bool:

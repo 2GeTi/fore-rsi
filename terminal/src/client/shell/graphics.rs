@@ -70,7 +70,7 @@ impl ClientShellState {
     }
 
     pub(super) fn sidebar_is_light(&self) -> bool {
-        use crate::terminal_theme::{HostAppearance, RgbColor};
+        use crate::host_term::theme::{HostAppearance, RgbColor};
         use ratatui::style::Color;
 
         if let Color::Rgb(r, g, b) = self.config.palette.sidebar_bg {

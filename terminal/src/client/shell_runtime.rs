@@ -2,7 +2,7 @@ use super::*;
 
 pub(super) fn dispatch_client_shell_actions(
     actions: Vec<shell::ClientShellAction>,
-    endpoint_commands: &mut endpoint_commands::EndpointCommands,
+    endpoint_commands: &mut super::host::endpoint_commands::EndpointCommands,
     endpoints: &mut endpoint::EndpointRegistry,
     mut shell: Option<&mut shell::ClientShellState>,
     detached_process_children: &mut Vec<std::process::Child>,
@@ -34,7 +34,7 @@ pub(super) fn dispatch_client_shell_actions(
                 }
             }
             shell::ClientShellAction::ClipboardWrite(bytes) => {
-                if crate::selection::write_osc52_bytes(&bytes) {
+                if crate::input::selection::write_osc52_bytes(&bytes) {
                     if let Some(shell) = shell.as_deref_mut() {
                         repaint |= shell.show_copy_feedback(std::time::Instant::now());
                     }
@@ -109,7 +109,7 @@ pub(super) fn sync_client_shell_keyboard_report_all(
     if desired == state.keyboard_report_all_active {
         return Ok(());
     }
-    crate::terminal_modes::set_host_kitty_keyboard_report_all(&mut io::stdout(), desired)
+    crate::host_term::modes::set_host_kitty_keyboard_report_all(&mut io::stdout(), desired)
         .map_err(ClientError::ConnectionFailed)?;
     state.keyboard_report_all_active = desired;
     if let Some(shell) = state.shell.as_mut() {
@@ -143,7 +143,7 @@ pub(super) fn clear_endpoint_host_effects(
 
     state.pane_keyboard_report_all = false;
     let _ = sync_client_shell_keyboard_report_all(state);
-    let _ = crate::terminal_effects::write_window_title(&mut std::io::stdout(), None);
+    let _ = crate::host_term::effects::write_window_title(&mut std::io::stdout(), None);
 }
 
 pub(super) fn apply_client_shell_input_source_changes(
@@ -166,7 +166,7 @@ pub(super) fn apply_client_shell_input_source_changes(
 
 fn install_pending_activation(
     state: &mut ClientState,
-    endpoint_commands: &mut endpoint_commands::EndpointCommands,
+    endpoint_commands: &mut super::host::endpoint_commands::EndpointCommands,
     pending: &mut Option<endpoint::PendingEndpointActivation>,
     next_surface_serial: &mut u64,
     activation: endpoint::PendingEndpointActivation,
@@ -224,7 +224,7 @@ pub(super) fn take_ready_local_activation(
 pub(super) fn begin_endpoint_activation(
     state: &mut ClientState,
     endpoints: &mut endpoint::EndpointRegistry,
-    endpoint_commands: &mut endpoint_commands::EndpointCommands,
+    endpoint_commands: &mut super::host::endpoint_commands::EndpointCommands,
     pending: &mut Option<endpoint::PendingEndpointActivation>,
     next_surface_serial: &mut u64,
     endpoint_id: endpoint::ClientEndpointId,
@@ -382,7 +382,7 @@ pub(super) fn complete_endpoint_activation(
     state: &mut ClientState,
     endpoints: &mut endpoint::EndpointRegistry,
     pending: &mut Option<endpoint::PendingEndpointActivation>,
-    endpoint_commands: &mut endpoint_commands::EndpointCommands,
+    endpoint_commands: &mut super::host::endpoint_commands::EndpointCommands,
 ) -> Result<Option<ClientLoopEvent>, ClientError> {
     let sync_endpoint = pending
         .as_ref()
@@ -562,7 +562,7 @@ pub(super) fn rollback_endpoint_activation(
 pub(super) fn handle_endpoint_disconnect(
     state: &mut ClientState,
     endpoints: &mut endpoint::EndpointRegistry,
-    endpoint_commands: &mut endpoint_commands::EndpointCommands,
+    endpoint_commands: &mut super::host::endpoint_commands::EndpointCommands,
     supervisors: &mut endpoint::EndpointSupervisors,
     pending_activation: &mut Option<endpoint::PendingEndpointActivation>,
     endpoint_id: &endpoint::ClientEndpointId,
@@ -617,7 +617,7 @@ pub(super) fn handle_endpoint_disconnect(
 pub(super) fn handle_endpoint_attention(
     state: &mut ClientState,
     endpoints: &mut endpoint::EndpointRegistry,
-    endpoint_commands: &mut endpoint_commands::EndpointCommands,
+    endpoint_commands: &mut super::host::endpoint_commands::EndpointCommands,
     supervisors: &mut endpoint::EndpointSupervisors,
     pending_activation: &mut Option<endpoint::PendingEndpointActivation>,
     endpoint_id: &endpoint::ClientEndpointId,
@@ -743,10 +743,10 @@ pub(super) fn install_client_shell_snapshot(
 pub(super) fn finish_client_shell_input(
     state: &mut ClientState,
     outcome: shell::ClientShellInput,
-    frame: Option<super::frame_output::ComposedFrame>,
+    frame: Option<crate::client::graphics::frame_output::ComposedFrame>,
     endpoints: &mut endpoint::EndpointRegistry,
     pending_activation: &mut Option<endpoint::PendingEndpointActivation>,
-    endpoint_commands: &mut endpoint_commands::EndpointCommands,
+    endpoint_commands: &mut super::host::endpoint_commands::EndpointCommands,
     prefix_input_source: &mut impl crate::platform::PrefixInputSource,
     scheduled_activation: &mut Option<ClientLoopEvent>,
 ) -> Result<Option<ClientExit>, ClientError> {
@@ -895,9 +895,9 @@ mod tests {
             .unwrap()
             .endpoint_is_online(&endpoint::ClientEndpointId::Local));
         let outcome = state.shell.as_mut().unwrap().handle_raw_events(vec![
-            crate::raw_input::RawInputEvent::HostDefaultColor {
-                kind: crate::terminal_theme::DefaultColorKind::Background,
-                color: crate::terminal_theme::RgbColor {
+            crate::input::raw_input::RawInputEvent::HostDefaultColor {
+                kind: crate::host_term::theme::DefaultColorKind::Background,
+                color: crate::host_term::theme::RgbColor {
                     r: 0x11,
                     g: 0x22,
                     b: 0x33,
@@ -905,7 +905,7 @@ mod tests {
             },
         ]);
         let mut pending_activation = None;
-        let mut endpoint_commands = endpoint_commands::EndpointCommands::default();
+        let mut endpoint_commands = super::host::endpoint_commands::EndpointCommands::default();
         let mut prefix_input_source = crate::platform::RealPrefixInputSource::default();
         let mut scheduled_activation = None;
         finish_client_shell_input(
@@ -937,9 +937,9 @@ mod tests {
         let local = endpoint::ClientEndpointId::Local;
         assert!(endpoints.set_surface_active(&local, false));
         let outcome = state.shell.as_mut().unwrap().handle_raw_events(vec![
-            crate::raw_input::RawInputEvent::HostDefaultColor {
-                kind: crate::terminal_theme::DefaultColorKind::Foreground,
-                color: crate::terminal_theme::RgbColor { r: 4, g: 5, b: 6 },
+            crate::input::raw_input::RawInputEvent::HostDefaultColor {
+                kind: crate::host_term::theme::DefaultColorKind::Foreground,
+                color: crate::host_term::theme::RgbColor { r: 4, g: 5, b: 6 },
             },
         ]);
         finish_client_shell_input(

@@ -19,9 +19,11 @@ import psutil
 __all__ = [
     "BACKGROUND_PROCESS_FLAGS",
     "CloseableProcessJob",
+    "is_pid_alive",
     "iter_stream_lines",
     "process_create_time",
     "read_stream_line",
+    "terminate_local_pid_tree",
     "terminate_process_tree",
 ]
 
@@ -33,6 +35,99 @@ class CloseableProcessJob(Protocol):
 
     def close(self) -> None:
         """Close the job handle and terminate all contained processes."""
+
+
+def is_pid_alive(pid: int | None) -> bool:
+    """Return `True` when local `pid` exists and has not exited."""
+    if pid is None or isinstance(pid, bool) or pid <= 0:
+        return False
+    try:
+        return psutil.pid_exists(pid)
+    except PermissionError:
+        return True
+    except (OSError, ValueError, OverflowError):
+        return False
+
+
+async def _run_windows_taskkill_tree(pid: int, *, timeout: float = 2.5) -> None:
+    with suppress(OSError):
+        killer = await asyncio.create_subprocess_exec(
+            "taskkill",
+            "/T",
+            "/F",
+            "/PID",
+            str(pid),
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
+            creationflags=BACKGROUND_PROCESS_FLAGS,
+        )
+        with suppress(TimeoutError, OSError):
+            async with asyncio.timeout(timeout):
+                await killer.wait()
+
+
+async def terminate_local_pid_tree(
+    pid: int | None,
+    *,
+    grace_seconds: float = 1.5,
+) -> bool:
+    """Terminate a detached local `pid` and its recursive children across macOS, Linux, and Windows."""
+    host_pid = os.getpid()
+    if pid is None or pid <= 0 or pid == host_pid or not is_pid_alive(pid):
+        return True
+
+    seen_children: dict[int, psutil.Process] = {}
+    root_proc: psutil.Process | None = None
+    with suppress(psutil.Error, OSError):
+        root_proc = psutil.Process(pid)
+        for child in root_proc.children(recursive=True):
+            if child.pid != host_pid:
+                seen_children.setdefault(child.pid, child)
+
+    is_safe_pgrp_leader = False
+    if sys.platform != "win32":
+        with suppress(ProcessLookupError, PermissionError, OSError):
+            is_safe_pgrp_leader = os.getpgid(pid) == pid and os.getpgid(pid) != os.getpgid(host_pid)
+
+    if grace_seconds > 0:
+        if sys.platform != "win32":
+            with suppress(ProcessLookupError, PermissionError, OSError):
+                (os.killpg if is_safe_pgrp_leader else os.kill)(pid, signal.SIGTERM)
+        elif root_proc is not None:
+            with suppress(psutil.Error, OSError):
+                root_proc.terminate()
+        for child in seen_children.values():
+            with suppress(psutil.Error, OSError):
+                child.terminate()
+        if wait_targets := [
+            *seen_children.values(),
+            *([root_proc] if root_proc is not None else []),
+        ]:
+            with suppress(psutil.Error, OSError):
+                await asyncio.to_thread(psutil.wait_procs, wait_targets, timeout=grace_seconds)
+
+    if is_pid_alive(pid) or any(is_pid_alive(cid) for cid in seen_children):
+        if root_proc is not None:
+            with suppress(psutil.Error, OSError):
+                for child in root_proc.children(recursive=True):
+                    if child.pid != host_pid:
+                        seen_children.setdefault(child.pid, child)
+        if sys.platform == "win32":
+            await _run_windows_taskkill_tree(pid, timeout=2.5)
+        else:
+            with suppress(ProcessLookupError, PermissionError, OSError):
+                (os.killpg if is_safe_pgrp_leader else os.kill)(pid, signal.SIGKILL)
+        for child in seen_children.values():
+            with suppress(psutil.Error, OSError):
+                child.kill()
+        if wait_targets := [
+            *seen_children.values(),
+            *([root_proc] if root_proc is not None else []),
+        ]:
+            with suppress(psutil.Error, OSError):
+                await asyncio.to_thread(psutil.wait_procs, wait_targets, timeout=1.0)
+    return not is_pid_alive(pid)
 
 
 async def terminate_process_tree(
@@ -94,21 +189,7 @@ async def terminate_process_tree(
                 job.close()
         if sys.platform == "win32":
             if process.returncode is None or seen_children:
-                with suppress(OSError):
-                    killer = await asyncio.create_subprocess_exec(
-                        "taskkill",
-                        "/T",
-                        "/F",
-                        "/PID",
-                        str(pid),
-                        stdin=asyncio.subprocess.DEVNULL,
-                        stdout=asyncio.subprocess.DEVNULL,
-                        stderr=asyncio.subprocess.DEVNULL,
-                        creationflags=BACKGROUND_PROCESS_FLAGS,
-                    )
-                    with suppress(TimeoutError, OSError):
-                        async with asyncio.timeout(2.0):
-                            await killer.wait()
+                await _run_windows_taskkill_tree(pid, timeout=2.0)
         elif is_pgrp_leader:
             with suppress(ProcessLookupError, PermissionError, OSError):
                 os.killpg(pid, signal.SIGKILL)

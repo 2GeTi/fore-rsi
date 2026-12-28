@@ -12,17 +12,13 @@ import time
 from collections import deque
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from loguru import logger
 
-from forersi.agent_runtimes import canonical_harness_name, find_saved_member_harnesses
-from forersi.agent_runtimes.saved_transcript import (
-    discover_saved_members,
-    list_saved_member_transcript_files,
-)
+from forersi.agent_runtimes import canonical_harness_name
 from forersi.reporting import (
     BASELINE_ID,
     comparable_groups,
@@ -30,12 +26,16 @@ from forersi.reporting import (
     group_measurements,
 )
 from forersi.reporting.frontier_lineage import rank_mature_frontier_nodes
-from forersi.utils.paths import write_private_text
+from forersi.utils.paths import read_json_object, write_private_text
 from forersi.utils.prompt_renderer import merge_prompts
 from forersi.workflow_runtimes.agent_scheduler import AllocationProfileTuple, ModelSettings
 from forersi.workflow_runtimes.base_agent import AgentState
-from forersi.workflow_runtimes.deterministic_evaluator import AUTO_EVAL_AGENT_NAME
-from forersi.workflow_runtimes.experiment_report import (
+from forersi.workflow_runtimes.evaluation.ladder import AUTO_EVAL_AGENT_NAME
+from forersi.workflow_runtimes.evaluation.metrics import (
+    compute_ancestors_map,
+    format_declared_expected_vs_parents,
+)
+from forersi.workflow_runtimes.evaluation.report import (
     EXPERIMENT_REPORT_FILENAME,
     EXPERIMENT_REPORT_MARKDOWN_FILENAME,
     ExecutionMode,
@@ -50,21 +50,19 @@ from forersi.workflow_runtimes.exploration_pool import (
     summarize_evaluation_turnaround_telemetry,
     summarize_execution_efficiency,
 )
-from forersi.workflow_runtimes.metric_comparisons import (
-    compute_ancestors_map,
-    format_declared_expected_vs_parents,
-)
-from forersi.workflow_runtimes.seat_heritage import persist_rotation_seat_heritage
-from forersi.workflow_runtimes.task_pool_workflow import operator_intent_file_path
-from forersi.workflow_runtimes.turn1_briefing import (
+from forersi.workflow_runtimes.exploration_pool.task_pool_workflow import operator_intent_file_path
+from forersi.workflow_runtimes.handoffs.briefing import (
     Turn1Briefing,
     VerifiedFact,
+    archive_unspawned_member_retirement,
     build_default_boundary_briefing,
     check_boundary_rotation_due,
+    finalize_quota_failover_handoff,
+    prepare_quota_failover_successor,
     retire_agent_onto_successor_seat,
-    write_pending_turn1_briefing,
 )
-from forersi.workflow_runtimes.turn_errors import (
+from forersi.workflow_runtimes.handoffs.register import append_working_register_reminder
+from forersi.workflow_runtimes.handoffs.turn_errors import (
     AgentKickedTurnError,
     AgentQuotaExhaustedError,
     AgentStepSubmissionError,
@@ -75,14 +73,14 @@ from forersi.workflow_runtimes.turn_errors import (
     is_conversation_local_turn_fault,
     isolate_local_worker_fault,
 )
-from forersi.workflow_runtimes.working_register import append_working_register_reminder
-from forersi.workflow_runtimes.workspace_provisioning import compute_workspace_fingerprint
-from forersi.workflows.principles import resolve_principle_paths
+from forersi.workflow_runtimes.standards import resolve_principle_paths
+from forersi.workflow_runtimes.workspaces.provisioning import compute_workspace_fingerprint
 
 from .checkpoint import (
     EXPERIMENTERS_WORKGROUP_NAME,
     EvaluationMode,
     InterruptedRunCheckpoint,
+    is_canonical_evaluation_mode,
 )
 from .deterministic_scheduler import DeterministicEvalScheduler, is_deterministic_lease
 from .experiment_timing import (
@@ -111,7 +109,7 @@ from .state_machine import (
 from .tools import ExperimenterAgent
 
 if TYPE_CHECKING:
-    from forersi.workflow_runtimes.task import TaskRevision
+    from forersi.workflow_runtimes.exploration_pool.task import TaskRevision
 
     from .workflow import TaskDefaultWorkflow
 
@@ -120,12 +118,13 @@ __all__ = [
 ]
 
 ARTIFACTS_DIR_NAME = "artifacts"
-_STANDARD_SHARED_DOCS = frozenset(
+_STANDARD_SHARED_DOCS: frozenset[str] = frozenset(
     {
+        "operator_intent.md",
         "target_profile.md",
         "experiment_runbook.md",
-        "operator_intent.md",
         "reference_landmarks.json",
+        "codebase_hotspots.md",
         "upstream_graduation.md",
     }
 )
@@ -339,8 +338,6 @@ class ExperimentLeaseTable:
                         )
                     self.runbook_ready = self.workflow.runbook_path.is_file()
                     assert agent is not None
-                    if self.runbook_ready:
-                        agent.note_unit_settled_in_window()
                     self.deterministic.ensure_wave_supervisor()
                     self.notify_queue()
                     self.workflow.explorers.wake_all()
@@ -348,11 +345,7 @@ class ExperimentLeaseTable:
                         state, ExperimenterStep.AWAIT_QUEUE
                     )
                     state = ExperimenterStep.AWAIT_QUEUE
-                    agent = await self._rotate_worker_agent_if_needed(
-                        worker_index,
-                        agent,
-                        at_node_boundary=True,
-                    )
+                    agent = await self._rotate_worker_agent_if_needed(worker_index, agent)
                 finally:
                     self.study_in_progress = False
                     self.notify_queue()
@@ -467,12 +460,7 @@ class ExperimentLeaseTable:
                         )
                         self.notify_queue()
                         assert agent is not None
-                        agent.note_unit_settled_in_window()
-                        agent = await self._rotate_worker_agent_if_needed(
-                            worker_index,
-                            agent,
-                            at_node_boundary=True,
-                        )
+                        agent = await self._rotate_worker_agent_if_needed(worker_index, agent)
                     finally:
                         self.study_in_progress = False
                         self.notify_queue()
@@ -686,17 +674,11 @@ class ExperimentLeaseTable:
                                 self.proactive_infra_settled_eval_count
                             )
                             self.workflow.save_checkpoint()
-                            if infra_settled:
-                                agent.note_unit_settled_in_window()
                             EXPERIMENTER_STATE_GRAPH.validate_transition(
                                 ExperimenterStep.STUDY_ENVIRONMENT,
                                 ExperimenterStep.AWAIT_QUEUE,
                             )
-                            agent = await self._rotate_worker_agent_if_needed(
-                                worker_index,
-                                agent,
-                                at_node_boundary=True,
-                            )
+                            agent = await self._rotate_worker_agent_if_needed(worker_index, agent)
                         finally:
                             self._proactive_infra_agent = None
                             self._proactive_infra_preempted = False
@@ -748,15 +730,8 @@ class ExperimentLeaseTable:
                 )
                 state = ExperimenterStep.AWAIT_QUEUE
                 continue
-            for adopted_eid in self.owned_lease_ids_for_worker(
-                worker_index,
-                agent,
-                desired_workers=desired_workers,
-            ):
-                if (adopted_lease := self.active_leases.get(adopted_eid)) is not None:
-                    adopted_lease.owner = agent.agent_name
-            rev = self.workflow.task.current_task
-            assert rev is not None
+            self._adopt_worker_leases(worker_index, agent, desired_workers=desired_workers)
+            assert self.workflow.task.current_task is not None
             agent.claimed_in_turn.clear()
             agent.settled_in_turn.clear()
             agent.tracked_in_turn.clear()
@@ -802,37 +777,16 @@ class ExperimentLeaseTable:
                             continue
 
                         pool_snapshot = self.workflow.exploration_pool.list()
-                        owned_active = [
+                        common_ctx = self._common_measurement_prompt_context(
+                            agent,
+                            pool_items=pool_snapshot,
+                            queued_experiments=menu_ids,
+                        )
+                        common_ctx["active_experiments"] = [
                             self.build_item_prompt_entry(eid, pool_items=pool_snapshot)
                             for eid, lease in self.active_leases.items()
                             if lease.owner == agent.agent_name and eid != direct_id
                         ]
-                        peer_active_runs = [
-                            self.build_item_prompt_entry(eid, pool_items=pool_snapshot)
-                            for eid, lease in self.active_leases.items()
-                            if lease.owner and lease.owner != agent.agent_name
-                        ]
-                        rec_batch, ready_peers, _ = self.recommended_batch_claim_limit(
-                            owner=agent.agent_name
-                        )
-                        common_ctx: dict[str, Any] = {
-                            "free_units": self.free_units(),
-                            "allocations": {
-                                eid: {"owner": lease.owner, "units": list(lease.units)}
-                                for eid, lease in self.active_leases.items()
-                            },
-                            "active_experiments": owned_active,
-                            "peer_active_experiments": peer_active_runs,
-                            "queued_experiments": menu_ids,
-                            "recommended_batch_limit": max(1, rec_batch),
-                            "ready_peer_experimenter_groups": ready_peers,
-                            "comparison_catalog": self.workflow.comparison_catalog_summary(),
-                            "tool": "submit_experiment_report",
-                            "track_tool": "track_experiment",
-                            "claim_tool": "claim_experiment",
-                            "return_tool": "return_queued_experiment",
-                            "release_tool": "release_interrupted_lease",
-                        }
                         if direct_id is not None:
                             run_prompt = self.render_worker_prompt(
                                 agent,
@@ -862,24 +816,6 @@ class ExperimentLeaseTable:
                                 },
                             )
 
-                        spec = EXPERIMENTER_STATE_GRAPH.get(ExperimenterStep.RUN_EXPERIMENT)
-                        if (
-                            self._live_worker_agents.get(worker_index) is not agent
-                            or agent.agent_runtime.closed
-                            or agent.state in (AgentState.RETIRED, AgentState.FAILED)
-                        ):
-                            if (
-                                direct_id is not None
-                                and direct_id in self.active_leases
-                                and direct_id not in agent.tracked_in_turn
-                            ):
-                                self.release_item_lease(direct_id, requeue=True)
-                            if self._live_worker_agents.get(worker_index) is agent:
-                                self._live_worker_agents.pop(worker_index, None)
-                            agent = None
-                            continue
-                        agent.run_turn_started_monotonic = time.monotonic()
-
                         def _run_turn_all_claims_handled(
                             bound_agent: ExperimenterAgent = agent,
                         ) -> bool:
@@ -889,35 +825,41 @@ class ExperimentLeaseTable:
                                 or bool(bound_agent.settled_in_turn)
                                 or not self.has_claimable_queued_experiment(llm_only=True)
                             )
-                            return has_progress_or_drained and all(
-                                cid not in self.active_leases
-                                or cid in bound_agent.tracked_in_turn
-                                or cid in bound_agent.settled_in_turn
-                                for cid in bound_agent.claimed_in_turn
+                            return has_progress_or_drained and self._all_lease_ids_handled_in_turn(
+                                bound_agent,
+                                bound_agent.claimed_in_turn,
                             )
 
-                        try:
-                            submitted_run = await agent.request_submission(
-                                run_prompt,
-                                spec.expected_tool_calls(),
-                                retry_prompt=(
-                                    "Your visible analysis is already in context: ensure every claimed "
-                                    "candidate has called `submit_experiment_report`, `track_experiment`, "
-                                    "`return_queued_experiment`, or `release_interrupted_lease` directly "
-                                    "now without repeating your prose."
-                                ),
-                                is_step_complete=_run_turn_all_claims_handled,
-                            )
-                            if not submitted_run and not _run_turn_all_claims_handled():
-                                raise AgentStepSubmissionError(
-                                    f"{agent.get_full_name()} did not settle or track claimed runs in `RUN_EXPERIMENT`.",
-                                    agent=agent,
-                                    step=str(ExperimenterStep.RUN_EXPERIMENT),
-                                )
-                        finally:
-                            agent.run_turn_started_monotonic = None
-                            self._release_untracked_turn_claims(agent)
-                            self._requeue_unreported_runs_for_owner(agent.agent_name)
+                        def _release_untracked_direct(
+                            bound_direct_id: str | None = direct_id,
+                            bound_agent: ExperimenterAgent = agent,
+                        ) -> None:
+                            if (
+                                bound_direct_id is not None
+                                and bound_direct_id in self.active_leases
+                                and bound_direct_id not in bound_agent.tracked_in_turn
+                            ):
+                                self.release_item_lease(bound_direct_id, requeue=True)
+
+                        if not await self._execute_measurement_turn(
+                            worker_index=worker_index,
+                            agent=agent,
+                            step=ExperimenterStep.RUN_EXPERIMENT,
+                            prompt=run_prompt,
+                            retry_prompt=(
+                                "Your visible analysis is already in context: ensure every claimed "
+                                "candidate has called `submit_experiment_report`, `track_experiment`, "
+                                "`return_queued_experiment`, or `release_interrupted_lease` directly "
+                                "now without repeating your prose."
+                            ),
+                            error_message=(
+                                f"{agent.get_full_name()} did not settle or track claimed runs in `RUN_EXPERIMENT`."
+                            ),
+                            is_complete_fn=_run_turn_all_claims_handled,
+                            on_dead_before_turn=_release_untracked_direct,
+                        ):
+                            agent = None
+                            continue
                     finally:
                         self._workers_in_run_step.discard(worker_index)
                         if (
@@ -947,14 +889,7 @@ class ExperimentLeaseTable:
                         workspace_id,
                         self._live_worker_agents.get(worker_index, agent),
                     )
-                    for adopted_eid in self.owned_lease_ids_for_worker(
-                        worker_index,
-                        agent,
-                        desired_workers=desired_workers,
-                    ):
-                        if (adopted_lease := self.active_leases.get(adopted_eid)) is not None:
-                            adopted_lease.owner = agent.agent_name
-                    owned_ids = self.owned_lease_ids_for_worker(
+                    owned_ids = self._adopt_worker_leases(
                         worker_index,
                         agent,
                         desired_workers=desired_workers,
@@ -977,20 +912,6 @@ class ExperimentLeaseTable:
                             continue
                         continue
                     pool_snapshot = self.workflow.exploration_pool.list()
-                    due_runs = [
-                        self.build_item_prompt_entry(eid, pool_items=pool_snapshot)
-                        for eid in due_ids
-                    ]
-                    other_active_runs = [
-                        self.build_item_prompt_entry(eid, pool_items=pool_snapshot)
-                        for eid in live_owned_ids
-                        if eid not in due_ids
-                    ]
-                    peer_active = [
-                        self.build_item_prompt_entry(eid, pool_items=pool_snapshot)
-                        for eid, lease in self.active_leases.items()
-                        if lease.owner and lease.owner != agent.agent_name
-                    ]
                     queued_menu_ids = (
                         []
                         if (self.deterministic.fault_reason is not None or self.study_in_progress)
@@ -1000,84 +921,55 @@ class ExperimentLeaseTable:
                             if not self.deterministic.covers_item(qid)
                         ]
                     )
-                    rec_batch, ready_peers, _ = self.recommended_batch_claim_limit(
-                        owner=agent.agent_name
+                    common_ctx = self._common_measurement_prompt_context(
+                        agent,
+                        pool_items=pool_snapshot,
+                        queued_experiments=self.ordered_queued_ids(),
+                        min_batch_limit=0,
                     )
                     check_prompt = self.render_worker_prompt(
                         agent,
                         "experimenter/check_experiments.j2",
                         {
-                            "free_units": self.free_units(),
-                            "allocations": {
-                                eid: {"owner": lease.owner, "units": list(lease.units)}
-                                for eid, lease in self.active_leases.items()
-                            },
-                            "due_runs": due_runs,
-                            "other_active_runs": other_active_runs,
-                            "peer_active_experiments": peer_active,
-                            "queued_experiments": self.ordered_queued_ids(),
+                            **common_ctx,
+                            "due_runs": [
+                                self.build_item_prompt_entry(eid, pool_items=pool_snapshot)
+                                for eid in due_ids
+                            ],
+                            "other_active_runs": [
+                                self.build_item_prompt_entry(eid, pool_items=pool_snapshot)
+                                for eid in live_owned_ids
+                                if eid not in due_ids
+                            ],
                             "queued_entries": self._queued_menu_entries(
                                 queued_menu_ids, pool_items=pool_snapshot
                             ),
-                            "recommended_batch_limit": rec_batch,
-                            "ready_peer_experimenter_groups": ready_peers,
-                            "comparison_catalog": self.workflow.comparison_catalog_summary(),
-                            "tool": "submit_experiment_report",
-                            "track_tool": "track_experiment",
-                            "claim_tool": "claim_experiment",
-                            "return_tool": "return_queued_experiment",
-                            "release_tool": "release_interrupted_lease",
                         },
                     )
-                    spec = EXPERIMENTER_STATE_GRAPH.get(ExperimenterStep.CHECK_EXPERIMENTS)
-                    if (
-                        self._live_worker_agents.get(worker_index) is not agent
-                        or agent.agent_runtime.closed
-                        or agent.state in (AgentState.RETIRED, AgentState.FAILED)
+                    if not await self._execute_measurement_turn(
+                        worker_index=worker_index,
+                        agent=agent,
+                        step=ExperimenterStep.CHECK_EXPERIMENTS,
+                        prompt=check_prompt,
+                        retry_prompt=(
+                            "Your visible analysis is already in context: call "
+                            "`submit_experiment_report`, `track_experiment`, "
+                            "`return_queued_experiment`, or `release_interrupted_lease` for "
+                            "every due and newly claimed run directly now without repeating prose."
+                        ),
+                        error_message=(
+                            f"{agent.get_full_name()} did not settle or re-track due runs in `CHECK_EXPERIMENTS`."
+                        ),
+                        is_complete_fn=lambda bound_agent=agent, bound_due=tuple(due_ids): (
+                            self._all_lease_ids_handled_in_turn(
+                                bound_agent,
+                                (*bound_due, *bound_agent.claimed_in_turn),
+                            )
+                        ),
                     ):
-                        if self._live_worker_agents.get(worker_index) is agent:
-                            self._live_worker_agents.pop(worker_index, None)
                         agent = None
                         continue
-                    agent.run_turn_started_monotonic = time.monotonic()
 
-                    def _check_turn_all_due_and_claimed_handled(
-                        bound_agent: ExperimenterAgent = agent,
-                        bound_due: tuple[str, ...] = tuple(due_ids),
-                    ) -> bool:
-                        required_ids = {*bound_due, *bound_agent.claimed_in_turn}
-                        return all(
-                            cid not in self.active_leases
-                            or cid in bound_agent.tracked_in_turn
-                            or cid in bound_agent.settled_in_turn
-                            for cid in required_ids
-                        )
-
-                    try:
-                        submitted_check = await agent.request_submission(
-                            check_prompt,
-                            spec.expected_tool_calls(),
-                            retry_prompt=(
-                                "Your visible analysis is already in context: call "
-                                "`submit_experiment_report`, `track_experiment`, "
-                                "`return_queued_experiment`, or `release_interrupted_lease` for "
-                                "every due and newly claimed run directly now without repeating prose."
-                            ),
-                            is_step_complete=_check_turn_all_due_and_claimed_handled,
-                        )
-                        if not submitted_check and not _check_turn_all_due_and_claimed_handled():
-                            raise AgentStepSubmissionError(
-                                f"{agent.get_full_name()} did not settle or re-track due runs in `CHECK_EXPERIMENTS`.",
-                                agent=agent,
-                                step=str(ExperimenterStep.CHECK_EXPERIMENTS),
-                            )
-                    finally:
-                        agent.run_turn_started_monotonic = None
-                        self._release_untracked_turn_claims(agent)
-                        self._requeue_unreported_runs_for_owner(agent.agent_name)
-
-                if agent.settled_in_turn:
-                    agent.note_unit_settled_in_window()
                 self._requeue_unreported_runs_for_owner(agent.agent_name)
                 fault_guard.reset()
                 still_owned = [
@@ -1094,28 +986,7 @@ class ExperimentLeaseTable:
                 state = next_state
                 if still_owned:
                     self.workflow.save_checkpoint()
-                expected_wait = 0.0
-                if still_owned and not self.has_claimable_queued_experiment(
-                    worker_index=worker_index
-                ):
-                    now_mono = time.monotonic()
-                    due_deltas = [
-                        (
-                            max(0.0, lease.due_at_monotonic - now_mono)
-                            if lease.due_at_monotonic > 0.0
-                            else max(0.0, float(lease.check_after_seconds))
-                        )
-                        for eid in still_owned
-                        if (lease := self.active_leases.get(eid)) is not None
-                    ]
-                    if due_deltas:
-                        expected_wait = min(due_deltas)
-                agent = await self._rotate_worker_agent_if_needed(
-                    worker_index,
-                    agent,
-                    expected_wait_seconds=expected_wait,
-                    at_node_boundary=(not still_owned),
-                )
+                agent = await self._rotate_worker_agent_if_needed(worker_index, agent)
             except AgentKickedTurnError:
                 self._requeue_unreported_runs_for_owner(agent.agent_name)
                 await teardown_owner_experiment_leases(
@@ -1222,146 +1093,10 @@ class ExperimentLeaseTable:
                 matched.append(eid)
         return matched
 
-    def _count_settled_evaluations(
-        self, pool_items: Sequence[ExplorationItem] | None = None
-    ) -> int:
-        """Count non-rejected, non-imported nodes carrying settled empirical measurements."""
-        items = (
-            list(pool_items) if pool_items is not None else self.workflow.exploration_pool.list()
-        )
-        return sum(
-            1
-            for it in items
-            if it.exploration_id
-            and it.reused_from is None
-            and it.status != "rejected"
-            and (bool(it.measurements) or bool(it.prior_stage_evaluations))
-        )
-
-    def _should_wake_proactive_infra_on_frontier(
-        self,
-        frontier_item: ExplorationItem,
-        agent: ExperimenterAgent | None,
-        *,
-        prior_frontier_id: str | None,
-    ) -> bool:
-        """Return `True` only when concrete gaps, a `>= 10%` frontier leap, or funnel/cold-start pathologies exist."""
-        items = self.workflow.exploration_pool.list()
-        diag = self._inspect_frontier_diagnostic_freshness(frontier_item, items)
-        if self.audit_frontier_infra_gaps(
-            frontier_item,
-            agent,
-            pool_items=items,
-            _diag=diag,
-        ):
-            return True
-        if prior_frontier_id is None and self.deterministic.contract is None:
-            return True
-
-        # Check funnel ratio (`t_screen / t_full >= 0.55`) and startup overhead (`>= 45%`).
-        screen_sec, has_screen = calibrate_experiment_duration_estimate(items, "screen")
-        full_sec, has_full = calibrate_experiment_duration_estimate(items, "full")
-        if has_screen and has_full and full_sec >= 30 and (screen_sec / float(full_sec)) >= 0.55:
-            return True
-
-        total_load = 0.0
-        total_span = 0.0
-        timed_runs = 0
-        for it in items:
-            if not it.exploration_id or it.reused_from is not None or it.status == "rejected":
-                continue
-            for load_s, eval_s in (
-                *(
-                    (st.startup_load_seconds, st.active_eval_seconds)
-                    for st in it.prior_stage_evaluations
-                ),
-                (it.startup_load_seconds, it.active_eval_seconds),
-            ):
-                if load_s is not None and eval_s is not None and (load_s + eval_s) > 0.0:
-                    total_load += float(load_s)
-                    total_span += float(load_s) + float(eval_s)
-                    timed_runs += 1
-        if (
-            timed_runs >= 2
-            and (total_span / timed_runs) >= 20.0
-            and (total_load / total_span) >= 0.45
-        ):
-            return True
-
-        # Major mature trunk leap (`>= 10%`) when diagnostic files exist or full runs are non-trivial (`>= 60s`).
-        if prior_frontier_id and prior_frontier_id != frontier_item.exploration_id:
-            has_diag_or_heavy = diag.latest_diag_rel is not None or (has_full and full_sec >= 60)
-            if has_diag_or_heavy:
-                prior_item = next(
-                    (it for it in items if it.exploration_id == prior_frontier_id),
-                    None,
-                )
-                if (
-                    prior_item is not None
-                    and self._max_relative_valid_gain_pct(
-                        frontier_item,
-                        prior_item,
-                    )
-                    >= 10.0
-                ):
-                    return True
-        return False
-
-    @staticmethod
-    def _max_relative_valid_gain_pct(
-        current_item: ExplorationItem,
-        prior_item: ExplorationItem,
-    ) -> float:
-        """Compute maximum relative percentage improvement across shared canonical `valid` metrics."""
-        prior_by_key = {
-            (m.condition, m.metric, m.unit): float(m.value)
-            for m in prior_item.measurements
-            if m.status == "valid" and m.value is not None
-        }
-        best_pct = 0.0
-        for row in current_item.measurements:
-            if row.status != "valid" or row.value is None:
-                continue
-            ref = prior_by_key.get((row.condition, row.metric, row.unit))
-            if ref is None or abs(ref) <= 1e-12:
-                continue
-            cur = float(row.value)
-            gain = (
-                ((cur - ref) / abs(ref)) * 100.0
-                if row.direction == "higher"
-                else ((ref - cur) / abs(ref)) * 100.0
-            )
-            if gain > best_pct:
-                best_pct = gain
-        return best_pct
-
     def free_units(self) -> list[str]:
         """Return currently unleased unit IDs in deterministic configuration order."""
         leased = {u for lease in self.active_leases.values() for u in lease.units}
         return [u for u in self.resource_units if u not in leased]
-
-    def resolve_proactive_infra_frontier_item(self) -> Any:
-        """Return the latest measured `#0` baseline or `mature` frontier node eligible for idle infra polish."""
-        items = self.workflow.exploration_pool.list()
-        if not items:
-            return None
-        measured_mature = [
-            it
-            for it in items
-            if it.exploration_id
-            and it.status == "mature"
-            and any(m.status == "valid" and m.value is not None for m in it.measurements)
-        ]
-        if measured_mature:
-            non_base_ranked = rank_mature_frontier_nodes(measured_mature)
-            if non_base_ranked and measured_mature[-1].exploration_id == BASELINE_ID:
-                return non_base_ranked[0]
-            return measured_mature[-1]
-        with suppress(FileNotFoundError):
-            base_item = self.workflow.exploration_pool.get(BASELINE_ID)
-            if any(m.status == "valid" and m.value is not None for m in base_item.measurements):
-                return base_item
-        return None
 
     def is_lease_due(self, exploration_id: str, *, now: float | None = None) -> bool:
         """Return `True` when `exploration_id`'s tracked PID exited or its check timer elapsed."""
@@ -1428,31 +1163,6 @@ class ExperimentLeaseTable:
             return claimable > 0
         other_runners = len(self._workers_in_run_step - {worker_index})
         return claimable > other_runners
-
-    def _has_idle_proactive_infra_window(self) -> bool:
-        """Return `True` when spare `free_units()` can run `proactive_frontier_infra` after queue drain."""
-        if (
-            self.study_in_progress
-            or not self.free_units()
-            or self.has_claimable_queued_experiment()
-        ):
-            return False
-        if self.deterministic.fault_reason is not None:
-            return True
-        if not self.proactive_infra_ready:
-            return self.resolve_proactive_infra_frontier_item() is not None
-        frontier = self.resolve_proactive_infra_frontier_item()
-        if (
-            frontier is None
-            or frontier.exploration_id is None
-            or frontier.exploration_id == self.last_infra_frontier_id
-        ):
-            return False
-        return self._should_wake_proactive_infra_on_frontier(
-            frontier,
-            None,
-            prior_frontier_id=self.last_infra_frontier_id,
-        )
 
     def recommended_batch_claim_limit(
         self,
@@ -1611,28 +1321,11 @@ class ExperimentLeaseTable:
         explicit_name: str | None = None,
     ) -> str:
         """Resolve the active or next non-retired `Experimenter` seat name for `worker_index`."""
-        group = self.workflow.workgroups.ensure(EXPERIMENTERS_WORKGROUP_NAME)
-        prefix = f"{EXPERIMENTERS_WORKGROUP_NAME}/"
-        for full_key, raw_paths in self.workflow.checkpoint.retired_records.items():
-            if full_key.startswith(prefix) and full_key not in group.retired_records:
-                group.retired_records[full_key] = tuple(Path(p) for p in raw_paths)
-        clean_explicit = (explicit_name or "").strip()
-        if clean_explicit and not group.is_member_retired(clean_explicit):
-            return clean_explicit
-        historical_names = tuple(
-            ag_name
-            for wg_name, ag_name in discover_saved_members(self.workflow.session_directory)
-            if wg_name == EXPERIMENTERS_WORKGROUP_NAME
-        )
-        if clean_explicit:
-            return group.allocate_successor_member_name(
-                clean_explicit,
-                historical_names=historical_names,
-            )
-        return group.resolve_logical_seat_member_name(
+        return self.workflow.resolve_workgroup_seat_name(
+            EXPERIMENTERS_WORKGROUP_NAME,
             "experimenter",
             worker_index + 1,
-            historical_names=historical_names,
+            explicit_name=explicit_name,
         )
 
     def _expected_worker_seat_name(self, worker_index: int) -> str:
@@ -1723,361 +1416,6 @@ class ExperimentLeaseTable:
             ):
                 names.append(member.agent_name)
         return names
-
-    def _prepare_idle_infra_snapshot(
-        self,
-        frontier_item: ExplorationItem,
-        agent: ExperimenterAgent | None,
-    ) -> tuple[list[str], list[str]]:
-        """Collect `(objective_infra_gaps, idle_efficiency_brief)` off the event loop in one disk scan."""
-        items = self.workflow.exploration_pool.list()
-        diag = self._inspect_frontier_diagnostic_freshness(frontier_item, items)
-        gaps = self.audit_frontier_infra_gaps(
-            frontier_item,
-            agent,
-            pool_items=items,
-            _diag=diag,
-        )
-        brief = self.build_idle_efficiency_brief(
-            frontier_item,
-            pool_items=items,
-            _diag=diag,
-        )
-        return gaps, brief
-
-    def _inspect_frontier_diagnostic_freshness(
-        self,
-        frontier_item: ExplorationItem,
-        items: Sequence[ExplorationItem],
-    ) -> _FrontierDiagnosticSnapshot:
-        """Inspect `shared/` and frontier `artifacts/` once and compare diagnostic mtime vs frontier settlement."""
-        fid = frontier_item.exploration_id or BASELINE_ID
-        shared_dir = self.workflow.shared_directory
-        frontier_dir = self.workflow.exploration_pool.item_directory(fid, frontier_item.name)
-        frontier_artifacts = frontier_dir / ARTIFACTS_DIR_NAME
-        shared_names: list[str] = []
-        artifact_names: list[str] = []
-        latest_diag_rel: str | None = None
-        latest_diag_mtime: float | None = None
-
-        def record_diag_candidate(path: Path, rel_low: str, display_rel: str) -> None:
-            nonlocal latest_diag_rel, latest_diag_mtime
-            base_name = rel_low.rsplit("/", 1)[-1]
-            if base_name in _STANDARD_SHARED_DOCS or rel_low.startswith("messages/"):
-                return
-            if base_name != "findings.json" and not (
-                any(
-                    tok in base_name
-                    for tok in ("findings", "inventory", "profile", "trace", "bottleneck")
-                )
-                and base_name.endswith((".json", ".csv", ".txt", ".md"))
-            ):
-                return
-            with suppress(OSError):
-                mtime = path.stat().st_mtime
-                if latest_diag_mtime is None or mtime > latest_diag_mtime:
-                    latest_diag_mtime = mtime
-                    latest_diag_rel = display_rel
-
-        for scan_root, bucket, prefix in (
-            (shared_dir, shared_names, "shared"),
-            (frontier_artifacts, artifact_names, f"#{fid}/artifacts"),
-        ):
-            if not scan_root.is_dir():
-                continue
-            with suppress(OSError):
-                for p in scan_root.rglob("*"):
-                    if not p.is_file() or any(
-                        part.startswith(".") or part == "__pycache__"
-                        for part in p.relative_to(scan_root).parts
-                    ):
-                        continue
-                    rel_posix = p.relative_to(scan_root).as_posix()
-                    rel_low = rel_posix.lower()
-                    bucket.append(rel_low)
-                    record_diag_candidate(p, rel_low, f"{prefix}/{rel_posix}")
-
-        frontier_mtimes = []
-        for anchor in (frontier_dir / EXPERIMENT_REPORT_FILENAME, frontier_dir / "record.md"):
-            with suppress(OSError):
-                if anchor.is_file():
-                    frontier_mtimes.append(anchor.stat().st_mtime)
-        frontier_mtime = max(frontier_mtimes) if frontier_mtimes else None
-
-        settled_since_diag = 0
-        if latest_diag_mtime is not None:
-            for it in items:
-                if not it.exploration_id or it.reused_from is not None or it.status == "rejected":
-                    continue
-                rep_file = (
-                    self.workflow.exploration_pool.item_directory(it.exploration_id, it.name)
-                    / EXPERIMENT_REPORT_FILENAME
-                )
-                with suppress(OSError):
-                    if rep_file.is_file() and rep_file.stat().st_mtime > latest_diag_mtime + 1.0:
-                        settled_since_diag += 1
-
-        return _FrontierDiagnosticSnapshot(
-            shared_names=tuple(shared_names),
-            artifact_names=tuple(artifact_names),
-            latest_diag_rel=latest_diag_rel,
-            latest_diag_mtime=latest_diag_mtime,
-            frontier_mtime=frontier_mtime,
-            settled_since_diag=settled_since_diag,
-        )
-
-    def build_idle_efficiency_brief(
-        self,
-        frontier_item: ExplorationItem,
-        *,
-        pool_items: Sequence[ExplorationItem] | None = None,
-        _diag: _FrontierDiagnosticSnapshot | None = None,
-    ) -> list[str]:
-        """Build a domain-neutral 3-line evaluation turnaround and artifact-freshness ledger for idle reflection."""
-        items = (
-            list(pool_items) if pool_items is not None else self.workflow.exploration_pool.list()
-        )
-        fid = frontier_item.exploration_id or BASELINE_ID
-        exec_eff = summarize_execution_efficiency(items)
-
-        recent_tags: list[str] = []
-        for it in items:
-            if not it.exploration_id or it.reused_from is not None or it.status == "rejected":
-                continue
-            stage_tuples = [
-                (
-                    st.execution_mode,
-                    st.startup_load_seconds,
-                    st.active_eval_seconds,
-                    float(st.duration_seconds) if st.duration_seconds > 0 else 0.0,
-                )
-                for st in it.prior_stage_evaluations
-            ]
-            if (
-                it.experiment_result is not None
-                or it.measurements
-                or it.execution_mode is not None
-                or it.startup_load_seconds is not None
-                or it.active_eval_seconds is not None
-                or (it.experiment_duration_seconds or 0) > 0
-            ):
-                stage_tuples.append(
-                    (
-                        it.execution_mode,
-                        it.startup_load_seconds,
-                        it.active_eval_seconds,
-                        float(it.experiment_duration_seconds or 0),
-                    )
-                )
-            for mode, load_s, eval_s, wall_s in stage_tuples:
-                timed_span = (
-                    float(load_s or 0.0) + float(eval_s or 0.0)
-                    if (load_s is not None or eval_s is not None)
-                    else 0.0
-                )
-                effective_dur = timed_span if timed_span > 0.0 else wall_s
-                span_txt = (
-                    f"load {round(float(load_s or 0.0))}s / eval {round(float(eval_s or 0.0))}s"
-                    if (load_s is not None or eval_s is not None)
-                    else (
-                        format_seconds(round(effective_dur))
-                        if effective_dur > 0.0
-                        else "unrecorded duration"
-                    )
-                )
-                recent_tags.append(f"`#{it.exploration_id}` {mode or 'unclassified'} ({span_txt})")
-
-        recent_clause = f"; latest runs: {', '.join(recent_tags[-4:])}" if recent_tags else ""
-        lines = [
-            f"Launch & timing split across {exec_eff.total_runs} evaluation(s): "
-            f"{exec_eff.format_summary()}{recent_clause}."
-        ]
-        if turnaround_line := summarize_evaluation_turnaround_telemetry(items):
-            lines.append(f"Turnaround & screening funnel: {turnaround_line}.")
-
-        diag = _diag or self._inspect_frontier_diagnostic_freshness(frontier_item, items)
-        helper_scripts = sum(
-            1
-            for name in diag.shared_names
-            if name.endswith((".py", ".sh", ".bash")) and not name.startswith("messages/")
-        )
-        if diag.latest_diag_rel is not None and diag.latest_diag_mtime is not None:
-            if diag.is_stale_for(fid) or diag.settled_since_diag > 0:
-                lag_note = (
-                    f"{diag.settled_since_diag} evaluated node(s) settled since its last update"
-                    if diag.settled_since_diag > 0
-                    else f"older than frontier `#{fid}` settlement"
-                )
-                lines.append(
-                    f"On-disk diagnostics vs current frontier `#{fid}`: `{diag.latest_diag_rel}` "
-                    f"is behind `#{fid}` ({lag_note}); `shared/` currently holds {helper_scripts} script(s)."
-                )
-            else:
-                lines.append(
-                    f"On-disk diagnostics vs current frontier `#{fid}`: `{diag.latest_diag_rel}` "
-                    f"is current with `#{fid}` (`shared/` holds {helper_scripts} script(s))."
-                )
-        else:
-            lines.append(
-                f"On-disk diagnostics vs current frontier `#{fid}`: `shared/` holds "
-                f"{helper_scripts} reusable script(s) and no separate diagnostic/profile file yet."
-            )
-        return lines
-
-    def audit_frontier_infra_gaps(
-        self,
-        frontier_item: ExplorationItem,
-        agent: ExperimenterAgent | None,
-        *,
-        pool_items: Sequence[ExplorationItem] | None = None,
-        _diag: _FrontierDiagnosticSnapshot | None = None,
-    ) -> list[str]:
-        """Audit missing or stale on-disk frontier evaluation, diagnostic, and mounted-skill acceleration artifacts."""
-        fid = frontier_item.exploration_id or BASELINE_ID
-        items = (
-            list(pool_items) if pool_items is not None else self.workflow.exploration_pool.list()
-        )
-        gaps: list[str] = []
-
-        # 1. Missing `#0` fast-screen `status='reference'` baselines for screen conditions used in pool.
-        base_item = next((it for it in items if it.exploration_id == BASELINE_ID), None)
-        if base_item is not None:
-            base_covered = {
-                (m.condition, m.metric)
-                for m in base_item.measurements
-                if m.status in ("valid", "reference") and m.value is not None
-            }
-            missing_screen_pairs: list[str] = []
-            seen_screen: set[tuple[str, str]] = set()
-            for cand in items:
-                if cand.exploration_id == BASELINE_ID or cand.status == "rejected":
-                    continue
-                for row in (
-                    *cand.measurements,
-                    *(m for st in cand.prior_stage_evaluations for m in st.measurements),
-                ):
-                    pair = (row.condition, row.metric)
-                    if (
-                        row.status == "reference"
-                        and row.value is not None
-                        and pair not in base_covered
-                        and pair not in seen_screen
-                    ):
-                        seen_screen.add(pair)
-                        missing_screen_pairs.append(f"`{row.condition} / {row.metric}`")
-            if missing_screen_pairs:
-                shown = ", ".join(missing_screen_pairs[:5])
-                more = (
-                    f" (+{len(missing_screen_pairs) - 5} more)"
-                    if len(missing_screen_pairs) > 5
-                    else ""
-                )
-                gaps.append(
-                    f"Missing `#0` fast-screen `status='reference'` baseline(s) for active screen "
-                    f"condition(s) {shown}{more}: measure on unedited `#0` and commit via "
-                    "`record_baseline_reference_measurements`."
-                )
-
-        # 2. Mounted skill diagnostic & acceleration artifacts on disk (`findings.json`, hot-reload, replay).
-        mounted = (
-            agent.mounted_skills() if agent is not None else tuple(self.workflow.session_skills)
-        )
-        if not mounted:
-            return gaps
-
-        shared_dir = self.workflow.shared_directory
-        diag = _diag or self._inspect_frontier_diagnostic_freshness(frontier_item, items)
-        all_names = (*diag.shared_names, *diag.artifact_names)
-        diag_stale_for_frontier = diag.is_stale_for(fid)
-
-        findings_skills: list[str] = []
-        profile_skills: list[str] = []
-        hot_skills: list[str] = []
-        replay_skills: list[str] = []
-        for sk in mounted:
-            slug_low = sk.slug.lower()
-            body_low = sk.description.lower()
-            with suppress(OSError):
-                body_low = sk.skill_file.read_text(encoding="utf-8", errors="replace").lower()
-            if "findings.json" in body_low:
-                findings_skills.append(f"`{sk.slug}`")
-            elif "profile" in slug_low or "stage_trace_inventory" in body_low:
-                profile_skills.append(f"`{sk.slug}`")
-            if (
-                "hot-reload" in slug_low
-                or "hot_hook" in body_low
-                or "hot_rebind" in body_low
-                or "hot_extension" in body_low
-            ):
-                hot_skills.append(f"`{sk.slug}`")
-            if "replay-layer" in slug_low or "layer_capture_replay" in body_low:
-                replay_skills.append(f"`{sk.slug}`")
-
-        if findings_skills and not any(name.endswith("findings.json") for name in all_names):
-            gaps.append(
-                f"Mounted diagnostic skill(s) {', '.join(findings_skills)} declare `findings.json`, "
-                f"but `{shared_dir / 'findings.json'}` has not been produced on disk yet for "
-                f"frontier `#{fid}`."
-            )
-        elif findings_skills and diag_stale_for_frontier:
-            lag_clause = (
-                f" ({diag.settled_since_diag} evaluated node(s) settled since `{diag.latest_diag_rel}` was updated)"
-                if diag.settled_since_diag > 0
-                else ""
-            )
-            gaps.append(
-                f"Mounted diagnostic skill(s) {', '.join(findings_skills)} have stale diagnostic "
-                f"output `{diag.latest_diag_rel}` predating current frontier `#{fid}`{lag_clause}; "
-                f"re-profile `#{fid}` into `{shared_dir / 'findings.json'}` so Explorers target "
-                "live bottleneck shares."
-            )
-        elif profile_skills and diag.latest_diag_rel is None:
-            gaps.append(
-                f"Mounted profiling skill(s) {', '.join(profile_skills)} have no stage/hotspot "
-                f"profile output staged in `{shared_dir}/` for frontier `#{fid}` yet."
-            )
-        elif profile_skills and diag_stale_for_frontier:
-            gaps.append(
-                f"Mounted profiling skill(s) {', '.join(profile_skills)} output `{diag.latest_diag_rel}` "
-                f"predates current frontier `#{fid}`; refresh the profile against `#{fid}`."
-            )
-
-        exec_eff = summarize_execution_efficiency(items)
-        has_hot_harness = any(
-            any(tok in name for tok in ("hot_hook", "hot_rebind", "hot_extension", "hot_reload"))
-            for name in diag.shared_names
-        )
-        if hot_skills and (
-            not has_hot_harness
-            or (exec_eff.cold_start_runs >= 1 and exec_eff.warm_or_hot_runs == 0)
-        ):
-            gaps.append(
-                f"Mounted live hot-reload skill(s) {', '.join(hot_skills)} have "
-                f"{exec_eff.warm_or_hot_runs}/{max(1, exec_eff.classified_runs)} warm/hot runs "
-                f"and hot_harness_staged={has_hot_harness}; stage and end-to-end verify a live "
-                f"hot-reload or resident warm-reuse harness in `{shared_dir}/` against "
-                f"frontier `#{fid}` (keeping healthy warm services alive across queue lulls)."
-            )
-
-        if replay_skills:
-            has_replay = any(
-                any(tok in name for tok in ("capture", "replay")) for name in diag.shared_names
-            )
-            if not has_replay and self.workflow.shared_cache.root.is_dir():
-                with suppress(OSError):
-                    has_replay = any(
-                        "capture" in p.name.lower()
-                        for p in self.workflow.shared_cache.root.rglob("*")
-                        if p.is_dir()
-                    )
-            if not has_replay:
-                gaps.append(
-                    f"Mounted sublayer replay skill(s) {', '.join(replay_skills)} have no staged "
-                    f"`<5s` capture/replay script or snapshot in `{shared_dir}/` or "
-                    f"`{self.workflow.shared_cache.root}/` yet."
-                )
-
-        return gaps
 
     def _summarize_declared_expected_metrics(
         self,
@@ -2222,9 +1560,10 @@ class ExperimentLeaseTable:
         mode = (
             evaluation_mode if evaluation_mode is not None else self.queued_modes.get(eid, "full")
         )
-        if mode == "full" and self._has_prior_screen_evidence(item):
+        is_canon = is_canonical_evaluation_mode(mode, self.deterministic.contract)
+        if is_canon and self._has_prior_screen_evidence(item):
             return 1
-        if mode == "screen":
+        if not is_canon:
             return 2
         return 3
 
@@ -2444,6 +1783,518 @@ class ExperimentLeaseTable:
         self.proactive_infra_turns_on_frontier = 0
         self.notify_queue()
 
+    def _count_settled_evaluations(
+        self, pool_items: Sequence[ExplorationItem] | None = None
+    ) -> int:
+        """Count non-rejected, non-imported nodes carrying settled empirical measurements."""
+        items = (
+            list(pool_items) if pool_items is not None else self.workflow.exploration_pool.list()
+        )
+        return sum(
+            1
+            for it in items
+            if it.exploration_id
+            and it.reused_from is None
+            and it.status != "rejected"
+            and (bool(it.measurements) or bool(it.prior_stage_evaluations))
+        )
+
+    def _should_wake_proactive_infra_on_frontier(
+        self,
+        frontier_item: ExplorationItem,
+        agent: ExperimenterAgent | None,
+        *,
+        prior_frontier_id: str | None,
+    ) -> bool:
+        """Return `True` only when concrete gaps, a `>= 10%` frontier leap, or funnel/cold-start pathologies exist."""
+        items = self.workflow.exploration_pool.list()
+        diag = self._inspect_frontier_diagnostic_freshness(frontier_item, items)
+        if self.audit_frontier_infra_gaps(
+            frontier_item,
+            agent,
+            pool_items=items,
+            _diag=diag,
+        ):
+            return True
+        if prior_frontier_id is None and self.deterministic.contract is None:
+            return True
+
+        screen_sec, has_screen = calibrate_experiment_duration_estimate(items, "screen")
+        full_sec, has_full = calibrate_experiment_duration_estimate(items, "full")
+        if has_screen and has_full and full_sec >= 30 and (screen_sec / float(full_sec)) >= 0.55:
+            return True
+
+        total_load = 0.0
+        total_span = 0.0
+        timed_runs = 0
+        for it in items:
+            if not it.exploration_id or it.reused_from is not None or it.status == "rejected":
+                continue
+            for load_s, eval_s in (
+                *(
+                    (st.startup_load_seconds, st.active_eval_seconds)
+                    for st in it.prior_stage_evaluations
+                ),
+                (it.startup_load_seconds, it.active_eval_seconds),
+            ):
+                if load_s is not None and eval_s is not None and (load_s + eval_s) > 0.0:
+                    total_load += float(load_s)
+                    total_span += float(load_s) + float(eval_s)
+                    timed_runs += 1
+        if (
+            timed_runs >= 2
+            and (total_span / timed_runs) >= 20.0
+            and (total_load / total_span) >= 0.45
+        ):
+            return True
+
+        if prior_frontier_id and prior_frontier_id != frontier_item.exploration_id:
+            has_diag_or_heavy = diag.latest_diag_rel is not None or (has_full and full_sec >= 60)
+            if has_diag_or_heavy:
+                prior_item = next(
+                    (it for it in items if it.exploration_id == prior_frontier_id),
+                    None,
+                )
+                if (
+                    prior_item is not None
+                    and self._max_relative_valid_gain_pct(
+                        frontier_item,
+                        prior_item,
+                    )
+                    >= 10.0
+                ):
+                    return True
+        return False
+
+    @staticmethod
+    def _max_relative_valid_gain_pct(
+        current_item: ExplorationItem,
+        prior_item: ExplorationItem,
+    ) -> float:
+        """Compute maximum relative percentage improvement across shared canonical `valid` metrics."""
+        prior_by_key = {
+            (m.condition, m.metric, m.unit): float(m.value)
+            for m in prior_item.measurements
+            if m.status == "valid" and m.value is not None
+        }
+        best_pct = 0.0
+        for row in current_item.measurements:
+            if row.status != "valid" or row.value is None:
+                continue
+            ref = prior_by_key.get((row.condition, row.metric, row.unit))
+            if ref is None or abs(ref) <= 1e-12:
+                continue
+            cur = float(row.value)
+            gain = (
+                ((cur - ref) / abs(ref)) * 100.0
+                if row.direction == "higher"
+                else ((ref - cur) / abs(ref)) * 100.0
+            )
+            if gain > best_pct:
+                best_pct = gain
+        return best_pct
+
+    def resolve_proactive_infra_frontier_item(self) -> Any:
+        """Return the latest measured `#0` baseline or `mature` frontier node eligible for idle infra polish."""
+        items = self.workflow.exploration_pool.list()
+        if not items:
+            return None
+        measured_mature = [
+            it
+            for it in items
+            if it.exploration_id
+            and it.status == "mature"
+            and any(m.status == "valid" and m.value is not None for m in it.measurements)
+        ]
+        if measured_mature:
+            non_base_ranked = rank_mature_frontier_nodes(measured_mature)
+            if non_base_ranked and measured_mature[-1].exploration_id == BASELINE_ID:
+                return non_base_ranked[0]
+            return measured_mature[-1]
+        with suppress(FileNotFoundError):
+            base_item = self.workflow.exploration_pool.get(BASELINE_ID)
+            if any(m.status == "valid" and m.value is not None for m in base_item.measurements):
+                return base_item
+        return None
+
+    def _has_idle_proactive_infra_window(self) -> bool:
+        """Return `True` when spare `free_units()` can run `proactive_frontier_infra` after queue drain."""
+        if (
+            self.study_in_progress
+            or not self.free_units()
+            or self.has_claimable_queued_experiment()
+        ):
+            return False
+        if self.deterministic.fault_reason is not None:
+            return True
+        if not self.proactive_infra_ready:
+            return self.resolve_proactive_infra_frontier_item() is not None
+        frontier = self.resolve_proactive_infra_frontier_item()
+        if (
+            frontier is None
+            or frontier.exploration_id is None
+            or frontier.exploration_id == self.last_infra_frontier_id
+        ):
+            return False
+        return self._should_wake_proactive_infra_on_frontier(
+            frontier,
+            None,
+            prior_frontier_id=self.last_infra_frontier_id,
+        )
+
+    def _prepare_idle_infra_snapshot(
+        self,
+        frontier_item: ExplorationItem,
+        agent: ExperimenterAgent | None,
+    ) -> tuple[list[str], list[str]]:
+        """Collect `(objective_infra_gaps, idle_efficiency_brief)` off the event loop in one disk scan."""
+        items = self.workflow.exploration_pool.list()
+        diag = self._inspect_frontier_diagnostic_freshness(frontier_item, items)
+        gaps = self.audit_frontier_infra_gaps(
+            frontier_item,
+            agent,
+            pool_items=items,
+            _diag=diag,
+        )
+        brief = self.build_idle_efficiency_brief(
+            frontier_item,
+            pool_items=items,
+            _diag=diag,
+        )
+        return gaps, brief
+
+    def _inspect_frontier_diagnostic_freshness(
+        self,
+        frontier_item: ExplorationItem,
+        items: Sequence[ExplorationItem],
+    ) -> _FrontierDiagnosticSnapshot:
+        """Inspect `shared/` and frontier `artifacts/` once and compare diagnostic mtime vs frontier settlement."""
+        fid = frontier_item.exploration_id or BASELINE_ID
+        shared_dir = self.workflow.shared_directory
+        frontier_dir = self.workflow.exploration_pool.item_directory(fid, frontier_item.name)
+        frontier_artifacts = frontier_dir / ARTIFACTS_DIR_NAME
+        shared_names: list[str] = []
+        artifact_names: list[str] = []
+        latest_diag_rel: str | None = None
+        latest_diag_mtime: float | None = None
+
+        def record_diag_candidate(path: Path, rel_low: str, display_rel: str) -> None:
+            nonlocal latest_diag_rel, latest_diag_mtime
+            base_name = rel_low.rsplit("/", 1)[-1]
+            if base_name in _STANDARD_SHARED_DOCS or rel_low.startswith("messages/"):
+                return
+            if base_name != "findings.json" and not (
+                any(
+                    tok in base_name
+                    for tok in ("findings", "inventory", "profile", "trace", "bottleneck")
+                )
+                and base_name.endswith((".json", ".csv", ".txt", ".md"))
+            ):
+                return
+            with suppress(OSError):
+                mtime = path.stat().st_mtime
+                if latest_diag_mtime is None or mtime > latest_diag_mtime:
+                    latest_diag_mtime = mtime
+                    latest_diag_rel = display_rel
+
+        for scan_root, bucket, prefix in (
+            (shared_dir, shared_names, "shared"),
+            (frontier_artifacts, artifact_names, f"#{fid}/artifacts"),
+        ):
+            if not scan_root.is_dir():
+                continue
+            with suppress(OSError):
+                for p in scan_root.rglob("*"):
+                    if not p.is_file() or any(
+                        part.startswith(".") or part == "__pycache__"
+                        for part in p.relative_to(scan_root).parts
+                    ):
+                        continue
+                    rel_posix = p.relative_to(scan_root).as_posix()
+                    rel_low = rel_posix.lower()
+                    bucket.append(rel_low)
+                    record_diag_candidate(p, rel_low, f"{prefix}/{rel_posix}")
+
+        frontier_mtimes = []
+        for anchor in (frontier_dir / EXPERIMENT_REPORT_FILENAME, frontier_dir / "record.md"):
+            with suppress(OSError):
+                if anchor.is_file():
+                    frontier_mtimes.append(anchor.stat().st_mtime)
+        frontier_mtime = max(frontier_mtimes) if frontier_mtimes else None
+
+        settled_since_diag = 0
+        if latest_diag_mtime is not None:
+            for it in items:
+                if not it.exploration_id or it.reused_from is not None or it.status == "rejected":
+                    continue
+                rep_file = (
+                    self.workflow.exploration_pool.item_directory(it.exploration_id, it.name)
+                    / EXPERIMENT_REPORT_FILENAME
+                )
+                with suppress(OSError):
+                    if rep_file.is_file() and rep_file.stat().st_mtime > latest_diag_mtime + 1.0:
+                        settled_since_diag += 1
+
+        return _FrontierDiagnosticSnapshot(
+            shared_names=tuple(shared_names),
+            artifact_names=tuple(artifact_names),
+            latest_diag_rel=latest_diag_rel,
+            latest_diag_mtime=latest_diag_mtime,
+            frontier_mtime=frontier_mtime,
+            settled_since_diag=settled_since_diag,
+        )
+
+    def build_idle_efficiency_brief(
+        self,
+        frontier_item: ExplorationItem,
+        *,
+        pool_items: Sequence[ExplorationItem] | None = None,
+        _diag: _FrontierDiagnosticSnapshot | None = None,
+    ) -> list[str]:
+        """Build a domain-neutral 3-line evaluation turnaround and artifact-freshness ledger for idle reflection."""
+        items = (
+            list(pool_items) if pool_items is not None else self.workflow.exploration_pool.list()
+        )
+        fid = frontier_item.exploration_id or BASELINE_ID
+        exec_eff = summarize_execution_efficiency(items)
+
+        recent_tags: list[str] = []
+        for it in items:
+            if not it.exploration_id or it.reused_from is not None or it.status == "rejected":
+                continue
+            stage_tuples = [
+                (
+                    st.execution_mode,
+                    st.startup_load_seconds,
+                    st.active_eval_seconds,
+                    float(st.duration_seconds) if st.duration_seconds > 0 else 0.0,
+                )
+                for st in it.prior_stage_evaluations
+            ]
+            if (
+                it.experiment_result is not None
+                or it.measurements
+                or it.execution_mode is not None
+                or it.startup_load_seconds is not None
+                or it.active_eval_seconds is not None
+                or (it.experiment_duration_seconds or 0) > 0
+            ):
+                stage_tuples.append(
+                    (
+                        it.execution_mode,
+                        it.startup_load_seconds,
+                        it.active_eval_seconds,
+                        float(it.experiment_duration_seconds or 0),
+                    )
+                )
+            for mode, load_s, eval_s, wall_s in stage_tuples:
+                timed_span = (
+                    float(load_s or 0.0) + float(eval_s or 0.0)
+                    if (load_s is not None or eval_s is not None)
+                    else 0.0
+                )
+                effective_dur = timed_span if timed_span > 0.0 else wall_s
+                span_txt = (
+                    f"load {round(float(load_s or 0.0))}s / eval {round(float(eval_s or 0.0))}s"
+                    if (load_s is not None or eval_s is not None)
+                    else (
+                        format_seconds(round(effective_dur))
+                        if effective_dur > 0.0
+                        else "unrecorded duration"
+                    )
+                )
+                recent_tags.append(f"`#{it.exploration_id}` {mode or 'unclassified'} ({span_txt})")
+
+        recent_clause = f"; latest runs: {', '.join(recent_tags[-4:])}" if recent_tags else ""
+        lines = [
+            f"Launch & timing split across {exec_eff.total_runs} evaluation(s): "
+            f"{exec_eff.format_summary()}{recent_clause}."
+        ]
+        if turnaround_line := summarize_evaluation_turnaround_telemetry(items):
+            lines.append(f"Turnaround & screening funnel: {turnaround_line}.")
+
+        diag = _diag or self._inspect_frontier_diagnostic_freshness(frontier_item, items)
+        helper_scripts = sum(
+            1
+            for name in diag.shared_names
+            if name.endswith((".py", ".sh", ".bash")) and not name.startswith("messages/")
+        )
+        if diag.latest_diag_rel is not None and diag.latest_diag_mtime is not None:
+            if diag.is_stale_for(fid) or diag.settled_since_diag > 0:
+                lag_note = (
+                    f"{diag.settled_since_diag} evaluated node(s) settled since its last update"
+                    if diag.settled_since_diag > 0
+                    else f"older than frontier `#{fid}` settlement"
+                )
+                lines.append(
+                    f"On-disk diagnostics vs current frontier `#{fid}`: `{diag.latest_diag_rel}` "
+                    f"is behind `#{fid}` ({lag_note}); `shared/` currently holds {helper_scripts} script(s)."
+                )
+            else:
+                lines.append(
+                    f"On-disk diagnostics vs current frontier `#{fid}`: `{diag.latest_diag_rel}` "
+                    f"is current with `#{fid}` (`shared/` holds {helper_scripts} script(s))."
+                )
+        else:
+            lines.append(
+                f"On-disk diagnostics vs current frontier `#{fid}`: `shared/` holds "
+                f"{helper_scripts} reusable script(s) and no separate diagnostic/profile file yet."
+            )
+        return lines
+
+    def audit_frontier_infra_gaps(
+        self,
+        frontier_item: ExplorationItem,
+        agent: ExperimenterAgent | None,
+        *,
+        pool_items: Sequence[ExplorationItem] | None = None,
+        _diag: _FrontierDiagnosticSnapshot | None = None,
+    ) -> list[str]:
+        """Audit missing or stale on-disk frontier evaluation, diagnostic, and mounted-skill acceleration artifacts."""
+        fid = frontier_item.exploration_id or BASELINE_ID
+        items = (
+            list(pool_items) if pool_items is not None else self.workflow.exploration_pool.list()
+        )
+        gaps: list[str] = []
+
+        base_item = next((it for it in items if it.exploration_id == BASELINE_ID), None)
+        if base_item is not None:
+            base_covered = {
+                (m.condition, m.metric)
+                for m in base_item.measurements
+                if m.status in ("valid", "reference") and m.value is not None
+            }
+            missing_screen_pairs: list[str] = []
+            seen_screen: set[tuple[str, str]] = set()
+            for cand in items:
+                if cand.exploration_id == BASELINE_ID or cand.status == "rejected":
+                    continue
+                for row in (
+                    *cand.measurements,
+                    *(m for st in cand.prior_stage_evaluations for m in st.measurements),
+                ):
+                    pair = (row.condition, row.metric)
+                    if (
+                        row.status == "reference"
+                        and row.value is not None
+                        and pair not in base_covered
+                        and pair not in seen_screen
+                    ):
+                        seen_screen.add(pair)
+                        missing_screen_pairs.append(f"`{row.condition} / {row.metric}`")
+            if missing_screen_pairs:
+                shown = ", ".join(missing_screen_pairs[:5])
+                more = (
+                    f" (+{len(missing_screen_pairs) - 5} more)"
+                    if len(missing_screen_pairs) > 5
+                    else ""
+                )
+                gaps.append(
+                    f"Missing `#0` fast-screen `status='reference'` baseline(s) for active screen "
+                    f"condition(s) {shown}{more}: measure on unedited `#0` and commit via "
+                    "`record_baseline_reference_measurements`."
+                )
+
+        mounted = (
+            agent.mounted_skills() if agent is not None else tuple(self.workflow.session_skills)
+        )
+        if not mounted:
+            return gaps
+
+        shared_dir = self.workflow.shared_directory
+        diag = _diag or self._inspect_frontier_diagnostic_freshness(frontier_item, items)
+        all_names = (*diag.shared_names, *diag.artifact_names)
+        diag_stale_for_frontier = diag.is_stale_for(fid)
+
+        findings_skills: list[str] = []
+        profile_skills: list[str] = []
+        hot_skills: list[str] = []
+        replay_skills: list[str] = []
+        for sk in mounted:
+            slug_low = sk.slug.lower()
+            body_low = sk.description.lower()
+            with suppress(OSError):
+                body_low = sk.skill_file.read_text(encoding="utf-8", errors="replace").lower()
+            if "findings.json" in body_low:
+                findings_skills.append(f"`{sk.slug}`")
+            elif "profile" in slug_low or "stage_trace_inventory" in body_low:
+                profile_skills.append(f"`{sk.slug}`")
+            if (
+                "hot-reload" in slug_low
+                or "hot_hook" in body_low
+                or "hot_rebind" in body_low
+                or "hot_extension" in body_low
+            ):
+                hot_skills.append(f"`{sk.slug}`")
+            if "replay-layer" in slug_low or "layer_capture_replay" in body_low:
+                replay_skills.append(f"`{sk.slug}`")
+
+        if findings_skills and not any(name.endswith("findings.json") for name in all_names):
+            gaps.append(
+                f"Mounted diagnostic skill(s) {', '.join(findings_skills)} declare `findings.json`, "
+                f"but `{shared_dir / 'findings.json'}` has not been produced on disk yet for "
+                f"frontier `#{fid}`."
+            )
+        elif findings_skills and diag_stale_for_frontier:
+            lag_clause = (
+                f" ({diag.settled_since_diag} evaluated node(s) settled since `{diag.latest_diag_rel}` was updated)"
+                if diag.settled_since_diag > 0
+                else ""
+            )
+            gaps.append(
+                f"Mounted diagnostic skill(s) {', '.join(findings_skills)} have stale diagnostic "
+                f"output `{diag.latest_diag_rel}` predating current frontier `#{fid}`{lag_clause}; "
+                f"re-profile `#{fid}` into `{shared_dir / 'findings.json'}` so Explorers target "
+                "live bottleneck shares."
+            )
+        elif profile_skills and diag.latest_diag_rel is None:
+            gaps.append(
+                f"Mounted profiling skill(s) {', '.join(profile_skills)} have no stage/hotspot "
+                f"profile output staged in `{shared_dir}/` for frontier `#{fid}` yet."
+            )
+        elif profile_skills and diag_stale_for_frontier:
+            gaps.append(
+                f"Mounted profiling skill(s) {', '.join(profile_skills)} output `{diag.latest_diag_rel}` "
+                f"predates current frontier `#{fid}`; refresh the profile against `#{fid}`."
+            )
+
+        exec_eff = summarize_execution_efficiency(items)
+        has_hot_harness = any(
+            any(tok in name for tok in ("hot_hook", "hot_rebind", "hot_extension", "hot_reload"))
+            for name in diag.shared_names
+        )
+        if hot_skills and (
+            not has_hot_harness
+            or (exec_eff.cold_start_runs >= 1 and exec_eff.warm_or_hot_runs == 0)
+        ):
+            gaps.append(
+                f"Mounted live hot-reload skill(s) {', '.join(hot_skills)} have "
+                f"{exec_eff.warm_or_hot_runs}/{max(1, exec_eff.classified_runs)} warm/hot runs "
+                f"and hot_harness_staged={has_hot_harness}; stage and end-to-end verify a live "
+                f"hot-reload or resident warm-reuse harness in `{shared_dir}/` against "
+                f"frontier `#{fid}` (keeping healthy warm services alive across queue lulls)."
+            )
+
+        if replay_skills:
+            has_replay = any(
+                any(tok in name for tok in ("capture", "replay")) for name in diag.shared_names
+            )
+            if not has_replay and self.workflow.shared_cache.root.is_dir():
+                with suppress(OSError):
+                    has_replay = any(
+                        "capture" in p.name.lower()
+                        for p in self.workflow.shared_cache.root.rglob("*")
+                        if p.is_dir()
+                    )
+            if not has_replay:
+                gaps.append(
+                    f"Mounted sublayer replay skill(s) {', '.join(replay_skills)} have no staged "
+                    f"`<5s` capture/replay script or snapshot in `{shared_dir}/` or "
+                    f"`{self.workflow.shared_cache.root}/` yet."
+                )
+
+        return gaps
+
     def restore_from_checkpoint(self) -> None:
         """Reconstruct `fifo_queue`, `active_leases`, deterministic scheduler, and `runbook_ready` on resume."""
         self.runbook_ready = self.workflow.runbook_path.is_file()
@@ -2509,13 +2360,27 @@ class ExperimentLeaseTable:
             or sum(non_deferred_units) > spare_free_units
         )
 
+    async def _preempt_proactive_infra_for_queued_candidate(
+        self,
+        agent: ExperimenterAgent,
+        exploration_id: str,
+    ) -> None:
+        """Steer an in-flight `proactive_frontier_infra` turn to release locks and evaluate `exploration_id`."""
+        await agent.preempt_and_steer(
+            f"Formal experiment candidate `#{exploration_id}` just entered the measurement queue. "
+            f"Wrap up your current atomic `shared/` write immediately, release any temporary "
+            f"hardware lock or diagnostic probe, update `{self.workflow.runbook_path}`, and call "
+            "`complete_environment_study` right away so candidate evaluation starts without delay.",
+            sender="workflow",
+        )
+
     def enqueue_experiment(
         self,
         exploration_id: str,
         *,
         evaluation_mode: EvaluationMode = "full",
     ) -> None:
-        """Add `exploration_id` to the measurement queue (`#0` and `screen` probes prioritized)."""
+        """Add `exploration_id` to the measurement queue (`#0` and ladder screen probes prioritized)."""
         eid = exploration_id.strip()
         self.deferred_until_queue_change.discard(eid)
         self.queued_modes[eid] = evaluation_mode
@@ -2545,20 +2410,6 @@ class ExperimentLeaseTable:
                     self._preempt_proactive_infra_for_queued_candidate(infra_agent, eid)
                 )
 
-    async def _preempt_proactive_infra_for_queued_candidate(
-        self,
-        agent: ExperimenterAgent,
-        exploration_id: str,
-    ) -> None:
-        """Steer an in-flight `proactive_frontier_infra` turn to release locks and evaluate `exploration_id`."""
-        await agent.preempt_and_steer(
-            f"Formal experiment candidate `#{exploration_id}` just entered the measurement queue. "
-            f"Wrap up your current atomic `shared/` write immediately, release any temporary "
-            f"hardware lock or diagnostic probe, update `{self.workflow.runbook_path}`, and call "
-            "`complete_environment_study` right away so candidate evaluation starts without delay.",
-            sender="workflow",
-        )
-
     async def wait_until_measured(self, exploration_id: str) -> None:
         """Sleep at 0 LLM tokens until `exploration_id` leaves `queued_for_experiment`/`experimenting`."""
         eid = exploration_id.strip()
@@ -2573,6 +2424,37 @@ class ExperimentLeaseTable:
                 self.workflow.task.wait_for_stop(),
             )
             event.clear()
+
+    def _validate_requested_units(
+        self,
+        requested: Sequence[str],
+        *,
+        owner: str,
+        available: Sequence[str],
+        same_owner_units: Sequence[str],
+        other_owner_units: set[str],
+        dirty_interrupted_units: set[str],
+        allowed_existing: Sequence[str] = (),
+    ) -> None:
+        unknown = [
+            u for u in requested if u not in self.resource_units and u not in allowed_existing
+        ]
+        if unknown:
+            raise ValueError(
+                f"Unknown resource unit ID(s) {unknown} "
+                f"(configured units: {list(self.resource_units)})."
+            )
+        check_units = [u for u in requested if u not in allowed_existing]
+        if busy_other := [u for u in check_units if u in other_owner_units]:
+            raise ValueError(
+                f"Requested unit(s) {busy_other} are currently leased by another Experimenter "
+                f"(free: {list(available)}, held by `{owner}`: {list(same_owner_units)})."
+            )
+        if dirty := [u for u in check_units if u in dirty_interrupted_units]:
+            raise ValueError(
+                f"Requested unit(s) {dirty} have an interrupted lease awaiting cleanup "
+                "verification; call `release_interrupted_lease` first."
+            )
 
     def claim_units(
         self,
@@ -2618,13 +2500,17 @@ class ExperimentLeaseTable:
         if existing := self.active_leases.get(eid):
             if existing.owner != owner:
                 raise ValueError(f"Item `#{eid}` is already leased by `{existing.owner}`.")
+            prev_topo = existing.topology_key
             if topology_key is not None:
                 existing.topology_key = topology_key.strip() or "default"
+            topo_changed = topology_key is not None and existing.topology_key != prev_topo
             if is_inline_fast_screen:
                 existing.is_inline_fast_screen = True
             if (
-                execution_mode is not None and existing.execution_mode != execution_mode
-            ) or recalibrate_estimate:
+                (execution_mode is not None and existing.execution_mode != execution_mode)
+                or topo_changed
+                or recalibrate_estimate
+            ):
                 prev_exec = existing.execution_mode
                 eff_exec = execution_mode if execution_mode is not None else existing.execution_mode
                 if recalibrate_estimate:
@@ -2635,40 +2521,36 @@ class ExperimentLeaseTable:
                     self.workflow.exploration_pool.list(),
                     lease=existing,
                     explorer_expected_seconds=item_now.expected_duration_seconds,
+                    target_conditions=[tm.condition for tm in item_now.target_metrics],
+                    target_scopes=[tm.scope for tm in item_now.target_metrics],
+                    topology_key=existing.topology_key,
+                    required_units=item_now.required_units,
                     execution_mode=eff_exec,
                     previous_execution_mode=prev_exec,
+                    previous_topology_key=prev_topo if topo_changed else None,
                 )
                 existing.estimated_seconds = recalibrated
                 existing.live_target_seconds = live_target
-                pool_exec_updates: dict[str, object] = {"estimated_seconds": recalibrated}
+                pool_exec_updates: dict[str, object] = {
+                    "estimated_seconds": recalibrated,
+                    "topology_key": existing.topology_key,
+                }
                 if eff_exec is not None:
                     pool_exec_updates["execution_mode"] = eff_exec
                 self.workflow.exploration_pool.update(eid, pool_exec_updates)
                 self.workflow.publish_agent_states()
             if not requested or tuple(requested) == existing.units:
                 return existing
-            unknown = [
-                u for u in requested if u not in self.resource_units and u not in existing.units
-            ]
-            if unknown:
-                raise ValueError(
-                    f"Unknown resource unit ID(s) {unknown} "
-                    f"(configured units: {list(self.resource_units)})."
-                )
-            extra_units = [u for u in requested if u not in existing.units]
-            busy_other = [u for u in extra_units if u in other_owner_units]
-            if busy_other:
-                raise ValueError(
-                    f"Requested unit(s) {busy_other} are leased by another Experimenter "
-                    f"(free: {available}, held by `{owner}`: {same_owner_units})."
-                )
-            dirty = [u for u in extra_units if u in dirty_interrupted_units]
-            if dirty:
-                raise ValueError(
-                    f"Requested unit(s) {dirty} have an interrupted lease awaiting cleanup "
-                    "verification; call `release_interrupted_lease` first."
-                )
-            if extra_units:
+            self._validate_requested_units(
+                requested,
+                owner=owner,
+                available=available,
+                same_owner_units=same_owner_units,
+                other_owner_units=other_owner_units,
+                dirty_interrupted_units=dirty_interrupted_units,
+                allowed_existing=existing.units,
+            )
+            if extra_units := [u for u in requested if u not in existing.units]:
                 existing.units = (*existing.units, *extra_units)
                 for uid in extra_units:
                     existing.unit_descriptions[uid] = self.resource_units[uid]
@@ -2685,24 +2567,14 @@ class ExperimentLeaseTable:
 
         needed = max(1, min(int(item.required_units or 1), len(self.resource_units)))
         if requested:
-            unknown = [u for u in requested if u not in self.resource_units]
-            if unknown:
-                raise ValueError(
-                    f"Unknown resource unit ID(s) {unknown} "
-                    f"(configured units: {list(self.resource_units)})."
-                )
-            busy_other = [u for u in requested if u in other_owner_units]
-            if busy_other:
-                raise ValueError(
-                    f"Requested unit(s) {busy_other} are currently leased by another Experimenter "
-                    f"(free: {available}, held by `{owner}`: {same_owner_units})."
-                )
-            dirty = [u for u in requested if u in dirty_interrupted_units]
-            if dirty:
-                raise ValueError(
-                    f"Requested unit(s) {dirty} have an interrupted lease awaiting cleanup "
-                    "verification; call `release_interrupted_lease` first."
-                )
+            self._validate_requested_units(
+                requested,
+                owner=owner,
+                available=available,
+                same_owner_units=same_owner_units,
+                other_owner_units=other_owner_units,
+                dirty_interrupted_units=dirty_interrupted_units,
+            )
             chosen_units = tuple(requested)
         else:
             if len(same_owner_units) >= needed:
@@ -2726,11 +2598,16 @@ class ExperimentLeaseTable:
         self.close_queue_wait(eid)
         self.deferred_until_queue_change.discard(eid)
         mode = self.queued_modes.get(eid, "full")
+        eff_topo = (topology_key or item.topology_key or "default").strip() or "default"
         calibrated_estimate, _ = calibrate_experiment_duration_estimate(
             self.workflow.exploration_pool.list(),
             mode,
             execution_mode=execution_mode,
             explorer_expected_seconds=item.expected_duration_seconds,
+            target_conditions=[tm.condition for tm in item.target_metrics],
+            target_scopes=[tm.scope for tm in item.target_metrics],
+            topology_key=eff_topo,
+            required_units=item.required_units,
         )
         now_mono = time.monotonic()
         now_epoch = time.time()
@@ -2748,7 +2625,7 @@ class ExperimentLeaseTable:
             unit_descriptions={uid: self.resource_units[uid] for uid in chosen_units},
             evaluation_mode=mode,
             execution_mode=execution_mode,
-            topology_key=(topology_key or "default").strip() or "default",
+            topology_key=eff_topo,
             is_inline_fast_screen=is_inline_fast_screen,
             note=note,
             due_at_monotonic=now_mono + 15.0,
@@ -2765,6 +2642,7 @@ class ExperimentLeaseTable:
             "experimenter_name": owner,
             "experimenter_model": experimenter_model,
             "estimated_seconds": calibrated_estimate,
+            "topology_key": eff_topo,
         }
         if execution_mode is not None:
             claim_updates["execution_mode"] = execution_mode
@@ -2977,6 +2855,31 @@ class ExperimentLeaseTable:
         self.workflow.publish_agent_states()
         self.notify_queue()
 
+    def _inspect_settlement_lease_state(
+        self,
+        eid: str,
+        experimenter_name: str,
+    ) -> tuple[ExplorationItem, ActiveExperimentLease | None, bool, bool]:
+        """Validate item settlement eligibility and return `(item, lease, pid_shared, cleanup_shared)`."""
+        item = self.workflow.exploration_pool.get(eid)
+        if item.status not in self._allowed_report_settlement_statuses(experimenter_name):
+            raise ValueError(
+                f"Item `#{eid}` is already `{item.status}`, not awaiting measurement; verify host "
+                "cleanup and call `release_interrupted_lease` to free any residual leased units."
+            )
+        cur_lease = self.active_leases.get(eid)
+        if cur_lease is None or experimenter_name == AUTO_EVAL_AGENT_NAME:
+            return item, cur_lease, False, False
+        siblings = [other for other_id, other in self.active_leases.items() if other_id != eid]
+        pid_shared = bool(
+            cur_lease.pid is not None and any(other.pid == cur_lease.pid for other in siblings)
+        )
+        cleanup_shared = bool(
+            cur_lease.cleanup_command
+            and any(other.cleanup_command == cur_lease.cleanup_command for other in siblings)
+        )
+        return item, cur_lease, pid_shared, cleanup_shared
+
     def publish_report_from_disk(
         self,
         exploration_id: str,
@@ -2989,37 +2892,36 @@ class ExperimentLeaseTable:
         settled_at_elapsed: float | None = None,
         fallback_started_monotonic: float | None = None,
         retain_active_lease: bool = False,
+        _prechecked_item: ExplorationItem | None = None,
     ) -> ExperimentReportSubmission:
         """Validate `<item_dir>/experiment_report.json` (plus optional `.md`), update `ExplorationPool`, and free lease."""
         eid = exploration_id.strip()
-        item = self.workflow.exploration_pool.get(eid)
-        if item.status not in self._allowed_report_settlement_statuses(experimenter_name):
-            raise ValueError(
-                f"Item `#{eid}` is already `{item.status}`, not awaiting measurement; verify host "
-                "cleanup and call `release_interrupted_lease` to free any residual leased units."
+        if _prechecked_item is not None:
+            item = _prechecked_item
+            cur_lease_pre = self.active_leases.get(eid)
+        else:
+            item, cur_lease_pre, pid_shared, _ = self._inspect_settlement_lease_state(
+                eid,
+                experimenter_name,
             )
-        cur_lease_pre = self.active_leases.get(eid)
-        if cur_lease_pre is not None and experimenter_name != AUTO_EVAL_AGENT_NAME:
-            sibling_leases = [
-                other for other_id, other in self.active_leases.items() if other_id != eid
-            ]
-            pid_shared = bool(
-                cur_lease_pre.pid is not None
-                and any(other.pid == cur_lease_pre.pid for other in sibling_leases)
-            )
-            if cur_lease_pre.pid is not None and not pid_shared and is_pid_alive(cur_lease_pre.pid):
-                raise ValueError(
-                    f"Tracked local PID {cur_lease_pre.pid} on `#{eid}` is still alive; terminate "
-                    "leftover processes (or verify cleanup and call `release_interrupted_lease`) "
-                    "before submitting `experiment_report.json`."
-                )
-            if cur_lease_pre.interrupted:
-                raise ValueError(
-                    f"Hardware lease on `#{eid}` (units={list(cur_lease_pre.units)}) is marked "
-                    f"`interrupted=True` with unconfirmed cleanup "
-                    f"({cur_lease_pre.last_cleanup_status or 'cleanup pending'}); verify host "
-                    "cleanup and call `release_interrupted_lease` before freeing leased units."
-                )
+            if cur_lease_pre is not None and experimenter_name != AUTO_EVAL_AGENT_NAME:
+                if (
+                    cur_lease_pre.pid is not None
+                    and not pid_shared
+                    and is_pid_alive(cur_lease_pre.pid)
+                ):
+                    raise ValueError(
+                        f"Tracked local PID {cur_lease_pre.pid} on `#{eid}` is still alive; "
+                        "terminate leftover processes (or verify cleanup and call "
+                        "`release_interrupted_lease`) before submitting `experiment_report.json`."
+                    )
+                if cur_lease_pre.interrupted:
+                    raise ValueError(
+                        f"Hardware lease on `#{eid}` (units={list(cur_lease_pre.units)}) is marked "
+                        f"`interrupted=True` with unconfirmed cleanup "
+                        f"({cur_lease_pre.last_cleanup_status or 'cleanup pending'}); verify host "
+                        "cleanup and call `release_interrupted_lease` before freeing leased units."
+                    )
         item_dir = self.workflow.exploration_pool.item_directory(eid, item.name)
         report_json = item_dir / EXPERIMENT_REPORT_FILENAME
         report_md = item_dir / EXPERIMENT_REPORT_MARKDOWN_FILENAME
@@ -3033,6 +2935,13 @@ class ExperimentLeaseTable:
                 f"`experiment_report.json` exploration_id {submission.exploration_id!r} mismatches {eid!r}."
             )
         report = submission.report_for(eid, report_markdown_path=report_md)
+        pre_exec_mode = (
+            submission.execution_mode
+            if submission.execution_mode is not None
+            else (cur_lease_pre.execution_mode if cur_lease_pre is not None else item.execution_mode)
+        )
+        if report.execution_mode is None and pre_exec_mode is not None:
+            report = replace(report, execution_mode=pre_exec_mode)
         ancestors_map = compute_ancestors_map(self.workflow.exploration_pool.list())
         local_roots = [item_dir, self.workflow.session_directory]
         if item.code_workspace_path and Path(item.code_workspace_path).is_dir():
@@ -3119,6 +3028,10 @@ class ExperimentLeaseTable:
             if submission.execution_mode is not None
             else (lease.execution_mode if lease is not None else item.execution_mode)
         )
+        resolved_topology_key = (
+            (lease.topology_key if lease is not None and lease.topology_key else item.topology_key)
+            or "default"
+        ).strip() or "default"
         pool_updates: dict[str, object] = {
             "status": "exploring",
             "experiment_result": report.text,
@@ -3127,6 +3040,7 @@ class ExperimentLeaseTable:
             "experiment_commands": resolved_commands,
             "estimated_seconds": resolved_estimate,
             "execution_mode": resolved_exec_mode,
+            "topology_key": resolved_topology_key,
             "startup_load_seconds": submission.startup_load_seconds,
             "active_eval_seconds": submission.active_eval_seconds,
             "profile_paths": list(submission.profile_paths),
@@ -3162,43 +3076,26 @@ class ExperimentLeaseTable:
         fallback_started_monotonic: float | None = None,
         retain_active_lease: bool = False,
     ) -> ExperimentReportSubmission:
-        """Compute workspace fingerprint off the event loop before committing `publish_report_from_disk`."""
+        """Resolve async interrupted-lease teardown and fingerprint off-loop before `publish_report_from_disk`."""
         settled_mono = time.monotonic()
         settled_epoch = time.time()
         settled_elapsed = round(self.workflow.sample_active_work_clock(), 3)
         eid = exploration_id.strip()
-        item = self.workflow.exploration_pool.get(eid)
-        if item.status not in self._allowed_report_settlement_statuses(experimenter_name):
-            raise ValueError(
-                f"Item `#{eid}` is already `{item.status}`, not awaiting measurement; verify host "
-                "cleanup and call `release_interrupted_lease` to free any residual leased units."
-            )
-        cur_lease = self.active_leases.get(eid)
+        item, cur_lease, pid_shared, cleanup_shared = self._inspect_settlement_lease_state(
+            eid,
+            experimenter_name,
+        )
         if cur_lease is not None and experimenter_name != AUTO_EVAL_AGENT_NAME:
-            sibling_leases = [
-                other for other_id, other in self.active_leases.items() if other_id != eid
-            ]
-            pid_shared = bool(
-                cur_lease.pid is not None
-                and any(other.pid == cur_lease.pid for other in sibling_leases)
-            )
-            cleanup_shared = bool(
-                cur_lease.cleanup_command
-                and any(
-                    other.cleanup_command == cur_lease.cleanup_command for other in sibling_leases
-                )
-            )
+            has_unshared_pid = cur_lease.pid is not None and not pid_shared
             if cur_lease.interrupted:
-                has_unshared_pid = cur_lease.pid is not None and not pid_shared
-                has_cleanup_cmd = bool(cur_lease.cleanup_command)
-                if not has_cleanup_cmd and not has_unshared_pid:
+                if not cur_lease.cleanup_command and not has_unshared_pid:
                     raise ValueError(
                         f"Hardware lease on `#{eid}` (units={list(cur_lease.units)}) is marked "
                         f"`interrupted=True` ({cur_lease.last_cleanup_status or 'cleanup pending'}); "
                         "verify host cleanup and call `release_interrupted_lease` with a "
                         "`verification_note` before freeing leased units."
                     )
-                if has_cleanup_cmd and not cleanup_shared:
+                if cur_lease.cleanup_command and not cleanup_shared:
                     cmd_ok, cmd_status, _ = await run_lease_cleanup_command(
                         self.workflow.session_directory,
                         self.workflow.runtime_directory,
@@ -3216,22 +3113,20 @@ class ExperimentLeaseTable:
                             "`release_interrupted_lease` (with `run_cleanup_command=False` once "
                             f"verified clean) before releasing units {list(cur_lease.units)}."
                         )
-                if has_unshared_pid and is_pid_alive(cur_lease.pid):
-                    local_dead = await terminate_local_pid_tree(cur_lease.pid)
-                    if not local_dead:
-                        cur_lease.interrupted = True
-                        cur_lease.last_cleanup_status = f"local_pid_alive:{cur_lease.pid}"
-                        self.workflow.save_checkpoint()
-                        raise ValueError(
-                            f"Local PID {cur_lease.pid} on interrupted lease `#{eid}` is still "
-                            f"alive; terminate it and call `release_interrupted_lease` before "
-                            f"releasing units {list(cur_lease.units)}."
-                        )
+                if has_unshared_pid and is_pid_alive(cur_lease.pid) and not await terminate_local_pid_tree(cur_lease.pid):
+                    cur_lease.interrupted = True
+                    cur_lease.last_cleanup_status = f"local_pid_alive:{cur_lease.pid}"
+                    self.workflow.save_checkpoint()
+                    raise ValueError(
+                        f"Local PID {cur_lease.pid} on interrupted lease `#{eid}` is still alive; "
+                        f"terminate it and call `release_interrupted_lease` before releasing units "
+                        f"{list(cur_lease.units)}."
+                    )
                 cur_lease.interrupted = False
                 cur_lease.last_cleanup_status = ""
                 if not pid_shared:
                     cur_lease.pid = None
-            elif cur_lease.pid is not None and not pid_shared and is_pid_alive(cur_lease.pid):
+            elif has_unshared_pid and is_pid_alive(cur_lease.pid):
                 raise ValueError(
                     f"Tracked local PID {cur_lease.pid} on `#{eid}` is still alive; wait for "
                     "benchmark completion or terminate leftover child processes before calling "
@@ -3252,6 +3147,7 @@ class ExperimentLeaseTable:
             settled_at_elapsed=settled_elapsed,
             fallback_started_monotonic=fallback_started_monotonic,
             retain_active_lease=retain_active_lease,
+            _prechecked_item=item,
         )
 
     def record_baseline_reference_measurements(
@@ -3360,14 +3256,15 @@ class ExperimentLeaseTable:
         )
 
         report_json = item_dir / EXPERIMENT_REPORT_FILENAME
-        if report_json.is_file():
-            with suppress(OSError, ValueError):
-                payload = json.loads(report_json.read_text(encoding="utf-8"))
-                if isinstance(payload, dict):
-                    payload["measurements"] = [m.model_dump(mode="json") for m in merged]
-                    if merged_commands:
-                        payload["experiment_commands"] = merged_commands
-                    write_private_text(report_json, json.dumps(payload, indent=2) + "\n")
+        try:
+            payload = read_json_object(report_json)
+            if payload is not None:
+                payload["measurements"] = [m.model_dump(mode="json") for m in merged]
+                if merged_commands:
+                    payload["experiment_commands"] = merged_commands
+                write_private_text(report_json, json.dumps(payload, indent=2) + "\n")
+        except OSError as error:
+            logger.warning("Failed to update baseline report JSON {}: {}", report_json, error)
 
         self.workflow.request_report_refresh()
         self.workflow.save_checkpoint()
@@ -3479,9 +3376,7 @@ class ExperimentLeaseTable:
             if self._live_worker_agents.get(worker_index) is agent:
                 self._live_worker_agents.pop(worker_index, None)
             self._set_worker_saved_agent_name(worker_index, successor_name)
-            for lease in self.active_leases.values():
-                if lease.owner == prior_short:
-                    lease.owner = successor_name
+            self._transfer_owned_leases(prior_short, successor_name)
             self.workflow.save_checkpoint()
             return True
         if not await agent.retire_if_over_quota():
@@ -3493,25 +3388,29 @@ class ExperimentLeaseTable:
             and self.saved_agent_names[worker_index] == prior_short
         ):
             self.saved_agent_names[worker_index] = ""
-        for lease in self.active_leases.values():
-            if lease.owner == prior_short:
-                lease.owner = ""
+        self._transfer_owned_leases(prior_short, "")
         return True
+
+    def _capture_worker_settings_pair(
+        self,
+        agent: ExperimenterAgent,
+    ) -> tuple[ModelSettings, AllocationProfileTuple]:
+        cfg = agent.agent_runtime.agent_config
+        prior_slot = self.workflow.agent_scheduler.active_agents.get(agent)
+        settings: ModelSettings = (
+            prior_slot[1]
+            if prior_slot is not None
+            else (canonical_harness_name(cfg.harness), cfg.model, cfg.effort)
+        )
+        return settings, (agent.specialty, cfg.skills, cfg.knowledge)
 
     async def _rotate_worker_agent_if_needed(
         self,
         worker_index: int,
         agent: ExperimenterAgent,
-        *,
-        expected_wait_seconds: float = 0.0,
-        at_node_boundary: bool = False,
     ) -> ExperimenterAgent | None:
-        """Retire a degraded or pre-wait expired `ExperimenterAgent` onto `experimenter-N-2`."""
-        reason = check_boundary_rotation_due(
-            agent,
-            expected_wait_seconds=expected_wait_seconds,
-            at_node_boundary=at_node_boundary,
-        )
+        """Retire a watermark-due `ExperimenterAgent` onto `experimenter-N-2`."""
+        reason = check_boundary_rotation_due(agent)
         if reason is None:
             return agent
         async with self._worker_lock(worker_index):
@@ -3519,15 +3418,8 @@ class ExperimentLeaseTable:
                 return None
             prior_short = agent.agent_name
             cfg = agent.agent_runtime.agent_config
-            prior_slot = self.workflow.agent_scheduler.active_agents.get(agent)
-            prior_settings: ModelSettings = (
-                prior_slot[1]
-                if prior_slot is not None
-                else (canonical_harness_name(cfg.harness), cfg.model, cfg.effort)
-            )
-            self._preferred_worker_settings[worker_index] = (
-                prior_settings,
-                (agent.specialty, cfg.skills, cfg.knowledge),
+            self._preferred_worker_settings[worker_index] = self._capture_worker_settings_pair(
+                agent
             )
             has_owned = any(lease.owner == prior_short for lease in self.active_leases.values())
             pending_acct_switch = not has_owned and agent.needs_boundary_seat_account_switch()
@@ -3540,9 +3432,7 @@ class ExperimentLeaseTable:
             if self._live_worker_agents.get(worker_index) is agent:
                 self._live_worker_agents.pop(worker_index, None)
             self._set_worker_saved_agent_name(worker_index, successor_name)
-            for lease in self.active_leases.values():
-                if lease.owner == prior_short:
-                    lease.owner = successor_name
+            self._transfer_owned_leases(prior_short, successor_name)
             if pending_acct_switch:
                 from forersi.agent_runtimes.session_profiles import bind_member_session_oauth_lease
 
@@ -3620,13 +3510,7 @@ class ExperimentLeaseTable:
             )
             self._live_worker_agents[worker_index] = created
             self._set_worker_saved_agent_name(worker_index, created.agent_name)
-            for adopted_eid in self.owned_lease_ids_for_worker(
-                worker_index,
-                created,
-                desired_workers=desired_workers,
-            ):
-                if (adopted_lease := self.active_leases.get(adopted_eid)) is not None:
-                    adopted_lease.owner = created.agent_name
+            self._adopt_worker_leases(worker_index, created, desired_workers=desired_workers)
             self.workflow.save_checkpoint()
             self.workflow.publish_agent_states()
             return created
@@ -3634,7 +3518,6 @@ class ExperimentLeaseTable:
     def _trim_unspawned_over_quota_saved_names(self, desired_workers: int) -> bool:
         """Trim and archive unspawned trailing `saved_agent_names` slots above `desired_workers`."""
         trimmed_any = False
-        exp_group = self.workflow.workgroups.workgroups_by_name.get(EXPERIMENTERS_WORKGROUP_NAME)
         for w_idx in range(len(self.saved_agent_names) - 1, desired_workers - 1, -1):
             live_on_slot = self._live_worker_agents.get(w_idx)
             if (
@@ -3649,34 +3532,11 @@ class ExperimentLeaseTable:
             if any(lease.owner == saved_name for lease in self.active_leases.values()):
                 continue
             self.saved_agent_names[w_idx] = ""
-            files = tuple(
-                list_saved_member_transcript_files(
-                    self.workflow.session_directory,
-                    EXPERIMENTERS_WORKGROUP_NAME,
-                    saved_name,
-                )
+            archive_unspawned_member_retirement(
+                self.workflow,
+                EXPERIMENTERS_WORKGROUP_NAME,
+                saved_name,
             )
-            has_history = bool(files) or bool(
-                find_saved_member_harnesses(
-                    self.workflow.session_directory,
-                    EXPERIMENTERS_WORKGROUP_NAME,
-                    saved_name,
-                )
-            )
-            if has_history:
-                target_group = exp_group or self.workflow.workgroups.ensure(
-                    EXPERIMENTERS_WORKGROUP_NAME
-                )
-                exp_group = target_group
-                target_group.consume_saved_member_name(saved_name)
-                full_key = f"{EXPERIMENTERS_WORKGROUP_NAME}/{saved_name}"
-                merged = tuple(
-                    dict.fromkeys((*target_group.retired_records.get(full_key, ()), *files))
-                )
-                target_group.retired_records[full_key] = merged
-                self.workflow.checkpoint.retired_records[full_key] = [str(p) for p in merged]
-            elif exp_group is not None:
-                exp_group.consume_saved_member_name(saved_name)
             trimmed_any = True
         if trimmed_any:
             while self.saved_agent_names and not self.saved_agent_names[-1]:
@@ -3782,24 +3642,14 @@ class ExperimentLeaseTable:
             nonlocal successor_short, failover_briefing, had_saved_history
             if target_agent is None:
                 return
-            workgroup = target_agent.workgroup
-            prior_files = target_agent.agent_runtime.conversation_files() or tuple(
-                await asyncio.to_thread(
-                    list_saved_member_transcript_files,
-                    self.workflow.session_directory,
-                    workgroup.workgroup_name,
-                    prior_short,
-                )
-            )
-            had_saved_history = prior_short in workgroup.agents or bool(prior_files)
-            cfg = target_agent.agent_runtime.agent_config
-            prior_slot = self.workflow.agent_scheduler.active_agents.get(target_agent)
-            prior_settings: ModelSettings = (
-                prior_slot[1]
-                if prior_slot is not None
-                else (canonical_harness_name(cfg.harness), cfg.model, cfg.effort)
-            )
             has_owned = any(lease.owner == prior_short for lease in self.active_leases.values())
+            for w_idx, live in list(self._live_worker_agents.items()):
+                if live is target_agent:
+                    self._live_worker_agents.pop(w_idx, None)
+            had_saved_history, successor_short = await prepare_quota_failover_successor(
+                self.workflow,
+                target_agent,
+            )
             if had_saved_history or has_owned:
                 failover_briefing = (
                     self._build_lease_handoff_briefing(target_agent)
@@ -3810,29 +3660,13 @@ class ExperimentLeaseTable:
                         kind="boundary",
                     )
                 )
-            for w_idx, live in list(self._live_worker_agents.items()):
-                if live is target_agent:
-                    self._live_worker_agents.pop(w_idx, None)
-            if had_saved_history:
-                workgroup.consume_saved_member_name(prior_short)
-                if prior_short not in workgroup.agents and prior_files:
-                    full_key = target_agent.get_full_name()
-                    workgroup.retired_records[full_key] = tuple(
-                        dict.fromkeys((*workgroup.retired_records.get(full_key, ()), *prior_files))
-                    )
-                successor_short = workgroup.allocate_successor_member_name(prior_short)
-            else:
-                successor_short = prior_short
             if successor_short:
                 self._set_worker_saved_agent_name(worker_index, successor_short)
-            self._preferred_worker_settings[worker_index] = (
-                prior_settings,
-                (target_agent.specialty, cfg.skills, cfg.knowledge),
+            self._preferred_worker_settings[worker_index] = self._capture_worker_settings_pair(
+                target_agent
             )
             if successor_short and successor_short != prior_short:
-                for lease in self.active_leases.values():
-                    if lease.owner == prior_short:
-                        lease.owner = successor_short
+                self._transfer_owned_leases(prior_short, successor_short)
 
         live_to_discard = (
             target_agent
@@ -3850,40 +3684,122 @@ class ExperimentLeaseTable:
         ):
             raise error
         if target_agent is not None:
-            if (
-                had_saved_history
-                and prior_short
-                and successor_short
-                and successor_short != prior_short
-            ):
-                if moved_inbox := target_agent.workgroup.saved_inboxes.pop(prior_short, None):
-                    target_agent.workgroup.stash_saved_inbox(
-                        successor_short, moved_inbox, prepend=True
-                    )
-                await asyncio.to_thread(
-                    persist_rotation_seat_heritage,
+            if had_saved_history:
+                await finalize_quota_failover_handoff(
+                    self.workflow,
                     target_agent,
-                    predecessor_member=prior_full,
-                    target_agent_name=successor_short,
-                )
-                write_pending_turn1_briefing(
-                    self.workflow.workflow_runtime_directory,
-                    f"{EXPERIMENTERS_WORKGROUP_NAME}/{successor_short}",
-                    kind="boundary",
-                    reason=f"Quota failover from {prior_full}: {error}",
-                    role=target_agent.role_name,
-                    slot_reserved=True,
+                    prior_short=prior_short,
+                    prior_full=prior_full,
+                    successor_short=successor_short,
+                    error=error,
                     briefing=failover_briefing,
-                    predecessor_member=prior_full,
-                    ledger_member=prior_full,
                 )
-                self.workflow.save_checkpoint()
             self.notify_queue()
         return None
 
     # ------------------------------------------------------------------
     # Single-owner 0-token deterministic affinity waves, RW-locked `shared/` seal, & inline screen
     # ------------------------------------------------------------------
+
+    def _adopt_worker_leases(
+        self,
+        worker_index: int,
+        agent: ExperimenterAgent,
+        *,
+        desired_workers: int,
+    ) -> list[str]:
+        owned = self.owned_lease_ids_for_worker(
+            worker_index,
+            agent,
+            desired_workers=desired_workers,
+        )
+        for adopted_eid in owned:
+            if (adopted_lease := self.active_leases.get(adopted_eid)) is not None:
+                adopted_lease.owner = agent.agent_name
+        return owned
+
+    def _transfer_owned_leases(self, prior_owner: str, new_owner: str) -> None:
+        if not prior_owner or prior_owner == new_owner:
+            return
+        for lease in self.active_leases.values():
+            if lease.owner == prior_owner:
+                lease.owner = new_owner
+
+    def _all_lease_ids_handled_in_turn(
+        self,
+        agent: ExperimenterAgent,
+        target_ids: Sequence[str] | set[str],
+    ) -> bool:
+        return all(
+            cid not in self.active_leases
+            or cid in agent.tracked_in_turn
+            or cid in agent.settled_in_turn
+            for cid in target_ids
+        )
+
+    def _common_measurement_prompt_context(
+        self,
+        agent: ExperimenterAgent,
+        *,
+        pool_items: Sequence[ExplorationItem],
+        queued_experiments: Sequence[str],
+        min_batch_limit: int = 1,
+    ) -> dict[str, Any]:
+        rec_batch, ready_peers, _ = self.recommended_batch_claim_limit(owner=agent.agent_name)
+        return {
+            "free_units": self.free_units(),
+            "allocations": {
+                eid: {"owner": lease.owner, "units": list(lease.units)}
+                for eid, lease in self.active_leases.items()
+            },
+            "peer_active_experiments": [
+                self.build_item_prompt_entry(eid, pool_items=pool_items)
+                for eid, lease in self.active_leases.items()
+                if lease.owner and lease.owner != agent.agent_name
+            ],
+            "queued_experiments": list(queued_experiments),
+            "recommended_batch_limit": max(min_batch_limit, rec_batch),
+            "ready_peer_experimenter_groups": ready_peers,
+            "comparison_catalog": self.workflow.comparison_catalog_summary(),
+            "tool": "submit_experiment_report",
+            "track_tool": "track_experiment",
+            "claim_tool": "claim_experiment",
+            "return_tool": "return_queued_experiment",
+            "release_tool": "release_interrupted_lease",
+        }
+
+    async def _execute_measurement_turn(
+        self,
+        *,
+        worker_index: int,
+        agent: ExperimenterAgent,
+        step: ExperimenterStep,
+        prompt: str,
+        retry_prompt: str,
+        error_message: str,
+        is_complete_fn: Any,
+        on_dead_before_turn: Any = None,
+    ) -> bool:
+        if not self._is_live_worker_agent(worker_index, agent):
+            if callable(on_dead_before_turn):
+                on_dead_before_turn()
+            return False
+        spec = EXPERIMENTER_STATE_GRAPH.get(step)
+        agent.run_turn_started_monotonic = time.monotonic()
+        try:
+            submitted = await agent.request_submission(
+                prompt,
+                spec.expected_tool_calls(),
+                retry_prompt=retry_prompt,
+                is_step_complete=is_complete_fn,
+            )
+            if not submitted and not is_complete_fn():
+                raise AgentStepSubmissionError(error_message, agent=agent, step=str(step))
+            return True
+        finally:
+            agent.run_turn_started_monotonic = None
+            self._release_untracked_turn_claims(agent)
+            self._requeue_unreported_runs_for_owner(agent.agent_name)
 
     def _is_live_worker_agent(
         self,
@@ -3950,6 +3866,7 @@ class ExperimentLeaseTable:
                         on_local_fault_settle_frontier_id
                     )
                     self.workflow.checkpoint.proactive_infra_ready = True
+                    self.workflow.save_checkpoint()
                 await isolate_local_worker_fault(agent, reason=f"{step_label}: {turn_err}")
                 return None, agent
             raise

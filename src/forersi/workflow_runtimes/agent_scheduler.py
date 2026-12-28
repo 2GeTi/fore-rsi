@@ -31,11 +31,11 @@ from forersi.agent_runtimes.account_profiles import (
     record_profile_quota_exhausted,
     resolve_quota_exhaustion_key,
 )
+from forersi.agent_runtimes.authentication import default_harness_effort
 from forersi.agent_runtimes.quota_monitor import (
     query_depleted_profile_reset_at,
     schedule_session_pool_quota_probe,
 )
-from forersi.agent_runtimes.saved_transcript import discover_saved_members
 from forersi.agent_runtimes.session_profiles import (
     failover_member_oauth_profile,
     has_healthy_session_oauth_profile,
@@ -43,18 +43,19 @@ from forersi.agent_runtimes.session_profiles import (
     needs_post_ignition_quota_refresh,
     reconcile_seat_oauth_lease_after_turn,
 )
-from forersi.agent_runtimes.usage_store import parse_member_seat_and_generation
+from forersi.agent_runtimes.usage.saved_transcript import discover_saved_members
+from forersi.agent_runtimes.usage.store import parse_member_seat_and_generation
 from forersi.config import AgentConfig, AgentHarness, CanonicalHarness, ReasoningEffort
 from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent
 from forersi.workflow_runtimes.coordinator_loop import enqueue_coordinator_event
-from forersi.workflow_runtimes.knowledge import parse_knowledge_slice_spec
-from forersi.workflow_runtimes.turn_errors import (
+from forersi.workflow_runtimes.handoffs.turn_errors import (
     TURN_RUNTIME_EXCEPTIONS,
     AgentQuotaExhaustedError,
     AgentTransientTurnError,
     AgentTurnError,
     classify_turn_error,
 )
+from forersi.workflow_runtimes.knowledge.resolver import parse_knowledge_slice_spec
 from forersi.workflow_runtimes.types import RequiredText
 
 if TYPE_CHECKING:
@@ -90,11 +91,12 @@ class AgentAllocation(BaseModel):
         ),
     )
     model: RequiredText
-    effort: ReasoningEffort = Field(
-        default="medium",
+    effort: ReasoningEffort | None = Field(
+        default=None,
         description=(
-            "Reasoning effort level for this role allocation ('medium' by default unless the "
-            "user explicitly requested a different thinking tier)."
+            "Optional reasoning effort level for this role allocation. Omit or use null to "
+            "inherit the session's --effort or backend default ('high' for Antigravity, "
+            "'medium' for other backends) unless the user explicitly requested a different tier."
         ),
     )
     quota: NonNegativeInt | Literal["unlimited"]
@@ -861,7 +863,8 @@ class AgentScheduler:
                     else self.default_harness
                 )
                 refreshed_models.add((norm_harness, allocation.model))
-                key: ModelSettings = (norm_harness, allocation.model, allocation.effort)
+                eff = allocation.effort or default_harness_effort(norm_harness)
+                key: ModelSettings = (norm_harness, allocation.model, eff)
                 prior = merged_role.get(key, 0)
                 if prior == "unlimited" or allocation.quota == "unlimited":
                     merged_role[key] = "unlimited"
@@ -1158,7 +1161,8 @@ class AgentScheduler:
                     if alloc.harness is not None
                     else self.default_harness
                 )
-                settings = (norm_harness, alloc.model, alloc.effort)
+                eff = alloc.effort or default_harness_effort(norm_harness)
+                settings = (norm_harness, alloc.model, eff)
                 if settings in seen or self.is_pair_exhausted(norm_harness, alloc.model):
                     continue
                 seen.add(settings)

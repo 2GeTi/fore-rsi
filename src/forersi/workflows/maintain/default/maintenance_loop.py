@@ -19,27 +19,27 @@ from forersi.utils.paths import write_private_text
 from forersi.utils.prompt_renderer import merge_prompts
 from forersi.workflow_runtimes.base_agent import AgentState
 from forersi.workflow_runtimes.exploration_pool import ExplorationItem
-from forersi.workflow_runtimes.host_pulse import compute_touched_file_line_deltas
-from forersi.workflow_runtimes.hygiene import find_stray_build_artifacts
-from forersi.workflow_runtimes.task import TaskRevision
-from forersi.workflow_runtimes.task_pool_workflow import (
+from forersi.workflow_runtimes.exploration_pool.task import TaskRevision
+from forersi.workflow_runtimes.exploration_pool.task_pool_workflow import (
     coordinator_transcript_paths,
     operator_intent_digest,
 )
-from forersi.workflow_runtimes.turn1_briefing import (
+from forersi.workflow_runtimes.handoffs.briefing import (
     check_boundary_rotation_due,
     retire_agent_onto_successor_seat,
     write_pending_turn1_briefing,
 )
-from forersi.workflow_runtimes.turn_errors import (
+from forersi.workflow_runtimes.handoffs.register import append_working_register_reminder
+from forersi.workflow_runtimes.handoffs.turn_errors import (
     AgentKickedTurnError,
     AgentQuotaExhaustedError,
     AgentTransientTurnError,
     is_closed_runtime_turn_race,
 )
-from forersi.workflow_runtimes.working_register import append_working_register_reminder
-from forersi.workflow_runtimes.workspace_patches import archive_retired_workspace
-from forersi.workflow_runtimes.workspace_provisioning import (
+from forersi.workflow_runtimes.monitoring.host_pulse import compute_touched_file_line_deltas
+from forersi.workflow_runtimes.workflow_check.hygiene import find_stray_build_artifacts
+from forersi.workflow_runtimes.workspaces.patches import archive_retired_workspace
+from forersi.workflow_runtimes.workspaces.provisioning import (
     compute_workspace_fingerprint,
     remove_provisioned_workspace,
 )
@@ -196,7 +196,6 @@ async def run_maintenance_subflow(
                 workspace_id=workspace_id,
                 maintainer=maintainer,
             )
-            maintainer.note_unit_settled_in_window()
             completed_turn = True
         except AgentKickedTurnError:
             workflow.mark_prenode_cycle_settled()
@@ -555,12 +554,7 @@ async def run_maintainer_graph_cycle(
                             for s in latest_planned
                             if s.slice_id not in workflow.checkpoint.completed_slice_ids
                         ]
-                        if execution.completed_slice_ids:
-                            maintainer.note_unit_settled_in_window()
-                        rotation_reason = check_boundary_rotation_due(
-                            maintainer,
-                            at_node_boundary=True,
-                        )
+                        rotation_reason = check_boundary_rotation_due(maintainer)
                         if (
                             rotation_reason is not None
                             and still_remaining

@@ -18,11 +18,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from forersi.workflow_runtimes.exploration_pool.models import (
-    ACTIVE_EXPLORATION_STATUSES,
-    ExplorationItem,
-)
-from forersi.workflow_runtimes.metric_comparisons import (
+from forersi.workflow_runtimes.evaluation.metrics import (
     BASELINE_ID,
     ComparisonKey,
     Observation,
@@ -34,14 +30,18 @@ from forersi.workflow_runtimes.metric_comparisons import (
     group_measurements,
     improvement_percent,
 )
-from forersi.workflow_runtimes.task_state import (
+from forersi.workflow_runtimes.exploration_pool.models import (
+    ACTIVE_EXPLORATION_STATUSES,
+    ExplorationItem,
+)
+from forersi.workflow_runtimes.exploration_pool.task_state import (
     DEFAULT_MAX_INFLIGHT_SYNTHESES,
     DEFAULT_MIN_NON_MERGE_NODES_BETWEEN_SYNTHESES,
 )
 
 if TYPE_CHECKING:
     from forersi.workflow_runtimes.exploration_pool.pool import ExplorationPool
-    from forersi.workflow_runtimes.task_state import ReferenceLandmark
+    from forersi.workflow_runtimes.exploration_pool.task_state import ReferenceLandmark
 
 __all__ = [
     "MAX_INFLIGHT_SYNTHESIS_NODES",
@@ -57,8 +57,10 @@ __all__ = [
     "find_unabsorbed_adoptable_nodes",
     "format_synthesis_cadence_summary",
     "has_external_primary_grounding",
+    "has_local_probe_disproof",
     "is_genuine_external_reference",
     "is_multi_parent_synthesis",
+    "is_unprobed_draft_retirement",
     "is_zero_hardware_local_retirement",
     "item_settlement_order_key",
     "map_superseded_parents",
@@ -104,7 +106,6 @@ _LOCAL_TOP_SEGMENTS = frozenset(
         "revisions",
         "attempts",
         "outputs",
-        "python",
         "src",
         "lib",
         "include",
@@ -117,7 +118,6 @@ _LOCAL_TOP_SEGMENTS = frozenset(
         "private",
         "home",
         "root",
-        "data",
         "mnt",
         "export",
         "tests",
@@ -125,17 +125,7 @@ _LOCAL_TOP_SEGMENTS = frozenset(
         "scripts",
         "docs",
         "doc",
-        "benchmarks",
-        "benchmark",
-        "examples",
-        "configs",
-        "config",
-        "models",
-        "kernels",
-        "layers",
         "csrc",
-        "sglang",
-        "vllm",
     }
 )
 _SOURCE_FILE_EXTENSIONS = frozenset(
@@ -359,11 +349,62 @@ def build_comparison_catalog(
     status_by_id = {
         item.exploration_id: item.status for item in items if item.exploration_id is not None
     }
+    canonical_baseline_signatures = {
+        (
+            obs.measurement.metric.strip().lower(),
+            obs.measurement.unit.strip().lower(),
+            f"{float(obs.measurement.value):.6g}",
+        )
+        for obs_list in grouped.values()
+        for obs in obs_list
+        if obs.exploration_id == BASELINE_ID
+        and obs.measurement.status == "valid"
+        and obs.measurement.value is not None
+    }
 
     catalog: list[dict[str, object]] = []
     for key in ordered_keys:
         condition, metric, unit, direction = key
         observations = grouped.get(key, [])
+        has_valid_obs = any(
+            obs.measurement.status == "valid" and obs.measurement.value is not None
+            for obs in observations
+        )
+        has_non_base_obs = any(obs.exploration_id != BASELINE_ID for obs in observations)
+        explicit_scopes = [
+            obs.measurement.scope.strip()
+            for obs in observations
+            if obs.measurement.scope and obs.measurement.scope.strip().lower() != "global"
+        ]
+        if not explicit_scopes:
+            explicit_scopes = [
+                tm.scope.strip()
+                for it in items
+                if it.status != "rejected"
+                for tm in it.target_metrics
+                if tm.comparison_key() == key and tm.scope and tm.scope.strip().lower() != "global"
+            ]
+        series_scope = explicit_scopes[0] if explicit_scopes else ""
+        if (
+            not has_valid_obs
+            and not has_non_base_obs
+            and not series_scope
+            and observations
+            and all(
+                obs.exploration_id == BASELINE_ID
+                and obs.measurement.status == "reference"
+                and obs.measurement.value is not None
+                and (
+                    metric.strip().lower(),
+                    unit.strip().lower(),
+                    f"{float(obs.measurement.value):.6g}",
+                )
+                in canonical_baseline_signatures
+                for obs in observations
+            )
+        ):
+            continue
+        is_canonical_series = (has_valid_obs or not observations) and not series_scope
         resolved = comparison_baseline(observations, baseline_index) if observations else None
         best_obs: Observation | None = None
         best_oriented: float | None = None
@@ -475,6 +516,8 @@ def build_comparison_catalog(
                 "best_reference_value": best_ref_value,
                 "best_reference_source": best_ref_source,
                 "best_reference_vs_baseline": best_ref_vs_baseline,
+                "is_canonical_series": is_canonical_series,
+                "scope": series_scope,
                 "landmarks": [lm.to_dict() for lm in gap_summary.matched_landmarks],
                 "strongest_floor": (
                     gap_summary.strongest_floor.to_dict()
@@ -517,6 +560,26 @@ def is_zero_hardware_local_retirement(item: ExplorationItem) -> bool:
         and not item.experiment_commands
         and item.total_experiment_seconds() == 0
     )
+
+
+def has_local_probe_disproof(item: ExplorationItem) -> bool:
+    """Return `True` when a zero-hardware retired node executed a real local probe or recorded primary counter-evidence."""
+    if not is_zero_hardware_local_retirement(item):
+        return False
+    stop_reason = (item.branch_stop_reason or "").strip()
+    if stop_reason.startswith(SUPERSEDED_STOP_PREFIX) or "superseded by #" in stop_reason.lower():
+        return False
+    if item.probe_command.strip() or item.probe_summary.strip():
+        return True
+    causal = item.causal_notes.strip()
+    return bool(
+        causal and ("knowledge/" in causal or "target_profile" in causal or len(causal) >= 48)
+    )
+
+
+def is_unprobed_draft_retirement(item: ExplorationItem) -> bool:
+    """Return `True` strictly for zero-probe abandoned drafts or queue-superseded drafts (never local-probe disproofs)."""
+    return is_zero_hardware_local_retirement(item) and not has_local_probe_disproof(item)
 
 
 def is_unilateral_explorer_self_retirement(item: ExplorationItem) -> bool:
@@ -694,7 +757,7 @@ def count_trailing_closed_door_candidates(
         if item.exploration_id != BASELINE_ID
         and item.reused_from is None
         and item.status in ("mature", "retired")
-        and (is_milestone_pool or not is_zero_hardware_local_retirement(item))
+        and (is_milestone_pool or not is_unprobed_draft_retirement(item))
         and not _is_superseded_zero_hw_draft(item)
     ]
     ordered = sorted(candidates, key=lambda entry: item_settlement_order_key(entry[0], entry[1]))
@@ -1086,7 +1149,7 @@ def compute_settled_since_primary_advance(
     has_any_comparable_metrics = bool(comparable)
     stagnant = 0
     for _, candidate in ordered_settled:
-        if is_zero_hardware_local_retirement(candidate):
+        if is_unprobed_draft_retirement(candidate):
             continue
         advanced = False
         if has_any_comparable_metrics:

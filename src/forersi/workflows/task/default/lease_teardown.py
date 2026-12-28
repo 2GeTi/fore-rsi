@@ -22,7 +22,6 @@ from __future__ import annotations
 import asyncio
 import os
 import re
-import signal
 import socket
 import sys
 from collections.abc import Iterable, Mapping
@@ -30,12 +29,16 @@ from contextlib import suppress
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
-import psutil
-
 from forersi.config import WorkflowConfig
 from forersi.reporting import BASELINE_ID
 from forersi.utils.paths import write_private_text
-from forersi.utils.process import BACKGROUND_PROCESS_FLAGS, terminate_process_tree
+from forersi.utils.process import (
+    BACKGROUND_PROCESS_FLAGS,
+    is_pid_alive,
+    terminate_local_pid_tree,
+    terminate_process_tree,
+)
+from forersi.workflow_runtimes.base_workflow import redact_worker_budget_figures
 from forersi.workflow_runtimes.exploration_pool import (
     EXPLORATION_DB_FILENAME,
     EXPLORATIONS_DIR_NAME,
@@ -189,7 +192,7 @@ async def teardown_experiment_lease(
                     table.close_queue_wait(eid)
                     retire_updates: dict[str, object] = {
                         "status": "retired",
-                        "branch_stop_reason": retire_reason,
+                        "branch_stop_reason": redact_worker_budget_figures(retire_reason),
                     }
                     if cur_item.experiment_duration_seconds is None:
                         retire_updates["estimated_seconds"] = None
@@ -681,116 +684,6 @@ async def run_lease_cleanup_command(
     if exit_code == 0:
         return True, f"cleanup_succeeded (exit 0; log: {log_path})", log_path
     return False, f"cleanup_exit_{exit_code} (log: {log_path})", log_path
-
-
-async def terminate_local_pid_tree(
-    pid: int | None,
-    *,
-    grace_seconds: float = 1.5,
-) -> bool:
-    """Terminate a detached local `pid` and its recursive children across macOS, Linux, and Windows.
-
-    Returns `True` once `pid` is confirmed dead (or was `None` / already exited). Never signals the
-    current ForeRSI host PID or process group.
-    """
-    host_pid = os.getpid()
-    if pid is None or pid <= 0 or pid == host_pid:
-        return True
-    if not is_pid_alive(pid):
-        return True
-
-    seen_children: dict[int, psutil.Process] = {}
-    root_proc: psutil.Process | None = None
-    with suppress(psutil.Error, OSError):
-        root_proc = psutil.Process(pid)
-        for child in root_proc.children(recursive=True):
-            if child.pid != host_pid:
-                seen_children.setdefault(child.pid, child)
-
-    is_safe_pgrp_leader = False
-    if sys.platform != "win32":
-        with suppress(ProcessLookupError, PermissionError, OSError):
-            target_pgid = os.getpgid(pid)
-            host_pgid = os.getpgid(host_pid)
-            is_safe_pgrp_leader = target_pgid == pid and target_pgid != host_pgid
-
-    if grace_seconds > 0:
-        if sys.platform != "win32":
-            if is_safe_pgrp_leader:
-                with suppress(ProcessLookupError, PermissionError, OSError):
-                    os.killpg(pid, signal.SIGTERM)
-            else:
-                with suppress(ProcessLookupError, PermissionError, OSError):
-                    os.kill(pid, signal.SIGTERM)
-        elif root_proc is not None:
-            with suppress(psutil.Error, OSError):
-                root_proc.terminate()
-        for child in seen_children.values():
-            with suppress(psutil.Error, OSError):
-                child.terminate()
-
-        wait_targets = [
-            *(list(seen_children.values())),
-            *([root_proc] if root_proc is not None else []),
-        ]
-        if wait_targets:
-            with suppress(psutil.Error, OSError):
-                await asyncio.to_thread(psutil.wait_procs, wait_targets, timeout=grace_seconds)
-
-    if is_pid_alive(pid) or any(is_pid_alive(cid) for cid in seen_children):
-        if root_proc is not None:
-            with suppress(psutil.Error, OSError):
-                for child in root_proc.children(recursive=True):
-                    if child.pid != host_pid:
-                        seen_children.setdefault(child.pid, child)
-        if sys.platform == "win32":
-            with suppress(OSError):
-                killer = await asyncio.create_subprocess_exec(
-                    "taskkill",
-                    "/T",
-                    "/F",
-                    "/PID",
-                    str(pid),
-                    stdin=asyncio.subprocess.DEVNULL,
-                    stdout=asyncio.subprocess.DEVNULL,
-                    stderr=asyncio.subprocess.DEVNULL,
-                    creationflags=BACKGROUND_PROCESS_FLAGS,
-                )
-                with suppress(TimeoutError, OSError):
-                    async with asyncio.timeout(2.5):
-                        await killer.wait()
-        elif is_safe_pgrp_leader:
-            with suppress(ProcessLookupError, PermissionError, OSError):
-                os.killpg(pid, signal.SIGKILL)
-        else:
-            with suppress(ProcessLookupError, PermissionError, OSError):
-                os.kill(pid, signal.SIGKILL)
-
-        for child in seen_children.values():
-            with suppress(psutil.Error, OSError):
-                child.kill()
-        wait_targets = [
-            *(list(seen_children.values())),
-            *([root_proc] if root_proc is not None else []),
-        ]
-        if wait_targets:
-            with suppress(psutil.Error, OSError):
-                await asyncio.to_thread(psutil.wait_procs, wait_targets, timeout=1.0)
-
-    return not is_pid_alive(pid)
-
-
-def is_pid_alive(pid: int | None) -> bool:
-    """Return `True` when local `pid` exists and has not exited."""
-    if pid is None or isinstance(pid, bool) or pid <= 0:
-        return False
-    # On Windows signal 0 is CTRL_C_EVENT and depends on the host console.
-    try:
-        return psutil.pid_exists(pid)
-    except PermissionError:
-        return True
-    except (OSError, ValueError, OverflowError):
-        return False
 
 
 def contains_remote_ipv4_address(text: str) -> bool:

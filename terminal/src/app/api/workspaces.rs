@@ -7,8 +7,8 @@ use crate::api::types::{
 };
 use crate::app::App;
 
-use super::super::api_helpers::{normalize_metadata_source, normalize_metadata_ttl};
 use super::responses::{encode_error, encode_success};
+use crate::app::api::helpers::{normalize_metadata_source, normalize_metadata_ttl};
 
 impl App {
     pub(super) fn handle_workspace_list(&mut self, id: String) -> String {
@@ -256,14 +256,14 @@ impl App {
             Ok(ttl) => ttl,
             Err(message) => return encode_error(id, "invalid_metadata_ttl", message),
         };
-        let tokens = match super::super::api_helpers::normalize_metadata_tokens(params.tokens) {
+        let tokens = match crate::app::api::helpers::normalize_metadata_tokens(params.tokens) {
             Ok(tokens) => tokens,
             Err(message) => return encode_error(id, "invalid_metadata_token", message),
         };
         let Some(workspace) = self.state.workspaces.get_mut(index) else {
             return workspace_not_found(id, &params.workspace_id);
         };
-        if !crate::metadata_tokens::sequence_is_fresh(
+        if !crate::agent_meta::metadata_tokens::sequence_is_fresh(
             &workspace.metadata_token_sequences,
             &source,
             params.seq,
@@ -271,18 +271,18 @@ impl App {
             return encode_success(id, ResponseResult::Ok {});
         }
         if workspace.metadata_tokens.key_count_after_patch(&tokens)
-            > super::super::api_helpers::MAX_METADATA_TOKEN_KEYS_PER_RESOURCE
+            > crate::app::api::helpers::MAX_METADATA_TOKEN_KEYS_PER_RESOURCE
         {
             return encode_error(
                 id,
                 "metadata_token_limit",
                 format!(
                     "workspace metadata may contain at most {} tokens",
-                    super::super::api_helpers::MAX_METADATA_TOKEN_KEYS_PER_RESOURCE
+                    crate::app::api::helpers::MAX_METADATA_TOKEN_KEYS_PER_RESOURCE
                 ),
             );
         }
-        match crate::metadata_tokens::accept_sequence(
+        match crate::agent_meta::metadata_tokens::accept_sequence(
             &mut workspace.metadata_token_sequences,
             &source,
             params.seq,
@@ -295,7 +295,7 @@ impl App {
                     "metadata_sequence_source_limit",
                     format!(
                         "workspace metadata may track at most {} sequenced sources",
-                        crate::metadata_tokens::MAX_SEQUENCE_SOURCES
+                        crate::agent_meta::metadata_tokens::MAX_SEQUENCE_SOURCES
                     ),
                 );
             }
@@ -331,7 +331,7 @@ impl App {
             .iter()
             .any(|&i| protected.contains(&self.state.workspaces[i].id))
         {
-            return crate::app::workflow_panes::close_error(id);
+            return crate::app::agents::workflow_panes::close_error(id);
         }
         if let Err(response) = self.require_restored_group_close_ready(&id, &close_indices) {
             return response;

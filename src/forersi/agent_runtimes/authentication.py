@@ -13,6 +13,8 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import suppress
 from pathlib import Path
 
+from loguru import logger
+
 from forersi.agent_runtimes.account_profiles import (
     AUTH_PROBE_CACHE_FILENAME,
     ISOLATED_PROFILE_HARNESSES,
@@ -25,20 +27,20 @@ from forersi.agent_runtimes.account_profiles import (
     finalize_staged_account_profile,
     inspect_local_harness_account,
     prepare_staged_login_directory,
-    read_json_dict,
     remove_isolated_profile_storage,
 )
 from forersi.agent_runtimes.account_profiles.provisioning import write_active_profile_marker
-from forersi.config import CanonicalHarness, user_state_dir
-from forersi.utils.paths import write_private_text
+from forersi.config import CanonicalHarness, ReasoningEffort, user_state_dir
+from forersi.utils.paths import read_json_object, write_private_text
 from forersi.utils.process import BACKGROUND_PROCESS_FLAGS
-from forersi.workflow_runtimes.task_state import normalize_budget_harness_key
+from forersi.workflow_runtimes.exploration_pool.task_state import normalize_budget_harness_key
 
 __all__ = [
     "AUTH_PROBE_CACHE_FILENAME",
     "CANCELLED_SIGN_IN",
     "STANDBY_HARNESS_MODELS",
     "cached_account_auth_probe",
+    "default_harness_effort",
     "has_fast_local_harness_credentials",
     "prompt_login_choice",
     "prompt_secret",
@@ -52,9 +54,14 @@ AUTH_PROBE_CACHE_TTL_SECONDS = 1800.0
 STANDBY_HARNESS_MODELS: tuple[tuple[CanonicalHarness, str, str], ...] = (
     ("codex", "gpt-5.4", "gpt-5.4"),
     ("claude", "claude-opus-4-6", "claude-sonnet-4-6"),
-    ("antigravity", "gemini-4-carbon", "gemini-4-neon"),
+    ("antigravity", "gemini-4-neon", "gemini-4-neon"),
     ("pi", "gpt-5.4", "gpt-5.4"),
 )
+
+
+def default_harness_effort(harness: str) -> ReasoningEffort:
+    """Return default reasoning effort (`high` for `antigravity`/`agy`, `medium` elsewhere; never `xhigh`)."""
+    return "high" if normalize_budget_harness_key(harness) == "antigravity" else "medium"
 
 
 async def cached_account_auth_probe(
@@ -77,7 +84,7 @@ async def cached_account_auth_probe(
     watched_mtimes = {str(path): stat_mtime_ns(path) for path in resolved_watched}
     cache_key = f"{harness}:{resolved_exec}"
     cache_file = user_state_dir() / AUTH_PROBE_CACHE_FILENAME
-    entries = read_json_dict(cache_file)
+    entries = read_json_object(cache_file) or {}
     now = time.time()
     cached = entries.get(cache_key)
     if (
@@ -304,5 +311,7 @@ def stat_mtime_ns(path: Path) -> int:
 
 def write_auth_probe_cache(cache_file: Path, entries: Mapping[str, object]) -> None:
     """Persist `entries` privately (`0o600`) to `auth_probe_cache.json`."""
-    with suppress(OSError):
+    try:
         write_private_text(cache_file, json.dumps(dict(entries), separators=(",", ":")))
+    except OSError as error:
+        logger.debug("Failed to persist auth probe cache {}: {}", cache_file, error)

@@ -33,7 +33,7 @@ impl RetiredDirectGraphics {
 pub(super) struct ClientState {
     /// Stateful semantic-frame encoder used when the server sends FrameData.
     pub(super) blit_encoder: render_ansi::BlitEncoder,
-    pub(super) image_files: image_files::FileTransport,
+    pub(super) image_files: super::clipboard::image_files::FileTransport,
     pub(super) mouse_capture_active: bool,
     pub(super) endpoint_mouse_capture_requested: bool,
     pub(super) endpoint_sgr_pixels_requested: bool,
@@ -42,7 +42,7 @@ pub(super) struct ClientState {
     pub(super) host_theme_updates: Vec<crate::protocol::ClientHostThemeUpdate>,
     pub(super) direct_mouse_capture_preference: bool,
     pub(super) shell_mouse_capture_preference: bool,
-    pub(super) direct_keyboard_protocol: crate::terminal_modes::DirectHostKeyboardState,
+    pub(super) direct_keyboard_protocol: crate::host_term::modes::DirectHostKeyboardState,
     pub(super) pane_keyboard_report_all: bool,
     pub(super) keyboard_report_all_active: bool,
     pub(super) reported_size: (u16, u16),
@@ -54,7 +54,7 @@ pub(super) struct ClientState {
     /// The host's answer to the SGR pixel mouse probe; None when unknown.
     pub(super) host_sgr_pixel_mouse: Option<bool>,
     #[cfg(unix)]
-    pub(super) direct_graphics_response: Arc<Mutex<direct_graphics::ResponseMatcher>>,
+    pub(super) direct_graphics_response: Arc<Mutex<super::graphics::direct::ResponseMatcher>>,
     #[cfg(unix)]
     pub(super) retired_direct_graphics: HashMap<endpoint::ClientEndpointId, RetiredDirectGraphics>,
     #[cfg(unix)]
@@ -84,7 +84,7 @@ pub(super) struct ClientState {
 impl Drop for ClientState {
     fn drop(&mut self) {
         if self.attach_escape.is_some() {
-            let _ = crate::terminal_modes::set_direct_host_keyboard_protocol(
+            let _ = crate::host_term::modes::set_direct_host_keyboard_protocol(
                 &mut io::stdout(),
                 &mut self.direct_keyboard_protocol,
                 0,
@@ -103,7 +103,7 @@ impl ClientState {
     pub(super) fn test_new() -> Self {
         Self {
             blit_encoder: render_ansi::BlitEncoder::new(),
-            image_files: image_files::FileTransport::default(),
+            image_files: super::clipboard::image_files::FileTransport::default(),
             mouse_capture_active: false,
             endpoint_mouse_capture_requested: false,
             endpoint_sgr_pixels_requested: false,
@@ -208,7 +208,7 @@ impl ClientState {
     /// cells are still the last coherent surface; only client chrome (including the error) moves.
     pub(super) fn present_frozen_chrome(
         &mut self,
-        frame_data: impl Into<frame_output::ComposedFrame>,
+        frame_data: impl Into<super::graphics::frame_output::ComposedFrame>,
     ) {
         let frozen = self.presentation_frozen;
         // Chrome can repaint the frozen source, but cannot retire its staged images.
@@ -328,7 +328,7 @@ impl ClientState {
             || self.repaint_pending
             || (self.kitty_graphics_enabled && !self.pending_native_cleanup.is_empty())
         {
-            crate::render_prof::event("client_surface_patch.fallback.repaint");
+            crate::ui::render_prof::event("client_surface_patch.fallback.repaint");
             return Ok(false);
         }
         let rows = if self.draw_host_cursor {
@@ -336,31 +336,31 @@ impl ClientState {
                 .blit_encoder
                 .patch_rows_with_drawn_cursor(&patch.rows, patch.cursor.as_ref())
             else {
-                crate::render_prof::event("client_surface_patch.fallback.drawn_cursor");
+                crate::ui::render_prof::event("client_surface_patch.fallback.drawn_cursor");
                 return Ok(false);
             };
             rows
         } else {
             patch.rows
         };
-        let encode_started = crate::render_prof::timer();
+        let encode_started = crate::ui::render_prof::timer();
         let Some(encoded) =
             self.blit_encoder
                 .encode_patch(&rows, patch.cursor.clone(), self.draw_host_cursor)
         else {
-            crate::render_prof::event("client_surface_patch.fallback.encode");
+            crate::ui::render_prof::event("client_surface_patch.fallback.encode");
             return Ok(false);
         };
-        crate::render_prof::duration_since("client_surface_patch.encode", encode_started);
-        let write_started = crate::render_prof::timer();
+        crate::ui::render_prof::duration_since("client_surface_patch.encode", encode_started);
+        let write_started = crate::ui::render_prof::timer();
         if !encoded.bytes.is_empty() {
             let mut stdout = io::stdout();
             stdout.write_all(&encoded.bytes)?;
             stdout.flush()?;
         }
-        crate::render_prof::duration_since("client_surface_patch.write", write_started);
+        crate::ui::render_prof::duration_since("client_surface_patch.write", write_started);
         let committed = self.blit_encoder.commit_patch(&rows, patch.cursor, encoded);
-        crate::render_prof::event(if committed {
+        crate::ui::render_prof::event(if committed {
             "client_surface_patch.success"
         } else {
             "client_surface_patch.fallback.commit"
@@ -506,7 +506,10 @@ impl ClientState {
         self.retired_direct_graphics.remove(endpoint_id);
     }
 
-    pub(super) fn present_frame(&mut self, frame_data: impl Into<frame_output::ComposedFrame>) {
+    pub(super) fn present_frame(
+        &mut self,
+        frame_data: impl Into<super::graphics::frame_output::ComposedFrame>,
+    ) {
         let _ = self.try_present_frame(frame_data);
     }
 
@@ -525,7 +528,7 @@ impl ClientState {
                     ),
                 );
             }
-            frame_output::write_composed_frame(
+            super::graphics::frame_output::write_composed_frame(
                 writer.by_ref(),
                 encoded,
                 &graphics,
@@ -546,7 +549,7 @@ impl ClientState {
     /// treating composition as presentation.
     pub(super) fn try_present_frame(
         &mut self,
-        frame_data: impl Into<frame_output::ComposedFrame>,
+        frame_data: impl Into<super::graphics::frame_output::ComposedFrame>,
     ) -> bool {
         self.try_present_frame_to(&mut io::stdout(), frame_data)
     }
@@ -554,12 +557,12 @@ impl ClientState {
     pub(super) fn try_present_frame_to(
         &mut self,
         writer: &mut impl io::Write,
-        frame_data: impl Into<frame_output::ComposedFrame>,
+        frame_data: impl Into<super::graphics::frame_output::ComposedFrame>,
     ) -> bool {
         if self.presentation_frozen {
             return false;
         }
-        let frame_output::ComposedFrame {
+        let super::graphics::frame_output::ComposedFrame {
             frame: mut frame_data,
             graphics,
         } = frame_data.into();

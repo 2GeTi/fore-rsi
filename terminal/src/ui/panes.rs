@@ -1306,7 +1306,7 @@ pub(crate) fn dormant_copy_motion_target(
     match motion {
         PaneCopyMotion::LineEnd => {
             let text = row_text(cur_row);
-            let col = crate::copy_mode::last_character_col(&text).unwrap_or(0);
+            let col = crate::input::copy_mode::last_character_col(&text).unwrap_or(0);
             crate::pane::TerminalTextPoint {
                 row: cur_row as u32,
                 col: col.min(max_col),
@@ -1314,7 +1314,7 @@ pub(crate) fn dormant_copy_motion_target(
         }
         PaneCopyMotion::FirstNonBlank => {
             let text = row_text(cur_row);
-            let col = crate::copy_mode::first_non_blank_col(&text).unwrap_or(0);
+            let col = crate::input::copy_mode::first_non_blank_col(&text).unwrap_or(0);
             crate::pane::TerminalTextPoint {
                 row: cur_row as u32,
                 col: col.min(max_col),
@@ -2050,13 +2050,13 @@ fn line_cell_symbol(line: LineCell) -> &'static str {
 }
 
 pub(crate) fn render_selection_highlight<P: PartialEq>(
-    selection: Option<&crate::selection::Selection<P>>,
+    selection: Option<&crate::input::selection::Selection<P>>,
     buffer: &mut Buffer,
     pane_id: &P,
     inner: Rect,
     scroll_metrics: Option<crate::pane::ScrollMetrics>,
     p: &Palette,
-    host_theme: crate::terminal_theme::TerminalTheme,
+    host_theme: crate::host_term::theme::TerminalTheme,
 ) {
     let Some(selection) =
         selection.filter(|selection| selection.is_visible() && &selection.pane_id == pane_id)
@@ -2077,13 +2077,16 @@ type Rgb = (u8, u8, u8);
 
 fn automatic_selection_style(
     p: &Palette,
-    host_theme: crate::terminal_theme::TerminalTheme,
+    host_theme: crate::host_term::theme::TerminalTheme,
 ) -> Style {
     let bg = automatic_selection_bg(p, host_theme);
     Style::reset().fg(selection_fg_for_bg(bg, p)).bg(bg)
 }
 
-fn automatic_selection_bg(p: &Palette, host_theme: crate::terminal_theme::TerminalTheme) -> Color {
+fn automatic_selection_bg(
+    p: &Palette,
+    host_theme: crate::host_term::theme::TerminalTheme,
+) -> Color {
     let fallback = selection_palette_background(p);
     let Some(background) = host_theme
         .background
@@ -2187,8 +2190,8 @@ fn color_to_rgb(color: Color) -> Option<Rgb> {
 mod tests {
     use super::*;
     use crate::config::PaneBordersConfig;
+    use crate::input::selection::Selection;
     use crate::layout::PaneId;
-    use crate::selection::Selection;
     use crate::terminal::TerminalRuntime;
     use crate::terminal::TerminalState;
     use crate::workspace::Workspace;
@@ -2762,9 +2765,9 @@ mod tests {
     #[test]
     fn selection_highlight_uses_one_uniform_style() {
         let palette = Palette::catppuccin();
-        let host_theme = crate::terminal_theme::TerminalTheme {
+        let host_theme = crate::host_term::theme::TerminalTheme {
             foreground: None,
-            background: Some(crate::terminal_theme::RgbColor {
+            background: Some(crate::host_term::theme::RgbColor {
                 r: 12,
                 g: 14,
                 b: 16,
@@ -2828,13 +2831,13 @@ mod tests {
     fn automatic_selection_background_uses_host_background() {
         let bg = automatic_selection_bg(
             &Palette::terminal(),
-            crate::terminal_theme::TerminalTheme {
-                foreground: Some(crate::terminal_theme::RgbColor {
+            crate::host_term::theme::TerminalTheme {
+                foreground: Some(crate::host_term::theme::RgbColor {
                     r: 230,
                     g: 230,
                     b: 230,
                 }),
-                background: Some(crate::terminal_theme::RgbColor {
+                background: Some(crate::host_term::theme::RgbColor {
                     r: 12,
                     g: 14,
                     b: 16,
@@ -2870,8 +2873,8 @@ mod tests {
             assert_eq!(
                 automatic_selection_style(
                     &Palette::terminal(),
-                    crate::terminal_theme::TerminalTheme {
-                        background: Some(crate::terminal_theme::RgbColor { r, g, b }),
+                    crate::host_term::theme::TerminalTheme {
+                        background: Some(crate::host_term::theme::RgbColor { r, g, b }),
                         ..Default::default()
                     },
                 ),

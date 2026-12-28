@@ -20,8 +20,9 @@ from stat import S_ISREG
 
 from pydantic import ValidationError
 
+from forersi.sessions.location import rebase_workspace_path_string
 from forersi.utils.paths import write_private_text
-from forersi.workflow_runtimes.experiment_report import (
+from forersi.workflow_runtimes.evaluation.report import (
     EXPERIMENT_REPORT_FILENAME,
     ExperimentMetricResult,
     StageEvaluationRecord,
@@ -38,7 +39,6 @@ from forersi.workflow_runtimes.exploration_pool.models import (
     progress_markdown,
     record_markdown,
 )
-from forersi.workflow_runtimes.session_location import rebase_workspace_path_string
 
 __all__ = [
     "ADDITIVE_EXPLORATION_COLUMNS",
@@ -96,6 +96,7 @@ EXPLORATION_TABLE_COLUMNS: tuple[tuple[str, str], ...] = (
     ("experiment_duration_seconds", "INTEGER"),
     ("experiment_unit_seconds", "INTEGER"),
     ("execution_mode", "TEXT"),
+    ("topology_key", "TEXT NOT NULL DEFAULT 'default'"),
     ("startup_load_seconds", "REAL"),
     ("active_eval_seconds", "REAL"),
     ("profile_paths", "TEXT NOT NULL DEFAULT '[]'"),
@@ -130,6 +131,7 @@ ADDITIVE_EXPLORATION_COLUMNS: dict[str, str] = {
     "workflow_source": "TEXT",
     "experiment_unit_seconds": "INTEGER",
     "execution_mode": "TEXT",
+    "topology_key": "TEXT NOT NULL DEFAULT 'default'",
     "startup_load_seconds": "REAL",
     "active_eval_seconds": "REAL",
     "profile_paths": "TEXT NOT NULL DEFAULT '[]'",
@@ -352,6 +354,7 @@ def row_values(item: ExplorationItem) -> dict[str, object]:
         "experiment_duration_seconds": item.experiment_duration_seconds,
         "experiment_unit_seconds": item.experiment_unit_seconds,
         "execution_mode": item.execution_mode,
+        "topology_key": item.topology_key or "default",
         "startup_load_seconds": item.startup_load_seconds,
         "active_eval_seconds": item.active_eval_seconds,
         "profile_paths": json.dumps(item.profile_paths, ensure_ascii=False),
@@ -431,6 +434,8 @@ def item_from_row(
         )
     if fields.get("execution_mode") not in (None, "hot_reload", "warm_reuse", "cold_start"):
         fields["execution_mode"] = None
+    raw_topo = str(fields.get("topology_key") or "").strip()
+    fields["topology_key"] = raw_topo or "default"
     raw_exp_dur = fields.get("expected_duration_seconds")
     if raw_exp_dur is not None:
         try:

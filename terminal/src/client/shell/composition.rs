@@ -1,3 +1,4 @@
+use super::notices::{endpoint_notices, notifications};
 use super::*;
 
 fn restore_mode_bar(
@@ -24,7 +25,7 @@ impl ClientShellState {
         &mut self,
         cols: u16,
         rows: u16,
-    ) -> crate::client::frame_output::ComposedFrame {
+    ) -> crate::client::graphics::frame_output::ComposedFrame {
         if self.config.fore_rsi {
             self.fore_rsi_language_is_zh = render::sidebar_fore_rsi::ui_language_is_chinese();
         }
@@ -113,7 +114,7 @@ impl ClientShellState {
                 &mut self.hits,
             );
         } else {
-            super::endpoint_sidebar::render_expanded(
+            crate::client::shell::endpoints::sidebar::render_expanded(
                 &mut buffer,
                 sidebar,
                 self.snapshot.as_deref(),
@@ -178,14 +179,14 @@ impl ClientShellState {
         }
         let frame = FrameData::from_ratatui_buffer_with_hyperlinks(&buffer, None, &[]);
         let graphics = self.compose_graphics(layout, &occlusion);
-        crate::client::frame_output::ComposedFrame { frame, graphics }
+        crate::client::graphics::frame_output::ComposedFrame { frame, graphics }
     }
 
     pub(crate) fn compose(
         &mut self,
         cols: u16,
         rows: u16,
-    ) -> Option<crate::client::frame_output::ComposedFrame> {
+    ) -> Option<crate::client::graphics::frame_output::ComposedFrame> {
         self.last_composed_at = Some(std::time::Instant::now());
         self.selection_repaint_deadline = None;
         if self.config.fore_rsi {
@@ -437,7 +438,7 @@ impl ClientShellState {
                         hit.inner_rect,
                         hit.scroll,
                         &self.config.palette,
-                        crate::terminal_theme::TerminalTheme {
+                        crate::host_term::theme::TerminalTheme {
                             background: self.host_background,
                             ..Default::default()
                         },
@@ -779,7 +780,7 @@ impl ClientShellState {
             self.hits.popup = None;
         }
         let graphics = self.compose_graphics(layout, &occlusion);
-        Some(crate::client::frame_output::ComposedFrame { frame, graphics })
+        Some(crate::client::graphics::frame_output::ComposedFrame { frame, graphics })
     }
 }
 

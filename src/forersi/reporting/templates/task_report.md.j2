@@ -28,9 +28,9 @@
 {% if latest_watchdog %}
 - {{ '最新独立巡查：' if is_zh else 'Latest independent review: ' }}{{ report_link(('巡查报告 #' if is_zh else 'Watchdog #') ~ latest_watchdog.number, latest_watchdog.url) }}
 {% endif %}
-{% if metric_progress %}
+{% if metric_progress or scoped_ladder_progress | default([]) %}
 ## {{ '核心指标进展' if is_zh else 'Metric progress' }}
-
+{% if metric_progress %}
 {% if has_external_landmarks -%}
 | {{ '工况与指标' if is_zh else 'Condition & metric' }} | {{ '初始基线' if is_zh else 'Baseline' }} | {{ '当前最强节点' if is_zh else 'Strongest node' }} | {{ '外部地板 / 目标与差距' if is_zh else 'External floor / target & gap' }} |
 | --- | ---: | ---: | --- |
@@ -43,6 +43,25 @@
 {% for row in metric_progress -%}
 | {{ markdown_cell(row.label) }} | {{ markdown_cell(row.baseline) }} | {{ markdown_cell(row.best) }} |
 {% endfor %}
+{% endif -%}
+{% endif -%}
+{% if scoped_ladder_progress | default([]) %}
+
+### {{ '分作用域与递进阶梯进展' if is_zh else 'Scoped & ladder progress' }}
+
+{% if has_external_landmarks -%}
+| {{ '作用域 / 阶梯指标' if is_zh else 'Scope / ladder metric' }} | {{ '初始基线' if is_zh else 'Baseline' }} | {{ '当前阶梯最优' if is_zh else 'Strongest rung node' }} | {{ '外部地板 / 目标与差距' if is_zh else 'External floor / target & gap' }} |
+| --- | ---: | ---: | --- |
+{% for row in scoped_ladder_progress -%}
+| {{ markdown_cell(row.label) }} | {{ markdown_cell(row.baseline) }} | {{ markdown_cell(row.best) }} | {{ markdown_cell(row.external or '-') }} |
+{% endfor %}
+{% else -%}
+| {{ '作用域 / 阶梯指标' if is_zh else 'Scope / ladder metric' }} | {{ '初始基线' if is_zh else 'Baseline' }} | {{ '当前阶梯最优' if is_zh else 'Strongest rung node' }} |
+| --- | ---: | ---: |
+{% for row in scoped_ladder_progress -%}
+| {{ markdown_cell(row.label) }} | {{ markdown_cell(row.baseline) }} | {{ markdown_cell(row.best) }} |
+{% endfor %}
+{% endif -%}
 {% endif -%}
 {% endif %}
 {% if efficiency_cost %}

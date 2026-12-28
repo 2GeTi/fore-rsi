@@ -55,7 +55,11 @@ impl EffectivePresentation {
 
 impl TerminalState {
     pub(crate) fn metadata_report_sequence_is_fresh(&self, source: &str, seq: Option<u64>) -> bool {
-        crate::metadata_tokens::sequence_is_fresh(&self.metadata_report_sequences, source, seq)
+        crate::agent_meta::metadata_tokens::sequence_is_fresh(
+            &self.metadata_report_sequences,
+            source,
+            seq,
+        )
     }
 
     pub(crate) fn metadata_report_agent(
@@ -68,9 +72,9 @@ impl TerminalState {
             .or_else(|| {
                 crate::detect::Agent::ALL.iter().copied().find(|agent| {
                     let agent_label = crate::detect::agent_label(*agent);
-                    crate::agent_resume::is_official_agent_source(source, agent_label)
+                    crate::agent_meta::resume::is_official_agent_source(source, agent_label)
                         || applies_to_source.is_some_and(|source| {
-                            crate::agent_resume::is_official_agent_source(source, agent_label)
+                            crate::agent_meta::resume::is_official_agent_source(source, agent_label)
                         })
                 })
             })
@@ -87,9 +91,9 @@ impl TerminalState {
         };
         let exited_agent_label = crate::detect::agent_label(exit.agent);
         agent_label.and_then(crate::detect::parse_agent_label) == Some(exit.agent)
-            || crate::agent_resume::is_official_agent_source(source, exited_agent_label)
+            || crate::agent_meta::resume::is_official_agent_source(source, exited_agent_label)
             || applies_to_source.is_some_and(|source| {
-                crate::agent_resume::is_official_agent_source(source, exited_agent_label)
+                crate::agent_meta::resume::is_official_agent_source(source, exited_agent_label)
             })
     }
 
@@ -109,7 +113,7 @@ impl TerminalState {
         if includes_tokens
             && !self.metadata_token_sequence_sources.contains(source)
             && self.metadata_token_sequence_sources.len()
-                >= crate::metadata_tokens::MAX_SEQUENCE_SOURCES
+                >= crate::agent_meta::metadata_tokens::MAX_SEQUENCE_SOURCES
         {
             return Err(());
         }
@@ -532,13 +536,13 @@ mod tests {
     #[test]
     fn presentation_sequences_remain_unbounded_while_token_sequences_are_bounded() {
         let mut terminal = test_terminal();
-        for index in 0..=crate::metadata_tokens::MAX_SEQUENCE_SOURCES {
+        for index in 0..=crate::agent_meta::metadata_tokens::MAX_SEQUENCE_SOURCES {
             assert_eq!(
                 terminal.accept_metadata_report(&format!("source-{index}"), Some(1), false, None,),
                 Ok(true)
             );
         }
-        for index in 0..crate::metadata_tokens::MAX_SEQUENCE_SOURCES {
+        for index in 0..crate::agent_meta::metadata_tokens::MAX_SEQUENCE_SOURCES {
             assert_eq!(
                 terminal.accept_metadata_report(&format!("source-{index}"), Some(2), true, None,),
                 Ok(true)
@@ -546,7 +550,10 @@ mod tests {
         }
         assert_eq!(
             terminal.accept_metadata_report(
-                &format!("source-{}", crate::metadata_tokens::MAX_SEQUENCE_SOURCES),
+                &format!(
+                    "source-{}",
+                    crate::agent_meta::metadata_tokens::MAX_SEQUENCE_SOURCES
+                ),
                 Some(2),
                 true,
                 None,

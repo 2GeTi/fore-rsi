@@ -97,7 +97,7 @@ Workflow `.j2` templates and packaged `knowledge/` articles are executable workf
 
 - Prompt caching vs turn context: keep prompt-cached `system.j2` templates focused on durable role responsibilities, directory contracts, and state invariants. Keep per-turn `<step>.j2` templates focused on live turn paths, submission schemas, and clear causal principles.
 - Positive expectations over negative ban walls: write charters, stage prompts, and handoff briefings around positive goals (whose problem is solved, what genuine victory looks like, which low-resistance shortcuts only fake compliance, and healthy pacing against target and budget, inviting brief intent-and-shortcut restatements at drift-prone starts) instead of piling on negative keyword ban walls. Whenever hard guards protect irreversible external actions, locks, billing, or read-only isolation, state the protected physical invariant plainly.
-- Single source of truth: maintain cross-layer mechanistic principles once under `workflows/principles/`, domain references and methodology articles in `knowledge/`, and deterministic state guards in Python workflow code. Never hard-code single-incident patches, arbitrary magic numbers, or backend-specific filenames into general prompts.
+- Single source of truth: maintain cross-layer mechanistic principles once under `workflow_runtimes/standards/`, domain references and methodology articles in `knowledge/`, and deterministic state guards in Python workflow code. Never hard-code single-incident patches, arbitrary magic numbers, or backend-specific filenames into general prompts.
 
 ## Verification: simple practical end-to-end closed loop and full-module causal logic check (zero new unit tests)
 

@@ -13,15 +13,7 @@ from rich.syntax import Syntax
 from rich.text import Text
 
 from forersi.config import Config, UiLanguage
-from forersi.workflow_runtimes.workflow_check import (
-    StateGraphSummary,
-    WorkflowCheckBundle,
-    WorkflowCognitiveCheckResult,
-    format_check_seconds,
-    format_check_usd_cap,
-)
-
-from ..work_progress.detail_widgets import (
+from forersi.ui.tui.work_progress.panels.detail_widgets import (
     PROSE_MAX_WIDTH,
     CleanMarkdown,
     MaxWidthBlock,
@@ -31,6 +23,14 @@ from ..work_progress.detail_widgets import (
     section_heading,
     syntax_theme_for_light,
 )
+from forersi.workflow_runtimes.workflow_check import (
+    StateGraphSummary,
+    WorkflowCheckBundle,
+    WorkflowCognitiveCheckResult,
+    format_check_seconds,
+    format_check_usd_cap,
+)
+
 from ..work_progress.i18n import (
     COLOR_AMBER,
     COLOR_BLUE,
@@ -76,26 +76,23 @@ def build_walkthrough_renderable(
     total_branches = bundle.branches_checked + (inner.branches_checked if inner is not None else 0)
     total_graphs = len(bundle.state_graphs) + (len(inner.state_graphs) if inner is not None else 0)
     total_tools = combined_tool_count(bundle)
-    total_latches = len(bundle.latch_findings) + (
-        len(inner.latch_findings) if inner is not None else 0
-    )
     total_sections = len(bundle.cross_sections) + (
         len(inner.cross_sections) if inner is not None else 0
     )
 
     if zh:
-        static_title = "第 1 层 零 Token 跨语言静态分析与契约核验"
+        static_title = "第 1 层 零 Token 结构与模板契约核验"
         static_sub = (
             f"{total_templates} 模板  {total_branches} 分支  "
             f"{total_graphs} 状态图  {total_tools} MCP 工具  "
-            f"{total_latches} 状态门闩  {total_sections} 未折叠截面"
+            f"{total_sections} 未折叠截面"
         )
     else:
-        static_title = "Layer 1  Zero-Token Cross-Language Compiler & Contract Check"
+        static_title = "Layer 1  Zero-Token Structure & Template Contract Check"
         static_sub = (
             f"{total_templates} templates  {total_branches} branches  "
             f"{total_graphs} state graphs  {total_tools} MCP tools  "
-            f"{total_latches} state latches  {total_sections} unfolded sections"
+            f"{total_sections} unfolded sections"
         )
     blocks.append(section_heading(static_title, static_sub))
 
@@ -418,189 +415,6 @@ def build_contracts_renderable(
                         rail_text="    │ ",
                     )
                 )
-
-    # Layer-1 Probe Table 1: Capacity Boundary Valuations
-    all_caps = [
-        *bundle.capacity_profiles,
-        *(inner.capacity_profiles if inner is not None else ()),
-    ]
-    if all_caps:
-        blocks.append(Text(""))
-        blocks.append(
-            section_heading(
-                "并发槽位容量函数边界求值表"
-                if zh
-                else "Concurrency Slot-Capacity Boundary Valuation",
-                f"{len(all_caps)} functions",
-            )
-        )
-        for cap in all_caps:
-            cap_rows: list[RenderableType] = []
-            hdr = ProseText()
-            hdr.append(cap.function_name, style=f"bold {COLOR_BLUE}")
-            hdr.append(f"  @ {cap.source_location}", style="dim")
-            cap_rows.append(hdr)
-            for row in cap.rows:
-                r_line = ProseText()
-                badge_color = (
-                    COLOR_GREEN
-                    if row.finding_kind == "nominal"
-                    else (
-                        COLOR_ROSE if row.finding_kind == "mid_run_peer_collapse" else COLOR_AMBER
-                    )
-                )
-                r_line.append(f"{row.scenario}: ", style="bold")
-                r_line.append(f"active_slots={row.active_slots} ", style=f"bold {badge_color}")
-                r_line.append(f"[{row.finding_kind}] ", style=badge_color)
-                r_line.append(f"({row.inputs_repr}) — {row.detail}", style="dim")
-                cap_rows.append(r_line)
-            blocks.append(
-                OverviewNoteBlock(
-                    Group(*cap_rows),
-                    max_width=PROSE_MAX_WIDTH + 16,
-                    rail_text="    │ ",
-                )
-            )
-
-    # Layer-1 Probe Table 2: State-Latch Closure Matrix
-    all_latches = [
-        *bundle.latch_findings,
-        *(inner.latch_findings if inner is not None else ()),
-    ]
-    if all_latches:
-        blocks.append(Text(""))
-        blocks.append(
-            section_heading(
-                "状态门闩读写闭合矩阵" if zh else "State-Latch Read/Write Closure Matrix",
-                f"{len(all_latches)} latches",
-            )
-        )
-        for lf in all_latches:
-            lf_color = (
-                COLOR_ROSE
-                if lf.status in ("dead_unwritten_guard", "guarded_step_write_gap")
-                else (COLOR_AMBER if lf.status == "write_only" else COLOR_GREEN)
-            )
-            lf_line = ProseText()
-            lf_line.append(f"{lf.owner_name}.{lf.field_name}", style=f"bold {COLOR_BLUE}")
-            lf_line.append(f"  [{lf.status}]  ", style=f"bold {lf_color}")
-            lf_line.append(
-                f"reads={len(lf.read_locations)}, writes={len(lf.write_locations)} — {lf.detail}",
-                style="dim",
-            )
-            blocks.append(
-                OverviewNoteBlock(
-                    lf_line,
-                    max_width=PROSE_MAX_WIDTH + 16,
-                    rail_text="    │ ",
-                )
-            )
-
-    # Layer-1 Probe Table 3: Async Event-Loop Blocking Call-Graph Audit
-    all_async_chains = [
-        *bundle.async_blocking_chains,
-        *(inner.async_blocking_chains if inner is not None else ()),
-    ]
-    blocks.append(Text(""))
-    blocks.append(
-        section_heading(
-            "异步事件循环阻塞调用图核验" if zh else "Async Event-Loop Blocking Call-Graph Audit",
-            f"{len(all_async_chains)} chains",
-        )
-    )
-    if not all_async_chains:
-        clean_async = ProseText(
-            "所有 async def 路径均无未卸载的同步子进程或阻塞 I/O。"
-            if zh
-            else "Zero unoffloaded synchronous subprocesses or blocking I/O on async paths.",
-            style=COLOR_GREEN,
-        )
-        blocks.append(OverviewNoteBlock(clean_async, rail_text="    │ "))
-    else:
-        for ch in all_async_chains[:16]:
-            ch_color = COLOR_ROSE if ch.severity == "violation" else COLOR_AMBER
-            ch_line = ProseText()
-            loop_tag = " [O(N) loop]" if ch.loop_amplified else ""
-            ch_line.append(f"[{ch.severity.upper()}{loop_tag}] ", style=f"bold {ch_color}")
-            ch_line.append(" -> ".join(ch.call_chain))
-            blocks.append(
-                OverviewNoteBlock(
-                    ch_line,
-                    max_width=PROSE_MAX_WIDTH + 16,
-                    rail_text="    │ ",
-                )
-            )
-
-    # Role Continuity & Multi-Controller Wakeup Matrix
-    if bundle.role_lifecycles or bundle.wakeup_subscriptions:
-        blocks.append(Text(""))
-        if zh:
-            ir_heading = "角色会话连续性与多控制器唤醒矩阵"
-            ir_sub = (
-                f"{len(bundle.role_lifecycles)} 角色  {len(bundle.wakeup_subscriptions)} 唤醒触发源"
-            )
-        else:
-            ir_heading = "Role Conversation Continuity & Multi-Controller Wakeup Matrix"
-            ir_sub = (
-                f"{len(bundle.role_lifecycles)} roles  "
-                f"{len(bundle.wakeup_subscriptions)} wakeup triggers"
-            )
-        blocks.append(section_heading(ir_heading, ir_sub))
-
-        subs_by_ctrl: dict[str, list[Any]] = {}
-        for sub in bundle.wakeup_subscriptions:
-            subs_by_ctrl.setdefault(sub.controller_id, []).append(sub)
-
-        for lc in bundle.role_lifecycles:
-            hdr = ProseText()
-            hdr.append(lc.controller_id, style=f"bold {COLOR_BLUE}")
-            hdr.append("   会话策略: " if zh else "   continuity: ", style="dim")
-            cont_color = (
-                COLOR_ROSE
-                if lc.continuity_kind == "unconditional_per_turn_reset"
-                else (
-                    COLOR_SKY if lc.continuity_kind == "per_invocation_blind_reset" else COLOR_GREEN
-                )
-            )
-            hdr.append(lc.continuity_kind, style=f"bold {cont_color}")
-            hdr.append(f"   ({lc.concurrency_driver})", style="dim")
-
-            detail_rows: list[RenderableType] = [hdr]
-            if lc.reset_call_sites or lc.rotation_call_sites:
-                sites_row = ProseText()
-                if lc.reset_call_sites:
-                    sites_row.append("reset_conversation: ", style="dim")
-                    sites_row.append(", ".join(lc.reset_call_sites), style=COLOR_AMBER)
-                    sites_row.append("   ")
-                if lc.rotation_call_sites:
-                    sites_row.append("watermark_rotation: ", style="dim")
-                    sites_row.append(", ".join(lc.rotation_call_sites), style=COLOR_GREEN)
-                detail_rows.append(sites_row)
-
-            for cad in lc.cadence_parameters:
-                cad_row = ProseText()
-                cad_row.append("cadence ", style="dim")
-                cad_row.append(f"{cad.owner_model}.{cad.field_name}", style=f"bold {COLOR_SKY}")
-                cad_row.append(f" = {cad.default_repr}", style=COLOR_AMBER)
-                if cad.constraints_repr:
-                    cad_row.append(f" ({cad.constraints_repr})", style="dim")
-                cad_row.append(f" @ {cad.source_location}", style="dim")
-                detail_rows.append(cad_row)
-
-            for sub in subs_by_ctrl.get(lc.controller_id, ()):
-                sub_row = ProseText()
-                sub_row.append(f"wake[{sub.signal_family}] ", style=COLOR_LAVENDER)
-                sub_row.append(sub.signal_detail)
-                sub_row.append(f" | {sub.effective_gate_expr} @ {sub.source_location}", style="dim")
-                detail_rows.append(sub_row)
-
-            blocks.append(
-                OverviewNoteBlock(
-                    Group(*detail_rows),
-                    max_width=PROSE_MAX_WIDTH + 16,
-                    rail_text="    │ ",
-                )
-            )
 
     blocks.append(Text(""))
     if zh:
