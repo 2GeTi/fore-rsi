@@ -33,6 +33,7 @@ from loguru import logger
 
 from forersi.utils.paths import write_private_text
 from forersi.utils.process import BACKGROUND_PROCESS_FLAGS, terminate_process_tree
+from forersi.workflow_runtimes._run_settlement import drain_tasks_uncancelled
 
 from .overlay import OVERLAY_HOOK_RUNTIME_ERRORS
 
@@ -155,10 +156,15 @@ class MaturePromotionHookRunner:
         pending = [task for task in self.in_flight_tasks.values() if not task.done()]
         if not pending:
             return
-        if force_cancel or self.workflow.shutting_down or self.workflow.stop_requested.is_set():
-            for task_handle in pending:
-                task_handle.cancel()
-            await asyncio.gather(*pending, return_exceptions=True)
+        abort_hooks = (
+            force_cancel
+            or self.workflow.stop_requested.is_set()
+            or self.workflow.is_operator_host_stopping()
+            or (self.workflow.shutting_down and not self.workflow._run_settlement.is_completed)
+        )
+        if abort_hooks:
+            if await drain_tasks_uncancelled(pending, cancel=True):
+                raise asyncio.CancelledError()
             return
 
         gather_task = asyncio.ensure_future(asyncio.gather(*pending, return_exceptions=True))

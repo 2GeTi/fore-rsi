@@ -16,13 +16,14 @@ import asyncio
 import json
 import re
 import sqlite3
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Coroutine, Mapping
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from itertools import count
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal
+from time import monotonic
+from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 from forersi.agent_runtimes import canonical_harness_name, get_agent_runtime_class
 from forersi.agent_runtimes.account_profiles import classify_profile_quota_or_auth_fault
@@ -48,10 +49,11 @@ __all__ = [
     "EphemeralSubagentResult",
     "SubworkflowBinding",
     "SubworkflowResult",
-    "await_attached_sidecar_ready",
+    "await_attached_subworkflow_startup",
     "build_subworkflow_result",
     "delegate_subagent",
     "discover_session_subworkflows",
+    "is_attached_parent_stopping",
     "materialize_subworkflow_task",
     "publish_attached_sidecar_submission",
     "read_persisted_session_references",
@@ -64,6 +66,7 @@ __all__ = [
     "resolve_sidecar_target_session_dir",
     "resolve_subworkflow_target",
     "stop_and_reclaim_attached_sidecar",
+    "stop_attached_subworkflow_task",
     "subworkflow_has_recorded_history",
     "subworkflows_directory",
     "subworkflows_record_path",
@@ -73,6 +76,66 @@ __all__ = [
 
 SUBWORKFLOW_SLUG_RE = re.compile(r"[^a-z0-9]+")
 NODE_PREFIX_RE = re.compile(r"^(?:node-)?(\d+)-")
+_ATTACHED_SUBWORKFLOW_STARTUP_TIMEOUT_SECONDS = 120.0
+_ATTACHED_SUBWORKFLOW_STOP_TIMEOUT_SECONDS = 10.0
+
+
+class _AttachedSubworkflowTaskStore(Protocol):
+    """Minimal parent `Task` stop-signal contract observed by attached companion sidecars."""
+
+    @property
+    def should_stop(self) -> bool:
+        """Return `True` once a terminal or budget `TaskStop` has latched."""
+        ...
+
+    @property
+    def recorded_stop(self) -> Any:
+        """Return the persisted `TaskStop` record on the parent session, if any."""
+        ...
+
+    def wait_for_stop(self) -> Coroutine[Any, Any, Any]:
+        """Suspend until a `TaskStop` is recorded or task intake closes."""
+        ...
+
+
+class _AttachedSubworkflowParent(Protocol):
+    """Structural parent-workflow lifecycle contract for resident attached subworkflows."""
+
+    shutting_down: bool
+    stop_requested: asyncio.Event
+
+    @property
+    def task(self) -> _AttachedSubworkflowTaskStore:
+        """Return the parent session's `Task` store."""
+        ...
+
+    def is_operator_host_stopping(self) -> bool:
+        """Return `True` when this host or its root parent is tearing down on explicit operator stop."""
+        ...
+
+    def is_concluding_as_completed(self) -> bool:
+        """Return `True` when the parent session is concluding naturally as `COMPLETED`."""
+        ...
+
+
+class _AttachedResidentSubworkflow(Protocol):
+    """Structural lifecycle contract implemented by resident attached sidecar workflows."""
+
+    shutting_down: bool
+    stop_requested: asyncio.Event
+    attached_close_event: asyncio.Event
+
+    def is_operator_host_stopping(self) -> bool:
+        """Return `True` when this subworkflow or its enclosing host is tearing down on operator stop."""
+        ...
+
+    def notify_operator_interrupt(self) -> None:
+        """Wake the resident loop into natural completion when the parent concludes."""
+        ...
+
+    def request_operator_stop(self, reason: str, *, finish_task: bool = False) -> Any:
+        """Request a controlled pause/stop when the parent session stops or disables the role."""
+        ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -361,6 +424,7 @@ async def reclaim_disabled_subworkflow_if_empty(
     subworkflow_name: str,
     *,
     terminal_session_name: str | None = None,
+    isolated_agent_working_directory: Path | None = None,
 ) -> bool:
     """Reclaim an unstarted zero-history sidecar directory, binding, and placeholder panes on disable.
 
@@ -369,6 +433,7 @@ async def reclaim_disabled_subworkflow_if_empty(
     """
     from forersi.sessions.location import (
         cleanup_session_agent_working_directories,
+        is_isolated_session_cwd,
     )
     from forersi.workflow_runtimes.monitoring.sidebar_panes import evict_inner_subworkflow_panes
 
@@ -387,6 +452,12 @@ async def reclaim_disabled_subworkflow_if_empty(
         if sub_dir.is_dir():
             cleanup_session_agent_working_directories(sub_dir)
             remove_directory_tree(sub_dir, ignore_errors=True)
+        if (
+            isolated_agent_working_directory is not None
+            and is_isolated_session_cwd(isolated_agent_working_directory)
+            and isolated_agent_working_directory.exists()
+        ):
+            remove_directory_tree(isolated_agent_working_directory, ignore_errors=True)
         remove_subworkflow_binding(parent_session_directory, clean_name)
         with suppress(OSError):
             if sub_root.is_dir() and not any(sub_root.iterdir()):
@@ -396,24 +467,118 @@ async def reclaim_disabled_subworkflow_if_empty(
     return True
 
 
+def is_attached_parent_stopping(
+    parent: _AttachedSubworkflowParent,
+    *,
+    allow_natural_completion: bool = False,
+) -> bool:
+    """Return `True` when `parent` is shutting down, host-stopping, or stopping on `Task` / UI signal."""
+    if parent.shutting_down or parent.is_operator_host_stopping() or parent.stop_requested.is_set():
+        return True
+    if not parent.task.should_stop:
+        return False
+    if allow_natural_completion:
+        recorded = parent.task.recorded_stop
+        if recorded is not None and getattr(recorded, "cause", None) == "condition":
+            return False
+    return True
+
+
+def _is_host_aborting(subworkflow: _AttachedResidentSubworkflow | None) -> bool:
+    """Return `True` when `subworkflow` or its enclosing host is aborting on external host stop."""
+    if subworkflow is None:
+        return False
+    if subworkflow.is_operator_host_stopping() or bool(
+        getattr(subworkflow, "storage_abandoned", False)
+    ):
+        return True
+    for parent_attr in ("enclosing_parent_workflow", "attached_parent"):
+        parent = getattr(subworkflow, parent_attr, None)
+        if parent is None:
+            continue
+        if bool(getattr(parent, "storage_abandoned", False)):
+            return True
+        is_stopping = getattr(parent, "is_operator_host_stopping", None)
+        if callable(is_stopping) and bool(is_stopping()):
+            return True
+    return False
+
+
+async def stop_attached_subworkflow_task(
+    subworkflow: _AttachedResidentSubworkflow | None,
+    runner_task: asyncio.Task[SubworkflowResult] | None,
+    *,
+    reason: str,
+    completed: bool = False,
+    timeout_seconds: float = _ATTACHED_SUBWORKFLOW_STOP_TIMEOUT_SECONDS,
+) -> None:
+    """Signal and drain an attached resident subworkflow task without leaking background coroutines.
+
+    Called by `AttachedCheckerSidecar`, `AttachedKnowledgeLiveSidecar`, and
+    `run_attached_watchdog_sidecar` during normal `close()`, role-disable reclamation, and aborted
+    startups. Separates external host termination (`_is_host_aborting(subworkflow)`) from internal
+    parent wrapper-task teardown cancellation (`current.cancelling() > 0`) so companion sidecars
+    settle gracefully as `COMPLETED` / `retired` (or controlled `STOPPED`) when their parent
+    concludes, while cancelling immediately on external `SIGTERM` / `.stop-<pid>` or
+    `timeout_seconds <= 0` and preserving Python 3.13 cancellation propagation on return.
+    """
+    if subworkflow is not None:
+        if completed:
+            subworkflow.attached_close_event.set()
+            subworkflow.notify_operator_interrupt()
+        else:
+            subworkflow.request_operator_stop(reason)
+            subworkflow.attached_close_event.set()
+    if runner_task is None:
+        return
+    if runner_task.done():
+        if not runner_task.cancelled():
+            _ = runner_task.exception()
+        return
+    current = asyncio.current_task()
+    initial_cancelling = current.cancelling() if current is not None else 0
+    caller_cancelled_during_stop = False
+    if subworkflow is not None and not _is_host_aborting(subworkflow) and timeout_seconds > 0.0:
+        deadline = monotonic() + timeout_seconds
+        while not runner_task.done() and not _is_host_aborting(subworkflow):
+            remaining = deadline - monotonic()
+            if remaining <= 0.0:
+                break
+            try:
+                await asyncio.wait((runner_task,), timeout=remaining)
+            except asyncio.CancelledError:
+                if current is not None and current.cancelling() > initial_cancelling:
+                    caller_cancelled_during_stop = True
+    if not runner_task.done():
+        runner_task.cancel()
+        while not runner_task.done():
+            try:
+                await asyncio.wait((runner_task,))
+            except asyncio.CancelledError:
+                if current is not None and current.cancelling() > initial_cancelling:
+                    caller_cancelled_during_stop = True
+    if runner_task.done() and not runner_task.cancelled():
+        _ = runner_task.exception()
+    if caller_cancelled_during_stop or (
+        current is not None and current.cancelling() > initial_cancelling
+    ):
+        raise asyncio.CancelledError()
+
+
 async def stop_and_reclaim_attached_sidecar(
     *,
     parent: Any,
-    subworkflow: Any,
-    runner_task: asyncio.Task[Any] | None,
+    subworkflow: _AttachedResidentSubworkflow | None,
+    runner_task: asyncio.Task[SubworkflowResult] | None,
     subworkflow_name: str,
     reason: str,
 ) -> None:
-    """Stop an attached sidecar subworkflow and reclaim its directory if zero history exists."""
-    if subworkflow is not None:
-        subworkflow.attached_close_event.set()
-        subworkflow.request_operator_stop(reason)
-    if runner_task is not None and not runner_task.done():
-        with suppress(TimeoutError, asyncio.CancelledError, OSError, RuntimeError):
-            await asyncio.wait_for(runner_task, timeout=10.0)
-        if not runner_task.done():
-            runner_task.cancel()
-            await asyncio.gather(runner_task, return_exceptions=True)
+    """Stop an attached sidecar subworkflow cleanly and reclaim its directory if zero history exists."""
+    await stop_attached_subworkflow_task(
+        subworkflow,
+        runner_task,
+        reason=reason,
+    )
     await reclaim_disabled_subworkflow_if_empty(
         parent.session_directory,
         subworkflow_name,
@@ -423,37 +588,122 @@ async def stop_and_reclaim_attached_sidecar(
     )
 
 
-async def await_attached_sidecar_ready(
+async def await_attached_subworkflow_startup[SubworkflowT: _AttachedResidentSubworkflow](
     *,
-    parent: Any,
-    runner_task: asyncio.Task[Any],
-    get_subworkflow: Callable[[], Any],
-    is_closing: Callable[[], bool],
     sidecar_name: str,
-    raise_on_stop: bool,
-) -> Any:
-    """Wait up to 30s for an attached sidecar's `attached_ready` event or cancel cleanly on stop."""
-    loop = asyncio.get_running_loop()
-    deadline = loop.time() + 30.0
-    while True:
-        sub_wf = get_subworkflow()
-        if sub_wf is not None and sub_wf.attached_ready.is_set():
-            return sub_wf
-        if is_closing() or parent.shutting_down or parent.stop_requested.is_set():
-            if not runner_task.done():
-                runner_task.cancel()
-                await asyncio.gather(runner_task, return_exceptions=True)
-            if raise_on_stop:
-                raise asyncio.CancelledError(f"`{sidecar_name}` startup cancelled on parent stop.")
-            return None
-        if runner_task.done():
-            runner_task.result()
-            if raise_on_stop:
-                raise RuntimeError(f"`{sidecar_name}` exited before becoming ready.")
-            return None
-        if loop.time() >= deadline:
-            raise TimeoutError(f"Timed out waiting for `{sidecar_name}` startup.")
-        await asyncio.sleep(0.02)
+    parent: _AttachedSubworkflowParent,
+    runner_task: asyncio.Task[SubworkflowResult],
+    ready_event: asyncio.Event,
+    closing_event: asyncio.Event,
+    subworkflow_getter: Callable[[], SubworkflowT | None],
+    timeout_seconds: float = _ATTACHED_SUBWORKFLOW_STARTUP_TIMEOUT_SECONDS,
+    allow_natural_completion: bool = False,
+) -> SubworkflowT:
+    """Await `ready_event` event-driven against parent/sidecar stop signals with lexical cleanup.
+
+    Startup handshake:
+        race `{ready_event, runner_task, closing_event, parent.stop_requested, parent.task.stop}`
+            +-- `ready_event` & parent active --> return configured `SubworkflowT` (0 ms polling)
+            +-- parent/sidecar stopping or caller cancelled
+                --> cancel & drain unready `runner_task` --> raise `asyncio.CancelledError`
+            +-- `runner_task` failed early while parent active
+                --> propagate real startup exception (or `RuntimeError` on premature clean exit)
+            +-- `timeout_seconds` elapsed while parent active
+                --> cancel & drain hung `runner_task` --> raise `TimeoutError`
+    """
+
+    def _controller_or_parent_stopping() -> bool:
+        if closing_event.is_set() or is_attached_parent_stopping(
+            parent,
+            allow_natural_completion=allow_natural_completion,
+        ):
+            return True
+        sub_wf = subworkflow_getter()
+        return bool(sub_wf is not None and sub_wf.attached_close_event.is_set())
+
+    if (
+        not _controller_or_parent_stopping()
+        and ready_event.is_set()
+        and not runner_task.done()
+        and (ready_subworkflow := subworkflow_getter()) is not None
+    ):
+        return ready_subworkflow
+
+    ready_wait = asyncio.create_task(ready_event.wait())
+    close_wait = asyncio.create_task(closing_event.wait())
+    parent_stop_wait = asyncio.create_task(parent.stop_requested.wait())
+    signal_waiters: list[asyncio.Task[Any]] = [ready_wait, close_wait, parent_stop_wait]
+    recorded = parent.task.recorded_stop
+    if not (
+        allow_natural_completion
+        and recorded is not None
+        and getattr(recorded, "cause", None) == "condition"
+    ):
+        signal_waiters.append(asyncio.create_task(parent.task.wait_for_stop()))
+    try:
+        await asyncio.wait(
+            {runner_task, *signal_waiters},
+            timeout=timeout_seconds,
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+    except asyncio.CancelledError:
+        parent_completed = (
+            parent.is_concluding_as_completed() and not parent.is_operator_host_stopping()
+        )
+        await stop_attached_subworkflow_task(
+            subworkflow_getter(),
+            runner_task,
+            reason="Parent session stopping",
+            completed=parent_completed,
+            timeout_seconds=(
+                _ATTACHED_SUBWORKFLOW_STOP_TIMEOUT_SECONDS if parent_completed else 0.0
+            ),
+        )
+        raise
+    finally:
+        for waiter in signal_waiters:
+            if not waiter.done():
+                waiter.cancel()
+        await asyncio.gather(*signal_waiters, return_exceptions=True)
+
+    if (
+        not _controller_or_parent_stopping()
+        and ready_event.is_set()
+        and not runner_task.done()
+        and (ready_subworkflow := subworkflow_getter()) is not None
+    ):
+        return ready_subworkflow
+
+    if _controller_or_parent_stopping():
+        parent_completed = (
+            parent.is_concluding_as_completed() and not parent.is_operator_host_stopping()
+        )
+        await stop_attached_subworkflow_task(
+            subworkflow_getter(),
+            runner_task,
+            reason="Parent session stopping",
+            completed=parent_completed,
+            timeout_seconds=(
+                _ATTACHED_SUBWORKFLOW_STOP_TIMEOUT_SECONDS if parent_completed else 0.0
+            ),
+        )
+        raise asyncio.CancelledError(
+            f"Aborted `{sidecar_name}` startup because parent session is stopping."
+        )
+
+    if runner_task.done():
+        if runner_task.cancelled():
+            raise asyncio.CancelledError(f"`{sidecar_name}` startup task was cancelled.")
+        runner_task.result()
+        raise RuntimeError(f"`{sidecar_name}` exited before becoming ready.")
+
+    await stop_attached_subworkflow_task(
+        subworkflow_getter(),
+        runner_task,
+        reason=f"`{sidecar_name}` startup timed out",
+        timeout_seconds=0.0,
+    )
+    raise TimeoutError(f"Timed out waiting for `{sidecar_name}` startup.")
 
 
 # ----------------------------------------------------------------------

@@ -170,6 +170,14 @@ class SidecarWatchdogWorkflow(
         """Drive the anomaly-triggered `AuditorAgent` Priority-0 supervision loop."""
         await run_watchdog_loop(self, workspace_id)
 
+    async def wait_for_terminal_stop(self) -> None:
+        """Wake immediately on `Task.wait_for_stop()`, `stop_requested`, or `attached_close_event`."""
+        await self.wait_for_first_signal(
+            self.task.wait_for_stop(),
+            self.stop_requested.wait(),
+            self.attached_close_event.wait(),
+        )
+
     async def after_lead_subflow(self) -> None:
         """Retire `watchdog-*` seats cleanly if disabled on the parent session mid-turn."""
         if self.attached_parent is not None and not self._has_active_role_quota(AuditorAgent):
@@ -673,8 +681,8 @@ class SidecarWatchdogWorkflow(
         self.publish_agent_states()
         await sync_workflow_sidebar_panes(self)
         if disabled_on_parent:
-            self.attached_close_event.set()
             self.request_operator_stop("Watchdog disabled on parent session")
+            self.attached_close_event.set()
 
     def render_role_prompt(
         self,

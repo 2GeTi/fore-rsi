@@ -58,6 +58,10 @@ from forersi.sessions.location import (
 )
 from forersi.utils.prompt_renderer import render_prompt_from_dirs
 from forersi.workflow_runtimes import HandoffSection
+from forersi.workflow_runtimes._run_settlement import (
+    drain_tasks_uncancelled,
+    run_teardown_sequence,
+)
 from forersi.workflow_runtimes.agent_scheduler import AgentAllocation
 from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent
 from forersi.workflow_runtimes.base_workflow import redact_worker_budget_figures
@@ -413,23 +417,25 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         self._active_pool_workspace_id = workspace_id
         self._pool_tasks.clear()
         self._pool_tasks_changed.clear()
-        self.ensure_worker_pool_capacity()
-        self.publish_agent_states()
-        await sync_workflow_sidebar_panes(self)
-        await self.checker_sidecar.ensure_ready_if_enabled(revision)
-        self.spawn_pool_worker_task(run_attached_watchdog_sidecar(self))
-        self.spawn_pool_worker_task(self.knowledge_live_sidecar.run())
-        for extra_coro in self.extra_subflow_workers(workspace_id, revision):
-            self.spawn_pool_worker_task(extra_coro)
-
         stop_waiter = asyncio.create_task(
             self.wait_for_first_signal(
                 self.task.wait_for_stop(),
                 self.stop_requested.wait(),
             )
         )
+        settled_return: Literal[WorkflowState.STOPPED] | None = None
         try:
-            while not stop_waiter.done() and self._pool_tasks:
+            self.ensure_worker_pool_capacity()
+            self.publish_agent_states()
+            await sync_workflow_sidebar_panes(self)
+            await self.checker_sidecar.ensure_ready_if_enabled(revision)
+            if not self.should_stop_execution():
+                self.spawn_pool_worker_task(run_attached_watchdog_sidecar(self))
+                self.spawn_pool_worker_task(self.knowledge_live_sidecar.run())
+                for extra_coro in self.extra_subflow_workers(workspace_id, revision):
+                    self.spawn_pool_worker_task(extra_coro)
+
+            while not stop_waiter.done() and not self.should_stop_execution() and self._pool_tasks:
                 self._pool_tasks_changed.clear()
                 change_waiter = asyncio.create_task(self._pool_tasks_changed.wait())
                 try:
@@ -454,51 +460,96 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                     break
         finally:
             self._active_pool_workspace_id = None
-            stop_waiter.cancel()
             active_exc = sys.exc_info()[1]
-            if active_exc is not None:
+            self._latch_pool_primary_exit(active_exc)
+            if active_exc is not None and not self._run_settlement.is_completed:
                 self.pausing_on_shutdown = True
             active_handles = tuple(self._pool_tasks)
             self._pool_tasks.clear()
             self.explorers.clear_slot_tasks()
             wave_handles = self.experiments.clear_worker_tasks()
-            for task_handle in (*active_handles, *wave_handles):
-                if not task_handle.done():
-                    task_handle.cancel()
-            await asyncio.gather(
-                stop_waiter, *active_handles, *wave_handles, return_exceptions=True
-            )
-            cancelled_hard_stop = (
-                isinstance(active_exc, asyncio.CancelledError) and not self.standby
-            )
-            task_stop = self.task.recorded_stop
-            is_terminal_stop = (
-                task_stop is not None and not task_stop.is_budget_limit
-            ) or cancelled_hard_stop
-            if self.experiments.active_leases and is_terminal_stop:
-                stop_reason = (
-                    f"Workflow finalized ({task_stop.cause}): {task_stop.reason}"
-                    if task_stop is not None and not task_stop.is_budget_limit
-                    else (task_stop.reason if task_stop is not None else "Workflow host terminated")
-                )
-                await drain_active_experiment_leases(
-                    self.experiments,
-                    reason=stop_reason,
-                    requeue=task_stop is None or task_stop.is_budget_limit,
-                )
-            await self.promotion_hooks.drain()
-            await self.experiments.deterministic.drain_settlements()
             concluding_completed = self.is_concluding_as_completed(active_exc)
-            await asyncio.gather(
-                self.knowledge_live_sidecar.close(completed=concluding_completed),
-                self.checker_sidecar.close(completed=concluding_completed),
-                return_exceptions=True,
-            )
-            settled_outcome: Literal[WorkflowState.STOPPED] | None = None
-            if active_exc is None or cancelled_hard_stop:
-                settled_outcome = await self.finalize_run_outcome()
 
-        return settled_outcome
+            async def _drain_leases_and_hooks() -> None:
+                cancelled_hard_stop = (
+                    isinstance(active_exc, asyncio.CancelledError)
+                    and not self.standby
+                    and not concluding_completed
+                )
+                task_stop = self.task.recorded_stop
+                is_terminal_stop = (
+                    task_stop is not None and not task_stop.is_budget_limit
+                ) or cancelled_hard_stop
+                if self.experiments.active_leases and is_terminal_stop:
+                    stop_reason = (
+                        f"Workflow finalized ({task_stop.cause}): {task_stop.reason}"
+                        if task_stop is not None and not task_stop.is_budget_limit
+                        else (
+                            task_stop.reason
+                            if task_stop is not None
+                            else "Workflow host terminated"
+                        )
+                    )
+                    await drain_active_experiment_leases(
+                        self.experiments,
+                        reason=stop_reason,
+                        requeue=task_stop is None or task_stop.is_budget_limit,
+                    )
+                await self.promotion_hooks.drain()
+                await self.experiments.deterministic.drain_settlements()
+
+            async def _finalize_if_clean_exit() -> None:
+                nonlocal settled_return
+                if active_exc is None or (
+                    isinstance(active_exc, asyncio.CancelledError)
+                    and not self.standby
+                    and not self.storage_abandoned
+                ):
+                    settled_return = await self.finalize_run_outcome()
+
+            await run_teardown_sequence(
+                lambda: drain_tasks_uncancelled(
+                    (stop_waiter, *active_handles, *wave_handles),
+                    cancel=True,
+                ),
+                _drain_leases_and_hooks,
+                lambda: self.knowledge_live_sidecar.close(completed=concluding_completed),
+                lambda: self.checker_sidecar.close(completed=concluding_completed),
+                _finalize_if_clean_exit,
+            )
+
+        return settled_return
+
+    def _latch_pool_primary_exit(self, active_exception: BaseException | None) -> None:
+        """Idempotently latch `TaskDefaultWorkflow`'s primary outcome before sidecar/lease teardown."""
+        if active_exception is not None:
+            self._run_settlement.latch_exception(self, active_exception)
+            return
+        task_stop = self.task.recorded_stop
+        if task_stop is None:
+            outcome_text = (
+                self.operator_pause_reason
+                or "Workflow paused before completion. Run `forersi resume` to continue."
+            )
+            self._run_settlement.latch_outcome(self, completed=False, report_outcome=outcome_text)
+            return
+        if task_stop.is_budget_limit:
+            self._run_settlement.latch_outcome(
+                self,
+                completed=False,
+                report_outcome=task_stop.reason,
+            )
+            return
+        outcome_text = (
+            f"{task_stop.reason}\n\n{task_stop.evidence}"
+            if task_stop.evidence
+            else task_stop.reason
+        )
+        self._run_settlement.latch_outcome(
+            self,
+            completed=task_stop.cause != "operator",
+            report_outcome=outcome_text,
+        )
 
     def refresh_codebase_hotspots(self) -> Path | None:
         """Refresh `shared/codebase_hotspots.md` from the top-ranked `mature` frontier checkout (or `#0`)."""
@@ -568,24 +619,36 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                 )
         self.workgroups.clear_pending_inboxes()
         await self.explorers.release_all_scratch_workspaces()
-        await asyncio.to_thread(
-            reclaim_retired_workspaces,
-            self.exploration_pool,
-            self.workspaces_directory,
-            shared_cache=self.shared_cache,
-        )
         self.save_checkpoint()
         self.report_outcome = f"{reason}\n\n{task_stop.evidence}" if task_stop.evidence else reason
+        reclaim_task = asyncio.create_task(
+            asyncio.to_thread(
+                reclaim_retired_workspaces,
+                self.exploration_pool,
+                self.workspaces_directory,
+                shared_cache=self.shared_cache,
+            )
+        )
+        await drain_tasks_uncancelled((reclaim_task,), cancel=False)
         return WorkflowState.STOPPED if task_stop.cause == "operator" else None
 
     async def close_workflow(self) -> None:
-        """Close `Task` submission intake, wake pool monitors, and drain overlay/hook tasks."""
-        await super().close_workflow()
-        if self.overlay_resync_task is not None and not self.overlay_resync_task.done():
-            self.overlay_resync_task.cancel()
-            await asyncio.gather(self.overlay_resync_task, return_exceptions=True)
-        self.overlay_resync_task = None
-        await self.promotion_hooks.drain(force_cancel=True)
+        """Close `Task` submission intake, wake pool monitors, and drain sidecars/overlay/hook tasks."""
+        self.watchdog_wake.set()
+        concluding_completed = self.is_concluding_as_completed()
+
+        async def _close_overlay_resync() -> None:
+            if self.overlay_resync_task is not None and not self.overlay_resync_task.done():
+                await drain_tasks_uncancelled((self.overlay_resync_task,), cancel=True)
+            self.overlay_resync_task = None
+
+        await run_teardown_sequence(
+            lambda: self.knowledge_live_sidecar.close(completed=concluding_completed),
+            lambda: self.checker_sidecar.close(completed=concluding_completed),
+            super().close_workflow,
+            _close_overlay_resync,
+            lambda: self.promotion_hooks.drain(force_cancel=True),
+        )
 
     @classmethod
     def validate_saved_session(cls, session_directory: Path) -> None:

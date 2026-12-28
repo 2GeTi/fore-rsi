@@ -6,7 +6,6 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import suppress
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -25,10 +24,12 @@ from forersi.workflow_runtimes.handoffs.roster import is_opus_model
 from forersi.workflow_runtimes.knowledge.shared_docs import probe_network_reachability
 from forersi.workflow_runtimes.monitoring.sidebar_panes import sync_workflow_sidebar_panes
 from forersi.workflow_runtimes.subworkflows import (
-    await_attached_sidecar_ready,
+    await_attached_subworkflow_startup,
+    is_attached_parent_stopping,
     publish_attached_sidecar_submission,
     read_persisted_session_references,
     stop_and_reclaim_attached_sidecar,
+    stop_attached_subworkflow_task,
     subworkflows_directory,
 )
 from forersi.workflows.sidecar.checker.attach import (
@@ -88,6 +89,18 @@ class AttachedKnowledgeLiveSidecar:
         self._synced_prompts_dirs: tuple[Path, ...] = ()
         self._pending_scout_focuses: list[str] = []
         self.closing = False
+        self._closing_event = asyncio.Event()
+
+    def _is_stopping(self, *, allow_natural_completion: bool = False) -> bool:
+        """Return `True` when this sidecar or `self.parent` is shutting down or stopping."""
+        return (
+            self.closing
+            or self._closing_event.is_set()
+            or is_attached_parent_stopping(
+                self.parent,
+                allow_natural_completion=allow_natural_completion,
+            )
+        )
 
     def notify_progress(self) -> None:
         """Signal that opening `target_profile.md` landed, an empirical node settled, or cadence changed."""
@@ -112,12 +125,7 @@ class AttachedKnowledgeLiveSidecar:
     async def run(self) -> None:
         """Single background `while` loop comparing settled pool IDs against `processed_node_ids`."""
         self.wake_event.set()
-        while (
-            not self.closing
-            and not self.parent.shutting_down
-            and not self.parent.stop_requested.is_set()
-            and not self.parent.task.should_stop
-        ):
+        while not self._is_stopping():
             await self.parent.wait_for_first_signal(
                 self.wake_event.wait(),
                 self.parent.stop_requested.wait(),
@@ -129,6 +137,9 @@ class AttachedKnowledgeLiveSidecar:
             try:
                 await self.maybe_curate(explicit_flush=explicit)
             except asyncio.CancelledError:
+                current = asyncio.current_task()
+                if current is not None and current.cancelling() == 0 and self._is_stopping():
+                    return
                 raise
             except Exception:
                 logger.opt(exception=True).warning(
@@ -139,9 +150,7 @@ class AttachedKnowledgeLiveSidecar:
     def _parent_blocked_by_budget_quota_or_stop(self) -> bool:
         """Return `True` when `parent` is stopping on operator pause/stop, quota exhaustion, or budget/deadline caps."""
         if (
-            self.closing
-            or self.parent.shutting_down
-            or self.parent.stop_requested.is_set()
+            self._is_stopping(allow_natural_completion=True)
             or self.parent.operator_pause_reason is not None
             or self.parent.stop_reason is not None
         ):
@@ -187,6 +196,11 @@ class AttachedKnowledgeLiveSidecar:
                 return_when=asyncio.FIRST_COMPLETED,
             )
             if curate_task in done:
+                if curate_task.cancelled():
+                    current = asyncio.current_task()
+                    if current is not None and current.cancelling() > 0:
+                        raise asyncio.CancelledError()
+                    return False
                 return curate_task.result()
             curate_task.cancel()
             await asyncio.gather(curate_task, return_exceptions=True)
@@ -200,6 +214,9 @@ class AttachedKnowledgeLiveSidecar:
         except asyncio.CancelledError:
             curate_task.cancel()
             await asyncio.gather(curate_task, return_exceptions=True)
+            current = asyncio.current_task()
+            if current is not None and current.cancelling() == 0 and self._is_stopping():
+                return False
             raise
         except Exception:
             logger.opt(exception=True).warning(
@@ -293,7 +310,9 @@ class AttachedKnowledgeLiveSidecar:
                         reason="Knowledge role disabled on parent session"
                     )
                 return False
-            sub_wf = await self._ensure_started()
+            sub_wf = await self._ensure_started(
+                allow_natural_completion=not allow_proactive_scouting
+            )
             if sub_wf is None:
                 return False
             if allow_proactive_scouting and self._pending_scout_focuses:
@@ -481,24 +500,18 @@ class AttachedKnowledgeLiveSidecar:
     async def close(self, *, completed: bool = False) -> None:
         """Stop the resident `SidecarKnowledgeLiveWorkflow` cleanly when parent exits."""
         self.closing = True
+        self._closing_event.set()
         self.wake_event.set()
-        sub_wf = self.subworkflow
-        if sub_wf is not None:
-            if self.parent._is_host_stopping():
-                sub_wf.host_stopping = True
-            sub_wf.attached_close_event.set()
-            if completed:
-                sub_wf.notify_operator_interrupt()
-            else:
-                sub_wf.request_operator_stop("Parent session closing")
-        if self.runner_task is not None and not self.runner_task.done():
-            with suppress(TimeoutError, asyncio.CancelledError, OSError, RuntimeError):
-                await asyncio.wait_for(self.runner_task, timeout=1.5)
-            if not self.runner_task.done():
-                self.runner_task.cancel()
-                await asyncio.gather(self.runner_task, return_exceptions=True)
-        self.runner_task = None
-        self.subworkflow = None
+        try:
+            await stop_attached_subworkflow_task(
+                self.subworkflow,
+                self.runner_task,
+                reason="Parent session closing",
+                completed=completed,
+            )
+        finally:
+            self.runner_task = None
+            self.subworkflow = None
 
     async def _stop_and_reclaim_if_disabled(self, *, reason: str) -> None:
         """Stop the attached `SidecarKnowledgeLiveWorkflow` when disabled and reclaim empty shells."""
@@ -516,15 +529,16 @@ class AttachedKnowledgeLiveSidecar:
             self._synced_role_allocations = ((), ())
             self._synced_prompts_dirs = ()
 
-    async def _ensure_started(self) -> SidecarKnowledgeLiveWorkflow | None:
+    async def _ensure_started(
+        self,
+        *,
+        allow_natural_completion: bool = False,
+    ) -> SidecarKnowledgeLiveWorkflow | None:
         """Start `<session>/subworkflows/sidecar-knowledge-live/` at 0 LLM tokens when enabled."""
         async with self._start_lock:
             revision = self.parent.task.current_task
-            if (
-                revision is None
-                or self.closing
-                or self.parent.shutting_down
-                or self.parent.stop_requested.is_set()
+            if revision is None or self._is_stopping(
+                allow_natural_completion=allow_natural_completion
             ):
                 return None
             if (
@@ -539,10 +553,12 @@ class AttachedKnowledgeLiveSidecar:
             if submission is None:
                 return None
             prompts_dirs = self.resolve_parent_prompts()
+            ready_event = asyncio.Event()
 
             def configure(sub_base: BaseWorkflow) -> None:
                 assert isinstance(sub_base, SidecarKnowledgeLiveWorkflow)
                 sub_base.attached_parent = self.parent
+                sub_base.attached_ready = ready_event
                 sub_base.parent_checker_sidecar = self.checker_sidecar
                 sub_base.cached_standby_targets = self.parent.cached_standby_targets
                 sub_base.parent_prompts_dirs = prompts_dirs
@@ -556,7 +572,7 @@ class AttachedKnowledgeLiveSidecar:
                 / WorkflowConfig.RUNTIME_DIR_NAME
                 / WorkflowConfig.SESSION_RECORD_NAME
             )
-            self.runner_task = asyncio.create_task(
+            runner_task = asyncio.create_task(
                 self.parent.run_subworkflow(
                     SidecarKnowledgeLiveWorkflow,
                     task=submission,
@@ -565,25 +581,42 @@ class AttachedKnowledgeLiveSidecar:
                     configure_workflow=configure,
                 )
             )
-            ready_wf = await await_attached_sidecar_ready(
-                parent=self.parent,
-                runner_task=self.runner_task,
-                get_subworkflow=lambda: self.subworkflow,
-                is_closing=lambda: self.closing,
-                sidecar_name=ATTACHED_KNOWLEDGE_LIVE_SIDECAR_NAME,
-                raise_on_stop=False,
-            )
-            if ready_wf is None:
-                self.runner_task = None
-                self.subworkflow = None
-                return None
+            self.runner_task = runner_task
+            try:
+                started_subworkflow = await await_attached_subworkflow_startup(
+                    sidecar_name=ATTACHED_KNOWLEDGE_LIVE_SIDECAR_NAME,
+                    parent=self.parent,
+                    runner_task=runner_task,
+                    ready_event=ready_event,
+                    closing_event=self._closing_event,
+                    subworkflow_getter=lambda: self.subworkflow,
+                    allow_natural_completion=allow_natural_completion,
+                )
+            except asyncio.CancelledError:
+                if self.runner_task is runner_task:
+                    self.runner_task = None
+                    self.subworkflow = None
+                current = asyncio.current_task()
+                if (
+                    current is not None
+                    and current.cancelling() == 0
+                    and self._is_stopping(allow_natural_completion=allow_natural_completion)
+                ):
+                    return None
+                raise
+            except BaseException:
+                if self.runner_task is runner_task:
+                    self.runner_task = None
+                    self.subworkflow = None
+                raise
+
             self._synced_revision_number = revision.revision_number
             self._synced_role_allocations = (
                 tuple(submission.agent_team.roles.get(KnowledgeAgent.role_name, ())),
                 tuple(submission.agent_team.roles.get("Checker", ())),
             )
             self._synced_prompts_dirs = prompts_dirs
-            return ready_wf
+            return started_subworkflow
 
 
 def _is_foundation_primary_study_in_progress(parent: TaskPoolWorkflow) -> bool:

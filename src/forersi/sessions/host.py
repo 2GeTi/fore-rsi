@@ -715,7 +715,7 @@ async def run_interactive_host(
             )
             outcome = await runner.run(workspace_id)
             if (
-                runner.host_cancelled
+                runner.workflow.host_cancelled
                 or runner.workflow.standby
                 or runner.workflow.storage_abandoned
                 or outcome not in (WorkflowState.STOPPED, WorkflowState.COMPLETED)
@@ -740,6 +740,8 @@ async def run_interactive_host(
             current_standby = True
             explicit_auto_resume = False
             explicit_elastic_slots = False
+    except asyncio.CancelledError:
+        raise
     except BaseException:
         logger.exception("Unhandled exception in detached workflow host for {!r}", config.session)
         raise

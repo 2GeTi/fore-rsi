@@ -152,6 +152,7 @@ _PARENT_CONTROLLED_SIDECAR_STOP_REASONS = (
     "watchdog disabled on parent session",
     "live knowledge curation interval set to 0",
     "manual knowledge flush finished while automatic interval is 0",
+    "manual knowledge pass finished while automatic interval is 0",
     "checker role disabled on parent session",
     "knowledge role disabled on parent session",
     "checker quota set to 0 on parent session",

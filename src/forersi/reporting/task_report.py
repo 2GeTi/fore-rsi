@@ -373,6 +373,8 @@ def format_report_outcome(outcome: str | None, *, is_zh: bool) -> str | None:
         return "已手动停止会话。"
     if is_controlled_operator_stop_reason(cleaned):
         return "已按用户请求暂停，检查点已保存。"
+    if lower.startswith("workflow paused before completion"):
+        return "会话在完成前已暂停，检查点已保存，可运行 `forersi resume` 继续。"
     if "per-harness budget reached" in lower or any(
         keyword in lower for keyword in ROLLING_QUOTA_KEYWORDS
     ):

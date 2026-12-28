@@ -64,6 +64,7 @@ from forersi.utils.paths import (
     write_private_text,
 )
 from forersi.utils.prompt_renderer import render_prompt_from_dirs
+from forersi.workflow_runtimes._run_settlement import _RunSettlement, execute_workflow_run
 from forersi.workflow_runtimes.base_agent import AgentState
 from forersi.workflow_runtimes.handoffs.briefing import (
     HandoffSection,
@@ -98,7 +99,6 @@ from forersi.workflow_runtimes.monitoring.activity_log import ActivityRecord, ap
 from forersi.workflow_runtimes.monitoring.member_snapshot import (
     list_workflow_team_members,
     publish_workflow_agent_states,
-    read_preserved_pause_member_states,
     resolve_effective_member_state,
 )
 from forersi.workflow_runtimes.monitoring.sidebar_panes import sync_workflow_sidebar_panes
@@ -339,6 +339,7 @@ class BaseWorkflow(ABC):
         self._initialize_session_knowledge()
         self.workgroups: Workgroups = Workgroups(self)
         self.terminal_session_name: str = self.session_directory.name
+        self._expected_terminal_socket: Path | None = None
         self.subworkflow_pane_prefix: str | None = None
         self.active_workspace_id: str = ""
         self.resume = False
@@ -350,10 +351,12 @@ class BaseWorkflow(ABC):
         self.member_tool_call_counts: dict[str, int] = self._load_persisted_member_tool_calls()
         self._saved_tool_calls_warmed = False
         self.shutting_down = False
-        self.host_stopping = False
+        self.host_cancelled = False
+        self._run_settlement = _RunSettlement()
         self.pausing_on_shutdown = False
         self.storage_abandoned = False
         self.stop_reason: str | None = None
+        self.report_outcome: str | None = None
         self.node_usage_loaded = False
         self.by_node_usage: dict[str, TokenUsage] = {}
         self.member_usage_watermarks: dict[str, TokenUsage] = {}
@@ -638,6 +641,43 @@ class BaseWorkflow(ABC):
     async def close_workflow(self) -> None:
         """Optional hook invoked as `run_workflow` exits, before awaiting `subflow_tasks`."""
 
+    def notify_host_cancellation(self) -> None:
+        """Wake workflow event loops immediately when the host receives `.stop-<pid>` or `SIGTERM`."""
+
+    def mark_host_cancelled(self) -> None:
+        """Latch explicit operator/host cancellation and cascade it to active in-process subworkflows."""
+        self.host_cancelled = True
+        self.shutting_down = True
+        self.notify_host_cancellation()
+        for child_workflow in tuple(self.active_subworkflows.values()):
+            if not child_workflow.host_cancelled:
+                child_workflow.mark_host_cancelled()
+
+    def is_operator_host_stopping(self) -> bool:
+        """Return `True` when this host or its root/enclosing parent is tearing down on explicit operator stop."""
+        if self.host_cancelled:
+            return True
+        if (
+            self._expected_terminal_socket is not None
+            and not self._expected_terminal_socket.exists()
+        ):
+            return True
+        if (
+            self.enclosing_parent_workflow is not None
+            and self.enclosing_parent_workflow.is_operator_host_stopping()
+        ):
+            return True
+        stop_name = f".stop-{os.getpid()}"
+        if (self.session_directory / WorkflowConfig.RUNTIME_DIR_NAME / stop_name).is_file():
+            return True
+        from forersi.workflow_runtimes.subworkflows import resolve_root_owning_session_dir
+
+        root_dir = resolve_root_owning_session_dir(self.session_directory)
+        return (
+            root_dir != self.session_directory
+            and (root_dir / WorkflowConfig.RUNTIME_DIR_NAME / stop_name).is_file()
+        )
+
     def on_turn_fault_pause(self, stop_reason: str) -> None:
         """Persist resumable checkpoint state before closing members when a turn fault pauses execution."""
         _ = stop_reason
@@ -646,139 +686,9 @@ class BaseWorkflow(ABC):
     async def after_run_teardown(self) -> None:
         """Run optional post-close report or usage publication after all member runtimes close."""
 
-    def _is_host_stopping(self) -> bool:
-        """Return `True` when `forersi stop` / `forersi delete` marked this host or its enclosing parent."""
-        if self.host_stopping:
-            return True
-        parent = self.enclosing_parent_workflow
-        if parent is not None and parent._is_host_stopping():
-            self.host_stopping = True
-            return True
-        stop_marker = self.runtime_directory / f".stop-{os.getpid()}"
-        if stop_marker.is_file():
-            self.host_stopping = True
-            return True
-        return False
-
     async def run(self, workspace_id: str) -> WorkflowState:
-        """Execute `run_workflow`, drain `subflow_tasks`, and close all agent sessions concurrently.
-
-        Called by `WorkflowRunner.run` while `self.tool_mcp_host` is serving role tools.
-        """
-        from forersi.workflow_runtimes.handoffs.turn_errors import extract_turn_faults
-
-        outcome: WorkflowState | None = None
-        failed = False
-        paused_on_fault = False
-        self.pausing_on_shutdown = False
-        self.active_workspace_id = workspace_id
-        if not self.standby:
-            with suppress(OSError):
-                self.cache_directory.mkdir(parents=True, exist_ok=True)
-        if self.resume:
-            self.ensure_node_usage_loaded()
-        if self.resume or self.standby:
-            with suppress(OSError, sqlite3.Error, ValueError, RuntimeError):
-                await self.refresh_member_tool_calls(include_saved=True)
-        try:
-            async with self.subflow_tasks:
-                try:
-                    outcome = await self.run_workflow(workspace_id)
-                except BaseException as error:
-                    is_cancel = isinstance(error, asyncio.CancelledError)
-                    if is_cancel:
-                        self._is_host_stopping()
-                        if not self.standby:
-                            outcome = WorkflowState.STOPPED
-                    else:
-                        failed = True
-                        if not self.stop_reason:
-                            self.stop_reason = self.describe_unhandled_failure(error)
-                    self.shutting_down = True
-                    raise
-                finally:
-                    self.shutting_down = True
-                    self.pausing_on_shutdown = (
-                        failed or outcome == WorkflowState.STOPPED or bool(self.stop_reason)
-                    )
-                    if self.pausing_on_shutdown:
-                        self.mark_session_stopping_mode("pause")
-                        self.publish_agent_states(paused_all=True)
-                    await self.close_workflow()
-        except BaseException as error:
-            self.shutting_down = True
-            is_cancel = isinstance(error, asyncio.CancelledError)
-            if not is_cancel and not self.stop_reason:
-                self.stop_reason = self.describe_unhandled_failure(error)
-            turn_faults = () if is_cancel else extract_turn_faults(error)
-            if turn_faults:
-                failed = False
-                paused_on_fault = True
-                outcome = WorkflowState.STOPPED
-                if not self.stop_reason:
-                    self.stop_reason = str(turn_faults[0])
-                logger.error("Workflow paused on runtime/quota fault: {}", self.stop_reason)
-                self.on_turn_fault_pause(self.stop_reason)
-            else:
-                failed = not is_cancel
-                raise
-        finally:
-            self.shutting_down = True
-            host_stopping = self._is_host_stopping()
-            self.flush_pending_usage()
-            final_paused = (
-                failed
-                or paused_on_fault
-                or outcome == WorkflowState.STOPPED
-                or bool(self.stop_reason)
-            )
-            self.pausing_on_shutdown = final_paused
-            if final_paused:
-                self.mark_session_stopping_mode("pause")
-                self.publish_agent_states(paused_all=True)
-            if self.workgroups:
-                results = await asyncio.gather(
-                    *(
-                        workgroup.close_members(retire=not final_paused)
-                        for workgroup in tuple(self.workgroups.values())
-                    ),
-                    return_exceptions=True,
-                )
-                for result in results:
-                    if isinstance(result, asyncio.CancelledError):
-                        raise result
-                    if isinstance(result, BaseException):
-                        logger.warning(
-                            "Workgroup member cleanup failed during shutdown: {}", result
-                        )
-            if not final_paused and not self.standby and not self.storage_abandoned:
-                self.publish_agent_states(completed_all=True)
-            if not self.standby and not self.storage_abandoned:
-                if (
-                    self.portable_snapshot_task is not None
-                    and not self.portable_snapshot_task.done()
-                ):
-                    with suppress(OSError, sqlite3.Error, asyncio.CancelledError):
-                        await self.portable_snapshot_task
-                with suppress(OSError, sqlite3.Error):
-                    from forersi.sessions.snapshots import (
-                        snapshot_portable_harness_storage,
-                    )
-
-                    await asyncio.to_thread(
-                        snapshot_portable_harness_storage, self.session_directory
-                    )
-                    self.last_portable_snapshot_at = time.monotonic()
-                with suppress(OSError, sqlite3.Error, ValueError, RuntimeError):
-                    await self.refresh_member_tool_calls(include_saved=True)
-                    self.publish_agent_states(
-                        paused_all=final_paused,
-                        completed_all=not final_paused,
-                    )
-                if not host_stopping and self.enclosing_parent_workflow is None:
-                    await self.mount_post_run_transcript_panes(workspace_id, paused=final_paused)
-            await self.after_run_teardown()
-        return outcome or WorkflowState.COMPLETED
+        """Execute `run_workflow`, drain `subflow_tasks`, and close all agent sessions concurrently."""
+        return await execute_workflow_run(self, workspace_id)
 
     async def start_entry_agent(
         self,
@@ -3076,11 +2986,17 @@ class BaseWorkflow(ABC):
         enforcement, and publishes `<session>/runtime/subworkflows.json` so `Work progress`
         displays the run directly with 1-click drill-down.
         """
+        if self.is_operator_host_stopping():
+            raise asyncio.CancelledError(
+                "Aborted subworkflow launch because parent host is stopping."
+            )
+
         from forersi.workflow_runtimes.exploration_pool.task import Task, TaskSubmission
         from forersi.workflow_runtimes.subworkflows import (
             SubworkflowBinding,
             build_subworkflow_result,
             materialize_subworkflow_task,
+            reclaim_disabled_subworkflow_if_empty,
             resolve_resumable_subworkflow_name,
             resolve_subworkflow_target,
             subworkflows_directory,
@@ -3100,6 +3016,9 @@ class BaseWorkflow(ABC):
             resume=resume,
         )
         sub_dir = (sub_root / sub_name).resolve()
+        had_existing_record = (
+            sub_dir / WorkflowConfig.RUNTIME_DIR_NAME / WorkflowConfig.SESSION_RECORD_NAME
+        ).is_file()
         digest_file = sub_dir / WorkflowConfig.RUNTIME_DIR_NAME / "subworkflow_task.sha256"
         previous_task_digest = (
             digest_file.read_text(encoding="utf-8").strip() if digest_file.is_file() else None
@@ -3138,6 +3057,23 @@ class BaseWorkflow(ABC):
             parent_node_id=clean_node_id,
             override_references=bool(child_config.references),
         )
+
+        async def _abort_if_parent_stopping() -> None:
+            if not self.is_operator_host_stopping():
+                return
+            runner.workflow.mark_host_cancelled()
+            runner.workflow.enclosing_parent_workflow = None
+            if not had_existing_record and not runner.record_path.is_file():
+                await reclaim_disabled_subworkflow_if_empty(
+                    self.session_directory,
+                    sub_name,
+                    isolated_agent_working_directory=runner.workflow.agent_working_directory,
+                )
+            raise asyncio.CancelledError(
+                f"Aborted subworkflow `{sub_name}` launch because parent host is stopping."
+            )
+
+        await _abort_if_parent_stopping()
         child_task_store = getattr(runner.workflow, "task", None)
         if should_resume:
             if isinstance(child_task_store, Task) and child_task_store.recorded_stop is not None:
@@ -3162,6 +3098,7 @@ class BaseWorkflow(ABC):
         runner.workflow.enclosing_parent_workflow = self
         if configure_workflow is not None:
             configure_workflow(runner.workflow)
+        await _abort_if_parent_stopping()
         runner.workflow.parent_usage_listener = self.refresh_from_subworkflow_usage
         runner.workflow.parent_auth_listener = self.set_harness_auth_required
         if not self.storage_abandoned:
@@ -3194,11 +3131,16 @@ class BaseWorkflow(ABC):
                 runner.workflow.terminal_session_name = self.terminal_session_name
                 runner.workflow.subworkflow_pane_prefix = sub_name
             final_state = await runner.run(child_workspace_id)
-        except asyncio.CancelledError:
+        except BaseException as error:
             if self.storage_abandoned:
                 runner.workflow.storage_abandoned = True
-            final_state = WorkflowState.STOPPED
-            raise
+            final_state, swallow = runner.workflow._run_settlement.resolve_exception_state(
+                runner.workflow,
+                error,
+                stop_marker_exists=self.is_operator_host_stopping(),
+            )
+            if not swallow:
+                raise
         finally:
             self.active_subworkflows.pop(sub_name, None)
             runner.workflow.enclosing_parent_workflow = None
@@ -3245,113 +3187,6 @@ class BaseWorkflow(ABC):
             summary=summary,
             usage=runner.workflow.collect_usage(),
         )
-
-    def describe_unhandled_failure(self, error: BaseException) -> str:
-        """Flatten `BaseExceptionGroup` leaves preserving multi-branch details and tool errors."""
-        leaves: list[BaseException] = []
-
-        def _collect_leaves(exc: BaseException) -> None:
-            if isinstance(exc, BaseExceptionGroup) and exc.exceptions:
-                for sub in exc.exceptions:
-                    _collect_leaves(sub)
-            else:
-                leaves.append(exc)
-
-        _collect_leaves(error)
-        non_cancelled = [exc for exc in leaves if not isinstance(exc, asyncio.CancelledError)]
-        active_leaves = non_cancelled or leaves or [error]
-
-        formatted_leaves: list[str] = []
-        for leaf in active_leaves:
-            raw_msg = str(leaf).strip()
-            type_name = type(leaf).__name__
-            if not raw_msg:
-                desc = type_name
-            elif type(leaf) not in (RuntimeError, ValueError) and not raw_msg.startswith(type_name):
-                desc = f"{type_name}: {raw_msg}"
-            else:
-                desc = raw_msg
-            if desc not in formatted_leaves:
-                formatted_leaves.append(desc)
-
-        if len(formatted_leaves) == 1:
-            body = formatted_leaves[0]
-        else:
-            total = len(formatted_leaves)
-            lines = [formatted_leaves[0]]
-            for idx, extra in enumerate(formatted_leaves[1:], start=2):
-                lines.append(f"[{idx}/{total}] {extra}")
-            body = "\n".join(lines)
-
-        tool_errors: list[str] = []
-        for group in tuple(self.workgroups.values()):
-            for agent in tuple(group.agents.values()):
-                if err_txt := (agent.last_unexpected_tool_error or "").strip():
-                    tagged = f"{group.workgroup_name}/{agent.agent_name}: {err_txt}"
-                    if err_txt not in body and tagged not in tool_errors:
-                        tool_errors.append(tagged)
-        if tool_errors:
-            extra_block = "\n".join(f"Tool error ({item})" for item in tool_errors)
-            return f"{body}\n{extra_block}"
-        return body
-
-    async def mount_post_run_transcript_panes(self, workspace_id: str, *, paused: bool) -> None:
-        """Keep agent entries visible in the left sidebar as read-only transcripts after live panes close."""
-        if not workspace_id:
-            return
-        session_name = self.terminal_session_name
-        try:
-            from forersi.agent_runtimes.usage.saved_transcript import (
-                discover_saved_members,
-                mount_saved_member_panes,
-            )
-            from forersi.utils.terminal import run_terminal
-
-            info_res = await run_terminal(
-                ["session", "info", "--json"], session_name, capture_output=True
-            )
-            info = json.loads(info_res.stdout)
-            if not info.get("running"):
-                return
-            ws_res = await run_terminal(["workspace", "list"], session_name, capture_output=True)
-            workspaces = json.loads(ws_res.stdout).get("result", {}).get("workspaces", ())
-            if not any(ws.get("workspace_id") == workspace_id for ws in workspaces):
-                return
-            explicit_paused = self.paused_checkpoint_members() if paused else set()
-            paused_set = (
-                (
-                    explicit_paused
-                    or await asyncio.to_thread(discover_saved_members, self.session_directory)
-                )
-                if paused
-                else set()
-            )
-            preserved_states = read_preserved_pause_member_states(
-                self.runtime_directory,
-                active_paused_members=explicit_paused,
-            )
-            if not paused:
-                preserved_states = {
-                    pair: st for pair, st in preserved_states.items() if st == "failed"
-                }
-            known_tool_calls = {
-                (wg_part, ag_part): steps
-                for full_key, steps in self.member_tool_call_counts.items()
-                for wg_part, sep, ag_part in (full_key.partition("/"),)
-                if sep and wg_part and ag_part
-            }
-            await mount_saved_member_panes(
-                session_name,
-                self.session_directory,
-                workspace_id,
-                paused_members=paused_set,
-                member_states=preserved_states or None,
-                member_tool_calls=known_tool_calls or None,
-                role_configs=self.saved_standby_role_configs(),
-                inner_session_name=self.subworkflow_pane_prefix,
-            )
-        except (OSError, ValueError, RuntimeError, CalledProcessError) as exc:
-            logger.warning("Skipping post-run transcript pane mount for {}: {}", session_name, exc)
 
 
 def redact_worker_budget_figures(text: str) -> str:

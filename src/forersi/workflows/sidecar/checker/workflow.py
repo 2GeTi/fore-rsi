@@ -9,7 +9,7 @@ import asyncio
 import json
 import re
 import subprocess
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar
@@ -554,6 +554,7 @@ class SidecarCheckerWorkflow(
         infer_default_author_family: bool = False,
         max_parallel_cap: int | None = None,
         allow_quota_failover: bool = False,
+        is_stopping: Callable[[], bool] | None = None,
     ) -> CheckerAgent:
         """Single-owner cross-family `CheckerAgent` lease pool shared by attached and standalone flows."""
         group = self.workgroups.ensure(self.checker_workgroup_name)
@@ -564,11 +565,28 @@ class SidecarCheckerWorkflow(
         )
         eff_workspace = self.active_workspace_id if workspace_id is None else workspace_id
 
+        def _seat_stopping() -> bool:
+            return (
+                bool(is_stopping and is_stopping())
+                or self.shutting_down
+                or self.stop_requested.is_set()
+                or self.attached_close_event.is_set()
+                or self.is_operator_host_stopping()
+            )
+
         while True:
+            if _seat_stopping():
+                raise asyncio.CancelledError(
+                    "`sidecar-checker` is stopping while acquiring a Checker seat."
+                )
             await group.reactivate_members(self)
             await self.retire_over_quota_idle_checkers()
             evict_same_family: CheckerAgent | None = None
             async with self._pool_condition:
+                if _seat_stopping():
+                    raise asyncio.CancelledError(
+                        "`sidecar-checker` is stopping while acquiring a Checker seat."
+                    )
                 idle = [
                     m
                     for m in group.members_of_role(CheckerAgent)

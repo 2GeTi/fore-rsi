@@ -30,6 +30,10 @@ from forersi.reporting import BASELINE_ID
 from forersi.sessions.location import read_session_workflow_record
 from forersi.sessions.manager import stop_session
 from forersi.utils.paths import prune_covered_directories, write_private_text
+from forersi.workflow_runtimes._run_settlement import (
+    drain_tasks_uncancelled,
+    run_teardown_sequence,
+)
 from forersi.workflow_runtimes.base_agent import BaseAgent
 from forersi.workflow_runtimes.base_workflow import BaseWorkflow
 from forersi.workflow_runtimes.exploration_pool import ExplorationItem
@@ -175,33 +179,42 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
             self.lead_subflow_concluded = await run_supervision_subflow(self, workspace_id)
         finally:
             active_exc = sys.exc_info()[1]
-            concluding_completed = self.is_concluding_as_completed()
-            if active_exc is not None and not (
-                isinstance(active_exc, asyncio.CancelledError) and concluding_completed
-            ):
+            self._latch_lead_primary_exit(active_exc)
+            concluding_completed = self.lead_subflow_concluded or self.is_concluding_as_completed()
+            if active_exc is not None and not concluding_completed:
                 self.pausing_on_shutdown = True
-            await self.knowledge_live_sidecar.close(
-                completed=self.lead_subflow_concluded or concluding_completed
+            await run_teardown_sequence(
+                lambda: drain_tasks_uncancelled((watchdog_task, knowledge_task), cancel=True),
+                lambda: self.knowledge_live_sidecar.close(completed=concluding_completed),
             )
-            for bg_task in (watchdog_task, knowledge_task):
-                if not bg_task.done():
-                    bg_task.cancel()
-                with suppress(asyncio.CancelledError):
-                    await bg_task
+
+    async def close_workflow(self) -> None:
+        """Wake and close attached `Watchdog` and `Knowledge` sidecars before releasing workflow resources."""
+        self.watchdog_wake.set()
+        concluding_completed = self.lead_subflow_concluded or self.is_concluding_as_completed()
+        await run_teardown_sequence(
+            lambda: self.knowledge_live_sidecar.close(completed=concluding_completed),
+            super().close_workflow,
+        )
 
     async def after_lead_subflow(self) -> None:
         """Pause or stop managed detached inner sessions on exit and write graduation handoff."""
         active_exc = sys.exc_info()[1]
+        settled_kind = self._run_settlement.kind
         is_recoverable_fault = (
             active_exc is not None and first_recoverable_fault(active_exc) is not None
         )
-        cancelled_hard_stop = isinstance(active_exc, CancelledError) and not self.standby
+        cancelled_hard_stop = (
+            isinstance(active_exc, CancelledError) and not self.standby and settled_kind != "paused"
+        )
         recorded_stop = self.task.recorded_stop
         is_resumable_pause = (
             not self.lead_subflow_concluded
+            and settled_kind != "completed"
             and not cancelled_hard_stop
             and (
-                is_recoverable_fault
+                settled_kind == "paused"
+                or is_recoverable_fault
                 or self.operator_pause_reason is not None
                 or (recorded_stop is not None and recorded_stop.is_budget_limit)
             )

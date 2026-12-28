@@ -21,6 +21,7 @@ from forersi.agent_runtimes.tools.tool_mcp import register_agent_tool
 from forersi.config import AgentConfig, WorkflowConfig
 from forersi.utils.paths import prune_covered_directories
 from forersi.utils.prompt_renderer import merge_prompts
+from forersi.workflow_runtimes._run_settlement import run_teardown_sequence
 from forersi.workflow_runtimes.base_agent import BaseAgent, ExpectedToolCalls
 from forersi.workflow_runtimes.base_workflow import ReferenceSession
 from forersi.workflow_runtimes.exploration_pool.lead_checker_workflow import (
@@ -616,9 +617,21 @@ class KnowledgeWorkflowBase[
 
     async def after_lead_subflow(self) -> None:
         """Shut down standalone `AttachedCheckerSidecar` cleanly when owned by this session."""
-        if self._owned_checker_sidecar is not None:
-            await self._owned_checker_sidecar.close()
-            self._owned_checker_sidecar = None
+        await self._close_owned_checker_sidecar()
+
+    async def close_workflow(self) -> None:
+        """Ensure any owned `AttachedCheckerSidecar` is drained before closing workflow stores."""
+        await run_teardown_sequence(
+            self._close_owned_checker_sidecar,
+            super().close_workflow,
+        )
+
+    async def _close_owned_checker_sidecar(self) -> None:
+        """Idempotently close `_owned_checker_sidecar` propagating this session's completion outcome."""
+        owned_checker = self._owned_checker_sidecar
+        self._owned_checker_sidecar = None
+        if owned_checker is not None:
+            await owned_checker.close(completed=self.is_concluding_as_completed())
 
     def active_checker_sidecar(self) -> AttachedCheckerSidecar:
         """Return parent's single `sidecar-checker` when attached, else lazy-mount one standalone."""

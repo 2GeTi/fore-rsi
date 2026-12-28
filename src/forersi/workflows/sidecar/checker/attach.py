@@ -29,9 +29,11 @@ from forersi.workflow_runtimes.handoffs.roster import (
 )
 from forersi.workflow_runtimes.monitoring.sidebar_panes import sync_workflow_sidebar_panes
 from forersi.workflow_runtimes.subworkflows import (
-    await_attached_sidecar_ready,
+    await_attached_subworkflow_startup,
+    is_attached_parent_stopping,
     publish_attached_sidecar_submission,
     stop_and_reclaim_attached_sidecar,
+    stop_attached_subworkflow_task,
     subworkflows_directory,
 )
 from forersi.workflow_runtimes.workspaces.provisioning import remove_provisioned_workspace
@@ -88,6 +90,18 @@ class AttachedCheckerSidecar:
         self.verification_seq = 0
         self.fast_approval_streak = 0
         self.closing = False
+        self._closing_event = asyncio.Event()
+
+    def _is_stopping(self, *, allow_natural_completion: bool = False) -> bool:
+        """Return `True` when this sidecar or `self.parent` is shutting down or stopping."""
+        return (
+            self.closing
+            or self._closing_event.is_set()
+            or is_attached_parent_stopping(
+                self.parent,
+                allow_natural_completion=allow_natural_completion,
+            )
+        )
 
     # ------------------------------------------------------------------
     # Primary public review and shutdown entry points
@@ -182,35 +196,32 @@ class AttachedCheckerSidecar:
         author: BaseAgent | None = None,
     ) -> tuple[KnowledgeCheckVerdict, str, str | None]:
         """Run a fresh cross-family blind `Checker` verification on a `knowledge-1` turn diff."""
-        await self.ensure_started()
+        await self.ensure_started(allow_natural_completion=True)
         await self.sync_with_parent(self.parent.task.current_task)
         checker, verdict = await self.execute_with_failover(
             author=author,
             run_fn=lambda c: c.verify_knowledge_turn(spec),
+            allow_natural_completion=True,
         )
         return verdict, checker.get_full_name(), checker.agent_runtime.agent_config.model
 
     async def close(self, *, completed: bool = False) -> None:
         """Shut down the resident `SidecarCheckerWorkflow` cleanly when parent exits."""
         self.closing = True
+        self._closing_event.set()
         sub_wf = self.subworkflow
         if sub_wf is not None:
             await sub_wf.notify_checker_pool_waiters()
-            if self.parent._is_host_stopping():
-                sub_wf.host_stopping = True
-            sub_wf.attached_close_event.set()
-            if completed:
-                sub_wf.notify_operator_interrupt()
-            else:
-                sub_wf.request_operator_stop("Parent session closing")
-        if self.runner_task is not None and not self.runner_task.done():
-            with suppress(TimeoutError, asyncio.CancelledError, OSError, RuntimeError):
-                await asyncio.wait_for(self.runner_task, timeout=1.5)
-            if not self.runner_task.done():
-                self.runner_task.cancel()
-                await asyncio.gather(self.runner_task, return_exceptions=True)
-        self.runner_task = None
-        self.subworkflow = None
+        try:
+            await stop_attached_subworkflow_task(
+                self.subworkflow,
+                self.runner_task,
+                reason="Parent session closing",
+                completed=completed,
+            )
+        finally:
+            self.runner_task = None
+            self.subworkflow = None
 
     # ------------------------------------------------------------------
     # Read-only prompt root resolution
@@ -240,13 +251,7 @@ class AttachedCheckerSidecar:
         left sidebar without spawning any LLM CLI process until a blind review is requested.
         """
         active_rev = revision or self.parent.task.current_task
-        if (
-            active_rev is None
-            or self.closing
-            or self.parent.shutting_down
-            or self.parent.stop_requested.is_set()
-            or self.parent.task.should_stop
-        ):
+        if active_rev is None or self._is_stopping():
             return None
         submission = build_checker_sidecar_submission(self.parent, active_rev)
         if not any(
@@ -259,7 +264,13 @@ class AttachedCheckerSidecar:
                     reason="Checker role disabled on parent session"
                 )
             return None
-        return await self.ensure_started()
+        try:
+            return await self.ensure_started()
+        except asyncio.CancelledError:
+            current = asyncio.current_task()
+            if current is not None and current.cancelling() == 0 and self._is_stopping():
+                return None
+            raise
 
     async def _stop_and_reclaim_if_disabled(self, *, reason: str) -> None:
         """Stop an idle attached `SidecarCheckerWorkflow` on zero quota and reclaim empty shells."""
@@ -279,9 +290,17 @@ class AttachedCheckerSidecar:
             self.synced_checker_allocations = ()
             self.synced_prompts_dirs = ()
 
-    async def ensure_started(self) -> SidecarCheckerWorkflow:
+    async def ensure_started(
+        self,
+        *,
+        allow_natural_completion: bool = False,
+    ) -> SidecarCheckerWorkflow:
         """Start or reuse `<session>/subworkflows/sidecar-checker/` at 0 idle LLM tokens."""
         async with self.start_lock:
+            if self._is_stopping(allow_natural_completion=allow_natural_completion):
+                raise asyncio.CancelledError(
+                    "Aborted `sidecar-checker` startup because parent session is stopping."
+                )
             revision = self.parent.task.current_task
             if revision is None:
                 raise RuntimeError("Cannot start `sidecar-checker` before a TaskRevision exists.")
@@ -294,15 +313,14 @@ class AttachedCheckerSidecar:
                 await self.sync_with_parent(revision)
                 return self.subworkflow
 
-            if self.closing or self.parent.shutting_down or self.parent.stop_requested.is_set():
-                raise asyncio.CancelledError("Parent workflow is shutting down.")
-            self.closing = False
             submission = build_checker_sidecar_submission(self.parent, revision)
             prompts_dirs = self.resolve_parent_prompts()
+            ready_event = asyncio.Event()
 
             def configure(sub_base: BaseWorkflow) -> None:
                 assert isinstance(sub_base, SidecarCheckerWorkflow)
                 sub_base.attached_parent = self.parent
+                sub_base.attached_ready = ready_event
                 sub_base.cached_standby_targets = self.parent.cached_standby_targets
                 sub_base.parent_prompts_dirs = prompts_dirs
                 self.subworkflow = sub_base
@@ -313,7 +331,7 @@ class AttachedCheckerSidecar:
                 / WorkflowConfig.RUNTIME_DIR_NAME
                 / WorkflowConfig.SESSION_RECORD_NAME
             )
-            self.runner_task = asyncio.create_task(
+            runner_task = asyncio.create_task(
                 self.parent.run_subworkflow(
                     SidecarCheckerWorkflow,
                     task=submission,
@@ -322,28 +340,30 @@ class AttachedCheckerSidecar:
                     configure_workflow=configure,
                 )
             )
+            self.runner_task = runner_task
             try:
-                await await_attached_sidecar_ready(
-                    parent=self.parent,
-                    runner_task=self.runner_task,
-                    get_subworkflow=lambda: self.subworkflow,
-                    is_closing=lambda: self.closing,
+                started_subworkflow = await await_attached_subworkflow_startup(
                     sidecar_name=ATTACHED_SIDECAR_NAME,
-                    raise_on_stop=True,
+                    parent=self.parent,
+                    runner_task=runner_task,
+                    ready_event=ready_event,
+                    closing_event=self._closing_event,
+                    subworkflow_getter=lambda: self.subworkflow,
+                    allow_natural_completion=allow_natural_completion,
                 )
             except BaseException:
-                self.runner_task = None
-                self.subworkflow = None
+                if self.runner_task is runner_task:
+                    self.runner_task = None
+                    self.subworkflow = None
                 raise
 
-            assert self.subworkflow is not None
             self.synced_revision_number = revision.revision_number
             self.synced_checker_allocations = tuple(
                 submission.agent_team.roles.get(CheckerAgent.role_name, ())
             )
             self.synced_prompts_dirs = prompts_dirs
             await self.sync_with_parent(revision)
-            return self.subworkflow
+            return started_subworkflow
 
     async def sync_with_parent(self, revision: TaskRevision | None = None) -> None:
         """Synchronize `TaskRevision`, role quotas, model exhaustion, and overlay prompts."""
@@ -379,9 +399,14 @@ class AttachedCheckerSidecar:
             sub_wf.publish_agent_states()
             await sync_workflow_sidebar_panes(sub_wf)
 
-    async def acquire_checker(self, *, author: BaseAgent | None = None) -> CheckerAgent:
+    async def acquire_checker(
+        self,
+        *,
+        author: BaseAgent | None = None,
+        allow_natural_completion: bool = False,
+    ) -> CheckerAgent:
         """Lease a cross-family `CheckerAgent` from `SidecarCheckerWorkflow`'s single-owner pool."""
-        sub_wf = await self.ensure_started()
+        sub_wf = await self.ensure_started(allow_natural_completion=allow_natural_completion)
         author_family = (
             infer_model_family(
                 canonical_harness_name(author.agent_runtime.agent_config.harness),
@@ -393,6 +418,9 @@ class AttachedCheckerSidecar:
         return await sub_wf.acquire_checker_seat(
             workspace_id=sub_wf.active_workspace_id or "",
             author_family=author_family,
+            is_stopping=lambda: self._is_stopping(
+                allow_natural_completion=allow_natural_completion
+            ),
         )
 
     async def release_checker(self, checker: CheckerAgent) -> None:
@@ -414,6 +442,7 @@ class AttachedCheckerSidecar:
         *,
         author: BaseAgent | None,
         run_fn: Callable[[CheckerAgent], Any],
+        allow_natural_completion: bool = False,
     ) -> tuple[CheckerAgent, T]:
         """Run `run_fn(checker)` with local fresh-session respawn, transient retry, and quota failover."""
         checker, result, _, _ = await self.execute_with_failover_timed(
@@ -421,6 +450,7 @@ class AttachedCheckerSidecar:
             queue_started_clock=self.parent.sample_active_work_clock(),
             candidate_ids=(),
             run_fn=run_fn,
+            allow_natural_completion=allow_natural_completion,
         )
         return checker, result
 
@@ -431,9 +461,10 @@ class AttachedCheckerSidecar:
         queue_started_clock: float,
         candidate_ids: Sequence[str],
         run_fn: Callable[[CheckerAgent], Any],
+        allow_natural_completion: bool = False,
     ) -> tuple[CheckerAgent, T, float, float]:
         """Run `run_fn(checker)` while strictly splitting lock-queue wait from active blind-review seconds."""
-        sub_wf = await self.ensure_started()
+        sub_wf = await self.ensure_started(allow_natural_completion=allow_natural_completion)
         credited_queue_s = 0.0
         wait_cursor = queue_started_clock
         active_review_s = 0.0
@@ -461,14 +492,19 @@ class AttachedCheckerSidecar:
         checker, result = await sub_wf.run_resilient_checker_turn(
             self.parent.active_workspace_id or "",
             _timed_invoke,
-            acquire_checker=lambda: self.acquire_checker(author=author),
+            acquire_checker=lambda: self.acquire_checker(
+                author=author,
+                allow_natural_completion=allow_natural_completion,
+            ),
             release_checker=self.release_checker,
             retire_faulted_checker=lambda c, _reason: sub_wf.retire_faulted_checker_seat(c),
             on_acquired=_on_acquired,
             on_attempt_end=_on_attempt_end,
             after_quota_failover=sub_wf.record_active_checker_seats,
             sync_target_scheduler=self.parent.agent_scheduler,
-            is_stopping=lambda: self.closing,
+            is_stopping=lambda: self._is_stopping(
+                allow_natural_completion=allow_natural_completion
+            ),
             retry_delay_seconds=2.0,
         )
         return checker, result, active_review_s, credited_queue_s

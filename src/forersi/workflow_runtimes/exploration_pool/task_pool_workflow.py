@@ -64,6 +64,7 @@ from forersi.sessions.snapshots import (
 from forersi.utils.paths import read_json_object, write_private_text
 from forersi.utils.prompt_renderer import merge_prompts, render_prompt_from_dirs
 from forersi.utils.terminal import call_terminal_rpc, run_terminal, terminal_session_snapshot
+from forersi.workflow_runtimes._run_settlement import drain_tasks_uncancelled
 from forersi.workflow_runtimes.agent_scheduler import AgentAllocation
 from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent
 from forersi.workflow_runtimes.base_workflow import BaseWorkflow, monotonic_max_token_usage
@@ -264,7 +265,6 @@ class TaskPoolWorkflow(BaseWorkflow):
         self.report_dirty_seq = 0
         self.report_flushed_seq = 0
         self.last_published_kb_sig: tuple[tuple[str, int, int], ...] = ()
-        self.report_outcome: str | None = None
         self.cached_standby_targets: tuple[tuple[CanonicalHarness, str, str], ...] | None = None
         self._watchdog_quota_overrides: tuple[int, dict[str, int | Literal["unlimited"]]] = (0, {})
         self.watchdog_sidecar_running = False
@@ -288,7 +288,8 @@ class TaskPoolWorkflow(BaseWorkflow):
 
     def on_turn_fault_pause(self, stop_reason: str) -> None:
         """Latch `report_outcome` and save `checkpoint.json` when pausing on a recoverable turn fault."""
-        self.report_outcome = self.report_outcome or stop_reason
+        if not self.report_outcome or self.report_outcome == self.operator_pause_reason:
+            self.report_outcome = stop_reason
         self.save_checkpoint()
 
     async def after_run_teardown(self) -> None:
@@ -1352,11 +1353,15 @@ class TaskPoolWorkflow(BaseWorkflow):
         active_exception: BaseException | None = None,
     ) -> bool:
         """Return whether this workflow is concluding naturally (`COMPLETED`) rather than pausing."""
+        if self._run_settlement.is_latched:
+            return self._run_settlement.is_completed
         if (
             self.pausing_on_shutdown
             or active_exception is not None
             or self.operator_pause_reason is not None
             or bool(self.stop_reason)
+            or self.stop_requested.is_set()
+            or self.is_operator_host_stopping()
         ):
             return False
         task_stop = self.task.recorded_stop
@@ -1376,6 +1381,15 @@ class TaskPoolWorkflow(BaseWorkflow):
         finish_task: bool = False,
     ) -> Literal["paused", "finished"]:
         """Record a resumable operator pause (`finish_task=False`) or task stop (`finish_task=True`)."""
+        if self._run_settlement.is_latched:
+            self.shutting_down = True
+            self.task.close_submissions()
+            self.stop_requested.set()
+            self.coordinator_wake_event.set()
+            self.active_event.set()
+            self.report_requested.set()
+            self.after_operator_stop(finish_task=False)
+            return "paused"
         cleaned = reason.strip() or ("Stopped by operator" if finish_task else "Paused by operator")
         if finish_task and self.task.current_task is not None:
             self.before_finish_operator_stop()
@@ -1400,6 +1414,14 @@ class TaskPoolWorkflow(BaseWorkflow):
         self.after_operator_stop(finish_task=finish_task)
         return mode
 
+    def notify_host_cancellation(self) -> None:
+        """Wake active pool, sidecar, and Coordinator waiters immediately on host cancellation."""
+        self.task.close_submissions()
+        self.stop_requested.set()
+        self.coordinator_wake_event.set()
+        self.active_event.set()
+        self.report_requested.set()
+
     async def close_workflow(self) -> None:
         """Close `Task` submission intake, drain single-flight workspace reclamation, and wake monitors."""
         self.task.close_submissions()
@@ -1409,7 +1431,7 @@ class TaskPoolWorkflow(BaseWorkflow):
         self.report_requested.set()
         self._workspace_reclaim_dirty = False
         if self._workspace_reclaim_task is not None and not self._workspace_reclaim_task.done():
-            await asyncio.gather(self._workspace_reclaim_task, return_exceptions=True)
+            await drain_tasks_uncancelled((self._workspace_reclaim_task,), cancel=False)
         self._workspace_reclaim_task = None
 
     def live_protected_workspace_ids(self) -> set[str]:
@@ -1490,6 +1512,8 @@ class TaskPoolWorkflow(BaseWorkflow):
                         self.coordinator_wake_event.set()
                 else:
                     await self.drain_coordinator_events_if_non_resident()
+            if self.shutting_down or self._run_settlement.is_latched:
+                return
             if request_file.is_file():
                 try:
                     raw = request_file.read_text(encoding="utf-8", errors="replace").strip().lower()
@@ -1497,6 +1521,8 @@ class TaskPoolWorkflow(BaseWorkflow):
                     raw = "pause"
                 finally:
                     request_file.unlink(missing_ok=True)
+                if self.shutting_down or self._run_settlement.is_latched:
+                    return
                 finish_task = raw == "finish"
                 reason = "Stopped from UI" if finish_task else "Paused from UI"
                 self.request_operator_stop(reason, finish_task=finish_task)
@@ -1771,13 +1797,17 @@ class TaskPoolWorkflow(BaseWorkflow):
     async def handle_harness_budget_exhausted(self, harness_key: str, reason: str) -> None:
         """Fail over active role quotas off `harness_key`, or pause if no healthy harness remains."""
         has_fallback = await self.agent_scheduler.report_harness_exhausted(harness_key, reason)
-        if not has_fallback and not self.shutting_down:
+        if not has_fallback and not self.shutting_down and not self._run_settlement.is_latched:
             self.stop_reason = (
                 f"Per-harness budget reached ({reason}) and no fallback harness is configured."
             )
             self.operator_pause_reason = self.stop_reason
             self.report_outcome = self.stop_reason
-            self.shutting_down = True
+            self._run_settlement.latch_outcome(
+                self,
+                completed=False,
+                report_outcome=self.stop_reason,
+            )
             self.task.close_submissions()
             self.stop_requested.set()
             self.active_event.set()
@@ -1936,7 +1966,7 @@ class TaskPoolWorkflow(BaseWorkflow):
                 or (now_mono - self.last_portable_snapshot_at)
                 >= self.PORTABLE_SNAPSHOT_MIN_INTERVAL_SECONDS
             )
-            skip_baseline_copy = self._is_host_stopping()
+            skip_baseline_copy = self.is_operator_host_stopping()
 
             def render_snapshot() -> SessionUsageSummary:
                 items = self.exploration_pool.list()
