@@ -639,8 +639,19 @@ def session_crash_progress_signature(session_directory: Path) -> list[list[str]]
 
 def hash_exploration_lineage_progress(lineage_database: Path) -> str | None:
     """Return a SHA-256 digest of semantic `explorations` rows, ignoring WAL mtimes and `session_progress`."""
+    if not lineage_database.is_file():
+        return None
+    from forersi.workflow_runtimes.exploration_pool.sqlite_store import (
+        database_commit_token,
+        read_only_sqlite_uri,
+    )
+
     try:
-        connection = sqlite3.connect(str(lineage_database), timeout=1.0)
+        connection = sqlite3.connect(
+            read_only_sqlite_uri(lineage_database, zero_touch=True),
+            uri=True,
+            timeout=1.0,
+        )
         try:
             rows = connection.execute(
                 """
@@ -653,9 +664,25 @@ def hash_exploration_lineage_progress(lineage_database: Path) -> str | None:
         finally:
             connection.close()
     except sqlite3.Error:
-        with suppress(OSError):
-            return hashlib.sha256(lineage_database.read_bytes()).hexdigest()
-        return None
+        token = database_commit_token(lineage_database)
+        if token is None:
+            return None
+        fallback_payload = json.dumps(
+            [
+                token.db_dev,
+                token.db_ino,
+                token.db_size,
+                token.db_mtime_ns,
+                token.wal_ino,
+                token.wal_size,
+                token.wal_mtime_ns,
+                token.wal_header.hex(),
+                token.shm_ino,
+                token.shm_size,
+            ],
+            separators=(",", ":"),
+        ).encode("utf-8")
+        return hashlib.sha256(fallback_payload).hexdigest()
     payload = json.dumps(rows, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(payload).hexdigest()
 

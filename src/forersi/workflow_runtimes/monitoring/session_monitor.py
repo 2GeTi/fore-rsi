@@ -45,6 +45,7 @@ from forersi.workflow_runtimes.evaluation.report import EXPERIMENT_REPORT_FILENA
 from forersi.workflow_runtimes.exploration_pool import (
     EXPLORATION_DB_FILENAME,
     EXPLORATIONS_DIR_NAME,
+    DatabaseCommitToken,
     ExplorationItem,
     ExplorationPool,
     compute_settled_since_primary_advance,
@@ -98,7 +99,7 @@ __all__ = [
 MONITOR_POLL_SECONDS = 0.5
 MAX_CACHED_POOL_SNAPSHOTS = 128
 POOL_SNAPSHOT_CACHE_LOCK = threading.Lock()
-POOL_SNAPSHOT_CACHE: OrderedDict[Path, tuple[tuple[object, ...], PoolCounters]] = OrderedDict()
+POOL_SNAPSHOT_CACHE: OrderedDict[Path, tuple[DatabaseCommitToken, PoolCounters]] = OrderedDict()
 USAGE_TURNS_CACHE_LOCK = threading.Lock()
 USAGE_TURNS_CACHE: OrderedDict[Path, tuple[tuple[int, int, int], int]] = OrderedDict()
 SHARED_INFLIGHT_PULSE_MONITOR = InFlightPulseMonitor()
@@ -807,7 +808,7 @@ def read_cached_settled_worker_turns(session_dir: Path) -> int:
 
 
 def read_cached_pool_counters(session_dir: Path) -> PoolCounters:
-    """Read `ExplorationPool` snapshot counters gated on SQLite DB+WAL `(ino, mtime_ns, size)`."""
+    """Read `ExplorationPool` snapshot counters gated on `DatabaseCommitToken` (stat-only DB/SHM + WAL header)."""
     db_path = session_dir / EXPLORATIONS_DIR_NAME / EXPLORATION_DB_FILENAME
     token = database_commit_token(db_path)
     if token is None:

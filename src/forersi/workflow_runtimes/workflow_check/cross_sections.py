@@ -7,11 +7,10 @@ from __future__ import annotations
 
 import ast
 import json
-import shutil
 import sqlite3
 from collections import defaultdict
 from collections.abc import Callable, Mapping, Sequence
-from contextlib import suppress
+from contextlib import closing, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -21,6 +20,7 @@ from jinja2 import nodes as jnodes
 
 from forersi.workflow_runtimes.base_agent import BaseAgent
 from forersi.workflow_runtimes.base_workflow import BaseWorkflow
+from forersi.workflow_runtimes.exploration_pool.sqlite_store import read_only_sqlite_uri
 from forersi.workflow_runtimes.monitoring.status_header import build_status_header
 
 from .models import (
@@ -901,7 +901,7 @@ def snapshot_reference_reality_in_sandbox(
     reference_dir: Path,
     sandbox_tmp_dir: Path,
 ) -> tuple[ReferenceRealitySnapshot, list[str], list[str]]:
-    """Inspect `--reference` by copying SQLite + WAL/SHM into `sandbox_tmp_dir` without touching source."""
+    """Inspect `--reference` by snapshotting SQLite into `sandbox_tmp_dir` via read-only online backup."""
     resolved_ref = reference_dir.expanduser().resolve()
     violations: list[str] = []
     advisories: list[str] = []
@@ -955,14 +955,17 @@ def snapshot_reference_reality_in_sandbox(
         db_sandbox = sandbox_tmp_dir / "ref_db_copy"
         db_sandbox.mkdir(parents=True, exist_ok=True)
         dst_db = db_sandbox / "lineage.sqlite3"
-        shutil.copy2(src_db, dst_db)
-        for suffix in ("-wal", "-shm"):
-            side_file = Path(f"{src_db}{suffix}")
-            if side_file.is_file():
-                shutil.copy2(side_file, Path(f"{dst_db}{suffix}"))
-
         try:
-            with sqlite3.connect(dst_db) as conn:
+            with (
+                closing(
+                    sqlite3.connect(
+                        read_only_sqlite_uri(src_db, zero_touch=True), uri=True, timeout=10.0
+                    )
+                ) as source_connection,
+                closing(sqlite3.connect(dst_db)) as destination_connection,
+            ):
+                source_connection.backup(destination_connection)
+            with closing(sqlite3.connect(dst_db)) as conn:
                 conn.row_factory = sqlite3.Row
                 tables = {
                     row[0]

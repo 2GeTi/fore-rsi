@@ -14,7 +14,6 @@ from __future__ import annotations
 import builtins
 import json
 import math
-import os
 import sqlite3
 import threading
 from collections.abc import Callable, Collection, Generator, Mapping, Sequence
@@ -66,6 +65,7 @@ from forersi.workflow_runtimes.exploration_pool.sqlite_store import (
     item_from_row,
     next_evaluation_step,
     read_items,
+    read_only_sqlite_uri,
     row_values,
     sync_progress_file,
     sync_record_file,
@@ -149,6 +149,8 @@ class PoolChangeMonitor:
                 if token is None:
                     self._close_connection_locked()
                     changed = self._had_database or self._dirty_retry
+                    if changed:
+                        self._pool._invalidate_snapshot_cache()
                     self._had_database = False
                     self._last_commit_token = None
                     self._dirty_retry = False
@@ -162,7 +164,7 @@ class PoolChangeMonitor:
                 reopened = self._connection is None or self._db_identity != identity
                 if reopened:
                     self._close_connection_locked()
-                    uri = _read_only_sqlite_uri(db_path)
+                    uri = read_only_sqlite_uri(db_path)
                     self._connection = sqlite3.connect(
                         uri,
                         uri=True,
@@ -189,17 +191,19 @@ class PoolChangeMonitor:
                 data_version = int(row[0])
                 data_version_changed = data_version != self._last_data_version
                 token_changed = token != self._last_commit_token
-                if data_version_changed and not token_changed:
-                    # In-place post-checkpoint WAL commits can advance SQLite's `PRAGMA data_version`
-                    # within one coarse filesystem mtime tick; clear the cached snapshot keyed by the
-                    # unchanged stat token so `read_progress()` reloads fresh rows cleanly.
-                    self._pool._invalidate_snapshot_cache()
                 changed = (
                     not self._had_database
                     or self._dirty_retry
                     or data_version_changed
                     or token_changed
                 )
+                if changed:
+                    # Clear snapshot caches whenever `PRAGMA data_version` or the stat token
+                    # advances (or on retry): even when `token_changed` is True relative to
+                    # `_last_commit_token`, an interleaved `read_progress()` may have already
+                    # cached `token` before a second same-tick in-place WAL commit bumped
+                    # `data_version`.
+                    self._pool._invalidate_snapshot_cache()
                 self._had_database = True
                 self._last_data_version = data_version
                 self._last_commit_token = token
@@ -363,6 +367,10 @@ class ExplorationPool:
         with self.cache_lock:
             token = database_commit_token(self.database_path)
             if token is None and not self.database_path.exists():
+                self._invalidate_snapshot_cache()
+                self.cached_all_items = ()
+                self.cached_items_by_id = {}
+                self._cached_session_progress = SessionProgress()
                 return [], SessionProgress()
             if (
                 token is not None
@@ -393,6 +401,10 @@ class ExplorationPool:
                     )
                     post_token = database_commit_token(self.database_path)
             except FileNotFoundError:
+                self._invalidate_snapshot_cache()
+                self.cached_all_items = ()
+                self.cached_items_by_id = {}
+                self._cached_session_progress = SessionProgress()
                 return [], SessionProgress()
             self.cached_all_items = items_tuple
             self.cached_items_by_id = {
@@ -1436,7 +1448,6 @@ class ExplorationPool:
             return
         with self.write_transaction(
             notify=False,
-            invalidate_items=False,
             progress_field="experiment_blocker",
             progress_value=expected,
         ) as (database, _undo):
@@ -1524,7 +1535,7 @@ class ExplorationPool:
     def connection(self, *, check_same_thread: bool = True) -> Generator[sqlite3.Connection]:
         """Open a SQLite connection (`ro` for viewers, `rwc` for workflow writers) and close on exit."""
         uri = (
-            _read_only_sqlite_uri(self.database_path)
+            read_only_sqlite_uri(self.database_path)
             if self.read_only
             else f"{self.database_path.resolve().as_uri()}?mode=rwc"
         )
@@ -1548,26 +1559,23 @@ class ExplorationPool:
         self,
         *,
         notify: bool = True,
-        invalidate_items: bool = True,
-        progress_field: Literal["explorer_slots", "experiment_blocker"] | None = None,
+        progress_field: Literal["experiment_blocker"] | None = None,
         progress_value: object = None,
     ) -> Generator[tuple[sqlite3.Connection, ExitStack]]:
         """Run a `BEGIN IMMEDIATE` transaction paired with an `ExitStack` that rolls back file edits on error."""
         if self.read_only:
             raise PermissionError("Cannot modify a read-only exploration pool.")
-        pre_token: DatabaseCommitToken | None = None
         post_token: DatabaseCommitToken | None = None
         external_write_seen = False
         with self.connection() as database, ExitStack() as undo:
             database.execute("BEGIN IMMEDIATE")
             pre_data_version: int | None = None
-            if not invalidate_items:
-                pre_token = database_commit_token(self.database_path)
+            if progress_field is not None:
                 pre_data_version = int(database.execute("PRAGMA data_version").fetchone()[0])
             yield database, undo
             database.commit()
             undo.pop_all()
-            if not invalidate_items:
+            if progress_field is not None:
                 # Non-blocking WAL truncate (`busy_timeout = 0`) keeps `post_token` aligned with
                 # post-close disk state when idle without ever blocking on concurrent readers.
                 try:
@@ -1585,34 +1593,17 @@ class ExplorationPool:
                     pre_data_version is None or post_data_version != pre_data_version
                 )
         with self.cache_lock:
+            # Always drop cached item snapshots on commit: a fresh SQLite connection's
+            # `PRAGMA data_version` starts at 1 and cannot rule out an earlier external in-place
+            # WAL write inside the same coarse `mtime_ns` tick as `cached_token`.
+            self.cached_token = None
             self._cached_progress_token = None
-            if invalidate_items or external_write_seen:
-                self.cached_token = None
-                self.cached_catalog = None
-                self.cached_catalog_landmarks = None
-                self.progress_field_cache.clear()
+            self.cached_catalog = None
+            self.cached_catalog_landmarks = None
+            if progress_field is not None and not external_write_seen and post_token is not None:
+                self.progress_field_cache[progress_field] = (progress_value, post_token)
             else:
-                if (
-                    self.cached_token is not None
-                    and pre_token is not None
-                    and self.cached_token == pre_token
-                    and post_token is not None
-                ):
-                    self.cached_token = post_token
-                for field_key in ("explorer_slots", "experiment_blocker"):
-                    if progress_field == field_key:
-                        self.progress_field_cache[field_key] = (progress_value, post_token)
-                    else:
-                        prior = self.progress_field_cache.get(field_key)
-                        if (
-                            prior is not None
-                            and pre_token is not None
-                            and prior[1] == pre_token
-                            and post_token is not None
-                        ):
-                            self.progress_field_cache[field_key] = (prior[0], post_token)
-                        elif prior is not None:
-                            self.progress_field_cache[field_key] = (prior[0], None)
+                self.progress_field_cache.clear()
         if notify and self.on_update is not None:
             # Error Kernel: a report hook runs after COMMIT and must never trigger caller rollback.
             with logger.catch(message="Exploration committed but update notification failed"):
@@ -1631,11 +1622,10 @@ class ExplorationPool:
         """Refresh `cached_all_items` and `cached_items_by_id` when the SQLite/WAL commit token changes."""
         token = database_commit_token(self.database_path)
         if token is None and not self.database_path.exists():
-            self.cached_token = None
+            self._invalidate_snapshot_cache()
             self.cached_all_items = ()
             self.cached_items_by_id = {}
-            self.cached_catalog = None
-            self.cached_catalog_landmarks = None
+            self._cached_session_progress = SessionProgress()
             if require_db and self.read_only:
                 raise FileNotFoundError(self.database_path)
             if not self.read_only:
@@ -1658,11 +1648,10 @@ class ExplorationPool:
             and token.wal_size == 0
         ):
             # Concurrent writer created a 0-byte `lineage.sqlite3` before committing `initialize_schema`.
-            self.cached_token = None
+            self._invalidate_snapshot_cache()
             self.cached_all_items = ()
             self.cached_items_by_id = {}
-            self.cached_catalog = None
-            self.cached_catalog_landmarks = None
+            self._cached_session_progress = SessionProgress()
             return ()
         if token is not None and token == self.cached_token:
             return self.cached_all_items
@@ -1794,24 +1783,6 @@ class ExplorationPool:
                             only_if_exists=True,
                         )
                         init_undo.pop_all()
-
-
-def _read_only_sqlite_uri(database_path: Path) -> str:
-    """Build a read-only SQLite file URI, falling back to `immutable=1` on unwriteable WAL dirs."""
-    base_uri = database_path.resolve().as_uri()
-    shm_path = database_path.with_name(f"{database_path.name}-shm")
-    wal_path = database_path.with_name(f"{database_path.name}-wal")
-    can_open_wal_shm = os.access(database_path.parent, os.W_OK) or (
-        shm_path.is_file() and os.access(shm_path, os.W_OK)
-    )
-    has_live_wal = False
-    with suppress(OSError):
-        has_live_wal = wal_path.is_file() and wal_path.stat().st_size > 0
-    return (
-        f"{base_uri}?mode=ro"
-        if (can_open_wal_shm or has_live_wal)
-        else f"{base_uri}?mode=ro&immutable=1"
-    )
 
 
 def _stat_file_inode(path: Path) -> tuple[int, int] | None:
