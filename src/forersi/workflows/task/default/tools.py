@@ -137,8 +137,9 @@ def _normalize_and_validate_external_refs(
                 "container paths rather than external primary sources. Pass external URLs "
                 "(`https://...`), paper IDs (`arxiv:...`, `doi:...`, `openreview:...`), external "
                 "repositories (`<org>/<repo>`, `github.com/...`), or `SharedCache` paths under "
-                "`cache/repos/...` and `cache/literature/...` (leave `external_refs=[]` when no "
-                "external source applies)."
+                "`cache/repos/...` and `cache/literature/...` (pass session or mounted "
+                "`knowledge/<category>/<slug>.md` paths in `knowledge_refs=[...]` instead, or leave "
+                "`external_refs=[]` when no external source applies)."
             )
     return cleaned
 
@@ -681,6 +682,7 @@ class ExplorerAgent(BaseAgent):
         orthogonal_parallel_tracks: int | None = None,
         mechanism_family: str = "",
         external_refs: list[str] | None = None,
+        knowledge_refs: list[str] | None = None,
         probe_command: str = "",
         probe_summary: str = "",
         experiment_spec: str | None = None,
@@ -758,6 +760,9 @@ class ExplorerAgent(BaseAgent):
                 external_refs,
                 is_baseline=is_baseline,
             )
+            clean_kb_refs = [
+                " ".join(r.split()) for r in (knowledge_refs or []) if str(r).strip()
+            ]
             normalized_units = self._validate_requested_experiment_units(
                 required_units,
                 is_baseline=is_baseline,
@@ -779,6 +784,7 @@ class ExplorerAgent(BaseAgent):
                 target_metrics=target_metrics or [],
                 mechanism_family=clean_family,
                 external_refs=clean_refs,
+                knowledge_refs=clean_kb_refs,
                 probe_command=probe_command.strip(),
                 probe_summary=probe_summary.strip(),
             )
@@ -838,6 +844,7 @@ class ExplorerAgent(BaseAgent):
                 target_metrics=sub.target_metrics,
                 mechanism_family=sub.mechanism_family,
                 external_refs=sub.external_refs,
+                knowledge_refs=sub.knowledge_refs,
                 probe_command=sub.probe_command,
                 probe_summary=sub.probe_summary,
                 status=initial_status,
@@ -900,6 +907,7 @@ class ExplorerAgent(BaseAgent):
                 target_metrics=sub.target_metrics,
                 mechanism_family=sub.mechanism_family,
                 external_refs=sub.external_refs,
+                knowledge_refs=sub.knowledge_refs,
                 probe_command=sub.probe_command,
                 probe_summary=sub.probe_summary,
                 status="exploring",
@@ -1036,6 +1044,7 @@ class ExplorerAgent(BaseAgent):
         causal_notes: str | None = None,
         mechanism_family: str | None = None,
         external_refs: list[str] | None = None,
+        knowledge_refs: list[str] | None = None,
         reusable_contributions: list[str] | None = None,
     ) -> dict[str, object]:
         """Complete `IMPLEMENT_AND_PROBE` by running inline fast-screen, queueing for measurement, or retiring."""
@@ -1091,6 +1100,10 @@ class ExplorerAgent(BaseAgent):
                 )
             except ValueError as error:
                 raise ToolError(str(error)) from error
+        if knowledge_refs is not None:
+            updates["knowledge_refs"] = [
+                " ".join(r.split()) for r in knowledge_refs if str(r).strip()
+            ]
         if reusable_contributions is not None:
             updates["reusable_contributions"] = [
                 " ".join(entry.split()) for entry in reusable_contributions if str(entry).strip()
@@ -1153,12 +1166,26 @@ class ExplorerAgent(BaseAgent):
         if not has_experiment and disproof_summary and eid != BASELINE_ID:
             reason_text = disproof_summary.strip()
             self.workflow.exploration_pool.update(eid, updates)
+            if supersede_queued_ids:
+                await self._retire_superseded_queued_items(
+                    _clean_supersede_ids(supersede_queued_ids, exclude_eid=eid),
+                    superseded_by_id=eid,
+                )
             updated_item = self.workflow.exploration_pool.get(eid)
             if self.bound_slot is not None:
                 await self.workflow.explorers.settle_retired_candidate(
                     self.bound_slot,
                     updated_item,
                     reason=reason_text,
+                )
+                retired_item = self.workflow.exploration_pool.get(eid)
+                next_step = (
+                    ExplorerStep.STUDY_PRIMARY
+                    if self.workflow.explorers.should_route_slot_to_impasse_study(
+                        self.bound_slot,
+                        newly_settled_item=retired_item,
+                    )
+                    else ExplorerStep.SELECT_DIRECTION
                 )
             else:
                 self.workflow.exploration_pool.update(
@@ -1167,11 +1194,13 @@ class ExplorerAgent(BaseAgent):
                     branch_stop_reason=reason_text,
                     analysis_summary=reason_text,
                 )
+                self.workflow.notify_knowledge_curation_progress()
                 self.workflow.explorers.wake_all()
+                next_step = ExplorerStep.SELECT_DIRECTION
             self._settled_inline_screen_in_turn = False
-            self.step_next_state = ExplorerStep.SELECT_DIRECTION
+            self.step_next_state = next_step
             self.step_completed_ready = True
-            return {"exploration_id": eid, "status": "retired"}
+            return {"exploration_id": eid, "status": "retired", "next_step": str(next_step)}
 
         item_for_validation = item.model_copy(
             update={
@@ -1349,6 +1378,7 @@ class ExplorerAgent(BaseAgent):
         required_units: int | None = None,
         expected_duration_seconds: int | None = None,
         target_metrics: list[MetricTarget] | None = None,
+        knowledge_refs: list[str] | None = None,
         reusable_contributions: list[str] | None = None,
         orthogonal_parallel_tracks: int | None = None,
     ) -> dict[str, object]:
@@ -1359,6 +1389,11 @@ class ExplorerAgent(BaseAgent):
         eid = exploration_id.strip()
         item = self.workflow.exploration_pool.get(eid)
         clean_adopted = [c.strip() for c in (adopted_conditions or []) if c.strip()]
+        clean_kb_refs = (
+            [" ".join(entry.split()) for entry in knowledge_refs if str(entry).strip()]
+            if knowledge_refs is not None
+            else None
+        )
         clean_reusable = (
             tuple(" ".join(entry.split()) for entry in reusable_contributions if str(entry).strip())
             if reusable_contributions is not None
@@ -1376,6 +1411,7 @@ class ExplorerAgent(BaseAgent):
                     "analysis_summary": analysis_summary.strip() or item.analysis_summary,
                     "causal_notes": clean_causal or item.causal_notes,
                     "adopted_conditions": clean_adopted,
+                    **({"knowledge_refs": clean_kb_refs} if clean_kb_refs is not None else {}),
                 }
             )
         )
@@ -1400,6 +1436,8 @@ class ExplorerAgent(BaseAgent):
             )
 
         pre_updates: dict[str, Any] = {}
+        if clean_kb_refs is not None:
+            pre_updates["knowledge_refs"] = clean_kb_refs
         if clean_reusable is not None:
             pre_updates["reusable_contributions"] = list(clean_reusable)
         if clean_causal:

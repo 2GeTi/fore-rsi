@@ -1499,10 +1499,11 @@ class ExplorerPoolDriver:
             kind="kick",
             attribution_categories=("stochastic_worker_drift",),
             clarified_stage_goal=(
-                "Run a `<15s` read-only feasibility/call-chain probe against the chosen parent "
-                "checkout when applicable, then register and validate one cohesive, independently "
-                "falsifiable mechanism hypothesis (or orthogonal synthesis / `adopted_conditions=[]` "
-                "stepping stone) grounded in primary sources and `target_profile.md`."
+                "Scope and register one cohesive, independently falsifiable mechanism hypothesis "
+                "(or orthogonal synthesis / `adopted_conditions=[]` stepping stone) quickly in "
+                "`SELECT_DIRECTION` so sibling slots see your active node, then run a `<15s` "
+                "lower-bound or call-chain probe as Step 1 inside your isolated checkout in "
+                "`IMPLEMENT_AND_PROBE` before heavy coding."
             ),
             applicable_principles=(
                 "Inspect firsthand raw content beyond `git diff`: read complete post-edit target modules, upstream callers, downstream consumers, and raw `artifacts/` distributions directly rather than diff hunks or counters, and re-read relevant principle guides in full.",
@@ -2452,7 +2453,7 @@ class ExplorerPoolDriver:
         *,
         newly_settled_item: ExplorationItem | None = None,
     ) -> bool:
-        """Claim single-writer `STUDY_PRIMARY` (`restudy_impasse`) when hardware-evaluated frontier advances stalled."""
+        """Claim single-writer `STUDY_PRIMARY` (`restudy_impasse`) when substantive frontier attempts stalled."""
         if (
             self.workflow.checkpoint.impasse_restudy_pending
             or self.primary_study_owner_slot not in (None, slot.slot_index)

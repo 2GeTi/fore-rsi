@@ -30,11 +30,13 @@ from forersi.workflow_runtimes.evaluation.report import (
 from forersi.workflow_runtimes.exploration_pool.models import (
     EXPLORATION_RECORD_FILENAME,
     EXPLORATIONS_DIR_NAME,
-    MAX_STRUCTURED_RECORD_BYTES,
     PROGRESS_FILENAME,
     ExplorationItem,
-    clip_record_lines_bytes,
     exploration_item_directory,
+)
+from forersi.workflow_runtimes.exploration_pool.record_markdown import (
+    MAX_STRUCTURED_RECORD_BYTES,
+    clip_record_lines_bytes,
     parse_exploration_record,
     progress_markdown,
     record_markdown,
@@ -116,6 +118,7 @@ EXPLORATION_TABLE_COLUMNS: tuple[tuple[str, str], ...] = (
     ("workflow_source", "TEXT"),
     ("mechanism_family", "TEXT NOT NULL DEFAULT ''"),
     ("external_refs", "TEXT NOT NULL DEFAULT '[]'"),
+    ("knowledge_refs", "TEXT NOT NULL DEFAULT '[]'"),
     ("probe_command", "TEXT NOT NULL DEFAULT ''"),
     ("probe_summary", "TEXT NOT NULL DEFAULT ''"),
     ("causal_notes", "TEXT NOT NULL DEFAULT ''"),
@@ -141,6 +144,7 @@ ADDITIVE_EXPLORATION_COLUMNS: dict[str, str] = {
     "active_work_started_at_seconds": "REAL",
     "mechanism_family": "TEXT NOT NULL DEFAULT ''",
     "external_refs": "TEXT NOT NULL DEFAULT '[]'",
+    "knowledge_refs": "TEXT NOT NULL DEFAULT '[]'",
     "probe_command": "TEXT NOT NULL DEFAULT ''",
     "probe_summary": "TEXT NOT NULL DEFAULT ''",
     "causal_notes": "TEXT NOT NULL DEFAULT ''",
@@ -189,6 +193,7 @@ JSON_SERIALIZED_COLUMNS: tuple[str, ...] = (
     "measurements",
     "adopted_conditions",
     "external_refs",
+    "knowledge_refs",
     "reusable_contributions",
 )
 
@@ -381,6 +386,7 @@ def row_values(item: ExplorationItem) -> dict[str, object]:
         "workflow_source": item.workflow_source,
         "mechanism_family": item.mechanism_family,
         "external_refs": json.dumps(item.external_refs, ensure_ascii=False),
+        "knowledge_refs": json.dumps(item.knowledge_refs, ensure_ascii=False),
         "probe_command": item.probe_command,
         "probe_summary": item.probe_summary,
         "causal_notes": item.causal_notes,
@@ -404,6 +410,8 @@ def item_from_row(
         fields["mechanism_family"] = ""
     if fields.get("external_refs") is None:
         fields["external_refs"] = []
+    if fields.get("knowledge_refs") is None:
+        fields["knowledge_refs"] = []
     if fields.get("probe_command") is None:
         fields["probe_command"] = ""
     if fields.get("probe_summary") is None:

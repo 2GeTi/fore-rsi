@@ -542,6 +542,11 @@ def build_comparison_catalog(
 
 WATCHDOG_RESPAWN_STOP_PREFIX = "Watchdog circuit-breaker respawn:"
 SUPERSEDED_STOP_PREFIX = "Superseded by #"
+_SUBSTANTIVE_LOCAL_WORK_SECONDS = 300
+_ADMIN_LOCAL_RETIRE_PREFIXES: tuple[str, ...] = (
+    "Retired locally after ",
+    "Retired deterministically without cross-family continuation",
+)
 
 
 def is_zero_hardware_local_retirement(item: ExplorationItem) -> bool:
@@ -563,22 +568,38 @@ def is_zero_hardware_local_retirement(item: ExplorationItem) -> bool:
 
 
 def has_local_probe_disproof(item: ExplorationItem) -> bool:
-    """Return `True` when a zero-hardware retired node executed a real local probe or recorded primary counter-evidence."""
+    """Return `True` when a zero-hardware retired node executed a real local probe or substantive work."""
     if not is_zero_hardware_local_retirement(item):
         return False
-    stop_reason = (item.branch_stop_reason or "").strip()
-    if stop_reason.startswith(SUPERSEDED_STOP_PREFIX) or "superseded by #" in stop_reason.lower():
+    if _is_superseded_zero_hw_draft(item):
         return False
-    if item.probe_command.strip() or item.probe_summary.strip():
+    stop_reason = (item.branch_stop_reason or "").strip()
+    if stop_reason.startswith(_ADMIN_LOCAL_RETIRE_PREFIXES):
+        return False
+    if (
+        item.probe_command.strip()
+        or item.probe_summary.strip()
+        or item.causal_notes.strip()
+        or item.reusable_contributions
+        or item.knowledge_refs
+    ):
         return True
-    causal = item.causal_notes.strip()
-    return bool(
-        causal and ("knowledge/" in causal or "target_profile" in causal or len(causal) >= 48)
-    )
+    duration_secs = item.node_duration_seconds()
+    return duration_secs is not None and duration_secs >= _SUBSTANTIVE_LOCAL_WORK_SECONDS
 
 
 def is_unprobed_draft_retirement(item: ExplorationItem) -> bool:
-    """Return `True` strictly for zero-probe abandoned drafts or queue-superseded drafts (never local-probe disproofs)."""
+    """Return `True` strictly for zero-hardware `retired` nodes lacking local-probe evidence or substantive work.
+
+    Separates throwaway/cancelled empty drafts, queue deduplications (`Superseded by #...`), and
+    administrative harness/family aborts from real local-probe falsifications (`has_experiment=False`
+    backed by `probe_command`, `probe_summary`, `causal_notes`, `reusable_contributions`,
+    `knowledge_refs`, or `>= 300s` of active exploration work) so substantive local disproofs count
+    normally toward `impasse_restudy_streak`, external-reference lag, `Watchdog` settled batches,
+    and `sidecar-knowledge-live` curation.
+    """
+    if item.checker_name is not None:
+        return False
     return is_zero_hardware_local_retirement(item) and not has_local_probe_disproof(item)
 
 
@@ -597,7 +618,7 @@ def is_unilateral_explorer_self_retirement(item: ExplorationItem) -> bool:
 
 
 def count_trailing_local_self_retirements(items: Sequence[ExplorationItem]) -> int:
-    """Count trailing unilateral `publish=False` self-retirements since the last Checker review or `mature` promotion."""
+    """Count trailing substantive unilateral `publish=False` self-retirements since the last Checker review or `mature` promotion."""
     settled = [
         (index, item)
         for index, item in enumerate(items)
@@ -608,11 +629,7 @@ def count_trailing_local_self_retirements(items: Sequence[ExplorationItem]) -> i
     ordered = sorted(settled, key=lambda entry: item_settlement_order_key(entry[0], entry[1]))
     streak = 0
     for _, item in reversed(ordered):
-        stop_reason = (item.branch_stop_reason or "").strip()
-        if item.status == "retired" and (
-            stop_reason.startswith(SUPERSEDED_STOP_PREFIX)
-            or ("superseded" in stop_reason.lower() and is_zero_hardware_local_retirement(item))
-        ):
+        if item.status == "retired" and is_unprobed_draft_retirement(item):
             continue
         if is_unilateral_explorer_self_retirement(item):
             streak += 1
@@ -639,7 +656,7 @@ def measure_self_retire_escalation(
 
 
 def count_trailing_zero_hardware_retirements(items: Sequence[ExplorationItem]) -> int:
-    """Count trailing consecutive zero-hardware local retirements (`has_experiment=False` or queue supersedes) since the last hardware-evaluated settlement."""
+    """Count trailing substantive zero-hardware local retirements (`has_experiment=False`) since the last hardware-evaluated settlement."""
     settled = [
         (index, item)
         for index, item in enumerate(items)
@@ -650,6 +667,8 @@ def count_trailing_zero_hardware_retirements(items: Sequence[ExplorationItem]) -
     ordered = sorted(settled, key=lambda entry: item_settlement_order_key(entry[0], entry[1]))
     streak = 0
     for _, item in reversed(ordered):
+        if is_unprobed_draft_retirement(item):
+            continue
         if is_zero_hardware_local_retirement(item):
             streak += 1
         else:

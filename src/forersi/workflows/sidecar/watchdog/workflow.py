@@ -146,6 +146,11 @@ class SidecarWatchdogWorkflow(
                 self.checkpoint.seen_experiment_runbook_ready = True
             if snap.baseline_settled:
                 self.checkpoint.seen_baseline_settled = True
+        if self.checkpoint.seen_settled_node_ids:
+            self.checkpoint.seen_settled_candidate_count = len(
+                self.checkpoint.seen_settled_node_ids
+            )
+            return
         if snap is not None and inner_dir is None:
             raw_hw = self.checkpoint.last_checkin_metrics.get("hardware_settled_nodes")
             if isinstance(raw_hw, int | float) and not isinstance(raw_hw, bool):

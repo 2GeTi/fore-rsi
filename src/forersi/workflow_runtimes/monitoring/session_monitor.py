@@ -50,7 +50,8 @@ from forersi.workflow_runtimes.exploration_pool import (
     compute_settled_since_primary_advance,
     count_trailing_zero_hardware_retirements,
     database_commit_token,
-    is_zero_hardware_local_retirement,
+    is_unprobed_draft_retirement,
+    item_settlement_order_key,
     measure_self_retire_escalation,
 )
 from forersi.workflow_runtimes.exploration_pool.task import TASK_DIR_NAME, Task
@@ -881,7 +882,7 @@ def read_cached_pool_counters(session_dir: Path) -> PoolCounters:
                     settled_durations.append(float(dur))
             elif item.status in ("retired", "rejected"):
                 settled_items += 1
-                if not is_zero_hardware_local_retirement(item):
+                if not is_unprobed_draft_retirement(item):
                     hardware_settled_items += 1
                 if item.reused_from is not None:
                     reused_settled_items += 1
@@ -996,16 +997,17 @@ def count_settled_nodes_for_workflow_source(
 
 
 def count_trailing_non_mature_candidates(items: Sequence[ExplorationItem]) -> int:
-    """Count trailing hardware-settled candidate nodes that failed to reach `mature`."""
+    """Count trailing substantive settled candidate nodes that failed to reach `mature`."""
     settled = [
-        item
-        for item in items
+        (index, item)
+        for index, item in enumerate(items)
         if item.exploration_id != BASELINE_ID
         and item.status in ("mature", "retired")
-        and not is_zero_hardware_local_retirement(item)
+        and not is_unprobed_draft_retirement(item)
     ]
+    ordered = sorted(settled, key=lambda entry: item_settlement_order_key(entry[0], entry[1]))
     streak = 0
-    for item in reversed(settled):
+    for _, item in reversed(ordered):
         if item.status == "retired":
             streak += 1
         else:
@@ -1017,14 +1019,14 @@ def count_settled_candidates_behind_external_reference(
     session_dir: Path,
     items: Sequence[ExplorationItem],
 ) -> int:
-    """Return hardware-settled candidate count while any comparable axis trails an external floor/target."""
+    """Return substantive settled candidate count while any comparable axis trails an external floor/target."""
     item_list = list(items)
     settled_candidates = [
         item
         for item in item_list
         if item.exploration_id != BASELINE_ID
         and item.status in ("mature", "retired", "rejected")
-        and not is_zero_hardware_local_retirement(item)
+        and not is_unprobed_draft_retirement(item)
     ]
     if not settled_candidates:
         return 0

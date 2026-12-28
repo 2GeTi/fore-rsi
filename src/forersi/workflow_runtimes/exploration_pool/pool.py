@@ -46,6 +46,8 @@ from forersi.workflow_runtimes.exploration_pool.models import (
     exploration_item_directory,
     latest_closed_overlap_end,
     merge_closed_active_work_interval,
+)
+from forersi.workflow_runtimes.exploration_pool.record_markdown import (
     progress_markdown,
     record_markdown,
 )

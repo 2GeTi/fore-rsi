@@ -158,6 +158,7 @@ HIGH_SIGNAL_SUBMISSION_KEYS = (
     "reusable_contributions",
     "mechanism_family",
     "external_refs",
+    "knowledge_refs",
     "completed_slice_ids",
     "local_verification_passed",
     "unresolved_defects",

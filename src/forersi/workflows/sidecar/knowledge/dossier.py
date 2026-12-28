@@ -27,7 +27,9 @@ from forersi.workflow_runtimes.exploration_pool import (
     ExplorationItem,
     ExplorationPool,
     compute_settled_since_primary_advance,
+    format_knowledge_ref_label,
     is_unprobed_draft_retirement,
+    resolve_item_knowledge_refs,
     summarize_research_grounding,
 )
 from forersi.workflow_runtimes.exploration_pool.task_state import (
@@ -66,10 +68,12 @@ def collect_settled_empirical_node_ids(
     *,
     include_reused: bool = False,
 ) -> list[str]:
-    """Return ordered non-baseline settled empirical node IDs (`mature` or hardware-tested `retired`).
+    """Return ordered non-baseline settled empirical node IDs (`mature` or substantive `retired`).
 
     Called by `AttachedKnowledgeLiveSidecar.maybe_curate` and standalone
-    `SidecarKnowledgeLiveWorkflow.run_lead_subflow`. Excludes `--reference` imported nodes
+    `SidecarKnowledgeLiveWorkflow.run_lead_subflow`. Counts both hardware-measured settlements and
+    substantive local-probe falsifications (`has_experiment=False` backed by probe/counter-evidence)
+    while ignoring unprobed throwaway draft cancellations. Excludes `--reference` imported nodes
     (`item.reused_from is not None`) by default so adopted historical anchors stay in full `0..N`
     dossiers via `write_empirical_dossier` without triggering a false Turn-1 live curation pass
     before new empirical nodes settle in the active session.
@@ -364,6 +368,15 @@ def _format_node_dossier_block(
         out.append(
             "- Cited external references: "
             + ", ".join(f"`{ref}`" for ref in item.external_refs[:6])
+        )
+    resolved_kb_refs = resolve_item_knowledge_refs(item)
+    if resolved_kb_refs:
+        out.append(
+            "- Cited knowledge cards: "
+            + ", ".join(
+                format_knowledge_ref_label(path, is_disproved)
+                for path, is_disproved in resolved_kb_refs[:6]
+            )
         )
 
     if item.code_workspace_path and Path(item.code_workspace_path).is_dir():

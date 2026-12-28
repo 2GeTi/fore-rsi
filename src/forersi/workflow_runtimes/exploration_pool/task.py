@@ -234,10 +234,11 @@ class TaskConstraints(BaseModel):
     impasse_restudy_streak: Annotated[int, Field(strict=True, ge=1)] = Field(
         default=DEFAULT_IMPASSE_RESTUDY_STREAK,
         description=(
-            "Consecutive hardware-settled non-advancing candidates (or closed-door zero-external-source "
-            "streak) that route one `Explorer` slot into single-writer `STUDY_PRIMARY` (`restudy_impasse`; "
-            "defaults to `3`; raise once `SharedCache` already holds comprehensive full texts and cloned "
-            "source repositories so slots are not interrupted mechanically)."
+            "Consecutive substantive settled non-advancing candidates (hardware-evaluated or "
+            "local-probe-falsified, or closed-door zero-external-source streak) that route one "
+            "`Explorer` slot into single-writer `STUDY_PRIMARY` (`restudy_impasse`; defaults to `3`; "
+            "raise once `SharedCache` already holds comprehensive full texts and cloned source "
+            "repositories so slots are not interrupted mechanically)."
         ),
     )
     knowledge_curation_interval: Annotated[int, Field(strict=True, ge=0)] | None = Field(

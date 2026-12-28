@@ -1254,6 +1254,7 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Reusable contributions": "可复用产出",
     "Mechanism family": "机制类别",
     "External references": "外部引用",
+    "Knowledge references": "知识引用",
     "Fast probe (<15s)": "快速探针 (<15s)",
     "Exploration graph": "探索图",
     "Knowledge graph": "知识图谱",

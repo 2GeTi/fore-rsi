@@ -42,7 +42,8 @@ from forersi.workflow_runtimes.exploration_pool import (
     EXPLORATIONS_DIR_NAME,
     ExplorationPool,
     compute_settled_since_primary_advance,
-    is_zero_hardware_local_retirement,
+    is_unprobed_draft_retirement,
+    item_settlement_order_key,
     measure_self_retire_escalation,
 )
 from forersi.workflow_runtimes.exploration_pool.task_pool_workflow import (
@@ -1762,7 +1763,7 @@ def read_inner_kick_counts(inner_dir: Path | None) -> dict[str, int]:
 
 
 def read_settled_non_baseline_count(inner_dir: Path | None) -> int:
-    """Return the count of hardware-settled (`mature`, `retired`, `rejected`) non-`#0` nodes in `inner_dir`."""
+    """Return the count of substantive settled (`mature`, `retired`, `rejected`) non-`#0` nodes in `inner_dir`."""
     if (
         inner_dir is None
         or not (inner_dir / EXPLORATIONS_DIR_NAME / EXPLORATION_DB_FILENAME).is_file()
@@ -1775,7 +1776,7 @@ def read_settled_non_baseline_count(inner_dir: Path | None) -> int:
             if item.exploration_id != BASELINE_ID
             and item.reused_from is None
             and item.status in ("mature", "retired", "rejected")
-            and not is_zero_hardware_local_retirement(item)
+            and not is_unprobed_draft_retirement(item)
         )
     return 0
 
@@ -1803,11 +1804,14 @@ def detect_inner_frontier_or_gap_stagnation(inner_dir: Path | None) -> str | Non
         items = pool.list()
         hardware_settled = [
             item
-            for item in items
+            for _, item in sorted(
+                enumerate(items),
+                key=lambda entry: item_settlement_order_key(entry[0], entry[1]),
+            )
             if item.exploration_id != BASELINE_ID
             and item.reused_from is None
             and item.status in ("mature", "retired", "rejected")
-            and not is_zero_hardware_local_retirement(item)
+            and not is_unprobed_draft_retirement(item)
         ]
         landmarks = read_reference_landmarks(inner_dir)
         if len(hardware_settled) >= MIN_OUTER_WAKE_EVENTS:

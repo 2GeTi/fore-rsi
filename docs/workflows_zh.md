@@ -212,7 +212,7 @@ super().__init__(
 
 ## 基于 `TaskDefaultWorkflow` 定制领域工作流
 
-如果任务符合多路并行探索、实验评测与盲审晋级的模式，直接继承 `TaskDefaultWorkflow` 就能复用整套工作池。子类自带双源调研流程，一边结合 `SharedCache` 中的外部源码与论文全文，一边深入阅读已挂载 `knowledge/` 知识包的九小节正文卡片与同名目录配套探针，不再停留在 `index.md` 索引表面。所有角色都会把知识卡片、配套脚本、技能手册、论文、上游或第三方库以及前序结论当作待验证假设，先在当前代码上用 15 秒内的本地探针检验前提，遇到反证时交由 `sidecar-knowledge-live` 原地修正。非合流分支进入 `SELECT_DIRECTION` 时即获得预分配的轻量 CoW 独立工作区用于核对前提，锁定单一内聚机制后直接转入正式实现与探针核验，并在节点退役导出 `workspace.patch` 后自动回收大体积 CoW 临时目录。`ExplorationPool` 会根据结构化提交字段直接生成 8 KB 以内的 `record.md`，完整保留 `causal_notes` 与被证伪知识卡路径。子类同时自带按需可选的多层分作用域 `EvaluationLadder`、同主多单异步共租、秒级 JSON 评测交单与 `shared/` 探针约定，只需少量代码就能叠加领域提示词、知识包与提交校验：
+如果任务符合多路并行探索、实验评测与盲审晋级的模式，直接继承 `TaskDefaultWorkflow` 就能复用整套工作池。子类自带双源调研流程，一边结合 `SharedCache` 中的外部源码与论文全文，一边深入阅读已挂载 `knowledge/` 知识包的九小节正文卡片与同名目录配套探针，不再停留在 `index.md` 索引表面。所有角色都会把知识卡片、配套脚本、技能手册、论文、上游或第三方库以及前序结论当作待验证假设，先在当前代码上用 15 秒内的本地探针检验前提；一旦有新结算节点证伪了已引用的知识卡片，`sidecar-knowledge-live` 会立即异步唤醒原地修正或删除错卡，无需等待攒满整批策展间隔。当 `shared/reference_landmarks.json` 中的外部参考地标大幅领先当前 `mature` 主干，或同伴的下界探针已证实既有子阶段表征触及局部上限时，探索席位会直接转向替换大头损耗所在的表征或算法家族，不在耗尽的旧框架里反复微调。非合流分支在 `SELECT_DIRECTION` 快速核算损耗份额与理论量级上限，当即登记立项并认领预分配的独立 CoW 工作区让同伴看清在途方向；进入 `IMPLEMENT_AND_PROBE` 后的第一步先跑 15 秒内的最小下界探针核验前提，只要某项独立子机制已拿到确定性净收益或产出了经零退化核验的干净解耦基建，就趁评测空闲先单独提交晋升 `mature`（刷新主干或作为空 `adopted_conditions` 垫脚石），再开子节点攻打高风险远期假设，节点退役导出 `workspace.patch` 后会自动回收大体积 CoW 临时目录。`ExplorationPool` 会根据结构化提交字段直接生成 8 KB 以内的 `record.md`，在头部同时列出外部文献引用与关联或被证伪的场内知识卡片路径，并完整保留 `causal_notes`。经真实本地探针证伪后免跑远端硬件而退役的节点，同样正常计入 `impasse_restudy_streak` 破局重学、Watchdog 停滞巡检与 `sidecar-knowledge-live` 经验整理批次，仅有零探针瞬间取消的空草稿不计入。子类同时自带按需可选的多层分作用域 `EvaluationLadder`、同主多单异步共租、秒级 JSON 评测交单与 `shared/` 探针约定，只需少量代码就能叠加领域提示词、知识包与提交校验：
 
 ```python
 from pathlib import Path

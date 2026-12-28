@@ -14,6 +14,7 @@ from loguru import logger
 from forersi.agent_runtimes import canonical_harness_name
 from forersi.config import WorkflowConfig
 from forersi.workflow_runtimes.agent_scheduler import AgentAllocation, infer_model_family
+from forersi.workflow_runtimes.exploration_pool import resolve_item_knowledge_refs
 from forersi.workflow_runtimes.exploration_pool.task import TaskRevision, TaskSubmission
 from forersi.workflow_runtimes.exploration_pool.task_state import (
     knowledge_curation_requests_path,
@@ -377,8 +378,23 @@ class AttachedKnowledgeLiveSidecar:
                 else:
                     scout_plan = ProactiveScoutPlan()
 
+                items_by_id = {
+                    eid: item
+                    for item in items
+                    if (eid := (item.exploration_id or "").strip())
+                }
+                has_disproved_knowledge_ref = any(
+                    is_disproved
+                    for nid in unprocessed
+                    if (item := items_by_id.get(nid)) is not None
+                    for _, is_disproved in resolve_item_knowledge_refs(item)
+                )
                 batch_due = bool(unprocessed) and (
-                    explicit_flush or (interval > 0 and len(unprocessed) >= interval)
+                    explicit_flush
+                    or (
+                        interval > 0
+                        and (len(unprocessed) >= interval or has_disproved_knowledge_ref)
+                    )
                 )
                 if not batch_due and not scout_plan.should_scout and not has_steering:
                     return False

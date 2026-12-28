@@ -840,6 +840,7 @@ def commit_reference_adoption(
                 target_metrics=adopted_targets,
                 mechanism_family=src_item.mechanism_family,
                 external_refs=list(src_item.external_refs),
+                knowledge_refs=list(src_item.knowledge_refs),
                 probe_command=adopted_probe_cmd,
                 probe_summary=adopted_probe_summary,
                 reusable_contributions=adopted_reusable,

@@ -25,10 +25,15 @@ from forersi.workflow_runtimes.exploration_pool import (
     ExplorationPool,
     has_local_probe_disproof,
     is_unprobed_draft_retirement,
+    item_settlement_order_key,
+    resolve_item_knowledge_refs,
 )
 from forersi.workflow_runtimes.exploration_pool.lead_checker_workflow import (
     CHECKPOINT_FILENAME,
     LeadCheckerPoolWorkflow,
+)
+from forersi.workflow_runtimes.exploration_pool.task_state import (
+    resolve_exploration_cadence_policy,
 )
 from forersi.workflow_runtimes.knowledge.shared_docs import SHARED_DIR_NAME
 from forersi.workflow_runtimes.monitoring.activity_pulse import (
@@ -143,7 +148,6 @@ async def wait_for_watchdog_anomaly(
         pulses = await asyncio.to_thread(pulse_monitor.sample_session, target_dir)
         state_rows = read_agent_state_rows(target_dir)
         items: list[ExplorationItem] = []
-        hardware_settled_candidates: list[ExplorationItem] = []
         target_blocker = ""
         if (target_dir / EXPLORATIONS_DIR_NAME / EXPLORATION_DB_FILENAME).is_file():
             with suppress(OSError, ValueError, sqlite3.Error):
@@ -302,32 +306,37 @@ async def wait_for_watchdog_anomaly(
                 reasons.append("baseline_settled")
 
         # Stage: Target pool settlements, local-probe counter-evidence flushes, and anomaly streaks.
+        newly_settled_candidates: list[ExplorationItem] = []
         if items:
             target_slots = read_active_explorer_slot_count(target_dir)
             hardware_settled_candidates = [
                 it
-                for it in items
-                if it.exploration_id != BASELINE_ID
+                for _, it in sorted(
+                    enumerate(items),
+                    key=lambda entry: item_settlement_order_key(entry[0], entry[1]),
+                )
+                if it.exploration_id
+                and it.exploration_id != BASELINE_ID
                 and it.status in ("mature", "retired", "rejected")
                 and (inner_dir is not None or not is_unprobed_draft_retirement(it))
             ]
-            settled_delta = len(hardware_settled_candidates) - ckpt.seen_settled_candidate_count
-            newly_settled_slice = (
-                hardware_settled_candidates[ckpt.seen_settled_candidate_count :]
-                if settled_delta > 0
-                else []
-            )
+            newly_settled_candidates = ckpt.unseen_settled_candidates(hardware_settled_candidates)
+            settled_delta = len(newly_settled_candidates)
             probe_counter_evidence = [
                 it
-                for it in newly_settled_slice
+                for it in newly_settled_candidates
                 if has_local_probe_disproof(it)
                 and (
-                    "knowledge/" in it.causal_notes
-                    or ".md" in it.causal_notes
+                    any(is_disproved for _, is_disproved in resolve_item_knowledge_refs(it))
+                    or "knowledge/" in it.causal_notes
                     or "target_profile" in it.causal_notes
                 )
             ]
-            if probe_counter_evidence and parent is not None:
+            if (
+                probe_counter_evidence
+                and parent is not None
+                and resolve_exploration_cadence_policy(target_dir).knowledge_curation_interval > 0
+            ):
                 flush_fn = getattr(parent, "request_knowledge_curation_flush", None)
                 if callable(flush_fn):
                     flush_fn(
@@ -340,13 +349,14 @@ async def wait_for_watchdog_anomaly(
                 else max(1, policy.settle_batch_size)
             )
             if (settled_delta >= effective_batch and not in_quiet_window) or probe_counter_evidence:
-                ckpt.seen_settled_candidate_count = len(hardware_settled_candidates)
+                ckpt.record_seen_settled_candidates(newly_settled_candidates)
                 settled_tags = ",".join(
                     f"#{it.exploration_id}:{it.status}"
-                    for it in newly_settled_slice
+                    for it in newly_settled_candidates
                     if it.exploration_id
                 )
                 reasons.append(f"candidate_nodes_settled({settled_tags})")
+                newly_settled_candidates = []
 
         reasons.extend(
             ckpt.evaluate_pool_anomaly_streaks(
@@ -514,11 +524,12 @@ async def wait_for_watchdog_anomaly(
         if reasons:
             if urgent_explicit:
                 ckpt.pending_urgent_wake_reasons = sorted(urgent_explicit & set(reasons))
-            if len(hardware_settled_candidates) > ckpt.seen_settled_candidate_count:
-                newly_settled = hardware_settled_candidates[ckpt.seen_settled_candidate_count :]
-                ckpt.seen_settled_candidate_count = len(hardware_settled_candidates)
+            if newly_settled_candidates:
+                ckpt.record_seen_settled_candidates(newly_settled_candidates)
                 if settled_tags := ",".join(
-                    f"#{it.exploration_id}:{it.status}" for it in newly_settled if it.exploration_id
+                    f"#{it.exploration_id}:{it.status}"
+                    for it in newly_settled_candidates
+                    if it.exploration_id
                 ):
                     reasons.append(f"candidate_nodes_settled({settled_tags})")
             if ckpt.deferred_wake_reasons:

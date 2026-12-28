@@ -77,8 +77,10 @@ from forersi.ui.tui.work_progress.session.team_snapshot import resolve_provision
 from forersi.workflow_runtimes.evaluation.ladder import AUTO_EVAL_AGENT_NAME
 from forersi.workflow_runtimes.evaluation.report import ExperimentMetricResult
 from forersi.workflow_runtimes.exploration_pool import (
+    format_knowledge_ref_label,
     format_minute_duration,
     parse_exploration_record,
+    resolve_item_knowledge_refs,
 )
 
 if TYPE_CHECKING:
@@ -200,6 +202,21 @@ def render_proposal_view(details: ProgressDetails, item: ExplorationItem) -> Ren
                 proposal_meta,
                 app.tr("External references"),
                 refs_preview,
+                label_style="dim",
+                value_style="",
+            )
+        resolved_kb_refs = resolve_item_knowledge_refs(item)
+        if resolved_kb_refs:
+            kb_preview = ", ".join(
+                format_knowledge_ref_label(path, is_disproved, code=False)
+                for path, is_disproved in resolved_kb_refs[:6]
+            )
+            if len(resolved_kb_refs) > 6:
+                kb_preview = f"{kb_preview} (+{len(resolved_kb_refs) - 6})"
+            append_meta_line(
+                proposal_meta,
+                app.tr("Knowledge references"),
+                kb_preview,
                 label_style="dim",
                 value_style="",
             )

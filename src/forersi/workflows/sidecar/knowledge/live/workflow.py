@@ -25,6 +25,7 @@ from forersi.workflow_runtimes.exploration_pool import (
     ExplorationPool,
     compute_settled_since_primary_advance,
     count_trailing_closed_door_candidates,
+    resolve_item_knowledge_refs,
 )
 from forersi.workflow_runtimes.exploration_pool.task_state import (
     read_no_external_benchmarks_confirmed,
@@ -206,11 +207,26 @@ class SidecarKnowledgeLiveWorkflow(
                 allow_automatic_triggers=target_live,
             )
             unprocessed_key = tuple(unprocessed)
+            items_by_id = {
+                eid: item
+                for item in items
+                if (eid := (item.exploration_id or "").strip())
+            }
+            has_disproved_knowledge_ref = any(
+                is_disproved
+                for nid in unprocessed
+                if (item := items_by_id.get(nid)) is not None
+                for _, is_disproved in resolve_item_knowledge_refs(item)
+            )
             batch_due = (
                 interval > 0
                 and bool(unprocessed)
                 and unprocessed_key != last_unapproved_batch
-                and (len(unprocessed) >= interval or not target_live)
+                and (
+                    len(unprocessed) >= interval
+                    or has_disproved_knowledge_ref
+                    or not target_live
+                )
             )
             if batch_due or scout_plan.should_scout or has_steering:
                 saw_target_stopped = False
