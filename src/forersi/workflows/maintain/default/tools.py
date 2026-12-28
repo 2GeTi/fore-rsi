@@ -103,13 +103,15 @@ class CoordinatorAgent(BaseCoordinatorAgent):
         task_submission: TaskSubmissionInput = None,
         submission_file: SubmissionFileInput = None,
         *,
-        allow_remote_pr_actions: bool = False,
+        allow_remote_pr_actions: bool | None = None,
         flush_knowledge_curation: bool = False,
         knowledge_scout_focus: str | None = None,
         workflow: ForersiMaintainWorkflow,
     ) -> dict[str, object]:
         """Publish or revise a repository maintenance or PR review task (`Maintainer` + `Checker` + `Watchdog` + optional `Knowledge`)."""
         prior_revision = workflow.task.current_task
+        prior_watchdog_auto = workflow.checkpoint.watchdog_auto_allocation
+        prior_allow_remote = workflow.checkpoint.allow_remote_pr_actions
         if prior_revision is not None:
             resolved = resolve_coordinator_task_submission(
                 task_submission,
@@ -120,18 +122,26 @@ class CoordinatorAgent(BaseCoordinatorAgent):
                 prior_revision.task_submission.agent_team.roles,
                 resolved.agent_team.roles,
             )
-        workflow.checkpoint.allow_remote_pr_actions = bool(allow_remote_pr_actions)
+        if allow_remote_pr_actions is not None:
+            workflow.checkpoint.allow_remote_pr_actions = bool(allow_remote_pr_actions)
+        elif prior_revision is None:
+            workflow.checkpoint.allow_remote_pr_actions = False
+        try:
+            result = await submit_lead_checker_task(
+                task_submission,
+                submission_file,
+                workflow=workflow,
+                role_guidance=(
+                    "(allocate `Maintainer` and `Checker`, plus `Watchdog` on `major_structural` "
+                    "runs; `Knowledge` via `sidecar-knowledge-live` is auto-derived when omitted "
+                    "and `knowledge_curation_interval > 0`)."
+                ),
+            )
+        except BaseException:
+            workflow.checkpoint.watchdog_auto_allocation = prior_watchdog_auto
+            workflow.checkpoint.allow_remote_pr_actions = prior_allow_remote
+            raise
         workflow.save_checkpoint()
-        result = await submit_lead_checker_task(
-            task_submission,
-            submission_file,
-            workflow=workflow,
-            role_guidance=(
-                "(allocate `Maintainer` and `Checker`, plus `Watchdog` on `major_structural` "
-                "runs; `Knowledge` via `sidecar-knowledge-live` is auto-derived when omitted "
-                "and `knowledge_curation_interval > 0`)."
-            ),
-        )
         return {
             **result,
             "allow_remote_pr_actions": workflow.checkpoint.allow_remote_pr_actions,

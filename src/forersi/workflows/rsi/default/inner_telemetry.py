@@ -27,6 +27,7 @@ from forersi.agent_runtimes.usage.summary import (
 )
 from forersi.config import WorkflowConfig
 from forersi.reporting import BASELINE_ID
+from forersi.utils.paths import write_private_text
 from forersi.workflow_runtimes.exploration_pool import (
     EXPLORATION_DB_FILENAME,
     EXPLORATIONS_DIR_NAME,
@@ -85,6 +86,7 @@ __all__ = [
     "read_inner_kick_counts",
     "read_settled_non_baseline_count",
     "recover_first_lap_switch_on_inner_fault",
+    "revert_inner_workflow_if_active",
     "sanitize_inner_context_for_blind_checker",
 ]
 
@@ -269,7 +271,11 @@ def recover_first_lap_switch_on_inner_fault(
     if active_dir and active_dir != hyp.switched_workflow_dir.strip():
         return None
 
-    fallback_target = _resolve_stable_fallback_workflow_dir(workflow, active_payload, hyp)
+    fallback_target = _resolve_stable_fallback_workflow_dir(
+        workflow,
+        active_payload,
+        suspect_dir=hyp.switched_workflow_dir,
+    )
     if fallback_target is None:
         return None
 
@@ -308,30 +314,167 @@ def recover_first_lap_switch_on_inner_fault(
     )
 
 
+def _collect_retired_workspace_dirs(workflow: RsiDefaultWorkflow) -> set[Path]:
+    """Return resolved workspace paths belonging to `retired` outer workflow candidates."""
+    retired_dirs: set[Path] = set()
+    for item in workflow.exploration_pool.list():
+        if item.status == "retired" and item.code_workspace_path:
+            with suppress(OSError):
+                retired_dirs.add(Path(item.code_workspace_path).expanduser().resolve())
+    return retired_dirs
+
+
+def revert_inner_workflow_if_active(
+    workflow: RsiDefaultWorkflow,
+    inner_dir: Path | None,
+    retired_candidate_id: str | None,
+    *,
+    reason: str = "",
+) -> Path | None:
+    """Safely cancel pending `.workflow-switch` or roll back active inner overlay for `retired_candidate_id`.
+
+    Called by `run_supervision_subflow` whenever `Supervisor` retires a candidate or blind `Checker`
+    rejects it with `rejection_kind='premise_or_bloat'`. Preserves healthy running overlays when an
+    unconsumed `.workflow-switch` is cancelled (`unlink` only), avoids clobbering a newer non-retired
+    `.workflow-switch` staged in the same turn, and never falls back to a `retired` candidate.
+    """
+    cid = (retired_candidate_id or "").strip().lstrip("#")
+    if not cid or cid == BASELINE_ID:
+        return None
+    try:
+        cand = workflow.exploration_pool.get(cid)
+    except FileNotFoundError:
+        return None
+    if not cand.code_workspace_path:
+        return None
+    retired_dir = Path(cand.code_workspace_path).expanduser().resolve()
+    retired_dirs = _collect_retired_workspace_dirs(workflow)
+    retired_dirs.add(retired_dir)
+
+    target_dirs: list[Path] = []
+    if inner_dir is not None and inner_dir.is_dir():
+        target_dirs.append(inner_dir.resolve())
+    output_root = workflow.session_directory.parent.resolve()
+    for ref in workflow.checkpoint.candidate_inner_sessions.get(cid, ()):
+        cand_inner = (
+            Path(ref).expanduser().resolve()
+            if Path(ref).is_absolute()
+            else (output_root / ref).resolve()
+        )
+        if cand_inner.is_dir() and cand_inner not in target_dirs:
+            target_dirs.append(cand_inner)
+
+    reverted_to: Path | None = None
+    for target_dir in target_dirs:
+        runtime_dir = target_dir / WorkflowConfig.RUNTIME_DIR_NAME
+        active_wf_path = runtime_dir / ACTIVE_WORKFLOW_STATE_NAME
+        switch_path = runtime_dir / WORKFLOW_SWITCH_REQUEST_NAME
+
+        active_payload: dict[str, Any] = {}
+        if active_wf_path.is_file():
+            with suppress(OSError, json.JSONDecodeError):
+                parsed = json.loads(active_wf_path.read_text(encoding="utf-8"))
+                if isinstance(parsed, dict):
+                    active_payload = parsed
+
+        active_status = str(active_payload.get("status") or "").strip().lower()
+        active_raw = str(active_payload.get("workflow_dir") or "").strip()
+        active_matches = False
+        if active_raw and active_status not in ("rolled_back", "rejected"):
+            with suppress(OSError):
+                active_matches = Path(active_raw).expanduser().resolve() == retired_dir
+
+        pending_dir: Path | None = None
+        if switch_path.is_file():
+            with suppress(OSError):
+                pending_raw = switch_path.read_text(encoding="utf-8", errors="replace").strip()
+                if pending_raw:
+                    pending_dir = Path(pending_raw).expanduser().resolve()
+        pending_matches = pending_dir is not None and pending_dir == retired_dir
+
+        if not active_matches and not pending_matches:
+            continue
+
+        if pending_matches and not active_matches:
+            switch_path.unlink(missing_ok=True)
+            logger.info(
+                "Cancelled unconsumed `.workflow-switch` on {} for retired #{} ({}); kept active overlay intact.",
+                target_dir.name,
+                cid,
+                retired_dir,
+            )
+            continue
+
+        if (
+            pending_dir is not None
+            and not pending_matches
+            and pending_dir.is_dir()
+            and pending_dir not in retired_dirs
+        ):
+            logger.info(
+                "Preserved newer non-retired `.workflow-switch` ({}) on {} while retiring #{}.",
+                pending_dir,
+                target_dir.name,
+                cid,
+            )
+            continue
+
+        fallback_target = _resolve_stable_fallback_workflow_dir(
+            workflow,
+            active_payload,
+            suspect_dir=str(retired_dir),
+            retired_dirs=retired_dirs,
+        )
+        if fallback_target is None:
+            continue
+        runtime_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        write_private_text(switch_path, str(fallback_target) + "\n")
+        logger.info(
+            "Staged `.workflow-switch` rollback on {} after retiring #{}: {} -> {} ({})",
+            target_dir.name,
+            cid,
+            retired_dir,
+            fallback_target,
+            " ".join(reason.split())[:160] or "candidate retired",
+        )
+        if reverted_to is None:
+            reverted_to = fallback_target
+    return reverted_to
+
+
 def _resolve_stable_fallback_workflow_dir(
     workflow: RsiDefaultWorkflow,
     active_payload: Mapping[str, Any],
-    hyp: FirstLapHypothesis,
+    *,
+    suspect_dir: str,
+    retired_dirs: set[Path] | None = None,
 ) -> Path | None:
-    """Resolve the prior stable workflow directory (`previous_workflow_dir`, latest mature, or `#0`)."""
-    suspect = hyp.switched_workflow_dir.strip()
+    """Resolve the prior non-retired stable workflow directory (`previous_workflow_dir`, latest mature, or `#0`)."""
+    suspect = Path(suspect_dir.strip()).expanduser().resolve() if suspect_dir.strip() else None
+    excluded = (
+        set(retired_dirs) if retired_dirs is not None else _collect_retired_workspace_dirs(workflow)
+    )
+    if suspect is not None:
+        excluded.add(suspect)
+
     raw_prev = str(active_payload.get("previous_workflow_dir") or "").strip()
-    if raw_prev and raw_prev != suspect:
-        cand = Path(raw_prev).expanduser()
-        if cand.is_dir():
-            return cand.resolve()
+    if raw_prev:
+        with suppress(OSError):
+            prev_resolved = Path(raw_prev).expanduser().resolve()
+            if prev_resolved.is_dir() and prev_resolved not in excluded:
+                return prev_resolved
     mature_dirs = [
         Path(it.code_workspace_path).resolve()
         for it in reversed(workflow.exploration_pool.list())
         if it.status == "mature"
         and it.code_workspace_path
         and Path(it.code_workspace_path).is_dir()
-        and str(Path(it.code_workspace_path).resolve()) != suspect
+        and Path(it.code_workspace_path).resolve() not in excluded
     ]
     if mature_dirs:
         return mature_dirs[0]
     base_dir = workflow.baseline_workspace_path()
-    if base_dir is not None and str(base_dir) != suspect:
+    if base_dir is not None and base_dir not in excluded:
         return base_dir
     return None
 

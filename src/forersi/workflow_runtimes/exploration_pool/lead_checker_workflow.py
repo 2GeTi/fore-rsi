@@ -1084,6 +1084,15 @@ class LeadCheckerPoolWorkflow[
         self.checkpoint.checker_name = checker.agent_name
         return cast("CheckerT", checker)
 
+    def is_member_in_blind_check(self, target_member: str) -> bool:
+        """Return `True` when the lead member is awaiting an in-flight blind `Checker` verdict."""
+        if getattr(self.checkpoint, "blind_check_candidate_id", None):
+            return True
+        if getattr(self.checkpoint, "current_stage", None) == "blind_check":
+            return True
+        _, member, _ = self._resolve_lead_watchdog_kick_target(target_member)
+        return bool(member is not None and getattr(member, "awaiting_blind_check", False))
+
     def build_quota_failover_briefing(
         self,
         exhausted_agent: BaseAgent,

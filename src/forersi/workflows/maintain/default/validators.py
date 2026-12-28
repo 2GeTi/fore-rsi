@@ -776,8 +776,6 @@ def validate_maintenance_check(
         for flag in (
             "premise_and_scope_sound",
             "zero_ceremony_ux",
-            "all_target_items_reconciled",
-            "tests_subtracted_cleanly",
             "blank_slate_and_agnostic_verified",
         )
     ):

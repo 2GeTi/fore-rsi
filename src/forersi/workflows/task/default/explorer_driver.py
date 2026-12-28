@@ -1760,6 +1760,11 @@ class ExplorerPoolDriver:
                     suggested_direction=saved.suggested_direction if item_id is None else None,
                     prose_fix_used=saved.prose_fix_used,
                     prenode_settled_at_elapsed=saved.prenode_settled_at_elapsed,
+                    no_viable_direction_parked=(
+                        saved.no_viable_direction_parked
+                        and item_id is None
+                        and step == ExplorerStep.SELECT_DIRECTION
+                    ),
                     pending_conclusion=restored_pending_conclusion,
                 )
             )
@@ -1788,6 +1793,7 @@ class ExplorerPoolDriver:
                     self._return_direction(free_slot)
                     free_slot.active_item_id = eid
                     free_slot.state = step
+                    free_slot.no_viable_direction_parked = False
                     if not free_slot.saved_agent_name:
                         free_slot.saved_agent_name = self.resolve_slot_seat_name(
                             free_slot.slot_index,
@@ -2552,6 +2558,7 @@ class ExplorerPoolDriver:
         self.workflow.exploration_pool.update(BASELINE_ID, mature_updates)
         self.workflow.checkpoint.baseline_settled = True
         self.workflow.refresh_baseline_profile_calibration()
+        self.workflow.notify_knowledge_curation_progress()
         promoted_item = self.workflow.exploration_pool.get(BASELINE_ID)
         await asyncio.to_thread(self.workflow.refresh_codebase_hotspots)
         await self.workflow.promotion_hooks.schedule_or_await(

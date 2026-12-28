@@ -52,10 +52,12 @@ from .checkpoint import (
     ForersiMaintainCheckpoint,
 )
 from .maintenance_loop import run_maintenance_subflow
+from .state_machine import build_slice_relay_turn1_briefing
 from .tools import CheckerAgent, CoordinatorAgent, MaintainerAgent
 from .validators import ScopeAndDesignPlan
 from .worktree import (
     refresh_maintenance_codebase_hotspots,
+    resolve_active_maintainer_worktree,
     resolve_parent_worktree_path,
     resolve_worktree_base_revision,
 )
@@ -373,6 +375,32 @@ class ForersiMaintainWorkflow(
         await self.apply_saved_task_quotas(revision)
         return True
 
+    def build_quota_failover_briefing(
+        self,
+        exhausted_agent: BaseAgent,
+        *,
+        reason: str,
+    ) -> Turn1Briefing:
+        """Preserve frozen slice and intact worktree context across `Maintainer` quota failover."""
+        if isinstance(exhausted_agent, MaintainerAgent):
+            active_cid = (
+                exhausted_agent.active_candidate_id or self.checkpoint.active_candidate_id
+            )
+            if active_cid:
+                active_wt = resolve_active_maintainer_worktree(exhausted_agent)
+                prior_label = exhausted_agent.get_full_name()
+                return build_slice_relay_turn1_briefing(
+                    self,
+                    candidate_id=active_cid,
+                    worktree_path=active_wt,
+                    summary_of_evidence=(
+                        f"Quota failover from {prior_label}; continue frozen slices on "
+                        f"preserved worktree {active_wt} ({reason})."
+                    ),
+                    active_member=prior_label,
+                )
+        return super().build_quota_failover_briefing(exhausted_agent, reason=reason)
+
     async def execute_watchdog_kick(
         self,
         target_member: str,
@@ -385,6 +413,8 @@ class ForersiMaintainWorkflow(
     ) -> bool:
         """Execute `<1s` `kick_and_respawn` on `Maintainer` when `Watchdog` flags Priority-0 drift."""
         _ = requires_restudy
+        if self.is_member_in_blind_check(target_member):
+            return False
         group, member, saved_short = self._resolve_lead_watchdog_kick_target(target_member)
         if member is None and saved_short is None:
             return False

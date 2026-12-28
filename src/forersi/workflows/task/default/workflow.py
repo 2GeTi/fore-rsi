@@ -1322,7 +1322,9 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         )
         budgets = eff.budgets
         combined = eff.combined_usage.total
-        leased_count = sum(len(lease.units) for lease in self.experiments.active_leases.values())
+        leased_count = len(
+            {u for lease in self.experiments.active_leases.values() for u in lease.units}
+        )
         return {
             "elapsed_seconds": round(eff.effective_elapsed_seconds, 1),
             "time_budget_seconds": budgets.time_budget,

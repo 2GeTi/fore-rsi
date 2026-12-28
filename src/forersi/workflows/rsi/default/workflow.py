@@ -150,6 +150,7 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
         self.inner_bootstrap_in_progress = False
         self.lead_subflow_concluded = False
         self.last_combined_budget_refresh_at = 0.0
+        self._budget_refresh_in_progress = False
         self.auto_resumed_inner_quota_signatures: set[tuple[str, tuple[int, int]]] = set()
         self._cadence_synced_inners: set[Path] = set()
         self._pending_inner_roles_sync: dict[str, list[Any]] | None = None
@@ -169,17 +170,22 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
         """
         self.lead_subflow_concluded = False
         if self.checkpoint.managed_inner_sessions:
-            self.refresh_combined_budget_usage(force=True)
+            await self.refresh_combined_budget_usage_async(force=True)
         else:
             self._poll_pause_at_cost_limit()
         if self.shutting_down or self.stop_requested.is_set() or self.task.should_stop:
             return
+        resumed_inners: list[str] = []
         if self.resume and not self.standby:
-            await resume_paused_managed_inner_sessions(self)
+            resumed_inners = await resume_paused_managed_inner_sessions(self)
         watchdog_task = asyncio.create_task(run_attached_watchdog_sidecar(self))
         knowledge_task = asyncio.create_task(self.knowledge_live_sidecar.run())
         try:
-            self.lead_subflow_concluded = await run_supervision_subflow(self, workspace_id)
+            self.lead_subflow_concluded = await run_supervision_subflow(
+                self,
+                workspace_id,
+                resumed_inner_sessions=resumed_inners,
+            )
         finally:
             active_exc = sys.exc_info()[1]
             self._latch_lead_primary_exit(active_exc)
@@ -793,25 +799,20 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
         else:
             super()._poll_pause_at_cost_limit(coupled_snapshot=coupled_snapshot)
 
-    def refresh_combined_budget_usage(self, *, force: bool = False) -> None:
-        """Poll managed inner `usage.json` during zero-token monitor sleeps."""
-        if self.shutting_down or not self.checkpoint.managed_inner_sessions:
-            return
-        now = monotonic()
-        if not force and (now - self.last_combined_budget_refresh_at) < 2.5:
-            return
-        self.last_combined_budget_refresh_at = now
+    def _collect_combined_budget_poll_snapshot_sync(
+        self,
+    ) -> tuple[SessionUsageSummary, TokenUsage, dict[str, TokenUsage]]:
+        """Sync managed inner cadence and read combined usage summaries off the event loop."""
         for inner_dir in self.list_existing_managed_inner_directories():
             if inner_dir not in self._cadence_synced_inners:
                 sync_outer_cadence_to_managed_inner(self, inner_dir)
         inner_total, inner_by_harness, _ = collect_managed_inner_usages(self)
         disk_outer = collect_richer_session_usage(self.session_directory)
         summary = select_richer_session_usage(disk_outer, self.cached_usage_summary)
-        self.on_usage_updated(summary, precomputed_inner=(inner_total, inner_by_harness))
-        if self.task.should_stop or self.shutting_down or self.stop_requested.is_set():
-            self.operator_interrupt.set()
-            return
+        return summary, inner_total, inner_by_harness
 
+    def _auto_resume_stopped_inner_if_quota_due_sync(self) -> None:
+        """Check whether the active paused managed inner session is due for quota auto-resume."""
         outer_auto_resume = bool(
             self.config.auto_resume_on_quota_reset
             or effective_quota_auto_resume_enabled(self.session_directory)
@@ -843,6 +844,48 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
                         preserve_pause_at_cost=True,
                     )
 
+    def refresh_combined_budget_usage(self, *, force: bool = False) -> None:
+        """Poll managed inner `usage.json` synchronously for non-async callers."""
+        if self.shutting_down or not self.checkpoint.managed_inner_sessions:
+            return
+        now = monotonic()
+        if not force and (now - self.last_combined_budget_refresh_at) < 2.5:
+            return
+        self.last_combined_budget_refresh_at = now
+        summary, inner_total, inner_by_harness = self._collect_combined_budget_poll_snapshot_sync()
+        self.on_usage_updated(summary, precomputed_inner=(inner_total, inner_by_harness))
+        if self.task.should_stop or self.shutting_down or self.stop_requested.is_set():
+            self.operator_interrupt.set()
+            return
+        self._auto_resume_stopped_inner_if_quota_due_sync()
+
+    async def refresh_combined_budget_usage_async(self, *, force: bool = False) -> None:
+        """Poll managed inner `usage.json` and quota auto-resume off the asyncio event loop."""
+        if (
+            self.shutting_down
+            or not self.checkpoint.managed_inner_sessions
+            or (not force and self._budget_refresh_in_progress)
+        ):
+            return
+        now = monotonic()
+        if not force and (now - self.last_combined_budget_refresh_at) < 2.5:
+            return
+        self.last_combined_budget_refresh_at = now
+        self._budget_refresh_in_progress = True
+        try:
+            summary, inner_total, inner_by_harness = await asyncio.to_thread(
+                self._collect_combined_budget_poll_snapshot_sync
+            )
+            if self.shutting_down:
+                return
+            self.on_usage_updated(summary, precomputed_inner=(inner_total, inner_by_harness))
+            if self.task.should_stop or self.shutting_down or self.stop_requested.is_set():
+                self.operator_interrupt.set()
+                return
+            await asyncio.to_thread(self._auto_resume_stopped_inner_if_quota_due_sync)
+        finally:
+            self._budget_refresh_in_progress = False
+
     async def resume_paused_managed_inner_sessions(self) -> list[str]:
         """Symmetrically resume paused managed inner sessions when `forersi resume --session <outer>` runs."""
         return await resume_paused_managed_inner_sessions(self)
@@ -867,6 +910,8 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
     ) -> bool:
         """Execute `<1s` `kick_and_respawn` on `Supervisor` and reset the outer loop to `DIAGNOSE_INNER`."""
         _ = requires_restudy, preserve_node
+        if self.is_member_in_blind_check(target_member):
+            return False
         group, member, saved_short = self._resolve_lead_watchdog_kick_target(target_member)
         if member is None:
             if saved_short is None:

@@ -764,6 +764,7 @@ async def resume_paused_managed_inner_sessions(workflow: RsiDefaultWorkflow) -> 
         )
     )
     resumed: list[str] = []
+    resumed_dirs: list[Path] = []
     output_root = workflow.session_directory.parent.resolve()
     for ref in candidates:
         with suppress(OSError, ValueError, RuntimeError):
@@ -827,12 +828,46 @@ async def resume_paused_managed_inner_sessions(workflow: RsiDefaultWorkflow) -> 
                     "resume\n",
                 )
                 resumed.append(resolved_inner.name)
+                resumed_dirs.append(resolved_inner)
             elif await asyncio.to_thread(
                 spawn_detached_session_resume,
                 resolved_inner.name,
                 resolved_inner.parent,
             ):
                 resumed.append(resolved_inner.name)
+                resumed_dirs.append(resolved_inner)
+    if resumed_dirs:
+        deadline = monotonic() + 10.0
+        pending_dirs = list(resumed_dirs)
+        while (
+            pending_dirs
+            and monotonic() < deadline
+            and not workflow.shutting_down
+            and not workflow.stop_requested.is_set()
+            and not workflow.task.should_stop
+        ):
+            still_waiting: list[Path] = []
+            for target_dir in pending_dirs:
+                rec = WorkflowRunner.read_workflow_session(target_dir)
+                state = str((rec or {}).get("state") or "").strip().lower()
+                if state not in (
+                    WorkflowState.RUNNING.value,
+                    WorkflowState.FAILED.value,
+                    WorkflowState.COMPLETED.value,
+                ):
+                    still_waiting.append(target_dir)
+            if not still_waiting:
+                break
+            pending_dirs = still_waiting
+            await asyncio.sleep(0.15)
+        terminal_names: set[str] = set()
+        for target_dir in resumed_dirs:
+            rec = WorkflowRunner.read_workflow_session(target_dir)
+            state = str((rec or {}).get("state") or "").strip().lower()
+            if state in (WorkflowState.FAILED.value, WorkflowState.COMPLETED.value):
+                terminal_names.add(target_dir.name)
+        if terminal_names:
+            resumed = [name for name in resumed if name not in terminal_names]
     return resumed
 
 

@@ -40,6 +40,7 @@ from forersi.workflow_runtimes.handoffs.turn_errors import (
     AgentStepSubmissionError,
     is_closed_runtime_turn_race,
 )
+from forersi.workflow_runtimes.loader import load_workflow_class_from_directory
 from forersi.workflow_runtimes.monitoring.budget_pacing import resolve_session_proportional_pacing
 from forersi.workflow_runtimes.monitoring.session_monitor import (
     SessionSnapshot,
@@ -73,6 +74,7 @@ from .inner_telemetry import (
     read_inner_kick_counts,
     read_settled_non_baseline_count,
     recover_first_lap_switch_on_inner_fault,
+    revert_inner_workflow_if_active,
     sanitize_inner_context_for_blind_checker,
 )
 from .tools import (
@@ -158,7 +160,12 @@ RSI_STATE_GRAPH: StateGraph[RsiStep] = StateGraph(
 # ------------------------------------------------------------------
 
 
-async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: str) -> bool:
+async def run_supervision_subflow(
+    workflow: RsiDefaultWorkflow,
+    workspace_id: str,
+    *,
+    resumed_inner_sessions: Sequence[str] = (),
+) -> bool:
     """Drive `RsiDefaultWorkflow` across `RSI_STATE_GRAPH` with zero-token cold start and lazy macro wakeups.
 
     Called by `RsiDefaultWorkflow.run_lead_subflow`. Returns `True` when a verified whole-task stop
@@ -185,7 +192,7 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
         state = RsiStep.SLEEP_MONITOR_INNER
     elif (
         not workflow.exploration_pool.is_empty()
-        and workflow.has_live_running_inner_session()
+        and (workflow.has_live_running_inner_session() or bool(resumed_inner_sessions))
         and not workflow.checkpoint.pending_wake_reasons
         and not workflow.checkpoint.pending_feedback
         and not workflow.checkpoint.pending_closeout_due
@@ -424,7 +431,7 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
                         last_reviewed_overlay_settled if active_hyp is not None else None
                     ),
                     interrupt_event=workflow.operator_interrupt,
-                    on_poll=workflow.refresh_combined_budget_usage,
+                    on_poll=workflow.refresh_combined_budget_usage_async,
                 )
                 if (
                     workflow.shutting_down
@@ -887,6 +894,7 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
                 inner_dir,
                 decision.first_lap_hypothesis.switched_workflow_dir,
             )
+        prior_observing_cid = workflow.checkpoint.observing_candidate_id
         if decision.observing_candidate_id is not None:
             workflow.checkpoint.observing_candidate_id = decision.observing_candidate_id
         active_hyp = workflow.checkpoint.first_lap_hypothesis
@@ -935,7 +943,14 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
 
         if decision.action == "retire_candidate":
             cid = (
-                (decision.candidate_id or supervisor.active_candidate_id or "").strip().lstrip("#")
+                (
+                    decision.candidate_id
+                    or supervisor.active_candidate_id
+                    or prior_observing_cid
+                    or ""
+                )
+                .strip()
+                .lstrip("#")
             )
             if cid and cid != BASELINE_ID:
                 workflow.exploration_pool.update(
@@ -946,6 +961,13 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
                 )
                 if workflow.checkpoint.observing_candidate_id == cid:
                     workflow.checkpoint.observing_candidate_id = None
+                await asyncio.to_thread(
+                    revert_inner_workflow_if_active,
+                    workflow,
+                    inner_dir,
+                    cid,
+                    reason=decision.analysis_summary or "Retired by Supervisor",
+                )
                 workflow.notify_knowledge_curation_progress()
             supervisor.active_candidate_id = None
             next_s = (
@@ -1020,6 +1042,35 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
             supervisor.awaiting_blind_check = False
             supervisor.blind_check_candidate_id = None
             workflow.publish_agent_states()
+
+        if cid and cid != BASELINE_ID:
+            latest_cand = None
+            with suppress(FileNotFoundError):
+                latest_cand = workflow.exploration_pool.get(cid)
+            if latest_cand is None or latest_cand.status == "retired":
+                workflow.checkpoint.first_lap_hypothesis = None
+                last_reviewed_overlay_settled = 0
+                if workflow.checkpoint.observing_candidate_id == cid:
+                    workflow.checkpoint.observing_candidate_id = None
+                if supervisor.active_candidate_id == cid:
+                    supervisor.active_candidate_id = None
+                await asyncio.to_thread(
+                    revert_inner_workflow_if_active,
+                    workflow,
+                    inner_dir,
+                    cid,
+                    reason="Candidate retired out-of-band during blind review",
+                )
+                wake_reasons = ["candidate_retired_during_blind_check"]
+                feedback = (
+                    f"Workflow candidate `#{cid}` was retired out-of-band during blind review; "
+                    "discarding the stale blind verdict."
+                )
+                RSI_STATE_GRAPH.validate_transition(RsiStep.BLIND_CHECK, RsiStep.DIAGNOSE_INNER)
+                state = RsiStep.DIAGNOSE_INNER
+                workflow.checkpoint.current_stage = state.value
+                workflow.save_checkpoint()
+                continue
 
         if verdict.approved:
             workflow.checkpoint.first_lap_hypothesis = None
@@ -1111,6 +1162,13 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
                 checker_name=checker.get_full_name(),
                 checker_model=checker.agent_runtime.agent_config.model,
             )
+            await asyncio.to_thread(
+                revert_inner_workflow_if_active,
+                workflow,
+                inner_dir,
+                cid,
+                reason=f"Blind RSI Checker premise/bloat rejection: {verdict.reason}",
+            )
             supervisor.active_candidate_id = None
             workflow.notify_knowledge_curation_progress()
             await supervisor.kick_and_respawn(
@@ -1193,6 +1251,17 @@ async def run_blind_rsi_checker(
         else None
     )
     base_dir = workflow.baseline_workspace_path()
+    inherited_prompt_dirs: list[str] = []
+    if cand_dir is not None:
+        with suppress(Exception):
+            loaded_cand_cls = await asyncio.to_thread(load_workflow_class_from_directory, cand_dir)
+            seen_dirs: set[Path] = set()
+            for raw_prompt_dir in getattr(loaded_cand_cls, "prompts_dirs", ()):
+                resolved_p = Path(raw_prompt_dir).resolve()
+                if resolved_p in seen_dirs or resolved_p.is_relative_to(cand_dir):
+                    continue
+                seen_dirs.add(resolved_p)
+                inherited_prompt_dirs.append(str(resolved_p))
     ledger_headline = "Objective change ledger: session finish review"
     if cand_dir is not None and base_dir is not None and cand_dir != base_dir:
         ledger = await asyncio.to_thread(
@@ -1235,6 +1304,7 @@ async def run_blind_rsi_checker(
                     "is_finish": decision.action == "finish",
                     "candidate": candidate,
                     "baseline_path": base_dir,
+                    "inherited_prompt_directories": inherited_prompt_dirs,
                     "operator_intent_path": operator_intent_file_path(workflow.session_directory),
                     "principle_paths": resolve_principle_paths(
                         ("code_review", "code_style", "oversight")

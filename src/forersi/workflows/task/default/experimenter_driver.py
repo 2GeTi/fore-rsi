@@ -1122,7 +1122,9 @@ class ExperimentLeaseTable:
 
         matched: list[str] = []
         for eid, lease in self.active_leases.items():
-            if not lease.interrupted and is_deterministic_lease(lease):
+            if (not lease.interrupted and is_deterministic_lease(lease)) or (
+                self.deterministic.is_pending_resume_cleanup(eid)
+            ):
                 continue
             is_direct_owner = bool(slot_owner and lease.owner == slot_owner)
             is_adopted_orphan = worker_index == 0 and (
@@ -1612,6 +1614,26 @@ class ExperimentLeaseTable:
             return 2
         return 3
 
+    def queue_priority_key(
+        self,
+        eid: str,
+        item: ExplorationItem,
+        *,
+        evaluation_mode: EvaluationMode | None = None,
+    ) -> tuple[int, int]:
+        """Return objective `(tier, sub_tier)` sort key (`#0 -> screen-verified full -> non-canonical rungs by descending tier -> bare full`)."""
+        tier = self.queue_priority_tier(eid, item, evaluation_mode=evaluation_mode)
+        if tier == 2 and self.deterministic.contract is not None:
+            mode = (
+                evaluation_mode
+                if evaluation_mode is not None
+                else self.queued_modes.get(eid, "screen")
+            )
+            rung = self.deterministic.contract.resolve_rung(mode)
+            if rung is not None:
+                return (tier, -int(rung.tier))
+        return (tier, 0)
+
     def ordered_queued_ids(self, *, exclude_deferred: bool = False) -> list[str]:
         """Return `queued_for_experiment` IDs ordered strictly by objective evaluation tier (`#0 -> screen-verified full -> non-canonical rungs by tier -> bare full`)."""
         eligible: list[tuple[str, ExplorationItem]] = []
@@ -1623,18 +1645,10 @@ class ExperimentLeaseTable:
                 if item.status == "queued_for_experiment":
                     eligible.append((eid, item))
 
-        contract = self.deterministic.contract
-
-        def _sort_key(pair: tuple[str, ExplorationItem]) -> tuple[int, int]:
-            qid, qitem = pair
-            tier = self.queue_priority_tier(qid, qitem)
-            if tier == 2 and contract is not None:
-                rung = contract.resolve_rung(self.queued_modes.get(qid, "screen"))
-                if rung is not None:
-                    return (tier, -int(rung.tier))
-            return (tier, 0)
-
-        ordered = sorted(eligible, key=_sort_key)
+        ordered = sorted(
+            eligible,
+            key=lambda pair: self.queue_priority_key(pair[0], pair[1]),
+        )
         return [eid for eid, _ in ordered]
 
     def render_worker_prompt(

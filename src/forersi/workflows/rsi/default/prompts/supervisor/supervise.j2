@@ -12,7 +12,7 @@ Bootstrap Workflow-layer supervision (`BOOTSTRAP_BASELINE`) for task revision {{
 {% if inner_launch_defaults is defined and inner_launch_defaults %}- Host-inherited inner launch defaults: {{ inner_launch_defaults | human_kv }}.
 {% endif %}{% if principle_reanchor_paths is defined and principle_reanchor_paths %}- Principle and style guides: {% for p in principle_reanchor_paths %}`{{ p }}`{% if not loop.last %}, {% endif %}{% endfor %}.
 {% endif %}{% if operator_intent_path is defined and operator_intent_path %}- Task charter ({{ "on disk" if (operator_intent_exists | default(false)) else "pending" }}): `{{ operator_intent_path }}`.
-{% endif %}{% if coordinator_transcript_paths is defined and coordinator_transcript_paths %}- Outer `Coordinator` transcripts: {{ coordinator_transcript_paths | human_list(code=true) }}.
+{% endif %}{% if coordinator_transcript_paths is defined and coordinator_transcript_paths %}- Inner `Coordinator` transcripts: {{ coordinator_transcript_paths | human_list(code=true) }}.
 {% endif %}{% if stop_conditions is defined and stop_conditions %}- Whole-task stop conditions: {{ stop_conditions | human_list(code=true) }}.
 {% endif %}{% if inner_snapshot is defined and inner_snapshot %}- Inner live status: {{ inner_snapshot | human_inner_snapshot }}.
 {% endif %}{% set resolved_snapshot_path = inner_context_snapshot_path if (inner_context_snapshot_path is defined and inner_context_snapshot_path) else (inner_context.snapshot_path if (inner_context is defined and inner_context and inner_context.snapshot_path is defined) else none) %}{% if resolved_snapshot_path %}- Inner snapshot file: `{{ resolved_snapshot_path }}`.

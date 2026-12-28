@@ -13,12 +13,13 @@ Watchdog publication, or `timeout_seconds` elapsing).
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import shutil
 import sqlite3
 import threading
 from collections import OrderedDict
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -262,7 +263,7 @@ class SessionMonitor:
         overlay_workflow_dir: str | None = None,
         overlay_settled_baseline: int | None = None,
         interrupt_event: asyncio.Event | None = None,
-        on_poll: Callable[[], None] | None = None,
+        on_poll: Callable[[], Awaitable[None] | None] | None = None,
     ) -> tuple[SessionSnapshot | None, list[str]]:
         """Block with zero LLM spend until an urgent fault, causal milestone, pulse signal, or check window."""
         event_target = max(1, int(wake_after_events))
@@ -318,7 +319,9 @@ class SessionMonitor:
         deadline = started_at + resolved_timeout if resolved_timeout is not None else None
         while True:
             if on_poll is not None:
-                on_poll()
+                poll_result = on_poll()
+                if inspect.isawaitable(poll_result):
+                    await poll_result
             if interrupt_event is not None and interrupt_event.is_set():
                 return await self.snapshot_async(session_ref), ["operator_or_stop_signal"]
 

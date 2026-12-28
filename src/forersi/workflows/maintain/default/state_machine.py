@@ -323,12 +323,13 @@ def build_slice_relay_turn1_briefing(
         "Complete all remaining frozen slices, subtract dead code and tests cleanly, and pass "
         "`uv run --no-sync python scripts/verify_local.py` once before `action='ready_to_settle'`."
     )
+    clean_goal_summary = " ".join(summary_of_evidence.replace("`", "'").split())[:240]
+    goal_detail = f" ({clean_goal_summary})" if clean_goal_summary else ""
     return Turn1Briefing(
         kind="boundary",
         clarified_stage_goal=(
-            f"Continue candidate `#{candidate_id}` from clean slice boundary "
-            f"(`{summary_of_evidence.strip()}`) and finish remaining frozen slices "
-            "without re-doing completed work."
+            f"Continue candidate #{candidate_id} from clean slice boundary{goal_detail} "
+            "and finish remaining frozen slices without re-doing completed work."
         ),
         applicable_principles=tuple(principles),
         verified_code_and_env_facts=tuple(facts),

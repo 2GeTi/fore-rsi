@@ -27,7 +27,6 @@ from forersi.workflow_runtimes.exploration_pool.task_pool_workflow import (
 from forersi.workflow_runtimes.handoffs.briefing import (
     check_boundary_rotation_due,
     retire_agent_onto_successor_seat,
-    write_pending_turn1_briefing,
 )
 from forersi.workflow_runtimes.handoffs.turn_errors import (
     AgentKickedTurnError,
@@ -208,41 +207,10 @@ async def run_maintenance_subflow(
             role_cls = (
                 CheckerAgent if isinstance(quota_error.agent, CheckerAgent) else MaintainerAgent
             )
-            active_cid = maintainer.active_candidate_id or workflow.checkpoint.active_candidate_id
-            active_wt = resolve_active_maintainer_worktree(maintainer) if active_cid else None
-            prior_label = maintainer.get_full_name()
             if await workflow.failover_exhausted_agent(
                 quota_error,
                 required_roles=(role_cls,),
             ):
-                if (
-                    role_cls is MaintainerAgent
-                    and active_cid
-                    and active_wt is not None
-                    and workflow.saved_lead_agent_name
-                ):
-                    successor_full = (
-                        f"{workflow.lead_workgroup_name}/{workflow.saved_lead_agent_name}"
-                    )
-                    write_pending_turn1_briefing(
-                        workflow.workflow_runtime_directory,
-                        successor_full,
-                        kind="boundary",
-                        reason=f"Quota failover from {prior_label}: {quota_error}",
-                        role=MaintainerAgent.role_name,
-                        slot_reserved=True,
-                        briefing=build_slice_relay_turn1_briefing(
-                            workflow,
-                            candidate_id=active_cid,
-                            worktree_path=active_wt,
-                            summary_of_evidence=(
-                                f"Quota failover from `{prior_label}`; continue frozen slices on "
-                                f"preserved worktree `{active_wt}`."
-                            ),
-                            active_member=prior_label,
-                        ),
-                    )
-                    workflow.save_checkpoint()
                 wake_reasons = ("quota_failover_retry",)
                 continue
             raise
@@ -329,15 +297,34 @@ async def run_maintainer_graph_cycle(
     repo_root = Path(workflow.checkpoint.repository_root or str(Path.cwd())).resolve()
     intent_path, grad_paths, principle_paths = build_maintain_shared_context(workflow, repo_root)
     started_steering_rev = int(workflow.checkpoint.steering_revision)
+    intent_digest = operator_intent_digest(intent_path)
+    cycle_signature: list[object] = [
+        int(revision.revision_number),
+        feedback or "",
+        intent_digest,
+        started_steering_rev,
+    ]
+    if (
+        any(
+            reason in wake_reasons
+            for reason in ("slice_checkpoint_relay", "quota_failover_retry", "session_resumed")
+        )
+        and not feedback
+        and isinstance(workflow.checkpoint.pending_cycle_state.get("plan"), dict)
+    ):
+        saved_sig = workflow.checkpoint.pending_cycle_state.get("context_signature")
+        if (
+            isinstance(saved_sig, list)
+            and len(saved_sig) == 4
+            and saved_sig[0] == int(revision.revision_number)
+            and saved_sig[2] == intent_digest
+            and saved_sig[3] == started_steering_rev
+        ):
+            cycle_signature = list(saved_sig)
     cycle = workflow.start_resumable_cycle(
         maintainer,
         revision_number=int(revision.revision_number),
-        cycle_signature=[
-            int(revision.revision_number),
-            feedback or "",
-            operator_intent_digest(intent_path),
-            started_steering_rev,
-        ],
+        cycle_signature=cycle_signature,
         next_review_number=maintainer.reports.next_available_review_number(
             maintainer.agent_name,
             workflow.checkpoint.review_number + 1,
@@ -570,6 +557,14 @@ async def run_maintainer_graph_cycle(
                                 touched=execution.touched_or_reviewed_files,
                             )
                             cycle.saved_cycle.pop("execution", None)
+                            saved_sig_now = cycle.saved_cycle.get("context_signature")
+                            if isinstance(saved_sig_now, list) and len(saved_sig_now) == 4:
+                                cycle.saved_cycle["context_signature"] = [
+                                    saved_sig_now[0],
+                                    "",
+                                    saved_sig_now[2],
+                                    saved_sig_now[3],
+                                ]
                             workflow.persist_cycle_step(
                                 cycle.saved_cycle,
                                 expected_steering_revision=started_steering_rev,

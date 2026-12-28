@@ -599,6 +599,16 @@ class AuditorAgent(BaseAgent):
                             "0 tokens on `#0` baseline measurement (`AWAIT_EXPERIMENT`); use "
                             "`action='queue_steer'` to queue step-boundary guidance instead."
                         )
+            is_blind_fn = (
+                getattr(parent, "is_member_in_blind_check", None) if parent is not None else None
+            )
+            if callable(is_blind_fn) and is_blind_fn(decision.kick_target_member):
+                raise ToolError(
+                    f"`kick_target_member` `{decision.kick_target_member}` is currently "
+                    "awaiting `BLIND_CHECK` verification; use `action='queue_steer'` (or "
+                    "`action='repair_pool'` if settled measurements are invalid) instead "
+                    "of kicking mid-blind-check."
+                )
         elif decision.action == "queue_steer" and not (decision.steers or decision.queued_steers):
             raise ToolError(
                 "`action='queue_steer'` requires at least one entry in `steers` or `queued_steers`."

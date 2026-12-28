@@ -214,11 +214,14 @@ async def execute_maintenance_decision(
                 retry_delay_seconds=20.0,
             )
         except BaseException:
-            # Stage: restore prior status before propagating cancellation or fault.
+            # Stage: restore prior status before propagating cancellation or fault without
+            # resurrecting a candidate that was retired out-of-band.
             fallback_status = (
                 prior_status if prior_status != "pending_confirmation" else "exploring"
             )
-            workflow.exploration_pool.update(decision.candidate_id, status=fallback_status)
+            with suppress(FileNotFoundError):
+                if workflow.exploration_pool.get(decision.candidate_id).status == "pending_confirmation":
+                    workflow.exploration_pool.update(decision.candidate_id, status=fallback_status)
             raise
         finally:
             workflow.checkpoint.blind_check_candidate_id = None
@@ -228,6 +231,12 @@ async def execute_maintenance_decision(
                 maintainer.awaiting_blind_check = False
                 maintainer.blind_check_candidate_id = None
             workflow.publish_agent_states()
+
+        latest_cand: ExplorationItem | None = None
+        with suppress(FileNotFoundError):
+            latest_cand = workflow.exploration_pool.get(decision.candidate_id)
+        if latest_cand is None or latest_cand.status == "retired":
+            return False, ("candidate_retired_during_blind_check",)
 
         checker_name = active_checker.agent_name
         checker_model = active_checker.agent_runtime.agent_config.model

@@ -326,17 +326,10 @@ class CoordinatorAgent(BaseCoordinatorAgent):
         clean_inner_task = (
             inner_task_file.strip() if inner_task_file and inner_task_file.strip() else None
         )
-        workflow._pending_inner_roles_sync = scrubbed_role_map or None
-        try:
-            result = await submit_lead_checker_task(
-                parsed_outer_sub,
-                None,
-                workflow=workflow,
-                role_guidance="Allocate `Supervisor` and `Checker` quotas >= 1.",
-            )
-        finally:
-            remaining_roles = workflow._pending_inner_roles_sync
-            workflow._pending_inner_roles_sync = None
+        prior_staged_wf = workflow.checkpoint.staged_inner_workflow
+        prior_staged_roles = dict(workflow.checkpoint.staged_inner_roles)
+        prior_staged_task = workflow.checkpoint.staged_inner_task_file
+        prior_auto_launch = workflow.checkpoint.auto_launch_inner_session
         if clean_inner_wf is not None:
             workflow.checkpoint.staged_inner_workflow = clean_inner_wf
         if normalized_inner_roles:
@@ -346,6 +339,24 @@ class CoordinatorAgent(BaseCoordinatorAgent):
         if auto_launch_inner_session is not None:
             workflow.checkpoint.auto_launch_inner_session = bool(auto_launch_inner_session)
         workflow.save_checkpoint()
+        workflow._pending_inner_roles_sync = scrubbed_role_map or None
+        try:
+            result = await submit_lead_checker_task(
+                parsed_outer_sub,
+                None,
+                workflow=workflow,
+                role_guidance="Allocate `Supervisor` and `Checker` quotas >= 1.",
+            )
+        except BaseException:
+            workflow.checkpoint.staged_inner_workflow = prior_staged_wf
+            workflow.checkpoint.staged_inner_roles = prior_staged_roles
+            workflow.checkpoint.staged_inner_task_file = prior_staged_task
+            workflow.checkpoint.auto_launch_inner_session = prior_auto_launch
+            workflow.save_checkpoint()
+            raise
+        finally:
+            remaining_roles = workflow._pending_inner_roles_sync
+            workflow._pending_inner_roles_sync = None
         if remaining_roles:
             workflow.sync_outer_inner_roles_to_managed_inners(remaining_roles)
         workflow.sync_outer_operator_intent_to_inner()
