@@ -21,11 +21,11 @@ from textual.widgets import ContentSwitcher, Static, Tab, Tabs
 
 from forersi.config import Config, UiLanguage, read_ui_language, ui_language_path
 from forersi.ui.tui.work_progress.panels.detail_widgets import (
-    FORERSI_ANSI_LIGHT_THEME,
     SelectableBody,
     install_forersi_ansi_themes,
     resolve_tui_theme_config,
     set_active_syntax_light_theme,
+    with_forersi_css_variables,
 )
 from forersi.ui.tui.work_progress.panels.scrollbar import install_thin_scrollbar
 from forersi.utils.paths import write_private_text
@@ -136,7 +136,7 @@ class WorkflowCheckApp(App[int], inherit_bindings=False):
         margin: 0 2 1 2;
         padding: 0 1;
         background: $surface;
-        color: $text;
+        color: $surface-text;
     }
     #view-switcher { height: 1fr; }
     .check-scroll-pane { height: 1fr; padding: 0 2 1 2; }
@@ -146,6 +146,7 @@ class WorkflowCheckApp(App[int], inherit_bindings=False):
         margin: 0 0 1 0;
         padding: 0 1;
         background: $surface;
+        color: $surface-text;
     }
     #sections-split { height: 1fr; }
     #catalog-scroll {
@@ -175,6 +176,10 @@ class WorkflowCheckApp(App[int], inherit_bindings=False):
     }
     """
 
+    def get_css_variables(self) -> dict[str, str]:
+        """Extend active theme variables with ForeRSI defaults so built-in Textual themes resolve cleanly."""
+        return with_forersi_css_variables(super().get_css_variables())
+
     def __init__(
         self,
         *,
@@ -189,8 +194,9 @@ class WorkflowCheckApp(App[int], inherit_bindings=False):
         super().__init__(ansi_color=ansi_color)
         self.console.push_theme(MARKDOWN_CONSOLE_THEME)
         install_forersi_ansi_themes(self)
-        self.theme = initial_theme
-        set_active_syntax_light_theme(initial_theme == FORERSI_ANSI_LIGHT_THEME)
+        if initial_theme in self.available_themes:
+            self.theme = initial_theme
+        set_active_syntax_light_theme(not self.current_theme.dark)
 
         self.bundle = bundle
         self.config = config
@@ -283,7 +289,7 @@ class WorkflowCheckApp(App[int], inherit_bindings=False):
 
     def is_light_theme(self) -> bool:
         """Return `True` when the active Textual theme is light."""
-        return self.theme == FORERSI_ANSI_LIGHT_THEME
+        return not self.current_theme.dark
 
     # ------------------------------------------------------------------
     # State transitions & interactive actions

@@ -401,12 +401,12 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
             border: none !important;
             padding: 0 1;
             background: $surface !important;
-            color: $foreground !important;
+            color: $surface-text !important;
             text-style: none;
         }
         Input:focus, Input.-invalid:focus {
             background: $panel !important;
-            color: $foreground !important;
+            color: $surface-text !important;
             text-style: bold;
         }
         Input > .input--placeholder { color: $text-muted !important; }
@@ -948,13 +948,13 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
         label.display = True
 
     def caps_toggle_label(self) -> Text:
-        """Return the unified `[▴ 收起...]` / `[▸ 展开...]` label for the per-backend cap toggle."""
+        """Return the unified `[▾ 收起...]` / `[▸ 展开...]` label for the per-backend cap toggle."""
         if self.is_zh:
             return bracket_button_label(
-                "▴ 收起分项限额" if self.caps_expanded else "▸ 展开分项限额"
+                "▾ 收起分项限额" if self.caps_expanded else "▸ 展开分项限额"
             )
         return bracket_button_label(
-            "▴ Collapse per-backend caps" if self.caps_expanded else "▸ Expand per-backend caps"
+            "▾ Collapse per-backend caps" if self.caps_expanded else "▸ Expand per-backend caps"
         )
 
     def auto_resume_toggle_label(self) -> Text:
@@ -1016,10 +1016,18 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
             ):
                 banner_color = COLOR_ROSE if self.pause_diag.kind == "fault" else COLOR_AMBER
                 banner = Text()
-                headline = self.pause_diag.short_masthead or self.pause_diag.title
-                banner.append(f"! {headline}", style=f"bold {banner_color}")
                 if self.pause_diag.kind == "fault" and self.pause_diag.detail:
-                    banner.append(f"{'：' if is_zh else ': '}{self.pause_diag.detail}")
+                    banner.append(f"! {self.pause_diag.title}", style=f"bold {banner_color}")
+                    detail_text = self.pause_diag.detail.strip()
+                    if is_zh and detail_text.startswith(("异常原因：", "异常原因:")):
+                        detail_text = detail_text[5:].strip()
+                    if detail_text and (
+                        detail_text.rstrip(".。") != self.pause_diag.title.rstrip(".。")
+                    ):
+                        banner.append(f"{'：' if is_zh else ': '}{detail_text}")
+                else:
+                    headline = self.pause_diag.short_masthead or self.pause_diag.title
+                    banner.append(f"! {headline}", style=f"bold {banner_color}")
                 yield Static(banner, id="budget-banner")
 
             submission = (
@@ -1505,7 +1513,9 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
             for harness_key in ALL_HARNESS_KEYS:
                 self.query_one(f"#in-hcost-{harness_key}", Input).display = self.caps_expanded
                 self.query_one(f"#in-htok-{harness_key}", Input).display = self.caps_expanded
-            self.query_one("#btn-toggle-backend-caps", Button).label = self.caps_toggle_label()
+            caps_btn = self.query_one("#btn-toggle-backend-caps", Button)
+            caps_btn.label = self.caps_toggle_label()
+            caps_btn.refresh(layout=True)
             return
         if isinstance(event.button, DesktopAgyActionButton):
             if not self.owns_local_harness_storage:

@@ -705,8 +705,8 @@ def build_coordinator_refresh_modal(
             "Replaces the degraded context window in place while deterministically carrying over all verbatim user prompts, recent visible replies, and live session ledgers.",
             language,
         ),
-        confirm_label=translate("Refresh now [R]", language),
-        cancel_label=translate("Cancel [Esc]", language),
+        confirm_label=translate("Refresh now (R)", language),
+        cancel_label=translate("Cancel (Esc)", language),
     )
 
 

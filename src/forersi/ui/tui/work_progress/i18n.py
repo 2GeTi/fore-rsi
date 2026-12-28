@@ -750,6 +750,9 @@ def format_compact_account_handle(
         if common_len >= 3 and common_len < len(stem):
             max_diverge_tail = max(max_diverge_tail, len(stem) - common_len)
 
+    if trailing_digits == 0 and max_diverge_tail == 0 and cell_len(full_badge) - max_cells <= 2:
+        return _truncate_badge_cells(full_badge, max_cells)
+
     desired_tail = max(trailing_digits, max_diverge_tail, min(3, budget // 3))
     max_tail_budget = max(2, budget - 3)
     keep_tail_cells = min(max_tail_budget, max(2, desired_tail)) if budget >= 5 else 1
@@ -1508,8 +1511,7 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Partial quota": "部分模型限流",
     "Failover active": "已自动接力",
     "Remote host ({host})": "远端主机（{host}）",
-    "Compute & local resources": "实验与本机资源",
-    "Compute & remote resources": "实验与远端资源",
+    "Experiment compute resources": "实验计算资源",
     "Local machine": "本机环境",
     "{cores} CPU cores": "{cores} 核 CPU",
     "{cores} CPU cores (load {load:.1f})": "{cores} 核 CPU（负载 {load:.1f}）",
@@ -1549,16 +1551,16 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Replaces the degraded context window in place while deterministically carrying over all verbatim user prompts, recent visible replies, and live session ledgers.": (
         "原位替换多次压缩老化的对话窗口，自动零改写带入本场全部用户原话、近期完整可见问答与实时工作记录。"
     ),
-    "Refresh now [R]": "立即刷新 [R]",
-    "Cancel [Esc]": "取消 [Esc]",
+    "Refresh now (R)": "立即刷新 (R)",
+    "Cancel (Esc)": "取消 (Esc)",
     "Refreshing {agent} conversation in place…": "正在原位刷新 {agent} 对话窗口…",
     "Details": "详情",
-    "Details [d]": "详情 [d]",
+    "Details (d)": "详情 (d)",
     "Pause & fault diagnostics": "异常与暂停诊断",
     "Collapse": "收起",
     "Copy details": "复制详情",
-    "Copy [c]": "复制 [c]",
-    "Close [Esc]": "关闭 [Esc]",
+    "Copy (c)": "复制 (c)",
+    "Close (Esc)": "关闭 (Esc)",
     "Open {member} →": "定位 {member} →",
     "Open inner session →": "进入子会话 →",
     "Inner session": "关联子会话",

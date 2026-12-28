@@ -10,7 +10,7 @@ import time
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from datetime import datetime
-from typing import Any, Literal, cast
+from typing import Literal, cast
 
 from rich.text import Text
 
@@ -84,6 +84,141 @@ ALLOC_TOKEN_RE = re.compile(
 )
 
 
+def _allocation_spec_key(
+    allocation: AgentAllocation,
+    *,
+    default_harness: str,
+) -> tuple[str, str, str]:
+    """Return canonical `(harness_badge, model, effort)` grouping key for `allocation`."""
+    harness_raw = allocation.harness or default_harness
+    return (
+        display_harness_badge(harness_raw),
+        allocation.model.strip(),
+        (allocation.effort or default_harness_effort(harness_raw)).strip().lower(),
+    )
+
+
+def _has_allocation_shard_metadata(allocations: Sequence[AgentAllocation]) -> bool:
+    """Return `True` when any entry carries per-seat specialty/skills/knowledge or distinct caps."""
+    if any(a.specialty.strip() or a.skills or a.knowledge for a in allocations):
+        return True
+    return len({(a.max_subagents, a.elastic_slots) for a in allocations}) > 1
+
+
+def _claim_prior_allocations_for_chunk(
+    *,
+    harness_value: AgentHarness,
+    model: str,
+    effort: ReasoningEffort,
+    quota_value: int | Literal["unlimited"],
+    available_priors: list[AgentAllocation],
+    exact_key: tuple[str, str, str] | None,
+    default_harness: str,
+    default_subagents: int | None,
+    default_elastic: bool | None,
+) -> list[AgentAllocation]:
+    """Expand one parsed spec chunk back into `AgentAllocation` entries while preserving per-seat metadata."""
+    base_update = {"harness": harness_value, "model": model, "effort": effort}
+
+    def _fresh(
+        quota: int | Literal["unlimited"],
+        *,
+        subagents: int | None = default_subagents,
+        elastic: bool | None = default_elastic,
+    ) -> AgentAllocation:
+        return AgentAllocation(
+            harness=harness_value,
+            model=model,
+            effort=effort,
+            quota=quota,
+            max_subagents=subagents,
+            elastic_slots=elastic,
+        )
+
+    matched_indices = [
+        idx
+        for idx, prior in enumerate(available_priors)
+        if exact_key is None
+        or _allocation_spec_key(prior, default_harness=default_harness) == exact_key
+    ]
+    matched = [available_priors[idx] for idx in matched_indices]
+    if not matched or (exact_key is None and not _has_allocation_shard_metadata(matched)):
+        return [_fresh(quota_value)]
+
+    if quota_value == "unlimited":
+        for idx in reversed(matched_indices):
+            available_priors.pop(idx)
+        if len(matched) == 1 or any(item.quota == "unlimited" for item in matched):
+            return [
+                item.model_copy(
+                    update={
+                        **base_update,
+                        "quota": "unlimited" if len(matched) == 1 else item.quota,
+                    }
+                )
+                for item in matched
+            ]
+        return [
+            _fresh(
+                "unlimited", subagents=matched[0].max_subagents, elastic=matched[0].elastic_slots
+            )
+        ]
+
+    if quota_value == 0:
+        if exact_key is not None:
+            for idx in reversed(matched_indices):
+                available_priors.pop(idx)
+            if len(matched) == 1:
+                return [matched[0].model_copy(update={**base_update, "quota": 0})]
+        return [_fresh(0)]
+
+    if len(matched) == 1 and (
+        exact_key is not None
+        or matched[0].quota == "unlimited"
+        or int(matched[0].quota) <= quota_value
+    ):
+        return [
+            available_priors.pop(matched_indices[0]).model_copy(
+                update={**base_update, "quota": quota_value}
+            )
+        ]
+
+    if not _has_allocation_shard_metadata(matched):
+        for idx in reversed(matched_indices):
+            available_priors.pop(idx)
+        return [matched[0].model_copy(update={**base_update, "quota": quota_value})]
+
+    expanded: list[AgentAllocation] = []
+    remaining = quota_value
+    consumed_indices: list[int] = []
+    for idx in matched_indices:
+        if remaining <= 0:
+            break
+        prior = available_priors[idx]
+        if prior.quota == "unlimited":
+            expanded.append(prior.model_copy(update={**base_update, "quota": remaining}))
+            consumed_indices.append(idx)
+            remaining = 0
+            break
+        prior_quota = int(prior.quota)
+        if prior_quota <= 0:
+            continue
+        take = min(prior_quota, remaining)
+        expanded.append(prior.model_copy(update={**base_update, "quota": take}))
+        if take == prior_quota:
+            consumed_indices.append(idx)
+        else:
+            available_priors[idx] = prior.model_copy(update={"quota": prior_quota - take})
+        remaining -= take
+    for idx in reversed(consumed_indices):
+        available_priors.pop(idx)
+    if remaining > 0:
+        expanded.append(
+            _fresh(remaining, subagents=matched[0].max_subagents, elastic=matched[0].elastic_slots)
+        )
+    return expanded
+
+
 def parse_role_allocations_spec(
     raw: str,
     *,
@@ -95,7 +230,10 @@ def parse_role_allocations_spec(
     if not chunks:
         raise ValueError("Each role requires at least one model allocation.")
     default_subagents = prior_allocations[0].max_subagents if prior_allocations else None
-    parsed_allocations: list[AgentAllocation] = []
+    default_elastic = prior_allocations[0].elastic_slots if prior_allocations else None
+    parsed_chunks: list[
+        tuple[AgentHarness, str, ReasoningEffort, int | Literal["unlimited"], tuple[str, str, str]]
+    ] = []
     for chunk in chunks:
         match = ALLOC_TOKEN_RE.match(chunk)
         if match is None:
@@ -117,40 +255,99 @@ def parse_role_allocations_spec(
             None,
         )
         effort_text = (
-            raw_effort or matching_prior_effort or default_harness_effort(canonical_harness)
-        ).strip().lower()
+            (raw_effort or matching_prior_effort or default_harness_effort(canonical_harness))
+            .strip()
+            .lower()
+        )
         if effort_text not in VALID_EFFORTS:
             raise ValueError(
                 f"Unknown effort {effort_text!r} in {chunk!r} (valid: {', '.join(sorted(VALID_EFFORTS))})"
             )
-        quota_value: int | str = (
+        quota_value: int | Literal["unlimited"] = (
             1
             if raw_quota is None
             else ("unlimited" if raw_quota.lower() in ("unlimited", "∞") else int(raw_quota))
         )
+        model_name = raw_model.strip()
+        effort_value = cast("ReasoningEffort", effort_text)
+        parsed_chunks.append(
+            (harness_value, model_name, effort_value, quota_value, (badge, model_name, effort_text))
+        )
+
+    available_priors = list(prior_allocations)
+    resolved_by_chunk: list[list[AgentAllocation] | None] = [None] * len(parsed_chunks)
+    for idx, (harness_value, model_name, effort_value, quota_value, spec_key) in enumerate(
+        parsed_chunks
+    ):
+        if any(
+            _allocation_spec_key(prior, default_harness=default_harness) == spec_key
+            for prior in available_priors
+        ):
+            subagent_cap = next(
+                (prior.max_subagents for prior in prior_allocations if prior.model == model_name),
+                default_subagents,
+            )
+            resolved_by_chunk[idx] = _claim_prior_allocations_for_chunk(
+                harness_value=harness_value,
+                model=model_name,
+                effort=effort_value,
+                quota_value=quota_value,
+                available_priors=available_priors,
+                exact_key=spec_key,
+                default_harness=default_harness,
+                default_subagents=subagent_cap,
+                default_elastic=default_elastic,
+            )
+
+    for idx, (harness_value, model_name, effort_value, quota_value, _spec_key) in enumerate(
+        parsed_chunks
+    ):
+        if resolved_by_chunk[idx] is not None:
+            continue
         subagent_cap = next(
-            (prior.max_subagents for prior in prior_allocations if prior.model == raw_model),
+            (prior.max_subagents for prior in prior_allocations if prior.model == model_name),
             default_subagents,
         )
-        parsed_allocations.append(
-            AgentAllocation(
-                harness=harness_value,
-                model=raw_model.strip(),
-                effort=cast("ReasoningEffort", effort_text),
-                quota=cast("Any", quota_value),
-                max_subagents=subagent_cap,
-            )
+        resolved_by_chunk[idx] = _claim_prior_allocations_for_chunk(
+            harness_value=harness_value,
+            model=model_name,
+            effort=effort_value,
+            quota_value=quota_value,
+            available_priors=available_priors,
+            exact_key=None,
+            default_harness=default_harness,
+            default_subagents=subagent_cap,
+            default_elastic=default_elastic,
         )
+
+    parsed_allocations: list[AgentAllocation] = []
+    for chunk_allocs in resolved_by_chunk:
+        if chunk_allocs:
+            parsed_allocations.extend(chunk_allocs)
     return parsed_allocations
 
 
-def format_allocation_spec(allocations: list[AgentAllocation], *, default_harness: str) -> str:
-    """Format role `AgentAllocation` list into concise human syntax (`agy/model@high x 3`)."""
+def format_allocation_spec(
+    allocations: Sequence[AgentAllocation],
+    *,
+    default_harness: str,
+) -> str:
+    """Format role `AgentAllocation` list into concise human syntax, folding repeated specs into `x N`."""
+    grouped_order: list[tuple[str, str, str]] = []
+    grouped_quotas: dict[tuple[str, str, str], int | Literal["unlimited"]] = {}
+    for allocation in allocations:
+        key = _allocation_spec_key(allocation, default_harness=default_harness)
+        if key not in grouped_quotas:
+            grouped_order.append(key)
+            grouped_quotas[key] = allocation.quota
+        elif grouped_quotas[key] == "unlimited" or allocation.quota == "unlimited":
+            grouped_quotas[key] = "unlimited"
+        else:
+            grouped_quotas[key] = int(grouped_quotas[key]) + int(allocation.quota)
     return ", ".join(
-        f"{display_harness_badge(a.harness or default_harness)}/{a.model}@"
-        f"{a.effort or default_harness_effort(a.harness or default_harness)} x "
-        f"{'∞' if a.quota == 'unlimited' else a.quota}"
-        for a in allocations
+        f"{badge}/{model}@{effort} x "
+        f"{'∞' if grouped_quotas[(badge, model, effort)] == 'unlimited' else grouped_quotas[(badge, model, effort)]}"
+        for badge, model, effort in grouped_order
     )
 
 

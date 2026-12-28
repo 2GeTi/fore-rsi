@@ -51,10 +51,11 @@ from forersi.ui.tui.work_progress.panels.detail_widgets import (
     ProseText,
     display_cell_len,
     format_action_button,
+    format_inline_disclosure_button,
 )
-from forersi.ui.tui.work_progress.panels.overview_tab import append_host_telemetry_spans
 from forersi.ui.tui.work_progress.session.resource_status import (
     ResourceTelemetrySnapshot,
+    compact_deployment_summary,
     read_resource_telemetry,
 )
 from forersi.ui.tui.work_progress.session.team_snapshot import (
@@ -128,7 +129,7 @@ def render_cost_view(details: ProgressDetails, summary: SessionUsageSummary) -> 
         summary.is_empty
         and not budgets.has_any
         and resources.configured_count == 0
-        and not resources.host.has_telemetry
+        and not resources.deployment_summary
     ):
         return Text(app.tr("No token or experiment usage recorded yet"), style="dim")
 
@@ -208,9 +209,8 @@ def render_cost_view(details: ProgressDetails, summary: SessionUsageSummary) -> 
     max_kpi_width = min(TABLE_MAX_WIDTH, avail_width)
     parts.extend(_layout_kpi_pills(kpi_pills, max_width=max_kpi_width))
 
-    # Section 1a: Live experiment compute slots and local or remote host resources.
-    host = resources.host
-    if resources.configured_count > 0 or host.has_telemetry:
+    # Section 1a: Live experiment compute slots and target deployment environment (host CPU/RAM/disk lives on Overview).
+    if resources.configured_count > 0 or resources.deployment_summary:
         if parts:
             parts.append(Text(""))
         res_sub = (
@@ -218,13 +218,8 @@ def render_cost_view(details: ProgressDetails, summary: SessionUsageSummary) -> 
             if resources.is_delegated_inner
             else (str(resources.configured_count) if resources.configured_count > 0 else "")
         )
-        res_title = (
-            app.tr("Compute & remote resources")
-            if host.remote_ssh_target
-            else app.tr("Compute & local resources")
-        )
         res_heading, res_expanded = details.collapsible_section_heading(
-            res_title,
+            app.tr("Experiment compute resources"),
             section_key="cost:resources",
             subtitle=res_sub,
         )
@@ -404,21 +399,62 @@ def _render_compute_and_host_section(
     avail_width: int,
     budget: int,
 ) -> list[RenderableType]:
-    """Render local or remote host CPU/RAM/SSD headroom and per-slot experiment lease table."""
+    """Render collapsible target deployment environment summary and per-slot experiment lease table."""
     app = details.app
     blocks: list[RenderableType] = []
     prose_cap = min(TABLE_MAX_WIDTH, avail_width)
-    host = resources.host
-    if host.has_telemetry:
-        host_line = ProseText()
-        append_host_telemetry_spans(host_line, host, app.tr, include_host_label=True)
-        blocks.append(MaxWidthBlock(host_line, max_width=prose_cap, indent=_BLOCK_INDENT))
 
     if resources.deployment_summary:
-        dep_line = ProseText()
-        dep_line.append(f"{app.tr('Target environment')}  ", style="dim")
-        dep_line.append(resources.deployment_summary)
-        blocks.append(MaxWidthBlock(dep_line, max_width=prose_cap, indent=_BLOCK_INDENT))
+        compact_target = compact_deployment_summary(
+            resources.deployment_summary,
+            max_chars=max(44, min(88, prose_cap - 24)),
+        )
+        has_extra_topology = (
+            compact_target != resources.deployment_summary
+            or len(resources.deployment_details) > 1
+        )
+        if not has_extra_topology:
+            dep_line = ProseText()
+            dep_line.append(f"{app.tr('Target environment')}  ", style="dim")
+            dep_line.append(compact_target)
+            blocks.append(MaxWidthBlock(dep_line, max_width=prose_cap, indent=_BLOCK_INDENT))
+        elif not details.is_section_expanded("cost:target_env_full", default=False):
+            dep_line = ProseText()
+            dep_line.append(f"{app.tr('Target environment')}  ", style="dim")
+            dep_line.append(compact_target)
+            dep_line.append("  ")
+            dep_line.append_text(
+                format_inline_disclosure_button(
+                    expanded=False,
+                    expand_label=app.tr("Expand"),
+                    collapse_label=app.tr("Collapse"),
+                    action="app.toggle_section('cost:target_env_full', False)",
+                )
+            )
+            blocks.append(MaxWidthBlock(dep_line, max_width=prose_cap, indent=_BLOCK_INDENT))
+        else:
+            dep_head = ProseText()
+            dep_head.append(f"{app.tr('Target environment')}  ", style="dim")
+            dep_head.append_text(
+                format_inline_disclosure_button(
+                    expanded=True,
+                    expand_label=app.tr("Expand"),
+                    collapse_label=app.tr("Collapse"),
+                    action="app.toggle_section('cost:target_env_full', False)",
+                )
+            )
+            blocks.append(MaxWidthBlock(dep_head, max_width=prose_cap, indent=_BLOCK_INDENT))
+            detail_rows = (
+                resources.deployment_details
+                if resources.deployment_details
+                else (("", resources.deployment_summary),)
+            )
+            for key_lbl, val_txt in detail_rows:
+                row_line = ProseText()
+                if key_lbl:
+                    row_line.append(f"{key_lbl}: ", style="dim")
+                row_line.append(val_txt)
+                blocks.append(MaxWidthBlock(row_line, max_width=prose_cap, indent="    "))
 
     if resources.slots:
         slot_cells: list[Text] = []

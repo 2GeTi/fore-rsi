@@ -74,6 +74,7 @@ from forersi.ui.tui.work_progress.session.resource_status import (
     HostResourceSnapshot,
     InnerExperimentPulse,
     ResourceTelemetrySnapshot,
+    compact_deployment_summary,
 )
 from forersi.ui.tui.work_progress.session.team_snapshot import effective_member_state
 from forersi.workflow_runtimes.evaluation.ladder import AUTO_EVAL_AGENT_NAME
@@ -86,7 +87,6 @@ if TYPE_CHECKING:
 __all__ = [
     "OVERVIEW_NOTE_CELLS",
     "active_prenode_activities",
-    "append_host_telemetry_spans",
     "build_measurement_color_legend",
     "format_subworkflow_progress_text",
     "render_overview_view",
@@ -128,7 +128,10 @@ def render_overview_view(details: ProgressDetails) -> RenderableType:
     inner_sessions = getattr(app, "root_inner_sessions", ()) if is_root else ()
     resources: ResourceTelemetrySnapshot | None = getattr(app, "resource_telemetry", None)
     has_resources = resources is not None and (
-        resources.host.has_telemetry or resources.configured_count > 0 or bool(resources.slots)
+        resources.host.has_telemetry
+        or resources.configured_count > 0
+        or bool(resources.slots)
+        or bool(resources.deployment_summary)
     )
     if (
         not goal
@@ -428,22 +431,12 @@ def render_overview_view(details: ProgressDetails) -> RenderableType:
     return Group(*parts)
 
 
-def append_host_telemetry_spans(
+def _append_host_telemetry_spans(
     line: ProseText,
     host: HostResourceSnapshot,
     tr: Callable[[str], str],
-    *,
-    include_host_label: bool = True,
 ) -> None:
     """Append localized CPU/load, RAM, GPU, and color-coded disk headroom onto `line`."""
-    if include_host_label:
-        host_label = (
-            tr("Remote host ({host})").format(host=host.remote_ssh_target)
-            if host.remote_ssh_target
-            else tr("Local machine")
-        )
-        line.append(f"{host_label}  ", style="dim")
-
     host_bits = [part for part in (host.os_arch,) if part]
     if host.cpu_cores > 0:
         host_bits.append(
@@ -473,10 +466,11 @@ def append_host_telemetry_spans(
     if host.disk_total_gib > 0.0:
         if host_bits:
             line.append("  ", style="dim")
+        free_ratio = max(0.0, min(1.0, host.disk_free_gib / host.disk_total_gib))
         disk_style = (
             f"bold {COLOR_ROSE}"
-            if host.disk_free_gib < 6.0
-            else (COLOR_AMBER if host.disk_free_gib < 12.0 else COLOR_GREEN)
+            if free_ratio <= 0.05
+            else (COLOR_AMBER if free_ratio <= 0.15 else COLOR_GREEN)
         )
         line.append(
             tr("Disk {free:.1f} / {total:.1f} GiB free ({used:.0f}% used)").format(
@@ -496,7 +490,8 @@ def _render_overview_host_resources(
     app = details.app
     host = resources.host
     has_slots = resources.configured_count > 0 or bool(resources.slots)
-    if not host.has_telemetry and not has_slots:
+    has_deploy = bool(resources.deployment_summary)
+    if not host.has_telemetry and not has_slots and not has_deploy:
         return []
 
     prose_cap = min(TABLE_MAX_WIDTH, details.available_content_width())
@@ -532,13 +527,17 @@ def _render_overview_host_resources(
         return blocks
     if host.has_telemetry:
         host_line = ProseText()
-        append_host_telemetry_spans(
-            host_line,
-            host,
-            app.tr,
-            include_host_label=False,
-        )
+        _append_host_telemetry_spans(host_line, host, app.tr)
         blocks.append(MaxWidthBlock(host_line, max_width=prose_cap, indent="  "))
+
+    if has_deploy:
+        target_cap = max(44, min(88, prose_cap - 14))
+        target_line = ProseText()
+        target_line.append(f"{app.tr('Target environment')}  ", style="dim")
+        target_line.append(
+            compact_deployment_summary(resources.deployment_summary, max_chars=target_cap)
+        )
+        blocks.append(MaxWidthBlock(target_line, max_width=prose_cap, indent="  "))
 
     if has_slots:
         online = max(resources.online_count, resources.in_use_count)

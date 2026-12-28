@@ -148,38 +148,63 @@ class AgentTeamGraph(VirtualizedCardCanvas[TeamPlacedCard]):
         self._last_completed = False
         self._last_standby_live = False
         self._last_width_bucket = -1
+        self._last_layout_width = -1
 
     def _viewport_width(self) -> int:
         """Return current usable horizontal terminal cells (`0` before layout settles)."""
-        return (
-            self.scrollable_content_region.width
-            or self.size.width
-            or getattr(self.app.size, "width", 0)
-        )
+        if self.scrollable_content_region.width > 0:
+            return self.scrollable_content_region.width
+        if self.size.width > 0:
+            return max(0, self.size.width - 1)
+        app_w = getattr(self.app.size, "width", 0)
+        # Subtract `#graphs` horizontal padding (`0 2` = 4 cells) and 1-cell vertical scrollbar.
+        return max(0, app_w - 5) if app_w > 0 else 0
 
     @staticmethod
     def _width_bucket(view_w: int) -> int:
-        """Classify `view_w` into responsive layout tiers (`0`: narrow, `1`: compact, `2`: wide)."""
+        """Classify `view_w` into responsive layout tiers (`0`: narrow, `1`: compact, `2`: medium, `3`: wide)."""
         if 0 < view_w < _NARROW_STACK_THRESHOLD:
             return 0
         if 0 < view_w < 148:
             return 1
-        return 2
+        if 0 < view_w < 176:
+            return 2
+        return 3
 
-    def on_resize(self, event: events.Resize) -> None:
-        """Reflow columns when crossing responsive width breakpoints (`375px` vs `1440px`)."""
-        bucket = self._width_bucket(event.size.width)
-        if bucket != self._last_width_bucket and (
+    def _reflow_if_needed(self, width: int) -> None:
+        """Reflow columns when crossing responsive breakpoints or changing usable multi-column width."""
+        if not (
             self.snapshot.members
             or self.snapshot.context_cards
             or self.snapshot.pending_explorer_slots > 0
         ):
+            return
+        bucket = self._width_bucket(width)
+        needs_fit = (
+            width > 0
+            and width != self._last_layout_width
+            and (
+                bucket != self._last_width_bucket
+                or self.canvas_width > width
+                or width < 176
+                or self._last_layout_width < 176
+            )
+        )
+        if bucket != self._last_width_bucket or needs_fit:
             self.show_team(
                 self.snapshot,
                 live=self._last_live,
                 completed=self._last_completed,
                 standby_live=self._last_standby_live,
             )
+
+    def on_show(self) -> None:
+        """Refit multi-column widths against the settled viewport as soon as the Team tab shows."""
+        self._reflow_if_needed(self._viewport_width())
+
+    def on_resize(self, event: events.Resize) -> None:
+        """Reflow columns when crossing responsive width breakpoints (`375px` vs `1440px`)."""
+        self._reflow_if_needed(self._viewport_width() or max(0, event.size.width - 1))
 
     def show_team(
         self,
@@ -207,6 +232,7 @@ class AgentTeamGraph(VirtualizedCardCanvas[TeamPlacedCard]):
         self._last_standby_live = standby_live
         view_w = self._viewport_width()
         self._last_width_bucket = self._width_bucket(view_w)
+        self._last_layout_width = view_w
         self.box_lines = {}
         self.edge_h_cells = {}
         self.edge_v_cells = {}
@@ -271,14 +297,15 @@ class AgentTeamGraph(VirtualizedCardCanvas[TeamPlacedCard]):
             + len(stage_columns)
             + (1 if downstream_ctx else 0)
         )
-        is_four_col_medium = not is_compact and total_col_count >= 4 and 0 < view_w < 168
-        ctrl_w = 27 if is_compact else 32
+        is_four_col_medium = self._last_width_bucket == 2 and total_col_count >= 4
+        pad_x = 0 if (is_four_col_medium or (is_compact and total_col_count >= 4)) else _TEAM_PAD_X
+        ctrl_w = 27 if is_compact else (30 if is_four_col_medium else 32)
         author_w = 34 if is_compact else (39 if is_four_col_medium else 41)
-        exp_stage_w = 31 if is_compact else (41 if is_four_col_medium else 47)
-        stage_w = 29 if is_compact else 31
+        exp_stage_w = 31 if is_compact else (39 if is_four_col_medium else 47)
+        stage_w = 28 if is_compact else (30 if is_four_col_medium else 31)
         ctx_w = 32 if is_compact else (42 if total_col_count <= 2 else 39)
-        bus_w = 6 if (is_compact or is_four_col_medium) else (7 if total_col_count >= 4 else 8)
-        ctrl_gap = 3 if (is_compact or total_col_count >= 4) else 4
+        bus_w = 5 if (is_compact or is_four_col_medium) else (7 if total_col_count >= 4 else 8)
+        ctrl_gap = 2 if is_compact else (3 if total_col_count >= 4 else 4)
 
         columns: list[_TeamColumnSpec] = []
         if upstream_ctx:
@@ -329,23 +356,26 @@ class AgentTeamGraph(VirtualizedCardCanvas[TeamPlacedCard]):
                 )
             )
 
-        if is_four_col_medium and view_w > 0 and len(columns) >= 4:
-            gaps_total = 2 * _TEAM_PAD_X + sum(
+        if view_w > 0 and len(columns) >= 4:
+            gaps_total = 2 * pad_x + sum(
                 (ctrl_gap if columns[i - 1].kind == "control" else bus_w)
                 for i in range(1, len(columns))
             )
             excess = (sum(c.width for c in columns) + gaps_total) - view_w
+            if excess > 0 and ctrl_gap > 2:
+                ctrl_gap = 2
+                excess -= 1
             if excess > 0:
                 widths = [c.width for c in columns]
                 mins = [
-                    29
+                    26
                     if c.kind == "control"
-                    else (36 if idx == 1 else (34 if c.key == "experimenters" else 29))
+                    else (33 if idx == 1 else (31 if c.key == "experimenters" else 26))
                     for idx, c in enumerate(columns)
                 ]
                 while excess > 0:
                     shrunk = False
-                    for idx in (1, 0, len(columns) - 1, 2):
+                    for idx in (2, 1, 0, len(columns) - 1):
                         if idx < len(widths) and widths[idx] > mins[idx] and excess > 0:
                             widths[idx] -= 1
                             excess -= 1
@@ -373,8 +403,8 @@ class AgentTeamGraph(VirtualizedCardCanvas[TeamPlacedCard]):
             pool_queues_map["experimenters"] = tuple(dict.fromkeys((*existing_q, *prefixed_exp)))
 
         cards_top_y = _TEAM_PAD_Y + _HEADER_ROWS
-        header_row = Text(" " * _TEAM_PAD_X, no_wrap=True)
-        cur_x = _TEAM_PAD_X
+        header_row = Text(" " * pad_x, no_wrap=True)
+        cur_x = pad_x
 
         col_x_by_idx: list[int] = []
         col_bottom_by_idx: list[int] = []
@@ -706,7 +736,7 @@ class AgentTeamGraph(VirtualizedCardCanvas[TeamPlacedCard]):
                     )
 
         self.header_row = header_row
-        self._finalize_team_canvas(old_size=old_size)
+        self._finalize_team_canvas(old_size=old_size, pad_x=pad_x)
 
     def _render_narrow_stacked_team(
         self,
@@ -1685,9 +1715,9 @@ class AgentTeamGraph(VirtualizedCardCanvas[TeamPlacedCard]):
         """Render base seat name, shift badge (`第N棒`/`GN`), live `tool_calls`, and `@account` chip."""
         inner_w = max(8, width - 4)
         eff_right_w = (
-            min(right_width, max(4, inner_w - max(8, inner_w // 2) - 2)) if right_width > 0 else 0
+            min(right_width, max(4, inner_w - max(8, inner_w // 2) - 1)) if right_width > 0 else 0
         )
-        avail = inner_w if eff_right_w <= 0 else max(6, inner_w - eff_right_w - 2)
+        avail = inner_w if eff_right_w <= 0 else max(6, inner_w - eff_right_w - 1)
         base_name, shift_tag = self._resolve_logical_seat_parts(member)
         min_name_w = _min_member_name_budget(base_name)
         shift_w = (1 + cell_len(shift_tag)) if shift_tag else 0

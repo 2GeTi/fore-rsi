@@ -1079,7 +1079,7 @@ def render_overview_pause_card(
                 color=accent,
             )
         )
-    actions.append(format_action_button(app.tr("Details [d]"), action="app.open_pause_details"))
+    actions.append(format_action_button(app.tr("Details (d)"), action="app.open_pause_details"))
     actions.append(format_action_button(app.tr("Copy details"), action="app.copy_pause_details"))
     if diagnostic.actor_member and "/" in diagnostic.actor_member:
         wg_name, ag_name = diagnostic.actor_member.split("/", 1)
@@ -1325,9 +1325,9 @@ class PauseDetailModal(ModalScreen[str | None]):
             utility_buttons.append(
                 _btn(self._tr("Open {member} →").format(member=short_member), "pause-detail-member")
             )
-        utility_buttons.append(_btn(self._tr("Copy [c]"), "pause-detail-copy"))
+        utility_buttons.append(_btn(self._tr("Copy (c)"), "pause-detail-copy"))
 
-        primary_buttons = [_btn(self._tr("Close [Esc]"), "pause-detail-close")]
+        primary_buttons = [_btn(self._tr("Close (Esc)"), "pause-detail-close")]
         if self.primary_label:
             primary_buttons.append(_btn(self.primary_label, "pause-detail-recover", primary=True))
 

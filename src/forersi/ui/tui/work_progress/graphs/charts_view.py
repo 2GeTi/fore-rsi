@@ -83,7 +83,6 @@ from forersi.ui.tui.work_progress.i18n import (
 from forersi.ui.tui.work_progress.panels.detail_widgets import (
     format_action_button,
     format_overview_number,
-    read_client_light_signal,
 )
 from forersi.ui.tui.work_progress.session.resource_status import read_inner_experiment_pulse
 from forersi.ui.tui.work_progress.session.subworkflows import file_stat_signature
@@ -415,12 +414,8 @@ class ProgressChartsView(Static):
         return True
 
     def is_dark_theme(self) -> bool:
-        """Resolve dark vs light TUI chart theme from live `runtime/.client-light` or Textual theme."""
-        app = self.progress_app
-        client_light = read_client_light_signal(app.root_session_directory)
-        if client_light is not None:
-            return not client_light
-        return bool(app.current_theme.dark)
+        """Resolve dark vs light TUI chart theme from `WorkProgressApp`'s active Textual theme."""
+        return bool(self.progress_app.current_theme.dark)
 
     def _build_session_context(
         self,

@@ -12,6 +12,7 @@ Workflow-layer `Overview` and `Progress charts`.
 
 from __future__ import annotations
 
+import re
 import sqlite3
 import time
 from collections.abc import Mapping, Sequence
@@ -65,6 +66,7 @@ __all__ = [
     "InnerExperimentPulse",
     "InnerFrontierMetricRow",
     "ResourceTelemetrySnapshot",
+    "compact_deployment_summary",
     "read_inner_experiment_pulse",
     "read_resource_telemetry",
 ]
@@ -118,6 +120,7 @@ class ResourceTelemetrySnapshot:
     deployment_summary: str
     slots: tuple[ComputeSlotRow, ...]
     host: HostResourceSnapshot
+    deployment_details: tuple[tuple[str, str], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -228,7 +231,9 @@ def read_resource_telemetry(
     ):
         return cached.snapshot
 
-    configured_units, online_units, deployment_summary = read_revision_resource_pools(target_dir)
+    configured_units, online_units, deployment_summary, deployment_details = (
+        read_revision_resource_pools(target_dir)
+    )
     leased_by_unit, unmapped_leases = read_active_unit_leases(
         target_dir,
         fallback_items=items if not delegated else (),
@@ -308,6 +313,7 @@ def read_resource_telemetry(
         online_count=online_count,
         in_use_count=in_use_count,
         deployment_summary=deployment_summary,
+        deployment_details=deployment_details,
         slots=tuple(slot_rows),
         host=host,
     )
@@ -634,11 +640,11 @@ def resolve_compute_owner_directory(
 
 def read_revision_resource_pools(
     target_dir: Path,
-) -> tuple[dict[str, str], dict[str, str], str]:
-    """Read `(configured_units, online_units, deployment_summary)` from `runtime/task/revision_*.json`."""
+) -> tuple[dict[str, str], dict[str, str], str, tuple[tuple[str, str], ...]]:
+    """Read `(configured_units, online_units, deployment_summary, deployment_details)` from revisions."""
     task_dir = target_dir / WorkflowConfig.RUNTIME_DIR_NAME / "task"
     if not task_dir.is_dir():
-        return {}, {}, ""
+        return {}, {}, "", ()
     rev_files: list[tuple[int, Path]] = []
     with suppress(OSError):
         for path in task_dir.iterdir():
@@ -647,35 +653,42 @@ def read_revision_resource_pools(
                 if num_part.isdigit():
                     rev_files.append((int(num_part), path))
     if not rev_files:
-        return {}, {}, ""
+        return {}, {}, "", ()
     rev_files.sort(key=lambda pair: pair[0])
 
-    first_units, first_deploy = extract_revision_units_and_deploy(rev_files[0][1])
+    first_units, first_deploy, first_details = extract_revision_units_and_deploy(rev_files[0][1])
     if len(rev_files) == 1:
-        return first_units, dict(first_units), first_deploy
+        return first_units, dict(first_units), first_deploy, first_details
 
-    latest_units, latest_deploy = extract_revision_units_and_deploy(rev_files[-1][1])
+    latest_units, latest_deploy, latest_details = extract_revision_units_and_deploy(rev_files[-1][1])
     configured = dict(first_units)
     for _, mid_path in rev_files[1:]:
-        mid_units, _ = extract_revision_units_and_deploy(mid_path)
+        mid_units, _, _ = extract_revision_units_and_deploy(mid_path)
         for uid, spec in mid_units.items():
             configured[uid] = spec or configured.get(uid, "")
-    return configured, latest_units, (latest_deploy or first_deploy)
+    return (
+        configured,
+        latest_units,
+        (latest_deploy or first_deploy),
+        (latest_details or first_details),
+    )
 
 
-def extract_revision_units_and_deploy(rev_path: Path) -> tuple[dict[str, str], str]:
-    """Parse `experiment_resources.units` and a 1-line `deployment_resources` summary from `rev_path`."""
+def extract_revision_units_and_deploy(
+    rev_path: Path,
+) -> tuple[dict[str, str], str, tuple[tuple[str, str], ...]]:
+    """Parse `experiment_resources.units`, 1-line `deployment_summary`, and structured details."""
     raw = read_json_object(rev_path)
     if not raw:
-        return {}, ""
+        return {}, "", ()
     sub = raw.get("task_submission")
     body = sub if isinstance(sub, Mapping) else raw
     constraints = body.get("constraints")
     if not isinstance(constraints, Mapping):
-        return {}, ""
+        return {}, "", ()
     resources = constraints.get("resources")
     if not isinstance(resources, Mapping):
-        return {}, ""
+        return {}, "", ()
 
     units_out: dict[str, str] = {}
     exp_res = resources.get("experiment_resources")
@@ -693,24 +706,50 @@ def extract_revision_units_and_deploy(rev_path: Path) -> tuple[dict[str, str], s
                     units_out[uid] = ""
 
     deploy_summary = ""
+    deploy_details: list[tuple[str, str]] = []
     dep_res = resources.get("deployment_resources")
     if isinstance(dep_res, Mapping):
-        for preferred_key in ("gpu", "serving_target", "per_node_spec", "hardware", "target"):
+        for preferred_key in (
+            "cluster_topology",
+            "topology",
+            "cluster",
+            "gpu",
+            "serving_target",
+            "per_node_spec",
+            "hardware",
+            "target",
+        ):
             val = dep_res.get(preferred_key)
             if isinstance(val, str) and val.strip():
                 deploy_summary = " ".join(val.split())
                 break
-        if not deploy_summary:
-            bits: list[str] = []
-            for k, v in dep_res.items():
-                if isinstance(v, str | int | float) and str(v).strip():
-                    bits.append(f"{k}: {v}")
-                if len(bits) >= 2:
-                    break
-            deploy_summary = ", ".join(bits)
+        for k, v in dep_res.items():
+            formatted = format_resource_value(v)
+            if formatted:
+                clean_key = str(k).strip().replace("_", " ")
+                deploy_details.append((clean_key, formatted))
+        if not deploy_summary and deploy_details:
+            deploy_summary = deploy_details[0][1]
     elif isinstance(dep_res, str):
         deploy_summary = " ".join(dep_res.split())
-    return units_out, deploy_summary
+        if deploy_summary:
+            deploy_details.append(("", deploy_summary))
+    return units_out, deploy_summary, tuple(deploy_details)
+
+
+_LONG_PAREN_RE = re.compile(r"\s*\([^()]{44,}\)")
+
+
+def compact_deployment_summary(summary: str, *, max_chars: int = 84) -> str:
+    """Distill a verbose cluster topology line into a crisp 1-line hardware/deployment summary."""
+    cleaned = " ".join(summary.split()).strip()
+    if not cleaned:
+        return ""
+    if len(cleaned) <= max_chars:
+        return cleaned
+    stripped = " ".join(_LONG_PAREN_RE.sub("", cleaned).split()).strip(" ,;:")
+    candidate = stripped if len(stripped) >= 16 else cleaned
+    return compact_unit_spec(candidate, max_chars=max_chars)
 
 
 def read_active_unit_leases(

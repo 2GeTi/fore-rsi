@@ -482,14 +482,14 @@ def format_left_right_card_line(*, left: Text, right: Text, width: int) -> Text:
         return padded_card_line(left, width)
     l_copy = left.copy()
     r_copy = right.copy()
-    if l_copy.cell_len + r_copy.cell_len + 2 > inner_w:
-        max_right = max(4, inner_w - min(l_copy.cell_len, max(8, inner_w // 2)) - 2)
+    if l_copy.cell_len + r_copy.cell_len + 1 > inner_w:
+        max_right = max(4, inner_w - min(l_copy.cell_len, max(8, inner_w // 2)) - 1)
         if r_copy.cell_len > max_right:
             r_copy.truncate(max_right, overflow="ellipsis")
-        max_left = max(6, inner_w - r_copy.cell_len - 2)
+        max_left = max(6, inner_w - r_copy.cell_len - 1)
         if l_copy.cell_len > max_left:
             l_copy.truncate(max_left, overflow="ellipsis")
-    gap = max(2, inner_w - l_copy.cell_len - r_copy.cell_len)
+    gap = max(1, inner_w - l_copy.cell_len - r_copy.cell_len)
     return padded_card_line(Text.assemble(l_copy, " " * gap, r_copy), width)
 
 

@@ -66,6 +66,7 @@ __all__ = [
     "SplitPanelHost",
     "clean_goal_display",
     "clean_inline_latex",
+    "client_light_marker_signature",
     "display_cell_len",
     "divide_cjk_line",
     "format_action_button",
@@ -89,6 +90,7 @@ __all__ = [
     "summarize_goal_preview",
     "summarize_lead_text",
     "syntax_theme_for_light",
+    "with_forersi_css_variables",
 ]
 
 PROSE_MAX_WIDTH = 108
@@ -153,7 +155,7 @@ Screen Input {
 }
 Tooltip, Tooltip:ansi, Toast, Toast:ansi {
     background: $surface;
-    color: $text;
+    color: $surface-text;
     border: round #64748b;
     padding: 0 1;
 }
@@ -740,6 +742,7 @@ def install_forersi_ansi_themes(app: App[Any]) -> None:
                 "text": "ansi_default",
                 "text-muted": "#94a3b8",
                 "text-disabled": "#64748b",
+                "surface-text": "#f1f5f9",
             },
         )
     )
@@ -752,37 +755,48 @@ def install_forersi_ansi_themes(app: App[Any]) -> None:
             error="#be123c",
             success="#047857",
             accent="#059669",
-            foreground="ansi_default",
-            background="ansi_default",
+            foreground="#0f172a",
+            background="#f8fafc",
             surface="#e6ebf2",
             panel="#d8e0ec",
             dark=False,
             variables={
-                "text": "ansi_default",
-                "text-muted": "#64748b",
+                "text": "#0f172a",
+                "text-muted": "#475569",
                 "text-disabled": "#94a3b8",
             },
         )
     )
 
 
-def resolve_tui_theme_config(session_directory: Path | None = None) -> tuple[bool, str]:
+def with_forersi_css_variables(variables: dict[str, str]) -> dict[str, str]:
+    """Provide theme-aware defaults for ForeRSI CSS variables across built-in Textual themes."""
+    variables.setdefault("surface-text", variables.get("text", "ansi_default"))
+    return variables
+
+
+def resolve_tui_theme_config(
+    session_directory: Path | None = None,
+    *,
+    trust_client_light: bool = True,
+) -> tuple[bool, str]:
     """Resolve `(ansi_color, theme_name)` from `TEXTUAL_THEME`, live `.client-light`, or `COLORFGBG`."""
     env_theme = (os.environ.get("TEXTUAL_THEME") or "").strip()
     if env_theme:
         mapped = ANSI_THEME_ALIASES.get(env_theme, env_theme)
         return mapped in (FORERSI_ANSI_DARK_THEME, FORERSI_ANSI_LIGHT_THEME), mapped
-    client_light = read_client_light_signal(session_directory)
-    if client_light is not None:
-        return True, (FORERSI_ANSI_LIGHT_THEME if client_light else FORERSI_ANSI_DARK_THEME)
+    if trust_client_light:
+        client_light = read_client_light_signal(session_directory)
+        if client_light is not None:
+            return True, (FORERSI_ANSI_LIGHT_THEME if client_light else FORERSI_ANSI_DARK_THEME)
     colorfgbg = (os.environ.get("COLORFGBG") or "").strip()
     if ";" in colorfgbg and colorfgbg.rsplit(";", 1)[-1].strip() in ("7", "15"):
         return True, FORERSI_ANSI_LIGHT_THEME
     return True, FORERSI_ANSI_DARK_THEME
 
 
-def read_client_light_signal(session_directory: Path | None) -> bool | None:
-    """Read `<root_session>/runtime/.client-light` synced by `forersi-terminal`, or `None` when absent."""
+def _resolve_client_light_marker(session_directory: Path | None) -> Path | None:
+    """Locate `<root_session>/runtime/.client-light` walking upward out of `subworkflows/`."""
     if session_directory is None:
         return None
     current = session_directory.resolve()
@@ -792,13 +806,34 @@ def read_client_light_signal(session_directory: Path | None) -> bool | None:
         candidates.append(current)
     for root_dir in candidates:
         marker = root_dir / WorkflowConfig.RUNTIME_DIR_NAME / CLIENT_LIGHT_FILENAME
-        with suppress(OSError, UnicodeError):
+        with suppress(OSError):
             if marker.is_file():
-                raw = marker.read_text(encoding="utf-8", errors="ignore").strip()
-                if raw == "1":
-                    return True
-                if raw == "0":
-                    return False
+                return marker
+    return None
+
+
+def client_light_marker_signature(session_directory: Path | None) -> tuple[int, int] | None:
+    """Return `(mtime_ns, size)` for `.client-light` so offline viewers detect live writes only."""
+    marker = _resolve_client_light_marker(session_directory)
+    if marker is None:
+        return None
+    with suppress(OSError):
+        st = marker.stat()
+        return (st.st_mtime_ns, st.st_size)
+    return None
+
+
+def read_client_light_signal(session_directory: Path | None) -> bool | None:
+    """Read `<root_session>/runtime/.client-light` synced by `forersi-terminal`, or `None` when absent."""
+    marker = _resolve_client_light_marker(session_directory)
+    if marker is None:
+        return None
+    with suppress(OSError, UnicodeError):
+        raw = marker.read_text(encoding="utf-8", errors="ignore").strip()
+        if raw == "1":
+            return True
+        if raw == "0":
+            return False
     return None
 
 
@@ -835,8 +870,8 @@ def format_inline_disclosure_button(
     action: str,
     color: str = COLOR_BLUE,
 ) -> Text:
-    """Build a directional inline disclosure pill (`[▾ Expand]` downward vs `[▴ Collapse]` upward)."""
-    glyph = "▴" if expanded else "▾"
+    """Build a unified inline disclosure pill (`[▸ Expand]` collapsed vs `[▾ Collapse]` expanded)."""
+    glyph = "▾" if expanded else "▸"
     label = (
         "\u00a0".join(collapse_label.split()) if expanded else "\u00a0".join(expand_label.split())
     )
