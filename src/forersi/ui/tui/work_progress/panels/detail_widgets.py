@@ -70,6 +70,7 @@ __all__ = [
     "divide_cjk_line",
     "format_action_button",
     "format_inline_code_title",
+    "format_inline_disclosure_button",
     "format_overview_number",
     "install_forersi_ansi_themes",
     "normalize_prose_markdown",
@@ -823,6 +824,26 @@ def format_action_button(
         f"[{label.strip()}]",
         style=Style(color=color, bold=True, meta={"@click": action}),
         no_wrap=True,
+    )
+
+
+def format_inline_disclosure_button(
+    *,
+    expanded: bool,
+    expand_label: str,
+    collapse_label: str,
+    action: str,
+    color: str = COLOR_BLUE,
+) -> Text:
+    """Build a directional inline disclosure pill (`[▾ Expand]` downward vs `[▴ Collapse]` upward)."""
+    glyph = "▴" if expanded else "▾"
+    label = (
+        "\u00a0".join(collapse_label.split()) if expanded else "\u00a0".join(expand_label.split())
+    )
+    return format_action_button(
+        f"{glyph}\u00a0{label}",
+        action=action,
+        color=color,
     )
 
 

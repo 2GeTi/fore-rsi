@@ -1715,7 +1715,9 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         self.details.expanded_knowledge_keys.discard(entry_key)
         self.details.discard_entry_companion_keys(entry_key)
         self.details.show_selection()
-        self.details.scroll_knowledge_anchor_if_above(
+        self.details.scroll_anchor_if_above(
+            "knowledge-pane",
+            "knowledge-body",
             f"app.toggle_knowledge_entry({entry_key!r})",
             before_scroll_y=before_y,
         )
@@ -1737,7 +1739,9 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         before_y = self.details.query_one("#knowledge-pane", VerticalScroll).scroll_y
         self.details.expanded_knowledge_asset_keys.discard(asset_key)
         self.details.show_selection()
-        self.details.scroll_knowledge_anchor_if_above(
+        self.details.scroll_anchor_if_above(
+            "knowledge-pane",
+            "knowledge-body",
             f"app.toggle_knowledge_asset({asset_key!r})",
             before_scroll_y=before_y,
         )
@@ -1761,8 +1765,25 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
 
     def action_toggle_section(self, section_key: str, default_expanded: bool = True) -> None:
         """Expand or collapse any major or nested section across `Overview`, `Cost`, `Proposal`, or `Experiments`."""
+        was_expanded = self.details.is_section_expanded(section_key, default=default_expanded)
+        overview_anchor = {
+            "overview:goal_full": "app.toggle_section('overview:goal', True)",
+            "overview:pause_diag_full": "app.toggle_section('overview:pause_diag', True)",
+        }.get(section_key)
+        before_y = (
+            self.details.query_one("#overview-pane", VerticalScroll).scroll_y
+            if (was_expanded and overview_anchor is not None)
+            else 0.0
+        )
         self.details.toggle_section(section_key, default=default_expanded)
         self.details.show_selection()
+        if was_expanded and overview_anchor is not None:
+            self.details.scroll_anchor_if_above(
+                "overview-pane",
+                "overview-body",
+                overview_anchor,
+                before_scroll_y=before_y,
+            )
 
     async def action_jump_to_node(
         self,

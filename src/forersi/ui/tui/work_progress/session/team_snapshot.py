@@ -70,6 +70,7 @@ __all__ = [
     "AgentTeamSnapshot",
     "NodeStatusProjection",
     "NodeVisualState",
+    "OAuthPoolFamilySnapshot",
     "OAuthPoolSummarySnapshot",
     "QuotaNoticeSnapshot",
     "build_active_nodes_timing_signature",
@@ -77,6 +78,7 @@ __all__ = [
     "build_node_status_projection",
     "count_working_members",
     "effective_member_state",
+    "format_oauth_pool_family_counts",
     "has_current_round_evaluation",
     "humanize_custom_step",
     "item_matches_provisional_seat",
@@ -178,6 +180,17 @@ class QuotaNoticeSnapshot:
 
 
 @dataclass(frozen=True, slots=True)
+class OAuthPoolFamilySnapshot:
+    """Read-only per-family availability inside a mixed-model session OAuth pool."""
+
+    family: str
+    enabled_count: int = 0
+    healthy_count: int = 0
+    cooling_count: int = 0
+    earliest_reset_eta: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class OAuthPoolSummarySnapshot:
     """Read-only summary of one backend's enabled multi-OAuth pool and active seat bindings."""
 
@@ -191,6 +204,48 @@ class OAuthPoolSummarySnapshot:
     enabled_profiles: tuple[tuple[str, str], ...] = ()
     assignments: tuple[tuple[str, str], ...] = ()
     seat_bindings: tuple[tuple[str, str], ...] = ()
+    family_pools: tuple[OAuthPoolFamilySnapshot, ...] = ()
+
+    @property
+    def has_starved_family(self) -> bool:
+        """Return `True` when any active model family in an enabled pool has `0` healthy accounts."""
+        return self.enabled_count > 0 and (
+            self.healthy_count <= 0 or any(fp.healthy_count <= 0 for fp in self.family_pools)
+        )
+
+
+def format_oauth_pool_family_counts(
+    pool: OAuthPoolSummarySnapshot,
+    *,
+    compact: bool = False,
+) -> str:
+    """Format `<healthy>/<enabled>` or `Gemini 11/11, Claude 4/11` when mixed families are active."""
+    if len(pool.family_pools) >= 2:
+        if compact:
+            short_names = {
+                "Gemini": "Gem",
+                "Gemini Flash": "Flash",
+                "Claude": "Cla",
+                "Claude Sonnet": "Son",
+                "Claude Opus": "Opu",
+                "Claude Haiku": "Hai",
+                "Codex": "Cdx",
+                "Codex Spark": "Spk",
+                "Google Ultra": "Ult",
+                "Google Pro": "GPro",
+                "Google Flash": "GFla",
+                "OpenRouter": "OR",
+                "DeepSeek": "DS",
+                "Moonshot": "Kimi",
+            }
+            return " ".join(
+                f"{short_names.get(fp.family, fp.family[:3])}:{fp.healthy_count}/{fp.enabled_count}"
+                for fp in pool.family_pools
+            )
+        return ", ".join(
+            f"{fp.family} {fp.healthy_count}/{fp.enabled_count}" for fp in pool.family_pools
+        )
+    return f"{pool.healthy_count}/{pool.enabled_count}"
 
 
 @dataclass(frozen=True, slots=True)
@@ -856,6 +911,39 @@ def build_agent_team_snapshot(
                 else max(0, ep_count - healthy_c)
             )
             eta_raw = p_entry.get("earliest_reset_eta")
+            family_snaps: list[OAuthPoolFamilySnapshot] = []
+            if isinstance(raw_fps := p_entry.get("family_pools"), list):
+                for fp_entry in raw_fps:
+                    if isinstance(fp_entry, Mapping) and fp_entry.get("family"):
+                        fp_en = (
+                            int(fp_entry["enabled_count"])
+                            if isinstance(fp_entry.get("enabled_count"), int)
+                            else ep_count
+                        )
+                        fp_hl = (
+                            int(fp_entry["healthy_count"])
+                            if isinstance(fp_entry.get("healthy_count"), int)
+                            else fp_en
+                        )
+                        fp_cl = (
+                            int(fp_entry["cooling_count"])
+                            if isinstance(fp_entry.get("cooling_count"), int)
+                            else max(0, fp_en - fp_hl)
+                        )
+                        fp_eta = fp_entry.get("earliest_reset_eta")
+                        family_snaps.append(
+                            OAuthPoolFamilySnapshot(
+                                family=str(fp_entry["family"]).strip(),
+                                enabled_count=fp_en,
+                                healthy_count=fp_hl,
+                                cooling_count=fp_cl,
+                                earliest_reset_eta=(
+                                    str(fp_eta).strip()
+                                    if isinstance(fp_eta, str) and fp_eta.strip()
+                                    else None
+                                ),
+                            )
+                        )
             oauth_pools.append(
                 OAuthPoolSummarySnapshot(
                     harness=hk_raw.strip(),
@@ -872,6 +960,7 @@ def build_agent_team_snapshot(
                     enabled_profiles=tuple(enabled_profs),
                     assignments=as_pairs,
                     seat_bindings=sb_pairs,
+                    family_pools=tuple(family_snaps),
                 )
             )
         if isinstance(own_list := raw_states.get("members"), list):

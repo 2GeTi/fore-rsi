@@ -1150,7 +1150,11 @@ def _enrich_team_oauth_pools_and_members(
         enabled_by_fp = {
             p.fingerprint: p.profile_id for p in pool.enabled_profiles if p.fingerprint
         }
-        health = summarize_session_oauth_pool_health(harness, session_directory)
+        health = summarize_session_oauth_pool_health(
+            harness,
+            session_directory,
+            members=all_member_dicts,
+        )
         prior_entry = pools_map.get(harness, {})
         prior_sb = prior_entry.get("seat_bindings")
         seat_bindings = (
@@ -1264,6 +1268,16 @@ def _enrich_team_oauth_pools_and_members(
             "healthy_count": health.healthy_count,
             "cooling_count": health.cooling_count,
             "earliest_reset_eta": health.earliest_reset_eta,
+            "family_pools": [
+                {
+                    "family": fp.family,
+                    "enabled_count": fp.enabled_count,
+                    "healthy_count": fp.healthy_count,
+                    "cooling_count": fp.cooling_count,
+                    "earliest_reset_eta": fp.earliest_reset_eta,
+                }
+                for fp in health.family_pools
+            ],
             "enabled_profiles": [
                 {"profile_id": p.profile_id, "label": p.label} for p in pool.enabled_profiles
             ],

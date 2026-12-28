@@ -46,6 +46,7 @@ from forersi.ui.tui.work_progress.panels.detail_widgets import (
     SelectableBody,
     display_cell_len,
     format_action_button,
+    format_inline_disclosure_button,
     summarize_lead_text,
 )
 from forersi.ui.tui.work_progress.session.subworkflows import (
@@ -625,10 +626,12 @@ def resolve_sidebar_budget_attention(
         if (
             pool is not None
             and pool.enabled_count >= 2
-            and pool.healthy_count > 0
+            and not pool.has_starved_family
             and not notice.whole_harness
         ):
             continue
+        return "action"
+    if any(p.enabled_count >= 2 and p.has_starved_family for p in oauth_pools):
         return "action"
     return ""
 
@@ -1066,11 +1069,12 @@ def render_overview_pause_card(
 
     actions: list[Text] = []
     if is_long:
-        toggle_lbl = f"▴ {app.tr('Collapse')}" if show_full else f"▸ {app.tr('Show full reason')}"
         default_flag = "True" if diagnostic.kind == "fault" else "False"
         actions.append(
-            format_action_button(
-                toggle_lbl,
+            format_inline_disclosure_button(
+                expanded=show_full,
+                expand_label=app.tr("Expand"),
+                collapse_label=app.tr("Collapse"),
                 action=f"app.toggle_section('overview:pause_diag_full', {default_flag})",
                 color=accent,
             )

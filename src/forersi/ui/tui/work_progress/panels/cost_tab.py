@@ -35,7 +35,6 @@ from forersi.ui.tui.work_progress.i18n import (
     COLOR_AMBER,
     COLOR_BLUE,
     COLOR_GREEN,
-    COLOR_ROSE,
     COLOR_SKY,
     collect_session_account_peer_labels,
     compact_author_badge,
@@ -53,11 +52,15 @@ from forersi.ui.tui.work_progress.panels.detail_widgets import (
     display_cell_len,
     format_action_button,
 )
+from forersi.ui.tui.work_progress.panels.overview_tab import append_host_telemetry_spans
 from forersi.ui.tui.work_progress.session.resource_status import (
     ResourceTelemetrySnapshot,
     read_resource_telemetry,
 )
-from forersi.ui.tui.work_progress.session.team_snapshot import OAuthPoolSummarySnapshot
+from forersi.ui.tui.work_progress.session.team_snapshot import (
+    OAuthPoolSummarySnapshot,
+    format_oauth_pool_family_counts,
+)
 from forersi.workflow_runtimes.evaluation.ladder import AUTO_EVAL_AGENT_NAME
 from forersi.workflow_runtimes.exploration_pool import format_minute_duration, format_seconds
 from forersi.workflow_runtimes.types import BASELINE_ID
@@ -408,36 +411,7 @@ def _render_compute_and_host_section(
     host = resources.host
     if host.has_telemetry:
         host_line = ProseText()
-        host_label = (
-            app.tr("Remote host ({host})").format(host=host.remote_ssh_target)
-            if host.remote_ssh_target
-            else app.tr("Local machine")
-        )
-        host_line.append(f"{host_label}  ", style="dim")
-        host_bits = [part for part in (host.os_arch,) if part]
-        if host.cpu_cores > 0:
-            host_bits.append(app.tr("{cores} CPU cores").format(cores=host.cpu_cores))
-        if host.ram_total_gib is not None and host.ram_total_gib >= 1.0:
-            host_bits.append(app.tr("{ram:.0f} GiB RAM").format(ram=host.ram_total_gib))
-        if host.load_1m is not None:
-            host_bits.append(app.tr("load {load:.1f}").format(load=host.load_1m))
-        host_line.append("  ".join(host_bits))
-        if host.disk_total_gib > 0.0:
-            if host_bits:
-                host_line.append("  ", style="dim")
-            disk_style = (
-                f"bold {COLOR_ROSE}"
-                if host.disk_free_gib < 6.0
-                else (COLOR_AMBER if host.disk_free_gib < 12.0 else COLOR_GREEN)
-            )
-            host_line.append(
-                app.tr("Disk {free:.1f} / {total:.1f} GiB free ({used:.0f}% used)").format(
-                    free=host.disk_free_gib,
-                    total=host.disk_total_gib,
-                    used=host.disk_used_pct,
-                ),
-                style=disk_style,
-            )
+        append_host_telemetry_spans(host_line, host, app.tr, include_host_label=True)
         blocks.append(MaxWidthBlock(host_line, max_width=prose_cap, indent=_BLOCK_INDENT))
 
     if resources.deployment_summary:
@@ -611,6 +585,7 @@ def _build_harness_budget_table(
         )
         pool_multi = pool is not None and pool.enabled_count >= 2
         pool_has_healthy = bool(pool is not None and pool.healthy_count > 0)
+        pool_has_starved_family = bool(pool is not None and pool.has_starved_family)
         pool_cooling = pool.cooling_count if pool is not None else 0
         pool_eta = pool.earliest_reset_eta if pool is not None else None
 
@@ -621,30 +596,41 @@ def _build_harness_budget_table(
         elif (
             pool_multi
             and pool_has_healthy
+            and not pool_has_starved_family
             and (pool_cooling > 0 or (live_qn is not None and not live_qn.whole_harness))
         ):
             assert pool is not None
             cooled = max(1, pool_cooling)
             eta_hint = pool_eta or (live_qn.reset_hint if live_qn is not None else None)
+            counts_txt = format_oauth_pool_family_counts(pool)
             if narrow:
-                lbl = (
-                    f"● {pool.healthy_count}/{pool.enabled_count} 可用接力"
-                    if is_zh
-                    else f"● {pool.healthy_count}/{pool.enabled_count} relaying"
-                )
+                lbl = f"● {counts_txt} 可用接力" if is_zh else f"● {counts_txt} relaying"
             elif is_zh:
                 eta_bit = f"约 {eta_hint} 重置" if eta_hint else "限流冷却"
-                lbl = (
-                    f"● 正常（{cooled} 号{eta_bit}，"
-                    f"{pool.healthy_count}/{pool.enabled_count} 可用接力）"
-                )
+                lbl = f"● 正常（{cooled} 号{eta_bit}，{counts_txt} 可用接力）"
             else:
                 eta_bit = f"resets {eta_hint}" if eta_hint else "cooling"
-                lbl = (
-                    f"● Healthy ({cooled} {eta_bit}, "
-                    f"{pool.healthy_count}/{pool.enabled_count} relaying)"
-                )
+                lbl = f"● Healthy ({cooled} {eta_bit}, {counts_txt} relaying)"
             status_cell = Text(lbl, style=COLOR_GREEN, no_wrap=True)
+        elif pool_multi and pool_has_starved_family and pool is not None:
+            eta_hint = (live_qn.reset_hint if live_qn is not None else None) or pool_eta
+            eta_sfx = f" ({eta_hint})" if eta_hint else ""
+            if len(pool.family_pools) >= 2:
+                counts_txt = format_oauth_pool_family_counts(pool, compact=narrow)
+                head_lbl = app.tr("Partial quota")
+            else:
+                raw_counts = format_oauth_pool_family_counts(pool)
+                counts_txt = (
+                    raw_counts
+                    if narrow
+                    else (f"{raw_counts} 可用" if is_zh else f"{raw_counts} active")
+                )
+                head_lbl = app.tr("Quota out")
+            if live_qn is not None and live_qn.active_fallbacks:
+                lbl = f"⚡ {head_lbl} ({counts_txt}){eta_sfx}, {app.tr('Failover active')}"
+            else:
+                lbl = f"! {head_lbl} ({counts_txt}){eta_sfx}"
+            status_cell = Text(lbl, style=f"bold {COLOR_AMBER}", no_wrap=True)
         elif live_qn is not None:
             eta_sfx = f" ({live_qn.reset_hint})" if live_qn.reset_hint else ""
             if live_qn.active_fallbacks:
@@ -663,13 +649,15 @@ def _build_harness_budget_table(
             status_cell = Text(
                 f"! {app.tr('Quota out')}{eta_sfx}", style=f"bold {COLOR_AMBER}", no_wrap=True
             )
-        elif pool_multi and pool is not None and pool.healthy_count > 0:
+        elif pool_multi and pool is not None and pool_has_healthy:
+            counts_txt = format_oauth_pool_family_counts(pool)
             if narrow:
                 lbl = f"● {app.tr('Healthy')}"
             elif is_zh:
-                lbl = f"● 正常（{pool.healthy_count}/{pool.enabled_count} 号并发可用）"
+                sfx = "并发可用" if len(pool.family_pools) >= 2 else "号并发可用"
+                lbl = f"● 正常（{counts_txt} {sfx}）"
             else:
-                lbl = f"● Healthy ({pool.healthy_count}/{pool.enabled_count} active)"
+                lbl = f"● Healthy ({counts_txt} active)"
             status_cell = Text(lbl, style=COLOR_GREEN, no_wrap=True)
         else:
             status_cell = Text(f"● {app.tr('Healthy')}", style=COLOR_GREEN, no_wrap=True)

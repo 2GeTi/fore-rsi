@@ -87,7 +87,7 @@ class ComputeSlotRow:
 
 @dataclass(frozen=True, slots=True)
 class HostResourceSnapshot:
-    """Zero-subprocess workstation or remote SSH host CPU, memory, and filesystem headroom."""
+    """Zero-subprocess workstation or remote SSH host CPU, memory, GPU, and filesystem headroom."""
 
     os_arch: str
     cpu_cores: int
@@ -97,11 +97,13 @@ class HostResourceSnapshot:
     disk_total_gib: float
     disk_used_pct: float
     remote_ssh_target: str | None = None
+    ram_available_gib: float | None = None
+    gpu_summary: str = ""
 
     @property
     def has_telemetry(self) -> bool:
-        """Return whether this snapshot contains real CPU or filesystem telemetry."""
-        return self.cpu_cores > 0 or self.disk_total_gib > 0.0
+        """Return whether this snapshot contains real CPU, GPU, or filesystem telemetry."""
+        return self.cpu_cores > 0 or self.disk_total_gib > 0.0 or bool(self.gpu_summary)
 
 
 @dataclass(frozen=True, slots=True)
@@ -297,10 +299,10 @@ def read_resource_telemetry(
                 and cached.snapshot.host.remote_ssh_target is None
                 and (now - cached.host_checked_at) < HOST_CACHE_TTL_SECONDS
             )
-            else _parse_host_resource_snapshot(sample_host_resources(session_root))
+            else _parse_host_resource_snapshot(sample_host_resources(target_dir))
         )
     snapshot = ResourceTelemetrySnapshot(
-        source_session_name=target_dir.name,
+        source_session_name=session_logical_name(target_dir),
         is_delegated_inner=delegated,
         configured_count=configured_count,
         online_count=online_count,
@@ -768,7 +770,8 @@ def _parse_host_resource_snapshot(
         else 0
     )
     disk_total = _parse_optional_float(payload.get("disk_total_gib")) or 0.0
-    if cpu_cores <= 0 and disk_total <= 0.0:
+    gpu_summary = " ".join(str(payload.get("gpu_summary") or "").split())
+    if cpu_cores <= 0 and disk_total <= 0.0 and not gpu_summary:
         return HostResourceSnapshot(
             os_arch="",
             cpu_cores=0,
@@ -781,15 +784,21 @@ def _parse_host_resource_snapshot(
         )
     disk_free = max(0.0, _parse_optional_float(payload.get("disk_free_gib")) or 0.0)
     disk_used_pct = max(0.0, _parse_optional_float(payload.get("disk_used_pct")) or 0.0)
+    ram_total = _parse_optional_float(payload.get("ram_total_gib"))
+    ram_avail = _parse_optional_float(payload.get("ram_available_gib"))
+    if ram_avail is not None and ram_avail < 0.0:
+        ram_avail = None
     return HostResourceSnapshot(
         os_arch=str(payload.get("os_arch") or "").strip(),
         cpu_cores=cpu_cores,
         load_1m=_parse_optional_float(payload.get("load_1m")),
-        ram_total_gib=_parse_optional_float(payload.get("ram_total_gib")),
+        ram_total_gib=ram_total,
         disk_free_gib=disk_free,
         disk_total_gib=max(0.0, disk_total),
         disk_used_pct=disk_used_pct,
         remote_ssh_target=remote_ssh_target,
+        ram_available_gib=ram_avail,
+        gpu_summary=gpu_summary,
     )
 
 

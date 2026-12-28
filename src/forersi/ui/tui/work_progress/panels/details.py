@@ -46,8 +46,8 @@ from forersi.ui.tui.work_progress.panels.detail_widgets import (
     ProseText,
     SelectableBody,
     clean_inline_latex,
-    format_action_button,
     format_inline_code_title,
+    format_inline_disclosure_button,
     normalize_prose_markdown,
     read_companion_preview,
     read_document,
@@ -445,6 +445,7 @@ class ProgressDetails(Vertical):
                 tuple(self.app.items),
                 self.app.root_inner_sessions if is_root else (),
                 getattr(self.app, "inner_experiment_pulse", None) if is_root else None,
+                getattr(self.app, "resource_telemetry", None),
                 baseline_sig,
                 acct_sig,
                 active_chart_kind,
@@ -946,8 +947,10 @@ class ProgressDetails(Vertical):
                                     )
                                 )
                                 asset_preview = cached_asset[3]
-                            collapse_file_btn = format_action_button(
-                                f"▴ {self.app.tr('Collapse file')}",
+                            collapse_file_btn = format_inline_disclosure_button(
+                                expanded=True,
+                                expand_label=self.app.tr("Expand"),
+                                collapse_label=self.app.tr("Collapse file"),
                                 action=f"app.collapse_knowledge_asset({asset_key!r})",
                             )
                             expanded_blocks.append(
@@ -969,8 +972,10 @@ class ProgressDetails(Vertical):
                             )
                 expanded_blocks.append(Text(""))
                 expanded_blocks.append(
-                    format_action_button(
-                        f"▴ {self.app.tr('Collapse entry')}",
+                    format_inline_disclosure_button(
+                        expanded=True,
+                        expand_label=self.app.tr("Expand"),
+                        collapse_label=self.app.tr("Collapse entry"),
                         action=f"app.collapse_knowledge_entry({entry_key!r})",
                     )
                 )
@@ -1042,15 +1047,17 @@ class ProgressDetails(Vertical):
         header.append(f"  {stats_label}", style=Style(dim=True, meta=click_meta))
         return header
 
-    def scroll_knowledge_anchor_if_above(
+    def scroll_anchor_if_above(
         self,
+        pane_id: str,
+        body_id: str,
         header_action: str,
         *,
         before_scroll_y: float,
     ) -> None:
-        """Smoothly keep a collapsed knowledge card or companion file header in view."""
-        pane = self.query_one("#knowledge-pane", VerticalScroll)
-        body = self.query_one("#knowledge-body", SelectableBody)
+        """Smoothly keep a collapsed section, card, or companion file header in view."""
+        pane = self.query_one(f"#{pane_id}", VerticalScroll)
+        body = self.query_one(f"#{body_id}", SelectableBody)
         target_line = body.find_action_line(header_action)
         if target_line is None or before_scroll_y <= target_line:
             return

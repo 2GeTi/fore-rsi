@@ -62,6 +62,7 @@ from forersi.ui.tui.work_progress.panels.detail_widgets import (
     clean_inline_latex,
     display_cell_len,
     format_action_button,
+    format_inline_disclosure_button,
     format_overview_number,
     split_balanced_chunks,
     strip_markdown_inline,
@@ -69,7 +70,11 @@ from forersi.ui.tui.work_progress.panels.detail_widgets import (
     summarize_lead_text,
 )
 from forersi.ui.tui.work_progress.session.pause_recovery import render_overview_pause_card
-from forersi.ui.tui.work_progress.session.resource_status import InnerExperimentPulse
+from forersi.ui.tui.work_progress.session.resource_status import (
+    HostResourceSnapshot,
+    InnerExperimentPulse,
+    ResourceTelemetrySnapshot,
+)
 from forersi.ui.tui.work_progress.session.team_snapshot import effective_member_state
 from forersi.workflow_runtimes.evaluation.ladder import AUTO_EVAL_AGENT_NAME
 from forersi.workflow_runtimes.exploration_pool import format_minute_duration
@@ -81,6 +86,7 @@ if TYPE_CHECKING:
 __all__ = [
     "OVERVIEW_NOTE_CELLS",
     "active_prenode_activities",
+    "append_host_telemetry_spans",
     "build_measurement_color_legend",
     "format_subworkflow_progress_text",
     "render_overview_view",
@@ -120,7 +126,17 @@ def render_overview_view(details: ProgressDetails) -> RenderableType:
     diag_for_overview = pause_target.diagnostic if pause_target is not None else pause_diag
     is_root = getattr(app, "is_root_view", True)
     inner_sessions = getattr(app, "root_inner_sessions", ()) if is_root else ()
-    if not goal and not items and not inner_sessions and diag_for_overview is None:
+    resources: ResourceTelemetrySnapshot | None = getattr(app, "resource_telemetry", None)
+    has_resources = resources is not None and (
+        resources.host.has_telemetry or resources.configured_count > 0 or bool(resources.slots)
+    )
+    if (
+        not goal
+        and not items
+        and not inner_sessions
+        and diag_for_overview is None
+        and not has_resources
+    ):
         return Text(app.empty_message(), style="dim")
 
     active_conditions = active_benchmark_conditions(details)
@@ -152,6 +168,7 @@ def render_overview_view(details: ProgressDetails) -> RenderableType:
         tuple(items),
         baseline_sig,
         acct_sig,
+        resources,
         inner_pulse,
         inner_sessions,
         prenode_rows,
@@ -217,8 +234,10 @@ def render_overview_view(details: ProgressDetails) -> RenderableType:
                     preview = ProseText(snippet)
                     preview.append("  ")
                     preview.append_text(
-                        format_action_button(
-                            f"▸ {app.tr('Show full goal')}",
+                        format_inline_disclosure_button(
+                            expanded=False,
+                            expand_label=app.tr("Expand"),
+                            collapse_label=app.tr("Collapse"),
                             action="app.toggle_section('overview:goal_full', False)",
                         )
                     )
@@ -233,12 +252,22 @@ def render_overview_view(details: ProgressDetails) -> RenderableType:
                     )
                     collapse_line = Text("  ")
                     collapse_line.append_text(
-                        format_action_button(
-                            f"▴ {app.tr('Collapse goal')}",
+                        format_inline_disclosure_button(
+                            expanded=True,
+                            expand_label=app.tr("Expand"),
+                            collapse_label=app.tr("Collapse"),
                             action="app.toggle_section('overview:goal_full', False)",
                         )
                     )
                     head_parts.append(collapse_line)
+
+        # Section 2.1: Compact experiment host & compute slot watermarks (remote SSH or local host).
+        if has_resources and resources is not None:
+            resource_blocks = _render_overview_host_resources(details, resources)
+            if resource_blocks:
+                if head_parts:
+                    head_parts.append(Text(""))
+                head_parts.extend(resource_blocks)
 
         # Section 2a: Live inner experiment dashboard on Workflow-layer outer RSI sessions.
         if inner_pulse is not None:
@@ -397,6 +426,156 @@ def render_overview_view(details: ProgressDetails) -> RenderableType:
         parts.extend(tail_parts)
 
     return Group(*parts)
+
+
+def append_host_telemetry_spans(
+    line: ProseText,
+    host: HostResourceSnapshot,
+    tr: Callable[[str], str],
+    *,
+    include_host_label: bool = True,
+) -> None:
+    """Append localized CPU/load, RAM, GPU, and color-coded disk headroom onto `line`."""
+    if include_host_label:
+        host_label = (
+            tr("Remote host ({host})").format(host=host.remote_ssh_target)
+            if host.remote_ssh_target
+            else tr("Local machine")
+        )
+        line.append(f"{host_label}  ", style="dim")
+
+    host_bits = [part for part in (host.os_arch,) if part]
+    if host.cpu_cores > 0:
+        host_bits.append(
+            tr("{cores} CPU cores (load {load:.1f})").format(
+                cores=host.cpu_cores, load=host.load_1m
+            )
+            if host.load_1m is not None
+            else tr("{cores} CPU cores").format(cores=host.cpu_cores)
+        )
+    elif host.load_1m is not None:
+        host_bits.append(tr("load {load:.1f}").format(load=host.load_1m))
+    if host.ram_total_gib is not None and host.ram_total_gib >= 1.0:
+        if host.ram_available_gib is not None:
+            host_bits.append(
+                tr("RAM {avail:.0f} / {total:.0f} GiB avail").format(
+                    avail=host.ram_available_gib,
+                    total=host.ram_total_gib,
+                )
+            )
+        else:
+            host_bits.append(tr("{ram:.0f} GiB RAM").format(ram=host.ram_total_gib))
+    if host.gpu_summary:
+        host_bits.append(tr("GPU {gpu}").format(gpu=host.gpu_summary))
+    if host_bits:
+        line.append("  ".join(host_bits))
+
+    if host.disk_total_gib > 0.0:
+        if host_bits:
+            line.append("  ", style="dim")
+        disk_style = (
+            f"bold {COLOR_ROSE}"
+            if host.disk_free_gib < 6.0
+            else (COLOR_AMBER if host.disk_free_gib < 12.0 else COLOR_GREEN)
+        )
+        line.append(
+            tr("Disk {free:.1f} / {total:.1f} GiB free ({used:.0f}% used)").format(
+                free=host.disk_free_gib,
+                total=host.disk_total_gib,
+                used=host.disk_used_pct,
+            ),
+            style=disk_style,
+        )
+
+
+def _render_overview_host_resources(
+    details: ProgressDetails,
+    resources: ResourceTelemetrySnapshot,
+) -> list[RenderableType]:
+    """Render a compact 1-to-2-line experiment host & compute-slot watermark strip on `Overview`."""
+    app = details.app
+    host = resources.host
+    has_slots = resources.configured_count > 0 or bool(resources.slots)
+    if not host.has_telemetry and not has_slots:
+        return []
+
+    prose_cap = min(TABLE_MAX_WIDTH, details.available_content_width())
+    is_narrow = prose_cap < 58
+    if is_narrow:
+        sec_title = (
+            app.tr("Host & resources")
+            if app.language != "zh"
+            else app.tr("Experiment host & resources")
+        )
+        host_scope = (
+            app.tr("SSH ({host})").format(host=host.remote_ssh_target)
+            if host.remote_ssh_target
+            else app.tr("Local")
+        )
+    else:
+        sec_title = app.tr("Experiment host & resources")
+        host_scope = (
+            app.tr("Remote host ({host})").format(host=host.remote_ssh_target)
+            if host.remote_ssh_target
+            else app.tr("Local machine")
+        )
+    if resources.is_delegated_inner and resources.source_session_name and not is_narrow:
+        host_scope = f"{host_scope}  {resources.source_session_name}"
+
+    heading, expanded = details.collapsible_section_heading(
+        sec_title,
+        section_key="overview:resources",
+        subtitle=host_scope,
+    )
+    blocks: list[RenderableType] = [heading]
+    if not expanded:
+        return blocks
+    if host.has_telemetry:
+        host_line = ProseText()
+        append_host_telemetry_spans(
+            host_line,
+            host,
+            app.tr,
+            include_host_label=False,
+        )
+        blocks.append(MaxWidthBlock(host_line, max_width=prose_cap, indent="  "))
+
+    if has_slots:
+        online = max(resources.online_count, resources.in_use_count)
+        slot_line = ProseText()
+        slot_line.append(f"{app.tr('Compute slots')}  ", style="dim")
+        busy_style = f"bold {COLOR_GREEN}" if resources.in_use_count > 0 else COLOR_GREEN
+        slot_line.append(
+            app.tr("{busy}/{online} in use").format(
+                busy=resources.in_use_count,
+                online=online,
+            ),
+            style=busy_style,
+        )
+        active_items: list[str] = []
+        for slot in resources.slots:
+            if slot.state == "in_use" and slot.active_item_id:
+                tag = f"#{slot.active_item_id}"
+                if tag not in active_items:
+                    active_items.append(tag)
+        if active_items:
+            shown = ", ".join(active_items[:6])
+            if len(active_items) > 6:
+                shown = f"{shown} +{len(active_items) - 6}"
+            slot_line.append(f" ({shown})", style=COLOR_SKY)
+        elif online > 0:
+            slot_line.append(
+                f" ({app.tr('{online} ready').format(online=online)})",
+                style="dim",
+            )
+        if resources.configured_count > online:
+            standby_cnt = resources.configured_count - online
+            slot_line.append(
+                f"  {standby_cnt} {app.tr('Standby')}",
+                style="dim",
+            )
+        blocks.append(MaxWidthBlock(slot_line, max_width=prose_cap, indent="  "))
+    return blocks
 
 
 def format_subworkflow_progress_text(

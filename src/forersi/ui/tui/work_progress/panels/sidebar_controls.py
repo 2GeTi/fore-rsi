@@ -63,6 +63,7 @@ from forersi.ui.tui.work_progress.session.subworkflows import (
 from forersi.ui.tui.work_progress.session.team_snapshot import (
     AgentMemberSnapshot,
     AgentTeamSnapshot,
+    format_oauth_pool_family_counts,
 )
 from forersi.utils.paths import write_private_text
 from forersi.utils.terminal import (
@@ -967,42 +968,80 @@ def render_masthead_session_status(
             pool is not None
             and pool.enabled_count >= 2
             and pool.healthy_count > 0
+            and not pool.has_starved_family
             and not qn.whole_harness
         ):
             q_color = COLOR_GREEN
             btn_color = COLOR_BLUE
             eta_raw = qn.reset_hint or pool.earliest_reset_eta
+            counts_txt = format_oauth_pool_family_counts(pool)
+            min_counts = format_oauth_pool_family_counts(pool, compact=True)
             if language == "zh":
                 eta_clause = f"，约 {eta_raw} 重置" if eta_raw else ""
-                q_full = f"● {h_badge} 池内接力中（{pool.healthy_count}/{pool.enabled_count} 可用{eta_clause}）"
-                q_med = f"● {h_badge} {pool.healthy_count}/{pool.enabled_count} 接力"
+                q_full = f"● {h_badge} 池内接力中（{counts_txt} 可用{eta_clause}）"
+                q_med = f"● {h_badge} {counts_txt} 接力"
             else:
                 eta_clause = f", resets {eta_raw}" if eta_raw else ""
-                q_full = f"● {h_badge} pool relay ({pool.healthy_count}/{pool.enabled_count} active{eta_clause})"
-                q_med = f"● {h_badge} {pool.healthy_count}/{pool.enabled_count} relay"
-            q_min = f"●{h_badge} {pool.healthy_count}/{pool.enabled_count}"
+                q_full = f"● {h_badge} pool relay ({counts_txt} active{eta_clause})"
+                q_med = f"● {h_badge} {counts_txt} relay"
+            q_min = f"●{h_badge} {min_counts}"
         elif qn.active_fallbacks:
             q_color = COLOR_AMBER
             btn_color = COLOR_AMBER
             fb_short = ", ".join(qn.active_fallbacks[:2])
             fb_first = qn.active_fallbacks[0]
+            if pool is not None and pool.enabled_count >= 2 and pool.has_starved_family:
+                counts_txt = format_oauth_pool_family_counts(pool)
+                if len(pool.family_pools) < 2:
+                    counts_txt = (
+                        f"{counts_txt} 可用" if language == "zh" else f"{counts_txt} active"
+                    )
+                pool_clause = f"（{counts_txt}）" if language == "zh" else f" ({counts_txt})"
+            else:
+                pool_clause = ""
             q_full = (
-                f"⚡ {h_badge} 额度已满{eta} → {fb_short} 接力中"
+                f"⚡ {h_badge} 额度已满{pool_clause}{eta} → {fb_short} 接力中"
                 if language == "zh"
-                else f"⚡ {h_badge} quota reached{eta} → {fb_short} active"
+                else f"⚡ {h_badge} quota reached{pool_clause}{eta} → {fb_short} active"
             )
             q_med = f"⚡ {h_badge}→{fb_first}"
             q_min = f"⚡{h_badge}→{fb_first}"
         else:
             q_color = COLOR_AMBER
             btn_color = COLOR_AMBER
-            q_full = (
-                f"! {h_badge} 部分额度已满{eta}"
-                if language == "zh"
-                else f"! {h_badge} partial quota reached{eta}"
-            )
-            q_med = f"! {h_badge} 限流" if language == "zh" else f"! {h_badge} quota"
-            q_min = f"!{h_badge}"
+            eta_raw = qn.reset_hint or (pool.earliest_reset_eta if pool is not None else None)
+            eta_disp = f" ({eta_raw})" if eta_raw else ""
+            if pool is not None and len(pool.family_pools) >= 2:
+                counts_txt = format_oauth_pool_family_counts(pool)
+                min_counts = format_oauth_pool_family_counts(pool, compact=True)
+                q_full = (
+                    f"! {h_badge} 部分额度已满（{counts_txt}）{eta_disp}"
+                    if language == "zh"
+                    else f"! {h_badge} partial quota reached ({counts_txt}){eta_disp}"
+                )
+                q_med = f"! {h_badge} {counts_txt}"
+                q_min = f"!{h_badge} {min_counts}"
+            elif pool is not None and pool.enabled_count >= 2 and pool.has_starved_family:
+                counts_txt = format_oauth_pool_family_counts(pool)
+                q_full = (
+                    f"! {h_badge} 额度已满（{counts_txt} 可用）{eta_disp}"
+                    if language == "zh"
+                    else f"! {h_badge} quota out ({counts_txt} active){eta_disp}"
+                )
+                q_med = (
+                    f"! {h_badge} {counts_txt} 可用"
+                    if language == "zh"
+                    else f"! {h_badge} {counts_txt}"
+                )
+                q_min = f"!{h_badge} {counts_txt}"
+            else:
+                q_full = (
+                    f"! {h_badge} 部分额度已满{eta_disp}"
+                    if language == "zh"
+                    else f"! {h_badge} partial quota reached{eta_disp}"
+                )
+                q_med = f"! {h_badge} 限流" if language == "zh" else f"! {h_badge} quota"
+                q_min = f"!{h_badge}"
         for tier_idx, (q_txt, btn_lbl) in enumerate(
             zip((q_full, q_med, q_min), btn_labels, strict=True)
         ):
@@ -1019,26 +1058,74 @@ def render_masthead_session_status(
             tier_segments[tier_idx].append(q_seg)
         details.append(q_full)
     elif show_live_progress:
+        starved_pool = next(
+            (p for p in oauth_pools if p.enabled_count >= 2 and p.has_starved_family),
+            None,
+        )
         relay_pool = next(
             (
                 p
                 for p in oauth_pools
-                if p.enabled_count >= 2 and p.cooling_count > 0 and p.healthy_count > 0
+                if p.enabled_count >= 2
+                and p.cooling_count > 0
+                and p.healthy_count > 0
+                and not p.has_starved_family
             ),
             None,
         )
-        if relay_pool is not None:
+        if starved_pool is not None:
+            h_badge = display_harness_badge(starved_pool.harness)
+            eta_raw = starved_pool.earliest_reset_eta
+            eta_disp = f" ({eta_raw})" if eta_raw else ""
+            counts_txt = format_oauth_pool_family_counts(starved_pool)
+            min_counts = format_oauth_pool_family_counts(starved_pool, compact=True)
+            if len(starved_pool.family_pools) >= 2:
+                q_full = (
+                    f"! {h_badge} 部分额度已满（{counts_txt}）{eta_disp}"
+                    if language == "zh"
+                    else f"! {h_badge} partial quota reached ({counts_txt}){eta_disp}"
+                )
+                q_med = f"! {h_badge} {counts_txt}"
+            else:
+                q_full = (
+                    f"! {h_badge} 额度已满（{counts_txt} 可用）{eta_disp}"
+                    if language == "zh"
+                    else f"! {h_badge} quota out ({counts_txt} active){eta_disp}"
+                )
+                q_med = (
+                    f"! {h_badge} {counts_txt} 可用"
+                    if language == "zh"
+                    else f"! {h_badge} {counts_txt}"
+                )
+            q_min = f"!{h_badge} {min_counts}"
+            for tier_idx, (q_txt, btn_lbl) in enumerate(
+                zip((q_full, q_med, q_min), btn_labels, strict=True)
+            ):
+                q_seg = Text(no_wrap=True)
+                q_seg.append(f"{q_txt} ", style=Style(color=COLOR_AMBER, bold=True))
+                q_seg.append_text(
+                    format_action_button(
+                        btn_lbl,
+                        action="app.open_budget_settings",
+                        color=COLOR_AMBER,
+                    )
+                )
+                tier_segments[tier_idx].append(q_seg)
+            details.append(q_full)
+        elif relay_pool is not None:
             h_badge = display_harness_badge(relay_pool.harness)
             eta_raw = relay_pool.earliest_reset_eta
+            counts_txt = format_oauth_pool_family_counts(relay_pool)
+            min_counts = format_oauth_pool_family_counts(relay_pool, compact=True)
             if language == "zh":
                 eta_clause = f"，约 {eta_raw} 重置" if eta_raw else ""
-                q_full = f"● {h_badge} 池内接力中（{relay_pool.healthy_count}/{relay_pool.enabled_count} 可用{eta_clause}）"
-                q_med = f"● {h_badge} {relay_pool.healthy_count}/{relay_pool.enabled_count} 接力"
+                q_full = f"● {h_badge} 池内接力中（{counts_txt} 可用{eta_clause}）"
+                q_med = f"● {h_badge} {counts_txt} 接力"
             else:
                 eta_clause = f", resets {eta_raw}" if eta_raw else ""
-                q_full = f"● {h_badge} pool relay ({relay_pool.healthy_count}/{relay_pool.enabled_count} active{eta_clause})"
-                q_med = f"● {h_badge} {relay_pool.healthy_count}/{relay_pool.enabled_count} relay"
-            q_min = f"●{h_badge} {relay_pool.healthy_count}/{relay_pool.enabled_count}"
+                q_full = f"● {h_badge} pool relay ({counts_txt} active{eta_clause})"
+                q_med = f"● {h_badge} {counts_txt} relay"
+            q_min = f"●{h_badge} {min_counts}"
             for tier_idx, (q_txt, btn_lbl) in enumerate(
                 zip((q_full, q_med, q_min), btn_labels, strict=True)
             ):
