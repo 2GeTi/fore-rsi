@@ -167,14 +167,62 @@ def archive_url(url: str) -> tuple[str, str]:
     return url, url.rsplit("/", 1)[-1].split("?", 1)[0]
 
 
+UNNEEDED_LIB_VT_DEPENDENCY_NAMES: frozenset[str] = frozenset(
+    {
+        "jetbrains_mono",
+        "nerd_fonts_symbols_only",
+        "iterm2_themes",
+    }
+)
+UNNEEDED_LIB_VT_ARCHIVE_PREFIXES: tuple[str, ...] = (
+    "JetBrainsMono-",
+    "NerdFontsSymbolsOnly-",
+    "ghostty-themes-release-",
+)
+_ZON_DEP_START_RE = re.compile(r"^\s*\.([A-Za-z0-9_]+)\s*=\s*\.\{")
+_ZON_URL_RE = re.compile(r'^\s*\.url\s*=\s*"([^"]+)"')
+
+
+def _is_unneeded_lib_vt_url(url: str) -> bool:
+    """Return `True` for lazy GUI font/theme archives unused by `-Demit-lib-vt`."""
+    _, filename = archive_url(url)
+    return any(filename.startswith(prefix) for prefix in UNNEEDED_LIB_VT_ARCHIVE_PREFIXES)
+
+
+def _extract_manifest_urls(manifest_text: str) -> list[str]:
+    """Extract `.url` entries from one `build.zig.zon`, skipping lazy GUI font/theme blocks."""
+    urls: list[str] = []
+    skipped_block_depth = 0
+    for raw_line in manifest_text.splitlines():
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("//"):
+            continue
+        if skipped_block_depth > 0:
+            skipped_block_depth += raw_line.count("{") - raw_line.count("}")
+            if skipped_block_depth < 0:
+                skipped_block_depth = 0
+            continue
+        dep_match = _ZON_DEP_START_RE.match(raw_line)
+        if dep_match and dep_match.group(1) in UNNEEDED_LIB_VT_DEPENDENCY_NAMES:
+            delta = raw_line.count("{") - raw_line.count("}")
+            skipped_block_depth = max(0, delta)
+            continue
+        url_match = _ZON_URL_RE.match(raw_line)
+        if url_match:
+            url = url_match.group(1)
+            if not _is_unneeded_lib_vt_url(url):
+                urls.append(url)
+    return urls
+
+
 def dependency_urls(vendor_dir: Path) -> list[str]:
-    """Collect URLs from the top-level and already materialized nested packages."""
+    """Collect URLs from the top-level and nested packages required by `-Demit-lib-vt`."""
     manifests = sorted(vendor_dir.rglob("build.zig.zon"))
     return sorted(
         {
             url
             for manifest in manifests
-            for url in re.findall(r'(?m)^(?!\s*//)\s*\.url\s*=\s*"([^"]+)"', manifest.read_text())
+            for url in _extract_manifest_urls(manifest.read_text(encoding="utf-8"))
         }
     )
 

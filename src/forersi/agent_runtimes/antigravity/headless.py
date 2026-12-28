@@ -18,7 +18,6 @@ from forersi.agent_runtimes.ephemeral import (
     stop_headless_runner,
     terminate_ephemeral_tree,
     wait_for_leader_exit,
-    write_headless_stdin,
 )
 
 from .auth_gate import (
@@ -105,13 +104,17 @@ async def run_agy_headless_turn_loop(runtime: AntigravityAgentRuntime) -> None:
             stderr_task = asyncio.create_task(process.stderr.read())
             result_error: str | None = None
             try:
-                await write_headless_stdin(process, stdin_payload, append_newline=True)
-                result_error = await consume_agy_headless_stdout(runtime, process.stdout)
+                try:
+                    await _write_headless_stream_line(process, stdin_payload)
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    _close_headless_stdin(process)
+                result_error = await consume_agy_headless_stdout(runtime, process)
             except BaseException:
                 await terminate_ephemeral_tree(process, job)
                 raise
             finally:
-                # Reap the process group completely so `<conversation_id>.db` unlocks immediately.
+                # Close stdin and reap the process group completely so `<conversation_id>.db` unlocks.
+                _close_headless_stdin(process)
                 await wait_for_leader_exit(process)
                 await terminate_ephemeral_tree(process, job)
                 err_bytes = await stderr_task
@@ -268,11 +271,118 @@ def build_agy_headless_command(
 HEADLESS_IDLE_STALL_TIMEOUT_SECONDS = 900.0
 
 
+async def _write_headless_stream_line(
+    process: asyncio.subprocess.Process,
+    payload: str,
+) -> None:
+    """Write one NDJSON line to an open `agy --input-format stream-json` `stdin` pipe and flush."""
+    if process.stdin is None:
+        return
+    encoded = (payload.rstrip("\r\n") + "\n").encode("utf-8")
+    process.stdin.write(encoded)
+    await process.stdin.drain()
+
+
+def _close_headless_stdin(process: asyncio.subprocess.Process) -> None:
+    """Close `process.stdin` idempotently so `agy --input-format stream-json` exits cleanly."""
+    if process.stdin is None:
+        return
+    with suppress(OSError):
+        if not process.stdin.is_closing():
+            process.stdin.close()
+
+
+async def _handle_headless_turn_result_stdin(
+    runtime: AntigravityAgentRuntime,
+    process: asyncio.subprocess.Process,
+    *,
+    result_error: str | None,
+) -> bool:
+    """Feed any pending gentle steer onto the open `stdin` stream or close `stdin` to finish cleanly.
+
+    Returns `True` when a follow-up steer NDJSON turn was written onto the warm `agy` process so
+    `consume_agy_headless_stdout` should continue reading its `result` event.
+    """
+    if (
+        result_error
+        or runtime.headless_stop_error
+        or runtime.closed
+        or runtime.completed_step_cancelled
+        or runtime.headless_steer_preempted
+        or process.stdin is None
+        or process.stdin.is_closing()
+    ):
+        _close_headless_stdin(process)
+        return False
+
+    steered_entries: list[dict[str, str]] = []
+    async with runtime.changed:
+        if runtime.has_ready_steers:
+            if runtime.pending_delivery == "steer":
+                runtime.pending_delivery = None
+            steered_entries = [
+                {
+                    "sender": str(entry.get("sender") or "workflow"),
+                    "message": str(entry.get("message") or ""),
+                }
+                for entry in runtime.steers
+            ]
+            runtime.clear_steers()
+            runtime.changed.notify_all()
+    if not steered_entries:
+        _close_headless_stdin(process)
+        return False
+
+    merged_steer = "\n\n".join(
+        text
+        for entry in steered_entries
+        if (text := str(entry.get("message") or "").strip())
+    )
+    if not merged_steer:
+        _close_headless_stdin(process)
+        return False
+    steer_payload = format_agy_stream_user_input(sanitize_composer_prompt(merged_steer))
+    try:
+        await _write_headless_stream_line(process, steer_payload)
+        return True
+    except (BrokenPipeError, ConnectionResetError, OSError):
+        async with runtime.changed:
+            for entry in reversed(steered_entries):
+                runtime.steers.appendleft(
+                    {
+                        "sender": str(entry.get("sender") or "workflow"),
+                        "message": str(entry.get("message") or ""),
+                    }
+                )
+            runtime.changed.notify_all()
+        _close_headless_stdin(process)
+        return False
+
+
+def _is_result_stream_line(raw_line: str) -> bool:
+    """Return `True` when `raw_line` parses as an Antigravity `stream-json` `result` event."""
+    stripped = raw_line.strip()
+    if not stripped.startswith("{") or '"result"' not in stripped:
+        return False
+    try:
+        event = json.loads(stripped)
+    except ValueError:
+        return False
+    return isinstance(event, dict) and event.get("event") == "result"
+
+
 async def consume_agy_headless_stdout(
     runtime: AntigravityAgentRuntime,
-    stdout: asyncio.StreamReader,
+    process: asyncio.subprocess.Process,
 ) -> str | None:
-    """Parse NDJSON lines from `agy --print --output-format stream-json`, returning any error text."""
+    """Parse NDJSON lines from `agy --input-format stream-json --output-format stream-json`.
+
+    Keeps `process.stdin` open across the turn so any gentle steer queued around turn settlement
+    can be written directly as a follow-up NDJSON line onto the warm `agy` process without a cold
+    subprocess restart; closes `process.stdin` as soon as a `result` arrives with no pending steers.
+    """
+    stdout = process.stdout
+    assert stdout is not None
     result_error: str | None = None
     buffer = bytearray()
     last_activity_mono = time.monotonic()
@@ -291,9 +401,8 @@ async def consume_agy_headless_stdout(
             continue
         if not chunk:
             if buffer:
-                err = await apply_agy_headless_stream_line(
-                    runtime, buffer.decode("utf-8", errors="replace")
-                )
+                tail_line = buffer.decode("utf-8", errors="replace")
+                err = await apply_agy_headless_stream_line(runtime, tail_line)
                 if err:
                     result_error = err
             return result_error
@@ -305,6 +414,14 @@ async def consume_agy_headless_stdout(
             err = await apply_agy_headless_stream_line(runtime, raw_line)
             if err:
                 result_error = err
+            if _is_result_stream_line(raw_line):
+                continued = await _handle_headless_turn_result_stdin(
+                    runtime,
+                    process,
+                    result_error=result_error,
+                )
+                if continued:
+                    last_activity_mono = time.monotonic()
 
 
 async def apply_agy_headless_stream_line(

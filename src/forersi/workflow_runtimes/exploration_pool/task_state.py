@@ -116,6 +116,7 @@ __all__ = [
     "read_task_stop",
     "record_checker_falsified_landmarks",
     "resolve_default_knowledge_curation_interval",
+    "resolve_effective_watchdog_interval_seconds",
     "resolve_exploration_cadence_policy",
     "write_discovered_landmarks",
 ]
@@ -843,15 +844,86 @@ def count_active_or_configured_explorer_slots(
     return explorer_slots
 
 
+def _extract_raw_time_budget(payload: Mapping[str, object] | None) -> float | None:
+    """Return positive finite `constraints.time_budget` in seconds from `payload`, or `None`."""
+    if not isinstance(payload, Mapping):
+        return None
+    sub = payload.get("task_submission", payload)
+    raw_constraints = sub.get("constraints") if isinstance(sub, Mapping) else None
+    if not isinstance(raw_constraints, Mapping):
+        return None
+    raw_time = raw_constraints.get("time_budget")
+    if (
+        isinstance(raw_time, int | float)
+        and not isinstance(raw_time, bool)
+        and math.isfinite(float(raw_time))
+        and float(raw_time) > 0.0
+    ):
+        return float(raw_time)
+    return None
+
+
+def resolve_effective_watchdog_interval_seconds(
+    payload: Mapping[str, object] | None,
+    *,
+    default: int = 1800,
+) -> int | None:
+    """Resolve Watchdog check-in interval calibrated to physical `time_budget` scale.
+
+    Returns `None` only when `agent_team.watchdog_interval_seconds` is explicitly `null`.
+    When a finite `constraints.time_budget` is present, short sprints automatically scale
+    below the multi-hour default (`~time_budget / 4`, clamped to `[60, default]`) and never
+    exceed half the total task budget so Watchdog remains responsive on fast runs without
+    hardcoding any task domain.
+    """
+    configured: int | None = default
+    if isinstance(payload, Mapping):
+        sub = payload.get("task_submission", payload)
+        team = sub.get("agent_team") if isinstance(sub, Mapping) else None
+        if isinstance(team, Mapping) and "watchdog_interval_seconds" in team:
+            raw_val = team.get("watchdog_interval_seconds")
+            if raw_val is None:
+                return None
+            if (
+                isinstance(raw_val, int | float)
+                and not isinstance(raw_val, bool)
+                and math.isfinite(float(raw_val))
+                and float(raw_val) > 0.0
+            ):
+                configured = max(1, round(float(raw_val)))
+    assert configured is not None
+    time_budget = _extract_raw_time_budget(payload)
+    if time_budget is None:
+        return configured
+    if configured == default and time_budget < float(default * 4):
+        return max(60, min(default, round(time_budget / 4.0)))
+    half_budget_cap = max(60, round(time_budget / 2.0))
+    return min(configured, half_budget_cap)
+
+
 def resolve_default_knowledge_curation_interval(
     session_directory: Path | None = None,
     *,
     payload: Mapping[str, object] | None = None,
 ) -> int:
-    """Resolve adaptive default `max(6, explorer_slots)` for `sidecar-knowledge-live` batch curation."""
+    """Resolve adaptive default for `sidecar-knowledge-live` batch curation by concurrency and time scale.
+
+    Short time-boxed sprints (`time_budget <= 900s`) default to `0` (disabling routine background
+    batch curation overhead unless explicitly overridden), while longer runs scale with active
+    exploration concurrency as `max(6, explorer_slots)`.
+    """
+    effective_payload = payload
+    if effective_payload is None and session_directory is not None:
+        effective_payload = read_latest_task_revision(session_directory.expanduser().resolve())
+    time_budget = _extract_raw_time_budget(effective_payload)
+    if time_budget is not None and time_budget <= 900.0:
+        return 0
     return max(
         DEFAULT_KNOWLEDGE_CURATION_INTERVAL,
-        count_active_or_configured_explorer_slots(session_directory, payload=payload),
+        count_active_or_configured_explorer_slots(
+            session_directory,
+            payload=effective_payload,
+        ),
     )
 
 

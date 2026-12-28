@@ -33,6 +33,8 @@ from forersi.workflow_runtimes.exploration_pool.lead_checker_workflow import (
     LeadCheckerPoolWorkflow,
 )
 from forersi.workflow_runtimes.exploration_pool.task_state import (
+    read_latest_task_revision,
+    resolve_effective_watchdog_interval_seconds,
     resolve_exploration_cadence_policy,
 )
 from forersi.workflow_runtimes.knowledge.shared_docs import SHARED_DIR_NAME
@@ -48,6 +50,11 @@ from forersi.workflow_runtimes.monitoring.status_header import collect_session_t
 from forersi.workflow_runtimes.state_graph import discover_workflow_state_graphs
 from forersi.workflow_runtimes.types import WorkflowState
 from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
+from forersi.workflow_runtimes.workspaces.reclamation import (
+    DEFAULT_CRITICAL_DISK_FREE_GIB,
+    inspect_workspace_disk_waterline,
+    reclaim_retired_workspaces,
+)
 
 from .checkpoint import (
     build_inflight_criteria,
@@ -296,6 +303,47 @@ async def wait_for_watchdog_anomaly(
                     state_rows=state_rows,
                 )
             )
+            disk_severity = str(q_metrics.get("disk_waterline") or "ok")
+            raw_free_gib = q_metrics.get("disk_free_gib")
+            free_gib = (
+                float(raw_free_gib)
+                if isinstance(raw_free_gib, int | float) and not isinstance(raw_free_gib, bool)
+                else -1.0
+            )
+            if disk_severity == "ok":
+                ckpt.seen_low_disk_free_gib_watermark = None
+            elif free_gib >= 0.0 and (
+                ckpt.seen_low_disk_free_gib_watermark is None
+                or free_gib <= ckpt.seen_low_disk_free_gib_watermark - 1.0
+                or (
+                    disk_severity == "critical"
+                    and ckpt.seen_low_disk_free_gib_watermark >= DEFAULT_CRITICAL_DISK_FREE_GIB
+                )
+            ):
+                reclaimed_ids: list[str] = []
+                if parent is not None and hasattr(parent, "exploration_pool"):
+                    reclaimed_ids = await asyncio.to_thread(
+                        reclaim_retired_workspaces,
+                        parent.exploration_pool,
+                        parent.workspaces_directory,
+                        protected_parent_ids=parent.live_protected_workspace_ids(),
+                        shared_cache=parent.shared_cache,
+                    )
+                    refreshed_disk = await asyncio.to_thread(
+                        inspect_workspace_disk_waterline,
+                        target_dir,
+                    )
+                    if refreshed_disk is not None:
+                        disk_severity = refreshed_disk.severity
+                        free_gib = refreshed_disk.free_gib
+                if disk_severity in ("low", "critical"):
+                    ckpt.seen_low_disk_free_gib_watermark = free_gib
+                    reasons.append(
+                        f"low_host_disk_space(free_gib={free_gib:.2f},severity={disk_severity},"
+                        f"reclaimed={len(reclaimed_ids)})"
+                    )
+                else:
+                    ckpt.seen_low_disk_free_gib_watermark = None
 
         # Stage: Cold-start foundation milestones coalesced into `#0` settlement.
         shared_dir = target_dir / SHARED_DIR_NAME
@@ -544,7 +592,8 @@ async def wait_for_watchdog_anomaly(
                 ckpt.next_check_after_seconds = derived_horizon
                 ckpt.next_check_at_epoch = now_wall + float(derived_horizon)
         else:
-            max_due = now_wall + float(MAX_WATCHDOG_CHECKIN_SECONDS)
+            horizon_cap = _resolve_watchdog_horizon_cap_seconds(workflow, target_dir)
+            max_due = now_wall + float(horizon_cap)
             if ckpt.next_check_at_epoch > max_due and _has_live_workers_or_experiments(
                 workflow,
                 target_dir,
@@ -552,7 +601,7 @@ async def wait_for_watchdog_anomaly(
                 has_active_items=has_active_pool_items,
                 inner_dir=inner_dir,
             ):
-                ckpt.next_check_after_seconds = MAX_WATCHDOG_CHECKIN_SECONDS
+                ckpt.next_check_after_seconds = horizon_cap
                 ckpt.next_check_at_epoch = max_due
         if (
             not outer_dormant_with_guarded_inner
@@ -602,6 +651,29 @@ async def wait_for_watchdog_anomaly(
     return [], ()
 
 
+def _resolve_watchdog_horizon_cap_seconds(
+    workflow: SidecarWatchdogWorkflow,
+    target_dir: Path,
+) -> int:
+    """Resolve the physical upper-bound Watchdog check-in interval from task config and `time_budget`."""
+    payload: Mapping[str, object] | None = None
+    parent = workflow.attached_parent
+    parent_rev = parent.task.current_task if parent is not None else None
+    if parent_rev is not None:
+        payload = parent_rev.task_submission.model_dump(mode="json")
+    elif workflow.task.current_task is not None:
+        payload = workflow.task.current_task.task_submission.model_dump(mode="json")
+    if payload is None:
+        payload = read_latest_task_revision(target_dir)
+    resolved = resolve_effective_watchdog_interval_seconds(
+        payload,
+        default=MAX_WATCHDOG_CHECKIN_SECONDS,
+    )
+    if resolved is None or resolved <= 0:
+        return MAX_WATCHDOG_CHECKIN_SECONDS
+    return min(MAX_WATCHDOG_CHECKIN_SECONDS, max(60, int(resolved)))
+
+
 def derive_watchdog_checkin_horizon_seconds(
     workflow: SidecarWatchdogWorkflow,
     target_dir: Path,
@@ -609,27 +681,22 @@ def derive_watchdog_checkin_horizon_seconds(
     inner_dir: Path | None = None,
     fallback_elapsed_seconds: float = 0.0,
 ) -> int | None:
-    """Derive a bounded fallback check-in interval respecting cold-start `#0` coalescing and quiet posture."""
+    """Derive a bounded fallback check-in interval respecting physical task timescale and quiet posture."""
     ckpt = workflow.checkpoint
+    configured_cap = _resolve_watchdog_horizon_cap_seconds(workflow, target_dir)
     if not ckpt.initial_checkin_done and not ckpt.seen_baseline_settled:
-        configured_interval = MAX_WATCHDOG_CHECKIN_SECONDS
-        current_rev = workflow.task.current_task
-        if current_rev is not None:
-            raw_cfg = getattr(
-                current_rev.task_submission.agent_team,
-                "watchdog_interval_seconds",
-                None,
-            )
-            if isinstance(raw_cfg, int | float) and not isinstance(raw_cfg, bool) and raw_cfg > 0:
-                configured_interval = int(raw_cfg)
-        return min(
-            MAX_WATCHDOG_CHECKIN_SECONDS,
-            max(300, int(ckpt.wake_policy.min_quiet_seconds), configured_interval),
-        )
+        return configured_cap
 
     mode = ckpt.horizon_mode
-    mode_floor = 60 if mode == "tight" else (600 if mode == "relaxed" else 300)
-    quiet_floor = max(mode_floor, int(ckpt.wake_policy.min_quiet_seconds))
+    base_mode_floor = 60 if mode == "tight" else (600 if mode == "relaxed" else 300)
+    mode_floor = min(base_mode_floor, max(30, configured_cap // 2))
+    raw_quiet = int(ckpt.wake_policy.min_quiet_seconds)
+    effective_quiet = (
+        min(raw_quiet, max(45, configured_cap // 2))
+        if configured_cap < 300
+        else min(raw_quiet, configured_cap)
+    )
+    quiet_floor = max(mode_floor, effective_quiet)
 
     live_estimates: list[int] = []
     if workflow.attached_parent is not None:
@@ -651,20 +718,26 @@ def derive_watchdog_checkin_horizon_seconds(
             fallback_elapsed_seconds=fallback_elapsed_seconds,
         )
         if inner_base is not None and inner_base > 0:
-            return max(inner_base * 2, quiet_floor)
+            return min(configured_cap, max(inner_base * 2, quiet_floor))
         outer_base = derive_session_checkin_horizon_seconds(
             snap,
             active_estimated_seconds=live_estimates,
             fallback_elapsed_seconds=fallback_elapsed_seconds,
         )
-        return max(outer_base * 2, quiet_floor) if outer_base is not None else None
+        return (
+            min(configured_cap, max(outer_base * 2, quiet_floor))
+            if outer_base is not None
+            else None
+        )
     raw_derived = derive_session_checkin_horizon_seconds(
         snap,
         active_estimated_seconds=live_estimates,
         fallback_elapsed_seconds=fallback_elapsed_seconds,
     )
     return (
-        max(int(raw_derived), quiet_floor) if raw_derived is not None and raw_derived > 0 else None
+        min(configured_cap, max(int(raw_derived), quiet_floor))
+        if raw_derived is not None and raw_derived > 0
+        else None
     )
 
 
@@ -677,18 +750,19 @@ def cap_watchdog_checkin_horizon(
     has_active_items: bool | None = None,
     inner_dir: Path | None = None,
 ) -> int | None:
-    """Enforce `MAX_WATCHDOG_CHECKIN_SECONDS` whenever live workers or experiments are running."""
+    """Enforce the calibrated task Watchdog horizon cap whenever live workers or experiments run."""
     if raw_seconds is None or raw_seconds <= 0:
         return None
     capped = int(raw_seconds)
-    if capped > MAX_WATCHDOG_CHECKIN_SECONDS and _has_live_workers_or_experiments(
+    horizon_cap = _resolve_watchdog_horizon_cap_seconds(workflow, target_dir)
+    if capped > horizon_cap and _has_live_workers_or_experiments(
         workflow,
         target_dir,
         pulses=pulses,
         has_active_items=has_active_items,
         inner_dir=inner_dir,
     ):
-        return MAX_WATCHDOG_CHECKIN_SECONDS
+        return horizon_cap
     return capped
 
 

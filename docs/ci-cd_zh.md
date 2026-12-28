@@ -44,7 +44,7 @@ pull_request / push (main)
               运行 `pytest tests/`
 ```
 
-同一分支推入新提交时会自动取消旧运行（`cancel-in-progress: true`），Zig 与 Cargo 编译缓存在同一台 Linux 执行机上跨轮复用。
+同一分支推入新提交时会自动取消旧运行（`cancel-in-progress: true`）。CI 与 `scripts/verify_local.py` 会按 `terminal/`、嵌入终端资源、`setup.py` 与包版本的确定性 SHA-256 指纹缓存预编译的 `forersi-terminal` 二进制（任何 Rust 或打包脚本变动自动失效重编，纯 Python PR 直接复用跳过漫长编译），需要重编时 Zig 与 Cargo 缓存同样在执行机上跨轮复用。
 
 ## Pull Request 自动标签与发版分类
 

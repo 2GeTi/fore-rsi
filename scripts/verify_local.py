@@ -711,6 +711,7 @@ def resolve_and_prepare_remote_root(
         f"{shlex.quote(normalized_root + '/dev-workspaces/forersi-verify')} "
         f"{shlex.quote(normalized_root + '/.cache_home/forersi/worktree-build/' + slug + '/cargo-target')} "
         f"{shlex.quote(normalized_root + '/.cache_home/forersi/worktree-build/' + slug + '/zig-cache')} "
+        f"{shlex.quote(normalized_root + '/.cache_home/forersi/terminal-bin')} "
         f"{shlex.quote(normalized_root + '/.cache_home/pre-commit')} "
         f"{shlex.quote(normalized_root + '/.cache_home/uv')} "
         f"{shlex.quote(normalized_root + '/.cache_home/uv-tools')} "
@@ -769,6 +770,7 @@ export FORERSI_VERIFY_TERMINAL={'1' if include_terminal_hooks else '0'}
 export CARGO_BUILD_JOBS={shlex.quote(remote_cargo_jobs)}
 export CARGO_TARGET_DIR={shlex.quote(build_cache + '/cargo-target')}
 export ZIG_LOCAL_CACHE_DIR={shlex.quote(build_cache + '/zig-cache')}
+export FORERSI_TERMINAL_CACHE_DIR={shlex.quote(cache_home + '/forersi/terminal-bin')}
 export PRE_COMMIT_HOME={shlex.quote(cache_home + '/pre-commit')}
 export UV_CACHE_DIR={shlex.quote(cache_home + '/uv')}
 export UV_TOOL_DIR={shlex.quote(cache_home + '/uv-tools')}
@@ -1072,6 +1074,7 @@ def build_verification_env(*, include_terminal_hooks: bool) -> dict[str, str]:
     if cache_root is not None:
         env.setdefault("CARGO_TARGET_DIR", str(cache_root / "cargo-target"))
         env.setdefault("ZIG_LOCAL_CACHE_DIR", str(cache_root / "zig-cache"))
+        env.setdefault("FORERSI_TERMINAL_CACHE_DIR", str(cache_root / "terminal-bin"))
         env.setdefault("CARGO_BUILD_JOBS", DEFAULT_LOCAL_CARGO_JOBS)
     if not include_terminal_hooks:
         existing_skip = [item.strip() for item in env.get("SKIP", "").split(",") if item.strip()]

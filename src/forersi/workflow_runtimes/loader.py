@@ -54,6 +54,7 @@ if TYPE_CHECKING:
     from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 
 __all__ = [
+    "BUILTIN_WORKFLOWS_ROOT",
     "append_workflow_transition_history",
     "archive_prior_session_workflow",
     "canonicalize_workflow_spec",
@@ -78,8 +79,16 @@ DYNAMIC_WORKFLOW_PACKAGE_PREFIX = "forersi_workflow_pkg_"
 MAX_RETAINED_WORKFLOW_ARCHIVES = 5
 SLUG_CLEAN_RE = re.compile(r"[^A-Za-z0-9_]+")
 ARCHIVE_SEQ_PREFIX_RE = re.compile(r"^(\d+)(?:-|$)")
+@dataclass(frozen=True, slots=True)
+class _DynamicWorkflowPackageRecord:
+    """Weak reference and non-builtin snapshot roots tracked for one dynamically imported workflow."""
+
+    cls_ref: weakref.ReferenceType[type[BaseWorkflow]]
+    snapshot_dirs: tuple[Path, ...]
+
+
 BUILTIN_WORKFLOWS_ROOT = (Path(__file__).resolve().parents[1] / "workflows").resolve()
-LOADED_DYNAMIC_WORKFLOW_PACKAGES: dict[str, weakref.ReferenceType[type[BaseWorkflow]]] = {}
+LOADED_DYNAMIC_WORKFLOW_PACKAGES: dict[str, _DynamicWorkflowPackageRecord] = {}
 
 SKIPPED_WORKFLOW_COPY_NAMES: frozenset[str] = frozenset(
     {
@@ -514,7 +523,24 @@ def load_workflow_class_from_file(
 
     if resolved_file.name == "workflow.py":
         bind_directory_workflow_assets(target, package_dir)
-    LOADED_DYNAMIC_WORKFLOW_PACKAGES[pkg_name] = weakref.ref(target)
+    dynamic_snapshot_dirs = tuple(
+        dict.fromkeys(
+            candidate_dir
+            for candidate_dir in (
+                package_dir,
+                *(Path(p).expanduser().resolve() for p in getattr(target, "prompts_dirs", ())),
+            )
+            if not candidate_dir.is_relative_to(BUILTIN_WORKFLOWS_ROOT)
+        )
+    )
+    if dynamic_snapshot_dirs:
+        from forersi.utils.prompt_renderer import invalidate_prompt_template_snapshots
+
+        invalidate_prompt_template_snapshots(dynamic_snapshot_dirs)
+    LOADED_DYNAMIC_WORKFLOW_PACKAGES[pkg_name] = _DynamicWorkflowPackageRecord(
+        cls_ref=weakref.ref(target),
+        snapshot_dirs=dynamic_snapshot_dirs,
+    )
     return target
 
 
@@ -597,11 +623,32 @@ def is_dynamic_workflow_package_referenced(
 
 
 def pop_dynamic_package_modules(pkg_name: str) -> int:
-    """Remove `pkg_name` and all `pkg_name.*` submodules from `sys.modules` and package registry."""
-    LOADED_DYNAMIC_WORKFLOW_PACKAGES.pop(pkg_name, None)
+    """Remove `pkg_name` and all `pkg_name.*` submodules from `sys.modules` and release stale snapshots."""
+    record = LOADED_DYNAMIC_WORKFLOW_PACKAGES.pop(pkg_name, None)
     keys = [key for key in list(sys.modules) if key == pkg_name or key.startswith(f"{pkg_name}.")]
     for key in keys:
         sys.modules.pop(key, None)
+    if record is not None and record.snapshot_dirs:
+        active_dirs = tuple(
+            active_dir
+            for remaining in LOADED_DYNAMIC_WORKFLOW_PACKAGES.values()
+            for active_dir in remaining.snapshot_dirs
+        )
+        stale_dirs = tuple(
+            candidate_dir
+            for candidate_dir in record.snapshot_dirs
+            if not candidate_dir.is_relative_to(BUILTIN_WORKFLOWS_ROOT)
+            and not any(
+                candidate_dir == active_dir
+                or candidate_dir.is_relative_to(active_dir)
+                or active_dir.is_relative_to(candidate_dir)
+                for active_dir in active_dirs
+            )
+        )
+        if stale_dirs:
+            from forersi.utils.prompt_renderer import invalidate_prompt_template_snapshots
+
+            invalidate_prompt_template_snapshots(stale_dirs)
     return len(keys)
 
 
@@ -627,8 +674,8 @@ def evict_dynamic_workflow_package(
 def evict_unreferenced_dynamic_workflow_packages() -> int:
     """Evict superseded `forersi_workflow_pkg_*` packages from `sys.modules` with zero external references."""
     evicted = 0
-    for pkg_name, cls_ref in list(LOADED_DYNAMIC_WORKFLOW_PACKAGES.items()):
-        target_cls = cls_ref()
+    for pkg_name, record in list(LOADED_DYNAMIC_WORKFLOW_PACKAGES.items()):
+        target_cls = record.cls_ref()
         if target_cls is None or not is_dynamic_workflow_package_referenced(pkg_name, target_cls):
             evicted += pop_dynamic_package_modules(pkg_name)
     return evicted

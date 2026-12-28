@@ -66,6 +66,7 @@ _ROLLBACK_WATERMARK_FIELDS: set[str] = {
     "seen_queue_backlog_watermark",
     "seen_zero_eval_burn_watermark",
     "seen_off_node_imbalance_watermark",
+    "seen_low_disk_free_gib_watermark",
     "seen_experiment_blocker",
     "seen_target_settled_turns",
     "seen_inner_watchdog_stopped_state",
@@ -279,6 +280,7 @@ class SidecarWatchdogCheckpoint(LeadCheckerCheckpoint):
     seen_queue_backlog_watermark: int = 0
     seen_zero_eval_burn_watermark: int = 0
     seen_off_node_imbalance_watermark: int = 0
+    seen_low_disk_free_gib_watermark: float | None = None
     seen_reviewed_settled_ids: list[str] = Field(default_factory=list)
     seen_experiment_blocker: str = ""
     seen_target_settled_turns: int = 0

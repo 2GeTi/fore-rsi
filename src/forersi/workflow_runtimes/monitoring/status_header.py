@@ -85,6 +85,7 @@ from forersi.workflow_runtimes.monitoring.activity_pulse import (
 )
 from forersi.workflow_runtimes.monitoring.watchdog_reports import WatchdogReports
 from forersi.workflow_runtimes.workspaces import change_summary as ledger_mod
+from forersi.workflow_runtimes.workspaces.reclamation import inspect_workspace_disk_waterline
 
 if TYPE_CHECKING:
     from forersi.workflow_runtimes.exploration_pool.task_pool_workflow import TaskPoolWorkflow
@@ -292,6 +293,8 @@ def build_status_header(
         lines.append(
             f"- Storage warning (`explorations/lineage.sqlite3`): read failed ({ctx.pool_read_error})."
         )
+    if (disk_alert := _format_disk_waterline_warning(ctx.session_dir, metrics)) is not None:
+        lines.append(disk_alert)
     if show_eval and include_spend:
         lines.extend(_build_eval_pipeline_lines(ctx, frontier=frontier, pulses=pulses))
     if ctx.workflow_summary_lines:
@@ -466,6 +469,8 @@ def build_session_overview(
         lines.extend(_build_eval_pipeline_lines(ctx, frontier=frontier_snap, pulses=snap_pulses))
     if include_spend and (skill_diag := _build_skills_and_diagnostic_artifacts_line(ctx)):
         lines.append(skill_diag)
+    if (disk_alert := _format_disk_waterline_warning(sdir, metrics)) is not None:
+        lines.append(disk_alert)
 
     live_auth = tuple(
         sorted({*getattr(workflow, "auth_required_harnesses", ()), *ctx.auth_required_harnesses})
@@ -701,8 +706,11 @@ def collect_session_telemetry_metrics(
     io_ledger = _compute_structural_io_ledger(
         ctx, q_stats=q_stats, pulses=pulses, cand_total=cand_total, ext_grounded=ext_grounded
     )
+    disk_status = inspect_workspace_disk_waterline(ctx.session_dir)
     return {
         "elapsed_seconds": elapsed,
+        "disk_free_gib": disk_status.free_gib if disk_status is not None else -1.0,
+        "disk_waterline": disk_status.severity if disk_status is not None else "ok",
         "uses_eval_pool": 1 if ctx.uses_eval_pool else 0,
         "budget_remaining_seconds": max(0, int(t_budget - elapsed)) if t_budget is not None else -1,
         "nodes_total": len(ctx.items),
@@ -938,6 +946,29 @@ def _compute_structural_io_ledger(
         "unexpected_seat_resets": unexpected_rot,
         "abnormal_seat_rotations": kick_rot + unexpected_rot,
     }
+
+
+def _format_disk_waterline_warning(
+    session_dir: Path,
+    metrics: Mapping[str, int | float | str],
+) -> str | None:
+    """Return a concise Screen-1 disk warning line when host free space is below safe waterline."""
+    severity = str(metrics.get("disk_waterline") or "ok").strip().lower()
+    if severity not in ("low", "critical"):
+        return None
+    raw_free = metrics.get("disk_free_gib")
+    free_gib = (
+        float(raw_free)
+        if isinstance(raw_free, int | float) and not isinstance(raw_free, bool)
+        else -1.0
+    )
+    if free_gib < 0.0:
+        return None
+    return (
+        f"- Disk space warning ({severity}): {free_gib:.2f} GiB free on `{session_dir}`; "
+        "automatic low-waterline CoW workspace reclamation is active (always protecting `#0`, "
+        "leading `mature` frontier nodes, active nodes, `workspace.patch`, and `record.md`)."
+    )
 
 
 def _format_global_structural_io_ledger_line(

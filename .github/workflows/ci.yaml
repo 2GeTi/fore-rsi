@@ -67,15 +67,23 @@ jobs:
           python-version: "3.13"
           enable-cache: true
 
+      - name: Cache prebuilt forersi-terminal binary
+        id: terminal-bin-cache
+        if: steps.changes.outputs.e2e == 'true'
+        uses: actions/cache@v5
+        with:
+          path: ~/.cache/forersi/terminal-bin
+          key: ${{ runner.os }}-${{ runner.arch }}-terminal-bin-${{ hashFiles('setup.py', 'pyproject.toml', 'docs/assets/forersi-dark.png', 'docs/assets/forersi-light.png', 'terminal/Cargo.toml', 'terminal/Cargo.lock', 'terminal/build.rs', 'terminal/rust-toolchain.toml', 'terminal/.cargo/**', 'terminal/assets/sounds/**', 'terminal/src/**', 'terminal/crates/**', 'terminal/scripts/**', 'terminal/vendor/portable-pty/**', 'terminal/vendor/libghostty-vt.vendor.json', 'terminal/vendor/libghostty-vt/VERSION', 'terminal/vendor/libghostty-vt/build.zig*', 'terminal/vendor/libghostty-vt/src/**', 'terminal/vendor/libghostty-vt/include/**', 'terminal/vendor/libghostty-vt/pkg/**') }}
+
       - name: Cache Zig toolchain
-        if: steps.changes.outputs.e2e == 'true' || steps.changes.outputs.terminal == 'true'
+        if: steps.changes.outputs.terminal == 'true' || (steps.changes.outputs.e2e == 'true' && steps.terminal-bin-cache.outputs.cache-hit != 'true')
         uses: actions/cache@v5
         with:
           path: ~/.cache/forersi/zig
           key: ${{ runner.os }}-${{ runner.arch }}-zig-${{ hashFiles('terminal/crates/ghostty-vt/build.rs', 'terminal/scripts/ensure_zig.py') }}
 
       - name: Install pinned Rust toolchain
-        if: steps.changes.outputs.e2e == 'true' || steps.changes.outputs.terminal == 'true'
+        if: steps.changes.outputs.terminal == 'true' || (steps.changes.outputs.e2e == 'true' && steps.terminal-bin-cache.outputs.cache-hit != 'true')
         env:
           TERMINAL: ${{ steps.changes.outputs.terminal }}
         run: |
@@ -88,7 +96,7 @@ jobs:
           echo "RUSTUP_TOOLCHAIN=$TOOLCHAIN" >> "$GITHUB_ENV"
 
       - name: Cache Cargo artifacts
-        if: steps.changes.outputs.e2e == 'true' || steps.changes.outputs.terminal == 'true'
+        if: steps.changes.outputs.terminal == 'true' || (steps.changes.outputs.e2e == 'true' && steps.terminal-bin-cache.outputs.cache-hit != 'true')
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: terminal
@@ -107,6 +115,8 @@ jobs:
 
       - name: Build wheel and run clean-room pytest suite
         if: steps.changes.outputs.e2e == 'true'
+        env:
+          FORERSI_TERMINAL_CACHE_DIR: ~/.cache/forersi/terminal-bin
         run: |
           set -euo pipefail
           uv build --out-dir dist

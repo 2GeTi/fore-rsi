@@ -44,7 +44,7 @@ pull_request / push (main)
               running `pytest tests/`
 ```
 
-Pushing a new commit to the same branch cancels older in-flight runs (`cancel-in-progress: true`), and Zig plus Cargo caches stay warm on the single Linux runner.
+Pushing a new commit to the same branch cancels older in-flight runs (`cancel-in-progress: true`). Both CI and `scripts/verify_local.py` cache the prebuilt `forersi-terminal` binary under a deterministic SHA-256 fingerprint of `terminal/`, embedded terminal assets, `setup.py`, and package version (invalidating automatically on any Rust or packaging change while skipping redundant Rust/Zig compilation on pure-Python pull requests), and Zig plus Cargo caches stay warm whenever a rebuild is required.
 
 ## Pull request labeling and release categories
 

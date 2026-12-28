@@ -3,9 +3,12 @@
 
 """Build ForeRSI's private terminal as part of its Python distribution."""
 
+import hashlib
 import os
 import platform
 import re
+import shutil
+import sys
 import tomllib
 from collections.abc import Sequence
 from pathlib import Path
@@ -17,6 +20,136 @@ from setuptools_rust.build import build_rust
 
 REPO_URL = "https://github.com/shiweijiezero/fore-rsi"
 RAW_REPO_URL = "https://raw.githubusercontent.com/shiweijiezero/fore-rsi"
+TERMINAL_CACHE_DIR_ENV = "FORERSI_TERMINAL_CACHE_DIR"
+TERMINAL_CACHE_SCHEMA_VERSION = "forersi-terminal-bin-v1"
+MAX_CACHED_TERMINAL_FINGERPRINTS = 4
+_TERMINAL_FINGERPRINT_EXPLICIT_FILES: tuple[str, ...] = (
+    "setup.py",
+    "docs/assets/forersi-dark.png",
+    "docs/assets/forersi-light.png",
+    "terminal/Cargo.toml",
+    "terminal/Cargo.lock",
+    "terminal/build.rs",
+    "terminal/rust-toolchain.toml",
+    "terminal/.cargo/config.toml",
+)
+_TERMINAL_FINGERPRINT_TREES: tuple[str, ...] = (
+    "terminal/src",
+    "terminal/crates",
+    "terminal/scripts",
+    "terminal/assets/sounds",
+    "terminal/vendor",
+)
+_TERMINAL_FINGERPRINT_SKIPPED_DIRS: frozenset[str] = frozenset(
+    {
+        "target",
+        ".zig-cache",
+        "zig-pkg",
+        "__pycache__",
+        ".pytest_cache",
+        ".ruff_cache",
+    }
+)
+_TERMINAL_FINGERPRINT_SKIPPED_FILES: frozenset[str] = frozenset(
+    {
+        ".DS_Store",
+        "forersi-terminal",
+        "forersi-terminal.exe",
+    }
+)
+
+
+def compute_terminal_build_fingerprint(
+    project_root: Path,
+    *,
+    version: str,
+    toolchain: str,
+) -> str:
+    """Compute a deterministic SHA-256 fingerprint across all Rust/Zig/asset/packaging build inputs."""
+    hasher = hashlib.sha256()
+    resolved_root = project_root.expanduser().resolve()
+    libc_env = os.environ.get("LIBGHOSTTY_VT_WINDOWS_LIBC", "").strip()
+    metadata_fields = (
+        TERMINAL_CACHE_SCHEMA_VERSION,
+        sys.platform,
+        platform.machine().lower(),
+        os.environ.get("CARGO_BUILD_TARGET", "").strip(),
+        toolchain.strip(),
+        version.strip(),
+        os.environ.get("HERDR_BUILD_CHANNEL", "").strip(),
+        os.environ.get("HERDR_BUILD_ID", "").strip(),
+        os.environ.get("HERDR_BUILD_COMMIT", "").strip(),
+        os.environ.get("RUSTFLAGS", "").strip(),
+        os.environ.get("CARGO_ENCODED_RUSTFLAGS", "").strip(),
+        os.environ.get("MACOSX_DEPLOYMENT_TARGET", "").strip(),
+        os.environ.get("LIBGHOSTTY_VT_OPTIMIZE", "ReleaseFast").strip(),
+        os.environ.get("LIBGHOSTTY_VT_SIMD", "").strip(),
+        os.environ.get("LIBGHOSTTY_VT_ZIG_SYSTEM_DIR", "").strip(),
+        libc_env,
+    )
+    for field_val in metadata_fields:
+        hasher.update(field_val.encode("utf-8"))
+        hasher.update(b"\0")
+
+    def _hash_file(file_path: Path, rel_label: str) -> None:
+        hasher.update(rel_label.encode("utf-8"))
+        hasher.update(b"\0")
+        if os.name != "nt":
+            is_exec = bool(file_path.stat().st_mode & 0o111)
+            hasher.update(b"x" if is_exec else b"-")
+        with file_path.open("rb") as handle:
+            while chunk := handle.read(65536):
+                hasher.update(chunk)
+        hasher.update(b"\0")
+
+    if libc_env:
+        libc_path = Path(libc_env).expanduser()
+        if libc_path.is_file():
+            _hash_file(libc_path, "env:LIBGHOSTTY_VT_WINDOWS_LIBC")
+
+    for explicit_rel in _TERMINAL_FINGERPRINT_EXPLICIT_FILES:
+        candidate = resolved_root / explicit_rel
+        if candidate.is_file() and not candidate.is_symlink():
+            _hash_file(candidate, explicit_rel)
+
+    for rel_tree in _TERMINAL_FINGERPRINT_TREES:
+        tree_root = resolved_root / rel_tree
+        if not tree_root.is_dir():
+            continue
+        for dirpath, dirnames, filenames in os.walk(tree_root):
+            dirnames[:] = sorted(
+                d for d in dirnames if d not in _TERMINAL_FINGERPRINT_SKIPPED_DIRS
+            )
+            base = Path(dirpath)
+            for fname in sorted(filenames):
+                if fname in _TERMINAL_FINGERPRINT_SKIPPED_FILES or fname.endswith(
+                    (".pyc", ".pyo")
+                ):
+                    continue
+                fpath = base / fname
+                if fpath.is_symlink() or not fpath.is_file():
+                    continue
+                _hash_file(fpath, fpath.relative_to(resolved_root).as_posix())
+    return hasher.hexdigest()
+
+
+def _prune_terminal_binary_cache(cache_root: Path, *, keep_dir: Path) -> None:
+    """Keep the newest fingerprinted terminal binary directories so local/CI caches stay bounded."""
+    try:
+        entries = [
+            entry
+            for entry in cache_root.iterdir()
+            if entry.is_dir() and not entry.is_symlink() and entry.resolve() != keep_dir.resolve()
+        ]
+    except OSError as error:
+        print(f"[terminal-cache] Could not inspect cache dir {cache_root}: {error}", file=sys.stderr)
+        return
+    entries.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+    for stale in entries[max(0, MAX_CACHED_TERMINAL_FINGERPRINTS - 1) :]:
+        try:
+            shutil.rmtree(stale)
+        except OSError as error:
+            print(f"[terminal-cache] Could not prune stale cache {stale}: {error}", file=sys.stderr)
 
 
 class DataDistribution(Distribution):
@@ -28,7 +161,34 @@ class DataDistribution(Distribution):
 
 
 class BuildTerminalData(build_rust):
-    """Install the native executable as wheel data, including in editable mode."""
+    """Install the native executable as wheel data, reusing fingerprinted cached binaries when configured."""
+
+    def initialize_options(self) -> None:
+        super().initialize_options()
+        self._terminal_cache_target: Path | None = None
+
+    def run(self) -> None:
+        """Reuse a fingerprinted `forersi-terminal` binary on cache hit; otherwise build via Cargo."""
+        cache_dir_env = os.environ.get(TERMINAL_CACHE_DIR_ENV, "").strip()
+        if cache_dir_env:
+            fingerprint = compute_terminal_build_fingerprint(
+                root,
+                version=project["version"],
+                toolchain=os.environ.get("RUSTUP_TOOLCHAIN") or toolchain,
+            )
+            binary_name = "forersi-terminal.exe" if os.name == "nt" else "forersi-terminal"
+            cached_bin = Path(cache_dir_env).expanduser().resolve() / fingerprint / binary_name
+            if cached_bin.is_file() and cached_bin.stat().st_size > 0:
+                print(
+                    f"[terminal-cache] Reusing fingerprinted {binary_name} ({fingerprint[:12]})",
+                    file=sys.stderr,
+                )
+                self.distribution.data_files.append(
+                    (f"libexec/{self.distribution.get_name()}", [str(cached_bin)])
+                )
+                return
+            self._terminal_cache_target = cached_bin
+        super().run()
 
     def install_extension(
         self,
@@ -36,10 +196,31 @@ class BuildTerminalData(build_rust):
         dylib_paths: Sequence[tuple[str, str]],
         build_artifact_dir: Path | None,
     ) -> None:
-        """Give Cargo's executable to the standard installer without copying into src."""
+        """Give Cargo's executable to the standard installer and populate the fingerprint cache on miss."""
         self.distribution.data_files.append(
             (f"libexec/{self.distribution.get_name()}", [path for _, path in dylib_paths])
         )
+        cache_target = getattr(self, "_terminal_cache_target", None)
+        if cache_target is not None and dylib_paths:
+            built_bin = Path(dylib_paths[0][1])
+            if built_bin.is_file():
+                try:
+                    cache_target.parent.mkdir(parents=True, exist_ok=True)
+                    tmp_path = cache_target.with_name(f".{cache_target.name}.{os.getpid()}.tmp")
+                    shutil.copy2(built_bin, tmp_path)
+                    if os.name != "nt":
+                        tmp_path.chmod(0o755)
+                    tmp_path.replace(cache_target)
+                    _prune_terminal_binary_cache(cache_target.parent.parent, keep_dir=cache_target.parent)
+                    print(
+                        f"[terminal-cache] Cached fingerprinted {cache_target.name} ({cache_target.parent.name[:12]})",
+                        file=sys.stderr,
+                    )
+                except OSError as error:
+                    print(
+                        f"[terminal-cache] Failed to populate binary cache at {cache_target}: {error}",
+                        file=sys.stderr,
+                    )
 
 
 class PlatformWheel(bdist_wheel):

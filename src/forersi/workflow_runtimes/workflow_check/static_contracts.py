@@ -30,10 +30,14 @@ from jinja2 import Environment, TemplateError
 from jinja2 import nodes as jnodes
 
 from forersi.agent_runtimes.tools.tool_mcp import create_tool_mcp
-from forersi.utils.prompt_renderer import build_prompt_environment
+from forersi.utils.prompt_renderer import (
+    build_prompt_environment,
+    invalidate_prompt_template_snapshots,
+)
 from forersi.workflow_runtimes.base_agent import BaseAgent, ExpectedToolCalls
 from forersi.workflow_runtimes.base_workflow import BaseWorkflow
 from forersi.workflow_runtimes.exploration_pool.lead_checker_workflow import LeadCheckerPoolWorkflow
+from forersi.workflow_runtimes.loader import BUILTIN_WORKFLOWS_ROOT
 from forersi.workflow_runtimes.state_graph import StateGraph
 
 from .models import (
@@ -66,6 +70,7 @@ _HTML_COMMENT_JINJA_RE = re.compile(r"<!--[\s\S]*?\{[{%][\s\S]*?-->")
 
 _PROMPT_ENV_CACHE: dict[tuple[Path, ...], Environment] = {}
 _PARSED_MODULE_CACHE: dict[tuple[Path, int], _ParsedPythonModule] = {}
+_WORKFLOW_RUNTIMES_ROOT = Path(__file__).resolve().parents[1]
 
 
 @dataclass(frozen=True, slots=True)
@@ -102,9 +107,22 @@ class _ParsedPythonModule:
 
 
 def clear_static_contract_caches() -> None:
-    """Release per-verification AST and Jinja2 caches so long-lived hosts retain zero bloat."""
+    """Release per-verification AST, Jinja2, and non-builtin template snapshot caches."""
+    dynamic_prompt_dirs = tuple(
+        sorted(
+            {
+                path
+                for dirs in _PROMPT_ENV_CACHE
+                for path in dirs
+                if not path.is_relative_to(BUILTIN_WORKFLOWS_ROOT)
+                and not path.is_relative_to(_WORKFLOW_RUNTIMES_ROOT)
+            }
+        )
+    )
     _PARSED_MODULE_CACHE.clear()
     _PROMPT_ENV_CACHE.clear()
+    if dynamic_prompt_dirs:
+        invalidate_prompt_template_snapshots(dynamic_prompt_dirs)
 
 
 def get_cached_prompt_environment(search_dirs: Sequence[Path]) -> Environment:

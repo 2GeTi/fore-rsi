@@ -6,16 +6,20 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from collections.abc import Callable, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
+from loguru import logger
 from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from forersi.agent_runtimes.tools.tool_mcp import register_agent_tool
+from forersi.agent_runtimes.usage.saved_transcript import list_saved_member_transcript_files
 from forersi.config import AgentConfig
 from forersi.reporting import BASELINE_ID
 from forersi.utils.paths import write_private_text
@@ -45,6 +49,10 @@ from forersi.workflow_runtimes.knowledge.store import (
     cleanup_knowledge_bytecode_artifacts,
     verify_knowledge_turn_precheck,
 )
+from forersi.workflow_runtimes.monitoring.activity_pulse import (
+    READ_TOOL_TOKENS,
+    count_member_tool_breakdown,
+)
 from forersi.workflow_runtimes.monitoring.status_header import build_checker_header
 from forersi.workflow_runtimes.standards import resolve_principle_paths
 from forersi.workflow_runtimes.types import RequiredText, SingleLineText
@@ -66,6 +74,8 @@ type KnowledgeReviewMode = Literal["live", "distill", "survey"]
 type ConclusionValidator = Callable[[ExplorationItem, Sequence[str], bool, str], None]
 
 __all__ = [
+    "CHECKER_SOFT_WRAPUP_RATIO",
+    "TIMEOUT_DIAGNOSTICS_DIR_NAME",
     "UNATTENDED_CHECKER_TURN_TIMEOUT_SECONDS",
     "CheckerAgent",
     "ConclusionValidator",
@@ -80,10 +90,14 @@ __all__ = [
     "RejectionKind",
     "TaskStopConfirmation",
     "collect_shared_reference_frame_paths",
+    "extract_inspected_file_clues",
     "provision_verification_workspace",
 ]
 
 UNATTENDED_CHECKER_TURN_TIMEOUT_SECONDS = 1800.0
+CHECKER_SOFT_WRAPUP_RATIO = 0.75
+TIMEOUT_DIAGNOSTICS_DIR_NAME = "timeout_diagnostics"
+_MAX_TIMEOUT_FILE_CLUES = 64
 
 SHARED_REFERENCE_FRAME_SPECS: tuple[tuple[str, str], ...] = (
     ("Target bottleneck & capability-probe profile", "target_profile.md"),
@@ -311,6 +325,7 @@ class CheckerAgent(BaseAgent):
     allows_team_messaging = False
     turn_timeout_seconds = UNATTENDED_CHECKER_TURN_TIMEOUT_SECONDS
     turn_timeout_retry_limit = 0
+    turn_soft_wrapup_ratio = CHECKER_SOFT_WRAPUP_RATIO
     activity_kind = "reviewing"
     reference_tools = ExpectedToolCalls(
         step="check_reference_adoption",
@@ -352,8 +367,201 @@ class CheckerAgent(BaseAgent):
         active_req = self._active_publication_request
         return tuple(active_req.specs) if active_req is not None else ()
 
+    def build_soft_timeout_wrapup_message(
+        self,
+        *,
+        step: str,
+        elapsed_seconds: float,
+        timeout_seconds: float,
+    ) -> str | None:
+        """Compose a gentle non-destructive wrap-up reminder near the Checker wall-clock timeout."""
+        remaining = max(0, round(timeout_seconds - elapsed_seconds))
+        elapsed_int = max(0, round(elapsed_seconds))
+        timeout_int = max(1, round(timeout_seconds))
+        if self._active_publication_request is not None or step == self.publication_tools.step:
+            tool_name = "submit_publication_check"
+            ids = sorted(self._active_publication_request.specs) if self._active_publication_request else []
+            target_clause = (
+                f" for candidate(s) {', '.join(f'`#{cid}`' for cid in ids)}" if ids else ""
+            )
+        elif self._active_knowledge_request is not None or step == self.knowledge_tools.step:
+            tool_name = "submit_knowledge_check"
+            target_clause = (
+                f" for `{self._active_knowledge_request.spec.target_knowledge_dir}`"
+                if self._active_knowledge_request is not None
+                else ""
+            )
+        elif self._active_reference_request is not None or step == self.reference_tools.step:
+            tool_name = "submit_reference_check"
+            target_clause = " for the `--reference` adoption plan"
+        else:
+            return None
+        return (
+            f"Time budget notice ({elapsed_int}s/{timeout_int}s elapsed, ~{remaining}s remaining "
+            f"before hard turn timeout): stop expanding new deep-dive reads{target_clause} and "
+            f"converge now based on the primary code, raw `artifacts/`, and probes you have already "
+            f"verified. If a critical verification check could not finish in time, state that gap "
+            f"honestly and reject rather than letting the review time out without a verdict, then "
+            f"call `{tool_name}` promptly."
+        )
+
+    def record_turn_timeout_diagnostic(
+        self,
+        *,
+        step: str,
+        elapsed_seconds: float,
+        timeout_seconds: float,
+        soft_wrapup_sent: bool,
+    ) -> Path | None:
+        """Persist a structured JSON diagnostic summary when a blind Checker review hits hard timeout."""
+        now_utc = datetime.now(UTC)
+        calls = self.active_step_calls
+        submitted_tools = sorted(calls.successful_tools) if calls is not None else []
+        transcript_paths: list[Path] = []
+        seen_paths: set[Path] = set()
+        for raw_path in (
+            *self.agent_runtime.conversation_files(),
+            *list_saved_member_transcript_files(
+                self.workflow.session_directory,
+                self.workgroup.workgroup_name,
+                self.agent_name,
+            ),
+        ):
+            resolved = raw_path.expanduser().resolve()
+            if resolved not in seen_paths and resolved.is_file():
+                seen_paths.add(resolved)
+                transcript_paths.append(resolved)
+
+        tool_calls_total = self.base_workflow.member_tool_call_counts.get(self.get_full_name(), 0)
+        non_mcp_tool_calls = tool_calls_total
+        try:
+            disk_total, disk_non_mcp = count_member_tool_breakdown(
+                self.workflow.session_directory,
+                self.workgroup.workgroup_name,
+                self.agent_name,
+                active_files=transcript_paths,
+            )
+            if disk_total > 0:
+                tool_calls_total = max(tool_calls_total, disk_total)
+                non_mcp_tool_calls = disk_non_mcp
+        except (OSError, ValueError) as error:
+            logger.warning(
+                "Could not compute tool breakdown for timed-out Checker {}: {}",
+                self.get_full_name(),
+                error,
+            )
+
+        inspected_clues = extract_inspected_file_clues(transcript_paths)
+        target_summary: dict[str, object] = {
+            "review_kind": "unknown",
+            "target_session_directory": str(self.workflow.resolve_target_session_dir()),
+        }
+        if self._active_publication_request is not None:
+            target_summary.update(
+                {
+                    "review_kind": "publication",
+                    "candidate_ids": list(self._active_publication_request.specs),
+                    "verification_workspaces": {
+                        cid: str(spec.verification_workspace)
+                        for cid, spec in self._active_publication_request.specs.items()
+                        if spec.verification_workspace is not None
+                    },
+                }
+            )
+        elif self._active_knowledge_request is not None:
+            kb_spec = self._active_knowledge_request.spec
+            target_summary.update(
+                {
+                    "review_kind": "knowledge",
+                    "mode": kb_spec.mode,
+                    "target_knowledge_dir": str(kb_spec.target_knowledge_dir),
+                    "added": list(kb_spec.turn_diff.added),
+                    "modified": list(kb_spec.turn_diff.modified),
+                    "removed": list(kb_spec.turn_diff.removed),
+                }
+            )
+        elif self._active_reference_request is not None:
+            target_summary["review_kind"] = "reference"
+
+        payload: dict[str, object] = {
+            "timestamp_utc": now_utc.isoformat(),
+            "checker": self.get_full_name(),
+            "harness": self.agent_runtime.harness_name,
+            "model": self.agent_runtime.agent_config.model,
+            "step": step,
+            "elapsed_seconds": round(max(0.0, float(elapsed_seconds)), 3),
+            "timeout_seconds": round(max(0.0, float(timeout_seconds)), 3),
+            "soft_wrapup_sent": bool(soft_wrapup_sent),
+            "observed_call_count": self.observed_call_count,
+            "tool_calls_total": tool_calls_total,
+            "non_mcp_tool_calls": non_mcp_tool_calls,
+            "submitted_tools": submitted_tools,
+            "target": target_summary,
+            "inspected_file_clues": list(inspected_clues),
+            "transcript_paths": [str(p) for p in transcript_paths],
+        }
+
+        diag_dir = self.workflow.workflow_runtime_directory / TIMEOUT_DIAGNOSTICS_DIR_NAME
+        safe_agent = (
+            "".join(ch if ch.isalnum() or ch in "-_." else "-" for ch in self.agent_name)
+            or "checker"
+        )
+        safe_step = "".join(ch if ch.isalnum() or ch in "-_." else "-" for ch in step) or "review"
+        stamp = now_utc.strftime("%Y%m%dT%H%M%SZ")
+        diag_path = (diag_dir / f"{stamp}-{safe_agent}-{safe_step}.json").resolve()
+        latest_path = (diag_dir / "latest.json").resolve()
+        serialized = json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
+        try:
+            diag_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+            write_private_text(diag_path, serialized)
+            write_private_text(latest_path, serialized)
+        except OSError as error:
+            logger.warning(
+                "Failed to persist Checker timeout diagnostic at {}: {}",
+                diag_path,
+                error,
+            )
+            return None
+
+        logger.warning(
+            "Persisted Checker timeout diagnostic for {} ({:.0f}s/{:.0f}s, {} tool calls, {} inspected file clues) to {}",
+            self.get_full_name(),
+            elapsed_seconds,
+            timeout_seconds,
+            tool_calls_total,
+            len(inspected_clues),
+            diag_path,
+        )
+        return diag_path
+
+    def on_turn_timeout_diagnostic_recorded(
+        self,
+        *,
+        step: str,
+        elapsed_seconds: float,
+        timeout_seconds: float,
+        diagnostic_path: Path | None,
+    ) -> None:
+        """Wake attached Watchdog on the event-loop thread once the timeout diagnostic is persisted."""
+        _ = timeout_seconds
+        if diagnostic_path is None:
+            return
+        attached_parent = self.workflow.attached_parent
+        notify_fn = (
+            getattr(attached_parent, "request_watchdog_review", None)
+            if attached_parent is not None
+            else None
+        )
+        if callable(notify_fn):
+            notify_fn(
+                f"checker_turn_timeout(checker={self.get_full_name()},step={step},"
+                f"elapsed={round(elapsed_seconds)}s,diagnostic={diagnostic_path})",
+                urgent=True,
+            )
+
     async def _prepare_fresh_blind_conversation(self) -> None:
         """Archive any prior transcript and guarantee a brand-new zero-history conversation UUID."""
+        self.clear_pending_inbox()
         prior_conversation_id = str(getattr(self.agent_runtime, "conversation_id", "") or "")
         await self.reset_conversation()
         current_conversation_id = str(getattr(self.agent_runtime, "conversation_id", "") or "")
@@ -361,6 +569,7 @@ class CheckerAgent(BaseAgent):
             prior_conversation_id and current_conversation_id == prior_conversation_id
         ) or self.observed_call_count != 0:
             await self.reset_conversation()
+        self.clear_pending_inbox()
 
     def build_publication_verification_prompt(
         self,
@@ -1063,6 +1272,107 @@ def provision_verification_workspace(
     target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     provision_workspace_checkout_readonly(source_workspace, target)
     return target
+
+
+def _extract_path_candidates_from_mapping(payload: dict[str, object]) -> list[str]:
+    """Extract plausible file-path strings from a tool-call input dictionary."""
+    found: list[str] = []
+    for key in (
+        "path",
+        "Path",
+        "file_path",
+        "filePath",
+        "filename",
+        "target_file",
+        "TargetFile",
+        "AbsolutePath",
+        "directory",
+        "DirectoryPath",
+    ):
+        raw = payload.get(key)
+        if isinstance(raw, str) and (cleaned := raw.strip()):
+            found.append(cleaned)
+    return found
+
+
+def extract_inspected_file_clues(
+    transcript_paths: Sequence[Path],
+    *,
+    limit: int = _MAX_TIMEOUT_FILE_CLUES,
+) -> tuple[str, ...]:
+    """Scan active Checker JSONL transcripts for read/inspect file path clues without raising on bad lines."""
+    clues: list[str] = []
+    seen: set[str] = set()
+
+    def _record_clue(raw: str) -> None:
+        cleaned = raw.strip()
+        if cleaned and cleaned not in seen and len(clues) < limit:
+            seen.add(cleaned)
+            clues.append(cleaned)
+
+    def _inspect_tool_call(name: str, args: object) -> None:
+        low_name = name.strip().lower().rsplit(".", 1)[-1].rsplit(":", 1)[-1]
+        if low_name not in READ_TOOL_TOKENS:
+            return
+        if isinstance(args, str):
+            try:
+                args = json.loads(args)
+            except ValueError:
+                return
+        if isinstance(args, dict):
+            for candidate in _extract_path_candidates_from_mapping(args):
+                _record_clue(candidate)
+
+    for tx_path in transcript_paths:
+        if len(clues) >= limit:
+            break
+        try:
+            text = tx_path.read_text(encoding="utf-8", errors="replace")
+        except OSError as error:
+            logger.warning("Could not read Checker transcript {} for timeout clues: {}", tx_path, error)
+            continue
+        for raw_line in text.splitlines():
+            if len(clues) >= limit:
+                break
+            stripped = raw_line.strip()
+            if not stripped.startswith("{"):
+                continue
+            try:
+                entry = json.loads(stripped)
+            except ValueError:
+                continue
+            if not isinstance(entry, dict):
+                continue
+            # Handle Codex function_call / tool_call top-level entries.
+            if entry.get("type") in {"function_call", "tool_call"} and isinstance(
+                entry.get("name"), str
+            ):
+                _inspect_tool_call(entry["name"], entry.get("arguments") or entry.get("input"))
+            # Handle Antigravity TOOL_CALL / step_update entries.
+            for tool_obj_key in ("toolCall", "tool_info", "payload"):
+                tool_obj = entry.get(tool_obj_key)
+                if isinstance(tool_obj, dict) and isinstance(tool_obj.get("name"), str):
+                    _inspect_tool_call(
+                        tool_obj["name"],
+                        tool_obj.get("parameters")
+                        or tool_obj.get("arguments")
+                        or tool_obj.get("input"),
+                    )
+            # Handle Claude / Pi assistant message content blocks.
+            msg = entry.get("message")
+            blocks = msg.get("content") if isinstance(msg, dict) else entry.get("content")
+            if isinstance(blocks, list):
+                for block in blocks:
+                    if not isinstance(block, dict):
+                        continue
+                    if block.get("type") in {"tool_use", "toolCall", "function_call"} and isinstance(
+                        block.get("name"), str
+                    ):
+                        _inspect_tool_call(
+                            block["name"],
+                            block.get("input") or block.get("arguments"),
+                        )
+    return tuple(clues)
 
 
 def _append_companion_tree_files(

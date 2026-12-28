@@ -237,8 +237,9 @@ class TaskConstraints(BaseModel):
             "Consecutive substantive settled non-advancing candidates (hardware-evaluated or "
             "local-probe-falsified, or closed-door zero-external-source streak) that route one "
             "`Explorer` slot into single-writer `STUDY_PRIMARY` (`restudy_impasse`; defaults to `3`; "
-            "raise once `SharedCache` already holds comprehensive full texts and cloned source "
-            "repositories so slots are not interrupted mechanically)."
+            "raise to `4`-`5` on fast seconds-scale single-evaluation sprints or once `SharedCache` "
+            "already holds comprehensive primary sources, or tighten to `2`-`3` when each full "
+            "evaluation consumes minutes+ of scarce multi-unit compute)."
         ),
     )
     knowledge_curation_interval: Annotated[int, Field(strict=True, ge=0)] | None = Field(
@@ -246,9 +247,10 @@ class TaskConstraints(BaseModel):
         description=(
             "Optional number of newly settled empirical exploration nodes between background "
             "`sidecar-knowledge-live` curation waves into `<session>/knowledge/`. When omitted or "
-            "`null`, scales adaptively with active exploration concurrency as `max(6, explorer_slots)`; "
-            "set an explicit positive integer when requested, or `0` to disable automatic live and "
-            "default closeout curation at zero background overhead."
+            "`null`, defaults to `0` on short time-boxed sprints (`time_budget <= 900s`) so fast "
+            "iterations stay lean, and scales with exploration concurrency as `max(6, explorer_slots)` "
+            "on longer runs; set an explicit positive integer when requested, or `0` to disable "
+            "automatic live and default closeout curation at zero background overhead."
         ),
     )
     watchdog_reflection_interval: Annotated[int, Field(strict=True, ge=0)] = Field(
@@ -256,8 +258,8 @@ class TaskConstraints(BaseModel):
         description=(
             "Number of Watchdog (or outer Supervisor) check-ins between full-owner strategic "
             "reflections (`review_number % watchdog_reflection_interval == 0`; defaults to `5`; "
-            "set to `0` to disable periodic strategic reflection while keeping lean incremental "
-            "circuit-breaker check-ins active)."
+            "set to `0` on short fast-iteration sprints to keep lean incremental circuit-breaker "
+            "check-ins active without extra strategic reflection overhead)."
         ),
     )
 
@@ -306,8 +308,10 @@ class AgentTeam(BaseModel):
     watchdog_interval_seconds: PositiveInt | None = Field(
         default=DEFAULT_WATCHDOG_INTERVAL_SECONDS,
         description=(
-            "Seconds between Watchdog progress reviews (defaults to 1800 when Watchdog is enabled; "
-            "use null only when Watchdog is disabled or paused with quota 0)."
+            "Seconds between Watchdog progress reviews (defaults to 1800 on multi-hour or unbounded "
+            "runs and automatically scales down to `~time_budget / 4` on short time-boxed sprints; "
+            "calibrate explicitly to the task's evaluation duration and time budget, or use null only "
+            "when Watchdog is disabled or paused with quota 0)."
         ),
     )
     elastic_slots: Annotated[bool, Field(strict=True)] | None = Field(

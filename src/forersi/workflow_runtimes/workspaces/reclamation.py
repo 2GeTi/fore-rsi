@@ -6,13 +6,14 @@
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 import threading
 from collections.abc import Collection, Generator, Mapping, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 from uuid import uuid4
 
 from loguru import logger
@@ -77,9 +78,14 @@ if TYPE_CHECKING:
     from forersi.workflow_runtimes.base_workflow import SharedCache
 
 __all__ = [
+    "DEFAULT_CRITICAL_DISK_FREE_GIB",
+    "DEFAULT_LOW_DISK_FREE_GIB",
     "DEFAULT_RECENT_MATURE_WORKSPACE_RETENTION",
+    "LOW_DISK_MATURE_WORKSPACE_RETENTION",
+    "WorkspaceDiskWaterline",
     "WorkspaceReplacement",
     "archive_pool_item_workspace",
+    "inspect_workspace_disk_waterline",
     "promote_provisioned_workspace",
     "provision_workspace_from_parent",
     "reclaim_retired_workspaces",
@@ -90,6 +96,58 @@ __all__ = [
 ]
 
 DEFAULT_RECENT_MATURE_WORKSPACE_RETENTION = 8
+DEFAULT_LOW_DISK_FREE_GIB = 12.0
+DEFAULT_CRITICAL_DISK_FREE_GIB = 6.0
+LOW_DISK_MATURE_WORKSPACE_RETENTION = 2
+_BYTES_PER_GIB = float(1024**3)
+
+
+@dataclass(frozen=True, slots=True)
+class WorkspaceDiskWaterline:
+    """Host filesystem free-space classification guiding automatic CoW reclamation and alerts."""
+
+    path: Path
+    free_gib: float
+    total_gib: float
+    severity: Literal["ok", "low", "critical"]
+    low_threshold_gib: float = DEFAULT_LOW_DISK_FREE_GIB
+    critical_threshold_gib: float = DEFAULT_CRITICAL_DISK_FREE_GIB
+
+
+def inspect_workspace_disk_waterline(
+    path: Path,
+    *,
+    low_disk_free_gib: float = DEFAULT_LOW_DISK_FREE_GIB,
+    critical_disk_free_gib: float = DEFAULT_CRITICAL_DISK_FREE_GIB,
+) -> WorkspaceDiskWaterline | None:
+    """Inspect host free disk space for `path` via `shutil.disk_usage`, returning `None` if unreadable."""
+    probe = path.expanduser().resolve()
+    while not probe.exists() and probe.parent != probe:
+        probe = probe.parent
+    try:
+        usage = shutil.disk_usage(probe)
+    except OSError as error:
+        logger.debug("Could not inspect host disk usage for {}: {}", probe, error)
+        return None
+    free_gib = round(max(0.0, usage.free / _BYTES_PER_GIB), 2)
+    total_gib = round(max(0.0, usage.total / _BYTES_PER_GIB), 2)
+    effective_low = max(0.0, float(low_disk_free_gib))
+    effective_critical = max(0.0, min(effective_low, float(critical_disk_free_gib)))
+    severity: Literal["ok", "low", "critical"]
+    if free_gib < effective_critical:
+        severity = "critical"
+    elif free_gib < effective_low:
+        severity = "low"
+    else:
+        severity = "ok"
+    return WorkspaceDiskWaterline(
+        path=probe,
+        free_gib=free_gib,
+        total_gib=total_gib,
+        severity=severity,
+        low_threshold_gib=effective_low,
+        critical_threshold_gib=effective_critical,
+    )
 
 RECLAIM_WORKSPACES_GUARD = threading.Lock()
 RECLAIM_WORKSPACES_LOCKS: dict[str, threading.Lock] = {}
@@ -481,13 +539,18 @@ def reclaim_retired_workspaces(
     protected_parent_ids: Collection[str] = (),
     shared_cache: SharedCache | None = None,
     recent_mature_retention: int = DEFAULT_RECENT_MATURE_WORKSPACE_RETENTION,
+    low_disk_free_gib: float = DEFAULT_LOW_DISK_FREE_GIB,
+    critical_disk_free_gib: float = DEFAULT_CRITICAL_DISK_FREE_GIB,
 ) -> list[str]:
     """Snapshot Git lineage refs, export portable bundles, sweep switch orphans, and reclaim eligible checkouts.
 
     Serialized across threads and OS processes via `acquire_session_lineage_lock` and
-    `acquire_reclaim_workspace_lock`. Never deletes checkouts containing nested `.git`
-    repositories/submodules, and never deletes historical `mature` checkouts without a verified
-    snapshot ref (and portable bundle when backed by an external Git repository).
+    `acquire_reclaim_workspace_lock`. Automatically tightens historical non-leader `mature`
+    workspace retention when host free disk space drops below `low_disk_free_gib` (`12 GiB`) or
+    `critical_disk_free_gib` (`6 GiB`), reclaiming retired/rejected directories first while
+    strictly protecting `#0`, leading `mature` frontier nodes, all active/parent-referenced
+    checkouts, nested `.git` checkouts, and all `explorations/*/workspace.patch` & `record.md`
+    records.
     """
     if not workspaces_directory.is_dir():
         return []
@@ -502,6 +565,21 @@ def reclaim_retired_workspaces(
         if not items:
             prune_affected_git_repositories(orphaned_common_dirs, shared_cache=shared_cache)
             return []
+
+        initial_waterline = inspect_workspace_disk_waterline(
+            workspaces_root,
+            low_disk_free_gib=low_disk_free_gib,
+            critical_disk_free_gib=critical_disk_free_gib,
+        )
+        effective_mature_retention = max(0, int(recent_mature_retention))
+        if initial_waterline is not None:
+            if initial_waterline.severity == "critical":
+                effective_mature_retention = 0
+            elif initial_waterline.severity == "low":
+                effective_mature_retention = min(
+                    effective_mature_retention,
+                    LOW_DISK_MATURE_WORKSPACE_RETENTION,
+                )
 
         existing_checkout_by_id, git_common_by_id = collect_existing_checkouts(items)
         session_namespace_read = read_session_snapshot_namespace(pool)
@@ -528,7 +606,7 @@ def reclaim_retired_workspaces(
                 workspaces_root=workspaces_root,
                 protected_parent_ids=protected_parent_ids,
                 leader_ids=leader_ids,
-                recent_mature_retention=recent_mature_retention,
+                recent_mature_retention=effective_mature_retention,
                 session_namespace=session_namespace_read,
                 bundle_paths=bundle_paths,
             )
@@ -549,6 +627,14 @@ def reclaim_retired_workspaces(
             cache=cache,
         ):
             prune_affected_git_repositories(orphaned_common_dirs, shared_cache=shared_cache)
+            if initial_waterline is not None and initial_waterline.severity != "ok":
+                logger.warning(
+                    "Low host disk space ({}, {:.2f} GiB free on {}); no additional unprotected "
+                    "CoW workspaces are eligible for reclamation.",
+                    initial_waterline.severity,
+                    initial_waterline.free_gib,
+                    workspaces_root,
+                )
             return []
 
         reclaim_targets, reclaim_target_ids, durable_git_common_by_id = build_reclaim_targets(
@@ -620,6 +706,25 @@ def reclaim_retired_workspaces(
 
         # Phase 3: Prune stale `.git/worktrees` metadata across all touched repositories.
         prune_affected_git_repositories(pruned_common_dirs, shared_cache=shared_cache)
+        if initial_waterline is not None and initial_waterline.severity != "ok":
+            after_waterline = inspect_workspace_disk_waterline(
+                workspaces_root,
+                low_disk_free_gib=low_disk_free_gib,
+                critical_disk_free_gib=critical_disk_free_gib,
+            )
+            after_gib = after_waterline.free_gib if after_waterline is not None else initial_waterline.free_gib
+            after_sev = after_waterline.severity if after_waterline is not None else initial_waterline.severity
+            logger.warning(
+                "Low-disk CoW workspace reclamation ({} -> {}, {:.2f} -> {:.2f} GiB free on {}): "
+                "reclaimed {} checkout(s) (effective mature retention={}).",
+                initial_waterline.severity,
+                after_sev,
+                initial_waterline.free_gib,
+                after_gib,
+                workspaces_root,
+                len(reclaimed),
+                effective_mature_retention,
+            )
         return reclaimed
 
 
@@ -916,10 +1021,29 @@ def build_reclaim_targets(
         grouped_candidates.setdefault(resolved, []).append(item)
 
     reclaim_targets: list[tuple[ExplorationItem, Path, bool, tuple[ExplorationItem, ...]]] = []
+    item_order = {
+        item.exploration_id: idx
+        for idx, item in enumerate(items)
+        if item.exploration_id is not None
+    }
     for resolved, group in grouped_candidates.items():
         mature_members = [member for member in group if member.status == "mature"]
         primary_item = mature_members[0] if mature_members else group[0]
         reclaim_targets.append((primary_item, resolved, bool(mature_members), tuple(group)))
+    # Reclaim oldest retired/rejected checkouts ahead of any eligible historical non-leader mature checkouts.
+    reclaim_targets.sort(
+        key=lambda entry: (
+            1 if entry[2] else 0,
+            min(
+                (
+                    item_order.get(member.exploration_id, len(items))
+                    for member in entry[3]
+                    if member.exploration_id is not None
+                ),
+                default=len(items),
+            ),
+        )
+    )
 
     reclaiming_paths = [resolved for _, resolved, _, _ in reclaim_targets]
     reclaim_target_ids = {

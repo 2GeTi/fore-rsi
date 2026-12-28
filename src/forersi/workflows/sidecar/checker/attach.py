@@ -16,6 +16,8 @@ from pathlib import Path
 from time import monotonic
 from typing import TYPE_CHECKING, Any
 
+from loguru import logger
+
 from forersi.agent_runtimes import canonical_harness_name
 from forersi.config import WorkflowConfig
 from forersi.reporting import BASELINE_ID
@@ -525,7 +527,6 @@ class AttachedCheckerSidecar:
         non_base = [v for v in check.verdicts if v.exploration_item_id != BASELINE_ID]
         if non_base:
             log_path = sub_wf.workflow_runtime_directory / REVIEW_DURATIONS_FILENAME
-            log_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             row = {
                 "timestamp": datetime.now(UTC).isoformat(),
                 "checker": checker.get_full_name(),
@@ -535,8 +536,16 @@ class AttachedCheckerSidecar:
                 "queue_wait_seconds": round(max(0.0, queue_wait_seconds), 3),
                 "all_approved": all(v.approved for v in non_base),
             }
-            with suppress(OSError), log_path.open("a", encoding="utf-8") as handle:
-                handle.write(json.dumps(row) + "\n")
+            try:
+                log_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                with log_path.open("a", encoding="utf-8") as handle:
+                    handle.write(json.dumps(row) + "\n")
+            except OSError as error:
+                logger.warning(
+                    "Failed to append Checker review duration to {}: {}",
+                    log_path,
+                    error,
+                )
             if (
                 all(v.approved for v in non_base)
                 and elapsed_seconds < FAST_APPROVAL_SECONDS_THRESHOLD
