@@ -177,6 +177,7 @@ from .promotion_hooks import (
     MAX_MATURE_PROMOTION_HOOK_TIMEOUT_SECONDS,
     MaturePromotionHookRunner,
     execute_default_mature_promotion_hook,
+    format_mature_promotion_hook_contract,
 )
 from .reference_adoption import (
     import_reference_session_knowledge,
@@ -3256,7 +3257,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                 unbacked = [cond for cond in clean_adopted if cond not in adoptable]
                 if unbacked:
                     raise WorkflowValidationError(
-                        f"Cannot adopt condition(s) {unbacked!r} on `#{item.exploration_id}` without all-`'valid'` measurements "
+                        f"Cannot adopt condition(s) {unbacked!r} on `#{item.exploration_id}` without canonical global `'valid'` measurements (and zero failed rows) "
                         f"(adoptable conditions: {sorted(adoptable)!r}); pass `adopted_conditions=[]` for stepping-stone promotions or run a valid evaluation first."
                     )
         overlay = self.overlay_for_node(item.exploration_id)
@@ -3279,9 +3280,11 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
 
         Public Custom Workflow SDK hook (`docs/workflows.md`): subclasses may override this async
         method; the default implementation runs `<session>/shared/on_mature_promoted.py` when
-        present with `--session-dir`, `--exploration-id`, `--workspace` and `FRSI_*` environment
-        variables, capturing stdout/stderr atomically to `<session>/runtime/hooks/on_mature_promoted-<id>.log`
-        without rolling back promotion on non-zero exit.
+        present with `--session-dir`, `--exploration-id`, `--workspace` and `FRSI_SESSION_DIR`,
+        `FRSI_EXPLORATION_ID`, `FRSI_WORKSPACE`, `FRSI_ITEM_DIR`, `FRSI_ARTIFACTS_DIR`, and
+        `FRSI_ADOPTED_CONDITIONS` environment variables, capturing stdout/stderr atomically to
+        `<session>/runtime/hooks/on_mature_promoted-<id>.log` without rolling back promotion on
+        non-zero exit.
         """
         return await execute_default_mature_promotion_hook(self, item)
 
@@ -3347,6 +3350,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             "target_profile_path": self.target_profile_path,
             "reference_landmarks_path": self.reference_landmarks_path,
             "runbook_path": self.runbook_path,
+            "mature_promotion_hook_contract": format_mature_promotion_hook_contract(),
             "network_reachability": (
                 self.checkpoint.network_reachability
                 or os.environ.get(NETWORK_REACHABILITY_ENV_VAR, "").strip().lower()

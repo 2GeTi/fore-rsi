@@ -14,7 +14,7 @@ persistence (`<session>/runtime/hooks/on_mature_promoted-<id>.log`), and Screen-
             +-> invoke_overlay_or_workflow_hook(item)
                 --> TaskDefaultWorkflow.on_mature_promoted(item)
                     --> execute_default_mature_promotion_hook(workflow, item)
-                        --> python shared/on_mature_promoted.py (--session-dir, --exploration-id, --workspace)
+                        --> python shared/on_mature_promoted.py (--session-dir, --exploration-id, --workspace + FRSI_* env)
                         --> write runtime/hooks/on_mature_promoted-<id>.log + non-rollback Screen-1 alerts
 """
 
@@ -49,16 +49,32 @@ if TYPE_CHECKING:
 __all__ = [
     "DEFAULT_MATURE_PROMOTION_HOOK_TIMEOUT_SECONDS",
     "HOOKS_DIR_NAME",
+    "MATURE_PROMOTION_HOOK_CLI_FLAGS",
+    "MATURE_PROMOTION_HOOK_ENV_VARS",
     "MATURE_PROMOTION_HOOK_FILENAME",
     "MATURE_PROMOTION_HOOK_TIMEOUT_ENV_VAR",
     "MAX_MATURE_PROMOTION_HOOK_TIMEOUT_SECONDS",
     "MaturePromotionHookRunner",
     "execute_default_mature_promotion_hook",
+    "format_mature_promotion_hook_contract",
     "publish_runtime_hook_alert",
 ]
 
 HOOKS_DIR_NAME = "hooks"
 MATURE_PROMOTION_HOOK_FILENAME = "on_mature_promoted.py"
+MATURE_PROMOTION_HOOK_CLI_FLAGS: tuple[str, ...] = (
+    "--session-dir",
+    "--exploration-id",
+    "--workspace",
+)
+MATURE_PROMOTION_HOOK_ENV_VARS: tuple[str, ...] = (
+    "FRSI_SESSION_DIR",
+    "FRSI_EXPLORATION_ID",
+    "FRSI_WORKSPACE",
+    "FRSI_ITEM_DIR",
+    "FRSI_ARTIFACTS_DIR",
+    "FRSI_ADOPTED_CONDITIONS",
+)
 MATURE_PROMOTION_HOOK_TIMEOUT_ENV_VAR = "FRSI_MATURE_HOOK_TIMEOUT_SECONDS"
 # Post-promotion hooks such as `shared/on_mature_promoted.py` may wait up to ~10 min
 # (`--slot-wait-seconds 600`) for a contended evaluation slot and then execute a clean-room full
@@ -73,6 +89,21 @@ _PYTHON_BIN_PATH_RE = re.compile(
 _VENV_ASSIGN_RE = re.compile(
     r"""VIRTUAL_ENV=(?:"(?P<dq>[^"\r\n;&|><()]+)"|'(?P<sq>[^'\r\n;&|><()]+)'|(?P<plain>[^\s'"`;&|><()]+))"""
 )
+
+
+def format_mature_promotion_hook_contract() -> str:
+    """Format the single-source CLI flags and `FRSI_*` environment contract for `on_mature_promoted.py`."""
+    flag_placeholders = {
+        "--session-dir": "<dir>",
+        "--exploration-id": "<id>",
+        "--workspace": "<dir>",
+    }
+    cli_spec = " ".join(
+        f"{flag} {flag_placeholders.get(flag, '<value>')}"
+        for flag in MATURE_PROMOTION_HOOK_CLI_FLAGS
+    )
+    env_spec = ", ".join(MATURE_PROMOTION_HOOK_ENV_VARS)
+    return f"CLI `{cli_spec}` (no other required CLI args) + env `{env_spec}`"
 
 
 def _is_usable_python_executable(candidate: Path) -> bool:
@@ -537,25 +568,30 @@ async def execute_default_mature_promotion_hook(
     workspace_str = (
         str(Path(item.code_workspace_path).resolve()) if item.code_workspace_path else ""
     )
+    item_dir_str = str(workflow.exploration_pool.item_directory(eid, item.name).resolve())
+    artifacts_dir_str = str((Path(item_dir_str) / "artifacts").resolve())
     timeout_seconds = runner.timeout_seconds(item)
     python_executable = _resolve_promotion_hook_python(workflow, item, script_path)
-    argv = [
-        str(python_executable),
-        str(script_path),
-        "--session-dir",
-        session_dir_str,
-        "--exploration-id",
-        eid,
-        "--workspace",
-        workspace_str,
-    ]
-    hook_env = {
-        **os.environ,
-        "PYTHONUTF8": "1",
+    cli_values = {
+        "--session-dir": session_dir_str,
+        "--exploration-id": eid,
+        "--workspace": workspace_str,
+    }
+    argv = [str(python_executable), str(script_path)]
+    for flag in MATURE_PROMOTION_HOOK_CLI_FLAGS:
+        argv.extend((flag, cli_values[flag]))
+    env_values = {
         "FRSI_SESSION_DIR": session_dir_str,
         "FRSI_EXPLORATION_ID": eid,
         "FRSI_WORKSPACE": workspace_str,
+        "FRSI_ITEM_DIR": item_dir_str,
+        "FRSI_ARTIFACTS_DIR": artifacts_dir_str,
         "FRSI_ADOPTED_CONDITIONS": ",".join(item.adopted_conditions),
+    }
+    hook_env = {
+        **os.environ,
+        "PYTHONUTF8": "1",
+        **{key: env_values[key] for key in MATURE_PROMOTION_HOOK_ENV_VARS},
     }
     _apply_venv_environment(hook_env, python_executable)
 
@@ -599,6 +635,8 @@ async def execute_default_mature_promotion_hook(
             f"script_path: {script_path}",
             f"python_executable: {python_executable}",
             f"session_dir: {session_dir_str}",
+            f"item_dir: {item_dir_str}",
+            f"artifacts_dir: {artifacts_dir_str}",
             f"workspace: {workspace_str}",
             f"timeout_seconds: {timeout_seconds}",
             "cancelled: True",
@@ -616,6 +654,8 @@ async def execute_default_mature_promotion_hook(
         f"script_path: {script_path}",
         f"python_executable: {python_executable}",
         f"session_dir: {session_dir_str}",
+        f"item_dir: {item_dir_str}",
+        f"artifacts_dir: {artifacts_dir_str}",
         f"workspace: {workspace_str}",
         f"timeout_seconds: {timeout_seconds}",
         f"timed_out: {timed_out}",
@@ -637,7 +677,7 @@ async def execute_default_mature_promotion_hook(
         )
         alert = (
             f"Post-promotion hook `{script_path.name}` failed on mature node #{eid} "
-            f"({failure_reason}; log: `{log_path}`)."
+            f"({failure_reason}; log: `{log_path}`; expected {format_mature_promotion_hook_contract()})."
         )
         logger.warning("{}", alert)
         publish_runtime_hook_alert(workflow, alert)

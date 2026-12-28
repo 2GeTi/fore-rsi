@@ -272,7 +272,7 @@ class KernelTaskWorkflow(TaskDefaultWorkflow):
 | 伴随边车只读工具 | `extra_role_tools(agent)` | 自动向内嵌挂载的 Watchdog、Checker 与 Knowledge 边车暴露只读检查工具，并与跨子工作流 `send_team_message` 互通 |
 | 晋级后全局交付脚本 | `shared/on_mature_promoted.py` 或 `on_mature_promoted(item)` | 节点通过盲审晋升为采纳工况的 `mature` 领跑者后执行（中途后台串行，最终 `finish` 结项前同步等待），日志写入 `runtime/hooks/on_mature_promoted-<id>.log` |
 
-执行 `shared/on_mature_promoted.py` 时，ForeRSI 会自动解析任务虚拟环境 Python（依次读取脚本具体 `#!` 解释器、节点或 `#0` 的 `experiment_commands` / `DeterministicEvalContract`、`shared/experiment_runbook.md` 或 `<cache_dir>/envs/` 唯一虚拟环境，否则回退 `sys.executable`），传入 `--session-dir`、`--exploration-id` 与 `--workspace` 参数，并设置 `FRSI_SESSION_DIR`、`FRSI_EXPLORATION_ID`、`FRSI_WORKSPACE` 与 `FRSI_ADOPTED_CONDITIONS` 环境变量。探索池已有工况领跑者时，纯垫脚石节点跳过全局交付导出；脚本非零退出不会回滚 `mature` 记录，而是记录日志并提醒 `Watchdog` 与 `Experimenter`。完整钩子签名见 `src/forersi/workflows/task/default/workflow.py` 中的 `TaskDefaultWorkflow`。
+执行 `shared/on_mature_promoted.py` 时，ForeRSI 会自动解析任务虚拟环境 Python（依次读取脚本具体 `#!` 解释器、节点或 `#0` 的 `experiment_commands` / `DeterministicEvalContract`、`shared/experiment_runbook.md` 或 `<cache_dir>/envs/` 唯一虚拟环境，否则回退 `sys.executable`），传入 `--session-dir`、`--exploration-id` 与 `--workspace` 参数，并设置 `FRSI_SESSION_DIR`、`FRSI_EXPLORATION_ID`、`FRSI_WORKSPACE`、`FRSI_ITEM_DIR`、`FRSI_ARTIFACTS_DIR` 与 `FRSI_ADOPTED_CONDITIONS` 环境变量。探索池已有工况领跑者时，纯垫脚石节点跳过全局交付导出；脚本非零退出不会回滚 `mature` 记录，而是记录日志并提醒 `Watchdog` 与 `Experimenter`。完整钩子签名见 `src/forersi/workflows/task/default/workflow.py` 中的 `TaskDefaultWorkflow`。
 
 ## 调用子工作流
 

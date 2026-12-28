@@ -10,6 +10,7 @@ span interval algebra shared across `ExplorationPool` and runtime telemetry read
 
 from __future__ import annotations
 
+import math
 import os
 import re
 from collections.abc import Mapping, Sequence
@@ -56,6 +57,7 @@ __all__ = [
     "ExplorationNameInput",
     "ExplorationSubmission",
     "SessionProgress",
+    "adoptable_conditions_for_measurements",
     "claim_uncovered_active_work_window",
     "exploration_item_directory",
     "format_item_execution_efficiency",
@@ -950,23 +952,16 @@ class ExplorationItem(ExplorationSubmission):
 
     @property
     def adoptable_conditions(self) -> list[str]:
-        """Return canonical condition names whose reported metrics are all `valid` and global-scoped.
+        """Return canonical condition names backed by global `valid` metrics with zero failed rows.
 
         Consumed by `submit_next_action`, `CheckerAgent`, and reporting views so global
         condition-adopting `mature` promotions require aligned canonical measurements, while
-        non-canonical or scoped ladder wins (`scope != 'global'`) promote with
+        pure-`reference` screens or scoped ladder wins (`scope != 'global'`) promote with
         `adopted_conditions=[]` as orthogonal stepping stones.
         """
         if not self.experiment_result:
             return []
-        valid: dict[str, bool] = {}
-        for measurement in self.measurements:
-            condition = measurement.condition
-            is_canonical_valid = measurement.status == "valid" and (
-                not measurement.scope or measurement.scope.strip().lower() == "global"
-            )
-            valid[condition] = valid.get(condition, True) and is_canonical_valid
-        return [condition for condition, all_valid in valid.items() if all_valid]
+        return adoptable_conditions_for_measurements(self.measurements)
 
     def drifted_during_measurement(self) -> bool:
         """Return True when settled measurements lack a verified fingerprint after a submitted tree."""
@@ -1376,6 +1371,52 @@ class SessionProgress:
     explorer_slots: tuple[int, int | Literal["unlimited"]] | None = None
     experiment_blocker: str | None = None
     blocked_experiments: frozenset[str] = frozenset()
+
+
+def _is_valid_finite_number(value: object) -> bool:
+    """Return `True` when `value` is a non-boolean finite `int` or `float`."""
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(float(value))
+    )
+
+
+def adoptable_conditions_for_measurements(
+    measurements: Sequence[ExperimentMetricResult],
+) -> list[str]:
+    """Return canonical conditions backed by global `valid` metrics with zero failed/invalid rows.
+
+    A condition is adoptable when it has at least one global-scoped (`scope` empty or `'global'`)
+    `status='valid'` measurement with a finite numeric value and zero disqualifying rows
+    (`status='failed'`, value-less/non-finite/boolean `'valid'`, non-finite/boolean `'reference'`,
+    or any status outside `('valid', 'reference')`) under the same condition. Co-located finite or
+    value-less `status='reference'` diagnostic rows (such as `runtime_seconds`) and scoped
+    breakdown rows neither grant global adoptability on their own nor disqualify a condition
+    already backed by global `valid` primary metrics.
+    """
+    has_canonical_valid: dict[str, bool] = {}
+    disqualified: set[str] = set()
+    for measurement in measurements:
+        condition = measurement.condition
+        has_canonical_valid.setdefault(condition, False)
+        status = measurement.status
+        if status == "valid":
+            if not _is_valid_finite_number(measurement.value):
+                disqualified.add(condition)
+                continue
+            if not measurement.scope or measurement.scope.strip().lower() == "global":
+                has_canonical_valid[condition] = True
+        elif status == "reference":
+            if measurement.value is not None and not _is_valid_finite_number(measurement.value):
+                disqualified.add(condition)
+        else:
+            disqualified.add(condition)
+    return [
+        condition
+        for condition, has_valid in has_canonical_valid.items()
+        if has_valid and condition not in disqualified
+    ]
 
 
 def exploration_item_directory(

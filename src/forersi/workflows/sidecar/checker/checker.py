@@ -1167,7 +1167,7 @@ class CheckerAgent(BaseAgent):
                 if unbacked:
                     raise ToolError(
                         f"Cannot adopt global condition(s) {unbacked!r} on `#{cid}` without aligned "
-                        f"canonical (`status='valid'`, `scope='global'`) measurements "
+                        f"canonical (`status='valid'`, `scope='global'`) measurements and zero failed rows "
                         f"(canonical adoptable conditions: {sorted(adoptable)!r}); pass "
                         "`adopted_conditions=[]` for scoped ladder or stepping-stone wins."
                     )

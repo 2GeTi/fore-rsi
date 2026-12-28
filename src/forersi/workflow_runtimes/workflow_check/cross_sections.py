@@ -489,6 +489,18 @@ def _render_bound_template(
         defaults["inner_telemetry_header"] = ""
         defaults["inner_session_directory"] = None
 
+    live_extra: dict[str, Any] = {}
+    active_ctx_fn = getattr(workflow_obj, "active_prompt_context", None)
+    extra_ctx_fn = getattr(workflow_obj, "extra_prompt_context", None)
+    if callable(active_ctx_fn):
+        raw_extra = active_ctx_fn()
+        if isinstance(raw_extra, Mapping):
+            live_extra.update(raw_extra)
+    elif callable(extra_ctx_fn):
+        raw_extra = extra_ctx_fn()
+        if isinstance(raw_extra, Mapping):
+            live_extra.update(raw_extra)
+
     context: dict[str, Any] = {}
     for var_name in shape.undeclared:
         if (
@@ -537,7 +549,10 @@ def _render_bound_template(
             or var_name in shape.printed_vars
             or var_name.endswith(_STRING_VAR_SUFFIXES)
         ):
-            context[var_name] = f"<{var_name}>"
+            live_val = live_extra.get(var_name)
+            context[var_name] = (
+                live_val if isinstance(live_val, str) and live_val.strip() else f"<{var_name}>"
+            )
         else:
             context[var_name] = []
 
@@ -577,16 +592,8 @@ def _render_bound_template(
     ):
         if hasattr(workflow_obj, opt_attr):
             merged[opt_attr] = getattr(workflow_obj, opt_attr)
-    active_ctx_fn = getattr(workflow_obj, "active_prompt_context", None)
-    extra_ctx_fn = getattr(workflow_obj, "extra_prompt_context", None)
-    if callable(active_ctx_fn):
-        raw_extra = active_ctx_fn()
-        if isinstance(raw_extra, Mapping):
-            merged.update(raw_extra)
-    elif callable(extra_ctx_fn):
-        raw_extra = extra_ctx_fn()
-        if isinstance(raw_extra, Mapping):
-            merged.update(raw_extra)
+    if live_extra:
+        merged.update(live_extra)
     if template_rel.startswith("coordinator/"):
         snap_fn = getattr(workflow_obj, "global_situation_snapshot", None)
         if callable(snap_fn):
