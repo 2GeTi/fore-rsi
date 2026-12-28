@@ -109,8 +109,8 @@ forersi stop --ssh gpu-box --session sglang-opt
 | `--knowledge TARGET [...]` | 无 | 启动 / 恢复 / 预检 | 按包名、`<pkg>/<category>` 子专题切片或目录路径挂载只读知识包，依次检索 `local/knowledge/`、`knowledge/` 与 `<user_config_dir>/knowledge/`。校验九小节 `index.md` 目录树，将匹配的 `local/knowledge/` 本地私有配套叠加文件一并快照至 `<session>/runtime/knowledge/`（`resume` 时增量追加），且不挂载至独立盲审 `Checker` 与 `check` 只读走查（详见[知识库说明](../knowledge/README_zh.md)） |
 | `--account-profile SPEC [...]` | 全部已保存账号 | 启动 / 恢复 | 按邮箱标签或目录 ID（`default`、`acct-*`）限定当前会话启用的 OAuth 账号子集或绑定 `<seat>=<profile>`（`<seat>=all` 解除单席位绑定），支持 `agy:`、`codex:`、`claude:`、`pi:` 前缀 |
 | `--harness {pi,codex,claude,agy}` | `pi` | 启动 / 预检 | 未按角色单独指定后端时的默认 CLI 后端（同时兼容 `antigravity` 全称） |
-| `--model STR` | 后端默认 | 启动 / 恢复 / 预检 | 入口角色（或 `check` 只读认知走查）使用的模型标识 |
-| `--effort {off,minimal,low,medium,high,xhigh,max}` | 后端默认 | 启动 / 恢复 / 预检 | 入口角色（或 `check` 只读认知走查）的推理强度档位 |
+| `--model STR` | 后端默认 | 启动 / 恢复 / 预检 | 入口角色（或 `check` 只读认知走查）使用的模型标识（`agy` 默认 `gemini-4-neon`） |
+| `--effort LEVEL` | 后端默认 | 启动 / 恢复 / 预检 | 入口角色或 `check` 只读走查的推理强度档位（`off`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max`；`agy` 默认 `high`，其余后端默认 `medium`） |
 | `--max-attempts INT` | `3` | 启动 / 恢复 | 必选工具调用、方向提案、代码审查或结束核验的最大重试次数（至少为 `1`） |
 | `--elastic-slots` | `False` | 启动 / 恢复 | 允许角色在前序成员等待下游实验或审查时，按需弹性扩展至最高 2 倍并发槽位 |
 | `--auto-resume-on-quota-reset` | `False` | 启动 / 恢复 | 在服务商滚动额度重置到期后自动从断点续跑，并在宿主进程意外终止时自动拉起 |
@@ -129,7 +129,7 @@ forersi --session multi-acct --harness agy \
 
 | 参数 | 默认值 | 说明 |
 | --- | --- | --- |
-| `--log-level {TRACE,DEBUG,INFO,SUCCESS,WARNING,ERROR,CRITICAL}` | `INFO` | Python 诊断日志最低输出级别 |
+| `--log-level LEVEL` | `INFO` | Python 诊断日志最低输出级别（`TRACE`、`DEBUG`、`INFO`、`SUCCESS`、`WARNING`、`ERROR`、`CRITICAL`） |
 | `--log-file PATH` | 无 | 覆盖工作流宿主默认日志路径，或为管理类子命令额外指定日志文件 |
 | `--log-format {text,json}` | `text` | 所有已启用日志输出端的记录格式 |
 
@@ -168,15 +168,15 @@ forersi --session multi-acct --harness agy \
 
 ```text
 <output-dir>/<session>/
-├── report.md                 # 实时更新的任务进展、成本与节点汇总报告
-├── report_assets/            # 自动生成的 SVG 与 PNG 进展图表
-├── explorations/             # 探索节点记录、frontier_brief.md 摘要与 lineage.sqlite3 图谱库
-├── workspaces/               # 按候选节点隔离的独立 Git 工作目录
-├── knowledge/                # 本场会话经核验产出的九小节领域与机制知识条目
-├── shared/                   # 任务意图、codebase_hotspots.md 符号行号表、目标画像、实验运行手册与团队消息空间
-├── watchdog/                 # 已发布的巡查报告与 published.json 索引
-├── subworkflows/             # 内嵌挂载的 Sidecar 与子工作流目录（rsi-default 内层任务位于同级 <output-dir>/<inner-session>/）
-└── runtime/                  # 会话状态、交接档案、工作记录、tool_outputs 折叠原日志、各后端对话日志与断点文件
+├── report.md        # 实时更新的任务进展、成本与节点汇总报告
+├── report_assets/   # 自动生成的 SVG 与 PNG 进展图表
+├── explorations/    # 节点记录、frontier_brief.md 与 lineage.sqlite3 图谱库
+├── workspaces/      # 按候选节点隔离的独立 Git 工作目录
+├── knowledge/       # 本场会话经核验产出的九小节领域与机制知识条目
+├── shared/          # 任务意图、codebase_hotspots.md、目标画像、手册与消息
+├── watchdog/        # 已发布的巡查报告与 published.json 索引
+├── subworkflows/    # 内嵌 Sidecar 与子工作流（rsi-default 内层在同级目录）
+└── runtime/         # 会话状态、交接档案、工作记录、tool_outputs 与断点日志
 ```
 
 跨会话共享的用户级配置与状态保存在系统标准路径下。Linux 与 macOS 默认位于 `~/.config/forersi/` 和 `~/.local/state/forersi/`，Windows 默认位于 `%APPDATA%\forersi` 和 `%LOCALAPPDATA%\forersi`：

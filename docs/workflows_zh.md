@@ -203,12 +203,12 @@ super().__init__(
 
 跨工作组传递长篇评测结果或代码改动时，把内容写进磁盘文件并在下一轮提示词里传文件路径，不要把整段聊天记录塞进另一个角色的上下文。回环 MCP 工具、`delegate_subagent` 与 Pi 原生工具钩子会自动将超过 16 KB 的超长输出折叠为头部、关键诊断行与尾部摘要，并将完整原始输出写入 `<session>/runtime/tool_outputs/`（自动按 128 个文件或 64 MB 上限滚动回收）；Codex、Claude Code 与 Antigravity 则由回环 MCP 折叠配合各自原生 CLI 的终端输出限长。
 
-当工作单元在小步干净边界结清时，调用 `await author.rotate_conversation_if_needed()`（池化席位调用 `retire_agent_onto_successor_seat`）。ForeRSI 在未压缩与第 1 次压缩后保留热对话窗口（第 1 次压缩仅走同窗 `_live_heritage.md` 轻量重锚）以最大化服务端 KV 缓存命中，待满 2 次自动压缩且上下文回涨至 55% 水位时才在干净边界切换到 `-2`、`-3` 继任席位（并将席位已换班与候选方案未采纳在模型、调度和界面文案上完全解耦）。首轮、满 2 次压缩后 55% 水位换班、跨模型配额切换、同席位压缩与任务更新这些锚点回合会投递小于 12 KB 且前缀稳定的单一信息源简报，配合最新世代倒序置顶并附全世代目录的跨棒次记录（完整保留无人工发言期间 `Coordinator` 的自治轮次）以及完整多流工作记录；同模型原地换号与 `preempt_steer` 则保持在途会话不重置且不重复注入 `Turn1Briefing`。中途纠偏 `kick_and_respawn` 物理隔离偏航推理，独立盲审 `Checker` 始终保持零历史白纸状态：
+当工作单元在小步干净边界结清时，调用 `await author.rotate_conversation_if_needed()`（池化席位调用 `retire_agent_onto_successor_seat`）。ForeRSI 统一满 512K Token 触发自动压缩，在未压缩与第 1 次压缩后保留热对话窗口（第 1 次压缩仅走同窗 `_live_heritage.md` 轻量重锚）以最大化服务端 KV 缓存命中，仅在满 2 次自动压缩且上下文回涨达到 55% 水位时，才于干净边界带着四维无损交接档案切换到 `-2`、`-3` 继任席位（并将席位已换班与候选方案未采纳在模型、调度和界面文案上完全解耦）。首轮、满 2 次压缩后 55% 水位换班、跨模型配额切换、同席位压缩与任务更新这些锚点回合会投递小于 12 KB 且前缀稳定的单一信息源简报，配合最新世代倒序置顶并附全世代目录的跨棒次记录（完整保留无人工发言期间 `Coordinator` 的自治轮次）以及完整多流工作记录；同模型原地换号与 `preempt_steer` 则保持在途会话不重置且不重复注入 `Turn1Briefing`。中途纠偏 `kick_and_respawn` 物理隔离偏航推理，独立盲审 `Checker` 始终保持零历史白纸状态：
 
 | 切换时机 | `<session>/runtime/` 下的持久化档案 | 自动继承内容 |
 | --- | --- | --- |
-| 同席位自动压缩 | `workflow/heritage/<workgroup>--<seat_base>_live_heritage.md` | 压缩前最后一次定案问答或步骤结论、跨棒次行号跨度、激活态 `shared/operator_intent.md` 与完整工作记录重锚注入 |
-| 满 2 次压缩后 55% 水位干净边界换班与跨模型配额切换 | `briefings/<seat>_shift_heritage.md`、`briefings/<seat_base>_lineage_heritage.md`、`registers/<seat>.md` | 上一棒完整可见问答、最新世代倒序置顶的全棒次（`-k..-1`）目录与关键决策和已证伪死路、完整席位持久工作记录及小于 12 KB 的单一信息源现场指针 |
+| 第 1 次同席位自动压缩 | `workflow/heritage/<workgroup>--<seat_base>_live_heritage.md` | 原窗口轻量同窗重锚，附压缩前最后一次定案问答或步骤结论、跨棒次行号跨度、激活态 `shared/operator_intent.md` 与完整工作记录 |
+| 满 2 次压缩后 55% 水位换班与跨模型配额切换 | `briefings/<seat>_shift_heritage.md`、`briefings/<seat_base>_lineage_heritage.md`、`registers/<seat>.md` | 跨棒 4D 无损交接：上一棒完整可见问答、最新世代倒序置顶的全棒次（`-k..-1`）目录与关键决策和已证伪死路、完整席位持久工作记录及小于 12 KB 的单一信息源现场指针 |
 
 ## 基于 `TaskDefaultWorkflow` 定制领域工作流
 

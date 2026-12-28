@@ -98,11 +98,11 @@ Active sessions snapshot mounted packages into `<session>/runtime/knowledge/` al
 
 ## Built-in domain knowledge packages
 
-ForeRSI ships four domain-named knowledge packages under `knowledge/`:
+ForeRSI ships 53 nine-section knowledge articles across four domain-named packages under `knowledge/`, each paired with a runnable `verify_probe.py` script checked under 15 seconds (most completing in under 1 second):
 
-| Package | Mounted by default on | Focus |
-| --- | --- | --- |
-| `general` | `task-default`, `task-inference` (`general/research-and-learning` on `sidecar-knowledge-*`) | Three-pillar meta-knowledge (conservation-law domain mastery and cross-disciplinary foraging, atomic mechanism synthesis and write-time belief revision, falsifiable priors and `< 15 s` severe probes), single-owner deep modules, structured concurrency, leakage-free validation, plain technical prose, and programmatic explanatory media |
-| `inference` | `task-inference` | In-process binding-radius hot reload, CUDA Graph bucketing, absorbed and pooled sparse MLA with physical slot-0 guards, chunked WY linear attention and hybrid state bounds, MoE overlap with lock-free island mailboxes and symmetric EP guards, block quantization, KV prefetch, speculative decoding, PD disaggregation, and teacher-forced KL plus token-conservation gates |
-| `quantum` | Mount on demand (`--knowledge quantum`) | ZX-calculus phase teleportation and Boyar-Peralta/PMH parity extraction, Cartan KAK and Quantum Shannon synthesis, SABRE and commutation-DAG routing, e-graph and phase-polynomial `T`-count reduction, temporary-AND MBUC and bipolar adders, catalytic phase gradients and piecewise minimax phasing, SelectSwap QROAM and $2\sqrt{L}$ measurement unlookup, and tower-field Karatsuba plus coherent syndrome decoding with in-place coset additive FFTs |
-| `workflows` | `rsi-default`, `forersi-maintain` | Self-contained candidate workflow packaging, `WorkflowOverlay` hook delegation and `< 1 ms` fault rollback, and live overlay versus stop-resume versus clean relaunch boundaries |
+| Package | Articles / probes | Mounted by default on | Focus |
+| --- | --- | --- | --- |
+| `general` | 18 / 18 | `task-default`, `task-inference` (`general/research-and-learning` on `sidecar-knowledge-*`) | Three-pillar meta-knowledge (conservation-law domain mastery and cross-disciplinary foraging, atomic mechanism synthesis and write-time belief revision, falsifiable priors and `< 15 s` severe probes), single-owner deep modules, structured concurrency, leakage-free validation, plain technical prose, and programmatic explanatory media |
+| `inference` | 19 / 19 | `task-inference` | In-process binding-radius hot reload, CUDA Graph bucketing, absorbed and pooled sparse MLA with physical slot-0 guards, chunked WY linear attention and hybrid state bounds, MoE overlap with lock-free island mailboxes and symmetric EP guards, block quantization, KV prefetch, speculative decoding, PD disaggregation, and teacher-forced KL plus token-conservation gates |
+| `quantum` | 14 / 14 | Mount on demand (`--knowledge quantum`) | ZX-calculus phase teleportation and Boyar-Peralta/PMH parity extraction, Cartan KAK and Quantum Shannon synthesis, SABRE and commutation-DAG routing, e-graph and phase-polynomial `T`-count reduction, temporary-AND MBUC and bipolar adders, catalytic phase gradients and piecewise minimax phasing, SelectSwap QROAM and 2√L measurement unlookup, and tower-field Karatsuba plus coherent syndrome decoding with in-place coset additive FFTs |
+| `workflows` | 2 / 2 | `rsi-default`, `forersi-maintain` | Self-contained candidate workflow packaging, `WorkflowOverlay` hook delegation and `< 1 ms` fault rollback, and live overlay versus stop-resume versus clean relaunch boundaries |

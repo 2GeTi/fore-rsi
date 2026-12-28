@@ -1402,6 +1402,14 @@ html[lang="zh-CN"] .qs-copy h2 {
   margin-bottom: 18px;
 }
 
+.traj-note {
+  margin: -10px 0 14px;
+  font-size: 10.5px;
+  letter-spacing: -0.012em;
+  line-height: 1.45;
+  color: var(--ink-3);
+}
+
 .bar-meta {
   display: flex;
   justify-content: space-between;
@@ -2148,6 +2156,11 @@ html[lang="zh-CN"] .qs-copy h2 {
   }
   .cite-pre {
     font-size: 10.4px;
+    line-height: 1.58;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    word-break: break-word;
+    overflow-x: visible;
   }
   .desk-br {
     display: none;
@@ -2176,34 +2189,37 @@ html[lang="zh-CN"] .qs-copy h2 {
     min-height: 0;
   }
   .wt-main {
-    height: 572px;
-    min-height: 572px;
+    height: auto;
+    min-height: 0;
+  }
+  .wt-layer {
+    height: auto;
+    overflow: visible;
   }
   .tui-term-panel {
-    min-height: 320px;
+    min-height: 280px;
   }
   .wt-term-box {
-    padding: 22px 18px;
-  }
-  .wt-graph-stage {
-    height: 230px;
-    min-height: 230px;
-    padding: 8px 8px;
-  }
-  .wt-detail {
-    min-height: 0 !important;
-    overflow-y: auto;
+    padding: 20px 16px;
   }
   .tui-graph-stage,
   .wt-graph-stage {
-    overflow-x: auto;
-    -webkit-overflow-scrolling: touch;
+    height: auto;
+    min-height: 0;
+    padding: 8px 6px;
+    overflow-x: visible;
+  }
+  .wt-detail,
+  .tui-detail {
+    min-height: 0 !important;
+    overflow: visible;
   }
   #wt-svg,
   #tui-svg {
-    width: 640px;
-    min-width: 640px;
+    width: 100%;
+    min-width: 0;
     height: auto;
+    max-height: none;
   }
   .tui-tabbar {
     padding: 0 8px;
@@ -2307,6 +2323,79 @@ html[lang="zh-CN"] .qs-copy h2 {
     min-height: 28px;
     display: inline-flex;
     align-items: center;
+  }
+}
+
+@media (max-width: 639px) {
+  .table-wrap {
+    overflow-x: visible;
+  }
+  .tui-table,
+  .tui-table tbody {
+    display: block;
+    width: 100%;
+  }
+  .tui-table thead {
+    display: none;
+  }
+  .tui-table tr {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 4px 10px;
+    padding: 8px 9px;
+    border-bottom: 1px solid #eceae2;
+    border-radius: 6px;
+  }
+  .tui-table tr:last-child {
+    border-bottom: none;
+  }
+  .tui-table tr.row-best {
+    background: #eefbf5;
+  }
+  .tui-table tr.row-best td {
+    background: transparent;
+  }
+  .tui-table td {
+    display: inline-flex;
+    align-items: baseline;
+    gap: 4px;
+    padding: 0;
+    border: none;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    font-size: 11px;
+    line-height: 1.45;
+  }
+  .tui-table td.is-empty {
+    display: none;
+  }
+  .tui-table td:first-child {
+    flex: 1 1 64%;
+    font-family: var(--sans);
+    font-weight: 600;
+    font-size: 11.6px;
+    color: var(--ink);
+  }
+  .tui-table:not(.tui-table-cost) td:nth-child(2) {
+    flex: 0 0 auto;
+    margin-left: auto;
+    font-size: 10.6px;
+  }
+  .tui-table td:nth-child(n+3)::before,
+  .tui-table.tui-table-cost td:nth-child(2)::before {
+    content: attr(data-label) ": ";
+    font-family: var(--sans);
+    font-weight: 500;
+    color: var(--tui-dim);
+    font-size: 10.2px;
+  }
+  html[lang="zh-CN"] .tui-table td {
+    gap: 1px;
+  }
+  html[lang="zh-CN"] .tui-table td:nth-child(n+3)::before,
+  html[lang="zh-CN"] .tui-table.tui-table-cost td:nth-child(2)::before {
+    content: attr(data-label) "：";
   }
 }
 

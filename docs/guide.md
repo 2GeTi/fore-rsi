@@ -75,8 +75,8 @@ Reaching CV RMSE <= 0.120 is a solid baseline win; push toward <= 0.112.
 - Harness caps: limit claude to $40, failing over to codex if reached
 
 ## Agent team
-- Explorer: 1 on claude (claude-opus-4-6, medium), 1 on codex (gpt-5.3-codex, medium)
-- Experimenter: 1 on codex (gpt-5.3-codex, medium)
+- Explorer: 1 on claude (claude-opus-4-6, medium), 1 on codex (gpt-5.4, medium)
+- Experimenter: 1 on codex (gpt-5.4, medium)
 - Checker: 1 on pi (deepseek-chat, medium)
 - Watchdog: 1 on codex (gpt-5.4-mini, low)
 
@@ -111,13 +111,13 @@ that improve c=16 throughput without regressing c=1 TPOT or GSM8K accuracy.
 ## Agent team
 - Explorer (4 total, elastic slots enabled):
     - 1 general slot on codex (gpt-5.4, medium): mount all session skills
-    - 1 first-principles slot on agy (gemini-4-carbon, medium): mount only
+    - 1 first-principles slot on agy (gemini-4-neon, high): mount only
       `profile-stage-bottlenecks` and `replay-layer-in-seconds`
     - 2 specialized slots on codex (gpt-5.4, medium) for `kernel-and-attention`
       and `scheduler-and-ipc`, mounting matching subsystem skills
 - Experimenter: 1 on codex (gpt-5.4-mini, medium), mounting only
   `cache-compile-and-warm-load`, `hot-reload-live-server`, and `cluster-eval`
-- Checker: 1 on agy (gemini-4-carbon, medium)
+- Checker: 1 on agy (gemini-4-neon, high)
 - Watchdog: 1 on codex (gpt-5.4-mini, low)
 
 ## Evaluation
@@ -252,7 +252,7 @@ Launch `forersi` interactively once to follow guided terminal sign-in for any un
 | `claude` | Claude subscription or Console OAuth | `ANTHROPIC_API_KEY`, `ANTHROPIC_API_KEYS`, or `CLAUDE_CODE_OAUTH_TOKEN` | `CLAUDE_CONFIG_DIR` |
 | `agy` | Antigravity sign-in (`agy login`) or Gemini API key | `GEMINI_API_KEY`, `GEMINI_API_KEYS`, or `AGY_ADC_AUTH=true` with `gcloud` ADC | Isolated account profiles (file-backed OAuth) |
 
-When a model name exists on both a Pi subscription plan and an API-key catalog, prefix it with the provider ID, such as `google-ai-ultra/gemini-4-carbon` or `openai-codex/gpt-5.4`. Passing `provider/model` on `pi` routes pre-launch authentication directly to that subscription provider without ambiguity.
+When a model name exists on both a Pi subscription plan and an API-key catalog, prefix it with the provider ID, such as `google-ai-ultra/gemini-4-neon` or `openai-codex/gpt-5.4`. Passing `provider/model` on `pi` routes pre-launch authentication directly to that subscription provider without ambiguity.
 
 Launch a mixed-backend session with Codex as the entry default and per-role Claude or Pi assignments inside the task file:
 
@@ -281,7 +281,7 @@ To connect `pi` to a self-hosted OpenAI-compatible gateway (such as an internal 
 }
 ```
 
-Team members begin auto-compacting earlier conversation history at 512,000 tokens by default (or near the model's physical ceiling on smaller-context models). You can adjust the compaction token threshold in your task description or by messaging the Coordinator.
+By default, `agy` selects `gemini-4-neon` at `high` reasoning effort while `codex`, `claude`, and `pi` default to `medium` effort. Team members begin auto-compacting earlier conversation history at 512,000 tokens by default across all four backends (or near the model's physical ceiling on smaller-context models). After the first compaction, the active seat performs a lightweight same-window re-anchor to preserve warm KV-cache hits; only after two compactions when context rebounds to the 55% watermark does it rotate at a clean boundary onto a `-2` or `-3` successor seat with a four-dimensional lossless Turn-1 briefing. You can adjust the compaction token threshold in your task description or by messaging the Coordinator.
 
 If your session uses self-hosted or unlisted models alongside a USD cost budget, add per-1M-token USD rates in `~/.config/forersi/pricing.toml`:
 

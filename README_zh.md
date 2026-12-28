@@ -9,7 +9,7 @@
 
 <p align="center"><a href="README.md">English</a> | 简体中文 | <a href="https://shiweijiezero.github.io/fore-rsi/">项目主页</a> | <a href="https://shiweijiezero.github.io/fore-rsi/docs/zh/">在线文档</a> | <a href="https://discord.gg/kqXHuqgfhU">Discord</a> | <a href="https://github.com/shiweijiezero/fore-rsi/discussions">社区讨论</a> | <a href="#社区与参与贡献">微信交流群</a></p>
 
-ForeRSI 是一个多 Agent 协作命令行与内置终端工作区。它直接调度本机已有的 Claude Code、Codex、Antigravity 与 Pi 组成团队，在各自隔离的 Git 工作树里分头查资料、改代码和跑真实实验。每项改动都由独立盲审对照实验数据确认有效后再继续推进，适合无人值守跑数小时到数天的算法冲榜、推理优化与工程重构。
+ForeRSI 是一个开源命令行工具与内置终端工作区，把本机已安装的 Claude Code、Codex、Antigravity 与 Pi 组织成协作工程团队。模型权重保持固定不变，系统在隔离的 Git 工作树里递归演进三层真实源码：目标任务代码、调度团队的 Python 工作流与校验钩子，以及 ForeRSI 自身的基础设施源码。成员分头深读一手源码与文献、编写探针并运行真实基准评测，只有通过跨模型家族零上下文盲审的改动才会晋升合流，适合无人值守运行数小时到数天的推理优化、算法竞赛与工程重构。
 
 <p align="center">
   <img src="docs/assets/forersi-demo_zh.svg" alt="ForeRSI 终端工作区演示：任务启动、探索图、Agent 团队协作与知识积累" width="840">
@@ -113,7 +113,7 @@ export NO_PROXY=localhost,127.0.0.1,::1
 forersi --session house-prices --task house-prices-cpu_zh
 ```
 
-若本机尚未安装对应 CLI，启动时会自动下载并在终端内引导登录，随后打开各成员窗格与 `Work progress` 进展界面（点击左下角语言按钮可切换中英文）。传入 `--harness` 与 `--model` 可改用 Claude Code、Codex 或 Antigravity 替代默认的 `pi` 后端：
+若本机尚未安装对应 CLI，启动时会自动下载并在终端内引导登录，随后打开各成员窗格与 `Work progress` 进展界面（点击左下角语言按钮可切换中英文）。传入 `--harness` 与 `--model` 可改用 Claude Code、Codex 或 Antigravity（`agy` 默认 `gemini-4-neon` 与 `high` 推理强度，其余后端默认 `medium`）替代默认的 `pi` 后端：
 
 ```bash
 forersi --session house-prices --task house-prices-cpu_zh --harness codex --model gpt-5.4
@@ -197,6 +197,30 @@ forersi delete --session house-prices
 forersi check --task house-prices-cpu_zh --static-only
 forersi check --workflow task-default --task house-prices-cpu_zh
 ```
+
+## 真实硬件与算法实证
+
+下方所有公开成绩均来自隔离 Git 工作树、只读评测脚本与跨模型家族零上下文盲审核验。
+
+| 实证案例 | 硬件与强基线起点 | 经核验结果 | 防评测作弊护栏 |
+| --- | --- | --- | --- |
+| 24 卡大模型推理 | 沐曦 24 卡 C500X `1P2D`（SGLang 运行 `GLM-5.3-Flash-W8A8` + NextN）；`#0` 已开启 W8A8、CP8、DeepEP 低延迟、解码计算图与 NextN 五步投机（接受长度 `4.78`） | `c=32`：`1818.70` 升至 `3052.80 tok/s`（`+67.85%`，TPOT `8.96 ms`，节点 `#69`）；`c=128`：`3633.46` 升至 `6446.34 tok/s`（`+77.42%`，TTFT `4905.90 ms`，节点 `#73`） | 无热钩子冷启动 `--hot-hook 0` 满跑 1,792 条 ShareGPT（`#cached-token=0`）、双态 KL 与 GSM8K 100%、只读评测锁、零上下文累积 diff 盲审 |
+| 容错量子编译 | Kaggle Google Quantum AI 官方参考电路，要求严格代数精确等价与加盐留出集零误差验证 | 50 余分支将官方综合得分从 `1.00x` 推至 `33.58x`（同构塔域算术、窗口贝祖解码与 C99 符号值编号及 IR 门对消） | `Checker` 在加盐留出集拦截破坏精确等价的小角度删门提交（`#14`） |
+| 本地 CPU 示例 | 本机 4 线程 CPU，内置 MIT 许可 Ames 房价数据集（`--task house-prices-cpu_zh`） | 10 分钟内将冻结留出集 log-RMSE 降低 21.9%（`0.1462` 降至 `0.1142`） | `Checker` 在合流前拦截切分前全局目标编码的数据泄漏（`#2`） |
+
+### 沐曦 24 卡 1P2D 分离式推理归因与透明边界
+
+从全副武装的原版生产强基线 `#0`（1,792 条完整 ShareGPT `3072` 输入 / `1024` 输出零截断压测下，`c=32` `1818.70 tok/s`、`c=64` `2978.59 tok/s`、`c=128` `3633.46 tok/s`）出发，ForeRSI 经三阶段演进打通了算子、静态图、通信与调度全栈瓶颈。
+
+核心增益来自七项经核验的子机制：适配 `64-lane` 波前几何的 `WY6` 六阶并行 KDA 线性注意力验证核、全 45 层 FFN 前置 INT8 量化汇聚通信、双 PCIe 根复合体亲和的四张 `200 Gb/s` RoCEv2 网卡 Mooncake 连续页条带化、四卡 `MX1` 头岛分片配保序 64 位整数精确 `argmax`、NextN 写 KV 后 `6x` 到 `1x` 激活早裁剪、无损专家双流即时门铃与原地清零分发计数（`#69`，与 `#43` 逐位一致 `k3_kl_max = 3.350301` 零漂移），以及预填重放槽位对齐与 `POST_REPLAY` 双缓冲去同步（`#73`）。
+
+每一项晋升成绩都受四重防评测作弊物理护栏约束。正式计分轮一律在无热钩子、关闭性能分析器、双端开启 `--disable-radix-cache` 并于各阶段前后显式执行 `/flush_cache` 的全新干净容器进程下满跑 1,792 条请求（`--hot-hook 0`，`1792 / 1792` 零报错且 `#cached-token = 0`）。输出校验覆盖无缓存与前缀缓存双态 teacher-forced KL 散度、GSM8K 100% 准确率以及客户端重分词误差控制在 `0.034%` 以内。评测脚本加操作系统只读权限与 SHA-256 校验锁，跨模型家族 `Checker` 在零历史上下文中通读相对 `#0` 的累积代码差异，作弊作废节点为 `0` 个。
+
+两项透明边界同样前置披露。`bfloat16` KDA 循环状态池相对 `#0` 的 `float32` 回退减半了显存与跨机状态带宽，属于有损精度折中，32K 至 64K 超长上下文递推漂移仍需单独补测覆盖。网卡拓扑方面，`#0` 采用单网卡默认参数 `mlx5_2`，调优阶段启用四张 PCIe 亲和网卡，同代码单网卡对照实验（`#184`）证实四网卡在 `c=128` 净贡献 `+279.81 tok/s`（`+5.10%`），其余端到端增益均来自算子、静态图与调度架构优化。
+
+### 随包公开领域知识包与可执行验证探针
+
+ForeRSI 在 `knowledge/{general,inference,quantum,workflows}` 下随包提供 53 篇九小节纯 Markdown 领域知识文章（`general` 18 篇、`inference` 19 篇、`quantum` 14 篇、`workflows` 2 篇），每篇均附带独立 `verify_probe.py` 验证脚本并在入库预检时以 15 秒时限实际运行通过（多数探针在 1 秒内跑完）。每张卡片将第 5 节的受限实验出处与第 2、6 节的三层跨平台适用边界分开，确保智能体在当前硬件上先跑探针验真再借鉴（详见[知识包目录](knowledge/README_zh.md)）。
 
 ## 工作原理
 

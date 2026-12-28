@@ -9,7 +9,7 @@
 
 <p align="center">English | <a href="README_zh.md">简体中文</a> | <a href="https://shiweijiezero.github.io/fore-rsi/">Website</a> | <a href="https://shiweijiezero.github.io/fore-rsi/docs/">Documentation</a> | <a href="https://discord.gg/kqXHuqgfhU">Discord</a> | <a href="https://github.com/shiweijiezero/fore-rsi/discussions">Discussions</a> | <a href="#community-and-contributing">WeChat Group</a></p>
 
-ForeRSI is a command-line tool and built-in terminal workspace that coordinates your local Claude Code, Codex, Antigravity, and Pi installations as one team. Agents work in isolated Git worktrees to research primary sources, edit code, and run real benchmarks, advancing only after an independent blind reviewer confirms the measured gains. It is built for unattended multi-hour or multi-day algorithm competitions, LLM serving optimization, and large-scale engineering refactors.
+ForeRSI is an open-source CLI and built-in terminal workspace that coordinates your local Claude Code, Codex, Antigravity, and Pi installations as one engineering team. Model weights stay frozen; ForeRSI recursively evolves three layers of code inside isolated Git worktrees: target task code, Python workflow and verification hooks, and ForeRSI's own runtime infrastructure. Agents study primary sources, run fast local probes and real benchmarks, and promote changes only after a fresh cross-family blind reviewer verifies the measured gains. It is built for unattended multi-hour or multi-day LLM serving optimization, algorithm competitions, and large-scale engineering refactors.
 
 <p align="center">
   <img src="docs/assets/forersi-demo.svg" alt="ForeRSI terminal workspace showing task launch, exploration graph, agent team collaboration, and knowledge" width="840">
@@ -113,7 +113,7 @@ Run the bundled CPU-only [House Prices Regression](tasks/kaggle/house-prices-cpu
 forersi --session house-prices --task house-prices-cpu
 ```
 
-ForeRSI installs the selected agent CLI if missing, walks you through sign-in in the terminal when needed, and opens the agent panes alongside the live `Work progress` view. Pass `--harness` and `--model` to run on Claude Code, Codex, or Antigravity instead of the default `pi` backend:
+ForeRSI installs the selected agent CLI if missing, walks you through sign-in in the terminal when needed, and opens the agent panes alongside the live `Work progress` view. Pass `--harness` and `--model` to run on Claude Code, Codex, or Antigravity (`agy` defaults to `gemini-4-neon` at `high` effort; other backends default to `medium`) instead of the default `pi` backend:
 
 ```bash
 forersi --session house-prices --task house-prices-cpu --harness codex --model gpt-5.4
@@ -197,6 +197,30 @@ Before launching a long run, run `forersi check` to verify workflow state graphs
 forersi check --task house-prices-cpu --static-only
 forersi check --workflow task-default --task house-prices-cpu
 ```
+
+## Verified case studies
+
+Every published benchmark result comes from isolated Git worktrees, read-only evaluator harnesses, and fresh cross-family blind reviews.
+
+| Case study | Hardware and baseline | Verified outcome | Anti-reward-hacking guard |
+| --- | --- | --- | --- |
+| LLM serving (`24x C500X`) | 24x MetaX C500X `1P2D` (`GLM-5.3-Flash-W8A8` + NextN on SGLang); `#0` enables W8A8, CP8, DeepEP LL, decode graphs, and NextN 5-step drafting (`accept_len 4.78`) | `c=32`: `1818.70` to `3052.80 tok/s` (`+67.85%`, TPOT `8.96 ms`, node `#69`); `c=128`: `3633.46` to `6446.34 tok/s` (`+77.42%`, TTFT `4905.90 ms`, node `#73`) | Cold-start `--hot-hook 0` across 1,792 ShareGPT requests (`#cached-token=0`), dual-state KL + GSM8K 100%, read-only harness, zero-context blind diff audit |
+| Quantum compilation | Kaggle Google Quantum AI reference circuits under exact algebraic equivalence and salted holdout verification | Official overall score lifted from `1.00x` to `33.58x` across 50+ branches via tower-field arithmetic, windowed Bezout decoding, and C99 GVN + IR cancellation | `Checker` blocked approximate small-angle gate pruning (`#14`) on salted holdout exactness |
+| Local CPU starter | 4-thread laptop CPU, bundled MIT Ames Housing dataset (`--task house-prices-cpu`) | Locked holdout log-RMSE lowered by 21.9% (`0.1462` to `0.1142`) in under 10 minutes | `Checker` blocked pre-split target encoding (`#2`) for fold leakage before merge |
+
+### 24x MetaX C500X 1P2D serving attribution and transparent boundaries
+
+Starting from `#0` (`c=32`: `1818.70 tok/s`, `c=64`: `2978.59 tok/s`, `c=128`: `3633.46 tok/s` on 1,792 full-length ShareGPT `3072 in / 1024 out` requests), ForeRSI evolved kernels, graph capture, communication, and scheduling across three stages.
+
+The main throughput gains come from seven verified mechanisms: a 64-lane `WY6` parallel KDA linear-attention verify kernel, an all-45-layer FFN pre-quantized collective, dual-PCIe-root 4-NIC `200 Gb/s` RoCEv2 Mooncake contiguous-page striping, 4-GPU `MX1` island head sharding with bit-exact int64 argmax, NextN `6x` to `1x` post-KV early activation pruning, lossless dual-stream expert doorbell with in-place dispatch zeroing (`#69`, `k3_kl_max = 3.350301` zero drift vs `#43`), and prefill replay slot alignment with `POST_REPLAY` double-buffer desync (`#73`).
+
+Four physical anti-reward-hacking guards back every promoted score. Formal scoring always runs in a clean cold-start container with `--hot-hook 0`, profiler disabled, and `--disable-radix-cache` plus explicit `/flush_cache` between stages (`1792 / 1792` full completions, `#cached-token = 0`). Output parity checks dual-state teacher-forced KL divergence, GSM8K 100% accuracy, and retokenized token counts within `0.034%` of `#0`. Evaluator scripts stay OS read-only with SHA-256 locks, and a cross-family `Checker` audits cumulative diffs against `#0` with zero invalidated cheat nodes.
+
+Two boundaries stay disclosed upfront. Switching the `bfloat16` KDA recurrent state pool halves HBM and cross-node state bandwidth compared to `#0`'s `float32` fallback, introducing minor rounding drift that still requires `32K` to `64K` long-context validation. On networking, `#0` ran on single-NIC default `mlx5_2` while tuned multi-NIC runs used four PCIe-aligned NICs; a matched-code 1-NIC vs 4-NIC ablation (`#184`) attributes `+279.81 tok/s` (`+5.10%`) at `c=128` to 4-NIC striping, with the rest coming from kernel, graph, and scheduler gains.
+
+### Packaged domain knowledge with runnable probes
+
+ForeRSI ships 53 nine-section Markdown knowledge articles under `knowledge/{general,inference,quantum,workflows}` (`18` general, `19` inference, `14` quantum, `2` workflows), each paired with a standalone `verify_probe.py` script executed during submission pre-checks under a 15-second limit (most complete in under 1 second). Every card separates bounded empirical provenance in Section 5 from parameterized mechanisms and three-tier cross-platform applicability bounds in Sections 2 and 6 so agents verify every assumption on local hardware before reusing it (see [Knowledge Packages](knowledge/README.md)).
 
 ## How ForeRSI works
 

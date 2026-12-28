@@ -74,8 +74,8 @@ ForeRSI 会在真实内层任务运行中验证改版效果，并将通过盲审
 - 分后端上限：claude 累计费用达到 $40 后自动切向 codex 继续跑
 
 ## 团队分工
-- Explorer：1 名 claude (claude-opus-4-6, medium)，1 名 codex (gpt-5.3-codex, medium)
-- Experimenter：1 名，codex (gpt-5.3-codex, medium)
+- Explorer：1 名 claude (claude-opus-4-6, medium)，1 名 codex (gpt-5.4, medium)
+- Experimenter：1 名，codex (gpt-5.4, medium)
 - Checker：1 名，pi (deepseek-chat, medium)
 - Watchdog：1 名，codex (gpt-5.4-mini, low)
 
@@ -109,13 +109,13 @@ python eval.py --output-dir "$ARTIFACTS_DIR"
 ## 团队分工
 - Explorer（共 4 槽位，开启弹性并发槽位）：
     - 1 名通用槽位 codex (gpt-5.4, medium)：挂载会话全部技能
-    - 1 名第一性原理槽位 agy (gemini-4-carbon, medium)：仅挂载
+    - 1 名第一性原理槽位 agy (gemini-4-neon, high)：仅挂载
       `profile-stage-bottlenecks` 与 `replay-layer-in-seconds`
     - 2 名专项槽位 codex (gpt-5.4, medium)：分别聚焦 `kernel-and-attention`
       与 `scheduler-and-ipc`，挂载对应子系统技能
 - Experimenter：1 名 codex (gpt-5.4-mini, medium)，仅挂载
   `cache-compile-and-warm-load`、`hot-reload-live-server` 与 `cluster-eval`
-- Checker：1 名 agy (gemini-4-carbon, medium)
+- Checker：1 名 agy (gemini-4-neon, high)
 - Watchdog：1 名 codex (gpt-5.4-mini, low)
 
 ## 评测命令
@@ -250,7 +250,7 @@ ForeRSI 原生调度 Pi、OpenAI Codex、Claude Code 与 Google Antigravity 四�
 | `claude` | Claude 订阅账号或 Console OAuth | `ANTHROPIC_API_KEY`、`ANTHROPIC_API_KEYS` 或 `CLAUDE_CODE_OAUTH_TOKEN` | `CLAUDE_CONFIG_DIR` |
 | `agy` | Antigravity 登录（`agy login`）或 Gemini Key | `GEMINI_API_KEY`、`GEMINI_API_KEYS`，或设 `AGY_ADC_AUTH=true` 使用 `gcloud` ADC | 面板多账号隔离目录（文件令牌） |
 
-在 `pi` 后端下，若订阅计划与按量 API 同时提供同名模型，建议写成 `google-ai-ultra/gemini-4-carbon` 或 `openai-codex/gpt-5.4` 这类带供应商前缀的标识。启动前核验凭据时会直接定位到对应订阅通道，避免多供应商同名模型产生歧义。
+在 `pi` 后端下，若订阅计划与按量 API 同时提供同名模型，建议写成 `google-ai-ultra/gemini-4-neon` 或 `openai-codex/gpt-5.4` 这类带供应商前缀的标识。启动前核验凭据时会直接定位到对应订阅通道，避免多供应商同名模型产生歧义。
 
 以 Codex 作为入口默认后端启动混合团队任务，各角色混用 Claude 或 Pi 的明细写在任务文件或首条消息里：
 
@@ -279,7 +279,7 @@ forersi --session work --harness claude
 }
 ```
 
-团队成员默认在上下文达到 512,000 Token 时开始自动压缩早期对话（物理窗口不足 512K 的模型则在接近自身物理上限处触发压缩）。你可以在任务文件中说明，或在运行中向 Coordinator 发送消息调整自动压缩的 Token 阈值。
+默认配置下，`agy` 后端选用 `gemini-4-neon` 与 `high` 推理强度，`codex`、`claude` 与 `pi` 默认使用 `medium` 推理强度。四个后端的团队成员统一在上下文满 512K Token 时触发自动压缩（物理窗口不足 512K 的模型在接近自身物理上限处触发），第 1 次压缩后留在原窗口走轻量同窗重锚以继续复用热 KV 缓存，仅在满 2 次压缩且上下文回涨达到 55% 水位时，才于干净边界带着四维无损首轮简报轮换至 `-2`、`-3` 继任席位。你可以在任务文件中说明，或在运行中向 Coordinator 发送消息调整自动压缩的 Token 阈值。
 
 如果会话使用了自建网关模型或内置价目表未收录的模型，并启用了美元费用预算，可在 `~/.config/forersi/pricing.toml` 补充每百万 Token 的美元单价：
 

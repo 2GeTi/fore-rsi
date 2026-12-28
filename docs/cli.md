@@ -109,8 +109,8 @@ The Scope column below shows whether each option applies on initial launch, `res
 | `--knowledge TARGET [...]` | None | Run / Resume / Check | Mount read-only knowledge packages or `<pkg>/<category>` slices by name or directory path across `local/knowledge/`, `knowledge/`, and `<user_config_dir>/knowledge/`. Validates nine-section `index.md` trees, merges matching `local/knowledge/` private companion overlays into `<session>/runtime/knowledge/` (additive on `resume`), and excludes blind `Checker` reviews and `check` walkthroughs (see [Knowledge Guide](../knowledge/README.md)) |
 | `--account-profile SPEC [...]` | All saved profiles | Run / Resume | Select this session's enabled OAuth profile subset or pin `<seat>=<profile>` (`<seat>=all` to unpin) by email label or profile ID (`default`, `acct-*`), with optional `agy:`, `codex:`, `claude:`, or `pi:` prefixes |
 | `--harness {pi,codex,claude,agy}` | `pi` | Run / Check | Default CLI backend for roles without a per-role assignment (`antigravity` accepted as alias) |
-| `--model STR` | Backend default | Run / Resume / Check | Model identifier for the entry role (or read-only walkthrough reviewer on `check`) |
-| `--effort {off,minimal,low,medium,high,xhigh,max}` | Backend default | Run / Resume / Check | Reasoning effort level for the entry role (or read-only walkthrough reviewer on `check`) |
+| `--model STR` | Backend default | Run / Resume / Check | Model identifier for the entry role (or read-only walkthrough reviewer on `check`; `agy` defaults to `gemini-4-neon`) |
+| `--effort LEVEL` | Backend default | Run / Resume / Check | Reasoning effort level (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`) for the entry role or read-only walkthrough reviewer (`agy` defaults to `high`, others to `medium`) |
 | `--max-attempts INT` | `3` | Run / Resume | Maximum retry rounds per required tool call, proposal, review, or completion check (at least `1`) |
 | `--elastic-slots` | `False` | Run / Resume | Allow roles to open up to 2x concurrent slots while earlier members await downstream evaluations |
 | `--auto-resume-on-quota-reset` | `False` | Run / Resume | Resume automatically from checkpoint after rolling quota resets and unexpected host process kills |
@@ -129,7 +129,7 @@ Non-session management subcommands write diagnostic logs to standard error. Work
 
 | Option | Default | Description |
 | --- | --- | --- |
-| `--log-level {TRACE,DEBUG,INFO,SUCCESS,WARNING,ERROR,CRITICAL}` | `INFO` | Minimum Python diagnostic log level |
+| `--log-level LEVEL` | `INFO` | Minimum Python diagnostic log level (`TRACE`, `DEBUG`, `INFO`, `SUCCESS`, `WARNING`, `ERROR`, `CRITICAL`) |
 | `--log-file PATH` | None | Override the workflow host log file path, or add a file output sink on management commands |
 | `--log-format {text,json}` | `text` | Record format across active diagnostic log outputs |
 
@@ -168,15 +168,15 @@ Each local session stores its deliverables and runtime checkpoints under `<outpu
 
 ```text
 <output-dir>/<session>/
-├── report.md                 # Live summary of metrics, costs, and exploration nodes
-├── report_assets/            # Generated SVG and PNG progress charts
-├── explorations/             # Node records, frontier_brief.md summary, and lineage.sqlite3 database
-├── workspaces/               # Isolated Git checkouts per candidate branch
-├── knowledge/                # Verified 9-section domain and mechanism articles synthesized in this session
-├── shared/                   # Operator intent, codebase_hotspots.md symbol spans, target profile, runbook, and inbox
-├── watchdog/                 # Published Watchdog review reports and published.json index
-├── subworkflows/             # Attached sidecars and child subworkflows (rsi-default inner runs live at <output-dir>/<inner-session>/)
-└── runtime/                  # Session state, heritage archives, registers, tool_outputs logs, transcripts, and checkpoints
+├── report.md        # Live summary of metrics, costs, and exploration nodes
+├── report_assets/   # Generated SVG and PNG progress charts
+├── explorations/    # Node records, frontier_brief.md, and lineage.sqlite3
+├── workspaces/      # Isolated Git checkouts per candidate branch
+├── knowledge/       # Verified 9-section domain articles curated in this session
+├── shared/          # Intent, codebase_hotspots.md, target profile, runbook, inbox
+├── watchdog/        # Published Watchdog review reports and published.json index
+├── subworkflows/    # Attached sidecars and child subflows (inner rsi-default is sibling)
+└── runtime/         # State, heritage archives, registers, tool_outputs, logs, checkpoints
 ```
 
 Shared user-level files outside individual sessions live in standard OS directories (`~/.config/forersi/` and `~/.local/state/forersi/` on Linux and macOS; `%APPDATA%\forersi` and `%LOCALAPPDATA%\forersi` on Windows):
