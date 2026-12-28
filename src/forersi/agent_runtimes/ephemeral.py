@@ -224,7 +224,6 @@ async def spawn_headless_tree(
         job = windows_job.WindowsProcessJob()
         creationflags |= windows_job.CREATE_SUSPENDED
     child_env = dict(os.environ if env is None else env)
-    child_env.setdefault("PYTHONDONTWRITEBYTECODE", "1")
     try:
         process = await asyncio.create_subprocess_exec(
             *command,

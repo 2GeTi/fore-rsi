@@ -5,8 +5,9 @@
 
 from __future__ import annotations
 
+import json
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from pathlib import Path
@@ -1364,6 +1365,42 @@ def render_shared_infrastructure_lines(
     return out
 
 
+def _find_pending_knowledge_review_summary(
+    session_directory: Path,
+) -> tuple[Path, list[str], str] | None:
+    """Return `(pending_dir, changed_files, interrupted_reason)` when precheck-passed cards await blind review."""
+    from forersi.config import WorkflowConfig
+
+    candidates = (
+        session_directory
+        / WorkflowConfig.SUBWORKFLOWS_DIR_NAME
+        / "sidecar-knowledge-live"
+        / WorkflowConfig.RUNTIME_DIR_NAME
+        / WorkflowConfig.WORKFLOW_RUNTIME_DIR_NAME
+        / "pending_review"
+        / "manifest.json",
+        session_directory
+        / WorkflowConfig.RUNTIME_DIR_NAME
+        / WorkflowConfig.WORKFLOW_RUNTIME_DIR_NAME
+        / "pending_review"
+        / "manifest.json",
+    )
+    for manifest_path in candidates:
+        if not manifest_path.is_file():
+            continue
+        try:
+            raw = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, json.JSONDecodeError):
+            continue
+        if not isinstance(raw, Mapping):
+            continue
+        changed = [str(item).strip() for item in (raw.get("changed_files") or ()) if str(item).strip()]
+        if changed:
+            reason = str(raw.get("interrupted_reason") or "").strip()
+            return manifest_path.parent, changed, reason
+    return None
+
+
 def render_knowledge_index_lines(
     knowledge_store: KnowledgeStore,
     *,
@@ -1374,7 +1411,8 @@ def render_knowledge_index_lines(
     """Render a compact path-and-title index of session `knowledge/` and mounted knowledge entries."""
     session_entries = knowledge_store.list_session()
     mounted_entries = knowledge_store.list_packages()
-    if not (session_entries or mounted_entries):
+    pending_review = _find_pending_knowledge_review_summary(session_directory)
+    if not (session_entries or mounted_entries or pending_review):
         return []
     if max_entries <= 0:
         total_entries = len(session_entries) + len(mounted_entries)
@@ -1413,6 +1451,33 @@ def render_knowledge_index_lines(
                 f"- （其余 {omitted} 条已折叠，详见 `{idx_rel}`）"
                 if is_zh
                 else f"- ({omitted} earlier entries omitted; see `{idx_rel}`)"
+            )
+
+    if pending_review is not None:
+        pending_dir, changed_files, _ = pending_review
+        rel_pending = relative_posix_path(pending_dir / "candidate_files", session_directory)
+        cards = [f for f in changed_files if f.endswith(".md") and not f.endswith("/code_refs.md")]
+        preview_list = ", ".join(f"`{f}`" for f in (cards or changed_files)[:4])
+        extra_n = max(0, len(cards or changed_files) - 4)
+        if is_zh:
+            extra_txt = (
+                f" 等 {len(changed_files)} 个文件"
+                if (extra_n > 0 or len(changed_files) > len(cards))
+                else ""
+            )
+        elif extra_n > 0:
+            extra_txt = f" (+{extra_n} more; {len(changed_files)} files total)"
+        elif len(changed_files) > len(cards):
+            extra_txt = f" ({len(changed_files)} files total)"
+        else:
+            extra_txt = ""
+        if is_zh:
+            out.append(
+                f"- [待盲审暂存] 已过确定性预检但盲审中途遇停机保留于 `{rel_pending}/`（未计入正式已审卡，`forersi resume` 自动零重写续审）：{preview_list}{extra_txt}"
+            )
+        else:
+            out.append(
+                f"- [pending blind review] Precheck-passed candidate staged at `{rel_pending}/` after interruption before Checker verdict (not promoted into approved `knowledge/`; `forersi resume` completes blind review at 0 re-authoring tokens): {preview_list}{extra_txt}"
             )
 
     if mounted_entries:

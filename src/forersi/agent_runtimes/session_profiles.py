@@ -116,6 +116,7 @@ __all__ = [
     "export_session_account_profile_specs",
     "failover_member_oauth_profile",
     "format_seat_model_family",
+    "format_session_model_family_readiness_line",
     "has_healthy_session_oauth_profile",
     "has_pending_seat_assignment_switch",
     "is_member_mid_conversation",
@@ -134,6 +135,7 @@ __all__ = [
     "set_session_seat_assignment",
     "snapshot_remote_account_pools",
     "summarize_matched_model_bucket_quota",
+    "summarize_session_model_family_readiness",
     "summarize_session_oauth_pool_health",
     "validate_cli_account_profile_specs",
 ]
@@ -1042,6 +1044,185 @@ def summarize_session_oauth_pool_health(
         earliest_reset_eta=reset_eta,
         enabled_labels=tuple(p.label or p.profile_id for p in pool.enabled_profiles),
         family_pools=exposed_families,
+    )
+
+
+def summarize_session_model_family_readiness(
+    session_directory: Path | None = None,
+    *,
+    default_harness: str | None = None,
+    entry_model: str | None = None,
+    home: Path | None = None,
+    now: float | None = None,
+) -> tuple[tuple[str, str, int, int, str | None, bool], ...]:
+    """Summarize `(harness, family, healthy_count, enabled_count, reset_eta, is_api_key)` across signed-in harnesses.
+
+    Pure read-only inspection over cached OAuth pool / API-key state used by `Coordinator`
+    intake (`build_session_overview`) so model allocation sees which physical quota buckets
+    (such as Antigravity Gemini vs 3P Claude) are healthy or exhausted before calling `submit_task`.
+    """
+    base_now = time.time() if now is None else now
+    norm_default = normalize_budget_harness_key(default_harness) if default_harness else ""
+    ordered_harnesses = tuple(
+        dict.fromkeys(
+            (
+                *(
+                    (norm_default,)
+                    if norm_default in _ALL_REMOTE_HARNESS_KEYS
+                    else ()
+                ),
+                *_ALL_REMOTE_HARNESS_KEYS,
+            )
+        )
+    )
+    rows: list[tuple[str, str, int, int, str | None, bool]] = []
+    for harness_key in ordered_harnesses:
+        auth = describe_session_auth(harness_key, session_directory)
+        if auth.mode == "api_key":
+            healthy_keys = len(auth.healthy_keys)
+            total_keys = len(auth.all_keys)
+            if harness_key == "antigravity":
+                rows.append(("agy", "Gemini", healthy_keys, total_keys, None, True))
+                rows.append(("agy", "Claude 3P", 0, 0, None, True))
+            elif harness_key == "codex":
+                rows.append(("codex", "Codex", healthy_keys, total_keys, None, True))
+            elif harness_key == "claude":
+                rows.append(("claude", "Claude", healthy_keys, total_keys, None, True))
+            elif harness_key == "pi":
+                rows.append(("pi", "API", healthy_keys, total_keys, None, True))
+            continue
+
+        pool = describe_session_oauth_pool(
+            harness_key,
+            session_directory,
+            home=home,
+            now=base_now,
+        )
+        if not pool.enabled_profiles:
+            continue
+        short_harness = "agy" if harness_key == "antigravity" else harness_key
+        if harness_key == "antigravity":
+            entry_agy_model = entry_model if (norm_default == "antigravity" and entry_model) else None
+            entry_agy_family = (
+                classify_harness_model_quota_family("antigravity", entry_agy_model, home=home)
+                if entry_agy_model
+                else "Gemini"
+            )
+            gemini_probe = (
+                entry_agy_model
+                if entry_agy_model and entry_agy_family != "Claude"
+                else "gemini-4-neon-high"
+            )
+            claude_probe = (
+                entry_agy_model
+                if entry_agy_model and entry_agy_family == "Claude"
+                else "claude-sonnet-5-5-high"
+            )
+            probe_models: tuple[str | None, ...] = (gemini_probe, claude_probe)
+        elif harness_key == "codex":
+            probe_models = (
+                entry_model if (norm_default == "codex" and entry_model) else "gpt-5.4",
+            )
+        elif harness_key == "claude":
+            probe_models = (
+                entry_model if (norm_default == "claude" and entry_model) else "claude-sonnet-4-6",
+            )
+        else:
+            probe_models = (entry_model if (norm_default == "pi" and entry_model) else None,)
+
+        health = summarize_session_oauth_pool_health(
+            harness_key,
+            session_directory,
+            active_models=probe_models,
+            home=home,
+            now=base_now,
+        )
+        if health.enabled_count <= 0:
+            continue
+        if health.family_pools:
+            for fam in health.family_pools:
+                fam_label = "Claude 3P" if (harness_key == "antigravity" and fam.family == "Claude") else fam.family
+                rows.append(
+                    (
+                        short_harness,
+                        fam_label,
+                        fam.healthy_count,
+                        fam.enabled_count,
+                        fam.earliest_reset_eta,
+                        False,
+                    )
+                )
+        else:
+            primary_fam = classify_harness_model_quota_family(
+                harness_key,
+                probe_models[0],
+                home=home,
+            )
+            fam_label = (
+                "Claude 3P"
+                if (harness_key == "antigravity" and primary_fam == "Claude")
+                else primary_fam
+            )
+            rows.append(
+                (
+                    short_harness,
+                    fam_label,
+                    health.healthy_count,
+                    health.enabled_count,
+                    health.earliest_reset_eta,
+                    False,
+                )
+            )
+    return tuple(rows)
+
+
+def format_session_model_family_readiness_line(
+    session_directory: Path | None = None,
+    *,
+    default_harness: str | None = None,
+    entry_model: str | None = None,
+    home: Path | None = None,
+    now: float | None = None,
+) -> str | None:
+    """Format a compact one-line model-family pool readiness summary for `Coordinator` intake."""
+    rows = summarize_session_model_family_readiness(
+        session_directory,
+        default_harness=default_harness,
+        entry_model=entry_model,
+        home=home,
+        now=now,
+    )
+    if not rows:
+        return None
+    healthy_bits: list[str] = []
+    unavailable_bits: list[str] = []
+    for short_harness, family, healthy_n, enabled_n, reset_eta, is_api_key in rows:
+        if healthy_n > 0:
+            tag = (
+                f"{short_harness} {family} ({healthy_n} key{'s' if healthy_n != 1 else ''})"
+                if is_api_key
+                else f"{short_harness} {family} ({healthy_n}/{enabled_n} healthy)"
+            )
+            healthy_bits.append(tag)
+        else:
+            if is_api_key and enabled_n == 0:
+                unavailable_bits.append(f"{short_harness} {family} (unavailable on API key)")
+            else:
+                eta_part = f", resets in {reset_eta}" if reset_eta else ""
+                unavailable_bits.append(
+                    f"{short_harness} {family} (0/{enabled_n} healthy{eta_part})"
+                )
+    parts: list[str] = []
+    if healthy_bits:
+        parts.append("healthy: " + ", ".join(healthy_bits))
+    if unavailable_bits:
+        parts.append("exhausted/unavailable: " + ", ".join(unavailable_bits))
+    if not parts:
+        return None
+    return (
+        "- Signed-in model-family pool health: "
+        + "; ".join(parts)
+        + " (assign active roles strictly to healthy families, and do not select Opus models unless explicitly requested by the user)."
     )
 
 

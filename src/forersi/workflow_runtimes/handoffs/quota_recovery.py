@@ -1417,10 +1417,6 @@ def detached_recovery_process_env(
     from forersi.ui.tui.work_progress.runtime import resolve_active_progress_runtime
 
     merged_extra: dict[str, str] = dict(extra) if extra else {}
-    merged_extra.setdefault(
-        "PYTHONDONTWRITEBYTECODE",
-        os.environ.get("PYTHONDONTWRITEBYTECODE", "1"),
-    )
     runtime_entry = resolve_active_progress_runtime()
     if runtime_entry is not None:
         archive_entry = str(runtime_entry)

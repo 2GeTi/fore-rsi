@@ -2907,48 +2907,62 @@ def _extract_operator_raw_texts(workflow: TaskPoolWorkflow) -> str:
     """Collect raw `--task` file text and operator user turns (excluding Coordinator tool args)."""
     chunks: list[str] = []
     candidate_files: list[Path] = []
+    candidate_session_dirs: list[Path] = [workflow.session_directory]
     if workflow.config.task is not None:
         candidate_files.append(workflow.config.task.expanduser())
-    portable_source = (
-        workflow.session_directory / WorkflowConfig.RUNTIME_DIR_NAME / "task" / "source_task.md"
-    )
-    candidate_files.append(portable_source)
+    if (
+        outer_dir := read_parent_outer_session_dir(workflow.session_directory)
+    ) is not None and outer_dir.resolve() != workflow.session_directory.resolve():
+        candidate_session_dirs.append(outer_dir)
+    for sess_dir in candidate_session_dirs:
+        candidate_files.append(
+            sess_dir / WorkflowConfig.RUNTIME_DIR_NAME / "task" / "source_task.md"
+        )
+    seen_files: set[Path] = set()
     for task_path in candidate_files:
-        if task_path.is_file():
-            with suppress(OSError, UnicodeDecodeError):
-                chunks.append(task_path.read_text(encoding="utf-8", errors="replace"))
-    for tx_raw in coordinator_transcript_paths(workflow.session_directory):
-        tx_path = Path(tx_raw)
-        if not tx_path.is_file():
+        resolved_task = task_path.expanduser().resolve()
+        if resolved_task in seen_files:
             continue
-        with suppress(OSError, UnicodeDecodeError):
-            for raw_line in tx_path.read_text(encoding="utf-8", errors="replace").splitlines():
-                stripped = raw_line.strip()
-                if not stripped.startswith("{"):
-                    continue
-                with suppress(json.JSONDecodeError):
-                    rec = json.loads(stripped)
-                    if not isinstance(rec, Mapping):
+        seen_files.add(resolved_task)
+        if resolved_task.is_file():
+            with suppress(OSError, UnicodeDecodeError):
+                chunks.append(resolved_task.read_text(encoding="utf-8", errors="replace"))
+    seen_txs: set[Path] = set()
+    for sess_dir in candidate_session_dirs:
+        for tx_raw in coordinator_transcript_paths(sess_dir):
+            tx_path = Path(tx_raw).expanduser().resolve()
+            if tx_path in seen_txs or not tx_path.is_file():
+                continue
+            seen_txs.add(tx_path)
+            with suppress(OSError, UnicodeDecodeError):
+                for raw_line in tx_path.read_text(encoding="utf-8", errors="replace").splitlines():
+                    stripped = raw_line.strip()
+                    if not stripped.startswith("{"):
                         continue
-                    rtype = str(rec.get("type") or "")
-                    if rtype == "USER_INPUT" and isinstance(rec.get("content"), str):
-                        chunks.append(rec["content"])
-                    elif (
-                        isinstance(msg := rec.get("message"), Mapping) and msg.get("role") == "user"
-                    ):
-                        content = msg.get("content")
-                        if isinstance(content, str):
-                            chunks.append(content)
-                        elif isinstance(content, list):
-                            for blk in content:
-                                if isinstance(blk, Mapping) and blk.get("type") == "text":
-                                    chunks.append(str(blk.get("text") or ""))
-                    elif (
-                        rtype == "event_msg"
-                        and isinstance(pl := rec.get("payload"), Mapping)
-                        and pl.get("type") == "user_message"
-                    ):
-                        chunks.append(str(pl.get("message") or ""))
+                    with suppress(json.JSONDecodeError):
+                        rec = json.loads(stripped)
+                        if not isinstance(rec, Mapping):
+                            continue
+                        rtype = str(rec.get("type") or "")
+                        if rtype == "USER_INPUT" and isinstance(rec.get("content"), str):
+                            chunks.append(rec["content"])
+                        elif (
+                            isinstance(msg := rec.get("message"), Mapping)
+                            and msg.get("role") == "user"
+                        ):
+                            content = msg.get("content")
+                            if isinstance(content, str):
+                                chunks.append(content)
+                            elif isinstance(content, list):
+                                for blk in content:
+                                    if isinstance(blk, Mapping) and blk.get("type") == "text":
+                                        chunks.append(str(blk.get("text") or ""))
+                        elif (
+                            rtype == "event_msg"
+                            and isinstance(pl := rec.get("payload"), Mapping)
+                            and pl.get("type") == "user_message"
+                        ):
+                            chunks.append(str(pl.get("message") or ""))
     return "\n".join(chunks).lower()
 
 

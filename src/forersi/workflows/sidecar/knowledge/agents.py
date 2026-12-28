@@ -6,8 +6,10 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import os
+import sys
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from pathlib import Path
@@ -19,7 +21,12 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from forersi.agent_runtimes.tools.tool_mcp import register_agent_tool
 from forersi.config import AgentConfig, WorkflowConfig
-from forersi.utils.paths import prune_covered_directories
+from forersi.utils.paths import (
+    prune_covered_directories,
+    remove_directory_tree,
+    replace_path,
+    write_private_text,
+)
 from forersi.utils.prompt_renderer import merge_prompts
 from forersi.workflow_runtimes._run_settlement import run_teardown_sequence
 from forersi.workflow_runtimes.base_agent import BaseAgent, ExpectedToolCalls
@@ -50,6 +57,7 @@ from forersi.workflow_runtimes.knowledge.resolver import (
 from forersi.workflow_runtimes.knowledge.store import (
     INDEX_FILENAME,
     KNOWLEDGE_DIR_NAME,
+    LOCAL_OVERLAY_SNAPSHOT_PREFIX,
     KnowledgeTurnDiff,
     cleanup_knowledge_bytecode_artifacts,
     diff_knowledge_snapshots,
@@ -83,12 +91,20 @@ KNOWLEDGE_OUTPUT_ENV_VAR = "FORERSI_KNOWLEDGE_OUTPUT"
 DEFAULT_META_KNOWLEDGE_PACKAGE = "general"
 DEFAULT_META_KNOWLEDGE_SUBTOPIC = "research-and-learning"
 DEFAULT_META_KNOWLEDGE_SLICE = f"{DEFAULT_META_KNOWLEDGE_PACKAGE}/{DEFAULT_META_KNOWLEDGE_SUBTOPIC}"
+PENDING_REVIEW_DIR_NAME = "pending_review"
+PENDING_REVIEW_MANIFEST_FILENAME = "manifest.json"
+PENDING_REVIEW_CANDIDATE_SUBDIR = "candidate_files"
+PENDING_REVIEW_OVERLAY_SUBDIR = "overlay_files"
 _MAX_BLIND_REWORK_ROUNDS = 1
 
 __all__ = [
     "DEFAULT_META_KNOWLEDGE_SLICE",
     "KNOWLEDGE_OUTPUT_ENV_VAR",
     "KNOWLEDGE_WORKGROUP_NAME",
+    "PENDING_REVIEW_CANDIDATE_SUBDIR",
+    "PENDING_REVIEW_DIR_NAME",
+    "PENDING_REVIEW_MANIFEST_FILENAME",
+    "PENDING_REVIEW_OVERLAY_SUBDIR",
     "KnowledgeAgent",
     "KnowledgeCheckpointBase",
     "KnowledgeCoordinatorAgent",
@@ -96,8 +112,10 @@ __all__ = [
     "KnowledgeTurnOutcome",
     "KnowledgeTurnSubmission",
     "KnowledgeWorkflowBase",
+    "PendingKnowledgeReview",
     "SurveyKnowledgeAgent",
     "SurveyScreeningSubmission",
+    "read_pending_knowledge_review_manifest",
 ]
 
 
@@ -182,6 +200,107 @@ class KnowledgeTurnOutcome(BaseModel):
     turn_diff: KnowledgeTurnDiff
     approved: bool
     checker_reason: str
+
+
+class PendingKnowledgeReview(BaseModel):
+    """Precheck-validated knowledge candidate staged when budget/shutdown interrupts blind review."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    mode: KnowledgeReviewMode
+    target_knowledge_dir: str
+    overlay_knowledge_dir: str | None = None
+    before_tree_digest: str
+    submission: KnowledgeTurnSubmission
+    changed_files: list[str] = Field(default_factory=list)
+    batch_node_ids: list[str] = Field(default_factory=list)
+    scout_trigger_signatures: list[str] = Field(default_factory=list)
+    scout_explicit_focuses: list[str] = Field(default_factory=list)
+    dossier_path: str | None = None
+    evidence_paths: list[str] = Field(default_factory=list)
+    interrupted_reason: str = ""
+
+
+def _compute_knowledge_snapshot_digest(files: Mapping[str, bytes]) -> str:
+    """Compute a deterministic SHA-256 fingerprint across a knowledge tree snapshot."""
+    digest = hashlib.sha256()
+    for rel_posix, payload in sorted(files.items()):
+        digest.update(rel_posix.encode("utf-8"))
+        digest.update(b"\0")
+        digest.update(hashlib.sha256(payload).digest())
+        digest.update(b"\n")
+    return digest.hexdigest()
+
+
+def _write_pending_knowledge_review_sync(
+    pending_dir: Path,
+    *,
+    manifest: PendingKnowledgeReview,
+    candidate_files: Mapping[str, bytes],
+) -> Path:
+    """Atomically persist `manifest.json` and precheck-validated candidate files into `pending_dir`."""
+    resolved_dir = pending_dir.expanduser().resolve()
+    resolved_dir.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    staging_dir = resolved_dir.with_name(f".{resolved_dir.name}.tmp-{os.getpid()}")
+    if staging_dir.exists():
+        remove_directory_tree(staging_dir, ignore_errors=True)
+    staging_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    try:
+        base_dir = staging_dir / PENDING_REVIEW_CANDIDATE_SUBDIR
+        overlay_dir = staging_dir / PENDING_REVIEW_OVERLAY_SUBDIR
+        for rel_posix, payload in sorted(candidate_files.items()):
+            if rel_posix.startswith(LOCAL_OVERLAY_SNAPSHOT_PREFIX):
+                dest = overlay_dir / rel_posix.removeprefix(LOCAL_OVERLAY_SNAPSHOT_PREFIX)
+            else:
+                dest = base_dir / rel_posix
+            dest.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+            dest.write_bytes(payload)
+            with suppress(OSError):
+                dest.chmod(0o644)
+        manifest_path = staging_dir / PENDING_REVIEW_MANIFEST_FILENAME
+        write_private_text(
+            manifest_path,
+            json.dumps(manifest.model_dump(mode="json"), ensure_ascii=False, indent=2) + "\n",
+        )
+        if resolved_dir.exists():
+            remove_directory_tree(resolved_dir, ignore_errors=True)
+        replace_path(staging_dir, resolved_dir)
+    except BaseException:
+        remove_directory_tree(staging_dir, ignore_errors=True)
+        raise
+    return resolved_dir / PENDING_REVIEW_MANIFEST_FILENAME
+
+
+def _load_pending_knowledge_review_files_sync(pending_dir: Path) -> dict[str, bytes]:
+    """Read staged candidate and overlay files from `pending_dir` into a knowledge snapshot mapping."""
+    resolved_dir = pending_dir.expanduser().resolve()
+    files: dict[str, bytes] = {}
+    base_dir = resolved_dir / PENDING_REVIEW_CANDIDATE_SUBDIR
+    if base_dir.is_dir():
+        for entry in sorted(base_dir.rglob("*")):
+            if entry.is_file() and not entry.is_symlink():
+                files[entry.relative_to(base_dir).as_posix()] = entry.read_bytes()
+    overlay_dir = resolved_dir / PENDING_REVIEW_OVERLAY_SUBDIR
+    if overlay_dir.is_dir():
+        for entry in sorted(overlay_dir.rglob("*")):
+            if entry.is_file() and not entry.is_symlink():
+                rel = entry.relative_to(overlay_dir).as_posix()
+                files[f"{LOCAL_OVERLAY_SNAPSHOT_PREFIX}{rel}"] = entry.read_bytes()
+    return files
+
+
+def read_pending_knowledge_review_manifest(
+    manifest_path: Path,
+) -> PendingKnowledgeReview | None:
+    """Read and validate one staged `PendingKnowledgeReview` manifest, returning `None` if absent/invalid."""
+    if not manifest_path.is_file():
+        return None
+    try:
+        return PendingKnowledgeReview.model_validate_json(
+            manifest_path.read_text(encoding="utf-8")
+        )
+    except (OSError, UnicodeError, ValidationError):
+        return None
 
 
 # ------------------------------------------------------------------
@@ -1003,6 +1122,158 @@ class KnowledgeWorkflowBase[
         )
         return outbound, feedback
 
+    def pending_review_directory(self) -> Path:
+        """Return `<sidecar>/runtime/workflow/pending_review` holding interrupted precheck-validated cards."""
+        return (self.workflow_runtime_directory / PENDING_REVIEW_DIR_NAME).resolve()
+
+    def read_pending_review(self) -> PendingKnowledgeReview | None:
+        """Return any staged `PendingKnowledgeReview` awaiting blind `Checker` verification."""
+        return read_pending_knowledge_review_manifest(
+            self.pending_review_directory() / PENDING_REVIEW_MANIFEST_FILENAME
+        )
+
+    def clear_pending_review(self) -> None:
+        """Remove any staged `pending_review/` bundle after approval, explicit rejection, or rebase."""
+        pending_dir = self.pending_review_directory()
+        if pending_dir.exists():
+            remove_directory_tree(pending_dir, ignore_errors=True)
+
+    async def resume_pending_blind_review(
+        self,
+        *,
+        author: LeadT | None = None,
+    ) -> tuple[PendingKnowledgeReview, KnowledgeTurnOutcome] | None:
+        """Complete blind `Checker` review on a precheck-validated staged bundle at 0 re-authoring tokens."""
+        pending_dir = self.pending_review_directory()
+        manifest = await asyncio.to_thread(
+            read_pending_knowledge_review_manifest,
+            pending_dir / PENDING_REVIEW_MANIFEST_FILENAME,
+        )
+        if manifest is None:
+            return None
+        staged_files = await asyncio.to_thread(_load_pending_knowledge_review_files_sync, pending_dir)
+        if not staged_files:
+            await asyncio.to_thread(self.clear_pending_review)
+            return None
+
+        expected_target_dir = self.resolve_target_knowledge_dir()
+        expected_overlay_dir = self.resolve_paired_overlay_dir(expected_target_dir)
+        target_dir = Path(manifest.target_knowledge_dir).expanduser().resolve()
+        paired_overlay_dir = (
+            Path(manifest.overlay_knowledge_dir).expanduser().resolve()
+            if manifest.overlay_knowledge_dir
+            else None
+        )
+        if target_dir != expected_target_dir or paired_overlay_dir != expected_overlay_dir:
+            logger.warning(
+                "Clearing staged pending knowledge review under {} because target changed ({} -> {}).",
+                pending_dir,
+                target_dir,
+                expected_target_dir,
+            )
+            await asyncio.to_thread(self.clear_pending_review)
+            self._refresh_mounted_knowledge_stores()
+            return None
+        if not target_dir.is_dir():
+            if manifest.before_tree_digest != _compute_knowledge_snapshot_digest({}):
+                logger.warning(
+                    "Clearing stale staged pending knowledge review under {} because {} no longer exists.",
+                    pending_dir,
+                    target_dir,
+                )
+                await asyncio.to_thread(self.clear_pending_review)
+                self._refresh_mounted_knowledge_stores()
+                return None
+            await asyncio.to_thread(initialize_empty_knowledge_tree, target_dir)
+        before_files = await asyncio.to_thread(
+            snapshot_knowledge_files,
+            target_dir,
+            overlay_root=paired_overlay_dir,
+        )
+        if _compute_knowledge_snapshot_digest(before_files) != manifest.before_tree_digest:
+            logger.warning(
+                "Clearing stale staged pending knowledge review under {} because {} changed on disk.",
+                pending_dir,
+                target_dir,
+            )
+            await asyncio.to_thread(self.clear_pending_review)
+            self._refresh_mounted_knowledge_stores()
+            return None
+
+        turn_diff = diff_knowledge_snapshots(before_files, staged_files)
+        if not turn_diff.has_changes:
+            await asyncio.to_thread(self.clear_pending_review)
+            self._refresh_mounted_knowledge_stores()
+            return None
+
+        committed_cleanly = False
+        try:
+            await asyncio.to_thread(
+                restore_knowledge_files,
+                target_dir,
+                staged_files,
+                overlay_root=paired_overlay_dir,
+            )
+            checker_sidecar = self.active_checker_sidecar()
+            verdict, _, _ = await checker_sidecar.review_knowledge_turn(
+                KnowledgeReviewSpec(
+                    mode=manifest.mode,
+                    target_knowledge_dir=target_dir,
+                    overlay_knowledge_dir=paired_overlay_dir,
+                    turn_diff=turn_diff,
+                    author_summary=manifest.submission.summary,
+                    evidence_paths=tuple(Path(p) for p in manifest.evidence_paths),
+                    dossier_path=Path(manifest.dossier_path) if manifest.dossier_path else None,
+                ),
+                author=author,
+            )
+            if verdict.approved:
+                committed_cleanly = True
+                await asyncio.to_thread(self.clear_pending_review)
+                self._refresh_mounted_knowledge_stores()
+                turn_num = self.checkpoint.curation_turn_number + 1
+                await self._consume_feedback_and_bump_turn(None, turn_num)
+                return manifest, KnowledgeTurnOutcome(
+                    submission=manifest.submission,
+                    turn_diff=turn_diff,
+                    approved=True,
+                    checker_reason=verdict.reason,
+                )
+
+            await asyncio.to_thread(
+                restore_knowledge_files,
+                target_dir,
+                before_files,
+                overlay_root=paired_overlay_dir,
+            )
+            await asyncio.to_thread(self.clear_pending_review)
+            self._refresh_mounted_knowledge_stores()
+            committed_cleanly = True
+            logger.warning(
+                "Explicitly rejected resumed pending knowledge review on {} in <1ms: {}",
+                target_dir,
+                verdict.reason,
+            )
+            return manifest, KnowledgeTurnOutcome(
+                submission=manifest.submission,
+                turn_diff=turn_diff,
+                approved=False,
+                checker_reason=verdict.reason,
+            )
+        finally:
+            if not committed_cleanly:
+                with suppress(OSError):
+                    restore_knowledge_files(
+                        target_dir,
+                        before_files,
+                        overlay_root=paired_overlay_dir,
+                    )
+            with suppress(OSError):
+                cleanup_knowledge_bytecode_artifacts(target_dir)
+            if paired_overlay_dir is not None and paired_overlay_dir.is_dir():
+                with suppress(OSError):
+                    cleanup_knowledge_bytecode_artifacts(paired_overlay_dir)
+
     async def execute_knowledge_turn_with_review(
         self,
         agent: LeadT,
@@ -1013,8 +1284,19 @@ class KnowledgeWorkflowBase[
         dossier_path: Path | None = None,
         evidence_paths: Sequence[Path] = (),
         register_lines: Sequence[str] = (),
+        batch_node_ids: Sequence[str] = (),
+        scout_trigger_signatures: Sequence[str] = (),
+        scout_explicit_focuses: Sequence[str] = (),
     ) -> KnowledgeTurnOutcome:
-        """Run one in-place `knowledge-1` turn with `<0.5ms` memory snapshot, blind review, and `<1ms` rollback."""
+        """Run one in-place `knowledge-1` turn with `<0.5ms` memory snapshot, blind review, and `<1ms` rollback.
+
+        Distinguishes explicit blind `Checker` rejection (`<1ms` full rollback) from budget/shutdown
+        cancellation occurring *after* `submit_knowledge_turn` deterministic 9-section + probe
+        prechecks passed: in the latter case, stages the validated candidate tree under
+        `<sidecar>/runtime/workflow/pending_review/` while restoring `target_dir` back to
+        `before_files` so unreviewed cards never masquerade as official approved knowledge and
+        `forersi resume` finishes blind verification at zero re-authoring cost.
+        """
         target_dir = self.resolve_target_knowledge_dir()
         if not target_dir.is_dir():
             await asyncio.to_thread(initialize_empty_knowledge_tree, target_dir)
@@ -1042,6 +1324,7 @@ class KnowledgeWorkflowBase[
             target_dir,
             overlay_root=paired_overlay_dir,
         )
+        before_digest = _compute_knowledge_snapshot_digest(before_files)
         turn_num = self.checkpoint.curation_turn_number + 1
         active_gate = expected_tools or agent.curation_tools
         dynamic_kb_lines = [
@@ -1072,6 +1355,11 @@ class KnowledgeWorkflowBase[
         agent.active_before_files = before_files
         agent.pending_turn_submission = None
         committed_cleanly = False
+        precheck_passed = False
+        checker_verdict_decided = False
+        validated_after_files: dict[str, bytes] | None = None
+        validated_submission: KnowledgeTurnSubmission | None = None
+        validated_diff: KnowledgeTurnDiff | None = None
         try:
             ok = await agent.request_submission(
                 outbound_prompt,
@@ -1105,6 +1393,11 @@ class KnowledgeWorkflowBase[
                     checker_reason="No durable knowledge card changes required on this turn.",
                 )
 
+            precheck_passed = True
+            validated_after_files = after_files
+            validated_submission = submission
+            validated_diff = turn_diff
+
             checker_sidecar = self.active_checker_sidecar()
             verdict, _, _ = await checker_sidecar.review_knowledge_turn(
                 KnowledgeReviewSpec(
@@ -1119,7 +1412,9 @@ class KnowledgeWorkflowBase[
                 author=agent,
             )
             if verdict.approved:
+                checker_verdict_decided = True
                 committed_cleanly = True
+                await asyncio.to_thread(self.clear_pending_review)
                 self._refresh_mounted_knowledge_stores()
                 await self._consume_feedback_and_bump_turn(feedback, turn_num)
                 return KnowledgeTurnOutcome(
@@ -1130,6 +1425,10 @@ class KnowledgeWorkflowBase[
                 )
 
             # Stage: allow at most 1 in-place rework round before `<1ms` lossless memory rollback.
+            precheck_passed = False
+            validated_after_files = None
+            validated_submission = None
+            validated_diff = None
             overlay_rework_clause = (
                 f" (and any private local companion files under `{paired_overlay_dir}/<category>/<slug>/`)"
                 if paired_overlay_dir is not None
@@ -1167,7 +1466,9 @@ class KnowledgeWorkflowBase[
                 )
                 turn_diff = diff_knowledge_snapshots(before_files, rework_after)
                 if not turn_diff.has_changes:
+                    checker_verdict_decided = True
                     committed_cleanly = True
+                    await asyncio.to_thread(self.clear_pending_review)
                     await self._consume_feedback_and_bump_turn(feedback, turn_num)
                     return KnowledgeTurnOutcome(
                         submission=submission,
@@ -1175,6 +1476,10 @@ class KnowledgeWorkflowBase[
                         approved=True,
                         checker_reason="Rework reverted unverified card additions cleanly.",
                     )
+                precheck_passed = True
+                validated_after_files = rework_after
+                validated_submission = submission
+                validated_diff = turn_diff
                 verdict, _, _ = await checker_sidecar.review_knowledge_turn(
                     KnowledgeReviewSpec(
                         mode=self.knowledge_review_mode,
@@ -1188,7 +1493,9 @@ class KnowledgeWorkflowBase[
                     author=agent,
                 )
                 if verdict.approved:
+                    checker_verdict_decided = True
                     committed_cleanly = True
+                    await asyncio.to_thread(self.clear_pending_review)
                     self._refresh_mounted_knowledge_stores()
                     await self._consume_feedback_and_bump_turn(feedback, turn_num)
                     return KnowledgeTurnOutcome(
@@ -1197,13 +1504,16 @@ class KnowledgeWorkflowBase[
                         approved=True,
                         checker_reason=verdict.reason,
                     )
+                precheck_passed = False
 
+            checker_verdict_decided = True
             await asyncio.to_thread(
                 restore_knowledge_files,
                 target_dir,
                 before_files,
                 overlay_root=paired_overlay_dir,
             )
+            await asyncio.to_thread(self.clear_pending_review)
             committed_cleanly = True
             logger.warning(
                 "Rolled back unapproved knowledge turn on {} in <1ms from memory snapshot: {}",
@@ -1218,25 +1528,76 @@ class KnowledgeWorkflowBase[
                 checker_reason=verdict.reason,
             )
         finally:
+            active_exc = sys.exc_info()[1]
             agent.active_target_knowledge_dir = None
             agent.active_paired_overlay_dir = None
             agent.active_before_files = None
             if not committed_cleanly:
+                if (
+                    precheck_passed
+                    and not checker_verdict_decided
+                    and validated_after_files is not None
+                    and validated_submission is not None
+                    and validated_diff is not None
+                ):
+                    reason_text = (
+                        f"{type(active_exc).__name__}: {active_exc}".strip(": ")
+                        if active_exc is not None
+                        else "Session interrupted during blind Checker verification"
+                    )
+                    changed_list = list(
+                        dict.fromkeys(
+                            (
+                                *validated_diff.added,
+                                *validated_diff.modified,
+                                *validated_diff.removed,
+                            )
+                        )
+                    )
+                    pending_manifest = PendingKnowledgeReview(
+                        mode=self.knowledge_review_mode,
+                        target_knowledge_dir=str(target_dir),
+                        overlay_knowledge_dir=(
+                            str(paired_overlay_dir) if paired_overlay_dir is not None else None
+                        ),
+                        before_tree_digest=before_digest,
+                        submission=validated_submission,
+                        changed_files=changed_list,
+                        batch_node_ids=[str(n).strip() for n in batch_node_ids if str(n).strip()],
+                        scout_trigger_signatures=[
+                            str(s).strip() for s in scout_trigger_signatures if str(s).strip()
+                        ],
+                        scout_explicit_focuses=[
+                            str(f).strip() for f in scout_explicit_focuses if str(f).strip()
+                        ],
+                        dossier_path=str(dossier_path) if dossier_path is not None else None,
+                        evidence_paths=[str(p) for p in evidence_paths],
+                        interrupted_reason=reason_text[:400],
+                    )
+                    with suppress(OSError):
+                        _write_pending_knowledge_review_sync(
+                            self.pending_review_directory(),
+                            manifest=pending_manifest,
+                            candidate_files=validated_after_files,
+                        )
+                        logger.info(
+                            "Preserved {} precheck-validated knowledge file(s) under {} after interruption during blind review ({}); restoring {} to last approved snapshot until `forersi resume` completes verification.",
+                            len(changed_list),
+                            self.pending_review_directory(),
+                            reason_text,
+                            target_dir,
+                        )
                 with suppress(OSError):
-                    await asyncio.to_thread(
-                        restore_knowledge_files,
+                    restore_knowledge_files(
                         target_dir,
                         before_files,
                         overlay_root=paired_overlay_dir,
                     )
             with suppress(OSError):
-                await asyncio.to_thread(cleanup_knowledge_bytecode_artifacts, target_dir)
+                cleanup_knowledge_bytecode_artifacts(target_dir)
             if paired_overlay_dir is not None and paired_overlay_dir.is_dir():
                 with suppress(OSError):
-                    await asyncio.to_thread(
-                        cleanup_knowledge_bytecode_artifacts,
-                        paired_overlay_dir,
-                    )
+                    cleanup_knowledge_bytecode_artifacts(paired_overlay_dir)
             if created_local_root and paired_local_root is not None:
                 for empty_cand in (paired_local_root / KNOWLEDGE_DIR_NAME, paired_local_root):
                     with suppress(OSError):
@@ -1245,7 +1606,7 @@ class KnowledgeWorkflowBase[
                             and empty_cand.is_dir()
                             and not any(empty_cand.iterdir())
                         ):
-                            await asyncio.to_thread(empty_cand.rmdir)
+                            empty_cand.rmdir()
 
     def _refresh_mounted_knowledge_stores(self) -> None:
         """Refresh session `KnowledgeStore` views and trigger `report.md` / `frontier_brief.md` republish."""

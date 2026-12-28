@@ -153,6 +153,12 @@ class ToolMcpHost:
         endpoint = self.tool_endpoints.get(server)
         return endpoint is not None and endpoint.tools_listed.is_set()
 
+    def reset_tools_listed(self, server: MCPServer) -> None:
+        """Clear `tools_listed` so a newly spawned CLI process must re-verify `tools/list`."""
+        endpoint = self.tool_endpoints.get(server)
+        if endpoint is not None:
+            endpoint.tools_listed.clear()
+
     async def wait_for_tools_listed(self, server: MCPServer, *, timeout: float) -> None:
         """Wait up to `timeout` seconds for a native MCP client to complete `tools/list` on `server`."""
         endpoint = self.tool_endpoints.get(server)

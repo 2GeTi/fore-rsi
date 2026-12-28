@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
 from mcp.server.mcpserver.exceptions import ToolError
-from pydantic import ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from forersi.agent_runtimes.tools.tool_mcp import register_agent_tool
 from forersi.config import AgentConfig
@@ -64,6 +64,7 @@ from forersi.workflow_runtimes.handoffs.turn_errors import (
     is_conversation_local_turn_fault,
 )
 from forersi.workflow_runtimes.knowledge.shared_docs import probe_network_reachability
+from forersi.workflow_runtimes.types import RequiredText, SingleLineText
 from forersi.workflow_runtimes.workgroup import Workgroup
 from forersi.workflow_runtimes.workspaces.hotspots import write_codebase_hotspots
 from forersi.workflow_runtimes.workspaces.provisioning import compute_workspace_fingerprint
@@ -110,9 +111,31 @@ __all__ = [
     "DiscoveredReferenceLandmark",
     "ExperimenterAgent",
     "ExplorerAgent",
+    "ParentExplorationNote",
     "ReferenceLandmarkKind",
+    "ResourceUnitSpec",
     "persist_discovered_reference_landmarks",
 ]
+
+
+class ParentExplorationNote(BaseModel):
+    """Structured per-parent attribution note avoiding free-key JSON maps under MCP schemas."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    parent_id: SingleLineText = Field(description="Parent exploration ID (e.g. `'0'` or `'#2'`).")
+    note: RequiredText = Field(description="Concrete contribution or delta relative to `parent_id`.")
+
+
+class ResourceUnitSpec(BaseModel):
+    """Structured hardware resource unit entry avoiding free-key JSON maps under MCP schemas."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    unit_id: RequiredText = Field(description="Resource unit identifier (e.g. `'gpu0'`, `'cpu_slot_0'`).")
+    description: RequiredText = Field(
+        description="Objective hardware or concurrency topology description (never transient node IDs or scores)."
+    )
 
 DOMAIN_TOOL_ERRORS = (ValidationError, ValueError, OSError, RuntimeError)
 _SINGLE_ANCHOR_BRANCH_GUIDANCE = (
@@ -1037,7 +1060,7 @@ class ExplorerAgent(BaseAgent):
         target_metrics: list[MetricTarget] | None = None,
         probe_command: str | None = None,
         probe_summary: str | None = None,
-        parent_notes: dict[str, str] | None = None,
+        parent_notes: list[ParentExplorationNote] | None = None,
         supersede_queued_ids: list[str] | None = None,
         parent_exploration_ids: list[str] | None = None,
         disproof_summary: str | None = None,
@@ -1082,9 +1105,9 @@ class ExplorerAgent(BaseAgent):
             note_parts.append(item.causal_notes)
         if parent_notes:
             formatted_notes = "\n".join(
-                f"- Parent `#{pid.strip().lstrip('#')}`: {note.strip()}"
-                for pid, note in parent_notes.items()
-                if str(pid).strip() and str(note).strip()
+                f"- Parent `#{entry.parent_id.strip().lstrip('#')}`: {entry.note.strip()}"
+                for entry in parent_notes
+                if entry.parent_id.strip() and entry.note.strip()
             )
             if formatted_notes and formatted_notes not in "\n".join(note_parts):
                 note_parts.append(formatted_notes)
@@ -1906,7 +1929,7 @@ class ExperimenterAgent(BaseAgent):
 
     async def complete_environment_study(
         self,
-        resource_units: dict[str, str] | None = None,
+        resource_units: list[ResourceUnitSpec] | None = None,
         summary: str = "",
         *,
         infra_ready: bool | None = None,
@@ -1920,8 +1943,8 @@ class ExperimenterAgent(BaseAgent):
         runtime's 0-token `DeterministicEvalScheduler` and read-only integrity guard execute
         routine batches without waking LLM turns (or pass `clear_evaluation_contract=True` when
         custom interactive `Experimenter` orchestration is required). When updating
-        `resource_units`, describe only objective hardware or concurrency topology (never transient
-        node IDs or frontier scores).
+        `resource_units`, pass `[{"unit_id": ..., "description": ...}]` describing only objective
+        hardware or concurrency topology (never transient node IDs or frontier scores).
         """
         self.require_tool_submission("complete_environment_study")
         if not self.workflow.runbook_path.is_file():
@@ -1934,7 +1957,9 @@ class ExperimenterAgent(BaseAgent):
             )
         if resource_units is not None:
             try:
-                self.workflow.experiments.update_resource_units(resource_units)
+                self.workflow.experiments.update_resource_units(
+                    {entry.unit_id: entry.description for entry in resource_units}
+                )
             except ValueError as error:
                 raise ToolError(str(error)) from error
         sealed_files: int | None = None
@@ -2006,12 +2031,14 @@ class ExperimenterAgent(BaseAgent):
 
     async def set_experiment_capacity(
         self,
-        resource_units: dict[str, str],
+        resource_units: list[ResourceUnitSpec],
         reason: str = "",
     ) -> dict[str, object]:
         """Update live assignable `experiment_resources.units` with objective hardware topology descriptions."""
         try:
-            self.workflow.experiments.update_resource_units(resource_units)
+            self.workflow.experiments.update_resource_units(
+                {entry.unit_id: entry.description for entry in resource_units}
+            )
         except ValueError as error:
             raise ToolError(str(error)) from error
         if self.workflow.runbook_path.is_file():

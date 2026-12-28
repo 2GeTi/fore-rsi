@@ -165,7 +165,6 @@ class CodexAppServer:
             Path(codex_home).expanduser() if codex_home else resolve_profile_config_dir("codex")
         )
         child_env = {**os.environ, "CODEX_HOME": str(effective_dir)}
-        child_env.setdefault("PYTHONDONTWRITEBYTECODE", "1")
         child_env.pop("OPENAI_API_KEYS", None)
         with suppress(OSError):
             if effective_dir.resolve() != default_harness_config_dir("codex").resolve():

@@ -107,6 +107,7 @@ __all__ = [
     "CheckerAgent",
     "CoordinatorAgent",
     "EvidenceAndDynamicsReview",
+    "InnerRoleAllocation",
     "RsiRejectionKind",
     "SupervisionAction",
     "SupervisionTurnDecision",
@@ -142,6 +143,15 @@ RUNTIME_METADATA_ONLY_FILENAMES: frozenset[str] = frozenset(
 # ------------------------------------------------------------------
 # Structured supervision and 2-pass blind-review Pydantic schemas
 # ------------------------------------------------------------------
+
+
+class InnerRoleAllocation(BaseModel):
+    """Structured inner Task-layer role entry avoiding free-key JSON maps under MCP schemas."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    role: Literal["Explorer", "Experimenter", "Checker", "Watchdog", "Knowledge"]
+    allocations: list[AgentAllocation] = Field(min_length=1)
 
 
 class UpstreamHostGap(BaseModel):
@@ -284,7 +294,7 @@ class CoordinatorAgent(BaseCoordinatorAgent):
         submission_file: SubmissionFileInput = None,
         *,
         inner_workflow: str | None = None,
-        inner_roles: dict[str, list[AgentAllocation]] | None = None,
+        inner_roles: list[InnerRoleAllocation] | None = None,
         inner_task_file: str | None = None,
         auto_launch_inner_session: bool | None = None,
         flush_knowledge_curation: bool = False,
@@ -309,25 +319,30 @@ class CoordinatorAgent(BaseCoordinatorAgent):
             session_directory=workflow.session_directory,
         )
         normalized_inner_roles: dict[str, list[dict[str, object]]] = {}
+        scrubbed_role_map: dict[str, list[AgentAllocation]] = {}
         if inner_roles:
-            allowed_inner_roles = {"Explorer", "Experimenter", "Checker", "Watchdog", "Knowledge"}
             validated_role_map: dict[str, list[AgentAllocation]] = {}
-            for role_name, allocations in inner_roles.items():
-                clean_role = role_name.strip()
-                if clean_role not in allowed_inner_roles:
-                    raise ToolError(
-                        f"`inner_roles` entry `{role_name}` is not a Task-layer role "
-                        f"(expected one of {sorted(allowed_inner_roles)})."
-                    )
+            for raw_entry in inner_roles:
                 try:
-                    validated_role_map[clean_role] = [
-                        alloc
-                        if isinstance(alloc, AgentAllocation)
-                        else AgentAllocation.model_validate(alloc)
-                        for alloc in allocations
-                    ]
+                    entry = (
+                        raw_entry
+                        if isinstance(raw_entry, InnerRoleAllocation)
+                        else InnerRoleAllocation.model_validate(raw_entry)
+                    )
                 except ValidationError as error:
                     raise ToolError(str(error)) from error
+                filled_allocs: list[AgentAllocation] = []
+                for alloc in entry.allocations:
+                    if alloc.effort is None:
+                        norm_h = canonical_harness_name(
+                            alloc.harness or workflow.config.harness_or_default
+                        )
+                        resolved_eff = workflow.config.entry_effort or default_harness_effort(
+                            norm_h
+                        )
+                        alloc = alloc.model_copy(update={"effort": resolved_eff})
+                    filled_allocs.append(alloc)
+                validated_role_map[entry.role] = filled_allocs
             probe_inner_sub = parsed_outer_sub.model_copy(
                 update={
                     "agent_team": AgentTeam(
@@ -352,12 +367,17 @@ class CoordinatorAgent(BaseCoordinatorAgent):
         clean_inner_task = (
             inner_task_file.strip() if inner_task_file and inner_task_file.strip() else None
         )
-        result = await submit_lead_checker_task(
-            parsed_outer_sub,
-            None,
-            workflow=workflow,
-            role_guidance="Allocate `Supervisor` and cross-family `Checker` quotas >= 1.",
-        )
+        workflow._pending_inner_roles_sync = scrubbed_role_map or None
+        try:
+            result = await submit_lead_checker_task(
+                parsed_outer_sub,
+                None,
+                workflow=workflow,
+                role_guidance="Allocate `Supervisor` and `Checker` quotas >= 1.",
+            )
+        finally:
+            remaining_roles = workflow._pending_inner_roles_sync
+            workflow._pending_inner_roles_sync = None
         if clean_inner_wf is not None:
             workflow.checkpoint.staged_inner_workflow = clean_inner_wf
         if normalized_inner_roles:
@@ -367,6 +387,8 @@ class CoordinatorAgent(BaseCoordinatorAgent):
         if auto_launch_inner_session is not None:
             workflow.checkpoint.auto_launch_inner_session = bool(auto_launch_inner_session)
         workflow.save_checkpoint()
+        if remaining_roles:
+            workflow.sync_outer_inner_roles_to_managed_inners(remaining_roles)
         workflow.sync_outer_operator_intent_to_inner()
         return {
             **result,

@@ -96,6 +96,10 @@ class SidecarKnowledgeSurveyWorkflow(
 
     async def run_lead_subflow(self, workspace_id: str) -> None:
         """Execute `SURVEY_AND_SCREEN` -> `AUTHOR_KNOWLEDGE` + `sidecar-checker` review, then exit."""
+        if (resumed := await self.resume_pending_blind_review()) is not None:
+            _, resumed_outcome = resumed
+            if resumed_outcome.approved:
+                return
         agent = await self.ensure_lead_member(workspace_id)
         target_kb_dir = self.resolve_target_knowledge_dir()
 

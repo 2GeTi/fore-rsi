@@ -70,7 +70,7 @@ def agy_python_command(script_env_var: str) -> str:
     """
     if os.name == "nt":
         return f"@{WINDOWS_RUNNER_NAME} {script_env_var}"
-    return f'exec "$FORERSI_AGY_PYTHON" -I -S "${script_env_var}"'
+    return f'exec "$FORERSI_AGY_PYTHON" -I -S -B "${script_env_var}"'
 
 
 def status_line_environment(
@@ -193,7 +193,7 @@ def stage_windows_runner(directory: Path) -> Path:
     runner_path = directory / WINDOWS_RUNNER_NAME
     content = (
         "@echo off\r\n"
-        '"%FORERSI_AGY_PYTHON%" -I -S -c '
+        '"%FORERSI_AGY_PYTHON%" -I -S -B -c '
         '"import os, runpy, sys; script = os.environ[sys.argv[1]]; '
         "sys.argv = [script]; runpy.run_path(script, run_name='__main__')\" %~1\r\n"
     ).encode("ascii")

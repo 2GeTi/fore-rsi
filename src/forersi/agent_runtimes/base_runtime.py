@@ -2287,7 +2287,6 @@ class AgentRuntime(ABC):
         if self.inner_session_name:
             pane_metadata["forersi_inner_session"] = self.inner_session_name
         pane_environment: dict[str, str | None] = {
-            "PYTHONDONTWRITEBYTECODE": os.environ.get("PYTHONDONTWRITEBYTECODE", "1"),
             CONTEXT_SCOPE_ROOT_ENV: str(self.context_scope_root),
             **self.launch_environment(),
         }

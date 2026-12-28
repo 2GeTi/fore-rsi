@@ -487,13 +487,13 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
             )
             new_interventions = capture_applied_interventions(
                 action=decision.action,
-                steers=decision.steers,
-                queued_steers=decision.queued_steers,
+                steers=decision.steers_map(),
+                queued_steers=decision.queued_steers_map(),
                 kick_target_member=decision.kick_target_member,
                 summary=decision.summary,
                 invalidate_node_ids=decision.invalidate_node_ids,
                 demote_mature_node_ids=decision.demote_mature_node_ids,
-                role_quotas=decision.role_quotas,
+                role_quotas=decision.role_quotas_map(),
                 intent_ambiguity_notice=decision.intent_ambiguity_notice,
                 pulses=pulses,
                 agent_state_rows=target_state_rows,
@@ -558,7 +558,7 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
                 else None
             )
             intervened_targets = [
-                *(list(decision.steers) if decision.action == "preempt_steer" else []),
+                *(list(decision.steers_map()) if decision.action == "preempt_steer" else []),
                 *([decision.kick_target_member] if decision.kick_target_member else []),
             ]
             workflow.checkpoint.update_snoozed_member_steps(
@@ -813,9 +813,12 @@ async def apply_watchdog_decision(
             )
 
     steer_hook = getattr(parent, "execute_watchdog_steers", None) if parent is not None else None
+    steers_by_member = decision.steers_map()
+    queued_steers_by_member = decision.queued_steers_map()
+    role_quotas_by_role = decision.role_quotas_map()
     queued_payload = {
-        **(dict(decision.steers) if decision.action == "queue_steer" else {}),
-        **dict(decision.queued_steers),
+        **(steers_by_member if decision.action == "queue_steer" else {}),
+        **queued_steers_by_member,
     }
 
     if decision.action == "observe":
@@ -825,13 +828,13 @@ async def apply_watchdog_decision(
 
     elif decision.action == "preempt_steer" and callable(steer_hook):
         applied_meta["steered_members"] = await steer_hook(
-            decision.steers,
+            steers_by_member,
             sender=auditor.get_full_name(),
             preempt=True,
         )
         report_lines.extend(
             f"- Preempt-steered `{target_member}`: {steer_text}"
-            for target_member, steer_text in decision.steers.items()
+            for target_member, steer_text in steers_by_member.items()
         )
 
     elif decision.action == "kick_respawn" and parent is not None:
@@ -863,7 +866,7 @@ async def apply_watchdog_decision(
         repaired = await repair_hook(
             invalidate_node_ids=decision.invalidate_node_ids,
             demote_mature_node_ids=decision.demote_mature_node_ids,
-            role_quotas=decision.role_quotas,
+            role_quotas=role_quotas_by_role,
             reason=cleaned_summary,
         )
         applied_meta["pool_repair"] = repaired

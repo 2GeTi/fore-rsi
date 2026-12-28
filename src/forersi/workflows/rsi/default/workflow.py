@@ -14,7 +14,7 @@ from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from pathlib import Path
 from time import monotonic
-from typing import ClassVar, Literal, cast
+from typing import Any, ClassVar, Literal, cast
 
 from loguru import logger
 
@@ -169,6 +169,7 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
         self.last_combined_budget_refresh_at = 0.0
         self.auto_resumed_inner_quota_signatures: set[tuple[str, tuple[int, int]]] = set()
         self._cadence_synced_inners: set[Path] = set()
+        self._pending_inner_roles_sync: dict[str, list[Any]] | None = None
         self.knowledge_live_sidecar = AttachedKnowledgeLiveSidecar(self)
 
     # ------------------------------------------------------------------
@@ -727,7 +728,12 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
             return
         curr_c = rev.task_submission.constraints
         explicit_revs = read_task_cadence_revisions(self.session_directory)
-        if previous is not None or any(v == rev.revision_number for v in explicit_revs.values()):
+        pending_roles = self._pending_inner_roles_sync
+        if (
+            previous is not None
+            or pending_roles is not None
+            or any(v == rev.revision_number for v in explicit_revs.values())
+        ):
             prev_c = previous.task_submission.constraints if previous is not None else None
             updates = {
                 key: getattr(curr_c, key)
@@ -743,18 +749,76 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
             }
             if "knowledge_curation_interval" in updates:
                 self.notify_knowledge_curation_progress()
-            if updates:
+            if updates or pending_roles:
+                self._pending_inner_roles_sync = None
                 for target_inner in self.list_existing_managed_inner_directories():
                     try:
                         inner_task = Task(target_inner, auto_start_clock=False)
                         if inner_task.current_task is not None:
-                            inner_task.update_runtime_preferences(**updates)
+                            inner_task.update_runtime_preferences(
+                                **updates,
+                                team_roles=pending_roles,
+                            )
                     except (OSError, ValueError, RuntimeError) as error:
                         logger.warning(
-                            "Could not propagate outer cadence preferences to {}: {}",
+                            "Could not propagate outer cadence/role preferences to {}: {}",
                             target_inner,
                             error,
                         )
+
+    def sync_outer_inner_roles_to_managed_inners(
+        self,
+        inner_roles: Mapping[str, Sequence[Any]],
+        *,
+        inner_dir: Path | None = None,
+    ) -> list[Path]:
+        """Propagate validated outer `inner_roles` updates onto already-running managed inner sessions."""
+        if not inner_roles:
+            return []
+        from forersi.workflow_runtimes.agent_scheduler import AgentAllocation
+
+        validated: dict[str, list[AgentAllocation]] = {}
+        for role_name, allocs in inner_roles.items():
+            clean_role = str(role_name).strip()
+            if not clean_role:
+                continue
+            parsed = [
+                a if isinstance(a, AgentAllocation) else AgentAllocation.model_validate(a)
+                for a in allocs
+            ]
+            if parsed:
+                validated[clean_role] = parsed
+        if not validated:
+            return []
+        readonly_refs = self.reference_session_directories()
+        targets = (
+            (inner_dir.resolve(),)
+            if inner_dir is not None
+            else self.list_existing_managed_inner_directories()
+        )
+        updated_dirs: list[Path] = []
+        for target_inner in targets:
+            if (
+                not target_inner.is_dir()
+                or target_inner == self.session_directory.resolve()
+                or target_inner in readonly_refs
+            ):
+                continue
+            try:
+                inner_task = Task(target_inner, auto_start_clock=False)
+                prior_rev = inner_task.current_task
+                if prior_rev is None:
+                    continue
+                next_rev = inner_task.update_runtime_preferences(team_roles=validated)
+                if next_rev is not None and next_rev.revision_number != prior_rev.revision_number:
+                    updated_dirs.append(target_inner)
+            except (OSError, ValueError, RuntimeError) as error:
+                logger.warning(
+                    "Could not propagate outer inner_roles to {}: {}",
+                    target_inner,
+                    error,
+                )
+        return updated_dirs
 
     def _flush_pending_inner_knowledge_requests(self, inner_dir: Path) -> None:
         """Deliver any queued `pending_inner_*` knowledge curation/scouting requests to `inner_dir`."""

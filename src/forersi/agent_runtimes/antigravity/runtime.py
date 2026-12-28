@@ -319,6 +319,7 @@ class AntigravityAgentRuntime(AgentRuntime):
         self.expected_launch_id = self.conversation_id
         self.status_file.unlink(missing_ok=True)
         self.prepare_member_customizations(system_prompt=self.system_prompt_text)
+        self.tool_mcp_host.reset_tools_listed(self.tool_mcp)
         self.subagents.reset_watermark(self.conversation_files())
 
         async with self.changed:
@@ -380,6 +381,7 @@ class AntigravityAgentRuntime(AgentRuntime):
             sys.executable,
             "-I",
             "-S",
+            "-B",
             str(launcher),
             str(self.id_file.resolve()),
             str(executable),

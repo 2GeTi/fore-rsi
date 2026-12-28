@@ -39,7 +39,11 @@ from forersi.workflows.sidecar.checker.attach import (
     build_checker_sidecar_submission,
 )
 
-from ..agents import KnowledgeAgent
+from ..agents import (
+    PENDING_REVIEW_DIR_NAME,
+    PENDING_REVIEW_MANIFEST_FILENAME,
+    KnowledgeAgent,
+)
 from ..dossier import collect_settled_empirical_node_ids
 from .workflow import (
     ProactiveScoutPlan,
@@ -321,7 +325,18 @@ class AttachedKnowledgeLiveSidecar:
                     or "team_message_received" in self.subworkflow.checkpoint.pending_wake_reasons
                 )
             )
-            has_explicit_request = explicit_flush or has_pending_scouts or pending_sub_steering
+            pending_review_manifest = (
+                subworkflows_directory(self.parent.session_directory)
+                / ATTACHED_KNOWLEDGE_LIVE_SIDECAR_NAME
+                / WorkflowConfig.RUNTIME_DIR_NAME
+                / WorkflowConfig.WORKFLOW_RUNTIME_DIR_NAME
+                / PENDING_REVIEW_DIR_NAME
+                / PENDING_REVIEW_MANIFEST_FILENAME
+            )
+            has_pending_review = pending_review_manifest.is_file()
+            has_explicit_request = (
+                explicit_flush or has_pending_scouts or pending_sub_steering or has_pending_review
+            )
             disproof_urgent_wake = False
             if interval <= 0 and not has_explicit_request:
                 disproof_urgent_wake = await asyncio.to_thread(
@@ -337,7 +352,7 @@ class AttachedKnowledgeLiveSidecar:
                 return False
             if revision is None:
                 return False
-            if not allow_proactive_scouting:
+            if not allow_proactive_scouting and not has_pending_review:
                 items_precheck = await asyncio.to_thread(self.parent.exploration_pool.list)
                 settled_precheck = collect_settled_empirical_node_ids(items_precheck)
                 if not settled_precheck:
@@ -367,6 +382,7 @@ class AttachedKnowledgeLiveSidecar:
                 explicit_flush
                 or disproof_urgent_wake
                 or pending_sub_steering
+                or has_pending_review
                 or (allow_proactive_scouting and bool(sub_wf.checkpoint.pending_scout_focuses))
             )
             try:
@@ -374,6 +390,10 @@ class AttachedKnowledgeLiveSidecar:
                     revision,
                     allow_curation_when_zero_interval=allow_zero_interval,
                 )
+                if has_pending_review:
+                    resumed_outcome = await sub_wf.resume_pending_live_review()
+                    if resumed_outcome is not None and not explicit_flush and not has_pending_scouts:
+                        return resumed_outcome.approved
                 if not sub_wf.agent_scheduler.has_healthy_role_quota(KnowledgeAgent):
                     return False
                 items = await asyncio.to_thread(self.parent.exploration_pool.list)

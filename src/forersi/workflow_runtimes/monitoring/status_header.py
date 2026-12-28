@@ -446,6 +446,22 @@ def build_session_overview(
         f"- Exploration tree: {counts_txt}; {kb_n} session knowledge card(s){pkg_txt}; "
         f"{len(WatchdogReports(sdir).list())} Watchdog review(s) logged.",
     ]
+    from forersi.agent_runtimes.session_profiles import (
+        format_session_model_family_readiness_line,
+    )
+
+    default_harness_hint = (
+        None
+        if isinstance(workflow, Path)
+        else (workflow.config.harness or workflow.default_agent_config.harness)
+    )
+    entry_model_hint = None if isinstance(workflow, Path) else workflow.config.entry_model
+    if pool_health_line := format_session_model_family_readiness_line(
+        sdir,
+        default_harness=default_harness_hint,
+        entry_model=entry_model_hint,
+    ):
+        lines.append(pool_health_line)
 
     show_eval_snap = ctx.uses_eval_pool
     snap_pulses = (

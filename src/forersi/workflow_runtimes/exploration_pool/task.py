@@ -35,7 +35,7 @@ from forersi.agent_runtimes.usage.summary import (
     read_saved_session_usage,
 )
 from forersi.config import AgentConfig, WorkflowConfig
-from forersi.utils.paths import write_private_text
+from forersi.utils.paths import exclusive_file_lock, write_private_text
 from forersi.workflow_runtimes.agent_scheduler import AgentAllocation
 from forersi.workflow_runtimes.exploration_pool.task_state import (
     CADENCE_CONSTRAINT_FIELDS,
@@ -506,32 +506,35 @@ class Task:
         cadence_fields = frozenset(
             f for f in explicit_cadence_fields if f in CADENCE_CONSTRAINT_FIELDS
         )
-        current = self.current_task
-        overrides_active_on_explicit = False
-        if current is not None and cadence_fields:
-            active_pol = resolve_exploration_cadence_policy(
-                self.session_directory,
-                revision_payload=current.task_submission.model_dump(mode="json"),
-                revision_number=current.revision_number,
-            )
-            overrides_active_on_explicit = active_pol.has_overrides or any(
-                getattr(active_pol, f) != getattr(task_submission.constraints, f)
-                for f in cadence_fields
-            )
-        if (
-            current is not None
-            and not had_stop
-            and not force_new_revision
-            and not overrides_active_on_explicit
-            and current.task_submission == task_submission
-        ):
-            return current
-        if had_stop:
-            self.clear_stop()
-        revision = self.write_task_revision(len(self.task_revisions) + 1, task_submission)
-        if cadence_fields:
-            self._record_explicit_cadence_revisions(revision.revision_number, cadence_fields)
-        self.task_revisions.append(revision)
+        self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with exclusive_file_lock(self.directory / ".task-revision.lock"):
+            self.reload_external_revisions()
+            current = self.current_task
+            overrides_active_on_explicit = False
+            if current is not None and cadence_fields:
+                active_pol = resolve_exploration_cadence_policy(
+                    self.session_directory,
+                    revision_payload=current.task_submission.model_dump(mode="json"),
+                    revision_number=current.revision_number,
+                )
+                overrides_active_on_explicit = active_pol.has_overrides or any(
+                    getattr(active_pol, f) != getattr(task_submission.constraints, f)
+                    for f in cadence_fields
+                )
+            if (
+                current is not None
+                and not had_stop
+                and not force_new_revision
+                and not overrides_active_on_explicit
+                and current.task_submission == task_submission
+            ):
+                return current
+            if had_stop:
+                self.clear_stop()
+            revision = self.write_task_revision(len(self.task_revisions) + 1, task_submission)
+            if cadence_fields:
+                self._record_explicit_cadence_revisions(revision.revision_number, cadence_fields)
+            self.task_revisions.append(revision)
         if self.auto_start_clock:
             self.start_clock()
         self.flush_elapsed()
@@ -548,91 +551,108 @@ class Task:
         impasse_restudy_streak: int | None = None,
         knowledge_curation_interval: int | None = None,
         watchdog_reflection_interval: int | None = None,
+        team_roles: Mapping[str, Sequence[AgentAllocation]] | None = None,
     ) -> TaskRevision | None:
-        """Persist updated runtime preferences or cadence policy without clearing stops or starting clocks."""
-        self.reload_external_revisions()
-        current = self.current_task
-        if current is None or self.submissions_closed:
-            return current
-        constraint_updates: dict[str, object] = {}
-        explicit_cadence: list[str] = []
-        current_constraints = current.task_submission.constraints
-        active_policy = resolve_exploration_cadence_policy(self.session_directory)
-        if (
-            auto_resume_on_quota_reset is not None
-            and current_constraints.auto_resume_on_quota_reset != auto_resume_on_quota_reset
-        ):
-            constraint_updates["auto_resume_on_quota_reset"] = auto_resume_on_quota_reset
-        if max_inflight_syntheses is not None:
-            clean_max = int(max_inflight_syntheses)
-            if clean_max < 0:
-                raise ValueError("`max_inflight_syntheses` must be >= 0.")
+        """Persist updated runtime preferences, cadence policy, or team role allocations."""
+        self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with exclusive_file_lock(self.directory / ".task-revision.lock"):
+            self.reload_external_revisions()
+            current = self.current_task
+            if current is None or self.submissions_closed:
+                return current
+            constraint_updates: dict[str, object] = {}
+            explicit_cadence: list[str] = []
+            current_constraints = current.task_submission.constraints
+            active_policy = resolve_exploration_cadence_policy(self.session_directory)
             if (
-                current_constraints.max_inflight_syntheses != clean_max
-                or active_policy.max_inflight_syntheses != clean_max
+                auto_resume_on_quota_reset is not None
+                and current_constraints.auto_resume_on_quota_reset != auto_resume_on_quota_reset
             ):
-                constraint_updates["max_inflight_syntheses"] = clean_max
-                explicit_cadence.append("max_inflight_syntheses")
-        if min_non_merge_nodes_between_syntheses is not None:
-            clean_gap = int(min_non_merge_nodes_between_syntheses)
-            if clean_gap < 0:
-                raise ValueError("`min_non_merge_nodes_between_syntheses` must be >= 0.")
-            if (
-                current_constraints.min_non_merge_nodes_between_syntheses != clean_gap
-                or active_policy.min_non_merge_nodes_between_syntheses != clean_gap
-            ):
-                constraint_updates["min_non_merge_nodes_between_syntheses"] = clean_gap
-                explicit_cadence.append("min_non_merge_nodes_between_syntheses")
-        if impasse_restudy_streak is not None:
-            clean_streak = int(impasse_restudy_streak)
-            if clean_streak < 1:
-                raise ValueError("`impasse_restudy_streak` must be >= 1.")
-            if (
-                current_constraints.impasse_restudy_streak != clean_streak
-                or active_policy.impasse_restudy_streak != clean_streak
-            ):
-                constraint_updates["impasse_restudy_streak"] = clean_streak
-                explicit_cadence.append("impasse_restudy_streak")
-        if knowledge_curation_interval is not None:
-            clean_kb_interval = int(knowledge_curation_interval)
-            if clean_kb_interval < 0:
-                raise ValueError("`knowledge_curation_interval` must be >= 0.")
-            if (
-                current_constraints.knowledge_curation_interval != clean_kb_interval
-                or active_policy.knowledge_curation_interval != clean_kb_interval
-            ):
-                constraint_updates["knowledge_curation_interval"] = clean_kb_interval
-                explicit_cadence.append("knowledge_curation_interval")
-        if watchdog_reflection_interval is not None:
-            clean_wd_interval = int(watchdog_reflection_interval)
-            if clean_wd_interval < 0:
-                raise ValueError("`watchdog_reflection_interval` must be >= 0.")
-            if (
-                current_constraints.watchdog_reflection_interval != clean_wd_interval
-                or active_policy.watchdog_reflection_interval != clean_wd_interval
-            ):
-                constraint_updates["watchdog_reflection_interval"] = clean_wd_interval
-                explicit_cadence.append("watchdog_reflection_interval")
+                constraint_updates["auto_resume_on_quota_reset"] = auto_resume_on_quota_reset
+            if max_inflight_syntheses is not None:
+                clean_max = int(max_inflight_syntheses)
+                if clean_max < 0:
+                    raise ValueError("`max_inflight_syntheses` must be >= 0.")
+                if (
+                    current_constraints.max_inflight_syntheses != clean_max
+                    or active_policy.max_inflight_syntheses != clean_max
+                ):
+                    constraint_updates["max_inflight_syntheses"] = clean_max
+                    explicit_cadence.append("max_inflight_syntheses")
+            if min_non_merge_nodes_between_syntheses is not None:
+                clean_gap = int(min_non_merge_nodes_between_syntheses)
+                if clean_gap < 0:
+                    raise ValueError("`min_non_merge_nodes_between_syntheses` must be >= 0.")
+                if (
+                    current_constraints.min_non_merge_nodes_between_syntheses != clean_gap
+                    or active_policy.min_non_merge_nodes_between_syntheses != clean_gap
+                ):
+                    constraint_updates["min_non_merge_nodes_between_syntheses"] = clean_gap
+                    explicit_cadence.append("min_non_merge_nodes_between_syntheses")
+            if impasse_restudy_streak is not None:
+                clean_streak = int(impasse_restudy_streak)
+                if clean_streak < 1:
+                    raise ValueError("`impasse_restudy_streak` must be >= 1.")
+                if (
+                    current_constraints.impasse_restudy_streak != clean_streak
+                    or active_policy.impasse_restudy_streak != clean_streak
+                ):
+                    constraint_updates["impasse_restudy_streak"] = clean_streak
+                    explicit_cadence.append("impasse_restudy_streak")
+            if knowledge_curation_interval is not None:
+                clean_kb_interval = int(knowledge_curation_interval)
+                if clean_kb_interval < 0:
+                    raise ValueError("`knowledge_curation_interval` must be >= 0.")
+                if (
+                    current_constraints.knowledge_curation_interval != clean_kb_interval
+                    or active_policy.knowledge_curation_interval != clean_kb_interval
+                ):
+                    constraint_updates["knowledge_curation_interval"] = clean_kb_interval
+                    explicit_cadence.append("knowledge_curation_interval")
+            if watchdog_reflection_interval is not None:
+                clean_wd_interval = int(watchdog_reflection_interval)
+                if clean_wd_interval < 0:
+                    raise ValueError("`watchdog_reflection_interval` must be >= 0.")
+                if (
+                    current_constraints.watchdog_reflection_interval != clean_wd_interval
+                    or active_policy.watchdog_reflection_interval != clean_wd_interval
+                ):
+                    constraint_updates["watchdog_reflection_interval"] = clean_wd_interval
+                    explicit_cadence.append("watchdog_reflection_interval")
 
-        updates: dict[str, object] = {}
-        if constraint_updates:
-            updates["constraints"] = current_constraints.model_copy(update=constraint_updates)
-        if (
-            elastic_slots is not None
-            and current.task_submission.agent_team.elastic_slots != elastic_slots
-        ):
-            updates["agent_team"] = current.task_submission.agent_team.model_copy(
-                update={"elastic_slots": elastic_slots}
+            updates: dict[str, object] = {}
+            if constraint_updates:
+                updates["constraints"] = current_constraints.model_copy(update=constraint_updates)
+            team_updates: dict[str, object] = {}
+            if (
+                elastic_slots is not None
+                and current.task_submission.agent_team.elastic_slots != elastic_slots
+            ):
+                team_updates["elastic_slots"] = elastic_slots
+            if team_roles:
+                merged_roles = {
+                    rname: list(rallocs)
+                    for rname, rallocs in current.task_submission.agent_team.roles.items()
+                }
+                for role_name, allocs in team_roles.items():
+                    clean_role = str(role_name).strip()
+                    if clean_role:
+                        merged_roles[clean_role] = list(allocs)
+                if merged_roles != current.task_submission.agent_team.roles:
+                    team_updates["roles"] = merged_roles
+            if team_updates:
+                updates["agent_team"] = current.task_submission.agent_team.model_copy(
+                    update=team_updates
+                )
+            if not updates:
+                return current
+            revision = self.write_task_revision(
+                len(self.task_revisions) + 1,
+                current.task_submission.model_copy(update=updates),
             )
-        if not updates:
-            return current
-        revision = self.write_task_revision(
-            len(self.task_revisions) + 1,
-            current.task_submission.model_copy(update=updates),
-        )
-        if explicit_cadence:
-            self._record_explicit_cadence_revisions(revision.revision_number, explicit_cadence)
-        self.task_revisions.append(revision)
+            if explicit_cadence:
+                self._record_explicit_cadence_revisions(revision.revision_number, explicit_cadence)
+            self.task_revisions.append(revision)
         self.notify_observers()
         return revision
 
@@ -1232,7 +1252,26 @@ async def check_team_backends_ready(
             for allocation in allocations
         )
     )
+    active_targets = {
+        (
+            canonical_harness_name(allocation.harness)
+            if allocation.harness is not None
+            else default_harness,
+            allocation.model,
+        )
+        for role_name, allocations in roles.items()
+        if role_name != "Coordinator"
+        for allocation in allocations
+        if allocation.quota != 0
+    }
     installed_harnesses: set[str] = set()
+    is_top_level_workflow = getattr(workflow, "attached_parent", None) is None
+    operator_text: str | None = None
+    entry_harness = canonical_harness_name(
+        workflow.config.harness or workflow.default_agent_config.harness
+    )
+    entry_model = workflow.config.entry_model
+
     for target_harness, model in distinct_targets:
         runtime_class = get_agent_runtime_class(target_harness)
         if target_harness not in installed_harnesses:
@@ -1251,6 +1290,72 @@ async def check_team_backends_ready(
                 f"Authenticate {target_harness!r} in a shell or select an authenticated backend/model."
             )
         workflow.set_harness_auth_required(runtime_class.harness_name, False)
+
+        if not is_top_level_workflow or (target_harness, model) not in active_targets:
+            continue
+
+        from forersi.agent_runtimes.account_profiles import (
+            ISOLATED_PROFILE_HARNESSES,
+            classify_harness_model_quota_family,
+            describe_session_auth,
+        )
+        from forersi.agent_runtimes.session_profiles import summarize_session_oauth_pool_health
+        from forersi.workflow_runtimes.handoffs.roster import is_opus_model
+
+        if is_opus_model(model) and not is_opus_model(entry_model):
+            if operator_text is None:
+                from forersi.workflow_runtimes.exploration_pool.task_pool_workflow import (
+                    TaskPoolWorkflow,
+                    _extract_operator_raw_texts,
+                )
+
+                operator_text = (
+                    _extract_operator_raw_texts(workflow)
+                    if isinstance(workflow, TaskPoolWorkflow)
+                    else ""
+                )
+            if "opus" not in operator_text:
+                return (
+                    f"model {model!r} is an Opus tier model, which is disabled by default unless "
+                    "explicitly requested by the user via `--model` or task instructions. "
+                    "Assign a healthy non-Opus model instead."
+                )
+
+        target_family = classify_harness_model_quota_family(target_harness, model)
+        auth_snap = describe_session_auth(
+            target_harness,
+            workflow.session_directory,
+            default_model=model,
+        )
+        if (
+            target_harness == "antigravity"
+            and auth_snap.mode == "api_key"
+            and target_family == "Claude"
+        ):
+            return (
+                f"Antigravity is running in GEMINI_API_KEY mode, which does not serve third-party "
+                f"Claude model {model!r}. Assign a healthy Gemini model instead."
+            )
+        if target_harness in ISOLATED_PROFILE_HARNESSES and auth_snap.mode != "api_key":
+            entry_family = classify_harness_model_quota_family(entry_harness, entry_model)
+            if target_harness != entry_harness or target_family != entry_family:
+                pool_health = summarize_session_oauth_pool_health(
+                    target_harness,
+                    workflow.session_directory,
+                    model=model,
+                )
+                if pool_health.enabled_count > 0 and pool_health.healthy_count == 0:
+                    eta_clause = (
+                        f", resets in {pool_health.earliest_reset_eta}"
+                        if pool_health.earliest_reset_eta
+                        else ""
+                    )
+                    return (
+                        f"{target_harness!r} {target_family} quota family is exhausted across all "
+                        f"{pool_health.enabled_count} enabled account(s){eta_clause}, so {model!r} "
+                        f"cannot be assigned to active roles. Stay on a healthy model family "
+                        f"(such as {entry_harness!r} {entry_family}) or another healthy signed-in harness."
+                    )
     return None
 
 

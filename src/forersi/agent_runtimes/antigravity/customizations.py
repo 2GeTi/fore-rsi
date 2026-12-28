@@ -98,7 +98,6 @@ def agy_base_environment(
     }
     compact_tokens = resolve_auto_compact_tokens(model, target=auto_compact_tokens)
     environment.setdefault("AGY_CLI_AUTO_COMPACT_OVERRIDE", str(compact_tokens))
-    environment.setdefault("PYTHONDONTWRITEBYTECODE", "1")
     return environment
 
 

@@ -14,7 +14,7 @@ from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from loguru import logger
 
@@ -183,8 +183,9 @@ class ExperimentLeaseTable:
             int, tuple[ModelSettings, AllocationProfileTuple]
         ] = {}
         self._worker_locks: dict[int, asyncio.Lock] = {}
-        self._proactive_infra_agent: ExperimenterAgent | None = None
-        self._proactive_infra_preempted: bool = False
+        self._idle_maintenance_agent: ExperimenterAgent | None = None
+        self._idle_maintenance_mode: Literal["proactive_frontier_infra", "host_maintenance"] | None = None
+        self._idle_maintenance_preempted: bool = False
         self._completed_unreported_runs: dict[str, CompletedUnreportedRun] = {}
         self._workers_in_run_step: set[int] = set()
 
@@ -575,7 +576,7 @@ class ExperimentLeaseTable:
                             state, ExperimenterStep.STUDY_ENVIRONMENT
                         )
                         self.study_in_progress = True
-                        self._proactive_infra_preempted = False
+                        self._idle_maintenance_preempted = False
                         try:
                             agent = await self.ensure_worker_agent(
                                 worker_index, workspace_id, agent
@@ -589,7 +590,6 @@ class ExperimentLeaseTable:
                                     agent = None
                                 continue
                             agent.completed_infra_ready = None
-                            self._proactive_infra_agent = agent
                             infra_gaps, idle_efficiency_brief = await asyncio.to_thread(
                                 self._prepare_idle_infra_snapshot,
                                 proactive_frontier,
@@ -622,6 +622,7 @@ class ExperimentLeaseTable:
                                 },
                             )
                             spec = EXPERIMENTER_STATE_GRAPH.get(ExperimenterStep.STUDY_ENVIRONMENT)
+                            infra_preempted: list[bool] = [False]
                             submitted_infra, agent = await self._run_authorized_shared_turn(
                                 worker_index=worker_index,
                                 agent=agent,
@@ -634,10 +635,12 @@ class ExperimentLeaseTable:
                                     "`complete_environment_study` directly without repeating prose."
                                 ),
                                 on_local_fault_settle_frontier_id=target_frontier_id,
+                                idle_maintenance_mode="proactive_frontier_infra",
+                                idle_preempted_out=infra_preempted,
                             )
                             if submitted_infra is None:
                                 continue
-                            if not submitted_infra and not self._proactive_infra_preempted:
+                            if not submitted_infra and not infra_preempted[0]:
                                 assert agent is not None
                                 raise AgentStepSubmissionError(
                                     f"{agent.get_full_name()} did not call `complete_environment_study`.",
@@ -645,7 +648,7 @@ class ExperimentLeaseTable:
                                     step="proactive_frontier_infra",
                                 )
                             assert agent is not None
-                            if self._proactive_infra_preempted:
+                            if infra_preempted[0]:
                                 infra_settled = False
                             else:
                                 self.proactive_infra_turns_on_frontier += 1
@@ -685,8 +688,6 @@ class ExperimentLeaseTable:
                             )
                             agent = await self._rotate_worker_agent_if_needed(worker_index, agent)
                         finally:
-                            self._proactive_infra_agent = None
-                            self._proactive_infra_preempted = False
                             self.study_in_progress = False
                             self.notify_queue()
                         continue
@@ -698,7 +699,12 @@ class ExperimentLeaseTable:
                     )
                     continue
 
-                if has_inbox and not has_claimable and agent is not None:
+                if (
+                    has_inbox
+                    and not has_claimable
+                    and not self.has_claimable_queued_experiment()
+                    and agent is not None
+                ):
                     if not self._is_live_worker_agent(worker_index, agent):
                         agent = None
                         continue
@@ -712,11 +718,23 @@ class ExperimentLeaseTable:
                             },
                         },
                     )
-                    _, agent = await self._run_authorized_shared_turn(
-                        worker_index=worker_index,
-                        agent=agent,
-                        prompt=maint_prompt,
-                        step_label="host_maintenance",
+                    try:
+                        _, agent = await self._run_authorized_shared_turn(
+                            worker_index=worker_index,
+                            agent=agent,
+                            prompt=maint_prompt,
+                            step_label="host_maintenance",
+                            idle_maintenance_mode="host_maintenance",
+                        )
+                    finally:
+                        self.notify_queue()
+                    continue
+
+                if not has_claimable:
+                    await self.workflow.wait_for_first_signal(
+                        wake_signal.wait(),
+                        self.workflow.stop_requested.wait(),
+                        self.workflow.task.wait_for_stop(),
                     )
                     continue
 
@@ -2342,15 +2360,21 @@ class ExperimentLeaseTable:
         self.queue_wake = asyncio.Event()
         prior.set()
 
-    def _should_preempt_proactive_infra(self, infra_agent: ExperimenterAgent) -> bool:
-        """Return `True` only when idle peer workers and spare free units cannot absorb queued candidates."""
+    def _should_preempt_idle_maintenance(self, maint_agent: ExperimenterAgent) -> bool:
+        """Return `True` when holding `shared/` write scope or the worker slot blocks a queued candidate."""
+        if (
+            self.deterministic.contract is not None
+            and self.deterministic.fault_reason is None
+            and bool(self.free_units())
+        ):
+            return True
         max_exp = self.workflow.authorized_experimenter_slots()
         total_units = max(1, len(self.resource_units))
         desired_workers = min(max(0, max_exp), total_units)
         leased_peer_owners = {
             lease.owner
             for lease in self.active_leases.values()
-            if lease.owner and lease.owner != infra_agent.agent_name
+            if lease.owner and lease.owner != maint_agent.agent_name
         }
         idle_peer_workers = max(0, desired_workers - len(leased_peer_owners) - 1)
         if idle_peer_workers <= 0:
@@ -2365,19 +2389,30 @@ class ExperimentLeaseTable:
             or sum(non_deferred_units) > spare_free_units
         )
 
-    async def _preempt_proactive_infra_for_queued_candidate(
+    async def _preempt_idle_maintenance_for_queued_candidate(
         self,
         agent: ExperimenterAgent,
         exploration_id: str,
+        *,
+        mode: Literal["proactive_frontier_infra", "host_maintenance"],
     ) -> None:
-        """Steer an in-flight `proactive_frontier_infra` turn to release locks and evaluate `exploration_id`."""
-        await agent.preempt_and_steer(
-            f"Formal experiment candidate `#{exploration_id}` just entered the measurement queue. "
-            f"Wrap up your current atomic `shared/` write immediately, release any temporary "
-            f"hardware lock or diagnostic probe, update `{self.workflow.runbook_path}`, and call "
-            "`complete_environment_study` right away so candidate evaluation starts without delay.",
-            sender="workflow",
-        )
+        """Steer an in-flight idle maintenance turn to release `shared/` locks and evaluate `exploration_id`."""
+        if mode == "host_maintenance":
+            notice = (
+                f"Formal experiment candidate `#{exploration_id}` just entered the measurement queue "
+                "and is waiting for your `shared/` maintenance lock to release. Finish any atomic "
+                f"`shared/` write right now, leave `{self.workflow.runbook_path}` consistent, and "
+                "end this maintenance turn immediately so the host re-seals `shared/` automatically "
+                "and starts evaluation without delay."
+            )
+        else:
+            notice = (
+                f"Formal experiment candidate `#{exploration_id}` just entered the measurement queue. "
+                f"Wrap up your current atomic `shared/` write immediately, release any temporary "
+                f"hardware lock or diagnostic probe, update `{self.workflow.runbook_path}`, and call "
+                "`complete_environment_study` right away so candidate evaluation starts without delay."
+            )
+        await agent.preempt_and_steer(notice, sender="workflow")
 
     def enqueue_experiment(
         self,
@@ -2401,18 +2436,24 @@ class ExperimentLeaseTable:
         self.deterministic.ensure_wave_supervisor()
         self.workflow.publish_agent_states()
         self.notify_queue()
-        infra_agent = self._proactive_infra_agent
+        maint_agent = self._idle_maintenance_agent
+        maint_mode = self._idle_maintenance_mode
         if (
-            infra_agent is not None
-            and not self._proactive_infra_preempted
+            maint_agent is not None
+            and maint_mode is not None
+            and not self._idle_maintenance_preempted
             and not self.workflow.should_stop_execution()
-            and self._should_preempt_proactive_infra(infra_agent)
+            and self._should_preempt_idle_maintenance(maint_agent)
         ):
-            self._proactive_infra_preempted = True
+            self._idle_maintenance_preempted = True
             with suppress(RuntimeError):
                 asyncio.get_running_loop()
                 self.workflow.subflow_tasks.create_task(
-                    self._preempt_proactive_infra_for_queued_candidate(infra_agent, eid)
+                    self._preempt_idle_maintenance_for_queued_candidate(
+                        maint_agent,
+                        eid,
+                        mode=maint_mode,
+                    )
                 )
 
     async def wait_until_measured(self, exploration_id: str) -> None:
@@ -3841,20 +3882,38 @@ class ExperimentLeaseTable:
         retry_prompt: str | None = None,
         is_step_complete: Any = None,
         on_local_fault_settle_frontier_id: str | None = None,
+        idle_maintenance_mode: Literal["proactive_frontier_infra", "host_maintenance"] | None = None,
+        idle_preempted_out: list[bool] | None = None,
     ) -> tuple[bool | None, ExperimenterAgent | None]:
         """Run one `STUDY_ENVIRONMENT` or maintenance turn under `authorized_shared_edit_scope`."""
         try:
             async with self.deterministic.authorized_shared_edit_scope(owner_id=agent.agent_name):
-                if expected_tools is None:
-                    await agent.run_unstructured_turn(prompt, step=step_label)
-                    return True, agent
-                submitted = await agent.request_submission(
-                    prompt,
-                    expected_tools,
-                    retry_prompt=retry_prompt,
-                    is_step_complete=is_step_complete,
-                )
-                return submitted, agent
+                if idle_maintenance_mode is not None:
+                    if self.has_claimable_queued_experiment():
+                        if idle_preempted_out is not None:
+                            idle_preempted_out[0] = True
+                        return None, agent
+                    self._idle_maintenance_agent = agent
+                    self._idle_maintenance_mode = idle_maintenance_mode
+                    self._idle_maintenance_preempted = False
+                try:
+                    if expected_tools is None:
+                        await agent.run_unstructured_turn(prompt, step=step_label)
+                        return True, agent
+                    submitted = await agent.request_submission(
+                        prompt,
+                        expected_tools,
+                        retry_prompt=retry_prompt,
+                        is_step_complete=is_step_complete,
+                    )
+                    return submitted, agent
+                finally:
+                    if idle_maintenance_mode is not None and self._idle_maintenance_agent is agent:
+                        if idle_preempted_out is not None and self._idle_maintenance_preempted:
+                            idle_preempted_out[0] = True
+                        self._idle_maintenance_agent = None
+                        self._idle_maintenance_mode = None
+                        self._idle_maintenance_preempted = False
         except (AgentKickedTurnError, AgentTransientTurnError):
             await asyncio.sleep(0.5)
             return None, agent

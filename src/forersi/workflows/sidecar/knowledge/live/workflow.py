@@ -143,6 +143,69 @@ class SidecarKnowledgeLiveWorkflow(
             self.save_checkpoint()
         return True
 
+    async def _settle_live_turn_checkpoint(
+        self,
+        *,
+        batch_node_ids: Sequence[str],
+        scout_trigger_signatures: Sequence[str],
+        scout_explicit_focuses: Sequence[str],
+        approved: bool,
+    ) -> None:
+        """Persist `processed_node_ids`, `scouted_trigger_signatures`, and consumed focuses."""
+        async with self._steering_lock:
+            self.checkpoint.pending_wake_reasons.clear()
+            seen_nodes = set(self.checkpoint.processed_node_ids)
+            if approved:
+                for nid in batch_node_ids:
+                    self.checkpoint.failed_node_attempts.pop(nid, None)
+                    if nid not in seen_nodes:
+                        self.checkpoint.processed_node_ids.append(nid)
+                        seen_nodes.add(nid)
+            else:
+                for nid in batch_node_ids:
+                    attempts = self.checkpoint.failed_node_attempts.get(nid, 0) + 1
+                    if attempts >= _MAX_UNAPPROVED_CURATION_ATTEMPTS:
+                        self.checkpoint.failed_node_attempts.pop(nid, None)
+                        if nid not in seen_nodes:
+                            self.checkpoint.processed_node_ids.append(nid)
+                            seen_nodes.add(nid)
+                        logger.warning(
+                            "Advancing live knowledge watermark past #{} after {} unapproved curation attempts.",
+                            nid,
+                            attempts,
+                        )
+                    else:
+                        self.checkpoint.failed_node_attempts[nid] = attempts
+
+            seen_sigs = set(self.checkpoint.scouted_trigger_signatures)
+            for sig in scout_trigger_signatures:
+                if sig not in seen_sigs:
+                    self.checkpoint.scouted_trigger_signatures.append(sig)
+                    seen_sigs.add(sig)
+
+            if scout_explicit_focuses:
+                consumed = {normalize_scout_focus(foc) for foc in scout_explicit_focuses}
+                self.checkpoint.pending_scout_focuses = [
+                    foc
+                    for foc in self.checkpoint.pending_scout_focuses
+                    if normalize_scout_focus(foc) not in consumed
+                ]
+            self.save_checkpoint()
+
+    async def resume_pending_live_review(self) -> KnowledgeTurnOutcome | None:
+        """Finish any interrupted precheck-validated blind review at 0 `knowledge-1` tokens."""
+        resumed = await self.resume_pending_blind_review()
+        if resumed is None:
+            return None
+        manifest, outcome = resumed
+        await self._settle_live_turn_checkpoint(
+            batch_node_ids=manifest.batch_node_ids,
+            scout_trigger_signatures=manifest.scout_trigger_signatures,
+            scout_explicit_focuses=manifest.scout_explicit_focuses,
+            approved=outcome.approved,
+        )
+        return outcome
+
     async def run_lead_subflow(self, workspace_id: str) -> None:
         """Serve attached parent wakes, or monitor a `--reference` session standalone."""
         self.active_workspace_id = workspace_id
@@ -155,6 +218,7 @@ class SidecarKnowledgeLiveWorkflow(
             )
             return
 
+        await self.resume_pending_live_review()
         target_dir = self.resolve_target_session_dir()
         db_file = target_dir / EXPLORATIONS_DIR_NAME / EXPLORATION_DB_FILENAME
         last_unapproved_batch: tuple[str, ...] = ()
@@ -360,46 +424,16 @@ class SidecarKnowledgeLiveWorkflow(
             dossier_path=dossier_path,
             evidence_paths=tuple(merged_evidence),
             register_lines=tuple(register_lines),
+            batch_node_ids=clean_batch,
+            scout_trigger_signatures=active_scout.trigger_signatures,
+            scout_explicit_focuses=active_scout.explicit_focuses,
         )
-        async with self._steering_lock:
-            self.checkpoint.pending_wake_reasons.clear()
-            seen_nodes = set(self.checkpoint.processed_node_ids)
-            if outcome.approved:
-                for nid in clean_batch:
-                    self.checkpoint.failed_node_attempts.pop(nid, None)
-                    if nid not in seen_nodes:
-                        self.checkpoint.processed_node_ids.append(nid)
-                        seen_nodes.add(nid)
-            else:
-                for nid in clean_batch:
-                    attempts = self.checkpoint.failed_node_attempts.get(nid, 0) + 1
-                    if attempts >= _MAX_UNAPPROVED_CURATION_ATTEMPTS:
-                        self.checkpoint.failed_node_attempts.pop(nid, None)
-                        if nid not in seen_nodes:
-                            self.checkpoint.processed_node_ids.append(nid)
-                            seen_nodes.add(nid)
-                        logger.warning(
-                            "Advancing live knowledge watermark past #{} after {} unapproved curation attempts.",
-                            nid,
-                            attempts,
-                        )
-                    else:
-                        self.checkpoint.failed_node_attempts[nid] = attempts
-
-            seen_sigs = set(self.checkpoint.scouted_trigger_signatures)
-            for sig in active_scout.trigger_signatures:
-                if sig not in seen_sigs:
-                    self.checkpoint.scouted_trigger_signatures.append(sig)
-                    seen_sigs.add(sig)
-
-            if active_scout.explicit_focuses:
-                consumed = set(active_scout.explicit_focuses)
-                self.checkpoint.pending_scout_focuses = [
-                    foc
-                    for foc in self.checkpoint.pending_scout_focuses
-                    if normalize_scout_focus(foc) not in consumed
-                ]
-            self.save_checkpoint()
+        await self._settle_live_turn_checkpoint(
+            batch_node_ids=clean_batch,
+            scout_trigger_signatures=active_scout.trigger_signatures,
+            scout_explicit_focuses=active_scout.explicit_focuses,
+            approved=outcome.approved,
+        )
         await self.rotate_lead_if_needed(agent)
         return outcome
 
