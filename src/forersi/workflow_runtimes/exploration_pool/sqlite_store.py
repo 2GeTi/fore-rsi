@@ -4,8 +4,8 @@
 """SQLite schema specification, WAL commit tokens, row serialization, and transactional file helpers.
 
 Owns the single canonical `explorations` table column specification (generating `CREATE TABLE`,
-`INSERT`, and `UPDATE` statements without duplicated column lists), 28B+24B WAL commit-token
-detection, recursive-CTE DAG cycle checks, and `ExitStack`-paired item file helpers.
+`INSERT`, and `UPDATE` statements without duplicated column lists), POSIX-lock-safe WAL
+commit-token detection, recursive-CTE DAG cycle checks, and `ExitStack`-paired item file helpers.
 """
 
 from __future__ import annotations
@@ -17,6 +17,7 @@ from collections.abc import Collection, Sequence
 from contextlib import ExitStack, suppress
 from pathlib import Path
 from stat import S_ISREG
+from typing import NamedTuple
 
 from pydantic import ValidationError
 
@@ -48,6 +49,7 @@ __all__ = [
     "INSERT_EXPLORATION_SQL",
     "SQLITE_BUSY_TIMEOUT_SECONDS",
     "UPDATE_EXPLORATION_SQL",
+    "DatabaseCommitToken",
     "allocate_item_workspace",
     "ancestor_ids_for_parents",
     "database_commit_token",
@@ -200,61 +202,77 @@ JSON_SERIALIZED_COLUMNS: tuple[str, ...] = (
 _ARCHIVED_ATTEMPT_FILE_RE = re.compile(r"^experiment_report\.attempt-(\d+)(?:-(\d+)s)?\.json$")
 
 
-def database_commit_token(database_path: Path) -> tuple[object, ...] | None:
-    """Read SQLite's file-change counter, WAL header, and SHM WAL-index header without open locks.
+class DatabaseCommitToken(NamedTuple):
+    """Stateless, POSIX-lock-safe change fingerprint for a SQLite WAL database."""
 
-    Combines `lineage.sqlite3`'s `(st_dev, st_ino, st_size, st_mtime_ns)` and 32-bit change counter
-    (`bytes[24:28]`), `lineage.sqlite3-wal`'s checkpoint/salt header (`bytes[12:24]`) and size, and
-    `lineage.sqlite3-shm`'s 96-byte dual `WalIndexHdr` (`iChange` + `mxFrame`) so both in-process,
-    external, and post-checkpoint in-place WAL commits invalidate caches deterministically across
-    Linux, macOS, and Windows.
+    db_dev: int
+    db_ino: int
+    db_size: int
+    db_mtime_ns: int
+    wal_ino: int
+    wal_size: int
+    wal_mtime_ns: int
+    wal_header: bytes
+    shm_ino: int
+    shm_size: int
+
+
+def database_commit_token(database_path: Path) -> DatabaseCommitToken | None:
+    """Read a POSIX-lock-safe SQLite DB/WAL/SHM commit fingerprint without opening locked files.
+
+    Called by `PoolChangeMonitor`, `ExplorationPool`, and `session_monitor` to detect external or
+    in-process commits across Linux, macOS, and Windows.
+
+    Invariant: on POSIX, calling `close()` on any file descriptor opened against `lineage.sqlite3`
+    or `lineage.sqlite3-shm` immediately drops all `fcntl()` advisory locks (including SQLite's
+    `WAL_DMS` and `WAL_READ_LOCK` locks) held by every open SQLite connection in the same process,
+    allowing concurrent writers or `--ssh` mirrors to truncate `-shm` underneath active readers and
+    trigger `SIGBUS` in `walFindFrame`. Inspect `lineage.sqlite3` and `-shm` strictly via `stat()`,
+    reading only the 24-byte WAL header (`bytes[12:24]`) from `-wal` where SQLite holds no locks.
     """
     try:
         db_stat = database_path.stat()
-        with database_path.open("rb") as db_stream:
-            db_header = db_stream.read(28)
     except OSError:
         return None
-    change_counter = db_header[24:28] if len(db_header) >= 28 else b""
     wal_path = database_path.with_name(f"{database_path.name}-wal")
+    wal_ino = 0
     wal_size = 0
-    wal_mtime = 0
+    wal_mtime_ns = 0
     wal_header = b""
     try:
         wal_stat = wal_path.stat()
         wal_size = wal_stat.st_size
-        # An empty 0-byte `-wal` file carries zero uncommitted frames; normalize its mtime to 0 so
-        # merely opening a read connection never perturbs the commit token.
+        # An empty 0-byte `-wal` file carries zero uncommitted frames; normalize its inode/mtime to
+        # 0 so merely opening a read connection never perturbs the commit token.
         if wal_size > 0:
-            wal_mtime = wal_stat.st_mtime_ns
+            wal_ino = wal_stat.st_ino
+            wal_mtime_ns = wal_stat.st_mtime_ns
             if wal_size >= 24:
                 with wal_path.open("rb") as wal_stream:
                     wal_header = wal_stream.read(24)[12:24]
     except OSError:
         pass
     shm_path = database_path.with_name(f"{database_path.name}-shm")
+    shm_ino = 0
     shm_size = 0
-    shm_header = b""
     if wal_size > 0:
         try:
             shm_stat = shm_path.stat()
+            shm_ino = shm_stat.st_ino
             shm_size = shm_stat.st_size
-            if shm_size >= 96:
-                with shm_path.open("rb") as shm_stream:
-                    shm_header = shm_stream.read(96)
         except OSError:
             pass
-    return (
-        db_stat.st_dev,
-        db_stat.st_ino,
-        db_stat.st_size,
-        db_stat.st_mtime_ns,
-        change_counter,
-        wal_size,
-        wal_mtime,
-        wal_header,
-        shm_size,
-        shm_header,
+    return DatabaseCommitToken(
+        db_dev=db_stat.st_dev,
+        db_ino=db_stat.st_ino,
+        db_size=db_stat.st_size,
+        db_mtime_ns=db_stat.st_mtime_ns,
+        wal_ino=wal_ino,
+        wal_size=wal_size,
+        wal_mtime_ns=wal_mtime_ns,
+        wal_header=wal_header,
+        shm_ino=shm_ino,
+        shm_size=shm_size,
     )
 
 

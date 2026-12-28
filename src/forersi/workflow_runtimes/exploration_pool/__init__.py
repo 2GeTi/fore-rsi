@@ -61,6 +61,7 @@ from forersi.workflow_runtimes.exploration_pool.record_markdown import (
     resolve_item_knowledge_refs,
 )
 from forersi.workflow_runtimes.exploration_pool.sqlite_store import (
+    DatabaseCommitToken,
     database_commit_token,
     sync_rebased_exploration_files,
 )
@@ -77,6 +78,7 @@ __all__ = [
     "MIN_NON_MERGE_NODES_BETWEEN_SYNTHESES",
     "PROGRESS_FILENAME",
     "SETTLED_EXPLORATION_STATUSES",
+    "DatabaseCommitToken",
     "ExecutionEfficiencySummary",
     "ExplorationItem",
     "ExplorationItemStatus",

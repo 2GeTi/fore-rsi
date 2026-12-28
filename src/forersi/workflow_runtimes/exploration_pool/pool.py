@@ -57,6 +57,7 @@ from forersi.workflow_runtimes.exploration_pool.sqlite_store import (
     INSERT_EXPLORATION_SQL,
     SQLITE_BUSY_TIMEOUT_SECONDS,
     UPDATE_EXPLORATION_SQL,
+    DatabaseCommitToken,
     allocate_item_workspace,
     ancestor_ids_for_parents,
     database_commit_token,
@@ -116,7 +117,7 @@ class PoolChangeMonitor:
         self._connection: sqlite3.Connection | None = None
         self._db_identity: _DatabaseFileIdentity | None = None
         self._last_data_version: int | None = None
-        self._last_commit_token: tuple[object, ...] | None = None
+        self._last_commit_token: DatabaseCommitToken | None = None
         self._had_database = False
         self._dirty_retry = True
 
@@ -186,11 +187,18 @@ class PoolChangeMonitor:
                     if post_identity[0] == identity[0]:
                         self._db_identity = post_identity
                 data_version = int(row[0])
+                data_version_changed = data_version != self._last_data_version
+                token_changed = token != self._last_commit_token
+                if data_version_changed and not token_changed:
+                    # In-place post-checkpoint WAL commits can advance SQLite's `PRAGMA data_version`
+                    # within one coarse filesystem mtime tick; clear the cached snapshot keyed by the
+                    # unchanged stat token so `read_progress()` reloads fresh rows cleanly.
+                    self._pool._invalidate_snapshot_cache()
                 changed = (
                     not self._had_database
                     or self._dirty_retry
-                    or data_version != self._last_data_version
-                    or token != self._last_commit_token
+                    or data_version_changed
+                    or token_changed
                 )
                 self._had_database = True
                 self._last_data_version = data_version
@@ -250,15 +258,15 @@ class ExplorationPool:
         self.on_update: Callable[[], None] | None = None
         self.on_settled: Callable[[], None] | None = None
         self.cache_lock = threading.RLock()
-        self.cached_token: tuple[object, ...] | None = None
+        self.cached_token: DatabaseCommitToken | None = None
         self.cached_all_items: tuple[ExplorationItem, ...] = ()
         self.cached_items_by_id: dict[str, ExplorationItem] = {}
         self.cached_catalog: tuple[dict[str, object], ...] | None = None
         self.cached_catalog_landmarks: tuple[ReferenceLandmark, ...] | None = None
         self.active_work_span_counts: dict[str, int] = {}
         self.closed_active_work_spans: dict[str, list[tuple[float, float]]] = {}
-        self.progress_field_cache: dict[str, tuple[object, tuple[object, ...] | None]] = {}
-        self._cached_progress_token: tuple[object, ...] | None = None
+        self.progress_field_cache: dict[str, tuple[object, DatabaseCommitToken | None]] = {}
+        self._cached_progress_token: DatabaseCommitToken | None = None
         self._cached_session_progress: SessionProgress = SessionProgress()
         if not read_only:
             self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -1547,8 +1555,8 @@ class ExplorationPool:
         """Run a `BEGIN IMMEDIATE` transaction paired with an `ExitStack` that rolls back file edits on error."""
         if self.read_only:
             raise PermissionError("Cannot modify a read-only exploration pool.")
-        pre_token: tuple[object, ...] | None = None
-        post_token: tuple[object, ...] | None = None
+        pre_token: DatabaseCommitToken | None = None
+        post_token: DatabaseCommitToken | None = None
         external_write_seen = False
         with self.connection() as database, ExitStack() as undo:
             database.execute("BEGIN IMMEDIATE")
@@ -1610,6 +1618,15 @@ class ExplorationPool:
             with logger.catch(message="Exploration committed but update notification failed"):
                 self.on_update()
 
+    def _invalidate_snapshot_cache(self) -> None:
+        """Drop in-memory snapshot caches so the next read queries SQLite directly."""
+        with self.cache_lock:
+            self.cached_token = None
+            self._cached_progress_token = None
+            self.cached_catalog = None
+            self.cached_catalog_landmarks = None
+            self.progress_field_cache.clear()
+
     def refresh_snapshot_cache(self, *, require_db: bool) -> tuple[ExplorationItem, ...]:
         """Refresh `cached_all_items` and `cached_items_by_id` when the SQLite/WAL commit token changes."""
         token = database_commit_token(self.database_path)
@@ -1637,8 +1654,8 @@ class ExplorationPool:
             self.read_only
             and not require_db
             and token is not None
-            and token[2] == 0
-            and token[5] == 0
+            and token.db_size == 0
+            and token.wal_size == 0
         ):
             # Concurrent writer created a 0-byte `lineage.sqlite3` before committing `initialize_schema`.
             self.cached_token = None
