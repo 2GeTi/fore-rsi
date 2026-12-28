@@ -405,10 +405,8 @@ def validate_session_launch_state(
         )
     if not saved and config.session_action == "resume":
         usage_error(f"Session {name!r} does not exist.")
-    if config.workflow.account_profiles:
+    if config.workflow.account_profiles or config.workflow.entry_effort is not None:
         import json
-
-        from forersi.agent_runtimes.session_profiles import validate_cli_account_profile_specs
 
         effective_harness = config.workflow.harness_or_default
         if saved and config.workflow.harness is None:
@@ -422,13 +420,31 @@ def validate_session_launch_state(
                 cleaned_harness = saved_harness.strip()
                 if cleaned_harness:
                     effective_harness = cleaned_harness
-        try:
-            validate_cli_account_profile_specs(
-                config.workflow.account_profiles,
-                default_harness=effective_harness,
-            )
-        except ValueError as error:
-            usage_error(str(error))
+        if config.workflow.entry_effort is not None:
+            from forersi.agent_runtimes import canonical_harness_name
+            from forersi.agent_runtimes.authentication import HARNESS_SUPPORTED_EFFORTS
+
+            try:
+                resolved_harness = canonical_harness_name(effective_harness)
+            except ValueError as error:
+                usage_error(str(error))
+            supported_efforts = HARNESS_SUPPORTED_EFFORTS[resolved_harness]
+            if config.workflow.entry_effort not in supported_efforts:
+                supported_list = ", ".join(sorted(supported_efforts))
+                usage_error(
+                    f"Harness {resolved_harness!r} does not support --effort "
+                    f"{config.workflow.entry_effort!r} (supported: {supported_list})."
+                )
+        if config.workflow.account_profiles:
+            from forersi.agent_runtimes.session_profiles import validate_cli_account_profile_specs
+
+            try:
+                validate_cli_account_profile_specs(
+                    config.workflow.account_profiles,
+                    default_harness=effective_harness,
+                )
+            except ValueError as error:
+                usage_error(str(error))
     if saved and config.session_action is None:
         try:
             conflicts = WorkflowRunner.conflicting_new_session_options(

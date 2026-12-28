@@ -120,6 +120,7 @@ __all__ = [
     "format_session_model_family_readiness_line",
     "has_healthy_session_oauth_profile",
     "has_pending_seat_assignment_switch",
+    "healthy_family_canonical_slugs",
     "is_member_mid_conversation",
     "list_session_enabled_profiles",
     "load_account_pool_snapshot",
@@ -1188,7 +1189,7 @@ def summarize_session_model_family_readiness(
     return tuple(rows)
 
 
-def _healthy_family_canonical_slugs(
+def healthy_family_canonical_slugs(
     short_harness: str,
     family: str,
     *,
@@ -1283,6 +1284,14 @@ def _healthy_family_canonical_slugs(
             slugs.append("openai-codex/gpt-5.3-codex-spark")
         elif "codex" in clean_family:
             slugs.append("openai-codex/gpt-5.4")
+        elif "haiku" in clean_family:
+            slugs.append("anthropic/claude-haiku-4-5")
+        elif "anthropic" in clean_family or "claude" in clean_family:
+            slugs.append("anthropic/claude-sonnet-4-6")
+        elif "openai" in clean_family:
+            slugs.append("openai/gpt-5.4")
+        elif "deepseek" in clean_family:
+            slugs.append("deepseek/deepseek-reasoner")
         return tuple(dict.fromkeys(slugs))
 
     return ()
@@ -1315,7 +1324,7 @@ def format_session_model_family_readiness_line(
                 if is_api_key
                 else f"{healthy_n}/{enabled_n} healthy"
             )
-            slugs = _healthy_family_canonical_slugs(
+            slugs = healthy_family_canonical_slugs(
                 short_harness,
                 family,
                 is_api_key=is_api_key,

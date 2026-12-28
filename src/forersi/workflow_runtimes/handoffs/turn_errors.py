@@ -116,6 +116,8 @@ INVALID_MODEL_RE = re.compile(
     r"|\bmodel\s+['\"]?[^\s'\"]+['\"]?\s+(?:does not exist|is not found|not found)\b"
     r"|\b(?:unknown|unrecognized)\s+model\b"
     r"|not recognized as a known model"
+    r"|\bno model found matching\b"
+    r"|\bprovider\s+['\"]?[^\s'\"]+['\"]?\s+not found\b"
     r"|\binvalid model selection\b"
     r"|do not have access to (?:the )?model\b"
     r"|\bis not available on the [^\n]{1,60} plan\b",

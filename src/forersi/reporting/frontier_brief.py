@@ -63,6 +63,7 @@ from . import (
     format_catalog_external_anchor_clauses,
     format_catalog_metric_value,
     format_catalog_unbeaten_streak,
+    format_report_outcome,
     parse_catalog_entries,
     resolve_catalog_leader_ids,
 )
@@ -143,9 +144,9 @@ def write_frontier_brief(
     exec_eff = summarize_execution_efficiency(resolved_items)
     exec_eff_line = (
         (
-            f"实验启动与热复用：{exec_eff.format_summary(is_zh=True)}"
+            f"评测复用与耗时：{exec_eff.format_summary(is_zh=True)}"
             if is_zh
-            else f"Evaluation launch & reuse: {exec_eff.format_summary(is_zh=False)}"
+            else f"Evaluation reuse & timing: {exec_eff.format_summary(is_zh=False)}"
         )
         if exec_eff.total_runs > 0
         else None
@@ -446,8 +447,9 @@ def render_brief_header_lines(
     if cadence_policy_line:
         lines.append(cadence_policy_line)
     if outcome:
+        formatted_outcome = format_report_outcome(outcome, is_zh=is_zh) or outcome
         prefix = "当前状态：" if is_zh else "Outcome: "
-        lines.append(f"{prefix}{compact_report_cell(outcome, max_chars=180)}")
+        lines.append(f"{prefix}{compact_report_cell(formatted_outcome, max_chars=180)}")
     lines.append("")
     return lines
 
@@ -507,7 +509,7 @@ def render_brief_hot_index_lines(
         hot_rows.extend(f"  {t}" for t in triples)
     if not hot_rows:
         return []
-    return ["## 首屏热索引" if is_zh else "## Screen-1 Hot Index", "", *hot_rows, ""]
+    return ["## 当前要点" if is_zh else "## Current Snapshot", "", *hot_rows, ""]
 
 
 def render_brief_catalog_lines(
@@ -525,6 +527,13 @@ def render_brief_catalog_lines(
     canonical_entries = [e for e in shown_catalog if e.is_canonical_series]
     scoped_entries = [e for e in shown_catalog if not e.is_canonical_series]
 
+    def _format_val_with_unit(val: object, unit: str) -> str:
+        val_txt = format_catalog_metric_value(val)
+        clean_unit = unit.strip()
+        if not clean_unit:
+            return val_txt
+        return f"{val_txt}{clean_unit}" if clean_unit == "%" else f"{val_txt} {clean_unit}"
+
     def _format_entry_bullet(entry: CatalogMetricEntry) -> str:
         unit = entry.unit
         streak = format_catalog_unbeaten_streak(
@@ -534,19 +543,26 @@ def render_brief_catalog_lines(
             style="brief",
         )
         base_val_unit = (
-            f"{format_catalog_metric_value(entry.baseline_value)} {unit}".strip()
+            _format_val_with_unit(entry.baseline_value, unit)
             if entry.baseline_value is not None
             else ""
         )
         if entry.baseline_value is not None:
-            base_note = f"{base_val_unit}{open_p}{entry.baseline_source}{close_p}"
+            raw_bsrc = (entry.baseline_source or "").strip()
+            clean_bsrc = (
+                raw_bsrc.replace(" (reference)", "，参考" if is_zh else ", reference")
+                if raw_bsrc
+                else ""
+            )
+            base_note = f"{base_val_unit}{open_p}{clean_bsrc}{close_p}"
         elif entry.baseline_settled:
             base_note = "#0 未测此项" if is_zh else "not measured on #0"
         else:
             base_note = "待 #0 实验" if is_zh else "pending #0"
         ref_clause = ""
+        ref_only_note = ""
         if entry.best_reference_value is not None and entry.best_reference_source is not None:
-            ref_val = f"{format_catalog_metric_value(entry.best_reference_value)} {unit}".strip()
+            ref_val = _format_val_with_unit(entry.best_reference_value, unit)
             ref_delta = (
                 (
                     f"，较基线 {entry.best_reference_vs_baseline}"
@@ -556,16 +572,13 @@ def render_brief_catalog_lines(
                 if entry.best_reference_vs_baseline
                 else ""
             )
+            ref_only_note = f"{ref_val}{open_p}{entry.best_reference_source}{ref_delta}{close_p}"
             ref_prefix = (
-                ("；当前阶梯最优 " if is_zh else "; ladder best ")
-                if not entry.is_canonical_series and entry.best_value is None
-                else ("；另有阶梯/快筛待正式评测确认 " if is_zh else "; ladder reference ")
+                "；另有阶梯/快筛待正式评测确认 " if is_zh else "; ladder reference "
             )
-            ref_clause = (
-                f"{ref_prefix}{ref_val}{open_p}{entry.best_reference_source}{ref_delta}{close_p}"
-            )
+            ref_clause = f"{ref_prefix}{ref_only_note}"
         if entry.best_value is not None and entry.best_source is not None:
-            best_val = f"{format_catalog_metric_value(entry.best_value)} {unit}".strip()
+            best_val = _format_val_with_unit(entry.best_value, unit)
             delta_clause = (
                 (
                     f"，较基线 {entry.best_vs_baseline}"
@@ -582,8 +595,8 @@ def render_brief_catalog_lines(
             )
         else:
             best_note = (
-                ref_clause.lstrip("；; ")
-                if (not entry.is_canonical_series and ref_clause)
+                ref_only_note
+                if (not entry.is_canonical_series and ref_only_note)
                 else ("暂无正式评测结果" if is_zh else "no canonical run yet") + ref_clause
             )
 
@@ -594,15 +607,17 @@ def render_brief_catalog_lines(
         )
         ext_clauses = format_catalog_external_anchor_clauses(entry, is_zh=is_zh)
         ext_suffix = f" | {' | '.join(ext_clauses)}" if ext_clauses else ""
+        best_label_zh = "当前最优" if not entry.is_canonical_series else "当前最强"
+        best_label_en = "Best" if not entry.is_canonical_series else "Strongest"
         if is_zh:
             dir_note = "越高越好" if entry.direction == "higher" else "越低越好"
             return (
                 f"- {scope_badge}`{entry.condition} / {entry.metric}`（{unit}，{dir_note}）："
-                f"初始基线 {base_note} | 当前最强 {best_note}{ext_suffix}"
+                f"初始基线 {base_note} | {best_label_zh} {best_note}{ext_suffix}"
             )
         return (
             f"- {scope_badge}`{entry.condition} / {entry.metric}` ({unit}, {entry.direction} is better): "
-            f"Baseline {base_note} | Strongest {best_note}{ext_suffix}"
+            f"Baseline {base_note} | {best_label_en} {best_note}{ext_suffix}"
         )
 
     lines: list[str] = ["## 核心指标进展" if is_zh else "## Metric Progress", ""]
@@ -612,7 +627,7 @@ def render_brief_catalog_lines(
         if canonical_entries:
             lines.append("")
             lines.append(
-                "### 分作用域与递进阶梯进展" if is_zh else "### Scoped & Ladder Rung Progress"
+                "### 辅助与快筛指标" if is_zh else "### Supporting & Fast-Screen Metrics"
             )
             lines.append("")
         lines.extend(_format_entry_bullet(entry) for entry in scoped_entries)
@@ -1101,20 +1116,32 @@ def render_synthesis_reference_lines(
         shown_unabs = unabsorbed_mature_nodes[:MAX_FRONTIER_UNMERGED_LEAVES]
         unabs_tags = ", ".join(
             f"`#{it.exploration_id}` ({it.name}{leaf_source_tag(it)}"
-            + (f"; {'; '.join(it.reusable_contributions[:2])}" if it.reusable_contributions else "")
+            + (
+                f"; {compact_report_cell('; '.join(it.reusable_contributions[:2]), max_chars=96)}"
+                if it.reusable_contributions
+                else ""
+            )
             + ")"
             for it in shown_unabs
         )
         if len(unabsorbed_mature_nodes) > len(shown_unabs):
             extra_unabs = len(unabsorbed_mature_nodes) - len(shown_unabs)
             unabs_tags += f" 等另 {extra_unabs} 个" if is_zh else f" (+{extra_unabs} more)"
+        leader_ref_zh = (
+            "基线 `#0`" if primary_leader_id == BASELINE_ID else f"当前领跑主干 `#{primary_leader_id}`"
+        )
+        leader_ref_en = (
+            "baseline `#0`"
+            if primary_leader_id == BASELINE_ID
+            else f"current leader `#{primary_leader_id}`"
+        )
         if is_zh:
             out.append(
-                f"- 尚未并入当前领跑主干 `#{primary_leader_id}` 祖先链的可吸纳成熟垫脚石或正交分支：{unabs_tags}。可直接传入 `parent_exploration_ids` 合流吸纳（将选定的开发起点排在首位），或单独基于它们分叉继续深挖。"
+                f"- 尚未并入{leader_ref_zh}的成熟垫脚石或正交分支：{unabs_tags}。可直接传入 `parent_exploration_ids` 合流吸纳（将选定的开发起点排在首位），或单独基于它们分叉继续深挖。"
             )
         else:
             out.append(
-                f"- Unabsorbed mature stepping stones and orthogonal branches (not yet in current leader `#{primary_leader_id}` ancestry): {unabs_tags}. "
+                f"- Unabsorbed mature stepping stones and orthogonal branches (not yet merged into {leader_ref_en}): {unabs_tags}. "
                 "Pass directly in `parent_exploration_ids` to absorb (placing your chosen starting checkout base first) or branch from them directly."
             )
     elif len(unmerged_leaves) >= 2:
@@ -1352,7 +1379,10 @@ def render_shared_infrastructure_lines(
         "",
     ]
     for entry in shown:
-        desc = compact_report_cell(entry.summary or entry.title, max_chars=140)
+        raw_desc = (entry.summary or "").strip()
+        if not raw_desc and entry.title.strip() != entry.path.name:
+            raw_desc = entry.title.strip()
+        desc = compact_report_cell(raw_desc, max_chars=140) if raw_desc else ""
         out.append(f"- `{entry.key}`: {desc}" if desc else f"- `{entry.key}`")
     if len(reusable_global) > len(shown):
         omitted = len(reusable_global) - len(shown)

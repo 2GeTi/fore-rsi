@@ -1128,31 +1128,41 @@ class ExecutionEfficiencySummary:
         """Format a compact human-readable execution-mode and startup-vs-eval split clause."""
         if self.total_runs <= 0:
             return "暂无已记录的评测运行" if is_zh else "0 evaluation runs recorded"
-        counts_clause = (
-            f"hot_reload {self.hot_reload_runs} / warm_reuse {self.warm_reuse_runs} / "
-            f"cold_start {self.cold_start_runs}"
-        )
         hit_pct = self.warm_or_hot_pct
         if hit_pct is not None:
-            uncls = (
-                (
-                    f"，另 {self.unclassified_runs} 次未标注模式"
-                    if is_zh
-                    else f", +{self.unclassified_runs} unrecorded"
-                )
-                if self.unclassified_runs > 0
-                else ""
-            )
-            rate_clause = (
-                f"（热加载/常驻连测命中率 {hit_pct:.0f}%{uncls}）"
-                if is_zh
-                else f" ({hit_pct:.0f}% warm/hot reuse{uncls})"
-            )
+            if is_zh:
+                parts: list[str] = []
+                if self.hot_reload_runs:
+                    parts.append(f"热加载 {self.hot_reload_runs} 次")
+                if self.warm_reuse_runs:
+                    parts.append(f"常驻复用 {self.warm_reuse_runs} 次")
+                if self.cold_start_runs or not parts:
+                    parts.append(f"冷启动 {self.cold_start_runs} 次")
+                if self.unclassified_runs > 0:
+                    parts.append(f"未标注 {self.unclassified_runs} 次")
+                mode_clause = f"{'、'.join(parts)}（热/常驻复用率 {hit_pct:.0f}%）"
+            else:
+                parts = []
+                if self.hot_reload_runs:
+                    parts.append(
+                        f"{self.hot_reload_runs} hot reload{'s' if self.hot_reload_runs != 1 else ''}"
+                    )
+                if self.warm_reuse_runs:
+                    parts.append(
+                        f"{self.warm_reuse_runs} warm reuse{'s' if self.warm_reuse_runs != 1 else ''}"
+                    )
+                if self.cold_start_runs or not parts:
+                    parts.append(
+                        f"{self.cold_start_runs} cold start{'s' if self.cold_start_runs != 1 else ''}"
+                    )
+                if self.unclassified_runs > 0:
+                    parts.append(f"{self.unclassified_runs} unrecorded")
+                mode_clause = f"{', '.join(parts)} ({hit_pct:.0f}% reused)"
         else:
-            rate_clause = (
-                f"（共 {self.total_runs} 次评测未标注启动模式）"
+            mode_clause = (
+                f"共 {self.total_runs} 次评测（未记录启动模式）"
                 if is_zh
-                else f" (execution_mode unrecorded across {self.total_runs} run(s))"
+                else f"{self.total_runs} run{'s' if self.total_runs != 1 else ''} (launch mode not recorded)"
             )
         span = self.startup_load_seconds + self.active_eval_seconds
         if self.timed_runs > 0 and span > 0.0:
@@ -1161,13 +1171,13 @@ class ExecutionEfficiencySummary:
             load_lbl = format_seconds(round(self.startup_load_seconds))
             eval_lbl = format_seconds(round(self.active_eval_seconds))
             time_clause = (
-                f"；启动加载 {load_lbl}（{load_pct}%）vs 有效压测 {eval_lbl}（{eval_pct}%）"
+                f"；启动加载 {load_lbl}（{load_pct}%），有效评测 {eval_lbl}（{eval_pct}%）"
                 if is_zh
-                else f"; startup/load {load_lbl} ({load_pct}%) vs active eval {eval_lbl} ({eval_pct}%)"
+                else f"; startup {load_lbl} ({load_pct}%), active eval {eval_lbl} ({eval_pct}%)"
             )
         else:
             time_clause = ""
-        return f"{counts_clause}{rate_clause}{time_clause}"
+        return f"{mode_clause}{time_clause}"
 
 
 def summarize_execution_efficiency(
@@ -1350,18 +1360,23 @@ def format_item_execution_efficiency(
     is_zh: bool = False,
 ) -> str:
     """Format a compact per-node execution mode and startup/active-eval timing tag."""
+    mode_labels = (
+        {"hot_reload": "热加载", "warm_reuse": "常驻复用", "cold_start": "冷启动"}
+        if is_zh
+        else {"hot_reload": "hot reload", "warm_reuse": "warm reuse", "cold_start": "cold start"}
+    )
     parts: list[str] = []
     if item.execution_mode:
-        parts.append(item.execution_mode)
+        parts.append(mode_labels.get(item.execution_mode, item.execution_mode.replace("_", " ")))
     if item.startup_load_seconds is not None or item.active_eval_seconds is not None:
         load_s = round(float(item.startup_load_seconds or 0.0), 1)
         act_s = round(float(item.active_eval_seconds or 0.0), 1)
         parts.append(
-            f"加载 {load_s:g}s / 压测 {act_s:g}s"
+            f"加载 {load_s:g}s，评测 {act_s:g}s"
             if is_zh
-            else f"load {load_s:g}s / eval {act_s:g}s"
+            else f"load {load_s:g}s, eval {act_s:g}s"
         )
-    return ", ".join(parts)
+    return ("，" if is_zh else ", ").join(parts)
 
 
 @dataclass(frozen=True)

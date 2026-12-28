@@ -247,22 +247,45 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
                 target_dir,
                 companion_session_directory=inner_target_dir,
             )
-            reflection_interval = (
+            # `overhead_dilation` already throttles how frequently Watchdog wakes up; avoid
+            # double-penalizing strategic reflection by dilating `reflection_interval` again.
+            reflection_interval = base_reflection_interval
+            prior_reflection_count = max(
+                workflow.checkpoint.reflection_count,
+                sum(1 for sample in workflow.checkpoint.checkin_history if sample.is_reflection),
+            )
+            last_reflection_review_number = max(
+                workflow.checkpoint.last_reflection_review_number,
                 max(
-                    base_reflection_interval,
-                    round(base_reflection_interval * turn_pacing.overhead_dilation),
-                )
-                if base_reflection_interval > 0 and turn_pacing.overhead_dilation > 1.2
-                else base_reflection_interval
+                    (
+                        sample.review_number
+                        for sample in workflow.checkpoint.checkin_history
+                        if sample.is_reflection
+                    ),
+                    default=0,
+                ),
+            )
+            periodic_reflection_due = bool(
+                reflection_interval > 0
+                and rev_num - last_reflection_review_number >= reflection_interval
+            )
+            mid_horizon_reflection_due = bool(
+                reflection_interval > 0
+                and prior_reflection_count == 0
+                and rev_num >= 2
+                and turn_pacing.time_budget_seconds is not None
+                and turn_pacing.remaining_time_ratio <= 0.55
             )
             is_owner_reflection_turn = (
-                reflection_interval > 0 and rev_num > 0 and rev_num % reflection_interval == 0
+                reflection_interval > 0
+                and rev_num > 0
+                and (periodic_reflection_due or mid_horizon_reflection_due)
             )
             reflection_cycle_number = (
-                rev_num // reflection_interval if is_owner_reflection_turn else 0
+                (prior_reflection_count + 1) if is_owner_reflection_turn else 0
             )
             next_reflection_in = (
-                reflection_interval - (rev_num % reflection_interval)
+                max(1, reflection_interval - (rev_num - last_reflection_review_number))
                 if reflection_interval > 0 and not is_owner_reflection_turn
                 else 0
             )

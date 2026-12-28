@@ -1521,6 +1521,12 @@ class ExperimentLeaseTable:
             "resource_grant": ", ".join(lease.units) if lease is not None else "menu_claim",
             "evaluation_mode": eval_mode,
             "execution_mode": lease.execution_mode if lease is not None else item.execution_mode,
+            "topology_key": (
+                lease.topology_key
+                if lease is not None and lease.topology_key
+                else item.topology_key
+            )
+            or "default",
             "expected_duration_seconds": item.expected_duration_seconds,
             "has_prior_screen_evidence": prior_screen,
             "queue_priority_tier": tier_labels.get(tier_num, "unscreened_full"),

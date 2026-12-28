@@ -311,6 +311,8 @@ class SidecarWatchdogCheckpoint(LeadCheckerCheckpoint):
     pending_interventions: list[WatchdogInterventionRecord] = Field(default_factory=list)
     watchdog_reflection_interval_override: int | None = None
     reflection_policy_revision: int = 0
+    reflection_count: int = 0
+    last_reflection_review_number: int = 0
     checkin_history: list[WatchdogCheckinSample] = Field(default_factory=list)
 
     def record_checkin_sample(
@@ -327,6 +329,15 @@ class SidecarWatchdogCheckpoint(LeadCheckerCheckpoint):
         wake_reasons: Sequence[str],
     ) -> None:
         """Append one completed check-in sample while keeping `checkin_history` bounded."""
+        if is_reflection:
+            self.reflection_count = max(
+                self.reflection_count,
+                sum(1 for sample in self.checkin_history if sample.is_reflection),
+            ) + 1
+            self.last_reflection_review_number = max(
+                self.last_reflection_review_number,
+                review_number,
+            )
         self.checkin_history.append(
             WatchdogCheckinSample(
                 review_number=review_number,

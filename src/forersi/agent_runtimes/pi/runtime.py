@@ -409,13 +409,17 @@ class PiAgentRuntime(AgentRuntime):
                 hook = terminal_executable().with_name(hook.name)
             launch_arguments.extend(["--extension", str(hook)])
 
-        # Pi's native session picker scans `--session-dir`; isolate each member's directory.
+        # Pi's native session picker scans `--session-dir`; isolate each member's directory
+        # and block user-global extensions, prompt templates, and skills (explicit `--extension`
+        # and `--skill` flags still load ForeRSI's IPC/MCP bridges and mounted session skills).
         launch_arguments.extend(
             [
                 "--session-dir",
                 str(self.session_directory),
                 "--session",
                 str(self.record_file),
+                "--no-extensions",
+                "--no-prompt-templates",
                 "--no-skills",
             ]
         )
@@ -1403,11 +1407,11 @@ class PiAgentRuntime(AgentRuntime):
                 if Path(item).expanduser().is_dir()
             )
         )
-        isolation_flags: list[str] = ["--no-skills"]
+        isolation_flags: list[str] = ["--no-skills", "--no-prompt-templates"]
         for skill_dir in resolved_skill_dirs:
             isolation_flags.extend(["--skill", str(skill_dir)])
         if read_only:
-            isolation_flags.extend(["--no-prompt-templates", "--no-context-files"])
+            isolation_flags.append("--no-context-files")
             tool_flags = (
                 ["--tools", "read,grep,find,ls"]
                 if (has_extra_dirs or resolved_skill_dirs)

@@ -282,7 +282,10 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
     # -------------------------------------------------------------------------
 
     def prepare_claude_command_options(
-        self, *, system_prompt: str | None
+        self,
+        *,
+        system_prompt: str | None,
+        disable_slash_commands_when_no_skills: bool = False,
     ) -> tuple[list[str], Path, Path]:
         """Bind the member's Claude session/context state and return `(common_options, profile, instructions)`."""
         profile = resolve_profile_config_dir(
@@ -340,6 +343,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
             options.extend(["--autocompact", str(auto_compact_window)])
         if self.agent_config.effort is not None:
             options.extend(["--effort", self.agent_config.effort])
+        skill_plugin_dir: Path | None = None
         if self.skill_directories:
             from forersi.workflow_runtimes.knowledge.skills import ensure_claude_skill_plugin_dir
 
@@ -351,6 +355,8 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                     for accessible in self.launched_directories
                 ):
                     options.extend(["--add-dir", str(skill_plugin_dir)])
+        if disable_slash_commands_when_no_skills and skill_plugin_dir is None:
+            options.append("--disable-slash-commands")
         instructions = self.get_agent_file_path(".instructions.md")
         if system_prompt is not None:
             write_private_text(instructions, system_prompt)
@@ -397,7 +403,8 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
     def build_headless_command(self, executable: Path) -> tuple[list[str], Path]:
         """Build a replayable `claude -p --output-format stream-json` command and return `(argv, profile)`."""
         common_options, profile, instructions = self.prepare_claude_command_options(
-            system_prompt=self.effective_system_prompt()
+            system_prompt=self.effective_system_prompt(),
+            disable_slash_commands_when_no_skills=True,
         )
         options = ["-p", "--output-format", "stream-json", "--verbose", *common_options]
         if instructions.is_file() and instructions.stat().st_size > 0:

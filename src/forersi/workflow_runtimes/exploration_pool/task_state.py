@@ -213,47 +213,47 @@ class ExplorationCadencePolicy:
         """Format active exploration cadence, restudy, knowledge, and Watchdog reflection thresholds."""
         if is_zh:
             merge_cap = (
-                "暂停多父合流（`max_inflight_syntheses=0`）"
+                "暂停多父合流"
                 if self.max_inflight_syntheses == 0
-                else f"在途多父合流上限 `{self.max_inflight_syntheses}`"
+                else f"在途多父合流上限 {self.max_inflight_syntheses}"
             )
             kb_cap = (
-                "场内知识整理关闭（`knowledge_curation_interval=0`）"
+                "场内知识整理暂停"
                 if self.knowledge_curation_interval == 0
-                else f"场内知识整理步长 `{self.knowledge_curation_interval}`"
+                else f"每 {self.knowledge_curation_interval} 个节点整理知识"
             )
             wd_cap = (
-                "看门狗周期战略反思关闭（`watchdog_reflection_interval=0`）"
+                "看门狗战略反思已关闭"
                 if self.watchdog_reflection_interval == 0
-                else f"看门狗战略反思步长 `{self.watchdog_reflection_interval}`"
+                else f"看门狗每 {self.watchdog_reflection_interval} 次巡检做战略反思"
             )
-            source = "（含运行时动态调整）" if self.has_overrides else ""
+            source = "（运行时已动态调整）" if self.has_overrides else ""
             return (
-                f"{merge_cap}，合流最小非合并节点间隔 "
-                f"`{self.min_non_merge_nodes_between_syntheses}`，"
-                f"卡点重学连续无进展阈值 `{self.impasse_restudy_streak}`，"
+                f"{merge_cap}，合流最小非合并间隔 "
+                f"{self.min_non_merge_nodes_between_syntheses}，"
+                f"卡点重学阈值 {self.impasse_restudy_streak}，"
                 f"{kb_cap}，{wd_cap}{source}"
             )
         merge_cap = (
-            "multi-parent merges paused (`max_inflight_syntheses=0`)"
+            "multi-parent merges paused"
             if self.max_inflight_syntheses == 0
-            else f"max in-flight multi-parent merges `{self.max_inflight_syntheses}`"
+            else f"max {self.max_inflight_syntheses} in-flight merges"
         )
         kb_cap = (
-            "live knowledge curation paused (`knowledge_curation_interval=0`)"
+            "live knowledge curation paused"
             if self.knowledge_curation_interval == 0
-            else f"live knowledge interval `{self.knowledge_curation_interval}`"
+            else f"knowledge curation every {self.knowledge_curation_interval} nodes"
         )
         wd_cap = (
-            "watchdog owner reflection disabled (`watchdog_reflection_interval=0`)"
+            "watchdog strategic reflection off"
             if self.watchdog_reflection_interval == 0
-            else f"watchdog owner reflection every `{self.watchdog_reflection_interval}` check-ins"
+            else f"watchdog strategic reflection every {self.watchdog_reflection_interval} check-ins"
         )
-        source = " (live runtime override active)" if self.has_overrides else ""
+        source = " (live override)" if self.has_overrides else ""
         return (
             f"{merge_cap}, min non-merge spacing "
-            f"`{self.min_non_merge_nodes_between_syntheses}`, "
-            f"impasse restudy streak `{self.impasse_restudy_streak}`, "
+            f"{self.min_non_merge_nodes_between_syntheses}, "
+            f"impasse restudy streak {self.impasse_restudy_streak}, "
             f"{kb_cap}, {wd_cap}{source}"
         )
 

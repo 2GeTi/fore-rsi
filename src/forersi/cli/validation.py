@@ -339,6 +339,23 @@ def validate_config(config: Config, arguments: Sequence[str]) -> None:
             print(f"forersi: {error}", file=sys.stderr)
             raise SystemExit(2) from None
 
+    if config.workflow.entry_effort is not None and (
+        config.session_action in (None, "run", "check") or config.workflow.harness is not None
+    ):
+        from forersi.agent_runtimes import canonical_harness_name
+        from forersi.agent_runtimes.authentication import HARNESS_SUPPORTED_EFFORTS
+
+        resolved_harness = canonical_harness_name(config.workflow.harness_or_default)
+        supported = HARNESS_SUPPORTED_EFFORTS[resolved_harness]
+        if config.workflow.entry_effort not in supported:
+            supported_list = ", ".join(sorted(supported))
+            print(
+                f"forersi: Harness {resolved_harness!r} does not support --effort "
+                f"{config.workflow.entry_effort!r} (supported: {supported_list}).",
+                file=sys.stderr,
+            )
+            raise SystemExit(2)
+
     if config.workflow.account_profiles:
         from forersi.agent_runtimes.session_profiles import (
             parse_cli_account_profile_specs,

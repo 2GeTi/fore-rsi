@@ -136,6 +136,27 @@ def default_harness_allocation_model(
     norm = normalize_budget_harness_key(harness)
     if norm == "antigravity":
         return "gemini-2.5-pro" if _is_agy_api_key_mode(session_directory) else "gemini-4-neon"
+    if norm == "pi":
+        from forersi.agent_runtimes.session_profiles import (
+            healthy_family_canonical_slugs,
+            summarize_session_model_family_readiness,
+        )
+
+        rows = summarize_session_model_family_readiness(
+            session_directory,
+            default_harness="pi",
+        )
+        for short_harness, family, healthy_n, _, _, is_api_key in rows:
+            if short_harness != "pi" or healthy_n <= 0:
+                continue
+            slugs = healthy_family_canonical_slugs(
+                "pi",
+                family,
+                is_api_key=is_api_key,
+                default_harness="pi",
+            )
+            if slugs:
+                return slugs[0]
     for candidate_harness, _, pool_model in STANDBY_HARNESS_MODELS:
         if candidate_harness == norm:
             return pool_model
@@ -184,10 +205,61 @@ def normalize_and_validate_harness_model_effort(
             "rather than an executable model slug; pass a canonical model ID with no spaces."
         )
 
+    lower_model = clean_model.lower()
+    if norm_harness == "codex" and lower_model.startswith(
+        (
+            "gemini-",
+            "claude-",
+            "google/",
+            "google-ai-ultra/",
+            "google-gemini-cli/",
+            "anthropic/",
+            "openai-codex/",
+        )
+    ):
+        raise ValueError(
+            f"Model {clean_model!r} belongs to another vendor/harness and cannot run on `codex`; "
+            "pass a Codex-compatible model slug (such as `gpt-5.4` or `gpt-5.3-codex-spark`)."
+        )
+    if norm_harness == "claude" and (
+        lower_model.startswith(
+            (
+                "gemini-",
+                "gpt-",
+                "o1-",
+                "o3-",
+                "o4-",
+                "codex-",
+                "openai/",
+                "openai-codex/",
+                "google/",
+                "google-ai-ultra/",
+                "google-gemini-cli/",
+            )
+        )
+        or lower_model in {"o1", "o3", "o4"}
+    ):
+        raise ValueError(
+            f"Model {clean_model!r} belongs to another vendor/harness and cannot run on `claude`; "
+            "pass a Claude model slug (such as `claude-sonnet-4-6` or `claude-haiku-4-5`)."
+        )
+
     supported_efforts = HARNESS_SUPPORTED_EFFORTS.get(
         norm_harness,  # type: ignore[arg-type]
         HARNESS_SUPPORTED_EFFORTS["pi"],
     )
+    if norm_harness == "pi" and ":" in clean_model:
+        base_candidate, _, suffix = clean_model.rpartition(":")
+        norm_suffix = suffix.strip().lower()
+        if base_candidate and norm_suffix in supported_efforts:
+            if effort is not None and effort != norm_suffix:
+                raise ValueError(
+                    f"Pi model {clean_model!r} already embeds thinking level {norm_suffix!r}, "
+                    f"which conflicts with explicit effort {effort!r}."
+                )
+            clean_model = base_candidate
+            effort = norm_suffix  # type: ignore[assignment]
+
     if effort is not None:
         if effort not in supported_efforts:
             supported_text = ", ".join(sorted(supported_efforts))

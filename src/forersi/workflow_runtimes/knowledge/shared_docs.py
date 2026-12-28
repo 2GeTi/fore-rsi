@@ -558,7 +558,8 @@ def extract_target_profile_top_bottleneck(
 
     scored_lines: list[tuple[int, int, str]] = []
     in_fence = False
-    for idx, raw_line in enumerate(raw_text.splitlines()):
+    raw_lines = raw_text.splitlines()
+    for idx, raw_line in enumerate(raw_lines):
         stripped = raw_line.strip()
         if stripped.startswith("```"):
             in_fence = not in_fence
@@ -570,7 +571,21 @@ def extract_target_profile_top_bottleneck(
             or DOC_AUDIENCE_BOILERPLATE_RE.search(stripped)
         ):
             continue
-        cleaned = clean_shared_preview_line(stripped)
+        if stripped.startswith("|") and "|" in stripped[1:]:
+            next_stripped = raw_lines[idx + 1].strip() if idx + 1 < len(raw_lines) else ""
+            if next_stripped.startswith("|") and set(next_stripped.replace(" ", "")) <= {
+                "|",
+                "-",
+                ":",
+            }:
+                continue
+            cells = [clean_shared_preview_line(c) for c in stripped.strip("|").split("|")]
+            cells = [c for c in cells if c and not set(c) <= {"-", ":", " "}]
+            if len(cells) < 2:
+                continue
+            cleaned = f"{cells[0]}: {', '.join(cells[1:])}"
+        else:
+            cleaned = clean_shared_preview_line(stripped)
         if len(cleaned) < 12:
             continue
         score = 0

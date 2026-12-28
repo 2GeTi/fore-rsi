@@ -1428,7 +1428,12 @@ def _collect_codex_extraneous_skill_files(
     """Collect extraneous `$HOME/.agents/skills` and repo `.agents/skills` `SKILL.md` files to disable in Codex."""
     allowed_dirs = tuple(Path(d).expanduser().resolve() for d in mounted_skill_dirs)
     scan_roots: list[Path] = []
-    resolved_home = (host_home or Path.home()).expanduser().resolve()
+    if host_home is not None:
+        resolved_home = host_home.expanduser().resolve()
+    else:
+        from forersi.agent_runtimes.account_profiles.provisioning import resolve_host_home
+
+        resolved_home = resolve_host_home().expanduser().resolve()
     home_agents_skills = resolved_home / ".agents" / "skills"
     if home_agents_skills.is_dir():
         scan_roots.append(home_agents_skills)
