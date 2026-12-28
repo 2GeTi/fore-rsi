@@ -34,9 +34,14 @@ from forersi.workflow_runtimes.exploration_pool.task_state import (
 )
 from forersi.workflow_runtimes.knowledge.shared_docs import probe_network_reachability
 from forersi.workflow_runtimes.monitoring.budget_pacing import (
+    ProportionalPacingSnapshot,
+    resolve_session_proportional_pacing,
     resolve_session_workflow_and_external_refs,
 )
-from forersi.workflow_runtimes.monitoring.status_header import resolve_cache_subdirs
+from forersi.workflow_runtimes.monitoring.status_header import (
+    resolve_cache_subdirs,
+    summarize_full_evaluation_durations,
+)
 from forersi.workflow_runtimes.subworkflows import read_persisted_session_references
 from forersi.workflow_runtimes.types import WorkflowState
 from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
@@ -68,6 +73,7 @@ class SidecarKnowledgeLiveCheckpoint(KnowledgeCheckpointBase):
     scouted_trigger_signatures: list[str] = Field(default_factory=list)
     pending_scout_focuses: list[str] = Field(default_factory=list)
     failed_node_attempts: dict[str, int] = Field(default_factory=dict)
+
 
 OPENING_PROFILE_SCOUT_SIGNATURE = "opening_profile"
 
@@ -272,9 +278,7 @@ class SidecarKnowledgeLiveWorkflow(
             )
             unprocessed_key = tuple(unprocessed)
             items_by_id = {
-                eid: item
-                for item in items
-                if (eid := (item.exploration_id or "").strip())
+                eid: item for item in items if (eid := (item.exploration_id or "").strip())
             }
             has_disproved_knowledge_ref = any(
                 is_disproved
@@ -287,10 +291,7 @@ class SidecarKnowledgeLiveWorkflow(
                 and unprocessed_key != last_unapproved_batch
                 and (
                     has_disproved_knowledge_ref
-                    or (
-                        interval > 0
-                        and (len(unprocessed) >= interval or not target_live)
-                    )
+                    or (interval > 0 and (len(unprocessed) >= interval or not target_live))
                 )
             )
             if batch_due or scout_plan.should_scout or has_steering:
@@ -406,6 +407,7 @@ class SidecarKnowledgeLiveWorkflow(
         agent = await self.ensure_lead_member(workspace_id)
         if await self.rotate_lead_if_needed(agent):
             agent = await self.ensure_lead_member(workspace_id)
+        pacing = await asyncio.to_thread(resolve_session_proportional_pacing, target_session)
         outcome = await self.execute_knowledge_turn_with_review(
             agent,
             template_name="knowledge/curate_batch.j2",
@@ -420,6 +422,7 @@ class SidecarKnowledgeLiveWorkflow(
                 "literature_cache_dir": lit_dir.resolve(),
                 "repos_cache_dir": repos_dir.resolve(),
                 "dossier_path": dossier_path,
+                "knowledge_scope_max_cards": pacing.knowledge_scope_max_cards,
             },
             dossier_path=dossier_path,
             evidence_paths=tuple(merged_evidence),
@@ -473,6 +476,7 @@ def evaluate_proactive_scout_plan(
     primary_study_in_progress: bool = False,
     workflow_name: str = "",
     allow_automatic_triggers: bool = True,
+    pacing: ProportionalPacingSnapshot | None = None,
 ) -> ProactiveScoutPlan:
     """Evaluate bounded, signature-deduplicated proactive scouting triggers without disk mutation.
 
@@ -482,13 +486,15 @@ def evaluate_proactive_scout_plan(
         2. Automatic external triggers fire strictly when `allow_automatic_triggers` is `True`,
            `interval > 0` (`constraints.knowledge_curation_interval` is the single state owner;
            setting it to `0` skips automatic opening and stagnation scouting cleanly),
-           `network_reachability == "open"`, and `not read_no_external_benchmarks_confirmed(...)`:
-           - Trigger S1 (`opening_profile`): fires at most once per Task-layer session in parallel
-             with the opening `Explorer` wave once upstream foundation profiling settles
+           `network_reachability == "open"`, `not read_no_external_benchmarks_confirmed(...)`, and
+           continuous budget proportionality (`pacing.proactive_knowledge_scout_allowed`) confirms
+           sufficient remaining exploration cycles and overhead headroom:
+           - Trigger S1 (`opening_profile`): fires at most once per Task-layer session AFTER `#0`
+             baseline settles (`has_settled_baseline`) and upstream foundation profiling settles
              (`shared/target_profile.md` exists, `STUDY_PRIMARY` is not mid-round, cold-start
              `shared/reference_landmarks.json` has settled, and any `--reference` adoption commit
              has finished) while this session has zero prior curation turns and zero own settled
-             empirical nodes.
+             non-baseline empirical nodes.
            - Trigger S2 (`impasse:...` / `closed_door:...`): fires at most once per layer-aligned
              stagnation or closed-door streak bucket relative to the active mature anchor count.
     """
@@ -523,12 +529,30 @@ def evaluate_proactive_scout_plan(
             explicit_focuses=tuple(explicit_focuses),
         )
 
+    effective_pacing = pacing
+    if effective_pacing is None:
+        full_node_p50, _ = summarize_full_evaluation_durations(items)
+        effective_pacing = resolve_session_proportional_pacing(
+            resolved_session,
+            node_duration_p50_seconds=full_node_p50,
+        )
+    if not effective_pacing.proactive_knowledge_scout_allowed:
+        return ProactiveScoutPlan(
+            trigger_signatures=tuple(signatures),
+            trigger_descriptions=tuple(descriptions),
+            explicit_focuses=tuple(explicit_focuses),
+        )
+
     resolved_wf, session_ext_refs = resolve_session_workflow_and_external_refs(
         resolved_session,
         workflow_name=workflow_name,
     )
     profile_ready = (resolved_session / "shared" / "target_profile.md").is_file()
     has_baseline_node = any((it.exploration_id or "").strip() == BASELINE_ID for it in items)
+    has_settled_baseline = any(
+        (it.exploration_id or "").strip() == BASELINE_ID and it.status in ("mature", "retired")
+        for it in items
+    )
     has_prior_progress = (
         int(curation_turn_number) > 0
         or any(str(nid).strip() for nid in processed_node_ids)
@@ -552,6 +576,7 @@ def evaluate_proactive_scout_plan(
         resolved_wf not in ("forersi-maintain", "rsi-default")
         and OPENING_PROFILE_SCOUT_SIGNATURE not in seen_sigs
         and OPENING_PROFILE_SCOUT_SIGNATURE not in signatures
+        and has_settled_baseline
         and not has_prior_progress
         and not pending_reference_adoption
         and not primary_study_in_progress
@@ -560,9 +585,7 @@ def evaluate_proactive_scout_plan(
     ):
         signatures.append(OPENING_PROFILE_SCOUT_SIGNATURE)
         descriptions.append(
-            "opening knowledge blind-spot scout ("
-            f"target_profile=ready, baseline={'#0' if has_baseline_node else 'in_flight'}"
-            ")"
+            "opening knowledge blind-spot scout (target_profile=ready, baseline=#0_settled)"
         )
 
     if items:

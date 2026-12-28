@@ -57,6 +57,7 @@ from forersi.workflow_runtimes.exploration_pool.task_state import (
     read_no_external_benchmarks_confirmed,
     read_reference_landmarks,
     record_checker_falsified_landmarks,
+    resolve_effective_time_budget,
 )
 from forersi.workflow_runtimes.handoffs.briefing import (
     DeadEndAutopsy,
@@ -90,6 +91,7 @@ from forersi.workflow_runtimes.knowledge.shared_docs import (
     extract_target_profile_top_bottleneck,
     probe_network_reachability,
 )
+from forersi.workflow_runtimes.monitoring.budget_pacing import compute_proportional_pacing
 from forersi.workflow_runtimes.monitoring.session_monitor import (
     count_settled_candidates_behind_external_reference,
     read_active_explorer_slot_count,
@@ -1025,12 +1027,20 @@ class ExplorerPoolDriver:
                 self.workflow.checkpoint.network_reachability or probe_network_reachability()
             )
             self.workflow.checkpoint.network_reachability = reachability
+            study_time_budget = resolve_effective_time_budget(self.workflow.session_directory)
+            study_pacing = compute_proportional_pacing(
+                time_budget_seconds=study_time_budget,
+                elapsed_seconds=self.workflow.task.elapsed_seconds,
+            )
             ctx.update(
                 {
                     "study_mode": slot.study_mode or "cold_start",
                     "study_rounds": self.workflow.checkpoint.study_rounds,
                     "literature_dir": self.workflow.shared_cache.literature_dir,
                     "network_reachability": reachability,
+                    "time_budget_seconds": study_time_budget,
+                    "primary_study_target_leads": study_pacing.primary_study_target_leads,
+                    "primary_study_target_sources": study_pacing.primary_study_target_sources,
                     "tool": "complete_primary_study",
                 }
             )
@@ -2005,12 +2015,10 @@ class ExplorerPoolDriver:
             if pending.reusable_contributions is not None:
                 mature_updates["reusable_contributions"] = list(pending.reusable_contributions)
             self.workflow.exploration_pool.update(eid, mature_updates)
-            if not is_base:
-                self.workflow.notify_knowledge_curation_progress()
-
             if is_base:
                 self.workflow.checkpoint.baseline_settled = True
                 self.workflow.refresh_baseline_profile_calibration()
+            self.workflow.notify_knowledge_curation_progress()
 
             promoted_item = self.workflow.exploration_pool.get(eid)
             await asyncio.to_thread(self.workflow.refresh_codebase_hotspots)

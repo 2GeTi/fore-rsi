@@ -2064,13 +2064,14 @@ class BaseAgent:
         message: str,
         *,
         sender: "BaseAgent | str | None" = None,
+        queue_if_idle: bool = True,
     ) -> bool:
         """Interrupt an active healthy turn out-of-band to inject an urgent factual update.
 
         Never acquires `self.foreground_turn_lock`. Preserves the active session/thread ID so the
         suspended `wait_for_settle()` continues seamlessly until the steered turn completes. If the
         agent is currently idle, already finished its step, or settles its turn in a race with
-        preemption, buffers `message` in `self.inbox` and returns `False`.
+        preemption, buffers `message` in `self.inbox` (when `queue_if_idle=True`) and returns `False`.
         """
         cleaned = message.strip()
         if not cleaned:
@@ -2092,7 +2093,8 @@ class BaseAgent:
                 or self.agent_runtime.step_completed
                 or not self.agent_runtime.turn_active
             ):
-                self.add_to_inbox(cleaned, sender=sender_label)
+                if queue_if_idle:
+                    self.add_to_inbox(cleaned, sender=sender_label)
                 return False
             notice = format_direct_speaker_note(sender_label, cleaned, multi_speaker=False)
             if not self.base_workflow.storage_abandoned:
@@ -2142,7 +2144,7 @@ class BaseAgent:
                     self.state != AgentState.RETIRED or self in self.agent_scheduler.dormant_agents
                 )
             )
-            if can_queue:
+            if can_queue and queue_if_idle:
                 self.add_to_inbox(cleaned, sender=sender_label)
             return False
 

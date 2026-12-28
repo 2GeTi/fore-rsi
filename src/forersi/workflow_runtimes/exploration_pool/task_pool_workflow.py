@@ -20,6 +20,7 @@ import os
 import re
 import sqlite3
 import subprocess
+import sys
 import time
 from collections.abc import Awaitable, Callable, Collection, Coroutine, Mapping, Sequence
 from contextlib import suppress
@@ -1240,6 +1241,32 @@ class TaskPoolWorkflow(BaseWorkflow):
             ckpt.exploration_policy_revision = rev.revision_number if still_has else 0
         return rev
 
+    def _apply_coordinator_prompt_defaults(
+        self,
+        template: str,
+        merged: dict[str, Any],
+    ) -> None:
+        """Populate single-owner `overview_report_path` and `coordinator/` prompt context defaults."""
+        if template.startswith(("coordinator/", "watchdog/", "supervisor/")):
+            merged.setdefault("overview_report_path", self.overview_report_path)
+        else:
+            merged.pop("overview_report_path", None)
+        if template.startswith("coordinator/"):
+            is_fresh_initial_parse = (
+                template == "coordinator/parse_task.j2"
+                and self.task.current_task is None
+                and self.exploration_pool.is_empty()
+            )
+            merged.setdefault(
+                "global_situation_snapshot",
+                "" if is_fresh_initial_parse else self.global_situation_snapshot(),
+            )
+            merged.setdefault("discoverable_skills", self.discoverable_optional_skills())
+            merged.setdefault(
+                "discoverable_knowledge",
+                self.discoverable_optional_knowledge(),
+            )
+
     def render_role_prompt(
         self,
         template: str,
@@ -1271,17 +1298,7 @@ class TaskPoolWorkflow(BaseWorkflow):
             ),
             **self.extra_prompt_context(),
         }
-        if template.startswith(("coordinator/", "watchdog/", "supervisor/")):
-            merged.setdefault("overview_report_path", self.overview_report_path)
-        else:
-            merged.pop("overview_report_path", None)
-        if template.startswith("coordinator/"):
-            merged.setdefault("global_situation_snapshot", self.global_situation_snapshot())
-            merged.setdefault("discoverable_skills", self.discoverable_optional_skills())
-            merged.setdefault(
-                "discoverable_knowledge",
-                self.discoverable_optional_knowledge(),
-            )
+        self._apply_coordinator_prompt_defaults(template, merged)
         if context:
             merged.update(context)
         return render_prompt_from_dirs(template, self.prompts_dirs, merged)
@@ -2755,6 +2772,14 @@ class BaseCoordinatorAgent(BaseAgent):
             / "task"
             / "submission.json"
         ).resolve()
+        startup_intake_block = await asyncio.to_thread(
+            _build_startup_intake_context,
+            startup_task_file,
+            working_directory=self.workflow.working_directory,
+            default_harness=canonical_harness_name(self.workflow.default_agent_config.harness),
+            default_model=self.workflow.default_agent_config.model,
+            default_effort=self.workflow.default_agent_config.effort,
+        )
         submission_file_hint = (
             "For detailed, CJK, or shell-quoted task specs (especially on `agy`), write the "
             f"`TaskSubmission` JSON object directly to `{submission_path}` via `write_file` "
@@ -2774,6 +2799,7 @@ class BaseCoordinatorAgent(BaseAgent):
                     "coordinator/parse_task.j2",
                     {"startup_task_file": str(startup_task_file)},
                 ),
+                startup_intake_block,
                 submission_file_hint,
             ]
         )
@@ -2845,6 +2871,65 @@ class BaseCoordinatorAgent(BaseAgent):
         ):
             return reconnected and not self.agent_runtime.profile_reload_pending
         return not self.agent_runtime.profile_reload_pending
+
+
+_MAX_INLINE_STARTUP_TASK_BYTES = 24_576
+
+
+def _build_startup_intake_context(
+    startup_task_file: Path,
+    *,
+    working_directory: Path,
+    default_harness: str,
+    default_model: str,
+    default_effort: str,
+) -> str:
+    """Build a zero-LLM startup intake block with host facts, sibling `data/` paths, and inline task text.
+
+    Called by `BaseCoordinatorAgent.receive_task` so self-contained `--task` intake settles in
+    1-2 tool calls without exploratory `read_file` / `ls` / `nproc` shell probes.
+    """
+    resolved_task = startup_task_file.expanduser().resolve()
+    lines: list[str] = [
+        "Pre-verified startup environment snapshot (no exploratory shell sweep needed):",
+        f"- Host CPUs: `{os.cpu_count() or 1}` logical core(s); Python: `{sys.executable}`; "
+        f"working directory: `{working_directory.resolve()}`",
+        f"- Active default backend: harness=`{default_harness}`, model=`{default_model}`, "
+        f"effort=`{default_effort}`",
+    ]
+    sibling_data = resolved_task.parent / "data"
+    if sibling_data.is_dir():
+        data_entries: list[str] = []
+        with suppress(OSError):
+            data_entries = sorted(
+                entry.name for entry in sibling_data.iterdir() if not entry.name.startswith(".")
+            )
+        shown = ", ".join(f"`{name}`" for name in data_entries[:16]) or "empty"
+        more = f" (+{len(data_entries) - 16} more)" if len(data_entries) > 16 else ""
+        lines.append(
+            f"- Bundled sibling `data/` directory: `{sibling_data.resolve()}` ({shown}{more})"
+        )
+    if resolved_task.is_file():
+        with suppress(OSError, UnicodeError):
+            raw_bytes = resolved_task.read_bytes()
+            if len(raw_bytes) <= _MAX_INLINE_STARTUP_TASK_BYTES:
+                task_text = raw_bytes.decode("utf-8", errors="replace").strip()
+                if task_text:
+                    max_ticks = max(
+                        (len(m.group(0)) for m in re.finditer(r"`+", task_text)),
+                        default=2,
+                    )
+                    fence = "`" * max(3, max_ticks + 1)
+                    lines.extend(
+                        [
+                            "",
+                            f"Verbatim contents of `{resolved_task}`:",
+                            f"{fence}markdown",
+                            task_text,
+                            fence,
+                        ]
+                    )
+    return "\n".join(lines)
 
 
 def resolve_coordinator_task_submission(

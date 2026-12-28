@@ -45,6 +45,7 @@ from forersi.workflow_runtimes.monitoring.activity_pulse import (
     read_agent_state_rows,
     read_pool_items_safe,
 )
+from forersi.workflow_runtimes.monitoring.budget_pacing import resolve_session_proportional_pacing
 from forersi.workflow_runtimes.monitoring.status_header import (
     build_status_header,
     collect_session_telemetry_metrics,
@@ -237,9 +238,22 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
                 "unchanged_count": max(0, len(current_file_digests) - len(changed_since)),
             }
 
-            reflection_interval = workflow.effective_watchdog_reflection_interval(
+            base_reflection_interval = workflow.effective_watchdog_reflection_interval(
                 target_dir,
                 inner_dir=inner_target_dir,
+            )
+            turn_pacing = await asyncio.to_thread(
+                resolve_session_proportional_pacing,
+                target_dir,
+                companion_session_directory=inner_target_dir,
+            )
+            reflection_interval = (
+                max(
+                    base_reflection_interval,
+                    round(base_reflection_interval * turn_pacing.overhead_dilation),
+                )
+                if base_reflection_interval > 0 and turn_pacing.overhead_dilation > 1.2
+                else base_reflection_interval
             )
             is_owner_reflection_turn = (
                 reflection_interval > 0 and rev_num > 0 and rev_num % reflection_interval == 0
@@ -524,6 +538,12 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
                 target_dir,
                 pulses=pulses,
             )
+            post_pacing = await asyncio.to_thread(
+                resolve_session_proportional_pacing,
+                target_dir,
+                active_seconds=float(metrics_now.get("elapsed_seconds") or 0.0) or None,
+                companion_session_directory=inner_target_dir,
+            )
             if decision.next_check_after_seconds is not None:
                 raw_horizon: int | None = (
                     max(
@@ -538,6 +558,7 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
                     target_dir,
                     inner_dir=inner_target_dir,
                     fallback_elapsed_seconds=float(metrics_now.get("elapsed_seconds") or 0.0),
+                    pacing=post_pacing,
                 )
             has_active_work = any(
                 int(metrics_now.get(k) or 0) > 0
@@ -550,12 +571,21 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
                 pulses=pulses,
                 has_active_items=has_active_work,
                 inner_dir=inner_target_dir,
+                pacing=post_pacing,
             )
             now_wall = time.time()
-            workflow.checkpoint.quiet_until_epoch = (
-                now_wall + float(active_policy.min_quiet_seconds)
+            effective_quiet_sec = (
+                round(
+                    float(active_policy.min_quiet_seconds)
+                    * (1.0 if decision.horizon_mode == "tight" else post_pacing.overhead_dilation)
+                )
                 if active_policy.min_quiet_seconds > 0
-                else None
+                else 0
+            )
+            if resolved_horizon is not None and resolved_horizon > 0 and effective_quiet_sec > 0:
+                effective_quiet_sec = min(effective_quiet_sec, resolved_horizon)
+            workflow.checkpoint.quiet_until_epoch = (
+                now_wall + float(effective_quiet_sec) if effective_quiet_sec > 0 else None
             )
             intervened_targets = [
                 *(list(decision.steers_map()) if decision.action == "preempt_steer" else []),

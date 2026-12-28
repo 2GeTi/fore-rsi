@@ -23,8 +23,12 @@ from forersi.workflow_runtimes.exploration_pool.task_state import (
 )
 from forersi.workflow_runtimes.handoffs.roster import is_opus_model
 from forersi.workflow_runtimes.knowledge.shared_docs import probe_network_reachability
-from forersi.workflow_runtimes.monitoring.budget_pacing import read_checkpoint_json
+from forersi.workflow_runtimes.monitoring.budget_pacing import (
+    read_checkpoint_json,
+    resolve_session_proportional_pacing,
+)
 from forersi.workflow_runtimes.monitoring.sidebar_panes import sync_workflow_sidebar_panes
+from forersi.workflow_runtimes.monitoring.status_header import summarize_full_evaluation_durations
 from forersi.workflow_runtimes.subworkflows import (
     await_attached_subworkflow_startup,
     is_attached_parent_stopping,
@@ -261,9 +265,7 @@ class AttachedKnowledgeLiveSidecar:
                 if isinstance(raw_done, list)
                 else set()
             )
-        items_by_id = {
-            eid: item for item in items if (eid := (item.exploration_id or "").strip())
-        }
+        items_by_id = {eid: item for item in items if (eid := (item.exploration_id or "").strip())}
         return any(
             is_disproved
             for nid in settled_ids
@@ -405,6 +407,17 @@ class AttachedKnowledgeLiveSidecar:
                     or "team_message_received" in sub_wf.checkpoint.pending_wake_reasons
                 )
 
+                full_node_p50, _ = summarize_full_evaluation_durations(
+                    items,
+                    active_seconds=self.parent.task.elapsed_seconds,
+                )
+                pacing = await asyncio.to_thread(
+                    resolve_session_proportional_pacing,
+                    self.parent.session_directory,
+                    usage=self.parent.cached_usage_summary,
+                    active_seconds=self.parent.task.elapsed_seconds,
+                    node_duration_p50_seconds=full_node_p50,
+                )
                 net_state: str | None = None
                 if allow_proactive_scouting:
                     parent_ckpt = getattr(self.parent, "checkpoint", None)
@@ -437,14 +450,13 @@ class AttachedKnowledgeLiveSidecar:
                             self.parent
                         ),
                         workflow_name=self.parent.workflow_name,
+                        pacing=pacing,
                     )
                 else:
                     scout_plan = ProactiveScoutPlan()
 
                 items_by_id = {
-                    eid: item
-                    for item in items
-                    if (eid := (item.exploration_id or "").strip())
+                    eid: item for item in items if (eid := (item.exploration_id or "").strip())
                 }
                 has_disproved_knowledge_ref = any(
                     is_disproved
@@ -452,10 +464,15 @@ class AttachedKnowledgeLiveSidecar:
                     if (item := items_by_id.get(nid)) is not None
                     for _, is_disproved in resolve_item_knowledge_refs(item)
                 )
+                effective_interval = (
+                    max(interval, round(interval * pacing.overhead_dilation))
+                    if interval > 0 and pacing.overhead_dilation > 1.2
+                    else interval
+                )
                 batch_due = bool(unprocessed) and (
                     explicit_flush
                     or has_disproved_knowledge_ref
-                    or (interval > 0 and len(unprocessed) >= interval)
+                    or (effective_interval > 0 and len(unprocessed) >= effective_interval)
                 )
                 if not batch_due and not scout_plan.should_scout and not has_steering:
                     return False

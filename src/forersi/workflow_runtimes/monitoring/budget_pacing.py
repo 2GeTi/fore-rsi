@@ -12,6 +12,7 @@ review roles (`outer Supervisor`, `outer Watchdog`, `outer Checker`, `inner Watc
 from __future__ import annotations
 
 import json
+import math
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field
@@ -45,30 +46,44 @@ if TYPE_CHECKING:
 OVERSIGHT_ROLE_NAMES: frozenset[str] = frozenset(
     {"coordinator", "watchdog", "auditor", "checker", "verifier", "supervisor"}
 )
+SIDECAR_KNOWLEDGE_ROLE_NAMES: frozenset[str] = frozenset({"knowledge"})
+NON_EXECUTION_ROLE_NAMES: frozenset[str] = OVERSIGHT_ROLE_NAMES | SIDECAR_KNOWLEDGE_ROLE_NAMES
 DEFAULT_COMBINED_COST_BUDGET_USD = 80.0
 PARENT_OUTER_SESSION_FILENAME = "parent_outer_session.json"
 MAX_SIBLING_OUTER_SESSION_SCAN = 128
+REFERENCE_HORIZON_SECONDS = 3600.0
+_SPEND_CONFIDENCE_TOKENS = 200_000.0
+_MIN_PROACTIVE_KNOWLEDGE_CYCLES = 4.0
+_PROACTIVE_INFRA_PAYBACK_SECONDS = 180.0
+_LLM_ORCHESTRATION_OVERHEAD_SECONDS = 35.0
 
 __all__ = [
     "DEFAULT_COMBINED_COST_BUDGET_USD",
+    "NON_EXECUTION_ROLE_NAMES",
     "OVERSIGHT_ROLE_NAMES",
     "PARENT_OUTER_SESSION_FILENAME",
+    "REFERENCE_HORIZON_SECONDS",
+    "SIDECAR_KNOWLEDGE_ROLE_NAMES",
     "EffectiveSessionBudgetSnapshot",
     "OversightSpendBreakdown",
+    "ProportionalPacingSnapshot",
     "accumulate_role_spend_buckets",
     "canonicalize_oversight_role_label",
     "collect_richer_session_usage",
     "compute_oversight_spend_breakdown",
+    "compute_proportional_pacing",
     "find_managed_inner_directories",
     "find_managed_inner_usage",
     "find_outer_supervisor_directory",
     "find_outer_supervisor_usage",
     "format_oversight_split_clause",
+    "horizon_depth_scale",
     "is_outer_supervising_session",
     "parent_outer_session_path",
     "read_checkpoint_json",
     "read_parent_outer_session_dir",
     "resolve_effective_session_budget_and_usage",
+    "resolve_session_proportional_pacing",
     "resolve_session_reference_directory",
     "resolve_session_workflow_and_external_refs",
     "write_parent_outer_session_pointer",
@@ -77,7 +92,7 @@ __all__ = [
 
 @dataclass(frozen=True, slots=True)
 class OversightSpendBreakdown:
-    """Worker-slot vs oversight-and-review (`Watchdog` + `Checker` + outer `Supervisor`) spend."""
+    """Worker-slot vs oversight (`Watchdog` + `Checker` + `Supervisor`) vs knowledge-sidecar spend."""
 
     outer_session_name: str | None
     outer_total_usage: TokenUsage
@@ -90,6 +105,284 @@ class OversightSpendBreakdown:
     companion_layer_label: str | None = None
     companion_session_name: str | None = None
     companion_total_usage: TokenUsage = field(default_factory=TokenUsage)
+    knowledge_usage: TokenUsage = field(default_factory=TokenUsage)
+    knowledge_share_pct: float = 0.0
+    non_execution_share_pct: float = 0.0
+
+    @property
+    def non_execution_usage(self) -> TokenUsage:
+        """Combined governance, blind-review, and background knowledge-sidecar usage."""
+        return self.oversight_usage.add(self.knowledge_usage)
+
+    @property
+    def total_usage(self) -> TokenUsage:
+        """Total accounted usage across execution workers, oversight, and knowledge sidecars."""
+        return self.worker_usage.add(self.oversight_usage).add(self.knowledge_usage)
+
+
+@dataclass(frozen=True, slots=True)
+class ProportionalPacingSnapshot:
+    """Continuous physical-ratio pacing parameters derived from task horizon, eval speed, and spend share."""
+
+    horizon_scale: float
+    time_budget_seconds: float | None
+    elapsed_seconds: float
+    remaining_time_seconds: float | None
+    remaining_time_ratio: float
+    estimated_node_cycle_seconds: float
+    estimated_remaining_cycles: float | None
+    spend_confidence: float
+    worker_share: float
+    oversight_share: float
+    knowledge_share: float
+    non_execution_share: float
+    outer_spend_share: float
+    target_non_execution_share: float
+    target_outer_share: float
+    overhead_dilation: float
+    outer_overhead_dilation: float
+    watchdog_fallback_seconds: int
+    cold_start_stall_seconds: int
+    outer_min_review_gap_seconds: float
+    outer_verification_horizon_seconds: int
+    proactive_knowledge_scout_allowed: bool
+    knowledge_scope_max_cards: int
+    primary_study_target_sources: int
+    primary_study_target_leads: int
+
+    def is_proactive_infra_amortized(
+        self,
+        *,
+        eval_duration_p50_seconds: float,
+        startup_load_p50_seconds: float,
+        explorer_slots: int = 1,
+        include_deterministic_contract_savings: bool = False,
+    ) -> bool:
+        """Return `True` when expected remaining runs amortize an LLM eval-infra optimization turn."""
+        if self.estimated_remaining_cycles is None:
+            return True
+        if self.estimated_remaining_cycles <= 0.0:
+            return False
+        safe_load = _finite_non_negative(startup_load_p50_seconds)
+        safe_eval = _finite_non_negative(eval_duration_p50_seconds)
+        per_run_saveable = max(0.0, safe_load, 0.25 * safe_eval)
+        if include_deterministic_contract_savings:
+            per_run_saveable += _LLM_ORCHESTRATION_OVERHEAD_SECONDS
+        expected_remaining_runs = self.estimated_remaining_cycles * max(1, int(explorer_slots))
+        return (expected_remaining_runs * per_run_saveable) >= _PROACTIVE_INFRA_PAYBACK_SECONDS
+
+
+def _finite_non_negative(value: float | None, *, default: float = 0.0) -> float:
+    """Return a finite non-negative float, falling back to `default` on `None`, `NaN`, or `inf`."""
+    if value is None:
+        return default
+    numeric = float(value)
+    if not math.isfinite(numeric):
+        return default
+    return max(0.0, numeric)
+
+
+def _finite_positive(value: float | None) -> float | None:
+    """Return a finite positive float, or `None` when unset, non-positive, `NaN`, or `inf`."""
+    if value is None:
+        return None
+    numeric = float(value)
+    if not math.isfinite(numeric) or numeric <= 0.0:
+        return None
+    return numeric
+
+
+def horizon_depth_scale(time_budget_seconds: float | None) -> float:
+    """Map finite `time_budget_seconds` smoothly into `(0, 1]` via `B / (B + 3600)` (`1.0` unbounded)."""
+    budget = _finite_positive(time_budget_seconds)
+    if budget is None:
+        return 1.0
+    return budget / (budget + REFERENCE_HORIZON_SECONDS)
+
+
+def _compute_overhead_dilation(
+    actual_share: float,
+    target_share: float,
+    *,
+    confidence: float,
+) -> float:
+    """Compute smooth `>= 1.0` routine wakeup dilation when overhead exceeds its proportional share."""
+    clamped_actual = min(1.0, _finite_non_negative(actual_share))
+    clamped_target = min(0.95, max(0.05, _finite_non_negative(target_share, default=0.2)))
+    clamped_conf = min(1.0, _finite_non_negative(confidence))
+    if clamped_actual <= clamped_target or clamped_conf <= 0.0:
+        return 1.0
+    excess = (clamped_actual - clamped_target) / max(0.05, 1.0 - clamped_target)
+    return 1.0 + 4.0 * clamped_conf * (excess**1.5)
+
+
+def compute_proportional_pacing(
+    *,
+    time_budget_seconds: float | None,
+    elapsed_seconds: float = 0.0,
+    total_tokens: int = 0,
+    worker_share: float = 0.0,
+    oversight_share: float = 0.0,
+    knowledge_share: float = 0.0,
+    outer_spend_share: float = 0.0,
+    is_coupled_rsi: bool = False,
+    eval_duration_p50_seconds: float | None = None,
+    node_duration_p50_seconds: float | None = None,
+    configured_watchdog_default: int = 1800,
+) -> ProportionalPacingSnapshot:
+    """Derive cliff-free continuous pacing parameters from physical horizon, node cycle, and overhead shares."""
+    valid_budget = _finite_positive(time_budget_seconds)
+    safe_elapsed = _finite_non_negative(elapsed_seconds)
+    h_scale = horizon_depth_scale(valid_budget)
+
+    if valid_budget is not None:
+        remaining_time: float | None = max(0.0, valid_budget - safe_elapsed)
+        remaining_ratio = remaining_time / valid_budget
+    else:
+        remaining_time = None
+        remaining_ratio = 1.0
+
+    eval_p50 = _finite_positive(eval_duration_p50_seconds) or 0.0
+    node_p50 = _finite_positive(node_duration_p50_seconds) or 0.0
+    if node_p50 > 0.0:
+        est_cycle = max(node_p50, 2.0 * eval_p50, 60.0)
+    elif eval_p50 > 0.0:
+        est_cycle = max(120.0, 3.0 * eval_p50)
+    else:
+        est_cycle = 180.0
+
+    est_remaining_cycles = (remaining_time / est_cycle) if remaining_time is not None else None
+
+    safe_tokens = max(0, int(total_tokens))
+    confidence = safe_tokens / (safe_tokens + _SPEND_CONFIDENCE_TOKENS) if safe_tokens > 0 else 0.0
+    clamped_worker = min(1.0, _finite_non_negative(worker_share))
+    clamped_oversight = min(1.0, _finite_non_negative(oversight_share))
+    clamped_knowledge = min(1.0, _finite_non_negative(knowledge_share))
+    non_exec_share = min(1.0, clamped_oversight + clamped_knowledge)
+    clamped_outer = min(1.0, _finite_non_negative(outer_spend_share))
+
+    base_non_exec_target = 0.26 if is_coupled_rsi else 0.18
+    target_non_exec = base_non_exec_target * (0.55 + 0.45 * h_scale)
+    target_outer = 0.14 * (0.55 + 0.45 * h_scale)
+
+    dilation = _compute_overhead_dilation(non_exec_share, target_non_exec, confidence=confidence)
+    outer_dilation = _compute_overhead_dilation(clamped_outer, target_outer, confidence=confidence)
+
+    base_default = max(60, int(configured_watchdog_default))
+    if valid_budget is None:
+        base_wd = base_default
+        max_wd = base_default * 2
+    else:
+        # Smooth continuous scaling: ~0.43*B on short sprints, saturating at configured_default on multi-hour runs.
+        raw_wd = valid_budget * (0.45 - 0.15 * h_scale)
+        base_wd = min(base_default, max(min(120, round(valid_budget * 0.45)), round(raw_wd)))
+        max_wd = max(base_wd, min(base_default, round(valid_budget * 0.75)))
+    wd_fallback = max(60, min(max_wd, round(base_wd * dilation)))
+
+    if valid_budget is None:
+        cold_stall = 600
+    else:
+        cold_stall = max(
+            min(240, round(valid_budget * 0.45)),
+            min(600, round(valid_budget * (0.45 - 0.15 * h_scale))),
+        )
+
+    outer_base_gap = max(est_cycle, 180.0 + 420.0 * h_scale)
+    outer_min_gap = outer_base_gap * outer_dilation
+    if valid_budget is not None:
+        outer_min_gap = min(outer_min_gap, max(120.0, valid_budget * 0.55))
+
+    outer_verif_horizon = round(max(est_cycle * 1.25, 180.0 + 300.0 * h_scale))
+    if valid_budget is not None:
+        outer_verif_horizon = min(outer_verif_horizon, max(120, round(valid_budget * 0.5)))
+
+    has_cycle_headroom = (
+        est_remaining_cycles is None or est_remaining_cycles >= _MIN_PROACTIVE_KNOWLEDGE_CYCLES
+    )
+    has_overhead_headroom = confidence < 0.35 or non_exec_share <= (target_non_exec + 0.10)
+    proactive_kb_allowed = bool(has_cycle_headroom and has_overhead_headroom)
+    kb_max_cards = max(1, min(3, round(1.0 + 2.0 * (h_scale**1.3) / dilation)))
+    study_sources = max(2, round(2.0 + 12.0 * h_scale))
+    study_leads = max(5, round(5.0 + 25.0 * h_scale))
+
+    return ProportionalPacingSnapshot(
+        horizon_scale=round(h_scale, 4),
+        time_budget_seconds=valid_budget,
+        elapsed_seconds=round(safe_elapsed, 1),
+        remaining_time_seconds=(round(remaining_time, 1) if remaining_time is not None else None),
+        remaining_time_ratio=round(remaining_ratio, 4),
+        estimated_node_cycle_seconds=round(est_cycle, 1),
+        estimated_remaining_cycles=(
+            round(est_remaining_cycles, 2) if est_remaining_cycles is not None else None
+        ),
+        spend_confidence=round(confidence, 4),
+        worker_share=round(clamped_worker, 4),
+        oversight_share=round(clamped_oversight, 4),
+        knowledge_share=round(clamped_knowledge, 4),
+        non_execution_share=round(non_exec_share, 4),
+        outer_spend_share=round(clamped_outer, 4),
+        target_non_execution_share=round(target_non_exec, 4),
+        target_outer_share=round(target_outer, 4),
+        overhead_dilation=round(dilation, 3),
+        outer_overhead_dilation=round(outer_dilation, 3),
+        watchdog_fallback_seconds=int(wd_fallback),
+        cold_start_stall_seconds=int(cold_stall),
+        outer_min_review_gap_seconds=round(outer_min_gap, 1),
+        outer_verification_horizon_seconds=int(outer_verif_horizon),
+        proactive_knowledge_scout_allowed=proactive_kb_allowed,
+        knowledge_scope_max_cards=kb_max_cards,
+        primary_study_target_sources=study_sources,
+        primary_study_target_leads=study_leads,
+    )
+
+
+def resolve_session_proportional_pacing(
+    session_dir: Path,
+    *,
+    usage: SessionUsageSummary | None = None,
+    active_seconds: float | None = None,
+    eval_duration_p50_seconds: float | None = None,
+    node_duration_p50_seconds: float | None = None,
+    companion_session_directory: Path | None = None,
+    configured_watchdog_default: int = 1800,
+) -> ProportionalPacingSnapshot:
+    """Resolve `ProportionalPacingSnapshot` for `session_dir` from single-owner coupled budgets & spend."""
+    resolved = session_dir.expanduser().resolve()
+    eff = resolve_effective_session_budget_and_usage(
+        resolved,
+        own_usage=usage,
+        active_seconds=active_seconds,
+    )
+    split = compute_oversight_spend_breakdown(
+        resolved,
+        eff.own_usage,
+        companion_session_directory=companion_session_directory,
+    )
+    combined_total = eff.combined_usage.total
+    outer_total = eff.own_usage.total if eff.is_outer_session else split.outer_total_usage
+    if eff.is_coupled:
+        if combined_total.cost_usd > 0.0:
+            outer_share = outer_total.cost_usd / combined_total.cost_usd
+        elif combined_total.total_tokens > 0:
+            outer_share = outer_total.total_tokens / combined_total.total_tokens
+        else:
+            outer_share = 0.0
+    else:
+        outer_share = 0.0
+
+    return compute_proportional_pacing(
+        time_budget_seconds=eff.budgets.time_budget,
+        elapsed_seconds=eff.effective_elapsed_seconds,
+        total_tokens=combined_total.total_tokens,
+        worker_share=split.worker_share_pct / 100.0,
+        oversight_share=split.oversight_share_pct / 100.0,
+        knowledge_share=split.knowledge_share_pct / 100.0,
+        outer_spend_share=outer_share,
+        is_coupled_rsi=eff.is_coupled,
+        eval_duration_p50_seconds=eval_duration_p50_seconds,
+        node_duration_p50_seconds=node_duration_p50_seconds,
+        configured_watchdog_default=configured_watchdog_default,
+    )
 
 
 def compute_oversight_spend_breakdown(
@@ -164,20 +457,31 @@ def compute_oversight_spend_breakdown(
             role_buckets=role_buckets,
         )
 
-    total_cost = worker_usage.cost_usd + oversight_usage.cost_usd
-    total_tokens = worker_usage.total_tokens + oversight_usage.total_tokens
+    knowledge_usage = TokenUsage()
+    for role_label, bucket in role_buckets.items():
+        if role_label.lower().endswith("knowledge"):
+            knowledge_usage = knowledge_usage.add(bucket)
+
+    total_cost = worker_usage.cost_usd + oversight_usage.cost_usd + knowledge_usage.cost_usd
+    total_tokens = (
+        worker_usage.total_tokens + oversight_usage.total_tokens + knowledge_usage.total_tokens
+    )
     if total_cost > 0.0:
         worker_pct = worker_usage.cost_usd / total_cost * 100.0
         oversight_pct = oversight_usage.cost_usd / total_cost * 100.0
+        knowledge_pct = knowledge_usage.cost_usd / total_cost * 100.0
         basis = "usd"
     elif total_tokens > 0:
         worker_pct = worker_usage.total_tokens / total_tokens * 100.0
         oversight_pct = oversight_usage.total_tokens / total_tokens * 100.0
+        knowledge_pct = knowledge_usage.total_tokens / total_tokens * 100.0
         basis = "tokens"
     else:
         worker_pct = 0.0
         oversight_pct = 0.0
+        knowledge_pct = 0.0
         basis = "usd"
+    non_exec_pct = oversight_pct + knowledge_pct
 
     ordered_roles = tuple(
         sorted(
@@ -201,17 +505,21 @@ def compute_oversight_spend_breakdown(
         companion_layer_label=companion_label,
         companion_session_name=companion_name,
         companion_total_usage=companion_total,
+        knowledge_usage=knowledge_usage,
+        knowledge_share_pct=knowledge_pct,
+        non_execution_share_pct=non_exec_pct,
     )
 
 
 def format_oversight_split_clause(spend_split: OversightSpendBreakdown) -> str:
-    """Format worker vs oversight (`Watchdog` + `Checker` + `Supervisor`) share in plain English."""
-    if (
-        spend_split.share_basis == "tokens"
-        and (spend_split.worker_usage.cost_usd + spend_split.oversight_usage.cost_usd) <= 0.0
-    ):
+    """Format worker vs oversight (`Watchdog` + `Checker` + `Supervisor`) and knowledge-sidecar share."""
+    has_knowledge = (
+        spend_split.knowledge_usage.total_tokens > 0 or spend_split.knowledge_usage.cost_usd > 0.0
+    )
+    if spend_split.share_basis == "tokens" and spend_split.total_usage.cost_usd <= 0.0:
         worker_value = format_token_count(spend_split.worker_usage.total_tokens)
         oversight_value = format_token_count(spend_split.oversight_usage.total_tokens)
+        knowledge_value = format_token_count(spend_split.knowledge_usage.total_tokens)
         role_parts = ", ".join(
             f"{role} {format_token_count(bucket.total_tokens)}"
             for role, bucket in spend_split.oversight_by_role
@@ -219,11 +527,20 @@ def format_oversight_split_clause(spend_split: OversightSpendBreakdown) -> str:
     else:
         worker_value = format_usd(spend_split.worker_usage.cost_usd)
         oversight_value = format_usd(spend_split.oversight_usage.cost_usd)
+        knowledge_value = format_usd(spend_split.knowledge_usage.cost_usd)
         role_parts = ", ".join(
             f"{role} {format_usd(bucket.cost_usd)}"
             for role, bucket in spend_split.oversight_by_role
         )
     role_detail = f", broken down into {role_parts}" if role_parts else ""
+    if has_knowledge:
+        detail_clause = f"; overhead breakdown: {role_parts}" if role_parts else ""
+        return (
+            f"Work vs overhead spend: workers took {worker_value} ({spend_split.worker_share_pct:.1f}%), "
+            f"oversight took {oversight_value} ({spend_split.oversight_share_pct:.1f}%), "
+            f"and knowledge sidecar took {knowledge_value} ({spend_split.knowledge_share_pct:.1f}%)"
+            f"{detail_clause}"
+        )
     return (
         f"Work vs oversight spend: workers took {worker_value} ({spend_split.worker_share_pct:.1f}%) "
         f"and oversight took {oversight_value} ({spend_split.oversight_share_pct:.1f}%{role_detail})"
@@ -276,6 +593,8 @@ def canonicalize_oversight_role_label(role_name: str, *, layer_prefix: str = "")
         base_label = "Supervisor"
     elif lower == "coordinator":
         base_label = "Coordinator"
+    elif lower == "knowledge":
+        base_label = "Knowledge"
     else:
         base_label = role_name.strip()
     return f"{layer_prefix} {base_label}".strip()
@@ -290,12 +609,22 @@ def accumulate_role_spend_buckets(
     oversight_usage: TokenUsage,
     role_buckets: dict[str, TokenUsage],
 ) -> tuple[TokenUsage, TokenUsage]:
-    """Partition one session's `SessionUsageSummary` into worker vs canonical oversight role buckets."""
+    """Partition one session's `SessionUsageSummary` into worker vs oversight vs knowledge-sidecar buckets."""
     layer_prefix = ("outer" if layer_is_outer else "inner") if is_coupled else ""
     if summary.by_role:
         for role_name, role_usage in summary.by_role.items():
-            if role_name.strip().lower() in OVERSIGHT_ROLE_NAMES:
+            role_low = role_name.strip().lower()
+            if role_low in OVERSIGHT_ROLE_NAMES:
                 oversight_usage = oversight_usage.add(role_usage)
+                canonical_label = canonicalize_oversight_role_label(
+                    role_name,
+                    layer_prefix=layer_prefix,
+                )
+                role_buckets[canonical_label] = role_buckets.get(
+                    canonical_label,
+                    TokenUsage(),
+                ).add(role_usage)
+            elif role_low in SIDECAR_KNOWLEDGE_ROLE_NAMES:
                 canonical_label = canonicalize_oversight_role_label(
                     role_name,
                     layer_prefix=layer_prefix,

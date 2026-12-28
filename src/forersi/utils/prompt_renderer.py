@@ -601,17 +601,24 @@ def format_human_budget_summary(value: object) -> str:
         i_s = f"${i_usd:.4f}" if isinstance(i_usd, (int, float)) else str(i_usd)
         clauses.append(f"outer supervision {o_s} vs managed inner runs {i_s}")
     if "workers_share_pct" in val and "oversight_share_pct" in val:
-        clauses.append(
-            f"work-vs-oversight split {val['workers_share_pct']}% workers / "
-            f"{val['oversight_share_pct']}% oversight"
-        )
-    if "elapsed_seconds" in val and "time_budget_seconds" in val:
+        kb_pct = val.get("knowledge_share_pct")
+        if isinstance(kb_pct, (int, float)) and not isinstance(kb_pct, bool) and kb_pct > 0:
+            clauses.append(
+                f"work-vs-overhead split {val['workers_share_pct']}% workers / "
+                f"{val['oversight_share_pct']}% oversight / {kb_pct}% knowledge"
+            )
+        else:
+            clauses.append(
+                f"work-vs-oversight split {val['workers_share_pct']}% workers / "
+                f"{val['oversight_share_pct']}% oversight"
+            )
+    if "elapsed_seconds" in val and val.get("time_budget_seconds") is not None:
         rem_s = val.get("remaining_seconds")
         rem_clause = f" ({rem_s}s left)" if rem_s is not None else ""
         clauses.append(
             f"time {val['elapsed_seconds']}s / {val['time_budget_seconds']}s{rem_clause}"
         )
-    if "used_tokens" in val and "token_budget" in val:
+    if "used_tokens" in val and val.get("token_budget") is not None:
         u_t = val["used_tokens"]
         b_t = val["token_budget"]
         r_t = val.get("remaining_tokens")
@@ -623,7 +630,7 @@ def format_human_budget_summary(value: object) -> str:
             else (f" ({r_t} left)" if r_t is not None else "")
         )
         clauses.append(f"tokens {u_s} / {b_s}{r_s}")
-    if "cost_budget_usd" in val:
+    if val.get("cost_budget_usd") is not None:
         b_c = val["cost_budget_usd"]
         u_c = val.get("used_cost_usd")
         r_c = val.get("remaining_cost_usd")

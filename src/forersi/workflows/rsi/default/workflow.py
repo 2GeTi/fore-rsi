@@ -81,6 +81,7 @@ from forersi.workflow_runtimes.loader import (
 )
 from forersi.workflow_runtimes.monitoring.budget_pacing import (
     OVERSIGHT_ROLE_NAMES,
+    SIDECAR_KNOWLEDGE_ROLE_NAMES,
     write_parent_outer_session_pointer,
 )
 from forersi.workflow_runtimes.monitoring.session_monitor import (
@@ -564,8 +565,7 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
             session = WorkflowRunner.read_workflow_session(resolved)
             if (
                 session is not None
-                and str(session.get("state") or "").strip().lower()
-                == WorkflowState.RUNNING.value
+                and str(session.get("state") or "").strip().lower() == WorkflowState.RUNNING.value
             ):
                 return True
         return False
@@ -625,16 +625,20 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
         return extra_total, extra_by_harness, usage_by_dir
 
     def combined_spend_telemetry(self) -> dict[str, object]:
-        """Return outer, managed-inner, combined, and workers-vs-oversight token/cost telemetry."""
+        """Return outer, managed-inner, combined, and workers-vs-oversight/knowledge spend telemetry."""
         outer = self.cached_usage_summary or self.collect_usage()
         inner_total, _, inner_by_dir = self.collect_managed_inner_usages()
         worker_usage = TokenUsage()
         oversight_usage = TokenUsage()
+        knowledge_usage = TokenUsage()
         for summary in (outer, *inner_by_dir.values()):
             if summary.by_role:
                 for role_name, role_usage in summary.by_role.items():
-                    if role_name.strip().lower() in OVERSIGHT_ROLE_NAMES:
+                    role_low = role_name.strip().lower()
+                    if role_low in OVERSIGHT_ROLE_NAMES:
                         oversight_usage = oversight_usage.add(role_usage)
+                    elif role_low in SIDECAR_KNOWLEDGE_ROLE_NAMES:
+                        knowledge_usage = knowledge_usage.add(role_usage)
                     else:
                         worker_usage = worker_usage.add(role_usage)
             elif summary is outer:
@@ -644,33 +648,67 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
 
         combined_cost = outer.total.cost_usd + inner_total.cost_usd
         combined_tokens = outer.total.total_tokens + inner_total.total_tokens
-        if (worker_usage.cost_usd + oversight_usage.cost_usd) > 0.0:
-            cost_denom = worker_usage.cost_usd + oversight_usage.cost_usd
-            workers_pct = round(worker_usage.cost_usd / cost_denom * 100.0, 1)
-            oversight_pct = round(oversight_usage.cost_usd / cost_denom * 100.0, 1)
-        elif (worker_usage.total_tokens + oversight_usage.total_tokens) > 0:
-            tok_denom = worker_usage.total_tokens + oversight_usage.total_tokens
-            workers_pct = round(worker_usage.total_tokens / tok_denom * 100.0, 1)
-            oversight_pct = round(oversight_usage.total_tokens / tok_denom * 100.0, 1)
+        denom_cost = worker_usage.cost_usd + oversight_usage.cost_usd + knowledge_usage.cost_usd
+        denom_tok = (
+            worker_usage.total_tokens + oversight_usage.total_tokens + knowledge_usage.total_tokens
+        )
+        if denom_cost > 0.0:
+            workers_pct = round(worker_usage.cost_usd / denom_cost * 100.0, 1)
+            oversight_pct = round(oversight_usage.cost_usd / denom_cost * 100.0, 1)
+            knowledge_pct = round(knowledge_usage.cost_usd / denom_cost * 100.0, 1)
+            outer_pct = (
+                round(outer.total.cost_usd / combined_cost * 100.0, 1)
+                if combined_cost > 0.0
+                else 0.0
+            )
+        elif denom_tok > 0:
+            workers_pct = round(worker_usage.total_tokens / denom_tok * 100.0, 1)
+            oversight_pct = round(oversight_usage.total_tokens / denom_tok * 100.0, 1)
+            knowledge_pct = round(knowledge_usage.total_tokens / denom_tok * 100.0, 1)
+            outer_pct = (
+                round(outer.total.total_tokens / combined_tokens * 100.0, 1)
+                if combined_tokens > 0
+                else 0.0
+            )
         else:
             workers_pct = 0.0
             oversight_pct = 0.0
+            knowledge_pct = 0.0
+            outer_pct = 0.0
 
+        rev = self.task.current_task
+        cost_budget = (
+            float(rev.task_submission.constraints.cost_budget)
+            if rev is not None and rev.task_submission.constraints.cost_budget is not None
+            else None
+        )
+        time_budget = (
+            float(rev.task_submission.constraints.time_budget)
+            if rev is not None and rev.task_submission.constraints.time_budget is not None
+            else None
+        )
         return {
             "outer_active_seconds": round(self.task.elapsed_seconds, 1),
             "outer_turns": outer.total.turns,
             "outer_tokens": outer.total.total_tokens,
             "outer_cost_usd": round(outer.total.cost_usd, 4),
+            "outer_share_pct": outer_pct,
             "managed_inner_tokens": inner_total.total_tokens,
             "managed_inner_cost_usd": round(inner_total.cost_usd, 4),
             "combined_tokens": combined_tokens,
             "combined_cost_usd": round(combined_cost, 4),
+            "cost_budget_usd": cost_budget,
+            "time_budget_seconds": time_budget,
             "workers_tokens": worker_usage.total_tokens,
             "workers_cost_usd": round(worker_usage.cost_usd, 4),
             "workers_share_pct": workers_pct,
             "oversight_tokens": oversight_usage.total_tokens,
             "oversight_cost_usd": round(oversight_usage.cost_usd, 4),
             "oversight_share_pct": oversight_pct,
+            "knowledge_tokens": knowledge_usage.total_tokens,
+            "knowledge_cost_usd": round(knowledge_usage.cost_usd, 4),
+            "knowledge_share_pct": knowledge_pct,
+            "non_execution_share_pct": round(oversight_pct + knowledge_pct, 1),
         }
 
     # ------------------------------------------------------------------
@@ -975,7 +1013,9 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
         return self._resolve_existing_inner_directories(
             self.session_directory,
             raw_refs,
-            readonly_refs=self.reference_session_directories() if exclude_references else frozenset(),
+            readonly_refs=self.reference_session_directories()
+            if exclude_references
+            else frozenset(),
         )
 
     def _inner_owns_independent_task_charter(self, target_inner: Path) -> bool:
@@ -1230,7 +1270,9 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
             raise ValueError(
                 f"Refusing to {action_label} read-only `--reference` session `{session_ref}`."
             )
-        return canonical, (resolved_dir if resolved_dir is not None and resolved_dir.is_dir() else None)
+        return canonical, (
+            resolved_dir if resolved_dir is not None and resolved_dir.is_dir() else None
+        )
 
     def bind_active_inner_session(self, session_ref: str) -> None:
         """Set `checkpoint.active_inner_session` and sync outer `operator_intent.md` if the inner session exists."""

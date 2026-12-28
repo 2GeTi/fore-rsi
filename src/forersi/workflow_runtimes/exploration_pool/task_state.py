@@ -896,9 +896,9 @@ def resolve_effective_watchdog_interval_seconds(
 
     Returns `None` only when `agent_team.watchdog_interval_seconds` is explicitly `null`.
     When a finite `constraints.time_budget` is present (including inherited from a coupled outer
-    RSI session), scales proportionally below the multi-hour default (`~time_budget / 4`, clamped
-    to `[60, default]`) and never exceeds half the total task budget so Watchdog stays responsive
-    without hardcoding any task domain.
+    RSI session), scales the default interval smoothly via `compute_proportional_pacing`
+    (`~time_budget * (0.45 - 0.15 * horizon_scale)`, saturating at `default` on multi-hour runs)
+    and caps explicit overrides at half the total task budget.
     """
     configured: int | None = default
     if isinstance(payload, Mapping):
@@ -919,9 +919,15 @@ def resolve_effective_watchdog_interval_seconds(
     time_budget = resolve_effective_time_budget(session_directory, payload=payload)
     if time_budget is None:
         return configured
-    if configured == default and time_budget < float(default * 4):
-        return max(60, min(default, round(time_budget / 4.0)))
-    half_budget_cap = max(60, round(time_budget / 2.0))
+    from forersi.workflow_runtimes.monitoring.budget_pacing import compute_proportional_pacing
+
+    pacing = compute_proportional_pacing(
+        time_budget_seconds=time_budget,
+        configured_watchdog_default=default,
+    )
+    if configured == default:
+        return pacing.watchdog_fallback_seconds
+    half_budget_cap = max(60, round(time_budget * 0.5))
     return min(configured, half_budget_cap)
 
 

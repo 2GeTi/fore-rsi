@@ -74,6 +74,7 @@ from forersi.workflow_runtimes.handoffs.turn_errors import (
     is_conversation_local_turn_fault,
     isolate_local_worker_fault,
 )
+from forersi.workflow_runtimes.monitoring.budget_pacing import resolve_session_proportional_pacing
 from forersi.workflow_runtimes.standards import resolve_principle_paths
 from forersi.workflow_runtimes.workspaces.provisioning import compute_workspace_fingerprint
 
@@ -184,7 +185,9 @@ class ExperimentLeaseTable:
         ] = {}
         self._worker_locks: dict[int, asyncio.Lock] = {}
         self._idle_maintenance_agent: ExperimenterAgent | None = None
-        self._idle_maintenance_mode: Literal["proactive_frontier_infra", "host_maintenance"] | None = None
+        self._idle_maintenance_mode: (
+            Literal["proactive_frontier_infra", "host_maintenance"] | None
+        ) = None
         self._idle_maintenance_preempted: bool = False
         self._completed_unreported_runs: dict[str, CompletedUnreportedRun] = {}
         self._workers_in_run_step: set[int] = set()
@@ -576,7 +579,6 @@ class ExperimentLeaseTable:
                             state, ExperimenterStep.STUDY_ENVIRONMENT
                         )
                         self.study_in_progress = True
-                        self._idle_maintenance_preempted = False
                         try:
                             agent = await self.ensure_worker_agent(
                                 worker_index, workspace_id, agent
@@ -1829,7 +1831,7 @@ class ExperimentLeaseTable:
         *,
         prior_frontier_id: str | None,
     ) -> bool:
-        """Return `True` only when concrete gaps, a `>= 10%` frontier leap, or funnel/cold-start pathologies exist."""
+        """Return `True` only when concrete gaps or amortized positive-ROI turnaround opportunities exist."""
         items = self.workflow.exploration_pool.list()
         diag = self._inspect_frontier_diagnostic_freshness(frontier_item, items)
         if self.audit_frontier_infra_gaps(
@@ -1839,14 +1841,9 @@ class ExperimentLeaseTable:
             _diag=diag,
         ):
             return True
-        if prior_frontier_id is None and self.deterministic.contract is None:
-            return True
 
         screen_sec, has_screen = calibrate_experiment_duration_estimate(items, "screen")
         full_sec, has_full = calibrate_experiment_duration_estimate(items, "full")
-        if has_screen and has_full and full_sec >= 30 and (screen_sec / float(full_sec)) >= 0.55:
-            return True
-
         total_load = 0.0
         total_span = 0.0
         timed_runs = 0
@@ -1864,6 +1861,30 @@ class ExperimentLeaseTable:
                     total_load += float(load_s)
                     total_span += float(load_s) + float(eval_s)
                     timed_runs += 1
+
+        avg_load_sec = (total_load / timed_runs) if timed_runs > 0 else 0.0
+        pacing = resolve_session_proportional_pacing(
+            self.workflow.session_directory,
+            usage=self.workflow.cached_usage_summary,
+            active_seconds=self.workflow.task.elapsed_seconds,
+            eval_duration_p50_seconds=(float(full_sec) if has_full else None),
+        )
+        needs_initial_contract = prior_frontier_id is None and self.deterministic.contract is None
+        amortized = pacing.is_proactive_infra_amortized(
+            eval_duration_p50_seconds=(float(full_sec) if has_full else 0.0),
+            startup_load_p50_seconds=avg_load_sec,
+            explorer_slots=max(1, self.workflow.authorized_explorer_slots()),
+            include_deterministic_contract_savings=needs_initial_contract,
+        )
+        if not amortized:
+            return False
+
+        if needs_initial_contract:
+            return True
+
+        if has_screen and has_full and full_sec >= 30 and (screen_sec / float(full_sec)) >= 0.55:
+            return True
+
         if (
             timed_runs >= 2
             and (total_span / timed_runs) >= 20.0
@@ -2412,7 +2433,9 @@ class ExperimentLeaseTable:
                 f"hardware lock or diagnostic probe, update `{self.workflow.runbook_path}`, and call "
                 "`complete_environment_study` right away so candidate evaluation starts without delay."
             )
-        await agent.preempt_and_steer(notice, sender="workflow")
+        steered = await agent.preempt_and_steer(notice, sender="workflow", queue_if_idle=False)
+        if not steered and self._idle_maintenance_agent is agent:
+            self._idle_maintenance_preempted = False
 
     def enqueue_experiment(
         self,
@@ -2694,7 +2717,9 @@ class ExperimentLeaseTable:
             claim_updates["execution_mode"] = execution_mode
         self.workflow.exploration_pool.update(eid, claim_updates)
         self.workflow.publish_agent_states()
-        if self._has_idle_proactive_infra_window():
+        if self._has_idle_proactive_infra_window() or any(
+            ag.inbox for ag in self._live_worker_agents.values()
+        ):
             self.notify_queue()
         return lease
 

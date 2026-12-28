@@ -772,11 +772,20 @@ def collect_session_telemetry_metrics(
         "pace_settled_per_min": round(settled_n / max(elapsed / 60.0, 1.0), 3) if elapsed > 0 else 0.0,
         "total_tokens": ctx.usage.total.total_tokens,
         "total_cost_usd": round(ctx.usage.total.cost_usd, 4),
+        "combined_tokens": ctx.eff_budget.combined_usage.total.total_tokens,
+        "combined_cost_usd": round(ctx.eff_budget.combined_usage.total.cost_usd, 4),
+        "time_budget_seconds": float(t_budget) if t_budget is not None else 0.0,
+        "is_coupled_rsi": 1 if ctx.eff_budget.is_coupled else 0,
         "worker_tokens": sp.worker_usage.total_tokens,
         "worker_cost_usd": round(sp.worker_usage.cost_usd, 4),
+        "worker_share_pct": round(sp.worker_share_pct, 2),
         "oversight_tokens": sp.oversight_usage.total_tokens,
         "oversight_cost_usd": round(sp.oversight_usage.cost_usd, 4),
         "oversight_share_pct": round(sp.oversight_share_pct, 2),
+        "knowledge_tokens": sp.knowledge_usage.total_tokens,
+        "knowledge_cost_usd": round(sp.knowledge_usage.cost_usd, 4),
+        "knowledge_share_pct": round(sp.knowledge_share_pct, 2),
+        "non_execution_share_pct": round(sp.non_execution_share_pct, 2),
         **io_ledger,
     }
 
@@ -1004,13 +1013,15 @@ def _format_global_structural_io_ledger_line(
         if top_spent
         else ""
     )
+    kb_share = float(metrics.get("knowledge_share_pct") or 0.0)
+    kb_tail = f", knowledge {kb_share:.0f}%" if kb_share > 0.0 else ""
     spend_clause = (
         f"{elapsed}s{t_cap}, {format_token_count(cu.total_tokens)} tok, "
         f"{format_usd(cu.cost_usd)}{c_cap} (in-node {float(metrics.get('in_node_spend_share_pct') or 0.0):.0f}%/"
         f"{format_usd(float(metrics.get('in_node_cost_usd') or 0.0))} vs "
         f"off-node {float(metrics.get('off_node_spend_share_pct') or 0.0):.0f}%/"
         f"{format_usd(float(metrics.get('off_node_cost_usd') or 0.0))}, "
-        f"oversight {float(metrics.get('oversight_share_pct') or 0.0):.0f}%{leader_tail})"
+        f"oversight {float(metrics.get('oversight_share_pct') or 0.0):.0f}%{kb_tail}{leader_tail})"
     )
     mature_n = int(metrics.get("mature_non_baseline") or 0)
     settled_n = int(metrics.get("settled_nodes") or 0)

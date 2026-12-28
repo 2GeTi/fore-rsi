@@ -899,7 +899,7 @@ def format_watchdog_self_utilization_telemetry(
     ):
         watchdog_usage = collect_richer_session_usage(resolved_sidecar).total
 
-    total_usage = breakdown.worker_usage.add(breakdown.oversight_usage)
+    total_usage = breakdown.total_usage
     if total_usage.cost_usd > 0.0:
         wd_share = round(watchdog_usage.cost_usd / total_usage.cost_usd * 100.0, 1)
     elif total_usage.total_tokens > 0:
@@ -918,12 +918,18 @@ def format_watchdog_self_utilization_telemetry(
             )
             break
 
+    kb_clause = (
+        f"; knowledge sidecar {format_usd(breakdown.knowledge_usage.cost_usd)} "
+        f"(`{breakdown.knowledge_share_pct:.1f}%`)"
+        if (breakdown.knowledge_usage.total_tokens > 0 or breakdown.knowledge_usage.cost_usd > 0.0)
+        else ""
+    )
     spend_line = (
         f"Watchdog spend {format_usd(watchdog_usage.cost_usd)} "
         f"({format_token_count(watchdog_usage.total_tokens)} tok, `{wd_share}%` of session "
         f"{format_usd(total_usage.cost_usd)}); total oversight "
-        f"{format_usd(breakdown.oversight_usage.cost_usd)} (`{breakdown.oversight_share_pct}%`) "
-        f"vs execution workers {format_usd(breakdown.worker_usage.cost_usd)}{experimenter_clause}"
+        f"{format_usd(breakdown.oversight_usage.cost_usd)} (`{breakdown.oversight_share_pct:.1f}%`)"
+        f"{kb_clause} vs execution workers {format_usd(breakdown.worker_usage.cost_usd)}{experimenter_clause}"
     )
 
     window_size = max(1, reflection_interval if reflection_interval > 0 else 5)

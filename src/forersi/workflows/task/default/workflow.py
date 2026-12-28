@@ -3399,17 +3399,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             **self.active_prompt_context(exploration_id),
             **(context or {}),
         }
-        if template.startswith(("coordinator/", "watchdog/", "supervisor/")):
-            merged.setdefault("overview_report_path", self.overview_report_path)
-        else:
-            merged.pop("overview_report_path", None)
-        if template.startswith("coordinator/"):
-            merged.setdefault("global_situation_snapshot", self.global_situation_snapshot())
-            merged.setdefault("discoverable_skills", self.discoverable_optional_skills())
-            merged.setdefault(
-                "discoverable_knowledge",
-                self.discoverable_optional_knowledge(),
-            )
+        self._apply_coordinator_prompt_defaults(template, merged)
         if overlay is not None:
             try:
                 return render_prompt_from_dirs(template, overlay.prompts_dirs, merged)

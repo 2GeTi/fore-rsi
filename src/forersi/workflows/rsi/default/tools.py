@@ -69,7 +69,10 @@ from forersi.workflow_runtimes.loader import (
     load_workflow_class,
     load_workflow_class_from_directory,
 )
-from forersi.workflow_runtimes.monitoring.budget_pacing import write_parent_outer_session_pointer
+from forersi.workflow_runtimes.monitoring.budget_pacing import (
+    resolve_session_proportional_pacing,
+    write_parent_outer_session_pointer,
+)
 from forersi.workflow_runtimes.monitoring.session_monitor import (
     derive_session_checkin_horizon_seconds,
     filter_non_report_primary_paths,
@@ -1847,16 +1850,31 @@ def derive_inner_verification_horizon_seconds(
     *,
     fallback_elapsed_seconds: float = 0.0,
 ) -> int | None:
-    """Derive a zero-magic re-check horizon from measured inner full evaluations or active leases."""
+    """Derive a node-lifecycle-scaled re-check horizon so fast evals never cause rapid-fire outer reviews."""
     if inner_dir is None or not inner_dir.is_dir():
         return None
-    full_eval_p50, _ = read_inner_full_evaluation_summary(inner_dir)
-    if full_eval_p50 is not None and full_eval_p50 > 0:
-        return max(1, round(full_eval_p50))
+    full_node_p50, _ = read_inner_full_evaluation_summary(inner_dir)
     snap = workflow.inner_monitor.snapshot(str(inner_dir))
-    return derive_session_checkin_horizon_seconds(
+    snap_node_p50 = (
+        snap.settled_node_p50_seconds
+        if snap is not None and snap.settled_node_p50_seconds > 0
+        else None
+    )
+    pacing = resolve_session_proportional_pacing(
+        workflow.session_directory,
+        active_seconds=fallback_elapsed_seconds or None,
+        node_duration_p50_seconds=full_node_p50 or snap_node_p50,
+        companion_session_directory=inner_dir,
+    )
+    derived_snap = derive_session_checkin_horizon_seconds(
         snap,
         fallback_elapsed_seconds=fallback_elapsed_seconds,
+    )
+    # A `.workflow-switch` overlay needs at least one full inner node lifecycle (coding + probing
+    # + eval + blind check), never just raw single-eval seconds (e.g. 4s on CPU tasks).
+    return max(
+        pacing.outer_verification_horizon_seconds,
+        int(derived_snap) if derived_snap is not None and derived_snap > 0 else 0,
     )
 
 

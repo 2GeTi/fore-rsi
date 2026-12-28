@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
+import math
 import sqlite3
 import time
 from collections.abc import Mapping, Sequence
@@ -41,6 +42,11 @@ from forersi.workflow_runtimes.knowledge.shared_docs import SHARED_DIR_NAME
 from forersi.workflow_runtimes.monitoring.activity_pulse import (
     MemberInFlightPulse,
     read_agent_state_rows,
+)
+from forersi.workflow_runtimes.monitoring.budget_pacing import (
+    ProportionalPacingSnapshot,
+    compute_proportional_pacing,
+    resolve_session_proportional_pacing,
 )
 from forersi.workflow_runtimes.monitoring.session_monitor import (
     derive_session_checkin_horizon_seconds,
@@ -246,14 +252,36 @@ async def wait_for_watchdog_anomaly(
                 pulses=pulses,
                 items=items,
             )
-        target_foundation_ready = bool(
+        pacing = _pacing_from_telemetry_metrics(q_metrics)
+        baseline_settled_now = bool(
             ckpt.seen_baseline_settled
-            or ckpt.seen_target_profile_ready
-            or (target_dir / SHARED_DIR_NAME / "target_profile.md").is_file()
             or any(
                 it.exploration_id == BASELINE_ID and it.status in ("mature", "retired")
                 for it in items
             )
+        )
+        cold_start_baseline = _is_cold_start_baseline(parent, target_dir)
+        pre_baseline_cold_start = bool(
+            cold_start_baseline and not baseline_settled_now and inner_dir is None
+        )
+        if pre_baseline_cold_start:
+            # During initial `#0` bring-up, mute routine churn/unprobed-write pulse wakeups so cold
+            # start reaches `#0` uninterrupted; Priority-0 hard tool-error streaks, idle-units-with-
+            # queue, pool blockers, disk watermarks, and operator steering remain fully active.
+            suppressed_members = frozenset(
+                {
+                    *suppressed_members,
+                    *(
+                        p.member
+                        for p in pulses
+                        if not member_matches_policy_list(p.member, policy.focus_members)
+                    ),
+                }
+            )
+        target_foundation_ready = bool(
+            baseline_settled_now
+            or ckpt.seen_target_profile_ready
+            or (target_dir / SHARED_DIR_NAME / "target_profile.md").is_file()
         )
         reasons.extend(
             pulse_monitor.evaluate_wakeup_signals(
@@ -301,6 +329,7 @@ async def wait_for_watchdog_anomaly(
                     q_metrics=q_metrics,
                     pulses=pulses,
                     state_rows=state_rows,
+                    pacing=pacing,
                 )
             )
             disk_severity = str(q_metrics.get("disk_waterline") or "ok")
@@ -359,10 +388,7 @@ async def wait_for_watchdog_anomaly(
             if "cold_start_experiment_runbook_ready" not in ckpt.deferred_wake_reasons:
                 ckpt.deferred_wake_reasons.append("cold_start_experiment_runbook_ready")
 
-        cold_start_baseline = _is_cold_start_baseline(parent, target_dir)
-        if not ckpt.seen_baseline_settled and any(
-            it.exploration_id == BASELINE_ID and it.status in ("mature", "retired") for it in items
-        ):
+        if not ckpt.seen_baseline_settled and baseline_settled_now:
             ckpt.seen_baseline_settled = True
             if cold_start_baseline:
                 reasons.append("baseline_settled")
@@ -405,11 +431,18 @@ async def wait_for_watchdog_anomaly(
                         reason="local_probe_disproof_counter_evidence",
                         flush_unsettled_batch=True,
                     )
-            effective_batch = (
+            base_batch = (
                 max(policy.settle_batch_size, 2)
                 if ckpt.horizon_mode != "tight"
                 and ((target_slots >= 3 and ckpt.initial_checkin_done) or target_slots >= 6)
                 else max(1, policy.settle_batch_size)
+            )
+            effective_batch = (
+                min(6, max(base_batch, round(base_batch * pacing.overhead_dilation)))
+                if pacing is not None
+                and ckpt.horizon_mode != "tight"
+                and pacing.overhead_dilation > 1.15
+                else base_batch
             )
             if (
                 settled_delta >= effective_batch
@@ -583,16 +616,25 @@ async def wait_for_watchdog_anomaly(
                     workflow,
                     target_dir,
                     inner_dir=inner_dir if inner_has_own_watchdog else None,
+                    pacing=pacing,
                 ),
                 pulses=pulses,
                 has_active_items=has_active_pool_items,
                 inner_dir=inner_dir,
+                pacing=pacing,
+                pre_baseline_cold_start=pre_baseline_cold_start,
             )
             if derived_horizon is not None and derived_horizon > 0:
                 ckpt.next_check_after_seconds = derived_horizon
                 ckpt.next_check_at_epoch = now_wall + float(derived_horizon)
         else:
-            horizon_cap = _resolve_watchdog_horizon_cap_seconds(workflow, target_dir)
+            horizon_cap = _resolve_watchdog_horizon_cap_seconds(
+                workflow,
+                target_dir,
+                pacing=pacing,
+                inner_dir=inner_dir,
+                pre_baseline_cold_start=pre_baseline_cold_start,
+            )
             max_due = now_wall + float(horizon_cap)
             if ckpt.next_check_at_epoch > max_due and _has_live_workers_or_experiments(
                 workflow,
@@ -651,11 +693,38 @@ async def wait_for_watchdog_anomaly(
     return [], ()
 
 
+def _read_explicit_watchdog_interval_override(
+    payload: Mapping[str, object] | None,
+) -> int | None:
+    """Return user-pinned `agent_team.watchdog_interval_seconds` when explicitly set != default."""
+    if not isinstance(payload, Mapping):
+        return None
+    sub = payload.get("task_submission", payload)
+    team = sub.get("agent_team") if isinstance(sub, Mapping) else None
+    if not isinstance(team, Mapping) or "watchdog_interval_seconds" not in team:
+        return None
+    raw_val = team.get("watchdog_interval_seconds")
+    if (
+        isinstance(raw_val, int | float)
+        and not isinstance(raw_val, bool)
+        and math.isfinite(float(raw_val))
+        and float(raw_val) > 0.0
+    ):
+        pinned = max(1, round(float(raw_val)))
+        if pinned != MAX_WATCHDOG_CHECKIN_SECONDS:
+            return pinned
+    return None
+
+
 def _resolve_watchdog_horizon_cap_seconds(
     workflow: SidecarWatchdogWorkflow,
     target_dir: Path,
+    *,
+    pacing: ProportionalPacingSnapshot | None = None,
+    inner_dir: Path | None = None,
+    pre_baseline_cold_start: bool = False,
 ) -> int:
-    """Resolve the physical upper-bound Watchdog check-in interval from task config and `time_budget`."""
+    """Resolve the physical upper-bound Watchdog check-in interval preserving `overhead_dilation`."""
     payload: Mapping[str, object] | None = None
     parent = workflow.attached_parent
     parent_rev = parent.task.current_task if parent is not None else None
@@ -665,14 +734,50 @@ def _resolve_watchdog_horizon_cap_seconds(
         payload = workflow.task.current_task.task_submission.model_dump(mode="json")
     if payload is None:
         payload = read_latest_task_revision(target_dir)
-    resolved = resolve_effective_watchdog_interval_seconds(
-        payload,
-        session_directory=target_dir,
-        default=MAX_WATCHDOG_CHECKIN_SECONDS,
+
+    explicit_override = _read_explicit_watchdog_interval_override(payload)
+    if explicit_override is not None:
+        resolved = resolve_effective_watchdog_interval_seconds(
+            payload,
+            session_directory=target_dir,
+            default=MAX_WATCHDOG_CHECKIN_SECONDS,
+        )
+        if resolved is None or resolved <= 0:
+            return MAX_WATCHDOG_CHECKIN_SECONDS
+        return min(MAX_WATCHDOG_CHECKIN_SECONDS, max(60, int(resolved)))
+
+    eff_pacing = pacing or resolve_session_proportional_pacing(
+        target_dir,
+        companion_session_directory=inner_dir,
+        configured_watchdog_default=MAX_WATCHDOG_CHECKIN_SECONDS,
     )
-    if resolved is None or resolved <= 0:
-        return MAX_WATCHDOG_CHECKIN_SECONDS
-    return min(MAX_WATCHDOG_CHECKIN_SECONDS, max(60, int(resolved)))
+    cap = eff_pacing.watchdog_fallback_seconds
+    if pre_baseline_cold_start:
+        cap = max(cap, eff_pacing.cold_start_stall_seconds)
+    return max(60, int(cap))
+
+
+def _pacing_from_telemetry_metrics(
+    q_metrics: Mapping[str, int | float | str] | None,
+) -> ProportionalPacingSnapshot | None:
+    """Derive `ProportionalPacingSnapshot` in O(1) directly from `collect_session_telemetry_metrics`."""
+    if q_metrics is None:
+        return None
+    raw_tb = float(q_metrics.get("time_budget_seconds") or 0.0)
+    raw_node_p50 = float(q_metrics.get("node_duration_p50_sec") or 0.0)
+    raw_full_node_p50 = float(q_metrics.get("full_eval_node_duration_p50_sec") or 0.0)
+    effective_node_p50 = raw_full_node_p50 if raw_full_node_p50 > 0.0 else raw_node_p50
+    return compute_proportional_pacing(
+        time_budget_seconds=(raw_tb if raw_tb > 0.0 else None),
+        elapsed_seconds=float(q_metrics.get("elapsed_seconds") or 0.0),
+        total_tokens=int(q_metrics.get("combined_tokens") or q_metrics.get("total_tokens") or 0),
+        worker_share=float(q_metrics.get("worker_share_pct") or 0.0) / 100.0,
+        oversight_share=float(q_metrics.get("oversight_share_pct") or 0.0) / 100.0,
+        knowledge_share=float(q_metrics.get("knowledge_share_pct") or 0.0) / 100.0,
+        is_coupled_rsi=bool(int(q_metrics.get("is_coupled_rsi") or 0)),
+        node_duration_p50_seconds=(effective_node_p50 if effective_node_p50 > 0.0 else None),
+        configured_watchdog_default=MAX_WATCHDOG_CHECKIN_SECONDS,
+    )
 
 
 def derive_watchdog_checkin_horizon_seconds(
@@ -681,23 +786,38 @@ def derive_watchdog_checkin_horizon_seconds(
     *,
     inner_dir: Path | None = None,
     fallback_elapsed_seconds: float = 0.0,
+    pacing: ProportionalPacingSnapshot | None = None,
 ) -> int | None:
-    """Derive a bounded fallback check-in interval respecting physical task timescale and quiet posture."""
+    """Derive a bounded fallback check-in interval respecting physical task timescale and overhead share."""
     ckpt = workflow.checkpoint
-    configured_cap = _resolve_watchdog_horizon_cap_seconds(workflow, target_dir)
-    if not ckpt.initial_checkin_done and not ckpt.seen_baseline_settled:
-        return configured_cap
+    eff_pacing = pacing or resolve_session_proportional_pacing(
+        target_dir,
+        active_seconds=fallback_elapsed_seconds or None,
+        companion_session_directory=inner_dir,
+        configured_watchdog_default=MAX_WATCHDOG_CHECKIN_SECONDS,
+    )
+    pre_baseline = not ckpt.initial_checkin_done and not ckpt.seen_baseline_settled
+    effective_cap = _resolve_watchdog_horizon_cap_seconds(
+        workflow,
+        target_dir,
+        pacing=eff_pacing,
+        inner_dir=inner_dir,
+        pre_baseline_cold_start=pre_baseline,
+    )
+    if pre_baseline:
+        return effective_cap
 
+    dilation = 1.0 if ckpt.horizon_mode == "tight" else eff_pacing.overhead_dilation
     mode = ckpt.horizon_mode
     base_mode_floor = 60 if mode == "tight" else (600 if mode == "relaxed" else 300)
-    mode_floor = min(base_mode_floor, max(30, configured_cap // 2))
+    mode_floor = min(base_mode_floor, max(30, effective_cap // 2))
     raw_quiet = int(ckpt.wake_policy.min_quiet_seconds)
     effective_quiet = (
-        min(raw_quiet, max(45, configured_cap // 2))
-        if configured_cap < 300
-        else min(raw_quiet, configured_cap)
+        min(raw_quiet, max(45, effective_cap // 2))
+        if effective_cap < 300
+        else min(raw_quiet, effective_cap)
     )
-    quiet_floor = max(mode_floor, effective_quiet)
+    quiet_floor = max(mode_floor, round(effective_quiet * dilation))
 
     live_estimates: list[int] = []
     if workflow.attached_parent is not None:
@@ -719,14 +839,14 @@ def derive_watchdog_checkin_horizon_seconds(
             fallback_elapsed_seconds=fallback_elapsed_seconds,
         )
         if inner_base is not None and inner_base > 0:
-            return min(configured_cap, max(inner_base * 2, quiet_floor))
+            return min(effective_cap, max(round(inner_base * 2 * dilation), quiet_floor))
         outer_base = derive_session_checkin_horizon_seconds(
             snap,
             active_estimated_seconds=live_estimates,
             fallback_elapsed_seconds=fallback_elapsed_seconds,
         )
         return (
-            min(configured_cap, max(outer_base * 2, quiet_floor))
+            min(effective_cap, max(round(outer_base * 2 * dilation), quiet_floor))
             if outer_base is not None
             else None
         )
@@ -736,7 +856,7 @@ def derive_watchdog_checkin_horizon_seconds(
         fallback_elapsed_seconds=fallback_elapsed_seconds,
     )
     return (
-        min(configured_cap, max(int(raw_derived), quiet_floor))
+        min(effective_cap, max(round(float(raw_derived) * dilation), quiet_floor))
         if raw_derived is not None and raw_derived > 0
         else None
     )
@@ -750,12 +870,20 @@ def cap_watchdog_checkin_horizon(
     pulses: Sequence[MemberInFlightPulse] = (),
     has_active_items: bool | None = None,
     inner_dir: Path | None = None,
+    pacing: ProportionalPacingSnapshot | None = None,
+    pre_baseline_cold_start: bool = False,
 ) -> int | None:
     """Enforce the calibrated task Watchdog horizon cap whenever live workers or experiments run."""
     if raw_seconds is None or raw_seconds <= 0:
         return None
     capped = int(raw_seconds)
-    horizon_cap = _resolve_watchdog_horizon_cap_seconds(workflow, target_dir)
+    horizon_cap = _resolve_watchdog_horizon_cap_seconds(
+        workflow,
+        target_dir,
+        pacing=pacing,
+        inner_dir=inner_dir,
+        pre_baseline_cold_start=pre_baseline_cold_start,
+    )
     if capped > horizon_cap and _has_live_workers_or_experiments(
         workflow,
         target_dir,
@@ -853,6 +981,7 @@ def _evaluate_queue_circuit_breakers(
     q_metrics: Mapping[str, int | float | str],
     pulses: Sequence[MemberInFlightPulse],
     state_rows: Sequence[Mapping[str, object]],
+    pacing: ProportionalPacingSnapshot | None = None,
 ) -> list[str]:
     """Check Priority-0 idle-hardware-with-queue and sustained queue-backlog circuit breakers."""
     from .checkpoint import SidecarWatchdogCheckpoint
@@ -923,8 +1052,9 @@ def _evaluate_queue_circuit_breakers(
         off_pct = float(q_metrics.get("off_node_spend_share_pct") or 0.0)
         hw_idle_pct = float(q_metrics.get("eval_hardware_idle_pct") or 0.0)
         total_u = int(q_metrics.get("experiment_resource_units") or 0)
+        stall_window_s = max(180, pacing.cold_start_stall_seconds) if pacing is not None else 900
         if formal_evals == 0:
-            zero_bucket = max(int(tot_cost // 4.0), elapsed_s // 900)
+            zero_bucket = max(int(tot_cost // 4.0), elapsed_s // stall_window_s)
             if zero_bucket >= 1 and zero_bucket > ckpt.seen_zero_eval_burn_watermark:
                 ckpt.seen_zero_eval_burn_watermark = zero_bucket
                 reasons.append(
@@ -933,9 +1063,10 @@ def _evaluate_queue_circuit_breakers(
         else:
             ckpt.seen_zero_eval_burn_watermark = 0
 
-        imb_bucket = int(tot_cost // 5.0) + (elapsed_s // 900)
+        imb_window_s = max(300, stall_window_s)
+        imb_bucket = int(tot_cost // 5.0) + (elapsed_s // imb_window_s)
         if (
-            elapsed_s >= 900
+            elapsed_s >= imb_window_s
             and tot_cost >= 4.0
             and off_pct >= 75.0
             and (total_u == 0 or hw_idle_pct > 90.0)
