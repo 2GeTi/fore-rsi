@@ -2437,7 +2437,16 @@ def list_remote_sessions_table(explicit_output_dir: str | None) -> list[list[str
     for root_directory in search_roots:
         if not root_directory.is_dir():
             continue
-        for child_directory in sorted(root_directory.iterdir()):
+        try:
+            children = sorted(root_directory.iterdir())
+        except OSError:
+            continue
+        for child_directory in children:
+            try:
+                if not child_directory.is_dir():
+                    continue
+            except OSError:
+                continue
             record_data = _read_json(child_directory / "runtime" / "workflow.json")
             if not record_data:
                 continue
@@ -2556,6 +2565,11 @@ def discover_remote_forersi_executable() -> Path | None:
         candidates.append(Path(xdg_bin_home) / executable_name)
     candidates.append(Path.home() / ".local" / "bin" / executable_name)
     candidates.extend(bin_dir / executable_name for bin_dir in remote_uv_forersi_bin_dirs())
+    candidates.append(Path(sys.executable).parent / executable_name)
+    candidates.append(Path.home() / ".cargo" / "bin" / executable_name)
+    if os.name != "nt":
+        candidates.append(Path("/opt/homebrew/bin") / executable_name)
+        candidates.append(Path("/usr/local/bin") / executable_name)
     for candidate in candidates:
         if candidate.is_file():
             return candidate
@@ -2697,7 +2711,13 @@ def _read_json(json_path: Path) -> dict[str, object]:
     """Read `json_path` as a JSON object dictionary, returning `{}` on missing or malformed data."""
     try:
         parsed = json.loads(json_path.read_text(encoding="utf-8"))
-    except (FileNotFoundError, IsADirectoryError, UnicodeError, json.JSONDecodeError):
+    except (
+        FileNotFoundError,
+        IsADirectoryError,
+        NotADirectoryError,
+        UnicodeError,
+        json.JSONDecodeError,
+    ):
         return {}
     return parsed if isinstance(parsed, dict) else {}
 

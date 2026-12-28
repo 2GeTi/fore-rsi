@@ -25,9 +25,10 @@ import tempfile
 import time
 import zlib
 from collections import defaultdict
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from contextlib import closing, suppress
 from pathlib import Path
+from typing import Literal
 
 from loguru import logger
 
@@ -144,6 +145,7 @@ class RemoteSessionMirror:
         self.pane_focus_task: asyncio.Task[None] | None = None
         self.pane_sync_pending = False
         self._closing = False
+        self._prefer_posix_discovery = False
         self._ssh_error_marker = (
             self.mirror_directory / WorkflowConfig.RUNTIME_DIR_NAME / ".client-ssh-error"
         )
@@ -157,38 +159,14 @@ class RemoteSessionMirror:
             "session": self.remote_session_name,
             "output_dir": self.remote_output_dir,
         }
-        last_error: Exception | None = None
-        first_frame: dict[str, object] | None = None
-        for python_executable in remote_python_candidates():
-            command = [
-                *build_ssh_invocation(self.ssh_target),
-                remote_python_shell_command(payload, python_executable=python_executable),
-            ]
-            self.process = await asyncio.create_subprocess_exec(
-                *command,
-                stdin=asyncio.subprocess.PIPE,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-            )
-            try:
-                assert self.process.stdin is not None
-                with suppress(OSError):
-                    self.process.stdin.write(encode_remote_responder_stdin_line())
-                    await self.process.stdin.drain()
-                first_frame = await read_next_protocol_frame(
-                    self.process,
-                    ssh_target=self.ssh_target,
-                    timeout_seconds=REMOTE_HANDSHAKE_TIMEOUT_SECONDS,
-                )
-                break
-            except (RuntimeError, TimeoutError, ValueError) as error:
-                last_error = error
-                await self._reset_failed_handshake()
-            except BaseException:
-                await self._reset_failed_handshake()
-                raise
-        if first_frame is None:
-            raise last_error or RuntimeError(f"SSH connection to {self.ssh_target} failed.")
+        process, first_frame, used_posix = await _open_remote_responder_handshake(
+            self.ssh_target,
+            payload,
+            close_stdin=False,
+            prefer_posix_discovery=self._prefer_posix_discovery,
+        )
+        self.process = process
+        self._prefer_posix_discovery = used_posix
         try:
             if first_frame.get("type") == "error":
                 raise RuntimeError(str(first_frame.get("message") or "Remote SSH sync failed."))
@@ -981,15 +959,82 @@ def prune_stale_remote_mirrors(
                     shutil.rmtree(parent, ignore_errors=True)
 
 
+_REMOTE_PYTHON_MISSING_MARKER = "FORERSI_REMOTE_PYTHON_MISSING:"
+_OPENSSH_TRANSPORT_ERROR_EXIT_CODE = 255
+_POSIX_COMMAND_NOT_FOUND_EXIT_CODE = 127
+# Windows `cmd.exe` and the Microsoft Store app-execution alias exit with 9009 when a
+# command is missing; POSIX `ssh` clients expose only the low 8 bits (`9009 & 0xFF == 49`).
+_WINDOWS_MISSING_PYTHON_EXIT_CODES: frozenset[int] = frozenset({9009, 9009 & 0xFF})
+_SSH_FATAL_ERROR_PATTERNS: tuple[str, ...] = (
+    "permission denied",
+    "connection refused",
+    "could not resolve hostname",
+    "name or service not known",
+    "nodename nor servname",
+    "host key verification failed",
+    "remote host identification has changed",
+    "operation timed out",
+    "connection timed out",
+    "no route to host",
+    "network is unreachable",
+    "connection reset by peer",
+    "kex_exchange_identification",
+    "timed out after",
+    "broken pipe",
+)
+_WINDOWS_MISSING_PYTHON_PATTERNS: tuple[str, ...] = (
+    "is not recognized as an internal or external command",
+    "the term 'python3' is not recognized",
+    "the term 'python' is not recognized",
+    "the term 'py' is not recognized",
+    "the term 'sh' is not recognized",
+    "commandnotfoundexception",
+    "cmdlet",
+    "applet de commande",
+    "python was not found",
+    "microsoft store",
+    "windowsapps",
+)
+_POSIX_MISSING_OR_OLD_PYTHON_PATTERNS: tuple[str, ...] = (
+    "command not found",
+    "unknown command",
+    ": not found",
+    "no such file or directory",
+    "syntaxerror",
+    "future feature annotations is not defined",
+)
+
+
+class _RemoteConnectionClosedError(RuntimeError):
+    """Raised when an SSH responder process closes stdout before sending a protocol frame."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        returncode: int | None = None,
+        stderr_text: str = "",
+    ) -> None:
+        super().__init__(message)
+        self.returncode = returncode
+        self.stderr_text = stderr_text
+
+
+def _encode_remote_payload(payload: Mapping[str, object]) -> str:
+    """Serialize `payload` into a shell-metacharacter-free Base64 JSON token."""
+    return base64.b64encode(json.dumps(dict(payload), separators=(",", ":")).encode("utf-8")).decode(
+        "ascii"
+    )
+
+
 def remote_python_shell_command(
     payload: Mapping[str, object],
     *,
     python_executable: str = "python3",
+    python_args: Sequence[str] = (),
 ) -> str:
     """Build a compact `<250`-char SSH command reading compressed `remote_responder.py` from stdin."""
-    config_b64 = base64.b64encode(
-        json.dumps(dict(payload), separators=(",", ":")).encode("utf-8")
-    ).decode("ascii")
+    config_b64 = _encode_remote_payload(payload)
     bootstrap = (
         "import base64,sys,zlib;"
         "exec(compile(zlib.decompress(base64.b64decode(sys.stdin.buffer.readline())),"
@@ -1003,7 +1048,251 @@ def remote_python_shell_command(
         )
         else python_executable
     )
-    return f'{quoted_python} -u -c "{bootstrap}" {config_b64}'
+    prefix_tokens = " ".join((quoted_python, *python_args))
+    return f'{prefix_tokens} -u -c "{bootstrap}" {config_b64}'
+
+
+def _remote_posix_discovery_shell_command(payload: Mapping[str, object]) -> str:
+    """Build a login-shell-agnostic `sh -c '...'` probe locating Python 3.8+ across user dirs.
+
+    Contains zero single quotes and zero `!` characters so POSIX (`sh`/`bash`/`zsh`/`dash`),
+    `fish`, and `csh`/`tcsh` login shells pass the probe verbatim to `/bin/sh`. Every probe
+    redirects `</dev/null` so the compressed `remote_responder.py` payload stays intact on stdin.
+    """
+    config_b64 = _encode_remote_payload(payload)
+    bootstrap_escaped = (
+        "import base64,sys,zlib;"
+        "exec(compile(zlib.decompress(base64.b64decode(sys.stdin.buffer.readline())),"
+        '\\"remote_responder.py\\",\\"exec\\"),{\\"__name__\\":\\"__main__\\"})'
+    )
+    script = (
+        'PATH="$HOME/.local/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"; '
+        'fp=""; '
+        'f=$(command -v forersi 2>/dev/null || true); '
+        'if [ -n "$f" ] && [ -r "$f" ]; then '
+        'IFS= read -r h <"$f" 2>/dev/null || h=""; '
+        'case "$h" in "#"*"python"*) '
+        "h=${h#??}; set -- $h; "
+        'if [ "$1" = "/usr/bin/env" ] || [ "$1" = "env" ]; then '
+        "shift; "
+        'while [ "$#" -gt 0 ]; do '
+        'case "$1" in -*|*=*) shift ;; *) fp="$1"; break ;; esac; '
+        "done; "
+        'else fp="$1"; fi ;; esac; fi; '
+        'p=""; '
+        'for c in "$fp" '
+        '"${UV_TOOL_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/uv/tools}/forersi/bin/python" '
+        '"${UV_TOOL_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/uv/tools}/forersi/bin/python3" '
+        '"$HOME/.local/bin/python3" '
+        '"$HOME/.pyenv/shims/python3" '
+        '"$HOME/miniconda3/bin/python3" '
+        '"$HOME/miniforge3/bin/python3" '
+        '"$HOME/mambaforge/bin/python3" '
+        '"$HOME/anaconda3/bin/python3" '
+        '"/opt/miniconda3/bin/python3" '
+        '"/opt/conda/bin/python3" '
+        '"/opt/homebrew/bin/python3" '
+        '"/usr/local/bin/python3" '
+        '"${UV_PYTHON_INSTALL_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/uv/python}"/*/bin/python3 '
+        "python3 python; do "
+        'if [ -n "$c" ] && command -v "$c" >/dev/null 2>&1 '
+        '&& "$c" -c "import sys;sys.exit(0 if sys.version_info>=(3,8) else 1)" '
+        "</dev/null >/dev/null 2>&1; then "
+        'p="$c"; break; fi; done; '
+        'if [ -z "$p" ] && command -v uv >/dev/null 2>&1; then '
+        'c=$(uv python find ">=3.8" </dev/null 2>/dev/null || true); '
+        'if [ -n "$c" ] && [ -x "$c" ]; then p="$c"; fi; fi; '
+        'if [ -z "$p" ]; then '
+        f'echo "{_REMOTE_PYTHON_MISSING_MARKER}PATH=$PATH" >&2; exit 127; fi; '
+        f'exec "$p" -u -c "{bootstrap_escaped}" {config_b64}'
+    )
+    return f"sh -c '{script}'"
+
+
+def _classify_remote_launch_failure(
+    error: Exception,
+) -> Literal["fatal", "posix_missing", "windows_missing", "posix_exhausted", "empty_close"]:
+    """Classify a remote handshake failure using exit code and stderr without swallowing real errors."""
+    message = str(error)
+    if _REMOTE_PYTHON_MISSING_MARKER in message:
+        return "posix_exhausted"
+    returncode = error.returncode if isinstance(error, _RemoteConnectionClosedError) else None
+    stderr_text = error.stderr_text if isinstance(error, _RemoteConnectionClosedError) else message
+    lowered = message.lower()
+    if "traceback (most recent call last):" in lowered and "syntaxerror" not in lowered:
+        return "fatal"
+    if returncode == _OPENSSH_TRANSPORT_ERROR_EXIT_CODE:
+        return "fatal"
+    if any(pattern in lowered for pattern in _SSH_FATAL_ERROR_PATTERNS):
+        return "fatal"
+    if returncode in _WINDOWS_MISSING_PYTHON_EXIT_CODES or any(
+        pattern in lowered for pattern in _WINDOWS_MISSING_PYTHON_PATTERNS
+    ):
+        return "windows_missing"
+    if returncode == _POSIX_COMMAND_NOT_FOUND_EXIT_CODE or any(
+        pattern in lowered for pattern in _POSIX_MISSING_OR_OLD_PYTHON_PATTERNS
+    ):
+        return "posix_missing"
+    if not stderr_text.strip() and message.rstrip().endswith("closed unexpectedly"):
+        return "empty_close"
+    return "fatal"
+
+
+def _missing_remote_python_error(ssh_target: str, *, detail: str) -> RuntimeError:
+    """Build an actionable diagnostic when no Python 3.8+ interpreter is reachable over SSH."""
+    cleaned_detail = detail.strip()
+    suffix = f" ({cleaned_detail})" if cleaned_detail else ""
+    return RuntimeError(
+        f"Could not find Python 3.8+ on remote host {ssh_target} via non-interactive SSH "
+        f"(checked default PATH, ~/.local/bin, uv tool/python directories, conda, pyenv, and "
+        f"Homebrew){suffix}. Set FORERSI_SSH_PYTHON=/path/to/python3 locally or install Python "
+        f"3.8+ on {ssh_target}."
+    )
+
+
+async def _spawn_and_handshake_remote_command(
+    ssh_target: str,
+    remote_command: str,
+    *,
+    responder_line: bytes,
+    close_stdin: bool,
+) -> tuple[asyncio.subprocess.Process, dict[str, object]]:
+    """Spawn one SSH transport running `remote_command` and await its first `FORERSI_SYNC:` frame."""
+    process = await asyncio.create_subprocess_exec(
+        *build_ssh_invocation(ssh_target),
+        remote_command,
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    try:
+        assert process.stdin is not None
+        with suppress(OSError):
+            process.stdin.write(responder_line)
+            await process.stdin.drain()
+            if close_stdin:
+                process.stdin.close()
+        frame = await read_next_protocol_frame(
+            process,
+            ssh_target=ssh_target,
+            timeout_seconds=REMOTE_HANDSHAKE_TIMEOUT_SECONDS,
+        )
+        return process, frame
+    except BaseException:
+        await _cleanup_failed_remote_process(process)
+        raise
+
+
+async def _cleanup_failed_remote_process(process: asyncio.subprocess.Process) -> None:
+    """Terminate an SSH subprocess whose startup handshake failed or was cancelled."""
+    if process.returncode is None:
+        with suppress(OSError, RuntimeError):
+            if process.stdin is not None:
+                process.stdin.close()
+    try:
+        await asyncio.wait_for(process.wait(), timeout=1.0)
+    except TimeoutError:
+        await terminate_subprocess_cleanly(process)
+
+
+async def _open_remote_responder_handshake(
+    ssh_target: str,
+    payload: Mapping[str, object],
+    *,
+    close_stdin: bool,
+    prefer_posix_discovery: bool = False,
+) -> tuple[asyncio.subprocess.Process, dict[str, object], bool]:
+    """Open `remote_responder.py` over SSH with POSIX user-dir and Windows Python discovery.
+
+    Discovery flow:
+        FORERSI_SSH_PYTHON set --> single direct attempt (no fallback)
+        default:
+            try `python3` (or POSIX discovery directly on reconnect)
+              +-- SSH transport or Python traceback (non-SyntaxError) --> raise immediately
+              +-- POSIX missing/old Python --> `sh -c` user-dir & uv/forersi discovery
+              +-- Windows missing/Store stub --> `python` -> `py -3`
+    """
+    responder_line = encode_remote_responder_stdin_line()
+    if configured := os.environ.get("FORERSI_SSH_PYTHON", "").strip():
+        process, frame = await _spawn_and_handshake_remote_command(
+            ssh_target,
+            remote_python_shell_command(payload, python_executable=configured),
+            responder_line=responder_line,
+            close_stdin=close_stdin,
+        )
+        return process, frame, False
+
+    async def _try_windows_fallbacks(initial_error: Exception) -> tuple[
+        asyncio.subprocess.Process, dict[str, object], bool
+    ]:
+        last_win_error: Exception = initial_error
+        for executable, extra_args in (("python", ()), ("py", ("-3",))):
+            try:
+                proc, first = await _spawn_and_handshake_remote_command(
+                    ssh_target,
+                    remote_python_shell_command(
+                        payload,
+                        python_executable=executable,
+                        python_args=extra_args,
+                    ),
+                    responder_line=responder_line,
+                    close_stdin=close_stdin,
+                )
+                return proc, first, False
+            except (RuntimeError, TimeoutError, ValueError) as win_error:
+                win_kind = _classify_remote_launch_failure(win_error)
+                if win_kind == "fatal":
+                    raise
+                last_win_error = win_error
+        raise _missing_remote_python_error(ssh_target, detail=str(last_win_error)) from last_win_error
+
+    if prefer_posix_discovery:
+        try:
+            process, frame = await _spawn_and_handshake_remote_command(
+                ssh_target,
+                _remote_posix_discovery_shell_command(payload),
+                responder_line=responder_line,
+                close_stdin=close_stdin,
+            )
+            return process, frame, True
+        except (RuntimeError, TimeoutError, ValueError) as error:
+            kind = _classify_remote_launch_failure(error)
+            if kind == "posix_exhausted":
+                raise _missing_remote_python_error(ssh_target, detail=str(error)) from error
+            if kind == "windows_missing":
+                return await _try_windows_fallbacks(error)
+            raise
+
+    try:
+        process, frame = await _spawn_and_handshake_remote_command(
+            ssh_target,
+            remote_python_shell_command(payload, python_executable="python3"),
+            responder_line=responder_line,
+            close_stdin=close_stdin,
+        )
+        return process, frame, False
+    except (RuntimeError, TimeoutError, ValueError) as primary_error:
+        primary_kind = _classify_remote_launch_failure(primary_error)
+        if primary_kind == "fatal":
+            raise
+        if primary_kind == "windows_missing":
+            return await _try_windows_fallbacks(primary_error)
+
+    try:
+        process, frame = await _spawn_and_handshake_remote_command(
+            ssh_target,
+            _remote_posix_discovery_shell_command(payload),
+            responder_line=responder_line,
+            close_stdin=close_stdin,
+        )
+        return process, frame, True
+    except (RuntimeError, TimeoutError, ValueError) as posix_error:
+        posix_kind = _classify_remote_launch_failure(posix_error)
+        if posix_kind == "posix_exhausted":
+            raise _missing_remote_python_error(ssh_target, detail=str(posix_error)) from posix_error
+        if posix_kind == "windows_missing":
+            return await _try_windows_fallbacks(posix_error)
+        raise
 
 
 async def run_oneshot_remote_query(
@@ -1012,47 +1301,22 @@ async def run_oneshot_remote_query(
     """Run one non-streaming remote SSH query and return its parsed `FORERSI_SYNC:` JSON frame.
 
     Query flow:
-        spawn `ssh -T <ssh_target>` (`python3` -> `python` fallback) & pipe compressed responder line
+        open SSH responder handshake (`python3` -> POSIX user-dir discovery or Windows fallback)
           --> read first `FORERSI_SYNC:` frame --> await process exit --> raise on `error` frame
     """
-    last_error: Exception | None = None
-    frame: dict[str, object] | None = None
-    responder_line = encode_remote_responder_stdin_line()
-    for python_executable in remote_python_candidates():
-        command = [
-            *build_ssh_invocation(ssh_target),
-            remote_python_shell_command(payload, python_executable=python_executable),
-        ]
-        process = await asyncio.create_subprocess_exec(
-            *command,
-            stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
+    process, frame, _ = await _open_remote_responder_handshake(
+        ssh_target,
+        payload,
+        close_stdin=True,
+    )
+    try:
         try:
-            assert process.stdin is not None
-            with suppress(OSError):
-                process.stdin.write(responder_line)
-                await process.stdin.drain()
-                process.stdin.close()
-            frame = await read_next_protocol_frame(
-                process,
-                ssh_target=ssh_target,
-                timeout_seconds=REMOTE_HANDSHAKE_TIMEOUT_SECONDS,
-            )
-            break
-        except (RuntimeError, TimeoutError, ValueError) as error:
-            last_error = error
-        finally:
-            try:
-                await asyncio.wait_for(process.wait(), timeout=2.0)
-            except TimeoutError:
-                await terminate_subprocess_cleanly(process)
-            except BaseException:
-                await terminate_subprocess_cleanly(process)
-                raise
-    if frame is None:
-        raise last_error or RuntimeError(f"Remote query to {ssh_target} failed.")
+            await asyncio.wait_for(process.wait(), timeout=2.0)
+        except TimeoutError:
+            await terminate_subprocess_cleanly(process)
+    except BaseException:
+        await terminate_subprocess_cleanly(process)
+        raise
     if frame.get("type") == "error":
         raise RuntimeError(str(frame.get("message") or f"Remote query to {ssh_target} failed."))
     return frame
@@ -1085,8 +1349,16 @@ async def read_next_protocol_frame(
                 with suppress(OSError, TimeoutError):
                     stderr_bytes = await asyncio.wait_for(process.stderr.read(), timeout=1.0)
                     stderr_text = stderr_bytes.decode("utf-8", errors="replace").strip()
+            returncode = process.returncode
+            if returncode is None:
+                with suppress(OSError, TimeoutError):
+                    returncode = await asyncio.wait_for(process.wait(), timeout=1.0)
             detail = f": {stderr_text}" if stderr_text else ""
-            raise RuntimeError(f"SSH connection to {ssh_target} closed unexpectedly{detail}")
+            raise _RemoteConnectionClosedError(
+                f"SSH connection to {ssh_target} closed unexpectedly{detail}",
+                returncode=returncode,
+                stderr_text=stderr_text,
+            )
         prefix_offset = raw_line.find(prefix_bytes)
         if prefix_offset == -1:
             continue
@@ -1133,13 +1405,6 @@ def build_ssh_invocation(ssh_target: str) -> list[str]:
         ]
         return [*parts, ssh_target]
     return ["ssh", "-T", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3", ssh_target]
-
-
-def remote_python_candidates() -> tuple[str, ...]:
-    """Return remote Python executable names to try across POSIX (`python3`) and Windows (`python`)."""
-    if configured := os.environ.get("FORERSI_SSH_PYTHON", "").strip():
-        return (configured,)
-    return ("python3", "python")
 
 
 def encode_remote_responder_stdin_line() -> bytes:
