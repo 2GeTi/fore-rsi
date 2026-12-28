@@ -411,7 +411,13 @@ class PiAgentRuntime(AgentRuntime):
 
         # Pi's native session picker scans `--session-dir`; isolate each member's directory.
         launch_arguments.extend(
-            ["--session-dir", str(self.session_directory), "--session", str(self.record_file)]
+            [
+                "--session-dir",
+                str(self.session_directory),
+                "--session",
+                str(self.record_file),
+                "--no-skills",
+            ]
         )
         for skill_dir in dict.fromkeys(self.skill_directories):
             if skill_dir.is_dir():
@@ -612,9 +618,8 @@ class PiAgentRuntime(AgentRuntime):
         prompt = self.effective_system_prompt()
         if instructions.is_file() and prompt is not None:
             write_private_text(instructions, prompt)
-        if self.headless_active and (
-            self.launched_system_prompt != prompt
-            or self.launched_skill_directories != self.skill_directories
+        if self.launched_skill_directories != self.skill_directories or (
+            self.headless_active and self.launched_system_prompt != prompt
         ):
             self.config_restart_pending = True
         if self.launched_auto_compact_tokens != self.agent_config.auto_compact_tokens:
@@ -1391,18 +1396,25 @@ class PiAgentRuntime(AgentRuntime):
             "subagent",
         ]
         has_extra_dirs = any(Path(item).exists() for item in extra_directories)
-        isolation_flags: list[str] = []
-        if read_only:
-            isolation_flags.extend(["--no-skills", "--no-prompt-templates", "--no-context-files"])
-            tool_flags = ["--tools", "read,grep,find,ls"] if has_extra_dirs else ["--no-tools"]
-        else:
-            tool_flags = ["--exclude-tools", ",".join(excluded)]
-            for skill_dir in dict.fromkeys(
+        resolved_skill_dirs = tuple(
+            dict.fromkeys(
                 Path(item).expanduser().resolve()
                 for item in skill_directories
                 if Path(item).expanduser().is_dir()
-            ):
-                isolation_flags.extend(["--skill", str(skill_dir)])
+            )
+        )
+        isolation_flags: list[str] = ["--no-skills"]
+        for skill_dir in resolved_skill_dirs:
+            isolation_flags.extend(["--skill", str(skill_dir)])
+        if read_only:
+            isolation_flags.extend(["--no-prompt-templates", "--no-context-files"])
+            tool_flags = (
+                ["--tools", "read,grep,find,ls"]
+                if (has_extra_dirs or resolved_skill_dirs)
+                else ["--no-tools"]
+            )
+        else:
+            tool_flags = ["--exclude-tools", ",".join(excluded)]
         context_extension = stage_runtime_asset(
             Path(__file__).resolve().with_name("context_window.ts"), "pi"
         )

@@ -226,8 +226,11 @@ def materialize_agy_member_workspace(
     skill_directories: Sequence[Path],
     effective_prompt: str | None,
     use_gemini_api_key: bool,
-) -> str | None:
-    """Materialize member-private `.agents/` (`mcp_config.json`, rules, skills, hooks) and `settings.json`."""
+) -> tuple[str | None, bool]:
+    """Materialize member-private `.agents/` (`mcp_config.json`, rules, skills, hooks) and `settings.json`.
+
+    Returns `(user_statusline_command, has_mounted_skills)`.
+    """
     agents_root = _ensure_agy_workspace_git_and_agents_dir(member_workspace)
 
     mcp_path = agents_root / "mcp_config.json"
@@ -251,7 +254,7 @@ def materialize_agy_member_workspace(
     else:
         mcp_path.unlink(missing_ok=True)
 
-    write_agy_skills_manifest(agents_root, skill_directories)
+    has_mounted_skills = write_agy_skills_manifest(agents_root, skill_directories)
     _write_agy_role_rule(agents_root, effective_prompt, has_tools=has_tools)
 
     hook_command = agy_python_command("FORERSI_AGY_TURN_HOOK")
@@ -290,7 +293,7 @@ def materialize_agy_member_workspace(
     if use_gemini_api_key:
         settings["modelProvider"] = "gemini"
     write_private_text(settings_file, json.dumps(settings, ensure_ascii=False) + "\n")
-    return user_sl_cmd
+    return user_sl_cmd, has_mounted_skills
 
 
 def refresh_agy_member_rules_and_skills(
@@ -320,7 +323,7 @@ def materialize_agy_ephemeral_workspace(
     agents_dir = _ensure_agy_workspace_git_and_agents_dir(ephemeral_workspace)
     has_mounted_skills = False
     skill_parent_dirs: list[Path] = []
-    if not read_only and skill_directories:
+    if skill_directories:
         has_mounted_skills = write_agy_skills_manifest(agents_dir, skill_directories)
         if has_mounted_skills:
             for skill_dir in skill_directories:

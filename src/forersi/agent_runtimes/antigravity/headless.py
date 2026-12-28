@@ -224,7 +224,10 @@ def build_agy_headless_command(
     prompt: str,
 ) -> tuple[list[str], dict[str, str], str]:
     """Build `agy --input-format stream-json --output-format stream-json`, env, and `stdin` payload."""
-    runtime.prepare_member_customizations(system_prompt=runtime.effective_system_prompt())
+    has_mounted_skills = runtime.prepare_member_customizations(
+        system_prompt=runtime.effective_system_prompt()
+    )
+    runtime.launched_skill_directories = runtime.skill_directories
     runtime.acknowledge_profile_reload()
     conv_id = runtime.native_session_id()
     safe_prompt = sanitize_composer_prompt(prompt)
@@ -245,6 +248,7 @@ def build_agy_headless_command(
         "--output-format",
         "stream-json",
         "--dangerously-skip-permissions",
+        *([] if has_mounted_skills else ["--disable-slash-commands"]),
         *add_dir_args,
         "--settings",
         str(runtime.settings_file.resolve()),
@@ -334,9 +338,7 @@ async def _handle_headless_turn_result_stdin(
         return False
 
     merged_steer = "\n\n".join(
-        text
-        for entry in steered_entries
-        if (text := str(entry.get("message") or "").strip())
+        text for entry in steered_entries if (text := str(entry.get("message") or "").strip())
     )
     if not merged_steer:
         _close_headless_stdin(process)

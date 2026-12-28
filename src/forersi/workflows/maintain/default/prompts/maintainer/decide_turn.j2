@@ -10,7 +10,7 @@ Stage 3 (`SETTLE_TURN`, mode `{{ mode | default("evolve") }}`, scope `{{ scope |
 {% if stop_conditions is defined and stop_conditions %}- Declared stop conditions: {{ stop_conditions | human_list(code=true) }}
 {% endif %}
 {% include "principles/periodic_principles_refresh.j2" %}
-Explain plainly in visible prose what was delivered and verified across complete modules, `rg` consumers, rendered prompts, bilingual docs, and `<3s` probe outputs beyond `git diff`, then invoke `{{ tool }}` in this same turn:
+Explain plainly in visible prose what verifiable net gain or simplification was delivered across complete modules, `rg` consumers, rendered prompts, bilingual docs, and real-data counterexample probe outputs beyond `git diff` and CI exit codes, then invoke `{{ tool }}` in this same turn:
 - `promote_candidate`: send `#{{ (active_candidate_id | default("1")) }}` to 2-pass blind `Checker` review once all slices pass and zero temporary probes or added unit tests remain (`finalize_session=true` when completing the whole task);
 - `continue_iteration`: run another cycle if slices, defects, or checks remain open;
 - `retire_candidate`: archive the patch and discard a falsified worktree;

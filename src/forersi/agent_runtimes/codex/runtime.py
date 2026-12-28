@@ -381,6 +381,7 @@ class CodexAgentRuntime(AgentRuntime):
             member_home_root,
             self.skill_directories,
             isolate_skills=True,
+            cwd=self.agent_working_directory,
         )
         resolved_profile_home = profile_home.resolve()
         self.last_profile_home = resolved_profile_home
@@ -1113,15 +1114,11 @@ class CodexAgentRuntime(AgentRuntime):
         """Execute `codex exec --ephemeral --json` without persisting host threads."""
         resolved_cwd = cwd.resolve()
         resolved_scope = (context_scope_root or resolved_cwd).expanduser().resolve()
-        effective_skills = (
-            ()
-            if read_only
-            else tuple(
-                dict.fromkeys(
-                    Path(d).expanduser().resolve()
-                    for d in skill_directories
-                    if Path(d).expanduser().is_dir()
-                )
+        effective_skills = tuple(
+            dict.fromkeys(
+                Path(d).expanduser().resolve()
+                for d in skill_directories
+                if Path(d).expanduser().is_dir()
             )
         )
         add_dir_args: list[str] = []
@@ -1183,6 +1180,7 @@ class CodexAgentRuntime(AgentRuntime):
                 tmp_path,
                 effective_skills,
                 isolate_skills=True,
+                cwd=resolved_cwd,
             )
             env_overrides["CODEX_HOME"] = str(merged_home)
             context_args.extend(["-c", "allow_symlinked_codex_home=true"])

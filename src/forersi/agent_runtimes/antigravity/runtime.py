@@ -74,6 +74,10 @@ from forersi.utils.terminal import (
     submit_terminal_agent_prompt,
     wait_terminal_agent,
 )
+from forersi.workflow_runtimes.knowledge.skills import (
+    agy_isolated_workflow_homes_root,
+    stage_isolated_agy_home,
+)
 
 from .auth_gate import (
     can_open_agy_standby,
@@ -206,6 +210,8 @@ class AntigravityAgentRuntime(AgentRuntime):
         self.headless_executable: Path | None = None
         self.headless_runner_task: asyncio.Task[None] | None = None
         self.launched_directories: tuple[Path, ...] = self.accessible_directories()
+        self.launched_skill_directories: tuple[Path, ...] = self.skill_directories
+        self.has_mounted_skills = False
         self.config_restart_pending = False
         self.headless_process: asyncio.subprocess.Process | None = None
         self.headless_job: WindowsProcessJob | None = None
@@ -350,12 +356,19 @@ class AntigravityAgentRuntime(AgentRuntime):
         *,
         system_prompt: str | None = None,
     ) -> list[str]:
-        """Build the replayable command launching native `agy` inside this member's terminal pane."""
+        """Build the replayable command launching native `agy` inside this member's terminal pane.
+
+        Host personal skills/plugins under `~/.agents` and `~/.gemini/config/{skills,plugins}` are
+        blocked by `stage_isolated_agy_home()` in `launch_environment()`. Note that interactive
+        `agy` TUI requires slash commands for `/mcp` warmup and `agy` currently exposes no flag to
+        disable workspace-local `<repo>/.agents/skills/` independently on a non-isolated repo `cwd`.
+        """
         self.prepare_member_customizations(system_prompt=system_prompt)
         self.acknowledge_profile_reload()
         launcher = stage_agy_script("agy_launch.py")
         accessible_dirs = self.accessible_directories()
         self.launched_directories = accessible_dirs
+        self.launched_skill_directories = self.skill_directories
         self.config_restart_pending = False
         add_dir_args: list[str] = []
         for directory in dict.fromkeys(
@@ -392,9 +405,24 @@ class AntigravityAgentRuntime(AgentRuntime):
                 profile_id=self.resolve_member_oauth_profile_id(),
             )
         )
+        host_home = resolve_host_home().resolve()
+        source_home_raw = profile_overrides.get("HOME") or profile_overrides.get("USERPROFILE")
+        source_home = Path(source_home_raw).expanduser() if source_home_raw else host_home
+        member_home_root = (
+            agy_isolated_workflow_homes_root(self.workflow_directory, home=host_home)
+            / self.get_agent_file_path("").name
+        )
+        isolated_home = stage_isolated_agy_home(source_home, member_home_root)
+        isolated_home_overrides: dict[str, str | None] = {
+            "FORERSI_HOST_HOME": str(host_home),
+            "HOME": str(isolated_home),
+        }
+        if os.name == "nt":
+            isolated_home_overrides["USERPROFILE"] = str(isolated_home)
         return {
             "HERDR_AGENT": self.harness_name,
             **profile_overrides,
+            **isolated_home_overrides,
             **self.member_session_key_overrides(),
             "AGY_ADC_AUTH": adc_auth or None,
             "AGY_CLI_AUTO_COMPACT_OVERRIDE": os.environ.get(
@@ -1451,11 +1479,14 @@ class AntigravityAgentRuntime(AgentRuntime):
                 return not bool(ANSI_DIM_COMPOSER_RE.search(raw_lines[idx - 1]))
         return False
 
-    def prepare_member_customizations(self, *, system_prompt: str | None) -> None:
-        """Materialize member-private `.agents/` files (`mcp_config.json`, rules, `hooks.json`) and settings."""
+    def prepare_member_customizations(self, *, system_prompt: str | None) -> bool:
+        """Materialize member-private `.agents/` files (`mcp_config.json`, rules, `hooks.json`) and settings.
+
+        Returns `True` when at least one valid leaf skill was written to `.agents/skills.json`.
+        """
         if not self.server_name:
             self.server_name = self.ensure_mcp_server_name()
-        self.user_statusline_command = materialize_agy_member_workspace(
+        self.user_statusline_command, self.has_mounted_skills = materialize_agy_member_workspace(
             member_workspace=self.member_workspace,
             settings_file=self.settings_file,
             agent_working_directory=self.agent_working_directory,
@@ -1466,10 +1497,14 @@ class AntigravityAgentRuntime(AgentRuntime):
             effective_prompt=self.effective_system_prompt(system_prompt),
             use_gemini_api_key=(self.resolve_member_api_key_entry() is not None),
         )
+        return self.has_mounted_skills
 
     def refresh_agent_config(self) -> None:
-        """Update `.agents/rules/forersi-role.md` and schedule pane restart when dirs or keys change."""
-        if self.launched_directories != self.accessible_directories():
+        """Update `.agents/rules/forersi-role.md` and schedule pane restart when dirs, skills, or keys change."""
+        if (
+            self.launched_directories != self.accessible_directories()
+            or self.launched_skill_directories != self.skill_directories
+        ):
             self.config_restart_pending = True
         self.sync_profile_reload_if_needed()
         refresh_agy_member_rules_and_skills(
@@ -1519,9 +1554,7 @@ class AntigravityAgentRuntime(AgentRuntime):
         resolved_model = (
             model_args[model_args.index("--model") + 1] if "--model" in model_args else model
         )
-        effective_prompt = (
-            sanitize_composer_prompt(prompt) if (not read_only and skill_directories) else prompt
-        )
+        effective_prompt = sanitize_composer_prompt(prompt) if skill_directories else prompt
         environment = agy_base_environment(
             model=resolved_model,
             auto_compact_tokens=auto_compact_tokens,
@@ -1551,6 +1584,6 @@ class AntigravityAgentRuntime(AgentRuntime):
             environment=environment,
             timeout_seconds=timeout_seconds,
             extra_directories=extra_directories,
-            skill_directories=() if read_only else skill_directories,
+            skill_directories=skill_directories,
             read_only=read_only,
         )

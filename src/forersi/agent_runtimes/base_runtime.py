@@ -2531,7 +2531,13 @@ class AgentRuntime(ABC):
         context_scope_root: Path | None = None,
         profile_id: str | None = None,
     ) -> EphemeralSubagentResult:
-        """Execute a one-shot headless non-interactive subagent turn without persisting sessions."""
+        """Execute a one-shot headless non-interactive subagent turn without persisting sessions.
+
+        All four backends isolate host personal skills and mount only `skill_directories`
+        symmetrically across `read_only=False` and `read_only=True` (blind checks pass
+        `skill_directories=()` so zero author skills load; explicit read-only skill directories
+        remain accessible under each backend's read-only tool restrictions).
+        """
         _ = (
             executable,
             prompt,
@@ -2567,8 +2573,13 @@ class AgentRuntime(ABC):
         auto_compact_tokens: int = AgentConfig.AUTO_COMPACT_TOKENS,
         context_scope_root: Path | None = None,
     ) -> EphemeralSubagentResult:
-        """Execute `run_ephemeral_subagent`, preserving remaining time and USD budget across profile failover."""
-        effective_skill_dirs: tuple[Path, ...] = () if read_only else tuple(skill_directories)
+        """Execute `run_ephemeral_subagent`, preserving remaining time and USD budget across profile failover.
+
+        Forwards caller-supplied `skill_directories` unchanged across all four backends so blind
+        `read_only=True` checks (`skill_directories=()`) mount zero skills and block host personal
+        skills while callers passing explicit read-only `skill_directories` get symmetric mounting.
+        """
+        effective_skill_dirs: tuple[Path, ...] = tuple(skill_directories)
         if max_cost_usd is not None and not cls.supports_ephemeral_budget:
             raise RuntimeError(
                 f"Harness {cls.harness_name!r} does not report token usage mid-run and cannot "

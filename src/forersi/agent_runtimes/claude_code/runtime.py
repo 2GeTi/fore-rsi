@@ -13,6 +13,7 @@ from collections.abc import AsyncIterator, Sequence
 from contextlib import suppress
 from dataclasses import replace
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from uuid import UUID, uuid4
 
 from mcp.server.mcpserver.exceptions import ToolError
@@ -43,7 +44,7 @@ from forersi.agent_runtimes.base_runtime import (
     resolve_ephemeral_subagent_auth,
 )
 from forersi.agent_runtimes.claude_code.context_window import (
-    build_claude_ancestor_exclude_patterns,
+    build_claude_isolated_settings_payload,
     resolve_claude_effective_compact_tokens,
     resolve_claude_launch_context,
     same_claude_model_family,
@@ -154,6 +155,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         self.launched_context_settings: int = agent_config.auto_compact_tokens
         self.launched_tool_names: tuple[str, ...] = tuple(tool.__name__ for tool in self.tools)
         self.launched_directories: tuple[Path, ...] = self.accessible_directories()
+        self.launched_skill_directories: tuple[Path, ...] = self.skill_directories
         self.config_restart_pending = False
         self.headless_executable: Path | None = None
         self.headless_runner_task: asyncio.Task[None] | None = None
@@ -307,26 +309,31 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         self.launched_context_settings = self.agent_config.auto_compact_tokens
         self.launched_tool_names = tuple(tool.__name__ for tool in self.tools)
         self.launched_directories = self.accessible_directories()
+        self.launched_skill_directories = self.skill_directories
         self.acknowledge_profile_reload()
         options = [
             *session_arguments,
             "--permission-mode",
             "dontAsk",
+            "--setting-sources",
+            "",
             *self.claude_add_dir_args(),
             f"--disallowedTools={','.join(disallowed_tools)}",
             "--name",
             self.session_display_name,
         ]
-        if excludes := build_claude_ancestor_exclude_patterns(
+        settings_file = self.get_agent_file_path(".settings.json")
+        if settings_payload := build_claude_isolated_settings_payload(
+            profile,
             self.context_scope_root,
-            profile=profile,
         ):
-            options.extend(
-                [
-                    "--settings",
-                    json.dumps({"claudeMdExcludes": excludes}, ensure_ascii=False),
-                ]
+            write_private_text(
+                settings_file,
+                json.dumps(settings_payload, ensure_ascii=False) + "\n",
             )
+            options.extend(["--settings", str(settings_file.resolve())])
+        else:
+            settings_file.unlink(missing_ok=True)
         if selected_model is not None:
             options.extend(["--model", selected_model])
         if auto_compact_window is not None:
@@ -856,6 +863,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
             or self.launched_context_settings != current_context
             or self.launched_tool_names != current_tools
             or self.launched_directories != self.accessible_directories()
+            or self.launched_skill_directories != self.skill_directories
         ):
             self.config_restart_pending = True
 
@@ -1401,7 +1409,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         if read_only:
             disallowed.extend(["Bash", "Write", "Edit", "MultiEdit", "NotebookEdit"])
         skill_plugin_dir: Path | None = None
-        if not read_only and skill_directories:
+        if skill_directories:
             from forersi.workflow_runtimes.knowledge.skills import ensure_claude_skill_plugin_dir
 
             skill_plugin_dir = ensure_claude_skill_plugin_dir(skill_directories)
@@ -1419,17 +1427,19 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         if skill_plugin_dir is not None:
             add_dir_args.extend(["--plugin-dir", str(skill_plugin_dir)])
         if read_only and not resolved_extra_dirs:
-            tool_args = ["--tools", ""]
+            tool_args = ["--tools", "", "--disable-slash-commands"]
         elif read_only:
             disallowed.extend(READ_ONLY_WEB_TOOLS)
             tool_args = [
                 *add_dir_args,
+                *([] if skill_plugin_dir is not None else ["--disable-slash-commands"]),
                 "--allowedTools=Read,Glob,Grep,LS",
                 f"--disallowedTools={','.join(disallowed)}",
             ]
         else:
             tool_args = [
                 *add_dir_args,
+                *([] if skill_plugin_dir is not None else ["--disable-slash-commands"]),
                 f"--allowedTools={','.join(READ_ONLY_WEB_TOOLS)}",
                 f"--disallowedTools={','.join(disallowed)}",
             ]
@@ -1441,32 +1451,37 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
             "--no-session-persistence",
             "--permission-mode",
             "dontAsk",
+            "--setting-sources",
+            "",
             *tool_args,
         ]
-        if excludes := build_claude_ancestor_exclude_patterns(scope_root, profile=profile):
-            cmd.extend(
-                [
-                    "--settings",
-                    json.dumps({"claudeMdExcludes": excludes}, ensure_ascii=False),
-                ]
-            )
+        settings_payload = build_claude_isolated_settings_payload(profile, scope_root)
         if selected_model is not None:
             cmd.extend(["--model", selected_model])
         if auto_compact_window is not None:
             cmd.extend(["--autocompact", str(auto_compact_window)])
         if effort is not None:
             cmd.extend(["--effort", effort])
-        stdout, stderr, code, timed_out = await run_headless_cli(
-            cmd,
-            cwd=cwd,
-            stdin_text=prompt,
-            env=apply_harness_profile_environment(
-                "claude",
-                profile_id=effective_profile,
-                extra_overrides={**context_env, **key_overrides},
-            ),
-            timeout_seconds=timeout_seconds,
-        )
+        with TemporaryDirectory(prefix="forersi-claude-sub-") as tmp_dir:
+            launch_cmd = list(cmd)
+            if settings_payload:
+                settings_file = Path(tmp_dir) / "settings.json"
+                write_private_text(
+                    settings_file,
+                    json.dumps(settings_payload, ensure_ascii=False) + "\n",
+                )
+                launch_cmd.extend(["--settings", str(settings_file.resolve())])
+            stdout, stderr, code, timed_out = await run_headless_cli(
+                launch_cmd,
+                cwd=cwd,
+                stdin_text=prompt,
+                env=apply_harness_profile_environment(
+                    "claude",
+                    profile_id=effective_profile,
+                    extra_overrides={**context_env, **key_overrides},
+                ),
+                timeout_seconds=timeout_seconds,
+            )
         effective_fallback = selected_model or model
         if timed_out:
             try:

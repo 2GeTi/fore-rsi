@@ -25,6 +25,7 @@ __all__ = [
     "SUBSCRIPTION_OPUS_1M_ORGS",
     "TRUTHY_VALUES",
     "build_claude_ancestor_exclude_patterns",
+    "build_claude_isolated_settings_payload",
     "has_configured_autocompact_window",
     "is_recognized_claude_model",
     "load_claude_context_settings",
@@ -436,6 +437,57 @@ def configured_autocompact_window(
             ):
                 return model_win
     return parse_positive_int(settings.get("autoCompactWindow"))
+
+
+_CLAUDE_ISOLATED_SETTINGS_STRIP_KEYS = frozenset(
+    {
+        "hooks",
+        "enabledPlugins",
+        "extraKnownMarketplaces",
+        "statusLine",
+        "enableAllProjectMcpServers",
+        "enabledMcpjsonServers",
+        "outputStyle",
+        "strictKnownMarketplaces",
+    }
+)
+
+
+def build_claude_isolated_settings_payload(
+    profile: Path,
+    context_scope_root: Path,
+) -> dict[str, object]:
+    """Merge user runtime settings from `profile/settings.json` with `claudeMdExcludes` for `--setting-sources ""`.
+
+    Preserves user API/proxy/auth/model settings (`env`, `apiKeyHelper`, `awsAuthRefresh`,
+    `model`, `modelSettings`, `permissions`, etc.) while stripping host customization and
+    auto-enabled MCP keys (`hooks`, `enabledPlugins`, `extraKnownMarketplaces`, `statusLine`,
+    `enableAllProjectMcpServers`, `enabledMcpjsonServers`, `outputStyle`,
+    `strictKnownMarketplaces`) so `--setting-sources ""` blocks host `~/.claude/skills` and repo
+    `.claude/skills` without breaking user credentials.
+    """
+    payload: dict[str, object] = {}
+    settings_path = profile.expanduser() / "settings.json"
+    if settings_path.is_file():
+        try:
+            raw = json.loads(settings_path.read_bytes())
+        except (OSError, json.JSONDecodeError):
+            raw = None
+        if isinstance(raw, dict):
+            for key, value in raw.items():
+                if isinstance(key, str) and key not in _CLAUDE_ISOLATED_SETTINGS_STRIP_KEYS:
+                    payload[key] = value
+
+    excludes = build_claude_ancestor_exclude_patterns(context_scope_root, profile=profile)
+    if excludes:
+        existing_raw = payload.get("claudeMdExcludes")
+        existing = (
+            [str(item) for item in existing_raw if isinstance(item, str)]
+            if isinstance(existing_raw, list)
+            else []
+        )
+        payload["claudeMdExcludes"] = list(dict.fromkeys((*existing, *excludes)))
+    return payload
 
 
 def build_claude_ancestor_exclude_patterns(

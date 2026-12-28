@@ -7,7 +7,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 English | [简体中文](README_zh.md)
 
-ForeRSI mounts optional Agent Skills into working roles on demand while keeping your own CLI default skills untouched. Any folder containing a `SKILL.md` file counts as a leaf skill, and you can organize skills under nested category directories of any depth.
+ForeRSI isolates workflow seats from unrelated host personal skills across all four CLI backends (`pi`, `codex`, `claude`, and `agy`) and mounts only the optional Agent Skills explicitly configured for that session or seat (without modifying your host CLI files). Any folder containing a `SKILL.md` file counts as a leaf skill, and you can organize skills under nested category directories of any depth.
 
 ## Public and private skill directories
 

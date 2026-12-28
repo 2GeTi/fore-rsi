@@ -7,7 +7,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 [English](README.md) | 简体中文
 
-ForeRSI 支持按需向工作角色挂载外部 Agent Skill，同时完整保留本机各 CLI 默认的全局技能。任何包含 `SKILL.md` 的文件夹都会识别为一个叶子技能，可以按任意深度的多级分类子目录组织。
+ForeRSI 在全部四个 CLI 后端（`pi`、`codex`、`claude` 与 `agy`）上将工作流席位与宿主机无关个人技能隔离，仅精准挂载为当前会话或席位显式配置的可选 Agent Skill（且不改动宿主机原有的 CLI 配置文件）。任何包含 `SKILL.md` 的文件夹都会识别为一个叶子技能，可以按任意深度的多级分类子目录组织。
 
 ## 公共与私有技能目录
 

@@ -154,6 +154,7 @@ EXCLUDED_DIRECTORY_NAMES: frozenset[str] = frozenset(
         "git_lineage",
         "ephemeral_subagents",
         "tool_outputs",
+        "homes",
         "__pycache__",
         ".git",
         ".pytest_cache",
