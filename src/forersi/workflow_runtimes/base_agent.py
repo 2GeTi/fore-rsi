@@ -72,6 +72,7 @@ from forersi.workflow_runtimes.handoffs.register import (
     append_working_register_reminder,
     archive_and_clear_seat_scratchpad,
     clear_operator_intent_delivery,
+    format_operator_intent_compact_summary_block,
     format_operator_intent_context_block,
     format_operator_intent_delta_block,
     persist_operator_intent_delivery,
@@ -562,20 +563,6 @@ class BaseAgent:
         """Return active work node IDs including any temporary companion-challenge binding."""
         return self.active_work_node_ids() or self.temporary_bound_node_ids
 
-    def _is_fresh_window_turn1(self) -> bool:
-        """Return `True` when this non-blind seat has not yet settled Turn 1 of its current window."""
-        if self.role_name == "Checker":
-            return False
-        if (
-            self._turns_settled_in_window > 0
-            or self.last_observed_prompt_tokens > 0
-            or self.observed_call_count > 0
-            or self.observed_compaction_events > 0
-            or bool(self.delivered_operator_intent_digest)
-        ):
-            return False
-        return not self.agent_runtime.has_saved_conversation()
-
     @property
     def compaction_reanchor_due(self) -> bool:
         """Return `True` strictly after a real context compaction event on the active conversation."""
@@ -588,14 +575,10 @@ class BaseAgent:
 
     @property
     def reanchor_due(self) -> bool:
-        """Return `True` on anchor turns (fresh Turn 1, pending `Turn1Briefing`, or real compaction)."""
+        """Return `True` when a full inline register re-anchor is due (real compaction or pending `Turn1Briefing`)."""
         if self.role_name == "Checker":
             return False
-        return (
-            self._is_fresh_window_turn1()
-            or self.compaction_reanchor_due
-            or has_pending_turn1_briefing(self)
-        )
+        return self.compaction_reanchor_due or has_pending_turn1_briefing(self)
 
     def persistent_register_path(self) -> Path | None:
         """Return the seat-persistent live working register path for any non-blind role."""
@@ -620,16 +603,24 @@ class BaseAgent:
     def compaction_reanchor_paths(self) -> tuple[Path, ...]:
         """Return workflow reference files this role may re-read after compaction or rotation.
 
-        Excludes `shared/operator_intent.md` because active task requirements are already
-        inlined directly into the post-compaction or Turn-1 prompt. Blind `Checker` roles
-        always return `()` so derived briefs or author state cards never leak into fresh
+        Excludes `shared/operator_intent.md` only when full active task requirements are inlined
+        into the prompt (or already delivered verbatim in the active conversation). Blind `Checker`
+        roles always return `()` so derived briefs or author state cards never leak into fresh
         zero-poisoning verification passes.
         """
         if self.role_name == "Checker":
             return ()
+        full_intent_inlined = bool(
+            self.delivered_operator_intent_blocks
+            or self.last_dispatched_operator_intent_blocks
+            or self.compaction_reanchor_due
+            or has_pending_turn1_briefing(self)
+        )
         inlined_intent = (
-            self.resolve_operator_intent_session_dir() / "shared" / "operator_intent.md"
-        ).resolve()
+            (self.resolve_operator_intent_session_dir() / "shared" / "operator_intent.md").resolve()
+            if full_intent_inlined
+            else None
+        )
         ordered: list[Path] = []
         heritage_file = self.live_heritage_file_path()
         if heritage_file is not None and heritage_file.is_file():
@@ -678,7 +669,8 @@ class BaseAgent:
             if reanchor_note:
                 composed = f"{reanchor_note}\n\n{composed}"
 
-        is_anchor_turn = bool(is_fresh_turn1 or pending_handoff is not None or reanchor_triggered)
+        is_reanchor_or_handoff = bool(pending_handoff is not None or reanchor_triggered)
+        is_anchor_turn = bool(is_fresh_turn1 or is_reanchor_or_handoff)
         if is_anchor_turn and self.role_name != "Checker":
             if self.agent_runtime.operator_chat_owned or self.role_name == "Coordinator":
                 coord_reg = self.persistent_register_path()
@@ -691,10 +683,11 @@ class BaseAgent:
                 composed = append_working_register_reminder(
                     composed,
                     self.base_workflow.session_directory,
+                    target_session_directory=self.resolve_operator_intent_session_dir(),
                     active_step=self.active_step_name,
                     active_member=self.get_full_name(),
                     compaction_events=self.observed_compaction_events,
-                    compaction_reanchor_due=True,
+                    compaction_reanchor_due=is_reanchor_or_handoff,
                 )
         return composed
 
@@ -1547,7 +1540,17 @@ class BaseAgent:
             current_intent_blocks = (
                 read_operator_intent_block_signatures(full_intent_text) if current_digest else ()
             )
+            is_coordinator_seat = bool(
+                self.agent_runtime.operator_chat_owned or self.role_name == "Coordinator"
+            )
             needs_full_intent = is_fresh_turn1 or pending_handoff is not None or reanchor_triggered
+            use_compact_summary = (
+                is_fresh_turn1
+                and not is_coordinator_seat
+                and self.role_name != "Checker"
+                and pending_handoff is None
+                and not reanchor_triggered
+            )
             if (
                 current_digest
                 and not intent_already_in_transcript
@@ -1563,6 +1566,12 @@ class BaseAgent:
                         intent_session_dir,
                         delivered_blocks=self.delivered_operator_intent_blocks,
                     )
+                elif use_compact_summary:
+                    (
+                        intent_context_block,
+                        _,
+                        current_intent_blocks,
+                    ) = format_operator_intent_compact_summary_block(intent_session_dir)
                 else:
                     intent_context_block, _ = format_operator_intent_context_block(
                         intent_session_dir
@@ -2997,16 +3006,21 @@ class BaseAgent:
             self.resolved_active_work_node_ids(),
             track_node_work=track_nodes,
         )
-        self.accumulated_turn_seconds += max(0.0, float(ended_clock) - float(started_clock))
+        slices = tracker.drain_activity_slices()
+        pre_clock_total = sum(slice_pre_clock for _, _, _, slice_pre_clock in slices)
+        self.accumulated_turn_seconds += (
+            max(0.0, float(ended_clock) - float(started_clock)) + pre_clock_total
+        )
         step_name = self.active_step_name or ""
         was_intervention = self.turn_recorded_intervention
-        for slice_node_ids, slice_start, slice_end in tracker.drain_activity_slices():
+        for slice_node_ids, slice_start, slice_end, slice_pre_clock in slices:
             self.base_workflow.record_member_activity_span(
                 self,
                 step=step_name,
                 node_ids=slice_node_ids,
                 started_clock=slice_start,
                 ended_clock=slice_end,
+                pre_clock_seconds=slice_pre_clock,
                 is_intervention=was_intervention,
             )
         if track_nodes:
@@ -3261,8 +3275,10 @@ class BaseAgent:
         if self.last_dispatched_operator_intent_digest:
             self.delivered_operator_intent_digest = self.last_dispatched_operator_intent_digest
             self.last_dispatched_operator_intent_digest = ""
+            self.delivered_operator_intent_blocks = self.last_dispatched_operator_intent_blocks
+            self.last_dispatched_operator_intent_blocks = ()
             updated = True
-        if self.last_dispatched_operator_intent_blocks:
+        elif self.last_dispatched_operator_intent_blocks:
             self.delivered_operator_intent_blocks = self.last_dispatched_operator_intent_blocks
             self.last_dispatched_operator_intent_blocks = ()
             updated = True

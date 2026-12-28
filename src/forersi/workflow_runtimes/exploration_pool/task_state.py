@@ -116,6 +116,7 @@ __all__ = [
     "read_task_stop",
     "record_checker_falsified_landmarks",
     "resolve_default_knowledge_curation_interval",
+    "resolve_effective_time_budget",
     "resolve_effective_watchdog_interval_seconds",
     "resolve_exploration_cadence_policy",
     "write_discovered_landmarks",
@@ -863,18 +864,41 @@ def _extract_raw_time_budget(payload: Mapping[str, object] | None) -> float | No
     return None
 
 
+def resolve_effective_time_budget(
+    session_directory: Path | None = None,
+    *,
+    payload: Mapping[str, object] | None = None,
+) -> float | None:
+    """Resolve positive finite `constraints.time_budget` in seconds, falling back to a coupled outer RSI session."""
+    direct = _extract_raw_time_budget(payload)
+    if direct is not None:
+        return direct
+    if session_directory is None:
+        return None
+    resolved = session_directory.expanduser().resolve()
+    own_budget = _extract_raw_time_budget(read_latest_task_revision(resolved))
+    if own_budget is not None:
+        return own_budget
+    from forersi.workflow_runtimes.monitoring.budget_pacing import read_parent_outer_session_dir
+
+    if outer_dir := read_parent_outer_session_dir(resolved):
+        return _extract_raw_time_budget(read_latest_task_revision(outer_dir))
+    return None
+
+
 def resolve_effective_watchdog_interval_seconds(
     payload: Mapping[str, object] | None,
     *,
+    session_directory: Path | None = None,
     default: int = 1800,
 ) -> int | None:
     """Resolve Watchdog check-in interval calibrated to physical `time_budget` scale.
 
     Returns `None` only when `agent_team.watchdog_interval_seconds` is explicitly `null`.
-    When a finite `constraints.time_budget` is present, short sprints automatically scale
-    below the multi-hour default (`~time_budget / 4`, clamped to `[60, default]`) and never
-    exceed half the total task budget so Watchdog remains responsive on fast runs without
-    hardcoding any task domain.
+    When a finite `constraints.time_budget` is present (including inherited from a coupled outer
+    RSI session), scales proportionally below the multi-hour default (`~time_budget / 4`, clamped
+    to `[60, default]`) and never exceeds half the total task budget so Watchdog stays responsive
+    without hardcoding any task domain.
     """
     configured: int | None = default
     if isinstance(payload, Mapping):
@@ -892,7 +916,7 @@ def resolve_effective_watchdog_interval_seconds(
             ):
                 configured = max(1, round(float(raw_val)))
     assert configured is not None
-    time_budget = _extract_raw_time_budget(payload)
+    time_budget = resolve_effective_time_budget(session_directory, payload=payload)
     if time_budget is None:
         return configured
     if configured == default and time_budget < float(default * 4):
@@ -906,18 +930,10 @@ def resolve_default_knowledge_curation_interval(
     *,
     payload: Mapping[str, object] | None = None,
 ) -> int:
-    """Resolve adaptive default for `sidecar-knowledge-live` batch curation by concurrency and time scale.
-
-    Short time-boxed sprints (`time_budget <= 900s`) default to `0` (disabling routine background
-    batch curation overhead unless explicitly overridden), while longer runs scale with active
-    exploration concurrency as `max(6, explorer_slots)`.
-    """
+    """Resolve adaptive default `max(6, explorer_slots)` for `sidecar-knowledge-live` batch curation."""
     effective_payload = payload
     if effective_payload is None and session_directory is not None:
         effective_payload = read_latest_task_revision(session_directory.expanduser().resolve())
-    time_budget = _extract_raw_time_budget(effective_payload)
-    if time_budget is not None and time_budget <= 900.0:
-        return 0
     return max(
         DEFAULT_KNOWLEDGE_CURATION_INTERVAL,
         count_active_or_configured_explorer_slots(

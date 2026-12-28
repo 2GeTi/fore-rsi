@@ -247,10 +247,11 @@ class TaskConstraints(BaseModel):
         description=(
             "Optional number of newly settled empirical exploration nodes between background "
             "`sidecar-knowledge-live` curation waves into `<session>/knowledge/`. When omitted or "
-            "`null`, defaults to `0` on short time-boxed sprints (`time_budget <= 900s`) so fast "
-            "iterations stay lean, and scales with exploration concurrency as `max(6, explorer_slots)` "
-            "on longer runs; set an explicit positive integer when requested, or `0` to disable "
-            "automatic live and default closeout curation at zero background overhead."
+            "`null`, scales with exploration concurrency as `max(6, explorer_slots)`. Set to `0` "
+            "whenever the ratio of total budget to per-evaluation runtime only supports a handful "
+            "of exploration iterations (disabling automatic batch curation and opening scouting "
+            "at zero background overhead while still waking immediately to repair any card "
+            "disproved by primary evidence), or set an explicit positive integer when requested."
         ),
     )
     watchdog_reflection_interval: Annotated[int, Field(strict=True, ge=0)] = Field(

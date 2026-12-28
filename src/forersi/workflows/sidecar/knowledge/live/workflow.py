@@ -219,13 +219,14 @@ class SidecarKnowledgeLiveWorkflow(
                 for _, is_disproved in resolve_item_knowledge_refs(item)
             )
             batch_due = (
-                interval > 0
-                and bool(unprocessed)
+                bool(unprocessed)
                 and unprocessed_key != last_unapproved_batch
                 and (
-                    len(unprocessed) >= interval
-                    or has_disproved_knowledge_ref
-                    or not target_live
+                    has_disproved_knowledge_ref
+                    or (
+                        interval > 0
+                        and (len(unprocessed) >= interval or not target_live)
+                    )
                 )
             )
             if batch_due or scout_plan.should_scout or has_steering:
@@ -445,18 +446,15 @@ def evaluate_proactive_scout_plan(
         1. Explicit `pending_focuses` (`Watchdog` or `Coordinator` `knowledge_scout_focus`) fire
            at most once per unique normalized focus signature (`focus:<sha1>`).
         2. Automatic external triggers fire strictly when `allow_automatic_triggers` is `True`,
-           `interval > 0`, `network_reachability == "open"`, and
-           `not read_no_external_benchmarks_confirmed(...)`:
-           - Trigger S1 (`opening_profile`): fires at most once per Task-layer session right in
-             parallel with the opening `Explorer` wave as soon as upstream foundation profiling
-             settles (`shared/target_profile.md` exists on disk, `STUDY_PRIMARY` is not mid-round,
-             cold-start `shared/reference_landmarks.json` has settled `no_external_benchmarks`,
-             and any `--reference` adoption commit has finished so `_import_reference_knowledge`
-             never races the knowledge turn snapshot) and while this session has zero prior
-             curation turns and zero own settled empirical nodes (`reused_from` imported
-             `--reference` nodes do not suppress the new session's opening scout, whereas
-             `--resume` on a session with prior turns or settled in-session nodes never
-             re-triggers).
+           `interval > 0` (`constraints.knowledge_curation_interval` is the single state owner;
+           setting it to `0` skips automatic opening and stagnation scouting cleanly),
+           `network_reachability == "open"`, and `not read_no_external_benchmarks_confirmed(...)`:
+           - Trigger S1 (`opening_profile`): fires at most once per Task-layer session in parallel
+             with the opening `Explorer` wave once upstream foundation profiling settles
+             (`shared/target_profile.md` exists, `STUDY_PRIMARY` is not mid-round, cold-start
+             `shared/reference_landmarks.json` has settled, and any `--reference` adoption commit
+             has finished) while this session has zero prior curation turns and zero own settled
+             empirical nodes.
            - Trigger S2 (`impasse:...` / `closed_door:...`): fires at most once per layer-aligned
              stagnation or closed-door streak bucket relative to the active mature anchor count.
     """

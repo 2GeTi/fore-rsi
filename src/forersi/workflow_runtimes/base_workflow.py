@@ -9,6 +9,7 @@ import asyncio
 import hashlib
 import inspect
 import json
+import math
 import os
 import re
 import sqlite3
@@ -1486,6 +1487,16 @@ class BaseWorkflow(ABC):
             return elapsed
         return max(0.0, time.monotonic() - self.workflow_started_monotonic)
 
+    def is_active_work_clock_running(self) -> bool:
+        """Return `True` once the active session clock has started ticking (after initial `submit_task`)."""
+        attached_parent = getattr(self, "attached_parent", None)
+        if isinstance(attached_parent, BaseWorkflow) and attached_parent is not self:
+            return attached_parent.is_active_work_clock_running()
+        task_store = getattr(self, "task", None)
+        if task_store is not None:
+            return getattr(task_store, "active_since", None) is not None
+        return True
+
     def begin_member_active_work(
         self,
         node_ids: Sequence[str],
@@ -1587,11 +1598,17 @@ class BaseWorkflow(ABC):
         node_ids: Sequence[str],
         started_clock: float,
         ended_clock: float,
+        pre_clock_seconds: float = 0.0,
         is_intervention: bool = False,
     ) -> None:
         """Persist one completed `[started_clock, ended_clock]` turn/segment interval to `activity.jsonl`."""
         target_runtime = self.activity_log_runtime_directory()
-        if target_runtime is None or ended_clock <= started_clock:
+        clean_pre_clock = (
+            max(0.0, float(pre_clock_seconds))
+            if math.isfinite(float(pre_clock_seconds))
+            else 0.0
+        )
+        if target_runtime is None or (ended_clock <= started_clock and clean_pre_clock <= 0.0):
             return
         append_activity_record(
             target_runtime,
@@ -1605,6 +1622,7 @@ class BaseWorkflow(ABC):
                 start_seconds=started_clock,
                 end_seconds=ended_clock,
                 is_intervention=is_intervention,
+                pre_clock_seconds=clean_pre_clock,
             ),
         )
 

@@ -11,6 +11,9 @@ and transitions 1D `ExplorationPool` spans immediately on mid-turn tool bindings
 
 from __future__ import annotations
 
+import ctypes
+import sys
+import time
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
@@ -19,6 +22,18 @@ if TYPE_CHECKING:
     from forersi.workflow_runtimes.base_workflow import BaseWorkflow
 
 __all__ = ["TurnActiveWorkTracker"]
+
+
+def _sample_suspend_free_monotonic() -> float:
+    """Sample a monotonic clock in seconds that excludes host sleep/hibernate time."""
+    if sys.platform == "win32":
+        ticks = ctypes.c_uint64(0)
+        try:
+            if ctypes.windll.kernel32.QueryUnbiasedInterruptTime(ctypes.byref(ticks)):
+                return float(ticks.value) / 10_000_000.0
+        except (AttributeError, OSError):
+            pass
+    return time.monotonic()
 
 
 @dataclass
@@ -31,18 +46,20 @@ class TurnActiveWorkTracker:
     attempt_active: bool = False
     parent_span_opened: bool = False
     attempt_started_clock: float = 0.0
+    attempt_started_monotonic: float = 0.0
+    started_before_clock: bool = False
     segment_started_clock: float = 0.0
     span_started_clock: float = 0.0
     bound_ids: tuple[str, ...] = ()
     step_unsynced_credited_by_node: dict[str, float] = field(default_factory=dict)
     activity_slice_start: float = 0.0
     activity_slice_ids: tuple[str, ...] = ()
-    completed_activity_slices: list[tuple[tuple[str, ...], float, float]] = field(
+    completed_activity_slices: list[tuple[tuple[str, ...], float, float, float]] = field(
         default_factory=list
     )
 
-    def drain_activity_slices(self) -> tuple[tuple[tuple[str, ...], float, float], ...]:
-        """Return and clear `(node_ids, start_clock, end_clock)` slices recorded in the latest attempt."""
+    def drain_activity_slices(self) -> tuple[tuple[tuple[str, ...], float, float, float], ...]:
+        """Return and clear `(node_ids, start_clock, end_clock, pre_clock_seconds)` slices."""
         drained = tuple(self.completed_activity_slices)
         self.completed_activity_slices.clear()
         return drained
@@ -106,6 +123,8 @@ class TurnActiveWorkTracker:
         clean_initial = tuple(dict.fromkeys(node_id for node_id in initial_raw_ids if node_id))
         self.attempt_active = True
         self.attempt_started_clock = now
+        self.attempt_started_monotonic = _sample_suspend_free_monotonic()
+        self.started_before_clock = not workflow.is_active_work_clock_running()
         self.segment_started_clock = now
         self.span_started_clock = now
         self.activity_slice_start = now
@@ -145,7 +164,7 @@ class TurnActiveWorkTracker:
             else:
                 if now > self.activity_slice_start:
                     self.completed_activity_slices.append(
-                        (self.activity_slice_ids, self.activity_slice_start, now)
+                        (self.activity_slice_ids, self.activity_slice_start, now, 0.0)
                     )
                 self.activity_slice_start = now
                 self.activity_slice_ids = new_ids
@@ -219,9 +238,14 @@ class TurnActiveWorkTracker:
         """Close the active turn attempt and return `(reported_credits, started_clock, ended_clock)`."""
         self.sync_bindings(workflow, current_raw_ids, track_node_work=track_node_work)
         now = workflow.sample_active_work_clock()
-        if now > self.activity_slice_start:
+        pre_clock_seconds = 0.0
+        if self.started_before_clock and self.attempt_started_clock == 0.0:
+            wall_elapsed = max(0.0, _sample_suspend_free_monotonic() - self.attempt_started_monotonic)
+            clock_elapsed = max(0.0, now - self.attempt_started_clock)
+            pre_clock_seconds = max(0.0, wall_elapsed - clock_elapsed)
+        if now > self.activity_slice_start or pre_clock_seconds > 0.0:
             self.completed_activity_slices.append(
-                (self.activity_slice_ids, self.activity_slice_start, now)
+                (self.activity_slice_ids, self.activity_slice_start, now, pre_clock_seconds)
             )
         started_clock = self.attempt_started_clock
         if track_node_work:
@@ -249,6 +273,7 @@ class TurnActiveWorkTracker:
         self.bound_ids = ()
         self.last_unbound_target_id = None
         self.attempt_active = False
+        self.started_before_clock = False
         self.segment_started_clock = now
         if not self.unbound_segments:
             self.step_unsynced_credited_by_node.clear()

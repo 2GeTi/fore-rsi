@@ -1736,6 +1736,7 @@ async def stage_managed_inner_session_files(
                     roles=inner_roles,
                     team_comments=list(outer_sub.agent_team.team_comments),
                     auto_compact_tokens=outer_sub.agent_team.auto_compact_tokens,
+                    watchdog_interval_seconds=outer_sub.agent_team.watchdog_interval_seconds,
                     elastic_slots=outer_sub.agent_team.elastic_slots,
                 ),
             }

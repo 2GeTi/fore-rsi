@@ -384,6 +384,7 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
             outbound_prompt = append_working_register_reminder(
                 merge_prompts([user_hdr, review_body]),
                 workflow.session_directory,
+                target_session_directory=target_dir,
                 active_step="watchdog_review",
                 active_member=auditor.get_full_name(),
                 compaction_events=auditor.observed_compaction_events,

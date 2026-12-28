@@ -667,6 +667,7 @@ def _resolve_watchdog_horizon_cap_seconds(
         payload = read_latest_task_revision(target_dir)
     resolved = resolve_effective_watchdog_interval_seconds(
         payload,
+        session_directory=target_dir,
         default=MAX_WATCHDOG_CHECKIN_SECONDS,
     )
     if resolved is None or resolved <= 0:

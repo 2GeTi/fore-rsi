@@ -159,6 +159,7 @@ class _MemberTimelineBuilder:
     role: str
     kind: RoleActivityKind
     spans: list[ActivitySpan] = field(default_factory=list)
+    pre_clock_seconds: float = 0.0
     usage: TokenUsage = field(default_factory=TokenUsage)
     recorded_interventions: int = 0
     is_configured_idle: bool = False
@@ -575,6 +576,8 @@ def _extract_session_lanes(
                 fallback_kind="working" if is_inline_eval_on_worker else rec.kind,
             )
             p0, p1 = project_time(rec.start_seconds), project_time(rec.end_seconds)
+            if rec.pre_clock_seconds > 0.0:
+                b.pre_clock_seconds += rec.pre_clock_seconds
             if p1 > p0:
                 nid = rec.node_ids[0] if rec.node_ids else None
                 if rec.is_intervention:
@@ -637,7 +640,7 @@ def _extract_session_lanes(
             else ()
         )
         all_spans = (*bg_spans, *fg_spans)
-        if not all_spans and not b.is_configured_idle:
+        if not all_spans and b.pre_clock_seconds <= 0.0 and not b.is_configured_idle:
             continue
         if (
             b.kind == "coordinating"
@@ -650,7 +653,10 @@ def _extract_session_lanes(
         ):
             continue
 
-        fg_work = sum(max(0.0, sp.end_seconds - sp.start_seconds) for sp in fg_spans)
+        fg_work = (
+            sum(max(0.0, sp.end_seconds - sp.start_seconds) for sp in fg_spans)
+            + b.pre_clock_seconds
+        )
         bg_work = sum(max(0.0, sp.end_seconds - sp.start_seconds) for sp in bg_spans)
         recorded_iv = sum(1 for sp in fg_spans if sp.is_intervention)
         lanes.append(

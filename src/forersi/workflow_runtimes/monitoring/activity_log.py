@@ -14,6 +14,7 @@ private harness transcript files.
 from __future__ import annotations
 
 import json
+import math
 import os
 import threading
 from dataclasses import dataclass
@@ -50,6 +51,7 @@ class ActivityRecord:
     start_seconds: float
     end_seconds: float
     is_intervention: bool = False
+    pre_clock_seconds: float = 0.0
 
 
 def normalize_role_activity_kind(
@@ -63,7 +65,12 @@ def normalize_role_activity_kind(
 
 def append_activity_record(runtime_directory: Path, record: ActivityRecord) -> None:
     """Append one structured `ActivityRecord` line to `<runtime_directory>/activity.jsonl`."""
-    if record.end_seconds <= record.start_seconds:
+    pre_clock = (
+        max(0.0, float(record.pre_clock_seconds))
+        if math.isfinite(float(record.pre_clock_seconds))
+        else 0.0
+    )
+    if record.end_seconds <= record.start_seconds and pre_clock <= 0.0:
         return
     payload: dict[str, object] = {
         "workgroup": record.workgroup,
@@ -77,6 +84,8 @@ def append_activity_record(runtime_directory: Path, record: ActivityRecord) -> N
     }
     if record.is_intervention:
         payload["is_intervention"] = True
+    if pre_clock > 0.0:
+        payload["pre_clock_seconds"] = round(pre_clock, 3)
     encoded = (json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n").encode(
         "utf-8"
     )
@@ -127,7 +136,13 @@ def read_activity_records(session_directory: Path) -> tuple[ActivityRecord, ...]
                     continue
                 start_s = max(0.0, float(start_raw))
                 end_s = float(end_raw)
-                if end_s <= start_s:
+                pre_raw = obj.get("pre_clock_seconds", 0.0)
+                pre_clock_s = (
+                    max(0.0, float(pre_raw))
+                    if isinstance(pre_raw, int | float) and math.isfinite(float(pre_raw))
+                    else 0.0
+                )
+                if end_s <= start_s and pre_clock_s <= 0.0:
                     continue
                 raw_nodes = obj.get("node_ids")
                 node_ids = (
@@ -150,6 +165,7 @@ def read_activity_records(session_directory: Path) -> tuple[ActivityRecord, ...]
                         start_seconds=start_s,
                         end_seconds=end_s,
                         is_intervention=bool(obj.get("is_intervention", False)),
+                        pre_clock_seconds=pre_clock_s,
                     )
                 )
     except OSError:

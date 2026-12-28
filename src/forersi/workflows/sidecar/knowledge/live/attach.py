@@ -23,6 +23,7 @@ from forersi.workflow_runtimes.exploration_pool.task_state import (
 )
 from forersi.workflow_runtimes.handoffs.roster import is_opus_model
 from forersi.workflow_runtimes.knowledge.shared_docs import probe_network_reachability
+from forersi.workflow_runtimes.monitoring.budget_pacing import read_checkpoint_json
 from forersi.workflow_runtimes.monitoring.sidebar_panes import sync_workflow_sidebar_panes
 from forersi.workflow_runtimes.subworkflows import (
     await_attached_subworkflow_startup,
@@ -176,7 +177,11 @@ class AttachedKnowledgeLiveSidecar:
             self.parent.session_directory
         ).knowledge_curation_interval
         if interval <= 0 and not self.flush_event.is_set():
-            return False
+            has_disproof = await asyncio.to_thread(
+                self._has_unprocessed_disproved_knowledge_ref_sync
+            )
+            if not has_disproof:
+                return False
         self.flush_event.clear()
         rev = self.parent.task.current_task
         rem_budgets = _remaining_parent_budgets(self.parent, rev) if rev is not None else None
@@ -229,6 +234,38 @@ class AttachedKnowledgeLiveSidecar:
             if not stop_wait.done():
                 stop_wait.cancel()
                 await asyncio.gather(stop_wait, return_exceptions=True)
+
+    def _has_unprocessed_disproved_knowledge_ref_sync(self) -> bool:
+        """Return `True` when any unprocessed settled empirical node flags `is_disproved=True` on a knowledge card."""
+        if self.parent.exploration_pool.is_empty():
+            return False
+        items = self.parent.exploration_pool.list()
+        settled_ids = collect_settled_empirical_node_ids(items)
+        if not settled_ids:
+            return False
+        if self.subworkflow is not None:
+            done_set = set(self.subworkflow.checkpoint.processed_node_ids)
+        else:
+            sidecar_dir = (
+                subworkflows_directory(self.parent.session_directory)
+                / ATTACHED_KNOWLEDGE_LIVE_SIDECAR_NAME
+            )
+            saved_ckpt = read_checkpoint_json(sidecar_dir)
+            raw_done = saved_ckpt.get("processed_node_ids")
+            done_set = (
+                {str(nid).strip() for nid in raw_done if str(nid).strip()}
+                if isinstance(raw_done, list)
+                else set()
+            )
+        items_by_id = {
+            eid: item for item in items if (eid := (item.exploration_id or "").strip())
+        }
+        return any(
+            is_disproved
+            for nid in settled_ids
+            if nid not in done_set and (item := items_by_id.get(nid)) is not None
+            for _, is_disproved in resolve_item_knowledge_refs(item)
+        )
 
     async def maybe_curate(
         self,
@@ -285,7 +322,12 @@ class AttachedKnowledgeLiveSidecar:
                 )
             )
             has_explicit_request = explicit_flush or has_pending_scouts or pending_sub_steering
+            disproof_urgent_wake = False
             if interval <= 0 and not has_explicit_request:
+                disproof_urgent_wake = await asyncio.to_thread(
+                    self._has_unprocessed_disproved_knowledge_ref_sync
+                )
+            if interval <= 0 and not has_explicit_request and not disproof_urgent_wake:
                 if self.subworkflow is not None or self.runner_task is not None:
                     if revision is not None:
                         await self.sync_with_parent(revision)
@@ -323,6 +365,7 @@ class AttachedKnowledgeLiveSidecar:
                     sub_wf.enqueue_scout_focus(focus)
             allow_zero_interval = (
                 explicit_flush
+                or disproof_urgent_wake
                 or pending_sub_steering
                 or (allow_proactive_scouting and bool(sub_wf.checkpoint.pending_scout_focuses))
             )
@@ -391,10 +434,8 @@ class AttachedKnowledgeLiveSidecar:
                 )
                 batch_due = bool(unprocessed) and (
                     explicit_flush
-                    or (
-                        interval > 0
-                        and (len(unprocessed) >= interval or has_disproved_knowledge_ref)
-                    )
+                    or has_disproved_knowledge_ref
+                    or (interval > 0 and len(unprocessed) >= interval)
                 )
                 if not batch_due and not scout_plan.should_scout and not has_steering:
                     return False

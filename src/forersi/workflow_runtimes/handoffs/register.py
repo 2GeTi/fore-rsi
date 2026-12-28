@@ -55,6 +55,7 @@ from forersi.workflow_runtimes.standards import PrincipleTopic, resolve_principl
 from forersi.workflow_runtimes.types import BASELINE_ID
 
 __all__ = [
+    "DEFAULT_COMPACT_OPERATOR_INTENT_MAX_BYTES",
     "OPERATOR_INTENT_CONTEXT_HEADING",
     "OPERATOR_INTENT_DELTA_HEADING",
     "SEAT_SCRATCHPAD_DIVIDER",
@@ -67,6 +68,7 @@ __all__ = [
     "build_operator_intent_pointer_lines",
     "clear_operator_intent_delivery",
     "extract_seat_scratchpad_notes",
+    "format_operator_intent_compact_summary_block",
     "format_operator_intent_context_block",
     "format_operator_intent_delta_block",
     "format_working_register_reminder",
@@ -79,6 +81,7 @@ __all__ = [
     "working_register_path",
 ]
 
+DEFAULT_COMPACT_OPERATOR_INTENT_MAX_BYTES = 1536
 OPERATOR_INTENT_CONTEXT_HEADING = WorkflowConfig.OPERATOR_INTENT_CONTEXT_HEADING
 OPERATOR_INTENT_DELTA_HEADING = "# Task Requirements Update (`shared/operator_intent.md` delta)"
 WORKING_REGISTER_FILENAME = "working_register.md"
@@ -106,7 +109,8 @@ _DELIVERED_INTENT_SOURCE_RE = re.compile(
 )
 _DELIVERED_INTENT_POINTER_RE = re.compile(
     r"^- Task requirements\s+\(`[^`\n]*operator_intent\.md`,\s*(?:revision=(\d+),\s*)?"
-    r"sha256=`([0-9a-f]{16})`,\s*[\d,]+\s+bytes(?:;\s+latest entry\s+`([^\n]+?)`)?\):\s+delivered in full",
+    r"sha256=`([0-9a-f]{16})`,\s*[\d,]+\s+bytes(?:;\s+latest entry\s+`([^\n]+?)`)?\):\s+"
+    r"(?:delivered in full|summary delivered)",
     re.MULTILINE,
 )
 _CONSOLIDATED_SUPERSEDED_RE = re.compile(
@@ -434,6 +438,177 @@ def read_operator_intent_block_signatures(raw_text: str) -> tuple[str, ...]:
     return (norm_p,) if (norm_p := " ".join(preamble.split())) else ()
 
 
+def _utf8_trim_boundary(text: str, max_bytes: int) -> str:
+    """Trim UTF-8 text cleanly at a word or sentence boundary within `max_bytes`."""
+    cleaned = " ".join(text.split())
+    if max_bytes <= 0 or not cleaned:
+        return ""
+    encoded = cleaned.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return cleaned
+    if max_bytes <= 3:
+        return encoded[:max_bytes].decode("utf-8", errors="ignore")
+    budget = max_bytes - 3
+    prefix = encoded[:budget].decode("utf-8", errors="ignore").rstrip()
+    if " " in prefix:
+        cut = prefix.rsplit(" ", 1)[0].rstrip(",;:")
+        if len(cut.encode("utf-8")) >= max(16, budget // 2):
+            prefix = cut
+    return f"{prefix}..."
+
+
+def format_operator_intent_compact_summary_block(
+    session_dir: Path,
+    *,
+    max_bytes: int = DEFAULT_COMPACT_OPERATOR_INTENT_MAX_BYTES,
+) -> tuple[str, str, tuple[str, ...]]:
+    """Render a compact (`<= 1.5 KB`) goal & contract summary plus disk pointer for non-Coordinator seats.
+
+    Returns `(block_text, digest, delivered_blocks)`:
+    - When the active body fits within `max_bytes`, returns the full active block verbatim together
+      with all current `## [...]` block signatures.
+    - When summarized, reserves byte budget upfront for the latest charter heading and recent
+      non-root steering/revision entries (`User note`, `Task revision #2+`) so long initial
+      comment lists never starve mid-run steering, and returns `()` for `delivered_blocks` so
+      undelivered full sections are never falsely marked as delivered.
+    """
+    intent_path, digest, revision, full_text = read_operator_intent_snapshot(session_dir)
+    if not full_text:
+        return "", "", ()
+    current_sigs = read_operator_intent_block_signatures(full_text)
+    total_bytes = len(full_text.encode("utf-8"))
+    rev_c = f"revision={revision}, " if revision > 0 else ""
+    full_header = (
+        f"{OPERATOR_INTENT_CONTEXT_HEADING}\n- Source: `{intent_path}` ({rev_c}sha256=`{digest}`)"
+    )
+    active_lines = read_active_operator_intent_lines(intent_path.parent, raw_text=full_text)
+    active_body = "\n".join(active_lines).strip() if active_lines else full_text
+    inline_candidate = f"{full_header}\n\n{active_body}"
+    if len(inline_candidate.encode("utf-8")) <= max_bytes:
+        return inline_candidate, digest, current_sigs
+
+    header = (
+        f"{OPERATOR_INTENT_CONTEXT_HEADING}\n"
+        f"- Source: `{intent_path}` ({rev_c}sha256=`{digest}`) "
+        f"[compact summary of {total_bytes:,} bytes; open directly via `read_file` whenever you need exact verbatim clauses]"
+    )
+    resolved_session = session_dir.expanduser().resolve()
+    goal_raw = ""
+    stop_raw = ""
+    invariant_raw = ""
+    comments_raw = ""
+    if (loaded := _latest_task_submission(resolved_session)) is not None:
+        _, sub = loaded
+        goal_raw = " ".join(str(sub.get("goal") or "").split())
+        if isinstance(constraints := sub.get("constraints"), Mapping):
+            if isinstance(stops := constraints.get("stop_conditions"), list) and stops:
+                clean_stops = [
+                    " ".join(str(s).split()) for s in stops if s is not None and str(s).strip()
+                ]
+                if clean_stops:
+                    stop_raw = format_human_list(clean_stops)
+            if isinstance(common := constraints.get("common_constraints"), Mapping) and common:
+                invariant_raw = format_human_kv(common)
+        if isinstance(raw_comments := sub.get("task_comments"), list) and raw_comments:
+            clean_comments = [
+                " ".join(str(c).split()) for c in raw_comments if c is not None and str(c).strip()
+            ]
+            if clean_comments:
+                comments_raw = "; ".join(clean_comments)
+
+    if not goal_raw:
+        body_candidates = [
+            ln.lstrip("-* ").strip()
+            for ln in active_lines
+            if ln.strip() and not ln.lstrip().startswith("#")
+        ]
+        goal_raw = " ".join(body_candidates[:4])
+
+    headings = extract_operator_intent_headings(full_text)
+    latest_heading_raw = f"`{headings[-1]}`" if len(headings) > 1 else ""
+    _, parsed_sections = _split_intent_sections(full_text)
+    recent_updates: list[str] = []
+    for full_sec, _ in reversed(parsed_sections[1:]):
+        sec_lines = [ln.strip() for ln in full_sec.splitlines() if ln.strip()]
+        if not sec_lines:
+            continue
+        sec_head = sec_lines[0].removeprefix("## ").strip()
+        sec_body_parts = [
+            ln.lstrip("-* ").strip() for ln in sec_lines[1:] if not ln.lstrip().startswith("#")
+        ]
+        sec_body = " ".join(sec_body_parts)
+        snippet = f"{sec_head}: {sec_body}" if sec_body else sec_head
+        if snippet and snippet not in recent_updates:
+            recent_updates.append(snippet)
+        if len(recent_updates) >= 2:
+            break
+    recent_updates.reverse()
+    recent_updates_raw = " | ".join(recent_updates)
+
+    header_bytes = len(header.encode("utf-8"))
+    remaining = max(0, max_bytes - header_bytes - 2)
+    if remaining < 48:
+        return header, digest, ()
+
+    tail_lines: list[str] = []
+
+    def _reserve_tail(prefix: str, content: str, cap: int) -> None:
+        nonlocal remaining
+        if not content or remaining < len(prefix.encode("utf-8")) + 16:
+            return
+        sep = 1
+        line_budget = min(cap, remaining - sep)
+        text_budget = line_budget - len(prefix.encode("utf-8"))
+        if text_budget < 16:
+            return
+        trimmed = _utf8_trim_boundary(content, text_budget)
+        if not trimmed:
+            return
+        line = f"{prefix}{trimmed}"
+        tail_lines.append(line)
+        remaining -= sep + len(line.encode("utf-8"))
+
+    if latest_heading_raw:
+        _reserve_tail("- Latest charter entry: ", latest_heading_raw, min(160, remaining))
+    if recent_updates_raw:
+        _reserve_tail(
+            "- Recent steering & revisions: ",
+            recent_updates_raw,
+            max(180, min(360, remaining // 2)),
+        )
+
+    summary_lines: list[str] = []
+
+    def _try_append(prefix: str, content: str, cap: int) -> None:
+        nonlocal remaining
+        if not content or remaining < len(prefix.encode("utf-8")) + 16:
+            return
+        sep = 1 if summary_lines else 0
+        line_budget = min(cap, remaining - sep)
+        text_budget = line_budget - len(prefix.encode("utf-8"))
+        if text_budget < 16:
+            return
+        trimmed = _utf8_trim_boundary(content, text_budget)
+        if not trimmed:
+            return
+        line = f"{prefix}{trimmed}"
+        summary_lines.append(line)
+        remaining -= sep + len(line.encode("utf-8"))
+
+    _try_append("- Goal summary: ", goal_raw, max(200, int(remaining * 0.45)))
+    if stop_raw:
+        _try_append("- Stop conditions: ", stop_raw, max(140, int(remaining * 0.40)))
+    if invariant_raw:
+        _try_append("- Hard invariants: ", invariant_raw, max(140, int(remaining * 0.55)))
+    if comments_raw:
+        _try_append("- Key requirements: ", comments_raw, remaining)
+
+    summary_lines.extend(reversed(tail_lines))
+    if not summary_lines:
+        return header, digest, ()
+    return f"{header}\n" + "\n".join(summary_lines), digest, ()
+
+
 def format_operator_intent_context_block(session_dir: Path) -> tuple[str, str]:
     """Render active `shared/operator_intent.md` in full for Turn-1, rotation, and compaction anchors."""
     intent_path, digest, revision, full_text = read_operator_intent_snapshot(session_dir)
@@ -482,8 +657,8 @@ def build_operator_intent_pointer_lines(session_dir: Path) -> list[str]:
     rev_c = f"revision={revision}, " if revision > 0 else ""
     return [
         f"- Task requirements (`{intent_path}`, {rev_c}sha256=`{digest}`, {len(raw_text.encode('utf-8')):,} bytes{latest_c}): "
-        "delivered in full on Turn 1 and re-injected automatically after any context compaction, rotation, reset, or task update; "
-        "re-open on disk anytime you want to check exact wording."
+        "summary delivered on Turn 1 and updates re-injected automatically after any compaction, rotation, reset, or task edit; "
+        "open directly via `read_file` anytime you need exact verbatim wording."
     ]
 
 
@@ -597,6 +772,7 @@ def _extract_delivered_intent_from_single_jsonl(
         return "", ()
 
     last_digest = ""
+    last_was_compact_summary = False
     pointer_digest = ""
     pointer_latest_heading = ""
     pointer_revision = 0
@@ -612,6 +788,12 @@ def _extract_delivered_intent_from_single_jsonl(
                 last_digest = src_match.group(1)
                 if has_full:
                     norm_segments.clear()
+                    last_was_compact_summary = (
+                        "open directly via `read_file` whenever you need exact verbatim clauses"
+                        in segment
+                    )
+                else:
+                    last_was_compact_summary = False
                 norm_segments.append(" ".join(segment.split()))
                 for full_sec, _ in _split_intent_sections(segment)[1]:
                     head = full_sec.splitlines()[0].strip()
@@ -631,6 +813,8 @@ def _extract_delivered_intent_from_single_jsonl(
         return "", ()
     _, current_digest, _, full_text = read_operator_intent_snapshot(intent_session_dir)
     if current_digest and effective_digest == current_digest:
+        if last_was_compact_summary:
+            return effective_digest, ()
         return effective_digest, read_operator_intent_block_signatures(full_text)
 
     blocks = _split_intent_sections(full_text)[1] if full_text else []
@@ -743,13 +927,16 @@ def restore_operator_intent_delivery(
                     )
                 )
                 if saved_digest and matches_id:
+                    has_explicit_blocks = "delivered_blocks" in parsed and isinstance(
+                        parsed.get("delivered_blocks"), list
+                    )
                     raw_b = parsed.get("delivered_blocks")
                     blocks = (
                         tuple(str(b) for b in raw_b if isinstance(b, str) and b)
                         if isinstance(raw_b, list)
                         else ()
                     )
-                    if not blocks:
+                    if not has_explicit_blocks:
                         _, cur_digest, _, cur_text = read_operator_intent_snapshot(
                             intent_session_dir
                         )
@@ -939,7 +1126,14 @@ def build_and_persist_working_register(
                 resolved_items = ExplorationPool(target_session, read_only=True).list()
 
     goal, constraint_lines = read_task_goal_and_constraints(target_session)
-    if not goal and target_session != resolved:
+    target_has_intent = (target_session / SHARED_DIR_NAME / "operator_intent.md").is_file()
+    is_attached_subworkflow = (
+        resolved != target_session
+        and resolved.parent.name == WorkflowConfig.SUBWORKFLOWS_DIR_NAME
+        and len(resolved.parents) >= 2
+        and resolved.parents[1] == target_session
+    )
+    if not goal and target_session != resolved and not (is_attached_subworkflow and target_has_intent):
         goal, local_constraints = read_task_goal_and_constraints(resolved)
         if not constraint_lines:
             constraint_lines = local_constraints
@@ -1039,16 +1233,16 @@ def build_and_persist_working_register(
             if comp_files:
                 rel_companions = [
                     f"`{(comp_file.resolve().relative_to(kb_root).as_posix() if comp_file.resolve().is_relative_to(kb_root) else comp_file.resolve().as_posix())}`"
-                    for comp_file in comp_files[:24]
+                    for comp_file in comp_files[:6]
                 ]
-                more_suffix = f" (+{len(comp_files) - 24} more)" if len(comp_files) > 24 else ""
+                more_suffix = f" (+{len(comp_files) - 6} more)" if len(comp_files) > 6 else ""
                 comp_clause = (
-                    "companion `<category>/<slug>/*` scripts & `<15s` probes under root: "
+                    "companion `<category>/<slug>/*` scripts & `<15s` probes: "
                     + ", ".join(rel_companions)
                     + more_suffix
                 )
             else:
-                comp_clause = "inspect `<category>/<slug>.md` cards and any sibling `<category>/<slug>/*.py` companion scripts/probes"
+                comp_clause = "inspect `<category>/<slug>.md` cards and sibling `<category>/<slug>/*` scripts/probes"
             knowledge_anchor_lines.append(
                 f"- Knowledge `{kb_label}` (`{kb_root / 'index.md'}`): {comp_clause}"
             )
@@ -1179,8 +1373,9 @@ def format_working_register_reminder(
         )
     elif compacted:
         lead = (
-            f"on this anchor turn (with active `shared/operator_intent.md` requirements included "
-            f"inline above), use `git diff` only to locate changed paths and re-open {joined} as "
+            f"on this anchor turn (with active `shared/operator_intent.md` requirements or summary "
+            f"above; open the file directly via `read_file` whenever you need exact verbatim "
+            f"clauses), use `git diff` only to locate changed paths and re-open {joined} as "
             f"needed alongside"
         )
     else:

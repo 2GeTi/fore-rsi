@@ -51,6 +51,7 @@ from forersi.workflow_runtimes.exploration_pool import (
     summarize_execution_efficiency,
 )
 from forersi.workflow_runtimes.exploration_pool.task_pool_workflow import operator_intent_file_path
+from forersi.workflow_runtimes.exploration_pool.task_state import resolve_effective_time_budget
 from forersi.workflow_runtimes.handoffs.briefing import (
     Turn1Briefing,
     VerifiedFact,
@@ -287,6 +288,9 @@ class ExperimentLeaseTable:
                         if self.workflow.has_baseline_item()
                         else None
                     )
+                    effective_time_budget = resolve_effective_time_budget(
+                        self.workflow.session_directory
+                    )
                     study_prompt = self.render_worker_prompt(
                         agent,
                         "experimenter/study_framework.j2",
@@ -294,6 +298,7 @@ class ExperimentLeaseTable:
                             "workspaces_directory": self.workflow.workspaces_directory,
                             "resource_units": dict(self.resource_units),
                             "refresh_existing": self.workflow.runbook_path.is_file(),
+                            "time_budget_seconds": effective_time_budget,
                             "baseline_registered": baseline_item is not None,
                             "baseline_workspace_path": (
                                 baseline_item.code_workspace_path
