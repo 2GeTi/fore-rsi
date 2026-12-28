@@ -763,6 +763,16 @@ _AGY_ISOLATED_CONFIG_SKIP_NAMES = frozenset(
     }
 )
 _AGY_COPIED_MANIFEST_FILENAME = ".forersi-copied-files"
+_AGY_ISOLATED_HOME_SKIP_DOT_NAMES = frozenset(
+    {
+        ".agents",
+        ".gemini",
+        ".codex",
+        ".claude",
+        ".pi",
+        _AGY_COPIED_MANIFEST_FILENAME,
+    }
+)
 
 
 def agy_isolated_homes_root(*, home: Path | None = None) -> Path:
@@ -811,7 +821,7 @@ def stage_isolated_agy_home(
             logger.warning("Failed to list {} for isolated agy home: {}", resolved_source, error)
             top_entries = []
         for entry in top_entries:
-            if entry.name in expected_top:
+            if entry.name in _AGY_ISOLATED_HOME_SKIP_DOT_NAMES:
                 continue
             with suppress(OSError):
                 if entry.resolve() == isolated_home:

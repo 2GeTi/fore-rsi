@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -96,9 +97,114 @@ _CREDENTIAL_DIGEST_CACHE: dict[
 _ACTIVE_FINGERPRINT_STAMP: dict[tuple[str, str], tuple[str, int]] = {}
 
 
+PRIMARY_HOME_MARKER_FILENAME = ".primary-home"
+
+
 def isolated_profiles_directory(harness_key: str, *, home: Path | None = None) -> Path:
     """Return `<state_root>/account_profiles/<harness>/profiles` holding isolated profile dirs."""
     return harness_profiles_root(harness_key, home=home) / "profiles"
+
+
+def _infer_existing_primary_home(profiles_root: Path, *, harness: str) -> Path | None:
+    """Infer the owning host `$HOME` from existing live profile symlinks when upgrading external state dirs."""
+    profiles_dir = profiles_root / "profiles"
+    if not profiles_dir.is_dir():
+        return None
+    if harness == "antigravity":
+        subdirs: tuple[str, ...] = ("conversations", "brain")
+    elif harness == "codex":
+        subdirs = ("sessions", "archived_sessions")
+    else:
+        return None
+    with suppress(OSError):
+        for profile_dir in sorted(profiles_dir.iterdir()):
+            if not profile_dir.is_dir() or is_link_or_junction(profile_dir):
+                continue
+            for subdir in subdirs:
+                link_path = profile_dir / subdir
+                if not is_link_or_junction(link_path) or not link_path.is_dir():
+                    continue
+                with suppress(OSError):
+                    resolved_target = link_path.resolve()
+                    if (
+                        harness == "antigravity"
+                        and resolved_target.parent.name == "antigravity-cli"
+                        and resolved_target.parent.parent.name == ".gemini"
+                        and resolved_target.parent.parent.parent.is_dir()
+                    ):
+                        return resolved_target.parent.parent.parent.resolve()
+                    if (
+                        harness == "codex"
+                        and resolved_target.parent.name == ".codex"
+                        and resolved_target.parent.parent.is_dir()
+                    ):
+                        return resolved_target.parent.parent.resolve()
+    return None
+
+
+def _resolve_primary_home_for_profiles_root(
+    real_home: Path,
+    profiles_root: Path,
+    *,
+    harness: str,
+    persist: bool = False,
+) -> Path:
+    """Resolve the canonical host `$HOME` owning `profiles_root` even when `XDG_STATE_HOME` is external."""
+    resolved_home = real_home.expanduser().resolve()
+    with suppress(OSError):
+        resolved_root = profiles_root.expanduser().resolve()
+        if resolved_root.is_relative_to(resolved_home):
+            return resolved_home
+    marker = profiles_root / PRIMARY_HOME_MARKER_FILENAME
+    with suppress(OSError):
+        if marker.is_file():
+            raw_recorded = marker.read_text(encoding="utf-8", errors="replace").strip()
+            if raw_recorded:
+                recorded_path = Path(raw_recorded).expanduser()
+                if recorded_path.is_dir():
+                    return recorded_path.resolve()
+    inferred = _infer_existing_primary_home(profiles_root, harness=harness)
+    owner = inferred if inferred is not None else resolved_home
+    if persist:
+        with suppress(OSError):
+            profiles_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+            write_private_text(marker, f"{owner}\n")
+    return owner
+
+
+def _find_sibling_live_shared_subdir(profiles_dir: Path, subdir: str) -> Path | None:
+    """Return an existing live shared `subdir` target already linked by a sibling pool profile."""
+    if not profiles_dir.is_dir():
+        return None
+    with suppress(OSError):
+        for sibling in sorted(profiles_dir.iterdir()):
+            if not sibling.is_dir() or is_link_or_junction(sibling):
+                continue
+            candidate = sibling / subdir
+            if is_link_or_junction(candidate) and candidate.is_dir():
+                return candidate.resolve()
+    return None
+
+
+def _agy_wrapper_home_path(
+    profile_id: str,
+    *,
+    real_home: Path,
+    persist_primary_home: bool = False,
+) -> Path:
+    """Return the per-profile wrapper `$HOME`, isolating alternate `$HOME` callers from primary `homes/`."""
+    profiles_root = harness_profiles_root("antigravity", home=real_home)
+    resolved_home = real_home.expanduser().resolve()
+    primary_home = _resolve_primary_home_for_profiles_root(
+        resolved_home,
+        profiles_root,
+        harness="antigravity",
+        persist=persist_primary_home,
+    )
+    if primary_home == resolved_home:
+        return (profiles_root / "homes" / profile_id).resolve()
+    home_digest = hashlib.sha256(str(resolved_home).encode("utf-8")).hexdigest()[:12]
+    return (profiles_root / "homes" / f"alt-{home_digest}" / profile_id).resolve()
 
 
 def is_promoted_profile_dir(profile_dir: Path) -> bool:
@@ -451,9 +557,11 @@ def ensure_agy_wrapper_home(
     """
     real_home = resolve_host_home(home).resolve()
     with exclusive_file_lock(_provisioning_lock_path("antigravity", home=real_home)):
-        wrapper_home = (
-            harness_profiles_root("antigravity", home=real_home) / "homes" / profile_id
-        ).resolve()
+        wrapper_home = _agy_wrapper_home_path(
+            profile_id,
+            real_home=real_home,
+            persist_primary_home=True,
+        )
         wrapper_home.mkdir(mode=0o700, parents=True, exist_ok=True)
         is_signed_out = profile_id == SIGNED_OUT_PROFILE_ID
 
@@ -522,82 +630,133 @@ def ensure_agy_wrapper_home(
 
 
 def sync_isolated_profile_links(harness_key: str, profile_dir: Path, default_dir: Path) -> None:
-    """Share non-auth settings, skills, and session directories while keeping `0o600` credentials isolated."""
+    """Share non-auth settings, skills, and session directories while keeping `0o600` credentials isolated.
+
+    Preserves the single-owner shared storage invariant (`default_dir/{conversations,brain}` for
+    Antigravity and `default_dir/{sessions,archived_sessions}` for Codex) across `default` and
+    isolated `acct-*` profiles while locking under the shared profiles root and preventing
+    concurrent alternate-`$HOME` callers sharing `XDG_STATE_HOME` from overwriting live primary
+    symlinks or host settings.
+    """
     with suppress(OSError):
         if profile_dir.resolve() == default_dir.resolve():
             return
     normalized = normalize_budget_harness_key(harness_key)
-    lock_file = default_dir.parent / f".forersi-{normalized}-profile-links.lock"
+    resolved_profile = profile_dir.expanduser().resolve()
+    is_pool_profile = resolved_profile.parent.name == "profiles"
+    storage_owner_root = (
+        resolved_profile.parent.parent if is_pool_profile else resolved_profile.parent
+    )
+    lock_file = storage_owner_root / f".forersi-{normalized}-profile-links.lock"
+    default_home_candidate = (
+        default_dir.parent.parent
+        if normalized in ("antigravity", "pi")
+        else default_dir.parent
+    )
     with exclusive_file_lock(lock_file):
+        primary_home = (
+            _resolve_primary_home_for_profiles_root(
+                default_home_candidate,
+                storage_owner_root,
+                harness=normalized,
+                persist=True,
+            )
+            if is_pool_profile
+            else default_home_candidate.expanduser().resolve()
+        )
+        alternate_home_caller = is_pool_profile and (
+            primary_home != default_home_candidate.expanduser().resolve()
+        )
         profile_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+
+        def _sync_shared_session_subdir(subdir: str) -> None:
+            profile_subdir = profile_dir / subdir
+            if alternate_home_caller and is_link_or_junction(profile_subdir) and profile_subdir.is_dir():
+                return
+            canonical_target = default_dir / subdir
+            if alternate_home_caller:
+                sibling_target = _find_sibling_live_shared_subdir(resolved_profile.parent, subdir)
+                if sibling_target is not None:
+                    canonical_target = sibling_target
+                elif primary_home.is_dir():
+                    canonical_target = (
+                        default_harness_config_dir(normalized, home=primary_home) / subdir
+                    )
+            try:
+                merge_and_link_shared_subdir(profile_subdir, canonical_target)
+            except OSError as error:
+                logger.warning(
+                    "Failed to link shared {} subdir {} -> {}: {}",
+                    normalized,
+                    profile_subdir,
+                    canonical_target,
+                    error,
+                )
+
         shared_dirs: tuple[str, ...] = ()
         shared_files: tuple[str, ...] = ()
         if normalized == "antigravity":
             for conv_subdir in ("conversations", "brain"):
-                try:
-                    merge_and_link_shared_subdir(
-                        profile_dir / conv_subdir,
-                        default_dir / conv_subdir,
-                    )
-                except OSError as error:
-                    logger.warning(
-                        "Failed to link shared antigravity subdir {} -> {}: {}",
-                        profile_dir / conv_subdir,
-                        default_dir / conv_subdir,
-                        error,
-                    )
+                _sync_shared_session_subdir(conv_subdir)
             shared_dirs = ("builtin", "plugin_bin", "plugin_cli_shims", "plugin_data")
-            _sync_sanitized_agy_settings(
-                profile_dir / "settings.json", default_dir / "settings.json"
-            )
+            if not alternate_home_caller or (
+                not (profile_dir / "settings.json").is_file()
+                and (default_dir / "settings.json").is_file()
+            ):
+                _sync_sanitized_agy_settings(
+                    profile_dir / "settings.json", default_dir / "settings.json"
+                )
             ensure_agy_onboarding_complete(profile_dir)
         elif normalized == "codex":
             for session_subdir in ("sessions", "archived_sessions"):
-                try:
-                    merge_and_link_shared_subdir(
-                        profile_dir / session_subdir,
-                        default_dir / session_subdir,
-                    )
-                except OSError as error:
-                    logger.warning(
-                        "Failed to link shared codex subdir {} -> {}: {}",
-                        profile_dir / session_subdir,
-                        default_dir / session_subdir,
-                        error,
-                    )
+                _sync_shared_session_subdir(session_subdir)
             shared_dirs = ("skills", "rules", "memories", "memories_v2", "plugins", "packages")
             shared_files = ("AGENTS.md", "hooks.json", "herdr-agent-state.sh")
-            _sync_codex_config_toml(profile_dir / "config.toml", default_dir / "config.toml")
+            if not alternate_home_caller or (
+                not (profile_dir / "config.toml").is_file()
+                and (default_dir / "config.toml").is_file()
+            ):
+                _sync_codex_config_toml(profile_dir / "config.toml", default_dir / "config.toml")
         elif normalized == "pi":
             shared_dirs = ("bin", "skills", "extensions", "prompts")
             shared_files = ("settings.json", "models.json", "models-store.json", "trust.json")
         elif normalized == "claude":
             shared_dirs = ("skills", "hooks", "plugins", "agents", "commands")
             shared_files = ("CLAUDE.md",)
-            _sync_sanitized_claude_settings(
-                profile_dir / "settings.json", default_dir / "settings.json"
-            )
+            if not alternate_home_caller or (
+                not (profile_dir / "settings.json").is_file()
+                and (default_dir / "settings.json").is_file()
+            ):
+                _sync_sanitized_claude_settings(
+                    profile_dir / "settings.json", default_dir / "settings.json"
+                )
         for name in shared_dirs:
+            target_link = profile_dir / name
+            if alternate_home_caller and target_link.exists():
+                continue
             if (default_dir / name).is_dir():
                 try:
-                    link_directory(profile_dir / name, default_dir / name, replace_stale=True)
+                    link_directory(target_link, default_dir / name, replace_stale=True)
                 except OSError as error:
                     logger.warning(
                         "Failed to link shared {} dir {} -> {}: {}",
                         normalized,
-                        profile_dir / name,
+                        target_link,
                         default_dir / name,
                         error,
                     )
         for name in shared_files:
+            target_file = profile_dir / name
+            if alternate_home_caller and target_file.exists():
+                continue
             if (default_dir / name).is_file():
                 try:
-                    link_or_copy_shared_file(profile_dir / name, default_dir / name)
+                    link_or_copy_shared_file(target_file, default_dir / name)
                 except OSError as error:
                     logger.warning(
                         "Failed to link shared {} file {} -> {}: {}",
                         normalized,
-                        profile_dir / name,
+                        target_file,
                         default_dir / name,
                         error,
                     )
@@ -835,9 +994,8 @@ def _unlink_direct_links(directory: Path) -> None:
                 unlink_link_or_junction(child)
 
 
-def _remove_agy_wrapper_home(profile_id: str, *, home: Path | None = None) -> None:
-    """Remove `homes/<profile_id>` by unlinking host links first without recursive link traversal."""
-    wrapper_home = harness_profiles_root("antigravity", home=home) / "homes" / profile_id
+def _remove_single_agy_wrapper_dir(wrapper_home: Path) -> None:
+    """Unlink host links inside `wrapper_home` and remove it without recursive link traversal."""
     if not wrapper_home.exists() and not is_link_or_junction(wrapper_home):
         return
     gem_wrap = wrapper_home / ".gemini"
@@ -850,3 +1008,17 @@ def _remove_agy_wrapper_home(profile_id: str, *, home: Path | None = None) -> No
             if leftover.is_file() or leftover.is_symlink():
                 leftover.unlink(missing_ok=True)
         wrapper_home.rmdir()
+
+
+def _remove_agy_wrapper_home(profile_id: str, *, home: Path | None = None) -> None:
+    """Remove primary and any alternate-`$HOME` wrapper directories for `profile_id`."""
+    homes_root = harness_profiles_root("antigravity", home=home) / "homes"
+    _remove_single_agy_wrapper_dir(homes_root / profile_id)
+    if homes_root.is_dir():
+        with suppress(OSError):
+            for alt_root in sorted(homes_root.glob("alt-*")):
+                if alt_root.is_dir() and not is_link_or_junction(alt_root):
+                    _remove_single_agy_wrapper_dir(alt_root / profile_id)
+                    with suppress(OSError):
+                        if not any(alt_root.iterdir()):
+                            alt_root.rmdir()

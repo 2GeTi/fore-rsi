@@ -311,6 +311,7 @@ class TaskPoolWorkflow(BaseWorkflow):
             self.flush_usage(
                 active_seconds=self.task.elapsed_seconds,
                 items=(self.exploration_pool.list() if self.has_owned_exploration_pool() else ()),
+                force=True,
             )
 
     def on_session_knowledge_refreshed(self) -> None:
@@ -1962,7 +1963,8 @@ class TaskPoolWorkflow(BaseWorkflow):
 
             now_mono = time.monotonic()
             recently_snapshotted = (
-                self.last_portable_snapshot_at is not None
+                not self.shutting_down
+                and self.last_portable_snapshot_at is not None
                 and (now_mono - self.last_portable_snapshot_at) < 5.0
             )
             should_snapshot_harnesses = not recently_snapshotted and (
@@ -1975,6 +1977,8 @@ class TaskPoolWorkflow(BaseWorkflow):
             skip_baseline_copy = self.is_operator_host_stopping()
 
             def render_snapshot() -> SessionUsageSummary:
+                if should_snapshot_harnesses:
+                    snapshot_portable_harness_storage(self.session_directory)
                 items = self.exploration_pool.list()
                 usage = collect_session_usage(
                     self.session_directory,
@@ -2003,8 +2007,6 @@ class TaskPoolWorkflow(BaseWorkflow):
                 )
                 if not skip_baseline_copy:
                     snapshot_external_baseline_workspace(self.session_directory)
-                if should_snapshot_harnesses:
-                    snapshot_portable_harness_storage(self.session_directory)
                 return usage
 
             captured_seq = max(1, self.report_dirty_seq)

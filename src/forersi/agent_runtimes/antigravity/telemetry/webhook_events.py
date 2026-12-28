@@ -201,7 +201,11 @@ async def handle_agy_turn_event(runtime: AntigravityAgentRuntime, request: Reque
             if runtime.headless_active:
                 runtime.headless_awaiting_background = False
                 injected: list[dict[str, object]] = []
-                if not runtime.completed_step_cancelled and runtime.has_ready_steers:
+                if (
+                    not runtime.completed_step_cancelled
+                    and not runtime.headless_steer_preempted
+                    and runtime.has_ready_steers
+                ):
                     injected = [
                         {"systemMessage": {"systemMessage": text.strip()}}
                         for text in runtime.drain_unconsumed_steers()
@@ -314,7 +318,11 @@ async def handle_agy_turn_event(runtime: AntigravityAgentRuntime, request: Reque
                 "INJECTED_RESPONSE",
                 "MAX_INVOCATIONS",
             } or (
-                (runtime.completed_step_cancelled or runtime.tui_preempt_cancelled)
+                (
+                    runtime.completed_step_cancelled
+                    or runtime.tui_preempt_cancelled
+                    or runtime.headless_steer_preempted
+                )
                 and reason == "USER_CANCELED"
             )
             runtime.subagents.pending_step_spawns = 0
@@ -329,6 +337,7 @@ async def handle_agy_turn_event(runtime: AntigravityAgentRuntime, request: Reque
                     accepted
                     and reason in {"", "NO_TOOL_CALL", "INJECTED_RESPONSE"}
                     and not runtime.completed_step_cancelled
+                    and not runtime.headless_steer_preempted
                     and runtime.has_ready_steers
                 ):
                     steered_msgs = [text.strip() for text in runtime.drain_unconsumed_steers()]
@@ -344,8 +353,13 @@ async def handle_agy_turn_event(runtime: AntigravityAgentRuntime, request: Reque
                     and not fully_idle
                     and not runtime.step_completed
                     and not runtime.completed_step_cancelled
+                    and not runtime.headless_steer_preempted
                 )
-                if not accepted and not runtime.headless_steer_preempted:
+                if (
+                    not accepted
+                    and not runtime.headless_steer_preempted
+                    and runtime.headless_process is not None
+                ):
                     runtime.headless_stop_error = (
                         error_detail or f"Antigravity turn ended: {reason}."
                     )

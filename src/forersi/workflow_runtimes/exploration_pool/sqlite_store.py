@@ -527,7 +527,7 @@ def item_from_row(
             session_directory,
             exploration_id=str(raw_exploration_id) if raw_exploration_id is not None else None,
         )
-    return ExplorationItem.model_validate(fields)
+    return ExplorationItem.model_validate(fields, context={"from_storage": True})
 
 
 def _backfill_legacy_retry_evaluations(

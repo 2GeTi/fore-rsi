@@ -647,8 +647,13 @@ def _extract_session_lanes(
             and not keep_short_coordinator
             and len(builders) >= 5
             and (
-                not fg_spans
-                or (fg_spans[-1].end_seconds - fg_spans[0].start_seconds) <= own_end * 0.03
+                (
+                    (fg_spans[-1].end_seconds - fg_spans[0].start_seconds)
+                    if fg_spans
+                    else 0.0
+                )
+                + b.pre_clock_seconds
+                <= own_end * 0.03
             )
         ):
             continue

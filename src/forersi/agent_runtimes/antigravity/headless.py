@@ -445,6 +445,7 @@ async def apply_agy_headless_stream_line(
     kind = event.get("event")
     if kind == "init":
         async with runtime.changed:
+            runtime.headless_stop_error = None
             runtime.accept_prompt()
             runtime.changed.notify_all()
         init_obj = event.get("init")

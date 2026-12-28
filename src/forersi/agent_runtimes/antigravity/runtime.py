@@ -43,6 +43,7 @@ if TYPE_CHECKING:
 from forersi.agent_runtimes.antigravity.telemetry.record_file import (
     agy_member_conversations_dir,
     bind_agy_member_conversations,
+    iter_agy_profile_store_roots,
     purge_agy_unsettled_conversation,
     reconcile_agy_relocated_storage,
     remove_agy_workflow_storage,
@@ -613,45 +614,64 @@ class AntigravityAgentRuntime(AgentRuntime):
             return
         adc_enabled = os.environ.get("AGY_ADC_AUTH", "").strip().lower() == "true"
         host_gem = resolve_host_home() / ".gemini"
+        host_cli_store = host_gem / "antigravity-cli" / "conversations"
+        extra_conv_stores = tuple(
+            store_root / "conversations" for store_root in iter_agy_profile_store_roots()
+        )
         if adc_enabled:
-            candidate_stores = (
-                host_gem / "antigravity-cli" / "conversations",
+            target_store = host_cli_store
+            peer_stores: tuple[Path, ...] = (
                 host_gem / "antigravity" / "conversations",
+                *extra_conv_stores,
             )
         else:
-            candidate_stores = (
+            target_store = (
                 resolve_profile_config_dir(
                     "antigravity",
                     self.resolve_member_oauth_profile_id(),
                 )
-                / "conversations",
-                host_gem / "antigravity-cli" / "conversations",
+                / "conversations"
             )
-        has_active_db = any(
-            (store_dir / f"{saved_id}{suffix}").is_file()
-            for store_dir in candidate_stores
-            for suffix in (".db", ".pb")
-        )
-        if has_active_db:
+            peer_stores = (host_cli_store, *extra_conv_stores)
+
+        def _conv_store_mtime_ns(store_dir: Path) -> int:
+            latest = 0
+            for suffix in (".db", ".db-wal", ".pb"):
+                candidate = store_dir / f"{saved_id}{suffix}"
+                with suppress(OSError):
+                    if candidate.is_file():
+                        latest = max(latest, candidate.stat().st_mtime_ns)
+            return latest
+
+        resolved_target: Path | None = None
+        with suppress(OSError):
+            resolved_target = target_store.resolve()
+        target_mtime_ns = _conv_store_mtime_ns(target_store)
+        newest_peer: tuple[int, Path] | None = None
+        for sibling_store in peer_stores:
+            with suppress(OSError):
+                if resolved_target is not None and sibling_store.resolve() == resolved_target:
+                    continue
+            if not sibling_store.is_dir():
+                continue
+            peer_mtime_ns = _conv_store_mtime_ns(sibling_store)
+            if peer_mtime_ns > target_mtime_ns and (
+                newest_peer is None or peer_mtime_ns > newest_peer[0]
+            ):
+                newest_peer = (peer_mtime_ns, sibling_store)
+        if newest_peer is not None:
+            _, best_source = newest_peer
+            target_store.mkdir(mode=0o700, parents=True, exist_ok=True)
+            for suffix in (".db", ".db-wal", ".db-shm", ".pb"):
+                src_file = best_source / f"{saved_id}{suffix}"
+                dst_file = target_store / f"{saved_id}{suffix}"
+                if src_file.is_file():
+                    shutil.copy2(src_file, dst_file)
+                elif suffix in (".db-wal", ".db-shm"):
+                    dst_file.unlink(missing_ok=True)
             return
-        if not adc_enabled:
-            target_store = candidate_stores[0]
-            homes_root = target_store.parents[2] if len(target_store.parents) >= 3 else None
-            if homes_root is not None and homes_root.name == "homes" and homes_root.is_dir():
-                for sibling_store in sorted(
-                    homes_root.glob("*/.gemini/antigravity-cli/conversations")
-                ):
-                    if sibling_store == target_store:
-                        continue
-                    copied_any = False
-                    for suffix in (".db", ".db-wal", ".db-shm", ".pb"):
-                        src_file = sibling_store / f"{saved_id}{suffix}"
-                        if src_file.is_file():
-                            target_store.mkdir(mode=0o700, parents=True, exist_ok=True)
-                            shutil.copy2(src_file, target_store / src_file.name)
-                            copied_any = True
-                    if copied_any:
-                        return
+        if target_mtime_ns > 0:
+            return
         owned_conv_dir = agy_member_conversations_dir(self.id_file) / saved_id
         legacy_conv_dir = host_gem / "antigravity" / "conversations"
         had_materialized_transcript = (

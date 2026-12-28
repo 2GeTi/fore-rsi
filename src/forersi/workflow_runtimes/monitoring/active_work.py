@@ -162,9 +162,17 @@ class TurnActiveWorkTracker:
             if not self.activity_slice_ids and new_ids:
                 self.activity_slice_ids = new_ids
             else:
-                if now > self.activity_slice_start:
+                slice_pre_clock = 0.0
+                if self.started_before_clock and self.activity_slice_start == 0.0:
+                    wall_elapsed = max(
+                        0.0, _sample_suspend_free_monotonic() - self.attempt_started_monotonic
+                    )
+                    clock_elapsed = max(0.0, now - self.attempt_started_clock)
+                    slice_pre_clock = max(0.0, wall_elapsed - clock_elapsed)
+                    self.started_before_clock = False
+                if now > self.activity_slice_start or slice_pre_clock > 0.0:
                     self.completed_activity_slices.append(
-                        (self.activity_slice_ids, self.activity_slice_start, now, 0.0)
+                        (self.activity_slice_ids, self.activity_slice_start, now, slice_pre_clock)
                     )
                 self.activity_slice_start = now
                 self.activity_slice_ids = new_ids

@@ -94,8 +94,10 @@ from forersi.workflow_runtimes.handoffs.turn_errors import (
     AgentStepSubmissionError,
     archive_and_reset_git_workspace,
     classify_turn_error,
+    is_closed_runtime_turn_race,
     is_conversation_local_turn_fault,
     is_missing_native_session_error,
+    is_preempt_interruption_error,
     snapshot_git_workspace_patch,
 )
 from forersi.workflow_runtimes.monitoring.active_work import TurnActiveWorkTracker
@@ -258,6 +260,7 @@ class BaseAgent:
         self.preempt_lock = asyncio.Lock()
         self.turn_attempt_generation: int = 0
         self.pending_kick: tuple[int, KickDirective] | None = None
+        self._pending_preempt_steer: tuple[int, str, str] | None = None
         self._last_attempt_dispatched: bool = False
         self.post_submission_quota_error: AgentQuotaExhaustedError | None = None
         self.registered_step_models: dict[type[BaseModel], str] = {}
@@ -679,7 +682,7 @@ class BaseAgent:
                         reg_text = coord_reg.read_text(encoding="utf-8", errors="replace").strip()
                         if reg_text and reg_text not in composed:
                             composed = f"{composed.rstrip()}\n\n{reg_text}"
-            else:
+            elif self.workflow_config.WORKING_REGISTER_HEADING not in composed:
                 composed = append_working_register_reminder(
                     composed,
                     self.base_workflow.session_directory,
@@ -687,7 +690,7 @@ class BaseAgent:
                     active_step=self.active_step_name,
                     active_member=self.get_full_name(),
                     compaction_events=self.observed_compaction_events,
-                    compaction_reanchor_due=is_reanchor_or_handoff,
+                    compaction_reanchor_due=bool(reanchor_triggered),
                 )
         return composed
 
@@ -940,6 +943,7 @@ class BaseAgent:
                             local_self_heals=local_self_heals,
                             effective_limit=effective_limit,
                             dispatched_inbox_for_overflow=dispatched_inbox_for_overflow,
+                            active_generation=active_generation,
                         )
                         await self.raise_if_turn_kicked(active_generation, cause=error)
                         if already_completed:
@@ -1060,6 +1064,7 @@ class BaseAgent:
         local_self_heals: int,
         effective_limit: int,
         dispatched_inbox_for_overflow: list[InboxMessage],
+        active_generation: int = 0,
     ) -> tuple[bool, int, int, int, int, int, bool, bool, str, str]:
         """Recover from a runtime error during `execute_locked_submission` and return next loop state."""
         eff_step = expected.step if expected is not None else (step_label or "study")
@@ -1154,6 +1159,85 @@ class BaseAgent:
                 active_prompt,
                 settled_prompt_after_turn,
             )
+        if (
+            self._pending_preempt_steer is not None
+            and self._pending_preempt_steer[0] == active_generation
+            and not self.agent_runtime.closed
+            and not is_closed_runtime_turn_race(
+                error,
+                self,
+                workflow_stopping=self.base_workflow.shutting_down,
+            )
+            and not isinstance(error, _TurnWallClockTimeoutError)
+            and not is_missing_native_session_error(error)
+            and not SESSION_AUTH_EXPIRED_RE.search(str(error))
+            and not self.base_workflow.shutting_down
+        ):
+            _, steer_sender, steer_text = self._pending_preempt_steer
+            self._pending_preempt_steer = None
+            typed_preempt, _ = classify_turn_error(
+                self.get_full_name(),
+                error,
+                model_verified=self.ensure_model_verified_from_history(),
+                configured_model=self.agent_runtime.agent_config.model,
+                harness=self.agent_runtime.harness_name,
+            )
+            if is_preempt_interruption_error(typed_preempt):
+                if (
+                    sent_this_attempt
+                    and calls is not None
+                    and calls.expected is expected
+                    and calls.outcome is None
+                ):
+                    calls.outcome = "interrupted"
+                if not await self.agent_runtime.is_healthy():
+                    with suppress(*TURN_RUNTIME_EXCEPTIONS):
+                        await self.agent_runtime.reconnect(initial_state=AgentState.READY.value)
+                if self.state in (AgentState.RUNNING, AgentState.FAILED):
+                    await self.set_state(AgentState.READY)
+                steer_continuation = format_direct_speaker_note(
+                    steer_sender,
+                    steer_text,
+                    multi_speaker=False,
+                )
+                has_saved_after = self.agent_runtime.has_saved_conversation()
+                accepted_before_preempt = has_saved_after and (
+                    prompt_accepted
+                    or (sent_this_attempt and self.agent_runtime.last_prompt_accepted)
+                )
+                if accepted_before_preempt:
+                    dispatched_inbox_for_overflow.clear()
+                    next_prompt = steer_continuation
+                    next_prompt_accepted = True
+                else:
+                    self.restore_overflow_inbox(dispatched_inbox_for_overflow)
+                    dispatched_inbox_for_overflow.clear()
+                    base_prompt = active_prompt if has_saved_after else initial_prompt
+                    next_prompt = (
+                        base_prompt
+                        if steer_continuation in base_prompt
+                        else f"{base_prompt}\n\n{steer_continuation}"
+                    )
+                    next_prompt_accepted = False
+                logger.info(
+                    "{agent} turn interrupted during active preempt_and_steer ({step}); "
+                    "continuing on existing conversation without reset: {error}",
+                    agent=self.get_full_name(),
+                    step=eff_step,
+                    error=error,
+                )
+                return (
+                    False,
+                    transient_failures,
+                    overflow_recoveries,
+                    missing_session_recoveries,
+                    local_self_heals,
+                    effective_limit,
+                    False,
+                    next_prompt_accepted,
+                    next_prompt,
+                    settled_prompt_after_turn,
+                )
         if await self.try_recover_missing_native_session(
             error,
             recoveries=missing_session_recoveries,
@@ -1236,6 +1320,7 @@ class BaseAgent:
                     reason=f"local_turn_abort:{eff_step}",
                     recoveries=local_self_heals,
                     step=eff_step,
+                    error=non_retryable_err,
                 ):
                     if expected is not None:
                         self.step_tool_calls = None
@@ -1345,6 +1430,11 @@ class BaseAgent:
                 if stamp != prior_stamp:
                     turn_started_epoch = time.time()
             await self.wait_for_settle(timeout_seconds=turn_timeout_seconds)
+        if (
+            self._pending_preempt_steer is not None
+            and self._pending_preempt_steer[0] == active_generation
+        ):
+            self._pending_preempt_steer = None
         await self.raise_if_turn_kicked(active_generation)
         dispatched_inbox_for_overflow.clear()
         self.model_verified = True
@@ -1545,10 +1635,9 @@ class BaseAgent:
             )
             needs_full_intent = is_fresh_turn1 or pending_handoff is not None or reanchor_triggered
             use_compact_summary = (
-                is_fresh_turn1
-                and not is_coordinator_seat
+                not is_coordinator_seat
                 and self.role_name != "Checker"
-                and pending_handoff is None
+                and (is_fresh_turn1 or pending_handoff is not None)
                 and not reanchor_triggered
             )
             if (
@@ -2006,18 +2095,6 @@ class BaseAgent:
                 self.add_to_inbox(cleaned, sender=sender_label)
                 return False
             notice = format_direct_speaker_note(sender_label, cleaned, multi_speaker=False)
-            if not self.agent_runtime.operator_chat_owned and self.role_name not in (
-                "Coordinator",
-                "Checker",
-            ):
-                notice = append_working_register_reminder(
-                    notice,
-                    self.base_workflow.session_directory,
-                    active_step=self.active_step_name,
-                    active_member=self.get_full_name(),
-                    compaction_events=self.observed_compaction_events,
-                    latest_steers=(cleaned,),
-                )
             if not self.base_workflow.storage_abandoned:
                 record_dispatched_turn_sender(
                     self.base_workflow.session_directory,
@@ -2027,6 +2104,7 @@ class BaseAgent:
                     sender_label,
                     step_text=cleaned,
                 )
+            self._pending_preempt_steer = (self.turn_attempt_generation, sender_label, cleaned)
             steered = False
             steer_error: BaseException | None = None
             try:
@@ -2040,6 +2118,11 @@ class BaseAgent:
                 )
             if steered:
                 return True
+            if (
+                self._pending_preempt_steer is not None
+                and self._pending_preempt_steer[0] == self.turn_attempt_generation
+            ):
+                self._pending_preempt_steer = None
             if steer_error is not None:
                 logger.warning(
                     "Could not preempt and steer {} immediately; queued notice for next turn: {}",
@@ -2081,6 +2164,7 @@ class BaseAgent:
             ):
                 return False
             self.pending_tool_refresh = False
+            self._pending_preempt_steer = None
             if self.foreground_turn_lock.locked() or self.agent_runtime.turn_active:
                 self.pending_kick = (self.turn_attempt_generation, directive)
             try:
@@ -2541,6 +2625,7 @@ class BaseAgent:
         reason: str,
         recoveries: int,
         step: str,
+        error: BaseException | None = None,
     ) -> bool:
         """Archive or purge a degraded conversation once in place and retry `step` on a fresh Turn 1."""
         if (
@@ -2612,10 +2697,12 @@ class BaseAgent:
         if self.pending_kick is not None:
             return False
         logger.warning(
-            "{agent} hit conversation-local step fault during {step} ({reason}); retrying once in a fresh Turn-1 conversation.",
+            "{agent} hit conversation-local step fault during {step} ({reason}); "
+            "retrying once in a fresh Turn-1 conversation{detail}.",
             agent=self.get_full_name(),
             step=step,
             reason=reason,
+            detail=f": {error}" if error is not None else "",
         )
         return True
 

@@ -36,6 +36,7 @@ __all__ = [
     "can_use_native_agy_brain",
     "is_agy_brain_owned_outside_workflow",
     "is_link_or_junction",
+    "iter_agy_profile_store_roots",
     "iter_unlinked_agy_profile_brain_dirs",
     "link_directory",
     "purge_agy_unsettled_conversation",
@@ -72,18 +73,49 @@ def _normalize_owned_uuids(
     return ordered
 
 
-def iter_unlinked_agy_profile_brain_dirs() -> tuple[Path, ...]:
-    """Return real (non-symlink) `brain/` directories inside isolated `antigravity` profiles."""
+def iter_agy_profile_store_roots() -> tuple[Path, ...]:
+    """Return deduplicated isolated profile store roots distinct from the active `$HOME/.gemini/*` stores.
+
+    Includes both legacy unlinked profile directories and resolved targets of symlinked
+    `profiles/acct-*/{brain,conversations}` (so alternate-`$HOME` processes sharing a host's
+    `XDG_STATE_HOME` still discover, bind, snapshot, and clean their own conversations).
+    """
     profiles_root = isolated_profiles_directory("antigravity")
     if not profiles_root.is_dir():
         return ()
-    brain_dirs: list[Path] = []
+    native_root = resolve_host_home() / ".gemini"
+    seen: set[Path] = set()
+    for store_name in AGY_BRAIN_STORES:
+        with suppress(OSError):
+            seen.add((native_root / store_name).resolve())
+    roots: list[Path] = []
     with suppress(OSError):
         for profile_dir in sorted(profiles_root.iterdir()):
-            if profile_dir.is_dir() and not is_link_or_junction(profile_dir):
-                brain_dir = profile_dir / "brain"
-                if brain_dir.is_dir() and not is_link_or_junction(brain_dir):
-                    brain_dirs.append(brain_dir)
+            if not profile_dir.is_dir() or is_link_or_junction(profile_dir):
+                continue
+            for subdir_name in ("brain", "conversations"):
+                sub_path = profile_dir / subdir_name
+                if not sub_path.is_dir():
+                    continue
+                with suppress(OSError):
+                    store_root = (
+                        sub_path.resolve().parent
+                        if is_link_or_junction(sub_path)
+                        else profile_dir.resolve()
+                    )
+                    if store_root not in seen:
+                        seen.add(store_root)
+                        roots.append(store_root)
+    return tuple(roots)
+
+
+def iter_unlinked_agy_profile_brain_dirs() -> tuple[Path, ...]:
+    """Return deduplicated `brain/` directories owned by isolated profiles outside `$HOME/.gemini/*`."""
+    brain_dirs: list[Path] = []
+    for store_root in iter_agy_profile_store_roots():
+        brain_dir = store_root / "brain"
+        if brain_dir.is_dir():
+            brain_dirs.append(brain_dir)
     return tuple(brain_dirs)
 
 
@@ -156,19 +188,20 @@ def bind_agy_member_conversations(
 
     member_conv_root = agy_member_conversations_dir(member_id_file)
     native_root = resolve_host_home() / ".gemini"
-    unlinked_brains = iter_unlinked_agy_profile_brain_dirs()
+    extra_brains = iter_unlinked_agy_profile_brain_dirs()
     for cid in all_ids:
+        ownership_roots = (
+            *(native_root / store / "brain" / cid for store in AGY_BRAIN_STORES),
+            *(brain_root / cid for brain_root in extra_brains),
+        )
         if any(
-            ((nb := native_root / store / "brain" / cid).exists() or is_link_or_junction(nb))
+            (nb.exists() or is_link_or_junction(nb))
             and not can_use_native_agy_brain(cid, nb, agy_dir=agy_dir)
-            for store in AGY_BRAIN_STORES
+            for nb in ownership_roots
         ):
             continue
         owned = member_conv_root / cid
-        for native in (
-            *(native_root / store / "brain" / cid for store in AGY_BRAIN_STORES),
-            *(brain_root / cid for brain_root in unlinked_brains),
-        ):
+        for native in ownership_roots:
             if is_link_or_junction(native) or not native.is_dir():
                 continue
             owned.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -195,20 +228,20 @@ def bind_agy_member_conversations(
         if (
             cid in active_set
             and not owned.exists()
-            and not any(
-                (nb := native_root / store / "brain" / cid).exists() or is_link_or_junction(nb)
-                for store in AGY_BRAIN_STORES
-            )
+            and not any(nb.exists() or is_link_or_junction(nb) for nb in ownership_roots)
         ):
             try:
                 owned.mkdir(mode=0o700, parents=True, exist_ok=True)
             except OSError as error:
                 logger.warning("Failed to create agy conversation dir {}: {}", owned, error)
         if owned.is_dir():
-            for store in AGY_BRAIN_STORES:
-                if store != "antigravity-cli" and not (native_root / store).is_dir():
-                    continue
-                store_native = native_root / store / "brain" / cid
+            link_targets: list[Path] = [
+                native_root / store / "brain" / cid
+                for store in AGY_BRAIN_STORES
+                if store == "antigravity-cli" or (native_root / store).is_dir()
+            ]
+            link_targets.extend(brain_root / cid for brain_root in extra_brains)
+            for store_native in link_targets:
                 if not store_native.exists() and not is_link_or_junction(store_native):
                     try:
                         store_native.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -290,13 +323,10 @@ def is_agy_brain_owned_outside_workflow(
     """Return whether `~/.gemini/*/brain/<conversation_id>` or isolated profile brains belong to another live workflow."""
     if conversation_id in foreign_host_ids:
         return True
-    candidate_roots: list[Path] = [native_root / store_name for store_name in AGY_BRAIN_STORES]
-    profiles_root = isolated_profiles_directory("antigravity")
-    if profiles_root.is_dir():
-        with suppress(OSError):
-            for profile_dir in sorted(profiles_root.iterdir()):
-                if profile_dir.is_dir() and not is_link_or_junction(profile_dir):
-                    candidate_roots.append(profile_dir)
+    candidate_roots: list[Path] = [
+        *(native_root / store_name for store_name in AGY_BRAIN_STORES),
+        *iter_agy_profile_store_roots(),
+    ]
     for store_root in candidate_roots:
         native_brain = store_root / "brain" / conversation_id
         if is_link_or_junction(native_brain) and native_brain.exists():
@@ -392,9 +422,11 @@ def reconcile_agy_relocated_storage(workflow_directory: Path, agy_directory: Pat
         for member_mcp_file in agy_directory.glob("member-*.mcp-name"):
             member_mcp_file.unlink(missing_ok=True)
 
+    extra_stores = iter_agy_profile_store_roots()
+
     def mark_if_foreign_live_brain(cid: str) -> None:
-        for store_name in AGY_BRAIN_STORES:
-            native_brain = native_root / store_name / "brain" / cid
+        for store_root in (*(native_root / s for s in AGY_BRAIN_STORES), *extra_stores):
+            native_brain = store_root / "brain" / cid
             if native_brain.exists():
                 with suppress(OSError):
                     if not native_brain.resolve(strict=True).is_relative_to(resolved_workflow):
@@ -407,7 +439,10 @@ def reconcile_agy_relocated_storage(workflow_directory: Path, agy_directory: Pat
                 mark_if_foreign_live_brain(uid)
                 owned_conversations.append((uid, owned_conv))
 
-    conv_stores = [native_root / s / "conversations" for s in AGY_BRAIN_STORES]
+    conv_stores = [
+        *(native_root / s / "conversations" for s in AGY_BRAIN_STORES),
+        *(store_root / "conversations" for store_root in extra_stores),
+    ]
     for id_file in sorted(agy_directory.glob("member-*.id")):
         try:
             cid = id_file.read_text(encoding="utf-8").strip()
@@ -457,10 +492,14 @@ def reconcile_agy_relocated_storage(workflow_directory: Path, agy_directory: Pat
     for uid, owned_conv in owned_conversations:
         if uid in foreign_ids:
             continue
-        for store_name in AGY_BRAIN_STORES:
-            if store_name != "antigravity-cli" and not (native_root / store_name).is_dir():
-                continue
-            native_brain = native_root / store_name / "brain" / uid
+        relink_roots: list[Path] = [
+            native_root / store_name
+            for store_name in AGY_BRAIN_STORES
+            if store_name == "antigravity-cli" or (native_root / store_name).is_dir()
+        ]
+        relink_roots.extend(extra_stores)
+        for store_root in relink_roots:
+            native_brain = store_root / "brain" / uid
             if is_link_or_junction(native_brain) and not native_brain.exists():
                 remove_agy_brain_entry(native_brain)
             if not native_brain.exists() and not is_link_or_junction(native_brain):
@@ -514,18 +553,9 @@ def purge_agy_unsettled_conversation(
         return False
     member_conv_root = agy_member_conversations_dir(member_id_file)
     owned = member_conv_root / valid_uuid
-    profiles_root = isolated_profiles_directory("antigravity")
-    isolated_store_dirs: list[Path] = []
-    if profiles_root.is_dir():
-        with suppress(OSError):
-            isolated_store_dirs = [
-                p
-                for p in sorted(profiles_root.iterdir())
-                if p.is_dir() and not is_link_or_junction(p)
-            ]
     candidate_stores = [
         *(native_root / store_name for store_name in AGY_BRAIN_STORES),
-        *isolated_store_dirs,
+        *iter_agy_profile_store_roots(),
     ]
     removed = owned.exists() or is_link_or_junction(owned)
     if not removed:
@@ -580,12 +610,12 @@ def mirror_agy_conversation_ids(
     """Mirror unlinked native `brain/<uuid>` logs for `conversation_ids` into workflow storage."""
     member_conv_root = agy_member_conversations_dir(member_id_file)
     native_root = resolve_host_home() / ".gemini"
-    unlinked_brains = iter_unlinked_agy_profile_brain_dirs()
+    extra_brains = iter_unlinked_agy_profile_brain_dirs()
     for cid in conversation_ids:
         owned = member_conv_root / cid
         for native in (
             *(native_root / store / "brain" / cid for store in AGY_BRAIN_STORES),
-            *(brain_root / cid for brain_root in unlinked_brains),
+            *(brain_root / cid for brain_root in extra_brains),
         ):
             if (
                 not is_link_or_junction(native)

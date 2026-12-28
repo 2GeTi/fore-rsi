@@ -2700,6 +2700,7 @@ class BaseWorkflow(ABC):
         *,
         active_seconds: float | None = None,
         items: Sequence[ExplorationItem] | None = None,
+        force: bool = False,
     ) -> SessionUsageSummary:
         """Collect session usage and persist `<session>/runtime/usage.json` when non-empty."""
         if self.pending_usage_handle is not None:
@@ -2708,8 +2709,13 @@ class BaseWorkflow(ABC):
         self.pending_usage_summary = None
         if self.storage_abandoned:
             return SessionUsageSummary()
+        force_flush = force or self.shutting_down
         now = time.monotonic()
-        if self.last_portable_snapshot_at is None or (now - self.last_portable_snapshot_at) >= 5.0:
+        if (
+            force_flush
+            or self.last_portable_snapshot_at is None
+            or (now - self.last_portable_snapshot_at) >= 5.0
+        ):
             with suppress(OSError):
                 # Break import cycle with session_snapshots -> agent_runtimes.
                 from forersi.sessions.snapshots import (
@@ -2719,7 +2725,8 @@ class BaseWorkflow(ABC):
                 snapshot_portable_harness_storage(self.session_directory)
                 self.last_portable_snapshot_at = time.monotonic()
         if (
-            active_seconds is None
+            not force_flush
+            and active_seconds is None
             and items is None
             and self.cached_usage_summary is not None
             and (time.monotonic() - self.last_usage_written_at) < 1.5
@@ -2745,7 +2752,11 @@ class BaseWorkflow(ABC):
             self.ensure_node_usage_loaded()
             updated = self.collect_usage(active_seconds=self.resolved_live_active_seconds())
             if not updated.is_empty:
-                self.persist_usage_coalesced(updated)
+                if self.shutting_down:
+                    save_session_usage(self.session_directory, updated)
+                    self.last_usage_written_at = time.monotonic()
+                else:
+                    self.persist_usage_coalesced(updated)
             self.notify_usage_listeners(updated)
 
     @staticmethod
@@ -3216,6 +3227,9 @@ class BaseWorkflow(ABC):
                 sub_dir,
                 fallback_reason=runner.workflow.stop_reason or "",
             )
+            if not runner.workflow.standby and not runner.workflow.storage_abandoned:
+                with suppress(OSError, ValueError):
+                    runner.workflow.flush_usage(force=True)
             if not self.storage_abandoned:
                 upsert_subworkflow_binding(
                     self.session_directory,

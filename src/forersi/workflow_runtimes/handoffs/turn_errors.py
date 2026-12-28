@@ -84,6 +84,7 @@ __all__ = [
     "is_closed_runtime_turn_race",
     "is_conversation_local_turn_fault",
     "is_missing_native_session_error",
+    "is_preempt_interruption_error",
     "isolate_local_worker_fault",
     "snapshot_git_workspace_patch",
 ]
@@ -169,6 +170,10 @@ _OPERATOR_INTERACTIVE_ABORT_RE = re.compile(
     r"turn ended: USER_CANCELED"
     r"|paused on an interactive tool confirmation"
     r"|\binput_required\b",
+    re.IGNORECASE,
+)
+_PREEMPT_CANCEL_TURN_RE = re.compile(
+    r"turn ended:\s*(?:USER_CANCELED|TERMINAL_CUSTOM_HOOK)\b",
     re.IGNORECASE,
 )
 _UNRECOGNIZED_MODEL_TOKEN_RE = re.compile(
@@ -396,6 +401,24 @@ def is_missing_native_session_error(error: BaseException) -> bool:
     """Return `True` when `error` indicates a saved native conversation/thread/session ID is absent."""
     detail = str(error).strip()
     return bool(detail and MISSING_NATIVE_SESSION_RE.search(detail))
+
+
+def is_preempt_interruption_error(typed_error: AgentTurnError) -> bool:
+    """Return `True` only when `typed_error` matches a cancellation or transport abort from `preempt_and_steer`."""
+    if isinstance(
+        typed_error, (AgentQuotaExhaustedError, AgentContextOverflowError, AgentKickedTurnError)
+    ):
+        return False
+    if isinstance(typed_error, AgentNonRetryableTurnError):
+        return bool(_PREEMPT_CANCEL_TURN_RE.search(str(typed_error)))
+    if isinstance(typed_error, AgentTransientTurnError):
+        detail = str(typed_error)
+        return not (
+            INVALID_API_KEY_RE.search(detail)
+            or SESSION_AUTH_EXPIRED_RE.search(detail)
+            or _GLOBAL_LOCATION_OR_ACCESS_ABORT_RE.search(detail)
+        )
+    return False
 
 
 def is_conversation_local_turn_fault(

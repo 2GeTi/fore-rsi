@@ -347,7 +347,7 @@ class WorkflowRunner:
                 and self.record_path.is_file()
             ):
                 with suppress(OSError, ValueError):
-                    self.workflow.flush_usage()
+                    self.workflow.flush_usage(force=True)
             self.host_process = None
             if os.name == "nt":
                 stop_request.unlink(missing_ok=True)

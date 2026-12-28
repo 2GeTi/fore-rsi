@@ -624,7 +624,11 @@ class ExplorationPool:
                     **item.model_dump(),
                     **merged_changes,
                     "exploration_id": exploration_id,
-                }
+                },
+                context={
+                    "allow_legacy_name": "name" not in merged_changes,
+                    "allow_legacy_description": "description" not in merged_changes,
+                },
             )
             recording_eval = (
                 ("measurements" in merged_changes or "experiment_result" in merged_changes)
@@ -995,7 +999,8 @@ class ExplorationPool:
                     "checker_model": (
                         checker_model if checker_model is not None else item.checker_model
                     ),
-                }
+                },
+                context={"from_storage": True},
             )
             now = self.sample_elapsed_seconds()
             is_prior_settled_reuse = (

@@ -809,56 +809,59 @@ def commit_reference_adoption(
                 )
                 for entry in src_item.reusable_contributions
             ]
-            adopted_item = ExplorationItem(
-                exploration_id=node.new_id,
-                name=src_item.name,
-                description=src_item.description,
-                status=adopted_status,
-                reused_from=f"{node.reference.name} #{node.source_id}",
-                parent_exploration_ids=node.remapped_parents,
-                code_workspace_path=str(dest_ws),
-                experiment_spec=adopted_exp_spec,
-                experiment_commands=adopted_exp_commands,
-                expected_duration_seconds=(
-                    None
-                    if (clear_source_evaluation or node.new_id == BASELINE_ID)
-                    else src_item.expected_duration_seconds
-                ),
-                estimated_seconds=None,
-                experiment_duration_seconds=None,
-                experiment_unit_seconds=None,
-                execution_mode=(
-                    None
-                    if (clear_source_evaluation or node.new_id == BASELINE_ID)
-                    else src_item.execution_mode
-                ),
-                startup_load_seconds=None,
-                active_eval_seconds=None,
-                active_work_seconds=None,
-                active_work_started_at_seconds=None,
-                required_units=src_item.required_units,
-                target_metrics=adopted_targets,
-                mechanism_family=src_item.mechanism_family,
-                external_refs=list(src_item.external_refs),
-                knowledge_refs=list(src_item.knowledge_refs),
-                probe_command=adopted_probe_cmd,
-                probe_summary=adopted_probe_summary,
-                reusable_contributions=adopted_reusable,
-                experiment_result=adopted_exp_result,
-                experiment_summary=adopted_exp_summary,
-                measurements=adopted_measurements,
-                analysis_summary=adopted_analysis,
-                causal_notes=adopted_causal_notes,
-                adopted_conditions=adopted_conds,
-                workgroup_name=workgroup_name,
-                explorer_name=explorer_name,
-                explorer_model=origin_model,
-                checker_name=adopted_checker_name,
-                checker_model=adopted_checker_model,
-                experimenter_name=None,
-                experimenter_model=(
-                    None if clear_source_evaluation else src_item.experimenter_model
-                ),
+            adopted_item = ExplorationItem.model_validate(
+                {
+                    "exploration_id": node.new_id,
+                    "name": src_item.name,
+                    "description": src_item.description,
+                    "status": adopted_status,
+                    "reused_from": f"{node.reference.name} #{node.source_id}",
+                    "parent_exploration_ids": node.remapped_parents,
+                    "code_workspace_path": str(dest_ws),
+                    "experiment_spec": adopted_exp_spec,
+                    "experiment_commands": adopted_exp_commands,
+                    "expected_duration_seconds": (
+                        None
+                        if (clear_source_evaluation or node.new_id == BASELINE_ID)
+                        else src_item.expected_duration_seconds
+                    ),
+                    "estimated_seconds": None,
+                    "experiment_duration_seconds": None,
+                    "experiment_unit_seconds": None,
+                    "execution_mode": (
+                        None
+                        if (clear_source_evaluation or node.new_id == BASELINE_ID)
+                        else src_item.execution_mode
+                    ),
+                    "startup_load_seconds": None,
+                    "active_eval_seconds": None,
+                    "active_work_seconds": None,
+                    "active_work_started_at_seconds": None,
+                    "required_units": src_item.required_units,
+                    "target_metrics": adopted_targets,
+                    "mechanism_family": src_item.mechanism_family,
+                    "external_refs": list(src_item.external_refs),
+                    "knowledge_refs": list(src_item.knowledge_refs),
+                    "probe_command": adopted_probe_cmd,
+                    "probe_summary": adopted_probe_summary,
+                    "reusable_contributions": adopted_reusable,
+                    "experiment_result": adopted_exp_result,
+                    "experiment_summary": adopted_exp_summary,
+                    "measurements": adopted_measurements,
+                    "analysis_summary": adopted_analysis,
+                    "causal_notes": adopted_causal_notes,
+                    "adopted_conditions": adopted_conds,
+                    "workgroup_name": workgroup_name,
+                    "explorer_name": explorer_name,
+                    "explorer_model": origin_model,
+                    "checker_name": adopted_checker_name,
+                    "checker_model": adopted_checker_model,
+                    "experimenter_name": None,
+                    "experimenter_model": (
+                        None if clear_source_evaluation else src_item.experimenter_model
+                    ),
+                },
+                context={"from_storage": True},
             )
             assigned_id = pool.add(
                 adopted_item,

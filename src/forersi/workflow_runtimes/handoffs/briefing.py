@@ -1185,13 +1185,8 @@ def extract_probe_and_cache_anchors(agent: BaseAgent) -> tuple[str, ...]:
     if mounted_slices := agent.mounted_knowledge_slices():
         kb_parts: list[str] = []
         for kb, sub, focus_dir in mounted_slices:
-            companion_dirs = list_knowledge_companion_directories(kb.directory, category=sub)
-            companion_files = list_knowledge_companion_files(kb.directory, category=sub)
             label = f"`{kb.slug}/{sub}`" if sub else f"`{kb.slug}`"
-            kb_parts.append(
-                f"{label} (index=`{kb.index_path}`, root=`{kb.directory}`, cards=`{focus_dir}`, "
-                f"{_format_companion_dir_hint(kb.directory, companion_dirs, companion_files=companion_files)})"
-            )
+            kb_parts.append(f"{label} (index=`{kb.index_path}`, cards=`{focus_dir}`)")
         anchors.append("- Mounted seat knowledge: " + "; ".join(kb_parts))
     if probe_cmds := extract_live_probe_commands(shared_dir):
         anchors.append("- Verified probe commands: " + ", ".join(probe_cmds[:6]))

@@ -11,6 +11,8 @@ from collections.abc import Sequence
 from contextlib import suppress
 from pathlib import Path
 
+from loguru import logger
+
 from forersi.agent_runtimes.usage.saved_transcript import (
     discover_saved_members,
     list_saved_member_transcript_files,
@@ -215,7 +217,7 @@ def write_empirical_dossier(
         wf_name, session_ext_refs = resolve_session_workflow_and_external_refs(session_dir)
         no_benchmarks = read_no_external_benchmarks_confirmed(session_dir)
 
-        pool, items = _load_pool_readonly(session_dir)
+        pool, items, pool_load_error = _load_pool_readonly(session_dir)
         if items:
             total_cand, ext_grounded, fam_count, closed_streak = summarize_research_grounding(
                 items,
@@ -270,6 +272,12 @@ def write_empirical_dossier(
             )
 
         lines.extend(["", "### `0..N` Exploration Nodes, Raw `artifacts/`, and Counter-Evidence"])
+        if pool_load_error is not None:
+            one_line_error = " ".join(pool_load_error.split())
+            lines.append(
+                f"- Failed to load `ExplorationPool` from `explorations/lineage.sqlite3`: {one_line_error}"
+            )
+            continue
         if pool is None or not items:
             lines.append("- No `ExplorationPool` items recorded in `explorations/lineage.sqlite3`.")
             continue
@@ -378,15 +386,23 @@ def _collect_all_role_transcripts(session_dir: Path) -> list[str]:
     return rows
 
 
-def _load_pool_readonly(session_dir: Path) -> tuple[ExplorationPool | None, list[ExplorationItem]]:
-    """Open `ExplorationPool` read-only when `explorations/lineage.sqlite3` exists."""
+def _load_pool_readonly(
+    session_dir: Path,
+) -> tuple[ExplorationPool | None, list[ExplorationItem], str | None]:
+    """Open `ExplorationPool` read-only when `explorations/lineage.sqlite3` exists, surfacing errors."""
     db_file = session_dir / EXPLORATIONS_DIR_NAME / EXPLORATION_DB_FILENAME
     if not db_file.is_file():
-        return None, []
-    with suppress(OSError, sqlite3.Error, ValueError):
+        return None, [], None
+    try:
         pool = ExplorationPool(session_dir, read_only=True)
-        return pool, pool.list()
-    return None, []
+        return pool, pool.list(), None
+    except (OSError, sqlite3.Error, ValueError) as error:
+        logger.warning(
+            "Failed to open read-only ExplorationPool at {}: {}",
+            db_file,
+            error,
+        )
+        return None, [], str(error)
 
 
 def _format_node_dossier_block(

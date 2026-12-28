@@ -18,7 +18,6 @@ from loguru import logger
 from mcp.server.mcpserver.exceptions import ToolError
 
 from forersi.agent_runtimes.account_profiles import (
-    isolated_profiles_directory,
     resolve_host_home,
 )
 from forersi.agent_runtimes.antigravity.telemetry.usage import (
@@ -34,7 +33,6 @@ from forersi.agent_runtimes.ephemeral import (
 from forersi.agent_runtimes.usage.pricing import float_field, int_field
 from forersi.sessions.location import is_isolated_session_cwd
 from forersi.sessions.manager import immediate_sqlite_transaction
-from forersi.utils.paths import is_link_or_junction
 from forersi.workflow_runtimes.knowledge.skills import (
     agy_isolated_homes_root,
     remove_isolated_agy_home,
@@ -293,7 +291,10 @@ def delete_agy_conversations(
 ) -> None:
     """Delete Antigravity `.db`/`.pb` files, `brain/<uuid>` links/trees, and SQLite summary rows."""
     # Break import cycle with `.record_file` -> `.usage`.
-    from forersi.agent_runtimes.antigravity.telemetry.record_file import remove_agy_brain_entry
+    from forersi.agent_runtimes.antigravity.telemetry.record_file import (
+        iter_agy_profile_store_roots,
+        remove_agy_brain_entry,
+    )
 
     session_ids: set[str] = set()
     for raw_id in raw_session_ids:
@@ -304,13 +305,10 @@ def delete_agy_conversations(
     session_ids.update(discover_agy_descendant_ids(tuple(session_ids), agy_dir=agy_dir))
 
     native_root = resolve_host_home() / ".gemini"
-    store_roots: list[Path] = [native_root / store for store in ("antigravity-cli", "antigravity")]
-    profiles_root = isolated_profiles_directory("antigravity")
-    if profiles_root.is_dir():
-        with suppress(OSError):
-            for profile_dir in sorted(profiles_root.iterdir()):
-                if profile_dir.is_dir() and not is_link_or_junction(profile_dir):
-                    store_roots.append(profile_dir)
+    store_roots: list[Path] = [
+        *(native_root / store for store in ("antigravity-cli", "antigravity")),
+        *iter_agy_profile_store_roots(),
+    ]
     for store_root in store_roots:
         conv_root = store_root / "conversations"
         for session_id in session_ids:

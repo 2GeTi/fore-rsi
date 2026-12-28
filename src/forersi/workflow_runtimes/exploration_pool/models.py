@@ -26,6 +26,7 @@ from pydantic import (
     Field,
     FiniteFloat,
     PositiveInt,
+    ValidationInfo,
     field_validator,
 )
 from rich.cells import cell_len
@@ -636,8 +637,12 @@ class ExplorationSubmission(BaseModel):
 
     @field_validator("name")
     @classmethod
-    def validate_card_name(cls, value: str) -> str:
-        """Enforce `<= 64` display cells on node names so titles stay concise and readable."""
+    def validate_card_name(cls, value: str, info: ValidationInfo) -> str:
+        """Enforce `<= 64` display cells on new node names while allowing legacy persisted rows."""
+        if isinstance(info.context, Mapping) and (
+            info.context.get("from_storage") or info.context.get("allow_legacy_name")
+        ):
+            return value
         width = cell_len(value)
         if width > MAX_EXPLORATION_NAME_CELLS:
             raise ValueError(
@@ -664,8 +669,12 @@ class ExplorationSubmission(BaseModel):
 
     @field_validator("description")
     @classmethod
-    def reject_bare_local_file_path_description(cls, value: str) -> str:
-        """Reject bare local file paths mistakenly passed as proposal `description` prose."""
+    def reject_bare_local_file_path_description(cls, value: str, info: ValidationInfo) -> str:
+        """Reject bare local file paths on new submissions while keeping persisted sessions readable."""
+        if isinstance(info.context, Mapping) and (
+            info.context.get("from_storage") or info.context.get("allow_legacy_description")
+        ):
+            return value
         if looks_like_local_file_path_description(value):
             raise ValueError(
                 f"`description` looks like a bare local file path ({value!r}); pass the actual "
