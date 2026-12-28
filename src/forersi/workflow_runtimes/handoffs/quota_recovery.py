@@ -77,6 +77,7 @@ from forersi.workflow_runtimes.types import WorkflowState
 
 __all__ = [
     "AUTH_STOP_KEYWORDS",
+    "PRESERVE_PAUSE_AT_COST_ENV_VAR",
     "QUOTA_AUTO_RESUME_GRACE_JITTER_SECONDS",
     "QUOTA_AUTO_RESUME_GRACE_SECONDS",
     "ROLLING_QUOTA_KEYWORDS",
@@ -99,6 +100,8 @@ __all__ = [
     "spawn_detached_session_resume",
     "stop_detached_recovery_helpers",
 ]
+
+PRESERVE_PAUSE_AT_COST_ENV_VAR = "FORERSI_PRESERVE_PAUSE_AT_COST"
 
 QUOTA_MEMBER_MODEL_RE = re.compile(
     r"(?:Model quota or billing limit reached on\s+([^\s(:.,]+)(?:\s*\(([^)]+)\))?"
@@ -302,11 +305,17 @@ def spawn_detached_host_guardian(session_name: str, session_directory: Path) -> 
         return False
 
 
-def spawn_detached_session_resume(session_name: str, output_dir: Path) -> bool:
+def spawn_detached_session_resume(
+    session_name: str,
+    output_dir: Path,
+    *,
+    preserve_pause_at_cost: bool = False,
+) -> bool:
     """Launch `forersi resume --detach` for standalone `session_name` in a background process."""
     resolved_output = output_dir.resolve()
     if resolved_output.name == WorkflowConfig.SUBWORKFLOWS_DIR_NAME:
         return False
+    extra_env = {PRESERVE_PAUSE_AT_COST_ENV_VAR: "1"} if preserve_pause_at_cost else None
     try:
         subprocess.Popen(
             [
@@ -321,7 +330,7 @@ def spawn_detached_session_resume(session_name: str, output_dir: Path) -> bool:
                 str(resolved_output),
             ],
             cwd=tempfile.gettempdir(),
-            env=detached_recovery_process_env(),
+            env=detached_recovery_process_env(extra=extra_env),
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
@@ -1255,7 +1264,11 @@ def run_host_guardian_loop(
                 expected_pid=expected_pid,
                 expected_created_at=expected_created_at,
             ):
-                spawn_detached_session_resume(session_name, session_directory.parent)
+                spawn_detached_session_resume(
+                    session_name,
+                    session_directory.parent,
+                    preserve_pause_at_cost=True,
+                )
             else:
                 spawn_detached_quota_resume_watcher(session_name, session_directory)
             return 0
@@ -1333,7 +1346,11 @@ def run_quota_resume_watcher_cli(argv: list[str]) -> int:
             if current_signature != expected_signature:
                 return 0
             if remaining_seconds <= 0.0:
-                spawn_detached_session_resume(session_name, session_directory.parent)
+                spawn_detached_session_resume(
+                    session_name,
+                    session_directory.parent,
+                    preserve_pause_at_cost=True,
+                )
                 return 0
             poll_cap = 15.0 * random.uniform(*WATCHER_POLL_JITTER_RANGE)
             time.sleep(min(poll_cap, max(0.5, remaining_seconds)))

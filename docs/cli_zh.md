@@ -114,6 +114,7 @@ forersi stop --ssh gpu-box --session sglang-opt
 | `--max-attempts INT` | `3` | 启动 / 恢复 | 必选工具调用、方向提案、代码审查或结束核验的最大重试次数（至少为 `1`） |
 | `--elastic-slots` | `False` | 启动 / 恢复 | 允许角色在前序成员等待下游实验或审查时，按需弹性扩展至最高 2 倍并发槽位 |
 | `--auto-resume-on-quota-reset` | `False` | 启动 / 恢复 | 在服务商滚动额度重置到期后自动从断点续跑，并在宿主进程意外终止时自动拉起 |
+| `--pause-after-cost USD` | 无 | 启动 / 恢复 | 从本次启动或恢复起再累计花满 `USD` 美元后自动无损暂停复盘（单次生效且触发或普通 `forersi resume` 后清零，配额自动续跑沿用原水位，在 `rsi-default` 上按内外层合并花费判定，不改总预算且对所有智能体完全不可见） |
 
 每条 `--account-profile` 参数以 `0600` 权限写入 `<session>/runtime/harnesses/<harness>/oauth_profiles.json`，不改写宿主机全局 `active.json`。可传入启用账号列表（如 `codex:default,acct-99a1b2c3`），也可单传 `<seat>=<profile>` 固定指定席位及其 `-2`、`-3` 换班后代（其余席位继续共享其他已保存账号）；在 `resume` 时传 `<seat>=all` 可解除单席位固定，传 `agy:all` 则恢复启用全部已保存账号并清空旧绑定：
 

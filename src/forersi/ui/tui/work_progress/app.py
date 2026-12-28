@@ -824,6 +824,8 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         self.supports_progress_charts = False
         self.workflow_state: WorkflowState | None = None
         self.stop_reason: str | None = None
+        self.pause_at_cost_usd: float | None = None
+        self.pause_effective_spent_usd: float | None = None
         self.standby_live = False
         self.ssh_disconnect_error = None
         self.last_workflow_sig: tuple[int, int] | None = None
@@ -1070,6 +1072,8 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         self.workflow_state = snapshot.workflow_state
         self.standby_live = snapshot.standby_live
         self.stop_reason = snapshot.stop_reason
+        self.pause_at_cost_usd = snapshot.pause_at_cost_usd
+        self.pause_effective_spent_usd = snapshot.pause_effective_spent_usd
         self.report_paths = list(snapshot.report_paths)
         self.report_timestamps = dict(snapshot.report_timestamps)
         self.item_record_paths = dict(snapshot.item_record_paths)
@@ -1111,7 +1115,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             changed = True
         if (
             pause_diag is not None
-            and pause_diag.kind in ("quota", "auth", "budget", "deadline")
+            and pause_diag.kind in ("quota", "auth", "budget", "deadline", "spend_pause")
             and prev_wf_sig is not None
             and snapshot.workflow_signature != prev_wf_sig
             and (prev_state == WorkflowState.RUNNING or not snapshot.standby_live)
@@ -1132,7 +1136,11 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             and inside_forersi_pane()
         ):
             self.auto_resumed_quota_sigs.add(snapshot.root_workflow_signature)
-            self.call_later(lambda: self._spawn_background_task(self.action_resume_session()))
+            self.call_later(
+                lambda: self._spawn_background_task(
+                    self.action_resume_session(preserve_pause_at_cost=True)
+                )
+            )
 
         if (
             self.stopping_mode == "pause" and self.root_workflow_state != WorkflowState.RUNNING
@@ -1160,6 +1168,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
                             spawn_detached_session_resume,
                             child_name,
                             child_parent_dir,
+                            preserve_pause_at_cost=True,
                         )
                     )
 
@@ -2033,7 +2042,10 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         if outcome.resume_requested:
             if outcome.message:
                 self.notify(outcome.message)
-            await self.resume_target_session(outcome.target_session_dir or self.session_directory)
+            await self.resume_target_session(
+                outcome.target_session_dir or self.session_directory,
+                preserve_pause_at_cost=True,
+            )
         elif outcome.message:
             self.notify(outcome.message)
 
@@ -2142,17 +2154,25 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             target.session_directory if target is not None else None
         )
 
-    async def resume_target_session(self, target_dir: Path) -> None:
+    async def resume_target_session(
+        self,
+        target_dir: Path,
+        *,
+        preserve_pause_at_cost: bool = False,
+    ) -> None:
         """Resume `target_dir`, dispatching root interactively and standalone child sessions detached/SSH."""
         resolved_target = target_dir.resolve()
         if resolved_target == self.root_session_directory.resolve():
-            await self.action_resume_session()
+            await self.action_resume_session(preserve_pause_at_cost=preserve_pause_at_cost)
             return
         if not self.is_independently_actionable_session(resolved_target):
             return
         self.notify(self.tr("Resuming workflow…"))
         self.last_pause_toast_at = 0.0
-        if await resume_child_session(resolved_target):
+        if await resume_child_session(
+            resolved_target,
+            preserve_pause_at_cost=preserve_pause_at_cost,
+        ):
             self._schedule_refresh(0.8)
 
     async def action_resume_viewed_session(self) -> None:
@@ -2263,7 +2283,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             await self.sync_sidebar_resume_metadata()
             self.notify(str(exc), severity="error")
 
-    async def action_resume_session(self) -> None:
+    async def action_resume_session(self, *, preserve_pause_at_cost: bool = False) -> None:
         """Trigger workflow resumption requested from the left terminal sidebar."""
         if not self.can_resume_session or self.resuming_session or self.stopping_mode is not None:
             return
@@ -2274,6 +2294,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             delay = await resume_root_session(
                 self.root_session_directory,
                 root_standby_live=self.root_standby_live,
+                preserve_pause_at_cost=preserve_pause_at_cost,
             )
             self._schedule_refresh(delay)
         except (OSError, subprocess.SubprocessError, ValueError, RuntimeError) as exc:

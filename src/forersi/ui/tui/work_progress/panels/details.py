@@ -483,6 +483,8 @@ class ProgressDetails(Vertical):
                 self.app.task_budgets.time_budget,
                 self.app.task_budgets.token_budget,
                 self.app.task_budgets.cost_budget,
+                self.app.pause_at_cost_usd,
+                self.app.pause_effective_spent_usd,
                 hb_sig,
                 self.app.team_snapshot.quota_notices,
                 self.app.team_snapshot.oauth_pools,

@@ -254,6 +254,18 @@ async def resume_existing_workflow(
 
         # Already running: attach directly without restarting the host or terminal panes.
         if observed_state == WorkflowState.RUNNING:
+            if (
+                "--pause-after-cost" in supplied_options
+                and config.workflow.pause_after_cost is not None
+            ):
+                from forersi.workflow_runtimes.workflow_runner import arm_operator_pause_from_delta
+
+                arm_operator_pause_from_delta(
+                    session_dir,
+                    config.workflow.pause_after_cost,
+                    armed_for_next_resume=False,
+                    preserve_triggered=False,
+                )
             setup_logging(config.logging)
             await terminal.start_server(saved=True)
             bind_session_storage(name, config.output_dir)
@@ -266,6 +278,18 @@ async def resume_existing_workflow(
             activate_due_quota_profile(session_dir)
 
         if session.get("standby_live") and standby:
+            if (
+                "--pause-after-cost" in supplied_options
+                and config.workflow.pause_after_cost is not None
+            ):
+                from forersi.workflow_runtimes.workflow_runner import arm_operator_pause_from_delta
+
+                arm_operator_pause_from_delta(
+                    session_dir,
+                    config.workflow.pause_after_cost,
+                    armed_for_next_resume=True,
+                    preserve_triggered=True,
+                )
             setup_logging(config.logging)
             await terminal.start_server()
             bind_session_storage(name, config.output_dir)
@@ -337,6 +361,20 @@ async def resume_existing_workflow(
                     member_states={(wg, ag): st for wg, ag, st, _, _, _ in roster},
                     member_tool_calls={(wg, ag): tc for wg, ag, _, _, _, tc in roster},
                 )
+                if (
+                    "--pause-after-cost" in supplied_options
+                    and config.workflow.pause_after_cost is not None
+                ):
+                    from forersi.workflow_runtimes.workflow_runner import (
+                        arm_operator_pause_from_delta,
+                    )
+
+                    arm_operator_pause_from_delta(
+                        session_dir,
+                        config.workflow.pause_after_cost,
+                        armed_for_next_resume=True,
+                        preserve_triggered=True,
+                    )
                 return False
         else:
             from forersi.agent_runtimes import canonical_harness_name
@@ -424,8 +462,17 @@ async def resume_existing_workflow(
             # new credentials or CLI overrides were supplied.
             if standby_live:
                 if not has_cli_overrides and not env_changed and not explicit_env_supplied:
+                    from forersi.workflow_runtimes.handoffs.quota_recovery import (
+                        PRESERVE_PAUSE_AT_COST_ENV_VAR,
+                    )
+
                     setup_logging(config.logging)
-                    if await request_standby_resume(session_dir):
+                    if await request_standby_resume(
+                        session_dir,
+                        preserve_pause_at_cost=(
+                            os.environ.get(PRESERVE_PAUSE_AT_COST_ENV_VAR) == "1"
+                        ),
+                    ):
                         await terminal.start_server()
                         bind_session_storage(name, config.output_dir)
                         await terminal.prepare()
@@ -490,6 +537,7 @@ async def start_interactive_host(
     arguments: Sequence[str],
     *,
     mode: str = "run",
+    preserve_pause_at_cost: bool = False,
 ) -> None:
     """Spawn the detached workflow host subprocess and wait until it publishes its PID in `runtime/workflow.json`.
 
@@ -509,11 +557,18 @@ async def start_interactive_host(
     log_path = (config.logging.file or WorkflowRunner.host_log_path(session_dir)).expanduser()
     log_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     boot_log_path = log_path.with_name(".workflow-boot.log")
-    from forersi.workflow_runtimes.handoffs.quota_recovery import detached_recovery_process_env
-
-    host_env = detached_recovery_process_env(
-        extra={HOST_CONFIG_ENV_VAR: serialize_host_config(config)},
+    from forersi.workflow_runtimes.handoffs.quota_recovery import (
+        PRESERVE_PAUSE_AT_COST_ENV_VAR,
+        detached_recovery_process_env,
     )
+
+    preserve_pause = preserve_pause_at_cost or (
+        os.environ.get(PRESERVE_PAUSE_AT_COST_ENV_VAR) == "1"
+    )
+    extra_env = {HOST_CONFIG_ENV_VAR: serialize_host_config(config)}
+    if preserve_pause:
+        extra_env[PRESERVE_PAUSE_AT_COST_ENV_VAR] = "1"
+    host_env = detached_recovery_process_env(extra=extra_env)
     with boot_log_path.open("wb") as boot_diagnostics:
         host = subprocess.Popen(
             [sys.executable, "-P", "-m", __name__, mode, workspace_id, *arguments],
@@ -673,6 +728,9 @@ async def run_interactive_host(
         {"--auto-resume-on-quota-reset", "--no-auto-resume-on-quota-reset"} & supplied_options
     )
     explicit_elastic_slots = bool({"--elastic-slots", "--no-elastic-slots"} & supplied_options)
+    from forersi.workflow_runtimes.handoffs.quota_recovery import PRESERVE_PAUSE_AT_COST_ENV_VAR
+
+    preserve_pause_at_cost = os.environ.pop(PRESERVE_PAUSE_AT_COST_ENV_VAR, None) == "1"
     resume = mode in ("resume", "standby")
     if mode == "resume":
         from forersi.workflow_runtimes.handoffs.quota_recovery import activate_due_quota_profile
@@ -712,6 +770,7 @@ async def run_interactive_host(
                 standby=current_standby,
                 auto_resume_configured=explicit_auto_resume,
                 elastic_slots_configured=explicit_elastic_slots,
+                preserve_pause_at_cost=preserve_pause_at_cost,
             )
             outcome = await runner.run(workspace_id)
             if (
@@ -740,6 +799,7 @@ async def run_interactive_host(
             current_standby = True
             explicit_auto_resume = False
             explicit_elastic_slots = False
+            preserve_pause_at_cost = False
     except asyncio.CancelledError:
         raise
     except BaseException:
@@ -784,7 +844,11 @@ async def can_enter_standby_after_stop(
 # ------------------------------------------------------------------
 
 
-async def request_standby_resume(session_dir: Path) -> bool:
+async def request_standby_resume(
+    session_dir: Path,
+    *,
+    preserve_pause_at_cost: bool = False,
+) -> bool:
     """Ask the live standby host of `session_dir` to activate and wait for its answer.
 
     Called by `resume_existing_workflow` for `forersi resume` while a standby host is open.
@@ -794,7 +858,8 @@ async def request_standby_resume(session_dir: Path) -> bool:
     standby host exits without consuming the request so the caller can spawn a fresh resume host.
     """
     request = WorkflowRunner.resume_request_path(session_dir)
-    write_private_text(request, "resume\n")
+    payload = "resume_preserve_pause\n" if preserve_pause_at_cost else "resume\n"
+    write_private_text(request, payload)
     deadline = monotonic() + STANDBY_RESUME_TIMEOUT_SECONDS
     poll_interval = 0.015
     while (
@@ -890,6 +955,11 @@ def deserialize_host_config(payload: str) -> Config:
             elastic_slots=bool(workflow_payload.get("elastic_slots", False)),
             auto_resume_on_quota_reset=bool(
                 workflow_payload.get("auto_resume_on_quota_reset", False)
+            ),
+            pause_after_cost=(
+                float(raw_pause_after)
+                if (raw_pause_after := workflow_payload.get("pause_after_cost")) is not None
+                else None
             ),
         ),
         logging=LoggingConfig(

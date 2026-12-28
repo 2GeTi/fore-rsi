@@ -125,9 +125,11 @@ def render_cost_view(details: ProgressDetails, summary: SessionUsageSummary) -> 
     resources = getattr(app, "resource_telemetry", None) or read_resource_telemetry(
         app.session_directory, app.items
     )
+    pause_at_cost_usd: float | None = getattr(app, "pause_at_cost_usd", None)
     if (
         summary.is_empty
         and not budgets.has_any
+        and pause_at_cost_usd is None
         and resources.configured_count == 0
         and not resources.deployment_summary
     ):
@@ -154,6 +156,22 @@ def render_cost_view(details: ProgressDetails, summary: SessionUsageSummary) -> 
             cost_pill.append(app.tr("Unpriced"), style=f"bold {COLOR_AMBER}")
         kpi_pills.append(cost_pill)
 
+    if pause_at_cost_usd is not None:
+        is_zh = app.language == "zh"
+        spent_for_pause = getattr(app, "pause_effective_spent_usd", None)
+        effective_spent = float(spent_for_pause) if spent_for_pause is not None else tot.cost_usd
+        rem_usd = max(0.0, pause_at_cost_usd - effective_spent)
+        pause_pill = Text(no_wrap=True)
+        pause_pill.append(f"{'阶段暂停' if is_zh else 'Pause at'}  ", style="dim")
+        pause_pill.append(format_usd(pause_at_cost_usd), style=f"bold {COLOR_SKY}")
+        if rem_usd > 0.0:
+            pause_pill.append(
+                f" ({f'余 {format_usd(rem_usd)}' if is_zh else f'{format_usd(rem_usd)} left'})",
+                style="dim",
+            )
+        kpi_pills.append(pause_pill)
+
+    if tot.total_tokens > 0 or budgets.cost_budget is not None or budgets.token_budget is not None:
         tok_pill = Text(no_wrap=True)
         tok_pill.append(f"{app.tr('Total tokens')}  ", style="dim")
         tok_pill.append(format_token_count(tot.total_tokens), style="bold")

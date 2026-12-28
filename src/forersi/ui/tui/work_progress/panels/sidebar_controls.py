@@ -533,7 +533,11 @@ async def publish_sidebar_resume_metadata(
 # -------------------------------------------------------------------------
 
 
-async def resume_child_session(target_directory: Path) -> bool:
+async def resume_child_session(
+    target_directory: Path,
+    *,
+    preserve_pause_at_cost: bool = False,
+) -> bool:
     """Resume a standalone non-root inner session via `resume.request` (SSH/standby) or detached subprocess."""
     resolved_target = target_directory.resolve()
     if resolve_enclosing_parent_session_dir(resolved_target) is not None:
@@ -544,16 +548,18 @@ async def resume_child_session(target_directory: Path) -> bool:
     if child_record is not None and (
         child_record.get("remote_ssh_target") or child_record.get("standby_live")
     ):
+        payload = "resume_preserve_pause\n" if preserve_pause_at_cost else "resume\n"
         await asyncio.to_thread(
             write_private_text,
             WorkflowRunner.resume_request_path(resolved_target),
-            "resume\n",
+            payload,
         )
     else:
         await asyncio.to_thread(
             spawn_detached_session_resume,
             resolved_target.name,
             resolved_target.parent,
+            preserve_pause_at_cost=preserve_pause_at_cost,
         )
     return True
 
@@ -562,13 +568,15 @@ async def resume_root_session(
     root_session_directory: Path,
     *,
     root_standby_live: bool,
+    preserve_pause_at_cost: bool = False,
 ) -> float:
     """Resume the root session via standby/SSH `resume.request` or `start_interactive_host`; return refresh delay."""
     existing_record = WorkflowRunner.read_workflow_session(root_session_directory)
+    payload = "resume_preserve_pause\n" if preserve_pause_at_cost else "resume\n"
     if root_standby_live or (
         existing_record is not None and bool(existing_record.get("remote_ssh_target"))
     ):
-        write_private_text(WorkflowRunner.resume_request_path(root_session_directory), "resume\n")
+        write_private_text(WorkflowRunner.resume_request_path(root_session_directory), payload)
         return 0.3
 
     from forersi.cli.parser import parse_args
@@ -590,7 +598,7 @@ async def resume_root_session(
             current.get("standby_live") or current.get("remote_ssh_target")
         ):
             write_private_text(
-                WorkflowRunner.resume_request_path(root_session_directory), "resume\n"
+                WorkflowRunner.resume_request_path(root_session_directory), payload
             )
             return 0.3
         await start_interactive_host(
@@ -599,6 +607,7 @@ async def resume_root_session(
             workspace_id,
             host_args,
             mode="resume",
+            preserve_pause_at_cost=preserve_pause_at_cost,
         )
     return 0.3
 
@@ -664,6 +673,16 @@ async def build_budget_settings_modal(
         entry.managed and entry.directory.resolve() == resolved_target
         for entry in root_inner_sessions
     )
+    from forersi.workflow_runtimes.monitoring.budget_pacing import (
+        resolve_effective_session_budget_and_usage,
+    )
+
+    effective_budget = await asyncio.to_thread(
+        lambda: resolve_effective_session_budget_and_usage(
+            resolved_target,
+            own_usage=target_usage,
+        )
+    )
     return BudgetHarnessModal(
         session_directory=resolved_target,
         root_session_directory=root_session_directory,
@@ -672,6 +691,7 @@ async def build_budget_settings_modal(
         output_dir=root_session_directory.parent,
         language=language,
         usage_summary=target_usage,
+        effective_budget=effective_budget,
         workflow_state=target_state,
         pause_diag=target_diag,
         quota_notices=target_notices,

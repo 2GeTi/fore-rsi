@@ -88,6 +88,7 @@ __all__ = [
     "resolve_session_proportional_pacing",
     "resolve_session_reference_directory",
     "resolve_session_workflow_and_external_refs",
+    "select_richer_session_usage",
     "write_parent_outer_session_pointer",
 ]
 
@@ -587,6 +588,22 @@ def format_oversight_split_clause(spend_split: OversightSpendBreakdown) -> str:
     )
 
 
+def select_richer_session_usage(
+    first: SessionUsageSummary,
+    second: SessionUsageSummary | None,
+) -> SessionUsageSummary:
+    """Return whichever summary reports higher total tokens (breaking ties by higher USD cost)."""
+    if second is not None and (
+        second.total.total_tokens > first.total.total_tokens
+        or (
+            second.total.total_tokens == first.total.total_tokens
+            and second.total.cost_usd > first.total.cost_usd
+        )
+    ):
+        return second
+    return first
+
+
 def collect_richer_session_usage(
     session_dir: Path,
     *,
@@ -595,15 +612,7 @@ def collect_richer_session_usage(
     """Collect live transcript usage for `session_dir`, preferring saved `usage.json` only if richer."""
     live = collect_session_usage(session_dir, items=items)
     saved = read_saved_session_usage(session_dir)
-    if saved is not None and (
-        saved.total.total_tokens > live.total.total_tokens
-        or (
-            saved.total.total_tokens == live.total.total_tokens
-            and saved.total.cost_usd > live.total.cost_usd
-        )
-    ):
-        return saved
-    return live
+    return select_richer_session_usage(live, saved)
 
 
 def is_outer_supervising_session(session_dir: Path, usage: SessionUsageSummary) -> bool:
@@ -943,7 +952,9 @@ def resolve_effective_session_budget_and_usage(
     """
     resolved_session = session_dir.resolve()
     local_usage = (
-        own_usage if own_usage is not None else collect_richer_session_usage(resolved_session)
+        select_richer_session_usage(own_usage, read_saved_session_usage(resolved_session))
+        if own_usage is not None
+        else collect_richer_session_usage(resolved_session)
     )
     is_outer = is_outer_supervising_session(resolved_session, local_usage)
     outer_dir = resolved_session if is_outer else find_outer_supervisor_directory(resolved_session)

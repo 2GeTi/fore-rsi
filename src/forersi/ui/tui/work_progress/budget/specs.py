@@ -521,15 +521,22 @@ def bump_budget_limit_value(
     elapsed_seconds: float,
     spent_usd: float,
     used_tokens: int,
-) -> tuple[Literal["time", "cost", "token"], str] | None:
+) -> tuple[Literal["time", "cost", "token", "pause_cost"], str] | None:
     """Compute the next input text for quick budget bump and clear actions, or `None` if unmatched."""
-    clear_kinds: dict[str, Literal["time", "cost", "token"]] = {
+    clear_kinds: dict[str, Literal["time", "cost", "token", "pause_cost"]] = {
         "clear-time": "time",
         "clear-cost": "cost",
         "clear-token": "token",
+        "clear-pause-cost": "pause_cost",
     }
     if clear_kind := clear_kinds.get(action_id):
         return clear_kind, ""
+    if action_id in ("bump-pause-cost-50", "bump-pause-cost-100"):
+        delta_usd = 50.0 if action_id == "bump-pause-cost-50" else 100.0
+        parsed_pause_usd: float | None = None
+        with suppress(ValueError):
+            parsed_pause_usd = parse_usd_input(raw_value)
+        return "pause_cost", f"{round((parsed_pause_usd or 0.0) + delta_usd, 2):g}"
     if action_id in ("bump-time-2h", "bump-time-6h"):
         delta_hours = 2.0 if action_id == "bump-time-2h" else 6.0
         parsed_seconds: float | None = None

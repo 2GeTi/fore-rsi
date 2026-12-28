@@ -48,7 +48,6 @@ from forersi.agent_runtimes.usage.store import localize_role_noun
 from forersi.agent_runtimes.usage.summary import (
     SessionUsageSummary,
     TokenUsage,
-    collect_session_usage,
     format_token_count,
     format_usd,
 )
@@ -109,6 +108,7 @@ from forersi.ui.tui.work_progress.budget.specs import (
 from forersi.ui.tui.work_progress.i18n import (
     COLOR_AMBER,
     COLOR_ROSE,
+    COLOR_SKY,
     PauseDiagnostic,
     display_harness_badge,
 )
@@ -130,12 +130,21 @@ from forersi.workflow_runtimes.handoffs.quota_recovery import (
     spawn_detached_quota_resume_watcher,
     stop_detached_recovery_helpers,
 )
+from forersi.workflow_runtimes.monitoring.budget_pacing import (
+    EffectiveSessionBudgetSnapshot,
+    collect_richer_session_usage,
+    resolve_effective_session_budget_and_usage,
+)
 from forersi.workflow_runtimes.subworkflows import (
     resolve_enclosing_parent_session_dir,
     resolve_root_owning_session_dir,
 )
 from forersi.workflow_runtimes.types import WorkflowState
-from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
+from forersi.workflow_runtimes.workflow_runner import (
+    WorkflowRunner,
+    read_operator_pause_state,
+    write_operator_pause_state,
+)
 
 __all__ = [
     "BudgetHarnessModal",
@@ -379,6 +388,17 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
             color: $text-muted;
             text-wrap: wrap;
         }
+        #pause-after-cost-hint {
+            width: 1fr;
+            height: auto;
+            padding-left: 2;
+            margin: 0 0 1 0;
+            color: $text-muted;
+            text-wrap: wrap;
+        }
+        #budget-dialog.-narrow #pause-after-cost-hint {
+            padding-left: 0;
+        }
         .cap-label {
             width: 28;
             margin-right: 2;
@@ -517,6 +537,7 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
         root_session_directory: Path | None = None,
         child_session_directories: Sequence[Path] = (),
         fallback_auto_resume: bool = False,
+        effective_budget: EffectiveSessionBudgetSnapshot | None = None,
     ) -> None:
         """Load task revision, account statuses, and isolated profiles for `session_directory`."""
         super().__init__()
@@ -541,6 +562,27 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
             self.session_directory,
             fallback_enabled=fallback_auto_resume,
         )
+        self.initial_pause_at_cost_usd = self._read_pause_at_cost_usd()
+        resolved_budget = (
+            effective_budget
+            if effective_budget is not None
+            else resolve_effective_session_budget_and_usage(
+                self.session_directory,
+                own_usage=self.usage_summary,
+                active_seconds=self.task_store.elapsed_seconds,
+            )
+        )
+        self.is_coupled_session = resolved_budget.is_coupled
+        self.effective_usage_summary = (
+            resolved_budget.combined_usage if resolved_budget.is_coupled else self.usage_summary
+        )
+        self.effective_spent_usd = self.effective_usage_summary.total.cost_usd
+        self.effective_elapsed_seconds = (
+            resolved_budget.effective_elapsed_seconds
+            if resolved_budget.is_coupled
+            else self.task_store.elapsed_seconds
+        )
+        self._initial_pause_after_input = self._format_initial_pause_after_input()
         self.default_harness = self.read_default_harness()
         self.remote_ssh_target = self.read_remote_ssh_target()
         self.is_remote_ssh = self.remote_ssh_target is not None
@@ -669,6 +711,60 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
             or {}
         )
         return str(workflow_record.get("harness") or AgentConfig.harness)
+
+    def _read_pause_at_cost_usd(self) -> float | None:
+        """Read the current armed `pause_at_cost_usd` watermark from `runtime/operator_pause.json`."""
+        return read_operator_pause_state(self.session_directory).pause_at_cost_usd
+
+    def _format_initial_pause_after_input(self) -> str:
+        """Format remaining USD until `initial_pause_at_cost_usd` for `#in-pause-after-cost`."""
+        if self.initial_pause_at_cost_usd is None:
+            return ""
+        remaining = round(max(0.0, self.initial_pause_at_cost_usd - self.effective_spent_usd), 2)
+        return f"{remaining:g}" if remaining > 0.0 else ""
+
+    def _format_pause_after_hint(self, raw_value: str) -> str:
+        """Build a concise 1-line preview of the one-shot pause watermark without touching total budgets."""
+        is_zh = self.is_zh
+        cleaned = raw_value.strip()
+        scope_zh = "当前内外合并累计" if self.is_coupled_session else "当前累计"
+        scope_en = "combined now" if self.is_coupled_session else "now"
+        if cleaned == self._initial_pause_after_input and self.initial_pause_at_cost_usd is not None:
+            target_str = format_usd(self.initial_pause_at_cost_usd)
+            now_str = format_usd(self.effective_spent_usd)
+            return (
+                f"单次生效：{scope_zh} {now_str}，达 {target_str} 时自动暂停并清零（对场内智能体完全不可见）"
+                if is_zh
+                else f"One-shot: {scope_en} {now_str}, pauses and clears at {target_str} total (hidden from agents)"
+            )
+        if not cleaned:
+            return (
+                "单次生效：仅宿主运行时花满自动暂停复盘，不改总预算且对智能体完全不可见"
+                if is_zh
+                else "One-shot host pause for review; leaves total budgets unchanged and hidden from agents"
+            )
+        try:
+            delta = parse_usd_input(cleaned)
+        except ValueError:
+            return (
+                "请输入正数美元金额，或留空表示不自动暂停"
+                if is_zh
+                else "Enter a positive USD amount, or leave blank to disable"
+            )
+        if delta is None:
+            return (
+                "单次生效：仅宿主运行时花满自动暂停复盘，不改总预算且对智能体完全不可见"
+                if is_zh
+                else "One-shot host pause for review; leaves total budgets unchanged and hidden from agents"
+            )
+        target_str = format_usd(self.effective_spent_usd + delta)
+        now_str = format_usd(self.effective_spent_usd)
+        delta_str = format_usd(delta)
+        return (
+            f"单次生效：{scope_zh} {now_str}，再花 {delta_str} 后于 {target_str} 自动暂停并清零（对智能体不可见）"
+            if is_zh
+            else f"One-shot: {scope_en} {now_str}, pauses and clears after +{delta_str} at {target_str} total (hidden from agents)"
+        )
 
     def read_remote_ssh_target(self) -> str | None:
         """Return the `--ssh` host label when viewing a remote SSH mirror session, else `None`."""
@@ -1013,8 +1109,13 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
                 "fault",
                 "deadline",
                 "budget",
+                "spend_pause",
             ):
-                banner_color = COLOR_ROSE if self.pause_diag.kind == "fault" else COLOR_AMBER
+                banner_color = (
+                    COLOR_ROSE
+                    if self.pause_diag.kind == "fault"
+                    else (COLOR_SKY if self.pause_diag.kind == "spend_pause" else COLOR_AMBER)
+                )
                 banner = Text()
                 if self.pause_diag.kind == "fault" and self.pause_diag.detail:
                     banner.append(f"! {self.pause_diag.title}", style=f"bold {banner_color}")
@@ -1027,7 +1128,9 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
                         banner.append(f"{'：' if is_zh else ': '}{detail_text}")
                 else:
                     headline = self.pause_diag.short_masthead or self.pause_diag.title
-                    banner.append(f"! {headline}", style=f"bold {banner_color}")
+                    banner.append(
+                        f"{self.pause_diag.glyph} {headline}", style=f"bold {banner_color}"
+                    )
                 yield Static(banner, id="budget-banner")
 
             submission = (
@@ -1309,16 +1412,18 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
                                 )
 
                     constraints = submission.constraints
-                    total_usage = self.usage_summary.total
-                    elapsed_str = format_seconds(round(self.task_store.elapsed_seconds))
+                    total_usage = self.effective_usage_summary.total
+                    elapsed_str = format_seconds(round(self.effective_elapsed_seconds))
                     spent_str = format_usd(total_usage.cost_usd)
                     token_str = format_token_count(total_usage.total_tokens)
+                    limits_scope_zh = "内外合并 " if self.is_coupled_session else "已运行 "
+                    limits_scope_en = "combined " if self.is_coupled_session else ""
                     with Horizontal(classes="section-header-row"):
                         yield Static(
                             (
-                                f"3. 时长与总预算（已运行 {elapsed_str}，{spent_str}，{token_str} Token）"
+                                f"3. 时长与总预算（{limits_scope_zh}{elapsed_str}，{spent_str}，{token_str} Token）"
                                 if is_zh
-                                else f"3. Session limits ({elapsed_str}, {spent_str}, {token_str} tokens)"
+                                else f"3. Session limits ({limits_scope_en}{elapsed_str}, {spent_str}, {token_str} tokens)"
                             ),
                             classes="section-title",
                         )
@@ -1368,6 +1473,37 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
                                     id=clear_id,
                                     classes="quick-btn",
                                 )
+
+                    with Container(classes="field-row"):
+                        yield Label(
+                            "再花自动暂停 (USD)" if is_zh else "Pause after next",
+                            classes="field-label",
+                        )
+                        with Horizontal(classes="field-control-row"):
+                            yield Input(
+                                value=self._initial_pause_after_input,
+                                placeholder="不暂停" if is_zh else "Off",
+                                id="in-pause-after-cost",
+                                classes="compact-input",
+                            )
+                            for bump_id, bump_label in (
+                                ("bump-pause-cost-50", "+$50"),
+                                ("bump-pause-cost-100", "+$100"),
+                            ):
+                                yield Button(
+                                    bracket_button_label(bump_label),
+                                    id=bump_id,
+                                    classes="quick-btn",
+                                )
+                            yield Button(
+                                bracket_button_label("关闭" if is_zh else "Off"),
+                                id="clear-pause-cost",
+                                classes="quick-btn",
+                            )
+                    yield Static(
+                        self._format_pause_after_hint(self._initial_pause_after_input),
+                        id="pause-after-cost-hint",
+                    )
 
                     with Horizontal(classes="field-row -inline-narrow"):
                         yield Label(
@@ -1431,8 +1567,14 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
 
     @on(Input.Changed)
     def handle_role_input_changed(self, event: Input.Changed) -> None:
-        """Live-update the active slot counter when a role allocation input changes."""
+        """Live-update active slot counts and one-shot pause-after-cost preview hints."""
         input_id = event.input.id or ""
+        if input_id == "in-pause-after-cost":
+            with suppress(NoMatches, WrongType):
+                self.query_one("#pause-after-cost-hint", Static).update(
+                    self._format_pause_after_hint(event.value)
+                )
+            return
         if not input_id.startswith("in-role-") or self.latest_revision is None:
             return
         with suppress(ValueError, IndexError, NoMatches, WrongType):
@@ -2032,11 +2174,16 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
             "time": "#in-time-budget",
             "cost": "#in-cost-budget",
             "token": "#in-token-budget",
+            "pause_cost": "#in-pause-after-cost",
         }
         kind_hint = (
-            "time"
-            if "time" in button_id
-            else ("cost" if "cost" in button_id else ("token" if "token" in button_id else ""))
+            "pause_cost"
+            if "pause-cost" in button_id
+            else (
+                "time"
+                if "time" in button_id
+                else ("cost" if "cost" in button_id else ("token" if "token" in button_id else ""))
+            )
         )
         if not kind_hint:
             return False
@@ -2044,9 +2191,9 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
         result = bump_budget_limit_value(
             button_id,
             widget.value,
-            elapsed_seconds=self.task_store.elapsed_seconds,
-            spent_usd=self.usage_summary.total.cost_usd,
-            used_tokens=self.usage_summary.total.total_tokens,
+            elapsed_seconds=self.effective_elapsed_seconds,
+            spent_usd=self.effective_spent_usd,
+            used_tokens=self.effective_usage_summary.total.total_tokens,
         )
         if result is None:
             return False
@@ -2099,6 +2246,9 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
             new_time = parse_duration_input(self.query_one("#in-time-budget", Input).value)
             new_cost = parse_usd_input(self.query_one("#in-cost-budget", Input).value)
             new_tokens = parse_token_input(self.query_one("#in-token-budget", Input).value)
+            raw_pause_after = self.query_one("#in-pause-after-cost", Input).value
+            pause_after_changed = raw_pause_after.strip() != self._initial_pause_after_input
+            new_pause_after = parse_usd_input(raw_pause_after) if pause_after_changed else None
 
             new_harness_budgets: dict[str, HarnessBudget] = {}
             for harness_key in ALL_HARNESS_KEYS:
@@ -2159,6 +2309,8 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
                 workflow_state=self.workflow_state,
                 resume_after=resume_after,
                 pause_diag=self.pause_diag,
+                pause_after_changed=pause_after_changed,
+                pause_after_delta_usd=new_pause_after,
             )
         except (ValueError, OSError, RuntimeError) as exc:
             error_widget.update(str(exc))
@@ -2192,10 +2344,12 @@ def persist_budget_modal_revision(
     workflow_state: WorkflowState | None,
     resume_after: bool,
     pause_diag: PauseDiagnostic | None,
+    pause_after_changed: bool = False,
+    pause_after_delta_usd: float | None = None,
 ) -> TaskRevision:
     """Sync usage, publish `updated_submission`, update `workflow.json`, and manage recovery helpers."""
     fresh_task = Task(session_directory, auto_start_clock=False)
-    fresh_usage = collect_session_usage(session_directory)
+    fresh_usage = collect_richer_session_usage(session_directory)
     sync_task_store_usage(fresh_task, fresh_usage)
     revision = fresh_task.publish_task(updated_submission, allow_clear_stop=True)
     WorkflowRunner.update_session_record_fields(
@@ -2203,6 +2357,26 @@ def persist_budget_modal_revision(
         record_updates,
         output_dir=output_dir,
     )
+    if pause_after_changed:
+        armed_while_paused = workflow_state != WorkflowState.RUNNING
+        if pause_after_delta_usd is None:
+            write_operator_pause_state(
+                session_directory,
+                pause_at_cost_usd=None,
+                armed_for_next_resume=False,
+                preserve_triggered=(not resume_after),
+            )
+        else:
+            effective_spent = resolve_effective_session_budget_and_usage(
+                session_directory,
+                own_usage=fresh_usage,
+            ).combined_usage.total.cost_usd
+            write_operator_pause_state(
+                session_directory,
+                pause_at_cost_usd=round(max(0.0, effective_spent) + pause_after_delta_usd, 6),
+                armed_for_next_resume=armed_while_paused,
+                preserve_triggered=(not resume_after),
+            )
     if not is_remote_ssh:
         if auto_resume_on_quota:
             if workflow_state == WorkflowState.RUNNING:

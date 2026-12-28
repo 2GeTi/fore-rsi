@@ -129,7 +129,9 @@ class RemoteSessionMirror:
         self.mirror_directory = (self.mirror_output_dir / self.local_session_name).resolve()
         self.process: asyncio.subprocess.Process | None = None
         self.synced_task_files: dict[str, tuple[str, int] | None] = {}
-        self.synced_preferences: dict[str, tuple[bool | None, str | None, str | None]] = {}
+        self.synced_preferences: dict[
+            str, tuple[bool | None, str | None, str | None, float | None, bool]
+        ] = {}
         self.mounted_workspace_id: str | None = None
         self.entry_archive_path: Path | None = None
         self.member_pane_signatures: dict[tuple[str, str], tuple[object, ...]] = {}
@@ -423,6 +425,7 @@ class RemoteSessionMirror:
             if (
                 completed_initial
                 or f"{prefix}runtime/workflow.json" in changed_paths
+                or f"{prefix}runtime/operator_pause.json" in changed_paths
                 or any(path.startswith(f"{prefix}runtime/task/revision_") for path in changed_paths)
             ):
                 self.synced_preferences[subworkflow_name] = read_local_workflow_preferences(
@@ -494,7 +497,13 @@ class RemoteSessionMirror:
             previous_preferences = self.synced_preferences.get(subworkflow_name)
             if previous_preferences is not None and current_preferences != previous_preferences:
                 self.synced_preferences[subworkflow_name] = current_preferences
-                auto_resume, harness_name, entry_model = current_preferences
+                (
+                    auto_resume,
+                    harness_name,
+                    entry_model,
+                    pause_at_cost,
+                    armed_for_next_resume,
+                ) = current_preferences
                 preference_command: dict[str, object] = {
                     "cmd": "update_workflow_preferences",
                     "subworkflow": subworkflow_name,
@@ -503,6 +512,13 @@ class RemoteSessionMirror:
                 }
                 if auto_resume is not None:
                     preference_command["auto_resume_on_quota_reset"] = auto_resume
+                if (pause_at_cost, armed_for_next_resume) != (
+                    previous_preferences[3],
+                    previous_preferences[4],
+                ):
+                    preference_command["has_pause_at_cost"] = True
+                    preference_command["pause_at_cost_usd"] = pause_at_cost
+                    preference_command["armed_for_next_resume"] = armed_for_next_resume
                 await self.send_command(preference_command)
 
         for subworkflow_name, target_root in workflow_roots:
@@ -523,11 +539,19 @@ class RemoteSessionMirror:
 
             resume_file = WorkflowRunner.resume_request_path(target_root)
             if resume_file.is_file():
+                try:
+                    resume_mode = (
+                        resume_file.read_text(encoding="utf-8", errors="replace").strip().lower()
+                    )
+                except OSError:
+                    resume_mode = "resume"
                 resume_file.unlink(missing_ok=True)
                 await self.send_command(
                     {
                         "cmd": "resume_request",
                         "subworkflow": subworkflow_name,
+                        "preserve_pause_at_cost": resume_mode
+                        in ("resume_preserve_pause", "auto_resume"),
                     }
                 )
 
@@ -1125,8 +1149,10 @@ def encode_remote_responder_stdin_line() -> bytes:
 
 def read_local_workflow_preferences(
     workflow_directory: Path,
-) -> tuple[bool | None, str | None, str | None]:
-    """Read `(auto_resume_preference, harness, entry_model)` for `workflow_directory`."""
+) -> tuple[bool | None, str | None, str | None, float | None, bool]:
+    """Read `(auto_resume, harness, entry_model, pause_at_cost_usd, armed_for_next_resume)`."""
+    from forersi.workflow_runtimes.workflow_runner import read_operator_pause_state
+
     auto_resume = quota_auto_resume_preference(workflow_directory)
     harness_name: str | None = None
     entry_model: str | None = None
@@ -1143,7 +1169,14 @@ def read_local_workflow_preferences(
                 raw_entry_model = raw_record.get("entry_model")
                 if isinstance(raw_entry_model, str) and raw_entry_model:
                     entry_model = raw_entry_model
-    return (auto_resume, harness_name, entry_model)
+    operator_pause = read_operator_pause_state(workflow_directory)
+    return (
+        auto_resume,
+        harness_name,
+        entry_model,
+        operator_pause.pause_at_cost_usd,
+        operator_pause.armed_for_next_resume,
+    )
 
 
 def workflow_scope_prefix(scope: str) -> str:

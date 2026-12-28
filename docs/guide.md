@@ -378,6 +378,8 @@ Pausing a session via `[|| Pause]` (or when a budget or API quota limit pauses e
 
 When a session pauses after reaching its active runtime, USD (default `$80`), or token budget cap, reopen `forersi --session nightly-run` and click one of the `+Resume` buttons in the top bar (or press `b` to set custom limits in Accounts & Budgets and resume); alternatively, run `forersi resume --session nightly-run` and ask the Coordinator in chat to raise the budget (note that CLI `--budget` applies only to `forersi check`).
 
+To review long campaigns in fixed spend tranches without shrinking the campaign's true total budget or altering agent pacing, pass `--pause-after-cost USD` on launch or `forersi resume` (or set Pause after next in the `b` Accounts & Budgets modal). The host records a one-shot watermark at `current_spend + USD` (summing outer and managed inner sessions on `rsi-default`), hides it completely from every agent, and pauses cleanly once reached while preserving all in-flight turns, worktrees, queued benchmarks, and checkpoints. Triggering the checkpoint or running a plain `forersi resume` clears the watermark so it never silently re-arms, while `--auto-resume-on-quota-reset` keeps the same unfinished watermark across a mid-tranche quota pause.
+
 When Antigravity, Codex, Claude Code, or Pi hits a quota allowance or an expired OAuth grant on a saved profile, ForeRSI shifts only the affected seat onto the next healthy enabled profile in the session pool before shifting slots to fallback models. If no healthy profile or fallback model remains, the session pauses in place while keeping each member's original name, conversation history, and active leases intact so resuming after an account switch or quota reset continues directly in the same member slots. Auto-resume defaults to off; when enabled via `--auto-resume-on-quota-reset` or the panel toggle, ForeRSI resumes after a jittered post-reset grace window and recovers active members automatically after unexpected host process kills, while respecting manual pauses and `forersi stop`.
 
 When launched interactively on a desktop terminal without inline Kitty PNG support, ForeRSI hands off automatically to Ghostty, Kitty, or WezTerm if installed (WezTerm on Windows) for smooth mouse support and inline charts. Export `FORERSI_HOST_TERMINAL=current` to stay in your current terminal.
@@ -412,7 +414,7 @@ If runbooks inside the copied folder still point to paths from the previous host
 You do not need to wait for a round to finish before changing course. Message the Coordinator in plain language anytime:
 
 - Shift exploration priorities: Ask the Coordinator to retire low-yield branches, queue new technical leads (available Explorers pick them up in order as slots free up), or toggle elastic concurrency slots.
-- Update budgets and roles live: Press `b` in `Work progress` to change time, token, USD, or per-backend limits, role concurrency, assigned models, or quota auto-resume without restarting active agents (or ask the Coordinator in chat).
+- Update budgets and roles live: Press `b` in `Work progress` to change time, token, USD, or per-backend limits, arm or clear a one-shot Pause after next review checkpoint, adjust role concurrency or models, or toggle quota auto-resume without restarting active agents (or ask the Coordinator in chat for task-level budgets and roles).
 
 ### Built-in oversight and knowledge sidecars
 

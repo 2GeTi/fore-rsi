@@ -129,13 +129,19 @@ from forersi.workflow_runtimes.knowledge.store import (
     discover_persisted_session_knowledge_roots,
 )
 from forersi.workflow_runtimes.monitoring.budget_pacing import (
+    EffectiveSessionBudgetSnapshot,
     read_parent_outer_session_dir,
     resolve_effective_session_budget_and_usage,
 )
 from forersi.workflow_runtimes.monitoring.sidebar_panes import sync_workflow_sidebar_panes
 from forersi.workflow_runtimes.state_graph import ExpectedToolCalls
 from forersi.workflow_runtimes.types import WorkflowState
-from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
+from forersi.workflow_runtimes.workflow_runner import (
+    WorkflowRunner,
+    operator_pause_record_path,
+    read_operator_pause_state,
+    write_operator_pause_state,
+)
 from forersi.workflow_runtimes.workgroup import Workgroup
 from forersi.workflow_runtimes.workspaces.reclamation import reclaim_retired_workspaces
 
@@ -284,6 +290,7 @@ class TaskPoolWorkflow(BaseWorkflow):
         self._watchdog_accountability_queue: list[tuple[str, str]] = []
         self._workspace_reclaim_dirty = False
         self._workspace_reclaim_task: asyncio.Task[None] | None = None
+        self._operator_pause_file_sig: tuple[int, int, int] | None = None
         self._event_loop: asyncio.AbstractEventLoop | None = None
         with suppress(RuntimeError):
             self._event_loop = asyncio.get_running_loop()
@@ -1335,7 +1342,11 @@ class TaskPoolWorkflow(BaseWorkflow):
         else:
             await self.on_standby_external_task_revision(ext_rev)
 
-    async def activate_from_coordinator(self) -> None:
+    async def activate_from_coordinator(
+        self,
+        *,
+        preserve_pause_at_cost: bool = False,
+    ) -> None:
         """Promote a standby or awaiting-update workflow into live `RUNNING` execution."""
         if self.standby or self.stop_reason:
             from forersi.workflow_runtimes.handoffs.quota_recovery import activate_due_quota_profile
@@ -1344,6 +1355,12 @@ class TaskPoolWorkflow(BaseWorkflow):
         self.task.reload_external_revisions()
         if self.task.current_task is not None and not self.subworkflow_reparse_task:
             await self.apply_saved_task_quotas(self.task.current_task)
+        if self.standby:
+            self._consume_operator_pause_on_activation(
+                preserve_pause_at_cost=preserve_pause_at_cost
+            )
+        else:
+            self._sync_external_pause_at_cost(force=True)
         self.operator_pause_reason = None
         self.stop_reason = None
         self.can_clear_task_stop = bool(self.subworkflow_reparse_task)
@@ -1542,10 +1559,12 @@ class TaskPoolWorkflow(BaseWorkflow):
         request_file = WorkflowRunner.stop_request_path(self.session_directory)
         while not self.shutting_down:
             await self._poll_external_task_revision()
+            self._sync_external_pause_at_cost()
             if self.active_event.is_set() and not self.shutting_down:
                 self.drain_external_knowledge_curation_requests()
                 await self.reconcile_live_quota_recovery()
-                self._check_coupled_session_budget_limit()
+                eff = self._check_coupled_session_budget_limit()
+                self._poll_pause_at_cost_limit(coupled_snapshot=eff)
             if not self.shutting_down:
                 if self.is_resident_coordinator_enabled():
                     if coordinator_events_path(self.session_directory).is_file():
@@ -1620,7 +1639,11 @@ class TaskPoolWorkflow(BaseWorkflow):
                     if can_auto_run:
                         problem = await check_team_backends_ready(self)
                         if problem is None:
-                            await self.activate_from_coordinator()
+                            await self.activate_from_coordinator(
+                                preserve_pause_at_cost=(
+                                    req_mode in ("resume_preserve_pause", "auto_resume")
+                                )
+                            )
                             return
                         if self.coordinator is not None:
                             self.coordinator.add_to_inbox(
@@ -1752,21 +1775,21 @@ class TaskPoolWorkflow(BaseWorkflow):
     def _check_coupled_session_budget_limit(
         self,
         own_usage: SessionUsageSummary | None = None,
-    ) -> None:
+    ) -> EffectiveSessionBudgetSnapshot | None:
         """Enforce the authoritative outer `TaskRevision` budget across coupled outer+inner RSI processes."""
         if (
             self.shutting_down
             or self.subworkflow_reparse_task
             or self.task.recorded_stop is not None
         ):
-            return
+            return None
         eff = resolve_effective_session_budget_and_usage(
             self.session_directory,
             own_usage=own_usage if own_usage is not None else self.cached_usage_summary,
             active_seconds=self.task.elapsed_seconds,
         )
         if not eff.is_coupled:
-            return
+            return eff
         budgets = eff.budgets
         combined = eff.combined_usage
         rev = self.task.current_task
@@ -1808,9 +1831,119 @@ class TaskPoolWorkflow(BaseWorkflow):
                     revision_number=rev_num,
                 )
             )
+        return eff
+
+    def _stat_operator_pause_file(self) -> tuple[int, int, int] | None:
+        """Return `(mtime_ns, size, inode)` for `runtime/operator_pause.json`, or `None` if absent."""
+        try:
+            st = operator_pause_record_path(self.session_directory).stat()
+            return (st.st_mtime_ns, st.st_size, st.st_ino)
+        except OSError:
+            return None
+
+    def _sync_external_pause_at_cost(self, *, force: bool = False) -> None:
+        """Reload `pause_at_cost_usd` when `runtime/operator_pause.json` is updated by TUI or SSH."""
+        if self.shutting_down or self.storage_abandoned:
+            return
+        sig = self._stat_operator_pause_file()
+        if not force and sig == self._operator_pause_file_sig:
+            return
+        self._operator_pause_file_sig = sig
+        if sig is None:
+            self.pause_at_cost_usd = None
+            return
+        self.pause_at_cost_usd = read_operator_pause_state(self.session_directory).pause_at_cost_usd
+
+    def _consume_operator_pause_on_activation(self, *, preserve_pause_at_cost: bool) -> None:
+        """Reconcile `runtime/operator_pause.json` when transitioning from standby into `RUNNING`."""
+        if self.storage_abandoned:
+            self.pause_at_cost_usd = None
+            return
+        disk_state = read_operator_pause_state(self.session_directory)
+        next_target = (
+            disk_state.pause_at_cost_usd
+            if (preserve_pause_at_cost or disk_state.armed_for_next_resume)
+            else None
+        )
+        write_operator_pause_state(
+            self.session_directory,
+            pause_at_cost_usd=next_target,
+            armed_for_next_resume=False,
+            triggered_pause=None,
+        )
+        self.pause_at_cost_usd = next_target
+        self._operator_pause_file_sig = self._stat_operator_pause_file()
+
+    def _check_pause_at_cost_limit(self, current_cost_usd: float) -> bool:
+        """Trigger a clean lossless review pause once `current_cost_usd` reaches `pause_at_cost_usd`."""
+        target = self.pause_at_cost_usd
+        if (
+            target is None
+            or self.shutting_down
+            or self.standby
+            or self._run_settlement.is_latched
+            or current_cost_usd < target
+        ):
+            return False
+        self._trigger_spend_checkpoint_pause(current_cost_usd, target)
+        return True
+
+    def _poll_pause_at_cost_limit(
+        self,
+        *,
+        coupled_snapshot: EffectiveSessionBudgetSnapshot | None = None,
+    ) -> None:
+        """Re-evaluate `pause_at_cost_usd` against effective spend on periodic host ticks."""
+        if self.pause_at_cost_usd is None or self.shutting_down:
+            return
+        eff = coupled_snapshot
+        if eff is None:
+            eff = resolve_effective_session_budget_and_usage(
+                self.session_directory,
+                own_usage=self.cached_usage_summary,
+                active_seconds=self.task.elapsed_seconds,
+            )
+        if eff.is_coupled:
+            effective_cost = max(self.task.used_cost_usd, eff.combined_usage.total.cost_usd)
+        else:
+            cached_cost = (
+                self.cached_usage_summary.total.cost_usd
+                if self.cached_usage_summary is not None
+                else 0.0
+            )
+            effective_cost = max(self.task.used_cost_usd, cached_cost)
+        self._check_pause_at_cost_limit(effective_cost)
+
+    def _trigger_spend_checkpoint_pause(
+        self,
+        current_cost_usd: float,
+        target_cost_usd: float,
+    ) -> None:
+        """Consume `pause_at_cost_usd`, record operator-only details, and pause cleanly without `TaskStop`."""
+        self.pause_at_cost_usd = None
+        if not self.storage_abandoned:
+            write_operator_pause_state(
+                self.session_directory,
+                pause_at_cost_usd=None,
+                armed_for_next_resume=False,
+                triggered_pause=(current_cost_usd, target_cost_usd),
+            )
+            self._operator_pause_file_sig = self._stat_operator_pause_file()
+        neutral_reason = "Paused by user request."
+        self.operator_pause_reason = neutral_reason
+        self.stop_reason = neutral_reason
+        self.report_outcome = neutral_reason
+        self.shutting_down = True
+        self.mark_session_stopping_mode("pause")
+        self.task.close_submissions()
+        self.stop_requested.set()
+        self.coordinator_wake_event.set()
+        self.active_event.set()
+        self.report_requested.set()
+        self.after_operator_stop(finish_task=False)
 
     def on_usage_updated(self, summary: SessionUsageSummary) -> None:
-        """Enforce cumulative whole-task, coupled outer+inner, and per-harness budget caps."""
+        """Enforce cumulative whole-task, coupled outer+inner, one-shot spend-pause, and per-harness caps."""
         if self.shutting_down:
             return
         if self.subworkflow_reparse_task:
@@ -1829,7 +1962,14 @@ class TaskPoolWorkflow(BaseWorkflow):
             priced_tokens=summary.total.priced_tokens,
             unpriced_tokens=summary.total.unpriced_tokens,
         )
-        self._check_coupled_session_budget_limit(own_usage=summary)
+        eff = self._check_coupled_session_budget_limit(own_usage=summary)
+        effective_cost = (
+            max(self.task.used_cost_usd, eff.combined_usage.total.cost_usd)
+            if eff is not None and eff.is_coupled
+            else max(self.task.used_cost_usd, summary.total.cost_usd)
+        )
+        if self.task.should_stop or self._check_pause_at_cost_limit(effective_cost):
+            return
         for hk, reason in self.task.exhausted_harness_budgets().items():
             if hk not in self.agent_scheduler.exhausted_harnesses:
                 self.subflow_tasks.create_task(self.handle_harness_budget_exhausted(hk, reason))

@@ -32,6 +32,7 @@ RESUME_OVERRIDE_OPTIONS = frozenset(
         "--no-elastic-slots",
         "--auto-resume-on-quota-reset",
         "--no-auto-resume-on-quota-reset",
+        "--pause-after-cost",
     }
 )
 
@@ -45,6 +46,7 @@ CHECK_REJECTED_OPTIONS = frozenset(
         "--no-elastic-slots",
         "--auto-resume-on-quota-reset",
         "--no-auto-resume-on-quota-reset",
+        "--pause-after-cost",
     }
 )
 
@@ -92,6 +94,11 @@ def validate_config(config: Config, arguments: Sequence[str]) -> None:
         raise SystemExit(2)
     if config.budget is not None and (not math.isfinite(config.budget) or config.budget <= 0):
         print("forersi: --budget must be a positive USD amount.", file=sys.stderr)
+        raise SystemExit(2)
+    if config.workflow.pause_after_cost is not None and (
+        not math.isfinite(config.workflow.pause_after_cost) or config.workflow.pause_after_cost <= 0
+    ):
+        print("forersi: --pause-after-cost must be a positive USD amount.", file=sys.stderr)
         raise SystemExit(2)
     if config.session_action == "check":
         rejected_check = sorted(

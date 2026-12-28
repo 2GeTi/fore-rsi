@@ -74,9 +74,16 @@ from forersi.workflow_runtimes.handoffs.quota_recovery import (
 )
 from forersi.workflow_runtimes.monitoring.member_snapshot import read_preserved_pause_member_states
 from forersi.workflow_runtimes.subworkflows import resolve_enclosing_parent_session_dir
-from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
+from forersi.workflow_runtimes.workflow_runner import WorkflowRunner, read_operator_pause_state
 
-_ACTIONABLE_PAUSE_KINDS: tuple[str, ...] = ("quota", "auth", "budget", "deadline", "fault")
+_ACTIONABLE_PAUSE_KINDS: tuple[str, ...] = (
+    "quota",
+    "auth",
+    "budget",
+    "deadline",
+    "spend_pause",
+    "fault",
+)
 
 __all__ = [
     "PauseAlertResolution",
@@ -178,6 +185,14 @@ def diagnose_session_pause(
             paused_at=paused_at,
         )
         quota_inspection = (det_reset, switched_ready)
+    spend_checkpoint_pause: tuple[float, float] | None = None
+    if (
+        session_directory is not None
+        and task_stop is None
+        and state_value in ("stopped", "paused")
+        and (not compact_raw or is_controlled_operator_stop_reason(compact_raw))
+    ):
+        spend_checkpoint_pause = read_operator_pause_state(session_directory).triggered_pause
     return summarize_pause_reason(
         state_value=state_value,
         stop_reason=stop_reason,
@@ -189,6 +204,7 @@ def diagnose_session_pause(
         auto_resume_enabled=auto_resume_enabled,
         quota_inspection=quota_inspection,
         ssh_disconnect_error=ssh_disconnect_error,
+        spend_checkpoint_pause=spend_checkpoint_pause,
     )
 
 
@@ -645,6 +661,8 @@ def format_global_alert_metadata(
     if target is None:
         return ("", "")
     diagnostic = target.diagnostic
+    if diagnostic.kind == "spend_pause":
+        return ("", "")
     kind = (
         "quota_ready"
         if (diagnostic.kind == "quota" and diagnostic.quota_reset_due)

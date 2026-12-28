@@ -122,6 +122,11 @@ class WorkflowConfig:
     elastic_slots: Annotated[bool, arg(prefix_name=False)] = False
     # Automatically resume a quota-paused session on rolling quota reset and recover unexpected host kills.
     auto_resume_on_quota_reset: Annotated[bool, arg(prefix_name=False)] = False
+    # Pause cleanly after spending this many additional USD in the current run or resume segment (one-shot, host runtime only).
+    pause_after_cost: Annotated[
+        float | None,
+        arg(name="pause-after-cost", metavar="USD", prefix_name=False, help_behavior_hint=""),
+    ] = None
 
     def __post_init__(self) -> None:
         """Validate positive retry threshold and normalize comma-separated `--reference` names."""

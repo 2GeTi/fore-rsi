@@ -149,6 +149,8 @@ class SessionViewSnapshot:
     workflow_state: WorkflowState | None
     standby_live: bool
     stop_reason: str | None
+    pause_at_cost_usd: float | None
+    pause_effective_spent_usd: float | None
     workflow_signature: tuple[int, int] | None
     has_task_report: bool
     usage_summary: SessionUsageSummary
@@ -194,6 +196,10 @@ class SessionViewSnapshot:
             self.workflow_state,
             self.standby_live,
             self.stop_reason,
+            self.pause_at_cost_usd,
+            round(self.pause_effective_spent_usd, 2)
+            if self.pause_effective_spent_usd is not None
+            else None,
             self.report_paths,
             self.has_task_report,
             self.usage_summary.total,
@@ -295,6 +301,8 @@ class SessionPollCache:
         self.usage_poll_tick = 0
         self.live_usage_synced = False
         self.usage_summary = SessionUsageSummary()
+        self.cached_pause_effective_spent_usd: float | None = None
+        self.cached_pause_effective_sig: object = None
         self.reference_models: dict[str, str] = {}
         self.sidecar_graph_cache.clear()
 
@@ -422,6 +430,9 @@ class SessionPollCache:
                 fallback_charts=bool(self.items and not report_paths),
             )
         )
+        from forersi.workflow_runtimes.workflow_runner import read_operator_pause_state
+
+        pause_at_cost_usd = read_operator_pause_state(self.session_directory).pause_at_cost_usd
         sidecar_projection = self.sidecar_graph_cache.poll(
             session_directory=self.session_directory,
             root_session_directory=self.root_session_directory,
@@ -511,6 +522,74 @@ class SessionPollCache:
             pool_changed=pool_changed,
             state_changed=state_changed,
         )
+        pause_effective_spent_usd: float | None = None
+        if pause_at_cost_usd is None:
+            self.cached_pause_effective_spent_usd = None
+            self.cached_pause_effective_sig = None
+        else:
+            from forersi.workflow_runtimes.monitoring.budget_pacing import (
+                PARENT_OUTER_SESSION_FILENAME,
+                resolve_effective_session_budget_and_usage,
+            )
+
+            managed_children = tuple(child for child in root_inner_sessions if child.managed)
+            has_parent_pointer = (
+                self.session_directory
+                / WorkflowConfig.RUNTIME_DIR_NAME
+                / PARENT_OUTER_SESSION_FILENAME
+            ).is_file()
+            is_potentially_coupled = (
+                bool(managed_children)
+                or has_parent_pointer
+                or not is_root_view
+                or workflow_name == "rsi-default"
+            )
+            if not is_potentially_coupled:
+                pause_effective_spent_usd = usage.total.cost_usd
+                self.cached_pause_effective_spent_usd = pause_effective_spent_usd
+                self.cached_pause_effective_sig = None
+            else:
+                child_usage_sigs = tuple(
+                    (
+                        child.directory,
+                        file_stat_signature(
+                            child.directory / WorkflowConfig.RUNTIME_DIR_NAME / "usage.json"
+                        ),
+                        child.state,
+                    )
+                    for child in managed_children
+                )
+                root_usage_sig = (
+                    None
+                    if is_root_view
+                    else file_stat_signature(
+                        self.root_session_directory
+                        / WorkflowConfig.RUNTIME_DIR_NAME
+                        / "usage.json"
+                    )
+                )
+                spend_sig: object = (
+                    round(usage.total.cost_usd, 6),
+                    usage.total.total_tokens,
+                    root_usage_sig,
+                    child_usage_sigs,
+                )
+                any_coupled_running = raw_state == WorkflowState.RUNNING.value or any(
+                    child.state == WorkflowState.RUNNING.value for child in managed_children
+                )
+                if (
+                    self.cached_pause_effective_spent_usd is None
+                    or spend_sig != self.cached_pause_effective_sig
+                    or (any_coupled_running and self.usage_poll_tick % 3 == 0)
+                ):
+                    self.cached_pause_effective_spent_usd = (
+                        resolve_effective_session_budget_and_usage(
+                            self.session_directory,
+                            own_usage=usage,
+                        ).combined_usage.total.cost_usd
+                    )
+                    self.cached_pause_effective_sig = spend_sig
+                pause_effective_spent_usd = self.cached_pause_effective_spent_usd
         resource_telemetry = read_resource_telemetry(self.session_directory, self.items)
 
         _, _, root_workflow_state, root_standby_live, root_stop_reason = _parse_workflow_record(
@@ -640,6 +719,8 @@ class SessionPollCache:
             workflow_state=workflow_state,
             standby_live=standby_live,
             stop_reason=stop_reason,
+            pause_at_cost_usd=pause_at_cost_usd,
+            pause_effective_spent_usd=pause_effective_spent_usd,
             workflow_signature=workflow_signature,
             has_task_report=has_task_report,
             usage_summary=usage,

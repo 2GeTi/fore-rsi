@@ -1560,6 +1560,12 @@ def build_file_signature(
                 1 if standby_live else 0,
             ]
         )
+    elif len(relative_parts) >= 2 and tuple(relative_parts[-2:]) == (
+        "runtime",
+        "operator_pause.json",
+    ):
+        with suppress(OSError):
+            parts.append(zlib.crc32(full_path.read_bytes()))
     return tuple(parts)
 
 
@@ -1711,15 +1717,18 @@ def handle_remote_control_command(
             )
     elif command_kind == "resume_request":
         raw_record = _read_json(record_file)
+        preserve_pause = bool(command_message.get("preserve_pause_at_cost"))
         _, _, standby_live = reconcile_remote_workflow_record(
             raw_record,
             session_directory=target_workflow_dir,
         )
         if standby_live:
-            write_atomic_remote_bytes(
-                target_workflow_dir / "runtime" / ".resume-request", b"resume\n"
-            )
+            payload = b"resume_preserve_pause\n" if preserve_pause else b"resume\n"
+            write_atomic_remote_bytes(target_workflow_dir / "runtime" / ".resume-request", payload)
         else:
+            child_env = (
+                {**os.environ, "FORERSI_PRESERVE_PAUSE_AT_COST": "1"} if preserve_pause else None
+            )
             with suppress(OSError, subprocess.SubprocessError):
                 subprocess.Popen(
                     build_remote_forersi_cli_command(
@@ -1729,6 +1738,7 @@ def handle_remote_control_command(
                         session_directory=target_workflow_dir,
                         record=raw_record,
                     ),
+                    env=child_env,
                     stdin=subprocess.DEVNULL,
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
@@ -1887,6 +1897,9 @@ def apply_remote_workflow_preferences(
     raw_harness = command_message.get("harness")
     has_entry_model = "entry_model" in command_message
     raw_entry_model = command_message.get("entry_model")
+    has_pause_at_cost = bool(command_message.get("has_pause_at_cost"))
+    raw_pause_at_cost = command_message.get("pause_at_cost_usd")
+    armed_for_next_resume = bool(command_message.get("armed_for_next_resume"))
 
     prior_stat = None
     with suppress(OSError):
@@ -1929,6 +1942,39 @@ def apply_remote_workflow_preferences(
             if prior_stat is not None and effective_state != "running":
                 with suppress(OSError):
                     os.utime(record_file, ns=(prior_stat.st_atime_ns, prior_stat.st_mtime_ns))
+
+    if has_pause_at_cost:
+        pause_file = session_directory / "runtime" / "operator_pause.json"
+        existing_pause = _read_json(pause_file)
+        existing_triggered = (
+            existing_pause.get("triggered_pause") if isinstance(existing_pause, dict) else None
+        )
+        raw_rev = existing_pause.get("rev") if isinstance(existing_pause, dict) else 0
+        next_rev = (raw_rev if isinstance(raw_rev, int) and not isinstance(raw_rev, bool) else 0) + 1
+        normalized_pause: float | None = None
+        if (
+            raw_pause_at_cost is not None
+            and not isinstance(raw_pause_at_cost, bool)
+            and isinstance(raw_pause_at_cost, int | float)
+            and math.isfinite(float(raw_pause_at_cost))
+            and float(raw_pause_at_cost) > 0.0
+        ):
+            normalized_pause = round(float(raw_pause_at_cost), 6)
+        if normalized_pause is None and not isinstance(existing_triggered, dict):
+            with suppress(OSError):
+                pause_file.unlink(missing_ok=True)
+        else:
+            next_payload: dict[str, object] = {"rev": next_rev}
+            if normalized_pause is not None:
+                next_payload["pause_at_cost_usd"] = normalized_pause
+                if armed_for_next_resume and effective_state != "running":
+                    next_payload["armed_for_next_resume"] = True
+            if isinstance(existing_triggered, dict):
+                next_payload["triggered_pause"] = existing_triggered
+            encoded_pause = (
+                json.dumps(next_payload, indent=2, ensure_ascii=False) + "\n"
+            ).encode("utf-8")
+            write_atomic_remote_bytes(pause_file, encoded_pause)
 
     should_sync_quota_watcher = (
         isinstance(auto_resume, bool)

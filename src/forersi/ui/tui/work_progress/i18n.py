@@ -27,6 +27,7 @@ from forersi.agent_runtimes.usage.store import (
     localize_role_noun,
     split_member_reference,
 )
+from forersi.agent_runtimes.usage.summary import format_usd
 from forersi.config import UiLanguage
 from forersi.reporting import (
     BASELINE_ID,
@@ -113,6 +114,7 @@ type PauseKind = Literal[
     "auth",
     "budget",
     "deadline",
+    "spend_pause",
     "condition",
     "operator",
     "fault",
@@ -145,15 +147,19 @@ class PauseDiagnostic:
             return COLOR_ROSE
         if self.kind == "quota" and self.quota_reset_due:
             return COLOR_GREEN
+        if self.kind == "spend_pause":
+            return COLOR_SKY
         if self.kind in ("quota", "auth", "budget", "deadline"):
             return COLOR_AMBER
         return COLOR_SLATE
 
     @property
     def glyph(self) -> str:
-        """Return single-cell leading status glyph (`●`, `■`, or `!`)."""
+        """Return single-cell leading status glyph (`●`, `■`, `‖`, or `!`)."""
         if self.kind == "quota" and self.quota_reset_due:
             return "●"
+        if self.kind == "spend_pause":
+            return "‖"
         return "■" if self.kind in ("budget", "deadline") else "!"
 
 
@@ -1609,6 +1615,7 @@ def summarize_pause_reason(
     quota_inspection: tuple[float | None, bool] | None = None,
     task_stop_evidence: str | None = None,
     ssh_disconnect_error: str | None = None,
+    spend_checkpoint_pause: tuple[float, float] | None = None,
 ) -> PauseDiagnostic | None:
     """Classify and localize why a session is currently paused, stopped, or failed."""
     is_zh = language == "zh"
@@ -1766,6 +1773,26 @@ def summarize_pause_reason(
             msg,
             trivial=not raw_multiline or ("\n" not in raw_multiline and len(clean_raw) <= 52),
         )
+
+    if spend_checkpoint_pause is not None:
+        spent_lbl = format_usd(spend_checkpoint_pause[0])
+        target_lbl = format_usd(spend_checkpoint_pause[1])
+        title = "已达阶段花费暂停点" if is_zh else "Spend checkpoint pause reached"
+        short = (
+            f"已达阶段花费暂停点（{target_lbl}）"
+            if is_zh
+            else f"Paused at spend checkpoint ({target_lbl})"
+        )
+        detail = (
+            f"累计花费已达本次设定的暂停水位 {target_lbl}（当前 {spent_lbl}），"
+            "全部现场与检查点已完整保留，复盘后可直接恢复运行。"
+            if is_zh
+            else (
+                f"Cumulative spend reached the one-shot pause watermark ({spent_lbl} / {target_lbl}). "
+                "All in-flight state and checkpoints are preserved; resume anytime after review."
+            )
+        )
+        return _diag("spend_pause", "paused", short, title, detail)
 
     is_standard_operator_msg = is_controlled_operator_stop_reason(raw)
     if task_stop_cause == "operator" or is_standard_operator_msg:

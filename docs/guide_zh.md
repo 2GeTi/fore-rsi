@@ -376,6 +376,8 @@ forersi --session nightly-run
 
 当会话因触达活跃时长、美元（默认 `$80`）或 Token 预算上限而暂停时，运行 `forersi --session nightly-run` 打开面板点击顶部提示栏的一键追加恢复按钮（或按 `b` 在账号与预算面板输入新上限并恢复）；也可以运行 `forersi resume --session nightly-run` 后在聊天窗让 Coordinator 上调预算（命令行的 `--budget` 参数仅用于 `forersi check` 预检）。
 
+如果希望在保持大预算满火力探索的同时分段复盘，可在启动或 `forersi resume` 时传入 `--pause-after-cost USD`，或在按 `b` 打开的账号与预算面板里填写再花自动暂停金额。宿主会按当前累计花费加上该金额记下一次性暂停水位（`rsi-default` 上按内外层合并花费计算），且该水位对场内所有角色完全不可见。花满后会触发无损暂停并保留全部在途对话、工作树、排队评测与检查点，同时自动清零本次水位；之后执行不带参数的 `forersi resume` 不会自动再装一段，而中途因配额耗尽触发 `--auto-resume-on-quota-reset` 自动续跑时会继续沿用未走完的原水位。
+
 当 Antigravity、Codex、Claude Code 或 Pi 的已保存账号触发额度上限或短期 OAuth 授权到期时，ForeRSI 会仅将受影响席位平滑切换到会话并发池中下一个健康账号，全部启用账号不可用后再递补同角色的后备模型；若当前没有可用的后备账号或后备模型，整场会话会保留各成员原有的名称、对话历史与在途实验租约原地暂停，换号或额度重置后恢复运行时直接在原成员槽位上接着往下跑。自动续跑默认关闭；开启 `--auto-resume-on-quota-reset` 或面板开关后，系统会在重置时刻到达并经过一段随机抖动宽限期后自动恢复，同时在宿主进程遭遇意外强杀时从最新断点自动拉起，但不会误重启你手动暂停或用 `forersi stop` 停下的会话。
 
 在本机桌面从不支持 Kitty 内联 PNG 图表的终端启动交互会话时，若系统装有 Ghostty、Kitty 或 WezTerm（Windows 下为 WezTerm），ForeRSI 会自动切到该图形终端以支持顺滑鼠标操作与内联图表；希望留在当前终端时，启动前设置 `FORERSI_HOST_TERMINAL=current`。
@@ -410,7 +412,7 @@ forersi resume --session /data/runs/sglang-round1
 会话启动后无需等整轮跑完，随时切到 Coordinator 对话窗用日常语言下达指令即可调整方向或资源：
 
 - 调整探索方向：通知 Coordinator 停掉低收益分支、补充新的技术线索（空闲的 Explorer 会按序接手），或开关弹性并发槽位。
-- 热更新预算与团队规模：在 `Work progress` 按 `b` 打开账号与预算面板，可在不中断在跑成员的前提下修改时长、Token 与美元上限、各后端分项限额、角色并发数与模型，也可直接在聊天窗让 Coordinator 修改。
+- 热更新预算与团队规模：在 `Work progress` 按 `b` 打开账号与预算面板，可在不中断在跑成员的前提下修改时长、Token 与美元上限、各后端分项限额、单次再花自动暂停水位、角色并发数与模型，任务级预算与角色也可直接在聊天窗让 Coordinator 修改。
 
 ### 异常巡检与知识子工作流
 

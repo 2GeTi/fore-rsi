@@ -375,6 +375,7 @@ class BaseWorkflow(ABC):
         self.storage_abandoned = False
         self.stop_reason: str | None = None
         self.report_outcome: str | None = None
+        self.pause_at_cost_usd: float | None = None
         self.node_usage_loaded = False
         self.by_node_usage: dict[str, TokenUsage] = {}
         self.member_usage_watermarks: dict[str, TokenUsage] = {}

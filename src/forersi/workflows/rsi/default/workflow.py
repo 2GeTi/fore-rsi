@@ -60,7 +60,12 @@ from forersi.workflow_runtimes.handoffs.quota_recovery import (
     spawn_detached_session_resume,
 )
 from forersi.workflow_runtimes.handoffs.turn_errors import first_recoverable_fault
-from forersi.workflow_runtimes.monitoring.budget_pacing import write_parent_outer_session_pointer
+from forersi.workflow_runtimes.monitoring.budget_pacing import (
+    EffectiveSessionBudgetSnapshot,
+    collect_richer_session_usage,
+    select_richer_session_usage,
+    write_parent_outer_session_pointer,
+)
 from forersi.workflow_runtimes.monitoring.session_monitor import (
     SessionMonitor,
     collect_target_accessible_directories,
@@ -163,13 +168,13 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
             --> [finally]: latch primary exit + drain sidecars uncancelled
         """
         self.lead_subflow_concluded = False
-        if (
-            self.resume
-            and not self.standby
-            and not self.shutting_down
-            and not self.stop_requested.is_set()
-            and not self.task.should_stop
-        ):
+        if self.checkpoint.managed_inner_sessions:
+            self.refresh_combined_budget_usage(force=True)
+        else:
+            self._poll_pause_at_cost_limit()
+        if self.shutting_down or self.stop_requested.is_set() or self.task.should_stop:
+            return
+        if self.resume and not self.standby:
             await resume_paused_managed_inner_sessions(self)
         watchdog_task = asyncio.create_task(run_attached_watchdog_sidecar(self))
         knowledge_task = asyncio.create_task(self.knowledge_live_sidecar.run())
@@ -402,7 +407,7 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
     def after_checkpoint_restored(self) -> None:
         """Restore resident Coordinator state and refresh combined outer + inner budget accounting."""
         super().after_checkpoint_restored()
-        self.refresh_combined_budget_usage()
+        self.refresh_combined_budget_usage(force=True)
 
     def extra_retire_cleanup(self) -> None:
         """Clear `observing_candidate_id` when retiring active candidates."""
@@ -759,32 +764,51 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
         merged_by_harness = normalize_harness_usage_map(summary.by_harness)
         for hk, hu in inner_by_harness.items():
             merged_by_harness[hk] = merged_by_harness.get(hk, TokenUsage()).add(hu)
+        combined_cost = summary.total.cost_usd + inner_total.cost_usd
         self.task.record_usage(
             total_tokens=summary.total.total_tokens + inner_total.total_tokens,
-            cost_usd=summary.total.cost_usd + inner_total.cost_usd,
+            cost_usd=combined_cost,
             by_harness=merged_by_harness,
             priced_tokens=summary.total.priced_tokens + inner_total.priced_tokens,
             unpriced_tokens=summary.total.unpriced_tokens + inner_total.unpriced_tokens,
         )
+        if self.task.should_stop or self._check_pause_at_cost_limit(
+            max(self.task.used_cost_usd, combined_cost)
+        ):
+            return
         for hk, reason in self.task.exhausted_harness_budgets().items():
             if hk not in self.agent_scheduler.exhausted_harnesses:
                 self.subflow_tasks.create_task(self.handle_harness_budget_exhausted(hk, reason))
 
-    def refresh_combined_budget_usage(self) -> None:
+    def _poll_pause_at_cost_limit(
+        self,
+        *,
+        coupled_snapshot: EffectiveSessionBudgetSnapshot | None = None,
+    ) -> None:
+        """Poll merged outer+inner spend against `pause_at_cost_usd` during active supervision."""
+        if self.pause_at_cost_usd is None or self.shutting_down:
+            return
+        if self.checkpoint.managed_inner_sessions:
+            self.refresh_combined_budget_usage()
+        else:
+            super()._poll_pause_at_cost_limit(coupled_snapshot=coupled_snapshot)
+
+    def refresh_combined_budget_usage(self, *, force: bool = False) -> None:
         """Poll managed inner `usage.json` during zero-token monitor sleeps."""
         if self.shutting_down or not self.checkpoint.managed_inner_sessions:
             return
         now = monotonic()
-        if (now - self.last_combined_budget_refresh_at) < 2.5:
+        if not force and (now - self.last_combined_budget_refresh_at) < 2.5:
             return
         self.last_combined_budget_refresh_at = now
         for inner_dir in self.list_existing_managed_inner_directories():
             if inner_dir not in self._cadence_synced_inners:
                 sync_outer_cadence_to_managed_inner(self, inner_dir)
         inner_total, inner_by_harness, _ = collect_managed_inner_usages(self)
-        summary = self.cached_usage_summary or self.collect_usage()
+        disk_outer = collect_richer_session_usage(self.session_directory)
+        summary = select_richer_session_usage(disk_outer, self.cached_usage_summary)
         self.on_usage_updated(summary, precomputed_inner=(inner_total, inner_by_harness))
-        if self.task.should_stop:
+        if self.task.should_stop or self.shutting_down or self.stop_requested.is_set():
             self.operator_interrupt.set()
             return
 
@@ -813,7 +837,11 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
                     and (snap.session_name, due_sig) not in self.auto_resumed_inner_quota_signatures
                 ):
                     self.auto_resumed_inner_quota_signatures.add((snap.session_name, due_sig))
-                    spawn_detached_session_resume(snap.session_name, inner_dir.parent)
+                    spawn_detached_session_resume(
+                        snap.session_name,
+                        inner_dir.parent,
+                        preserve_pause_at_cost=True,
+                    )
 
     async def resume_paused_managed_inner_sessions(self) -> list[str]:
         """Symmetrically resume paused managed inner sessions when `forersi resume --session <outer>` runs."""

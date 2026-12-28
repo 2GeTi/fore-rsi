@@ -655,6 +655,15 @@ class LeadCheckerPoolWorkflow[
             if self.task.current_task is not None and not self.subworkflow_reparse_task:
                 await self.apply_saved_task_quotas(self.task.current_task)
             self.restore_saved_checkpoint()
+        if self.shutting_down or self.stop_requested.is_set():
+            if not self.standby and (
+                self.task.should_stop or self.operator_pause_reason is not None
+            ):
+                await self.after_lead_subflow()
+                return WorkflowState.STOPPED
+            if not self.was_activated and self.prior_state is not None:
+                return cast("Literal[WorkflowState.STOPPED] | None", self.prior_state)
+            return WorkflowState.STOPPED
 
         needs_operator_update = (
             bool(workspace_id)
@@ -725,6 +734,11 @@ class LeadCheckerPoolWorkflow[
 
         await self.wait_until_active()
         if self.shutting_down or self.stop_requested.is_set():
+            if not self.standby and (
+                self.task.should_stop or self.operator_pause_reason is not None
+            ):
+                await self.after_lead_subflow()
+                return WorkflowState.STOPPED
             if not self.was_activated and self.prior_state is not None:
                 return cast("Literal[WorkflowState.STOPPED] | None", self.prior_state)
             return WorkflowState.STOPPED
@@ -757,6 +771,11 @@ class LeadCheckerPoolWorkflow[
         if revision is None:
             revision = await self.task.wait_for_revision()
         if revision is None or self.shutting_down or self.stop_requested.is_set():
+            if not self.standby and (
+                self.task.should_stop or self.operator_pause_reason is not None
+            ):
+                await self.after_lead_subflow()
+                return WorkflowState.STOPPED
             if not self.was_activated and self.prior_state is not None:
                 return cast("Literal[WorkflowState.STOPPED] | None", self.prior_state)
             return WorkflowState.STOPPED
@@ -2016,11 +2035,15 @@ class LeadCheckerPoolWorkflow[
         self.publish_agent_states()
         return True
 
-    async def activate_from_coordinator(self) -> None:
+    async def activate_from_coordinator(
+        self,
+        *,
+        preserve_pause_at_cost: bool = False,
+    ) -> None:
         """Transition out of `standby` (when needed), restore quotas, and wake `wait_until_active`."""
         if self.task.current_task is not None:
             await self.apply_saved_task_quotas(self.task.current_task)
-        await super().activate_from_coordinator()
+        await super().activate_from_coordinator(preserve_pause_at_cost=preserve_pause_at_cost)
 
     async def wait_for_terminal_stop(self) -> None:
         """Block until either `Task.wait_for_stop()` latches or an operator stop is requested."""

@@ -23,9 +23,7 @@ from loguru import logger
 from forersi.agent_runtimes.usage.summary import (
     SessionUsageSummary,
     TokenUsage,
-    collect_session_usage,
     normalize_harness_usage_map,
-    read_saved_session_usage,
 )
 from forersi.config import WorkflowConfig
 from forersi.reporting import BASELINE_ID
@@ -44,6 +42,7 @@ from forersi.workflow_runtimes.monitoring.budget_pacing import (
     OVERSIGHT_ROLE_NAMES,
     SIDECAR_KNOWLEDGE_ROLE_NAMES,
     ProportionalPacingSnapshot,
+    collect_richer_session_usage,
     resolve_session_proportional_pacing,
 )
 from forersi.workflow_runtimes.monitoring.session_monitor import (
@@ -360,13 +359,7 @@ def collect_managed_inner_usages(
     ):
         if resolved in subworkflow_dirs:
             continue
-        live = collect_session_usage(resolved)
-        saved = read_saved_session_usage(resolved)
-        chosen = (
-            saved
-            if saved is not None and saved.total.total_tokens > live.total.total_tokens
-            else live
-        )
+        chosen = collect_richer_session_usage(resolved)
         usage_by_dir[resolved] = chosen
         extra_total = extra_total.add(chosen.total)
         for hk, hu in normalize_harness_usage_map(chosen.by_harness).items():
