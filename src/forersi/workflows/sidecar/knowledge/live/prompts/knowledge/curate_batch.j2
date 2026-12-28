@@ -14,11 +14,11 @@ Live knowledge turn #{{ curation_turn_number }} for `{{ target_session_directory
 {% if batch_node_ids %}- Newly settled empirical nodes for Duty-1 curation & write-time belief revision: {{ batch_node_ids | human_list(code=true) }} (previously curated: `{{ processed_node_ids | length }}`)
 {% elif proactive_scouting_active or scout_focuses %}- Newly settled empirical nodes: none on this wake (proactive blind-spot scouting turn)
 {% else %}- Newly settled empirical nodes: none on this wake (operator-steered curation pass; previously curated: `{{ processed_node_ids | length }}`)
-{% endif %}{% if proactive_scouting_active %}- Active Duty-2 proactive blind-spot scouting triggers (focus on the highest-leverage uncovered bottlenecks, then rest at 0 tokens):
-{% for desc in scout_trigger_descriptions %}  - {{ desc }}
-{% endfor %}{% endif %}{% if scout_focuses %}- Explicit blind-spot focus requested by `Watchdog` / `Coordinator`:
-{% for foc in scout_focuses %}  - {{ foc }}
-{% endfor %}{% endif %}- Shared primary external caches: literature `{{ literature_cache_dir }}`, repositories `{{ repos_cache_dir }}`
+{% endif %}{% if proactive_scouting_active %}- Active Duty-2 proactive blind-spot scouting triggers (recorded in full in `{{ dossier_path }}`; focus on the highest-leverage uncovered bottlenecks, then rest at 0 tokens): {{ scout_trigger_descriptions | length }} trigger(s) active.
+{% endif %}{% if scout_focuses %}- Explicit blind-spot focus requested by `Watchdog` / `Coordinator` (details in `{{ dossier_path }}`):
+{% for foc in scout_focuses[:2] %}  - {{ foc }}
+{% endfor %}{% if (scout_focuses | length) > 2 %}  - (+{{ (scout_focuses | length) - 2 }} additional focus note(s) in `{{ dossier_path }}`)
+{% endif %}{% endif %}- Shared primary external caches: literature `{{ literature_cache_dir }}`, repositories `{{ repos_cache_dir }}`
 - Full-lifecycle `0..N` empirical & blind-spot dossier on disk: `{{ dossier_path }}`
 {% if paired_overlay_dir %}- Paired local companion overlay directory (write private `<category>/<slug>/` companion files here by absolute path; keep `<category>/<slug>.md` and `index.md` solely in `{{ target_knowledge_dir }}`): `{{ paired_overlay_dir }}`
 {% endif %}

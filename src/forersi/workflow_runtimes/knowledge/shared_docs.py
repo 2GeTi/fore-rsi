@@ -25,6 +25,7 @@ __all__ = [
     "EPHEMERAL_SHARED_DIRS",
     "MESSAGES_DIR_NAME",
     "NETWORK_REACHABILITY_ENV_VAR",
+    "OPERATOR_INTENT_FILENAME",
     "PER_ITEM_WRAPPER_RE",
     "SHARED_DIR_NAME",
     "TEXT_EXTENSIONS",
@@ -34,11 +35,14 @@ __all__ = [
     "SharedDocs",
     "SharedVisibilityScope",
     "count_cached_corpus_entries",
+    "extract_operator_intent_headings",
     "extract_target_profile_top_bottleneck",
     "format_byte_size",
+    "is_operator_intent_entry_heading",
     "list_cached_corpus_entries",
     "normalize_team_message_newlines",
     "probe_network_reachability",
+    "split_operator_intent_document",
 ]
 
 type SharedVisibilityScope = Literal["global", "workgroup", "member"]
@@ -49,7 +53,12 @@ _REACHABILITY_TTL_SECONDS = 120.0
 _CACHED_REACHABILITY: tuple[float, NetworkReachability] | None = None
 
 SHARED_DIR_NAME = "shared"
+OPERATOR_INTENT_FILENAME = "operator_intent.md"
 CODEBASE_HOTSPOTS_FILENAME = "codebase_hotspots.md"
+_OPERATOR_INTENT_HEADING_RE = re.compile(r"^## \[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}Z\] \S.*$")
+_OPERATOR_INTENT_ENTRY_SPLIT_RE = re.compile(
+    r"(?m)(?=^## \[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}Z\] \S)"
+)
 MESSAGES_DIR_NAME = "messages"
 WORKGROUPS_SHARED_DIR_NAME = "workgroups"
 MAX_SHARED_PREVIEW_BYTES = 512 * 1024
@@ -654,6 +663,43 @@ def list_cached_corpus_entries(
                 ):
                     repos.append(entry)
     return tuple(papers), tuple(repos)
+
+
+def is_operator_intent_entry_heading(line: str) -> bool:
+    """Return whether `line` is a UTC-timestamped `operator_intent.md` top-level entry heading."""
+    return bool(_OPERATOR_INTENT_HEADING_RE.match(line.strip()))
+
+
+def extract_operator_intent_headings(raw_text: str) -> list[str]:
+    """Return stripped `[YYYY-MM-DD HH:MM:SSZ] <source>` headings from `operator_intent.md`."""
+    return [
+        " ".join(line.strip()[3:].split())
+        for line in raw_text.splitlines()
+        if is_operator_intent_entry_heading(line)
+    ]
+
+
+def split_operator_intent_document(raw_text: str) -> tuple[str, list[tuple[str, str, str]]]:
+    """Split `operator_intent.md` on UTC-timestamped headings into `(preamble, [(full_block, source_title, body_text), ...])`."""
+    parts = _OPERATOR_INTENT_ENTRY_SPLIT_RE.split(raw_text)
+    preamble = ""
+    blocks: list[tuple[str, str, str]] = []
+    for part in parts:
+        cleaned = part.strip()
+        if not cleaned:
+            continue
+        first_line, _, body = cleaned.partition("\n")
+        if is_operator_intent_entry_heading(first_line):
+            _, _, raw_source = first_line.partition("] ")
+            blocks.append((cleaned, raw_source.strip(), body.strip()))
+        elif not preamble:
+            preamble = cleaned
+        elif blocks:
+            prev_full, prev_source, prev_body = blocks[-1]
+            merged_full = f"{prev_full}\n\n{cleaned}"
+            merged_body = f"{prev_body}\n\n{cleaned}".strip() if prev_body else cleaned
+            blocks[-1] = (merged_full, prev_source, merged_body)
+    return preamble, blocks
 
 
 def count_cached_corpus_entries(

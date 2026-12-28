@@ -590,10 +590,13 @@ class InFlightPulseMonitor:
         criteria: InFlightWakeCriteria | None = None,
         exempt_edit_roles: frozenset[str] | set[str] = frozenset(),
         suppress_routine_members: frozenset[str] | set[str] = frozenset(),
+        idle_eval_units: tuple[int, int] = (0, 0),
     ) -> list[str]:
         """Return watermark-debounced mid-turn supervisor wakeup reasons for `pulses`."""
         signals: list[str] = []
         crit = criteria or self.criteria
+        free_u, total_u = idle_eval_units
+        all_eval_units_idle = total_u > 0 and free_u >= total_u
         with self.lock:
             for pulse in pulses:
                 key = (session_key, pulse.member)
@@ -628,11 +631,30 @@ class InFlightPulseMonitor:
                         or pulse.writes_since_last_exec < crit.min_unprobed_writes
                     )
                 )
-                effective_churn_stride = (
-                    crit.step_churn_tool_calls * 2
-                    if crit.step_churn_tool_calls > 0 and clean_full_block_turn
-                    else crit.step_churn_tool_calls
+                is_explorer_active_step = role_name == "Explorer" and step_key in (
+                    "select_direction",
+                    "implement_and_probe",
                 )
+                idle_eval_explorer_grind = (
+                    all_eval_units_idle
+                    and is_explorer_active_step
+                    and (pulse.turn_micro_slice_reads > 0 or pulse.turn_exec_calls == 0)
+                )
+                if crit.step_churn_tool_calls <= 0:
+                    effective_churn_stride = 0
+                elif idle_eval_explorer_grind:
+                    effective_churn_stride = max(1, crit.step_churn_tool_calls // 2)
+                elif clean_full_block_turn:
+                    effective_churn_stride = crit.step_churn_tool_calls * 2
+                else:
+                    effective_churn_stride = crit.step_churn_tool_calls
+
+                if crit.max_turn_micro_slice_reads <= 0:
+                    effective_slice_stride = 0
+                elif all_eval_units_idle and is_explorer_active_step:
+                    effective_slice_stride = max(1, crit.max_turn_micro_slice_reads // 2)
+                else:
+                    effective_slice_stride = crit.max_turn_micro_slice_reads
 
                 if (
                     not suppressed
@@ -699,36 +721,48 @@ class InFlightPulseMonitor:
                     and pulse.state == "running"
                     and step_key not in _PASSIVE_CHURN_EXEMPT_STEPS
                 ):
-                    if (
-                        next_wm := _advance_stride_watermark(
-                            pulse.turn_tool_calls,
-                            wm.turn_churn_watermark,
-                            effective_churn_stride,
-                        )
-                    ) is not None:
-                        wm.turn_churn_watermark = next_wm
+                    next_wm = _advance_stride_watermark(
+                        pulse.turn_tool_calls,
+                        wm.turn_churn_watermark,
+                        effective_churn_stride,
+                    )
+                    next_sl = _advance_stride_watermark(
+                        pulse.turn_micro_slice_reads,
+                        wm.turn_micro_slice_watermark,
+                        effective_slice_stride,
+                    )
+                    if idle_eval_explorer_grind and (next_wm is not None or next_sl is not None):
+                        if next_wm is not None:
+                            wm.turn_churn_watermark = next_wm
+                        if next_sl is not None:
+                            wm.turn_micro_slice_watermark = next_sl
                         signals.append(
-                            f"inflight_step_churn_checkpoint({pulse.member},"
-                            f"step={pulse.step or 'active'},turn_tool_calls={pulse.turn_tool_calls},"
-                            f"turn_reads={pulse.turn_read_calls},"
+                            f"idle_units_with_inflight_explorer_grind("
+                            f"member={pulse.member},step={pulse.step or step_key or 'active'},"
+                            f"free_units={free_u}/{total_u},"
+                            f"turn_tool_calls={pulse.turn_tool_calls},"
                             f"turn_micro_slices={pulse.turn_micro_slice_reads},"
-                            f"total_tool_calls={pulse.tool_calls_total})"
+                            f"turn_execs={pulse.turn_exec_calls})"
                         )
-                    if (
-                        next_sl := _advance_stride_watermark(
-                            pulse.turn_micro_slice_reads,
-                            wm.turn_micro_slice_watermark,
-                            crit.max_turn_micro_slice_reads,
-                        )
-                    ) is not None:
-                        wm.turn_micro_slice_watermark = next_sl
-                        signals.append(
-                            f"inflight_micro_slice_churn({pulse.member},"
-                            f"step={pulse.step or 'active'},"
-                            f"turn_micro_slices={pulse.turn_micro_slice_reads},"
-                            f"turn_file_slices={pulse.turn_file_slice_reads},"
-                            f"turn_reads={pulse.turn_read_calls})"
-                        )
+                    else:
+                        if next_wm is not None:
+                            wm.turn_churn_watermark = next_wm
+                            signals.append(
+                                f"inflight_step_churn_checkpoint({pulse.member},"
+                                f"step={pulse.step or 'active'},turn_tool_calls={pulse.turn_tool_calls},"
+                                f"turn_reads={pulse.turn_read_calls},"
+                                f"turn_micro_slices={pulse.turn_micro_slice_reads},"
+                                f"total_tool_calls={pulse.tool_calls_total})"
+                            )
+                        if next_sl is not None:
+                            wm.turn_micro_slice_watermark = next_sl
+                            signals.append(
+                                f"inflight_micro_slice_churn({pulse.member},"
+                                f"step={pulse.step or 'active'},"
+                                f"turn_micro_slices={pulse.turn_micro_slice_reads},"
+                                f"turn_file_slices={pulse.turn_file_slice_reads},"
+                                f"turn_reads={pulse.turn_read_calls})"
+                            )
 
                 if (
                     pulse.idle_leased_units

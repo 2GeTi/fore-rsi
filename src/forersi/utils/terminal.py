@@ -36,15 +36,19 @@ __all__ = [
     "ensure_terminal_pane",
     "json_wire_byte_len",
     "list_terminal_panes",
+    "read_terminal_agent",
     "remove_terminal_pane",
     "report_terminal_metadata",
     "run_terminal",
+    "send_terminal_agent_keys",
+    "submit_terminal_agent_prompt",
     "subscribe_terminal_events",
     "terminal_attached_clients",
     "terminal_command",
     "terminal_executable",
     "terminal_session_snapshot",
     "terminal_socket_path",
+    "wait_terminal_agent",
 ]
 
 PANE_FOCUS_SUBSCRIPTIONS: tuple[dict[str, str], ...] = (
@@ -57,15 +61,15 @@ PANE_FOCUS_EVENTS: frozenset[str] = frozenset(
     {"pane_focused", "tab_focused", "workspace_focused", "pane_closed"}
 )
 
-MAX_IDLE_RPC_CONNECTIONS = 8
-RPC_STREAM_READ_LIMIT_BYTES = 16 * 1024 * 1024
+_MAX_IDLE_RPC_CONNECTIONS = 8
+_RPC_STREAM_READ_LIMIT_BYTES = 16 * 1024 * 1024
 MAX_RPC_REQUEST_BYTES = 64 * 1024 * 1024
 DORMANT_JSON_WIRE_BYTE_CAP = 48 * 1024 * 1024
 _OSC_777_FOLD_PREFIX = "\x1b]777;fold;"
 _OSC_777_FOLD_RE = re.compile(r"\x1b\]777;fold;\d+;[A-Za-z0-9+/=]*\x07")
 _TRAILING_PARTIAL_CSI_RE = re.compile(r"\x1b(?:\[[0-9;:?]*)?$")
 _LEADING_PARTIAL_CSI_RE = re.compile(r"^\[[0-9;:?]*[A-Za-z]")
-REQUEST_SEQUENCE = count(1)
+_REQUEST_SEQUENCE = count(1)
 
 
 class PaneLocation(TypedDict):
@@ -77,7 +81,16 @@ class PaneLocation(TypedDict):
     created: NotRequired[bool]
 
 
-class TerminalRpcConnection:
+def _format_rpc_error(err: object) -> str:
+    """Format a JSON-RPC `error` payload preserving both error code and human message."""
+    if isinstance(err, dict):
+        code = str(err.get("code") or "").strip()
+        msg = str(err.get("message") or "").strip()
+        return f"{code}: {msg}" if (code and msg and code not in msg) else (msg or code)
+    return str(err)
+
+
+class _TerminalRpcConnection:
     """One persistent newline-delimited JSON-RPC connection to a session's `herdr.sock`."""
 
     def __init__(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
@@ -95,7 +108,7 @@ class TerminalRpcConnection:
         params: Mapping[str, object] | None = None,
     ) -> dict[str, object]:
         """Send one JSON-RPC request line and return its `result` dictionary."""
-        req_id = f"r{next(REQUEST_SEQUENCE)}"
+        req_id = f"r{next(_REQUEST_SEQUENCE)}"
         payload = json.dumps(
             {"id": req_id, "method": method, "params": dict(params or {})},
             ensure_ascii=False,
@@ -108,13 +121,11 @@ class TerminalRpcConnection:
             raise ConnectionResetError("Terminal control socket closed before replying.")
         parsed = json.loads(raw_line)
         if "error" in parsed:
-            err = parsed["error"]
-            message = err.get("message", "") if isinstance(err, dict) else str(err)
             raise subprocess.CalledProcessError(
                 1,
                 [Config.TERMINAL_EXECUTABLE_NAME, method],
                 output=raw_line.decode("utf-8", errors="replace"),
-                stderr=str(message),
+                stderr=_format_rpc_error(parsed["error"]),
             )
         result = parsed.get("result")
         return result if isinstance(result, dict) else {}
@@ -125,9 +136,9 @@ class TerminalRpcConnection:
             self.writer.close()
 
 
-RPC_POOLS: WeakKeyDictionary[asyncio.AbstractEventLoop, dict[str, deque[TerminalRpcConnection]]] = (
-    WeakKeyDictionary()
-)
+_RPC_POOLS: WeakKeyDictionary[
+    asyncio.AbstractEventLoop, dict[str, deque[_TerminalRpcConnection]]
+] = WeakKeyDictionary()
 
 
 async def call_terminal_rpc(
@@ -138,25 +149,26 @@ async def call_terminal_rpc(
     """Invoke `method` over a pooled persistent Unix-domain socket, or return `None` if unavailable.
 
     Eliminates per-call `forersi-terminal` subprocess forks on POSIX hosts across high-frequency
-    `pane.ensure`, `pane.report_metadata`, `agent.get`, `agent.start`, `agent.wait`, and
-    `session.snapshot` operations while preserving CLI fallback on Windows or unstarted sockets.
+    `pane.ensure`, `pane.report_metadata`, `agent.get`, `agent.start`, `agent.prompt`,
+    `agent.send_keys`, `agent.read`, `agent.wait`, and `session.snapshot` operations while
+    preserving CLI or `stdin` RPC fallback on Windows or unstarted sockets.
 
     RPC flow:
-        pop idle `TerminalRpcConnection` (or open `herdr.sock` + `ping(keepalive=True)`)
+        pop idle `_TerminalRpcConnection` (or open `herdr.sock` + `ping(keepalive=True)`)
             --> send JSON line --> parse response (`CalledProcessError` on application error)
-            --> return healthy connection to pool (up to `MAX_IDLE_RPC_CONNECTIONS`)
+            --> return healthy connection to pool (up to `_MAX_IDLE_RPC_CONNECTIONS`)
     """
     if os.name == "nt":
         return None
     socket_path = terminal_socket_path(session)
-    if not socket_path_fits_unix_limit(socket_path) or not socket_path.exists():
+    if not _socket_path_fits_unix_limit(socket_path) or not socket_path.exists():
         return None
 
     loop = asyncio.get_running_loop()
-    loop_pools = RPC_POOLS.setdefault(loop, {})
+    loop_pools = _RPC_POOLS.setdefault(loop, {})
     pool = loop_pools.setdefault(session, deque())
     for _ in range(2):
-        conn: TerminalRpcConnection | None = None
+        conn: _TerminalRpcConnection | None = None
         while pool:
             candidate = pool.popleft()
             if candidate.is_usable():
@@ -166,13 +178,13 @@ async def call_terminal_rpc(
         reused = conn is not None
         if conn is None:
             try:
-                conn = await open_keepalive_rpc_connection(socket_path)
+                conn = await _open_keepalive_rpc_connection(socket_path)
             except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError):
                 return None
         try:
             result = await conn.request(method, params)
         except subprocess.CalledProcessError:
-            if len(pool) < MAX_IDLE_RPC_CONNECTIONS and conn.is_usable():
+            if len(pool) < _MAX_IDLE_RPC_CONNECTIONS and conn.is_usable():
                 pool.append(conn)
             else:
                 conn.close()
@@ -185,7 +197,7 @@ async def call_terminal_rpc(
         except BaseException:
             conn.close()
             raise
-        if len(pool) < MAX_IDLE_RPC_CONNECTIONS and conn.is_usable():
+        if len(pool) < _MAX_IDLE_RPC_CONNECTIONS and conn.is_usable():
             pool.append(conn)
         else:
             conn.close()
@@ -202,30 +214,156 @@ async def call_terminal_rpc_or_stdin(
     rpc_result = await call_terminal_rpc(session, method, params)
     if rpc_result is not None:
         return rpc_result
-    req_id = f"stdin-r{next(REQUEST_SEQUENCE)}"
+    req_id = f"stdin-r{next(_REQUEST_SEQUENCE)}"
     payload = json.dumps(
         {"id": req_id, "method": method, "params": dict(params or {})},
         ensure_ascii=False,
         separators=(",", ":"),
     )
-    proc = await run_terminal(
-        ["api", "call"],
-        session,
-        capture_output=True,
-        stdin_text=payload + "\n",
-    )
+    try:
+        proc = await run_terminal(
+            ["api", "call"],
+            session,
+            capture_output=True,
+            stdin_text=payload + "\n",
+        )
+    except subprocess.CalledProcessError as error:
+        combined = f"{error.stdout or ''}\n{error.stderr or ''}"
+        if error.returncode == 2 and "herdr api call" not in combined:
+            raise RuntimeError(
+                "The installed ForeRSI terminal executable is outdated and lacks `api call` "
+                "stdin JSON-RPC support. Reinstall ForeRSI "
+                "(`uv tool install --python 3.13 --reinstall -e .`)."
+            ) from error
+        raise
     parsed = json.loads(proc.stdout or "{}")
     if isinstance(parsed, dict) and "error" in parsed:
-        err = parsed["error"]
-        message = err.get("message", "") if isinstance(err, dict) else str(err)
         raise subprocess.CalledProcessError(
             1,
             [Config.TERMINAL_EXECUTABLE_NAME, method],
             output=proc.stdout,
-            stderr=str(message),
+            stderr=_format_rpc_error(parsed["error"]),
         )
     result = parsed.get("result") if isinstance(parsed, dict) else None
     return result if isinstance(result, dict) else {}
+
+
+async def submit_terminal_agent_prompt(
+    session: str,
+    *,
+    target: str,
+    text: str,
+    require_idle: bool = False,
+) -> dict[str, object]:
+    """Deliver `text` to interactive terminal agent `target` without OS `argv` length limits.
+
+    Called by interactive pane runtimes (`AntigravityAgentRuntime.submit_idle_prompt` and
+    `dispatch_prompts`). Prefers the pooled persistent Unix-domain socket (`call_terminal_rpc`,
+    64 MiB frame cap, zero subprocess forks) and falls back to `forersi-terminal api call` over
+    `stdin` on Windows Named Pipes or custom/long socket paths so `text` never enters `execve` or
+    `CreateProcess` `argv`.
+    """
+    params: dict[str, object] = {"target": target, "text": text}
+    if require_idle:
+        params["require_idle"] = True
+    payload_bytes = len(
+        json.dumps(
+            {"id": "r0", "method": "agent.prompt", "params": params},
+            ensure_ascii=False,
+            separators=(",", ":"),
+        ).encode("utf-8")
+    )
+    if payload_bytes >= MAX_RPC_REQUEST_BYTES:
+        raise ValueError(
+            f"Terminal agent.prompt payload ({payload_bytes:,} bytes) exceeds "
+            f"{MAX_RPC_REQUEST_BYTES:,}-byte frame limit."
+        )
+    return await call_terminal_rpc_or_stdin(session, "agent.prompt", params)
+
+
+async def send_terminal_agent_keys(
+    session: str,
+    *,
+    target: str,
+    keys: Sequence[str],
+) -> None:
+    """Send key sequence `keys` to interactive terminal agent `target` via RPC or CLI fallback."""
+    key_list = [str(key) for key in keys]
+    if not key_list:
+        return
+    rpc_result = await call_terminal_rpc(
+        session,
+        "agent.send_keys",
+        {"target": target, "keys": key_list},
+    )
+    if rpc_result is not None:
+        return
+    await run_terminal(
+        ["agent", "send-keys", target, *key_list],
+        session,
+        capture_output=True,
+    )
+
+
+async def read_terminal_agent(
+    session: str,
+    *,
+    target: str,
+    source: Literal["recent", "recent_unwrapped", "visible"] = "recent",
+    lines: int | None = None,
+    ansi: bool = False,
+) -> str:
+    """Read terminal output from `target` via pooled socket RPC or CLI fallback."""
+    params: dict[str, object] = {
+        "target": target,
+        "source": source,
+        "format": "ansi" if ansi else "text",
+        "strip_ansi": not ansi,
+    }
+    if lines is not None:
+        params["lines"] = int(lines)
+    rpc_result = await call_terminal_rpc(session, "agent.read", params)
+    if rpc_result is not None:
+        read_obj = rpc_result.get("read")
+        if isinstance(read_obj, Mapping):
+            raw_text = read_obj.get("text")
+            if isinstance(raw_text, str):
+                return raw_text
+        return ""
+    arguments = ["agent", "read", target, "--source", source]
+    if lines is not None:
+        arguments.extend(["--lines", str(int(lines))])
+    if ansi:
+        arguments.append("--ansi")
+    proc = await run_terminal(arguments, session, capture_output=True)
+    return proc.stdout or ""
+
+
+async def wait_terminal_agent(
+    session: str,
+    *,
+    target: str,
+    until_stopped: bool = False,
+    timeout_ms: int | None = None,
+) -> dict[str, object]:
+    """Wait for terminal agent `target` state transition via pooled socket RPC or CLI fallback."""
+    params: dict[str, object] = {"target": target}
+    if until_stopped:
+        params["until_stopped"] = True
+    if timeout_ms is not None:
+        params["timeout_ms"] = int(timeout_ms)
+    rpc_result = await call_terminal_rpc(session, "agent.wait", params)
+    if rpc_result is not None:
+        return rpc_result
+    arguments = ["agent", "wait", target]
+    if until_stopped:
+        arguments.append("--until-stopped")
+    if timeout_ms is not None:
+        arguments.extend(["--timeout", str(int(timeout_ms))])
+    proc = await run_terminal(arguments, session, capture_output=True)
+    parsed = json.loads(proc.stdout) if proc.stdout else {}
+    result = parsed.get("result") if isinstance(parsed, Mapping) else None
+    return dict(result) if isinstance(result, Mapping) else {}
 
 
 def can_subscribe_terminal_events(session: str) -> bool:
@@ -233,7 +371,7 @@ def can_subscribe_terminal_events(session: str) -> bool:
     if os.name == "nt":
         return False
     socket_path = terminal_socket_path(session)
-    return socket_path_fits_unix_limit(socket_path) and socket_path.exists()
+    return _socket_path_fits_unix_limit(socket_path) and socket_path.exists()
 
 
 async def subscribe_terminal_events(
@@ -245,9 +383,9 @@ async def subscribe_terminal_events(
         return
     socket_path = terminal_socket_path(session)
     reader, writer = await asyncio.open_unix_connection(
-        str(socket_path), limit=RPC_STREAM_READ_LIMIT_BYTES
+        str(socket_path), limit=_RPC_STREAM_READ_LIMIT_BYTES
     )
-    conn = TerminalRpcConnection(reader, writer)
+    conn = _TerminalRpcConnection(reader, writer)
     try:
         await conn.request(
             "events.subscribe",
@@ -321,12 +459,12 @@ async def run_terminal(
     on cancellation and raises `subprocess.CalledProcessError` on non-zero exit codes.
     """
     if session is not None and arguments[:2] in (["session", "stop"], ["session", "delete"]):
-        await close_terminal_rpc_session(session)
+        await _close_terminal_rpc_session(session)
     elif len(arguments) == 4 and arguments[:3] in (
         ["session", "stop", "--"],
         ["session", "delete", "--"],
     ):
-        await close_terminal_rpc_session(arguments[3])
+        await _close_terminal_rpc_session(arguments[3])
     elif (
         session is None
         and len(arguments) >= 3
@@ -336,7 +474,7 @@ async def run_terminal(
             ["session", "delete"],
         )
     ):
-        await close_terminal_rpc_session(arguments[-1])
+        await _close_terminal_rpc_session(arguments[-1])
 
     command = terminal_command(arguments, session)
     stdin_bytes = stdin_text.encode("utf-8") if stdin_text is not None else None
@@ -513,17 +651,17 @@ def terminal_socket_path(session: str) -> Path:
     return user_state_dir() / "sessions" / session / "herdr.sock"
 
 
-async def close_terminal_rpc_session(session: str) -> None:
+async def _close_terminal_rpc_session(session: str) -> None:
     """Close and evict any pooled persistent RPC sockets cached for `session`."""
     loop = asyncio.get_running_loop()
-    loop_pools = RPC_POOLS.get(loop)
+    loop_pools = _RPC_POOLS.get(loop)
     pool = loop_pools.pop(session, None) if loop_pools is not None else None
     if pool:
         for conn in pool:
             conn.close()
 
 
-def socket_path_fits_unix_limit(socket_path: Path) -> bool:
+def _socket_path_fits_unix_limit(socket_path: Path) -> bool:
     """Return True when `socket_path`'s UTF-8 byte length fits POSIX `sun_path` limits."""
     return len(os.fsencode(socket_path)) < 100
 
@@ -703,14 +841,14 @@ def clamp_dormant_text_to_json_budget(
     return "\n".join(assembled)
 
 
-async def open_keepalive_rpc_connection(socket_path: Path) -> TerminalRpcConnection:
+async def _open_keepalive_rpc_connection(socket_path: Path) -> _TerminalRpcConnection:
     """Open `socket_path` and negotiate persistent multi-request keepalive framing via `ping`."""
     if sys.platform == "win32":
         raise OSError("Unix domain socket RPC is not available on Windows.")
     reader, writer = await asyncio.open_unix_connection(
-        str(socket_path), limit=RPC_STREAM_READ_LIMIT_BYTES
+        str(socket_path), limit=_RPC_STREAM_READ_LIMIT_BYTES
     )
-    conn = TerminalRpcConnection(reader, writer)
+    conn = _TerminalRpcConnection(reader, writer)
     try:
         pong = await conn.request("ping", {"keepalive": True})
         if pong.get("type") != "pong":

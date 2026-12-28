@@ -16,7 +16,10 @@ from forersi.config import WorkflowConfig
 from forersi.reporting import BASELINE_ID
 from forersi.utils.paths import write_private_text
 from forersi.utils.prompt_renderer import merge_prompts
-from forersi.workflow_runtimes.exploration_pool import ExplorationItem
+from forersi.workflow_runtimes.exploration_pool import (
+    SETTLED_EXPLORATION_STATUSES,
+    ExplorationItem,
+)
 from forersi.workflow_runtimes.exploration_pool.task_pool_workflow import operator_intent_file_path
 from forersi.workflow_runtimes.handoffs.briefing import (
     DeadEndAutopsy,
@@ -261,6 +264,21 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
                 else list(wake_reasons)
             )
 
+            compacted_now = auditor.compaction_reanchor_due
+            register_reanchor_due = auditor.reanchor_due
+            incremental_watchdog_turn = bool(
+                workflow.checkpoint.initial_checkin_done
+                and auditor.agent_runtime.has_saved_conversation()
+                and not register_reanchor_due
+                and not compacted_now
+                and not is_owner_reflection_turn
+                and not standalone_one_shot
+            )
+            incremental_settled_skip = (
+                tuple(workflow.checkpoint.seen_reviewed_settled_ids)
+                if incremental_watchdog_turn
+                else ()
+            )
             header = await asyncio.to_thread(
                 build_status_header,
                 target_dir,
@@ -269,6 +287,8 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
                 prior_expectation=prior_expectation,
                 principle_reanchor_paths=reanchor_paths,
                 review_tree_delta=review_tree_delta,
+                already_reviewed_settled_ids=incremental_settled_skip,
+                incremental_watchdog_turn=incremental_watchdog_turn,
             )
             inner_telemetry_header = ""
             if inner_target_dir is not None:
@@ -301,8 +321,6 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
                 landed_intervention_count=landed_interventions,
                 open_intervention_count=len(still_open_interventions),
             )
-            register_reanchor_due = auditor.reanchor_due
-            compacted_now = auditor.compaction_reanchor_due
             active_policy_txt = format_active_wake_policy_summary(
                 workflow.checkpoint.wake_policy,
                 snoozed_member_steps=workflow.checkpoint.snoozed_member_steps,
@@ -559,6 +577,12 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
             workflow.checkpoint.prior_due_reason = ", ".join(effective_wake_reasons)
             workflow.checkpoint.last_reviewed_tree_digest = current_tree_digest
             workflow.checkpoint.last_reviewed_file_digests = current_file_digests
+            settled_seen = set(workflow.checkpoint.seen_reviewed_settled_ids)
+            for it in target_items:
+                eid = (it.exploration_id or "").strip()
+                if eid and it.status in SETTLED_EXPLORATION_STATUSES and eid not in settled_seen:
+                    workflow.checkpoint.seen_reviewed_settled_ids.append(eid)
+                    settled_seen.add(eid)
             workflow.checkpoint.record_checkin_sample(
                 review_number=rev_num,
                 wall_epoch=now_wall,

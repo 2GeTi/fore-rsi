@@ -41,12 +41,12 @@ from forersi.workflow_runtimes.exploration_pool.lead_checker_workflow import (
     LeadCheckerPoolWorkflow,
     load_pool_checkpoint,
 )
-from forersi.workflow_runtimes.exploration_pool.task import Task, TaskRevision
+from forersi.workflow_runtimes.exploration_pool.task import Task, TaskRevision, TaskSubmission
 from forersi.workflow_runtimes.exploration_pool.task_pool_workflow import (
     bump_operator_intent_revision,
     enqueue_coordinator_event,
+    is_task_charter_intent_source,
     operator_intent_file_path,
-    split_operator_intent_document,
 )
 from forersi.workflow_runtimes.exploration_pool.task_state import (
     DEFAULT_IMPASSE_RESTUDY_STREAK,
@@ -72,6 +72,7 @@ from forersi.workflow_runtimes.handoffs.quota_recovery import (
     stop_detached_recovery_helpers,
 )
 from forersi.workflow_runtimes.handoffs.turn_errors import first_recoverable_fault
+from forersi.workflow_runtimes.knowledge.shared_docs import split_operator_intent_document
 from forersi.workflow_runtimes.loader import (
     canonicalize_workflow_spec,
     collect_workflow_files,
@@ -113,6 +114,18 @@ __all__ = [
     "RsiCheckpoint",
     "RsiDefaultWorkflow",
 ]
+
+
+def _same_task_charter_submission(left: TaskSubmission, right: TaskSubmission) -> bool:
+    """Return whether two `TaskSubmission` objects carry identical active task-charter clauses."""
+    left_comments = [" ".join(c.split()) for c in left.task_comments if c and c.strip()]
+    right_comments = [" ".join(c.split()) for c in right.task_comments if c and c.strip()]
+    return (
+        " ".join(left.goal.split()) == " ".join(right.goal.split())
+        and left_comments == right_comments
+        and list(left.constraints.stop_conditions) == list(right.constraints.stop_conditions)
+        and dict(left.constraints.common_constraints) == dict(right.constraints.common_constraints)
+    )
 
 
 class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent, CheckerAgent]):
@@ -901,8 +914,67 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
             readonly_refs=self.reference_session_directories() if exclude_references else frozenset(),
         )
 
+    def _inner_owns_independent_task_charter(self, target_inner: Path) -> bool:
+        """Return `True` when `target_inner` owns an independent benchmark task charter distinct from outer RSI."""
+        from .tools import detect_distinct_inner_task_file
+
+        if detect_distinct_inner_task_file(self) is not None:
+            return True
+
+        inner_source_task = (
+            WorkflowRunner.runtime_directory(target_inner) / "task" / "source_task.md"
+        )
+        if inner_source_task.is_file():
+            outer_source_candidates = [
+                WorkflowRunner.runtime_directory(self.session_directory)
+                / "task"
+                / "source_task.md",
+                *([self.config.task.expanduser()] if self.config.task is not None else []),
+            ]
+            outer_source = next((p for p in outer_source_candidates if p.is_file()), None)
+            if outer_source is None:
+                return True
+            try:
+                inner_src_norm = " ".join(
+                    inner_source_task.read_text(encoding="utf-8", errors="replace").split()
+                )
+                outer_src_norm = " ".join(
+                    outer_source.read_text(encoding="utf-8", errors="replace").split()
+                )
+                if inner_src_norm and inner_src_norm != outer_src_norm:
+                    return True
+            except (OSError, UnicodeDecodeError) as error:
+                logger.warning(
+                    "Could not compare task source files ({} vs {}) while checking inner charter ownership; preserving inner charter: {}",
+                    inner_source_task,
+                    outer_source,
+                    error,
+                )
+                return True
+
+        inner_rev: TaskRevision | None = None
+        try:
+            inner_task = Task(target_inner, auto_start_clock=False)
+            inner_rev = inner_task.current_task
+        except (OSError, ValueError, RuntimeError) as error:
+            logger.warning(
+                "Could not load inner task revisions from {} while checking charter ownership; preserving inner charter: {}",
+                target_inner,
+                error,
+            )
+        if inner_rev is None:
+            return True
+
+        outer_revisions = tuple(self.task.task_revisions)
+        if not outer_revisions:
+            return True
+        return not any(
+            _same_task_charter_submission(inner_rev.task_submission, outer_rev.task_submission)
+            for outer_rev in outer_revisions
+        )
+
     def sync_outer_operator_intent_to_inner(self, inner_dir: Path | None = None) -> None:
-        """Atomically mirror outer `shared/operator_intent.md` entries into managed `<inner>/shared/operator_intent.md` without mutating `--reference` sessions."""
+        """Mirror non-conflicting outer `operator_intent.md` notes into managed inner sessions without overwriting independent inner benchmark charters."""
         outer_intent_path = operator_intent_file_path(self.session_directory)
         if not outer_intent_path.is_file():
             return
@@ -920,6 +992,19 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
             else self.list_existing_managed_inner_directories()
         )
         outer_preamble, outer_parsed = split_operator_intent_document(outer_text)
+        outer_non_charter = [
+            (full_blk, src, body)
+            for full_blk, src, body in outer_parsed
+            if not is_task_charter_intent_source(src)
+        ]
+        raw_outer_charter = next(
+            (
+                (full_blk, src, body)
+                for full_blk, src, body in reversed(outer_parsed)
+                if is_task_charter_intent_source(src)
+            ),
+            None,
+        )
         for target_inner in targets:
             if (
                 not target_inner.is_dir()
@@ -927,18 +1012,34 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
                 or target_inner in readonly_refs
             ):
                 continue
+            independent_inner_charter = self._inner_owns_independent_task_charter(target_inner)
+            outer_charter_block = None if independent_inner_charter else raw_outer_charter
             inner_intent_path = operator_intent_file_path(target_inner)
             inner_record_exists = (
                 WorkflowRunner.runtime_directory(target_inner) / WorkflowConfig.SESSION_RECORD_NAME
             ).is_file()
             try:
                 if not inner_intent_path.is_file():
+                    if independent_inner_charter:
+                        if not outer_non_charter:
+                            continue
+                        seed_blocks = [blk for blk, _, _ in outer_non_charter]
+                        rendered_seed = (
+                            "\n\n".join(
+                                [outer_preamble, *seed_blocks] if outer_preamble else seed_blocks
+                            ).rstrip()
+                            + "\n"
+                        )
+                    else:
+                        rendered_seed = outer_text + "\n"
                     inner_intent_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-                    write_private_text(inner_intent_path, outer_text + "\n")
+                    write_private_text(inner_intent_path, rendered_seed)
                     bump_operator_intent_revision(target_inner)
                     if inner_record_exists:
                         latest_preview = (
-                            outer_parsed[-1][0][:600] if outer_parsed else outer_text[:600]
+                            outer_non_charter[-1][0][:600]
+                            if independent_inner_charter and outer_non_charter
+                            else (outer_parsed[-1][0][:600] if outer_parsed else outer_text[:600])
                         )
                         enqueue_coordinator_event(
                             target_inner,
@@ -954,38 +1055,51 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
                     continue
                 existing_inner = inner_intent_path.read_text(encoding="utf-8")
                 inner_preamble, inner_parsed = split_operator_intent_document(existing_inner)
-                existing_bodies = {" ".join(body.split()) for _, _, body in inner_parsed}
-                revision_prefixes = (
-                    "Task requirements (revision #",
-                    "Coordinator expanded task charter (revision #",
-                )
-                existing_revision_sources = {
-                    src for _, src, _ in inner_parsed if src.startswith(revision_prefixes)
+                merged_entries: list[str] = []
+                charter_changed = False
+                replaced_charter = False
+                for full_blk, inner_src, inner_body in inner_parsed:
+                    if outer_charter_block is not None and is_task_charter_intent_source(inner_src):
+                        if not replaced_charter:
+                            merged_entries.append(outer_charter_block[0])
+                            replaced_charter = True
+                            if " ".join(inner_body.split()) != " ".join(
+                                outer_charter_block[2].split()
+                            ):
+                                charter_changed = True
+                        else:
+                            charter_changed = True
+                        continue
+                    merged_entries.append(full_blk)
+                if outer_charter_block is not None and not replaced_charter:
+                    merged_entries.insert(0, outer_charter_block[0])
+                    charter_changed = True
+
+                existing_bodies = {
+                    " ".join(blk.split("\n", 1)[-1].split()) for blk in merged_entries
                 }
                 missing_blocks: list[str] = []
-                for full_block, outer_source, outer_body in outer_parsed:
+                for full_block, _, outer_body in outer_non_charter:
                     norm_body = " ".join(outer_body.split())
                     if norm_body in existing_bodies:
                         continue
-                    if (
-                        outer_source.startswith(revision_prefixes)
-                        and outer_source in existing_revision_sources
-                    ):
-                        continue
                     missing_blocks.append(full_block)
                     existing_bodies.add(norm_body)
-                if missing_blocks:
+                if charter_changed or missing_blocks:
                     preamble = inner_preamble or outer_preamble
-                    merged_blocks = [blk for blk, _, _ in inner_parsed] + missing_blocks
+                    all_blocks = [*merged_entries, *missing_blocks]
                     merged = (
-                        "\n\n".join(
-                            [preamble, *merged_blocks] if preamble else merged_blocks
-                        ).rstrip()
+                        "\n\n".join([preamble, *all_blocks] if preamble else all_blocks).rstrip()
                         + "\n"
                     )
                     write_private_text(inner_intent_path, merged)
                     bump_operator_intent_revision(target_inner)
-                    latest_preview = "\n\n".join(missing_blocks)[-900:]
+                    preview_blocks = (
+                        missing_blocks
+                        if missing_blocks
+                        else ([outer_charter_block[0]] if outer_charter_block is not None else [])
+                    )
+                    latest_preview = "\n\n".join(preview_blocks)[-900:]
                     enqueue_coordinator_event(
                         target_inner,
                         kind="intent_notice",

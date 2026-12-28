@@ -3,7 +3,7 @@ SPDX-License-Identifier: Apache-2.0
 SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 #}
 
-Select our next exploration direction (`SELECT_DIRECTION`; keep scoping fast and lightweight, never unpack repositories into `{{ shared_directory }}/`, call `{{ tool | default("submit_exploration_item") }}` immediately to claim your isolated CoW checkout so peers see your active direction on the board, and defer heavy code edits and `<15s` lower-bound probes to Step 1 of `IMPLEMENT_AND_PROBE`).{% if scratch_workspace_path is defined and scratch_workspace_path %}
+Select our next exploration direction (`SELECT_DIRECTION`; keep scoping fast and lightweight so evaluation units never starve on multi-turn speculation, read `<= 800`-line modules in full in one parallel batch or jump via `codebase_hotspots.md` spans rather than serial 100-line micro-slices, never unpack repositories into `{{ shared_directory }}/`, call `{{ tool | default("submit_exploration_item") }}` immediately to claim your isolated CoW checkout so peers see your active direction on the board, and defer heavy code edits and `<15s` lower-bound probes to Step 1 of `IMPLEMENT_AND_PROBE`).{% if scratch_workspace_path is defined and scratch_workspace_path %}
 - Pre-provisioned isolated CoW scratch checkout ready to promote in `<1ms` on `{{ tool | default("submit_exploration_item") }}`: `{{ scratch_workspace_path }}` (provisioned from `#{{ scratch_parent_id | default("0") }}`; re-provisioned automatically if you select another anchor). Never mutate `#0` or settled parent checkouts directly.{% endif %}
 
 {% if suggested_direction is defined and suggested_direction %}- Requested direction from user or Coordinator: {{ suggested_direction }}

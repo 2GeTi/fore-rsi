@@ -279,6 +279,7 @@ class SidecarWatchdogCheckpoint(LeadCheckerCheckpoint):
     seen_queue_backlog_watermark: int = 0
     seen_zero_eval_burn_watermark: int = 0
     seen_off_node_imbalance_watermark: int = 0
+    seen_reviewed_settled_ids: list[str] = Field(default_factory=list)
     seen_experiment_blocker: str = ""
     seen_target_settled_turns: int = 0
     seen_inner_watchdog_stopped_state: str = ""
@@ -377,6 +378,7 @@ class SidecarWatchdogCheckpoint(LeadCheckerCheckpoint):
     def reset_for_causal_replacement(self) -> None:
         """Clear prior observation, policy, snooze, and intervention state on causal Watchdog replacement."""
         self.observed_node_ids.clear()
+        self.seen_reviewed_settled_ids.clear()
         self.wake_policy = WatchdogWakePolicy()
         self.quiet_until_epoch = None
         self.snoozed_member_steps.clear()

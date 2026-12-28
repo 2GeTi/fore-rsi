@@ -57,8 +57,8 @@ __all__ = [
     "write_empirical_dossier",
 ]
 
-_KNOWLEDGE_COUNTEREVIDENCE_RE = re.compile(
-    r"(?:knowledge/|\.\./[a-z0-9-]+/[a-z0-9-]+\.md|[a-z0-9-]+/[a-z0-9-]+\.md|falsif|disprov|supersede|证伪|推翻|收窄|修正)",
+_KNOWLEDGE_CARD_MENTION_RE = re.compile(
+    r"(?:knowledge/|\.\./[a-z0-9-]+/[a-z0-9-]+\.md|\b(?!shared/|explorations/|workspaces/)[a-z0-9-]+/[a-z0-9-]+\.md\b)",
     re.IGNORECASE,
 )
 
@@ -98,6 +98,7 @@ def write_empirical_dossier(
     target_sessions: Sequence[Path],
     target_knowledge_dir: Path,
     focus_node_ids: Sequence[str] = (),
+    processed_node_ids: Sequence[str] = (),
     scout_triggers: Sequence[str] = (),
     scout_focuses: Sequence[str] = (),
     mode_label: str = "live",
@@ -110,8 +111,11 @@ def write_empirical_dossier(
     owning workspace modules, and `SharedCache` primary-source coverage gaps.
     """
     focus_set = {nid.strip() for nid in focus_node_ids if nid.strip()}
-    clean_triggers = [trig.strip() for trig in scout_triggers if trig.strip()]
-    clean_focuses = [" ".join(foc.split()) for foc in scout_focuses if foc and foc.strip()]
+    processed_set = {nid.strip() for nid in processed_node_ids if nid.strip()} - focus_set
+    clean_triggers = list(dict.fromkeys(trig.strip() for trig in scout_triggers if trig.strip()))
+    clean_focuses = list(
+        dict.fromkeys(" ".join(foc.split()) for foc in scout_focuses if foc and foc.strip())
+    )
     evidence_roots: list[Path] = []
     if target_knowledge_dir.exists():
         evidence_roots.append(target_knowledge_dir.resolve())
@@ -270,15 +274,71 @@ def write_empirical_dossier(
             lines.append("- No `ExplorationPool` items recorded in `explorations/lineage.sqlite3`.")
             continue
 
-        for item in items:
+        eligible_items = [
+            it
+            for it in items
+            if (eid := (it.exploration_id or "?")) == BASELINE_ID
+            or it.status in ("mature", "retired")
+            or eid in focus_set
+        ]
+        recent_live_ids = {
+            (it.exploration_id or "") for it in eligible_items[-6:] if it.exploration_id
+        }
+        recent_mature_ids = {
+            (it.exploration_id or "")
+            for it in [x for x in eligible_items if x.status == "mature"][-8:]
+            if it.exploration_id
+        }
+        compact_historical_rows: list[str] = []
+        for item in eligible_items:
             eid = item.exploration_id or "?"
-            if (
-                eid != BASELINE_ID
-                and item.status not in ("mature", "retired")
-                and eid not in focus_set
-            ):
-                continue
-            lines.extend(_format_node_dossier_block(pool, item, is_focus=(eid in focus_set)))
+            is_focus = eid in focus_set
+            keep_full_in_live = (
+                eid == BASELINE_ID
+                or is_focus
+                or eid in recent_live_ids
+                or (
+                    item.status == "mature"
+                    and (eid in recent_mature_ids or eid not in processed_set)
+                )
+            )
+            if mode_label == "live" and not keep_full_in_live:
+                item_dir = pool.item_directory(eid, item.name)
+                rec_path = item_dir / item.exploration_record_path
+                has_unprocessed_card_cue = eid not in processed_set and (
+                    any(is_disproved for _, is_disproved in resolve_item_knowledge_refs(item))
+                    or (rec_path.is_file() and bool(_extract_counterevidence_mentions(rec_path)))
+                )
+                if not has_unprocessed_card_cue:
+                    parents = ", ".join(f"`#{p}`" for p in item.parent_exploration_ids) or "none"
+                    summary_txt = " ".join(
+                        (
+                            item.branch_stop_reason
+                            or "; ".join(item.reusable_contributions[:2])
+                            or "settled earlier"
+                        ).split()
+                    )[:160]
+                    reusable_clause = (
+                        f"; reusable: {'; '.join(item.reusable_contributions[:2])}"
+                        if item.reusable_contributions and item.branch_stop_reason
+                        else ""
+                    )
+                    art_dir = item_dir / "artifacts"
+                    art_clause = f", artifacts `{art_dir.resolve()}`" if art_dir.is_dir() else ""
+                    rec_clause = f", record `{rec_path.resolve()}`" if rec_path.is_file() else ""
+                    compact_historical_rows.append(
+                        f"- Earlier `{item.status}` `#{eid}` (`{item.name}`, parents: {parents}): "
+                        f"{summary_txt}{reusable_clause}{rec_clause}{art_clause}"
+                    )
+                    continue
+            lines.extend(_format_node_dossier_block(pool, item, is_focus=is_focus))
+        if compact_historical_rows:
+            lines.extend(
+                [
+                    "#### Earlier Already-Curated Historical Nodes (Archival Index)",
+                    *compact_historical_rows,
+                ]
+            )
 
     output_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     write_private_text(output_path, "\n".join(lines).rstrip() + "\n")
@@ -346,7 +406,7 @@ def _format_node_dossier_block(
         else "none (`adopted_conditions=[]`)"
     )
     out = [
-        f"#### Node `#{eid}` — `{item.name}` (`{item.status}`, parents: {parents}, adopted: {adopted}){focus_badge}",
+        f"#### Node `#{eid}`: `{item.name}` (`{item.status}`, parents: {parents}, adopted: {adopted}){focus_badge}",
     ]
     if item.measurements:
         m_bits = [
@@ -389,10 +449,14 @@ def _format_node_dossier_block(
         out.append(f"- Experiment report JSON: `{exp_json.resolve()}`")
     artifacts_dir = item_dir / "artifacts"
     if artifacts_dir.is_dir():
-        out.append(
-            f"- Raw `artifacts/` (`{artifacts_dir.resolve()}`): "
-            f"{summarize_artifacts_inventory(artifacts_dir)}"
-        )
+        resolved_art = artifacts_dir.resolve()
+        prefix = f"`{resolved_art}/"
+        rel_entries = [
+            f"`{entry[len(prefix) :]}" if entry.startswith(prefix) else entry
+            for entry in summarize_artifacts_inventory(artifacts_dir)
+        ]
+        if rel_entries:
+            out.append(f"- Raw `artifacts/` (`{resolved_art}`): " + ", ".join(rel_entries))
     rec_path = item_dir / item.exploration_record_path
     if rec_path.is_file():
         out.append(
@@ -416,7 +480,7 @@ def _extract_counterevidence_mentions(record_path: Path) -> list[str]:
             if (
                 cleaned
                 and not cleaned.startswith("#")
-                and _KNOWLEDGE_COUNTEREVIDENCE_RE.search(cleaned)
+                and _KNOWLEDGE_CARD_MENTION_RE.search(cleaned)
             ):
                 matches.append(cleaned[:180])
                 if len(matches) >= 3:

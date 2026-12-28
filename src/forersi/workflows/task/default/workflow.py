@@ -1329,7 +1329,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             "desired_active_explorers": self.explorers.desired_active_slots(),
         }
 
-    def comparison_catalog_summary(self) -> list[dict[str, object]]:
+    def comparison_catalog_summary(self, *, max_inline_series: int = 16) -> list[dict[str, object]]:
         """Build compact `#0` baseline, frontier, and external reference-frame rows for role prompts."""
         items = self.exploration_pool.list()
         if not items:
@@ -1338,10 +1338,20 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         baseline_settled = any(
             it.exploration_id == BASELINE_ID and it.status in ("mature", "retired") for it in items
         )
+        primary_pairs: set[tuple[str, str]] = set()
+        adopted_conds: set[str] = set()
+        for it in items:
+            if it.status in ("exploring", "queued_for_experiment", "experimenting", "mature"):
+                for tm in it.target_metrics:
+                    primary_pairs.add((tm.condition, tm.metric))
+            if it.status == "mature":
+                adopted_conds.update(it.adopted_conditions)
+
         baseline_idx, groups = group_measurements(items, include_stage_history=False)
         groups = comparable_groups(items, groups)
-        catalog: list[dict[str, object]] = []
-        for key, obs_list in groups.items():
+        ranked: list[tuple[tuple[int, int, int], dict[str, object]]] = []
+        adopted_seen: dict[str, int] = {}
+        for idx, (key, obs_list) in enumerate(groups.items()):
             valid_obs = [o for o in obs_list if o.measurement.value is not None]
             if not valid_obs:
                 continue
@@ -1386,8 +1396,34 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                     and gaps.vs_target.relative_vs_anchor_pct is not None
                     else None
                 )
-            catalog.append(row)
-        return catalog
+            is_adopted_lead = False
+            if condition in adopted_conds and adopted_seen.get(condition, 0) < 2:
+                adopted_seen[condition] = adopted_seen.get(condition, 0) + 1
+                is_adopted_lead = True
+            if gaps.matched_landmarks or (condition, metric) in primary_pairs or is_adopted_lead:
+                tier = 0
+            elif base is not None:
+                tier = 1
+            else:
+                tier = 2
+            advanced_rank = 0 if best.exploration_id != BASELINE_ID else 1
+            ranked.append(((tier, advanced_rank, idx), row))
+
+        if max_inline_series > 0 and len(ranked) > max_inline_series:
+            tier0_n = sum(1 for (t, _, _), _ in ranked if t == 0)
+            keep_n = max(max_inline_series, tier0_n)
+            if len(ranked) > keep_n:
+                selected = sorted(ranked, key=lambda r: r[0])[:keep_n]
+                selected.sort(key=lambda r: r[0][2])
+                catalog = [r for _, r in selected]
+                catalog.append(
+                    {
+                        "omitted_diagnostic_series": len(ranked) - len(selected),
+                        "frontier_brief_path": str(self.frontier_brief_path),
+                    }
+                )
+                return catalog
+        return [r for _, r in ranked]
 
     def active_workflow_source(self) -> str:
         """Return active workflow spec or mounted overlay path governing newly created nodes."""

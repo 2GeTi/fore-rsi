@@ -320,6 +320,11 @@ def format_single_wake_reason(raw_reason: str) -> str:
                 "queued experiment candidates are waiting while evaluation units sit idle without "
                 f"an active launch ({detail})"
             )
+        if head == "idle_units_with_inflight_explorer_grind":
+            return (
+                "evaluation units are sitting free with an empty queue while an Explorer seat "
+                f"accumulates long single-turn tool or micro-slice churn ({detail})"
+            )
         if head == "experiment_queue_backlog_pressure":
             return (
                 "the evaluation queue accumulated significant backlog pressure needing batch "
@@ -477,6 +482,12 @@ def format_human_catalog_summary(value: object) -> str:
     for entry in val:
         if not isinstance(entry, Mapping):
             summaries.append(format_human_scalar(entry))
+            continue
+        if isinstance(omitted_n := entry.get("omitted_diagnostic_series"), int) and omitted_n > 0:
+            brief_path = str(
+                entry.get("frontier_brief_path") or "explorations/frontier_brief.md"
+            ).strip()
+            summaries.append(f"+{omitted_n} diagnostic series in `{brief_path}`")
             continue
         cond = entry.get("condition", "default")
         metric = entry.get("metric", "metric")

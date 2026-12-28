@@ -136,7 +136,6 @@ class KernelTaskWorkflow(TaskDefaultWorkflow):
 - Pure click-to-copy `bash` blocks: clicking Copy copies the code text verbatim. Omit `$ ` prompts and bracketed syntax placeholders from runnable `bash` blocks; use `text` blocks for command synopses and sample output.
 - No bold markers: use headings, code spans, tables, and list leads for visual hierarchy without double-asterisk or double-underscore bold markup.
 - Four-space nested lists: Python-Markdown uses `tab_length=4`, so indent child list items by 4 spaces and keep child bullets contiguous with their parent item.
-- Uniform list leads: when using `- Lead: explanation` bullets, keep the lead text between 2 and 46 visible characters so `build_site.py` highlights leads consistently across the list.
 - Column-zero `<details>` folds: place collapsible tags and `<summary>` headers at column 0 outside code fences, with blank lines around inner Markdown blocks.
 - Numbers and units: use ASCII digits with one space before unit symbols (such as "64 MB" or "5 minutes") except `%`, and write decreases as percentages ("latency drops by 35%").
 - Headers and bilingual pairs: start `docs/*.md` files with the 4-line Apache-2.0 SPDX HTML comment header. Keep paired `*.md` and `*_zh.md` files synchronized across root guides, `docs/`, and task templates with top language links.

@@ -85,7 +85,9 @@ from forersi.utils.terminal import (
     remove_terminal_pane,
     report_terminal_metadata,
     run_terminal,
+    send_terminal_agent_keys,
     terminal_executable,
+    wait_terminal_agent,
 )
 from forersi.workflow_runtimes.exploration_pool.task_state import normalize_budget_harness_key
 
@@ -2053,33 +2055,27 @@ class AgentRuntime(ABC):
         agent = await self.get_agent()
         if agent is None:
             return
-        await run_terminal(
-            ["agent", "send-keys", agent["terminal_id"], "ctrl+c", "ctrl+c"],
+        await send_terminal_agent_keys(
             self.terminal_session_name,
-            capture_output=True,
+            target=str(agent["terminal_id"]),
+            keys=("ctrl+c", "ctrl+c"),
         )
-        timeout_ms = "1500" if fast else "30000"
+        timeout_ms = 1_500 if fast else 30_000
         try:
-            await run_terminal(
-                ["agent", "wait", agent["terminal_id"], "--until-stopped", "--timeout", timeout_ms],
+            await wait_terminal_agent(
                 self.terminal_session_name,
-                capture_output=True,
+                target=str(agent["terminal_id"]),
+                until_stopped=True,
+                timeout_ms=timeout_ms,
             )
         except subprocess.CalledProcessError:
             if not fast:
                 raise
             with suppress(subprocess.CalledProcessError):
-                await run_terminal(
-                    [
-                        "pane",
-                        "remove",
-                        "--key",
-                        self.pane_key,
-                        "--terminal-id",
-                        agent["terminal_id"],
-                    ],
+                await remove_terminal_pane(
                     self.terminal_session_name,
-                    capture_output=True,
+                    key=self.pane_key,
+                    terminal_id=str(agent["terminal_id"]),
                 )
 
     # -------------------------------------------------------------------------

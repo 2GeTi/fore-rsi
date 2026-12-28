@@ -535,12 +535,19 @@ def collect_git_ref_file_deltas(
 ) -> tuple[tuple[tuple[str, int, int], ...], tuple[tuple[str, int, int], ...]] | None:
     """Return `(tracked_deltas, untracked_deltas)` from `git diff --numstat <diff_ref>` + untracked files."""
     try:
-        numstat = run_git(workspace_path, ["diff", "--numstat", diff_ref], timeout=4.0)
+        numstat = run_git(
+            workspace_path,
+            ["diff", "--no-renames", "--numstat", "-z", diff_ref],
+            git_flags=("-c", "core.quotePath=false"),
+            timeout=4.0,
+        )
         if numstat.returncode != 0:
             return None
         tracked: list[tuple[str, int, int]] = []
-        for row in numstat.stdout.splitlines():
-            parts = row.strip().split("\t", 2)
+        for row in numstat.stdout.split("\0"):
+            if not row:
+                continue
+            parts = row.split("\t", 2)
             if len(parts) == 3:
                 added_str, deleted_str, relative_file = parts
                 added = int(added_str) if added_str.isdigit() else 0
@@ -549,12 +556,12 @@ def collect_git_ref_file_deltas(
         untracked: list[tuple[str, int, int]] = []
         untracked_proc = run_git(
             workspace_path,
-            ["ls-files", "--others", "--exclude-standard"],
+            ["ls-files", "-z", "--others", "--exclude-standard"],
+            git_flags=("-c", "core.quotePath=false"),
             timeout=4.0,
         )
         if untracked_proc.returncode == 0:
-            for entry in untracked_proc.stdout.splitlines():
-                rel_untracked = entry.strip()
+            for rel_untracked in untracked_proc.stdout.split("\0"):
                 if rel_untracked:
                     untracked.append(
                         (
@@ -568,6 +575,70 @@ def collect_git_ref_file_deltas(
         return None
 
 
+def _collect_git_dirty_and_head_delta_paths(
+    baseline_workspace_path: Path,
+    candidate_workspace_path: Path,
+) -> set[str] | None:
+    """Return candidate relative POSIX paths that can differ between two Git checkouts, or `None`."""
+    if (
+        not (baseline_workspace_path / ".git").exists()
+        or not (candidate_workspace_path / ".git").exists()
+    ):
+        return None
+    base_head = resolve_git_head(baseline_workspace_path)
+    cand_head = resolve_git_head(candidate_workspace_path)
+    if not base_head or not cand_head:
+        return None
+    try:
+        if (
+            run_git(
+                candidate_workspace_path,
+                ["cat-file", "-e", f"{base_head}^{{commit}}"],
+                timeout=4.0,
+            ).returncode
+            != 0
+        ):
+            return None
+        candidate_paths: set[str] = set()
+        if base_head != cand_head:
+            between = run_git(
+                candidate_workspace_path,
+                ["diff", "--no-renames", "--name-only", "-z", base_head, cand_head],
+                timeout=4.0,
+            )
+            if between.returncode != 0:
+                return None
+            candidate_paths.update(p for p in between.stdout.split("\0") if p)
+        for ws in (baseline_workspace_path, candidate_workspace_path):
+            dirty = run_git(ws, ["diff", "--no-renames", "--name-only", "-z", "HEAD"], timeout=4.0)
+            untracked = run_git(
+                ws,
+                ["ls-files", "-z", "--others", "--exclude-standard"],
+                timeout=4.0,
+            )
+            if dirty.returncode != 0 or untracked.returncode != 0:
+                return None
+            candidate_paths.update(p for p in dirty.stdout.split("\0") if p)
+            candidate_paths.update(p for p in untracked.stdout.split("\0") if p)
+        return candidate_paths
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def _is_non_ignored_rel_posix(rel_posix: str) -> bool:
+    """Return whether `rel_posix` passes `FINGERPRINT_SKIPPED_DIRS` and `FINGERPRINT_IGNORED_SUFFIXES`."""
+    norm = rel_posix.replace("\\", "/").strip("/")
+    if not norm:
+        return False
+    parts = norm.split("/")
+    for directory_part in parts[:-1]:
+        low = directory_part.lower()
+        if low in FINGERPRINT_SKIPPED_DIRS or directory_part.endswith(".egg-info"):
+            return False
+    leaf = parts[-1]
+    return Path(leaf).suffix.lower() not in FINGERPRINT_IGNORED_SUFFIXES
+
+
 def collect_workspace_tree_file_deltas(
     baseline_workspace_path: Path,
     candidate_workspace_path: Path,
@@ -577,24 +648,42 @@ def collect_workspace_tree_file_deltas(
     tuple[tuple[str, int], ...],
 ]:
     """Return `(modified_deltas, deleted_files, created_files)` across non-ignored directory trees."""
-    baseline_rel_files = list_non_ignored_workspace_files(
+    git_delta_paths = _collect_git_dirty_and_head_delta_paths(
         baseline_workspace_path,
-        skipped_dirs=FINGERPRINT_SKIPPED_DIRS,
-        ignored_suffixes=FINGERPRINT_IGNORED_SUFFIXES,
-        skip_egg_info=True,
-    )
-    candidate_rel_files = list_non_ignored_workspace_files(
         candidate_workspace_path,
-        skipped_dirs=FINGERPRINT_SKIPPED_DIRS,
-        ignored_suffixes=FINGERPRINT_IGNORED_SUFFIXES,
-        skip_egg_info=True,
     )
-    baseline_map = {
-        rel_posix: baseline_workspace_path / rel_posix for rel_posix in baseline_rel_files
-    }
-    candidate_map = {
-        rel_posix: candidate_workspace_path / rel_posix for rel_posix in candidate_rel_files
-    }
+    if git_delta_paths is not None:
+        baseline_map: dict[str, Path] = {}
+        candidate_map: dict[str, Path] = {}
+        for raw_rel in git_delta_paths:
+            rel_posix = raw_rel.replace("\\", "/").strip("/")
+            if not _is_non_ignored_rel_posix(rel_posix):
+                continue
+            b_path = baseline_workspace_path / rel_posix
+            if not b_path.is_symlink() and b_path.is_file():
+                baseline_map[rel_posix] = b_path
+            c_path = candidate_workspace_path / rel_posix
+            if not c_path.is_symlink() and c_path.is_file():
+                candidate_map[rel_posix] = c_path
+    else:
+        baseline_rel_files = list_non_ignored_workspace_files(
+            baseline_workspace_path,
+            skipped_dirs=FINGERPRINT_SKIPPED_DIRS,
+            ignored_suffixes=FINGERPRINT_IGNORED_SUFFIXES,
+            skip_egg_info=True,
+        )
+        candidate_rel_files = list_non_ignored_workspace_files(
+            candidate_workspace_path,
+            skipped_dirs=FINGERPRINT_SKIPPED_DIRS,
+            ignored_suffixes=FINGERPRINT_IGNORED_SUFFIXES,
+            skip_egg_info=True,
+        )
+        baseline_map = {
+            rel_posix: baseline_workspace_path / rel_posix for rel_posix in baseline_rel_files
+        }
+        candidate_map = {
+            rel_posix: candidate_workspace_path / rel_posix for rel_posix in candidate_rel_files
+        }
     modified: list[tuple[str, int, int]] = []
     deleted_files: list[tuple[str, int]] = []
     created_files: list[tuple[str, int]] = []
@@ -1033,7 +1122,10 @@ def _build_diff_coordinates_against_anchor(
     if clean_commit is not None:
         with suppress(OSError, subprocess.SubprocessError):
             proc = run_git(
-                checkout, ["diff", "--unified=0", "--no-color", clean_commit], timeout=4.0
+                checkout,
+                ["diff", "--no-renames", "--unified=0", "--no-color", clean_commit],
+                git_flags=("-c", "core.quotePath=false"),
+                timeout=4.0,
             )
             if proc.returncode == 0:
                 git_spans_by_rel = _parse_unified_diff_line_spans(proc.stdout)
@@ -1543,6 +1635,7 @@ def build_screen1_footprint_lines(
     candidate_ids: Sequence[str] = (),
     pulses: Sequence[MemberInFlightPulse] = (),
     review_tree_delta: Mapping[str, object] | None = None,
+    incremental_watchdog_turn: bool = False,
     verification_workspaces: Mapping[str, Path] | None = None,
 ) -> list[str]:
     """Render Screen-1 lead footprint, sibling density, symbol callers, frontier delta, and slot deltas."""
@@ -1654,28 +1747,52 @@ def build_screen1_footprint_lines(
             f"totaling {fp['total_lines']} lines{d_txt}, largest files: {top_txt}; `shared/` holds {fp['shared_files']} "
             f"file(s) ({fp['shared_total_lines']} lines){sh_txt}."
         )
-        if isinstance(t_dirs := fp.get("touched_directories"), list) and t_dirs:
-            dir_parts = [
-                f"`{e.get('directory') or '.'}` ({as_int(e.get('sibling_files'))} sibling file(s), "
-                f"{as_int(e.get('total_lines'))}L; top: "
-                f"{', '.join(f'`{fn}` {lc}L' for fn, lc in lf) if isinstance(lf := e.get('largest_files'), list) and lf else 'none'})"
-                for e in t_dirs
-                if isinstance(e, Mapping)
-            ]
-            if dir_parts:
-                out.append(f"- Touched subsystem directory structure: {'; '.join(dir_parts)}.")
-        if touched_rels:
-            cg = collect_subsystem_caller_graph(lead_ws, touched_rels)
-            gp: list[str] = []
-            if isinstance(up := cg.get("upstream_dependencies"), Sequence) and up:
-                gp.append("upstream local dependencies: " + ", ".join(f"`{d}`" for d in up))
-            if isinstance(down := cg.get("downstream_callers"), Sequence) and down:
-                c_map = "; ".join(
-                    f"`{s}` (`{o}`) -> {', '.join(f'`{c}`' for c in cs)}" for s, o, cs in down
-                )
-                gp.append(f"downstream callers/consumers: {c_map}")
-            if gp:
-                out.append(f"- Modified symbol call-chain map on lead checkout: {' | '.join(gp)}.")
+        has_prior_review = bool(
+            review_tree_delta and str(review_tree_delta.get("prior_tree_digest") or "").strip()
+        )
+        raw_changed_review = (
+            review_tree_delta.get("changed_files")
+            if isinstance(review_tree_delta, Mapping)
+            else None
+        )
+        changed_review_set = (
+            {str(p).split(" (", 1)[0].strip() for p in raw_changed_review if str(p).strip()}
+            if isinstance(raw_changed_review, Sequence)
+            and not isinstance(raw_changed_review, str | bytes)
+            else set()
+        )
+        has_workspace_review_change = any(
+            entry.startswith("ws:") or not entry.startswith("shared:")
+            for entry in changed_review_set
+        )
+        skip_unchanged_subsystem_maps = (
+            incremental_watchdog_turn and has_prior_review and not has_workspace_review_change
+        )
+        if not skip_unchanged_subsystem_maps:
+            if isinstance(t_dirs := fp.get("touched_directories"), list) and t_dirs:
+                dir_parts = [
+                    f"`{e.get('directory') or '.'}` ({as_int(e.get('sibling_files'))} sibling file(s), "
+                    f"{as_int(e.get('total_lines'))}L; top: "
+                    f"{', '.join(f'`{fn}` {lc}L' for fn, lc in lf) if isinstance(lf := e.get('largest_files'), list) and lf else 'none'})"
+                    for e in t_dirs
+                    if isinstance(e, Mapping)
+                ]
+                if dir_parts:
+                    out.append(f"- Touched subsystem directory structure: {'; '.join(dir_parts)}.")
+            if touched_rels:
+                cg = collect_subsystem_caller_graph(lead_ws, touched_rels)
+                gp: list[str] = []
+                if isinstance(up := cg.get("upstream_dependencies"), Sequence) and up:
+                    gp.append("upstream local dependencies: " + ", ".join(f"`{d}`" for d in up))
+                if isinstance(down := cg.get("downstream_callers"), Sequence) and down:
+                    c_map = "; ".join(
+                        f"`{s}` (`{o}`) -> {', '.join(f'`{c}`' for c in cs)}" for s, o, cs in down
+                    )
+                    gp.append(f"downstream callers/consumers: {c_map}")
+                if gp:
+                    out.append(
+                        f"- Modified symbol call-chain map on lead checkout: {' | '.join(gp)}."
+                    )
     elif shared_dir.is_dir():
         fp = pool_mod.collect_workspace_code_footprint(None, shared_directory=shared_dir)
         out.append(

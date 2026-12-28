@@ -296,6 +296,7 @@ class SidecarKnowledgeLiveWorkflow(
             target_sessions=(target_session,),
             target_knowledge_dir=target_kb_dir,
             focus_node_ids=clean_batch,
+            processed_node_ids=tuple(self.checkpoint.processed_node_ids),
             scout_triggers=active_scout.trigger_descriptions,
             scout_focuses=active_scout.explicit_focuses,
             mode_label="live",

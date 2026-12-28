@@ -231,6 +231,23 @@ async def wait_for_watchdog_anomaly(
             pulses,
             in_quiet_window=in_quiet_window,
         )
+        q_metrics: Mapping[str, int | float | str] | None = None
+        if items or pulses:
+            q_metrics = await asyncio.to_thread(
+                collect_session_telemetry_metrics,
+                target_dir,
+                pulses=pulses,
+                items=items,
+            )
+        target_foundation_ready = bool(
+            ckpt.seen_baseline_settled
+            or ckpt.seen_target_profile_ready
+            or (target_dir / SHARED_DIR_NAME / "target_profile.md").is_file()
+            or any(
+                it.exploration_id == BASELINE_ID and it.status in ("mature", "retired")
+                for it in items
+            )
+        )
         reasons.extend(
             pulse_monitor.evaluate_wakeup_signals(
                 session_key,
@@ -238,6 +255,9 @@ async def wait_for_watchdog_anomaly(
                 criteria=effective_criteria,
                 exempt_edit_roles=exempt_roles,
                 suppress_routine_members=suppressed_members,
+                idle_eval_units=_resolve_idle_eval_units(
+                    q_metrics, foundation_ready=target_foundation_ready
+                ),
             )
         )
 
@@ -267,13 +287,7 @@ async def wait_for_watchdog_anomaly(
                 )
 
         # Stage: Priority-0 evaluation throughput, idle-unit, & structural imbalance circuit breakers (never muted).
-        if items or pulses:
-            q_metrics = await asyncio.to_thread(
-                collect_session_telemetry_metrics,
-                target_dir,
-                pulses=pulses,
-                items=items,
-            )
+        if q_metrics is not None:
             reasons.extend(
                 _evaluate_queue_circuit_breakers(
                     ckpt=ckpt,
@@ -345,10 +359,14 @@ async def wait_for_watchdog_anomaly(
                     )
             effective_batch = (
                 max(policy.settle_batch_size, 2)
-                if target_slots >= 6
+                if ckpt.horizon_mode != "tight"
+                and ((target_slots >= 3 and ckpt.initial_checkin_done) or target_slots >= 6)
                 else max(1, policy.settle_batch_size)
             )
-            if (settled_delta >= effective_batch and not in_quiet_window) or probe_counter_evidence:
+            if (
+                settled_delta >= effective_batch
+                and (not in_quiet_window or ckpt.horizon_mode == "tight")
+            ) or probe_counter_evidence:
                 ckpt.record_seen_settled_candidates(newly_settled_candidates)
                 settled_tags = ",".join(
                     f"#{it.exploration_id}:{it.status}"
@@ -392,6 +410,16 @@ async def wait_for_watchdog_anomaly(
             elif inner_has_own_watchdog:
                 ckpt.seen_inner_watchdog_stopped_state = ""
 
+            inner_items: list[ExplorationItem] = []
+            inner_blocker = ""
+            has_inner_pool = (inner_dir / EXPLORATIONS_DIR_NAME / EXPLORATION_DB_FILENAME).is_file()
+            if has_inner_pool:
+                with suppress(OSError, ValueError, sqlite3.Error):
+                    inner_items, inner_progress = ExplorationPool(
+                        inner_dir, read_only=True
+                    ).read_progress()
+                    inner_blocker = (inner_progress.experiment_blocker or "").strip()
+
             if not inner_has_own_watchdog:
                 inner_key = str(inner_dir.resolve())
                 inner_pulses = await asyncio.to_thread(pulse_monitor.sample_session, inner_dir)
@@ -399,6 +427,21 @@ async def wait_for_watchdog_anomaly(
                     pulse_monitor.seed_baseline(inner_key, inner_pulses)
                     seeded_inner_keys.add(inner_key)
                 else:
+                    inner_q_metrics: Mapping[str, int | float | str] | None = None
+                    if inner_items:
+                        inner_q_metrics = await asyncio.to_thread(
+                            collect_session_telemetry_metrics,
+                            inner_dir,
+                            pulses=inner_pulses,
+                            items=inner_items,
+                        )
+                    inner_foundation_ready = bool(
+                        (inner_dir / SHARED_DIR_NAME / "target_profile.md").is_file()
+                        or any(
+                            it.exploration_id == BASELINE_ID and it.status in ("mature", "retired")
+                            for it in inner_items
+                        )
+                    )
                     inner_suppressed = ckpt.resolve_suppressed_routine_members(
                         inner_pulses,
                         in_quiet_window=in_quiet_window,
@@ -410,27 +453,26 @@ async def wait_for_watchdog_anomaly(
                             inner_pulses,
                             criteria=effective_criteria,
                             suppress_routine_members=inner_suppressed,
+                            idle_eval_units=_resolve_idle_eval_units(
+                                inner_q_metrics, foundation_ready=inner_foundation_ready
+                            ),
                         )
                     )
 
-            if (inner_dir / EXPLORATIONS_DIR_NAME / EXPLORATION_DB_FILENAME).is_file():
-                with suppress(OSError, ValueError, sqlite3.Error):
-                    inner_items, inner_progress = ExplorationPool(
-                        inner_dir, read_only=True
-                    ).read_progress()
-                    reasons.extend(
-                        ckpt.evaluate_pool_anomaly_streaks(
-                            inner_dir,
-                            inner_items,
-                            blocker=(inner_progress.experiment_blocker or "").strip(),
-                            stall_step=stall_threshold * 2
-                            if inner_has_own_watchdog
-                            else stall_threshold,
-                            base_stall_floor=stall_threshold,
-                            zero_hw_multiplier=2 if inner_has_own_watchdog else 1,
-                            inner=True,
-                        )
+            if has_inner_pool:
+                reasons.extend(
+                    ckpt.evaluate_pool_anomaly_streaks(
+                        inner_dir,
+                        inner_items,
+                        blocker=inner_blocker,
+                        stall_step=stall_threshold * 2
+                        if inner_has_own_watchdog
+                        else stall_threshold,
+                        base_stall_floor=stall_threshold,
+                        zero_hw_multiplier=2 if inner_has_own_watchdog else 1,
+                        inner=True,
                     )
+                )
 
         # Stage: Dynamic adaptive check-in horizon.
         if (
@@ -830,6 +872,22 @@ def _evaluate_queue_circuit_breakers(
                 f"hw_idle={hw_idle_pct:.0f}%,cost=${tot_cost:.2f})"
             )
     return reasons
+
+
+def _resolve_idle_eval_units(
+    q_metrics: Mapping[str, int | float | str] | None,
+    *,
+    foundation_ready: bool,
+) -> tuple[int, int]:
+    """Return `(free_units, total_units)` when evaluation foundation is ready and queue is empty."""
+    if q_metrics is None or not foundation_ready:
+        return (0, 0)
+    non_def_q = int(q_metrics.get("non_deferred_queued_nodes") or 0)
+    total_u = int(q_metrics.get("experiment_resource_units") or 0)
+    free_u = int(q_metrics.get("free_experiment_units") or 0)
+    if non_def_q > 0 or total_u <= 0 or free_u <= 0:
+        return (0, 0)
+    return (free_u, total_u)
 
 
 def _has_live_workers_or_experiments(
