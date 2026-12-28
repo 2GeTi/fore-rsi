@@ -302,8 +302,8 @@ def compute_proportional_pacing(
     has_overhead_headroom = confidence < 0.35 or non_exec_share <= (target_non_exec + 0.10)
     proactive_kb_allowed = bool(has_cycle_headroom and has_overhead_headroom)
     kb_max_cards = max(1, min(3, round(1.0 + 2.0 * (h_scale**1.3) / dilation)))
-    study_sources = max(2, round(2.0 + 12.0 * h_scale))
-    study_leads = max(5, round(5.0 + 25.0 * h_scale))
+    study_sources = max(1, round(1.0 + 13.0 * h_scale))
+    study_leads = max(3, round(3.0 + 27.0 * h_scale))
 
     return ProportionalPacingSnapshot(
         horizon_scale=round(h_scale, 4),

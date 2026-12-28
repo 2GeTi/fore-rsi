@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import os
 import re
@@ -34,6 +35,7 @@ __all__ = [
     "can_subscribe_terminal_events",
     "clamp_dormant_text_to_json_budget",
     "ensure_terminal_pane",
+    "is_forersi_socket_path",
     "json_wire_byte_len",
     "list_terminal_panes",
     "read_terminal_agent",
@@ -62,6 +64,8 @@ PANE_FOCUS_EVENTS: frozenset[str] = frozenset(
 )
 
 _MAX_IDLE_RPC_CONNECTIONS = 8
+_MAX_UNIX_SOCKET_PATH_BYTES = 96
+_SHORT_CLIENT_SOCKET_FILENAME_LEN = 28  # "<16hex>-client.sock"
 _RPC_STREAM_READ_LIMIT_BYTES = 16 * 1024 * 1024
 MAX_RPC_REQUEST_BYTES = 64 * 1024 * 1024
 DORMANT_JSON_WIRE_BYTE_CAP = 48 * 1024 * 1024
@@ -646,9 +650,66 @@ def terminal_executable() -> Path:
     )
 
 
+def _unix_socket_tag(natural_dir: Path) -> str:
+    """Return the deterministic 16-hex SHA-256 tag matching `terminal/src/session.rs`."""
+    raw = os.fsencode(natural_dir)
+    if len(raw) > 1:
+        raw = raw.rstrip(b"/") or b"/"
+    return hashlib.sha256(raw).hexdigest()[:16]
+
+
+def _short_unix_socket_root(sample_filename_len: int = _SHORT_CLIENT_SOCKET_FILENAME_LEN) -> Path:
+    """Return the per-user short Unix socket root matching `terminal/src/session.rs`."""
+    euid = os.geteuid() if hasattr(os, "geteuid") else 0
+    xdg_runtime = os.environ.get("XDG_RUNTIME_DIR", "").strip().rstrip("/")
+    if xdg_runtime.startswith("/"):
+        base = Path(xdg_runtime)
+        try:
+            st = base.stat()
+        except OSError:
+            st = None
+        if st is not None and base.is_dir() and st.st_uid == euid:
+            candidate_root = base / "frsi"
+            if (
+                len(os.fsencode(candidate_root)) + 1 + sample_filename_len
+                <= _MAX_UNIX_SOCKET_PATH_BYTES
+            ):
+                return candidate_root
+    return Path(f"/tmp/frsi-{euid}")
+
+
+def is_forersi_socket_path(socket_path: Path) -> bool:
+    """Return `True` when `socket_path` resides under ForeRSI's state dir or short Unix socket root."""
+    try:
+        resolved = socket_path.resolve()
+        if resolved.is_relative_to(user_state_dir().resolve()):
+            return True
+        if os.name != "nt":
+            short_root = _short_unix_socket_root()
+            if socket_path.parent == short_root or resolved.is_relative_to(short_root.resolve()):
+                return True
+    except OSError:
+        return False
+    return False
+
+
 def terminal_socket_path(session: str) -> Path:
-    """Return the local JSON control socket path (`herdr.sock`) for `session`."""
-    return user_state_dir() / "sessions" / session / "herdr.sock"
+    """Return the local JSON control socket path (`herdr.sock`) for `session`.
+
+    Matches `terminal/src/session.rs::api_socket_path_for`: keeps `<state_dir>/sessions/<session>/herdr.sock`
+    on Windows and whenever the sibling `herdr-client.sock` fits within POSIX `sun_path` (`<= 96`
+    bytes), and falls back deterministically to `<short_root>/<sha256(natural_dir)[:16]>.sock` when
+    deep `$HOME` / `$XDG_STATE_HOME` prefixes or long session names would exceed `sockaddr_un.sun_path`.
+    """
+    natural_dir = user_state_dir() / "sessions" / session
+    if os.name == "nt":
+        return natural_dir / "herdr.sock"
+    natural_client = natural_dir / "herdr-client.sock"
+    if len(os.fsencode(natural_client)) <= _MAX_UNIX_SOCKET_PATH_BYTES:
+        return natural_dir / "herdr.sock"
+    tag = _unix_socket_tag(natural_dir)
+    filename = f"{tag}.sock"
+    return _short_unix_socket_root(max(len(filename), _SHORT_CLIENT_SOCKET_FILENAME_LEN)) / filename
 
 
 async def _close_terminal_rpc_session(session: str) -> None:

@@ -2772,13 +2772,21 @@ class BaseCoordinatorAgent(BaseAgent):
             / "task"
             / "submission.json"
         ).resolve()
+        effective_entry_model = (
+            self.workflow.config.entry_model or self.workflow.default_agent_config.model
+        )
+        effective_entry_effort = (
+            self.workflow.config.entry_effort or self.workflow.default_agent_config.effort
+        )
         startup_intake_block = await asyncio.to_thread(
             _build_startup_intake_context,
             startup_task_file,
+            session_directory=self.workflow.session_directory,
             working_directory=self.workflow.working_directory,
             default_harness=canonical_harness_name(self.workflow.default_agent_config.harness),
-            default_model=self.workflow.default_agent_config.model,
-            default_effort=self.workflow.default_agent_config.effort,
+            default_model=effective_entry_model,
+            default_effort=effective_entry_effort,
+            entry_model=self.workflow.config.entry_model,
         )
         submission_file_hint = (
             "For detailed, CJK, or shell-quoted task specs (especially on `agy`), write the "
@@ -2879,24 +2887,43 @@ _MAX_INLINE_STARTUP_TASK_BYTES = 24_576
 def _build_startup_intake_context(
     startup_task_file: Path,
     *,
+    session_directory: Path | None = None,
     working_directory: Path,
     default_harness: str,
-    default_model: str,
-    default_effort: str,
+    default_model: str | None,
+    default_effort: str | None,
+    entry_model: str | None = None,
 ) -> str:
-    """Build a zero-LLM startup intake block with host facts, sibling `data/` paths, and inline task text.
+    """Build a zero-LLM startup intake block with host facts, pool health, sibling `data/`, and inline task text.
 
     Called by `BaseCoordinatorAgent.receive_task` so self-contained `--task` intake settles in
-    1-2 tool calls without exploratory `read_file` / `ls` / `nproc` shell probes.
+    1-2 tool calls without exploratory `read_file` / `ls` / `nproc` shell probes or guessing
+    signed-in OAuth model-family health when `--model` is omitted.
     """
+    from forersi.agent_runtimes.session_profiles import (
+        format_session_model_family_readiness_line,
+    )
+
     resolved_task = startup_task_file.expanduser().resolve()
+    model_desc = (
+        f"`{default_model}`"
+        if default_model
+        else "harness native default (`AgentAllocation.model` is required in `submit_task`: set a concrete model from a healthy signed-in family below)"
+    )
+    effort_desc = f"`{default_effort}`" if default_effort else "default (omit `effort` to inherit)"
     lines: list[str] = [
         "Pre-verified startup environment snapshot (no exploratory shell sweep needed):",
         f"- Host CPUs: `{os.cpu_count() or 1}` logical core(s); Python: `{sys.executable}`; "
         f"working directory: `{working_directory.resolve()}`",
-        f"- Active default backend: harness=`{default_harness}`, model=`{default_model}`, "
-        f"effort=`{default_effort}`",
+        f"- Active default backend: harness=`{default_harness}`, model={model_desc}, "
+        f"effort={effort_desc}",
     ]
+    if pool_health_line := format_session_model_family_readiness_line(
+        session_directory,
+        default_harness=default_harness,
+        entry_model=entry_model if entry_model is not None else default_model,
+    ):
+        lines.append(pool_health_line)
     sibling_data = resolved_task.parent / "data"
     if sibling_data.is_dir():
         data_entries: list[str] = []

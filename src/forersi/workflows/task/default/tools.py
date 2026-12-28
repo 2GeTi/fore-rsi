@@ -509,6 +509,18 @@ class ExplorerAgent(BaseAgent):
         else:
             if study_mode == "calibrate_baseline":
                 self.workflow.checkpoint.target_profile_baseline_calibrated = True
+            elif study_mode == "cold_start" and not is_uncalibrated_shell_target_profile(
+                self.workflow.target_profile_path
+            ):
+                baseline_measured = bool(self.workflow.checkpoint.baseline_settled)
+                if not baseline_measured:
+                    with suppress(FileNotFoundError, OSError, ValueError):
+                        base_item = self.workflow.exploration_pool.get(BASELINE_ID)
+                        baseline_measured = bool(
+                            base_item.measurements or base_item.experiment_result is not None
+                        )
+                if baseline_measured:
+                    self.workflow.checkpoint.target_profile_baseline_calibrated = True
             elif study_mode == "refresh_reference_ceiling":
                 self.workflow.checkpoint.inherited_target_profile_sha256 = ""
                 self.workflow.checkpoint.target_profile_baseline_calibrated = True

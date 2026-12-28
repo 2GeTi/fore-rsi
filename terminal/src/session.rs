@@ -11,6 +11,10 @@ pub const SESSION_ENV_VAR: &str = "HERDR_SESSION";
 pub const DEFAULT_SESSION_NAME: &str = "default";
 
 const MAX_SESSION_NAME_LEN: usize = 64;
+#[cfg(unix)]
+const MAX_UNIX_SOCKET_PATH_BYTES: usize = 96;
+#[cfg(unix)]
+const SHORT_CLIENT_SOCKET_FILENAME_LEN: usize = 28; // "<16hex>-client.sock"
 const STOP_WAIT_TIMEOUT: Duration = Duration::from_secs(15);
 const STOP_WAIT_POLL: Duration = Duration::from_millis(25);
 const MIN_SOCKET_TIMEOUT: Duration = Duration::from_millis(1);
@@ -188,8 +192,87 @@ pub fn data_dir_for(name: Option<&str>) -> PathBuf {
     }
 }
 
+#[cfg(unix)]
+fn unix_socket_tag(natural_dir: &Path) -> String {
+    use sha2::{Digest, Sha256};
+
+    let raw = natural_dir.as_os_str().as_encoded_bytes();
+    let trimmed = if raw.len() > 1 {
+        let mut end = raw.len();
+        while end > 1 && raw[end - 1] == b'/' {
+            end -= 1;
+        }
+        &raw[..end]
+    } else {
+        raw
+    };
+    let digest = Sha256::digest(trimmed);
+    let mut hex = String::with_capacity(16);
+    for byte in &digest[..8] {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    hex
+}
+
+#[cfg(unix)]
+fn short_unix_socket_root(sample_filename_len: usize) -> PathBuf {
+    use std::os::unix::fs::MetadataExt;
+
+    let euid = unsafe { libc::geteuid() };
+    if let Ok(xdg_runtime) = std::env::var("XDG_RUNTIME_DIR") {
+        let trimmed = xdg_runtime.trim().trim_end_matches('/');
+        if trimmed.starts_with('/') {
+            let base = Path::new(trimmed);
+            if let Ok(meta) = std::fs::metadata(base) {
+                if meta.is_dir() && meta.uid() == euid {
+                    let candidate_root = base.join("frsi");
+                    // "<root>/<filename>" must fit comfortably within MAX_UNIX_SOCKET_PATH_BYTES.
+                    if candidate_root.as_os_str().as_encoded_bytes().len() + 1 + sample_filename_len
+                        <= MAX_UNIX_SOCKET_PATH_BYTES
+                    {
+                        return candidate_root;
+                    }
+                }
+            }
+        }
+    }
+    PathBuf::from(format!("/tmp/frsi-{euid}"))
+}
+
+#[cfg(unix)]
+fn unix_session_uses_short_socket_root(natural_dir: &Path) -> bool {
+    natural_dir
+        .join("herdr-client.sock")
+        .as_os_str()
+        .as_encoded_bytes()
+        .len()
+        > MAX_UNIX_SOCKET_PATH_BYTES
+}
+
+#[cfg(unix)]
+fn resolve_unix_socket_path(natural_dir: &Path, natural_name: &str, short_suffix: &str) -> PathBuf {
+    let natural = natural_dir.join(natural_name);
+    if !unix_session_uses_short_socket_root(natural_dir)
+        && natural.as_os_str().as_encoded_bytes().len() <= MAX_UNIX_SOCKET_PATH_BYTES
+    {
+        return natural;
+    }
+    let tag = unix_socket_tag(natural_dir);
+    let filename = format!("{tag}{short_suffix}");
+    short_unix_socket_root(filename.len().max(SHORT_CLIENT_SOCKET_FILENAME_LEN)).join(filename)
+}
+
 pub fn api_socket_path_for(name: Option<&str>) -> PathBuf {
-    data_dir_for(name).join("herdr.sock")
+    let dir = data_dir_for(name);
+    #[cfg(unix)]
+    {
+        resolve_unix_socket_path(&dir, "herdr.sock", ".sock")
+    }
+    #[cfg(not(unix))]
+    {
+        dir.join("herdr.sock")
+    }
 }
 
 pub fn active_api_socket_path() -> PathBuf {
@@ -203,7 +286,26 @@ pub fn active_api_socket_path() -> PathBuf {
 }
 
 pub fn client_socket_path_for(name: Option<&str>) -> PathBuf {
-    data_dir_for(name).join("herdr-client.sock")
+    let dir = data_dir_for(name);
+    #[cfg(unix)]
+    {
+        resolve_unix_socket_path(&dir, "herdr-client.sock", "-client.sock")
+    }
+    #[cfg(not(unix))]
+    {
+        dir.join("herdr-client.sock")
+    }
+}
+
+#[cfg(unix)]
+pub(crate) fn handoff_socket_path_for_current_session() -> PathBuf {
+    let dir = data_dir();
+    let pid = std::process::id();
+    resolve_unix_socket_path(
+        &dir,
+        &format!("herdr-handoff-{pid}.sock"),
+        &format!("-h-{pid}.sock"),
+    )
 }
 
 pub fn list_sessions() -> std::io::Result<Vec<SessionInfo>> {
@@ -346,13 +448,24 @@ pub fn delete_session(name: &str) -> Result<SessionInfo, String> {
     let Some(dir) = exact_session_dir_for_delete(name)? else {
         return Ok(session_info(info_target));
     };
-    let socket_path = dir.join("herdr.sock");
+    let socket_path = api_socket_path_for(info_target);
+    let client_socket_path = client_socket_path_for(info_target);
     if is_running_at(&socket_path) {
         return Err(format!(
             "session {name} is running; stop it before deleting"
         ));
     }
     let info = session_info(info_target);
+    if socket_path.parent() != Some(dir.as_path()) {
+        let _ = std::fs::remove_file(&socket_path);
+        let _ = std::fs::remove_file(&client_socket_path);
+        #[cfg(unix)]
+        {
+            let mut agent_path = socket_path.as_os_str().to_os_string();
+            agent_path.push(".agent");
+            let _ = std::fs::remove_file(PathBuf::from(agent_path));
+        }
+    }
     match std::fs::remove_dir_all(&dir) {
         Ok(()) => Ok(info),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(info),
@@ -884,8 +997,11 @@ mod tests {
     #[test]
     fn configure_from_args_maps_default_session_name_to_default_path() {
         let _guard = env_lock().lock().unwrap();
-        let config_home =
-            std::env::temp_dir().join(format!("herdr-session-default-{}", std::process::id()));
+        let config_home = if cfg!(unix) {
+            PathBuf::from(format!("/tmp/hs-map-{}", std::process::id()))
+        } else {
+            std::env::temp_dir().join(format!("herdr-session-default-{}", std::process::id()))
+        };
         std::env::set_var("XDG_CONFIG_HOME", &config_home);
         std::env::set_var(SESSION_ENV_VAR, "work");
         clear_explicit_session_for_test();
@@ -937,8 +1053,11 @@ mod tests {
     #[test]
     fn env_default_session_name_uses_default_path() {
         let _guard = env_lock().lock().unwrap();
-        let config_home =
-            std::env::temp_dir().join(format!("herdr-env-session-default-{}", std::process::id()));
+        let config_home = if cfg!(unix) {
+            PathBuf::from(format!("/tmp/hs-def-{}", std::process::id()))
+        } else {
+            std::env::temp_dir().join(format!("herdr-env-session-default-{}", std::process::id()))
+        };
         std::env::set_var("XDG_CONFIG_HOME", &config_home);
         std::env::remove_var(crate::api::SOCKET_PATH_ENV_VAR);
         std::env::set_var(SESSION_ENV_VAR, DEFAULT_SESSION_NAME);
@@ -1033,8 +1152,11 @@ mod tests {
     #[test]
     fn explicit_session_socket_ignores_inherited_socket_override() {
         let _guard = env_lock().lock().unwrap();
-        let config_home =
-            std::env::temp_dir().join(format!("herdr-session-precedence-{}", std::process::id()));
+        let config_home = if cfg!(unix) {
+            PathBuf::from(format!("/tmp/hs-prec-{}", std::process::id()))
+        } else {
+            std::env::temp_dir().join(format!("herdr-session-precedence-{}", std::process::id()))
+        };
         std::env::set_var("XDG_CONFIG_HOME", &config_home);
         std::env::set_var(SESSION_ENV_VAR, "work");
         EXPLICIT_SESSION_REQUESTED.store(true, Ordering::Relaxed);
@@ -1191,5 +1313,60 @@ mod tests {
         assert_eq!(names, vec![DEFAULT_SESSION_NAME, "work"]);
         std::fs::remove_dir_all(&config_home).unwrap();
         std::env::remove_var("XDG_CONFIG_HOME");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn long_session_socket_paths_compact_within_unix_sun_path_and_bind() {
+        let _guard = env_lock().lock().unwrap();
+        let deep_home = PathBuf::from(format!(
+            "/tmp/hs-deep-{}/nested/very/long/prefix/for/unix/socket/limits",
+            std::process::id()
+        ));
+        std::env::set_var("XDG_CONFIG_HOME", &deep_home);
+        std::env::set_var("XDG_STATE_HOME", &deep_home);
+        std::env::remove_var(crate::api::SOCKET_PATH_ENV_VAR);
+        std::env::remove_var(SESSION_ENV_VAR);
+        clear_explicit_session_for_test();
+
+        let long_name = "house-prices-22m-post416-inner-session-name";
+        let api_path = api_socket_path_for(Some(long_name));
+        let client_path = client_socket_path_for(Some(long_name));
+
+        assert!(
+            api_path.as_os_str().as_encoded_bytes().len() <= MAX_UNIX_SOCKET_PATH_BYTES,
+            "api socket too long: {}",
+            api_path.display()
+        );
+        assert!(
+            client_path.as_os_str().as_encoded_bytes().len() <= MAX_UNIX_SOCKET_PATH_BYTES,
+            "client socket too long: {}",
+            client_path.display()
+        );
+        assert_ne!(api_path, client_path);
+        assert_eq!(api_path.parent(), client_path.parent());
+        assert_eq!(
+            crate::server::socket_paths::derive_client_socket_from_api_socket(&api_path),
+            client_path
+        );
+
+        crate::ipc::prepare_socket_path(&api_path, |p| format!("busy: {}", p.display())).unwrap();
+        let listener = crate::ipc::bind_local_listener(&api_path).unwrap();
+        let _stream = crate::ipc::connect_local_stream(&api_path).unwrap();
+        drop(listener);
+        let _ = std::fs::remove_file(&api_path);
+
+        let handoff_path = handoff_socket_path_for_current_session();
+        assert!(
+            handoff_path.as_os_str().as_encoded_bytes().len() <= MAX_UNIX_SOCKET_PATH_BYTES,
+            "handoff socket too long: {}",
+            handoff_path.display()
+        );
+        let handoff_listener = crate::server::handoff::bind_listener(&handoff_path).unwrap();
+        drop(handoff_listener);
+        let _ = std::fs::remove_file(&handoff_path);
+
+        std::env::remove_var("XDG_CONFIG_HOME");
+        std::env::remove_var("XDG_STATE_HOME");
     }
 }

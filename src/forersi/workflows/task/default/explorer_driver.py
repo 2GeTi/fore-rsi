@@ -91,13 +91,20 @@ from forersi.workflow_runtimes.knowledge.shared_docs import (
     extract_target_profile_top_bottleneck,
     probe_network_reachability,
 )
-from forersi.workflow_runtimes.monitoring.budget_pacing import compute_proportional_pacing
+from forersi.workflow_runtimes.monitoring.budget_pacing import (
+    ProportionalPacingSnapshot,
+    compute_proportional_pacing,
+    resolve_session_proportional_pacing,
+)
 from forersi.workflow_runtimes.monitoring.session_monitor import (
     count_settled_candidates_behind_external_reference,
     read_active_explorer_slot_count,
 )
 from forersi.workflow_runtimes.monitoring.sidebar_panes import sync_workflow_sidebar_panes
-from forersi.workflow_runtimes.monitoring.status_header import extract_dead_end_triples
+from forersi.workflow_runtimes.monitoring.status_header import (
+    extract_dead_end_triples,
+    summarize_full_evaluation_durations,
+)
 from forersi.workflow_runtimes.standards import resolve_principle_paths
 from forersi.workflow_runtimes.workspaces.change_summary import collect_workspace_numstat_lines
 from forersi.workflow_runtimes.workspaces.provisioning import (
@@ -122,6 +129,7 @@ from .checkpoint import (
     ExplorerSlotCheckpoint,
     PendingConclusionCheckpoint,
 )
+from .reference_adoption import is_uncalibrated_shell_target_profile
 from .state_machine import (
     EXPLORER_STATE_GRAPH,
     ExplorerSlot,
@@ -984,6 +992,7 @@ class ExplorerPoolDriver:
         *,
         template: str,
         pool_items_all: list[ExplorationItem],
+        probe_pacing: ProportionalPacingSnapshot | None = None,
     ) -> tuple[str, list[str], Path | None, bool]:
         """Render `common/user.j2` + the active small-step `.j2` template body on the event loop."""
         rev = self.workflow.task.current_task
@@ -1041,6 +1050,12 @@ class ExplorerPoolDriver:
                     "time_budget_seconds": study_time_budget,
                     "primary_study_target_leads": study_pacing.primary_study_target_leads,
                     "primary_study_target_sources": study_pacing.primary_study_target_sources,
+                    "target_profile_ready_for_fast_calibration": (
+                        self.workflow.target_profile_path.is_file()
+                        and not is_uncalibrated_shell_target_profile(
+                            self.workflow.target_profile_path
+                        )
+                    ),
                     "tool": "complete_primary_study",
                 }
             )
@@ -1183,6 +1198,11 @@ class ExplorerPoolDriver:
                     items_by_id,
                     baselines_by_key,
                 )
+            mature_non_baseline_count = sum(
+                1
+                for it in pool_items_all
+                if it.exploration_id not in (None, BASELINE_ID) and it.status == "mature"
+            )
             ctx.update(
                 {
                     "exploration_item": item,
@@ -1197,6 +1217,20 @@ class ExplorerPoolDriver:
                     "eval_turnaround_summary": summarize_evaluation_turnaround_telemetry(
                         pool_items_all
                     ),
+                    "time_budget_seconds": (
+                        probe_pacing.time_budget_seconds if probe_pacing is not None else None
+                    ),
+                    "remaining_time_seconds": (
+                        probe_pacing.remaining_time_seconds if probe_pacing is not None else None
+                    ),
+                    "estimated_remaining_cycles": (
+                        probe_pacing.estimated_remaining_cycles
+                        if probe_pacing is not None
+                        else None
+                    ),
+                    "free_eval_units_count": len(self.workflow.experiments.free_units()),
+                    "total_eval_units_count": len(self.workflow.experiments.resource_units),
+                    "mature_non_baseline_count": mature_non_baseline_count,
                     "network_reachability": reachability,
                     "parent_workspaces": parent_ws,
                     "parent_workspace_path": parent_ws[0][1] if parent_ws else None,
@@ -1362,12 +1396,34 @@ class ExplorerPoolDriver:
             )
         pool_items_all = self.workflow.exploration_pool.list()
         await self._ensure_select_direction_scratch_workspace(slot, pool_items_all)
+        probe_pacing: ProportionalPacingSnapshot | None = None
+        if slot.state == ExplorerStep.IMPLEMENT_AND_PROBE and slot.active_item_id != BASELINE_ID:
+            elapsed_now = self.workflow.task.elapsed_seconds
+            full_node_p50, _ = summarize_full_evaluation_durations(
+                pool_items_all,
+                active_seconds=elapsed_now,
+            )
+            eval_durs = sorted(
+                float(it.total_experiment_seconds())
+                for it in pool_items_all
+                if it.reused_from is None and it.total_experiment_seconds() > 0
+            )
+            eval_p50 = eval_durs[len(eval_durs) // 2] if eval_durs else None
+            probe_pacing = await asyncio.to_thread(
+                resolve_session_proportional_pacing,
+                self.workflow.session_directory,
+                usage=self.workflow.cached_usage_summary,
+                active_seconds=elapsed_now,
+                eval_duration_p50_seconds=eval_p50,
+                node_duration_p50_seconds=full_node_p50,
+            )
         items_snapshot = tuple(pool_items_all)
         merged, slot_rows, active_ws, compaction_reanchor_due = self._render_slot_step_body(
             slot,
             agent,
             template=template,
             pool_items_all=pool_items_all,
+            probe_pacing=probe_pacing,
         )
         return await asyncio.to_thread(
             append_working_register_reminder,

@@ -735,6 +735,11 @@ def _resolve_watchdog_horizon_cap_seconds(
     if payload is None:
         payload = read_latest_task_revision(target_dir)
 
+    eff_pacing = pacing or resolve_session_proportional_pacing(
+        target_dir,
+        companion_session_directory=inner_dir,
+        configured_watchdog_default=MAX_WATCHDOG_CHECKIN_SECONDS,
+    )
     explicit_override = _read_explicit_watchdog_interval_override(payload)
     if explicit_override is not None:
         resolved = resolve_effective_watchdog_interval_seconds(
@@ -743,14 +748,27 @@ def _resolve_watchdog_horizon_cap_seconds(
             default=MAX_WATCHDOG_CHECKIN_SECONDS,
         )
         if resolved is None or resolved <= 0:
-            return MAX_WATCHDOG_CHECKIN_SECONDS
-        return min(MAX_WATCHDOG_CHECKIN_SECONDS, max(60, int(resolved)))
+            cap = MAX_WATCHDOG_CHECKIN_SECONDS
+        else:
+            base_cap = min(MAX_WATCHDOG_CHECKIN_SECONDS, max(60, int(resolved)))
+            if eff_pacing.overhead_dilation > 1.0:
+                dilated = round(base_cap * eff_pacing.overhead_dilation)
+                dilation_ceiling = max(base_cap, eff_pacing.watchdog_fallback_seconds)
+                if eff_pacing.time_budget_seconds is not None:
+                    dilation_ceiling = max(
+                        dilation_ceiling,
+                        min(
+                            MAX_WATCHDOG_CHECKIN_SECONDS,
+                            round(eff_pacing.time_budget_seconds * 0.75),
+                        ),
+                    )
+                cap = min(MAX_WATCHDOG_CHECKIN_SECONDS, min(dilation_ceiling, dilated))
+            else:
+                cap = base_cap
+        if pre_baseline_cold_start:
+            cap = max(cap, eff_pacing.cold_start_stall_seconds)
+        return max(60, int(cap))
 
-    eff_pacing = pacing or resolve_session_proportional_pacing(
-        target_dir,
-        companion_session_directory=inner_dir,
-        configured_watchdog_default=MAX_WATCHDOG_CHECKIN_SECONDS,
-    )
     cap = eff_pacing.watchdog_fallback_seconds
     if pre_baseline_cold_start:
         cap = max(cap, eff_pacing.cold_start_stall_seconds)

@@ -766,6 +766,7 @@ class InFlightPulseMonitor:
 
                 if (
                     pulse.idle_leased_units
+                    and not suppressed
                     and not is_exempt
                     and not is_coord
                     and pulse.state == "running"

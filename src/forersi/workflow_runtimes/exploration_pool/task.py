@@ -309,10 +309,12 @@ class AgentTeam(BaseModel):
     watchdog_interval_seconds: PositiveInt | None = Field(
         default=DEFAULT_WATCHDOG_INTERVAL_SECONDS,
         description=(
-            "Seconds between Watchdog progress reviews (defaults to 1800 on multi-hour or unbounded "
-            "runs and automatically scales down to `~time_budget / 4` on short time-boxed sprints; "
-            "calibrate explicitly to the task's evaluation duration and time budget, or use null only "
-            "when Watchdog is disabled or paused with quota 0)."
+            "Seconds between Watchdog progress reviews. Omit (or leave at default 1800) so the "
+            "runtime continuously scales Watchdog cadence and pre-baseline cold-start silence to "
+            "`time_budget` and live overhead share via `ProportionalPacingSnapshot`; set a custom "
+            "positive integer only when the operator explicitly requested a baseline check-in "
+            "interval (pre-`#0` cold-start floor and smooth overhead dilation still protect short "
+            "or oversight-heavy runs), or null only when Watchdog is disabled or paused with quota 0."
         ),
     )
     elastic_slots: Annotated[bool, Field(strict=True)] | None = Field(

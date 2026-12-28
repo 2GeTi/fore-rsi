@@ -24,13 +24,17 @@ import asyncio
 import inspect
 import math
 import os
+import re
+import shlex
 import sys
+from collections.abc import Iterable
 from contextlib import suppress
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from loguru import logger
 
+from forersi.reporting import BASELINE_ID
 from forersi.utils.paths import write_private_text
 from forersi.utils.process import BACKGROUND_PROCESS_FLAGS, terminate_process_tree
 from forersi.workflow_runtimes._run_settlement import drain_tasks_uncancelled
@@ -62,6 +66,218 @@ MATURE_PROMOTION_HOOK_TIMEOUT_ENV_VAR = "FRSI_MATURE_HOOK_TIMEOUT_SECONDS"
 # 30 min (1800s) and scales up to 45 min (2700s) for long full-evaluation nodes.
 DEFAULT_MATURE_PROMOTION_HOOK_TIMEOUT_SECONDS = 1800.0
 MAX_MATURE_PROMOTION_HOOK_TIMEOUT_SECONDS = 2700.0
+_PYTHON_BIN_PATH_RE = re.compile(
+    r"""(?:"(?P<dq>(?:[A-Za-z]:)?[^"\r\n;&|><()]+(?:[/\\](?:bin|Scripts)[/\\]python(?:\d+(?:\.\d+)*)?(?:\.exe)?))"|'(?P<sq>(?:[A-Za-z]:)?[^'\r\n;&|><()]+(?:[/\\](?:bin|Scripts)[/\\]python(?:\d+(?:\.\d+)*)?(?:\.exe)?))'|(?P<plain>(?:[A-Za-z]:)?[^\s'"`;&|><()]+(?:[/\\](?:bin|Scripts)[/\\]python(?:\d+(?:\.\d+)*)?(?:\.exe)?)))""",
+    re.IGNORECASE,
+)
+_VENV_ASSIGN_RE = re.compile(
+    r"""VIRTUAL_ENV=(?:"(?P<dq>[^"\r\n;&|><()]+)"|'(?P<sq>[^'\r\n;&|><()]+)'|(?P<plain>[^\s'"`;&|><()]+))"""
+)
+
+
+def _is_usable_python_executable(candidate: Path) -> bool:
+    """Return `True` when `candidate` is an existing executable Python binary on disk."""
+    if not candidate.is_file():
+        return False
+    name_low = candidate.name.lower()
+    if not name_low.startswith("python"):
+        return False
+    return os.name == "nt" or os.access(candidate, os.X_OK)
+
+
+def _abspath_preserve_symlink(path: Path) -> Path:
+    """Return an absolute normalized path WITHOUT dereferencing a virtualenv `bin/python` symlink."""
+    return Path(os.path.abspath(path.expanduser()))
+
+
+def _is_isolated_env_python(python_exe: Path, envs_dir: Path | None = None) -> bool:
+    """Return `True` when `python_exe` belongs to a virtualenv, conda env, or `<shared_cache>/envs/`."""
+    bin_dir = python_exe.parent
+    env_root = bin_dir.parent
+    if bin_dir.name.lower() in ("bin", "scripts") and (
+        (env_root / "pyvenv.cfg").is_file() or (env_root / "conda-meta").is_dir()
+    ):
+        return True
+    if envs_dir is not None:
+        with suppress(OSError, ValueError):
+            if python_exe.is_relative_to(_abspath_preserve_symlink(envs_dir)):
+                return True
+    return False
+
+
+def _is_same_executable(candidate: Path, host_python: Path) -> bool:
+    """Return `True` when `candidate` points to the exact same path as ForeRSI's own interpreter."""
+    return os.path.normcase(str(_abspath_preserve_symlink(candidate))) == os.path.normcase(
+        str(_abspath_preserve_symlink(host_python))
+    )
+
+
+def _venv_python_in_dir(env_dir: Path) -> Path | None:
+    """Return the Python executable inside virtual environment directory `env_dir`, if present."""
+    candidates = (
+        (env_dir / "Scripts" / "python.exe", env_dir / "bin" / "python3", env_dir / "bin" / "python")
+        if os.name == "nt"
+        else (env_dir / "bin" / "python3", env_dir / "bin" / "python", env_dir / "Scripts" / "python.exe")
+    )
+    for cand in candidates:
+        if _is_usable_python_executable(cand):
+            return _abspath_preserve_symlink(cand)
+    return None
+
+
+def _strip_matching_quotes(raw: str) -> str:
+    """Strip one pair of matching surrounding single or double quotes when present."""
+    cleaned = raw.strip()
+    if len(cleaned) >= 2 and cleaned[0] == cleaned[-1] and cleaned[0] in ("'", '"'):
+        return cleaned[1:-1]
+    return cleaned
+
+
+def _python_from_shebang(script_path: Path) -> Path | None:
+    """Extract an explicit concrete Python executable from line 1 `#!` of `script_path`."""
+    with suppress(OSError, UnicodeError):
+        with script_path.open("rb") as fh:
+            first_line = fh.readline(512).decode("utf-8", errors="ignore").strip()
+        if not first_line.startswith("#!"):
+            return None
+        body = first_line[2:].strip()
+        if not body:
+            return None
+        # Check the whole unquoted shebang line first so unquoted paths with spaces work.
+        direct = Path(_strip_matching_quotes(body)).expanduser()
+        if direct.name.lower() != "env" and direct.is_absolute() and _is_usable_python_executable(direct):
+            return _abspath_preserve_symlink(direct)
+        try:
+            parts = shlex.split(body, posix=(os.name != "nt"))
+        except ValueError:
+            parts = body.split()
+        if not parts:
+            return None
+        head = Path(_strip_matching_quotes(parts[0])).expanduser()
+        if head.name.lower() == "env":
+            return None
+        if head.is_absolute() and _is_usable_python_executable(head):
+            return _abspath_preserve_symlink(head)
+    return None
+
+
+def _python_from_command_strings(
+    commands: Iterable[str],
+    *,
+    envs_dir: Path | None = None,
+    prefer_isolated_only: bool = False,
+) -> Path | None:
+    """Find the best existing task-environment Python executable referenced in `commands`.
+
+    Always prefers task virtualenvs / conda envs (excluding ForeRSI's own `sys.executable`) ahead
+    of bare system interpreters so prose mentioning `/usr/bin/python3` never shadows a task venv.
+    """
+    host_python = Path(sys.executable)
+    fallback_system: Path | None = None
+    for raw_cmd in commands:
+        if not raw_cmd or not raw_cmd.strip():
+            continue
+        for match in _PYTHON_BIN_PATH_RE.finditer(raw_cmd):
+            raw_path = match.group("dq") or match.group("sq") or match.group("plain") or ""
+            if not raw_path:
+                continue
+            cand = Path(raw_path).expanduser()
+            if not cand.is_absolute() or not _is_usable_python_executable(cand):
+                continue
+            normalized = _abspath_preserve_symlink(cand)
+            if _is_same_executable(normalized, host_python):
+                continue
+            if _is_isolated_env_python(normalized, envs_dir=envs_dir):
+                return normalized
+            if fallback_system is None and not prefer_isolated_only:
+                fallback_system = normalized
+        for match in _VENV_ASSIGN_RE.finditer(raw_cmd):
+            raw_dir = match.group("dq") or match.group("sq") or match.group("plain") or ""
+            if not raw_dir:
+                continue
+            venv_dir = Path(raw_dir).expanduser()
+            if (
+                venv_dir.is_absolute()
+                and (found := _venv_python_in_dir(venv_dir)) is not None
+                and not _is_same_executable(found, host_python)
+            ):
+                return found
+    return fallback_system
+
+
+def _resolve_promotion_hook_python(
+    workflow: TaskDefaultWorkflow,
+    item: ExplorationItem,
+    script_path: Path,
+) -> Path:
+    """Resolve the task-environment Python interpreter for `shared/on_mature_promoted.py`.
+
+    Resolution order (single deterministic chain, cross-platform):
+      1. Explicit concrete `#!` Python shebang on `script_path`.
+      2. Python binary observed in `item.experiment_commands`, baseline `#0`'s `experiment_commands`,
+         or the active `DeterministicEvalContract` commands (preferring isolated task venvs).
+      3. Task virtualenv/conda Python referenced in `shared/experiment_runbook.md` or an
+         unambiguous single virtualenv under `<shared_cache>/envs/`.
+      4. `sys.executable` fallback.
+    """
+    if shebang_py := _python_from_shebang(script_path):
+        return shebang_py
+
+    raw_envs_dir = getattr(getattr(workflow, "shared_cache", None), "envs_dir", None)
+    envs_dir = raw_envs_dir if isinstance(raw_envs_dir, Path) else None
+
+    command_sources: list[str] = list(item.experiment_commands)
+    if (item.exploration_id or "").strip() != BASELINE_ID:
+        with suppress(FileNotFoundError, OSError, ValueError):
+            baseline_item = workflow.exploration_pool.get(BASELINE_ID)
+            command_sources.extend(baseline_item.experiment_commands)
+    contract = getattr(getattr(workflow, "experiments", None), "deterministic", None)
+    active_contract = getattr(contract, "contract", None)
+    if active_contract is not None:
+        for attr in ("command", "precheck_command"):
+            if isinstance(cmd := getattr(active_contract, attr, None), str) and cmd.strip():
+                command_sources.append(cmd)
+        if (ladder := getattr(active_contract, "ladder", None)) is not None:
+            for rung in getattr(ladder, "rungs", ()) or ():
+                if isinstance(cmd := getattr(rung, "command", None), str) and cmd.strip():
+                    command_sources.append(cmd)
+    if cmd_py := _python_from_command_strings(command_sources, envs_dir=envs_dir):
+        return cmd_py
+
+    runbook_path = getattr(workflow, "runbook_path", None)
+    if isinstance(runbook_path, Path) and runbook_path.is_file():
+        with suppress(OSError, UnicodeError):
+            runbook_text = runbook_path.read_text(encoding="utf-8", errors="ignore")[:65_536]
+            if rb_py := _python_from_command_strings(
+                (runbook_text,),
+                envs_dir=envs_dir,
+                prefer_isolated_only=True,
+            ):
+                return rb_py
+
+    if envs_dir is not None and envs_dir.is_dir():
+        found_envs: list[Path] = []
+        with suppress(OSError):
+            for entry in sorted(envs_dir.iterdir()):
+                if entry.is_dir() and (env_py := _venv_python_in_dir(entry)) is not None:
+                    found_envs.append(env_py)
+        if len(found_envs) == 1:
+            return found_envs[0]
+
+    return Path(sys.executable)
+
+
+def _apply_venv_environment(env: dict[str, str], python_exe: Path) -> None:
+    """Propagate `VIRTUAL_ENV` and prepend the virtualenv bin dir to `PATH` when `python_exe` is in a venv."""
+    bin_dir = python_exe.parent
+    venv_root = bin_dir.parent
+    if bin_dir.name.lower() in ("bin", "scripts") and (venv_root / "pyvenv.cfg").is_file():
+        env["VIRTUAL_ENV"] = str(venv_root)
+        existing_path = env.get("PATH", "")
+        bin_str = str(bin_dir)
+        parts = existing_path.split(os.pathsep) if existing_path else []
+        if bin_str not in parts:
+            env["PATH"] = f"{bin_str}{os.pathsep}{existing_path}" if existing_path else bin_str
 
 
 class MaturePromotionHookRunner:
@@ -322,8 +538,9 @@ async def execute_default_mature_promotion_hook(
         str(Path(item.code_workspace_path).resolve()) if item.code_workspace_path else ""
     )
     timeout_seconds = runner.timeout_seconds(item)
+    python_executable = _resolve_promotion_hook_python(workflow, item, script_path)
     argv = [
-        sys.executable,
+        str(python_executable),
         str(script_path),
         "--session-dir",
         session_dir_str,
@@ -340,6 +557,7 @@ async def execute_default_mature_promotion_hook(
         "FRSI_WORKSPACE": workspace_str,
         "FRSI_ADOPTED_CONDITIONS": ",".join(item.adopted_conditions),
     }
+    _apply_venv_environment(hook_env, python_executable)
 
     timed_out = False
     exit_code: int | None = None
@@ -379,6 +597,7 @@ async def execute_default_mature_promotion_hook(
         cancel_lines = [
             f"exploration_id: {eid}",
             f"script_path: {script_path}",
+            f"python_executable: {python_executable}",
             f"session_dir: {session_dir_str}",
             f"workspace: {workspace_str}",
             f"timeout_seconds: {timeout_seconds}",
@@ -395,6 +614,7 @@ async def execute_default_mature_promotion_hook(
     log_lines = [
         f"exploration_id: {eid}",
         f"script_path: {script_path}",
+        f"python_executable: {python_executable}",
         f"session_dir: {session_dir_str}",
         f"workspace: {workspace_str}",
         f"timeout_seconds: {timeout_seconds}",
