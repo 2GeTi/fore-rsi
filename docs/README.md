@@ -11,7 +11,8 @@ Choose a guide below based on what you want to do:
 
 | Guide | Purpose |
 | --- | --- |
-| [Quick Start](../README.md#quick-start) | Install `forersi`, launch your first task, detach to the background, and stop or delete a session |
+| [Quick Start](../README.md#quick-start) | Install `forersi` and launch the bundled CPU starter or a session inside your own Git repository |
+| [Run and Control Sessions](../README.md#run-your-own-tasks-and-control-sessions) | Run custom tasks, detach to the background, inspect progress, and stop, resume, or delete sessions |
 | [User Guide](guide.md) | Choose workflows, write tasks, mount custom skills and knowledge, sign in to CLI backends, and manage detached or elastic sessions |
 | [CLI Reference](cli.md) | Command syntax, `list` status tables, session and workflow flags, exit codes, and session directory layout |
 | [Custom Workflows](workflows.md) | Built-in workflow package map and step-by-step tutorial for writing, running, and packaging custom Python workflows |

@@ -9,45 +9,45 @@
 
 <p align="center">English | <a href="README_zh.md">简体中文</a> | <a href="https://shiweijiezero.github.io/fore-rsi/">Website</a> | <a href="https://shiweijiezero.github.io/fore-rsi/docs/">Documentation</a> | <a href="https://discord.gg/kqXHuqgfhU">Discord</a> | <a href="https://github.com/shiweijiezero/fore-rsi/discussions">Discussions</a> | <a href="#community-and-contributing">WeChat Group</a></p>
 
-ForeRSI is an open-source CLI and built-in terminal workspace that coordinates your local Claude Code, Codex, Antigravity, and Pi installations as one engineering team. Model weights stay frozen; ForeRSI recursively evolves three layers of code inside isolated Git worktrees: target task code, Python workflow and verification hooks, and ForeRSI's own runtime infrastructure. Agents study primary sources, run fast local probes and real benchmarks, and promote changes only after a fresh cross-family blind reviewer verifies the measured gains. It is built for unattended multi-hour or multi-day LLM serving optimization, algorithm competitions, and large-scale engineering refactors.
+ForeRSI is an open-source CLI and built-in terminal workspace that coordinates your local Claude Code, Codex, Antigravity, and Pi installations as one engineering team. Model weights stay frozen; ForeRSI recursively evolves three layers of code inside isolated Git worktrees: target task code, Python workflow and verification hooks, and ForeRSI's own runtime infrastructure. Agents study primary sources, run fast local probes and real benchmarks, and promote changes only after a fresh zero-context blind reviewer (on a different model family whenever one is available) verifies the measured gains.
 
 <p align="center">
-  <img src="docs/assets/forersi-demo.svg" alt="ForeRSI terminal workspace showing task launch, exploration graph, agent team collaboration, and knowledge" width="840">
+  <img src="docs/assets/forersi-demo.svg" alt="ForeRSI terminal workspace showing 24x MetaX C500X 1P2D SGLang evolution, exploration graph, agent team collaboration, and knowledge" width="840">
 </p>
 
 ## Quick start
 
-Follow the steps below to install ForeRSI, try the starter task, launch your own task and skills, and control running workspaces.
-
-### Install
-
-Install ForeRSI with [uv](https://docs.astral.sh/uv/) to prepare an isolated Python 3.13 environment and register `forersi` on your PATH (with aliases fore-rsi and frsi):
+Install ForeRSI with [uv](https://docs.astral.sh/uv/) (Python 3.13 isolated tool environment, registering `forersi`, `fore-rsi`, and `frsi`):
 
 ```bash
 uv tool install --python 3.13 forersi
 ```
 
-<details>
-<summary>Install with pip</summary>
+Run the bundled CPU-only [House Prices Regression](tasks/kaggle/house-prices-cpu.md) starter from any directory with no GPU or dataset signup (omitting `--workflow` uses default two-layer `rsi-default`; pass `--workflow task-default` for a 10-minute single-layer run), or start directly inside your own Git repository without a task file:
 
-In Python 3.13 or later, install from PyPI:
+```bash
+forersi --session house-prices --task house-prices-cpu
+forersi --session my-task --harness claude
+```
+
+ForeRSI installs missing agent CLIs, guides terminal sign-in when needed, and opens the agent panes beside `Work progress`. Sessions run on the default `pi` backend; pass `--harness` and `--model` to select `claude`, `codex`, or `agy` instead (`agy` defaults to `gemini-4-neon` at `high` effort; other backends default to `medium`).
+
+<details>
+<summary>More install options (pip, editable source build, update, HTTP proxy)</summary>
+
+Install from PyPI in Python 3.13 or later:
 
 ```bash
 pip install forersi
 ```
 
-</details>
-
-<details>
-<summary>Editable install from source</summary>
-
-Building from source compiles the built-in Rust terminal and requires [Rustup](https://rustup.rs/) alongside your platform's C/C++ build tools. From the repository root, install in editable mode with `uv`:
+Build from source (requires [Rustup](https://rustup.rs/) and platform C/C++ tools for the built-in Rust terminal):
 
 ```bash
 uv tool install --python 3.13 -e .
 ```
 
-Python edits under `src/forersi/` take effect immediately. If you prefer `pip`, create a virtual environment outside macOS-protected folders such as Desktop so the background terminal server can start:
+If you prefer `pip` from source, create a virtual environment outside macOS-protected folders such as Desktop so the background terminal server can start:
 
 ```bash
 python3.13 -m venv "$HOME/.venvs/forersi"
@@ -55,47 +55,22 @@ source "$HOME/.venvs/forersi/bin/activate"
 pip install -e .
 ```
 
-Keep that virtual environment activated when running `forersi`.
-
-</details>
-
-<details>
-<summary>Update or uninstall</summary>
-
-Before updating or uninstalling, [stop any running sessions](#inspect-progress-and-control-sessions). Uninstalling keeps your saved session outputs.
-
-Update a release installed with `uv` or `pip`:
+Update or uninstall (first [stop any running sessions](#inspect-progress-and-control-sessions); uninstalling preserves saved session outputs). Use the `pip` lines if you installed with `pip`:
 
 ```bash
 uv tool upgrade forersi
-```
-
-```bash
-pip install --upgrade forersi
-```
-
-Uninstall ForeRSI cleanly:
-
-```bash
 uv tool uninstall forersi
-```
-
-```bash
+pip install --upgrade forersi
 pip uninstall forersi
 ```
 
-After changing dependencies, `setup.py`, or Rust terminal code in a source checkout, reinstall in editable mode from the repository root:
+After editing dependencies, `setup.py`, or `terminal/` in a source checkout, reinstall in editable mode:
 
 ```bash
 uv tool install --python 3.13 --reinstall -e .
 ```
 
-</details>
-
-<details>
-<summary>Use an HTTP proxy</summary>
-
-If your network uses a proxy to download agent CLIs or reach model APIs, export these variables before installing or starting a session and replace the address with your proxy endpoint:
+Configure an HTTP proxy before installing or starting a session when required by your network:
 
 ```bash
 export HTTP_PROXY=http://127.0.0.1:7890
@@ -105,27 +80,38 @@ export NO_PROXY=localhost,127.0.0.1,::1
 
 </details>
 
-### Launch your first session
+## Verified case studies
 
-Run the bundled CPU-only [House Prices Regression](tasks/kaggle/house-prices-cpu.md) starter task from any directory with no GPU, repository clone, or manual dataset download:
+All published results below come from independent benchmark runs inside isolated Git worktrees, read-only evaluator harnesses, and fresh zero-context blind reviews (clean-slate `Checker` sessions).
 
-```bash
-forersi --session house-prices --task house-prices-cpu
-```
+| Case study | Hardware and baseline | Verified outcome | Anti-reward-hacking guard |
+| --- | --- | --- | --- |
+| LLM serving (`24x C500X`) | 24x MetaX C500X `1P2D` (`GLM-5.3-Flash-W8A8` + NextN on SGLang); `#0` enables W8A8, CP8, DeepEP LL, decode graphs, and NextN 5-step drafting (`accept_len 4.78`) | `c=128`: `3633.46` to `6465.21 tok/s` (`+77.94%`, node `#81`); `c=64`: `2978.59` to `4779.39 tok/s` (`+60.46%`, node `#43`); `c=32`: `1818.70` to `3052.80 tok/s` (`+67.86%`, TPOT `8.96 ms`, node `#69`) | 1,792 full ShareGPT requests (`#cached-token=0`), cold-start `--hot-hook 0` (`#69/#73`) and clean `#69` container (`#81`), dual-state KL + GSM8K 29/30 parity (`96.67%`), read-only harness, zero-context blind diff audit |
+| Quantum compilation | Kaggle Google Quantum AI reference circuits under exact algebraic equivalence and salted holdout verification | Official overall score lifted from `1.00x` to `33.58x` across 50+ branches via tower-field arithmetic, windowed Bezout decoding, and C99 GVN + IR cancellation | `Checker` blocked approximate small-angle gate pruning (`#14`) on salted holdout exactness |
+| Local CPU starter | 4-thread laptop CPU, bundled MIT Ames Housing dataset (`--task house-prices-cpu`) | Locked holdout log-RMSE lowered by 21.9% (`0.1462` to `0.1142`) in under 10 minutes | `Checker` blocked pre-split target encoding (`#2`) for fold leakage before merge |
 
-ForeRSI installs the selected agent CLI if missing, walks you through sign-in in the terminal when needed, and opens the agent panes alongside the live `Work progress` view. Pass `--harness` and `--model` to run on Claude Code, Codex, or Antigravity (`agy` defaults to `gemini-4-neon` at `high` effort; other backends default to `medium`) instead of the default `pi` backend:
+<p align="center">
+  <img src="docs/assets/sglang-1p2d-3stage-evolution.png" alt="24x MetaX C500X 1P2D SGLang 3-stage 61.9-hour throughput evolution frontier and 5-role activity timeline" width="840">
+</p>
 
-```bash
-forersi --session house-prices --task house-prices-cpu --harness codex --model gpt-5.4
-```
+<details>
+<summary>24x MetaX C500X 1P2D attribution, anti-reward-hacking guards, and transparent boundaries</summary>
 
-To work directly on your own repository without writing a task file first, change into that folder and omit `--task` to enter your goal and evaluation command in the Coordinator chat pane:
+Starting from `#0` (`c=32`: `1818.70 tok/s`, `c=64`: `2978.59 tok/s`, `c=128`: `3633.46 tok/s`, `GSM8K 29/30 = 96.67%` on 1,792 full-length ShareGPT `3072 in / 1024 out` requests), ForeRSI evolved kernels, graph capture, communication, and scheduling continuously across three stages (`61.9 hours` of cumulative active runtime).
 
-```bash
-forersi --session my-task --harness claude
-```
+Seven verified mechanisms drove the throughput jump: a 64-lane `WY6` parallel KDA linear-attention verify kernel, an all-45-layer FFN pre-quantized collective, dual-PCIe-root 4-NIC `200 Gb/s` RoCEv2 Mooncake contiguous-page striping, 4-GPU `MX1` island head sharding with bit-exact int64 argmax, NextN `6x` to `1x` post-KV early activation pruning, lossless dual-stream expert doorbell with in-place dispatch zeroing (`#69`, `c=32` peak `3052.80 tok/s`, TPOT `8.96 ms`, `k3_kl_max = 3.350301` zero drift vs `#43`), and prefill replay slot alignment with `POST_REPLAY` double-buffer desync (`#73`, `6446.34 tok/s`), unified into single promoted trunk `#81` (`c=128` `6465.21 tok/s`, `c=64` `4768.76 tok/s`, `c=32` `3046.75 tok/s`, TPOT `8.95 ms`) via full-bucket prefill barrier gating.
 
-### Run your own task and skills
+Four physical anti-reward-hacking guards back every promoted score. Formal evaluations disable prefix caching (`--disable-radix-cache` plus explicit `/flush_cache` between stages, verifying `1792 / 1792` full completions and `#cached-token = 0`), with cold-start `--hot-hook 0` scoring on `#69` and `#73` and clean-server `hot_reload` verification on merged trunk `#81`. Output parity checks dual-state teacher-forced KL divergence, GSM8K zero accuracy regression (`#0` and Stage 3 promoted trunk both `29/30 = 96.67%`), and retokenized token counts within `0.034%` of `#0`. Evaluator scripts stay OS read-only with SHA-256 locks, and a fresh zero-context `Checker` session audits cumulative diffs against `#0` with zero invalidated cheat nodes (this run used the same `gemini-4-carbon` model for authors and `Checker`; cross-family pairing is configurable).
+
+Two boundaries stay disclosed upfront. Switching the `bfloat16` KDA recurrent state pool halves HBM and cross-node state bandwidth compared to `#0`'s `float32` fallback, introducing minor rounding drift that still requires `32K` to `64K` long-context validation. On networking, `#0` ran on single-NIC default `mlx5_2` while tuned multi-NIC runs used four PCIe-aligned NICs; a matched-code 1-NIC vs 4-NIC ablation (`#184`, `5490.49` vs `5770.30 tok/s`) attributes `+279.81 tok/s` (`+5.10%`) at `c=128` to 4-NIC striping, with the rest coming from kernel, graph, and scheduler gains.
+
+</details>
+
+ForeRSI also ships 53 nine-section Markdown knowledge articles under `knowledge/{general,inference,quantum,workflows}` (`18` general, `19` inference, `14` quantum, `2` workflows), each paired with a runnable `verify_probe.py` script checked under 15 seconds (see [Knowledge Packages](knowledge/README.md)).
+
+## Run your own tasks and control sessions
+
+### Run custom tasks and private skills
 
 To run an unattended engineering or cluster optimization job with your own task specification and private diagnostic skills:
 
@@ -143,53 +129,31 @@ Four choices shape how your run executes:
 
 - Choose a workflow: Omit `--workflow` to run default two-layer `rsi-default`, which launches the inner task session with zero outer cold-start LLM overhead and keeps outer supervision asleep at 0 tokens unless workflow-level friction or a full settled wave wakes it. Pass `--workflow task-default` for single-layer coding, competition, or ML tasks, or `--workflow task-inference` for single-layer LLM serving optimization where built-in inference skills mount automatically.
 - Write `my-task.md`: State the target metric and fairness rules, the evaluation command writing outputs to `$ARTIFACTS_DIR`, local GPU limits or remote SSH plus `rsync` container access, and role concurrency with runtime or USD budgets (see [Write a task](docs/guide.md#write-a-task) and [Example Tasks](tasks/README.md)).
-- Mount skills and knowledge: Mentioning a skill or knowledge package inside `my-task.md` alone does not load an external path. Pass `--skill` or `--knowledge` with a folder path or a name stored under Git-ignored `local/skills/` and `local/knowledge/` (or your user config directory) so ForeRSI snapshots them into `runtime/skills/` and `runtime/knowledge/`. Once mounted, you can assign focused subsets per role or `Explorer` group in your task file (see [Mount custom and private skills](docs/guide.md#mount-custom-and-private-skills) and [Mount custom and private knowledge](docs/guide.md#mount-custom-and-private-knowledge)).
+- Mount skills and knowledge: Pass `--skill` or `--knowledge` with a folder path or a name stored under Git-ignored `local/skills/` and `local/knowledge/` (or your user config directory) so ForeRSI snapshots them into `runtime/skills/` and `runtime/knowledge/` (see [Mount custom and private skills](docs/guide.md#mount-custom-and-private-skills) and [Mount custom and private knowledge](docs/guide.md#mount-custom-and-private-knowledge)).
 - Enable `--elastic-slots` on shared queues: When multiple `Explorer` directions share one bottleneck `Experimenter` rig or remote container, `--elastic-slots` opens up to 2x role slots so new branches keep coding while earlier branches wait for benchmarks.
 
 ### Inspect progress and control sessions
 
 Inside a running workspace, click the detach button in the bottom-left footer or press `Ctrl+B` then `q` to return to your shell while agents keep running in the background. Press `Ctrl+C` twice inside a running session to stop all active agents and save checkpoints; press `Ctrl+C` once to exit a paused or finished view.
 
-Check active and saved sessions from your shell:
+List, reconnect, stop, resume, or delete local sessions from your shell (there is no `forersi attach` subcommand; `forersi --session` reconnects live when running, or opens `Work progress` when paused or finished):
 
 ```bash
 forersi list
+forersi --session house-prices
+forersi stop --session house-prices
+forersi resume --session house-prices
+forersi delete --session house-prices
 ```
 
-The command prints one row per session across four status columns:
+Sample output from `forersi list`:
 
 ```text
 SESSION       WORKFLOW     WORKFLOW_STATE  TERMINAL_SERVER
 house-prices  rsi-default  running         running
 ```
 
-Reconnect to a detached, running, or saved session anytime (there is no `forersi attach` subcommand; `forersi --session` attaches live when running, or opens `Work progress` when paused or finished):
-
-```bash
-forersi --session house-prices
-```
-
-Reopening a session focuses `Work progress` in the terminal while updating `outputs/house-prices/report.md` on disk.
-
-Stop a running session from your shell while keeping its checkpoints and logs:
-
-```bash
-forersi stop --session house-prices
-```
-
-Resume a stopped or paused session from saved checkpoints (add `--detach` to resume in the background):
-
-```bash
-forersi resume --session house-prices
-```
-
-When a runtime, USD (default `$80`), or token budget cap pauses a session, reopen `forersi --session house-prices` and click `[+2h & Resume]` or `[+$80 & Resume]` in the top alert bar (or press `b` to edit budgets), or raise the cap in chat after `forersi resume`. To start a fresh round that inherits a prior session's verified frontier nodes read-only, pass `--reference house-prices`.
-
-Delete a session's outputs and agent logs while preserving your cross-session cache:
-
-```bash
-forersi delete --session house-prices
-```
+When a runtime, USD (default `$80`), or token budget cap pauses a session, reopen `forersi --session house-prices` and click `[+2h & Resume]` or `[+$80 & Resume]` in the top alert bar (or press `b` to edit budgets). To start a fresh round inheriting a prior session's verified frontier nodes read-only, pass `--reference house-prices`.
 
 Before launching a long run, run `forersi check` to verify workflow state graphs, tool schemas, and rendered prompts with a sub-second 0-token static check or an interactive read-only walkthrough (see [CLI Reference](docs/cli.md) for headless `--timeout` and `--budget` flags):
 
@@ -197,30 +161,6 @@ Before launching a long run, run `forersi check` to verify workflow state graphs
 forersi check --task house-prices-cpu --static-only
 forersi check --workflow task-default --task house-prices-cpu
 ```
-
-## Verified case studies
-
-Every published benchmark result comes from isolated Git worktrees, read-only evaluator harnesses, and fresh cross-family blind reviews.
-
-| Case study | Hardware and baseline | Verified outcome | Anti-reward-hacking guard |
-| --- | --- | --- | --- |
-| LLM serving (`24x C500X`) | 24x MetaX C500X `1P2D` (`GLM-5.3-Flash-W8A8` + NextN on SGLang); `#0` enables W8A8, CP8, DeepEP LL, decode graphs, and NextN 5-step drafting (`accept_len 4.78`) | `c=32`: `1818.70` to `3052.80 tok/s` (`+67.85%`, TPOT `8.96 ms`, node `#69`); `c=128`: `3633.46` to `6446.34 tok/s` (`+77.42%`, TTFT `4905.90 ms`, node `#73`) | Cold-start `--hot-hook 0` across 1,792 ShareGPT requests (`#cached-token=0`), dual-state KL + GSM8K 100%, read-only harness, zero-context blind diff audit |
-| Quantum compilation | Kaggle Google Quantum AI reference circuits under exact algebraic equivalence and salted holdout verification | Official overall score lifted from `1.00x` to `33.58x` across 50+ branches via tower-field arithmetic, windowed Bezout decoding, and C99 GVN + IR cancellation | `Checker` blocked approximate small-angle gate pruning (`#14`) on salted holdout exactness |
-| Local CPU starter | 4-thread laptop CPU, bundled MIT Ames Housing dataset (`--task house-prices-cpu`) | Locked holdout log-RMSE lowered by 21.9% (`0.1462` to `0.1142`) in under 10 minutes | `Checker` blocked pre-split target encoding (`#2`) for fold leakage before merge |
-
-### 24x MetaX C500X 1P2D serving attribution and transparent boundaries
-
-Starting from `#0` (`c=32`: `1818.70 tok/s`, `c=64`: `2978.59 tok/s`, `c=128`: `3633.46 tok/s` on 1,792 full-length ShareGPT `3072 in / 1024 out` requests), ForeRSI evolved kernels, graph capture, communication, and scheduling across three stages.
-
-The main throughput gains come from seven verified mechanisms: a 64-lane `WY6` parallel KDA linear-attention verify kernel, an all-45-layer FFN pre-quantized collective, dual-PCIe-root 4-NIC `200 Gb/s` RoCEv2 Mooncake contiguous-page striping, 4-GPU `MX1` island head sharding with bit-exact int64 argmax, NextN `6x` to `1x` post-KV early activation pruning, lossless dual-stream expert doorbell with in-place dispatch zeroing (`#69`, `k3_kl_max = 3.350301` zero drift vs `#43`), and prefill replay slot alignment with `POST_REPLAY` double-buffer desync (`#73`).
-
-Four physical anti-reward-hacking guards back every promoted score. Formal scoring always runs in a clean cold-start container with `--hot-hook 0`, profiler disabled, and `--disable-radix-cache` plus explicit `/flush_cache` between stages (`1792 / 1792` full completions, `#cached-token = 0`). Output parity checks dual-state teacher-forced KL divergence, GSM8K 100% accuracy, and retokenized token counts within `0.034%` of `#0`. Evaluator scripts stay OS read-only with SHA-256 locks, and a cross-family `Checker` audits cumulative diffs against `#0` with zero invalidated cheat nodes.
-
-Two boundaries stay disclosed upfront. Switching the `bfloat16` KDA recurrent state pool halves HBM and cross-node state bandwidth compared to `#0`'s `float32` fallback, introducing minor rounding drift that still requires `32K` to `64K` long-context validation. On networking, `#0` ran on single-NIC default `mlx5_2` while tuned multi-NIC runs used four PCIe-aligned NICs; a matched-code 1-NIC vs 4-NIC ablation (`#184`) attributes `+279.81 tok/s` (`+5.10%`) at `c=128` to 4-NIC striping, with the rest coming from kernel, graph, and scheduler gains.
-
-### Packaged domain knowledge with runnable probes
-
-ForeRSI ships 53 nine-section Markdown knowledge articles under `knowledge/{general,inference,quantum,workflows}` (`18` general, `19` inference, `14` quantum, `2` workflows), each paired with a standalone `verify_probe.py` script executed during submission pre-checks under a 15-second limit (most complete in under 1 second). Every card separates bounded empirical provenance in Section 5 from parameterized mechanisms and three-tier cross-platform applicability bounds in Sections 2 and 6 so agents verify every assumption on local hardware before reusing it (see [Knowledge Packages](knowledge/README.md)).
 
 ## How ForeRSI works
 
@@ -263,7 +203,7 @@ Every built-in workflow shares the same scheduler, pane manager, and exploration
 | `task-default` | Task layer | Direct single-layer workflow for software engineering, tabular ML, competitions, and research tasks |
 | `task-inference` | Task layer | Direct single-layer workflow for LLM serving optimization across kernels, scheduling, KV cache, and multi-GPU concurrency |
 | `forersi-maintain` | Infrastructure layer | Repository maintenance workflow for evolving ForeRSI runtimes, terminal, built-in workflows, and docs in Git worktrees |
-| `sidecar-checker` | Reusable sidecar | Fresh-context cross-family blind verification (attached automatically or run standalone with `--reference`) |
+| `sidecar-checker` | Reusable sidecar | Fresh-context blind verification, preferring a different model family when available (attached automatically or run standalone with `--reference`) |
 | `sidecar-watchdog` | Reusable sidecar | Anomaly-triggered oversight and pool repair for live or saved sessions (attached or standalone with `--reference`) |
 | `sidecar-knowledge-live` | Reusable sidecar | Curates settled empirical trajectories and scouts uncovered primary blind spots into `<session>/knowledge/` during live runs |
 | `sidecar-knowledge-distill` | Reusable sidecar | Distills transferable mechanisms and boundaries from a `--reference` session into a reusable knowledge package |

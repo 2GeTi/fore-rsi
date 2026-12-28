@@ -850,8 +850,8 @@
     document.getElementById("wt-sb-state").textContent = isTerm ? W.run1 : (t < 15.8 ? W.run2 : W.run3);
 
     const groups = [
-      ["global", [["coordinator", true, "gpt-5.4"]]],
-      ["explorers", [["explorer-1", true, t < 11.5 ? "#184" : "#209"], ["explorer-2", true, "#69"], ["explorer-3", t < 11.0, "#181"], ["explorer-4", t > 15.2, "#73"]]],
+      ["global", [["coordinator", true, "gemini-4-carbon"]]],
+      ["explorers", [["explorer-1", true, "#209"], ["explorer-2", true, "#69"], ["explorer-3", true, t < 11.0 ? "#181" : "#73"], ["explorer-4", t > 15.2, "#81"]]],
       ["checkers", [["checker-1", true, "review"]]],
       ["experimenters", [["experimenter-1", true, "slot-0"], ["experimenter-2", true, "slot-1"]]],
       ["watchdogs", [["watchdog-1", t > 10.0, t > 15.5 ? "2 rev" : "1 rev"]]],
@@ -931,9 +931,10 @@
       }
 
       const activeLowerIdx = isTeam ? 2 : 0;
-      const visibleNodeLabel = t < 12.2
-        ? (lang === "zh" ? "节点 #0" : "Node #0")
-        : (t < 15.8 ? (lang === "zh" ? "节点 #209" : "Node #209") : W.dTabs[1]);
+      const nodePrefix = lang === "zh" ? "节点 " : "Node ";
+      const visibleNodeLabel = t < 8.2
+        ? nodePrefix + "#0"
+        : (t < 11.4 ? nodePrefix + "#209" : (t < 15.8 ? nodePrefix + "#73" : W.dTabs[1]));
       const dTabsSynced = [
         ["overview", W.dTabs[0]],
         ["node", visibleNodeLabel],
@@ -993,11 +994,11 @@
         const w2p = easeOut((t - 15.6) / 0.45);
         const N = [
           { idx: 0, nid: "0",   x: 18,  y: 132, w: 214, h: 76, kind: "base",    t0: 5.6,  lane: 0 },
-          { idx: 1, nid: "184", x: 272, y: 44,  w: 226, h: 76, kind: "mature",  t0: 8.0,  lane: 0 },
+          { idx: 1, nid: "209", x: 272, y: 44,  w: 226, h: 76, kind: "mature",  t0: 8.0,  lane: 0 },
           { idx: 2, nid: "181", x: 272, y: 134, w: 226, h: 76, kind: "retired", t0: 8.6,  lane: 1 },
-          { idx: 4, nid: "209", x: 536, y: 44,  w: 226, h: 76, kind: "mature",  t0: 11.4, lane: 0 },
+          { idx: 4, nid: "73",  x: 536, y: 44,  w: 226, h: 76, kind: "mature",  t0: 11.4, lane: 0 },
           { idx: 3, nid: "69",  x: 536, y: 224, w: 226, h: 76, kind: t < 15.8 ? "active" : "mature", t0: 12.2, lane: 1 },
-          { idx: 5, nid: "73",  x: 794, y: 132, w: 210, h: 78, kind: "win",     t0: 15.8, lane: 0 },
+          { idx: 5, nid: "81",  x: 794, y: 132, w: 210, h: 78, kind: "win",     t0: 15.8, lane: 0 },
         ];
 
         if (narrow) {
@@ -1018,12 +1019,12 @@
             });
           });
           const visEdges = [
-            { fromId: "0",   toId: "184", color: "#64748b", dashed: false, isSynthesis: false, opacity: easeOut((t - N[1].t0) / 0.45) },
+            { fromId: "0",   toId: "209", color: "#64748b", dashed: false, isSynthesis: false, opacity: easeOut((t - N[1].t0) / 0.45) },
             { fromId: "0",   toId: "181", color: "#94a3b8", dashed: true,  isSynthesis: false, opacity: easeOut((t - N[2].t0) / 0.45) },
-            { fromId: "184", toId: "209", color: "#64748b", dashed: false, isSynthesis: false, opacity: easeOut((t - N[3].t0) / 0.45) },
-            { fromId: "184", toId: "69",  color: t < 15.8 ? "#1668dc" : "#64748b", dashed: false, isSynthesis: false, opacity: easeOut((t - N[4].t0) / 0.45) },
-            { fromId: "209", toId: "73",  color: "#0b7550", dashed: false, isSynthesis: true,  opacity: easeOut((t - N[5].t0) / 0.45) },
-            { fromId: "69",  toId: "73",  color: "#0b7550", dashed: false, isSynthesis: true,  opacity: easeOut((t - N[5].t0) / 0.45) },
+            { fromId: "209", toId: "73",  color: "#64748b", dashed: false, isSynthesis: false, opacity: easeOut((t - N[3].t0) / 0.45) },
+            { fromId: "209", toId: "69",  color: t < 15.8 ? "#1668dc" : "#64748b", dashed: false, isSynthesis: false, opacity: easeOut((t - N[4].t0) / 0.45) },
+            { fromId: "73",  toId: "81",  color: "#0b7550", dashed: false, isSynthesis: true,  opacity: easeOut((t - N[5].t0) / 0.45) },
+            { fromId: "69",  toId: "81",  color: "#0b7550", dashed: false, isSynthesis: true,  opacity: easeOut((t - N[5].t0) / 0.45) },
           ];
           const nd = renderNarrowDagSvg(visNodes, visEdges, wds, null, "wt");
           out = nd.svg; svgW = nd.w; svgH = nd.h;
@@ -1423,7 +1424,10 @@
     sc.nodes.forEach(function (n) {
       const parents = n.parents || [];
       const isSynthesis = parents.length > 1;
-      parents.forEach(function (pid, idx) {
+      const parentsTopDown = parents.slice().sort(function (a, b) {
+        return (map[a] ? map[a].y : 0) - (map[b] ? map[b].y : 0);
+      });
+      parentsTopDown.forEach(function (pid, idx) {
         const p = map[pid];
         if (!p) return;
         const x1 = p.x + p.w;
@@ -1439,8 +1443,8 @@
         if (isSynthesis) {
           // If an intermediate node blocks this parent's lane, route below to lower port; otherwise upper port
           portRatio = blockedSameRow ? 0.72 : (idx === 0 ? 0.34 : 0.68);
-          if (idx === 1 && parents.length === 2) {
-            const p0 = map[parents[0]];
+          if (idx === 1 && parentsTopDown.length === 2) {
+            const p0 = map[parentsTopDown[0]];
             const p0x1 = p0 ? p0.x + p0.w : 0;
             const p0y1 = p0 ? p0.y + yShift + Math.round(p0.h / 2) : 0;
             const p0Blocked = obstacles.some(function (o) {

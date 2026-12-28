@@ -23,7 +23,7 @@ Edits to Python files under `src/forersi/` take effect immediately on `forersi` 
 uv tool install --python 3.13 --reinstall -e .
 ```
 
-For prebuilt wheels or virtual-environment `pip install -e .` instructions, see [README.md](README.md#install).
+For prebuilt wheels or virtual-environment `pip install -e .` instructions, see [README.md](README.md#quick-start).
 
 ## Repository layout
 

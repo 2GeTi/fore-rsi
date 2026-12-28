@@ -181,20 +181,20 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
             <aside class="tui-sidebar">
               <div class="sb-kicker mono" data-i18n="sbWorkspace">WORKSPACE</div>
               <div class="sb-ws">
-                <span>▾ <span id="sb-session">sglang-throughput</span></span>
+                <span>▾ <span id="sb-session">muxi-1p2d-glm53</span></span>
                 <span class="sb-dot"></span>
               </div>
               <button type="button" class="sb-nav active" id="tui-nav-wp" aria-pressed="true">▣ <span data-i18n="tuiWp">Work progress</span></button>
               <button type="button" class="sb-nav" id="tui-nav-tm" aria-pressed="false">&gt;_ <span data-i18n="tuiTerm">Terminal</span></button>
               <div class="sb-tree" id="sb-tree"></div>
               <div class="sb-foot">
-                <div class="sb-state" id="sb-state">● Running 03:05:12</div>
+                <div class="sb-state" id="sb-state">● Completed, 61.9h</div>
                 <div class="sb-meta mono" data-i18n="sbMeta">isolated branches</div>
               </div>
             </aside>
 
             <div class="mobile-view-bar" id="tui-mobile-view" role="group" aria-label="Workspace view">
-              <span class="mv-session mono"><span class="sb-dot" aria-hidden="true"></span><span class="mv-session-name" id="tui-mob-session">sglang-throughput</span></span>
+              <span class="mv-session mono"><span class="sb-dot" aria-hidden="true"></span><span class="mv-session-name" id="tui-mob-session">muxi-1p2d-glm53</span></span>
               <div class="mv-seg">
                 <button type="button" class="mv-btn active" id="tui-mob-wp" aria-pressed="true" data-i18n="tuiWp">Work progress</button>
                 <button type="button" class="mv-btn" id="tui-mob-tm" aria-pressed="false">&gt;_ <span data-i18n="tuiTerm">Terminal</span></button>
@@ -220,7 +220,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
                 <div class="tui-tabbar lower" id="lower-tabbar" role="tablist" aria-label="Session details">
                   <button type="button" class="t-tab active" data-lower="overview" role="tab" aria-selected="true" data-i18n="tabOverview">Overview</button>
-                  <button type="button" class="t-tab" data-lower="node" id="tab-node-label" role="tab" aria-selected="false">Node #5</button>
+                  <button type="button" class="t-tab" data-lower="node" id="tab-node-label" role="tab" aria-selected="false">Node #81</button>
                   <button type="button" class="t-tab" data-lower="knowledge" role="tab" aria-selected="false" data-i18n="tabKnowledge">Knowledge</button>
                   <button type="button" class="t-tab" data-lower="cost" role="tab" aria-selected="false" data-i18n="tabCost">Cost &amp; usage</button>
                 </div>
@@ -246,7 +246,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
         <div class="section-intro">
           <h2 data-i18n="whyTitle">Verified gains across real tasks</h2>
           <p data-i18n="whyDesc">
-            Isolated Git worktrees, read-only evaluator harnesses, and cross-family blind reviews ensure every promoted speedup holds on cold starts.
+            Isolated Git worktrees, read-only evaluator locks, and fresh zero-context blind reviews keep every promoted result honest under full-length benchmarks.
           </p>
         </div>
 
@@ -260,31 +260,31 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
                 <h3 data-i18n="tr1Title">1P2D serving</h3>
               </div>
               <div class="traj-hero-stat">
-                <strong class="stat-big emerald" data-i18n="tr1Delta">+77.4%</strong>
-                <span class="mono" data-i18n="tr1Sub">3633.5 to 6446.3 tok/s</span>
+                <strong class="stat-big emerald" data-i18n="tr1Delta">+77.9%</strong>
+                <span class="mono" data-i18n="tr1Sub">3633.5 to 6465.2 tok/s</span>
               </div>
             </div>
 
             <div class="bar-list">
               <div>
                 <div class="bar-meta"><span data-i18n="tr1B0">#0 W8A8 + CP8 + NextN</span><code class="mono">3633.5 tok/s</code></div>
-                <div class="bar-track"><div class="bar-fill base" style="width: 56.4%"></div></div>
+                <div class="bar-track"><div class="bar-fill base" style="width: 56.2%"></div></div>
               </div>
               <div>
                 <div class="bar-meta"><span data-i18n="tr1B1">#184 WY6 + 45-FFN + 4-NIC</span><code class="mono">5770.3 tok/s</code></div>
-                <div class="bar-track"><div class="bar-fill step" style="width: 89.5%"></div></div>
+                <div class="bar-track"><div class="bar-fill step" style="width: 89.3%"></div></div>
               </div>
               <div>
                 <div class="bar-meta"><span data-i18n="tr1B2">#209 MX1 island + int64</span><code class="mono">6006.1 tok/s</code></div>
-                <div class="bar-track"><div class="bar-fill step" style="width: 93.2%"></div></div>
+                <div class="bar-track"><div class="bar-fill step" style="width: 92.9%"></div></div>
               </div>
               <div>
-                <div class="bar-meta"><strong data-i18n="tr1B3">#73 POST_REPLAY (c=128)</strong><code class="mono win">6446.3 tok/s</code></div>
+                <div class="bar-meta"><strong data-i18n="tr1B3">#81 Merged trunk (c=128)</strong><code class="mono win">6465.2 tok/s</code></div>
                 <div class="bar-track"><div class="bar-fill win" style="width: 100%"></div></div>
               </div>
             </div>
 
-            <p class="traj-note mono" data-i18n="tr1Note">c=32 #69: 3052.8 tok/s (+67.9%, TPOT 8.96ms)</p>
+            <p class="traj-note mono" data-i18n="tr1Note">c=32 #69: 3052.8 (+67.9%, 8.96ms) | GSM8K 29/30</p>
 
             <div class="traj-foot">
               <a href="#workbench" class="traj-jump-link" data-jump-sc="sglang" data-jump-tab="dag" data-i18n="trInspect">Inspect graph</a>
@@ -415,9 +415,10 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
           <div class="qs-terminal">
             <div class="qs-tabs" id="qs-tabs" role="tablist" aria-label="Quickstart commands">
               <button type="button" class="q-tab active" role="tab" aria-selected="true" data-q="cpu" data-i18n="qCpu">House Prices (CPU)</button>
-              <button type="button" class="q-tab" role="tab" aria-selected="false" data-q="inference" data-i18n="qInf">SGLang Inference</button>
+              <button type="button" class="q-tab" role="tab" aria-selected="false" data-q="repo" data-i18n="qRepo">Own Repo</button>
+              <button type="button" class="q-tab" role="tab" aria-selected="false" data-q="inference" data-i18n="qInf">SGLang</button>
               <button type="button" class="q-tab" role="tab" aria-selected="false" data-q="rsi" data-i18n="qRsi">Workflow RSI</button>
-              <button type="button" class="q-tab" role="tab" aria-selected="false" data-q="session" data-i18n="qSess">SSH &amp; Migration</button>
+              <button type="button" class="q-tab" role="tab" aria-selected="false" data-q="session" data-i18n="qSess">SSH &amp; Resume</button>
             </div>
             <div class="qs-body">
               <div class="qs-meta">

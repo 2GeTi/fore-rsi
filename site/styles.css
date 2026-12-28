@@ -877,13 +877,15 @@ button.sb-nav:hover {
 .sb-mem {
   display: flex;
   justify-content: space-between;
-  padding: 2px 0 2px 8px;
+  gap: 6px;
+  white-space: nowrap;
+  padding: 2px 0 2px 6px;
   color: var(--tui-muted);
 }
 
 .sb-mem .d-on { color: var(--emerald); margin-right: 5px; }
 .sb-mem .d-off { color: #6d6a62; margin-right: 5px; }
-.sb-mem .m-tag { color: var(--tui-dim); font-size: 10px; }
+.sb-mem .m-tag { color: var(--tui-dim); font-size: 9.6px; }
 
 .sb-foot {
   border-top: 1px solid var(--tui-line);

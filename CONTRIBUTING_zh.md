@@ -23,7 +23,7 @@ uv tool install --python 3.13 -e .
 uv tool install --python 3.13 --reinstall -e .
 ```
 
-标准安装包或虚拟环境 `pip install -e .` 方式见 [README_zh.md](README_zh.md#安装)。
+标准安装包或虚拟环境 `pip install -e .` 方式见 [README_zh.md](README_zh.md#快速开始)。
 
 ## 仓库目录职责
 
