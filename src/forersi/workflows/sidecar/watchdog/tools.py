@@ -103,11 +103,17 @@ class WatchdogDecision(BaseModel):
     )
     steers: dict[SingleLineText, RequiredText] = Field(
         default_factory=dict,
-        description="Map `<workgroup>/<agent>` (or `<agent>`) to direct, candid tech-lead feedback.",
+        description=(
+            "Map `<workgroup>/<agent>` (or `<agent>`) to direct, principle-based feedback "
+            "(goal horizon, causal principle, and objective facts or defects; never code patch recipes)."
+        ),
     )
     queued_steers: dict[SingleLineText, RequiredText] = Field(
         default_factory=dict,
-        description="Non-interrupting notes queued into `<workgroup>/<agent>`'s inbox for the next step boundary.",
+        description=(
+            "Non-interrupting notes queued into `<workgroup>/<agent>`'s inbox for the next step "
+            "boundary (goal, principle, and objective evidence; leave concrete code design to the worker)."
+        ),
     )
     kick_target_member: SingleLineText | None = Field(
         default=None,

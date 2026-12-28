@@ -12,7 +12,7 @@ Triage, claim, and launch from the pending queue ({{ menu_entries | length }} qu
 {% elif (assigned_entries | length) == 1 %}
 Measure assigned item `#{{ assigned_entries[0].exploration_item.exploration_id }}` ({{ assigned_entries[0].exploration_item.name }}).
 {% else %}
-Measure {{ assigned_entries | length }} assigned item(s) across your leased evaluation units.
+Measure {{ assigned_entries | length }} assigned item(s) across your leased units.
 {% endif %}
 
 {% block extra_run_context %}{% endblock %}- Units: free={{ free_units | human_list(empty="none", code=true) }}; active leases={{ allocations | human_runs }}.
@@ -23,10 +23,10 @@ Measure {{ assigned_entries | length }} assigned item(s) across your leased eval
 {% endif %}{% if comparison_catalog %}- Current scores: {{ comparison_catalog | human_catalog }}.
 {% endif %}
 {% if is_menu %}
-### Queued Candidates Ready for Triage or Claim{% if ready_peer_experimenter_groups is defined and ready_peer_experimenter_groups > 0 %} (fair share up to `{{ recommended_batch_limit | default(2) }}` item(s) across `{{ ready_peer_experimenter_groups }}` idle peer group(s)){% elif recommended_batch_limit is defined %} (recommended co-leased batch up to `{{ recommended_batch_limit }}` item(s)){% endif %}
+### Queued Candidates Ready for Triage or Claim{% if ready_peer_experimenter_groups is defined and ready_peer_experimenter_groups > 0 %} (fair share up to `{{ recommended_batch_limit | default(2) }}` across `{{ ready_peer_experimenter_groups }}` idle peer group(s)){% elif recommended_batch_limit is defined %} (recommended co-leased batch up to `{{ recommended_batch_limit }}`){% endif %}
 {% for entry in menu_entries %}
 - `#{{ entry.exploration_item.exploration_id }}` ({{ entry.exploration_item.name }}){% if entry.evaluation_mode %} [mode `{{ entry.evaluation_mode }}`]{% endif %}: needs {{ entry.exploration_item.required_units }} unit(s); author: {{ entry.exploration_item.explorer_name or "?" }}{% if entry.exploration_item.explorer_model %} ({{ entry.exploration_item.explorer_model }}){% endif %}; parents: {{ entry.exploration_item.parent_exploration_ids | human_list(prefix="#", code=true) }}{% if entry.superseded_parents %} ({{ entry.superseded_parents }}){% endif %}{% if entry.declared_expected_summary is defined and entry.declared_expected_summary %}; expected: {{ entry.declared_expected_summary }}{% endif %}
-  Checkout: `{{ entry.exploration_item.code_workspace_path }}` | Record & spec: `{{ entry.exploration_record_path }}` | Node dir: `{{ entry.item_directory }}` | Report JSON: `{{ entry.report_path }}` | Artifacts: `{{ entry.artifacts_directory }}`
+  Checkout: `{{ entry.exploration_item.code_workspace_path }}` | Record: `{{ entry.exploration_record_path }}` | Node dir: `{{ entry.item_directory }}` | Report JSON: `{{ entry.report_path }}` | Artifacts: `{{ entry.artifacts_directory }}`
 {% endfor %}
 {% else %}
 {% for entry in assigned_entries %}
@@ -34,7 +34,7 @@ Measure {{ assigned_entries | length }} assigned item(s) across your leased eval
 - Read-only checkout: `{{ entry.exploration_item.code_workspace_path }}` | Artifacts: `{{ entry.artifacts_directory }}` | Record: `{{ entry.exploration_record_path }}` | Report JSON: `{{ entry.report_path }}`
 - Parents: {{ entry.exploration_item.parent_exploration_ids | human_list(prefix="#", code=true) }} | Ancestors: {{ entry.ancestor_ids | human_list(prefix="#", code=true) }}{% if entry.declared_expected_summary is defined and entry.declared_expected_summary %} | Expected: {{ entry.declared_expected_summary }}{% endif %}
 - Units: needs {{ entry.exploration_item.required_units }}, leased {{ entry.leased_units | human_list(empty="none", code=true) }} ({{ entry.resource_grant }})
-{% if entry.resumed_interrupted %}- Resuming after interruption{% if entry.interrupted_note %} (`{{ entry.interrupted_note }}`){% endif %}{% if entry.cleanup_command %} (cleanup: `{{ entry.cleanup_command }}`){% endif %}{% if entry.last_cleanup_status %} (last cleanup: `{{ entry.last_cleanup_status }}`){% endif %}: check live processes and `artifacts/`; re-track if healthy, settle if done, or clean processes and free units via `{{ release_fn }}`.
+{% if entry.resumed_interrupted %}- Resuming after interruption{% if entry.interrupted_note %} (`{{ entry.interrupted_note }}`){% endif %}{% if entry.cleanup_command %} (cleanup: `{{ entry.cleanup_command }}`){% endif %}{% if entry.last_cleanup_status %} (last: `{{ entry.last_cleanup_status }}`){% endif %}: check live processes and `artifacts/`; re-track if healthy, settle if done, or clean and call `{{ release_fn }}`.
 {% endif %}- Experiment specification:
 {{ entry.exploration_item.experiment_spec }}
 {% endfor %}
@@ -42,7 +42,7 @@ Measure {{ assigned_entries | length }} assigned item(s) across your leased eval
 
 {% block domain_execution_rules %}{% endblock %}
 {% include "principles/periodic_principles_refresh.j2" %}
-Triage & execution branches (explain your triage/launch choices plainly in visible prose and invoke the matching tool for every {% if is_menu %}claimed, returned, or deferred{% else %}assigned{% endif %} item in this turn):
-- Prune, defer, supersede, or fast-bounce a non-`#0` item (`diff -ru`, `<15s` probe notes, sink-share bounds): call `{{ return_fn }}` (`resources_released=true`), free a cleaned interrupted lease via `{{ release_fn }}`, or record multi-unit capacity wait via `{{ track_tool }}` (`state="waiting_for_capacity"`{% if is_menu %}, or `{{ tool }}` with empty `measurements` if `required_units` exceeds inventory{% endif %}).
-- Short inline run or warm batch (`<= ~2-3 min`, without starving free units): {% if is_menu %}claim via `{{ claim_fn }}` (omitting `resource_ids` to reuse held units first), {% endif %}run off-lease pre-checks, execute keeping `code_workspace_path` read-only and warm services alive, calibrate any new `#0` `status="reference"` baseline via `record_baseline_reference_measurements`, write `experiment_report.json` in `<5s` (including `warm_state_hygiene` flush and workload-conservation evidence on completed non-`#0` `warm_reuse` / `hot_reload` runs), and call `{{ tool }}`.
-- Longer or pipelined multi-stage / multi-node run: {% if is_menu %}claim via `{{ claim_fn }}` (up to `{{ recommended_batch_limit | default(3) }}` items), {% endif %}pre-check off multi-unit leases, launch via `"hot_reload"` / `"warm_reuse"` or zero-gap detached `setsid`/`tmux` `"cold_start"` wrappers (0-token crash/deadlock circuit breakers + streaming `artifacts/`), and call `{{ track_tool }}` (`state="running"`, `execution_mode`, milestone-aligned `check_after_seconds`, off-box `cleanup_command`).
+Triage and execution branches (explain your choices plainly in visible prose and invoke the matching tool for every {% if is_menu %}claimed, returned, or deferred{% else %}assigned{% endif %} item in this turn):
+- Prune, defer, supersede, or fast-bounce non-`#0` (`diff -ru`, `<15s` probe notes, sink bounds): call `{{ return_fn }}` (`resources_released=true`), clear cleaned interrupted leases via `{{ release_fn }}`, or record capacity wait via `{{ track_tool }}` (`state="waiting_for_capacity"`{% if is_menu %}, or `{{ tool }}` with empty `measurements` if `required_units` exceeds inventory{% endif %}).
+- Short inline run or warm batch (`<= ~2-3 min`, without starving free units): {% if is_menu %}claim via `{{ claim_fn }}` (omit `resource_ids` to reuse held units first), {% endif %}pre-check off-lease, run keeping `code_workspace_path` read-only and warm services alive, calibrate any new `#0` `"reference"` baseline via `record_baseline_reference_measurements`, write `experiment_report.json` in `<5s` (with `warm_state_hygiene` on completed non-`#0` `warm_reuse`/`hot_reload` runs), and call `{{ tool }}`.
+- Longer or multi-stage / multi-node run: {% if is_menu %}claim via `{{ claim_fn }}` (up to `{{ recommended_batch_limit | default(3) }}` items), {% endif %}pre-check off-lease, launch via `"hot_reload"`/`"warm_reuse"` or zero-gap detached `setsid`/`tmux` `"cold_start"` wrappers (0-token deadlock breakers + streaming `artifacts/`), and call `{{ track_tool }}` (`state="running"`, `execution_mode`, milestone-aligned `check_after_seconds`, off-box `cleanup_command`).

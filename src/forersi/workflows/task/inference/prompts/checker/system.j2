@@ -6,5 +6,5 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 {% block domain_checker_guidance %}
 
 Inference verification (`{{ target_profile_path }}`, `{{ runbook_path }}`, `{{ frontier_brief_path }}`):
-- Check byte-level device memory bounds, graph/stream capture safety, active kernel/fast-path dispatch (zero silent fallbacks or cold-JIT timing distortion), every declared checkpoint/dtype/numerical quality invariant, and clean synthesis of orthogonal `mature` wins before whole-task closure.
+- Verify byte-level device memory bounds, graph/stream capture safety, active kernel/fast-path dispatch (zero silent fallbacks or cold-JIT distortion), every declared checkpoint/dtype/accuracy invariant, and clean synthesis of orthogonal `mature` wins before whole-task closure.
 {% endblock %}

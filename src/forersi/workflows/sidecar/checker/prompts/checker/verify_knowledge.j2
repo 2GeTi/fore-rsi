@@ -3,24 +3,24 @@ SPDX-License-Identifier: Apache-2.0
 SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 #}
 
-Run a zero-context blind verification on a `knowledge-1` (`{{ mode }}`) turn updating `{{ target_knowledge_dir }}` for session `{{ target_session_directory }}` (task requirements: `{{ operator_intent_path }}`{% if local_operator_intent_path and local_operator_intent_path is not boolean %}; standalone notes: `{{ local_operator_intent_path }}`{% endif %}; standards: {{ standards_text }}).
+Run a zero-context blind verification on a `knowledge-1` (`{{ mode }}`) turn updating `{{ target_knowledge_dir }}` for session `{{ target_session_directory }}` (task charter: `{{ operator_intent_path }}`{% if local_operator_intent_path and local_operator_intent_path is not boolean %}; standalone notes: `{{ local_operator_intent_path }}`{% endif %}; standards: {{ standards_text }}).
 {% if steering_feedback %}
 
 {{ steering_feedback }}
 {% endif %}
 
-### In-Place Knowledge Turn Footprint & Raw Primary Evidence (Inspect First)
+### In-Place Knowledge Turn Footprint & Primary Evidence (Inspect First)
 - Target knowledge directory: `{{ target_knowledge_dir }}` (index: `{{ target_knowledge_dir }}/index.md`)
-{% if overlay_knowledge_dir %}- Paired local companion overlay directory (`@local/` entries in diff): `{{ overlay_knowledge_dir }}`
+{% if overlay_knowledge_dir %}- Paired local companion overlay (`@local/` entries): `{{ overlay_knowledge_dir }}`
 {% endif %}- Unified turn diff (`before_files -> after_files`): `{{ diff_file_path }}`
 - Added ({{ added_paths | length }}): {{ added_paths | human_list(empty="none", code=true) }} | Modified ({{ modified_paths | length }}): {{ modified_paths | human_list(empty="none", code=true) }} | Deleted ({{ deleted_paths | length }}): {{ deleted_paths | human_list(empty="none", code=true) }}
-{% if probe_precheck_error %}- Deterministic `<15s` companion probe / tree failure (MUST reject until fixed): {{ probe_precheck_error }}
-{% elif executed_companion_probes %}- Deterministic `<15s` companion probes executed by runtime (`python3 -B`, exit `0`): {{ executed_companion_probes | human_list(code=true) }}
-{% else %}- Deterministic `<15s` companion probes executed by runtime: none (run a `<15s` `python3 -B` verification probe yourself and reject any unbenchmarked scouted/survey card or quantitative parameter table lacking a passing `<15s` probe)
+{% if probe_precheck_error %}- Deterministic `<15s` probe / tree failure (MUST reject until fixed): {{ probe_precheck_error }}
+{% elif executed_companion_probes %}- Runtime-executed `<15s` probes (`python3 -B`, exit `0`): {{ executed_companion_probes | human_list(code=true) }}
+{% else %}- Runtime-executed `<15s` probes: none (run a `<15s` `python3 -B` probe yourself; reject any unbenchmarked scouted/survey card or quantitative parameter table missing a passing `<15s` probe)
 {% endif %}{% if touched_files %}- Full post-edit files to read end to end:
 {% for fpath in touched_files %}  - `{{ fpath }}`
-{% endfor %}{% endif %}{% if dossier_path %}- Structured `0..N` multi-role empirical & blind-spot dossier on disk: `{{ dossier_path }}`
-{% endif %}{% if evidence_paths %}- Primary evidence roots (`explorations/`, `artifacts/`, or `cache/{repos,literature}/`):
+{% endfor %}{% endif %}{% if dossier_path %}- Structured `0..N` dossier: `{{ dossier_path }}`
+{% endif %}{% if evidence_paths %}- Primary evidence roots (`explorations/`, `artifacts/`, `cache/{repos,literature}/`):
 {% for epath in evidence_paths %}  - `{{ epath }}`
 {% endfor %}{% endif %}
 
@@ -28,10 +28,10 @@ Run a zero-context blind verification on a `knowledge-1` (`{{ mode }}`) turn upd
 - `knowledge-1` turn summary: `{{ claim_file_path }}`
 
 ### Knowledge Verification Contract
-Inspect `{{ diff_file_path }}`, every touched `.md` card and companion `./<slug>/` file (plus any `@local/` overlay file) in full, and primary `artifacts/`, owning workspace modules, or unpacked papers/cloned repos under `cache/{repos,literature}/` BEFORE opening `{{ claim_file_path }}`:
-1. Primary-source truthfulness, bounded Section-5 provenance vs three-tier cross-platform applicability, and write-time belief revision:
-   - On empirically benchmarked session cards, confirm quantitative claims and mechanisms match raw `artifacts/` and complete source modules (zero `#1 -> #2` chronological node diaries), Section 5 honestly records the exact hardware SKU, versions, workload, and baseline where metrics were measured (zero fabricated unmeasured figures), Title/Sections 1/3/4 parameterize universal invariants away from single-host constants, and Sections 2 and 6 stratify three tiers (Tier 1 cross-platform universal invariant core, Tier 2 `<15s`-probe recalibrated parameters, Tier 3 true vendor/version quirks, rejecting both universal over-inflation and lazy single-SKU narrowing).
-   - On proactively scouted `live` prior cards (or unbenchmarked `survey` cards), confirm grounding in full primary source files under `cache/{repos,literature}/` plus an exit-`0` `<15s` `verify_probe.py` (never abstract-only summaries), and in `live` mode verify explicit disclosure in Sections 5 and 6 that the card is verified via primary source code and a local `<15s` probe and awaits full session benchmark evaluation.
-   - Verify atomic invariant-coupled granularity and proactive write-time belief revision (editing or deleting cards disproved or narrowed by primary evidence and updating dependent `../<category>/<slug>.md` links).
-2. Pure-cognitive `.md`, companion separation, scope hygiene & prose craft (`code_quality.md`, `ui_and_copy.md`): confirm `<category>/<slug>.md` stays purely cognitive (`<= 60-80` line host-parameterized core skeleton in Section 4 without multi-hundred-line source dumps, path tables, or `ln -s` symlinks), structured code coordinates sit in `<category>/<slug>/code_refs.md` with high-severity `<15s` `verify_probe.py` probes (testing both forward invariants and boundary counterexamples; required on scouted `live` priors and `survey` cards, on demand without `assert True` stubs elsewhere) or kernels under `<category>/<slug>/`, public `knowledge/<pkg>/` targets carry Apache-2.0 SPDX headers on public scripts with zero `/Users/...`, `/home/...`, `local/knowledge/...`, or `cache/` leaks (private local companions belong under `local/knowledge/<pkg>/<cat>/<slug>/`), prose opens derivations with a 2-to-4-sentence mental model (`<= 1-2` inline backticks per sentence, zero em-dashes, zero `**` bold markers), Section-8 `../<category>/<slug>.md` links resolve, and Section-9 `- [1] ...` clickable `https://...` references match inline `[1]` citations.
+Inspect `{{ diff_file_path }}`, every touched `.md` card and `./<slug>/` companion (plus any `@local/` overlay) in full, and primary `artifacts/`, workspace modules, or cached repos/papers BEFORE opening `{{ claim_file_path }}`:
+1. Truthfulness, Section-5 provenance vs three-tier Sections 2/6, and write-time belief revision:
+   - Empirical cards: metrics and mechanisms match raw `artifacts/` and full source (zero `#1 -> #2` diaries), Section 5 states exact measurement setup (zero fabricated unmeasured metrics), Title/Sections 1/3/4 parameterize universal invariants, and Sections 2 and 6 stratify Tier 1 (cross-platform core), Tier 2 (`<15s` recalibrated params), and Tier 3 (vendor/version quirks).
+   - Scouted `live` priors and unbenchmarked `survey` cards: grounded in primary files under `cache/{repos,literature}/` plus an exit-`0` `<15s` `verify_probe.py`, with explicit Sections 5-6 pre-benchmark disclosure in `live` mode.
+   - Atomic invariant-coupled granularity and proactive in-place editing or deletion of disproved cards (with updated `../<category>/<slug>.md` links).
+2. Cognitive `.md`, companion hygiene & prose craft (`code_quality.md`, `ui_and_copy.md`): `<= 60-80` line Section-4 skeleton (no multi-hundred-line dumps, path tables, or `ln -s` symlinks), coordinates in `<category>/<slug>/code_refs.md` with `<15s` `verify_probe.py` (no `assert True` stubs), Apache-2.0 SPDX headers and zero `/Users/...`, `/home/...`, `local/knowledge/...`, or `cache/` leaks on public `knowledge/<pkg>/` targets (private companions belong under `local/knowledge/<pkg>/<cat>/<slug>/`), mental-model-first prose (`<= 1-2` inline backticks/sentence, zero em-dashes, zero `**` bold markers), valid Section-8 `../<category>/<slug>.md` links, and Section-9 `- [1] ...` clickable references matching inline `[1]` citations.
 3. Explain your primary-evidence findings plainly in visible prose, then invoke `{{ tool }}` in this same turn.

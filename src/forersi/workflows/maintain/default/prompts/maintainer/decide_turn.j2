@@ -7,11 +7,11 @@ Stage 3 (`SETTLE_TURN`, mode `{{ mode | default("evolve") }}`, scope `{{ scope |
 - Active candidate: `{{ ("#" ~ active_candidate_id) if (active_candidate_id is defined and active_candidate_id) else "none" }}` at `{{ (active_worktree_path | default(none)) or "(none)" }}`
 - Completed slices: {{ (completed_slice_ids | default([])) | human_list(empty="none", code=true) }} | Remaining: {{ (remaining_slice_ids | default([])) | human_list(empty="none", code=true) }}
 - Local verification passed: {{ "yes" if (local_verification_passed | default(false)) else "no" }} | Unresolved defects: {{ (unresolved_defects | default([])) | length }} | Review note path: `{{ review_path }}`
-{% if stop_conditions is defined and stop_conditions %}- Declared stop conditions: {{ stop_conditions | human_list(code=true) }}
+{% if stop_conditions is defined and stop_conditions %}- Stop conditions: {{ stop_conditions | human_list(code=true) }}
 {% endif %}
 {% include "principles/periodic_principles_refresh.j2" %}
-Explain plainly in visible prose what verifiable net gain or simplification was delivered across complete modules, `rg` consumers, rendered prompts, bilingual docs, and real-data counterexample probe outputs beyond `git diff` and CI exit codes, then invoke `{{ tool }}` in this same turn:
-- `promote_candidate`: send `#{{ (active_candidate_id | default("1")) }}` to 2-pass blind `Checker` review once all slices pass and zero temporary probes or added unit tests remain (`finalize_session=true` when completing the whole task);
+Explain plainly in visible prose what verifiable net gain or simplification landed across complete modules, `rg` consumers, rendered prompts, bilingual docs, and real-data counterexample probe outputs beyond `git diff` and CI exit codes, then invoke `{{ tool }}` in this same turn:
+- `promote_candidate`: send `#{{ (active_candidate_id | default("1")) }}` to 2-pass blind `Checker` review once all slices pass and zero temp probes or added unit tests remain (`finalize_session=true` when finishing the whole task);
 - `continue_iteration`: run another cycle if slices, defects, or checks remain open;
 - `retire_candidate`: archive the patch and discard a falsified worktree;
-- `finish`: conclude on an already-`mature` candidate (or pass `report_path` at `{{ review_path }}` in read-only `audit` / `review_pr` mode with `requires_new_worktree_execution=false`).
+- `finish`: close on an already-`mature` candidate (or pass `report_path` at `{{ review_path }}` in read-only `audit` / `review_pr` mode with `requires_new_worktree_execution=false`).

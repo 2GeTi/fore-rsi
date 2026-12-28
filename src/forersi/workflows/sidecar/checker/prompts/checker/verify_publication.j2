@@ -3,7 +3,7 @@ SPDX-License-Identifier: Apache-2.0
 SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 #}
 
-Run a zero-context blind verification on session `{{ target_session_directory }}`. {{ task_file_line }}, task requirements: `{{ operator_intent_path }}`{% if local_operator_intent_path and local_operator_intent_path is not boolean %}, standalone checker notes: `{{ local_operator_intent_path }}`{% endif %}, declared whole-task stop conditions: {{ stop_conditions_text }}, verification standards: {{ standards_text }}.
+Run a zero-context blind verification on session `{{ target_session_directory }}`. {{ task_file_line }}, task charter: `{{ operator_intent_path }}`{% if local_operator_intent_path and local_operator_intent_path is not boolean %}, standalone checker notes: `{{ local_operator_intent_path }}`{% endif %}, stop conditions: {{ stop_conditions_text }}, standards: {{ standards_text }}.
 {% if steering_feedback %}
 
 {{ steering_feedback }}
@@ -14,14 +14,14 @@ Run a zero-context blind verification on session `{{ target_session_directory }}
 {{ telemetry_header }}
 {% if reference_frame_items %}
 
-Shared reference-frame files on disk (open before author prose):
+Shared reference-frame files (open before author prose):
 {% for ref_label, ref_path in reference_frame_items %}- {{ ref_label }}: `{{ ref_path }}`
 {% endfor %}{% endif %}{% for cand in candidate_entries %}
 
 ### Candidate `#{{ cand.exploration_id }}`: `{{ cand.name }}`
 - Review scope: {{ cand.review_scope }}; requested `adopted_conditions`: {{ cand.requested_adopted_conditions }}
 {% if cand.is_isolated_checkout %}- Isolated verification checkout: `{{ cand.checkout_path }}`
-{% else %}- Live source checkout (read-only; write any probe tempfiles under `/tmp` only): `{{ cand.checkout_path }}`
+{% else %}- Live source checkout (read-only; write probe tempfiles under `/tmp` only): `{{ cand.checkout_path }}`
 {% endif %}{% if cand.parent_coordinates %}- Parent & baseline coordinates: {{ cand.parent_coordinates | join("; ") }}
 {% endif %}{% if cand.changed_files_summary %}- Changed files ({{ cand.changed_files_summary }}):
 {% if cand.changed_file_coordinates %}{% for row in cand.changed_file_coordinates %}  - {{ row }}
@@ -33,11 +33,11 @@ Shared reference-frame files on disk (open before author prose):
 {% endfor %}
 
 ### Untrusted Author Claims on Disk (Open Only After Raw Code & `artifacts/` Inspection)
-{% for cand in candidate_entries %}- Candidate `#{{ cand.exploration_id }}` (`{{ cand.name }}`): author claim & causal notes `{{ cand.claim_file_path }}`; structured node record `{{ cand.exploration_record_path }}`.
+{% for cand in candidate_entries %}- Candidate `#{{ cand.exploration_id }}` (`{{ cand.name }}`): claim & causal notes `{{ cand.claim_file_path }}`; node record `{{ cand.exploration_record_path }}`.
 {% endfor %}
 
 ### Verdict Contract
-1. Inspect `{{ operator_intent_path }}`, shared reference-frame files, complete modified/caller modules, and raw `artifacts/` (running cheap `<3-10s` probes or required holdout checks) before opening author claims.
-2. Verify independent counterexample-tested evaluation fidelity (zero builder self-certification, never trusting shallow scans or green exit codes alone), `#0` workload parity, warm-reuse / hot-reload mutable cache or KV state-flush hygiene and workload output conservation (`warm_state_hygiene` receipt + raw `artifacts/`, setting `warm_state_hygiene_verified=true` when approving `warm_reuse` or `hot_reload` candidates), Screen-1 `pre-run expectation vs actual reconciliation`, strongest-parent net contribution (rejecting zero-gain churn or bloated scaffolding; global `adopted_conditions` require aligned canonical `status='valid'` measurements; scoped ladder wins promote strictly with `adopted_conditions=[]` as orthogonal stepping stones), and full requirement closure when `is_finish=true`, choosing `rejection_kind='premise_or_bloat'` vs `'prose_only'` per your `Checker` charter.
+1. Inspect `{{ operator_intent_path }}`, reference-frame files, complete modified/caller modules, and raw `artifacts/` (running cheap `<3-10s` probes or holdout checks) before opening author claims.
+2. Verify independent counterexample-tested evaluation fidelity, `#0` workload parity, warm/hot-reload cache flush and output conservation (`warm_state_hygiene_verified=true` when clean), Screen-1 expectation reconciliation, strongest-parent net gain (global `adopted_conditions` require aligned canonical `"valid"` results; scoped ladder wins promote strictly with `adopted_conditions=[]`), and full requirement closure on `is_finish=true`, choosing `rejection_kind='premise_or_bloat'` vs `'prose_only'`.
 3. Explain your independent causal reconstruction plainly in visible prose, then invoke `{{ tool }}` in this same turn with concise `independent_reconstruction` and `reason` summaries.
 {% block extra_publication_verification_guidance %}{% endblock %}
