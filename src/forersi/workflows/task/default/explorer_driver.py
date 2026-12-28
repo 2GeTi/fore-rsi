@@ -89,7 +89,13 @@ from forersi.workflow_runtimes.handoffs.turn_errors import (
 from forersi.workflow_runtimes.knowledge.shared_docs import (
     CODEBASE_HOTSPOTS_FILENAME,
     extract_target_profile_top_bottleneck,
+    list_cached_corpus_entries,
+    list_cached_literature_stubs,
     probe_network_reachability,
+)
+from forersi.workflow_runtimes.monitoring.activity_pulse import (
+    InFlightPulseMonitor,
+    resolve_live_transcript_path,
 )
 from forersi.workflow_runtimes.monitoring.budget_pacing import (
     ProportionalPacingSnapshot,
@@ -171,6 +177,7 @@ class ExplorerPoolDriver:
         self._slot_tasks: dict[int, asyncio.Task[None]] = {}
         self._slot_locks: dict[int, asyncio.Lock] = {}
         self._checker_fault_streaks: dict[str, int] = {}
+        self._seat_pulse_monitor = InFlightPulseMonitor()
 
     def _slot_lock(self, slot_index: int) -> asyncio.Lock:
         """Return the per-slot agent lifecycle lock so one waiting slot never blocks peer retirements."""
@@ -985,6 +992,34 @@ class ExplorerPoolDriver:
             )
         return out
 
+    def _inspect_seat_external_research_context(
+        self,
+        agent: ExplorerAgent,
+    ) -> tuple[int, tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
+        """Read this seat's own independent external-fetch count and current `SharedCache` inventory."""
+        own_fetches = 0
+        reported_files = agent.agent_runtime.conversation_files()
+        reported_path = str(reported_files[-1]) if reported_files else None
+        tx_path = resolve_live_transcript_path(
+            self.workflow.session_directory,
+            agent.get_full_name(),
+            reported_path,
+        )
+        if tx_path is not None:
+            cur = self._seat_pulse_monitor.advance_transcript_cursor(tx_path)
+            own_fetches = cur.external_research_calls + cur.external_fetch_commands
+        lit_entries, repo_entries = list_cached_corpus_entries(
+            literature_dir=self.workflow.shared_cache.literature_dir,
+            repos_dir=self.workflow.shared_cache.repos_dir,
+        )
+        lit_stubs = list_cached_literature_stubs(self.workflow.shared_cache.literature_dir)
+        return (
+            own_fetches,
+            tuple(p.name for p in lit_entries[:8]),
+            tuple(p.name for p in lit_stubs[:6]),
+            tuple(p.name for p in repo_entries[:8]),
+        )
+
     def _render_slot_step_body(
         self,
         slot: ExplorerSlot,
@@ -993,6 +1028,8 @@ class ExplorerPoolDriver:
         template: str,
         pool_items_all: list[ExplorationItem],
         probe_pacing: ProportionalPacingSnapshot | None = None,
+        seat_research_context: tuple[int, tuple[str, ...], tuple[str, ...], tuple[str, ...]]
+        | None = None,
     ) -> tuple[str, list[str], Path | None, bool]:
         """Render `common/user.j2` + the active small-step `.j2` template body on the event loop."""
         rev = self.workflow.task.current_task
@@ -1097,6 +1134,15 @@ class ExplorerPoolDriver:
                 pool_items_all,
                 landmarks=read_reference_landmarks(self.workflow.session_directory),
             )
+            reachability = (
+                self.workflow.checkpoint.network_reachability or probe_network_reachability()
+            )
+            self.workflow.checkpoint.network_reachability = reachability
+            own_ext_fetches, lit_names, stub_names, repo_names = (
+                seat_research_context
+                if seat_research_context is not None
+                else (0, (), (), ())
+            )
             ctx.update(
                 {
                     "starting_anchors": _select_starting_anchor_entries(
@@ -1130,6 +1176,14 @@ class ExplorerPoolDriver:
                     ),
                     "suggested_direction": slot.suggested_direction,
                     "settled_since_primary_advance": stagnant_now,
+                    "network_reachability": reachability,
+                    "seat_independent_external_fetches": own_ext_fetches,
+                    "cached_literature_names": list(lit_names),
+                    "cached_literature_stub_names": list(stub_names),
+                    "cached_repo_names": list(repo_names),
+                    "time_budget_seconds": resolve_effective_time_budget(
+                        self.workflow.session_directory
+                    ),
                     "tool": "submit_exploration_item",
                     "study_tool": "request_primary_study",
                 }
@@ -1203,6 +1257,11 @@ class ExplorerPoolDriver:
                 for it in pool_items_all
                 if it.exploration_id not in (None, BASELINE_ID) and it.status == "mature"
             )
+            own_ext_fetches, lit_names, stub_names, repo_names = (
+                seat_research_context
+                if seat_research_context is not None
+                else (0, (), (), ())
+            )
             ctx.update(
                 {
                     "exploration_item": item,
@@ -1232,6 +1291,10 @@ class ExplorerPoolDriver:
                     "total_eval_units_count": len(self.workflow.experiments.resource_units),
                     "mature_non_baseline_count": mature_non_baseline_count,
                     "network_reachability": reachability,
+                    "seat_independent_external_fetches": own_ext_fetches,
+                    "cached_literature_names": list(lit_names),
+                    "cached_literature_stub_names": list(stub_names),
+                    "cached_repo_names": list(repo_names),
                     "parent_workspaces": parent_ws,
                     "parent_workspace_path": parent_ws[0][1] if parent_ws else None,
                     "primary_parent_id": primary_parent_id,
@@ -1388,6 +1451,7 @@ class ExplorerPoolDriver:
         """Assemble the active step prompt while offloading disk scans and network probes off the event loop."""
         if not self.workflow.checkpoint.network_reachability and slot.state in (
             ExplorerStep.STUDY_PRIMARY,
+            ExplorerStep.SELECT_DIRECTION,
             ExplorerStep.IMPLEMENT_AND_PROBE,
             ExplorerStep.CONCLUDE_EXPLORATION,
         ):
@@ -1396,6 +1460,14 @@ class ExplorerPoolDriver:
             )
         pool_items_all = self.workflow.exploration_pool.list()
         await self._ensure_select_direction_scratch_workspace(slot, pool_items_all)
+        seat_research_context: (
+            tuple[int, tuple[str, ...], tuple[str, ...], tuple[str, ...]] | None
+        ) = None
+        if slot.state in (ExplorerStep.SELECT_DIRECTION, ExplorerStep.IMPLEMENT_AND_PROBE):
+            seat_research_context = await asyncio.to_thread(
+                self._inspect_seat_external_research_context,
+                agent,
+            )
         probe_pacing: ProportionalPacingSnapshot | None = None
         if slot.state == ExplorerStep.IMPLEMENT_AND_PROBE and slot.active_item_id != BASELINE_ID:
             elapsed_now = self.workflow.task.elapsed_seconds
@@ -1424,6 +1496,7 @@ class ExplorerPoolDriver:
             template=template,
             pool_items_all=pool_items_all,
             probe_pacing=probe_pacing,
+            seat_research_context=seat_research_context,
         )
         return await asyncio.to_thread(
             append_working_register_reminder,

@@ -84,9 +84,9 @@ from forersi.workflow_runtimes.exploration_pool.task_pool_workflow import (
     record_operator_intent,
 )
 from forersi.workflow_runtimes.exploration_pool.task_state import (
-    DEFAULT_KNOWLEDGE_CURATION_INTERVAL,
     ExplorationCadencePolicy,
     read_reference_landmarks,
+    resolve_default_knowledge_curation_interval,
     resolve_exploration_cadence_policy,
 )
 from forersi.workflow_runtimes.handoffs.briefing import (
@@ -857,7 +857,11 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         if self.checkpoint.knowledge_curation_interval_override is None and (
             rev is None or rev.task_submission.constraints.knowledge_curation_interval is None
         ):
-            dyn_kb = max(DEFAULT_KNOWLEDGE_CURATION_INTERVAL, self.authorized_explorer_slots())
+            dyn_kb = resolve_default_knowledge_curation_interval(
+                self.session_directory,
+                payload=rev.task_submission.model_dump(mode="json") if rev is not None else None,
+                explorer_slots=self.authorized_explorer_slots(),
+            )
             if dyn_kb != policy.knowledge_curation_interval:
                 return ExplorationCadencePolicy(
                     max_inflight_syntheses=policy.max_inflight_syntheses,
@@ -1260,6 +1264,10 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             )
         busy_epoch = self.experiments.last_hardware_busy_epoch
         last_busy = round(busy_epoch, 3) if (busy_epoch is not None and busy_epoch > 0.0) else None
+        busy_elapsed = self.experiments.last_hardware_busy_elapsed
+        last_busy_elapsed = (
+            round(busy_elapsed, 3) if (busy_elapsed is not None and busy_elapsed >= 0.0) else None
+        )
         node_queued = {
             eid: round(sec, 3)
             for eid, sec in tuple(self.experiments.node_queued_seconds.items())
@@ -1292,6 +1300,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             "experiment_resource_units": len(self.experiments.resource_units),
             "free_experiment_units": len(self.experiments.free_units()),
             "last_hardware_busy_epoch": last_busy,
+            "last_hardware_busy_elapsed": last_busy_elapsed,
             "authored_workgroups": [EXPLORERS_WORKGROUP_NAME],
             "deterministic_contract_active": self.experiments.deterministic.contract is not None,
             "deterministic_fault_reason": self.experiments.deterministic.fault_reason,

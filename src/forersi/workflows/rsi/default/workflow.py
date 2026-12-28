@@ -50,14 +50,16 @@ from forersi.workflow_runtimes.exploration_pool.task_pool_workflow import (
 )
 from forersi.workflow_runtimes.exploration_pool.task_state import (
     DEFAULT_IMPASSE_RESTUDY_STREAK,
-    DEFAULT_KNOWLEDGE_CURATION_INTERVAL,
     DEFAULT_MAX_INFLIGHT_SYNTHESES,
     DEFAULT_MIN_NON_MERGE_NODES_BETWEEN_SYNTHESES,
     ExplorationCadencePolicy,
     enqueue_knowledge_curation_request,
+    is_cadence_override_superseded,
+    read_declared_knowledge_curation_interval,
     read_latest_task_revision,
     read_latest_task_revision_with_number,
     read_task_cadence_revisions,
+    read_task_revision_by_number,
     read_task_stop,
     resolve_exploration_cadence_policy,
 )
@@ -724,6 +726,44 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
         """Clear `observing_candidate_id` when retiring active candidates."""
         self.checkpoint.observing_candidate_id = None
 
+    def explicit_outer_knowledge_curation_interval(
+        self,
+        *,
+        revision_number: int | None = None,
+        revision_payload: Mapping[str, object] | None = None,
+    ) -> int | None:
+        """Return outer's explicit `knowledge_curation_interval` (override or declared), or `None` when omitted."""
+        if revision_payload is None:
+            latest_num, latest_payload = read_latest_task_revision_with_number(
+                self.session_directory
+            )
+        else:
+            latest_payload = revision_payload
+            latest_num = (
+                revision_number
+                if revision_number is not None
+                else read_latest_task_revision_with_number(self.session_directory)[0]
+            )
+        declared_kb = read_declared_knowledge_curation_interval(latest_payload)
+        ovr_kb = self.checkpoint.knowledge_curation_interval_override
+        if ovr_kb is not None:
+            policy_rev = int(self.checkpoint.exploration_policy_revision or 0)
+            if policy_rev <= 0 or latest_num <= policy_rev:
+                return ovr_kb
+            explicit_revs = read_task_cadence_revisions(self.session_directory)
+            recorded_payload = read_task_revision_by_number(self.session_directory, policy_rev)
+            if not is_cadence_override_superseded(
+                "knowledge_curation_interval",
+                policy_revision=policy_rev,
+                latest_revision=latest_num,
+                current_value=declared_kb,
+                recorded_value=read_declared_knowledge_curation_interval(recorded_payload),
+                explicit_cadence_revisions=explicit_revs,
+                has_recorded_revision=recorded_payload is not None,
+            ):
+                return ovr_kb
+        return declared_kb
+
     def effective_exploration_policy(
         self,
         inner_dir: Path | None = None,
@@ -740,11 +780,16 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
             and read_latest_task_revision_with_number(candidate_inner)[0] > 0
         ):
             inner_policy = resolve_exploration_cadence_policy(candidate_inner)
+            explicit_outer_kb = self.explicit_outer_knowledge_curation_interval()
             return ExplorationCadencePolicy(
                 max_inflight_syntheses=inner_policy.max_inflight_syntheses,
                 min_non_merge_nodes_between_syntheses=inner_policy.min_non_merge_nodes_between_syntheses,
                 impasse_restudy_streak=inner_policy.impasse_restudy_streak,
-                knowledge_curation_interval=outer_policy.knowledge_curation_interval,
+                knowledge_curation_interval=(
+                    explicit_outer_kb
+                    if explicit_outer_kb is not None
+                    else inner_policy.knowledge_curation_interval
+                ),
                 watchdog_reflection_interval=outer_policy.watchdog_reflection_interval,
                 has_overrides=inner_policy.has_overrides or outer_policy.has_overrides,
             )
@@ -787,7 +832,13 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
             }
             if "knowledge_curation_interval" in updates:
                 self.notify_knowledge_curation_progress()
-            if updates or pending_roles:
+            clear_kb = (
+                "knowledge_curation_interval" in updates
+                and updates["knowledge_curation_interval"] is None
+            )
+            if clear_kb:
+                updates.pop("knowledge_curation_interval", None)
+            if updates or clear_kb or pending_roles:
                 self._pending_inner_roles_sync = None
                 for target_inner in self.list_existing_managed_inner_directories():
                     try:
@@ -795,6 +846,7 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
                         if inner_task.current_task is not None:
                             inner_task.update_runtime_preferences(
                                 **updates,
+                                clear_knowledge_curation_interval=clear_kb,
                                 team_roles=pending_roles,
                             )
                     except (OSError, ValueError, RuntimeError) as error:
@@ -947,13 +999,14 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
                 and inner_c.impasse_restudy_streak != outer_pol.impasse_restudy_streak
                 else None
             )
+            explicit_outer_kb = self.explicit_outer_knowledge_curation_interval(
+                revision_number=outer_rev_num if outer_rev_num > 0 else None,
+                revision_payload=outer_rev_payload,
+            )
             upd_kb = (
-                outer_pol.knowledge_curation_interval
-                if (
-                    outer_pol.knowledge_curation_interval != DEFAULT_KNOWLEDGE_CURATION_INTERVAL
-                    or outer_customized
-                )
-                and inner_c.knowledge_curation_interval != outer_pol.knowledge_curation_interval
+                explicit_outer_kb
+                if explicit_outer_kb is not None
+                and inner_c.knowledge_curation_interval != explicit_outer_kb
                 else None
             )
             upd_wd = (

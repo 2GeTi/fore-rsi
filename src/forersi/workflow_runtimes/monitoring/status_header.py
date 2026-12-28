@@ -69,6 +69,7 @@ from forersi.workflow_runtimes.knowledge.shared_docs import (
     count_cached_corpus_entries,
     extract_target_profile_top_bottleneck,
     list_cached_corpus_entries,
+    list_cached_literature_stubs,
 )
 from forersi.workflow_runtimes.knowledge.skills import (
     load_snapshotted_session_skills,
@@ -168,6 +169,8 @@ class _SessionTelemetryContext:
     experiment_resource_units: int = 0
     free_experiment_units: int | None = None
     last_hardware_busy_epoch: float | None = None
+    last_hardware_busy_elapsed: float | None = None
+    own_elapsed_seconds: float = 0.0
     session_skills_dir: Path | None = None
     session_skill_slugs: tuple[str, ...] = ()
     session_knowledge_dir: Path | None = None
@@ -379,7 +382,11 @@ def build_status_header(
         lines.extend(["\nShared directory changes since baseline:", *shared_diffs])
 
     if pulses:
-        cur_elapsed = float(ctx.eff_budget.effective_elapsed_seconds or ctx.usage.active_seconds or 0.0)
+        cur_elapsed = (
+            ctx.own_elapsed_seconds
+            if ctx.own_elapsed_seconds > 0.0
+            else float(ctx.eff_budget.effective_elapsed_seconds or ctx.usage.active_seconds or 0.0)
+        )
         tot_cache = _coerce_int(metrics["cached_fulltext_papers"]) + _coerce_int(
             metrics["cached_external_repos"]
         )
@@ -695,10 +702,16 @@ def collect_session_telemetry_metrics(
     t_budget = ctx.eff_budget.budgets.time_budget
     lit_dir, repos_dir = resolve_cache_subdirs(ctx.session_dir)
     papers_n, repos_n = count_cached_corpus_entries(literature_dir=lit_dir, repos_dir=repos_dir)
+    stubs_n = len(list_cached_literature_stubs(lit_dir))
     durs = [
         d
         for it in ctx.settled_candidates
         if (d := it.node_duration_seconds(ctx.usage.active_seconds)) is not None and d >= 0
+    ]
+    eval_durs = [
+        float(exp_s)
+        for it in ctx.items
+        if it.reused_from is None and (exp_s := it.total_experiment_seconds()) > 0
     ]
     net_state = (
         network_reachability
@@ -725,6 +738,7 @@ def collect_session_telemetry_metrics(
     disk_status = inspect_workspace_disk_waterline(ctx.session_dir)
     return {
         "elapsed_seconds": elapsed,
+        "own_elapsed_seconds": int(ctx.own_elapsed_seconds),
         "disk_free_gib": disk_status.free_gib if disk_status is not None else -1.0,
         "disk_waterline": disk_status.severity if disk_status is not None else "ok",
         "uses_eval_pool": 1 if ctx.uses_eval_pool else 0,
@@ -765,8 +779,10 @@ def collect_session_telemetry_metrics(
         "study_rounds": _coerce_int(ctx.checkpoint_data.get("study_rounds")),
         "network_reachability": net_state,
         "cached_fulltext_papers": papers_n,
+        "cached_literature_stubs": stubs_n,
         "cached_external_repos": repos_n,
         "compactions": sum(p.compaction_events for p in pulses),
+        "eval_duration_p50_sec": round(float(median(eval_durs)), 1) if eval_durs else 0.0,
         "node_duration_p50_sec": round(float(median(durs)), 1) if durs else 0.0,
         "full_eval_node_duration_p50_sec": full_p50 if full_p50 is not None else 0.0,
         "pace_settled_per_min": round(settled_n / max(elapsed / 60.0, 1.0), 3) if elapsed > 0 else 0.0,
@@ -1061,8 +1077,15 @@ def _format_research_and_anchors_line(
     include_spend: bool,
 ) -> str:
     sh_root = ctx.session_dir / SHARED_DIR_NAME
+    stub_n = _coerce_int(metrics.get("cached_literature_stubs"))
+    stub_tail = (
+        f" (plus {stub_n} abstract/landing HTML stub(s) excluded from full-text count)"
+        if stub_n > 0
+        else ""
+    )
     cache_txt = (
-        f"{metrics['cached_fulltext_papers']} unpacked full-text paper(s) in `cache/literature/`, "
+        f"{metrics['cached_fulltext_papers']} unpacked full-text paper(s) in `cache/literature/`"
+        f"{stub_tail}, "
         f"{metrics['cached_external_repos']} cloned external repo(s) in `cache/repos/`"
         f"{_format_cache_recency_clause(ctx)}"
     )
@@ -1174,6 +1197,14 @@ def _load_session_telemetry_context(
     exp_res_units = 0
     free_exp_units: int | None = None
     last_hw_busy: float | None = None
+    last_hw_busy_elapsed: float | None = None
+    own_elapsed = (
+        max(0.0, float(active_seconds))
+        if active_seconds is not None
+        else float(
+            res_usage.active_seconds or spend_mod._read_persisted_elapsed_seconds(resolved) or 0.0
+        )
+    )
     auth_slots: set[str] = set()
     quota_notices: list[Mapping[str, object]] = []
     if (payload := load_agent_states_payload(resolved)) is not None:
@@ -1195,6 +1226,12 @@ def _load_session_telemetry_context(
             and float(raw_lhb) > 0.0
         ):
             last_hw_busy = float(raw_lhb)
+        if (
+            isinstance(raw_lhbe := payload.get("last_hardware_busy_elapsed"), int | float)
+            and not isinstance(raw_lhbe, bool)
+            and float(raw_lhbe) >= 0.0
+        ):
+            last_hw_busy_elapsed = float(raw_lhbe)
         if isinstance(members := payload.get("members"), list):
             for e in members:
                 if isinstance(e, Mapping):
@@ -1262,6 +1299,8 @@ def _load_session_telemetry_context(
         experiment_resource_units=exp_res_units,
         free_experiment_units=free_exp_units,
         last_hardware_busy_epoch=last_hw_busy,
+        last_hardware_busy_elapsed=last_hw_busy_elapsed,
+        own_elapsed_seconds=own_elapsed,
         session_skills_dir=(session_skills_root(resolved) / "skills").resolve() if snap_skills else None,
         session_skill_slugs=tuple(s.slug for s in snap_skills),
         session_knowledge_dir=session_knowledge_snapshots_root(resolved).resolve() if snap_kbs else None,
@@ -1376,7 +1415,11 @@ def _summarize_evaluation_queue_backlog(
 ) -> tuple[dict[str, int], str]:
     """Single-pass evaluation-queue backlog, oldest wait age, idle-unit gap, and drain estimate."""
     now = time.time() if now_epoch is None else now_epoch
-    cur_elapsed = float(ctx.eff_budget.effective_elapsed_seconds or ctx.usage.active_seconds or 0.0)
+    own_elapsed = (
+        ctx.own_elapsed_seconds
+        if ctx.own_elapsed_seconds > 0.0
+        else float(ctx.usage.active_seconds or 0.0)
+    )
     standby_lease_ids = {
         iid
         for row in ctx.hardware_leases
@@ -1437,8 +1480,8 @@ def _summarize_evaluation_queue_backlog(
     for qid, q_it in queued_by_id.items():
         if qid not in seen_q:
             wait_s = (
-                max(0, round(cur_elapsed - float(q_it.started_at_seconds)))
-                if q_it.started_at_seconds is not None and cur_elapsed >= float(q_it.started_at_seconds)
+                max(0, round(own_elapsed - float(q_it.started_at_seconds)))
+                if q_it.started_at_seconds is not None and own_elapsed >= float(q_it.started_at_seconds)
                 else None
             )
             queue_rows.append((qid, _infer_queued_item_tier(q_it, "full"), "full", max(1, int(q_it.required_units)), False, wait_s))
@@ -1451,7 +1494,11 @@ def _summarize_evaluation_queue_backlog(
     idle_gap_s = 0
     idle_empty_q_s = 0
     if fit_non_def and free_units > 0 and not leased_units and not experimenting_ids:
-        if ctx.last_hardware_busy_epoch is not None:
+        if ctx.last_hardware_busy_elapsed is not None:
+            idle_gap_s = max(0, round(own_elapsed - ctx.last_hardware_busy_elapsed))
+            if oldest_fit_s > 0:
+                idle_gap_s = min(idle_gap_s, oldest_fit_s)
+        elif ctx.last_hardware_busy_epoch is not None:
             idle_gap_s = max(0, round(now - ctx.last_hardware_busy_epoch))
             if oldest_fit_s > 0:
                 idle_gap_s = min(idle_gap_s, oldest_fit_s)
@@ -1464,10 +1511,22 @@ def _summarize_evaluation_queue_backlog(
         and not leased_units
         and not experimenting_ids
     ):
-        if ctx.last_hardware_busy_epoch is not None:
+        if ctx.last_hardware_busy_elapsed is not None:
+            idle_empty_q_s = max(0, round(own_elapsed - ctx.last_hardware_busy_elapsed))
+        elif ctx.last_hardware_busy_epoch is not None:
             idle_empty_q_s = max(0, round(now - ctx.last_hardware_busy_epoch))
         else:
-            idle_empty_q_s = max(0, round(cur_elapsed))
+            own_measured_ends = [
+                float(it.completed_at_seconds)
+                for it in ctx.items
+                if it.reused_from is None
+                and it.completed_at_seconds is not None
+                and (it.measurements or it.prior_stage_evaluations)
+            ]
+            if own_measured_ends:
+                idle_empty_q_s = max(0, round(own_elapsed - max(own_measured_ends)))
+            else:
+                idle_empty_q_s = max(0, round(own_elapsed))
 
     per_run_s = round(float(median(rec_secs[-6:]))) if rec_secs else 180
     exp_seats = max(
@@ -1602,7 +1661,11 @@ def _build_idle_hardware_explorer_grind_line(
     if total_u <= 0 or free_u <= 0 or non_def_q > 0:
         return ""
 
-    cur_elapsed = float(ctx.eff_budget.effective_elapsed_seconds or ctx.usage.active_seconds or 0.0)
+    cur_elapsed = (
+        ctx.own_elapsed_seconds
+        if ctx.own_elapsed_seconds > 0.0
+        else float(ctx.eff_budget.effective_elapsed_seconds or ctx.usage.active_seconds or 0.0)
+    )
     pulse_by_member = {p.member: p for p in pulses}
     explorer_rows: list[str] = []
     flagged_grind = False
@@ -2122,6 +2185,9 @@ def _format_pulse_genuine_use_clause(
         )
     elif total_cached_entries > 0 and role_low in ("explorer", "") and pulse.tool_calls_total >= 6:
         bits.append(f"external cache opened: 0/{total_cached_entries}")
+    if role_low == "explorer" and pulse.tool_calls_total >= 4:
+        own_ext_fetches = pulse.external_research_calls + pulse.external_fetch_commands
+        bits.append(f"independent ext search/fetch: {own_ext_fetches}")
     if mounted_skills:
         read_sk = [s for s in mounted_skills if s in pulse.mounted_skills_read]
         if read_sk:

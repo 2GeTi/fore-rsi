@@ -246,12 +246,13 @@ class TaskConstraints(BaseModel):
         default=None,
         description=(
             "Optional number of newly settled empirical exploration nodes between background "
-            "`sidecar-knowledge-live` curation waves into `<session>/knowledge/`. When omitted or "
-            "`null`, scales with exploration concurrency as `max(6, explorer_slots)`. Set to `0` "
-            "whenever the ratio of total budget to per-evaluation runtime only supports a handful "
-            "of exploration iterations (disabling automatic batch curation and opening scouting "
-            "at zero background overhead while still waking immediately to repair any card "
-            "disproved by primary evidence), or set an explicit positive integer when requested."
+            "`sidecar-knowledge-live` curation waves into `<session>/knowledge/`. Omit (leave "
+            "`null`) by default so `ProportionalPacingSnapshot` continuously scales curation "
+            "stride (`2..max(6, explorer_slots)`), opening-scout scope (`1..3` cards), and "
+            "knowledge spend headroom to `time_budget` and evaluation speed without silencing "
+            "the knowledge sidecar. Set to `0` only when the user explicitly requests disabling "
+            "automatic live knowledge curation and opening scouting (instant `is_disproved=True` "
+            "card repair still runs), or set an explicit positive integer when requested."
         ),
     )
     watchdog_reflection_interval: Annotated[int, Field(strict=True, ge=0)] = Field(
@@ -552,6 +553,7 @@ class Task:
         min_non_merge_nodes_between_syntheses: int | None = None,
         impasse_restudy_streak: int | None = None,
         knowledge_curation_interval: int | None = None,
+        clear_knowledge_curation_interval: bool = False,
         watchdog_reflection_interval: int | None = None,
         team_roles: Mapping[str, Sequence[AgentAllocation]] | None = None,
     ) -> TaskRevision | None:
@@ -601,7 +603,18 @@ class Task:
                 ):
                     constraint_updates["impasse_restudy_streak"] = clean_streak
                     explicit_cadence.append("impasse_restudy_streak")
-            if knowledge_curation_interval is not None:
+            if clear_knowledge_curation_interval and knowledge_curation_interval is not None:
+                raise ValueError(
+                    "Cannot pass both `knowledge_curation_interval` and `clear_knowledge_curation_interval=True`."
+                )
+            if clear_knowledge_curation_interval:
+                if (
+                    current_constraints.knowledge_curation_interval is not None
+                    or active_policy.has_overrides
+                ):
+                    constraint_updates["knowledge_curation_interval"] = None
+                    explicit_cadence.append("knowledge_curation_interval")
+            elif knowledge_curation_interval is not None:
                 clean_kb_interval = int(knowledge_curation_interval)
                 if clean_kb_interval < 0:
                     raise ValueError("`knowledge_curation_interval` must be >= 0.")

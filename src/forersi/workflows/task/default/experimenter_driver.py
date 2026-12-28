@@ -166,6 +166,7 @@ class ExperimentLeaseTable:
         self.queued_since_elapsed: dict[str, float] = {}
         self.node_queued_seconds: dict[str, float] = {}
         self.last_hardware_busy_epoch: float | None = None
+        self.last_hardware_busy_elapsed: float | None = None
         self.deferred_until_queue_change: set[str] = set()
         self.item_events: dict[str, asyncio.Event] = {}
         self.queue_wake: asyncio.Event = asyncio.Event()
@@ -2682,6 +2683,7 @@ class ExperimentLeaseTable:
         now_epoch = time.time()
         started_elapsed = round(self.workflow.sample_active_work_clock(), 3)
         self.last_hardware_busy_epoch = now_epoch
+        self.last_hardware_busy_elapsed = started_elapsed
         is_co_leased = False
         for other_lease in self.active_leases.values():
             if set(other_lease.units) & set(chosen_units):
@@ -2797,6 +2799,7 @@ class ExperimentLeaseTable:
             post_promote_window=post_promote,
         )
         self.last_hardware_busy_epoch = now_epoch
+        self.last_hardware_busy_elapsed = cur_elapsed
         self.deferred_until_queue_change.clear()
         self.workflow.publish_agent_states()
         self.notify_queue()
@@ -2851,6 +2854,7 @@ class ExperimentLeaseTable:
         had_lease = pop_active_lease_and_advance_standby(self, eid) is not None
         if had_lease:
             self.last_hardware_busy_epoch = time.time()
+            self.last_hardware_busy_elapsed = round(self.workflow.sample_active_work_clock(), 3)
             self.deferred_until_queue_change.clear()
         if deferred:
             self.deferred_until_queue_change.add(eid)
@@ -2894,6 +2898,7 @@ class ExperimentLeaseTable:
             )
         if pop_active_lease_and_advance_standby(self, eid) is not None:
             self.last_hardware_busy_epoch = time.time()
+            self.last_hardware_busy_elapsed = round(self.workflow.sample_active_work_clock(), 3)
         if (
             unreported := self._completed_unreported_runs.pop(eid, None)
         ) is not None and unreported.unsettled_standby_window > 0.0:
@@ -3058,6 +3063,7 @@ class ExperimentLeaseTable:
             )
         if lease is not None:
             self.last_hardware_busy_epoch = end_epoch
+            self.last_hardware_busy_elapsed = end_elapsed
         if eid in self.fifo_queue:
             self.fifo_queue.remove(eid)
         self.queued_modes.pop(eid, None)
@@ -3077,6 +3083,7 @@ class ExperimentLeaseTable:
         pre_released = self._completed_unreported_runs.pop(eid, None)
         if pre_released is not None and lease is None:
             self.last_hardware_busy_epoch = end_epoch
+            self.last_hardware_busy_elapsed = end_elapsed
         duration_seconds, unit_seconds, resolved_estimate = resolve_settled_experiment_timing(
             submission=submission,
             item=item,

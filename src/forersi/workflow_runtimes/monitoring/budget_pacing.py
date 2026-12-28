@@ -34,9 +34,11 @@ from forersi.sessions.location import (
 )
 from forersi.utils.paths import write_private_text
 from forersi.workflow_runtimes.exploration_pool.task_state import (
+    DEFAULT_KNOWLEDGE_CURATION_INTERVAL,
     TASK_DIR_NAME,
     TASK_ELAPSED_FILENAME,
     TaskBudgets,
+    count_active_or_configured_explorer_slots,
     read_task_budgets,
 )
 
@@ -53,7 +55,7 @@ PARENT_OUTER_SESSION_FILENAME = "parent_outer_session.json"
 MAX_SIBLING_OUTER_SESSION_SCAN = 128
 REFERENCE_HORIZON_SECONDS = 3600.0
 _SPEND_CONFIDENCE_TOKENS = 200_000.0
-_MIN_PROACTIVE_KNOWLEDGE_CYCLES = 4.0
+_MIN_PROACTIVE_KNOWLEDGE_CYCLES = 1.25
 _PROACTIVE_INFRA_PAYBACK_SECONDS = 180.0
 _LLM_ORCHESTRATION_OVERHEAD_SECONDS = 35.0
 
@@ -138,8 +140,10 @@ class ProportionalPacingSnapshot:
     non_execution_share: float
     outer_spend_share: float
     target_non_execution_share: float
+    target_knowledge_share: float
     target_outer_share: float
     overhead_dilation: float
+    knowledge_overhead_dilation: float
     outer_overhead_dilation: float
     watchdog_fallback_seconds: int
     cold_start_stall_seconds: int
@@ -147,6 +151,7 @@ class ProportionalPacingSnapshot:
     outer_verification_horizon_seconds: int
     proactive_knowledge_scout_allowed: bool
     knowledge_scope_max_cards: int
+    default_knowledge_curation_interval: int
     primary_study_target_sources: int
     primary_study_target_leads: int
 
@@ -216,6 +221,22 @@ def _compute_overhead_dilation(
     return 1.0 + 4.0 * clamped_conf * (excess**1.5)
 
 
+def _compute_knowledge_overhead_dilation(
+    actual_share: float,
+    target_share: float,
+    *,
+    confidence: float,
+) -> float:
+    """Compute smooth `>= 1.0` knowledge-curation dilation from relative knowledge-share overrun."""
+    clamped_actual = min(1.0, _finite_non_negative(actual_share))
+    clamped_target = min(0.5, max(0.02, _finite_non_negative(target_share, default=0.05)))
+    clamped_conf = min(1.0, _finite_non_negative(confidence))
+    if clamped_actual <= clamped_target or clamped_conf <= 0.0:
+        return 1.0
+    overrun_ratio = (clamped_actual - clamped_target) / clamped_target
+    return 1.0 + clamped_conf * (overrun_ratio**1.2)
+
+
 def compute_proportional_pacing(
     *,
     time_budget_seconds: float | None,
@@ -228,6 +249,7 @@ def compute_proportional_pacing(
     is_coupled_rsi: bool = False,
     eval_duration_p50_seconds: float | None = None,
     node_duration_p50_seconds: float | None = None,
+    explorer_slots: int = 1,
     configured_watchdog_default: int = 1800,
 ) -> ProportionalPacingSnapshot:
     """Derive cliff-free continuous pacing parameters from physical horizon, node cycle, and overhead shares."""
@@ -263,9 +285,15 @@ def compute_proportional_pacing(
 
     base_non_exec_target = 0.26 if is_coupled_rsi else 0.18
     target_non_exec = base_non_exec_target * (0.55 + 0.45 * h_scale)
+    target_knowledge = 0.06 * (0.65 + 0.35 * h_scale)
     target_outer = 0.14 * (0.55 + 0.45 * h_scale)
 
     dilation = _compute_overhead_dilation(non_exec_share, target_non_exec, confidence=confidence)
+    knowledge_dilation = _compute_knowledge_overhead_dilation(
+        clamped_knowledge,
+        target_knowledge,
+        confidence=confidence,
+    )
     outer_dilation = _compute_overhead_dilation(clamped_outer, target_outer, confidence=confidence)
 
     base_default = max(60, int(configured_watchdog_default))
@@ -299,9 +327,17 @@ def compute_proportional_pacing(
     has_cycle_headroom = (
         est_remaining_cycles is None or est_remaining_cycles >= _MIN_PROACTIVE_KNOWLEDGE_CYCLES
     )
-    has_overhead_headroom = confidence < 0.35 or non_exec_share <= (target_non_exec + 0.10)
-    proactive_kb_allowed = bool(has_cycle_headroom and has_overhead_headroom)
+    has_knowledge_headroom = confidence < 0.35 or clamped_knowledge <= (target_knowledge * 1.5)
+    has_combined_headroom = confidence < 0.35 or non_exec_share <= (target_non_exec + 0.18)
+    proactive_kb_allowed = bool(
+        has_cycle_headroom and has_knowledge_headroom and has_combined_headroom
+    )
     kb_max_cards = max(1, min(3, round(1.0 + 2.0 * (h_scale**1.3) / dilation)))
+    long_kb_interval = max(DEFAULT_KNOWLEDGE_CURATION_INTERVAL, max(1, int(explorer_slots)))
+    default_kb_interval = max(
+        2,
+        round(1.5 + (long_kb_interval - 1.5) * (h_scale**1.25)),
+    )
     study_sources = max(1, round(1.0 + 13.0 * h_scale))
     study_leads = max(3, round(3.0 + 27.0 * h_scale))
 
@@ -322,8 +358,10 @@ def compute_proportional_pacing(
         non_execution_share=round(non_exec_share, 4),
         outer_spend_share=round(clamped_outer, 4),
         target_non_execution_share=round(target_non_exec, 4),
+        target_knowledge_share=round(target_knowledge, 4),
         target_outer_share=round(target_outer, 4),
         overhead_dilation=round(dilation, 3),
+        knowledge_overhead_dilation=round(knowledge_dilation, 3),
         outer_overhead_dilation=round(outer_dilation, 3),
         watchdog_fallback_seconds=int(wd_fallback),
         cold_start_stall_seconds=int(cold_stall),
@@ -331,6 +369,7 @@ def compute_proportional_pacing(
         outer_verification_horizon_seconds=int(outer_verif_horizon),
         proactive_knowledge_scout_allowed=proactive_kb_allowed,
         knowledge_scope_max_cards=kb_max_cards,
+        default_knowledge_curation_interval=default_kb_interval,
         primary_study_target_sources=study_sources,
         primary_study_target_leads=study_leads,
     )
@@ -381,6 +420,7 @@ def resolve_session_proportional_pacing(
         is_coupled_rsi=eff.is_coupled,
         eval_duration_p50_seconds=eval_duration_p50_seconds,
         node_duration_p50_seconds=node_duration_p50_seconds,
+        explorer_slots=max(1, count_active_or_configured_explorer_slots(resolved)),
         configured_watchdog_default=configured_watchdog_default,
     )
 

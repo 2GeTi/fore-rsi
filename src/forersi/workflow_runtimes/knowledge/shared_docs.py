@@ -38,8 +38,10 @@ __all__ = [
     "extract_operator_intent_headings",
     "extract_target_profile_top_bottleneck",
     "format_byte_size",
+    "is_abstract_or_landing_stub_file",
     "is_operator_intent_entry_heading",
     "list_cached_corpus_entries",
+    "list_cached_literature_stubs",
     "normalize_team_message_newlines",
     "probe_network_reachability",
     "split_operator_intent_document",
@@ -640,6 +642,157 @@ def probe_network_reachability(
     return status
 
 
+_NON_HTML_LITERATURE_SUFFIXES = frozenset(
+    {
+        ".pdf",
+        ".tex",
+        ".ltx",
+        ".bib",
+        ".md",
+        ".markdown",
+        ".txt",
+        ".rst",
+        ".org",
+        ".json",
+        ".jsonl",
+        ".toml",
+        ".yaml",
+        ".yml",
+        ".csv",
+        ".tsv",
+        ".xml",
+        ".svg",
+        ".py",
+        ".pyi",
+        ".rs",
+        ".c",
+        ".cc",
+        ".cpp",
+        ".cxx",
+        ".cu",
+        ".cuh",
+        ".h",
+        ".hpp",
+        ".js",
+        ".mjs",
+        ".cjs",
+        ".ts",
+        ".tsx",
+        ".sh",
+        ".bash",
+        ".zsh",
+        ".sql",
+        ".lua",
+        ".png",
+        ".jpg",
+        ".jpeg",
+        ".webp",
+        ".gif",
+        ".bmp",
+        ".tiff",
+        ".ico",
+        ".gz",
+        ".tgz",
+        ".bz2",
+        ".xz",
+        ".zip",
+        ".tar",
+        ".7z",
+        ".whl",
+        ".parquet",
+    }
+)
+_HTML_STUB_HEAD_SNIFF_BYTES = 65_536
+_HTML_STUB_BODY_SNIFF_BYTES = 524_288
+_FULLTEXT_HTML_MARKERS = (
+    "ltx_document",
+    "ltx_section",
+    "ltx_page_main",
+)
+_ARXIV_ABS_LANDING_MARKERS = (
+    "arxiv.org/abs/",
+    "/static/browse/",
+    'name="citation_arxiv_id"',
+    "name='citation_arxiv_id'",
+)
+_ARXIV_ABS_BODY_MARKERS = (
+    'class="abstract',
+    "class='abstract",
+    'id="abs"',
+    "id='abs'",
+    'class="dateline"',
+)
+_SCHOLARLY_META_RE = re.compile(
+    r"""name=["']citation_(?:pdf_url|title)["']""",
+    flags=re.IGNORECASE,
+)
+_HTML_TAG_STRIP_RE = re.compile(
+    r"(?is)<(?:script|style|head)\b[^>]*>.*?</(?:script|style|head)>|<[^>]+>"
+)
+
+
+def is_abstract_or_landing_stub_file(path: Path) -> bool:
+    """Return `True` when `path` is an HTML abstract or paper-landing stub rather than a full text.
+
+    Called by `list_cached_corpus_entries`, `list_cached_literature_stubs`, and `external_refs`
+    validation so arXiv `/abs/` or scholarly abstract landing HTML pages in `cache/literature/`
+    (including extensionless/numeric `curl -LO` saves such as `2502.00001`) are never counted or
+    cited as read full-text papers while preserving full-text PDFs, LaTeX/text sources, large
+    scholarly full-text HTML articles (`arxiv.org/html`, `ar5iv`, PMC, Nature, ACM), official API
+    docs (even `torch_abs.html` or `python_abstract.html`), and engineering blogs.
+    """
+    if not path.is_file():
+        return False
+    suffix = path.suffix.lower()
+    if suffix in _NON_HTML_LITERATURE_SUFFIXES:
+        return False
+    try:
+        with path.open("rb") as handle:
+            head_raw = handle.read(_HTML_STUB_HEAD_SNIFF_BYTES)
+    except OSError:
+        return False
+    if not head_raw or b"\x00" in head_raw[:2048] or head_raw.lstrip().startswith(b"%PDF-"):
+        return False
+    head_text = head_raw.decode("utf-8", errors="ignore")
+    head_low = head_text.lower()
+    if suffix not in (".html", ".htm"):
+        prefix_low = head_low[:4096].lstrip()
+        if not (
+            prefix_low.startswith(("<!doctype html", "<html")) or "<html" in prefix_low[:1024]
+        ):
+            return False
+    if any(marker in head_low for marker in _FULLTEXT_HTML_MARKERS):
+        return False
+    if any(marker in head_low for marker in _ARXIV_ABS_LANDING_MARKERS) and any(
+        marker in head_low for marker in _ARXIV_ABS_BODY_MARKERS
+    ):
+        return True
+    if _SCHOLARLY_META_RE.search(head_text):
+        body_text = head_text
+        if len(head_raw) == _HTML_STUB_HEAD_SNIFF_BYTES:
+            with suppress(OSError), path.open("rb") as handle:
+                body_text = handle.read(_HTML_STUB_BODY_SNIFF_BYTES).decode(
+                    "utf-8", errors="ignore"
+                )
+        if any(marker in body_text.lower() for marker in _FULLTEXT_HTML_MARKERS):
+            return False
+        visible_text = " ".join(_HTML_TAG_STRIP_RE.sub(" ", body_text).split())
+        if len(visible_text) < 10_000:
+            return True
+    return False
+
+
+def list_cached_literature_stubs(literature_dir: Path | None) -> tuple[Path, ...]:
+    """Return on-disk HTML abstract/landing stub files inside `literature_dir` excluded from full texts."""
+    stubs: list[Path] = []
+    if literature_dir is not None and literature_dir.is_dir():
+        with suppress(OSError):
+            for entry in sorted(literature_dir.iterdir(), key=lambda p: p.name):
+                if not entry.name.startswith(".") and is_abstract_or_landing_stub_file(entry):
+                    stubs.append(entry)
+    return tuple(stubs)
+
+
 def list_cached_corpus_entries(
     *,
     literature_dir: Path | None,
@@ -650,7 +803,11 @@ def list_cached_corpus_entries(
     if literature_dir is not None and literature_dir.is_dir():
         with suppress(OSError):
             for entry in sorted(literature_dir.iterdir(), key=lambda p: p.name):
-                if not entry.name.startswith(".") and (entry.is_dir() or entry.is_file()):
+                if (
+                    not entry.name.startswith(".")
+                    and (entry.is_dir() or entry.is_file())
+                    and not is_abstract_or_landing_stub_file(entry)
+                ):
                     papers.append(entry)
     repos: list[Path] = []
     if repos_dir is not None and repos_dir.is_dir():

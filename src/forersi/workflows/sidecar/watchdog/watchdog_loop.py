@@ -582,6 +582,15 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
                 if active_policy.min_quiet_seconds > 0
                 else 0
             )
+            if (
+                post_pacing.remaining_time_seconds is not None
+                and post_pacing.remaining_time_seconds > 90.0
+                and effective_quiet_sec > 0
+            ):
+                effective_quiet_sec = min(
+                    effective_quiet_sec,
+                    max(45, round(post_pacing.remaining_time_seconds * 0.35)),
+                )
             if resolved_horizon is not None and resolved_horizon > 0 and effective_quiet_sec > 0:
                 effective_quiet_sec = min(effective_quiet_sec, resolved_horizon)
             workflow.checkpoint.quiet_until_epoch = (

@@ -490,6 +490,11 @@ def format_single_wake_reason(raw_reason: str) -> str:
                 "evaluation units are sitting free with an empty queue while an Explorer seat "
                 f"accumulates long single-turn tool or micro-slice churn ({detail})"
             )
+        if head == "idle_hardware_empty_queue_explorer_grind":
+            return (
+                "all evaluation units have been sitting idle with an empty queue after #0 while "
+                f"active Explorers remain mid-turn without submitting ({detail})"
+            )
         if head == "experiment_queue_backlog_pressure":
             return (
                 "the evaluation queue accumulated significant backlog pressure needing batch "

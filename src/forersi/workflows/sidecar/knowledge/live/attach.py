@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import asyncio
+import math
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -411,11 +412,18 @@ class AttachedKnowledgeLiveSidecar:
                     items,
                     active_seconds=self.parent.task.elapsed_seconds,
                 )
+                eval_durs = sorted(
+                    float(it.total_experiment_seconds())
+                    for it in items
+                    if it.reused_from is None and it.total_experiment_seconds() > 0
+                )
+                eval_p50 = eval_durs[len(eval_durs) // 2] if eval_durs else None
                 pacing = await asyncio.to_thread(
                     resolve_session_proportional_pacing,
                     self.parent.session_directory,
                     usage=self.parent.cached_usage_summary,
                     active_seconds=self.parent.task.elapsed_seconds,
+                    eval_duration_p50_seconds=eval_p50,
                     node_duration_p50_seconds=full_node_p50,
                 )
                 net_state: str | None = None
@@ -464,9 +472,14 @@ class AttachedKnowledgeLiveSidecar:
                     if (item := items_by_id.get(nid)) is not None
                     for _, is_disproved in resolve_item_knowledge_refs(item)
                 )
+                kb_dilation = pacing.knowledge_overhead_dilation
+                if pacing.overhead_dilation > 1.35:
+                    kb_dilation = max(kb_dilation, pacing.overhead_dilation)
                 effective_interval = (
-                    max(interval, round(interval * pacing.overhead_dilation))
-                    if interval > 0 and pacing.overhead_dilation > 1.2
+                    max(interval, math.ceil(interval * kb_dilation))
+                    if interval > 0
+                    and (pacing.spend_confidence >= 0.35 or pacing.overhead_dilation > 1.35)
+                    and kb_dilation > 1.05
                     else interval
                 )
                 batch_due = bool(unprocessed) and (
@@ -490,6 +503,7 @@ class AttachedKnowledgeLiveSidecar:
                     batch_node_ids=batch_for_turn,
                     scout_plan=scout_plan,
                     network_reachability=net_state,
+                    pacing=pacing,
                 )
                 return outcome.approved
             finally:

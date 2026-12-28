@@ -1609,6 +1609,7 @@ async def stage_managed_inner_session_files(
         )
 
     outer_policy = workflow.effective_exploration_policy()
+    explicit_outer_kb = workflow.explicit_outer_knowledge_curation_interval()
     inner_rev_path: str | None = None
     if has_explicit_submission:
         raw_base_sub = resolve_coordinator_task_submission(
@@ -1625,8 +1626,12 @@ async def stage_managed_inner_session_files(
         explicit_cadence = set(
             base_sub.constraints.model_fields_set & set(CADENCE_CONSTRAINT_FIELDS)
         )
-        inherited_cadence = {
-            field_name: getattr(outer_policy, field_name)
+        inherited_cadence: dict[str, object] = {
+            field_name: (
+                explicit_outer_kb
+                if field_name == "knowledge_curation_interval"
+                else getattr(outer_policy, field_name)
+            )
             for field_name in CADENCE_CONSTRAINT_FIELDS
             if field_name not in explicit_cadence
         }
@@ -1786,7 +1791,11 @@ async def stage_managed_inner_session_files(
             inner_dir=inner_dir,
         )
         inherited_cadence = {
-            field_name: getattr(outer_policy, field_name)
+            field_name: (
+                explicit_outer_kb
+                if field_name == "knowledge_curation_interval"
+                else getattr(outer_policy, field_name)
+            )
             for field_name in CADENCE_CONSTRAINT_FIELDS
         }
         delegated_constraints = base_sub.constraints.model_copy(

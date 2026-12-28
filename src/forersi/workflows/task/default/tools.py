@@ -63,7 +63,10 @@ from forersi.workflow_runtimes.handoffs.turn_errors import (
     AgentTurnError,
     is_conversation_local_turn_fault,
 )
-from forersi.workflow_runtimes.knowledge.shared_docs import probe_network_reachability
+from forersi.workflow_runtimes.knowledge.shared_docs import (
+    is_abstract_or_landing_stub_file,
+    probe_network_reachability,
+)
 from forersi.workflow_runtimes.types import RequiredText, SingleLineText
 from forersi.workflow_runtimes.workgroup import Workgroup
 from forersi.workflow_runtimes.workspaces.hotspots import write_codebase_hotspots
@@ -145,12 +148,34 @@ _SINGLE_ANCHOR_BRANCH_GUIDANCE = (
 )
 
 
+def _resolve_cached_literature_ref_path(ref: str, literature_dir: Path | None) -> Path | None:
+    """Resolve a `cache/literature/...` external reference onto an existing file path when present."""
+    normalized = ref.replace("\\", "/").strip()
+    if normalized.startswith(("http://", "https://")):
+        return None
+    direct = Path(normalized).expanduser()
+    if direct.is_file():
+        return direct
+    if literature_dir is not None:
+        lower = normalized.lower()
+        marker = "cache/literature/"
+        idx = lower.find(marker)
+        if idx >= 0:
+            rel = normalized[idx + len(marker) :].lstrip("/")
+            if rel:
+                candidate = literature_dir / rel
+                if candidate.is_file():
+                    return candidate
+    return None
+
+
 def _normalize_and_validate_external_refs(
     external_refs: Sequence[str] | None,
     *,
     is_baseline: bool,
+    literature_dir: Path | None = None,
 ) -> list[str]:
-    """Normalize `external_refs` and reject local workspace/session paths masquerading as external sources."""
+    """Normalize `external_refs`, rejecting local workspace paths and cached abstract-only HTML stubs."""
     cleaned = [" ".join(r.split()) for r in (external_refs or ()) if str(r).strip()]
     if not is_baseline and cleaned:
         invalid = [r for r in cleaned if not is_genuine_external_reference(r)]
@@ -163,6 +188,19 @@ def _normalize_and_validate_external_refs(
                 "`cache/repos/...` and `cache/literature/...` (pass session or mounted "
                 "`knowledge/<category>/<slug>.md` paths in `knowledge_refs=[...]` instead, or leave "
                 "`external_refs=[]` when no external source applies)."
+            )
+        abstract_stubs: list[str] = []
+        for ref in cleaned:
+            resolved_lit = _resolve_cached_literature_ref_path(ref, literature_dir)
+            if resolved_lit is not None and is_abstract_or_landing_stub_file(resolved_lit):
+                abstract_stubs.append(ref)
+        if abstract_stubs:
+            raise ValueError(
+                f"`external_refs` entries {abstract_stubs} point to abstract/landing HTML stub "
+                "pages in `cache/literature/` rather than genuine full-text documents. Fetch the "
+                "full-text PDF (`arxiv.org/pdf/...`), full HTML paper (`arxiv.org/html/...`), "
+                "LaTeX source, official tutorial, or shallow-cloned repository into "
+                "`cache/literature/` or `cache/repos/` and inspect its derivations or code before citing it."
             )
     return cleaned
 
@@ -794,6 +832,7 @@ class ExplorerAgent(BaseAgent):
             clean_refs = _normalize_and_validate_external_refs(
                 external_refs,
                 is_baseline=is_baseline,
+                literature_dir=self.workflow.shared_cache.literature_dir,
             )
             clean_kb_refs = [
                 " ".join(r.split()) for r in (knowledge_refs or []) if str(r).strip()
@@ -1132,6 +1171,7 @@ class ExplorerAgent(BaseAgent):
                 updates["external_refs"] = _normalize_and_validate_external_refs(
                     external_refs,
                     is_baseline=(eid == BASELINE_ID),
+                    literature_dir=self.workflow.shared_cache.literature_dir,
                 )
             except ValueError as error:
                 raise ToolError(str(error)) from error

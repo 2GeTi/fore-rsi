@@ -86,6 +86,7 @@ from forersi.utils.paths import read_json_object, write_private_text
 from forersi.workflow_runtimes.exploration_pool.task_state import (
     normalize_budget_harness_key,
     read_latest_task_revision,
+    resolve_exploration_cadence_policy,
 )
 from forersi.workflow_runtimes.monitoring.budget_pacing import (
     find_managed_inner_directories,
@@ -3418,7 +3419,12 @@ def _collect_scope_raw_seat_records(
                 }
 
         rev_dict = read_latest_task_revision(target_dir) or {}
-        sub_dict = rev_dict.get("task_submission") if isinstance(rev_dict, Mapping) else rev_dict
+        sub_dict = (
+            rev_dict.get("task_submission")
+            if isinstance(rev_dict, Mapping)
+            and isinstance(rev_dict.get("task_submission"), Mapping)
+            else rev_dict
+        )
         team_dict = sub_dict.get("agent_team") if isinstance(sub_dict, Mapping) else None
         roles_dict = team_dict.get("roles") if isinstance(team_dict, Mapping) else None
         constraints_dict = sub_dict.get("constraints") if isinstance(sub_dict, Mapping) else None
@@ -3486,11 +3492,33 @@ def _collect_scope_raw_seat_records(
                     "node_label": leased_node_by_seat.get(base_full, default_node),
                 }
 
+        explicit_kb_allocs = next(
+            (
+                raw_allocs
+                for role_key, raw_allocs in roles_dict.items()
+                if isinstance(role_key, str)
+                and role_key.strip().lower() == "knowledge"
+                and isinstance(raw_allocs, list)
+            ),
+            None,
+        )
+        kb_role_disabled = explicit_kb_allocs is not None and not any(
+            isinstance(alloc, Mapping)
+            and (
+                (q_val := alloc.get("quota", 1)) == "unlimited"
+                or (isinstance(q_val, int) and not isinstance(q_val, bool) and q_val > 0)
+            )
+            for alloc in explicit_kb_allocs
+        )
         if (
             not is_sidecar
+            and not kb_role_disabled
             and isinstance(constraints_dict, Mapping)
-            and isinstance(constraints_dict.get("knowledge_curation_interval"), int)
-            and int(constraints_dict["knowledge_curation_interval"]) > 0
+            and resolve_exploration_cadence_policy(
+                target_dir,
+                revision_payload=rev_dict,
+            ).knowledge_curation_interval
+            > 0
             and "knowledge/knowledge-1" not in seat_records
             and "knowledge/knowledge-1" not in foreign_harness_seats
             and (donor_model is not None or default_harness == normalized)

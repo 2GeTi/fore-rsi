@@ -9,6 +9,6 @@ ForeRSI's three knowledge workflows share one `Knowledge` (`knowledge-1`) role a
 
 | Workflow | Guide | Mode and target output |
 | --- | --- | --- |
-| `sidecar-knowledge-live` | [live/README.md](live/README.md) | Non-blocking background sidecar attached across `task-*`, `rsi-default`, and `forersi-maintain` (or standalone with `--reference`) combining adaptive empirical batch curation (`max(6, explorer_slots)` default) and write-time belief revision with bounded proactive blind-spot scouting into `<session>/knowledge/` |
+| `sidecar-knowledge-live` | [live/README.md](live/README.md) | Non-blocking background sidecar attached across `task-*`, `rsi-default`, and `forersi-maintain` (or standalone with `--reference`) combining adaptive empirical batch curation (`2..max(6, explorer_slots)` horizon-scaled default) and write-time belief revision with bounded proactive blind-spot scouting into `<session>/knowledge/` |
 | `sidecar-knowledge-distill` | [distill/README.md](distill/README.md) | One-shot post-session distillation merging transferable primary mechanisms and failure boundaries from `--reference` sessions into an explicit `output_dir` package |
 | `sidecar-knowledge-survey` | [survey/README.md](survey/README.md) | One-shot two-stage survey (`SURVEY_AND_SCREEN` then `AUTHOR_KNOWLEDGE`) synthesizing official specs, cloned repos, unpacked full-text papers, and 15-second verification probes into a target package |

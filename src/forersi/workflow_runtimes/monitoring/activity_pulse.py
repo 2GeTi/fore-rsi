@@ -635,15 +635,15 @@ class InFlightPulseMonitor:
                     "select_direction",
                     "implement_and_probe",
                 )
-                idle_eval_explorer_grind = (
-                    all_eval_units_idle
-                    and is_explorer_active_step
-                    and (pulse.turn_micro_slice_reads > 0 or pulse.turn_exec_calls == 0)
-                )
+                idle_eval_explorer_grind = all_eval_units_idle and is_explorer_active_step
                 if crit.step_churn_tool_calls <= 0:
                     effective_churn_stride = 0
-                elif idle_eval_explorer_grind:
+                elif idle_eval_explorer_grind and (
+                    pulse.turn_micro_slice_reads > 0 or pulse.turn_exec_calls == 0
+                ):
                     effective_churn_stride = max(1, crit.step_churn_tool_calls // 2)
+                elif idle_eval_explorer_grind:
+                    effective_churn_stride = max(1, round(crit.step_churn_tool_calls * 0.65))
                 elif clean_full_block_turn:
                     effective_churn_stride = crit.step_churn_tool_calls * 2
                 else:
@@ -1203,6 +1203,21 @@ def apply_pulse_jsonl_record(
                 current_compactions=current_compactions,
                 is_sidechain=is_sidechain,
             )
+        elif ptype == "web_search_call":
+            ws_call_id = str(payload.get("call_id") or payload.get("id") or "").strip()
+            record_tool_invocation(
+                cursor,
+                "web_search",
+                ws_call_id,
+                tool_input=payload.get("action") or payload.get("query") or payload,
+                current_compactions=current_compactions,
+                is_sidechain=is_sidechain,
+            )
+            if ws_call_id and str(payload.get("status") or "").strip().lower() in (
+                "completed",
+                "failed",
+            ):
+                cursor.open_tools.pop(ws_call_id, None)
         elif ptype in ("function_call_output", "custom_tool_call_output"):
             _settle_tool_result(
                 cursor,

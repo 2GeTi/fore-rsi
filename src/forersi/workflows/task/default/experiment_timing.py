@@ -922,6 +922,7 @@ def restore_checkpoint_leases_and_queue(table: ExperimentLeaseTable) -> None:
             now_monotonic=now_mono,
         )
         table.last_hardware_busy_epoch = now_epoch
+        table.last_hardware_busy_elapsed = round(now_active_clock, 3)
 
     pending = {
         item.exploration_id: item.status

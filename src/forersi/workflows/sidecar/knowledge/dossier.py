@@ -38,7 +38,10 @@ from forersi.workflow_runtimes.exploration_pool.task_state import (
     read_no_external_benchmarks_confirmed,
     read_reference_landmarks,
 )
-from forersi.workflow_runtimes.knowledge.shared_docs import list_cached_corpus_entries
+from forersi.workflow_runtimes.knowledge.shared_docs import (
+    list_cached_corpus_entries,
+    list_cached_literature_stubs,
+)
 from forersi.workflow_runtimes.knowledge.store import (
     INDEX_FILENAME,
     discover_effective_session_knowledge_roots,
@@ -203,6 +206,7 @@ def write_empirical_dossier(
             literature_dir=lit_dir,
             repos_dir=repos_dir,
         )
+        lit_stubs = list_cached_literature_stubs(lit_dir)
         for label, cdir, valid_entries in (
             ("Literature cache", lit_dir, lit_entries),
             ("Repository cache", repos_dir, repo_entries),
@@ -212,6 +216,12 @@ def write_empirical_dossier(
             more = f" (+{len(entries) - 8} more)" if len(entries) > 8 else ""
             lines.append(
                 f"- {label} (`{cdir.resolve()}`): {len(entries)} item(s) ({preview}{more})"
+            )
+        if lit_stubs:
+            stub_preview = ", ".join(f"`{p.name}`" for p in lit_stubs[:6])
+            lines.append(
+                f"- Abstract/landing HTML stubs in `{lit_dir.resolve()}` (not full text; replace "
+                f"with full PDF/HTML/source before citing): {stub_preview}"
             )
 
         wf_name, session_ext_refs = resolve_session_workflow_and_external_refs(session_dir)
