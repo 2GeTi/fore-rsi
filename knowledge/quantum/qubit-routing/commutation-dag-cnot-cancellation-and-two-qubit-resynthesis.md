@@ -21,7 +21,11 @@ Run commutation-DAG cancellation and two-qubit block collection at two mandatory
 Gate stream --> Pauli-axis commutation sets --> Non-adjacent CNOT/RZ merge --> Maximal 2q blocks --> KAK
 ```
 
-First, run it right after high-level T-count or oracle passes (`teleport_reduce` or phase-polynomial synthesis) to harvest cascading two-qubit cancellations unlocked by deleted phase gates. Second, run it immediately after hardware routing ([sabre-bidirectional-swap-routing](../qubit-routing/sabre-bidirectional-swap-routing.md)), because every post-routing two-qubit block on physical pair $(p_u, p_v)$ already lies on a legal hardware edge `(p_u, p_v) in E_chip`, meaning KAK consolidation back onto that same edge preserves 100% hardware connectivity at zero routing tax.
+### Three-Tier Cross-Platform Applicability Scope
+
+- Tier 1 universal core: wire-local Pauli eigenbasis commutation tags ($\{Z, X, \perp\}$), non-adjacent self-inverse annihilation ($\mathrm{CNOT}_{c,t}^2 = I_4$), and connected two-qubit component collection [1, 2, 3] apply identically across all gate-based quantum compilers (Qiskit [3], TKET [4], and QuiZX).
+- Tier 2 recalibrated parameters: run 2 to 3 fixed-point linear sweeps right after phase teleportation (yielding 25% to 55% savings on raw macro expansions versus 2% to 8% after global PMH Gauss resynthesis) and again post-routing where merged physical edges preserve 100% chip legality.
+- Tier 3 gate-set and hardware guards: disable two-qubit KAK Euler resynthesis (`consolidate_2q_kak=False`) on discrete Clifford+$T$ or continuous-rotation-penalized fault-tolerant tracks, and conjugate reverse-oriented CNOTs by Hadamards on unidirectional couplers.
 
 ## Principles and Analysis
 
@@ -60,7 +64,7 @@ After commuting cancellations settle, build the circuit DAG and partition gates 
 
 ## Method and Implementation
 
-The companion directory packages the fixed-point Pauli-axis commutation sweep and maximal two-qubit KAK block consolidator in [commutation_kak_opt.py](./commutation-dag-cnot-cancellation-and-two-qubit-resynthesis/commutation_kak_opt.py) alongside its unitary verification and anti-commuting counterexample probe in [verify_probe.py](./commutation-dag-cnot-cancellation-and-two-qubit-resynthesis/verify_probe.py). The wire-local Pauli commutation algebra below determines whether two non-adjacent operations safely commute past each other:
+Upstream implementations in Qiskit, Quantinuum TKET (`commute_through_multis` [4]), and QuiZX are indexed in [code_refs.md](./commutation-dag-cnot-cancellation-and-two-qubit-resynthesis/code_refs.md). The companion directory packages the fixed-point Pauli-axis commutation sweep and maximal two-qubit KAK block consolidator in [commutation_kak_opt.py](./commutation-dag-cnot-cancellation-and-two-qubit-resynthesis/commutation_kak_opt.py) alongside its unitary verification and anti-commuting counterexample probe in [verify_probe.py](./commutation-dag-cnot-cancellation-and-two-qubit-resynthesis/verify_probe.py). The wire-local Pauli commutation algebra below determines whether two non-adjacent operations safely commute past each other:
 
 ```python
 from __future__ import annotations
@@ -118,9 +122,11 @@ Combining fixed-point Pauli-axis commutation sweeps with connected two-qubit KAK
 | Pauli-axis commutation sweep [1, 2, 3] | Non-adjacent `CNOT` pairs + separated `RZ`/`RX` angles | $O(k \cdot N_{\text{gates}} \cdot d_{\text{epoch}})$ | 100% preserved (deletes/merges in place) |
 | Connected 2q superblock + KAK [3] | Any $\{q_a, q_b\}$ chain with $\ge 4$ CNOTs (or collapsible 2-CNOTs) | $O(N_{\text{blocks}})$ $4 \times 4$ `eigh` | Preserved whenever `CNOT(a,b)` & `CNOT(b,a)` are valid |
 
-### Crossover Against E-Graph Equality Saturation
+### Three-Tier Boundary Summary
 
-Pauli-axis commutation deletes gates strictly monotonically and cannot perform temporary gate-count-neutral rewrites that unlock deeper cancellations, such as flipping `CNOT(0, 1)` via Hadamard conjugation $(H \otimes H)\,\mathrm{CNOT}_{1, 0}\,(H \otimes H)$ or rewriting a three-wire CNOT commutator to cancel a waiting `CNOT(0, 2)` downstream. Whenever circuits contain entangled three-wire CNOT triangles or Hadamard-conjugated CNOT flips, run [egraph-equality-saturation-peephole-optimization](../exact-and-equality-saturation/egraph-equality-saturation-peephole-optimization.md) on dense local windows after linear commutation sweeps finish.
+- Tier 1 universal crossovers: monotonic Pauli-axis commutation cannot perform temporary gate-count-neutral bridges (such as Hadamard CNOT orientation flips or 3-wire CNOT commutator shifts); chain [egraph-equality-saturation-peephole-optimization](../exact-and-equality-saturation/egraph-equality-saturation-peephole-optimization.md) on local windows when three-wire triangles persist.
+- Tier 2 basis-dependent KAK gating: keep `consolidate_2q_kak=True` on continuous-rotation NISQ bases (such as U3+CX or RZ+SX+CX), and turn it off on discrete fault-tolerant tracks where continuous Euler angles incur $\sim 3 \log_2(1/\epsilon)$ $T$-gate synthesis penalties.
+- Tier 3 measurement and spinor-phase guards: treat mid-circuit measurement, reset, and classical condition boundaries as strict barriers, and wrap merged unconditional single-qubit rotations modulo $4\pi$ when tracking exact spinor phases.
 
 ## Pitfalls and Troubleshooting
 
@@ -151,3 +157,4 @@ Within `knowledge/quantum/`, run this pass immediately after [zx-phase-teleporta
 - [1] Yunseong Nam, Neil J. Ross, Yuan Su, Andrew M. Childs, and Dmitri Maslov, "Automated optimization of large quantum circuits with continuous parameters," npj Quantum Information 4, 23 (2018), Routines 1-4 alternating commutation and two-qubit block merging. [arXiv:1710.07345](https://arxiv.org/abs/1710.07345); [DOI: 10.1038/s41534-018-0072-4](https://doi.org/10.1038/s41534-018-0072-4)
 - [2] Raban Iten, Raymond Moyard, Tony Metger, David Sutter, and Stefan Woerner, "Exact and practical pattern matching for quantum circuit optimization," ACM Transactions on Quantum Computing, Vol. 3, No. 1, pp. 1-41 (2022), Section 3 commutation DAG formalism. [arXiv:1909.05270](https://arxiv.org/abs/1909.05270)
 - [3] Qiskit Commutation Analysis, Non-Adjacent Inverse Cancellation, and Two-Qubit Block Consolidation Passes. [Qiskit/qiskit@941bd1a3 (commutation_analysis.py)](https://github.com/Qiskit/qiskit/blob/941bd1a3/qiskit/transpiler/passes/optimization/commutation_analysis.py); [commutative_inverse_cancellation.py](https://github.com/Qiskit/qiskit/blob/941bd1a3/qiskit/transpiler/passes/optimization/commutative_inverse_cancellation.py); [consolidate_blocks.py](https://github.com/Qiskit/qiskit/blob/941bd1a3/qiskit/transpiler/passes/optimization/consolidate_blocks.py)
+- [4] Quantinuum TKET Multi-Qubit Commutation and Peephole Squash (`BasicOptimisation.cpp` and `RedundancyRemoval.cpp`). [Quantinuum/tket@45f7d779 (BasicOptimisation.cpp)](https://github.com/Quantinuum/tket/blob/45f7d779/tket/src/Transformations/BasicOptimisation.cpp)

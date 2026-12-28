@@ -243,9 +243,7 @@ class ZXTeleportGraph:
                 return
 
         updated = (
-            (phase_keep + phase_drop)
-            if (sign_keep * sign_drop == 1)
-            else (phase_keep - phase_drop)
+            (phase_keep + phase_drop) if (sign_keep * sign_drop == 1) else (phase_keep - phase_drop)
         )
         self._master_phases[slot_keep] = updated % 2
         self._master_phases[slot_drop] = Fraction(0)
@@ -532,18 +530,10 @@ def _merge_phase_gadgets_simp(graph: ZXTeleportGraph) -> bool:
     parity_groups: dict[frozenset[int], list[tuple[int, int]]] = {}
     claimed_axels: set[int] = set()
     for leaf, kind in list(graph._vertex_kind.items()):
-        if (
-            kind != "Z"
-            or is_clifford_phase(graph._phase[leaf])
-            or len(graph._neighbors[leaf]) != 1
-        ):
+        if kind != "Z" or is_clifford_phase(graph._phase[leaf]) or len(graph._neighbors[leaf]) != 1:
             continue
         axel, ek = next(iter(graph._neighbors[leaf].items()))
-        if (
-            ek != "H"
-            or graph._vertex_kind[axel] != "Z"
-            or not _is_pauli_phase(graph._phase[axel])
-        ):
+        if ek != "H" or graph._vertex_kind[axel] != "Z" or not _is_pauli_phase(graph._phase[axel]):
             continue
         if axel in claimed_axels or graph.boundary_neighbors(axel):
             continue

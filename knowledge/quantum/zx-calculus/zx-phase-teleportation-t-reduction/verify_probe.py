@@ -176,9 +176,7 @@ def _assert_unitary_equivalent(
 
 
 def _count_non_clifford_gates(gates: Sequence[Gate]) -> int:
-    return sum(
-        1 for op_name, _, angle in gates if op_name == "RZ" and not is_clifford_phase(angle)
-    )
+    return sum(1 for op_name, _, angle in gates if op_name == "RZ" and not is_clifford_phase(angle))
 
 
 def _extract_cnot_pairs(gates: Sequence[Gate]) -> list[tuple[int, ...]]:

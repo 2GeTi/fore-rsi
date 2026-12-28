@@ -20,10 +20,14 @@ Use $\mathbb{Z}_8$ phase-polynomial reduction whenever compiling Hadamard-free $
 ```text
 {CNOT, CZ, S, T} block --> (Z_8 phase polynomial f(x), F_2 output matrix A)
                        --> 15-term RM(1,4)* / TODD parity destruction + Clifford diff
-                       --> Parity-network T emission + PMH block-LU residual CNOT synthesis
+                       --> GraySynth parity-network T emission + PMH/SLP residual CNOT synthesis
 ```
 
-Always compare the emitted CNOT count if the leaderboard scores a weighted sum $\alpha N_T + \beta N_{\text{CNOT}}$. When an input slice has zero 4-dimensional parity subspaces with $>7$ odd-$T$ weights, keep the original slice verbatim so CNOT count never inflates for zero $T$-count gain.
+### Three-Tier Cross-Platform Applicability Scope
+
+- Tier 1 universal core: $\mathbb{Z}_8$ cubic multilinear expansion of binary XOR parities, punctured Reed-Muller $\mathcal{RM}(n - 4, n)^*$ 15-term Clifford congruences [1, 2], and symmetric 3-tensor Waring-rank reduction [1, 7] hold across all fault-tolerant Clifford+$T$ representations (PyZX, TKET `PhasePolyBox` [8], and Feynman).
+- Tier 2 recalibrated parameters: cap per-slice active parity count at $m \le 350$ (after upstream `teleport_reduce` deduplication [5]) so TODD's $O(m^3 + n^3 m^2)$ kernel search finishes in seconds, and gate slice replacement on composite cost $w_T \Delta N_T > w_{\text{2q}} \Delta N_{\text{2q}}$ so zero-$T$-gain slices never suffer 20% to 150% CNOT inflation.
+- Tier 3 gate-set specifics: disable phase-polynomial $T$-destruction completely on continuous-angle NISQ hardware tracks where virtual-$Z$ frame updates execute $R_z(\theta)$ at zero physical error, and emit input-basis Clifford `CZ / S / Z` residuals strictly before wire parities scramble into $A x$.
 
 ## Principles and Analysis
 
@@ -61,7 +65,7 @@ Whenever a circuit currently has odd ($T$-gate) weights on $k > 7$ of those 15 p
 
 ## Method and Implementation
 
-The companion directory packages the complete $\mathbb{Z}_8$ phase-polynomial extractor, 4D punctured Reed-Muller parity destructor, and PMH residual $\mathbb{F}_2$ CNOT synthesizer in [phase_poly_todd.py](./phase-polynomial-todd-third-order-t-reduction/phase_poly_todd.py) alongside its $2^n \times 2^n$ unitary equivalence and irreducibility probe in [verify_probe.py](./phase-polynomial-todd-third-order-t-reduction/verify_probe.py). The `MultiLinearZ8` accumulator below tracks linear, quadratic, and cubic $\mathbb{Z}_8$ coefficients and emits the exact Clifford $S$, $Z$, and $\mathrm{CZ}$ residual gates once third-order parity flips cancel all cubic differences [1, 4]:
+Upstream implementations in PyZX and Quantinuum TKET (`PhaseOptimisation.cpp` [8]) are indexed in [code_refs.md](./phase-polynomial-todd-third-order-t-reduction/code_refs.md). The companion directory packages the complete $\mathbb{Z}_8$ phase-polynomial extractor, 4D punctured Reed-Muller parity destructor, and PMH residual $\mathbb{F}_2$ CNOT synthesizer in [phase_poly_todd.py](./phase-polynomial-todd-third-order-t-reduction/phase_poly_todd.py) alongside its $2^n \times 2^n$ unitary equivalence and irreducibility probe in [verify_probe.py](./phase-polynomial-todd-third-order-t-reduction/verify_probe.py). The `MultiLinearZ8` accumulator below tracks linear, quadratic, and cubic $\mathbb{Z}_8$ coefficients and emits the exact Clifford $S$, $Z$, and $\mathrm{CZ}$ residual gates once third-order parity flips cancel all cubic differences [1, 4]:
 
 ```python
 from __future__ import annotations
@@ -139,9 +143,11 @@ Combining ZX phase teleportation upstream with phase-polynomial cubic factorizat
 | `mod5_4` (Hadamard-interleaved [5]) | 8 $T$ (from 28 $T$) | 16 $T$ (`Tpar` [6]) | 7 $T$ (-75.0%) | Moderate CNOT increase on final step |
 | $\le 7$ parities per 4D subspace | Same as input | 0 cubic reduction | Keep teleported circuit | Zero CNOT inflation when gated |
 
-### Crossover Against CNOT-Weighted NISQ Scoring
+### Three-Tier Boundary Summary
 
-Let a competition track minimize composite cost $J = w_T N_T + w_{\text{2q}} (N_{\text{CNOT}} + N_{\text{CZ}})$. Whenever one 15-term parity flip saves $\Delta N_T$ $T$-gates while adding $\Delta N_{\text{2q}}$ entangling gates from parity ladders and `CZ` quadratic corrections, accept the phase-polynomial replacement slice only when $w_T \Delta N_T > w_{\text{2q}} \Delta N_{\text{2q}}$. On pure NISQ tracks where $w_T = 0$ (continuous `RZ(theta)` is free on superconducting control electronics via virtual frame updates), disable phase-polynomial $T$-destruction entirely.
+- Tier 1 universal crossovers: let a track minimize $J = w_T N_T + w_{\text{2q}} (N_{\text{CNOT}} + N_{\text{CZ}})$; accept a phase-polynomial slice replacement only when $w_T \Delta N_T > w_{\text{2q}} \Delta N_{\text{2q}}$, and disable third-order $T$-destruction whenever $w_T = 0$ (continuous NISQ virtual-$Z$ rotations) or when every 4D parity subspace holds $\le 7$ odd parities.
+- Tier 2 scaling and algebraic-oracle boundary: TODD optimizes a fixed unitary $\{ \mathrm{CNOT}, T \}$ block without ancillae ($O(m^3 + n^3 m^2)$ per removed $T$-gate); on classical reversible arithmetic or finite-field multiplication where clean ancillae and mid-circuit measurements are permitted, out-of-place temporary logical-AND gates (`4 T` forward, `0 T` measurement uncompute) beat ancilla-free 7-$T$ Toffoli + TODD reductions structurally.
+- Tier 3 ladder resynthesis guard: order surviving odd parities through recursive `GraySynth` [3, 4] or `PhasePolyBox` [8] rather than independent uncomputing CNOT fans so overlapping parities share intermediate XOR ladders.
 
 ## Pitfalls and Troubleshooting
 
@@ -176,3 +182,4 @@ Within `knowledge/quantum/`, always run [zx-phase-teleportation-t-reduction](../
 - [5] Aleks Kissinger and John van de Wetering, "Reducing the number of non-Clifford gates in quantum circuits," Physical Review A 102, 022406 (2020), Section 5 and Table 1 combined `teleport_reduce` and TODD evaluation. [arXiv:1903.10477](https://arxiv.org/abs/1903.10477)
 - [6] Matthew Amy, Dmitri Maslov, and Michele Mosca, "Polynomial-time T-depth optimization of Clifford+T circuits via matroid partitioning," IEEE Transactions on Computer-Aided Design of Integrated Circuits and Systems, Vol. 33, No. 10, pp. 1476-1489 (2014). [arXiv:1303.2042](https://arxiv.org/abs/1303.2042)
 - [7] Francisco J. R. Ruiz et al., "Quantum Circuit Optimization with AlphaTensor" (2024). [arXiv:2402.14396](https://arxiv.org/abs/2402.14396)
+- [8] Quantinuum TKET Phase-Polynomial Box Extraction and Synthesis (`PhaseOptimisation.cpp`). [Quantinuum/tket@45f7d779 (PhaseOptimisation.cpp)](https://github.com/Quantinuum/tket/blob/45f7d779/tket/src/Transformations/PhaseOptimisation.cpp)

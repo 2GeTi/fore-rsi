@@ -239,9 +239,7 @@ def _qsd_opt_tree(qubits: list[int], unitary: np.ndarray, *, atol: float) -> lis
         tokens.append(("RZ", (q_top,), -0.5 * math.pi))
         tokens.append(("RY", (q_top,), -0.5 * math.pi))
         tokens.extend(
-            walsh_gray_multiplexer(
-                "RZ", q_top, q_rest, ry_angles, omit_final_cnot=True, atol=atol
-            )
+            walsh_gray_multiplexer("RZ", q_top, q_rest, ry_angles, omit_final_cnot=True, atol=atol)
         )
         tokens.append(("RY", (q_top,), 0.5 * math.pi))
         tokens.append(("RZ", (q_top,), 0.5 * math.pi))

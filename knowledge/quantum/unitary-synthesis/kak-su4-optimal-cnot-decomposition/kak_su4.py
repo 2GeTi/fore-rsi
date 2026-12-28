@@ -219,12 +219,8 @@ def _unfactor_kronecker_su2(kron_prod: np.ndarray) -> tuple[np.ndarray, np.ndarr
     factor_b = (np.sqrt(singular_vals[0]) * vh_svd[0, :]).reshape(2, 2)
     det_a = np.linalg.det(factor_a)
     det_b = np.linalg.det(factor_b)
-    factor_a = (
-        factor_a / np.sqrt(det_a) if abs(det_a) > 1e-15 else np.eye(2, dtype=np.complex128)
-    )
-    factor_b = (
-        factor_b / np.sqrt(det_b) if abs(det_b) > 1e-15 else np.eye(2, dtype=np.complex128)
-    )
+    factor_a = factor_a / np.sqrt(det_a) if abs(det_a) > 1e-15 else np.eye(2, dtype=np.complex128)
+    factor_b = factor_b / np.sqrt(det_b) if abs(det_b) > 1e-15 else np.eye(2, dtype=np.complex128)
     if np.trace((np.kron(factor_a, factor_b)).conj().T @ kron_prod).real < 0.0:
         factor_a = -factor_a
     return factor_a, factor_b

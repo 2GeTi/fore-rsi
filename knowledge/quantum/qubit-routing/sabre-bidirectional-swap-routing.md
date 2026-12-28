@@ -21,7 +21,11 @@ Use SABRE bidirectional layout plus decay-weighted routing whenever compiling ci
 Logical DAG + G_chip --> All-pairs shortest paths D --> Fwd/Rev SABRE layout --> Routing + CNOT-SWAP fusion
 ```
 
-SABRE scales smoothly from 5-qubit competition benchmarks up to 1,000-qubit circuits in milliseconds to seconds. When logical circuit width $n \le 8$ and two-qubit gate count is under 25, pairing multi-seed SABRE with an exact SAT/SMT optimal router on the hardest subblocks can squeeze out the last 1 to 2 `SWAP` gates; above 15 qubits, multi-seed SABRE with post-routing KAK fusion ([kak-su4-optimal-cnot-decomposition](../unitary-synthesis/kak-su4-optimal-cnot-decomposition.md)) dominates exponential search in quality per second.
+### Three-Tier Cross-Platform Applicability Scope
+
+- Tier 1 universal core: time-reversal bidirectional layout discovery, two-tier front-plus-extended lookahead energy, multiplicative qubit-decay anti-oscillation [1], and 4-to-2 `CNOT + SWAP` absorption hold across all undirected hardware coupling graphs.
+- Tier 2 recalibrated parameters: run 16 to 64 random seeds across 2 forward-reverse cycles with $W_{\text{ext}} \in [0.3, 0.6]$, $|E_{\text{ext}}| = 20$, and $\Delta_{\text{decay}} = 0.001$ [2, 3]; replace unweighted hop distance $D$ with $-\ln(1 - \epsilon_e)^3$ Dijkstra weights when heterogeneous coupler error rates are scored.
+- Tier 3 boundary and verifier specifics: remap terminal measurement bit indices to $\pi_{\text{final}}(q_{\text{log}})$ (or append boundary restoration `SWAP` chains if an equivalence checker demands $U_{\text{phys}} \propto U_{\text{logical}}$ with fixed identity wire order).
 
 ## Principles and Analysis
 
@@ -46,7 +50,7 @@ Here $W_{\text{ext}} \in [0, 1]$ (default $0.5$) weights lookahead gates below i
 
 ### Time-Reversal Symmetry for Bidirectional Initial Layout Discovery
 
-Because an undirected coupling graph $G_{\text{chip}}$ is invariant under time reversal, the final physical mapping $\pi_{\text{final}}$ reached at the end of routing the forward circuit $C_{\text{fwd}}$ serves as a natural, globally informed initial mapping for the reversed circuit $C_{\text{rev}}$ (formed by reversing the gate list):
+Because an undirected coupling graph $G_{\text{chip}}$ is invariant under time reversal, the final physical mapping $\pi_{\text{final}}$ reached at the end of routing the forward circuit $C_{\text{fwd}}$ provides a globally informed initial mapping for the reversed circuit $C_{\text{rev}}$ (formed by reversing the gate list):
 
 ```text
 Random pi_0 --[route C_fwd]--> pi_1 --[route C_rev]--> pi_2 --[route C_fwd]--> routed circuit
@@ -66,7 +70,7 @@ In left-to-right circuit execution order, executing $\mathrm{CNOT}(p_0, p_1)$ th
 
 ## Method and Implementation
 
-The companion directory packages the multi-seed bidirectional SABRE layout and decay-weighted router in [sabre_router.py](./sabre-bidirectional-swap-routing/sabre_router.py) alongside its permutation-adjusted $2^5 \times 2^5$ unitary equivalence and zero-SWAP isomorphism probe in [verify_probe.py](./sabre-bidirectional-swap-routing/verify_probe.py). The core heuristic below evaluates the decay-weighted two-tier lookahead energy $H(e)$ and fuses adjacent `CNOT + SWAP` pairs into two CNOTs:
+Upstream SABRE engines in Qiskit and BQSKit are indexed in [code_refs.md](./sabre-bidirectional-swap-routing/code_refs.md). The companion directory packages the multi-seed bidirectional SABRE layout and decay-weighted router in [sabre_router.py](./sabre-bidirectional-swap-routing/sabre_router.py) alongside its permutation-adjusted $2^5 \times 2^5$ unitary equivalence and zero-SWAP isomorphism probe in [verify_probe.py](./sabre-bidirectional-swap-routing/verify_probe.py). The core heuristic below evaluates the decay-weighted two-tier lookahead energy $H(e)$ and fuses adjacent `CNOT + SWAP` pairs into two CNOTs:
 
 ```python
 from __future__ import annotations
@@ -152,9 +156,11 @@ Across restricted topologies, bidirectional layout plus decay lookahead matches 
 | 16-20q RevLib / QFT (Table 2 [1]) | Reference CNOTs (up to >1 hour / OOM) | +45% to +110% CNOTs | -10% avg gates, -11% depth vs $A^*$ | $10^3\times$ to $10^5\times$ faster |
 | Adjacent `CNOT + SWAP` pairs | 4 CNOTs unmerged | 4 CNOTs unmerged | 2 CNOTs (or $\le 3$ with KAK) | Linear post-pass |
 
-### Crossover Against Exact SAT / Subgraph Isomorphism Solvers
+### Three-Tier Boundary Summary
 
-Because SABRE relies on a 20-gate sliding lookahead window and randomized initial permutations, it is not provably optimal on small, highly symmetric circuits (such as 4-qubit to 7-qubit QAOA or Toffoli gadgets) where an exact MaxSAT or OLSQ solver [5] finds a globally minimal $k$-SWAP schedule within 1 to 10 seconds. Use multi-seed SABRE (32 to 128 seeds) as the fast workhorse everywhere, and reserve exact SAT or integer-programming routing [5, 6] strictly for circuits with $n \le 8$ and fewer than 20 two-qubit gates.
+- Tier 1 universal crossovers: use multi-seed SABRE (32 to 128 seeds) plus post-routing 2-qubit KAK consolidation everywhere above 8 qubits, and reserve exact SMT/SAT or integer-programming routers [5, 6] strictly for small symmetric subblocks ($n \le 8$ and $< 20$ two-qubit gates).
+- Tier 2 lookahead stability bounds: keep $W_{\text{ext}} \in [0.3, 0.6]$ alongside a $5|V|$ stagnant-swap shortest-path fallback latch so cyclic heavy-hex or $2 \times 2$ loops never livelock between front-layer and extended-set pulls.
+- Tier 3 layout-permutation contract: verify whether the target runtime accepts logical-to-physical wire metadata (`initial_layout` and `final_layout`) before eliding boundary restoration swaps.
 
 ## Pitfalls and Troubleshooting
 

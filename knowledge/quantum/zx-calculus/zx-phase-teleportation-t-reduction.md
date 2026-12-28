@@ -19,7 +19,15 @@ Kissinger and van de Wetering [1] resolved this tension with phase teleportation
 
 Apply ZX phase teleportation as an ancilla-free optimization pass on Clifford+$T$ circuits, Clifford+$R_z(\alpha)$ circuits, and parameterized variational circuits such as VQE or QAOA ansatze containing interleaved Hadamard, CNOT, CZ, and phase gates.
 
-Yield is highest on circuits expanded from Toffoli, CCZ, controlled-phase, quantum Fourier transform, adder, or Grover oracle blocks, particularly when two-qubit gates are already mapped to restricted hardware coupling graphs. Expect zero standalone T-count reduction on Hadamard-free blocks whose $T$ gates already act on pairwise distinct parity subsets; in that algebraic regime, chain third-order phase-polynomial factorization downstream whenever CNOT re-synthesis is allowed.
+```text
+Clifford+T / Rz circuit --> Symbolic ZX scratch graph --> lcomp + pivot + gadget fusion --> In-place angle rewrite (0 CNOT drift)
+```
+
+### Three-Tier Cross-Platform Applicability Scope
+
+- Tier 1 universal core: symbolic phase-slot tracking, interior Clifford elimination via local complementation and Pauli/gadget pivoting [1, 3], and bialgebra gadget fusion hold across any pure unitary gate representation (`{H, CNOT, CZ, RZ}`).
+- Tier 2 recalibrated parameters: yield peaks at 30% to 71% on macro-expanded Toffoli, adder, QFT, and chemistry Trotter blocks, but drops to 0% on Hadamard-free blocks with pairwise distinct parities (chain [phase-polynomial-todd-third-order-t-reduction](../exact-and-equality-saturation/phase-polynomial-todd-third-order-t-reduction.md) downstream when CNOT re-synthesis is allowed) and fragments across mid-circuit measurement barriers unless measurement uncomputation is deferred.
+- Tier 3 engine and target specifics: offload circuits exceeding $5 \times 10^4$ spiders from Python PyZX [2] to Rust QuiZX (`quizx/src/simplify.rs` [7]) for 20x to 80x faster graph reduction, and follow teleportation with a commutation-DAG sweep to cancel CNOT pairs exposed by zeroed phase gates.
 
 ## Principles and Analysis
 
@@ -77,7 +85,7 @@ preserves every angle expression in the reduced diagram up to a known global pha
 
 Translate input gates into Hadamard, CNOT, and $R_z$ primitives first, assigning every $R_z$ gate an integer slot in the master angle table. Convert the scratch graph into strict graph-like form and alternate interior Clifford elimination with gadget pivoting and gadget fusion until reaching a fixed point [2, 3]. When two $T$ gates fuse into a Clifford $S$ gate ($\frac{\pi}{4} + \frac{\pi}{4} = \frac{\pi}{2}$), record a phantom forwarding entry on that spider slot [2] so any third non-Clifford angle arriving later still teleports onto the surviving gate slot accurately.
 
-The companion directory packages the complete zero-dependency compiler in [zx_teleport.py](./zx-phase-teleportation-t-reduction/zx_teleport.py) alongside its dense $2^n \times 2^n$ unitary equivalence and counterexample suite in [verify_probe.py](./zx-phase-teleportation-t-reduction/verify_probe.py). The public entry point accepts covariant `Sequence[Gate]` inputs and rewrites only survived non-zero $R_z$ angles onto the untouched input skeleton:
+Upstream coordinates across PyZX, Rust QuiZX, and TKET Pauli-exponential passes are documented in [code_refs.md](./zx-phase-teleportation-t-reduction/code_refs.md). The companion directory packages the complete zero-dependency compiler in [zx_teleport.py](./zx-phase-teleportation-t-reduction/zx_teleport.py) alongside its dense $2^n \times 2^n$ unitary equivalence and counterexample suite in [verify_probe.py](./zx-phase-teleportation-t-reduction/verify_probe.py). The public entry point accepts covariant `Sequence[Gate]` inputs and rewrites only survived non-zero $R_z$ angles onto the untouched input skeleton:
 
 ```python
 from __future__ import annotations
@@ -151,9 +159,11 @@ Standalone `teleport_reduce` [1, 2] matches or surpasses prior ancilla-free reco
 | `gf(2^4)-mult` | 12 | 112 | 56 (TODD [4]) | 68 | 52 |
 | `qcla-mod_7` | 26 | 413 | 235 (invalid [1]) | 237 | 216 |
 
-### Crossover Against Third-Order Phase-Polynomial Factorization
+### Three-Tier Boundary Summary
 
-On the Galois-field multiplier family from 4-bit up to 8-bit operands, trivial gate commutations cancel nearly all internal Hadamard gates upfront and leave one large Hadamard-free CNOT+$T$ block. Because binary gadget fusion merges only identical parity sets $T_1 = T_2$, standalone PyZX misses higher-order $\mathbb{F}_2$ cubic identities across 15 distinct parities and trails TODD [4] on `gf(2^4)-mult` at 68 versus 56 $T$ gates. Running `teleport_reduce` first to collapse cross-Hadamard redundancy and then feeding the result into TODD beats both standalone methods on 20 of 36 circuits [1], reaching 52 $T$ gates on `gf(2^4)-mult` at the expense of letting TODD re-synthesize CNOT ladders.
+- Tier 1 universal crossovers: on Galois-field multipliers and wide Hadamard-free CNOT+$T$ blocks where binary gadget fusion stalls on distinct parity sets ($T_1 \ne T_2$), run `teleport_reduce` first to collapse cross-Hadamard redundancy and feed the survivors into TODD [4] (`gf(2^4)-mult`: $112 \to 68 \to 52$ $T$ gates) whenever CNOT re-synthesis is permitted.
+- Tier 2 measurement-barrier attenuation: mid-circuit $X$-basis measurement-and-reset (`HMR`) and classically conditioned Pauli/Clifford fixups act as hard non-unitary barriers (`is_barrier` in QuiZX [7]) that block spider pivoting across measurement cuts; prefer architectural temporary-AND measurement uncomputation upfront rather than expanding temporary ANDs into 7-$T$ unitary Toffolis and hoping ZX recovers them.
+- Tier 3 verification guard: always validate compiler rewrites via adjoint ZX reduction or randomized statevector / path-integral probes rather than trusting unverified literature T-counts [1].
 
 ## Pitfalls and Troubleshooting
 
@@ -191,3 +201,4 @@ Within the quantum knowledge package, combine phase teleportation with three com
 - [4] Luke E. Heyfron and Earl T. Campbell, "An efficient quantum compiler that reduces T count," Quantum Science and Technology 4, 015004 (2019), Section 3 TODD third-order symmetric tensor decomposition. [arXiv:1712.01557](https://arxiv.org/abs/1712.01557)
 - [5] Matthew Amy, Dmitri Maslov, and Michele Mosca, "Polynomial-time T-depth optimization of Clifford+T circuits via matroid partitioning," IEEE Transactions on Computer-Aided Design of Integrated Circuits and Systems, Vol. 33, No. 10, pp. 1476-1489 (2014), Section III Tpar phase-polynomial partitioning. [arXiv:1303.2042](https://arxiv.org/abs/1303.2042)
 - [6] Fang Zhang and Jianxin Chen, "Optimizing T gates in Clifford+T circuit as $\pi/4$ rotations around Paulis" (2019), Section 3 Pauli-exponential commutation across Clifford prefixes. [arXiv:1903.12456](https://arxiv.org/abs/1903.12456)
+- [7] QuiZX Rust ZX-Calculus Simplifier and Conservative Gate Commutation Optimizer. [zxcalc/quizx@cf0e9a18 (quizx/src/simplify.rs)](https://github.com/zxcalc/quizx/blob/cf0e9a18/quizx/src/simplify.rs); [optimize_circuit.rs](https://github.com/zxcalc/quizx/blob/cf0e9a18/quizx/src/optimize_circuit.rs)
