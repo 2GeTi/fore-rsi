@@ -57,6 +57,7 @@ from forersi.workflow_runtimes.monitoring.budget_pacing import (
     resolve_effective_session_budget_and_usage,
 )
 from forersi.workflow_runtimes.monitoring.status_header import build_session_overview
+from forersi.workflow_runtimes.standards import resolve_principle_paths
 from forersi.workflow_runtimes.state_graph import ExpectedToolCalls, StateGraph, StepSpec
 
 if TYPE_CHECKING:
@@ -739,6 +740,7 @@ async def _dispatch_coordinator_event_turn(
         if len(distinct_sources) > 1
         else "\n\n".join(ev.summary for ev in events)
     )
+    refresh_reason = coordinator.principles_refresh_reason(step.value)
     context = {
         "step": step.value,
         "workflow_name": workflow.workflow_name,
@@ -753,6 +755,12 @@ async def _dispatch_coordinator_event_turn(
         "primary_summary": primary_summary,
         "candidate_id": candidate_id,
         "candidate_context": candidate_context,
+        "compaction_reanchor_due": coordinator.compaction_reanchor_due,
+        "principles_refresh_due": refresh_reason is not None,
+        "principles_refresh_reason": refresh_reason or "",
+        "principle_reanchor_paths": [
+            str(path) for path in resolve_principle_paths(("oversight", "eval", "ui_copy"))
+        ],
     }
     user_hdr = workflow.render_role_prompt(
         "common/user.j2",

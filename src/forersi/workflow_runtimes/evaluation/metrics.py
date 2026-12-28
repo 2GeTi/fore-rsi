@@ -68,6 +68,7 @@ __all__ = [
     "node_references_token",
     "relative_improvement_percent",
     "resolve_parent_metric_anchors",
+    "select_item_key_measurement",
     "summarize_longitudinal_expectation_calibration",
 ]
 
@@ -768,7 +769,7 @@ def comparison_key(result: ExperimentMetricResult) -> ComparisonKey:
     return result.condition, result.metric, result.unit, result.direction
 
 
-def _select_item_key_measurement(
+def select_item_key_measurement(
     candidate: ExplorationItem,
     key: ComparisonKey,
     *,
@@ -839,7 +840,7 @@ def resolve_parent_metric_anchors(
         direct_item = items_by_id.get(direct_pid)
         if direct_item is None:
             continue
-        direct_hit = _select_item_key_measurement(
+        direct_hit = select_item_key_measurement(
             direct_item,
             key,
             allow_reference=allow_reference,
@@ -878,7 +879,7 @@ def resolve_parent_metric_anchors(
                 anc_item = items_by_id.get(anc_id)
                 if anc_item is None:
                     continue
-                hit = _select_item_key_measurement(
+                hit = select_item_key_measurement(
                     anc_item,
                     key,
                     allow_reference=allow_reference,

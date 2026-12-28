@@ -52,7 +52,8 @@ from .checkpoint import (
     ForersiMaintainCheckpoint,
 )
 from .maintenance_loop import run_maintenance_subflow
-from .tools import CheckerAgent, CoordinatorAgent, MaintainerAgent, ScopeAndDesignPlan
+from .tools import CheckerAgent, CoordinatorAgent, MaintainerAgent
+from .validators import ScopeAndDesignPlan
 from .worktree import (
     refresh_maintenance_codebase_hotspots,
     resolve_parent_worktree_path,

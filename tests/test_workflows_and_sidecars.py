@@ -50,7 +50,7 @@ from forersi.workflow_runtimes.monitoring.status_header import (
 )
 from forersi.workflow_runtimes.workspaces.patches import archive_retired_workspace
 from forersi.workflows.rsi.default.checkpoint import FirstLapHypothesis
-from forersi.workflows.rsi.default.supervision_loop import compute_first_lap_slot_summary
+from forersi.workflows.rsi.default.inner_telemetry import compute_first_lap_slot_summary
 from forersi.workflows.rsi.default.tools import SupervisorAgent
 from forersi.workflows.sidecar.watchdog.checkpoint import SidecarWatchdogCheckpoint
 from forersi.workflows.task.default.reference_adoption import (

@@ -69,7 +69,7 @@ from forersi.utils.paths import (
     write_private_text,
 )
 from forersi.utils.prompt_renderer import render_prompt_from_dirs
-from forersi.workflow_runtimes._run_settlement import _RunSettlement, execute_workflow_run
+from forersi.workflow_runtimes._run_settlement import RunSettlement, execute_workflow_run
 from forersi.workflow_runtimes.base_agent import AgentState
 from forersi.workflow_runtimes.handoffs.briefing import (
     HandoffSection,
@@ -370,7 +370,7 @@ class BaseWorkflow(ABC):
         self._saved_tool_calls_warmed = False
         self.shutting_down = False
         self.host_cancelled = False
-        self._run_settlement = _RunSettlement()
+        self._run_settlement = RunSettlement()
         self.pausing_on_shutdown = False
         self.storage_abandoned = False
         self.stop_reason: str | None = None
@@ -1083,6 +1083,79 @@ class BaseWorkflow(ABC):
         renders arbitrary pool topologies and live collaboration wires without hardcoded role names.
         """
         return {}
+
+    async def try_rollback_active_overlay_on_first_lap_fault(
+        self,
+        *,
+        hook_name: str,
+        error: BaseException,
+        fault_node_ids: Sequence[str] = (),
+    ) -> bool:
+        """Atomically roll back an active `.workflow-switch` overlay in `<1ms` on a first-lap fault.
+
+        Uses duck-typed overlay attributes (`active_overlay`, `overlay_for_node`, `node_overlays`,
+        `rollback_overlay`, `exploration_pool`) so `workflow_runtimes/` stays workflow-neutral
+        while protecting live `.workflow-switch` sessions when a candidate triggers a first-lap
+        turn or submission crash before any node settles on the new overlay.
+
+        Multi-slot ownership guard: when `fault_node_ids` is non-empty, confirms at least one
+        faulting node is actually bound to `active_overlay` (not pinned to an older overlay in
+        `node_overlays`) before rolling back, and reads `exploration_pool.list()` via
+        `asyncio.to_thread` so SQLite never blocks the event loop.
+        """
+        active_overlay = getattr(self, "active_overlay", None)
+        rollback_fn = getattr(self, "rollback_overlay", None)
+        if active_overlay is None or not callable(rollback_fn):
+            return False
+        overlay_dir = getattr(active_overlay, "package_dir", None)
+        if not isinstance(overlay_dir, Path):
+            return False
+
+        clean_fault_nodes = tuple(str(nid).strip() for nid in fault_node_ids if str(nid).strip())
+        if clean_fault_nodes:
+            overlay_for_node = getattr(self, "overlay_for_node", None)
+            node_overlays = getattr(self, "node_overlays", None)
+            if callable(overlay_for_node):
+                if not any(overlay_for_node(nid) is active_overlay for nid in clean_fault_nodes):
+                    return False
+            elif isinstance(node_overlays, Mapping) and not any(
+                node_overlays.get(nid, active_overlay) is active_overlay
+                for nid in clean_fault_nodes
+            ):
+                return False
+
+        pool = getattr(self, "exploration_pool", None)
+        if pool is not None:
+            from forersi.workflow_runtimes.monitoring.session_monitor import (
+                matches_workflow_source,
+                normalize_workflow_source_targets,
+            )
+
+            targets = normalize_workflow_source_targets(str(overlay_dir))
+            try:
+                items = await asyncio.to_thread(pool.list)
+                settled_on_overlay = sum(
+                    1
+                    for item in items
+                    if item.status in ("mature", "retired", "rejected")
+                    and matches_workflow_source(item.workflow_source, targets)
+                )
+            except Exception:
+                settled_on_overlay = 0
+            if settled_on_overlay > 0:
+                return False
+
+        # Re-verify `active_overlay` did not change across the `to_thread` yield.
+        if getattr(self, "active_overlay", None) is not active_overlay:
+            return False
+        logger.warning(
+            "Auto-rolling back first-lap `.workflow-switch` overlay {} after {}: {}",
+            overlay_dir,
+            hook_name,
+            error,
+        )
+        rollback_fn(active_overlay, hook_name, error)
+        return True
 
     def render_role_prompt(
         self,

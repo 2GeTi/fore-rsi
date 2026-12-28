@@ -177,6 +177,7 @@ __all__ = [
     "coordinator_events_path",
     "coordinator_transcript_paths",
     "enqueue_coordinator_event",
+    "extract_operator_raw_texts",
     "format_operator_steering_directive",
     "is_task_charter_intent_source",
     "normalize_and_validate_team_allocations",
@@ -1288,6 +1289,8 @@ class TaskPoolWorkflow(BaseWorkflow):
     ) -> str:
         """Render `template` from `prompts_dirs` with shared session paths and stores."""
         _ = exploration_id
+        from forersi.workflow_runtimes.standards import PRINCIPLES_DIR
+
         intent_file = operator_intent_file_path(self.session_directory)
         merged: dict[str, Any] = {
             "session_directory": self.session_directory,
@@ -1298,6 +1301,7 @@ class TaskPoolWorkflow(BaseWorkflow):
             "knowledge_store": self.knowledge_store,
             "operator_intent_path": intent_file,
             "operator_intent_exists": intent_file.is_file(),
+            "core_principles_disk_path": (PRINCIPLES_DIR / "core_principles.j2").resolve(),
             "frontier_brief_path": self.frontier_brief_path,
             "reference_sessions": self.reference_sessions,
             "session_skills": self.session_skills,
@@ -3037,7 +3041,7 @@ _AUTO_RESUME_USER_TOKENS: tuple[str, ...] = (
 )
 
 
-def _extract_operator_raw_texts(workflow: TaskPoolWorkflow) -> str:
+def extract_operator_raw_texts(workflow: TaskPoolWorkflow) -> str:
     """Collect raw `--task` file text and operator user turns (excluding Coordinator tool args)."""
     chunks: list[str] = []
     candidate_files: list[Path] = []
@@ -3122,7 +3126,7 @@ def scrub_unauthorized_quota_switches(
     if not (not workflow.config.elastic_slots and has_model_elastic) and not has_model_auto_resume:
         return task_submission, {k: list(v) for k, v in effective_roles.items()}
 
-    operator_text = _extract_operator_raw_texts(workflow)
+    operator_text = extract_operator_raw_texts(workflow)
     cleaned_effective = {k: list(v) for k, v in effective_roles.items()}
     updated_sub = task_submission
 

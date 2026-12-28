@@ -40,8 +40,8 @@ if TYPE_CHECKING:
     from forersi.workflow_runtimes.base_workflow import BaseWorkflow
 
 __all__ = [
-    "_PrimarySettlement",
-    "_RunSettlement",
+    "PrimarySettlement",
+    "RunSettlement",
     "drain_tasks_uncancelled",
     "execute_workflow_run",
     "format_unhandled_workflow_failure",
@@ -50,7 +50,7 @@ __all__ = [
 
 
 @dataclass(frozen=True, slots=True)
-class _PrimarySettlement:
+class PrimarySettlement:
     """Immutable terminal primary-execution disposition latched before teardown begins."""
 
     kind: Literal["completed", "paused", "failed"]
@@ -60,11 +60,11 @@ class _PrimarySettlement:
     exception: BaseException | None = None
 
 
-class _RunSettlement:
+class RunSettlement:
     """Single owner of one `BaseWorkflow.run()` invocation's terminal disposition."""
 
     def __init__(self) -> None:
-        self.settlement: _PrimarySettlement | None = None
+        self.settlement: PrimarySettlement | None = None
 
     @property
     def is_latched(self) -> bool:
@@ -109,7 +109,7 @@ class _RunSettlement:
         self,
         workflow: BaseWorkflow,
         exc: BaseException,
-    ) -> _PrimarySettlement | None:
+    ) -> PrimarySettlement | None:
         """Idempotently classify and latch `exc` before async teardown if primary work was not host-stopped."""
         workflow.shutting_down = True
         if self.settlement is not None:
@@ -128,7 +128,7 @@ class _RunSettlement:
             workflow.stop_reason = reason
             logger.error("Workflow paused on runtime/quota fault: {}", reason)
             workflow.on_turn_fault_pause(reason)
-            self.settlement = _PrimarySettlement(
+            self.settlement = PrimarySettlement(
                 kind="paused",
                 state=WorkflowState.STOPPED,
                 stop_reason=reason,
@@ -139,7 +139,7 @@ class _RunSettlement:
 
         reason = formatted or type(exc).__name__
         workflow.stop_reason = reason
-        self.settlement = _PrimarySettlement(
+        self.settlement = PrimarySettlement(
             kind="failed",
             state=WorkflowState.FAILED,
             stop_reason=reason,
@@ -155,7 +155,7 @@ class _RunSettlement:
         *,
         completed: bool,
         report_outcome: str | None = None,
-    ) -> _PrimarySettlement | None:
+    ) -> PrimarySettlement | None:
         """Idempotently latch a non-exception primary exit (`completed` or resumable/terminal `paused`)."""
         workflow.shutting_down = True
         if self.settlement is not None:
@@ -171,7 +171,7 @@ class _RunSettlement:
             workflow.report_outcome = report_outcome
         if completed:
             workflow.stop_reason = None
-            self.settlement = _PrimarySettlement(
+            self.settlement = PrimarySettlement(
                 kind="completed",
                 state=WorkflowState.COMPLETED,
                 stop_reason=None,
@@ -179,7 +179,7 @@ class _RunSettlement:
             )
             return self.settlement
 
-        self.settlement = _PrimarySettlement(
+        self.settlement = PrimarySettlement(
             kind="paused",
             state=WorkflowState.STOPPED,
             stop_reason=workflow.stop_reason,

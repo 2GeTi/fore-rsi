@@ -4,10 +4,10 @@
 """Workflow-neutral mechanical hygiene checks shared across layers.
 
 Validates strictly exact syntax and structural invariants without style heuristics:
-  - Python AST syntax (`ast.parse`) and static `__all__` export resolution
+  - Python AST syntax (`ast.parse`), static `__all__` export resolution, and PEP 8 cross-module `_private` import boundaries
   - Jinja2 `.j2` template syntax (`jinja2.Environment.parse`)
   - `knowledge/` 9-section Markdown & relative-link parity (`validate_knowledge_tree`)
-  - Empty `__pycache__`-only ghost directories and stray build directories
+  - Orphan `.pyc` bytecode files and empty `__pycache__`-only ghost directories, plus stray build directories
 """
 
 from __future__ import annotations
@@ -108,6 +108,10 @@ def check_workflow_hygiene(
     scan_root = ghost_root if ghost_root.is_dir() else resolved_root
     for ghost_dir in _find_pycache_ghost_dirs(scan_root, relative_to=resolved_root):
         violations.append(f"`{ghost_dir}` is an empty/__pycache__-only ghost directory.")
+    for orphan_pyc in _find_orphan_pyc_files(scan_root, relative_to=resolved_root):
+        violations.append(
+            f"`{orphan_pyc}` is an orphan bytecode file whose source `.py` module was removed."
+        )
 
     kb_roots = _discover_knowledge_roots(resolved_root, target_paths=target_paths, files=files)
     if kb_roots:
@@ -159,6 +163,8 @@ def check_workflow_hygiene(
                 continue
             if not any(file_path.is_relative_to(kb) for kb in kb_roots):
                 _check_dunder_all_exports(rel_path, tree, violations=violations)
+                if rel_path.startswith("src/forersi/"):
+                    _check_cross_module_private_imports(rel_path, tree, violations=violations)
 
     return WorkflowHygieneReport(
         root_directory=str(resolved_root),
@@ -228,6 +234,54 @@ def _check_dunder_all_exports(rel_path: str, tree: ast.Module, *, violations: li
             violations.append(
                 f"`{rel_path}:{lineno}` exports `{symbol}` in `__all__` without a top-level definition or import."
             )
+
+
+def _check_cross_module_private_imports(
+    rel_path: str,
+    tree: ast.Module,
+    *,
+    violations: list[str],
+) -> None:
+    """Flag cross-module imports of single-underscore PEP 8 `_private` symbols."""
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.ImportFrom):
+            continue
+        if node.module is None and node.level == 0:
+            continue
+        for alias in node.names:
+            name = alias.name
+            if not name.startswith("_") or name.startswith("__"):
+                continue
+            source_mod = f"{'.' * node.level}{node.module or ''}"
+            violations.append(
+                f"`{rel_path}:{node.lineno}` imports private symbol `{name}` from `{source_mod}`; "
+                "promote shared helpers to public symbols in the owning module's `__all__`."
+            )
+
+
+def _find_orphan_pyc_files(scan_root: Path, *, relative_to: Path) -> list[str]:
+    """Return `.pyc` files inside `__pycache__/` whose corresponding sibling `.py` file no longer exists."""
+    resolved_scan = scan_root.expanduser().resolve()
+    if not resolved_scan.is_dir():
+        return []
+    orphans: list[str] = []
+    for pyc_file in sorted(resolved_scan.rglob("*.pyc")):
+        if not pyc_file.is_file() or pyc_file.parent.name != "__pycache__":
+            continue
+        parent_parts = pyc_file.parent.parent.relative_to(resolved_scan).parts
+        if any(part in EXCLUDED_WALK_DIRECTORIES for part in parent_parts):
+            continue
+        module_stem = pyc_file.name.split(".", 1)[0]
+        if not module_stem:
+            continue
+        sibling_py = pyc_file.parent.parent / f"{module_stem}.py"
+        if not sibling_py.is_file():
+            orphans.append(
+                pyc_file.relative_to(relative_to).as_posix()
+                if pyc_file.is_relative_to(relative_to)
+                else str(pyc_file)
+            )
+    return orphans
 
 
 def _find_pycache_ghost_dirs(scan_root: Path, *, relative_to: Path) -> list[str]:
@@ -300,7 +354,9 @@ def _discover_knowledge_roots(
             cand = Path(entry).expanduser()
             cand = cand.resolve() if cand.is_absolute() else (resolved_root / cand).resolve()
             if cand.is_dir():
-                scan_subtree(cand, rel_base=resolved_root if cand.is_relative_to(resolved_root) else cand)
+                scan_subtree(
+                    cand, rel_base=resolved_root if cand.is_relative_to(resolved_root) else cand
+                )
             elif cand.is_file():
                 rel_base = resolved_root if cand.is_relative_to(resolved_root) else cand.parent
                 for anc in cand.parents:
@@ -320,7 +376,9 @@ def _discover_knowledge_roots(
     return sorted(discovered)
 
 
-def _resolve_targets(root_directory: Path, *, target_paths: Sequence[str | Path] | None) -> list[Path]:
+def _resolve_targets(
+    root_directory: Path, *, target_paths: Sequence[str | Path] | None
+) -> list[Path]:
     def is_target(p: Path, *, rel_base: Path) -> bool:
         return (
             p.is_file()
@@ -337,6 +395,12 @@ def _resolve_targets(root_directory: Path, *, target_paths: Sequence[str | Path]
                 out.append(cand)
             elif cand.is_dir():
                 rel_base = root_directory if cand.is_relative_to(root_directory) else cand
-                out.extend(c.resolve() for c in sorted(cand.rglob("*")) if is_target(c, rel_base=rel_base))
+                out.extend(
+                    c.resolve() for c in sorted(cand.rglob("*")) if is_target(c, rel_base=rel_base)
+                )
         return list(dict.fromkeys(out))
-    return [c.resolve() for c in sorted(root_directory.rglob("*")) if is_target(c, rel_base=root_directory)]
+    return [
+        c.resolve()
+        for c in sorted(root_directory.rglob("*"))
+        if is_target(c, rel_base=root_directory)
+    ]

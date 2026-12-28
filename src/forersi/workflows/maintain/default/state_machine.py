@@ -33,7 +33,7 @@ from forersi.workflow_runtimes.state_graph import StateGraph, StepSpec
 from forersi.workflow_runtimes.workflow_check.hygiene import EXCLUDED_WALK_DIRECTORIES
 from forersi.workflows.rsi.change_ledger import run_git_query
 
-from .tools import PlannedMaintenanceSlice
+from .validators import PlannedMaintenanceSlice
 
 if TYPE_CHECKING:
     from .workflow import ForersiMaintainWorkflow

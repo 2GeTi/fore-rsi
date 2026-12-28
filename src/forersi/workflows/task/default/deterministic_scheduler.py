@@ -62,11 +62,11 @@ from forersi.workflow_runtimes.evaluation.ladder import (
 )
 from forersi.workflow_runtimes.evaluation.metrics import (
     ComparisonKey,
-    _select_item_key_measurement,
     comparison_key,
     compute_ancestors_map,
     format_recorded_measurement_comparisons,
     resolve_parent_metric_anchors,
+    select_item_key_measurement,
 )
 from forersi.workflow_runtimes.evaluation.report import (
     EXPERIMENT_REPORT_FILENAME,
@@ -2279,7 +2279,7 @@ class DeterministicEvalScheduler:
             if (
                 base_item is not None
                 and (
-                    base_hit := _select_item_key_measurement(
+                    base_hit := select_item_key_measurement(
                         base_item,
                         ckey,
                         allow_reference=True,

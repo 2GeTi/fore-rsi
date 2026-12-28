@@ -296,9 +296,7 @@ def read_pending_knowledge_review_manifest(
     if not manifest_path.is_file():
         return None
     try:
-        return PendingKnowledgeReview.model_validate_json(
-            manifest_path.read_text(encoding="utf-8")
-        )
+        return PendingKnowledgeReview.model_validate_json(manifest_path.read_text(encoding="utf-8"))
     except (OSError, UnicodeError, ValidationError):
         return None
 
@@ -1089,6 +1087,7 @@ class KnowledgeWorkflowBase[
         agent.sync_accessible_directories()
         register_reanchor_due = agent.reanchor_due
         compacted_now = agent.compaction_reanchor_due
+        refresh_reason = agent.principles_refresh_reason(active_step)
         feedback = (self.checkpoint.pending_feedback or "").strip() or None
         merged_ctx = {
             **prompt_context,
@@ -1097,6 +1096,8 @@ class KnowledgeWorkflowBase[
             "paired_overlay_dir": paired_overlay_dir,
             "steering_feedback": feedback,
             "compaction_reanchor_due": compacted_now,
+            "principles_refresh_due": refresh_reason is not None,
+            "principles_refresh_reason": refresh_reason or "",
             "tool": tool_name,
         }
         rendered_body = self.render_role_prompt(template_name, merged_ctx)
@@ -1151,7 +1152,9 @@ class KnowledgeWorkflowBase[
         )
         if manifest is None:
             return None
-        staged_files = await asyncio.to_thread(_load_pending_knowledge_review_files_sync, pending_dir)
+        staged_files = await asyncio.to_thread(
+            _load_pending_knowledge_review_files_sync, pending_dir
+        )
         if not staged_files:
             await asyncio.to_thread(self.clear_pending_review)
             return None

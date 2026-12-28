@@ -25,9 +25,9 @@ from forersi.workflow_runtimes.agent_scheduler import AgentAllocation, infer_mod
 from forersi.workflow_runtimes.base_agent import BaseAgent
 from forersi.workflow_runtimes.exploration_pool.task import TaskRevision, TaskSubmission
 from forersi.workflow_runtimes.handoffs.roster import (
-    KERNEL_INFERENCE_OR_RSI_KEYWORDS,
     MAX_ON_DEMAND_PARALLEL_CHECKERS,
     derive_checker_sidecar_allocations,
+    is_kernel_inference_or_rsi_task,
 )
 from forersi.workflow_runtimes.monitoring.sidebar_panes import sync_workflow_sidebar_panes
 from forersi.workflow_runtimes.subworkflows import (
@@ -428,9 +428,7 @@ class AttachedCheckerSidecar:
     async def release_checker(self, checker: CheckerAgent) -> None:
         """Release a leased `CheckerAgent` and reclaim the sidecar if disabled."""
         sub_wf = self.subworkflow
-        became_idle = (
-            await sub_wf.release_checker_seat(checker) if sub_wf is not None else True
-        )
+        became_idle = await sub_wf.release_checker_seat(checker) if sub_wf is not None else True
         if (
             became_idle
             and not self.closing
@@ -563,24 +561,6 @@ class AttachedCheckerSidecar:
                 self.fast_approval_streak = 0
 
 
-def _is_kernel_inference_or_rsi_task(
-    parent: TaskPoolWorkflow,
-    submission: TaskSubmission,
-) -> bool:
-    """Return `True` when `parent` or `submission` targets kernels, LLM serving, or RSI evolution."""
-    wf_low = (parent.workflow_name or "").strip().lower()
-    if "inference" in wf_low or "rsi" in wf_low:
-        return True
-    mounted_tokens = {
-        str(entry).strip().lower()
-        for entry in (*getattr(parent, "knowledge", ()), *getattr(parent, "skills", ()))
-    }
-    if any("inference" in tok or "rsi" in tok for tok in mounted_tokens):
-        return True
-    haystack = " ".join((submission.goal, *submission.task_comments)).lower()
-    return any(keyword in haystack for keyword in KERNEL_INFERENCE_OR_RSI_KEYWORDS)
-
-
 def build_checker_sidecar_submission(
     parent: TaskPoolWorkflow,
     revision: TaskRevision,
@@ -594,7 +574,13 @@ def build_checker_sidecar_submission(
         effective_roles,
         default_harness=default_harness,
         checker_required=("Checker" in required_roles),
-        avoid_opus=_is_kernel_inference_or_rsi_task(parent, parent_sub),
+        avoid_opus=is_kernel_inference_or_rsi_task(
+            workflow_name=parent.workflow_name,
+            knowledge=getattr(parent, "knowledge", ()),
+            skills=getattr(parent, "skills", ()),
+            goal=parent_sub.goal,
+            task_comments=parent_sub.task_comments,
+        ),
         max_parallel_checkers=MAX_ON_DEMAND_PARALLEL_CHECKERS,
     )
     sidecar_team = parent_sub.agent_team.model_copy(

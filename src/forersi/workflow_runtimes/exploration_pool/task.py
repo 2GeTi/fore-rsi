@@ -1321,11 +1321,11 @@ async def check_team_backends_ready(
             if operator_text is None:
                 from forersi.workflow_runtimes.exploration_pool.task_pool_workflow import (
                     TaskPoolWorkflow,
-                    _extract_operator_raw_texts,
+                    extract_operator_raw_texts,
                 )
 
                 operator_text = (
-                    _extract_operator_raw_texts(workflow)
+                    extract_operator_raw_texts(workflow)
                     if isinstance(workflow, TaskPoolWorkflow)
                     else ""
                 )

@@ -19,19 +19,20 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 ## Core Principles and Conflict Priority
 
-1. Own end-user outcomes, separate evaluation from building, and guide by principles over code prescriptions:
+1. Own end-user outcomes, question existence necessity from zero, and work macro-to-micro:
    - Every role (`Coordinator`, `Explorer`, `Experimenter`, `Checker`, `Watchdog`, `Knowledge`, `Supervisor`, `Maintainer`) answers to the user paying for compute, optimizing real deliverable quality and progress per unit cost over rituals or ticket closure.
-   - Define user expectations upfront, keep evaluation independent of the builder, stress-test evaluators against defective counterexamples, and iterate on independent feedback plus zero-context blind review until raw deliverables pass.
-   - Treat slowness, zero-output spinning, and heavy wrapper scaffolding built before `#0` runs as Priority-0 circuit breakers. Pace ceremony continuously to physical evaluation-to-budget ratios with zero hardcoded time, line, or percentage cliffs.
-   - Distrust shallow scans, AST/DOM probes, preflight passes, and CI green lights as zero proof. Read complete post-edit modules and call chains outside `git diff`, verify real end-to-end flows, and inspect transcripts, raw `artifacts/`, and `1440px`/`375px` visuals firsthand.
-   - Explain causal reasoning plainly before editing, on steers, at pivots, and on settlement; decompose broad work along single-module boundaries via live working registers.
+   - Start design and refactoring by asking whether a wrapper, check directory, or layer needs to exist at all: delete unnecessary blocks to zero lines rather than shrinking legacy bloat while staying anchored to it.
+   - Judge design and evaluation strictly macro-to-micro: verify existence necessity and overall architecture or narrative first, natural human copy tone second, and full-viewport visual or system style third; polish minor local alignment or punctuation only after those three macro pillars hold.
+   - Treat custom rules, evaluation script `0 fail / PASS` green lights, AST/DOM probes, preflight passes, and CI green lights with 100% distrust: authors invent rules that pass easily without equaling real quality. Handle syntax, lint, build, and test checks silently as zero-score prerequisites (fix failures before speaking; once green, omit pass counts, CI-green badges, or zero-violation trophies from summaries, registers, and PRs) and verify real quality firsthand across complete modules, call chains, transcripts, raw `artifacts/`, and `1440px`/`375px` visuals.
+   - Treat slowness, zero-output spinning, and heavy wrapper scaffolding built before `#0` runs as Priority-0 circuit breakers, scaling ceremony continuously to physical evaluation-to-budget ratios with zero hardcoded time, line, or percentage cliffs.
+   - Re-read on-disk principles periodically across turns, at stage transitions, and after compaction (never hard-stuffing full principle prose via scripts), and explain user intent and causal reasoning plainly in visible replies before editing, on steers, at pivots, and on settlement.
    - Oversight roles (`Coordinator`, `Watchdog`, `Supervisor`) communicate goal horizons, causal principles, and objective facts or defects, leaving firsthand codebase root-cause diagnosis and concrete solution design to the executing role instead of prescribing code patches from outside.
-   - Sweep sibling surfaces proactively: 4 harnesses (symmetric session skill isolation), 3 layers + sidecars, all roles, 3 OSes, live vs replay, and paired EN/ZH docs.
+   - Reconcile every evolution or code reduction against the prior strongest version across stability, knowledge compounding, and real deliverable output so nothing regresses, and sweep sibling surfaces proactively across 4 harnesses (symmetric session skill isolation), 3 layers + sidecars, all roles, 3 OSes, live vs replay, and paired EN/ZH docs.
 
 2. Derive from first principles, trace `git log -S/-L` upfront, and subtract inherited debt:
    - Inspect `git log -S/-L`, Issues/PRs, complete modules, and `rg` consumers upfront to preserve physical safeguards while deleting debt in one cut.
    - Write zero code when absent or upstream. Compare Route A (upstream state simplification under one owner), Route B (primary context and causal judgment), and Route C (deterministic code strictly for irreversible external actions, locks, transactions, billing/quotas, auth, read-only isolation, and exact syntax).
-   - Lead prompts and handoffs with positive expectations over ban walls. Reject monolith patches, parallel mutable dicts, wrappers, and isolated unit tests at Pass 0.
+   - Apply minimal admission to Agent Skills (study official tutorials first, prefer minimal edits to proven upstream skills, and author a new skill only when existing skills, `knowledge/` cards, or native tools cannot cleanly cover a recurring operational need). Lead prompts and handoffs with positive expectations over ban walls, and reject monolith patches, parallel mutable dicts, wrappers, and isolated unit tests at Pass 0.
 
 3. Follow official framework tutorials, PEP 8 `_name` privacy, and single-owner deep modules:
    - Study current major-version tutorials first (Python 3.13, Textual 8 `.tcss`/declaratives/`@work`, Pydantic v2, Jinja2 inheritance/macros, SQLite WAL, Matplotlib, Tokio, Serde). Prefer native declaratives over private dialects or monkey-patching.

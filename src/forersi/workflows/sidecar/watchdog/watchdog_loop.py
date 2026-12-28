@@ -302,6 +302,7 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
             )
 
             compacted_now = auditor.compaction_reanchor_due
+            principles_refresh_reason = auditor.principles_refresh_reason(auditor.audit_tools.step)
             register_reanchor_due = auditor.reanchor_due
             incremental_watchdog_turn = bool(
                 workflow.checkpoint.initial_checkin_done
@@ -381,6 +382,8 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
                     "principle_paths": standards,
                     "principle_reanchor_paths": reanchor_paths,
                     "compaction_reanchor_due": compacted_now,
+                    "principles_refresh_due": principles_refresh_reason is not None,
+                    "principles_refresh_reason": principles_refresh_reason or "",
                     "telemetry_header": header,
                     "watchdog_self_telemetry": watchdog_self_telemetry,
                     "watchdog_reflection_interval": reflection_interval,

@@ -22,7 +22,10 @@ from forersi.workflow_runtimes.exploration_pool.task_state import (
     pop_knowledge_curation_request,
     resolve_exploration_cadence_policy,
 )
-from forersi.workflow_runtimes.handoffs.roster import is_opus_model
+from forersi.workflow_runtimes.handoffs.roster import (
+    is_kernel_inference_or_rsi_task,
+    is_opus_model,
+)
 from forersi.workflow_runtimes.knowledge.shared_docs import probe_network_reachability
 from forersi.workflow_runtimes.monitoring.budget_pacing import (
     read_checkpoint_json,
@@ -40,7 +43,6 @@ from forersi.workflow_runtimes.subworkflows import (
     subworkflows_directory,
 )
 from forersi.workflows.sidecar.checker.attach import (
-    _is_kernel_inference_or_rsi_task,
     build_checker_sidecar_submission,
 )
 
@@ -395,7 +397,11 @@ class AttachedKnowledgeLiveSidecar:
                 )
                 if has_pending_review:
                     resumed_outcome = await sub_wf.resume_pending_live_review()
-                    if resumed_outcome is not None and not explicit_flush and not has_pending_scouts:
+                    if (
+                        resumed_outcome is not None
+                        and not explicit_flush
+                        and not has_pending_scouts
+                    ):
                         return resumed_outcome.approved
                 if not sub_wf.agent_scheduler.has_healthy_role_quota(KnowledgeAgent):
                     return False
@@ -786,7 +792,13 @@ def build_knowledge_live_sidecar_submission(
     raw_allocs = list(effective_roles.get("Knowledge", ()))
     if raw_allocs and not any(a.quota != 0 for a in raw_allocs) and not allow_zero_quota:
         return None
-    avoid_opus = _is_kernel_inference_or_rsi_task(parent, parent_sub)
+    avoid_opus = is_kernel_inference_or_rsi_task(
+        workflow_name=parent.workflow_name,
+        knowledge=getattr(parent, "knowledge", ()),
+        skills=getattr(parent, "skills", ()),
+        goal=parent_sub.goal,
+        task_comments=parent_sub.task_comments,
+    )
     if not raw_allocs:
         donors = [
             a

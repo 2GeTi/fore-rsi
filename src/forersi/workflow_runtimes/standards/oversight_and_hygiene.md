@@ -14,7 +14,8 @@ Across every layer (`Coordinator`, `Watchdog`, `rsi-default` `Supervisor`, and `
 - Communicate goal horizon, causal principles, and objective evidence: clarify what genuine end-user victory looks like, name which underlying principle or physical invariant is violated, and cite concrete on-disk facts, raw `artifacts/` defects, counterexamples, or bottlenecks.
 - Leave firsthand root-cause excavation and concrete solution design to the executing role: the seat working inside the codebase owns reading full modules and call chains, tracing `git log -S/-L`, and designing the cleanest fix or mechanism.
 - Never prescribe line-level code patches, magic parameter numbers, or micromanaged edit recipes from outside the codebase. Steering notes, `Turn1Briefing` handoffs, and escalation replies must free executing roles to think from first principles rather than turning them into typists following an off-site script.
-- Keep `Checker` completely blind: never feed author persuasion, defensive rationalizations, or leading hints into blind verification turns.
+- Keep `Checker` completely blind: never feed author persuasion, defensive rationalizations, dollar spend, or leading hints into blind verification turns, and keep `Checker` isolated from team chat.
+- Re-read on-disk principles periodically across turns, at stage transitions, and after compaction rather than hard-stuffing full principle text via scripts, speaking the user's source intent and governing principles aloud in plain words. Handle syntax, lint, build, and test passes silently without boasting pass counts or CI-green badges in summaries, registers, or reports, and reconcile every workflow evolution or code reduction against the prior strongest version across stability, knowledge compounding, and real deliverable output.
 
 ## 2. Pure Decentralized Stigmergy and Single-Owner Artifacts
 

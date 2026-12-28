@@ -38,6 +38,7 @@ __all__ = [
     "KERNEL_INFERENCE_OR_RSI_KEYWORDS",
     "MAX_ON_DEMAND_PARALLEL_CHECKERS",
     "derive_checker_sidecar_allocations",
+    "is_kernel_inference_or_rsi_task",
     "is_opus_model",
     "read_saved_role_quota_caps",
     "reconcile_checkpoint_seat_rosters",
@@ -71,6 +72,25 @@ KERNEL_INFERENCE_OR_RSI_KEYWORDS: tuple[str, ...] = (
 def is_opus_model(model: str | None) -> bool:
     """Return `True` when `model` selects an Anthropic Claude Opus variant."""
     return "opus" in (model or "").strip().lower()
+
+
+def is_kernel_inference_or_rsi_task(
+    *,
+    workflow_name: str | None = None,
+    knowledge: Sequence[str | Path] = (),
+    skills: Sequence[str | Path] = (),
+    goal: str = "",
+    task_comments: Sequence[str] = (),
+) -> bool:
+    """Return `True` when a workflow or task targets kernels, LLM serving, or RSI evolution."""
+    wf_low = (workflow_name or "").strip().lower()
+    if "inference" in wf_low or "rsi" in wf_low:
+        return True
+    mounted_tokens = {str(entry).strip().lower() for entry in (*knowledge, *skills)}
+    if any("inference" in tok or "rsi" in tok for tok in mounted_tokens):
+        return True
+    haystack = " ".join((goal, *task_comments)).lower()
+    return any(keyword in haystack for keyword in KERNEL_INFERENCE_OR_RSI_KEYWORDS)
 
 
 def derive_checker_sidecar_allocations(
