@@ -1628,7 +1628,7 @@ def _validate_inline_citation_bounds(
     ref_count: int,
     source_label: str,
 ) -> None:
-    """Verify inline `[k]` / `[1, 2]` citations in body prose fall within Section-9 `1..ref_count`."""
+    """Verify body prose cites at least one valid `[k]` reference and every inline `[k]` falls within `1..ref_count`."""
     body_before_refs = markdown_text.rsplit(f"## {ref_heading}", 1)[0]
     without_comments = _HTML_COMMENT_RE.sub(
         lambda m: "\n" * m.group(0).count("\n"),
@@ -1638,6 +1638,7 @@ def _validate_inline_citation_bounds(
         lambda m: "\n" * m.group(0).count("\n"),
         without_comments,
     )
+    valid_inline_citations = 0
     active_fence: str | None = None
     for line_no, raw_line in enumerate(without_display_math.splitlines(), start=1):
         stripped = raw_line.strip()
@@ -1671,6 +1672,12 @@ def _validate_inline_citation_bounds(
                         f"{source_label}:{line_no}: inline citation `[{m_cite.group(1)}]` references "
                         f"`[{idx}]`, outside Section 9 range `1..{ref_count}` (`{stripped[:95]}`)."
                     )
+                valid_inline_citations += 1
+    if ref_count > 0 and valid_inline_citations == 0:
+        raise ValueError(
+            f"{source_label}: body prose before `## {ref_heading}` must contain at least one "
+            f"inline `[k]` citation referencing Section 9 (`1..{ref_count}`)."
+        )
 
 
 def _assert_zero_bytecode_residue(root: Path) -> None:

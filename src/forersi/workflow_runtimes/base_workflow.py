@@ -1256,44 +1256,68 @@ class BaseWorkflow(ABC):
         saved_team = existing_revision.task_submission.agent_team
         eff_fn = getattr(self, "effective_team_roles", None)
         role_map = eff_fn(saved_team.roles) if callable(eff_fn) else saved_team.roles
+        from forersi.agent_runtimes.usage.store import parse_member_seat_and_generation
+
+        _, seat_num, _ = parse_member_seat_and_generation(agent_name)
+        slot_number: int | None = seat_num if seat_num >= 1 else None
         raw_role_allocs = list(role_map.get(role_name, ()))
         allocations = [a for a in raw_role_allocs if a.quota != 0]
+
+        def _pick_by_seat_number[AllocT: Any](pool: Sequence[AllocT]) -> AllocT:
+            chosen_alloc = pool[0]
+            if slot_number is not None and len(pool) > 1:
+                running = 0
+                for alloc in pool:
+                    if alloc.quota == "unlimited":
+                        return alloc
+                    running += int(alloc.quota)
+                    if slot_number <= running:
+                        return alloc
+                return pool[-1]
+            return chosen_alloc
+
         if target_canonical is not None:
-            matching_nonzero = [
+            # First try exact global seat-index resolution so heterogeneous harness pools map
+            # seat N to its original allocation shard rather than collapsing high seat numbers.
+            global_pick = _pick_by_seat_number(allocations) if allocations else None
+            if (
+                global_pick is not None
+                and canonical_harness_name(global_pick.harness or canonical_default)
+                == target_canonical
+            ):
+                allocations = [global_pick]
+            elif matching_nonzero := [
                 a
                 for a in allocations
                 if canonical_harness_name(a.harness or canonical_default) == target_canonical
-            ]
-            if matching_nonzero:
+            ]:
                 allocations = matching_nonzero
+            elif matching_any_role := [
+                a
+                for a in raw_role_allocs
+                if canonical_harness_name(a.harness or canonical_default) == target_canonical
+            ]:
+                allocations = matching_any_role
             else:
-                matching_any_role = [
-                    a
-                    for a in raw_role_allocs
-                    if canonical_harness_name(a.harness or canonical_default) == target_canonical
-                ]
-                if matching_any_role:
-                    allocations = matching_any_role
-                else:
-                    donor_match = next(
-                        (
-                            a
-                            for donor_allocs in role_map.values()
-                            for a in donor_allocs
-                            if canonical_harness_name(a.harness or canonical_default)
-                            == target_canonical
-                        ),
-                        None,
+                donor_match = next(
+                    (
+                        a
+                        for donor_allocs in role_map.values()
+                        for a in donor_allocs
+                        if canonical_harness_name(a.harness or canonical_default)
+                        == target_canonical
+                    ),
+                    None,
+                )
+                if donor_match is not None:
+                    return AgentConfig(
+                        harness=donor_match.harness or target_canonical,
+                        model=donor_match.model,
+                        effort=donor_match.effort,
+                        max_subagents=donor_match.max_subagents,
+                        auto_compact_tokens=saved_team.effective_auto_compact_tokens,
                     )
-                    if donor_match is not None:
-                        return AgentConfig(
-                            harness=donor_match.harness or target_canonical,
-                            model=donor_match.model,
-                            effort=donor_match.effort,
-                            max_subagents=donor_match.max_subagents,
-                            auto_compact_tokens=saved_team.effective_auto_compact_tokens,
-                        )
-                    return None
+                return None
         if not allocations:
             fallback_cfg = self.saved_standby_role_configs().get(role_name)
             if (
@@ -1303,23 +1327,7 @@ class BaseWorkflow(ABC):
             ):
                 return None
             return fallback_cfg
-        from forersi.agent_runtimes.usage.store import parse_member_seat_and_generation
-
-        _, seat_num, _ = parse_member_seat_and_generation(agent_name)
-        slot_number: int | None = seat_num if seat_num >= 1 else None
-        chosen = allocations[0]
-        if slot_number is not None and len(allocations) > 1:
-            running = 0
-            for alloc in allocations:
-                if alloc.quota == "unlimited":
-                    chosen = alloc
-                    break
-                running += int(alloc.quota)
-                if slot_number <= running:
-                    chosen = alloc
-                    break
-            else:
-                chosen = allocations[-1]
+        chosen = _pick_by_seat_number(allocations)
         return AgentConfig(
             harness=chosen.harness or default_harness,
             model=chosen.model,

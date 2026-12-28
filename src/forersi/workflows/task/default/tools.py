@@ -21,6 +21,7 @@ from forersi.reporting import BASELINE_ID
 from forersi.utils.paths import write_private_text
 from forersi.workflow_runtimes.base_agent import BaseAgent
 from forersi.workflow_runtimes.evaluation.ladder import DeterministicEvalContract
+from forersi.workflow_runtimes.evaluation.metrics import compute_ancestors_map
 from forersi.workflow_runtimes.evaluation.report import (
     EXPERIMENT_REPORT_FILENAME,
     EXPERIMENT_REPORT_MARKDOWN_FILENAME,
@@ -39,6 +40,9 @@ from forersi.workflow_runtimes.exploration_pool import (
     record_markdown,
     summarize_synthesis_cadence,
     validate_and_select_parent_anchors,
+)
+from forersi.workflow_runtimes.exploration_pool.lineage_queries import (
+    transitive_non_baseline_ancestors,
 )
 from forersi.workflow_runtimes.exploration_pool.models import (
     NODE_PREFIX_PATH_RE,
@@ -878,17 +882,31 @@ class ExplorerAgent(BaseAgent):
                 for existing_item in pool_items_now
                 if (item_id := (existing_item.exploration_id or "").strip())
             }
+            ancestors_by_id = compute_ancestors_map(pool_items_now)
             if supersede_queued_ids:
                 validated_supersede_ids = self._validate_direction_supersede_ids(
                     supersede_queued_ids,
                     candidate_parents=parents,
                     items_by_id=items_by_id,
+                    ancestors_by_id=ancestors_by_id,
                 )
             if is_multi_parent_synthesis(parents, items_by_id):
+                auto_superseded = self._find_covered_queued_subset_merges(
+                    parents,
+                    pool_items=pool_items_now,
+                    items_by_id=items_by_id,
+                    ancestors_by_id=ancestors_by_id,
+                    already_superseded=validated_supersede_ids,
+                )
+                if auto_superseded:
+                    validated_supersede_ids = tuple(
+                        dict.fromkeys((*validated_supersede_ids, *auto_superseded))
+                    )
                 self._enforce_synthesis_cadence_guard(
                     parents,
                     pool_items=pool_items_now,
                     items_by_id=items_by_id,
+                    ancestors_by_id=ancestors_by_id,
                     superseded_queued_ids=validated_supersede_ids,
                 )
 
@@ -1183,6 +1201,12 @@ class ExplorerAgent(BaseAgent):
             updates["reusable_contributions"] = [
                 " ".join(entry.split()) for entry in reusable_contributions if str(entry).strip()
             ]
+        validated_supersede_ids: tuple[str, ...] = ()
+        if not has_experiment and disproof_summary and eid != BASELINE_ID and supersede_queued_ids:
+            raise ToolError(
+                "Cannot pass `supersede_queued_ids` when retiring a candidate via `disproof_summary`."
+            )
+        effective_parents = item.parent_exploration_ids
         if parent_exploration_ids is not None and eid != BASELINE_ID:
             try:
                 updated_parents, _ = validate_and_select_parent_anchors(
@@ -1191,28 +1215,54 @@ class ExplorerAgent(BaseAgent):
                 )
             except ValueError as error:
                 raise ToolError(str(error)) from error
+            effective_parents = updated_parents
+            updates["parent_exploration_ids"] = updated_parents
+
+        if eid != BASELINE_ID and not (not has_experiment and disproof_summary):
             pool_items_now = self.workflow.exploration_pool.list()
             items_by_id = {
                 item_id: existing_item
                 for existing_item in pool_items_now
                 if (item_id := (existing_item.exploration_id or "").strip())
             }
-            if is_multi_parent_synthesis(updated_parents, items_by_id):
-                self._enforce_synthesis_cadence_guard(
-                    updated_parents,
-                    pool_items=pool_items_now,
+            ancestors_by_id = compute_ancestors_map(pool_items_now)
+            cleaned_explicit_sup = _clean_supersede_ids(supersede_queued_ids, exclude_eid=eid)
+            if cleaned_explicit_sup:
+                validated_supersede_ids = self._validate_direction_supersede_ids(
+                    cleaned_explicit_sup,
+                    candidate_parents=effective_parents,
                     items_by_id=items_by_id,
-                    superseded_queued_ids=_clean_supersede_ids(
-                        supersede_queued_ids,
-                        exclude_eid=eid,
-                    ),
-                    exclude_exploration_id=eid,
-                    check_cadence_limits=not is_multi_parent_synthesis(
-                        item.parent_exploration_ids,
-                        items_by_id,
-                    ),
+                    ancestors_by_id=ancestors_by_id,
                 )
-            updates["parent_exploration_ids"] = updated_parents
+            if is_multi_parent_synthesis(effective_parents, items_by_id):
+                auto_superseded = tuple(
+                    sid
+                    for sid in self._find_covered_queued_subset_merges(
+                        effective_parents,
+                        pool_items=pool_items_now,
+                        items_by_id=items_by_id,
+                        ancestors_by_id=ancestors_by_id,
+                        already_superseded=validated_supersede_ids,
+                    )
+                    if sid != eid
+                )
+                if auto_superseded:
+                    validated_supersede_ids = tuple(
+                        dict.fromkeys((*validated_supersede_ids, *auto_superseded))
+                    )
+                if parent_exploration_ids is not None:
+                    self._enforce_synthesis_cadence_guard(
+                        effective_parents,
+                        pool_items=pool_items_now,
+                        items_by_id=items_by_id,
+                        ancestors_by_id=ancestors_by_id,
+                        superseded_queued_ids=validated_supersede_ids,
+                        exclude_exploration_id=eid,
+                        check_cadence_limits=not is_multi_parent_synthesis(
+                            item.parent_exploration_ids,
+                            items_by_id,
+                        ),
+                    )
         current_fp: str | None = None
         if item.code_workspace_path and Path(item.code_workspace_path).is_dir():
             current_fp = await asyncio.to_thread(
@@ -1241,11 +1291,6 @@ class ExplorerAgent(BaseAgent):
         if not has_experiment and disproof_summary and eid != BASELINE_ID:
             reason_text = disproof_summary.strip()
             self.workflow.exploration_pool.update(eid, updates)
-            if supersede_queued_ids:
-                await self._retire_superseded_queued_items(
-                    _clean_supersede_ids(supersede_queued_ids, exclude_eid=eid),
-                    superseded_by_id=eid,
-                )
             updated_item = self.workflow.exploration_pool.get(eid)
             if self.bound_slot is not None:
                 await self.workflow.explorers.settle_retired_candidate(
@@ -1292,9 +1337,9 @@ class ExplorerAgent(BaseAgent):
         except ValueError as error:
             raise ToolError(str(error)) from error
 
-        if supersede_queued_ids:
+        if validated_supersede_ids:
             await self._retire_superseded_queued_items(
-                _clean_supersede_ids(supersede_queued_ids, exclude_eid=eid),
+                validated_supersede_ids,
                 superseded_by_id=eid,
             )
         has_unarchived_attempt = bool(
@@ -1450,6 +1495,7 @@ class ExplorerAgent(BaseAgent):
         causal_notes: str = "",
         experiment_spec: str | None = None,
         queue_full_directly: bool = False,
+        target_evaluation_mode: str | None = None,
         required_units: int | None = None,
         expected_duration_seconds: int | None = None,
         target_metrics: list[MetricTarget] | None = None,
@@ -1523,11 +1569,27 @@ class ExplorerAgent(BaseAgent):
         direct_full_queue = bool(
             continuing
             and action == "advance_experiment"
-            and queue_full_directly
+            and (queue_full_directly or bool(target_evaluation_mode and target_evaluation_mode.strip()))
             and eid != BASELINE_ID
             and self.workflow.has_team_experimenter()
         )
+        direct_target_mode = (
+            target_evaluation_mode.strip()
+            if (target_evaluation_mode and target_evaluation_mode.strip())
+            else "full"
+        )
         if direct_full_queue:
+            contract = self.workflow.experiments.deterministic.contract
+            if (
+                direct_target_mode.lower() not in ("full", "canonical", "screen")
+                and contract is not None
+                and contract.resolve_rung(direct_target_mode) is None
+            ):
+                available_rungs = ", ".join(f"`{r.rung_id}`" for r in contract.ladder.rungs)
+                raise ToolError(
+                    f"Unknown `target_evaluation_mode={direct_target_mode!r}`; registered "
+                    f"`EvaluationLadder` rungs: {available_rungs}."
+                )
             pre_updates["required_units"] = self._validate_requested_experiment_units(
                 required_units
                 if required_units is not None and required_units >= 1
@@ -1553,8 +1615,8 @@ class ExplorerAgent(BaseAgent):
             )
             if not fingerprint or not expected_fp or fingerprint != expected_fp:
                 raise ToolError(
-                    "Direct full promotion (`queue_full_directly=True`) requires the measured "
-                    "checkout to remain unchanged. Omit `queue_full_directly` to re-enter "
+                    "Direct promotion (`queue_full_directly=True` / `target_evaluation_mode`) "
+                    "requires the measured checkout to remain unchanged. Omit it to re-enter "
                     "`IMPLEMENT_AND_PROBE` and probe workspace changes before resubmitting."
                 )
             pre_updates["submitted_workspace_fingerprint"] = fingerprint
@@ -1566,7 +1628,7 @@ class ExplorerAgent(BaseAgent):
                     next_item,
                     record_markdown=record_markdown(next_item),
                     experiment_spec=spec_md,
-                    evaluation_mode="full",
+                    evaluation_mode=direct_target_mode,
                 )
             except ValueError as error:
                 raise ToolError(str(error)) from error
@@ -1587,12 +1649,12 @@ class ExplorerAgent(BaseAgent):
 
         if direct_full_queue:
             slot.feedback = None
-            self.workflow.experiments.enqueue_experiment(eid, evaluation_mode="full")
+            self.workflow.experiments.enqueue_experiment(eid, evaluation_mode=direct_target_mode)
             self.step_next_state = ExplorerStep.AWAIT_EXPERIMENT
             return {
                 "exploration_id": eid,
                 "status": "queued_for_experiment",
-                "evaluation_mode": "full",
+                "evaluation_mode": direct_target_mode,
                 "next_step": "await_experiment",
             }
 
@@ -1673,6 +1735,7 @@ class ExplorerAgent(BaseAgent):
         *,
         candidate_parents: Sequence[str],
         items_by_id: Mapping[str, ExplorationItem],
+        ancestors_by_id: Mapping[str, frozenset[str]] | None = None,
     ) -> tuple[str, ...]:
         """Validate unstarted `queued_for_experiment` drafts retired on `submit_exploration_item`."""
         if not raw_supersede_ids:
@@ -1686,6 +1749,8 @@ class ExplorerAgent(BaseAgent):
         )
         parent_set = set(candidate_parents)
         is_merge = is_multi_parent_synthesis(candidate_parents, items_by_id)
+        anc_map = ancestors_by_id if ancestors_by_id is not None else compute_ancestors_map(tuple(items_by_id.values()))
+        cand_closure = transitive_non_baseline_ancestors(candidate_parents, anc_map) if is_merge else frozenset()
         for sup_id in cleaned_ids:
             if sup_id == BASELINE_ID:
                 raise ToolError("Baseline `#0` cannot be superseded via `supersede_queued_ids`.")
@@ -1709,12 +1774,13 @@ class ExplorerAgent(BaseAgent):
                 if isinstance(raw_p, str) and (clean_p := raw_p.strip().lstrip("#"))
             }
             if is_merge:
-                if not sup_parents or not (sup_parents <= parent_set):
+                sup_closure = transitive_non_baseline_ancestors(tuple(sup_parents), anc_map)
+                if not sup_closure or not (sup_closure <= cand_closure):
                     sup_txt = "+".join(f"#{p}" for p in sup_item.parent_exploration_ids) or "none"
                     cand_txt = "+".join(f"#{p}" for p in candidate_parents)
                     raise ToolError(
                         f"Multi-parent synthesis ({cand_txt}) cannot supersede queued `#{sup_id}` "
-                        f"({sup_txt}) because `#{sup_id}`'s parent set is not covered by ({cand_txt})."
+                        f"({sup_txt}) because `#{sup_id}`'s parent lineage is not covered by ({cand_txt})."
                     )
             elif sup_item.explorer_name != self.agent_name and sup_parents != parent_set:
                 raise ToolError(
@@ -1723,25 +1789,85 @@ class ExplorerAgent(BaseAgent):
                 )
         return cleaned_ids
 
+    def _find_covered_queued_subset_merges(
+        self,
+        parents: Sequence[str],
+        *,
+        pool_items: Sequence[ExplorationItem],
+        items_by_id: Mapping[str, ExplorationItem],
+        ancestors_by_id: Mapping[str, frozenset[str]] | None = None,
+        already_superseded: Sequence[str] = (),
+    ) -> tuple[str, ...]:
+        """Auto-select unstarted `queued_for_experiment` subset merges strictly covered by this superset."""
+        anc_map = ancestors_by_id if ancestors_by_id is not None else compute_ancestors_map(pool_items)
+        cand_closure = transitive_non_baseline_ancestors(parents, anc_map)
+        if not cand_closure:
+            return ()
+        skip = set(already_superseded)
+        auto_ids: list[str] = []
+        for existing in pool_items:
+            eid = (existing.exploration_id or "").strip()
+            if (
+                not eid
+                or eid == BASELINE_ID
+                or eid in skip
+                or existing.status != "queued_for_experiment"
+                or eid in self.workflow.experiments.active_leases
+            ):
+                continue
+            existing_parents = tuple(
+                dict.fromkeys(
+                    clean_p
+                    for raw_p in existing.parent_exploration_ids
+                    if isinstance(raw_p, str) and (clean_p := raw_p.strip().lstrip("#"))
+                )
+            )
+            if not is_multi_parent_synthesis(existing_parents, items_by_id):
+                continue
+            existing_closure = transitive_non_baseline_ancestors(existing_parents, anc_map)
+            if existing_closure and existing_closure < cand_closure:
+                auto_ids.append(eid)
+        return tuple(auto_ids)
+
     def _enforce_synthesis_cadence_guard(
         self,
         parents: Sequence[str],
         *,
         pool_items: Sequence[ExplorationItem],
         items_by_id: Mapping[str, ExplorationItem],
+        ancestors_by_id: Mapping[str, frozenset[str]] | None = None,
         superseded_queued_ids: Sequence[str] = (),
         exclude_exploration_id: str | None = None,
         check_cadence_limits: bool = True,
     ) -> None:
-        """Enforce multi-parent subset-coverage, `<=2` concurrent merge, and `>2` non-merge spacing invariants."""
+        """Enforce transitive multi-parent subset-coverage, `<=2` concurrent merge, and `>2` non-merge spacing invariants."""
+        anc_map = ancestors_by_id if ancestors_by_id is not None else compute_ancestors_map(pool_items)
+        clean_parents = tuple(
+            dict.fromkeys(p.strip().lstrip("#") for p in parents if p and p.strip().lstrip("#"))
+        )
+        cand_txt = "+".join(f"#{p}" for p in clean_parents)
+
+        # Reject redundant ancestor pairs in the parent list itself (e.g. `#5 + #1` when `#1` is already an ancestor of `#5`).
+        for pid in clean_parents:
+            if pid == BASELINE_ID:
+                continue
+            for other_pid in clean_parents:
+                if other_pid in (pid, BASELINE_ID):
+                    continue
+                if pid in anc_map.get(other_pid, ()):
+                    raise ToolError(
+                        f"Multi-parent synthesis ({cand_txt}) lists redundant ancestor `#{pid}`, "
+                        f"which is already inherited through `#{other_pid}`. Drop `#{pid}` or "
+                        "anchor cleanly on non-overlapping branches."
+                    )
+
         excluded_ids = set(superseded_queued_ids)
         if exclude_exploration_id:
             excluded_ids.add(exclude_exploration_id.strip().lstrip("#"))
         filtered_items = [
             item for item in pool_items if (item.exploration_id or "").strip() not in excluded_ids
         ]
-        candidate_parent_set = set(parents)
-        cand_txt = "+".join(f"#{p}" for p in parents)
+        candidate_closure = transitive_non_baseline_ancestors(clean_parents, anc_map)
         for existing in filtered_items:
             existing_id = (existing.exploration_id or "").strip()
             if (
@@ -1759,11 +1885,13 @@ class ExplorerAgent(BaseAgent):
             )
             if not is_multi_parent_synthesis(existing_parents, items_by_id):
                 continue
-            if candidate_parent_set <= set(existing_parents):
+            existing_closure = transitive_non_baseline_ancestors(existing_parents, anc_map)
+            if candidate_closure and candidate_closure <= existing_closure:
                 existing_txt = "+".join(f"#{p}" for p in existing_parents)
                 raise ToolError(
-                    f"Multi-parent synthesis ({cand_txt}) is already covered by `#{existing_id}` "
-                    f"({existing_txt}, status=`{existing.status}`). {_SINGLE_ANCHOR_BRANCH_GUIDANCE}"
+                    f"Multi-parent synthesis ({cand_txt}) is already transitively covered by "
+                    f"`#{existing_id}` ({existing_txt}, status=`{existing.status}`). "
+                    f"{_SINGLE_ANCHOR_BRANCH_GUIDANCE}"
                 )
 
         if not check_cadence_limits:

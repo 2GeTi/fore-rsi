@@ -41,6 +41,8 @@ __all__ = [
     "reconcile_claude_relocated_storage",
     "remove_claude_workflow_storage",
     "remove_project_link",
+    "sanitize_claude_cross_org_thinking_signatures",
+    "sanitize_claude_session_thinking_signatures",
     "session_directory",
     "snapshot_claude_member_transcript",
     "snapshot_claude_portable_storage",
@@ -135,6 +137,9 @@ def prepare_claude_session(member: Path, profile: Path) -> tuple[list[str], str]
         else:
             binding["native_profile"] = str(resolved_profile)
             write_private_text(record, json.dumps(binding))
+        owned_transcript = directory / f"{conversation}.jsonl"
+        with suppress(OSError):
+            sanitize_claude_session_thinking_signatures(owned_transcript)
 
     if "transcript_link" in binding:
         bind_session_transcript(member, Path(str(binding["transcript_link"])))
@@ -286,6 +291,80 @@ def heal_dangling_claude_tool_uses(transcript_path: Path) -> int:
         ((b"\n".join(valid_lines) + b"\n") if valid_lines else b"").decode("utf-8"),
     )
     return len(dangling)
+
+
+def sanitize_claude_cross_org_thinking_signatures(transcript_path: Path) -> int:
+    """Strip org-bound `thinking` / `redacted_thinking` blocks from a Claude JSONL for cross-org `--resume`.
+
+    Anthropic's Messages API binds extended-thinking cryptographic `signature` tokens to the
+    originating organization. Removing `thinking` and `redacted_thinking` blocks while preserving
+    every `text`, `tool_use`, and `tool_result` block lets `--resume` continue natively after
+    switching to another Claude profile/organization instead of failing with HTTP 400.
+    """
+    if not transcript_path.is_file():
+        return 0
+    raw_text = transcript_path.read_text(encoding="utf-8", errors="replace")
+    if '"thinking"' not in raw_text and '"redacted_thinking"' not in raw_text:
+        return 0
+
+    rewritten_lines: list[str] = []
+    modified_rows = 0
+    for raw_line in raw_text.splitlines():
+        stripped = raw_line.strip()
+        if not stripped:
+            continue
+        if '"thinking"' not in stripped and '"redacted_thinking"' not in stripped:
+            rewritten_lines.append(stripped)
+            continue
+        try:
+            row = json.loads(stripped)
+        except ValueError:
+            rewritten_lines.append(stripped)
+            continue
+        if not isinstance(row, dict):
+            rewritten_lines.append(stripped)
+            continue
+        msg = row.get("message")
+        content = msg.get("content") if isinstance(msg, dict) else None
+        if isinstance(content, list):
+            filtered = [
+                block
+                for block in content
+                if not (
+                    isinstance(block, dict)
+                    and block.get("type") in ("thinking", "redacted_thinking")
+                )
+            ]
+            if len(filtered) != len(content):
+                if not filtered:
+                    filtered = [
+                        {
+                            "type": "text",
+                            "text": "[extended thinking omitted across account switch]",
+                        }
+                    ]
+                msg["content"] = filtered
+                modified_rows += 1
+                rewritten_lines.append(json.dumps(row, ensure_ascii=False))
+                continue
+        rewritten_lines.append(stripped)
+
+    if modified_rows > 0:
+        write_private_text(transcript_path, "\n".join(rewritten_lines) + "\n")
+    return modified_rows
+
+
+def sanitize_claude_session_thinking_signatures(owned_transcript: Path) -> int:
+    """Sanitize org-bound thinking blocks across a root Claude JSONL and all nested subagent JSONLs."""
+    total = 0
+    if owned_transcript.is_file():
+        total += sanitize_claude_cross_org_thinking_signatures(owned_transcript)
+    sub_root = owned_transcript.with_suffix("")
+    if sub_root.is_dir():
+        for sub_jsonl in sorted(sub_root.rglob("*.jsonl")):
+            with suppress(OSError):
+                total += sanitize_claude_cross_org_thinking_signatures(sub_jsonl)
+    return total
 
 
 def remove_claude_workflow_storage(workflow_directory: Path, claude_directory: Path) -> None:

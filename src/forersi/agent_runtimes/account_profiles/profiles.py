@@ -311,7 +311,7 @@ def list_account_profiles(
             info = inspect_profile_directory(
                 normalized, resolved_entry, is_default=False, home=home
             )
-            if not info.signed_in:
+            if not info.signed_in or (normalized in ("codex", "pi") and not info.has_oauth):
                 continue
             metadata = read_json_object(resolved_entry / PROFILE_METADATA_FILENAME) or {}
             raw_saved = metadata.get("saved_at")
@@ -363,7 +363,12 @@ def list_account_profiles(
     default_quota_key = _quota_key_from_seed(normalized, default_info.quota_account_seed) or (
         duplicate_profile.quota_account_key if duplicate_profile is not None else ""
     )
-    if default_info.signed_in and (duplicate_profile is None or active_id == "default"):
+    # Never silently mix an API-key-only `default` directory into an active OAuth subscription pool
+    # for Codex or Pi; pay-as-you-go API keys require explicit binding (`api_keys.json` or sole default).
+    default_allowed_in_pool = default_info.signed_in and not (
+        normalized in ("codex", "pi") and not default_info.has_oauth and bool(isolated)
+    )
+    if default_allowed_in_pool and (duplicate_profile is None or active_id == "default"):
         label = (
             duplicate_profile.label
             if duplicate_profile and duplicate_profile.label
@@ -418,7 +423,12 @@ def list_account_profiles(
 
 
 def pi_profile_model_tier(profile: SavedAccountProfile, target_model: str | None) -> int | None:
-    """Rank Pi profile compatibility (`0` for `google-ai-ultra` OAuth / exact provider, `1` for `google` API key fallback, `None` when unsupported)."""
+    """Rank Pi profile compatibility strictly isolating OAuth subscriptions from pay-as-you-go API keys.
+
+    Returns `0` when the profile supports the requested provider (`google-ai-ultra` OAuth for
+    subscription Gemini slugs, or exact explicit provider match) and `None` otherwise. Never falls
+    back from `google-ai-ultra` subscription models to a pay-as-you-go `google` API key profile.
+    """
     if profile.config_directory is None:
         return 0
     providers = configured_pi_providers(
@@ -428,25 +438,37 @@ def pi_profile_model_tier(profile: SavedAccountProfile, target_model: str | None
     if not providers:
         return 0
     raw = (target_model or "").strip()
+    is_bare_gemini = False
+    settings_default_provider = ""
     if "/" in raw:
         requested_provider = raw.split("/", 1)[0].strip().lower()
     elif raw.lower().startswith("gemini"):
         requested_provider = "google-ai-ultra"
+        is_bare_gemini = True
+        settings = read_json_object(profile.config_directory / "settings.json") or {}
+        settings_default_provider = str(settings.get("defaultProvider") or "").strip().lower()
     elif not raw:
         settings = read_json_object(profile.config_directory / "settings.json") or {}
         requested_provider = str(settings.get("defaultProvider") or "").strip().lower()
     else:
         requested_provider = ""
 
-    if requested_provider in ("google-ai-ultra", "google"):
+    if requested_provider == "google-ai-ultra":
         if "google-ai-ultra" in providers:
             return 0
-        if "google" in providers:
-            return 1
+        if (
+            is_bare_gemini
+            and profile.profile_id == "default"
+            and settings_default_provider == "google"
+            and "google" in providers
+        ):
+            return 0
         return None
+    if requested_provider == "google":
+        return 0 if "google" in providers else None
     if requested_provider:
         return 0 if requested_provider in providers else None
-    return 0 if "google-ai-ultra" in providers else 1
+    return 0 if "google-ai-ultra" in providers else (0 if profile.profile_id == "default" else 1)
 
 
 def earliest_profile_quota_reset(

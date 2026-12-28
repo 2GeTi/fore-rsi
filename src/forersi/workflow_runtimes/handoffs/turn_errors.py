@@ -56,6 +56,7 @@ EMPTY_GIT_TREE_SHA = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 
 __all__ = [
     "BURST_RATE_LIMIT_RE",
+    "CLAUDE_THINKING_SIGNATURE_RE",
     "CONTEXT_OVERFLOW_RE",
     "DETERMINISTIC_MODEL_ARG_RE",
     "EMPTY_GIT_TREE_SHA",
@@ -86,6 +87,7 @@ __all__ = [
     "is_conversation_local_turn_fault",
     "is_missing_native_session_error",
     "is_preempt_interruption_error",
+    "is_wall_clock_turn_timeout",
     "isolate_local_worker_fault",
     "snapshot_git_workspace_patch",
 ]
@@ -143,6 +145,12 @@ CONTEXT_OVERFLOW_RE = re.compile(
     r"|context window[^\n]{0,60}(?:exceeded|full|limit)"
     r"|turn ended: (?:MAX_TOKENS|MAX_TOKEN_BUDGET_EXCEEDED)\b"
     r"|\b400\b[^\n]{0,40}invalid input received",
+    re.IGNORECASE,
+)
+
+CLAUDE_THINKING_SIGNATURE_RE = re.compile(
+    r"invalid\s+signature\s+in\s+(?:the\s+)?[`'\"]?thinking[`'\"]?\s+block"
+    r"|thinking\s+block[^\n]{0,60}invalid\s+signature",
     re.IGNORECASE,
 )
 
@@ -275,6 +283,16 @@ class AgentKickedTurnError(AgentTurnError):
 # ------------------------------------------------------------------
 
 
+def is_wall_clock_turn_timeout(error: BaseException) -> bool:
+    """Return `True` when `error` represents a sidecar/agent wall-clock or startup `TimeoutError`."""
+    if isinstance(error, TimeoutError) or isinstance(error.__cause__, TimeoutError):
+        return True
+    msg_low = str(error).lower()
+    return "timed out" in msg_low and (
+        "wall-clock" in msg_low or "turn" in msg_low or "sidecar-checker" in msg_low
+    )
+
+
 def classify_turn_error(
     agent_label: str,
     error: BaseException,
@@ -323,6 +341,8 @@ def classify_turn_error(
             AgentQuotaExhaustedError(f"Authentication key rejected on {agent_label}: {detail}"),
             0.0,
         )
+    if CLAUDE_THINKING_SIGNATURE_RE.search(detail):
+        return AgentTransientTurnError(f"{agent_label} cross-org thinking signature rejected: {detail}"), 1.0
     if CONTEXT_OVERFLOW_RE.search(detail):
         return AgentContextOverflowError(f"{agent_label} context window exceeded: {detail}"), 0.0
     if NON_RETRYABLE_TURN_RE.search(detail) or DETERMINISTIC_MODEL_ARG_RE.search(detail):

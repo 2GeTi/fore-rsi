@@ -268,6 +268,19 @@ class AttachedCheckerSidecar:
             return None
         try:
             return await self.ensure_started()
+        except TimeoutError as timeout_err:
+            logger.warning(
+                "Pre-warming `sidecar-checker` timed out ({}); parent session continues and "
+                "`sidecar-checker` will retry lazily on the first blind review.",
+                timeout_err,
+            )
+            notify_fn = getattr(self.parent, "request_watchdog_review", None)
+            if callable(notify_fn):
+                notify_fn(
+                    f"sidecar_checker_startup_timeout: {timeout_err}",
+                    urgent=False,
+                )
+            return None
         except asyncio.CancelledError:
             current = asyncio.current_task()
             if current is not None and current.cancelling() == 0 and self._is_stopping():

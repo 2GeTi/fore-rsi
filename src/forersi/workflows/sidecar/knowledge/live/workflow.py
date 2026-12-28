@@ -32,6 +32,7 @@ from forersi.workflow_runtimes.exploration_pool.task_state import (
     read_reference_landmarks,
     resolve_exploration_cadence_policy,
 )
+from forersi.workflow_runtimes.handoffs.turn_errors import AgentTurnError
 from forersi.workflow_runtimes.knowledge.shared_docs import probe_network_reachability
 from forersi.workflow_runtimes.monitoring.budget_pacing import (
     ProportionalPacingSnapshot,
@@ -224,7 +225,14 @@ class SidecarKnowledgeLiveWorkflow(
             )
             return
 
-        await self.resume_pending_live_review()
+        try:
+            await self.resume_pending_live_review()
+        except (TimeoutError, AgentTurnError) as err:
+            logger.warning(
+                "Standalone sidecar-knowledge-live isolated transient review fault on startup "
+                "resume; preserving pending review state for the main loop: {}",
+                err,
+            )
         target_dir = self.resolve_target_session_dir()
         db_file = target_dir / EXPLORATIONS_DIR_NAME / EXPLORATION_DB_FILENAME
         last_unapproved_batch: tuple[str, ...] = ()
@@ -296,19 +304,40 @@ class SidecarKnowledgeLiveWorkflow(
             )
             if batch_due or scout_plan.should_scout or has_steering:
                 saw_target_stopped = False
-                outcome = await self.curate_live_turn(
-                    workspace_id,
-                    batch_node_ids=(
-                        unprocessed
-                        if (
-                            batch_due
-                            or (bool(unprocessed) and unprocessed_key != last_unapproved_batch)
+                try:
+                    outcome = await self.curate_live_turn(
+                        workspace_id,
+                        batch_node_ids=(
+                            unprocessed
+                            if (
+                                batch_due
+                                or (bool(unprocessed) and unprocessed_key != last_unapproved_batch)
+                            )
+                            else ()
+                        ),
+                        scout_plan=scout_plan,
+                        network_reachability=net_state,
+                    )
+                except (TimeoutError, AgentTurnError) as err:
+                    logger.warning(
+                        "Standalone sidecar-knowledge-live isolated transient curation/review "
+                        "fault; preserving pending review state and backing off before retry: {}",
+                        err,
+                    )
+                    if unprocessed_key:
+                        last_unapproved_batch = unprocessed_key
+                    if not target_live:
+                        return
+                    with suppress(TimeoutError):
+                        await asyncio.wait_for(
+                            self.wait_for_first_signal(
+                                self.operator_interrupt.wait(),
+                                self.stop_requested.wait(),
+                                self.task.wait_for_stop(),
+                            ),
+                            timeout=15.0,
                         )
-                        else ()
-                    ),
-                    scout_plan=scout_plan,
-                    network_reachability=net_state,
-                )
+                    continue
                 last_unapproved_batch = () if outcome.approved else unprocessed_key
                 if outcome.approved or scout_plan.should_scout or not target_live:
                     continue

@@ -607,12 +607,14 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
         *,
         interpreted_intent: str | None = None,
         expanded_checks: Sequence[str] | None = None,
+        urgent: bool = False,
     ) -> None:
         """Persist steering to outer `shared/operator_intent.md`, mirror + notify inner `Coordinator`, and wake `Supervisor`."""
         await super().deliver_lead_steering(
             note,
             interpreted_intent=interpreted_intent,
             expanded_checks=list(expanded_checks) if expanded_checks is not None else None,
+            urgent=urgent,
         )
         sync_outer_operator_intent_to_inner(self)
 

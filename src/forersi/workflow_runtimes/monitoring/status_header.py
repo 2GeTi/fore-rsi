@@ -1789,18 +1789,26 @@ def _best_node_net_gain_vs_strongest_parent(
     for m in sorted(pool_ms, key=lambda x: 0 if x.condition in adopted else 1):
         if m.value is None:
             continue
+        is_ref = m.status == "reference"
         ckey = mc.comparison_key(m)
-        p_sum = mc.resolve_parent_metric_anchors(item, ckey, ctx.items_by_id, same_run_controls=m.parents)
+        p_sum = mc.resolve_parent_metric_anchors(
+            item,
+            ckey,
+            ctx.items_by_id,
+            same_run_controls=m.parents,
+            allow_reference=is_ref,
+            candidate_is_reference=is_ref,
+        )
         if (sp := p_sum.strongest_parent) is not None:
             rval, rlbl = sp.value, f"#{sp.resolved_id}"
         elif (fb := frontier.baselines_by_key.get(ckey)) is not None:
             rval, rlbl = fb.value, f"#{fb.source.exploration_id}"
         else:
             continue
-        pct = mc.relative_improvement_percent(m, rval)
+        pct = mc.relative_improvement_percent(m, rval, allow_reference=is_ref)
         if pct is not None and (best_pct is None or pct > best_pct):
             best_pct = pct
-            best_lbl = f"{rlbl}{' (screen)' if m.status == 'reference' else ''}"
+            best_lbl = f"{rlbl}{' (screen)' if is_ref else ''}"
     return best_pct, best_lbl
 
 
@@ -2233,6 +2241,7 @@ def _build_skills_and_diagnostic_artifacts_line(ctx: _SessionTelemetryContext) -
 
     role_sk: dict[str, set[str]] = {}
     role_all_sk: dict[str, bool] = {}
+    seat_sk: dict[str, list[tuple[str, tuple[str, ...]]]] = {}
     role_kb: dict[str, set[str]] = {}
     seat_kb: dict[str, list[tuple[str, tuple[str, ...]]]] = {}
     for m_key, m_entry in sorted(ctx.agent_states.items()):
@@ -2240,12 +2249,15 @@ def _build_skills_and_diagnostic_artifacts_line(ctx: _SessionTelemetryContext) -
         if m_entry.get("state") == "retired" or not r_name or r_name in ("Coordinator", "Checker"):
             continue
         _, m_sk, m_kb = _resolve_member_mounts(ctx, m_key)
-        role_sk.setdefault(r_name, set()).update(m_sk)
-        if m_sk and set(m_sk) == set(ctx.session_skill_slugs):
-            role_all_sk[r_name] = True
+        seat_short = m_key.rsplit("/", 1)[-1]
+        if ctx.session_skill_slugs:
+            role_sk.setdefault(r_name, set()).update(m_sk)
+            seat_sk.setdefault(r_name, []).append((seat_short, m_sk))
+            if m_sk and set(m_sk) == set(ctx.session_skill_slugs):
+                role_all_sk[r_name] = True
         if ctx.session_knowledge_slugs:
             role_kb.setdefault(r_name, set()).update(m_kb)
-            seat_kb.setdefault(r_name, []).append((m_key.rsplit("/", 1)[-1], m_kb))
+            seat_kb.setdefault(r_name, []).append((seat_short, m_kb))
 
     need_sk = not role_sk and bool(ctx.session_skill_slugs)
     need_kb = not role_kb and bool(ctx.session_knowledge_slugs)
@@ -2276,17 +2288,36 @@ def _build_skills_and_diagnostic_artifacts_line(ctx: _SessionTelemetryContext) -
 
     clauses: list[str] = []
     if role_sk:
-        sk_parts = [
-            f"{r}: none"
-            if not (ms := sorted(role_sk[r]))
-            else (
-                f"{r}: all {len(ms)} ({', '.join(f'`{s}`' for s in ms[:3])}, ...)"
-                if role_all_sk.get(r) and len(ms) > 4
-                else f"{r}: {', '.join(f'`{s}`' for s in ms[:5])}"
-                f"{f' (+{len(ms) - 5} more)' if len(ms) > 5 else ''}"
-            )
-            for r in sorted(role_sk)
-        ]
+        all_sk_set = set(ctx.session_skill_slugs)
+        sk_parts: list[str] = []
+        for r in sorted(role_sk):
+            seats = seat_sk.get(r, [])
+            if len(seats) > 1 and len({frozenset(sks) for _, sks in seats}) > 1:
+                bits = [
+                    f"`{sn}`=all {len(sks)}"
+                    if all_sk_set and set(sks) == all_sk_set and len(sks) > 3
+                    else (
+                        f"`{sn}`=[{', '.join(f'`{s}`' for s in sks[:4])}"
+                        f"{f' (+{len(sks) - 4})' if len(sks) > 4 else ''}]"
+                        if sks
+                        else f"`{sn}`=none"
+                    )
+                    for sn, sks in seats[:6]
+                ]
+                if len(seats) > 6:
+                    bits.append(f"+{len(seats) - 6} more")
+                sk_parts.append(f"{r} (sharded: {', '.join(bits)})")
+            else:
+                ms = sorted(role_sk[r])
+                if not ms:
+                    sk_parts.append(f"{r}: none")
+                elif role_all_sk.get(r) and len(ms) > 4:
+                    sk_parts.append(f"{r}: all {len(ms)} ({', '.join(f'`{s}`' for s in ms[:3])}, ...)")
+                else:
+                    sk_parts.append(
+                        f"{r}: {', '.join(f'`{s}`' for s in ms[:5])}"
+                        f"{f' (+{len(ms) - 5} more)' if len(ms) > 5 else ''}"
+                    )
         clauses.append("role skill mounts: " + "; ".join(sk_parts))
     elif ctx.session_skill_slugs:
         clauses.append(f"{len(ctx.session_skill_slugs)} session skill(s) snapshotted")

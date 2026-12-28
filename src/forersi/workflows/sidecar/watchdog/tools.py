@@ -280,14 +280,16 @@ class CoordinatorAgent(BaseCoordinatorAgent):
         note: RequiredText,
         interpreted_intent: str | None = None,
         expanded_checks: list[str] | None = None,
+        urgent: bool = False,
         *,
         workflow: SidecarWatchdogWorkflow,
     ) -> dict[str, str]:
-        """Deliver an operator oversight focus note to `Watchdog`."""
+        """Deliver an operator oversight focus note to `Watchdog` (queued by default; set `urgent=True` to preempt)."""
         return await steer_lead_member_tool(
             note,
             interpreted_intent=interpreted_intent,
             expanded_checks=expanded_checks,
+            urgent=urgent,
             workflow=workflow,
         )
 

@@ -203,6 +203,18 @@ class EvaluationRung(BaseModel):
     )
     declared_seconds: FiniteFloat | None = Field(default=None, gt=0)
     timeout_seconds: FiniteFloat | None = Field(default=None, ge=1.0)
+    early_stop_max_regression_pct: FiniteFloat | None = Field(
+        default=None,
+        gt=0,
+        description="Optional per-rung regression early-stop threshold (overrides contract default).",
+    )
+    early_stop_max_regression_by_metric: dict[str, FiniteFloat] = Field(
+        default_factory=dict,
+        description=(
+            "Optional per-metric regression early-stop overrides on this rung "
+            "(e.g. `{'accuracy': 0.01, 'throughput': 5.0}`)."
+        ),
+    )
     metrics: tuple[str, ...] = Field(
         default=(),
         description="Optional subset of metric names evaluated by this rung.",
@@ -239,6 +251,11 @@ class EvaluationRung(BaseModel):
         self.scope = clean_scope
         self.is_canonical = resolved_canonical
         self.metrics = tuple(dict.fromkeys(m.strip() for m in self.metrics if str(m).strip()))
+        self.early_stop_max_regression_by_metric = {
+            k.strip().lower(): float(v)
+            for k, v in self.early_stop_max_regression_by_metric.items()
+            if str(k).strip() and float(v) > 0.0
+        }
         return self
 
 
@@ -357,6 +374,10 @@ class DeterministicEvalContract(BaseModel):
     supports_warm_reuse: bool = False
     stall_timeout_seconds: FiniteFloat | None = Field(default=None, ge=1.0)
     early_stop_max_regression_pct: FiniteFloat | None = Field(default=None, gt=0)
+    early_stop_max_regression_by_metric: dict[str, FiniteFloat] = Field(
+        default_factory=dict,
+        description="Optional contract-wide per-metric regression early-stop thresholds (`{metric_name: pct}`).",
+    )
     milestone_file: str = Field(default=_DEFAULT_MILESTONES_RELPATH)
     cleanup_command: str = ""
 
@@ -408,6 +429,11 @@ class DeterministicEvalContract(BaseModel):
         )
         self.topology_paths = _norm_globs(self.topology_paths)
         self.topology_spec_patterns = clean_specs
+        self.early_stop_max_regression_by_metric = {
+            k.strip().lower(): float(v)
+            for k, v in self.early_stop_max_regression_by_metric.items()
+            if str(k).strip() and float(v) > 0.0
+        }
         self.hot_reload_paths = _norm_globs(self.hot_reload_paths)
         self.milestone_file = clean_milestone
         self.cleanup_command = self.cleanup_command.strip()
@@ -475,6 +501,26 @@ class DeterministicEvalContract(BaseModel):
             else (7200.0 if self.is_canonical_mode(mode) else 300.0)
         )
         return min(limit, _MAX_INLINE_SCREEN_TIMEOUT_SECONDS) if inline else limit
+
+    def resolve_early_stop_max_regression_pct(
+        self,
+        mode: _DeterministicEvalMode,
+        *,
+        metric: str | None = None,
+    ) -> float | None:
+        """Resolve early-stop regression threshold: rung+metric -> rung -> contract+metric -> contract."""
+        metric_low = (metric or "").strip().lower()
+        rung = self.ladder.resolve_rung(mode)
+        if rung is not None:
+            if metric_low and metric_low in rung.early_stop_max_regression_by_metric:
+                return float(rung.early_stop_max_regression_by_metric[metric_low])
+            if rung.early_stop_max_regression_pct is not None:
+                return float(rung.early_stop_max_regression_pct)
+        if metric_low and metric_low in self.early_stop_max_regression_by_metric:
+            return float(self.early_stop_max_regression_by_metric[metric_low])
+        if self.early_stop_max_regression_pct is not None:
+            return float(self.early_stop_max_regression_pct)
+        return None
 
 
 class _ReadonlyFileEntry(BaseModel):
@@ -1495,6 +1541,7 @@ async def execute_deterministic_evaluation(
                 evaluation_scope=effective_scope,
                 exploration_id=exploration_id,
                 max_regression_pct=contract.early_stop_max_regression_pct,
+                contract=contract,
                 ancestor_baselines=baselines,
             )
             if stop_note:
@@ -1532,6 +1579,7 @@ async def execute_deterministic_evaluation(
                 evaluation_scope=effective_scope,
                 exploration_id=exploration_id,
                 max_regression_pct=contract.early_stop_max_regression_pct,
+                contract=contract,
                 ancestor_baselines=baselines,
             )
             if stop_note:
@@ -2253,6 +2301,7 @@ def _poll_milestones_file(
     evaluation_scope: str = "global",
     exploration_id: str,
     max_regression_pct: float | None,
+    contract: DeterministicEvalContract | None = None,
     ancestor_baselines: Mapping[tuple[str, str, str], tuple[ParentMetricValue, ...]],
 ) -> tuple[int, str | None]:
     if not milestones_path.is_file():
@@ -2296,8 +2345,16 @@ def _poll_milestones_file(
                 )
             )
             collected[parsed.condition, parsed.metric] = parsed
+            effective_max_reg = (
+                contract.resolve_early_stop_max_regression_pct(
+                    rung_id or evaluation_mode,
+                    metric=parsed.metric,
+                )
+                if contract is not None
+                else max_regression_pct
+            )
             if (
-                max_regression_pct is not None
+                effective_max_reg is not None
                 and exploration_id != BASELINE_ID
                 and parsed.value is not None
                 and parsed.status in ("valid", "reference")
@@ -2317,12 +2374,12 @@ def _poll_milestones_file(
                         / abs(ref_val)
                         * 100.0
                     )
-                    if reg_pct > float(max_regression_pct):
+                    if reg_pct > float(effective_max_reg):
                         return (
                             new_offset,
                             f"Milestone `{parsed.condition} / {parsed.metric}`={parsed.value} "
                             f"{parsed.unit} regressed {reg_pct:.2f}% (> "
-                            f"{float(max_regression_pct):g}%) vs ancestor baseline {ref_val}.",
+                            f"{float(effective_max_reg):g}%) vs ancestor baseline {ref_val}.",
                         )
     return new_offset, None
 

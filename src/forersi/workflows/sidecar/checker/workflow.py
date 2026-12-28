@@ -615,8 +615,8 @@ class SidecarCheckerWorkflow(
                     self._busy_checkers.add(chosen)
                     return chosen
 
-                raw_cap = self.agent_scheduler.max_concurrent_role(CheckerAgent)
-                if raw_cap == "unlimited":
+                raw_cap = self.agent_scheduler.max_role_slots(CheckerAgent)
+                if raw_cap is None:
                     can_spawn = max_parallel_cap is None or (
                         sum(
                             1
@@ -868,6 +868,7 @@ class SidecarCheckerWorkflow(
         *,
         interpreted_intent: str | None = None,
         expanded_checks: list[str] | None = None,
+        urgent: bool = False,
     ) -> None:
         """Persist durable `steer_checker` directives across zero-history blind resets and wake active slots."""
         cleaned = note.strip()
@@ -893,7 +894,7 @@ class SidecarCheckerWorkflow(
         await self.wake_lead_member(
             "operator_steering",
             merged_directive,
-            steer=True,
+            steer=urgent,
         )
 
     async def record_active_checker_seats(self) -> None:

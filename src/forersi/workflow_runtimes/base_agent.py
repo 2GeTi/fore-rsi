@@ -379,7 +379,7 @@ class BaseAgent:
         return self.base_workflow.workflow_accessible_directories()
 
     def mounted_skills(self) -> tuple["SnapshottedSkill", ...]:
-        """Return session skills mounted onto this member (empty when `mounts_session_skills` is `False`)."""
+        """Return session skills mounted onto this member (empty when `mounts_session_skills` is `False` or `['none']`)."""
         if not self.mounts_session_skills:
             return ()
         all_skills = self.base_workflow.session_skills
@@ -392,6 +392,8 @@ class BaseAgent:
         )
         if not requested:
             return all_skills
+        if any(tok.strip().lower() == "none" for tok in requested):
+            return ()
         requested_set = set(requested)
         return tuple(
             skill
@@ -421,10 +423,20 @@ class BaseAgent:
         )
         if not requested:
             return tuple((kb, None, kb.directory) for kb in all_kbs)
+        if any(tok.strip().lower() == "none" for tok in requested):
+            return ()
 
         slices: list[tuple[SnapshottedKnowledge, str | None, Path]] = []
         seen: set[tuple[str, str | None]] = set()
-        for raw_spec in requested:
+        effective_specs = list(requested)
+        # Preserve `general/research-and-learning` meta-knowledge automatically on narrowed seats
+        # whenever `general` is snapshotted on the session (unless `['none']` was requested).
+        if not any(
+            spec.strip().lower() in ("general", "general/research-and-learning")
+            for spec in effective_specs
+        ):
+            effective_specs.append("general/research-and-learning")
+        for raw_spec in effective_specs:
             pkg_tok, subtopic = parse_knowledge_slice_spec(raw_spec)
             pkg_low = pkg_tok.lower()
             matched = next(
@@ -439,6 +451,12 @@ class BaseAgent:
                 None,
             )
             if matched is None:
+                continue
+            if (
+                subtopic
+                and raw_spec not in requested
+                and not matched.resolve_focus_directory(subtopic).is_dir()
+            ):
                 continue
             key = (matched.slug, subtopic)
             if key in seen:
@@ -3015,6 +3033,51 @@ class BaseAgent:
     def sync_accessible_directories(self) -> None:
         """Refresh `self.agent_runtime` accessible directory roots when target workspaces change."""
         self.agent_runtime.set_extra_directories(self.extra_accessible_directories())
+
+    def apply_allocation_update(
+        self,
+        *,
+        specialty: str | None = None,
+        skills: tuple[str, ...] | None = None,
+        knowledge: tuple[str, ...] | None = None,
+        max_subagents: int | None,
+        auto_compact_tokens: int,
+    ) -> bool:
+        """Apply live scheduler allocation changes in order: mounts/skills -> prompt -> runtime config.
+
+        Returns `True` when `max_subagents` changed so the scheduler can wake subagent waiters.
+        """
+        cfg = self.agent_runtime.agent_config
+        cap_changed = cfg.max_subagents != max_subagents
+        ctx_changed = cfg.auto_compact_tokens != auto_compact_tokens
+        mount_changed = False
+        if specialty is not None or skills is not None or knowledge is not None:
+            new_specialty = specialty.strip() if specialty is not None else self.specialty
+            new_skills = skills if skills is not None else cfg.skills
+            new_knowledge = knowledge if knowledge is not None else cfg.knowledge
+            if (
+                self.specialty != new_specialty
+                or cfg.specialty != new_specialty
+                or cfg.skills != new_skills
+                or cfg.knowledge != new_knowledge
+                or self._allocated_skill_names != new_skills
+                or self._allocated_knowledge_names != new_knowledge
+            ):
+                self.specialty = new_specialty
+                cfg.specialty = new_specialty
+                cfg.skills = new_skills
+                cfg.knowledge = new_knowledge
+                self._allocated_skill_names = new_skills
+                self._allocated_knowledge_names = new_knowledge
+                self.agent_runtime.skill_directories = self.mounted_skill_directories()
+                mount_changed = True
+        cfg.max_subagents = max_subagents
+        cfg.auto_compact_tokens = auto_compact_tokens
+        if mount_changed:
+            self.refresh_system_prompt()
+        if mount_changed or cap_changed or ctx_changed:
+            self.agent_runtime.refresh_agent_config()
+        return cap_changed
 
     def update_system_prompt(self, system_prompt: str) -> None:
         """Update `self.system_prompt` and refresh on-disk/runtime instructions when bytes change."""

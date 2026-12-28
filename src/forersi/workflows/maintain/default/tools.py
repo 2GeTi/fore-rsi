@@ -172,14 +172,16 @@ class CoordinatorAgent(BaseCoordinatorAgent):
         note: RequiredText,
         interpreted_intent: str | None = None,
         expanded_checks: list[str] | None = None,
+        urgent: bool = False,
         *,
         workflow: ForersiMaintainWorkflow,
     ) -> dict[str, str]:
-        """Deliver an immediate operator steering instruction and expanded checks to `Maintainer`."""
+        """Deliver an operator steering instruction and expanded checks to `Maintainer` (`urgent=True` preempts active turn)."""
         return await steer_lead_member_tool(
             note,
             interpreted_intent=interpreted_intent,
             expanded_checks=expanded_checks,
+            urgent=urgent,
             workflow=workflow,
         )
 

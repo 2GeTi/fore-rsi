@@ -108,6 +108,28 @@ __all__ = [
 ]
 
 _ARTIFACTS_DIR_NAME = "artifacts"
+_SSH_TRANSPORT_MAX_RETRIES = 2
+_SSH_TRANSPORT_BACKOFF_SECONDS: tuple[float, ...] = (3.0, 8.0)
+_SSH_TRANSPORT_FAULT_SIGNATURES: tuple[str, ...] = (
+    "exited with code 255",
+    "connection closed by remote host",
+    "connection reset by peer",
+    "broken pipe",
+    "kex_exchange_identification",
+    "ssh_exchange_identification",
+    "client_loop: send disconnect",
+    "connection timed out",
+)
+
+
+def _is_transient_ssh_transport_fault(result: DeterministicEvalResult) -> bool:
+    """Return `True` when a deterministic run failed with a clean transient SSH/transport disconnect."""
+    if result.kind != "infra_fault" or not result.cleanup_ok:
+        return False
+    if result.exit_code == 255:
+        return True
+    reason_low = (result.reason or "").lower()
+    return any(sig in reason_low for sig in _SSH_TRANSPORT_FAULT_SIGNATURES)
 
 
 @dataclass(slots=True)
@@ -239,6 +261,7 @@ class DeterministicEvalScheduler:
         self._wave_arrival_counter: int = 0
         self._aborted_eval_items: set[str] = set()
         self._pending_resume_cleanup_ids: set[str] = set()
+        self._attempted_baseline_cal_rungs: set[str] = set()
         self._settlement_tasks: set[asyncio.Task[None]] = set()
         self._settlement_tasks_by_id: dict[str, asyncio.Task[None]] = {}
         self._shared_rw_lock: _SharedHarnessRWLock = _SharedHarnessRWLock()
@@ -459,12 +482,21 @@ class DeterministicEvalScheduler:
         """Record deterministic arrival order when `exploration_id` enters `fifo_queue`."""
         self._ensure_wave_entry(exploration_id)
 
-    def on_item_released(self, exploration_id: str, *, requeued: bool = False) -> None:
+    def on_item_released(
+        self,
+        exploration_id: str,
+        *,
+        requeued: bool = False,
+        aborted_calibration_mode: str | None = None,
+    ) -> None:
         """Reconcile wave tracking when `exploration_id` leaves `active_leases` or `fifo_queue`."""
+        eid = exploration_id.strip()
         if requeued:
-            self._ensure_wave_entry(exploration_id)
+            self._ensure_wave_entry(eid)
         else:
-            self._wave_entries.pop(exploration_id.strip(), None)
+            self._wave_entries.pop(eid, None)
+        if eid == BASELINE_ID and aborted_calibration_mode:
+            self._attempted_baseline_cal_rungs.discard(aborted_calibration_mode.strip().lower())
 
     def mark_aborted(self, exploration_id: str) -> None:
         """Signal any running 0-token evaluation on `exploration_id` to terminate immediately."""
@@ -547,6 +579,7 @@ class DeterministicEvalScheduler:
             self.readonly_manifest = manifest
             self.fault_reason = None
             self._consecutive_unknown_crashes = 0
+            self._attempted_baseline_cal_rungs.clear()
             self._wave_entries.clear()
             for qid in self.table.fifo_queue:
                 self._ensure_wave_entry(qid)
@@ -658,6 +691,106 @@ class DeterministicEvalScheduler:
                             self._run_unit_group_wave(lease.units)
                         )
 
+    def pending_baseline_calibration_rungs(self) -> tuple[str, ...]:
+        """Return non-canonical ladder rungs needing priority `#0` reference calibration after `#0` settled."""
+        contract = self.contract
+        if contract is None or self.fault_reason is not None:
+            return ()
+        if BASELINE_ID in self.table.active_leases:
+            return ()
+        try:
+            base_item = self.workflow.exploration_pool.get(BASELINE_ID)
+        except FileNotFoundError:
+            return ()
+        if base_item.status != "mature":
+            return ()
+        if not any(m.status == "valid" and m.value is not None for m in base_item.measurements):
+            return ()
+
+        cal_rungs = contract.calibration_rungs_for_baseline()
+        if not cal_rungs:
+            return ()
+
+        base_covered_pairs = {
+            (m.condition, m.metric)
+            for m in base_item.measurements
+            if m.status in ("valid", "reference") and m.value is not None
+        }
+        base_covered_rungs = {
+            (m.rung_id or "").strip().lower()
+            for m in base_item.measurements
+            if m.status == "reference" and m.value is not None and (m.rung_id or "").strip()
+        }
+        pool_items = self.workflow.exploration_pool.list()
+        missing_rungs_from_candidates: set[str] = set()
+        has_any_missing_ref = False
+        for cand in pool_items:
+            if cand.exploration_id == BASELINE_ID or cand.status == "rejected":
+                continue
+            for row in (
+                *cand.measurements,
+                *(m for st in cand.prior_stage_evaluations for m in st.measurements),
+            ):
+                if (
+                    row.status == "reference"
+                    and row.value is not None
+                    and (row.condition, row.metric) not in base_covered_pairs
+                ):
+                    has_any_missing_ref = True
+                    if row.rung_id and row.rung_id.strip():
+                        missing_rungs_from_candidates.add(row.rung_id.strip().lower())
+
+        pending: list[str] = []
+        for rung in cal_rungs:
+            key = rung.rung_id.lower()
+            if key in self._attempted_baseline_cal_rungs:
+                continue
+            if key in missing_rungs_from_candidates or (
+                key not in base_covered_rungs
+                and (
+                    not any(m.status == "reference" for m in base_item.measurements)
+                    or has_any_missing_ref
+                )
+            ):
+                pending.append(rung.rung_id)
+        return tuple(pending)
+
+    def on_new_reference_condition_observed(
+        self,
+        measurements: Sequence[ExperimentMetricResult],
+    ) -> None:
+        """Trigger priority `#0` incremental reference re-calibration when a new reference condition appears."""
+        if self.contract is None or self.fault_reason is not None:
+            return
+        try:
+            base_item = self.workflow.exploration_pool.get(BASELINE_ID)
+        except FileNotFoundError:
+            return
+        if not any(m.status == "valid" and m.value is not None for m in base_item.measurements):
+            return
+        base_covered = {
+            (m.condition, m.metric)
+            for m in base_item.measurements
+            if m.status in ("valid", "reference") and m.value is not None
+        }
+        missing_rows = [
+            m
+            for m in measurements
+            if m.status == "reference"
+            and m.value is not None
+            and (m.condition, m.metric) not in base_covered
+        ]
+        if not missing_rows:
+            return
+        for row in missing_rows:
+            if row.rung_id and row.rung_id.strip():
+                self._attempted_baseline_cal_rungs.discard(row.rung_id.strip().lower())
+            else:
+                for rung in self.contract.calibration_rungs_for_baseline():
+                    self._attempted_baseline_cal_rungs.discard(rung.rung_id.lower())
+        self.ensure_wave_supervisor()
+        self.table.notify_queue()
+
     async def dispatch_deterministic_waves(self) -> None:
         """Pre-check queued batches off-lease, pack parallel unit groups, and co-lease affinity waves."""
         async with self._wave_dispatch_lock:
@@ -674,6 +807,60 @@ class DeterministicEvalScheduler:
                 or not (self.table.runbook_ready or self.workflow.runbook_path.is_file())
             ):
                 return
+
+            # Priority 0: incremental `#0` reference calibration when `#0` is already settled/mature
+            # and a new non-canonical rung or candidate reference condition needs aligned `#0` parity.
+            pending_cal_rungs = self.pending_baseline_calibration_rungs()
+            if pending_cal_rungs and BASELINE_ID not in self.table.active_leases:
+                next_cal_rung = pending_cal_rungs[0]
+                with suppress(FileNotFoundError):
+                    base_item = self.workflow.exploration_pool.get(BASELINE_ID)
+                    total_u = max(1, len(self.table.resource_units))
+                    needed_u = max(1, min(int(base_item.required_units or 1), total_u))
+                    free_u = list(self.table.free_units())
+                    cal_group: tuple[str, ...] | None = None
+                    if len(free_u) >= needed_u:
+                        cal_group = tuple(free_u[:needed_u])
+                    else:
+                        cal_group = next(
+                            (
+                                grp
+                                for grp, task in self._wave_runners.items()
+                                if not task.done() and len(grp) == needed_u
+                            ),
+                            None,
+                        )
+                    if cal_group is not None:
+                        prev_queued_mode = self.table.queued_modes.get(BASELINE_ID)
+                        self.table.queued_modes[BASELINE_ID] = next_cal_rung
+                        try:
+                            self.table.claim_units(
+                                BASELINE_ID,
+                                owner=AUTO_EVAL_AGENT_NAME,
+                                resource_ids=list(cal_group),
+                                note=f"0-token #0 ladder calibration ({next_cal_rung})",
+                                allow_mature_baseline_calibration=True,
+                            )
+                        except ValueError:
+                            if prev_queued_mode is None:
+                                self.table.queued_modes.pop(BASELINE_ID, None)
+                            else:
+                                self.table.queued_modes[BASELINE_ID] = prev_queued_mode
+                        else:
+                            self._attempted_baseline_cal_rungs.add(next_cal_rung.lower())
+                            self._replan_unit_group_wave_order(cal_group)
+                            existing_runner = self._wave_runners.get(cal_group)
+                            if existing_runner is None or existing_runner.done():
+                                spawn = (
+                                    self.workflow.spawn_pool_worker_task
+                                    if self.workflow.active_pool_workspace_id is not None
+                                    else asyncio.create_task
+                                )
+                                self._wave_runners[cal_group] = spawn(
+                                    self._run_unit_group_wave(cal_group)
+                                )
+                            self.workflow.save_checkpoint()
+                            self.workflow.publish_agent_states()
 
             candidate_ids = [
                 eid
@@ -1436,7 +1623,7 @@ class DeterministicEvalScheduler:
                     )
                     self._wave_entries.pop(eid, None)
                     if cal_rows_reattached:
-                        with suppress(ValueError, OSError, RuntimeError):
+                        try:
                             await asyncio.to_thread(
                                 self.table.record_baseline_reference_measurements,
                                 cal_rows_reattached,
@@ -1446,6 +1633,13 @@ class DeterministicEvalScheduler:
                                 ),
                                 experimenter_name=AUTO_EVAL_AGENT_NAME,
                                 experimenter_model=None,
+                            )
+                        except (ValueError, OSError, RuntimeError) as cal_err:
+                            logger.warning(
+                                "Failed to persist #0 auto-calibrated reference measurements "
+                                "({} mode): {}",
+                                eval_mode,
+                                cal_err,
                             )
                     cur_cal_lease = self.table.active_leases.get(eid)
                     if cur_cal_lease is not None and cur_cal_lease.interrupted:
@@ -1695,7 +1889,7 @@ class DeterministicEvalScheduler:
         dict[tuple[str, str, str], tuple[ParentMetricValue, ...]],
         float,
     ]:
-        """Run one leased 0-token evaluation under `_shared_rw_lock` read protection."""
+        """Run one leased 0-token evaluation under `_shared_rw_lock`, with bounded SSH transport retries."""
         eid = lease.item_id
         ws_path = (
             Path(item.code_workspace_path).resolve()
@@ -1774,43 +1968,99 @@ class DeterministicEvalScheduler:
             active_span_opened = True
 
         preserved_on_cancel = False
-        await self._shared_rw_lock.acquire_read()
+        attempt = 0
+        cur_reattach = reattach_pid
+        cur_prior_elapsed = prior_elapsed_seconds
+        active_contract = contract
         try:
-            result = await execute_deterministic_evaluation(
-                contract=contract,
-                manifest=self.readonly_manifest,
-                session_directory=self.workflow.session_directory,
-                shared_directory=self.workflow.shared_directory,
-                runtime_directory=self.workflow.runtime_directory,
-                item_directory=item_dir,
-                workspace_path=ws_path,
-                parent_workspace_path=parent_ws,
-                exploration_id=eid,
-                evaluation_mode=evaluation_mode,
-                leased_units=lease.units,
-                planned_execution_mode=planned_exec,
-                resident_topology=resident_topology,
-                topology_key=topology_key,
-                target_metrics=item.target_metrics,
-                ancestor_baselines=ancestors_baselines,
-                inline=inline,
-                reattach_pid=reattach_pid,
-                prior_elapsed_seconds=prior_elapsed_seconds,
-                on_pid_started=_bind_pid,
-                should_abort=lambda: self._should_abort_run(eid, inline=inline),
-                preserve_process_on_cancel=(
-                    None if inline else self._should_preserve_process_on_cancel
-                ),
-                run_cleanup_fn=_run_cleanup,
-                on_cleanup_result=_on_cleanup_result,
-            )
+            while True:
+                await self._shared_rw_lock.acquire_read()
+                try:
+                    if attempt > 0:
+                        latest_contract = self.contract
+                        if (
+                            latest_contract is None
+                            or self.fault_reason is not None
+                            or self.workflow.should_stop_execution()
+                            or eid in self._aborted_eval_items
+                        ):
+                            break
+                        active_contract = latest_contract
+                    result = await execute_deterministic_evaluation(
+                        contract=active_contract,
+                        manifest=self.readonly_manifest,
+                        session_directory=self.workflow.session_directory,
+                        shared_directory=self.workflow.shared_directory,
+                        runtime_directory=self.workflow.runtime_directory,
+                        item_directory=item_dir,
+                        workspace_path=ws_path,
+                        parent_workspace_path=parent_ws,
+                        exploration_id=eid,
+                        evaluation_mode=evaluation_mode,
+                        leased_units=lease.units,
+                        planned_execution_mode=planned_exec,
+                        resident_topology=resident_topology,
+                        topology_key=topology_key,
+                        target_metrics=item.target_metrics,
+                        ancestor_baselines=ancestors_baselines,
+                        inline=inline,
+                        reattach_pid=cur_reattach,
+                        prior_elapsed_seconds=cur_prior_elapsed,
+                        on_pid_started=_bind_pid,
+                        should_abort=lambda: self._should_abort_run(eid, inline=inline),
+                        preserve_process_on_cancel=(
+                            None if inline else self._should_preserve_process_on_cancel
+                        ),
+                        run_cleanup_fn=_run_cleanup,
+                        on_cleanup_result=_on_cleanup_result,
+                    )
+                finally:
+                    self._shared_rw_lock.release_read()
+                if (
+                    attempt >= _SSH_TRANSPORT_MAX_RETRIES
+                    or self.workflow.should_stop_execution()
+                    or eid in self._aborted_eval_items
+                    or not _is_transient_ssh_transport_fault(result)
+                ):
+                    break
+                backoff = _SSH_TRANSPORT_BACKOFF_SECONDS[
+                    min(attempt, len(_SSH_TRANSPORT_BACKOFF_SECONDS) - 1)
+                ]
+                attempt += 1
+                logger.warning(
+                    "Transient SSH transport fault on `#{}` ({} mode, exit_code={}); "
+                    "0-token transport retry {}/{} in {:.1f}s without waking Experimenter LLM: {}",
+                    eid,
+                    evaluation_mode,
+                    result.exit_code,
+                    attempt,
+                    _SSH_TRANSPORT_MAX_RETRIES,
+                    backoff,
+                    result.reason[:200],
+                )
+                with suppress(TimeoutError):
+                    await asyncio.wait_for(
+                        self.workflow.wait_for_first_signal(
+                            self.workflow.stop_requested.wait(),
+                            self.workflow.task.wait_for_stop(),
+                        ),
+                        timeout=backoff,
+                    )
+                if (
+                    self.workflow.should_stop_execution()
+                    or eid in self._aborted_eval_items
+                    or self.contract is None
+                    or self.fault_reason is not None
+                ):
+                    break
+                cur_reattach = None
+                cur_prior_elapsed = 0.0
         except asyncio.CancelledError:
             preserved_on_cancel = bool(
                 not inline and self._should_preserve_process_on_cancel() and is_pid_alive(lease.pid)
             )
             raise
         finally:
-            self._shared_rw_lock.release_read()
             if not preserved_on_cancel and not is_pid_alive(lease.pid):
                 lease.pid = None
             ended_clock = self.workflow.sample_active_work_clock()
@@ -1844,7 +2094,7 @@ class DeterministicEvalScheduler:
                 fallback_started_monotonic=started_monotonic,
             )
             if eid == BASELINE_ID and baseline_reference_rows:
-                with suppress(ValueError, OSError, RuntimeError):
+                try:
                     await asyncio.to_thread(
                         self.table.record_baseline_reference_measurements,
                         baseline_reference_rows,
@@ -1854,6 +2104,12 @@ class DeterministicEvalScheduler:
                         ),
                         experimenter_name=AUTO_EVAL_AGENT_NAME,
                         experimenter_model=None,
+                    )
+                except (ValueError, OSError, RuntimeError) as cal_err:
+                    logger.warning(
+                        "Failed to persist #0 auto-calibrated reference measurements during "
+                        "wave settlement: {}",
+                        cal_err,
                     )
             self.workflow.save_checkpoint()
             self.workflow.explorers.wake_all()

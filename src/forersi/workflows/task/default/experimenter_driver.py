@@ -550,7 +550,15 @@ class ExperimentLeaseTable:
                         and proactive_frontier.exploration_id is not None
                     ):
                         target_frontier_id = proactive_frontier.exploration_id
-                        if target_frontier_id != self.last_infra_frontier_id:
+                        settled_eval_count = self._count_settled_evaluations()
+                        should_rescan_same_frontier = (
+                            self.proactive_infra_ready
+                            and settled_eval_count > self.proactive_infra_settled_eval_count
+                        )
+                        if (
+                            target_frontier_id != self.last_infra_frontier_id
+                            or should_rescan_same_frontier
+                        ):
                             prior_frontier_id = self.last_infra_frontier_id
                             needs_frontier_infra = await asyncio.to_thread(
                                 self._should_wake_proactive_infra_on_frontier,
@@ -560,10 +568,15 @@ class ExperimentLeaseTable:
                             )
                             self.last_infra_frontier_id = target_frontier_id
                             self.proactive_infra_ready = not needs_frontier_infra
-                            self.proactive_infra_turns_on_frontier = 0
+                            if needs_frontier_infra or target_frontier_id != prior_frontier_id:
+                                self.proactive_infra_turns_on_frontier = 0
+                            self.proactive_infra_settled_eval_count = settled_eval_count
                             self.workflow.checkpoint.last_infra_frontier_id = target_frontier_id
                             self.workflow.checkpoint.proactive_infra_ready = (
                                 self.proactive_infra_ready
+                            )
+                            self.workflow.checkpoint.proactive_infra_settled_eval_count = (
+                                self.proactive_infra_settled_eval_count
                             )
                             if self.proactive_infra_ready:
                                 self.workflow.save_checkpoint()
@@ -1600,7 +1613,7 @@ class ExperimentLeaseTable:
         return 3
 
     def ordered_queued_ids(self, *, exclude_deferred: bool = False) -> list[str]:
-        """Return `queued_for_experiment` IDs ordered strictly by objective evaluation tier (`#0 -> screen-verified full -> screen -> bare full`)."""
+        """Return `queued_for_experiment` IDs ordered strictly by objective evaluation tier (`#0 -> screen-verified full -> non-canonical rungs by tier -> bare full`)."""
         eligible: list[tuple[str, ExplorationItem]] = []
         for eid in list(self.fifo_queue):
             if exclude_deferred and eid in self.deferred_until_queue_change:
@@ -1609,10 +1622,19 @@ class ExperimentLeaseTable:
                 item = self.workflow.exploration_pool.get(eid)
                 if item.status == "queued_for_experiment":
                     eligible.append((eid, item))
-        ordered = sorted(
-            eligible,
-            key=lambda pair: self.queue_priority_tier(pair[0], pair[1]),
-        )
+
+        contract = self.deterministic.contract
+
+        def _sort_key(pair: tuple[str, ExplorationItem]) -> tuple[int, int]:
+            qid, qitem = pair
+            tier = self.queue_priority_tier(qid, qitem)
+            if tier == 2 and contract is not None:
+                rung = contract.resolve_rung(self.queued_modes.get(qid, "screen"))
+                if rung is not None:
+                    return (tier, -int(rung.tier))
+            return (tier, 0)
+
+        ordered = sorted(eligible, key=_sort_key)
         return [eid for eid, _ in ordered]
 
     def render_worker_prompt(
@@ -2544,6 +2566,7 @@ class ExperimentLeaseTable:
         topology_key: str | None = None,
         is_inline_fast_screen: bool = False,
         recalibrate_estimate: bool = False,
+        allow_mature_baseline_calibration: bool = False,
     ) -> ActiveExperimentLease:
         """Atomically lease free or same-owner co-leased hardware units onto `exploration_id` for `owner`."""
         eid = exploration_id.strip()
@@ -2607,13 +2630,14 @@ class ExperimentLeaseTable:
                 )
                 existing.estimated_seconds = recalibrated
                 existing.live_target_seconds = live_target
-                pool_exec_updates: dict[str, object] = {
-                    "estimated_seconds": recalibrated,
-                    "topology_key": existing.topology_key,
-                }
-                if eff_exec is not None:
-                    pool_exec_updates["execution_mode"] = eff_exec
-                self.workflow.exploration_pool.update(eid, pool_exec_updates)
+                if item_now.status != "mature":
+                    pool_exec_updates: dict[str, object] = {
+                        "estimated_seconds": recalibrated,
+                        "topology_key": existing.topology_key,
+                    }
+                    if eff_exec is not None:
+                        pool_exec_updates["execution_mode"] = eff_exec
+                    self.workflow.exploration_pool.update(eid, pool_exec_updates)
                 self.workflow.publish_agent_states()
             if not requested or tuple(requested) == existing.units:
                 return existing
@@ -2638,7 +2662,13 @@ class ExperimentLeaseTable:
             return existing
 
         item = self.workflow.exploration_pool.get(eid)
-        if item.status not in ("queued_for_experiment", "experimenting"):
+        is_mature_base_cal = bool(
+            allow_mature_baseline_calibration
+            and eid == BASELINE_ID
+            and item.status == "mature"
+            and any(m.status == "valid" and m.value is not None for m in item.measurements)
+        )
+        if not is_mature_base_cal and item.status not in ("queued_for_experiment", "experimenting"):
             raise ValueError(f"Item `#{eid}` is `{item.status}`, not `queued_for_experiment`.")
 
         needed = max(1, min(int(item.required_units or 1), len(self.resource_units)))
@@ -2714,16 +2744,17 @@ class ExperimentLeaseTable:
             co_lease_standby=is_co_leased,
         )
         self.active_leases[eid] = lease
-        claim_updates: dict[str, object] = {
-            "status": "experimenting",
-            "experimenter_name": owner,
-            "experimenter_model": experimenter_model,
-            "estimated_seconds": calibrated_estimate,
-            "topology_key": eff_topo,
-        }
-        if execution_mode is not None:
-            claim_updates["execution_mode"] = execution_mode
-        self.workflow.exploration_pool.update(eid, claim_updates)
+        if not is_mature_base_cal:
+            claim_updates: dict[str, object] = {
+                "status": "experimenting",
+                "experimenter_name": owner,
+                "experimenter_model": experimenter_model,
+                "estimated_seconds": calibrated_estimate,
+                "topology_key": eff_topo,
+            }
+            if execution_mode is not None:
+                claim_updates["execution_mode"] = execution_mode
+            self.workflow.exploration_pool.update(eid, claim_updates)
         self.workflow.publish_agent_states()
         if self._has_idle_proactive_infra_window() or any(
             ag.inbox for ag in self._live_worker_agents.values()
@@ -2857,26 +2888,38 @@ class ExperimentLeaseTable:
     ) -> None:
         """Release any hardware units held by `exploration_id`."""
         eid = exploration_id.strip()
-        had_lease = pop_active_lease_and_advance_standby(self, eid) is not None
-        if had_lease:
+        released_lease = pop_active_lease_and_advance_standby(self, eid)
+        if released_lease is not None:
             self.last_hardware_busy_epoch = time.time()
             self.last_hardware_busy_elapsed = round(self.workflow.sample_active_work_clock(), 3)
             self.deferred_until_queue_change.clear()
         if deferred:
             self.deferred_until_queue_change.add(eid)
         if requeue:
+            requeued_normal = False
             with suppress(FileNotFoundError):
                 item = self.workflow.exploration_pool.get(eid)
-                if item.status == "experimenting":
-                    self.workflow.exploration_pool.update(
-                        eid,
-                        status="queued_for_experiment",
-                        estimated_seconds=None,
-                    )
-                self.open_queue_wait(eid)
-                if eid not in self.fifo_queue:
-                    self.fifo_queue.append(eid)
+                if item.status in ("queued_for_experiment", "experimenting"):
+                    if item.status == "experimenting":
+                        self.workflow.exploration_pool.update(
+                            eid,
+                            status="queued_for_experiment",
+                            estimated_seconds=None,
+                        )
+                    self.open_queue_wait(eid)
+                    if eid not in self.fifo_queue:
+                        self.fifo_queue.append(eid)
                     self.deterministic.on_item_released(eid, requeued=True)
+                    requeued_normal = True
+            if not requeued_normal:
+                self.queued_modes.pop(eid, None)
+                self.deterministic.on_item_released(
+                    eid,
+                    requeued=False,
+                    aborted_calibration_mode=(
+                        released_lease.evaluation_mode if released_lease is not None else None
+                    ),
+                )
         else:
             self.deterministic.on_item_released(eid, requeued=False)
         self.workflow.publish_agent_states()
@@ -3147,6 +3190,8 @@ class ExperimentLeaseTable:
             m.status != "failed" and m.value is not None for m in submission.measurements
         ):
             self.workflow.record_baseline_measured_profile_digest()
+        elif eid != BASELINE_ID:
+            self.deterministic.on_new_reference_condition_observed(submission.measurements)
         if ev := self.item_events.get(eid):
             ev.set()
         self.workflow.publish_agent_states()
@@ -3383,7 +3428,7 @@ class ExperimentLeaseTable:
                 or self.workflow.agent_scheduler.is_agent_over_quota(agent)
             ):
                 return
-            if self.has_claimable_queued_experiment(worker_index=worker_index):
+            if self.has_claimable_queued_experiment(worker_index=worker_index, llm_only=True):
                 return
 
             earliest_due = min(

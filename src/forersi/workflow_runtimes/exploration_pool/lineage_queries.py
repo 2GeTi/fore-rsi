@@ -67,6 +67,7 @@ __all__ = [
     "measure_self_retire_escalation",
     "summarize_research_grounding",
     "summarize_synthesis_cadence",
+    "transitive_non_baseline_ancestors",
     "validate_and_select_parent_anchors",
 ]
 
@@ -888,14 +889,32 @@ def _is_superseded_zero_hw_draft(item: ExplorationItem) -> bool:
     return reason.startswith(SUPERSEDED_STOP_PREFIX) or "superseded" in reason.lower()
 
 
+def transitive_non_baseline_ancestors(
+    parents: Sequence[str],
+    ancestors_by_id: Mapping[str, frozenset[str]],
+) -> frozenset[str]:
+    """Return the transitive closure of non-`#0` parent IDs for redundant-synthesis detection."""
+    closure: set[str] = set()
+    for raw_pid in parents:
+        pid = raw_pid.strip().lstrip("#")
+        if not pid or pid == BASELINE_ID:
+            continue
+        closure.add(pid)
+        for anc in ancestors_by_id.get(pid, ()):
+            if anc and anc != BASELINE_ID:
+                closure.add(anc)
+    return frozenset(closure)
+
+
 def summarize_synthesis_cadence(
     items: Sequence[ExplorationItem],
     *,
     max_inflight_merges: int = MAX_INFLIGHT_SYNTHESIS_NODES,
     min_non_merge_spacing: int = MIN_NON_MERGE_NODES_BETWEEN_SYNTHESES,
 ) -> SynthesisCadenceSummary:
-    """Measure live multi-parent synthesis occupancy, non-merge node spacing, and subset-merge overlaps."""
+    """Measure live multi-parent synthesis occupancy, non-merge node spacing, and transitive subset-merge overlaps."""
     items_by_id = {eid: item for item in items if (eid := (item.exploration_id or "").strip())}
+    ancestors_by_id = compute_ancestors_map(items)
     active_merges: list[tuple[str, tuple[str, ...], str]] = []
     mature_merges: list[tuple[str, tuple[str, ...]]] = []
     counted_session_nodes: list[tuple[str, bool]] = []
@@ -929,22 +948,37 @@ def summarize_synthesis_cadence(
             non_merge_since_last += 1
 
     subset_overlaps: list[str] = []
-    reference_merges: list[tuple[int, str, set[str], str]] = [
-        *((idx, mid, set(mparents), "mature") for idx, (mid, mparents) in enumerate(mature_merges)),
+    reference_merges: list[tuple[int, str, tuple[str, ...], frozenset[str], str]] = [
         *(
-            (len(mature_merges) + idx, aid, set(aparents), astatus)
+            (
+                idx,
+                mid,
+                mparents,
+                transitive_non_baseline_ancestors(mparents, ancestors_by_id),
+                "mature",
+            )
+            for idx, (mid, mparents) in enumerate(mature_merges)
+        ),
+        *(
+            (
+                len(mature_merges) + idx,
+                aid,
+                aparents,
+                transitive_non_baseline_ancestors(aparents, ancestors_by_id),
+                astatus,
+            )
             for idx, (aid, aparents, astatus) in enumerate(active_merges)
         ),
     ]
     for a_idx, (aid, aparents, _) in enumerate(active_merges):
-        aset = set(aparents)
+        aclosure = transitive_non_baseline_ancestors(aparents, ancestors_by_id)
         a_rank = len(mature_merges) + a_idx
-        for b_rank, bid, bset, bstatus in reference_merges:
+        for b_rank, bid, bparents, bclosure, bstatus in reference_merges:
             if bid == aid:
                 continue
-            if aset < bset or (aset == bset and b_rank < a_rank):
+            if aclosure < bclosure or (aclosure == bclosure and b_rank < a_rank):
                 a_txt = "+".join(f"#{p}" for p in aparents)
-                b_txt = "+".join(f"#{p}" for p in sorted(bset, key=lambda x: (len(x), x)))
+                b_txt = "+".join(f"#{p}" for p in bparents)
                 subset_overlaps.append(
                     f"`#{aid}` ({a_txt}) covered by `#{bid}` ({b_txt}, `{bstatus}`)"
                 )
@@ -1118,6 +1152,7 @@ def compute_settled_since_primary_advance(
 
     strongest_floor_by_key: dict[ComparisonKey, tuple[ReferenceLandmark, float]] = {}
     milestones_by_key: dict[ComparisonKey, tuple[tuple[ReferenceLandmark, float], ...]] = {}
+    ceiling_bound_by_key: dict[ComparisonKey, tuple[ReferenceLandmark, float]] = {}
     if landmarks:
         for key in comparable:
             higher = key[3] == "higher"
@@ -1131,6 +1166,13 @@ def compute_settled_since_primary_advance(
                 milestones.append((floor_landmark, floor_oriented))
                 floor_oriented_bound = floor_oriented
             for target_landmark in gap_summary.matched_landmarks:
+                if target_landmark.kind == "theoretical_bound":
+                    if not target_landmark.falsified_by_checker:
+                        bound_oriented = target_landmark.value if higher else -target_landmark.value
+                        existing_bound = ceiling_bound_by_key.get(key)
+                        if existing_bound is None or bound_oriented > existing_bound[1]:
+                            ceiling_bound_by_key[key] = (target_landmark, bound_oriented)
+                    continue
                 if target_landmark.kind != "leaderboard_target":
                     continue
                 target_oriented = target_landmark.value if higher else -target_landmark.value
@@ -1191,6 +1233,21 @@ def compute_settled_since_primary_advance(
                 )
                 prior_best = running_best.get(metric_key)
                 if prior_best is None or oriented_value > prior_best + 1e-12:
+                    gain = (oriented_value - prior_best) if prior_best is not None else None
+                    # Continuous post-floor noise filter: once floors/targets are met, avoid
+                    # resetting stagnation on sub-0.1% floating-point/measurement jitter while
+                    # still crediting any genuine improvement closing >=0.5% of remaining
+                    # theoretical headroom near a ceiling.
+                    is_meaningful_gain = True
+                    if gain is not None and prior_best is not None:
+                        rel_gain = gain / max(abs(prior_best), 1e-12)
+                        ceiling_entry = ceiling_bound_by_key.get(metric_key)
+                        if ceiling_entry is not None and ceiling_entry[1] > prior_best + 1e-12:
+                            headroom = ceiling_entry[1] - prior_best
+                            headroom_closed = gain / headroom
+                            is_meaningful_gain = headroom_closed >= 0.005 or rel_gain >= 0.0025
+                        else:
+                            is_meaningful_gain = rel_gain >= 0.001
                     if metric_key in milestones_by_key:
                         if candidate.status == "mature" and measurement.condition in adopted_set:
                             running_best[metric_key] = oriented_value
@@ -1221,6 +1278,8 @@ def compute_settled_since_primary_advance(
                             >= landmark_oriented - max(1e-12, abs(landmark.value) * 1e-9)
                             for landmark, landmark_oriented in unbeaten_milestones
                         ):
+                            continue
+                        if not unbeaten_milestones and not is_meaningful_gain:
                             continue
                         if metric_key in milestones_by_key:
                             improved_anchored_milestone = True

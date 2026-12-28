@@ -304,14 +304,16 @@ class CoordinatorAgent(BaseCoordinatorAgent):
         note: RequiredText,
         interpreted_intent: str | None = None,
         expanded_checks: list[str] | None = None,
+        urgent: bool = False,
         *,
         workflow: SidecarCheckerWorkflow,
     ) -> dict[str, str]:
-        """Deliver an operator verification focus note to `Checker`."""
+        """Deliver an operator verification focus note to `Checker` (queued by default; set `urgent=True` to preempt)."""
         return await steer_lead_member_tool(
             note,
             interpreted_intent=interpreted_intent,
             expanded_checks=expanded_checks,
+            urgent=urgent,
             workflow=workflow,
         )
 

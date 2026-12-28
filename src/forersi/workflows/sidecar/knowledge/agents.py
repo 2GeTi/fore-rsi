@@ -387,14 +387,16 @@ class KnowledgeCoordinatorAgent(BaseCoordinatorAgent):
         note: RequiredText,
         interpreted_intent: str | None = None,
         expanded_checks: list[str] | None = None,
+        urgent: bool = False,
         *,
         workflow: KnowledgeWorkflowBase[Any, Any],
     ) -> dict[str, str]:
-        """Deliver an operator topic focus or boundary correction note to `Knowledge`."""
+        """Deliver an operator topic focus or boundary correction note to `Knowledge` (queued by default; set `urgent=True` to preempt)."""
         return await steer_lead_member_tool(
             note,
             interpreted_intent=interpreted_intent,
             expanded_checks=expanded_checks,
+            urgent=urgent,
             workflow=workflow,
         )
 
@@ -1008,8 +1010,9 @@ class KnowledgeWorkflowBase[
         *,
         interpreted_intent: str | None = None,
         expanded_checks: list[str] | None = None,
+        urgent: bool = False,
     ) -> None:
-        """Persist `steer_knowledge` intent, steer an active `knowledge-1` turn in place, or queue once."""
+        """Persist `steer_knowledge` intent; queue for next boundary by default or steer in place when `urgent=True`."""
         from forersi.workflow_runtimes.base_agent import AgentState
         from forersi.workflow_runtimes.handoffs.turn_errors import TURN_RUNTIME_EXCEPTIONS
         from forersi.workflow_runtimes.state_graph import format_direct_speaker_note
@@ -1023,7 +1026,7 @@ class KnowledgeWorkflowBase[
         steered_in_place = False
         lead_group = self.workgroups.workgroups_by_name.get(self.lead_workgroup_name)
         leads = lead_group.members_of_role(self.lead_role_cls) if lead_group is not None else []
-        if merged_msg and leads:
+        if urgent and merged_msg and leads:
             lead = leads[0]
             if lead.state == AgentState.RUNNING:
                 sender_label = BaseAgent.sender_label(self.coordinator)

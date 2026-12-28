@@ -1032,9 +1032,23 @@ def format_declared_expected_vs_parents(
                 if anchor_val != 0
                 else ""
             )
+            base_clause = ""
+            if (
+                sp is not None
+                and base is not None
+                and sp.resolved_id != base.source.exploration_id
+                and base.value != 0
+            ):
+                base_oriented = (
+                    (exp_val - base.value) if tm.direction == "higher" else (base.value - exp_val)
+                )
+                base_clause = (
+                    f"; {format_improvement_percent(base_oriented / abs(base.value) * 100.0)} "
+                    f"vs #{base.source.exploration_id}"
+                )
             delta_txt = (
                 f" ({format_landmark_number(signed_delta, signed=True)}{usuf}{pct_txt} "
-                f"vs {anchor_lbl}={format_landmark_number(anchor_val)}{usuf})"
+                f"vs {anchor_lbl}={format_landmark_number(anchor_val)}{usuf}{base_clause})"
             )
         else:
             delta_txt = " (no measured parent/baseline on this condition yet)"
@@ -1403,15 +1417,18 @@ def summarize_longitudinal_expectation_calibration(
     now_epoch: float | None = None,
     active_elapsed_seconds: float | None = None,
 ) -> str:
-    """Summarize longitudinal pre-run vs actual effect and duration trajectories across seats and waves.
+    """Summarize longitudinal pre-run vs actual effect and duration trajectories across seats, models, and waves.
 
-    Aggregates both `mature` and `retired` (`publish=false`) measured nodes so `Watchdog` identifies
-    seats with habitual over-claiming or physical-modeling bias across multiple rounds and spots
-    runaway in-flight benchmark durations at zero extra wake triggers.
+    Excludes pure multi-parent synthesis nodes from per-seat and per-model exploration attribution
+    so merge combinations cannot inflate single-model exploration win rates. Aggregates both
+    `mature` and `retired` (`publish=false`) measured non-merge nodes so `Watchdog` identifies
+    seats/models with genuine solo breakthroughs vs habitual over-claiming or physical-modeling
+    bias across rounds and spots runaway in-flight benchmark durations at zero extra wake triggers.
     """
-    node_records: list[
-        tuple[float, str, str, str, float | None, float | None, int | None, int | None]
-    ] = []
+    type _CalibrationNodeRecord = tuple[
+        float, str, str, str, str, bool, float | None, float | None, int | None, int | None
+    ]
+    node_records: list[_CalibrationNodeRecord] = []
     for idx, item in enumerate(items):
         eid = (item.exploration_id or "").strip()
         if (
@@ -1426,6 +1443,18 @@ def summarize_longitudinal_expectation_calibration(
         )
         if not has_usable or item.status == "experimenting":
             continue
+        unique_parents = dict.fromkeys(
+            raw_p.strip().lstrip("#")
+            for raw_p in item.parent_exploration_ids
+            if isinstance(raw_p, str) and raw_p.strip().lstrip("#")
+        )
+        mature_anchor_count = sum(
+            1
+            for pid in unique_parents
+            if pid == BASELINE_ID
+            or ((p_item := items_by_id.get(pid)) is not None and p_item.status == "mature")
+        )
+        is_merge = mature_anchor_count >= 2
         deltas = _collect_node_expectation_deltas(item, items_by_id, baselines_by_key)
         pct_pairs = [
             (ep, ap) for _, _, _, _, _, _, ep, ap in deltas if ep is not None and ap is not None
@@ -1450,12 +1479,15 @@ def summarize_longitudinal_expectation_calibration(
             )
         )
         seat = _normalize_seat_base(item.explorer_name)
+        model_label = (item.explorer_model or "").strip()
         node_records.append(
             (
                 order_key,
                 eid,
                 seat,
+                model_label,
                 item.status,
+                is_merge,
                 exp_med,
                 act_med,
                 pre_dur,
@@ -1512,20 +1544,22 @@ def summarize_longitudinal_expectation_calibration(
         return ""
 
     node_records.sort(key=lambda r: r[0])
-    by_seat: dict[
-        str, list[tuple[float, str, str, str, float | None, float | None, int | None, int | None]]
-    ] = defaultdict(list)
-    for rec in node_records:
+    non_merge_records = [rec for rec in node_records if not rec[5]]
+    by_seat: dict[str, list[_CalibrationNodeRecord]] = defaultdict(list)
+    by_model: dict[str, list[_CalibrationNodeRecord]] = defaultdict(list)
+    for rec in non_merge_records:
         by_seat[rec[2]].append(rec)
+        if rec[3]:
+            by_model[rec[3]].append(rec)
 
     seat_clauses: list[str] = []
     for seat in sorted(by_seat):
         recs = by_seat[seat]
-        mat_n = sum(1 for r in recs if r[3] == "mature")
-        ret_n = sum(1 for r in recs if r[3] == "retired")
-        eff_recs = [(r[4], r[5]) for r in recs if r[4] is not None and r[5] is not None]
-        dur_recs = [(r[6], r[7]) for r in recs if r[6] is not None and r[7] is not None]
-        bits = [f"{len(recs)} measured ({mat_n} mature, {ret_n} retired)"]
+        mat_n = sum(1 for r in recs if r[4] == "mature")
+        ret_n = sum(1 for r in recs if r[4] == "retired")
+        eff_recs = [(r[6], r[7]) for r in recs if r[6] is not None and r[7] is not None]
+        dur_recs = [(r[8], r[9]) for r in recs if r[8] is not None and r[9] is not None]
+        bits = [f"{len(recs)} non-merge ({mat_n} mature, {ret_n} retired)"]
         if eff_recs:
             s_exp = float(median(e for e, _ in eff_recs))
             s_act = float(median(a for _, a in eff_recs))
@@ -1541,9 +1575,24 @@ def summarize_longitudinal_expectation_calibration(
             bits.append(f"duration median {d_pre}s -> {d_act}s")
         seat_clauses.append(f"`{seat}` [{'; '.join(bits)}]")
 
+    model_clauses: list[str] = []
+    if len(by_model) >= 2:
+        for model_name in sorted(by_model):
+            m_recs = by_model[model_name]
+            m_mat = sum(1 for r in m_recs if r[4] == "mature")
+            m_acts = [r[7] for r in m_recs if r[7] is not None]
+            gain_part = (
+                f", median net {format_improvement_percent(float(median(m_acts)))}"
+                if m_acts
+                else ""
+            )
+            model_clauses.append(
+                f"`{model_name}` ({m_mat}/{len(m_recs)} mature{gain_part})"
+            )
+
     wave_tags: list[str] = []
-    for _, eid, _, st, exp_m, act_m, pre_d, act_d in node_records[-5:]:
-        w_bits = [st]
+    for _, eid, _, _, st, is_m, exp_m, act_m, pre_d, act_d in node_records[-5:]:
+        w_bits = [f"{st}/merge" if is_m else st]
         if exp_m is not None and act_m is not None:
             w_bits.append(
                 f"exp {format_improvement_percent(exp_m)} -> act {format_improvement_percent(act_m)}"
@@ -1554,7 +1603,9 @@ def summarize_longitudinal_expectation_calibration(
 
     sections: list[str] = []
     if seat_clauses:
-        sections.append("by seat: " + "; ".join(seat_clauses))
+        sections.append("by seat (non-merge): " + "; ".join(seat_clauses))
+    if model_clauses:
+        sections.append("by model (non-merge): " + "; ".join(model_clauses))
     if wave_tags:
         sections.append("recent wave: " + ", ".join(wave_tags))
     if overrun_clauses:

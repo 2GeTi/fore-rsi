@@ -507,8 +507,9 @@ def inspect_profile_directory(
         identity = email if has_oauth else ("api-key" if file_key and not is_default else "")
         quota_seed = json.dumps([account_id or None, access_token]) if access_token else ""
         digest = sha256(seed.encode()).hexdigest() if seed else ""
+        signed_in = has_oauth or (is_default and has_api_key)
         return ProfileDirectoryInspection(
-            has_oauth or has_api_key, has_oauth, has_api_key, identity, digest, quota_seed
+            signed_in, has_oauth, has_api_key, identity, digest, quota_seed
         )
 
     if normalized == "claude":
@@ -542,7 +543,11 @@ def inspect_profile_directory(
     has_ambient_key = bool(
         is_default and any(ambient.get(key, "").strip() for key in PI_AMBIENT_KEY_ENV_VARS)
     )
-    return inspect_pi_auth_credentials(parsed, has_ambient_api_key=has_ambient_key)
+    return inspect_pi_auth_credentials(
+        parsed,
+        has_ambient_api_key=has_ambient_key,
+        is_default=is_default,
+    )
 
 
 def _inspect_agy_profile_directory(
@@ -796,6 +801,7 @@ def inspect_pi_auth_credentials(
     parsed: Mapping[str, object],
     *,
     has_ambient_api_key: bool,
+    is_default: bool = True,
 ) -> ProfileDirectoryInspection:
     """Summarize Pi `auth.json` providers and compute an OAuth-refresh-invariant account digest.
 
@@ -863,7 +869,7 @@ def inspect_pi_auth_credentials(
             canonical_entries[provider] = {str(key): value for key, value in raw_cred.items()}
 
     has_api_key = has_file_api_key or has_ambient_api_key
-    signed_in = has_oauth or has_api_key
+    signed_in = has_oauth or (is_default and has_api_key)
     summary = emails[0] if len(emails) == 1 and len(providers) == 1 else ", ".join(providers[:3])
     digest = (
         sha256(json.dumps(canonical_entries, sort_keys=True).encode()).hexdigest()
@@ -926,15 +932,14 @@ def adapt_pi_google_model_provider(
     environment: Mapping[str, str] | None = None,
     home: Path | None = None,
 ) -> str | None:
-    """Adapt Pi Google Gemini provider prefix strictly between `google-ai-ultra/<slug>` and `google/<slug>`.
+    """Adapt Pi Google Gemini provider prefix strictly upward from `google/<slug>` to `google-ai-ultra/<slug>`.
 
-    Preserves the exact same Gemini model slug (never switching model families or model tiers):
+    Never silently downgrades a subscription `google-ai-ultra/<slug>` model (or `settings.json`
+    `defaultProvider='google-ai-ultra'`) onto a pay-as-you-go `google/<slug>` API key:
     - When `google-ai-ultra` OAuth is configured in the effective Pi directory, `google-ai-ultra/<slug>`
       is preserved (and `google/<slug>` adapts to `google-ai-ultra/<slug>` if `google` API key is absent).
-    - When falling back to an isolated `google` Gemini API Key profile lacking `google-ai-ultra` OAuth,
-      `google-ai-ultra/<slug>` (or `model=None` whose `settings.json` defaults to
-      `google-ai-ultra` + `<defaultModel>`) adapts to `google/<slug>` so Pi runs the exact same Gemini
-      model instead of failing `credentials_not_configured` or degrading to Pi's fallback model.
+    - When `google-ai-ultra` OAuth is absent, `google-ai-ultra/<slug>` stays untouched so Pi never
+      incurs silent pay-as-you-go API billing on an exhausted or unauthenticated subscription pool.
     """
     if config_dir is not None:
         effective_dir = config_dir.expanduser()
@@ -955,19 +960,13 @@ def adapt_pi_google_model_provider(
         settings = read_json_object(effective_dir / "settings.json") or {}
         default_provider = str(settings.get("defaultProvider") or "").strip().lower()
         default_model = str(settings.get("defaultModel") or "").strip()
-        if default_model:
-            if (
-                default_provider == "google-ai-ultra"
-                and "google-ai-ultra" not in providers
-                and "google" in providers
-            ):
-                return f"google/{default_model}"
-            if (
-                default_provider == "google"
-                and "google" not in providers
-                and "google-ai-ultra" in providers
-            ):
-                return f"google-ai-ultra/{default_model}"
+        if (
+            default_model
+            and default_provider == "google"
+            and "google" not in providers
+            and "google-ai-ultra" in providers
+        ):
+            return f"google-ai-ultra/{default_model}"
         return None
 
     if "/" not in cleaned:
@@ -977,12 +976,6 @@ def adapt_pi_google_model_provider(
     clean_slug = slug.strip()
     if not clean_slug:
         return cleaned
-    if (
-        provider_lower == "google-ai-ultra"
-        and "google-ai-ultra" not in providers
-        and "google" in providers
-    ):
-        return f"google/{clean_slug}"
     if provider_lower == "google" and "google" not in providers and "google-ai-ultra" in providers:
         return f"google-ai-ultra/{clean_slug}"
     return cleaned

@@ -93,6 +93,7 @@ from forersi.workflow_runtimes.handoffs.turn_errors import (
     AgentTurnError,
     is_closed_runtime_turn_race,
     is_conversation_local_turn_fault,
+    is_wall_clock_turn_timeout,
 )
 from forersi.workflow_runtimes.knowledge.shared_docs import SharedDocs
 from forersi.workflow_runtimes.monitoring.member_snapshot import build_saved_member_state_entry
@@ -1372,6 +1373,7 @@ class LeadCheckerPoolWorkflow[
         """Execute `invoke(checker)` with transient backoff, up to 2 fresh blank-slate respawns, and quota failover."""
         transient_failures = 0
         local_respawns = 0
+        timeout_respawns = 0
         lead_label = self.lead_role_cls.role_name
 
         def _workflow_stopping() -> bool:
@@ -1410,8 +1412,25 @@ class LeadCheckerPoolWorkflow[
                     raise asyncio.CancelledError(
                         "Checker turn interrupted because session is stopping."
                     ) from None
-                transient_failures += 1
+                is_timeout = is_wall_clock_turn_timeout(transient_error)
                 self.save_checkpoint()
+                if is_timeout:
+                    # A wall-clock turn timeout already consumed a full Checker window; never
+                    # multiply by `max_attempts` in place—respawn at most one clean window.
+                    if explicit_checker is None and active_checker is not None:
+                        await _retire_checker(
+                            active_checker,
+                            f"Checker wall-clock turn timeout on {active_checker.get_full_name()}: {transient_error}",
+                        )
+                    if explicit_checker is None and timeout_respawns < 1 and not _workflow_stopping():
+                        timeout_respawns += 1
+                        logger.warning(
+                            "Checker turn hit wall-clock timeout ({}); retrying once (1/1) in a fresh blank-slate Checker window.",
+                            transient_error,
+                        )
+                        continue
+                    raise
+                transient_failures += 1
                 if (
                     explicit_checker is None
                     and active_checker is not None
@@ -1429,7 +1448,7 @@ class LeadCheckerPoolWorkflow[
                     )
                     if (
                         explicit_checker is None
-                        and local_respawns < 2
+                        and local_respawns < 1
                         and not _workflow_stopping()
                         and is_conversation_local_turn_fault(
                             transient_error,
@@ -2263,8 +2282,9 @@ class LeadCheckerPoolWorkflow[
         *,
         interpreted_intent: str | None = None,
         expanded_checks: list[str] | None = None,
+        urgent: bool = False,
     ) -> None:
-        """Persist verbatim + interpreted/expanded intent to `shared/operator_intent.md` and wake lead."""
+        """Persist verbatim + interpreted/expanded intent to `shared/operator_intent.md` and queue wake."""
         cleaned = note.strip()
         self.checkpoint.steering_revision += 1
         self.checkpoint.pending_cycle_state.clear()
@@ -2283,7 +2303,7 @@ class LeadCheckerPoolWorkflow[
                 interpreted_intent=interpreted_intent,
                 expanded_checks=expanded_checks,
             ),
-            steer=True,
+            steer=urgent,
         )
 
     def live_protected_workspace_ids(self) -> set[str]:
@@ -3124,6 +3144,7 @@ async def steer_lead_member_tool(
     *,
     interpreted_intent: str | None = None,
     expanded_checks: list[str] | None = None,
+    urgent: bool = False,
     workflow: LeadCheckerPoolWorkflow[Any],
 ) -> dict[str, str]:
     """Validate active task state and deliver an operator steering note to `workflow.lead_role_cls`."""
@@ -3137,6 +3158,7 @@ async def steer_lead_member_tool(
         note,
         interpreted_intent=interpreted_intent,
         expanded_checks=expanded_checks,
+        urgent=urgent,
     )
     return {"steered": note}
 

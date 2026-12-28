@@ -84,6 +84,7 @@ from forersi.workflow_runtimes.handoffs.turn_errors import (
     MemberTurnFaultGuard,
     is_closed_runtime_turn_race,
     is_conversation_local_turn_fault,
+    is_wall_clock_turn_timeout,
     isolate_local_worker_fault,
 )
 from forersi.workflow_runtimes.knowledge.shared_docs import (
@@ -2116,6 +2117,11 @@ class ExplorerPoolDriver:
                 checker_model,
             ) = await self.workflow.checker_sidecar.review_publication([spec], author=agent)
             self._checker_fault_streaks.pop(eid, None)
+        except TimeoutError as checker_timeout:
+            await self._isolate_blind_check_fault(
+                slot, item=item, pending=pending, error=checker_timeout
+            )
+            return
         except AgentTurnError as checker_err:
             if not is_conversation_local_turn_fault(checker_err, include_exhausted_transient=True):
                 raise
@@ -2354,32 +2360,81 @@ class ExplorerPoolDriver:
         *,
         item: ExplorationItem,
         pending: Any,
-        error: AgentTurnError,
+        error: AgentTurnError | TimeoutError,
     ) -> None:
-        """Retry blind `Checker` turn faults on a fresh `Checker` window without retiring the candidate."""
+        """Isolate non-fatal blind `Checker` faults per node without pausing or failing the parent session.
+
+        Retry budget:
+        - Wall-clock turn timeouts or sidecar startup `TimeoutError`: at most 1 outer retry
+          (since `run_resilient_checker_turn` already respawns once on a fresh window, bounding
+          total wall-clock exposure cleanly instead of multiplying retries).
+        - Repeated missing `submit_publication_check` or conversation-local faults: at most 2
+          outer retries, then bounce ONLY this node back to `CONCLUDE_EXPLORATION` (`exploring`)
+          with an objective fault notice and escalate to `Watchdog` / `Coordinator` so healthy
+          peer Explorers and Experimenters keep running uninterrupted.
+        """
         eid = item.exploration_id or pending.exploration_id
         streak = self._checker_fault_streaks.get(eid, 0) + 1
         self._checker_fault_streaks[eid] = streak
-        slot.active_item_id = eid
-        slot.pending_conclusion = pending
-        slot.state = ExplorerStep.BLIND_CHECK
-        self.workflow.save_checkpoint()
+        err_text = str(error)
+        max_outer_attempts = 1 if is_wall_clock_turn_timeout(error) else 2
         self.workflow.request_watchdog_review(
-            f"blind_checker_turn_fault(node=#{eid},streak={streak})",
+            f"blind_checker_turn_fault(node=#{eid},streak={streak}/{max_outer_attempts})",
             urgent=True,
         )
-        if streak < 3:
+        if streak < max_outer_attempts:
+            slot.active_item_id = eid
+            slot.pending_conclusion = pending
+            slot.state = ExplorerStep.BLIND_CHECK
+            self.workflow.save_checkpoint()
             logger.warning(
-                "Blind Checker hit a conversation turn fault on #{} (streak {}/3); "
-                "preserving candidate and retrying verification in a fresh Checker window: {}",
+                "Blind Checker hit a non-fatal fault on #{} (attempt {}/{}); "
+                "preserving candidate and retrying in a fresh Checker window: {}",
                 eid,
                 streak,
+                max_outer_attempts,
                 error,
             )
             await asyncio.sleep(2.0)
             return
+
         self._checker_fault_streaks.pop(eid, None)
-        raise error
+        logger.warning(
+            "Blind Checker exhausted local recovery on #{} ({} attempt(s)); isolating fault to "
+            "this node and returning to `CONCLUDE_EXPLORATION` without stopping parent session: {}",
+            eid,
+            streak,
+            error,
+        )
+        slot.active_item_id = eid
+        slot.pending_conclusion = None
+        slot.feedback = (
+            f"Blind `Checker` could not complete verification for `#{eid}` after {streak} "
+            f"isolated attempt(s) ({err_text[:280]}). Parent session stayed running; review "
+            "whether this node's diff/artifacts are overly sprawling or need tightening, then "
+            "either re-submit a concise conclusion (`publish=true`) or pivot cleanly."
+        )
+        with suppress(FileNotFoundError):
+            self.workflow.exploration_pool.update(eid, status="exploring")
+        EXPLORER_STATE_GRAPH.validate_transition(
+            ExplorerStep.BLIND_CHECK,
+            ExplorerStep.CONCLUDE_EXPLORATION,
+        )
+        slot.state = ExplorerStep.CONCLUDE_EXPLORATION
+        if self.workflow.is_resident_coordinator_enabled():
+            self.workflow.emit_coordinator_event(
+                kind="escalation_request",
+                source="sidecar-checker",
+                candidate_id=eid,
+                coalesce_key=f"checker_fault_{eid}",
+                summary=(
+                    f"`sidecar-checker` failed to complete blind verification for `#{eid}` "
+                    f"(`{item.name}`) after {streak} isolated attempt(s): {err_text[:240]}. "
+                    "Candidate was returned to `CONCLUDE_EXPLORATION` so healthy peers kept running."
+                ),
+            )
+        self.workflow.save_checkpoint()
+        self.wake_all()
 
     async def _isolate_slot_turn_fault(
         self,

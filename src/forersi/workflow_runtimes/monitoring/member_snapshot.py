@@ -381,18 +381,20 @@ def build_saved_member_state_entry(
             if (generic_role_cfg is not None and generic_role_cfg.skills)
             else set()
         )
-        saved_skills = [
-            skill.slug
-            for skill in workflow.session_skills
-            if not requested or skill.slug in requested or skill.name in requested
-        ]
+        if not any(tok.strip().lower() == "none" for tok in requested):
+            saved_skills = [
+                skill.slug
+                for skill in workflow.session_skills
+                if not requested or skill.slug in requested or skill.name in requested
+            ]
     mounts_kbs = (
         role_cls.mounts_session_knowledge if role_cls is not None else (role_name != "Checker")
     )
     saved_kbs: list[str] = []
     if mounts_kbs and workflow.session_knowledge:
-        if role_cfg is not None and role_cfg.knowledge:
-            saved_kbs = list(role_cfg.knowledge)
+        if generic_role_cfg is not None and generic_role_cfg.knowledge:
+            if not any(tok.strip().lower() == "none" for tok in generic_role_cfg.knowledge):
+                saved_kbs = list(generic_role_cfg.knowledge)
         else:
             saved_kbs = [kb.slug for kb in workflow.session_knowledge]
     transcript_files = list_saved_member_transcript_files(

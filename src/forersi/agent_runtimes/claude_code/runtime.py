@@ -57,6 +57,7 @@ from forersi.agent_runtimes.claude_code.record_file import (
     reconcile_claude_relocated_storage,
     remove_claude_workflow_storage,
     remove_project_link,
+    sanitize_claude_session_thinking_signatures,
     session_directory,
     snapshot_claude_member_transcript,
     snapshot_claude_portable_storage,
@@ -84,6 +85,7 @@ from forersi.agent_runtimes.tools.tool_mcp import (
 from forersi.agent_runtimes.usage.pricing import float_field, int_field
 from forersi.config import AgentConfig, ReasoningEffort
 from forersi.utils.paths import append_unique_lines, stage_runtime_asset, write_private_text
+from forersi.workflow_runtimes.handoffs.turn_errors import CLAUDE_THINKING_SIGNATURE_RE
 
 __all__ = [
     "ClaudeCodeAgentRuntime",
@@ -496,6 +498,18 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                         )
                         with suppress(OSError):
                             await asyncio.to_thread(heal_dangling_claude_tool_uses, owned_path)
+                        err_summary = " ".join(
+                            (
+                                result_error or "",
+                                err_bytes.decode("utf-8", errors="replace")[-600:],
+                            )
+                        )
+                        if CLAUDE_THINKING_SIGNATURE_RE.search(err_summary):
+                            with suppress(OSError):
+                                await asyncio.to_thread(
+                                    sanitize_claude_session_thinking_signatures,
+                                    owned_path,
+                                )
 
                 rc = process.returncode or 0
                 async with self.changed:
@@ -1275,6 +1289,21 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         if kind in ("subagent_complete", "complete", "failed"):
             with suppress(OSError):
                 await asyncio.to_thread(self.snapshot_active_transcript)
+        if (
+            kind in ("complete", "failed")
+            and self.failure
+            and self.conversation_id is not None
+            and CLAUDE_THINKING_SIGNATURE_RE.search(self.failure)
+        ):
+            owned_path = (
+                session_directory(self.get_agent_file_path(""))
+                / f"{self.conversation_id}.jsonl"
+            )
+            with suppress(OSError):
+                await asyncio.to_thread(
+                    sanitize_claude_session_thinking_signatures,
+                    owned_path,
+                )
         return Response(status_code=200)
 
     async def disconnect(self, stream_token: object | None = None) -> None:
