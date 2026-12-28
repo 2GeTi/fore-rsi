@@ -27,6 +27,7 @@ from __future__ import annotations
 import functools
 import importlib.metadata
 import json
+import os
 import re
 import shutil
 import sys
@@ -494,9 +495,89 @@ def discover_available_knowledge(
     return tuple(discovered)
 
 
+_SESSION_OUTPUT_ALIASES: frozenset[str] = frozenset(
+    {"session", "session/knowledge", "<session>/knowledge"}
+)
+type _WritableTierScope = Literal["local", "project", "user"]
+
+
+def _is_windows_drive_or_unc(raw_text: str) -> bool:
+    """Return `True` when `raw_text` carries a Windows drive prefix (`C:...`) or UNC root (`//...`)."""
+    return raw_text.startswith(("//", "\\\\")) or (
+        len(raw_text) >= 2 and raw_text[0].isalpha() and raw_text[1] == ":"
+    )
+
+
+def _normalize_scoped_knowledge_tail(
+    raw_tail: str,
+    *,
+    scope_tag: _WritableTierScope,
+    original_spec: str,
+) -> str:
+    """Validate and strip redundant tier prefixes (`local/knowledge/`, `knowledge/`, `./`) from a scoped tail."""
+    stripped_tail = raw_tail.strip()
+    if not stripped_tail or _is_windows_drive_or_unc(stripped_tail):
+        raise ValueError(f"Invalid knowledge output target {original_spec!r}.")
+    normalized = stripped_tail.replace("\\", "/")
+    if normalized.startswith(("/", "~")) or ":" in normalized:
+        raise ValueError(f"Invalid knowledge output target {original_spec!r}.")
+    while normalized.startswith("./"):
+        normalized = normalized[2:]
+    normalized = normalized.strip("/")
+
+    local_prefix = f"{LOCAL_DIR_NAME}/{PUBLIC_KNOWLEDGE_DIR_NAME}"
+    public_prefix = PUBLIC_KNOWLEDGE_DIR_NAME
+    if scope_tag == "local":
+        if normalized == local_prefix or normalized.startswith(f"{local_prefix}/"):
+            normalized = normalized[len(local_prefix) :].lstrip("/")
+        elif normalized == public_prefix or normalized.startswith(f"{public_prefix}/"):
+            normalized = normalized[len(public_prefix) :].lstrip("/")
+    else:
+        if normalized == local_prefix or normalized.startswith(f"{local_prefix}/"):
+            raise ValueError(
+                f"Knowledge output target {original_spec!r} uses a `{local_prefix}/` path that "
+                f"conflicts with `output_scope={scope_tag!r}`."
+            )
+        if normalized == public_prefix or normalized.startswith(f"{public_prefix}/"):
+            normalized = normalized[len(public_prefix) :].lstrip("/")
+
+    parts = normalized.split("/") if normalized else []
+    if (
+        not normalized
+        or _is_windows_drive_or_unc(normalized)
+        or any(part in ("", ".", "..") for part in parts)
+    ):
+        raise ValueError(f"Invalid knowledge output target {original_spec!r}.")
+    return normalized
+
+
+def _resolve_contained_scoped_target(
+    scope_root: Path,
+    raw_tail: str,
+    *,
+    scope_tag: _WritableTierScope,
+    original_spec: str,
+) -> Path:
+    """Resolve `raw_tail` strictly inside `scope_root` (rejecting root equality, traversal, and read-only targets)."""
+    pkg_tail = _normalize_scoped_knowledge_tail(
+        raw_tail,
+        scope_tag=scope_tag,
+        original_spec=original_spec,
+    )
+    resolved_root = scope_root.resolve()
+    resolved_out = (resolved_root / pkg_tail).resolve()
+    if resolved_out == resolved_root or not resolved_out.is_relative_to(resolved_root):
+        raise ValueError(
+            f"Knowledge output target {original_spec!r} escapes `{scope_tag}` root {resolved_root}."
+        )
+    _ensure_writable_knowledge_output(resolved_out)
+    return resolved_out
+
+
 def resolve_knowledge_output_target(
     target_spec: str | Path | None = None,
     *,
+    output_scope: KnowledgeOutputScope | None = None,
     working_directory: Path | None = None,
     session_directory: Path | None = None,
 ) -> tuple[KnowledgeOutputScope, Path]:
@@ -506,7 +587,8 @@ def resolve_knowledge_output_target(
         - Empty / `"session"` -> `("session", <session>/knowledge)` when `session_directory` is set
         - Explicit filesystem path (`./pkg`, `/abs/pkg`, `~/pkg`, `local/knowledge/<pkg>`,
           `knowledge/<pkg>`) -> `(classified_scope, resolved_dir)`
-        - Scoped tier token: `local:<pkg>`, `project:<pkg>`, `user:<pkg>`
+        - Scoped tier token (`local:<pkg>`, `project:<pkg>`, `user:<pkg>`) or explicit
+          `output_scope` combined with `<pkg>` / `knowledge/<pkg>` / `local/knowledge/<pkg>`
         - Bare package name `<pkg>`: resolves to an existing writable package in
           `local/knowledge/<pkg>` -> project `knowledge/<pkg>` -> `~/.config/forersi/knowledge/<pkg>`
           when already present, otherwise creates under `<project_or_cwd>/local/knowledge/<pkg>`.
@@ -515,59 +597,171 @@ def resolve_knowledge_output_target(
     git_root = resolve_enclosing_git_root(base_cwd)
     project_base = (git_root or base_cwd).resolve()
     raw = str(target_spec).strip() if target_spec is not None else ""
+    sess_kb = (
+        (session_directory.expanduser().resolve() / KNOWLEDGE_DIR_NAME).resolve()
+        if session_directory is not None
+        else None
+    )
 
-    if not raw or raw in ("session", "session/knowledge", "<session>/knowledge"):
-        if session_directory is None:
+    if output_scope == "builtin" or raw.startswith("builtin:"):
+        raise ValueError(
+            "Cannot write to immutable `builtin` knowledge scope; use `project`, `local`, "
+            "`user`, `explicit`, or `session`."
+        )
+
+    if raw in _SESSION_OUTPUT_ALIASES:
+        if output_scope not in (None, "session"):
+            raise ValueError(
+                f"Knowledge output target {raw!r} conflicts with `output_scope={output_scope!r}`."
+            )
+        if sess_kb is None:
             raise ValueError(
                 "Provide a target knowledge package or path (e.g. `local/knowledge/<pkg>`, "
                 "`knowledge/<pkg>`, `~/.config/forersi/knowledge/<pkg>`, or `/path/to/pkg`)."
             )
-        return (
-            "session",
-            (session_directory.expanduser().resolve() / KNOWLEDGE_DIR_NAME).resolve(),
+        return ("session", sess_kb)
+
+    if not raw:
+        if output_scope in (None, "session"):
+            if sess_kb is None:
+                raise ValueError(
+                    "Provide a target knowledge package or path (e.g. `local/knowledge/<pkg>`, "
+                    "`knowledge/<pkg>`, `~/.config/forersi/knowledge/<pkg>`, or `/path/to/pkg`)."
+                )
+            return ("session", sess_kb)
+        raise ValueError(
+            f"Provide a knowledge package or path for `output_scope={output_scope!r}`."
         )
 
-    if session_directory is not None:
-        sess_kb = (session_directory.expanduser().resolve() / KNOWLEDGE_DIR_NAME).resolve()
-        expanded_raw = Path(raw).expanduser()
+    tier_roots: dict[_WritableTierScope, Path] = {
+        "local": (project_base / LOCAL_DIR_NAME / PUBLIC_KNOWLEDGE_DIR_NAME).resolve(),
+        "project": (project_base / PUBLIC_KNOWLEDGE_DIR_NAME).resolve(),
+        "user": (user_config_dir() / PUBLIC_KNOWLEDGE_DIR_NAME).resolve(),
+    }
+
+    prefixed_scope: _WritableTierScope | None = None
+    prefixed_tail = ""
+    for scope_tag in ("local", "project", "user"):
+        prefix = f"{scope_tag}:"
+        if raw.startswith(prefix):
+            prefixed_scope = scope_tag
+            prefixed_tail = raw[len(prefix) :]
+            break
+
+    if prefixed_scope is not None:
+        if output_scope is not None and output_scope != prefixed_scope:
+            raise ValueError(
+                f"Knowledge output target {raw!r} conflicts with `output_scope={output_scope!r}`."
+            )
+        return (
+            prefixed_scope,
+            _resolve_contained_scoped_target(
+                tier_roots[prefixed_scope],
+                prefixed_tail,
+                scope_tag=prefixed_scope,
+                original_spec=raw,
+            ),
+        )
+
+    expanded = Path(raw).expanduser()
+    is_win_drive_or_unc = _is_windows_drive_or_unc(raw)
+    if is_win_drive_or_unc and (os.name != "nt" or not expanded.is_absolute()):
+        raise ValueError(f"Invalid knowledge output target {raw!r}.")
+    is_explicit_abs_or_home = expanded.is_absolute() or raw.startswith(("~", "/", "\\"))
+
+    if output_scope == "session":
+        if sess_kb is None:
+            raise ValueError("Cannot resolve `output_scope='session'` without a session directory.")
         cand_raw = (
-            expanded_raw.resolve()
-            if expanded_raw.is_absolute()
-            else (base_cwd / expanded_raw).resolve()
+            expanded.resolve() if expanded.is_absolute() else (base_cwd / expanded).resolve()
+        )
+        if cand_raw == sess_kb:
+            return ("session", sess_kb)
+        raise ValueError(
+            f"Knowledge output target {raw!r} conflicts with `output_scope='session'` "
+            f"(expected `{sess_kb}`)."
+        )
+
+    if output_scope in ("local", "project", "user"):
+        scope_root = tier_roots[output_scope]
+        if is_explicit_abs_or_home:
+            resolved_out = expanded.resolve()
+            if resolved_out == scope_root or not resolved_out.is_relative_to(scope_root):
+                raise ValueError(
+                    f"Explicit path {raw!r} ({resolved_out}) lies outside "
+                    f"`output_scope={output_scope!r}` root {scope_root}."
+                )
+            _ensure_writable_knowledge_output(resolved_out)
+            return (output_scope, resolved_out)
+        return (
+            output_scope,
+            _resolve_contained_scoped_target(
+                scope_root,
+                raw,
+                scope_tag=output_scope,
+                original_spec=f"{output_scope}:{raw}",
+            ),
+        )
+
+    if output_scope == "explicit":
+        if ":" in raw and not (os.name == "nt" and expanded.is_absolute()):
+            raise ValueError(f"Invalid explicit knowledge output path {raw!r}.")
+        resolved_out = (
+            expanded.resolve() if expanded.is_absolute() else (base_cwd / expanded).resolve()
+        )
+        if sess_kb is not None and resolved_out == sess_kb:
+            raise ValueError(
+                f"Knowledge output target {raw!r} points to the session knowledge directory; "
+                "use `output_scope='session'` instead of `output_scope='explicit'`."
+            )
+        _ensure_writable_knowledge_output(resolved_out)
+        return ("explicit", resolved_out)
+
+    # Auto-detect scope (`output_scope is None`).
+    if sess_kb is not None:
+        cand_raw = (
+            expanded.resolve() if expanded.is_absolute() else (base_cwd / expanded).resolve()
         )
         if cand_raw == sess_kb:
             return ("session", sess_kb)
 
-    for scope_prefix, scope_root, scope_tag in (
-        ("local:", project_base / LOCAL_DIR_NAME / PUBLIC_KNOWLEDGE_DIR_NAME, "local"),
-        ("project:", project_base / PUBLIC_KNOWLEDGE_DIR_NAME, "project"),
-        ("user:", user_config_dir() / PUBLIC_KNOWLEDGE_DIR_NAME, "user"),
-    ):
-        if raw.startswith(scope_prefix):
-            pkg_tail = raw[len(scope_prefix) :].strip().strip("/\\")
-            if not pkg_tail or ".." in Path(pkg_tail).parts:
-                raise ValueError(f"Invalid knowledge output target {raw!r}.")
-            resolved_out = (scope_root / pkg_tail).resolve()
-            _ensure_writable_knowledge_output(resolved_out)
-            return (scope_tag, resolved_out)  # type: ignore[return-value]
-
     normalized = raw.replace("\\", "/")
-    expanded = Path(raw).expanduser()
-    looks_path = (
-        expanded.is_absolute()
-        or raw.startswith((".", "~", "/", "\\"))
-        or (len(raw) >= 2 and raw[0].isalpha() and raw[1] == ":")
-        or "/" in normalized.strip("/")
-    )
+    rel_no_dot = normalized
+    while rel_no_dot.startswith("./"):
+        rel_no_dot = rel_no_dot[2:]
+    local_prefix = f"{LOCAL_DIR_NAME}/{PUBLIC_KNOWLEDGE_DIR_NAME}"
+    public_prefix = PUBLIC_KNOWLEDGE_DIR_NAME
+
+    if not is_explicit_abs_or_home:
+        if rel_no_dot in (local_prefix, f"{local_prefix}/") or rel_no_dot.startswith(
+            f"{local_prefix}/"
+        ):
+            return (
+                "local",
+                _resolve_contained_scoped_target(
+                    tier_roots["local"],
+                    rel_no_dot,
+                    scope_tag="local",
+                    original_spec=raw,
+                ),
+            )
+        if (
+            rel_no_dot == f"{public_prefix}/"
+            or rel_no_dot.startswith(f"{public_prefix}/")
+            or (rel_no_dot == public_prefix and raw.startswith("."))
+        ):
+            return (
+                "project",
+                _resolve_contained_scoped_target(
+                    tier_roots["project"],
+                    rel_no_dot,
+                    scope_tag="project",
+                    original_spec=raw,
+                ),
+            )
+
+    looks_path = is_explicit_abs_or_home or raw.startswith(".") or "/" in normalized
     if looks_path:
-        if normalized.startswith(f"{LOCAL_DIR_NAME}/{PUBLIC_KNOWLEDGE_DIR_NAME}/"):
-            resolved_out = (project_base / normalized).resolve()
-            _ensure_writable_knowledge_output(resolved_out)
-            return ("local", resolved_out)
-        if normalized.startswith(f"{PUBLIC_KNOWLEDGE_DIR_NAME}/"):
-            resolved_out = (project_base / normalized).resolve()
-            _ensure_writable_knowledge_output(resolved_out)
-            return ("project", resolved_out)
         resolved_out = (
             expanded.resolve() if expanded.is_absolute() else (base_cwd / expanded).resolve()
         )
@@ -578,12 +772,12 @@ def resolve_knowledge_output_target(
     # Bare `<pkg>` name: reuse existing writable package in `local -> project -> user`,
     # otherwise target `local/knowledge/<pkg>` under `project_base`.
     pkg_name = normalized.strip("/")
-    if not pkg_name or ".." in Path(pkg_name).parts:
+    if not pkg_name or ":" in pkg_name or ".." in Path(pkg_name).parts:
         raise ValueError(f"Invalid knowledge package name {raw!r}.")
     writable_candidates: tuple[tuple[KnowledgeOrigin, Path], ...] = (
-        ("local", (project_base / LOCAL_DIR_NAME / PUBLIC_KNOWLEDGE_DIR_NAME / pkg_name).resolve()),
-        ("project", (project_base / PUBLIC_KNOWLEDGE_DIR_NAME / pkg_name).resolve()),
-        ("user", (user_config_dir() / PUBLIC_KNOWLEDGE_DIR_NAME / pkg_name).resolve()),
+        ("local", (tier_roots["local"] / pkg_name).resolve()),
+        ("project", (tier_roots["project"] / pkg_name).resolve()),
+        ("user", (tier_roots["user"] / pkg_name).resolve()),
     )
     for origin, cand in writable_candidates:
         if cand.is_dir() and _is_writable_knowledge_target(cand):

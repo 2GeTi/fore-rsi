@@ -19,5 +19,5 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 | Companion File | Primary Symbols | Verified Invariant |
 | --- | --- | --- |
-| `./moe_eplb.py` | `compute_grouped_gemm_tile_efficiency`, `rebalance_moe_eplb`, `evaluate_eplb_roofline_step_us`, `quantize_swiglu_bf16_parity_int8`, `loop_hoisted_biased_topk` | $M_{\text{ridge}} = \frac{1}{2} I_{\text{ridge}} b_{\text{weight}}$ Roofline gate on `EPLB` replication, in-register $\Pi_{\text{bf16}}$ + $10^{-10}$ zero-row guard in fused SwiGLU INT8 quantization, and $2K + 1$ loop-hoisted router reductions |
-| `./verify_probe.py` | `run_falsification_probe` | Sub-second checks covering high-batch `EPLB` straggler wins, low-batch weight-bandwidth negative transfer, and 0-ULP BF16 quantization parity |
+| `./moe_eplb.py` | `compute_grouped_gemm_tile_efficiency`, `rebalance_moe_eplb`, `evaluate_eplb_roofline_step_us`, `quantize_swiglu_bf16_parity_int8`, `loop_hoisted_biased_topk` | $B_M = 16$ vs $B_M = 64$ sparse-decode tile occupancy cliff, $M_{\text{ridge}} = \frac{1}{2} I_{\text{ridge}} b_{\text{weight}}$ Roofline gate on `EPLB` replication, in-register $\Pi_{\text{bf16}}$ + $10^{-10}$ zero-row guard in fused SwiGLU INT8 quantization, and $2K + 1$ loop-hoisted router reductions |
+| `./verify_probe.py` | `run_falsification_probe` | Sub-second checks covering `BM=64` (16.7% row util) vs `BM=16` sparse-decode tile efficiency, high-batch `EPLB` straggler wins, low-batch weight-bandwidth negative transfer, and 0-ULP BF16 quantization parity |

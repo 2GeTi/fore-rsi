@@ -23,12 +23,19 @@ def run_falsification_probe() -> None:
     started = time.perf_counter()
     rng = np.random.default_rng(64)
 
-    # 1) Sparse vs dense Grouped-GEMM tile efficiency
+    # 1) Sparse vs dense Grouped-GEMM tile efficiency (incl. c=64 BM=64 vs BM=16 decode cliff)
     sparse_counts = rng.poisson(lam=3.5, size=32)
     eff_128 = compute_grouped_gemm_tile_efficiency(sparse_counts, tile_m=128)
     eff_16 = compute_grouped_gemm_tile_efficiency(sparse_counts, tile_m=16)
     assert eff_128.compute_useful_fraction < 0.05
     assert eff_16.compute_useful_fraction > 0.20
+
+    # At c=64 (~10.7 tokens/active local expert), widening decode MoE tile to BM=64 wastes >80% rows:
+    c64_counts = np.full(18, 11, dtype=np.int64)
+    eff_c64_bm64 = compute_grouped_gemm_tile_efficiency(c64_counts, tile_m=64)
+    eff_c64_bm16 = compute_grouped_gemm_tile_efficiency(c64_counts, tile_m=16)
+    assert eff_c64_bm64.compute_useful_fraction < 0.18
+    assert eff_c64_bm16.compute_useful_fraction > 0.65
 
     dense_counts = rng.poisson(lam=1024.0, size=32)
     eff_prefill = compute_grouped_gemm_tile_efficiency(dense_counts, tile_m=128)

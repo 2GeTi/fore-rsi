@@ -20,7 +20,7 @@ Inference optimization campaigns iterate rapidly across low-bit quantization, cu
 Run dual-state teacher-forced KL verification, accepted-token workload conservation, and stage-separated Roofline attribution on every kernel, quantization, graph-capture, or collective change across three explicit tiers:
 
 - Universal mechanism invariants: by Gibbs' and Pinsker's inequalities [5], per-position forward $\mathrm{KL}_t(p_{\text{ref}} \,\|\, p_{\text{cand}}) \ge 0$ prevents cross-token error cancellation and upper-bounds total variation $\|p_{\text{ref}} - p_{\text{cand}}\|_{\mathrm{TV}} \le \sqrt{\frac{1}{2}\mathrm{KL}_t}$ across every stochastic sampling event. Every speculative engine obeys exact accepted-token conservation $N_{\text{out}} = N_{\text{verify\_steps}} \cdot \bar{\tau}_{\text{accept}}$ with independent client retokenization delta below $0.1\%$.
-- Cross-architecture and fabric recalibration: match joint `(mean_kl, p99_kl, max_kl)` gates to physical datatype and architecture invariants: $\mathrm{KL}_{\text{mean}} \le 5 \times 10^{-5}$ and $\mathrm{KL}_{\max} \le 1 \times 10^{-3}$ for lossless BF16/FP16 kernel, graph, or collective rewrites; $\mathrm{KL}_{\text{mean}} \le 3 \times 10^{-3}$ and $\mathrm{KL}_{\max} \le 8 \times 10^{-2}$ for FP8 or W8A8 block quantization [4]; and $\mathrm{KL}_{\text{mean}} \le 3 \times 10^{-2}$ with $\mathrm{KL}_{\max} \le 0.35$ when switching hybrid recurrent state pools from `float32` to `bfloat16` at 4K context (paired with $32\text{K..}64\text{K}$ horizon checks). Compute stage Roofline floors from the target device's measured sustained GEMM TFLOP/s, HBM STREAM bandwidth, and non-overlapped fabric collective floor.
+- Cross-architecture and fabric recalibration: match joint `(mean_kl, p99_kl, max_kl)` gates to physical datatype and architecture invariants: $\mathrm{KL}_{\text{mean}} \le 5 \times 10^{-5}$ and $\mathrm{KL}_{\max} \le 1 \times 10^{-3}$ for lossless BF16/FP16 kernel, graph, or collective rewrites; $\mathrm{KL}_{\text{mean}} \le 3 \times 10^{-3}$ and $\mathrm{KL}_{\max} \le 8 \times 10^{-2}$ for FP8 or W8A8 block quantization [4]; and $\mathrm{KL}_{\text{mean}} \le 3 \times 10^{-2}$ with $\mathrm{KL}_{\max} \le 0.35$ when switching hybrid recurrent state pools from FP32 to BF16 at 4K context (paired with $32\text{K..}64\text{K}$ horizon checks). Compute stage Roofline floors from the target device's measured sustained GEMM TFLOP/s, HBM STREAM bandwidth, and non-overlapped fabric collective floor.
 - Workload provenance and bounded empirical scope: validated across `llama.cpp` low-bit quantization suites [4], RSInfer multi-batch captured-graph startup gates [1], and multi-stage single-node and 2-node 16-GPU disaggregated MoE optimization campaigns. Always evaluate both `cold_flush` (explicitly flushed to zero cached tokens) and warm-prefix cache states alongside multi-domain reasoning suites without prompt fingerprinting or answer hardcoding.
 
 ```text
@@ -51,6 +51,20 @@ Evaluating all three quantiles (`mean_kl`, 99th-percentile KL, and `max_kl`) alo
 | Batch-16 KV slot-0 or padding bleed [1] | Invisible at $B = 1$ | $>0.05$ nats at $B = 16$ | Fails on $B = 16$ vs $B = 1$ | Memory race / stride bug |
 
 Storing reference top-$M$ ($M = 64$ or 128) token IDs and log-probabilities plus exact lumped residual mass $p_{\text{tail}} = 1 - \sum_{j=1}^M p_{(j)}$ computes $\mathrm{KL}_t$ in `float64` to within $10^{-7}$ nats using kilobytes rather than 1.2 GiB `[L, V]` dumps.
+
+### Five Long-CoT Silent Truncation Traps That Slip Past Low Average Teacher-Forced KL
+
+Across multi-stage speculative MoE optimization campaigns with `<think>` reasoning parsers and a 2,048-token completion limit, five distinct kernel and memory-layout bugs kept average teacher-forced probability drift `mean_dp` below 0.03 (0.0206 to 0.0247) while silently pushing long greedy Chain-of-Thought trajectories over the 2,048-token ceiling and dropping 30-problem 5-shot GSM8K from 96.67% (29/30) to 93.33% (28/30):
+
+| Long-CoT Silent Truncation Trap | Average `mean_dp` (`flush` / `hit`) | `k3_kl_max` (`flush` / `hit`) | Causal Mechanism & Required Guard |
+| --- | --- | --- | --- |
+| 1. Skipping intermediate BF16 rounding in fused SwiGLU INT8 quant | 0.0209..0.0242 / 0.0222 | 5.26..46.73 / 3.35 | 1-LSB boundary flips and zero-row NaNs; enforce $\Pi_{\text{bf16}}$ and `max_int8_diff == 0` |
+| 2. Dynamic per-bucket `LowLatencyLayout` RDMA EP strides | 0.0208 / 0.0221 | 2.15 / 8.39 | Cross-bucket drain shifts remote RDMA offsets; hold phase-constant $M_{\text{verify}}$ and $M_{\text{draft}}$ |
+| 3. Overwriting full `>= 2048` (2,051-col) sparse draft seeds | 0.0207 / 0.0209 | Low on teacher forcing | Rejected-draft routing shifts verify MoE batch counts $|\mathcal{T}_e|$; keep full seeds read-only |
+| 4. Altering `b_q = 1` FlashMLA split boundaries or non-0-ULP KDA `o_norm` | 0.0206..0.0247 / 0.0213..0.0253 | 3.35..30.16 / 3.35..20.20 | Additive 1-LSB rounding pushes ~1,850-token CoT past 2,048; preserve `b_q = 1` splits and 0-ULP `o_norm` |
+| 5. Uncounted pinned D2H ring wraparound or pre-`bind_replay` slot mismatch | 0.0230..0.0241 / 0.0242..0.0247 | 3.35..14.63 / 3.35..23.79 | Overwrites live `seq_lens_cpu` or reads stale slot 0 on slots 4..7; gate both flush and hit `max_kl` |
+
+Notice two complementary lessons from this table. First, asymmetric single-state bugs appear clean in one cache state while exploding in the other: pre-replay slot misalignment (flush 3.3503 vs hit 23.7937), hot-reloaded prefill replay (flush 3.3503 vs hit 27.2463), and non-bit-exact KDA `o_norm` fusion (flush 30.1607 vs hit 3.3503) prove that both cold-flush and warm `prefill_hit` states must pass joint tail-spike gates. Second, traps 3 and 4 (sparse-seed overwrites and single-query split-boundary shifts) can leave even dual-state teacher-forced `k3_kl_max` unchanged at 3.3503 because teacher forcing never runs multi-step speculative rejection routing or 1,850-token near-ceiling autoregressive self-checks; pairing dual-state KL with multi-problem long-CoT greedy generation and output-length conservation closes both blind spots.
 
 ### Stage-Separated Roofline Bounds and Authentic Workload Conservation
 
@@ -112,7 +126,7 @@ python3 -B knowledge/inference/measurement-simulation/critical-path-roofline-and
 
 ## Experimental Setup
 
-Teacher-forced KL divergence serves as the numerical certification gate in `llama.cpp` [4] and RSInfer's multi-batch startup parity checks [1], while stage-separated TTFT and TPOT Roofline modeling follows Sarathi-Serve [2] and Splitwise [3], augmented with dual-state (`cold_flush` and warm-prefix) and speculative conservation gates validated across multi-stage MTP speculative MoE optimization campaigns.
+Teacher-forced KL divergence serves as the numerical certification gate in `llama.cpp` [4] and RSInfer's multi-batch startup parity checks [1], while stage-separated TTFT and TPOT Roofline modeling follows Sarathi-Serve [2] and Splitwise [3]. The five long-CoT silent truncation traps, dual-state cold-flush and warm `prefill_hit` asymmetric `k3_kl_max` gating, and speculative token-conservation invariants were verified across three optimization stages on a 24x MetaX C500X (64 GiB) MACA 1P2D serving cluster running SGLang on W8A8 GLM-5.3-Flash with 5-step NextN speculative decoding (2,048-token reasoning budget, 30-problem 5-shot GSM8K, and 1,792 ShareGPT requests).
 
 ### Baseline Credibility and Conditional Premises
 
@@ -132,7 +146,7 @@ Combining multi-batch teacher-forced `(mean_kl, p99_kl, max_kl)` gates, workload
 
 - Universal invariant boundaries: when an intentional lossy approximation alters the model distribution (such as relaxed approximate draft acceptance or aggressive 4-bit weight quantization), positive KL drift must be paired with Common-Random-Numbers accuracy suites across held-out domains and output-length conservation checks.
 - Cross-architecture and fabric boundaries: on sparse MoE architectures, legitimate $10^{-4}$ BF16 router-logit shifts right on a top-$k$ boundary can flip the 8th routed expert on $<0.2\%$ of tokens, producing bounded $\mathrm{KL}_t \in [0.02, 0.15]$ without blowing up to $\mathrm{KL}_t > 10$; calibrate `max_kl_limit` to separate bounded top-$k$ router tie jitter ($\le 0.35$) from broken tile splits or uninitialized memory ($\ge 5.0$).
-- Observed workload regimes: in `warm_hit` prefix benchmarks on hybrid linear-attention + full-attention models, recurrent state snapshots loaded in BF16 rather than FP32 shift 4K mean KL from 0.0022 to 0.020..0.0265 while holding `cold_flush` mean KL near 0.0045; auditing both cache states independently pinpoints checkpoint precision effects immediately.
+- Observed workload regimes: in `warm_hit` prefix benchmarks on hybrid linear-attention plus full-attention models, recurrent state snapshots loaded in BF16 rather than FP32 shift 4K mean KL from 0.0022 to 0.020..0.0265 while holding `cold_flush` mean KL near 0.0045. Auditing `cold_flush` and warm `prefill_hit` independently catches asymmetric hot-reload and slot-alignment faults immediately: a saturation-gated prefill hot reload held cold-flush maximum 3-step KL at 3.3503 while spiking warm prefill-hit maximum 3-step KL to 27.2463, compared to clean cold start holding 3.3503 across both states.
 
 ## Pitfalls and Troubleshooting
 

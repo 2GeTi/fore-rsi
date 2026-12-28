@@ -18,14 +18,25 @@ from dataclasses import dataclass
 import numpy as np
 
 __all__ = [
+    "DualStateCotAuditReport",
     "KlParityReport",
     "ServingRooflineReport",
     "ServingStageSpec",
     "WorkloadConservationReport",
     "attribute_prefill_decode_roofline",
+    "audit_dual_state_kl_and_cot_truncation",
     "audit_speculative_workload_conservation",
     "audit_teacher_forced_kl",
 ]
+
+
+@dataclass(frozen=True, slots=True)
+class DualStateCotAuditReport:
+    """Joint audit of cold_flush + warm prefill_hit KL spikes and greedy long-CoT truncation."""
+
+    passed: bool
+    failure_reason: str
+    passed_mean_dp_only: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -145,6 +156,30 @@ def audit_teacher_forced_kl(
         passed_mean_only=passed_mean,
         passed_gate=passed,
     )
+
+
+def audit_dual_state_kl_and_cot_truncation(
+    *,
+    cold_flush_mean_dp: float,
+    cold_flush_k3_kl_max: float,
+    warm_hit_mean_dp: float,
+    warm_hit_k3_kl_max: float,
+    greedy_cot_accuracy: float,
+    mean_dp_limit: float = 0.03,
+    k3_kl_max_limit: float = 3.50,
+    min_greedy_cot_accuracy: float = 0.96,
+) -> DualStateCotAuditReport:
+    """Catch asymmetric cold/warm KL spikes AND clean-KL long-CoT greedy truncation traps."""
+    passed_mean = (cold_flush_mean_dp <= mean_dp_limit) and (warm_hit_mean_dp <= mean_dp_limit)
+    if cold_flush_k3_kl_max > k3_kl_max_limit:
+        return DualStateCotAuditReport(False, "cold_flush_max_kl_spike", passed_mean)
+    if warm_hit_k3_kl_max > k3_kl_max_limit:
+        return DualStateCotAuditReport(False, "warm_prefill_hit_max_kl_spike", passed_mean)
+    if greedy_cot_accuracy < min_greedy_cot_accuracy:
+        return DualStateCotAuditReport(False, "long_cot_silent_truncation", passed_mean)
+    if not passed_mean:
+        return DualStateCotAuditReport(False, "mean_dp_exceeded", passed_mean)
+    return DualStateCotAuditReport(True, "ok", passed_mean)
 
 
 def audit_speculative_workload_conservation(

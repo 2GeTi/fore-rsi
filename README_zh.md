@@ -107,7 +107,7 @@ export NO_PROXY=localhost,127.0.0.1,::1
 
 </details>
 
-ForeRSI 同时在 `knowledge/{general,inference,quantum,workflows}` 下随包提供 53 篇九小节纯 Markdown 领域知识文章（`general` 18 篇、`inference` 19 篇、`quantum` 14 篇、`workflows` 2 篇），每篇均附带独立 `verify_probe.py` 验证脚本并在 15 秒时限内验证通过（详见[知识包目录](knowledge/README_zh.md)）。
+ForeRSI 同时在 `knowledge/{general,inference,quantum,workflows}` 下随包提供 57 篇九小节纯 Markdown 领域知识文章（`general` 18 篇、`inference` 19 篇、`quantum` 14 篇、`workflows` 6 篇），每篇均附带独立 `verify_probe.py` 验证脚本并在 15 秒时限内验证通过（详见[知识包目录](knowledge/README_zh.md)）。
 
 ## 运行自有任务与控制会话
 

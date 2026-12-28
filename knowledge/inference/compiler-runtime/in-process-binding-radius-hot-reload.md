@@ -31,8 +31,8 @@ Candidate diff --> normalized bytecode diff (0 changes -> r0 no-op)
 ### Three-Tier Cross-Platform Applicability Scope
 
 - Tier 1 universal core: the six-rung hardware binding-radius ladder ($r_0 \dots r_5$) [1], amortization breakeven inequality against clean restarts, By-Address parameter and slab pointer conservation, copy-in IPC row conservation [3], capture invocation liveness counters $c(f) \ge 1$, and mandatory cold-start confirmation of promoted frontier milestones hold across all device-graph backends and serving engines.
-- Tier 2 recalibrated parameters: measure clean worker restart latency $T_{\text{boot}}$ (disk-warm versus `/dev/shm` IPC weight daemon), multi-graph recapture latency $T_{\text{swap}}(B_{\text{graphs}})$ across captured batch buckets, escalation probability $p_{\text{esc}}$, and fixed IPC rank-table capacity $S_{\max}$.
-- Tier 3 Python and compiler runtime constraints: escalate directly to $r_5$ clean restarts when an edit alters frozen dataclass fields, mutates methods frozen inside `functools.partial` instance attributes, modifies infinite daemon loops in background transfer threads, alters parent-process `DataParallelController` ZMQ protocols, or targets subgraphs inlined into cached TorchInductor FX binaries.
+- Tier 2 recalibrated parameters: measure clean worker restart latency $T_{\text{boot}}$ (disk-warm versus `/dev/shm` IPC weight daemon), multi-graph recapture latency $T_{\text{swap}}(B_{\text{graphs}})$ across both lightweight swaps and full-stack multi-graph swaps that include pre-captured auxiliary glue graphs, escalation probability $p_{\text{esc}}$, and fixed IPC rank-table capacity $S_{\max}$.
+- Tier 3 Python and compiler runtime constraints: escalate directly to $r_5$ clean restarts when an edit alters frozen dataclass fields, mutates methods frozen inside `functools.partial` instance attributes, modifies infinite daemon loops in background transfer threads, alters parent-process ZMQ control strides, or targets subgraphs inlined into cached TorchInductor FX binaries. For compiled C++ and CUDA extensions whose multi-rank `fcntl` build locks serialize cold startups across 8+ ranks, pair hot-reloadable Python layers with content-hashed `.cuh.sha256` prebuilt shared-object caches so clean restarts open verified binaries in milliseconds regardless of checkout timestamp jitter.
 
 ## Principles and Analysis
 
@@ -61,14 +61,15 @@ $$
 
 On a 475.2 GiB MoE model where $T_{\text{boot}} = 325.9\text{ s}$, $T_{\text{swap}} = 5.18\text{ s}$, and $p_{\text{esc}} = 0.05$ [1], hot-rebinding breaks even on trial $K = 2$. Conversely, on a small proxy model with IPC weight caching where $T_{\text{boot}} = 3.5\text{ s} < T_{\text{swap}} = 4.2\text{ s}$, clean restarts strictly dominate.
 
-### Conservation Laws for Multi-Rank Recapture and LIFO Rollback
+### Conservation Laws for Multi-Rank Recapture, Content-Hashed Extension Caches, and LIFO Rollback
 
-Four deterministic invariants prevent silent corruption across $K$ consecutive swaps on world size $W$:
+Five deterministic invariants prevent silent corruption and startup serialization across $K$ consecutive swaps on world size $W$:
 
 - Parameter and pointer conservation: snapshot $\mathcal{L}(M) = \big((n_i, \operatorname{ptr}(p_i), \operatorname{shape}(p_i), \operatorname{stride}(p_i), \operatorname{dtype}(p_i))\big)_{i=1}^{P}$ across all $P$ parameters and persistent slabs, verifying $\mathcal{L}(M_{\text{post}}) = \mathcal{L}(M_{\text{ref}})$ after every recapture and rollback [3].
 - Custom AllReduce IPC row conservation: registered capture grows IPC rows linearly as $S_{\text{IPC}}(K) = S_0 + K \cdot C_{\text{coll}} \cdot B_{\text{graphs}}$ until overflowing $S_{\max}$. Toggling `enable_register_for_capturing = False` during hot recapture switches to `copy_in` mode and holds $S_{\text{IPC}}(K) = S_0$ across arbitrary $K$ [3].
-- Capture invocation liveness: wrapping each rebound callable $f$ in counter $c(f)$ verifies $c(f) \ge 1$ during recapture, immediately catching FX-inlined subgraphs, dead branches, or `functools.partial` instance closures that bypassed module symbol rebinding.
+- Capture invocation liveness and module-object indirection: wrapping each rebound callable $f$ in counter $c(f)$ verifies $c(f) \ge 1$ during recapture, immediately catching FX-inlined subgraphs, dead branches, eager-on-graph closures that bypassed module lookup, or `functools.partial` instance closures. Routing helper lookups through module objects and `sys.modules[__name__]` keeps newly imported classes and patched callables visible to live transactions.
 - Mutable cache schema immutability: function-pointer LIFO rollback restores code objects without reverting in-place mutations to module-level cache dictionaries; changing cached tuple arity (such as 2-tuples to 3-tuples) crashes the baseline caller with `ValueError` upon rollback unless cache keys are versioned or cleared atomically in the undo stack.
+- Content-hashed `.cuh.sha256` extension caching for $r_5$ restarts: when C++ or CUDA kernel edits require an $r_5$ clean restart, keying prebuilt shared objects by file modification time triggers redundant multi-rank compilation races whenever files are copied across checkouts. Storing an atomic SHA-256 digest sidecar (`.cuh.sha256` written via temp-file `os.replace`) alongside each compiled shared object lets all worker ranks validate and load prebuilt binaries in 2.6 ms instead of waiting up to 228 s behind an 8-rank build lock.
 
 ## Method and Implementation
 
@@ -130,24 +131,26 @@ python3 -B knowledge/inference/compiler-runtime/in-process-binding-radius-hot-re
 
 ## Experimental Setup
 
-Primary latency and safety measurements come from the RSInfer evaluation [1] across three deployments compared against SGLang 0.5.23 and vLLM 0.26.0: 27B hybrid linear-attention Qwen3.8 in 55.6 GiB BF16 on one SM100 GPU across 20 updates; 552B MoE plus 196B Engram DS4.1 in 475.2 GiB FP8/NVFP4 across four NVLink-5 SM100 GPUs under DP4+EP4 across 95 live updates; and 1.0T MiMo2.6 in 550 GiB MXFP4 MoE across four SM103 GPUs under TP4+EP4 with 5-layer DFLASH speculative graphs over 12 hours. Multi-rank barrier, `functools.partial` closure freezing, persistent transfer-thread frame retention, and mutable cache rollback edge cases were cross-checked against SGLang's hot-reload architecture [2, 3] and a 24-GPU $3 \times 8$ 1P2D multi-node speculative serving campaign where clean cold restarts took 128 to 306 seconds.
+Primary latency and safety measurements come from the RSInfer evaluation [1] across three deployments compared against SGLang 0.5.23 and vLLM 0.26.0: 27B hybrid linear-attention Qwen3.8 in 55.6 GiB BF16 on one SM100 GPU across 20 updates; 552B MoE plus 196B Engram DS4.1 in 475.2 GiB FP8/NVFP4 across four NVLink-5 SM100 GPUs under DP4+EP4 across 95 live updates; and 1.0T MiMo2.6 in 550 GiB MXFP4 MoE across four SM103 GPUs under TP4+EP4 with 5-layer DFLASH speculative graphs over 12 hours. Multi-rank barrier, `functools.partial` closure freezing, persistent transfer-thread frame retention, mutable cache rollback, `.cuh.sha256` extension caching, and full-cluster hot-reload versus cold-start timing distributions were cross-checked against SGLang's hot-reload architecture [2, 3] on a 24x MetaX C500X (64 GiB) MACA cluster running SGLang in a 1P2D topology (8-GPU TP8+CP8 prefill and 16-GPU TP16+EP16+DP16 decode) serving W8A8 GLM-5.3-Flash with 5-step NextN speculative decoding across 50 pure cold-start boots and 13 live hot-reload swaps.
 
 ## Results and Boundaries
 
-Binding-radius hot-rebinding eliminates multi-minute restart overhead during rapid screening while bounding steady-state dispatch polling to 3.41 $\mu$s per decode step [1]:
+Binding-radius hot-rebinding eliminates multi-minute restart overhead during rapid screening while bounding steady-state dispatch polling to 3.41 $\mu$s per decode step [1], though full-cluster swap latency scales directly with how many auxiliary and piecewise graphs must be recaptured:
 
-| Deployment and Topology | Clean / Disk-Warm Restart | Light $r_1$-$r_2$ Swap | Full $r_3$ Multi-Graph Swap | Multi-Update Campaign Outcome |
+| Deployment and Topology | Clean / Disk-Warm Restart | Light $r_1$-$r_2$ or Lean $r_3$ Swap | Heavy $r_3$ Multi-Graph Swap | Multi-Update Campaign Outcome |
 | --- | --- | --- | --- | --- |
 | 1xSM100 Qwen3.8 (27B BF16) [1] | 71.4 to 99.0 s | 1.00 s (live, zero drain) | 1.00 to 2.22 s | 300/300 bit-exact greedy outputs |
 | 4xSM100 DS4.1 (475 GiB, DP4+EP4) [1] | 325.9 s | 2.60 s median | 5.18 s median (16 buckets) | 95 updates in 10.7 min vs >6.7 h restarts |
 | 4xSM103 MiMo2.6 (1.0T, TP4+EP4 + DFLASH) [1] | >300 s | ~2.8 s | ~5.6 s (target + 5-layer draft) | 12-hour live run, 0 IPC table overflows |
-| 24-GPU 1P2D hybrid MoE + 5-step NextN | 128 to 306 s (`cold_start`) | <0.2 s policy knob | 4.5 to 11.2 s recapture | Fast screening; all promoted frontiers verified on `cold_start` |
+| 24x MetaX C500X 1P2D GLM-5.3-Flash + NextN | 140.5 s median (50 boots, 119.9 to 373.9 s) | 19.3 to 24.0 s (pre-glue-precapture swaps) | ~41 s (40.2 to 42.8 s incl. 41.0 s & 41.7 s with 114 glue graphs) | 3.4x to 7.3x faster screening; promoted frontiers verified on `cold_start` |
+
+On the 24x MetaX C500X 1P2D deployment, lightweight multi-rank Python swaps before boot-time precapture of 114 verification and draft-extend `MetadataGlueGraph` instances completed in 19.28 to 23.74 s. Once dual-stream MoE decode graphs, piecewise CP8 prefill graphs, and all 114 glue graphs were recaptured together across 24 GPUs, heavier swaps took approximately 41 s (40.98 s on prefill saturation-gated replay and 41.68 s on decode MoE kernel swaps, spanning 40.21 to 42.82 s across 9 full-stack trials), still saving roughly 100 s per candidate relative to the 140.5 s median pure `cold_start` boot. On $r_5$ C++ extension restarts, `.cuh.sha256` content-hashed prebuilt `.so` caching cut extension load time from a 228 s 8-rank compile-lock stall down to 2.65 ms.
 
 ### Three-Tier Boundary Summary
 
-- Tier 1 universal crossovers: use hot-rebinding strictly for fast exploratory screening when $(1 - p_{\text{esc}}) T_{\text{boot}} > T_{\text{swap}}$, and always re-verify promoted frontier milestones under a clean `cold_start` process to expose uninitialized-memory bugs masked by pre-populated warm GPU buffers [1].
-- Tier 2 hardware recalibration: against an active `/dev/shm` zero-copy IPC weight daemon where restarts take 15 to 25 seconds, hot-rebind speedup narrows from 32x..99x to 4x..12x. Release all target, prefill, speculative draft, and `MetadataGlueGraph` runners before calling `empty_cache()` to hold HBM leakage at 0 GiB [1, 5].
-- Tier 3 runtime escalation rules: force $r_5$ clean restarts whenever edits touch frozen graph metadata structs, parent-process ZMQ control step strides (`DataParallelController`), infinite-loop background transfer worker threads, or `TorchInductor` FX-cached binaries.
+- Tier 1 universal crossovers: use hot-rebinding strictly for fast exploratory screening when $(1 - p_{\text{esc}}) T_{\text{boot}} > T_{\text{swap}}$, and always re-verify promoted frontier milestones under a clean `cold_start` process to expose uninitialized-memory or warm-state transients masked by resident GPU buffers [1]. For example, a 41.0 s `hot_reload` of prefill double-buffered replay preserved cold-flush parity (maximum 3-step KL 3.3503) yet exhibited a warm `prefill_hit` spike of 27.2463, whereas clean cold start of the same prefill slot-alignment core held 3.3503 in both states.
+- Tier 2 hardware recalibration: measure $T_{\text{swap}}$ directly on the active graph inventory rather than extrapolating from single-node trials, because adding 114 glue graphs and piecewise prefill segments doubles 24-GPU swap latency from 19.3..24.0 s to ~41 s. Against an active `/dev/shm` zero-copy IPC weight daemon where restarts take 15 to 25 seconds, lightweight swaps keep a modest edge while ~41 s full-cluster swaps fall below the amortization crossover. Release all target, prefill, speculative draft, and glue-graph runners before calling `empty_cache()` to hold HBM leakage at 0 GiB [1, 5].
+- Tier 3 runtime escalation rules: force $r_5$ clean restarts whenever edits touch C++ extensions (accelerating boot via `.cuh.sha256` prebuilt caches), frozen graph metadata structs, parent-process ZMQ control step strides, infinite-loop background transfer worker threads, or `TorchInductor` FX-cached binaries.
 
 ## Pitfalls and Troubleshooting
 
@@ -159,9 +162,9 @@ Enabling `eager_fallback=True` when a candidate forward pass raises an exception
 
 Hot-rebinding updates module and class function attributes without rebuilding `functools.partial` callables bound onto live layer instances at initialization, and never replaces the outer stack frame of a running infinite-loop background thread (`transfer_worker`). Equally, mutating a module-level cache dictionary's tuple length in place causes `HotRebindTransaction.rollback()` to crash with `ValueError` when restored baseline functions unpack the mutated cache entry. Snapshot or clear touched module caches inside the LIFO undo stack.
 
-### Stale Inlined Triton Helpers, FX Binaries, and Dirty Runner Buffer Contamination
+### Stale Inlined Triton Helpers, FX Binaries, New-Class Rebind Skips, and Dirty Buffer Contamination
 
-Editing an inner `@triton.jit` helper leaves outer Triton callers executing old inlined binaries unless transitive kernel caches and `importlib.invalidate_caches()` clear together. Meanwhile, compiled TorchDynamo subgraphs replay cached FX binaries without invoking rebound Python functions ($c(f) = 0$). Never chain a second hot-swap trial onto a dirty worker whose runner buffer references were mutated in place by a failed cross-graph experiment.
+Editing an inner `@triton.jit` helper leaves outer Triton callers executing old inlined binaries unless transitive kernel caches and `importlib.invalidate_caches()` clear together. Meanwhile, compiled TorchDynamo subgraphs replay cached FX binaries without invoking rebound Python functions ($c(f) = 0$), and live transaction scanners that skip newly defined classes on sentinel `inspect.Parameter.empty` checks or direct closure bindings silently leave call counters at zero unless cross-module references read through module objects and `sys.modules[__name__]`. Never chain a second hot-swap trial onto a dirty worker whose runner buffer references were mutated in place by a failed cross-graph experiment, and initialize newly grown scratch buffers with `torch.zeros` so hot-rebound runners never read uninitialized warm heap tails.
 
 ## Related Work
 

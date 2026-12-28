@@ -15,6 +15,7 @@ from __future__ import annotations
 import ast
 import ctypes
 import dis
+import hashlib
 import types
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -26,10 +27,12 @@ __all__ = [
     "CapturedDeviceGraph",
     "ColdRestartRequiredError",
     "CustomAllReduceTable",
+    "ExtensionCacheDecision",
     "HotTransactionReport",
     "ResidentSpeculativeWorker",
     "TransactionRung",
     "apply_hot_transaction",
+    "resolve_content_hashed_extension_cache",
     "should_use_hot_reload",
     "verify_mutable_cache_arity_safety",
 ]
@@ -57,6 +60,34 @@ class HotTransactionReport:
             if name == symbol_name:
                 return count
         raise KeyError(symbol_name)
+
+
+@dataclass(frozen=True, slots=True)
+class ExtensionCacheDecision:
+    """Outcome of `.cuh.sha256` content-hashed prebuilt extension cache validation."""
+
+    cache_hit: bool
+    header_sha256: str
+    estimated_load_ms: float
+
+
+def resolve_content_hashed_extension_cache(
+    header_source: bytes,
+    *,
+    prebuilt_so_exists: bool,
+    recorded_sha256: str | None,
+    header_mtime_newer_than_so: bool = False,
+    use_content_hash: bool = True,
+) -> ExtensionCacheDecision:
+    """Validate prebuilt `.so` currency via `.cuh.sha256` digest rather than fragile `st_mtime`."""
+    digest = hashlib.sha256(header_source).hexdigest()
+    if not prebuilt_so_exists:
+        return ExtensionCacheDecision(False, digest, 228_000.0)
+    if use_content_hash:
+        hit = recorded_sha256 is not None and recorded_sha256.strip() == digest
+    else:
+        hit = not header_mtime_newer_than_so
+    return ExtensionCacheDecision(hit, digest, 2.65 if hit else 228_000.0)
 
 
 def should_use_hot_reload(

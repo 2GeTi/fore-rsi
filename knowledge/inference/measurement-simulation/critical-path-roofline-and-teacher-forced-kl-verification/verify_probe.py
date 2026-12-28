@@ -11,6 +11,7 @@ import numpy as np
 from kl_and_roofline import (
     ServingStageSpec,
     attribute_prefill_decode_roofline,
+    audit_dual_state_kl_and_cot_truncation,
     audit_speculative_workload_conservation,
     audit_teacher_forced_kl,
 )
@@ -63,6 +64,35 @@ def run_falsification_probe() -> None:
     assert rep_spike.passed_mean_only
     assert rep_spike.max_kl_nats > 40.0
     assert not rep_spike.passed_gate
+
+    # Counterexample 1b: Dual-state asymmetric spikes (`#81` cold 3.3503 vs warm 27.2463, `#74` cold 30.16 vs warm 3.35)
+    # and clean-KL long-CoT greedy truncation (`#36` / seed-overwrite: both states 3.3503, GSM8K 28/30 = 93.33%):
+    dual_clean = audit_dual_state_kl_and_cot_truncation(
+        cold_flush_mean_dp=0.0231,
+        cold_flush_k3_kl_max=3.3503,
+        warm_hit_mean_dp=0.0242,
+        warm_hit_k3_kl_max=3.3503,
+        greedy_cot_accuracy=29.0 / 30.0,
+    )
+    dual_warm_spike = audit_dual_state_kl_and_cot_truncation(
+        cold_flush_mean_dp=0.0215,
+        cold_flush_k3_kl_max=3.3503,
+        warm_hit_mean_dp=0.0246,
+        warm_hit_k3_kl_max=27.2463,
+        greedy_cot_accuracy=29.0 / 30.0,
+    )
+    dual_cot_trunc = audit_dual_state_kl_and_cot_truncation(
+        cold_flush_mean_dp=0.0206,
+        cold_flush_k3_kl_max=3.3503,
+        warm_hit_mean_dp=0.0213,
+        warm_hit_k3_kl_max=3.3503,
+        greedy_cot_accuracy=28.0 / 30.0,
+    )
+    assert dual_clean.passed
+    assert dual_warm_spike.passed_mean_dp_only and not dual_warm_spike.passed
+    assert dual_warm_spike.failure_reason == "warm_prefill_hit_max_kl_spike"
+    assert dual_cot_trunc.passed_mean_dp_only and not dual_cot_trunc.passed
+    assert dual_cot_trunc.failure_reason == "long_cot_silent_truncation"
 
     # Counterexample 2: speculative token-accounting conservation & cold-cache leak guards:
     clean_run = audit_speculative_workload_conservation(

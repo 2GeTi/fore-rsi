@@ -107,7 +107,7 @@ Two boundaries stay disclosed upfront. Switching the `bfloat16` KDA recurrent st
 
 </details>
 
-ForeRSI also ships 53 nine-section Markdown knowledge articles under `knowledge/{general,inference,quantum,workflows}` (`18` general, `19` inference, `14` quantum, `2` workflows), each paired with a runnable `verify_probe.py` script checked under 15 seconds (see [Knowledge Packages](knowledge/README.md)).
+ForeRSI also ships 57 nine-section Markdown knowledge articles under `knowledge/{general,inference,quantum,workflows}` (`18` general, `19` inference, `14` quantum, `6` workflows), each paired with a runnable `verify_probe.py` script checked under 15 seconds (see [Knowledge Packages](knowledge/README.md)).
 
 ## Run your own tasks and control sessions
 

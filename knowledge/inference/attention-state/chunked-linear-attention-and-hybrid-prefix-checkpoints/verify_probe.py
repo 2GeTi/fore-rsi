@@ -13,6 +13,7 @@ import numpy as np
 from chunked_wy_delta import (
     asymmetric_wy_verify_and_compact_commit,
     chunked_wy_gated_delta_forward,
+    compare_decoupled_vs_monolithic_wy6_fusion,
     division_free_mod3_row_count,
     evaluate_occupancy_and_l2_spill_working_set,
     ozaki_bf16_split,
@@ -141,12 +142,19 @@ def run_falsification_probe() -> None:
         assert division_free_mod3_row_count(rows * 3) == rows
 
     # 4) Occupancy & active-slot L2 spill counterexamples:
-    # (a) 103 VGPRs @ 256 threads -> 2 CTAs/CU (208 CTAs), whereas 240 VGPRs fused 4-wavefront -> 1 CTA/CU (104 CTAs)
+    # (a) 103 VGPRs @ 256 threads (shared-memory preload) -> 2 CTAs/CU (208 CTAs), whereas
+    #     153 VGPRs (register-resident k/d) or 240 VGPRs (0-ULP 4-warp fused WY6) -> 1 CTA/CU (104 CTAs)
     occ_commit = evaluate_occupancy_and_l2_spill_working_set(
         threads_per_cta=256,
         vgprs_per_thread=103,
         spill_bytes_per_thread=0,
         shared_mem_bytes_per_cta=6144,
+    )
+    occ_reg_cliff = evaluate_occupancy_and_l2_spill_working_set(
+        threads_per_cta=256,
+        vgprs_per_thread=153,
+        spill_bytes_per_thread=0,
+        shared_mem_bytes_per_cta=3072,
     )
     occ_fused_bad = evaluate_occupancy_and_l2_spill_working_set(
         threads_per_cta=256,
@@ -155,8 +163,15 @@ def run_falsification_probe() -> None:
         shared_mem_bytes_per_cta=17408,
     )
     assert occ_commit.resident_ctas_per_cu == 2 and occ_commit.concurrent_ctas_chipwide == 208
+    assert occ_reg_cliff.resident_ctas_per_cu == 1 and occ_reg_cliff.concurrent_ctas_chipwide == 104
     assert occ_fused_bad.resident_ctas_per_cu == 1 and occ_fused_bad.concurrent_ctas_chipwide == 104
     assert occ_commit.stage1_split_v_threshold == 384
+
+    fusion_cmp = compare_decoupled_vs_monolithic_wy6_fusion()
+    assert fusion_cmp.decoupled_stage1_blocks_per_wave == 416
+    assert fusion_cmp.monolithic_blocks_per_wave == 104
+    assert fusion_cmp.barrier_inflation_ratio > 5.8
+    assert fusion_cmp.decoupled_wins_occupancy
 
     # (b) Prefill 268 B/thread spill @ 1 CTA/CU fits inside 8 MiB L2 (6.80 MiB active working set)
     occ_prefill_spill = evaluate_occupancy_and_l2_spill_working_set(

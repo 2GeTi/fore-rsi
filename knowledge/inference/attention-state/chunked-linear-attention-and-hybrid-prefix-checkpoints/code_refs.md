@@ -19,5 +19,5 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 | Companion File | Primary Symbols | Verified Invariant |
 | --- | --- | --- |
-| `./chunked_wy_delta.py` | `asymmetric_wy_verify_and_compact_commit`, `ozaki_bf16_split`, `division_free_mod3_row_count`, `evaluate_occupancy_and_l2_spill_working_set` | Right-multiplied $M_{\text{WY}} \mathrm{diag}(\beta)$ coupling, 3-term BF16 Ozaki $H_0 P$ + IEEE FP32 $Z T$ verification, compact rank-1 commit, and active-slot L2 spill bounds |
-| `./verify_probe.py` | `run_falsification_probe` | Sub-second parity check covering non-uniform $\beta_t$ compact state commits (`< 1e-5`), 2-term Ozaki truncation cliff, and 2-CTA/CU residency |
+| `./chunked_wy_delta.py` | `asymmetric_wy_verify_and_compact_commit`, `ozaki_bf16_split`, `division_free_mod3_row_count`, `evaluate_occupancy_and_l2_spill_working_set`, `compare_decoupled_vs_monolithic_wy6_fusion` | Right-multiplied $M_{\text{WY}} \mathrm{diag}(\beta)$ coupling, 3-term BF16 Ozaki $H_0 P$ + IEEE FP32 $Z T$ verification, compact rank-1 commit (`<= 103` vs `153` VGPRs), monolithic 4-warp `> 128`-VGPR residency halving + 5.86x barrier inflation, and active-slot L2 spill bounds |
+| `./verify_probe.py` | `run_falsification_probe` | Sub-second parity check covering non-uniform $\beta_t$ compact state commits (`< 1e-5`), 2-term Ozaki truncation cliff, `103`-VGPR 2-CTA/CU remote commit vs `153`/`240`-VGPR 1-CTA/CU residency halving, and decoupled vs monolithic WY6 barrier inflation |

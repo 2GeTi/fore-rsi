@@ -17,6 +17,7 @@ from collectives_and_overlap import (
     plan_p2p_island_push_pull_ctas,
     select_allreduce_protocol,
     simulate_lockfree_ext_mailbox_burst,
+    simulate_reader_asymmetric_buffer_zeroing,
 )
 
 
@@ -42,20 +43,35 @@ def run_falsification_probe() -> None:
     for out in outputs:
         assert np.allclose(out, expected, atol=1e-12)
 
-    # 3) 3-regime snoop-free 4-GPU P2P island scaling + lock-free 64-pull mailbox burst fallback
-    p_micro = plan_p2p_island_push_pull_ctas(2048)
+    # 3) 3-regime snoop-free 4-GPU P2P island scaling (`1 / 8 / 8+26 / 8+52`) + 64-pull mailbox
+    p_micro = plan_p2p_island_push_pull_ctas(4096)
     p_med = plan_p2p_island_push_pull_ctas(64 * 1024)
-    p_split = plan_p2p_island_push_pull_ctas(1024 * 1024, is_reduce=True)
+    p_split26 = plan_p2p_island_push_pull_ctas(192 * 1024)
+    p_split52 = plan_p2p_island_push_pull_ctas(384 * 1024, is_reduce=True)
     p_snoop_bad = plan_p2p_island_push_pull_ctas(
-        1024 * 1024, is_reduce=True, oversubscribe_remote_push=True
+        384 * 1024, is_reduce=True, oversubscribe_remote_push=True
     )
     assert (p_micro.remote_push_ctas, p_micro.local_pull_ctas) == (1, 1)
     assert (p_med.remote_push_ctas, p_med.local_pull_ctas) == (8, 8)
-    assert p_split.remote_push_ctas == 8 and p_split.local_pull_ctas == 52
-    assert p_split.estimated_us < p_snoop_bad.estimated_us
+    assert (p_split26.remote_push_ctas, p_split26.local_pull_ctas) == (8, 26)
+    assert (p_split52.remote_push_ctas, p_split52.local_pull_ctas) == (8, 52)
+    assert p_split52.estimated_us < p_snoop_bad.estimated_us
 
     acc, fb = simulate_lockfree_ext_mailbox_burst(90, max_pd_pulls=64)
     assert acc == 64 and fb == 26  # Explicit safe fallback, 0 dropped pulls
+
+    # Reader-asymmetric `buffers[0]` in-place zeroing vs dual-stream `buffers[1]` race guard:
+    races_ok, barriers_ok = simulate_reader_asymmetric_buffer_zeroing(
+        zero_buffers0_in_recv=True, zero_buffers1_in_recv=False
+    )
+    races_bad, _ = simulate_reader_asymmetric_buffer_zeroing(
+        zero_buffers0_in_recv=True, zero_buffers1_in_recv=True
+    )
+    _, barriers_legacy = simulate_reader_asymmetric_buffer_zeroing(
+        zero_buffers0_in_recv=False, zero_buffers1_in_recv=False
+    )
+    assert races_ok == 0 and barriers_ok == 0
+    assert races_bad == 47 and barriers_legacy == 47
 
     # 4) Pre-quantized (1, 128) INT8 AllToAll overlap + exact 47-call/cycle non-coop CU budget
     x = rng.standard_normal((48, 2048))

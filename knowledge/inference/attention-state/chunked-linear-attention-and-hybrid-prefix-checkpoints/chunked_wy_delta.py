@@ -21,8 +21,10 @@ import numpy as np
 __all__ = [
     "CheckpointStridePlan",
     "KernelResidencyReport",
+    "Wy6FusionTradeoffReport",
     "asymmetric_wy_verify_and_compact_commit",
     "chunked_wy_gated_delta_forward",
+    "compare_decoupled_vs_monolithic_wy6_fusion",
     "division_free_mod3_row_count",
     "evaluate_occupancy_and_l2_spill_working_set",
     "ozaki_bf16_split",
@@ -52,6 +54,50 @@ class KernelResidencyReport:
     active_spill_bytes: int
     fits_in_l2_cache: bool
     stage1_split_v_threshold: int
+
+
+@dataclass(frozen=True, slots=True)
+class Wy6FusionTradeoffReport:
+    """Comparison of 2-stage decoupled WY6 versus 0-ULP monolithic 4-warp WY6 fusion."""
+
+    decoupled_stage1_blocks_per_wave: int
+    monolithic_blocks_per_wave: int
+    barrier_inflation_ratio: float
+    decoupled_wins_occupancy: bool
+
+
+def compare_decoupled_vs_monolithic_wy6_fusion(
+    *,
+    num_compute_units: int = 104,
+    decoupled_stage1_vgprs: int = 236,
+    monolithic_4warp_vgprs: int = 240,
+    decoupled_barriers: int = 21,
+    monolithic_barriers: int = 123,
+) -> Wy6FusionTradeoffReport:
+    """Contrast 1-wavefront + 4-wavefront decoupled WY6 against 0-ULP 4-warp monolithic fusion."""
+    stage1 = evaluate_occupancy_and_l2_spill_working_set(
+        threads_per_cta=64,
+        vgprs_per_thread=decoupled_stage1_vgprs,
+        spill_bytes_per_thread=0,
+        num_compute_units=num_compute_units,
+    )
+    monolithic = evaluate_occupancy_and_l2_spill_working_set(
+        threads_per_cta=256,
+        vgprs_per_thread=monolithic_4warp_vgprs,
+        spill_bytes_per_thread=0,
+        shared_mem_bytes_per_cta=17408,
+        num_compute_units=num_compute_units,
+    )
+    ratio = float(monolithic_barriers) / float(max(1, decoupled_barriers))
+    return Wy6FusionTradeoffReport(
+        decoupled_stage1_blocks_per_wave=stage1.concurrent_ctas_chipwide,
+        monolithic_blocks_per_wave=monolithic.concurrent_ctas_chipwide,
+        barrier_inflation_ratio=ratio,
+        decoupled_wins_occupancy=(
+            stage1.concurrent_ctas_chipwide > monolithic.concurrent_ctas_chipwide
+            and ratio > 5.0
+        ),
+    )
 
 
 def ozaki_bf16_split(x_fp32: np.ndarray, *, num_terms: int = 3) -> tuple[np.ndarray, ...]:

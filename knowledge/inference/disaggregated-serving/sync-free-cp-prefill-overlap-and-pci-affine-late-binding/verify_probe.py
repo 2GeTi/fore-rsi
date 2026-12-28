@@ -18,6 +18,7 @@ from cp_prefill_and_late_binding import (
     simulate_island_interleaved_late_dispatch,
     simulate_pinned_ring_lifetime_safety,
     verify_cp_planar_permutation_invariance,
+    verify_dual_state_prefill_parity,
 )
 
 
@@ -53,12 +54,29 @@ def run_falsification_probe() -> None:
 
     # 3) Saturation-gated POST_REPLAY (>=15360) beats both always-UNKNOWN and ungated POST_REPLAY
     assert select_war_barrier_mode(18432) == "POST_REPLAY"
+    assert select_war_barrier_mode(15360) == "POST_REPLAY"
+    assert select_war_barrier_mode(12288) == "UNKNOWN"
     assert select_war_barrier_mode(6144) == "UNKNOWN"
     m_sync = evaluate_saturation_gated_war_coalescing(gate_mode="always_unknown")
     m_ungated = evaluate_saturation_gated_war_coalescing(gate_mode="always_post_replay")
     m_gated = evaluate_saturation_gated_war_coalescing(gate_mode="saturation_gated_15360")
     assert m_gated.saturated_bucket_ms < m_sync.saturated_bucket_ms
     assert m_gated.medium_load_wave_ms < m_ungated.medium_load_wave_ms
+
+    # Dual-state parity audit: clean cold_start holds 3.3503 in both states, whereas warm
+    # prefill_hit 27.2463 under hot_reload is explicitly flagged for cold_start confirmation:
+    ok_cold, tag_cold = verify_dual_state_prefill_parity(
+        cold_flush_k3_kl_max=3.3503,
+        warm_prefill_hit_k3_kl_max=3.3503,
+        evaluated_via_hot_reload=False,
+    )
+    ok_warm_hot, tag_warm_hot = verify_dual_state_prefill_parity(
+        cold_flush_k3_kl_max=3.3503,
+        warm_prefill_hit_k3_kl_max=27.2463,
+        evaluated_via_hot_reload=True,
+    )
+    assert ok_cold and tag_cold == "cold_start_dual_state_parity"
+    assert not ok_warm_hot and tag_warm_hot == "warm_hot_reload_spike_requires_cold_start_confirm"
 
     # 4) BMC VGA (0x1a03) filtering prevents off-by-1 cross-root GPU-to-NIC mis-binding
     bus = [

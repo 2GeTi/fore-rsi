@@ -12,17 +12,48 @@ from hot_transaction import (
     ColdRestartRequiredError,
     ResidentSpeculativeWorker,
     apply_hot_transaction,
+    resolve_content_hashed_extension_cache,
     should_use_hot_reload,
     verify_mutable_cache_arity_safety,
 )
 
 
 def run_falsification_probe() -> None:
-    """Verify crossover math, r0/r1 skips, copy_in IPC conservation, cache rollback, and pointer guard."""
+    """Verify crossover math, .cuh.sha256 caching, r0/r1 skips, copy_in IPC conservation, and guards."""
     started = time.perf_counter()
 
     assert should_use_hot_reload(cold_boot_seconds=325.9, hot_swap_seconds=5.18, expected_trials=10)
     assert not should_use_hot_reload(cold_boot_seconds=3.5, hot_swap_seconds=4.2, expected_trials=8)
+    # 24-GPU 1P2D contrast: both lightweight (19.3..24.0 s) and heavy (~41 s) swaps beat 140.5 s
+    # cold boot over multi-trial runs, whereas heavy ~41 s swaps lose against a 20 s IPC weight daemon:
+    assert should_use_hot_reload(cold_boot_seconds=140.5, hot_swap_seconds=21.0, expected_trials=6)
+    assert should_use_hot_reload(cold_boot_seconds=140.5, hot_swap_seconds=41.0, expected_trials=6)
+    assert not should_use_hot_reload(
+        cold_boot_seconds=20.0, hot_swap_seconds=41.0, expected_trials=10
+    )
+
+    # Content-hashed `.cuh.sha256` cache survives checkout `st_mtime` jitter vs redundant rebuild:
+    header_bytes = b"static constexpr uint32_t kWideFullMinU4 = 24576;\n"
+    first_check = resolve_content_hashed_extension_cache(
+        header_bytes, prebuilt_so_exists=False, recorded_sha256=None
+    )
+    assert not first_check.cache_hit
+    sha_hit = resolve_content_hashed_extension_cache(
+        header_bytes,
+        prebuilt_so_exists=True,
+        recorded_sha256=first_check.header_sha256,
+        header_mtime_newer_than_so=True,
+        use_content_hash=True,
+    )
+    mtime_miss = resolve_content_hashed_extension_cache(
+        header_bytes,
+        prebuilt_so_exists=True,
+        recorded_sha256=first_check.header_sha256,
+        header_mtime_newer_than_so=True,
+        use_content_hash=False,
+    )
+    assert sha_hit.cache_hit and sha_hit.estimated_load_ms < 5.0
+    assert not mtime_miss.cache_hit and mtime_miss.estimated_load_ms > 100_000.0
 
     # Mutable module-cache tuple-arity rollback counterexample vs snapshotted rollback:
     assert not verify_mutable_cache_arity_safety(snapshot_cache_on_swap=False)

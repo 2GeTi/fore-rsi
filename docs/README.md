@@ -17,7 +17,7 @@ Choose a guide below based on what you want to do:
 | [CLI Reference](cli.md) | Command syntax, `list` status tables, session and workflow flags, exit codes, and session directory layout |
 | [Custom Workflows](workflows.md) | Built-in workflow package map and step-by-step tutorial for writing, running, and packaging custom Python workflows |
 | [Example Tasks](../tasks/README.md) | Runnable tasks for local CPU House Prices modeling, SGLang GPU inference optimization, and RSI workflow evolution |
-| [Knowledge Packages](../knowledge/README.md) | 53 nine-section domain knowledge articles with runnable verification probes across `general`, `inference`, `quantum`, and `workflows`, plus `local/knowledge/` overlays |
+| [Knowledge Packages](../knowledge/README.md) | 57 nine-section domain knowledge articles with runnable verification probes across `general`, `inference`, `quantum`, and `workflows`, plus `local/knowledge/` overlays |
 | [Optional Skills](../skills/README.md) | Public `skills/` and private `local/skills/` layout and the five packaged `skills/inference/` acceleration tools |
 | [Contributing](../CONTRIBUTING.md) | Local editable install, repository layout, verification commands, distribution builds, and pull request workflow |
 | [Code Style](code-style.md) | Package layout, top-down module ordering, docstrings, ASCII flow diagrams, error handling, and `.j2` prompt boundaries |

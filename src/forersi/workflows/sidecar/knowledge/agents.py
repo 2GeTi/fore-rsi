@@ -239,21 +239,11 @@ class KnowledgeCoordinatorAgent(BaseCoordinatorAgent):
         ).strip()
         resolved_out: Path | None = None
         if effective_output_dir is not None or output_scope is not None or env_output_dir:
-            raw_spec = (effective_output_dir or env_output_dir or "").strip()
-            if output_scope == "session" and not raw_spec:
-                target_spec: str | None = "session"
-            elif (
-                output_scope in ("local", "project", "user")
-                and raw_spec
-                and ":" not in raw_spec
-                and not raw_spec.startswith((".", "/", "~", "\\"))
-            ):
-                target_spec = f"{output_scope}:{raw_spec}"
-            else:
-                target_spec = raw_spec or None
+            raw_spec = (effective_output_dir or "").strip() or env_output_dir
             try:
                 _, resolved_out = resolve_knowledge_output_target(
-                    target_spec,
+                    raw_spec or None,
+                    output_scope=output_scope,
                     working_directory=workflow.repository_root_or_cwd(),
                     session_directory=workflow.session_directory,
                 )
