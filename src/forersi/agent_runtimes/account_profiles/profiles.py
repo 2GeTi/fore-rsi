@@ -55,8 +55,8 @@ from .provisioning import (
 )
 from .quota_state import (
     clear_profile_quota_exhaustion,
+    harness_model_matches_quota_key,
     merge_exhausted_models,
-    models_match_quota_key,
     profile_exhausted_models,
 )
 
@@ -482,7 +482,13 @@ def earliest_profile_quota_reset(
             matching = [
                 reset
                 for recorded_key, reset in exhausted_models
-                if models_match_quota_key(target_model, recorded_key)
+                if harness_model_matches_quota_key(
+                    normalized,
+                    target_model,
+                    recorded_key,
+                    profile_id=profile_id,
+                    home=home,
+                )
             ]
             if matching and all(reset is not None for reset in matching):
                 block_until = max(reset for reset in matching if reset is not None)
@@ -677,7 +683,9 @@ def finalize_staged_account_profile(
         )
 
     prior_label = (
-        str((read_json_object(matched_dir / PROFILE_METADATA_FILENAME) or {}).get("label") or "").strip()
+        str(
+            (read_json_object(matched_dir / PROFILE_METADATA_FILENAME) or {}).get("label") or ""
+        ).strip()
         if matched_dir
         else ""
     )
@@ -700,7 +708,9 @@ def finalize_staged_account_profile(
     label = f"acct-{count + 1}" if label in ("account", "chatgpt") else label
     if not explicit_custom and not prior_label and "@" not in label:
         existing_labels = {
-            str((read_json_object(entry / PROFILE_METADATA_FILENAME) or {}).get("label") or "").strip()
+            str(
+                (read_json_object(entry / PROFILE_METADATA_FILENAME) or {}).get("label") or ""
+            ).strip()
             for entry in promoted_dirs
         }
         if default_info.signed_in and not same_as_default and default_info.identity:

@@ -117,7 +117,6 @@ _STANDARD_SHARED_DOC_NAMES = frozenset(
         "reference_landmarks.json",
         "upstream_graduation.md",
         "latest_rsi_review.md",
-        "working_register_notes.md",
     }
 )
 _GENERIC_REF_CONTAINER_TOKENS = frozenset(

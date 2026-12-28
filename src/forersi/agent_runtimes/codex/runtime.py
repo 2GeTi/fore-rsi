@@ -609,8 +609,8 @@ class CodexAgentRuntime(AgentRuntime):
         self._clear_thread_handles()
         return archived
 
-    async def _unlink_empty_turn1_records(self) -> bool:
-        """Delete an empty Turn-1 Codex thread binding without writing `codex_thread_history`."""
+    async def purge_unsettled_conversation_files(self) -> bool:
+        """Delete a zero-progress Turn-1 Codex thread binding without recording history."""
         await self.close_app_server()
         removed = await asyncio.to_thread(
             discard_member_thread,

@@ -81,7 +81,6 @@ if TYPE_CHECKING:
     )
     from forersi.workflow_runtimes.handoffs.register import (
         WORKING_REGISTER_FILENAME,
-        WORKING_REGISTER_NOTE_FILENAME,
         append_working_register_reminder,
         build_and_persist_working_register,
         format_working_register_reminder,
@@ -241,7 +240,6 @@ LAZY_EXPORTS = {
     "VerifiedFact": "forersi.workflow_runtimes.handoffs.briefing:VerifiedFact",
     "WORKGROUPS_SHARED_DIR_NAME": "forersi.workflow_runtimes.knowledge.shared_docs:WORKGROUPS_SHARED_DIR_NAME",
     "WORKING_REGISTER_FILENAME": "forersi.workflow_runtimes.handoffs.register:WORKING_REGISTER_FILENAME",
-    "WORKING_REGISTER_NOTE_FILENAME": "forersi.workflow_runtimes.handoffs.register:WORKING_REGISTER_NOTE_FILENAME",
     "WarmStateHygieneReceipt": "forersi.workflow_runtimes.evaluation.report:WarmStateHygieneReceipt",
     "WatchdogReports": "forersi.workflow_runtimes.monitoring.watchdog_reports:WatchdogReports",
     "WaveCandidateDescriptor": "forersi.workflow_runtimes.evaluation.ladder:WaveCandidateDescriptor",
@@ -299,7 +297,6 @@ __all__ = [
     "SHARED_DIR_NAME",
     "WORKGROUPS_SHARED_DIR_NAME",
     "WORKING_REGISTER_FILENAME",
-    "WORKING_REGISTER_NOTE_FILENAME",
     "AgentAllocation",
     "AgentKickedTurnError",
     "AgentScheduler",

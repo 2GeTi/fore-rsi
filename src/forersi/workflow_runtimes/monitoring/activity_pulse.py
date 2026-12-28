@@ -43,6 +43,7 @@ __all__ = [
     "InFlightPulseMonitor",
     "InFlightWakeCriteria",
     "MemberInFlightPulse",
+    "count_member_tool_breakdown",
     "count_member_tool_calls",
     "is_live_pid",
     "load_agent_states_payload",
@@ -138,7 +139,7 @@ _GITHUB_REPO_URL_RE = re.compile(
     r"github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)",
     re.IGNORECASE,
 )
-_IGNORED_SHARED_READ_RELS = frozenset({"operator_intent.md", "working_register_notes.md"})
+_IGNORED_SHARED_READ_RELS = frozenset({"operator_intent.md"})
 _NON_PROSE_BLOCK_TYPES = frozenset(
     {
         "thinking",
@@ -1684,22 +1685,14 @@ _MEMBER_SAVED_FILES_CACHE: OrderedDict[
 ] = OrderedDict()
 
 
-def count_member_tool_calls(
+def count_member_tool_breakdown(
     session_directory: Path,
     workgroup_name: str,
     agent_name: str,
     *,
     active_files: Sequence[Path] = (),
-) -> int:
-    """Return cumulative tool-call steps executed by `(workgroup_name, agent_name)` in `O(1)` / `O(delta)`.
-
-    Called on worker threads by `BaseWorkflow.refresh_member_tool_calls`, `BaseAgent.set_state`,
-    `sidebar_panes.sync_workflow_sidebar_panes`, `saved_transcript` offline/standby/mirror roster
-    hydration, and `SessionPollCache` fallback views. Caches per-member saved transcript discovery
-    behind lightweight binding-marker `stat` signatures (deferring cache insertion while a newly
-    bound conversation ID awaits first-turn JSONL materialization) and advances byte-offset
-    `TranscriptIncrementalCursor`s without full-file rescans.
-    """
+) -> tuple[int, int]:
+    """Return `(total_tool_calls, non_mcp_native_tool_calls)` executed by `(workgroup_name, agent_name)`."""
     session_root = _resolve_session_root_cached(session_directory)
     stem = encode_member_stem(workgroup_name, agent_name)
     cache_key = (session_root, workgroup_name, agent_name)
@@ -1731,11 +1724,36 @@ def count_member_tool_calls(
         saved_pre_resolved=True,
     )
     total = 0
+    non_mcp = 0
     for path in merged:
-        total += _SHARED_TOOL_STEP_MONITOR.advance_transcript_cursor(
-            path, pre_resolved=True
-        ).tool_calls_total
-    return max(0, total)
+        cur = _SHARED_TOOL_STEP_MONITOR.advance_transcript_cursor(path, pre_resolved=True)
+        total += cur.tool_calls_total
+        non_mcp += max(0, cur.tool_calls_total - cur.mcp_calls)
+    return max(0, total), max(0, non_mcp)
+
+
+def count_member_tool_calls(
+    session_directory: Path,
+    workgroup_name: str,
+    agent_name: str,
+    *,
+    active_files: Sequence[Path] = (),
+) -> int:
+    """Return cumulative tool-call steps executed by `(workgroup_name, agent_name)` in `O(1)` / `O(delta)`.
+
+    Called on worker threads by `BaseWorkflow.refresh_member_tool_calls`, `BaseAgent.set_state`,
+    `sidebar_panes.sync_workflow_sidebar_panes`, `saved_transcript` offline/standby/mirror roster
+    hydration, and `SessionPollCache` fallback views. Caches per-member saved transcript discovery
+    behind lightweight binding-marker `stat` signatures (deferring cache insertion while a newly
+    bound conversation ID awaits first-turn JSONL materialization) and advances byte-offset
+    `TranscriptIncrementalCursor`s without full-file rescans.
+    """
+    return count_member_tool_breakdown(
+        session_directory,
+        workgroup_name,
+        agent_name,
+        active_files=active_files,
+    )[0]
 
 
 def _resolve_session_root_cached(session_directory: Path) -> Path:

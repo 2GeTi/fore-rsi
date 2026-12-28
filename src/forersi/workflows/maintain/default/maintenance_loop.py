@@ -29,7 +29,10 @@ from forersi.workflow_runtimes.handoffs.briefing import (
     retire_agent_onto_successor_seat,
     write_pending_turn1_briefing,
 )
-from forersi.workflow_runtimes.handoffs.register import append_working_register_reminder
+from forersi.workflow_runtimes.handoffs.register import (
+    append_working_register_reminder,
+    archive_and_clear_seat_scratchpad,
+)
 from forersi.workflow_runtimes.handoffs.turn_errors import (
     AgentKickedTurnError,
     AgentQuotaExhaustedError,
@@ -843,7 +846,12 @@ async def execute_maintenance_decision(
                     ),
                 )
                 if maintainer is not None:
-                    await maintainer.reset_conversation()
+                    archive_and_clear_seat_scratchpad(
+                        workflow.session_directory,
+                        maintainer.get_full_name(),
+                        reason=f"Blind Checker premise/bloat reset on #{decision.candidate_id}",
+                    )
+                    await maintainer.reset_conversation(preserve_heritage=False)
                 reason_lines = [
                     line.rstrip() for line in verdict.reason.strip().splitlines() if line.strip()
                 ][:16]

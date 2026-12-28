@@ -21,6 +21,8 @@ from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from pathlib import Path
 
+from loguru import logger
+
 from forersi.agent_runtimes.usage.store import encode_member_stem
 from forersi.agent_runtimes.usage.transcript_heritage import (
     resolve_heritage_transcript_paths,
@@ -53,13 +55,16 @@ from forersi.workflow_runtimes.types import BASELINE_ID
 __all__ = [
     "OPERATOR_INTENT_CONTEXT_HEADING",
     "OPERATOR_INTENT_DELTA_HEADING",
+    "SEAT_SCRATCHPAD_DIVIDER",
+    "SEAT_SCRATCHPAD_HEADING",
     "WORKING_REGISTER_FILENAME",
     "WORKING_REGISTER_HEADING",
-    "WORKING_REGISTER_NOTE_FILENAME",
     "append_working_register_reminder",
+    "archive_and_clear_seat_scratchpad",
     "build_and_persist_working_register",
     "build_operator_intent_pointer_lines",
     "clear_operator_intent_delivery",
+    "extract_seat_scratchpad_notes",
     "format_operator_intent_context_block",
     "format_operator_intent_delta_block",
     "format_working_register_reminder",
@@ -75,8 +80,13 @@ __all__ = [
 OPERATOR_INTENT_CONTEXT_HEADING = WorkflowConfig.OPERATOR_INTENT_CONTEXT_HEADING
 OPERATOR_INTENT_DELTA_HEADING = "# Task Requirements Update (`shared/operator_intent.md` delta)"
 WORKING_REGISTER_FILENAME = "working_register.md"
-WORKING_REGISTER_NOTE_FILENAME = "working_register_notes.md"
 WORKING_REGISTER_HEADING = WorkflowConfig.WORKING_REGISTER_HEADING
+SEAT_SCRATCHPAD_DIVIDER = "<!-- FORERSI_SEAT_SCRATCHPAD_BELOW -->"
+SEAT_SCRATCHPAD_HEADING = "## Persistent Seat Scratchpad & Suspended Branches"
+_SEAT_SCRATCHPAD_PLACEHOLDER = (
+    "<!-- Seat-owned persistent notes: edit below this marker to keep suspended branches, "
+    "deferred leads, and unfinished hypotheses across steps and -2/-3 shifts. -->"
+)
 
 _WORKING_REGISTERS_DIR_NAME = "registers"
 _INTENT_DELIVERY_DIRNAME = "intent_delivery"
@@ -120,6 +130,7 @@ _STANDARD_WORKING_REGISTER_HEADINGS = frozenset(
         "1. Task Goal, Requirements & Invariants",
         "2. Recent Task & Watchdog Notes",
         "Agent / Maintainer Live Scratch Register",
+        "Persistent Seat Scratchpad & Suspended Branches",
         "Seat Working Notes",
         "Verified Fast Probes, Code Footprint & Primary Research Anchors",
         "Recently Falsified Dead Ends (Do Not Repeat)",
@@ -953,27 +964,17 @@ def build_and_persist_working_register(
     reg_file = working_register_path(resolved, active_member)
     reg_lock_path = reg_file.with_suffix(f"{reg_file.suffix}.lock")
     with exclusive_file_lock(reg_lock_path):
-        preserved_inline_notes = _extract_inline_scratch_notes(reg_file)
-        note_cands = [
-            reg_file.with_name(f"{reg_file.stem}.notes.md"),
-            resolved / WorkflowConfig.RUNTIME_DIR_NAME / WORKING_REGISTER_NOTE_FILENAME,
-            shared_dir / WORKING_REGISTER_NOTE_FILENAME,
-            target_session / WorkflowConfig.RUNTIME_DIR_NAME / WORKING_REGISTER_NOTE_FILENAME,
-            *([resolved_ws / ".git" / "forersi_register.md"] if resolved_ws is not None else []),
-        ]
-        agent_notes = ""
-        for cand in note_cands:
-            if cand.is_file():
-                with suppress(OSError, UnicodeDecodeError):
-                    if raw_note := cand.read_text(encoding="utf-8", errors="replace").strip():
-                        agent_notes = f"Source `{cand}`:\n{raw_note}"
-                        break
-        if preserved_inline_notes and preserved_inline_notes not in agent_notes:
-            agent_notes = (
-                f"{agent_notes}\n\n{preserved_inline_notes}".strip()
-                if agent_notes
-                else preserved_inline_notes
-            )
+        preserved_scratchpad = extract_seat_scratchpad_notes(reg_file)
+        if not preserved_scratchpad:
+            preserved_scratchpad = _extract_inline_scratch_notes(reg_file)
+        worktree_notes = ""
+        if (
+            resolved_ws is not None
+            and (wt_reg := resolved_ws / ".git" / "forersi_register.md").is_file()
+        ):
+            with suppress(OSError, UnicodeDecodeError):
+                if raw_note := wt_reg.read_text(encoding="utf-8", errors="replace").strip():
+                    worktree_notes = f"Source `{wt_reg}`:\n{raw_note}"
 
         reanchor_paths = match_sensitive_principle_paths(
             touched_paths,
@@ -1001,14 +1002,16 @@ def build_and_persist_working_register(
                 ]
             )
         if clean_steers := [s.strip() for s in latest_steers if s and s.strip()]:
-            lines.extend(["\n## 2. Recent Task & Watchdog Notes", *(f"- {s}" for s in clean_steers)])
+            lines.extend(
+                ["\n## 2. Recent Task & Watchdog Notes", *(f"- {s}" for s in clean_steers)]
+            )
         for sec_title, sec_rows in dynamic_sections:
             if sec_title.strip() and (
                 clean_rows := [r.rstrip() for r in sec_rows if r and r.strip()]
             ):
                 lines.extend([f"\n## {sec_title.strip()}", *clean_rows])
-        if agent_notes:
-            lines.extend(["\n## Agent / Maintainer Live Scratch Register", agent_notes])
+        if worktree_notes:
+            lines.extend(["\n## Agent / Maintainer Live Scratch Register", worktree_notes])
 
         knowledge_anchor_lines: list[str] = []
         kb_roots: list[tuple[str, Path]] = []
@@ -1028,7 +1031,9 @@ def build_and_persist_working_register(
         for prefix, sess_root in scan_sessions:
             session_kb_index = sess_root / "knowledge" / "index.md"
             if session_kb_index.is_file():
-                _register_kb_root(f"{prefix}session" if prefix else "session", session_kb_index.parent)
+                _register_kb_root(
+                    f"{prefix}session" if prefix else "session", session_kb_index.parent
+                )
             runtime_kb_root = sess_root / WorkflowConfig.RUNTIME_DIR_NAME / "knowledge"
             if runtime_kb_root.is_dir():
                 with suppress(OSError):
@@ -1076,10 +1081,87 @@ def build_and_persist_working_register(
                     *(f"- `{p}`" for p in reanchor_paths),
                 ]
             )
+        lines.extend(
+            [
+                f"\n{SEAT_SCRATCHPAD_DIVIDER}",
+                SEAT_SCRATCHPAD_HEADING,
+                _SEAT_SCRATCHPAD_PLACEHOLDER,
+                *([preserved_scratchpad] if preserved_scratchpad else []),
+            ]
+        )
 
         rendered = "\n".join(lines).rstrip() + "\n"
         write_private_text(reg_file, rendered)
     return rendered, reanchor_paths
+
+
+def extract_seat_scratchpad_notes(register_file: Path) -> str:
+    """Extract seat-authored notes stored below `SEAT_SCRATCHPAD_DIVIDER` in `register_file`."""
+    if not register_file.is_file():
+        return ""
+    raw = ""
+    with suppress(OSError, UnicodeDecodeError):
+        raw = register_file.read_text(encoding="utf-8", errors="replace")
+    if not raw.strip():
+        return ""
+    tail = ""
+    if SEAT_SCRATCHPAD_DIVIDER in raw:
+        tail = raw.split(SEAT_SCRATCHPAD_DIVIDER, 1)[1]
+    elif SEAT_SCRATCHPAD_HEADING in raw:
+        tail = raw.split(SEAT_SCRATCHPAD_HEADING, 1)[1]
+    if not tail:
+        return ""
+    cleaned_lines: list[str] = []
+    for line in tail.splitlines():
+        stripped = line.strip()
+        if stripped in (SEAT_SCRATCHPAD_HEADING, _SEAT_SCRATCHPAD_PLACEHOLDER):
+            continue
+        cleaned_lines.append(line.rstrip())
+    return "\n".join(cleaned_lines).strip()
+
+
+def archive_and_clear_seat_scratchpad(
+    session_directory: Path,
+    active_member: str | None = None,
+    *,
+    reason: str = "",
+) -> Path | None:
+    """Archive non-empty seat scratchpad notes on `kick_and_respawn` and reset the scratchpad block."""
+    reg_file = working_register_path(session_directory, active_member)
+    if not reg_file.is_file():
+        return None
+    reg_lock_path = reg_file.with_suffix(f"{reg_file.suffix}.lock")
+    with exclusive_file_lock(reg_lock_path):
+        notes = extract_seat_scratchpad_notes(reg_file)
+        raw = ""
+        with suppress(OSError, UnicodeDecodeError):
+            raw = reg_file.read_text(encoding="utf-8", errors="replace")
+        top_half = raw
+        if SEAT_SCRATCHPAD_DIVIDER in top_half:
+            top_half = top_half.split(SEAT_SCRATCHPAD_DIVIDER, 1)[0]
+        elif SEAT_SCRATCHPAD_HEADING in top_half:
+            top_half = top_half.split(SEAT_SCRATCHPAD_HEADING, 1)[0]
+        archive_path: Path | None = None
+        if notes:
+            seq = len(list(reg_file.parent.glob(f"{reg_file.stem}.kick-*.archived.md"))) + 1
+            archive_path = reg_file.with_name(f"{reg_file.stem}.kick-{seq}.archived.md")
+            header = (
+                f"# Archived Seat Scratchpad Before Kick Respawn (`{active_member or reg_file.stem}`)\n"
+                f"- Kick reason: {reason.strip() or 'directional_reset'}\n\n"
+            )
+            try:
+                write_private_text(archive_path, header + notes + "\n")
+            except OSError as error:
+                logger.warning("Failed to archive seat scratchpad to {}: {}", archive_path, error)
+        cleared = (
+            f"{top_half.rstrip()}\n\n{SEAT_SCRATCHPAD_DIVIDER}\n"
+            f"{SEAT_SCRATCHPAD_HEADING}\n{_SEAT_SCRATCHPAD_PLACEHOLDER}\n"
+        )
+        try:
+            write_private_text(reg_file, cleared)
+        except OSError as error:
+            logger.warning("Failed to clear seat scratchpad in {}: {}", reg_file, error)
+    return archive_path
 
 
 def format_working_register_reminder(
@@ -1168,6 +1250,10 @@ def _build_compact_working_register_pointer(
         WORKING_REGISTER_HEADING,
         "- Live focus: " + " | ".join(focus_bits),
         *intent_lines,
+        (
+            f"- Persistent seat scratchpad: edit `{SEAT_SCRATCHPAD_HEADING}` at the bottom of "
+            f"`{reg_file}` to retain suspended branches and deferred leads across steps and shifts."
+        ),
     ]
     hotspots_candidate = target_session / SHARED_DIR_NAME / CODEBASE_HOTSPOTS_FILENAME
     if hotspots_candidate.is_file():
@@ -1218,6 +1304,7 @@ def _extract_persisted_dynamic_sections(register_file: Path) -> list[tuple[str, 
         text = register_file.read_text(encoding="utf-8", errors="replace")
     if not text.strip():
         return []
+    text = text.split(SEAT_SCRATCHPAD_DIVIDER, 1)[0].split(f"\n{SEAT_SCRATCHPAD_HEADING}", 1)[0]
     preserved: list[tuple[str, list[str]]] = []
     for chunk in re.split(r"(?m)^##\s+", text)[1:]:
         head, _, body = chunk.partition("\n")

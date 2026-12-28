@@ -55,6 +55,7 @@ from forersi.agent_runtimes.claude_code.record_file import (
     prepare_claude_session,
     reconcile_claude_relocated_storage,
     remove_claude_workflow_storage,
+    remove_project_link,
     session_directory,
     snapshot_claude_member_transcript,
     snapshot_claude_portable_storage,
@@ -698,22 +699,62 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         self.conversation_id = None
         return had_session
 
-    async def _unlink_empty_turn1_records(self) -> bool:
-        """Delete an empty Turn-1 `.session` and zero-output `.jsonl` without recording history."""
+    async def purge_unsettled_conversation_files(self) -> bool:
+        """Delete a zero-progress Turn-1 `.session` binding without recording `.history-sessions`."""
+        from loguru import logger
+
+        from forersi.sessions.location import owns_native_harness_storage
+
         session_file = self.get_agent_file_path(".session")
-        removed = session_file.is_file()
-        if removed:
+        had_session = session_file.is_file()
+        conv_id = self.native_session_id()
+        candidate_links: list[Path] = []
+        native_profiles: list[Path] = []
+        if had_session:
             with suppress(OSError, ValueError):
                 parsed = json.loads(session_file.read_text(encoding="utf-8"))
-                if isinstance(parsed, dict) and isinstance(cid := parsed.get("id"), str) and cid:
-                    owned = session_directory(self.get_agent_file_path("")) / f"{cid.strip()}.jsonl"
+                if isinstance(parsed, dict):
+                    raw_id = parsed.get("id")
+                    if isinstance(raw_id, str) and raw_id.strip():
+                        conv_id = raw_id.strip()
                     raw_link = parsed.get("transcript_link")
                     if isinstance(raw_link, str) and raw_link:
-                        Path(raw_link).unlink(missing_ok=True)
-                    owned.unlink(missing_ok=True)
+                        candidate_links.append(Path(raw_link))
+                    raw_prev = parsed.get("previous_transcript_links")
+                    if isinstance(raw_prev, list):
+                        for item in raw_prev:
+                            if isinstance(item, str) and item:
+                                candidate_links.append(Path(item))
+                    raw_prof = parsed.get("native_profile")
+                    if isinstance(raw_prof, str) and raw_prof.strip():
+                        native_profiles.append(Path(raw_prof.strip()).expanduser())
+        if conv_id:
+            owned_jsonl = session_directory(self.get_agent_file_path("")) / f"{conv_id}.jsonl"
+            for link_path in candidate_links:
+                remove_project_link(link_path, owned_jsonl)
+            if owns_native_harness_storage(self.workflow_directory):
+                active_prof = resolve_profile_config_dir(
+                    "claude",
+                    self.resolve_member_oauth_profile_id(),
+                )
+                if active_prof not in native_profiles:
+                    native_profiles.append(active_prof)
+                for prof_dir in native_profiles:
+                    projects_root = prof_dir / "projects"
+                    if not projects_root.is_dir():
+                        continue
+                    for unbound in projects_root.glob(f"*/{conv_id}.jsonl"):
+                        try:
+                            if unbound.is_symlink() or unbound.is_file():
+                                unbound.unlink(missing_ok=True)
+                        except OSError as error:
+                            logger.debug(
+                                "Failed to unlink unbound Claude transcript {}: {}", unbound, error
+                            )
+            owned_jsonl.unlink(missing_ok=True)
         session_file.unlink(missing_ok=True)
         self.conversation_id = None
-        return removed
+        return had_session
 
     async def preempt_and_steer(
         self,

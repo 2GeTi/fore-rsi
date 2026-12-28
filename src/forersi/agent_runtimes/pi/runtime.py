@@ -525,8 +525,8 @@ class PiAgentRuntime(AgentRuntime):
         await asyncio.to_thread(replace_path, record, archive_path)
         return True
 
-    async def _unlink_empty_turn1_records(self) -> bool:
-        """Delete an empty Turn-1 `session.jsonl` shell without writing an `archive-*.jsonl` stub."""
+    async def purge_unsettled_conversation_files(self) -> bool:
+        """Delete a zero-progress Turn-1 `session.jsonl` stub without creating `archive-*.jsonl`."""
         self.session_id = None
         self.live_auto_compact_tokens = None
         self.pending_settled_seq = None

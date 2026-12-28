@@ -17,6 +17,7 @@ from subprocess import CalledProcessError
 from typing import TYPE_CHECKING
 
 import httpx2
+from loguru import logger
 from websockets.exceptions import WebSocketException
 
 from forersi.agent_runtimes.account_profiles import (
@@ -220,10 +221,17 @@ class AgentStepSubmissionError(AgentTurnError):
 class AgentQuotaExhaustedError(AgentTurnError):
     """Raised immediately (without blind retries) when model quota, credits, or auth are exhausted."""
 
-    def __init__(self, message: str, *, agent: BaseAgent | None = None) -> None:
-        """Record `message` and the exhausted `agent` instance for role-slot failover."""
+    def __init__(
+        self,
+        message: str,
+        *,
+        agent: BaseAgent | None = None,
+        quota_reported: bool = False,
+    ) -> None:
+        """Record `message`, the exhausted `agent` instance, and whether quota state was recorded."""
         super().__init__(message)
         self.agent = agent
+        self.quota_reported = quota_reported
 
 
 class AgentKickedTurnError(AgentTurnError):
@@ -456,27 +464,58 @@ async def isolate_local_worker_fault(
     reason: str,
     arm_turn1_briefing: bool = True,
 ) -> bool:
-    """Archive `agent`'s spend/transcript in place without renaming its seat or killing live leases."""
+    """Archive or purge `agent`'s conversation in place without renaming its seat or killing live leases."""
     from forersi.workflow_runtimes.base_agent import AgentState
     from forersi.workflow_runtimes.handoffs.briefing import write_pending_turn1_briefing
 
+    had_substantive_work = await asyncio.to_thread(agent.has_substantive_work_history)
     bound_nodes = agent.active_usage_node_ids() or agent.temporary_bound_node_ids
-    with suppress(OSError, ValueError, sqlite3.Error):
-        agent.base_workflow.record_member_turn_usage(agent, node_ids=bound_nodes)
+    if had_substantive_work:
+        try:
+            agent.base_workflow.record_member_turn_usage(agent, node_ids=bound_nodes)
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            logger.debug(
+                "Failed to record member turn usage before local worker fault isolation for {}: {}",
+                agent.get_full_name(),
+                exc,
+            )
     if agent.state == AgentState.FAILED and not agent.agent_runtime.closed:
-        agent.state = AgentState.READY
+        await agent.set_state(AgentState.READY)
     reset_ok = False
-    with suppress(*TURN_RUNTIME_EXCEPTIONS):
-        reset_ok = await agent.reset_conversation()
-    with suppress(OSError, ValueError, sqlite3.Error):
-        agent.base_workflow.record_member_turn_usage(agent, node_ids=bound_nodes)
+    try:
+        if had_substantive_work:
+            reset_ok = await agent.reset_conversation()
+        else:
+            reset_ok = await agent.agent_runtime.discard_unsettled_conversation(
+                rebind_entry_pane=True
+            )
+    except TURN_RUNTIME_EXCEPTIONS as exc:
+        logger.debug(
+            "Failed to reset or discard conversation during local worker fault isolation for {}: {}",
+            agent.get_full_name(),
+            exc,
+        )
+    if had_substantive_work:
+        try:
+            agent.base_workflow.record_member_turn_usage(agent, node_ids=bound_nodes)
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            logger.debug(
+                "Failed to record member turn usage after local worker fault isolation for {}: {}",
+                agent.get_full_name(),
+                exc,
+            )
     agent.clear_prompt_observation_state()
-    if arm_turn1_briefing and agent.role_name != "Checker" and not agent.agent_runtime.closed:
+    if (
+        had_substantive_work
+        and arm_turn1_briefing
+        and agent.role_name != "Checker"
+        and not agent.agent_runtime.closed
+    ):
         write_pending_turn1_briefing(
             agent.base_workflow.workflow_runtime_directory,
             agent.get_full_name(),
             kind="boundary",
-            reason=reason[:200],
+            reason=reason.strip(),
             role=agent.role_name,
             planned=False,
         )

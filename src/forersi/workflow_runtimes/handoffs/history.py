@@ -43,6 +43,7 @@ from forersi.workflow_runtimes.exploration_pool import (
 )
 from forersi.workflow_runtimes.handoffs.briefing import BRIEFINGS_DIR_NAME, utf8_clip
 from forersi.workflow_runtimes.handoffs.register import (
+    SEAT_SCRATCHPAD_HEADING,
     build_and_persist_working_register,
     read_task_goal_and_constraints,
     working_register_path,
@@ -254,12 +255,18 @@ def persist_rotation_seat_heritage(
     *,
     predecessor_member: str | None = None,
     target_agent_name: str | None = None,
+    extra_transcript_files: Sequence[Path] = (),
 ) -> SeatHeritageBundle:
-    """Persist per-shift files (`shift_<NN>_<gen>.md`), `<= 8 KB` lineage TOC, and seat register."""
+    """Persist per-shift files (`shift_<NN>_<gen>.md`), `<= 8 KB` lineage TOC, and seat register.
+
+    Accepts optional `extra_transcript_files` captured immediately before an in-place conversation
+    reset so Generation-2+ pre-reset trajectories are preserved across shifts.
+    """
     return _persist_seat_heritage(
         agent,
         predecessor_member=predecessor_member,
         target_agent_name=target_agent_name,
+        extra_transcript_files=extra_transcript_files,
         write_rotation_files=True,
         write_live_file=False,
     )
@@ -269,6 +276,7 @@ def refresh_seat_live_heritage(
     agent: BaseAgent,
     *,
     predecessor_member: str | None = None,
+    extra_transcript_files: Sequence[Path] = (),
 ) -> Path | None:
     """Refresh `<workgroup>--<seat_base>_live_heritage.md` strictly for the active shift on compaction.
 
@@ -281,6 +289,7 @@ def refresh_seat_live_heritage(
         agent,
         predecessor_member=predecessor_member,
         target_agent_name=None,
+        extra_transcript_files=extra_transcript_files,
         write_rotation_files=False,
         write_live_file=True,
     ).live_file
@@ -291,6 +300,7 @@ def _persist_seat_heritage(
     *,
     predecessor_member: str | None,
     target_agent_name: str | None,
+    extra_transcript_files: Sequence[Path] = (),
     write_rotation_files: bool,
     write_live_file: bool,
 ) -> SeatHeritageBundle:
@@ -318,7 +328,9 @@ def _persist_seat_heritage(
     runtime_live_files: tuple[Path, ...] = ()
     with suppress(OSError):
         runtime_live_files = tuple(
-            resolve_heritage_transcript_paths(agent.agent_runtime.conversation_files())
+            resolve_heritage_transcript_paths(
+                (*extra_transcript_files, *agent.agent_runtime.conversation_files())
+            )
         )
 
     goal, constraint_lines = read_task_goal_and_constraints(target_session_dir)
@@ -370,9 +382,39 @@ def _persist_seat_heritage(
                 is_human_chat_role=is_human_chat_role,
             )
             if rendered_body:
-                if gen_label not in prior_order:
-                    prior_order.append(gen_label)
-                prior_blocks[gen_label] = rendered_body
+                target_label = gen_label
+                existing_body = prior_blocks.get(gen_label, "").strip()
+                rendered_stripped = rendered_body.strip()
+                if (
+                    existing_body
+                    and existing_body != rendered_stripped
+                    and existing_body not in rendered_stripped
+                    and "#shift-" not in gen_label
+                ):
+                    shift_prefix = f"{gen_label}#shift-"
+                    matching_existing = next(
+                        (
+                            lbl
+                            for lbl in prior_order
+                            if lbl.startswith(shift_prefix)
+                            and prior_blocks.get(lbl, "").strip() == rendered_stripped
+                        ),
+                        None,
+                    )
+                    if matching_existing is not None:
+                        target_label = matching_existing
+                    else:
+                        shift_nums = [
+                            int(suffix)
+                            for lbl in prior_order
+                            if lbl.startswith(shift_prefix)
+                            and (suffix := lbl.removeprefix(shift_prefix)).isdigit()
+                        ]
+                        next_num = max(shift_nums, default=1) + 1
+                        target_label = f"{shift_prefix}{next_num}"
+                if target_label not in prior_order:
+                    prior_order.append(target_label)
+                prior_blocks[target_label] = rendered_body
 
         expected_names: set[str] = set()
         for idx, gen_label in enumerate(prior_order, start=1):
@@ -553,19 +595,41 @@ def _collect_rotation_generations(
             if fallback_files:
                 rotation_generations.append((f"{pred_wg}/{pred_short}", fallback_files))
 
-    if runtime_live_files and source_label != current_label:
+    pred_clean = (predecessor_member or "").strip().strip("/")
+    if runtime_live_files and (source_label != current_label or not pred_clean):
         src_idx = next(
-            (idx for idx, (lbl, _) in enumerate(rotation_generations) if lbl == source_label),
+            (
+                idx
+                for idx, (lbl, _) in enumerate(rotation_generations)
+                if lbl == source_label or lbl.startswith(f"{source_label}#shift-")
+            ),
             None,
         )
-        if src_idx is not None:
+        if src_idx is not None and rotation_generations[src_idx][0] == source_label:
             lbl, existing_files = rotation_generations[src_idx]
             rotation_generations[src_idx] = (
                 lbl,
                 tuple(resolve_heritage_transcript_paths((*existing_files, *runtime_live_files))),
             )
-        else:
+        elif src_idx is None:
             rotation_generations.append((source_label, tuple(runtime_live_files)))
+        else:
+            covered_in_rot = {p.resolve() for _, g_files in rotation_generations for p in g_files}
+            uncovered_rot = tuple(
+                p for p in runtime_live_files if p.resolve() not in covered_in_rot
+            )
+            if uncovered_rot:
+                shift_prefix = f"{source_label}#shift-"
+                shift_nums = [
+                    int(suffix)
+                    for lbl, _ in rotation_generations
+                    if lbl.startswith(shift_prefix)
+                    and (suffix := lbl.removeprefix(shift_prefix)).isdigit()
+                ]
+                next_shift_lbl = (
+                    f"{shift_prefix}{max(shift_nums) + 1}" if shift_nums else source_label
+                )
+                rotation_generations.append((next_shift_lbl, uncovered_rot))
     return rotation_generations
 
 
@@ -871,7 +935,10 @@ def _render_compact_lineage_toc(
         if node_lineage_lines:
             blocks.append(
                 "\n".join(
-                    ["## 1. Bound Active Node & Quantitative Stage Summary", *node_lineage_lines[:4]]
+                    [
+                        "## 1. Bound Active Node & Quantitative Stage Summary",
+                        *node_lineage_lines[:4],
+                    ]
                 )
             )
         if falsified_lines and max_falsified > 0:
@@ -888,15 +955,9 @@ def _render_compact_lineage_toc(
             reversed(list(enumerate(shift_entries, start=1))),
             start=1,
         ):
-            tier = (
-                "[Turn-1 mandatory full read]"
-                if rev_pos <= 3
-                else "[on-demand by topic]"
-            )
+            tier = "[Turn-1 mandatory full read]" if rev_pos <= 3 else "[on-demand by topic]"
             slices = compute_read_file_slices(shift_path)
-            slice_desc = (
-                ", ".join(f"{s}-{e}" for s, e in slices) if slices else "1-1"
-            )
+            slice_desc = ", ".join(f"{s}-{e}" for s, e in slices) if slices else "1-1"
             lines_cnt, bytes_cnt, summary = _summarize_shift_all_turns(
                 shift_path,
                 char_budget=per_shift_chars,
@@ -950,11 +1011,7 @@ def collect_role_dimension4_anchors(
     def add_mandatory(cand: Path) -> None:
         with suppress(OSError):
             resolved = cand.expanduser().resolve()
-            if (
-                resolved not in excluded
-                and resolved not in mandatory
-                and resolved.is_file()
-            ):
+            if resolved not in excluded and resolved not in mandatory and resolved.is_file():
                 mandatory.append(resolved)
 
     add_mandatory(target_session_dir / "shared" / "target_profile.md")
@@ -964,9 +1021,7 @@ def collect_role_dimension4_anchors(
     if bound_nodes and db_path.is_file():
         with suppress(OSError, sqlite3.Error, ValueError):
             pool = ExplorationPool(target_session_dir, read_only=True)
-            items_by_id = {
-                it.exploration_id: it for it in pool.list() if it.exploration_id
-            }
+            items_by_id = {it.exploration_id: it for it in pool.list() if it.exploration_id}
             parent_ids: list[str] = []
             for nid in bound_nodes[:3]:
                 if (bound_item := items_by_id.get(nid)) is not None:
@@ -1077,14 +1132,20 @@ def build_seat_heritage_handoff_lines(
 
     if bundle.register_file is not None and bundle.register_file.is_file():
         rows.append(
-            f"- Dimension 3 (Seat-Persistent Live Working Register on Disk; mandatory Turn-1 full "
+            f"- Dimension 3 (Seat-Persistent Live Working Register & protected bottom "
+            f"`{SEAT_SCRATCHPAD_HEADING}` scratchpad on Disk; mandatory Turn-1 full "
             f"`read_file`): {format_read_file_slice_plan(bundle.register_file)}"
         )
 
     if agent is not None and agent.role_name != "Checker":
         mandatory_anchors, ecosystem_files = collect_role_dimension4_anchors(
             agent,
-            exclude_paths=(*bundle.shift_files, bundle.lineage_file, bundle.register_file, bundle.live_file),
+            exclude_paths=(
+                *bundle.shift_files,
+                bundle.lineage_file,
+                bundle.register_file,
+                bundle.live_file,
+            ),
         )
         if mandatory_anchors or ecosystem_files:
             dim4_parts: list[str] = []
@@ -1129,9 +1190,7 @@ def build_compaction_heritage_lines(agent: BaseAgent) -> tuple[str, ...]:
 
     rows: list[str] = []
     primary_archive = (
-        live_file
-        if live_file.is_file()
-        else (shift_fallback if shift_fallback.is_file() else None)
+        live_file if live_file.is_file() else (shift_fallback if shift_fallback.is_file() else None)
     )
     if primary_archive is not None:
         rows.append(
@@ -1162,7 +1221,8 @@ def build_compaction_heritage_lines(agent: BaseAgent) -> tuple[str, ...]:
     reg_file = agent.persistent_register_path()
     if reg_file is not None and reg_file.is_file():
         rows.append(
-            "- Dimension 3 (Seat-Persistent Live Working Register on Disk; mandatory full "
+            f"- Dimension 3 (Seat-Persistent Live Working Register & protected bottom "
+            f"`{SEAT_SCRATCHPAD_HEADING}` scratchpad on Disk; mandatory full "
             f"`read_file`): {format_read_file_slice_plan(reg_file)}"
         )
 

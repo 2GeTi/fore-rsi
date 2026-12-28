@@ -38,6 +38,7 @@ __all__ = [
     "is_link_or_junction",
     "iter_unlinked_agy_profile_brain_dirs",
     "link_directory",
+    "purge_agy_unsettled_conversation",
     "read_agy_foreign_host_ids",
     "reconcile_agy_relocated_storage",
     "remove_agy_brain_entry",
@@ -119,10 +120,14 @@ def _collect_owned_agy_conversation_ids(
         if include_scopes:
             with suppress(OSError):
                 for sf in sorted(agy_dir.glob(f"{member_id_file.stem}.scope-*.id")):
-                    if sf.is_file() and (raw_s := sf.read_text(encoding="utf-8", errors="replace").strip()):
+                    if sf.is_file() and (
+                        raw_s := sf.read_text(encoding="utf-8", errors="replace").strip()
+                    ):
                         scope_ids.append(raw_s)
         active_set = set(_normalize_owned_uuids(explicit, foreign_ids=foreign_ids))
-        roots = _normalize_owned_uuids((*explicit, *history_ids, *scope_ids), foreign_ids=foreign_ids)
+        roots = _normalize_owned_uuids(
+            (*explicit, *history_ids, *scope_ids), foreign_ids=foreign_ids
+        )
 
     if not roots:
         return agy_dir, [], active_set
@@ -154,9 +159,7 @@ def bind_agy_member_conversations(
     unlinked_brains = iter_unlinked_agy_profile_brain_dirs()
     for cid in all_ids:
         if any(
-            (
-                (nb := native_root / store / "brain" / cid).exists() or is_link_or_junction(nb)
-            )
+            ((nb := native_root / store / "brain" / cid).exists() or is_link_or_junction(nb))
             and not can_use_native_agy_brain(cid, nb, agy_dir=agy_dir)
             for store in AGY_BRAIN_STORES
         ):
@@ -284,11 +287,18 @@ def is_agy_brain_owned_outside_workflow(
     *,
     foreign_host_ids: Collection[str] = (),
 ) -> bool:
-    """Return whether `~/.gemini/*/brain/<conversation_id>` belongs to another live workflow."""
+    """Return whether `~/.gemini/*/brain/<conversation_id>` or isolated profile brains belong to another live workflow."""
     if conversation_id in foreign_host_ids:
         return True
-    for store_name in AGY_BRAIN_STORES:
-        native_brain = native_root / store_name / "brain" / conversation_id
+    candidate_roots: list[Path] = [native_root / store_name for store_name in AGY_BRAIN_STORES]
+    profiles_root = isolated_profiles_directory("antigravity")
+    if profiles_root.is_dir():
+        with suppress(OSError):
+            for profile_dir in sorted(profiles_root.iterdir()):
+                if profile_dir.is_dir() and not is_link_or_junction(profile_dir):
+                    candidate_roots.append(profile_dir)
+    for store_root in candidate_roots:
+        native_brain = store_root / "brain" / conversation_id
         if is_link_or_junction(native_brain) and native_brain.exists():
             with suppress(OSError):
                 if not native_brain.resolve(strict=True).is_relative_to(resolved_workflow):
@@ -316,9 +326,7 @@ def remove_agy_workflow_storage(workflow_directory: Path, agy_directory: Path) -
     for history_record in agy_directory.glob("member-*.history-ids"):
         session_ids.update(_normalize_owned_uuids(read_unique_lines(history_record)))
     if (conv_root := agy_directory / "conversations").is_dir():
-        session_ids.update(
-            _normalize_owned_uuids(entry.name for entry in conv_root.glob("*/*"))
-        )
+        session_ids.update(_normalize_owned_uuids(entry.name for entry in conv_root.glob("*/*")))
 
     resolved_workflow = workflow_directory.resolve()
     foreign_ids = read_agy_foreign_host_ids(agy_directory)
@@ -341,7 +349,9 @@ def remove_agy_workflow_storage(workflow_directory: Path, agy_directory: Path) -
         with suppress(OSError):
             for entry in agy_directory.iterdir():
                 if (parsed := decode_member_entry(entry.name)) is not None:
-                    mcp_names.add(ensure_agy_mcp_server_name(resolved_workflow, parsed[0], parsed[1]))
+                    mcp_names.add(
+                        ensure_agy_mcp_server_name(resolved_workflow, parsed[0], parsed[1])
+                    )
     cleanup_agy_mcp_server_caches(mcp_names)
 
 
@@ -471,6 +481,75 @@ def remove_agy_brain_entry(brain_entry: Path) -> None:
         remove_directory_tree(brain_entry, ignore_errors=True)
 
 
+def purge_agy_unsettled_conversation(
+    member_id_file: Path,
+    conversation_id: str | None,
+) -> bool:
+    """Delete a zero-progress Turn-1 `conversations/<member>/<uuid>` stub, links, and store rows."""
+    from forersi.agent_runtimes.antigravity.ephemeral import delete_agy_conversations
+
+    if not conversation_id or not conversation_id.strip():
+        return False
+    try:
+        valid_uuid = str(UUID(conversation_id.strip()))
+    except ValueError:
+        return False
+    agy_dir = member_id_file.parent.resolve()
+    history_ids_file = member_id_file.with_suffix(".history-ids")
+    if history_ids_file.is_file() and valid_uuid in _normalize_owned_uuids(
+        read_unique_lines(history_ids_file)
+    ):
+        return False
+    session_root = agy_dir.parent.parent.parent.resolve()
+    native_root = resolve_host_home() / ".gemini"
+    if not owns_native_harness_storage(session_root) or is_agy_brain_owned_outside_workflow(
+        valid_uuid,
+        session_root,
+        native_root,
+        foreign_host_ids=read_agy_foreign_host_ids(agy_dir),
+    ):
+        return False
+    member_conv_root = agy_member_conversations_dir(member_id_file)
+    owned = member_conv_root / valid_uuid
+    profiles_root = isolated_profiles_directory("antigravity")
+    isolated_store_dirs: list[Path] = []
+    if profiles_root.is_dir():
+        with suppress(OSError):
+            isolated_store_dirs = [
+                p
+                for p in sorted(profiles_root.iterdir())
+                if p.is_dir() and not is_link_or_junction(p)
+            ]
+    candidate_stores = [
+        *(native_root / store_name for store_name in AGY_BRAIN_STORES),
+        *isolated_store_dirs,
+    ]
+    removed = owned.exists() or is_link_or_junction(owned)
+    if not removed:
+        for st_root in candidate_stores:
+            brain_cand = st_root / "brain" / valid_uuid
+            if (
+                brain_cand.exists()
+                or is_link_or_junction(brain_cand)
+                or any(
+                    (st_root / "conversations" / f"{valid_uuid}{sfx}").is_file()
+                    for sfx in (".pb", ".db", ".db-wal", ".db-shm")
+                )
+            ):
+                removed = True
+                break
+    delete_agy_conversations((valid_uuid,), agy_dir=agy_dir)
+    if owned.exists() or is_link_or_junction(owned):
+        remove_agy_brain_entry(owned)
+        removed = True
+    try:
+        if member_conv_root.is_dir() and not any(member_conv_root.iterdir()):
+            member_conv_root.rmdir()
+    except OSError as error:
+        logger.debug("Failed to remove empty agy member conv dir {}: {}", member_conv_root, error)
+    return removed
+
+
 def mirror_agy_brain_logs(native_brain: Path, owned_brain: Path) -> None:
     """Non-destructively mirror `transcript*.jsonl` from an unlinked `native_brain` into `owned_brain`."""
     from forersi.agent_runtimes.usage.store import mirror_transcript_file
@@ -485,7 +564,9 @@ def mirror_agy_brain_logs(native_brain: Path, owned_brain: Path) -> None:
             if log_file.is_file() and not log_file.is_symlink():
                 mirror_transcript_file(log_file, owned_logs / log_file.name)
     except OSError as error:
-        logger.warning("Failed to mirror agy brain logs {} -> {}: {}", native_logs, owned_logs, error)
+        logger.warning(
+            "Failed to mirror agy brain logs {} -> {}: {}", native_logs, owned_logs, error
+        )
 
 
 def mirror_agy_conversation_ids(

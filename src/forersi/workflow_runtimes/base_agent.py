@@ -41,7 +41,10 @@ from forersi.agent_runtimes.session_profiles import (
 )
 from forersi.agent_runtimes.tools.tool_mcp import register_agent_tool
 from forersi.agent_runtimes.tools.tool_output_folding import fold_oversized_mcp_result
-from forersi.agent_runtimes.usage.saved_transcript import list_saved_member_transcript_files
+from forersi.agent_runtimes.usage.saved_transcript import (
+    has_substantive_saved_member_work,
+    list_saved_member_transcript_files,
+)
 from forersi.agent_runtimes.usage.turn_attribution import (
     init_turn_senders_ledger,
     record_dispatched_turn_sender,
@@ -62,10 +65,12 @@ from forersi.workflow_runtimes.handoffs.briefing import (
 )
 from forersi.workflow_runtimes.handoffs.history import (
     live_heritage_path,
+    persist_rotation_seat_heritage,
     refresh_seat_live_heritage,
 )
 from forersi.workflow_runtimes.handoffs.register import (
     append_working_register_reminder,
+    archive_and_clear_seat_scratchpad,
     clear_operator_intent_delivery,
     format_operator_intent_context_block,
     format_operator_intent_delta_block,
@@ -231,7 +236,6 @@ class BaseAgent:
         self.observed_call_count: int = 0
         self.dispatched_step_turns: int = 0
         self.observed_conversation_key: str = ""
-        self.completed_units_in_window: int = 0
         self._turns_settled_in_window: int = 0
         self.compaction_detected_since_last_step: bool = False
         self.last_dispatched_compaction_reanchor: bool = False
@@ -803,7 +807,7 @@ class BaseAgent:
         expected: ExpectedToolCalls,
         *,
         max_attempts: int | None = None,
-        retry_prompt: str | None = None,
+        retry_prompt: str | Callable[[], str | None] | None = None,
         is_step_complete: Callable[[], bool] | None = None,
         post_turn_check: Callable[[], Awaitable[None]] | None = None,
         turn_timeout_seconds: float | None = None,
@@ -849,13 +853,17 @@ class BaseAgent:
         *,
         step: str | None = None,
         limit: int = 1,
-        retry_prompt: str | None = None,
+        retry_prompt: str | Callable[[], str | None] | None = None,
         is_step_complete: Callable[[], bool] | None = None,
         post_turn_check: Callable[[], Awaitable[None]] | None = None,
         turn_timeout_seconds: float | None = None,
     ) -> bool:
         """Run one serialized foreground turn loop (`expected` tool submission or unstructured turn)."""
-        if expected is not None and self.step_tool_calls is not None and self.step_tool_calls.outcome is not None:
+        if (
+            expected is not None
+            and self.step_tool_calls is not None
+            and self.step_tool_calls.outcome is not None
+        ):
             self.step_tool_calls = None
 
         step_label = expected.step if expected is not None else (step or "study")
@@ -951,9 +959,36 @@ class BaseAgent:
                             self,
                             node_ids=self.active_usage_node_ids() or self.temporary_bound_node_ids,
                         )
+                    live_non_mcp_tools: int | None = None
+                    if not self.base_workflow.storage_abandoned and not self.agent_runtime.closed:
+                        from forersi.workflow_runtimes.monitoring.activity_pulse import (
+                            count_member_tool_breakdown,
+                        )
+
+                        with suppress(OSError, ValueError):
+                            live_steps, disk_non_mcp = await asyncio.to_thread(
+                                count_member_tool_breakdown,
+                                self.base_workflow.session_directory,
+                                self.workgroup.workgroup_name,
+                                self.agent_name,
+                                active_files=self.agent_runtime.conversation_files(),
+                            )
+                            self.agent_runtime.desired_pane_tool_calls = live_steps
+                            self.base_workflow.member_tool_call_counts[self.get_full_name()] = (
+                                live_steps
+                            )
+                            if live_steps > 0:
+                                live_non_mcp_tools = disk_non_mcp
+                    current_ws_sig = await asyncio.to_thread(
+                        self.active_workspace_progress_signature
+                    )
                     if post_turn_check is not None:
                         await post_turn_check()
-                    status = self.tool_submission_status(max_attempts=effective_limit)
+                    status = self.tool_submission_status(
+                        max_attempts=effective_limit,
+                        current_workspace_sig=current_ws_sig,
+                        current_non_mcp_tools=live_non_mcp_tools,
+                    )
                     self.log_step_attempt(
                         expected,
                         status=status,
@@ -962,11 +997,30 @@ class BaseAgent:
                         total_elapsed=time.monotonic() - started,
                     )
                     if status == "not_submitted":
-                        next_prompt = (
-                            retry_prompt
-                            if retry_prompt is not None
-                            else build_step_retry_prompt(expected, self.step_tool_calls)
-                        )
+                        if retry_prompt is None:
+                            resolved_retry: str | None = None
+                        elif isinstance(retry_prompt, str):
+                            resolved_retry = retry_prompt
+                        else:
+                            resolved_retry = retry_prompt()
+                        if resolved_retry:
+                            unrecovered = (
+                                self.step_tool_calls.unrecovered_tool_error
+                                if self.step_tool_calls is not None
+                                else None
+                            )
+                            if unrecovered is not None:
+                                last_tool, last_error = unrecovered
+                                next_prompt = (
+                                    f"Your previous `{last_tool}` call returned an error "
+                                    f"({last_error}). {resolved_retry}"
+                                    if last_error not in resolved_retry
+                                    else resolved_retry
+                                )
+                            else:
+                                next_prompt = resolved_retry
+                        else:
+                            next_prompt = build_step_retry_prompt(expected, self.step_tool_calls)
                         settled_prompt_after_turn = next_prompt
                         prompt_accepted = False
                         active_prompt = next_prompt
@@ -1178,7 +1232,7 @@ class BaseAgent:
                 )
             raise
         except AgentNonRetryableTurnError as non_retryable_err:
-            if expected is not None and is_conversation_local_turn_fault(
+            if is_conversation_local_turn_fault(
                 non_retryable_err,
                 model_verified=self.ensure_model_verified_from_history(),
             ):
@@ -1189,7 +1243,8 @@ class BaseAgent:
                     recoveries=local_self_heals,
                     step=eff_step,
                 ):
-                    self.step_tool_calls = None
+                    if expected is not None:
+                        self.step_tool_calls = None
                     return (
                         False,
                         0,
@@ -1377,6 +1432,9 @@ class BaseAgent:
                     idle_attempts = previous_step_tool_calls.idle_attempts
                     continuation_grants = previous_step_tool_calls.continuation_grants
                     preserved_tools = set(previous_step_tool_calls.successful_tools)
+            baseline_non_mcp, baseline_ws_sig = await asyncio.to_thread(
+                self._capture_tool_error_progress_snapshot
+            )
             self.step_tool_calls = StepToolCalls(
                 expected_tool_calls,
                 attempt_number,
@@ -1385,6 +1443,12 @@ class BaseAgent:
                 idle_attempts=idle_attempts,
                 continuation_grants=continuation_grants,
                 attempt_baseline_calls=self.observed_call_count,
+                attempt_baseline_member_tools=max(
+                    0,
+                    self.base_workflow.member_tool_call_counts.get(self.get_full_name(), 0),
+                ),
+                attempt_baseline_non_mcp_tools=baseline_non_mcp,
+                attempt_baseline_workspace_sig=baseline_ws_sig,
                 attempt_baseline_conversation=self.observed_conversation_key,
                 attempt_baseline_tools=len(preserved_tools),
             )
@@ -1894,6 +1958,13 @@ class BaseAgent:
 
             self.clear_pending_inbox()
             self.clear_prompt_observation_state()
+            if not self.base_workflow.storage_abandoned and self.role_name != "Checker":
+                await asyncio.to_thread(
+                    archive_and_clear_seat_scratchpad,
+                    self.base_workflow.session_directory,
+                    self.get_full_name(),
+                    reason=directive.reason,
+                )
             write_pending_turn1_briefing(
                 self.base_workflow.workflow_runtime_directory,
                 self.get_full_name(),
@@ -1957,7 +2028,6 @@ class BaseAgent:
                 raise error
             detail = str(error).strip() or type(error).__name__
             if SESSION_AUTH_EXPIRED_RE.search(detail) or INVALID_API_KEY_RE.search(detail):
-                await self._discard_unverified_turn1_shell_if_needed()
                 if await self.try_rotate_expired_auth_profile(detail):
                     return max(0, attempt - 1), False
                 self.base_workflow.set_harness_auth_required(self.agent_runtime.harness_name, True)
@@ -1971,8 +2041,21 @@ class BaseAgent:
             if isinstance(typed_error, AgentContextOverflowError):
                 raise typed_error from error
             if isinstance(typed_error, AgentQuotaExhaustedError):
-                await self._discard_unverified_turn1_shell_if_needed()
-                if await self.agent_runtime.try_reload_mid_turn_credentials() or (
+                typed_error.agent = self
+                reloaded_ext = await self.agent_runtime.try_reload_mid_turn_credentials()
+                if reloaded_ext and not await asyncio.to_thread(self.has_substantive_work_history):
+                    try:
+                        await self.agent_runtime.discard_unsettled_conversation(
+                            rebind_entry_pane=True
+                        )
+                    except TURN_RUNTIME_EXCEPTIONS as exc:
+                        logger.debug(
+                            "Failed to discard unsettled Turn-1 conversation after mid-turn credential reload for {}: {}",
+                            self.get_full_name(),
+                            exc,
+                        )
+                    self.clear_prompt_observation_state()
+                if reloaded_ext or (
                     await self.try_switch_quota_exhausted_account_in_place(str(typed_error))
                 ):
                     self.base_workflow.set_harness_auth_required(
@@ -1988,7 +2071,6 @@ class BaseAgent:
                         self.get_full_name(),
                     )
                     return max(0, attempt - 1), False
-                typed_error.agent = self
                 await self.set_state(AgentState.QUOTA_EXHAUSTED)
                 raise typed_error from error
             if isinstance(typed_error, AgentNonRetryableTurnError):
@@ -2016,13 +2098,25 @@ class BaseAgent:
             await asyncio.sleep(delay)
             if self.base_workflow.shutting_down:
                 raise typed_error from error
-            await self._discard_unverified_turn1_shell_if_needed()
-            if await self.agent_runtime.is_healthy():
-                # A late start may have already completed during backoff. Read its result once.
-                return attempt, isinstance(error, PromptStartTimeout) and (
+            is_healthy = await self.agent_runtime.is_healthy()
+            if (
+                isinstance(error, PromptStartTimeout)
+                and is_healthy
+                and (
                     self.agent_runtime.last_prompt_accepted
                     or self.agent_runtime.failure is not None
                 )
+            ):
+                # A late start may have already accepted or settled during backoff; read its result once without purging.
+                return attempt, True
+            if (
+                self.agent_runtime.has_saved_conversation()
+                or bool(self.agent_runtime.conversation_files())
+            ) and not await asyncio.to_thread(self.has_substantive_work_history):
+                await self.discard_unsettled_conversation(rebind_entry_pane=True)
+                is_healthy = await self.agent_runtime.is_healthy()
+            if is_healthy:
+                return attempt, False
             logger.info(
                 "{} control channel disconnected; restarting member runtime",
                 self.get_full_name(),
@@ -2052,29 +2146,79 @@ class BaseAgent:
             self.state = AgentState.READY
             return attempt, False
 
-    async def _discard_unverified_turn1_shell_if_needed(self) -> bool:
-        """Purge a zero-output Turn-1 `429`/auth shell so failover or retry keeps `-1` and re-sends Turn 1."""
-        if (
-            self._turns_settled_in_window > 0
-            or self.model_verified
-            or self.observed_call_count > 0
-            or self.agent_runtime.closed
+    def has_substantive_work_history(self) -> bool:
+        """Return `True` when this member has executed tools, settled turns, or produced replies."""
+        if self._turns_settled_in_window > 0 or self.observed_call_count > 0:
+            return True
+        if self.step_tool_calls is not None and (
+            bool(self.step_tool_calls.successful_tools)
+            or self.step_tool_calls.successful_mcp_calls_in_attempt > 0
         ):
-            return False
-        discarded = False
-        with suppress(*TURN_RUNTIME_EXCEPTIONS):
-            discarded = await self.agent_runtime.discard_empty_turn1_shell()
-        if discarded or not self.agent_runtime.has_saved_conversation():
-            self.agent_runtime.last_prompt_accepted = False
-            self.clear_prompt_observation_state()
-        return discarded
+            return True
+        if self.base_workflow.member_tool_call_counts.get(self.get_full_name(), 0) > 0:
+            return True
+        return has_substantive_saved_member_work(
+            self.base_workflow.session_directory,
+            self.workgroup.workgroup_name,
+            self.agent_name,
+            extra_files=self.agent_runtime.conversation_files(),
+        )
+
+    def _capture_tool_error_progress_snapshot(self) -> tuple[int, str]:
+        """Capture `(non_mcp_native_tool_count, workspace_signature)` at a step boundary or `ToolError`."""
+        in_mem_tools = max(
+            0,
+            self.base_workflow.member_tool_call_counts.get(self.get_full_name(), 0),
+        )
+        non_mcp_tools = in_mem_tools
+        if not self.base_workflow.storage_abandoned and not self.agent_runtime.closed:
+            from forersi.workflow_runtimes.monitoring.activity_pulse import (
+                count_member_tool_breakdown,
+            )
+
+            with suppress(OSError, ValueError):
+                disk_total, disk_non_mcp = count_member_tool_breakdown(
+                    self.base_workflow.session_directory,
+                    self.workgroup.workgroup_name,
+                    self.agent_name,
+                    active_files=self.agent_runtime.conversation_files(),
+                )
+                if disk_total > 0:
+                    if disk_total > in_mem_tools:
+                        self.agent_runtime.desired_pane_tool_calls = disk_total
+                        self.base_workflow.member_tool_call_counts[self.get_full_name()] = (
+                            disk_total
+                        )
+                    non_mcp_tools = disk_non_mcp
+        return non_mcp_tools, self.active_workspace_progress_signature()
+
+    def active_workspace_progress_signature(self) -> str:
+        """Return a fast fingerprint of the active bound candidate workspace, or `''` when unbound."""
+        from forersi.workflow_runtimes.workspaces.provisioning import compute_workspace_fingerprint
+
+        bound_ids = tuple(nid for nid in self.resolved_active_work_node_ids() if nid)
+        if not bound_ids:
+            return ""
+        pool = getattr(self.base_workflow, "exploration_pool", None)
+        if pool is None:
+            return ""
+        parts: list[str] = []
+        for nid in bound_ids[:2]:
+            with suppress(OSError, ValueError, FileNotFoundError, sqlite3.Error):
+                item = pool.get(nid)
+                if item.code_workspace_path and Path(item.code_workspace_path).is_dir():
+                    fp = compute_workspace_fingerprint(Path(item.code_workspace_path))
+                    if fp:
+                        parts.append(f"{nid}:{fp}")
+        return "|".join(parts)
 
     async def try_switch_quota_exhausted_account_in_place(self, reason: str) -> bool:
         """Cool the exhausted account bucket and switch `self` in place onto another healthy pool account.
 
-        Preserves `self.agent_name` and the native `conversation_id` / `session_id` / `thread_id`
-        100% intact across all four CLI backends so same-model multi-account pools never retire
-        seats onto `-2/-3` generations or discard multi-turn conversation context.
+        Preserves `self.agent_name` across all four CLI backends. Multi-turn conversations keep
+        their native `conversation_id` / `session_id` / `thread_id` intact across shared storage,
+        while zero-progress Turn-1 shells are purged cleanly so synthetic `429` error stubs never
+        pollute the newly bound account's opening turn.
         """
         if (
             self.base_workflow.shutting_down
@@ -2091,14 +2235,31 @@ class BaseAgent:
             await attached_parent.agent_scheduler.sync_exhaustion_from(self.agent_scheduler)
         if target_profile_id is None:
             return False
-        self.agent_runtime.profile_reload_pending = True
-        try:
-            reloaded = await self.agent_runtime.try_reload_mid_turn_credentials()
-        except TURN_RUNTIME_EXCEPTIONS:
-            return False
-        if not reloaded:
-            return False
-        self.base_workflow.set_harness_auth_required(self.agent_runtime.harness_name, False)
+        had_substantive_work = await asyncio.to_thread(self.has_substantive_work_history)
+        rt = self.agent_runtime
+        if not had_substantive_work:
+            try:
+                await rt.discard_unsettled_conversation(rebind_entry_pane=True)
+            except TURN_RUNTIME_EXCEPTIONS:
+                return False
+            if rt.dormant or rt.has_pending_credential_reload():
+                rt.profile_reload_pending = True
+                try:
+                    reloaded = await rt.try_reload_mid_turn_credentials()
+                except TURN_RUNTIME_EXCEPTIONS:
+                    return False
+                if not reloaded:
+                    return False
+            self.clear_prompt_observation_state()
+        else:
+            rt.profile_reload_pending = True
+            try:
+                reloaded = await rt.try_reload_mid_turn_credentials()
+            except TURN_RUNTIME_EXCEPTIONS:
+                return False
+            if not reloaded:
+                return False
+        self.base_workflow.set_harness_auth_required(rt.harness_name, False)
         self.base_workflow.publish_agent_states()
         return True
 
@@ -2178,15 +2339,31 @@ class BaseAgent:
         ):
             if canonical_harness_name(member.agent_runtime.harness_name) == normalized:
                 member.agent_runtime.sync_profile_reload_if_needed()
-        self.agent_runtime.profile_reload_pending = True
-        try:
-            reloaded = await self.agent_runtime.try_reload_mid_turn_credentials()
-        except TURN_RUNTIME_EXCEPTIONS:
-            return False
-        if not reloaded:
-            return False
-        self.base_workflow.set_harness_auth_required(self.agent_runtime.harness_name, False)
-        if not self.agent_runtime.has_saved_conversation():
+        had_substantive_work = await asyncio.to_thread(self.has_substantive_work_history)
+        rt = self.agent_runtime
+        if not had_substantive_work:
+            try:
+                await rt.discard_unsettled_conversation(rebind_entry_pane=True)
+            except TURN_RUNTIME_EXCEPTIONS:
+                return False
+            if rt.dormant or rt.has_pending_credential_reload():
+                rt.profile_reload_pending = True
+                try:
+                    reloaded = await rt.try_reload_mid_turn_credentials()
+                except TURN_RUNTIME_EXCEPTIONS:
+                    return False
+                if not reloaded:
+                    return False
+        else:
+            rt.profile_reload_pending = True
+            try:
+                reloaded = await rt.try_reload_mid_turn_credentials()
+            except TURN_RUNTIME_EXCEPTIONS:
+                return False
+            if not reloaded:
+                return False
+        self.base_workflow.set_harness_auth_required(rt.harness_name, False)
+        if not rt.has_saved_conversation() or not had_substantive_work:
             self.clear_prompt_observation_state()
         if self.state != AgentState.RUNNING:
             self.state = AgentState.READY
@@ -2207,47 +2384,77 @@ class BaseAgent:
         recoveries: int,
         step: str,
     ) -> bool:
-        """Archive a degraded worker conversation once in place and retry `step` on a fresh Turn 1."""
+        """Archive or purge a degraded conversation once in place and retry `step` on a fresh Turn 1."""
         if (
             self.pending_kick is not None
             or recoveries >= 1
             or self.role_name == "Checker"
-            or self.agent_runtime.operator_chat_owned
             or self.base_workflow.shutting_down
             or self.agent_runtime.closed
             or self.state == AgentState.RETIRED
         ):
             return False
+        had_substantive_work = await asyncio.to_thread(self.has_substantive_work_history)
+        if self.agent_runtime.operator_chat_owned and (
+            had_substantive_work or self.active_step_name is None
+        ):
+            return False
         if self.state == AgentState.FAILED:
-            self.state = AgentState.READY
+            await self.set_state(AgentState.READY)
         bound_nodes = self.active_usage_node_ids() or self.temporary_bound_node_ids
-        with suppress(OSError, ValueError, sqlite3.Error):
-            self.base_workflow.record_member_turn_usage(self, node_ids=bound_nodes)
+        if had_substantive_work:
+            try:
+                self.base_workflow.record_member_turn_usage(self, node_ids=bound_nodes)
+            except (OSError, ValueError, sqlite3.Error) as exc:
+                logger.debug(
+                    "Failed to record member turn usage before local submission self-heal for {}: {}",
+                    self.get_full_name(),
+                    exc,
+                )
         reset_ok = False
-        with suppress(*TURN_RUNTIME_EXCEPTIONS):
-            reset_ok = await self.reset_conversation()
-        with suppress(OSError, ValueError, sqlite3.Error):
-            self.base_workflow.record_member_turn_usage(self, node_ids=bound_nodes)
+        try:
+            if had_substantive_work:
+                reset_ok = await self.reset_conversation()
+            else:
+                reset_ok = await self.agent_runtime.discard_unsettled_conversation(
+                    rebind_entry_pane=True
+                )
+        except TURN_RUNTIME_EXCEPTIONS as exc:
+            logger.debug(
+                "Failed to reset or discard conversation during local submission self-heal for {}: {}",
+                self.get_full_name(),
+                exc,
+            )
+        if had_substantive_work:
+            try:
+                self.base_workflow.record_member_turn_usage(self, node_ids=bound_nodes)
+            except (OSError, ValueError, sqlite3.Error) as exc:
+                logger.debug(
+                    "Failed to record member turn usage after local submission self-heal for {}: {}",
+                    self.get_full_name(),
+                    exc,
+                )
         if self.pending_kick is not None:
             return False
-        if not reset_ok and self.agent_runtime.has_saved_conversation():
+        if not reset_ok and self.agent_runtime.has_saved_conversation() and had_substantive_work:
             await self.set_state(AgentState.FAILED)
             return False
         self.clear_prompt_observation_state()
-        write_pending_turn1_briefing(
-            self.base_workflow.workflow_runtime_directory,
-            self.get_full_name(),
-            kind="boundary",
-            reason=reason,
-            role=self.role_name,
-            planned=False,
-        )
+        if had_substantive_work:
+            write_pending_turn1_briefing(
+                self.base_workflow.workflow_runtime_directory,
+                self.get_full_name(),
+                kind="boundary",
+                reason=reason,
+                role=self.role_name,
+                planned=False,
+            )
         if self.state == AgentState.RUNNING:
             await self.set_state(AgentState.READY)
         if self.pending_kick is not None:
             return False
         logger.warning(
-            "{agent} hit conversation-local step fault during {step} ({reason}); archived spend and retrying once in a fresh Turn-1 conversation.",
+            "{agent} hit conversation-local step fault during {step} ({reason}); retrying once in a fresh Turn-1 conversation.",
             agent=self.get_full_name(),
             step=step,
             reason=reason,
@@ -2262,7 +2469,7 @@ class BaseAgent:
         had_saved_conversation: bool,
         step: str,
     ) -> bool:
-        """Archive a missing/cross-profile native session once, arm `Turn1Briefing`, and continue."""
+        """Archive or purge a missing/cross-profile native session once and continue."""
         if (
             self.pending_kick is not None
             or recoveries >= 1
@@ -2272,20 +2479,46 @@ class BaseAgent:
             or self.state in (AgentState.RETIRED, AgentState.FAILED)
         ):
             return False
+        had_substantive_work = await asyncio.to_thread(self.has_substantive_work_history)
         bound_nodes = self.active_usage_node_ids() or self.temporary_bound_node_ids
-        with suppress(OSError, ValueError, sqlite3.Error):
-            self.base_workflow.record_member_turn_usage(self, node_ids=bound_nodes)
+        if had_substantive_work:
+            try:
+                self.base_workflow.record_member_turn_usage(self, node_ids=bound_nodes)
+            except (OSError, ValueError, sqlite3.Error) as exc:
+                logger.debug(
+                    "Failed to record member turn usage before missing-session self-heal for {}: {}",
+                    self.get_full_name(),
+                    exc,
+                )
         reset_ok = False
-        with suppress(*TURN_RUNTIME_EXCEPTIONS):
-            reset_ok = await self.reset_conversation(allow_operator_chat_reset=True)
-        with suppress(OSError, ValueError, sqlite3.Error):
-            self.base_workflow.record_member_turn_usage(self, node_ids=bound_nodes)
+        try:
+            if had_substantive_work:
+                reset_ok = await self.reset_conversation(allow_operator_chat_reset=True)
+            else:
+                reset_ok = await self.agent_runtime.discard_unsettled_conversation(
+                    rebind_entry_pane=True
+                )
+        except TURN_RUNTIME_EXCEPTIONS as exc:
+            logger.debug(
+                "Failed to reset or discard conversation during missing-session self-heal for {}: {}",
+                self.get_full_name(),
+                exc,
+            )
+        if had_substantive_work:
+            try:
+                self.base_workflow.record_member_turn_usage(self, node_ids=bound_nodes)
+            except (OSError, ValueError, sqlite3.Error) as exc:
+                logger.debug(
+                    "Failed to record member turn usage after missing-session self-heal for {}: {}",
+                    self.get_full_name(),
+                    exc,
+                )
         if self.pending_kick is not None:
             return False
-        if not reset_ok and self.agent_runtime.has_saved_conversation():
+        if not reset_ok and self.agent_runtime.has_saved_conversation() and had_substantive_work:
             return False
         self.clear_prompt_observation_state()
-        if self.role_name != "Checker":
+        if had_substantive_work and self.role_name != "Checker":
             write_pending_turn1_briefing(
                 self.base_workflow.workflow_runtime_directory,
                 self.get_full_name(),
@@ -2298,7 +2531,7 @@ class BaseAgent:
             await self.set_state(AgentState.READY)
         logger.warning(
             "{agent} saved conversation is unavailable under the active profile during {step}; "
-            "archived prior history and continuing on a fresh conversation: {error}",
+            "continuing on a fresh conversation: {error}",
             agent=self.get_full_name(),
             step=step,
             error=error,
@@ -2806,8 +3039,13 @@ class BaseAgent:
         if (state_changed or auth_changed) and self.on_entry_activated is not None:
             self.on_entry_activated()
 
-    async def reset_conversation(self, *, allow_operator_chat_reset: bool = False) -> bool:
-        """Archive and reset this member's native conversation at a clean unit-of-work boundary."""
+    async def reset_conversation(
+        self,
+        *,
+        allow_operator_chat_reset: bool = False,
+        preserve_heritage: bool = True,
+    ) -> bool:
+        """Archive and reset this member's native conversation, flushing 4D heritage on non-kick resets."""
         self.pending_tool_refresh = False
         if (
             self.state in (AgentState.RETIRED, AgentState.FAILED)
@@ -2815,7 +3053,27 @@ class BaseAgent:
             or self.agent_runtime.closed
         ):
             return False
+        pre_reset_files = self.agent_runtime.conversation_files()
         reset = await self.agent_runtime.reset_conversation()
+        if (
+            (reset or pre_reset_files)
+            and preserve_heritage
+            and self.pending_kick is None
+            and self.role_name != "Checker"
+            and not self.base_workflow.storage_abandoned
+        ):
+            try:
+                await asyncio.to_thread(
+                    persist_rotation_seat_heritage,
+                    self,
+                    extra_transcript_files=pre_reset_files,
+                )
+            except (OSError, sqlite3.Error, ValueError) as exc:
+                logger.debug(
+                    "Failed to persist pre-reset seat heritage for {}: {}",
+                    self.get_full_name(),
+                    exc,
+                )
         self.collect_undelivered_messages()
         if reset:
             if self.pending_kick is None:
@@ -2830,6 +3088,23 @@ class BaseAgent:
             if reset and not switched:
                 self.base_workflow.publish_agent_states()
         return reset
+
+    async def discard_unsettled_conversation(self, *, rebind_entry_pane: bool = True) -> bool:
+        """Purge a zero-step Turn-1 synthetic API error conversation without recording history."""
+        discarded = False
+        try:
+            discarded = await self.agent_runtime.discard_unsettled_conversation(
+                rebind_entry_pane=rebind_entry_pane
+            )
+        except TURN_RUNTIME_EXCEPTIONS as exc:
+            logger.debug(
+                "Failed to discard unsettled conversation for {}: {}",
+                self.get_full_name(),
+                exc,
+            )
+        self.clear_prompt_observation_state()
+        self.agent_runtime.live_model_selection = None
+        return discarded
 
     def _commit_delivered_operator_intent(self) -> None:
         """Latch and persist accepted `operator_intent.md` digest and block signatures on disk."""
@@ -2886,7 +3161,6 @@ class BaseAgent:
         self.observed_call_count = 0
         self.dispatched_step_turns = 0
         self.observed_conversation_key = ""
-        self.completed_units_in_window = 0
         self._turns_settled_in_window = 0
         self.compaction_detected_since_last_step = False
         self.last_dispatched_compaction_reanchor = False
@@ -3006,7 +3280,19 @@ class BaseAgent:
             default_model=model,
             allow_idle_ignition=True,
         )
-        changed = runtime.sync_profile_reload_if_needed() or pending_pin
+        had_substantive_work = await asyncio.to_thread(self.has_substantive_work_history)
+        purged_stub = False
+        if not had_substantive_work:
+            runtime.consume_missing_session_briefing_reason()
+            clear_pending_turn1_briefing(
+                self.base_workflow.workflow_runtime_directory,
+                self.get_full_name(),
+            )
+            self.clear_prompt_observation_state()
+            if runtime.has_saved_conversation() or bool(runtime.conversation_files()):
+                await runtime.discard_unsettled_conversation(rebind_entry_pane=True)
+                purged_stub = True
+        changed = runtime.sync_profile_reload_if_needed() or pending_pin or purged_stub
         if runtime.profile_reload_pending:
             await self.refresh_tools_if_needed()
         if changed:
@@ -3052,7 +3338,9 @@ class BaseAgent:
             or self.state in (AgentState.RETIRED, AgentState.FAILED)
         ):
             return False
-        if (missing_reason := runtime.consume_missing_session_briefing_reason()) is not None:
+        if (
+            missing_reason := runtime.consume_missing_session_briefing_reason()
+        ) is not None and await asyncio.to_thread(self.has_substantive_work_history):
             self.clear_prompt_observation_state()
             write_pending_turn1_briefing(
                 self.base_workflow.workflow_runtime_directory,
@@ -3215,14 +3503,20 @@ class BaseAgent:
         pending, self.inbox = self.inbox, []
         return pending
 
-    def tool_submission_status(self, *, max_attempts: int) -> ToolSubmissionStatus:
+    def tool_submission_status(
+        self,
+        *,
+        max_attempts: int,
+        current_workspace_sig: str = "",
+        current_non_mcp_tools: int | None = None,
+    ) -> ToolSubmissionStatus:
         """Evaluate and latch the tool-submission outcome after a native turn settles.
 
         Resets `calls.idle_attempts` (up to `MAX_PROGRESS_CONTINUATION_GRANTS`) whenever an
-        attempt executed real multi-call native tool work without MCP tool errors before settling
-        on plain-language analysis, so a background-task wakeup summary receives a normal
-        `build_step_retry_prompt` continuation nudge while consecutive zero-tool loops still hit
-        `exceed_limit_try` deterministically.
+        attempt executed real native/MCP tool work or modified active workspace files relative to
+        its baseline without leaving an unrecovered trailing `ToolError`. An `unrecovered_tool_error`
+        clears only when a subsequent MCP call succeeds or when native tool calls or workspace
+        files advance strictly past the snapshot captured at the moment that error occurred.
         """
         calls = self.step_tool_calls
         if calls is None:
@@ -3238,12 +3532,45 @@ class BaseAgent:
                 )
                 baseline_calls = calls.attempt_baseline_calls if same_or_fresh_conv else 0
                 call_delta = max(0, self.observed_call_count - baseline_calls)
+                current_member_tools = max(
+                    0,
+                    self.base_workflow.member_tool_call_counts.get(self.get_full_name(), 0),
+                )
+                member_tool_delta = max(
+                    0,
+                    current_member_tools - calls.attempt_baseline_member_tools,
+                )
+                resolved_non_mcp = (
+                    current_member_tools
+                    if current_non_mcp_tools is None
+                    else max(0, current_non_mcp_tools)
+                )
+                mcp_progress = (
+                    calls.successful_mcp_calls_in_attempt > 0
+                    or len(calls.successful_tools) > calls.attempt_baseline_tools
+                )
+                workspace_changed = bool(
+                    calls.attempt_baseline_workspace_sig
+                    and current_workspace_sig
+                    and current_workspace_sig != calls.attempt_baseline_workspace_sig
+                )
+                if calls.unrecovered_tool_error is not None:
+                    post_error_native_tools = resolved_non_mcp > calls.error_snapshot_non_mcp_tools
+                    post_error_workspace_changed = bool(
+                        calls.error_snapshot_workspace_sig
+                        and current_workspace_sig
+                        and current_workspace_sig != calls.error_snapshot_workspace_sig
+                    )
+                    if post_error_native_tools or post_error_workspace_changed:
+                        calls.unrecovered_tool_error = None
                 made_tool_progress = (
                     max_attempts >= 2
-                    and not calls.tool_errors
+                    and calls.unrecovered_tool_error is None
                     and (
                         call_delta >= 2
-                        or len(calls.successful_tools) > calls.attempt_baseline_tools
+                        or member_tool_delta >= 1
+                        or mcp_progress
+                        or workspace_changed
                     )
                 )
                 if (
@@ -3300,16 +3627,33 @@ class BaseAgent:
                     error=error,
                 )
                 if step_tool_calls is not None and step_tool_calls.outcome is None:
-                    step_tool_calls.tool_errors.append((tool.__name__, str(error)))
+                    err_non_mcp, err_ws_sig = await asyncio.to_thread(
+                        self._capture_tool_error_progress_snapshot
+                    )
+                    err_pair = (tool.__name__, str(error))
+                    step_tool_calls.tool_errors.append(err_pair)
+                    step_tool_calls.unrecovered_tool_error = err_pair
+                    step_tool_calls.error_snapshot_non_mcp_tools = err_non_mcp
+                    step_tool_calls.error_snapshot_workspace_sig = err_ws_sig
                 raise
             except Exception as error:
                 detail = f"{tool.__name__}: {type(error).__name__}: {error}"
                 self.last_unexpected_tool_error = detail
                 if step_tool_calls is not None and step_tool_calls.outcome is None:
-                    step_tool_calls.tool_errors.append((tool.__name__, detail))
+                    err_non_mcp, err_ws_sig = await asyncio.to_thread(
+                        self._capture_tool_error_progress_snapshot
+                    )
+                    err_pair = (tool.__name__, detail)
+                    step_tool_calls.tool_errors.append(err_pair)
+                    step_tool_calls.unrecovered_tool_error = err_pair
+                    step_tool_calls.error_snapshot_non_mcp_tools = err_non_mcp
+                    step_tool_calls.error_snapshot_workspace_sig = err_ws_sig
                 raise
             finally:
                 self.sync_turn_active_work_bindings()
+            if step_tool_calls is not None and step_tool_calls.outcome is None:
+                step_tool_calls.successful_mcp_calls_in_attempt += 1
+                step_tool_calls.unrecovered_tool_error = None
             if (
                 step_tool_calls is not None
                 and step_tool_calls.outcome is None

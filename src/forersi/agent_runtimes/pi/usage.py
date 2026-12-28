@@ -24,6 +24,7 @@ from forersi.agent_runtimes.usage.store import (
     store_cached_member,
     update_incremental_jsonl_ledger,
 )
+from forersi.agent_runtimes.usage.transcript_heritage import is_synthetic_api_error_record
 
 __all__ = [
     "collect_pi_members",
@@ -239,6 +240,8 @@ def apply_pi_record(ledger: IncrementalFileLedger, parsed: dict[str, object]) ->
                     track_root_model=False,
                 )
         ledger.prompt_tracker.record_compaction(compact_key)
+        return
+    if is_synthetic_api_error_record(parsed):
         return
     msg = parsed.get("message")
     if (

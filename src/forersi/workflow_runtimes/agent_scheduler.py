@@ -18,17 +18,17 @@ from pydantic import BaseModel, Field, NonNegativeInt
 
 from forersi.agent_runtimes import canonical_harness_name, find_saved_member_harnesses
 from forersi.agent_runtimes.account_profiles import (
-    AGY_GEMINI_PRO_POOL_KEY,
     ISOLATED_PROFILE_HARNESSES,
     SIGNED_OUT_PROFILE_ID,
     clear_profile_quota_exhaustion,
     extract_quota_reset_hint,
     extract_quota_reset_timestamp,
+    harness_model_matches_quota_key,
     inspect_local_harness_account,
     is_profile_model_exhausted,
-    models_match_quota_key,
     profile_exhausted_models,
     record_profile_quota_exhausted,
+    resolve_effective_harness_model,
     resolve_quota_exhaustion_key,
 )
 from forersi.agent_runtimes.authentication import default_harness_effort
@@ -1044,10 +1044,10 @@ class AgentScheduler:
             resolved_profile = runtime.resolve_member_oauth_profile_id()
         if resolved_profile != SIGNED_OUT_PROFILE_ID:
             healthy_model = runtime.model_selection()[0] or agent_config.model
-            clear_model = (
-                AGY_GEMINI_PRO_POOL_KEY
-                if (healthy_model is None and harness == "antigravity")
-                else healthy_model
+            clear_model = resolve_effective_harness_model(
+                harness,
+                healthy_model,
+                profile_id=resolved_profile,
             )
             await asyncio.to_thread(
                 clear_profile_quota_exhaustion,
@@ -1396,11 +1396,27 @@ class AgentScheduler:
             cfg = agent.agent_runtime.agent_config
             exhausted_harness, exhausted_model = canonical_harness_name(cfg.harness), cfg.model
         runtime_model = agent.agent_runtime.model_selection()[0]
+        launched_stamp = agent.agent_runtime.launched_profile_stamp
+        if exhausted_harness in ISOLATED_PROFILE_HARNESSES:
+            current_profile_id = (
+                launched_stamp[0]
+                if (
+                    launched_stamp is not None
+                    and launched_stamp[0]
+                    and launched_stamp[0] != SIGNED_OUT_PROFILE_ID
+                )
+                else agent.agent_runtime.resolve_member_oauth_profile_id()
+            )
+        else:
+            current_profile_id = "default"
         exhausted_quota_key = resolve_quota_exhaustion_key(
             exhausted_harness,
             exhausted_model,
             runtime_model=runtime_model,
             reason=raw_reason,
+            profile_id=(
+                current_profile_id if current_profile_id != SIGNED_OUT_PROFILE_ID else None
+            ),
         )
         return (exhausted_harness, exhausted_model, runtime_model, exhausted_quota_key)
 
@@ -1454,7 +1470,12 @@ class AgentScheduler:
                         exhausted_harness, current_profile_id, now=now
                     )
                     if recorded_reset is not None
-                    and models_match_quota_key(exhausted_quota_key, recorded_key)
+                    and harness_model_matches_quota_key(
+                        exhausted_harness,
+                        exhausted_quota_key,
+                        recorded_key,
+                        profile_id=current_profile_id,
+                    )
                 ),
                 None,
             )
@@ -1573,7 +1594,10 @@ class AgentScheduler:
                         sibling_pair = (slot_harness, slot_model)
                         if (
                             slot_harness != exhausted_harness
-                            or slot_model is None
+                            or (
+                                slot_model is None
+                                and slot_harness not in ISOLATED_PROFILE_HARNESSES
+                            )
                             or sibling_pair in self.exhausted_models
                         ):
                             continue
@@ -1677,25 +1701,16 @@ class AgentScheduler:
         """Summarize partial or full harness/model quota depletion and active failover targets."""
         if not self.exhausted_harnesses and not self.exhausted_models:
             return []
-        healthy_active: list[str] = []
-        seen_healthy: set[str] = set()
-        for role, rq in tuple(self.quotas.items()):
-            if role in self.entry_roles:
-                continue
-            for settings, lim in tuple(rq.items()):
-                if lim == 0 or self.is_pair_exhausted(settings[0], settings[1]):
-                    continue
-                badge = "agy" if settings[0] == "antigravity" else settings[0]
-                label = f"{badge}/{settings[1]}" if settings[1] else badge
-                if label not in seen_healthy:
-                    seen_healthy.add(label)
-                    healthy_active.append(label)
-
         exhausted_models_snap = tuple(self.exhausted_models)
+        exhausted_set = set(exhausted_models_snap)
         exhausted_harnesses_snap = dict(self.exhausted_harnesses)
         exhausted_reasons_snap = dict(self.exhausted_reasons)
         if not exhausted_harnesses_snap and not exhausted_models_snap:
             return []
+
+        def _format_fallback_slot(slot_harness: str, slot_model: str | None) -> str:
+            badge = "agy" if slot_harness == "antigravity" else slot_harness
+            return f"{badge}/{slot_model}" if slot_model else badge
 
         affected_harnesses = list(
             dict.fromkeys(
@@ -1711,11 +1726,81 @@ class AgentScheduler:
                 ]
             )
         )
+        quotas_snap = tuple(self.quotas.items())
+        declared_snap = dict(self._declared_quotas)
+        companions_snap = tuple(self.companion_allocations.values())
         notices: list[dict[str, object]] = []
         for hk in affected_harnesses:
+            hk_whole = hk in exhausted_harnesses_snap
+            affected_role_count = 0
+            any_affected_role_starved = False
+            role_fallbacks: list[str] = []
+            seen_fallbacks: set[str] = set()
+
+            for role, rq in quotas_snap:
+                if role in self.entry_roles:
+                    continue
+                declared_rq = declared_snap.get(role) or rq
+                uses_exhausted_hk = any(
+                    lim != 0 and s[0] == hk and (hk_whole or (s[0], s[1]) in exhausted_set)
+                    for s, lim in tuple(declared_rq.items())
+                )
+                if not uses_exhausted_hk:
+                    continue
+                affected_role_count += 1
+                healthy_for_role = [
+                    _format_fallback_slot(s[0], s[1])
+                    for s, lim in tuple(rq.items())
+                    if lim != 0 and not self.is_pair_exhausted(s[0], s[1])
+                ]
+                if not healthy_for_role:
+                    any_affected_role_starved = True
+                else:
+                    for lbl in healthy_for_role:
+                        if lbl not in seen_fallbacks:
+                            seen_fallbacks.add(lbl)
+                            role_fallbacks.append(lbl)
+
+            for comp_allocs in companions_snap:
+                normalized_comp = [
+                    (
+                        alloc,
+                        canonical_harness_name(alloc.harness)
+                        if alloc.harness is not None
+                        else self.default_harness,
+                    )
+                    for alloc in comp_allocs
+                ]
+                comp_uses_exhausted_hk = any(
+                    alloc.quota != 0
+                    and norm_h == hk
+                    and (hk_whole or (norm_h, alloc.model) in exhausted_set)
+                    for alloc, norm_h in normalized_comp
+                )
+                if not comp_uses_exhausted_hk:
+                    continue
+                affected_role_count += 1
+                healthy_for_comp = [
+                    _format_fallback_slot(norm_h, alloc.model)
+                    for alloc, norm_h in normalized_comp
+                    if not self.is_pair_exhausted(norm_h, alloc.model)
+                ]
+                if not healthy_for_comp:
+                    any_affected_role_starved = True
+                else:
+                    for lbl in healthy_for_comp:
+                        if lbl not in seen_fallbacks:
+                            seen_fallbacks.add(lbl)
+                            role_fallbacks.append(lbl)
+
+            active_fallbacks = (
+                role_fallbacks
+                if (affected_role_count > 0 and not any_affected_role_starved)
+                else []
+            )
             models = sorted({m for h, m in exhausted_models_snap if h == hk and m})
             reasons = [
-                *([exhausted_harnesses_snap[hk]] if hk in exhausted_harnesses_snap else []),
+                *([exhausted_harnesses_snap[hk]] if hk_whole else []),
                 *(r for (h, _), r in exhausted_reasons_snap.items() if h == hk and r),
             ]
             reset_hint: str | None = None
@@ -1726,10 +1811,10 @@ class AgentScheduler:
             notices.append(
                 {
                     "harness": hk,
-                    "whole_harness": hk in exhausted_harnesses_snap,
+                    "whole_harness": hk_whole,
                     "models": models,
                     "reset_hint": reset_hint,
-                    "active_fallbacks": healthy_active,
+                    "active_fallbacks": active_fallbacks,
                     "reason": reasons[0] if reasons else "",
                 }
             )

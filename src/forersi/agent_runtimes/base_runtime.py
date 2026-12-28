@@ -752,6 +752,16 @@ class AgentRuntime(ABC):
                 self.pane_id, self.terminal_id = pane["pane_id"], pane["terminal_id"]
                 get_pane_activation_manager(self.terminal_session_name).register(self)
                 return
+            if (
+                self.has_pending_credential_reload()
+                and (self.has_saved_conversation() or bool(self.conversation_files()))
+                and not await asyncio.to_thread(self.has_substantive_conversation_work)
+            ):
+                async with self.message_lock:
+                    await self.prepare_for_conversation_reset()
+                    await self.purge_unsettled_conversation_files()
+                    self.last_prompt_accepted = False
+                    self._pushed_dormant_signature = None
             await self.attach_live_pane_runtime()
 
     async def suspend_if_idle(self) -> None:
@@ -862,26 +872,50 @@ class AgentRuntime(ABC):
         """Archive the active member session/thread record into history before opening a clean session."""
         return False
 
-    async def _unlink_empty_turn1_records(self) -> bool:
-        """Delete an empty zero-output Turn-1 shell binding without recording a history generation."""
+    def has_substantive_conversation_work(self) -> bool:
+        """Return `True` when this member's saved or active transcripts contain real model/tool work."""
+        from forersi.agent_runtimes.usage.saved_transcript import has_substantive_saved_member_work
+
+        return has_substantive_saved_member_work(
+            self.workflow_directory,
+            self.workgroup_name,
+            self.agent_name,
+            extra_files=self.conversation_files(),
+        )
+
+    async def purge_unsettled_conversation_files(self) -> bool:
+        """Delete an unsettled zero-progress Turn-1 session binding without recording history."""
         return False
 
-    async def discard_empty_turn1_shell(self) -> bool:
-        """Purge an unverified zero-output Turn-1 `429`/auth shell so failover retries Turn 1 cleanly on `-1`."""
+    async def discard_unsettled_conversation(self, *, rebind_entry_pane: bool = True) -> bool:
+        """Stop active CLI processes and purge a zero-progress Turn-1 stub without archiving.
+
+        When `rebind_entry_pane=True` (the default) and this runtime was an active interactive
+        entry pane (`was_live_entry`), reattaches the live entry pane on the current target
+        credentials immediately so interactive entry seats are never stranded in `dormant=True`.
+        """
         if self.closed:
             return False
-        files = self.conversation_files()
-        if files and await asyncio.to_thread(transcript_has_assistant_activity, files):
-            return False
-        async with self.lifecycle, self.message_lock:
-            files = self.conversation_files()
-            if files and await asyncio.to_thread(transcript_has_assistant_activity, files):
-                return False
-            await self.prepare_for_conversation_reset()
-            removed = await self._unlink_empty_turn1_records()
-            self.last_prompt_accepted = False
-            self.pending_missing_session_briefing_reason = None
-            return removed
+        async with self.lifecycle:
+            was_live_entry = (
+                bool(self.workspace_id)
+                and self.is_entry_pane
+                and not self.dormant
+                and self.has_live_pane_process()
+                and not self.closed
+                and self.current_pane_state not in STANDBY_ENTRY_PANE_STATES
+            )
+            async with self.message_lock:
+                await self.prepare_for_conversation_reset()
+                purged = await self.purge_unsettled_conversation_files()
+                self.last_prompt_accepted = False
+                self.pending_missing_session_briefing_reason = None
+                self._pushed_dormant_signature = None
+                if self.workspace_id is not None and (purged or not self.dormant):
+                    await self.suspend_to_dormant_pane()
+            if rebind_entry_pane and was_live_entry:
+                await self.rebind_live_entry_pane(focus=False)
+            return purged
 
     async def reset_conversation(self) -> bool:
         """Archive the active native conversation so the next turn starts from clean zero context.
@@ -2851,45 +2885,6 @@ def parse_member_pane_key(pane_key: str) -> tuple[str, str] | None:
     if not sep or not raw_group or not raw_agent or "/" in raw_agent:
         return None
     return (unquote(raw_group), unquote(raw_agent))
-
-
-def transcript_has_assistant_activity(paths: Sequence[Path]) -> bool:
-    """Return `True` when any JSONL transcript in `paths` contains assistant output or tool calls."""
-    for path in paths:
-        if not path.is_file():
-            continue
-        with suppress(OSError), path.open("r", encoding="utf-8", errors="replace") as handle:
-            for raw_line in handle:
-                stripped = raw_line.strip()
-                if not stripped.startswith("{"):
-                    continue
-                with suppress(ValueError):
-                    entry = json.loads(stripped)
-                    if not isinstance(entry, dict):
-                        continue
-                    rtype = entry.get("type") or entry.get("event")
-                    if rtype in ("PLANNER_RESPONSE", "step_update"):
-                        return True
-                    if (
-                        rtype == "response_item"
-                        and isinstance(p := entry.get("payload"), dict)
-                        and (
-                            p.get("type") in ("function_call", "custom_tool_call")
-                            or (
-                                p.get("type") == "message"
-                                and p.get("role") in ("assistant", "agent")
-                            )
-                        )
-                    ):
-                        return True
-                    msg = entry.get("message") if isinstance(entry.get("message"), dict) else entry
-                    if msg.get("role") in ("assistant", "agent"):
-                        content = msg.get("content")
-                        if (isinstance(content, str) and content.strip()) or (
-                            isinstance(content, list) and bool(content)
-                        ):
-                            return True
-    return False
 
 
 def resolve_ephemeral_subagent_auth(

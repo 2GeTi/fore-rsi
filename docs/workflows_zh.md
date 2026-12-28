@@ -208,7 +208,7 @@ super().__init__(
 | 切换时机 | `<session>/runtime/` 下的持久化档案 | 自动继承内容 |
 | --- | --- | --- |
 | 第 1 次同席位自动压缩 | `workflow/heritage/<workgroup>--<seat_base>_live_heritage.md` | 原窗口轻量同窗重锚，附压缩前最后一次定案问答或步骤结论、跨棒次行号跨度、激活态 `shared/operator_intent.md` 与完整工作记录 |
-| 满 2 次压缩后 55% 水位换班与跨模型配额切换 | `briefings/<seat>_shift_heritage.md`、`briefings/<seat_base>_lineage_heritage.md`、`registers/<seat>.md` | 跨棒 4D 无损交接：上一棒完整可见问答、最新世代倒序置顶的全棒次（`-k..-1`）目录与关键决策和已证伪死路、完整席位持久工作记录及小于 12 KB 的单一信息源现场指针 |
+| 满 2 次压缩后 55% 水位换班与跨模型配额切换 | `workflow/heritage/<workgroup>--<seat_base>/shift_<NN>_<gen>.md`、`workflow/heritage/<workgroup>--<seat_base>_lineage_heritage.md`、`registers/<seat>.md` | 跨棒 4D 无损交接：上一棒完整可见问答、最新世代倒序置顶的全棒次（`-k..-1`）目录与关键决策和已证伪死路、完整席位持久工作记录（含底部受保护持久手记区块）及小于 12 KB 的单一信息源现场指针 |
 
 ## 基于 `TaskDefaultWorkflow` 定制领域工作流
 

@@ -208,7 +208,7 @@ Once a unit of work settles at a clean step boundary, call `await author.rotate_
 | Lifecycle transition | Persisted files under `<session>/runtime/` | What carries forward |
 | --- | --- | --- |
 | 1st intra-seat auto-compaction | `workflow/heritage/<workgroup>--<seat_base>_live_heritage.md` | Lightweight same-window re-anchor with pre-compaction final settled conclusion or Q&A, cross-generation line spans, active `shared/operator_intent.md`, and full working register |
-| Post-2-compaction 55% boundary rotation or model-quota failover | `briefings/<seat>_shift_heritage.md`, `briefings/<seat_base>_lineage_heritage.md`, `registers/<seat>.md` | Full predecessor visible Q&A, newest-first cross-generation (`-k..-1`) TOC, decisions, and dead ends, complete seat register, and `< 12 KB` single-source live pointers |
+| Post-2-compaction 55% boundary rotation or model-quota failover | `workflow/heritage/<workgroup>--<seat_base>/shift_<NN>_<gen>.md`, `workflow/heritage/<workgroup>--<seat_base>_lineage_heritage.md`, `registers/<seat>.md` | Full predecessor visible Q&A, newest-first cross-generation (`-k..-1`) TOC, decisions, and dead ends, complete seat register (with its protected bottom scratchpad section), and `< 12 KB` single-source live pointers |
 
 ## Extend `TaskDefaultWorkflow`
 

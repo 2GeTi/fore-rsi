@@ -11,12 +11,14 @@ import re
 import sqlite3
 import threading
 from collections import OrderedDict
-from collections.abc import Awaitable, Callable, Generator, Iterable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Collection, Generator, Iterable, Mapping, Sequence
 from contextlib import closing, contextmanager, suppress
 from dataclasses import dataclass
 from itertools import groupby
 from operator import itemgetter
 from pathlib import Path
+
+from loguru import logger
 
 from forersi.agent_runtimes.account_profiles import (
     default_harness_config_dir,
@@ -296,21 +298,259 @@ def member_thread_id(workflow: Path, record: Path) -> str | None:
     return registered
 
 
+def _prune_thread_ids_from_history_file(path: Path, remove_ids: Collection[str]) -> None:
+    """Remove `remove_ids` from a `.history-ids` or `.subagent-ids` file, unlinking it when empty."""
+    if not remove_ids or not path.is_file():
+        return
+    excluded = {tid.strip() for tid in remove_ids if tid and tid.strip()}
+    if not excluded:
+        return
+    kept = [line for line in read_unique_lines(path) if line not in excluded]
+    try:
+        if not kept:
+            path.unlink(missing_ok=True)
+        else:
+            write_private_text(path, "\n".join(kept) + "\n")
+    except OSError as error:
+        logger.debug("Failed to prune Codex history file {}: {}", path, error)
+
+
+def _evict_rollout_dir_index_cache(root: Path) -> None:
+    """Evict in-memory `CODEX_ROLLOUT_DIR_INDEX_CACHE` entries rooted under `root`."""
+    with suppress(OSError):
+        resolved_root = root.resolve()
+        with CODEX_ROLLOUT_INDEX_LOCK:
+            for key in [k for k in CODEX_ROLLOUT_DIR_INDEX_CACHE if k[0] == resolved_root]:
+                CODEX_ROLLOUT_DIR_INDEX_CACHE.pop(key, None)
+
+
+def _purge_codex_native_sqlite_threads(
+    sqlite_homes: Sequence[Path],
+    thread_ids: Sequence[str],
+) -> None:
+    """Delete unreferenced zero-progress `thread_ids` from Codex native `state*.sqlite` stores."""
+    clean_ids = tuple(dict.fromkeys(tid.strip() for tid in thread_ids if tid and tid.strip()))
+    if not clean_ids:
+        return
+    placeholders = ", ".join("?" for _ in clean_ids)
+    seen_dbs: set[Path] = set()
+    for sqlite_dir in sqlite_homes:
+        if not sqlite_dir.is_dir():
+            continue
+        db_candidates: list[Path] = []
+        with suppress(OSError):
+            db_candidates = sorted(sqlite_dir.glob("state*.sqlite"))
+        for db_path in db_candidates:
+            try:
+                resolved_db = db_path.resolve()
+                if resolved_db in seen_dbs or not resolved_db.is_file():
+                    continue
+                seen_dbs.add(resolved_db)
+            except OSError:
+                continue
+            try:
+                with closing(
+                    sqlite3.connect(db_path, timeout=5.0, isolation_level=None)
+                ) as conn:
+                    conn.execute("PRAGMA busy_timeout = 5000")
+                    conn.execute("PRAGMA foreign_keys = ON")
+                    with closing(
+                        conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
+                    ) as cursor:
+                        existing_tables = {str(r[0]) for r in cursor.fetchall()}
+                    if "threads" not in existing_tables and not (
+                        existing_tables
+                        & {
+                            "thread_dynamic_tools",
+                            "thread_attachments",
+                            "guardian_review_feedback",
+                            "thread_read_receipts",
+                            "thread_spawn_edges",
+                            "session_model_ids",
+                        }
+                    ):
+                        continue
+                    with immediate_sqlite_transaction(conn):
+                        for child_table in (
+                            "thread_dynamic_tools",
+                            "thread_attachments",
+                            "guardian_review_feedback",
+                            "thread_read_receipts",
+                        ):
+                            if child_table in existing_tables:
+                                conn.execute(
+                                    f"DELETE FROM {child_table} WHERE thread_id IN ({placeholders})",
+                                    clean_ids,
+                                )
+                        if "thread_spawn_edges" in existing_tables:
+                            conn.execute(
+                                f"DELETE FROM thread_spawn_edges "
+                                f"WHERE parent_thread_id IN ({placeholders}) "
+                                f"OR child_thread_id IN ({placeholders})",
+                                (*clean_ids, *clean_ids),
+                            )
+                        if "session_model_ids" in existing_tables:
+                            conn.execute(
+                                f"DELETE FROM session_model_ids WHERE session_id IN ({placeholders})",
+                                clean_ids,
+                            )
+                        if "threads" in existing_tables:
+                            conn.execute(
+                                f"DELETE FROM threads WHERE id IN ({placeholders})",
+                                clean_ids,
+                            )
+            except (OSError, sqlite3.Error) as error:
+                logger.debug(
+                    "Failed to purge Codex native SQLite threads in {}: {}", db_path, error
+                )
+
+
 def discard_member_thread(workflow: Path, record: Path) -> bool:
-    """Delete an unverified zero-output Turn-1 thread binding without recording history."""
-    removed = record.is_file()
-    with (
-        open_thread_index(write=True) as index,
-        closing(
-            index.execute(
-                "DELETE FROM codex_threads WHERE workflow = ? AND member = ?",
-                (str(workflow), record.name),
+    """Delete `(workflow, record.name)` from `codex_threads` and purge its unreferenced stub state.
+
+    Cleans `codex_threads` (and any Turn-1 child `codex_subagent_threads` under `record.name`),
+    `<stem>.id`, `<stem>.history-ids` / `<stem>.subagent-ids`, mirrored/native `rollout-*.jsonl`
+    files, and native `<sqlite_home>/state*.sqlite` thread rows so zero-progress stubs never cause
+    `has_saved_member` false positives or resurrect during `reconcile_codex_relocated_storage`.
+    """
+    saved_id = ""
+    if record.is_file():
+        with suppress(OSError):
+            saved_id = record.read_text(encoding="utf-8", errors="replace").strip()
+    removed_row = False
+    candidate_ids: list[str] = [saved_id] if saved_id else []
+    recorded_homes: list[Path] = []
+    recorded_sqlite_homes: list[Path] = []
+    resolved_workflow = workflow.resolve()
+
+    def _note_homes(raw_home: object, raw_sqlite: object) -> None:
+        home_str = str(raw_home).strip() if raw_home else ""
+        sqlite_str = str(raw_sqlite).strip() if raw_sqlite else ""
+        if home_str:
+            resolved_h = resolve_recorded_codex_home(home_str, sqlite_str or None)
+            if resolved_h not in recorded_homes:
+                recorded_homes.append(resolved_h)
+            if resolved_h not in recorded_sqlite_homes:
+                recorded_sqlite_homes.append(resolved_h)
+        if sqlite_str:
+            sqlite_path = Path(sqlite_str).expanduser()
+            if sqlite_path not in recorded_sqlite_homes:
+                recorded_sqlite_homes.append(sqlite_path)
+
+    with open_thread_index(write=True) as index:
+        for active_table in ("codex_threads", "codex_subagent_threads"):
+            matched_workflows = resolve_matching_codex_workflows(
+                index,
+                active_table,
+                workflow_directory=workflow,
+                resolved_workflow=resolved_workflow,
             )
-        ) as cursor,
-    ):
-        removed = removed or (cursor.rowcount > 0)
+            lookup_workflows = matched_workflows or (str(workflow),)
+            placeholders = ", ".join("?" for _ in lookup_workflows)
+            with closing(
+                index.execute(
+                    f"SELECT thread_id, codex_home, sqlite_home FROM {active_table} "
+                    f"WHERE workflow IN ({placeholders}) AND member = ?",
+                    (*lookup_workflows, record.name),
+                )
+            ) as cursor:
+                rows = cursor.fetchall()
+            if rows:
+                removed_row = True
+                for row_tid, raw_home, raw_sqlite in rows:
+                    clean_tid = str(row_tid or "").strip()
+                    if clean_tid and clean_tid not in candidate_ids:
+                        candidate_ids.append(clean_tid)
+                    _note_homes(raw_home, raw_sqlite)
+                with closing(
+                    index.execute(
+                        f"DELETE FROM {active_table} "
+                        f"WHERE workflow IN ({placeholders}) AND member = ?",
+                        (*lookup_workflows, record.name),
+                    )
+                ):
+                    pass
+
+        unreferenced_ids: list[str] = []
+        for tid in candidate_ids:
+            still_referenced = False
+            for table_name in CODEX_THREAD_TABLES:
+                with closing(
+                    index.execute(
+                        f"SELECT 1 FROM {table_name} WHERE thread_id = ? LIMIT 1",
+                        (tid,),
+                    )
+                ) as check_cur:
+                    if check_cur.fetchone() is not None:
+                        still_referenced = True
+                        break
+            if not still_referenced:
+                unreferenced_ids.append(tid)
+
+    had_file = record.is_file()
     record.unlink(missing_ok=True)
-    return removed
+    if unreferenced_ids:
+        codex_dir = record.parent
+        canonical_stem = record.name.split(".", 1)[0]
+        exact_stem = record.with_suffix("").name
+        history_candidates: list[Path] = [
+            codex_dir / f"{canonical_stem}.history-ids",
+            codex_dir / f"{canonical_stem}.subagent-ids",
+            codex_dir / f"{exact_stem}.history-ids",
+            codex_dir / f"{exact_stem}.subagent-ids",
+        ]
+        if codex_dir.is_dir():
+            with suppress(OSError):
+                history_candidates.extend(
+                    sorted(codex_dir.glob(f"{canonical_stem}.scope-*.history-ids"))
+                )
+                history_candidates.extend(
+                    sorted(codex_dir.glob(f"{canonical_stem}.scope-*.subagent-ids"))
+                )
+        for hist_path in dict.fromkeys(history_candidates):
+            _prune_thread_ids_from_history_file(hist_path, unreferenced_ids)
+
+        sessions_mirror = codex_dir / "sessions"
+        if sessions_mirror.is_dir():
+            for mirrored in find_mirrored_codex_rollouts(sessions_mirror, unreferenced_ids):
+                try:
+                    mirrored.unlink(missing_ok=True)
+                except OSError as error:
+                    logger.debug("Failed to unlink mirrored Codex rollout {}: {}", mirrored, error)
+            _evict_rollout_dir_index_cache(sessions_mirror)
+
+        if owns_native_harness_storage(resolved_workflow):
+            for extra_home in (
+                resolve_profile_config_dir("codex"),
+                default_harness_config_dir("codex"),
+            ):
+                if extra_home not in recorded_homes:
+                    recorded_homes.append(extra_home)
+                if extra_home not in recorded_sqlite_homes:
+                    recorded_sqlite_homes.append(extra_home)
+            if env_sqlite := os.environ.get("CODEX_SQLITE_HOME", "").strip():
+                env_sqlite_path = Path(env_sqlite).expanduser()
+                if env_sqlite_path not in recorded_sqlite_homes:
+                    recorded_sqlite_homes.append(env_sqlite_path)
+            for candidate_home in recorded_homes:
+                if not candidate_home.is_dir():
+                    continue
+                home_matches = find_codex_home_rollouts(candidate_home, unreferenced_ids)
+                unlinked_any = False
+                for tid in unreferenced_ids:
+                    for rollout_path in home_matches.get(tid, ()):
+                        try:
+                            rollout_path.unlink(missing_ok=True)
+                            unlinked_any = True
+                        except OSError as error:
+                            logger.debug(
+                                "Failed to unlink native Codex rollout {}: {}", rollout_path, error
+                            )
+                if unlinked_any:
+                    _evict_rollout_dir_index_cache(candidate_home / "sessions")
+                    _evict_rollout_dir_index_cache(candidate_home / "archived_sessions")
+            _purge_codex_native_sqlite_threads(recorded_sqlite_homes, unreferenced_ids)
+    return removed_row or had_file
 
 
 def archive_member_thread(workflow: Path, record: Path) -> bool:

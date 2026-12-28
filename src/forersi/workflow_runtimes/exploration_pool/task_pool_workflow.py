@@ -325,7 +325,9 @@ class TaskPoolWorkflow(BaseWorkflow):
                 record["knowledge"] = [kb.slug for kb in self.session_knowledge]
                 write_private_text(record_path, json.dumps(record, indent=2) + "\n")
         except OSError as error:
-            logger.warning("Failed to update session knowledge metadata at {}: {}", record_path, error)
+            logger.warning(
+                "Failed to update session knowledge metadata at {}: {}", record_path, error
+            )
         if hasattr(self, "report_requested"):
             self.request_report_refresh()
 
@@ -2788,6 +2790,17 @@ class BaseCoordinatorAgent(BaseAgent):
                 if await self.try_recover_coordinator_quota(error):
                     continue
                 if first_recoverable_fault(error) is not None:
+                    if not await asyncio.to_thread(self.has_substantive_work_history):
+                        try:
+                            await self.agent_runtime.discard_unsettled_conversation(
+                                rebind_entry_pane=False
+                            )
+                        except TURN_RUNTIME_EXCEPTIONS as exc:
+                            logger.debug(
+                                "Failed to discard unsettled Coordinator conversation on recoverable fault for {}: {}",
+                                self.get_full_name(),
+                                exc,
+                            )
                     self.workflow.shutting_down = True
                 raise
         if not submitted:
@@ -2807,7 +2820,9 @@ class BaseCoordinatorAgent(BaseAgent):
         scheduler = self.workflow.agent_scheduler
         agent_config = self.agent_runtime.agent_config
         harness = canonical_harness_name(agent_config.harness)
-        await scheduler.report_quota_exhausted(self, reason=str(quota_errors[0]))
+        if not quota_errors[0].quota_reported:
+            await scheduler.report_quota_exhausted(self, reason=str(quota_errors[0]))
+            quota_errors[0].quota_reported = True
         if scheduler.is_pair_exhausted(harness, agent_config.model):
             return False
         if self.state in (

@@ -48,6 +48,7 @@ from forersi.agent_runtimes.account_profiles import (
     earliest_profile_quota_reset,
     extract_quota_reset_timestamp,
     format_compact_eta_seconds,
+    harness_model_matches_quota_key,
     infer_harnesses_from_quota_text,
     inspect_local_harness_account,
     models_match_quota_key,
@@ -586,7 +587,9 @@ def should_recover_unexpected_host_death(
             + "\n",
         )
     except OSError as error:
-        logger.warning("Failed to persist crash recovery counter at {}: {}", crash_record_path, error)
+        logger.warning(
+            "Failed to persist crash recovery counter at {}: {}", crash_record_path, error
+        )
     return True
 
 
@@ -822,8 +825,10 @@ def infer_paused_session_candidate_models(
                             str(allocation.get("harness") or fallback_harness)
                         )
                         allocation_model = str(allocation.get("model") or "").strip() or None
-                        if allocation_harness == target_harness and models_match_quota_key(
-                            allocation_model, model_hint
+                        if allocation_harness == target_harness and harness_model_matches_quota_key(
+                            target_harness,
+                            allocation_model,
+                            model_hint,
                         ):
                             matched_roles.append(str(role_name))
                             break
@@ -843,7 +848,7 @@ def infer_paused_session_candidate_models(
         return ()
     if candidates:
         if model_hint is not None and not any(
-            candidate is not None and models_match_quota_key(candidate, model_hint)
+            harness_model_matches_quota_key(target_harness, candidate, model_hint)
             for candidate in candidates
         ):
             candidates.append(model_hint)
@@ -870,7 +875,7 @@ def is_active_profile_healthy_after_pause(
             return False
         exhausted = profile_exhausted_models(harness, "default", now=now)
         return any(
-            not any(models_match_quota_key(target, key) for key, _ in exhausted)
+            not any(harness_model_matches_quota_key(harness, target, key) for key, _ in exhausted)
             for target in candidate_models
         )
 

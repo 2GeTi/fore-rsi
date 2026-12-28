@@ -39,6 +39,7 @@ __all__ = [
     "InboxNoticeCheckpoint",
     "InterruptedRunCheckpoint",
     "NextAction",
+    "PendingConclusionCheckpoint",
     "TargetProfileStudyMode",
     "TaskDefaultWorkflowCheckpoint",
     "checkpoint_file_path",
@@ -81,6 +82,19 @@ type NextAction = Literal[
 ]
 
 
+class PendingConclusionCheckpoint(BaseModel):
+    """Serializable pending `BLIND_CHECK` conclusion preserved across resumable faults and pauses."""
+
+    model_config = ConfigDict(extra="ignore", frozen=True)
+
+    exploration_id: str
+    action: NextAction
+    analysis_summary: str
+    adopted_conditions: tuple[str, ...] = ()
+    publish: bool = True
+    reusable_contributions: tuple[str, ...] | None = None
+
+
 class ExplorerSlotCheckpoint(BaseModel):
     """Saved identity and explicit small-step state position for one `ExplorerSlot`."""
 
@@ -94,6 +108,7 @@ class ExplorerSlotCheckpoint(BaseModel):
     dormant: bool = False
     no_viable_direction_parked: bool = False
     prenode_settled_at_elapsed: float = 0.0
+    pending_conclusion: PendingConclusionCheckpoint | None = None
 
 
 class InterruptedRunCheckpoint(BaseModel):

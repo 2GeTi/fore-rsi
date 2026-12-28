@@ -40,6 +40,7 @@ from forersi.agent_runtimes.usage.store import (
     store_cached_member,
     update_incremental_jsonl_ledger,
 )
+from forersi.agent_runtimes.usage.transcript_heritage import is_synthetic_api_error_record
 from forersi.utils.paths import write_private_text
 
 __all__ = [
@@ -618,6 +619,8 @@ def apply_agy_record(ledger: IncrementalFileLedger, parsed: dict[str, object]) -
     """Fold one Antigravity JSONL row into `ledger` in O(1)."""
     rec_type = parsed.get("type")
     if rec_type == "PLANNER_RESPONSE":
+        if is_synthetic_api_error_record(parsed):
+            return
         step_key = (
             parsed.get("step_index", ledger.line_index),
             parsed.get("created_at", ledger.line_index),

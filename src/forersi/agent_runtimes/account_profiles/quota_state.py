@@ -11,9 +11,11 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import re
 import threading
 import time
+import tomllib
 from collections import OrderedDict
 from collections.abc import Mapping
 from contextlib import suppress
@@ -26,21 +28,33 @@ from forersi.utils.paths import read_json_object, write_private_text
 from forersi.workflow_runtimes.exploration_pool.task_state import normalize_budget_harness_key
 
 from .inspection import (
+    CLAUDE_SECRET_ENV_KEYS,
     ISOLATED_PROFILE_HARNESSES,
+    SIGNED_OUT_PROFILE_ID,
+    adapt_pi_google_model_provider,
     agy_profile_credential_paths,
     claude_account_file_for_dir,
+    configured_pi_providers,
     default_harness_config_dir,
     inspect_profile_directory,
     resolve_host_home,
     state_root_for_home,
+)
+from .provisioning import (
+    is_promoted_profile_dir,
+    isolated_profiles_directory,
+    resolve_effective_profile_id,
 )
 
 __all__ = [
     "AGY_3P_POOL_KEY",
     "AGY_GEMINI_FLASH_POOL_KEY",
     "AGY_GEMINI_PRO_POOL_KEY",
+    "ANTIGRAVITY_DEFAULT_GEMINI_PRO_KEY",
     "BURST_RATE_LIMIT_RE",
     "CLAUDE_DEFAULT_POOL_KEY",
+    "CLAUDE_DEFAULT_SONNET_KEY",
+    "CODEX_DEFAULT_MAIN_KEY",
     "CODEX_SPARK_POOL_KEY",
     "CODEX_SPARK_TIER_TOKENS",
     "CODEX_STANDARD_POOL_KEY",
@@ -53,12 +67,14 @@ __all__ = [
     "QUOTA_EXHAUSTED_RE",
     "QUOTA_RESET_ETA_RE",
     "SESSION_AUTH_EXPIRED_RE",
+    "classify_harness_model_quota_family",
     "classify_profile_quota_or_auth_fault",
     "clear_profile_quota_exhaustion",
     "compact_reset_eta",
     "extract_quota_reset_hint",
     "extract_quota_reset_timestamp",
     "format_compact_eta_seconds",
+    "harness_model_matches_quota_key",
     "is_burst_rate_limit_fault",
     "is_profile_model_exhausted",
     "merge_exhausted_models",
@@ -68,6 +84,7 @@ __all__ = [
     "profile_exhausted_models",
     "quota_state_path",
     "record_profile_quota_exhausted",
+    "resolve_effective_harness_model",
     "resolve_quota_exhaustion_key",
 ]
 
@@ -76,6 +93,9 @@ WILD_MODEL_KEY = "*"
 AGY_GEMINI_PRO_POOL_KEY = "antigravity-gemini-pro/*"
 AGY_GEMINI_FLASH_POOL_KEY = "antigravity-gemini-flash/*"
 AGY_3P_POOL_KEY = "antigravity-3p/*"
+ANTIGRAVITY_DEFAULT_GEMINI_PRO_KEY = "gemini-pro"
+CODEX_DEFAULT_MAIN_KEY = "codex-main"
+CLAUDE_DEFAULT_SONNET_KEY = "claude-sonnet"
 CODEX_STANDARD_POOL_KEY = "codex-standard/*"
 CODEX_SPARK_POOL_KEY = "codex-spark/*"
 CODEX_SPARK_TIER_TOKENS: frozenset[str] = frozenset({"spark", "bengalfox"})
@@ -292,12 +312,16 @@ def extract_quota_reset_hint(reason: str, *, now: float | None = None) -> str | 
 
 
 def _is_agy_3p_model_key(model_key: str) -> bool:
-    """Return whether `model_key` belongs to Antigravity's third-party Claude (`3p-*`) pool."""
-    return (
-        model_key == AGY_3P_POOL_KEY
-        or "claude" in model_key
-        or model_key.startswith(("3p/", "3p-", "3p_", "anthropic/"))
-    )
+    """Return whether `model_key` belongs to Antigravity's third-party Claude/GPT (`3p-*`) pool."""
+    lowered = model_key.lower()
+    if (
+        lowered == AGY_3P_POOL_KEY
+        or "claude" in lowered
+        or lowered.startswith(("3p/", "3p-", "3p_", "anthropic/", "openai/"))
+    ):
+        return True
+    tokens = set(re.findall(r"[a-z0-9]+", lowered))
+    return bool(tokens & {"gpt", "o3", "o4", "3p"})
 
 
 def _is_agy_gemini_flash_model_key(model_key: str) -> bool:
@@ -316,6 +340,224 @@ def _is_codex_spark_model_key(model_key: str) -> bool:
     return bool(tokens & CODEX_SPARK_TIER_TOKENS)
 
 
+_DEFAULT_MODEL_CACHE_LOCK = threading.RLock()
+_DEFAULT_MODEL_CACHE: OrderedDict[
+    tuple[str, str, bool, tuple[tuple[int, int], ...]],
+    str,
+] = OrderedDict()
+
+
+def _fast_stat_sig(path: Path) -> tuple[int, int]:
+    """Return `(st_mtime_ns, st_size)` for `path`, or `(0, 0)` when missing."""
+    try:
+        st = path.stat()
+    except OSError:
+        return (0, 0)
+    return (st.st_mtime_ns, st.st_size)
+
+
+def _resolve_profile_dir_and_default_flag(
+    normalized_harness: str,
+    *,
+    profile_id: str | None = None,
+    profile_dir: Path | None = None,
+    is_default_profile: bool | None = None,
+    home: Path | None = None,
+) -> tuple[Path | None, bool]:
+    """Pure read-only resolution of `(config_dir, is_default)` without mutating profile links."""
+    default_dir = default_harness_config_dir(normalized_harness, home=home)
+    if profile_dir is not None:
+        resolved = profile_dir.expanduser()
+        if is_default_profile is not None:
+            return resolved, is_default_profile
+        is_def = resolved == default_dir
+        if not is_def:
+            with suppress(OSError):
+                is_def = resolved.resolve() == default_dir.resolve()
+        return resolved, is_def
+    if normalized_harness not in ISOLATED_PROFILE_HARNESSES:
+        return None, bool(is_default_profile)
+    eff_id = resolve_effective_profile_id(normalized_harness, profile_id, home)
+    if eff_id == SIGNED_OUT_PROFILE_ID:
+        return None, False
+    if eff_id != "default":
+        isolated_dir = isolated_profiles_directory(normalized_harness, home=home) / eff_id
+        if is_promoted_profile_dir(isolated_dir):
+            return isolated_dir, (False if is_default_profile is None else is_default_profile)
+    return default_dir, (eff_id == "default" if is_default_profile is None else is_default_profile)
+
+
+def resolve_effective_harness_model(
+    harness_key: str,
+    model: str | None,
+    *,
+    profile_id: str | None = None,
+    profile_dir: Path | None = None,
+    is_default_profile: bool | None = None,
+    home: Path | None = None,
+) -> str:
+    """Resolve `(harness_key, model)` into a non-wildcard effective quota model slug.
+
+    Seats launched without an explicit `--model` (`model=None`) run each backend's configured or
+    built-in default quota bucket rather than a cross-bucket wildcard `*`:
+    - `antigravity`: `gemini-pro` (Gemini Pro shared pool)
+    - `codex`: `<CODEX_HOME>/config.toml` `model` when configured, else `codex-main`
+    - `claude`: `<CLAUDE_CONFIG_DIR>/settings.json` `model` / `ANTHROPIC_MODEL`, else `claude-sonnet`
+    - `pi`: `<PI_CODING_AGENT_DIR>/settings.json` `defaultProvider`/`defaultModel` adapted to the
+      profile's configured credentials, else `google-ai-ultra/*` (or single configured provider)
+    """
+    normalized = normalize_budget_harness_key(harness_key)
+    cleaned = normalize_quota_model_key(model)
+    if cleaned != WILD_MODEL_KEY:
+        if normalized == "pi":
+            cfg_dir, _ = _resolve_profile_dir_and_default_flag(
+                normalized,
+                profile_id=profile_id,
+                profile_dir=profile_dir,
+                is_default_profile=is_default_profile,
+                home=home,
+            )
+            if cfg_dir is not None:
+                adapted = adapt_pi_google_model_provider(cleaned, config_dir=cfg_dir, home=home)
+                if adapted:
+                    return normalize_quota_model_key(adapted)
+        return cleaned
+
+    if normalized == "antigravity":
+        return ANTIGRAVITY_DEFAULT_GEMINI_PRO_KEY
+
+    cfg_dir, is_def = _resolve_profile_dir_and_default_flag(
+        normalized,
+        profile_id=profile_id,
+        profile_dir=profile_dir,
+        is_default_profile=is_default_profile,
+        home=home,
+    )
+    if cfg_dir is None:
+        if normalized == "codex":
+            return CODEX_DEFAULT_MAIN_KEY
+        if normalized == "claude":
+            return CLAUDE_DEFAULT_SONNET_KEY
+        if normalized == "pi":
+            return GOOGLE_AI_ULTRA_POOL_KEY
+        return normalized
+
+    default_cfg_dir = default_harness_config_dir(normalized, home=home)
+    watched: tuple[Path, ...]
+    if normalized == "codex":
+        watched = (cfg_dir / "config.toml", default_cfg_dir / "config.toml")
+    elif normalized == "claude":
+        watched = (cfg_dir / "settings.json", default_cfg_dir / "settings.json")
+    else:
+        watched = (
+            cfg_dir / "settings.json",
+            cfg_dir / "auth.json",
+            default_cfg_dir / "settings.json",
+        )
+    stat_tuple = tuple(_fast_stat_sig(p) for p in watched)
+    ambient_hint = ""
+    if is_def and normalized == "claude":
+        ambient_hint = (
+            os.environ.get("ANTHROPIC_MODEL", "").strip()
+            or os.environ.get("ANTHROPIC_DEFAULT_MODEL", "").strip()
+        )
+    cache_key = (normalized, f"{cfg_dir}:{ambient_hint}", is_def, stat_tuple)
+    with _DEFAULT_MODEL_CACHE_LOCK:
+        if (cached := _DEFAULT_MODEL_CACHE.get(cache_key)) is not None:
+            _DEFAULT_MODEL_CACHE.move_to_end(cache_key)
+            return cached
+
+    resolved_key: str
+    if normalized == "codex":
+        resolved_key = CODEX_DEFAULT_MAIN_KEY
+        cfg_toml = cfg_dir / "config.toml"
+        if not cfg_toml.is_file() and not is_def:
+            cfg_toml = default_cfg_dir / "config.toml"
+        if cfg_toml.is_file():
+            with suppress(OSError, UnicodeError, tomllib.TOMLDecodeError):
+                parsed_toml = tomllib.loads(cfg_toml.read_text(encoding="utf-8"))
+                raw_m = parsed_toml.get("model")
+                if isinstance(raw_m, str) and raw_m.strip():
+                    norm_m = normalize_quota_model_key(raw_m)
+                    if norm_m != WILD_MODEL_KEY:
+                        resolved_key = norm_m
+    elif normalized == "claude":
+        resolved_key = CLAUDE_DEFAULT_SONNET_KEY
+        settings_path = cfg_dir / "settings.json"
+        if not settings_path.is_file() and not is_def:
+            settings_path = default_cfg_dir / "settings.json"
+        settings = read_json_object(settings_path) or {}
+        env_block = settings.get("env")
+        env_map = env_block if isinstance(env_block, Mapping) else {}
+        candidates = [
+            env_map.get("ANTHROPIC_MODEL"),
+            *(
+                [os.environ.get("ANTHROPIC_MODEL")]
+                if is_def and "ANTHROPIC_MODEL" not in CLAUDE_SECRET_ENV_KEYS
+                else []
+            ),
+            settings.get("model"),
+            env_map.get("ANTHROPIC_DEFAULT_MODEL"),
+            *(
+                [os.environ.get("ANTHROPIC_DEFAULT_MODEL")]
+                if is_def and "ANTHROPIC_DEFAULT_MODEL" not in CLAUDE_SECRET_ENV_KEYS
+                else []
+            ),
+        ]
+        for cand in candidates:
+            if isinstance(cand, str) and cand.strip():
+                norm_m = normalize_quota_model_key(cand)
+                if norm_m != WILD_MODEL_KEY:
+                    resolved_key = norm_m
+                    break
+    elif normalized == "pi":
+        settings_path = cfg_dir / "settings.json"
+        if not settings_path.is_file() and not is_def:
+            settings_path = default_cfg_dir / "settings.json"
+        settings = read_json_object(settings_path) or {}
+        def_prov = str(settings.get("defaultProvider") or "").strip().lower()
+        def_mod = str(settings.get("defaultModel") or "").strip()
+        providers = configured_pi_providers(cfg_dir, include_ambient=is_def)
+        if def_prov and def_mod:
+            adapted = adapt_pi_google_model_provider(
+                f"{def_prov}/{def_mod}",
+                config_dir=cfg_dir,
+                home=home,
+            )
+            resolved_key = normalize_quota_model_key(adapted or f"{def_prov}/{def_mod}")
+        elif def_prov:
+            if (
+                def_prov == "google-ai-ultra"
+                and "google-ai-ultra" not in providers
+                and "google" in providers
+            ):
+                resolved_key = "google/*"
+            elif (
+                def_prov == "google"
+                and "google" not in providers
+                and "google-ai-ultra" in providers
+            ):
+                resolved_key = GOOGLE_AI_ULTRA_POOL_KEY
+            else:
+                resolved_key = f"{def_prov}/*"
+        elif "google-ai-ultra" in providers or not providers:
+            resolved_key = GOOGLE_AI_ULTRA_POOL_KEY
+        elif len(providers) == 1:
+            only_prov = next(iter(providers))
+            resolved_key = f"{only_prov}/*"
+        else:
+            resolved_key = GOOGLE_AI_ULTRA_POOL_KEY
+    else:
+        resolved_key = normalized
+
+    with _DEFAULT_MODEL_CACHE_LOCK:
+        _DEFAULT_MODEL_CACHE[cache_key] = resolved_key
+        _DEFAULT_MODEL_CACHE.move_to_end(cache_key)
+        while len(_DEFAULT_MODEL_CACHE) > _MAX_QUOTA_STATE_CACHE_ENTRIES:
+            _DEFAULT_MODEL_CACHE.popitem(last=False)
+    return resolved_key
+
+
 def resolve_quota_exhaustion_key(
     harness_key: str,
     model: str | None,
@@ -323,20 +565,32 @@ def resolve_quota_exhaustion_key(
     runtime_model: str | None = None,
     reason: str = "",
     auth_expired: bool = False,
+    profile_id: str | None = None,
+    profile_dir: Path | None = None,
+    is_default_profile: bool | None = None,
+    home: Path | None = None,
 ) -> str:
     """Resolve the persisted per-profile exhaustion key from configured/live model and error text.
 
-    Separates independent model-family quota pools on multi-family subscriptions (`antigravity`
-    Gemini Pro vs Gemini Flash vs third-party Claude `3p-*`, `codex` standard `codex-standard/*` vs
-    `codex-spark/*`, `claude` tier/default pools, and `pi` provider pools) so hitting one bucket
-    cools only that account's matching bucket without cross-blocking sibling buckets. Reserves
-    `WILD_MODEL_KEY` (`'*'`) strictly for `auth_expired=True` whole-account credential expiry.
+    Maps `auth_expired=True` (`401` / expired OAuth grant) unconditionally to `WILD_MODEL_KEY`
+    (`'*'`) so expired credentials rotate all seats sharing that account. For `429` quota limits,
+    resolves `model=None` default seats to their concrete live or profile-default physical quota
+    bucket across all four harnesses (`antigravity`, `codex`, `claude`, `pi`) so a sub-bucket `429`
+    never degenerates into an account-wide wildcard `'*'`.
     """
-    if auth_expired:
+    if auth_expired or (bool(reason.strip()) and classify_profile_quota_or_auth_fault(reason)[1]):
         return WILD_MODEL_KEY
     normalized = normalize_budget_harness_key(harness_key)
     configured_key = normalize_quota_model_key(model)
     live_key = normalize_quota_model_key(runtime_model) if runtime_model else ""
+    if (
+        configured_key == WILD_MODEL_KEY
+        and not reason.strip()
+        and not live_key
+        and normalized not in ISOLATED_PROFILE_HARNESSES
+    ):
+        return WILD_MODEL_KEY
+
     effective_key = (
         live_key
         if (configured_key == WILD_MODEL_KEY and live_key and live_key != WILD_MODEL_KEY)
@@ -346,7 +600,12 @@ def resolve_quota_exhaustion_key(
     reason_tokens = set(re.findall(r"[a-z0-9]+", lowered_reason))
     if normalized == "antigravity":
         if effective_key == WILD_MODEL_KEY:
-            if "claude" in lowered_reason or "anthropic" in lowered_reason or "3p" in reason_tokens:
+            if (
+                "claude" in lowered_reason
+                or "anthropic" in lowered_reason
+                or "openai" in lowered_reason
+                or bool(reason_tokens & {"3p", "gpt", "o3", "o4"})
+            ):
                 return AGY_3P_POOL_KEY
             if reason_tokens & GEMINI_FLASH_TIER_TOKENS:
                 return AGY_GEMINI_FLASH_POOL_KEY
@@ -360,21 +619,7 @@ def resolve_quota_exhaustion_key(
                 else AGY_GEMINI_PRO_POOL_KEY
             )
         return effective_key
-    if normalized == "codex":
-        if effective_key == WILD_MODEL_KEY:
-            return (
-                CODEX_SPARK_POOL_KEY
-                if _is_codex_spark_model_key(lowered_reason)
-                else CODEX_STANDARD_POOL_KEY
-            )
-        return CODEX_SPARK_POOL_KEY if _is_codex_spark_model_key(effective_key) else effective_key
-    if normalized == "claude":
-        if effective_key == WILD_MODEL_KEY:
-            matched_tiers = [t for t in ("opus", "sonnet", "haiku") if t in reason_tokens]
-            if len(matched_tiers) == 1:
-                return f"claude-{matched_tiers[0]}/*"
-            return CLAUDE_DEFAULT_POOL_KEY
-        return effective_key
+
     if normalized == "pi":
         if live_key.startswith("google/"):
             return live_key
@@ -386,24 +631,145 @@ def resolve_quota_exhaustion_key(
             or "google-ai-ultra" in lowered_reason
         ):
             return GOOGLE_AI_ULTRA_POOL_KEY
-        if effective_key == WILD_MODEL_KEY:
-            for provider_prefix in (
-                "openai-codex",
-                "openrouter",
-                "deepseek",
-                "kimi-coding",
-                "anthropic",
-                "openai",
-                "google",
-                "moonshotai",
-            ):
-                if provider_prefix in lowered_reason:
-                    return f"{provider_prefix}/*"
-            return PI_DEFAULT_POOL_KEY
-        return effective_key
-    if effective_key == WILD_MODEL_KEY:
-        return f"{normalized}-default/*"
-    return effective_key
+        if configured_key == WILD_MODEL_KEY:
+            if live_key and live_key != WILD_MODEL_KEY:
+                return live_key
+            eff_pi = resolve_effective_harness_model(
+                normalized,
+                None,
+                profile_id=profile_id,
+                profile_dir=profile_dir,
+                is_default_profile=is_default_profile,
+                home=home,
+            )
+            return GOOGLE_AI_ULTRA_POOL_KEY if eff_pi.startswith("google-ai-ultra/") else eff_pi
+        return configured_key
+
+    if configured_key == WILD_MODEL_KEY:
+        if live_key and live_key != WILD_MODEL_KEY:
+            return live_key
+        return resolve_effective_harness_model(
+            normalized,
+            None,
+            profile_id=profile_id,
+            profile_dir=profile_dir,
+            is_default_profile=is_default_profile,
+            home=home,
+        )
+    return configured_key
+
+
+_PI_PROVIDER_FAMILY_LABELS: dict[str, str] = {
+    "deepseek": "DeepSeek",
+    "openrouter": "OpenRouter",
+    "moonshot": "Moonshot",
+    "moonshotai": "Moonshot",
+    "moonshotai-cn": "Moonshot",
+    "openai": "OpenAI",
+    "anthropic": "Anthropic",
+    "xai": "xAI",
+    "groq": "Groq",
+    "mistral": "Mistral",
+    "kimi-coding": "Kimi",
+    "github-copilot": "Copilot",
+}
+
+_HARNESS_SHARED_BUCKET_FAMILIES: dict[str, frozenset[str]] = {
+    "antigravity": frozenset({"Gemini", "Gemini Flash", "Claude"}),
+    "codex": frozenset({"Codex", "Codex Spark"}),
+    "claude": frozenset({"Claude Sonnet", "Claude Opus", "Claude Haiku"}),
+    "pi": frozenset({"Google Ultra", "Codex", "Codex Spark", "DeepSeek", "Moonshot"}),
+}
+
+
+def classify_harness_model_quota_family(
+    harness_key: str,
+    model: str | None,
+    *,
+    profile_id: str | None = None,
+    profile_dir: Path | None = None,
+    is_default_profile: bool | None = None,
+    home: Path | None = None,
+) -> str:
+    """Classify `(harness_key, model)` into its physical shared quota bucket family label."""
+    normalized = normalize_budget_harness_key(harness_key)
+    effective = resolve_effective_harness_model(
+        normalized,
+        model,
+        profile_id=profile_id,
+        profile_dir=profile_dir,
+        is_default_profile=is_default_profile,
+        home=home,
+    )
+    model_tokens = set(re.findall(r"[a-z0-9]+", effective))
+
+    if normalized == "codex":
+        if effective == CODEX_SPARK_POOL_KEY or _is_codex_spark_model_key(effective):
+            return "Codex Spark"
+        return "Codex"
+
+    if normalized == "claude":
+        if effective == "claude-opus/*" or ("opus" in model_tokens and effective != "opusplan"):
+            return "Claude Opus"
+        if effective == "claude-haiku/*" or "haiku" in model_tokens:
+            return "Claude Haiku"
+        if (
+            effective in (CLAUDE_DEFAULT_POOL_KEY, "claude-sonnet/*")
+            or "claude" in model_tokens
+            or effective
+            in {
+                "sonnet",
+                "default",
+                "best",
+                "opusplan",
+                "fable",
+            }
+        ):
+            return "Claude Sonnet"
+
+    if normalized == "pi":
+        if effective in (GOOGLE_AI_ULTRA_POOL_KEY, PI_DEFAULT_POOL_KEY) or effective.startswith(
+            "google-ai-ultra/"
+        ):
+            return "Google Ultra"
+        if effective.startswith("google/"):
+            return "Google Flash" if bool(model_tokens & GEMINI_FLASH_TIER_TOKENS) else "Google Pro"
+        if effective.startswith("openai-codex/"):
+            return (
+                "Codex Spark"
+                if ("spark" in model_tokens or "bengalfox" in model_tokens)
+                else "Codex"
+            )
+        if "/" in effective:
+            provider_prefix = effective.split("/", 1)[0].strip().lower()
+            if mapped := _PI_PROVIDER_FAMILY_LABELS.get(provider_prefix):
+                return mapped
+            return provider_prefix.capitalize() if provider_prefix else "Default"
+        if mapped := _PI_PROVIDER_FAMILY_LABELS.get(effective):
+            return mapped
+        if "gemini" in model_tokens:
+            return "Google Ultra"
+
+    if normalized == "antigravity" and _is_agy_3p_model_key(effective):
+        return "Claude"
+    if effective == AGY_GEMINI_FLASH_POOL_KEY:
+        return "Gemini Flash"
+    if effective in (AGY_GEMINI_PRO_POOL_KEY, "antigravity-gemini/*"):
+        return "Gemini"
+    if (
+        "gemini" in model_tokens
+        or "gemma" in model_tokens
+        or (not model_tokens and normalized == "antigravity")
+    ):
+        return "Gemini Flash" if bool(model_tokens & GEMINI_FLASH_TIER_TOKENS) else "Gemini"
+    if "claude" in model_tokens:
+        return "Claude"
+    if "gpt" in model_tokens or any(tok.startswith(("o1", "o3", "o4")) for tok in model_tokens):
+        return "GPT"
+    if effective and effective != WILD_MODEL_KEY:
+        head = effective.split("-", 1)[0].split("/", 1)[-1]
+        return head.capitalize() if head else "Default"
+    return "Default"
 
 
 def _strip_google_provider_slug(normalized_key: str) -> str | None:
@@ -444,6 +810,75 @@ def models_match_quota_key(configured_model: str | None, recorded_key: str) -> b
     return configured_normalized.endswith(
         f"/{recorded_normalized}"
     ) or recorded_normalized.endswith(f"/{configured_normalized}")
+
+
+def harness_model_matches_quota_key(
+    harness_key: str,
+    configured_model: str | None,
+    recorded_key: str,
+    *,
+    profile_id: str | None = None,
+    profile_dir: Path | None = None,
+    is_default_profile: bool | None = None,
+    home: Path | None = None,
+) -> bool:
+    """Return whether `recorded_key` in `harness_key`'s `quota_state.json` blocks `configured_model`.
+
+    Resolves `configured_model=None` to `harness_key`'s effective default model on the target
+    profile rather than wildcard `*`, and matches shared physical quota buckets symmetrically across
+    Antigravity (`Gemini` vs `Gemini Flash` vs `Claude`), Codex (`Codex` vs `Codex Spark`),
+    Claude Code (`Claude Sonnet` vs `Claude Opus` vs `Claude Haiku`), and Pi (`Google Ultra`,
+    `OpenAI Codex`, and provider balance buckets).
+    """
+    normalized_harness = normalize_budget_harness_key(harness_key)
+    recorded_normalized = normalize_quota_model_key(recorded_key)
+    if recorded_normalized == WILD_MODEL_KEY:
+        return True
+    effective_configured = resolve_effective_harness_model(
+        normalized_harness,
+        configured_model,
+        profile_id=profile_id,
+        profile_dir=profile_dir,
+        is_default_profile=is_default_profile,
+        home=home,
+    )
+    if normalized_harness == "pi" and (
+        (
+            effective_configured.startswith("google/")
+            and recorded_normalized.startswith("google-ai-ultra/")
+            and recorded_normalized != GOOGLE_AI_ULTRA_POOL_KEY
+        )
+        or (
+            effective_configured.startswith("google-ai-ultra/")
+            and effective_configured != GOOGLE_AI_ULTRA_POOL_KEY
+            and recorded_normalized.startswith("google/")
+        )
+    ):
+        cfg_slug = _strip_google_provider_slug(effective_configured)
+        rec_slug = _strip_google_provider_slug(recorded_normalized)
+        if cfg_slug and rec_slug and cfg_slug == rec_slug:
+            return True
+    shared_buckets = _HARNESS_SHARED_BUCKET_FAMILIES.get(normalized_harness, frozenset())
+    if shared_buckets:
+        configured_family = classify_harness_model_quota_family(
+            normalized_harness,
+            effective_configured,
+            profile_id=profile_id,
+            profile_dir=profile_dir,
+            is_default_profile=is_default_profile,
+            home=home,
+        )
+        recorded_family = classify_harness_model_quota_family(
+            normalized_harness,
+            recorded_normalized,
+            profile_id=profile_id,
+            profile_dir=profile_dir,
+            is_default_profile=is_default_profile,
+            home=home,
+        )
+        if configured_family in shared_buckets or recorded_family in shared_buckets:
+            return configured_family == recorded_family
+    return models_match_quota_key(effective_configured, recorded_normalized)
 
 
 def _current_default_profile_identity(
@@ -545,6 +980,8 @@ def record_profile_quota_exhausted(
         runtime_model=runtime_model,
         reason=reason,
         auth_expired=auth_expired,
+        profile_id=clean_profile,
+        home=home,
     )
     prior_reset = (bucket.get(model_key) or {}).get("resets_at")
     valid_reset = valid_epoch(resets_at, after=base_now) or valid_epoch(prior_reset, after=base_now)
@@ -563,7 +1000,17 @@ def record_profile_quota_exhausted(
     if resolved_identity:
         entry["identity"] = resolved_identity
     bucket[model_key] = entry
-    if not auth_expired and model is not None and not models_match_quota_key(model, model_key):
+    if (
+        not auth_expired
+        and model is not None
+        and not harness_model_matches_quota_key(
+            normalized,
+            model,
+            model_key,
+            profile_id=clean_profile,
+            home=home,
+        )
+    ):
         bucket[normalize_quota_model_key(model)] = dict(entry)
     persist_quota_state(normalized, state, home=home)
     return valid_reset
@@ -594,7 +1041,16 @@ def clear_profile_quota_exhaustion(
             if (
                 (preserve_auth_expired and bucket[key].get("auth_expired") is True)
                 or (exact_key is not None and key != exact_key)
-                or (model is not None and not models_match_quota_key(model, key))
+                or (
+                    model is not None
+                    and not harness_model_matches_quota_key(
+                        normalized,
+                        model,
+                        key,
+                        profile_id=clean_profile,
+                        home=home,
+                    )
+                )
                 or (only_unknown_reset and raw_reset is not None)
                 or (
                     only_expired_reset
@@ -670,9 +1126,16 @@ def is_profile_model_exhausted(
     home: Path | None = None,
 ) -> bool:
     """Return whether `(harness_key, profile_id)` currently has an unexpired exhaustion blocking `model`."""
+    clean_profile = profile_id.strip() or "default"
     return any(
-        models_match_quota_key(model, key)
-        for key, _ in profile_exhausted_models(harness_key, profile_id, now=now, home=home)
+        harness_model_matches_quota_key(
+            harness_key,
+            model,
+            key,
+            profile_id=clean_profile,
+            home=home,
+        )
+        for key, _ in profile_exhausted_models(harness_key, clean_profile, now=now, home=home)
     )
 
 

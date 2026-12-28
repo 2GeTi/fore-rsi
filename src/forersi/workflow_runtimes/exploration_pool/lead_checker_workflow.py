@@ -1284,6 +1284,13 @@ class LeadCheckerPoolWorkflow[
                 exhausted_agent,
             )
             if not had_saved_history:
+                if (
+                    prior_name
+                    and prior_name not in workgroup.saved_member_names
+                    and self.saved_lead_agent_name != prior_name
+                    and self.checkpoint.checker_name != prior_name
+                ):
+                    workgroup.saved_member_names.append(prior_name)
                 return
             if exhausted_agent.role_name != "Checker":
                 failover_briefing = await asyncio.to_thread(
@@ -1351,7 +1358,7 @@ class LeadCheckerPoolWorkflow[
         is_stopping: Callable[[], bool] | None = None,
         retry_delay_seconds: float = 30.0,
     ) -> tuple[CheckerT, VerdictT]:
-        """Execute `invoke(checker)` with transient backoff, 1-shot fresh blank-slate respawn, and quota failover."""
+        """Execute `invoke(checker)` with transient backoff, up to 2 fresh blank-slate respawns, and quota failover."""
         transient_failures = 0
         local_respawns = 0
         lead_label = self.lead_role_cls.role_name
@@ -1411,7 +1418,7 @@ class LeadCheckerPoolWorkflow[
                     )
                     if (
                         explicit_checker is None
-                        and local_respawns < 1
+                        and local_respawns < 2
                         and not _workflow_stopping()
                         and is_conversation_local_turn_fault(
                             transient_error,
@@ -1483,14 +1490,15 @@ class LeadCheckerPoolWorkflow[
                             active_checker,
                             f"Conversation-local Checker fault: {turn_error}",
                         )
-                    if local_respawns < 1:
+                    if local_respawns < 2:
                         local_respawns += 1
                         logger.warning(
-                            "Checker {} hit conversation-local turn fault ({}); archived usage and retrying once in a fresh blank-slate Checker session.",
+                            "Checker {} hit conversation-local turn fault ({}); archived usage and retrying ({}/2) in a fresh blank-slate Checker session.",
                             active_checker.get_full_name()
                             if active_checker is not None
                             else "sidecar-checker",
                             turn_error,
+                            local_respawns,
                         )
                         continue
                 raise

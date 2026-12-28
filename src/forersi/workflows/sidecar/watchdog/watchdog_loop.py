@@ -24,7 +24,10 @@ from forersi.workflow_runtimes.handoffs.briefing import (
     VerifiedFact,
     write_pending_turn1_briefing,
 )
-from forersi.workflow_runtimes.handoffs.register import append_working_register_reminder
+from forersi.workflow_runtimes.handoffs.register import (
+    append_working_register_reminder,
+    archive_and_clear_seat_scratchpad,
+)
 from forersi.workflow_runtimes.handoffs.turn_errors import (
     AgentKickedTurnError,
     AgentQuotaExhaustedError,
@@ -623,13 +626,19 @@ async def maybe_rotate_watchdog_causally(
             faults.append(
                 DeadEndAutopsy(
                     attempted_route="Previous Watchdog oversight posture flagged by outer RSI Supervisor.",
-                    physical_falsification=note[:400],
+                    physical_falsification=note,
                 )
             )
 
     if reset_reasons:
         workflow.checkpoint.reset_for_causal_replacement()
-        await auditor.reset_conversation()
+        joined_reasons = ", ".join(reset_reasons)
+        archive_and_clear_seat_scratchpad(
+            workflow.session_directory,
+            auditor.get_full_name(),
+            reason=joined_reasons,
+        )
+        await auditor.reset_conversation(preserve_heritage=False)
         principle_facts = tuple(
             VerifiedFact(
                 source=str(path),

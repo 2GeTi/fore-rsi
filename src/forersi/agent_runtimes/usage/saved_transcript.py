@@ -47,6 +47,7 @@ from forersi.agent_runtimes.usage.transcript_heritage import (
     extract_human_dialogue_heritage,
     extract_settled_step_heritage,
     inspect_transcript_principle_reads,
+    is_synthetic_api_error_record,
     parse_transcript_turn_records,
     resolve_logical_seat_identity,
 )
@@ -87,6 +88,7 @@ __all__ = [
     "format_transcript_markdown_ansi",
     "format_transcript_user_turn",
     "format_transient_continuation_notice",
+    "has_substantive_saved_member_work",
     "infer_member_role_name",
     "inspect_transcript_principle_reads",
     "is_transient_continuation_prompt",
@@ -99,6 +101,7 @@ __all__ = [
     "render_saved_member_transcript",
     "resolve_logical_seat_identity",
     "sync_dormant_member_pane",
+    "transcript_files_have_substantive_work",
     "workgroup_order",
 ]
 
@@ -612,6 +615,20 @@ def collect_seat_lineage_transcripts(
         files = tuple(list_saved_member_transcript_files(session_directory, cand_wg, cand_agent))
         if not files:
             continue
+        if cand_agent == agent_name and len(files) > 1:
+            trimmed_files = list(files)
+            while len(trimmed_files) > 1:
+                tail_records = parse_transcript_turn_records(trimmed_files[-1])
+                tail_has_settled = any(
+                    rec.assistant_visible_text
+                    or rec.structured_submissions
+                    or (rec.user_text and not rec.is_automated_bootstrap)
+                    for rec in tail_records
+                )
+                if tail_has_settled:
+                    break
+                trimmed_files.pop()
+            files = tuple(trimmed_files)
         if cand_agent == agent_name and cand_gen == current_gen and current_gen > 1:
             has_settled = any(
                 rec.assistant_visible_text or rec.structured_submissions
@@ -1488,6 +1505,8 @@ def format_jsonl_messages(
 
         coalesced_entries = coalesce_streaming_message_entries(parsed_entries)
         for entry in coalesced_entries:
+            if entry.get("isMeta") or is_synthetic_api_error_record(entry):
+                continue
             rec_type = entry.get("type")
             payload = entry.get("payload")
             if rec_type == "response_item" and isinstance(payload, dict):
@@ -1851,3 +1870,43 @@ def extract_content_text(
                         )
         return "\n".join(parts)
     return ""
+
+
+def transcript_files_have_substantive_work(paths: Sequence[Path]) -> bool:
+    """Return `True` when any transcript in `paths` has assistant replies or step submissions."""
+    for path in paths:
+        if not path.is_file():
+            continue
+        for record in parse_transcript_turn_records(path):
+            if bool(record.structured_submissions) or bool(record.assistant_visible_text.strip()):
+                return True
+    return False
+
+
+def has_substantive_saved_member_work(
+    session_directory: Path,
+    workgroup_name: str,
+    agent_name: str,
+    *,
+    extra_files: Sequence[Path] = (),
+) -> bool:
+    """Return `True` when `(workgroup_name, agent_name)` recorded any tool step or assistant reply."""
+    from forersi.workflow_runtimes.monitoring.activity_pulse import count_member_tool_calls
+
+    if (
+        count_member_tool_calls(
+            session_directory,
+            workgroup_name,
+            agent_name,
+            active_files=extra_files,
+        )
+        > 0
+    ):
+        return True
+    saved_files = list_saved_member_transcript_files(
+        session_directory,
+        workgroup_name,
+        agent_name,
+    )
+    combined = tuple(dict.fromkeys((*extra_files, *saved_files)))
+    return transcript_files_have_substantive_work(combined)

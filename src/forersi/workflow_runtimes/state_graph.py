@@ -280,12 +280,12 @@ type ToolSubmissionStatus = Literal["submitted", "not_submitted", "exceed_limit_
 type StepCallOutcome = ToolSubmissionStatus | Literal["interrupted"]
 
 
-MAX_PROGRESS_CONTINUATION_GRANTS = 6
+MAX_PROGRESS_CONTINUATION_GRANTS = 8
 
 
 @dataclass
 class StepToolCalls:
-    """Track accepted tool calls, idle streaks, and `ToolError` rejections across a workflow step."""
+    """Track accepted tool calls, per-attempt progress baselines, and unrecovered `ToolError`s."""
 
     expected: ExpectedToolCalls
     attempt_number: int
@@ -293,11 +293,18 @@ class StepToolCalls:
     successful_tools: set[str] = field(default_factory=set)
     outcome: StepCallOutcome | None = None
     tool_errors: list[tuple[str, str]] = field(default_factory=list)
+    unrecovered_tool_error: tuple[str, str] | None = None
+    successful_mcp_calls_in_attempt: int = 0
     idle_attempts: int = 1
     continuation_grants: int = 0
     attempt_baseline_calls: int = 0
+    attempt_baseline_member_tools: int = 0
+    attempt_baseline_non_mcp_tools: int = 0
+    attempt_baseline_workspace_sig: str = ""
     attempt_baseline_conversation: str = ""
     attempt_baseline_tools: int = 0
+    error_snapshot_non_mcp_tools: int = 0
+    error_snapshot_workspace_sig: str = ""
 
     def has_expected_tool_calls(self) -> bool:
         """Return whether `successful_tools` satisfies `expected`."""
@@ -446,7 +453,7 @@ def format_bounded_inbox_notes(
         rows: list[str] = []
         if omitted_count > 0:
             rows.append(
-                f"({omitted_count} earlier message(s) omitted — see `shared/messages/` for full history.)"
+                f"({omitted_count} earlier message(s) omitted; see `shared/messages/` for full history.)"
             )
         distinct_speakers = {
             sender.rsplit("/", 1)[-1].strip().lower() for sender, _ in items if sender.strip()
@@ -515,13 +522,13 @@ def build_step_retry_prompt(
         joiner = " or "
     tool_clause = joiner.join(f"`{name}`" for name in pending)
     error_prefix = ""
-    if calls is not None and calls.tool_errors:
-        last_tool, last_error = calls.tool_errors[-1]
+    if calls is not None and calls.unrecovered_tool_error is not None:
+        last_tool, last_error = calls.unrecovered_tool_error
         error_prefix = f"Your previous `{last_tool}` call returned an error ({last_error}). "
     return (
-        f"{error_prefix}Your visible analysis is already in context: call {tool_clause} "
-        f"directly now to complete step `{expected.step}` without repeating prior file reads, "
-        "commands, or prose."
+        f"{error_prefix}Your causal analysis is already in context and no confirmation is needed: "
+        f"continue executing your planned edits, probes, or checks directly in this turn and call "
+        f"{tool_clause} once step `{expected.step}` is ready to settle."
     )
 
 

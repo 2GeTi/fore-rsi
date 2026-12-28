@@ -14,9 +14,13 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from uuid import UUID
 
+from loguru import logger
 from mcp.server.mcpserver.exceptions import ToolError
 
-from forersi.agent_runtimes.account_profiles import resolve_host_home
+from forersi.agent_runtimes.account_profiles import (
+    isolated_profiles_directory,
+    resolve_host_home,
+)
 from forersi.agent_runtimes.antigravity.telemetry.usage import (
     discover_agy_descendant_ids,
     find_agy_transcript,
@@ -30,6 +34,7 @@ from forersi.agent_runtimes.ephemeral import (
 from forersi.agent_runtimes.usage.pricing import float_field, int_field
 from forersi.sessions.location import is_isolated_session_cwd
 from forersi.sessions.manager import immediate_sqlite_transaction
+from forersi.utils.paths import is_link_or_junction
 
 from .auth_gate import (
     AGY_AUTH_WAIT_TIMEOUT_SECONDS,
@@ -268,12 +273,22 @@ def delete_agy_conversations(
     session_ids.update(discover_agy_descendant_ids(tuple(session_ids), agy_dir=agy_dir))
 
     native_root = resolve_host_home() / ".gemini"
-    for store in ("antigravity-cli", "antigravity"):
-        store_root = native_root / store
+    store_roots: list[Path] = [native_root / store for store in ("antigravity-cli", "antigravity")]
+    profiles_root = isolated_profiles_directory("antigravity")
+    if profiles_root.is_dir():
+        with suppress(OSError):
+            for profile_dir in sorted(profiles_root.iterdir()):
+                if profile_dir.is_dir() and not is_link_or_junction(profile_dir):
+                    store_roots.append(profile_dir)
+    for store_root in store_roots:
         conv_root = store_root / "conversations"
         for session_id in session_ids:
             for suffix in (".pb", ".db", ".db-wal", ".db-shm"):
-                (conv_root / f"{session_id}{suffix}").unlink(missing_ok=True)
+                conv_file = conv_root / f"{session_id}{suffix}"
+                try:
+                    conv_file.unlink(missing_ok=True)
+                except OSError as error:
+                    logger.debug("Failed to unlink agy conversation file {}: {}", conv_file, error)
             remove_agy_brain_entry(store_root / "brain" / session_id)
         summaries_db = store_root / "conversation_summaries.db"
         if summaries_db.is_file():

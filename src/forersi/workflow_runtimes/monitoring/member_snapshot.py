@@ -1103,6 +1103,16 @@ def _collect_session_oauth_pools_summary(
             "healthy_count": health.healthy_count,
             "cooling_count": health.cooling_count,
             "earliest_reset_eta": health.earliest_reset_eta,
+            "family_pools": [
+                {
+                    "family": fp.family,
+                    "enabled_count": fp.enabled_count,
+                    "healthy_count": fp.healthy_count,
+                    "cooling_count": fp.cooling_count,
+                    "earliest_reset_eta": fp.earliest_reset_eta,
+                }
+                for fp in health.family_pools
+            ],
             "enabled_profiles": [
                 {"profile_id": p.profile_id, "label": p.label} for p in pool.enabled_profiles
             ],

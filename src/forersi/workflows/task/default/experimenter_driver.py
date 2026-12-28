@@ -2938,7 +2938,9 @@ class ExperimentLeaseTable:
         pre_exec_mode = (
             submission.execution_mode
             if submission.execution_mode is not None
-            else (cur_lease_pre.execution_mode if cur_lease_pre is not None else item.execution_mode)
+            else (
+                cur_lease_pre.execution_mode if cur_lease_pre is not None else item.execution_mode
+            )
         )
         if report.execution_mode is None and pre_exec_mode is not None:
             report = replace(report, execution_mode=pre_exec_mode)
@@ -3113,7 +3115,11 @@ class ExperimentLeaseTable:
                             "`release_interrupted_lease` (with `run_cleanup_command=False` once "
                             f"verified clean) before releasing units {list(cur_lease.units)}."
                         )
-                if has_unshared_pid and is_pid_alive(cur_lease.pid) and not await terminate_local_pid_tree(cur_lease.pid):
+                if (
+                    has_unshared_pid
+                    and is_pid_alive(cur_lease.pid)
+                    and not await terminate_local_pid_tree(cur_lease.pid)
+                ):
                     cur_lease.interrupted = True
                     cur_lease.last_cleanup_status = f"local_pid_alive:{cur_lease.pid}"
                     self.workflow.save_checkpoint()
@@ -3649,6 +3655,7 @@ class ExperimentLeaseTable:
             had_saved_history, successor_short = await prepare_quota_failover_successor(
                 self.workflow,
                 target_agent,
+                force_history=has_owned,
             )
             if had_saved_history or has_owned:
                 failover_briefing = (
