@@ -52,6 +52,10 @@ from forersi.agent_runtimes.ephemeral import (
     unpriced_budget_model_error,
 )
 from forersi.agent_runtimes.installation import find_installed_cli, get_or_install_cli
+from forersi.agent_runtimes.isolation import (
+    stage_isolated_pi_dir,
+    sync_isolated_pi_credentials,
+)
 from forersi.agent_runtimes.pane_state import MessageDeliveryMode
 from forersi.agent_runtimes.pi.ephemeral import PiEphemeralStreamAccumulator
 from forersi.agent_runtimes.tools.tool_mcp import AgentTool, ToolMcpHost
@@ -66,10 +70,6 @@ from forersi.utils.paths import (
     write_private_text,
 )
 from forersi.utils.terminal import terminal_executable
-from forersi.workflow_runtimes.knowledge.skills import (
-    stage_isolated_pi_dir,
-    sync_isolated_pi_credentials,
-)
 
 __all__ = [
     "PI_AMBIENT_KEY_ENV_VARS",

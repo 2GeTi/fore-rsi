@@ -22,7 +22,7 @@ from forersi.agent_runtimes.ephemeral import (
     terminate_ephemeral_tree,
     wait_for_leader_exit,
 )
-from forersi.workflow_runtimes.knowledge.skills import sync_isolated_agy_credentials
+from forersi.agent_runtimes.isolation import sync_isolated_agy_credentials
 
 from .auth_gate import (
     ensure_agy_headless_auth,

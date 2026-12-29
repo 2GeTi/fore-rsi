@@ -60,6 +60,12 @@ from forersi.agent_runtimes.antigravity.telemetry.webhook_events import (
     mount_agy_webhook_routes,
     sync_agy_status_from_disk,
 )
+from forersi.agent_runtimes.isolation import (
+    AGY_SOURCE_CLI_DIR_ENV,
+    agy_isolated_workflow_homes_root,
+    stage_isolated_agy_home,
+    sync_isolated_agy_credentials,
+)
 from forersi.agent_runtimes.tools.tool_mcp import AgentTool, ToolMcpHost
 from forersi.config import AgentConfig, ReasoningEffort
 from forersi.sessions.location import is_isolated_session_cwd
@@ -74,12 +80,6 @@ from forersi.utils.terminal import (
     send_terminal_agent_keys,
     submit_terminal_agent_prompt,
     wait_terminal_agent,
-)
-from forersi.workflow_runtimes.knowledge.skills import (
-    AGY_SOURCE_CLI_DIR_ENV,
-    agy_isolated_workflow_homes_root,
-    stage_isolated_agy_home,
-    sync_isolated_agy_credentials,
 )
 
 from .auth_gate import (

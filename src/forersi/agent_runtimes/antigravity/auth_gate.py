@@ -629,7 +629,7 @@ def read_agy_auth_state(
 
 def _resolve_agy_cli_dir_from_environment(environment: Mapping[str, str] | None) -> Path:
     """Resolve the real source `antigravity-cli` profile directory targeted by `environment`."""
-    from forersi.workflow_runtimes.knowledge.skills import (
+    from forersi.agent_runtimes.isolation import (
         AGY_SOURCE_CLI_DIR_ENV,
         read_isolated_agy_source_cli_dir,
     )

@@ -72,6 +72,10 @@ from forersi.agent_runtimes.ephemeral import (
     run_headless_cli,
 )
 from forersi.agent_runtimes.installation import find_installed_cli, get_or_install_cli
+from forersi.agent_runtimes.isolation import (
+    stage_merged_codex_home,
+    sync_isolated_codex_credentials,
+)
 from forersi.agent_runtimes.pane_state import (
     LOOPBACK_MCP_TIMEOUT_SECONDS,
     MessageDeliveryMode,
@@ -80,10 +84,6 @@ from forersi.agent_runtimes.tools.tool_mcp import AgentTool, ToolMcpHost
 from forersi.agent_runtimes.usage.pricing import int_field
 from forersi.config import AgentConfig, ReasoningEffort
 from forersi.utils.paths import read_unique_lines, write_private_text
-from forersi.workflow_runtimes.knowledge.skills import (
-    stage_merged_codex_home,
-    sync_isolated_codex_credentials,
-)
 
 __all__ = [
     "CodexAgentRuntime",
