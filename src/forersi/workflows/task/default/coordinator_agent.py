@@ -227,7 +227,7 @@ class CoordinatorAgent(BaseCoordinatorAgent):
             report_submission.model_dump_json(indent=2) + "\n",
         )
         try:
-            await workflow.experiments.publish_report_from_disk_async(
+            await workflow.experiments.reports.publish_report_from_disk_async(
                 eid,
                 experimenter_name="coordinator",
                 experimenter_model=self.agent_runtime.agent_config.model,

@@ -1013,7 +1013,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                 add_explorer_spec(self.explorers.resolve_slot_seat_name(idx), None, False, None)
 
         if self.has_team_experimenter() or bool(self.experiments.active_leases):
-            exp_names = self.experiments.active_slot_agent_names() or list(
+            exp_names = self.experiments.seats.active_slot_agent_names() or list(
                 self.checkpoint.experimenter_pool_agents
             )
             desired_exp = max(1, self.experiments.desired_worker_count())
@@ -1139,8 +1139,8 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         elif workgroup_name == EXPERIMENTERS_WORKGROUP_NAME and (
             self.has_team_experimenter() or bool(self.experiments.active_leases)
         ):
-            if self.experiments.saved_agent_names:
-                names.extend(self.experiments.saved_agent_names)
+            if self.experiments.seats.saved_agent_names:
+                names.extend(self.experiments.seats.saved_agent_names)
             else:
                 names.extend(self.checkpoint.experimenter_pool_agents)
         return tuple(
@@ -1160,7 +1160,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         elif workgroup_name == EXPERIMENTERS_WORKGROUP_NAME and (
             self.has_team_experimenter() or bool(self.experiments.active_leases)
         ):
-            names.extend(self.experiments.active_slot_agent_names())
+            names.extend(self.experiments.seats.active_slot_agent_names())
         return tuple(
             dict.fromkeys(
                 name
@@ -1662,7 +1662,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                     CoordinatorAgent.role_name,
                     self.checkpoint.coordinator_name,
                 ),
-                "experimenter_pool_agents": self.experiments.snapshot_agent_names(),
+                "experimenter_pool_agents": self.experiments.seats.snapshot_agent_names(),
                 "last_infra_frontier_id": self.experiments.last_infra_frontier_id,
                 "proactive_infra_ready": self.experiments.proactive_infra_ready,
                 "proactive_infra_settled_eval_count": (
@@ -1823,7 +1823,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         self.explorers.restore_from_checkpoint()
         if any(slot.saved_agent_name for slot in self.explorers.slots):
             self.workgroups.ensure(EXPLORERS_WORKGROUP_NAME)
-        if self.experiments.saved_agent_names:
+        if self.experiments.seats.saved_agent_names:
             self.workgroups.ensure(EXPERIMENTERS_WORKGROUP_NAME)
 
     def request_report_refresh(self) -> None:
@@ -1877,7 +1877,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                 self.agent_scheduler
             )
         await self.explorers.rotate_over_quota_idle_agents()
-        await self.experiments.rotate_over_quota_idle_agents()
+        await self.experiments.seats.rotate_over_quota_idle_agents()
         self.explorers.wake_all()
         self.experiments.notify_queue()
         self.coordinator_wake_event.set()
@@ -1897,7 +1897,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         await self.knowledge_live_sidecar.sync_with_parent(current)
         self.notify_knowledge_curation_progress()
         await self.explorers.rotate_over_quota_idle_agents()
-        await self.experiments.rotate_over_quota_idle_agents()
+        await self.experiments.seats.rotate_over_quota_idle_agents()
         if not self.same_task_requirements(previous, current):
             intent_path = operator_intent_file_path(self.session_directory)
             notice = (
@@ -2250,7 +2250,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             await self.knowledge_live_sidecar.sync_with_parent(active_rev)
         self.notify_knowledge_curation_progress()
         await self.explorers.rotate_over_quota_idle_agents()
-        await self.experiments.rotate_over_quota_idle_agents()
+        await self.experiments.seats.rotate_over_quota_idle_agents()
         self.explorers.wake_all(reconsider_parked=False)
         self.experiments.notify_queue()
         self.request_report_refresh()
@@ -2262,14 +2262,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             if s.slot_index >= auth_exp and s.active_item_id is not None
         ]
         desired_v = self.experiments.desired_worker_count()
-        draining_experimenters = [
-            ag.agent_name
-            for w_idx, ag in self.experiments._live_worker_agents.items()
-            if w_idx >= desired_v
-            and bool(
-                self.experiments.owned_lease_ids_for_worker(w_idx, ag, desired_workers=desired_v)
-            )
-        ]
+        draining_experimenters = self.experiments.seats.draining_worker_names(desired_v)
 
         self.coordinator_decision_log.append(
             f"REBALANCE_TEAM_QUOTAS {dict(updated)}: {cleaned_reason}"
@@ -2300,8 +2293,10 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         self.explorers.trim_idle_slots(self.authorized_explorer_slots())
         self.checkpoint.explorer_pool_slots = self.explorers.snapshot_slot_checkpoints()
         desired_workers = self.experiments.desired_worker_count()
-        if self.experiments._trim_unspawned_over_quota_saved_names(desired_workers):
-            self.checkpoint.experimenter_pool_agents = list(self.experiments.saved_agent_names)
+        if self.experiments.seats.trim_unspawned_over_quota_saved_names(desired_workers):
+            self.checkpoint.experimenter_pool_agents = list(
+                self.experiments.seats.saved_agent_names
+            )
 
     async def on_standby_external_task_revision(self, revision: TaskRevision) -> None:
         """Apply external `TaskRevision` quota edits and trim idle saved pool seats in `standby`."""
@@ -2331,7 +2326,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         await self.knowledge_live_sidecar.sync_with_parent(revision)
         self.notify_knowledge_curation_progress()
         await self.explorers.rotate_over_quota_idle_agents()
-        await self.experiments.rotate_over_quota_idle_agents()
+        await self.experiments.seats.rotate_over_quota_idle_agents()
         self.explorers.wake_all()
         self.experiments.mark_proactive_infra_dirty()
         self.save_checkpoint()
@@ -2443,9 +2438,9 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
 
             experimenter_short = self._match_watchdog_experimenter_seat(target)
             if experimenter_short is not None:
-                slot_names_now = self.experiments.active_slot_agent_names()
+                slot_names_now = self.experiments.seats.active_slot_agent_names()
                 if experimenter_short in slot_names_now:
-                    self.experiments._set_worker_saved_agent_name(
+                    self.experiments.seats.set_worker_saved_agent_name(
                         slot_names_now.index(experimenter_short),
                         experimenter_short,
                     )
@@ -2516,7 +2511,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         clean = target.strip().strip("\"'`").strip()
         if not clean:
             return None
-        slot_names = self.experiments.active_slot_agent_names()
+        slot_names = self.experiments.seats.active_slot_agent_names()
         if not slot_names:
             return None
         canonical_by_full = {
@@ -2844,9 +2839,9 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             requeue=True,
         )
         exp_group = self.workgroups.ensure(EXPERIMENTERS_WORKGROUP_NAME)
-        slot_names_now = self.experiments.active_slot_agent_names()
-        if experimenter_short in self.experiments.saved_agent_names:
-            worker_idx = self.experiments.saved_agent_names.index(experimenter_short)
+        slot_names_now = self.experiments.seats.active_slot_agent_names()
+        if experimenter_short in self.experiments.seats.saved_agent_names:
+            worker_idx = self.experiments.seats.saved_agent_names.index(experimenter_short)
         elif experimenter_short in slot_names_now:
             worker_idx = slot_names_now.index(experimenter_short)
         else:
@@ -2861,7 +2856,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             briefing=briefing,
             kind=briefing.kind,
         )
-        self.experiments._set_worker_saved_agent_name(worker_idx, next_exp_short)
+        self.experiments.seats.set_worker_saved_agent_name(worker_idx, next_exp_short)
         self.save_checkpoint()
         self.publish_agent_states()
         await sync_workflow_sidebar_panes(self)
@@ -2904,7 +2899,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             self.notify_knowledge_curation_progress()
             self.watchdog_wake.set()
             await self.explorers.rotate_over_quota_idle_agents()
-            await self.experiments.rotate_over_quota_idle_agents()
+            await self.experiments.seats.rotate_over_quota_idle_agents()
             self.experiments.notify_queue()
         self.explorers.wake_all()
         if invalidated or demoted or updated_quotas:

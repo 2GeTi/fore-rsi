@@ -80,7 +80,7 @@ from .checkpoint import (
     EvaluationMode,
     is_canonical_evaluation_mode,
 )
-from .experiment_timing import pop_active_lease_and_advance_standby
+from .experiment_timing import open_queue_wait, pop_active_lease_and_advance_standby
 from .harness_rw_lock import (
     SharedHarnessRWLock,
     authorized_shared_edit_scope,
@@ -1852,7 +1852,7 @@ class DeterministicEvalScheduler:
                                 cur_l is not None and (cur_l.interrupted or is_pid_alive(cur_l.pid))
                             )
                             with suppress(ValueError, OSError, RuntimeError):
-                                self.table.publish_report_from_disk(
+                                self.table.reports.publish_report_from_disk(
                                     eid,
                                     experimenter_name=AUTO_EVAL_AGENT_NAME,
                                     experimenter_model=None,
@@ -1872,7 +1872,7 @@ class DeterministicEvalScheduler:
                         self._release_wave_standby_leases(unit_group)
                     else:
                         with suppress(ValueError):
-                            self.table.finish_hardware_run_and_release_units(
+                            self.table.reports.finish_hardware_run_and_release_units(
                                 eid,
                                 owner=AUTO_EVAL_AGENT_NAME,
                             )
@@ -1910,7 +1910,7 @@ class DeterministicEvalScheduler:
                         ancestor_baselines=ancestors_baselines,
                     )
                     with suppress(ValueError):
-                        self.table.finish_hardware_run_and_release_units(
+                        self.table.reports.finish_hardware_run_and_release_units(
                             eid,
                             owner=AUTO_EVAL_AGENT_NAME,
                         )
@@ -2035,7 +2035,7 @@ class DeterministicEvalScheduler:
         if cal_rows_reattached:
             try:
                 await asyncio.to_thread(
-                    self.table.record_baseline_reference_measurements,
+                    self.table.reports.record_baseline_reference_measurements,
                     cal_rows_reattached,
                     summary="Auto-calibrated #0 fast-screen reference baseline.",
                     experiment_commands=([cal_cmd_reattached] if cal_cmd_reattached else ()),
@@ -2104,7 +2104,7 @@ class DeterministicEvalScheduler:
     ) -> None:
         eid = exploration_id.strip()
         try:
-            await self.table.publish_report_from_disk_async(
+            await self.table.reports.publish_report_from_disk_async(
                 eid,
                 experimenter_name=AUTO_EVAL_AGENT_NAME,
                 experimenter_model=None,
@@ -2113,7 +2113,7 @@ class DeterministicEvalScheduler:
             if eid == BASELINE_ID and baseline_reference_rows:
                 try:
                     await asyncio.to_thread(
-                        self.table.record_baseline_reference_measurements,
+                        self.table.reports.record_baseline_reference_measurements,
                         baseline_reference_rows,
                         summary="Auto-calibrated #0 fast-screen reference baseline.",
                         experiment_commands=(
@@ -2131,7 +2131,7 @@ class DeterministicEvalScheduler:
             self.workflow.save_checkpoint()
             self.workflow.explorers.wake_all()
         except (ValueError, OSError, RuntimeError) as err:
-            self.table.restore_unreported_standby_wait(eid)
+            self.table.reports.restore_unreported_standby_wait(eid)
             if eid not in self.table.active_leases:
                 self._requeue_unsettled_item_to_front(eid, only_if_experimenting=True)
             self.workflow.publish_agent_states()
@@ -2220,7 +2220,7 @@ class DeterministicEvalScheduler:
                         status="queued_for_experiment",
                         estimated_seconds=None,
                     )
-                self.table.open_queue_wait(exploration_id)
+                open_queue_wait(self.table, exploration_id)
                 if exploration_id not in self.table.fifo_queue:
                     self.table.fifo_queue.appendleft(exploration_id)
                     if register_wave_entry:

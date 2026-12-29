@@ -374,7 +374,7 @@ async def execute_inline_fast_screen(
             scheduler.reset_consecutive_crashes()
 
         try:
-            submission = await table.publish_report_from_disk_async(
+            submission = await table.reports.publish_report_from_disk_async(
                 eid,
                 experimenter_name=inline_owner,
                 experimenter_model=None,

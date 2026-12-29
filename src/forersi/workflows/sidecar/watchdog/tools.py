@@ -832,7 +832,8 @@ def resolve_steerable_target_members(
                         register_member(f"explorers/{clean_short}", clean_short)
 
             experiments_table = getattr(parent, "experiments", None)
-            slot_names_fn = getattr(experiments_table, "active_slot_agent_names", None)
+            experiments_seats = getattr(experiments_table, "seats", None)
+            slot_names_fn = getattr(experiments_seats, "active_slot_agent_names", None)
             if "Experimenter" in preemptable_roles and callable(slot_names_fn):
                 for short_name in slot_names_fn():
                     clean_short = str(short_name or "").strip()

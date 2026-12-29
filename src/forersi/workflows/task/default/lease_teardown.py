@@ -51,7 +51,11 @@ from forersi.workflow_runtimes.exploration_pool import (
 )
 
 from .checkpoint import EvaluationMode, checkpoint_file_path, load_checkpoint, save_checkpoint
-from .experiment_timing import pop_active_lease_and_advance_standby
+from .experiment_timing import (
+    close_queue_wait,
+    open_queue_wait,
+    pop_active_lease_and_advance_standby,
+)
 from .promotion_hooks import HOOKS_DIR_NAME, publish_runtime_hook_alert
 
 if TYPE_CHECKING:
@@ -288,7 +292,7 @@ async def teardown_experiment_lease(
                 cur_item = workflow.exploration_pool.get(eid)
                 if cur_item.status in ("queued_for_experiment", "experimenting"):
                     table.queued_modes.pop(eid, None)
-                    table.close_queue_wait(eid)
+                    close_queue_wait(table, eid)
                     retire_updates: dict[str, object] = {
                         "status": "retired",
                         "branch_stop_reason": redact_worker_budget_figures(retire_reason),
@@ -303,7 +307,7 @@ async def teardown_experiment_lease(
                 cur_item = workflow.exploration_pool.get(eid)
                 if cur_item.status in ("queued_for_experiment", "experimenting"):
                     table.queued_modes.pop(eid, None)
-                    table.close_queue_wait(eid)
+                    close_queue_wait(table, eid)
                     workflow.exploration_pool.update(
                         eid,
                         status="exploring",
@@ -329,7 +333,7 @@ async def teardown_experiment_lease(
                         estimated_seconds=None,
                     )
                 if item.status in ("queued_for_experiment", "experimenting"):
-                    table.open_queue_wait(eid)
+                    open_queue_wait(table, eid)
                     if eid not in table.fifo_queue:
                         table.fifo_queue.append(eid)
         workflow.save_checkpoint()

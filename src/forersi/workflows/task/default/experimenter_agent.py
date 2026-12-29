@@ -478,7 +478,7 @@ class ExperimenterAgent(BaseAgent):
     ) -> dict[str, object]:
         """Free `exploration_id`'s leased hardware units mid-turn when batching multiple runs before final report submission."""
         try:
-            freed = self.workflow.experiments.finish_hardware_run_and_release_units(
+            freed = self.workflow.experiments.reports.finish_hardware_run_and_release_units(
                 exploration_id,
                 owner=self.agent_name,
             )
@@ -746,7 +746,7 @@ class ExperimenterAgent(BaseAgent):
         self.require_tool_submission("submit_experiment_report", allow_multiple=True)
         eid = exploration_id.strip()
         try:
-            report = await self.workflow.experiments.publish_report_from_disk_async(
+            report = await self.workflow.experiments.reports.publish_report_from_disk_async(
                 eid,
                 experimenter_name=self.agent_name,
                 experimenter_model=self.agent_runtime.agent_config.model,
@@ -771,7 +771,7 @@ class ExperimenterAgent(BaseAgent):
         """Incrementally record or update `status='reference'` fast-screen baselines on `#0` without altering `#0.status` or `valid` metrics."""
         try:
             recorded_count, conditions = await asyncio.to_thread(
-                self.workflow.experiments.record_baseline_reference_measurements,
+                self.workflow.experiments.reports.record_baseline_reference_measurements,
                 measurements,
                 summary=summary,
                 experiment_commands=experiment_commands or (),
