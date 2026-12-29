@@ -135,6 +135,7 @@ def collect_workspace_numstat_lines(
     baseline_fingerprint: str | None = None,
     archived_patch_path: Path | None = None,
     baseline_label: str = "HEAD",
+    include_unchanged_inventory: bool = True,
 ) -> list[str]:
     """Render per-file `+added/-deleted` workspace diff lines against the physical parent baseline.
 
@@ -171,9 +172,12 @@ def collect_workspace_numstat_lines(
                 diff_ref="HEAD",
                 diff_label="HEAD",
                 max_files=max_files,
+                include_unchanged_inventory=include_unchanged_inventory,
             )
             if git_lines is not None:
                 return git_lines
+        if not include_unchanged_inventory:
+            return [f"- baseline workspace `{workspace_path}`: no code changes (+0/-0 lines)"]
         return format_plain_workspace_inventory_lines(workspace_path, max_files=max_files)
 
     clean_parent_commit = resolve_clean_parent_git_commit(
@@ -187,6 +191,7 @@ def collect_workspace_numstat_lines(
             diff_ref=clean_parent_commit,
             diff_label=f"{baseline_label} ({clean_parent_commit[:8]})",
             max_files=max_files,
+            include_unchanged_inventory=include_unchanged_inventory,
         )
         if git_lines is not None:
             return git_lines
@@ -201,6 +206,7 @@ def collect_workspace_numstat_lines(
             workspace_path,
             baseline_label=baseline_label,
             max_files=max_files,
+            include_unchanged_inventory=include_unchanged_inventory,
         )
 
     if archived_patch_path is not None and archived_patch_path.is_file():
@@ -216,10 +222,13 @@ def collect_workspace_numstat_lines(
             diff_ref="HEAD",
             diff_label="HEAD",
             max_files=max_files,
+            include_unchanged_inventory=include_unchanged_inventory,
         )
         if git_lines is not None:
             return git_lines
 
+    if not include_unchanged_inventory:
+        return [f"- workspace `{workspace_path}` vs {baseline_label}: no code changes (+0/-0 lines)"]
     return format_plain_workspace_inventory_lines(workspace_path, max_files=max_files)
 
 
@@ -380,12 +389,15 @@ def format_git_ref_numstat_lines(
     diff_ref: str,
     diff_label: str,
     max_files: int,
+    include_unchanged_inventory: bool = True,
 ) -> list[str] | None:
     """Run `git diff --numstat <diff_ref>` + untracked file line counts, returning `None` on Git failure."""
     collected = collect_git_ref_file_deltas(workspace_path, diff_ref=diff_ref)
     if collected is None:
         return None
     tracked, untracked = collected
+    if not tracked and not untracked and not include_unchanged_inventory:
+        return [f"- workspace `{workspace_path}` vs {diff_label}: no code changes (+0/-0 lines)"]
     t_add, t_rem = sum(a for _, a, _ in tracked), sum(r for _, _, r in tracked)
     u_add = sum(a for _, a, _ in untracked)
     u_txt = (
@@ -410,6 +422,7 @@ def format_git_ref_numstat_lines(
     if (
         not tracked
         and not untracked
+        and include_unchanged_inventory
         and (inv := format_core_source_inventory_line(workspace_path, max_files=min(max_files, 10)))
     ):
         lines.append(inv)
@@ -422,6 +435,7 @@ def format_workspace_tree_diff_lines(
     *,
     baseline_label: str,
     max_files: int,
+    include_unchanged_inventory: bool = True,
 ) -> list[str]:
     """Compute exact `+added/-deleted` line deltas across non-ignored files between two directories."""
     modified, deleted_files, created = collect_workspace_tree_file_deltas(
@@ -429,6 +443,10 @@ def format_workspace_tree_diff_lines(
         candidate_workspace_path,
     )
     mod_count = len(modified) + len(deleted_files)
+    if mod_count == 0 and not created and not include_unchanged_inventory:
+        return [
+            f"- workspace `{candidate_workspace_path}` vs {baseline_label}: no code changes (+0/-0 lines)"
+        ]
     mod_add = sum(a for _, a, _ in modified)
     mod_del = sum(r for _, _, r in modified) + sum(d for _, d in deleted_files)
     mod_entries = [
@@ -456,6 +474,7 @@ def format_workspace_tree_diff_lines(
     if (
         mod_count == 0
         and not created
+        and include_unchanged_inventory
         and (
             inv := format_core_source_inventory_line(
                 candidate_workspace_path, max_files=min(max_files, 10)
@@ -1532,13 +1551,14 @@ def collect_item_numstat_lines(
     baseline_label: str = "",
     use_patch: bool = True,
     workspace_override: Path | None = None,
+    include_unchanged_inventory: bool = True,
 ) -> tuple[str, ...]:
     """Render memoized per-file `+added/-deleted` numstat lines for `item`."""
     return _cached_settled_item_diff(
         pool,
         items_by_id,
         item,
-        f"ns:{baseline_label}",
+        f"ns:{baseline_label}:{int(include_unchanged_inventory)}",
         lambda ws, bws, bfp, tag, pf: (
             tuple(
                 collect_workspace_numstat_lines(
@@ -1547,6 +1567,7 @@ def collect_item_numstat_lines(
                     baseline_fingerprint=bfp,
                     archived_patch_path=pf,
                     baseline_label=baseline_label or tag,
+                    include_unchanged_inventory=include_unchanged_inventory,
                 )
             )
             if ws

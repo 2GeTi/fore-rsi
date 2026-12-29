@@ -78,6 +78,7 @@ from forersi.workflow_runtimes.handoffs.register import (
     persist_operator_intent_delivery,
     read_active_operator_intent_lines,
     read_operator_intent_block_signatures,
+    read_operator_intent_note_signatures,
     read_operator_intent_snapshot,
     restore_operator_intent_delivery,
     working_register_path,
@@ -251,6 +252,10 @@ class BaseAgent:
         self.last_dispatched_operator_intent_digest: str = ""
         self.delivered_operator_intent_blocks: tuple[str, ...] = ()
         self.last_dispatched_operator_intent_blocks: tuple[str, ...] = ()
+        self.delivered_operator_intent_task_revision: int = 0
+        self.last_dispatched_operator_intent_task_revision: int = 0
+        self.delivered_operator_intent_seen_notes: tuple[str, ...] = ()
+        self.last_dispatched_operator_intent_seen_notes: tuple[str, ...] = ()
         self.last_unexpected_tool_error: str | None = None
         self.inbox: list[InboxMessage] = workgroup.pop_saved_inbox(
             agent_name,
@@ -1660,6 +1665,8 @@ class BaseAgent:
         previous_dispatched_handoff = self.last_dispatched_handoff
         previous_dispatched_intent_digest = self.last_dispatched_operator_intent_digest
         previous_dispatched_intent_blocks = self.last_dispatched_operator_intent_blocks
+        previous_dispatched_intent_task_rev = self.last_dispatched_operator_intent_task_revision
+        previous_dispatched_intent_seen_notes = self.last_dispatched_operator_intent_seen_notes
         previous_reanchored_events = self.last_reanchored_compaction_events
         reanchor_triggered = False
         is_fresh_turn1 = False
@@ -1752,6 +1759,15 @@ class BaseAgent:
                 and (is_fresh_turn1 or pending_handoff is not None)
                 and not reanchor_triggered
             )
+            current_task_rev = 0
+            current_note_sigs: tuple[str, ...] = ()
+            if current_digest:
+                from forersi.workflow_runtimes.exploration_pool import task_state
+
+                current_task_rev, _ = task_state.read_latest_task_revision_with_number(
+                    intent_session_dir
+                )
+                current_note_sigs = read_operator_intent_note_signatures(full_intent_text)
             if (
                 current_digest
                 and not intent_already_in_transcript
@@ -1766,6 +1782,8 @@ class BaseAgent:
                     ) = format_operator_intent_delta_block(
                         intent_session_dir,
                         delivered_blocks=self.delivered_operator_intent_blocks,
+                        delivered_task_revision=self.delivered_operator_intent_task_revision,
+                        seen_note_blocks=self.delivered_operator_intent_seen_notes,
                     )
                 elif use_compact_summary:
                     (
@@ -1779,12 +1797,18 @@ class BaseAgent:
                     )
                 self.last_dispatched_operator_intent_digest = current_digest
                 self.last_dispatched_operator_intent_blocks = current_intent_blocks
+                self.last_dispatched_operator_intent_task_revision = current_task_rev
+                self.last_dispatched_operator_intent_seen_notes = current_note_sigs
             elif current_digest and (intent_already_in_transcript or payload_carries_full_intent):
                 self.last_dispatched_operator_intent_digest = current_digest
                 self.last_dispatched_operator_intent_blocks = current_intent_blocks
+                self.last_dispatched_operator_intent_task_revision = current_task_rev
+                self.last_dispatched_operator_intent_seen_notes = current_note_sigs
             else:
                 self.last_dispatched_operator_intent_digest = ""
                 self.last_dispatched_operator_intent_blocks = ()
+                self.last_dispatched_operator_intent_task_revision = 0
+                self.last_dispatched_operator_intent_seen_notes = ()
             if reanchor_triggered and pending_handoff is None and self.role_name != "Checker":
                 with suppress(OSError, sqlite3.Error, ValueError):
                     await asyncio.to_thread(refresh_seat_live_heritage, self)
@@ -1835,6 +1859,12 @@ class BaseAgent:
                 self.last_dispatched_handoff = previous_dispatched_handoff
                 self.last_dispatched_operator_intent_digest = previous_dispatched_intent_digest
                 self.last_dispatched_operator_intent_blocks = previous_dispatched_intent_blocks
+                self.last_dispatched_operator_intent_task_revision = (
+                    previous_dispatched_intent_task_rev
+                )
+                self.last_dispatched_operator_intent_seen_notes = (
+                    previous_dispatched_intent_seen_notes
+                )
                 if reanchor_triggered and pending_handoff is None:
                     self.compaction_detected_since_last_step = True
             self.inbox = coalesce_inbox_messages(
@@ -3521,6 +3551,15 @@ class BaseAgent:
             self.last_dispatched_operator_intent_digest = ""
             self.delivered_operator_intent_blocks = self.last_dispatched_operator_intent_blocks
             self.last_dispatched_operator_intent_blocks = ()
+            if self.last_dispatched_operator_intent_task_revision > 0:
+                self.delivered_operator_intent_task_revision = (
+                    self.last_dispatched_operator_intent_task_revision
+                )
+            self.last_dispatched_operator_intent_task_revision = 0
+            self.delivered_operator_intent_seen_notes = (
+                self.last_dispatched_operator_intent_seen_notes
+            )
+            self.last_dispatched_operator_intent_seen_notes = ()
             updated = True
         elif self.last_dispatched_operator_intent_blocks:
             self.delivered_operator_intent_blocks = self.last_dispatched_operator_intent_blocks
@@ -3537,19 +3576,21 @@ class BaseAgent:
                 self.agent_name,
                 delivered_digest=self.delivered_operator_intent_digest,
                 delivered_blocks=self.delivered_operator_intent_blocks,
+                delivered_task_revision=self.delivered_operator_intent_task_revision,
+                seen_note_blocks=self.delivered_operator_intent_seen_notes,
                 conversation_key=self.observed_conversation_key,
                 transcript_files=self.agent_runtime.conversation_files(),
             )
 
     def hydrate_operator_intent_delivery_if_needed(self) -> None:
-        """Restore the exact pre-pause delivered `operator_intent.md` digest for a saved conversation."""
+        """Restore the exact pre-pause delivered `operator_intent.md` watermark for a saved conversation."""
         if (
             self.delivered_operator_intent_digest
             or has_pending_turn1_briefing(self)
             or not self.agent_runtime.has_saved_conversation()
         ):
             return
-        restored_digest, restored_blocks = restore_operator_intent_delivery(
+        restored = restore_operator_intent_delivery(
             self.base_workflow.session_directory,
             self.workgroup.workgroup_name,
             self.agent_name,
@@ -3557,9 +3598,11 @@ class BaseAgent:
             conversation_key=self.observed_conversation_key,
             transcript_files=self.agent_runtime.conversation_files(),
         )
-        if restored_digest:
-            self.delivered_operator_intent_digest = restored_digest
-            self.delivered_operator_intent_blocks = restored_blocks
+        if restored.digest:
+            self.delivered_operator_intent_digest = restored.digest
+            self.delivered_operator_intent_blocks = restored.delivered_blocks
+            self.delivered_operator_intent_task_revision = restored.delivered_task_revision
+            self.delivered_operator_intent_seen_notes = restored.seen_note_blocks
 
     def clear_prompt_observation_state(self) -> None:
         """Reset per-conversation prompt token, compaction, intent-delivery, and handoff watermarks."""
@@ -3580,6 +3623,10 @@ class BaseAgent:
         self.last_dispatched_operator_intent_digest = ""
         self.delivered_operator_intent_blocks = ()
         self.last_dispatched_operator_intent_blocks = ()
+        self.delivered_operator_intent_task_revision = 0
+        self.last_dispatched_operator_intent_task_revision = 0
+        self.delivered_operator_intent_seen_notes = ()
+        self.last_dispatched_operator_intent_seen_notes = ()
         if not self.base_workflow.storage_abandoned:
             clear_operator_intent_delivery(
                 self.base_workflow.session_directory,
@@ -3980,6 +4027,8 @@ class BaseAgent:
                 self._commit_delivered_operator_intent()
             self.last_dispatched_operator_intent_digest = ""
             self.last_dispatched_operator_intent_blocks = ()
+            self.last_dispatched_operator_intent_task_revision = 0
+            self.last_dispatched_operator_intent_seen_notes = ()
             if accepted and self.last_dispatched_handoff and self.pending_kick is None:
                 clear_pending_turn1_briefing(
                     self.base_workflow.workflow_runtime_directory,
@@ -3989,6 +4038,8 @@ class BaseAgent:
         elif not accepted:
             self.last_dispatched_operator_intent_digest = ""
             self.last_dispatched_operator_intent_blocks = ()
+            self.last_dispatched_operator_intent_task_revision = 0
+            self.last_dispatched_operator_intent_seen_notes = ()
         self.last_dispatched_compaction_reanchor = False
         pending = self.pending_inbox()
         self.clear_pending_inbox()
@@ -4088,10 +4139,19 @@ class BaseAgent:
         _, current_digest, _, full_intent_text = read_operator_intent_snapshot(intent_session_dir)
         intent_block = ""
         if current_digest:
+            from forersi.workflow_runtimes.exploration_pool import task_state
+
             intent_block, _ = format_operator_intent_context_block(intent_session_dir)
+            current_task_rev, _ = task_state.read_latest_task_revision_with_number(
+                intent_session_dir
+            )
             self.last_dispatched_operator_intent_digest = current_digest
             self.last_dispatched_operator_intent_blocks = read_operator_intent_block_signatures(
                 full_intent_text
+            )
+            self.last_dispatched_operator_intent_task_revision = current_task_rev
+            self.last_dispatched_operator_intent_seen_notes = (
+                read_operator_intent_note_signatures(full_intent_text)
             )
             self._commit_delivered_operator_intent()
         compaction_note = build_agent_compaction_note(self).strip()

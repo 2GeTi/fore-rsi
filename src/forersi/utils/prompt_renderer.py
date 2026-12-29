@@ -50,6 +50,7 @@ __all__ = [
     "register_human_prompt_filters",
     "render_prompt",
     "render_prompt_from_dirs",
+    "summarize_wake_reasons_compact",
 ]
 
 _MAX_SNAPSHOT_TEMPLATE_BYTES = 2 * 1024 * 1024
@@ -523,17 +524,179 @@ def format_single_wake_reason(raw_reason: str) -> str:
     return cleaned.replace("_", " ")
 
 
-def format_human_wake_reasons(value: object, empty: str = "routine check-in") -> str:
-    """Format a list of wake trigger strings into natural conversational English."""
+def _split_top_level_wake_reasons(raw_text: str) -> list[str]:
+    """Split a comma-joined wake-reason string on top-level commas outside parentheses."""
+    parts: list[str] = []
+    depth = 0
+    start = 0
+    for idx, ch in enumerate(raw_text):
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth = max(0, depth - 1)
+        elif ch == "," and depth == 0:
+            if chunk := raw_text[start:idx].strip():
+                parts.append(chunk)
+            start = idx + 1
+    if tail := raw_text[start:].strip():
+        parts.append(tail)
+    return parts
+
+
+def _parse_wake_reason_token(raw_reason: str) -> tuple[str, str, str]:
+    """Parse one wake token into `(inner_session_name, category_head, detail)`."""
+    cleaned = raw_reason.strip()
+    if not cleaned:
+        return "", "", ""
+    inner_name = ""
+    body = cleaned
+    if body.startswith("inner_session(") and "): " in body:
+        prefix, rest = body.split("): ", 1)
+        inner_name = prefix[len("inner_session(") :].strip()
+        body = rest.strip()
+    match = PARENTHETICAL_WAKE_RE.match(body)
+    if match:
+        return inner_name, match.group(1).lower(), match.group(2).strip()
+    return inner_name, body, ""
+
+
+def _extract_wake_detail_identity(detail: str) -> str:
+    """Return a per-member dedup key from a parenthetical wake detail, or empty string if none."""
+    if not detail:
+        return ""
+    first_tok = detail.split(",", 1)[0].strip()
+    if first_tok.startswith("member="):
+        return first_tok.removeprefix("member=").strip()
+    if "=" not in first_tok and "/" in first_tok:
+        return first_tok
+    for segment in detail.split(","):
+        cleaned = segment.strip()
+        if cleaned.startswith("member="):
+            return cleaned.removeprefix("member=").strip()
+    return ""
+
+
+def _deduplicate_wake_reason_groups(
+    raw_reasons: Sequence[str],
+) -> list[tuple[str, str, list[str]]]:
+    """Group wake reasons by `(inner_name, category_head)` while deduplicating repeated members."""
+    groups: dict[tuple[str, str], list[str]] = {}
+    group_member_pos: dict[tuple[str, str], dict[str, int]] = {}
+    order: list[tuple[str, str]] = []
+
+    for raw in raw_reasons:
+        inner_name, head, detail = _parse_wake_reason_token(raw)
+        if not head:
+            continue
+        key = (inner_name, head)
+        if key not in groups:
+            groups[key] = []
+            group_member_pos[key] = {}
+            order.append(key)
+        if not detail:
+            continue
+        entries = groups[key]
+        member_key = _extract_wake_detail_identity(detail)
+        if member_key:
+            pos_map = group_member_pos[key]
+            if member_key in pos_map:
+                entries[pos_map[member_key]] = detail
+            else:
+                pos_map[member_key] = len(entries)
+                entries.append(detail)
+        elif detail not in entries:
+            entries.append(detail)
+    return [(inner_name, head, groups[(inner_name, head)]) for inner_name, head in order]
+
+
+def _normalize_wake_reason_inputs(value: object) -> list[str]:
+    """Normalize a string or sequence of wake reason tokens into individual trimmed strings."""
     val = normalize_prompt_value(value)
     if isinstance(val, str):
-        translated = format_single_wake_reason(val)
-        return translated or empty
+        return _split_top_level_wake_reasons(val)
     if isinstance(val, Sequence):
-        items = [format_single_wake_reason(str(item)) for item in val if str(item).strip()]
-        items = [it for it in items if it]
-        return format_human_list(items, empty=empty)
-    return empty
+        tokens: list[str] = []
+        for item in val:
+            raw = str(item).strip()
+            if not raw:
+                continue
+            tokens.extend(_split_top_level_wake_reasons(raw))
+        return tokens
+    return []
+
+
+def summarize_wake_reasons_compact(value: object, empty: str = "routine check-in") -> str:
+    """Return a compact category-aggregated tag summary for registers and prior check-in deltas."""
+    tokens = _normalize_wake_reason_inputs(value)
+    if not tokens:
+        return empty
+    grouped = _deduplicate_wake_reason_groups(tokens)
+    parts: list[str] = []
+    for inner_name, head, details in grouped:
+        prefix = f"inner `{inner_name}`: " if inner_name else ""
+        if head in WAKE_REASON_LABELS:
+            parts.append(f"{prefix}{WAKE_REASON_LABELS[head]}")
+            continue
+        readable = head.replace("_", " ")
+        if not details:
+            parts.append(f"{prefix}{readable}")
+        elif len(details) == 1:
+            member_id = _extract_wake_detail_identity(details[0])
+            suffix = f" ({member_id})" if member_id else f" ({details[0][:64]})"
+            parts.append(f"{prefix}{readable}{suffix}")
+        else:
+            members = [m for d in details if (m := _extract_wake_detail_identity(d))]
+            if members:
+                shown = ", ".join(members[:3])
+                more = f" +{len(members) - 3}" if len(members) > 3 else ""
+                parts.append(f"{prefix}{readable} ({len(details)} seats: {shown}{more})")
+            else:
+                parts.append(f"{prefix}{readable} (x{len(details)})")
+    return "; ".join(parts) if parts else empty
+
+
+def format_human_wake_reasons(value: object, empty: str = "routine check-in") -> str:
+    """Format wake trigger strings into category-deduplicated natural conversational English."""
+    tokens = _normalize_wake_reason_inputs(value)
+    if not tokens:
+        return empty
+    grouped = _deduplicate_wake_reason_groups(tokens)
+    rendered: list[str] = []
+    for inner_name, head, details in grouped:
+        if not details:
+            raw_token = f"inner_session({inner_name}): {head}" if inner_name else head
+            item = format_single_wake_reason(raw_token)
+            if item:
+                rendered.append(item)
+            continue
+        if len(details) == 1:
+            raw_token = (
+                f"inner_session({inner_name}): {head}({details[0]})"
+                if inner_name
+                else f"{head}({details[0]})"
+            )
+            item = format_single_wake_reason(raw_token)
+            if item:
+                rendered.append(item)
+            continue
+        if head == "candidate_nodes_settled":
+            merged_nodes = list(
+                dict.fromkeys(
+                    node.strip() for detail in details for node in detail.split(",") if node.strip()
+                )
+            )
+            merged_detail = ",".join(merged_nodes)
+        else:
+            merged_detail = f"{len(details)}x: " + "; ".join(details)
+        raw_token = (
+            f"inner_session({inner_name}): {head}({merged_detail})"
+            if inner_name
+            else f"{head}({merged_detail})"
+        )
+        item = format_single_wake_reason(raw_token)
+        if item:
+            rendered.append(item)
+    return format_human_list(rendered, empty=empty)
 
 
 def format_human_pace_summary(value: object) -> str:

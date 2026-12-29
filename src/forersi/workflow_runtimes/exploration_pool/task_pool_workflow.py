@@ -3945,24 +3945,60 @@ def _raw_comment_items(raw_comments: Sequence[str] | str | None) -> list[str]:
     ]
 
 
+_MARKDOWN_DECOR_RE = re.compile(r"[#*`~|]+|(?<![A-Za-z0-9])_{1,2}(?![A-Za-z0-9])")
+
+
+def _normalize_clause_for_coverage(text: str) -> str:
+    """Strip decorative Markdown markers and collapse whitespace while keeping all numbers, comparators, and negations."""
+    stripped = re.sub(r"^\s*(?:>+\s*)?(?:[-*+•]|\d+[.)])\s+", "", text.strip())
+    stripped = _MARKDOWN_DECOR_RE.sub(" ", stripped)
+    return " ".join(stripped.lower().split())
+
+
+def _is_clause_covered(clause_text: str, *, normalized_covered: str) -> bool:
+    """Return `True` only when `clause_text` appears verbatim after decorative Markdown normalization."""
+    norm_clause = _normalize_clause_for_coverage(clause_text)
+    if not norm_clause:
+        return True
+    return norm_clause in normalized_covered
+
+
 def _uncovered_source_task_clauses(
     raw_task_text: str,
     *,
     covered_text: str,
 ) -> str:
-    """Return verbatim paragraphs from `raw_task_text` not already present in `covered_text`."""
-    normalized_covered = " ".join(covered_text.split())
+    """Return verbatim clauses from `raw_task_text` not covered verbatim by `covered_text`."""
+    normalized_covered = _normalize_clause_for_coverage(covered_text)
     uncovered_paragraphs: list[str] = []
     seen_norm: set[str] = set()
     for paragraph in re.split(r"\n\s*\n", raw_task_text.strip()):
         cleaned = paragraph.strip()
         if not cleaned:
             continue
-        norm_para = " ".join(cleaned.split())
-        if not norm_para or norm_para in seen_norm or norm_para in normalized_covered:
+        if _is_clause_covered(cleaned, normalized_covered=normalized_covered):
             continue
-        seen_norm.add(norm_para)
-        uncovered_paragraphs.append(cleaned)
+        kept_lines: list[str] = []
+        pending_heading: str | None = None
+        for raw_line in cleaned.splitlines():
+            line_clean = raw_line.strip()
+            if not line_clean or set(line_clean) <= {"-", "=", "*", "_", "`"}:
+                continue
+            if line_clean.startswith("#"):
+                pending_heading = raw_line.rstrip()
+                continue
+            norm_line = _normalize_clause_for_coverage(line_clean)
+            if not norm_line or norm_line in seen_norm:
+                continue
+            if _is_clause_covered(line_clean, normalized_covered=normalized_covered):
+                continue
+            seen_norm.add(norm_line)
+            if pending_heading is not None:
+                kept_lines.append(pending_heading)
+                pending_heading = None
+            kept_lines.append(raw_line.rstrip())
+        if kept_lines:
+            uncovered_paragraphs.append("\n".join(kept_lines))
     return "\n\n".join(uncovered_paragraphs).strip()
 
 
@@ -3977,8 +4013,9 @@ def record_task_submission_intent(
 
     Replaces prior `Task requirements (revision #...)` / `Task revision #...` blocks in place so
     multi-wave revisions (`revision_1..N`, archived in `runtime/task/revision_*.json`) never stack
-    duplicate multi-version essays into `shared/operator_intent.md`, while retaining any verbatim
-    `--task` clauses not already covered in `goal` or `task_comments` for blind `Checker` audits.
+    duplicate multi-version essays into `shared/operator_intent.md`, while preserving every
+    uncovered original `--task` clause across all revisions (`#1..N`) via lossless normalized
+    containment plus a single on-disk pointer to the original task archive.
     """
     submission = current.task_submission
     current_comment_items = list(dict.fromkeys(_raw_comment_items(submission.task_comments)))
@@ -3996,9 +4033,11 @@ def record_task_submission_intent(
             return
 
     goal_text = submission.goal.strip()
-    normalized_goal = " ".join(goal_text.split())
+    norm_goal = _normalize_clause_for_coverage(goal_text)
     deduped_comments = [
-        item for item in current_comment_items if " ".join(item.split()) not in normalized_goal
+        item
+        for item in current_comment_items
+        if not _is_clause_covered(item, normalized_covered=norm_goal)
     ]
     comments_markdown = format_task_comments(deduped_comments)
     covered_charter_text = "\n\n".join(part for part in (goal_text, comments_markdown) if part)
@@ -4014,9 +4053,14 @@ def record_task_submission_intent(
 
     uncovered_source_label = ""
     uncovered_source_text = ""
+    resolved_source_archive: Path | None = (
+        portable_source.resolve() if portable_source.is_file() else None
+    )
     for label, candidate_path in source_candidates:
         if not candidate_path.is_file():
             continue
+        if resolved_source_archive is None:
+            resolved_source_archive = candidate_path.resolve()
         with suppress(OSError, UnicodeDecodeError):
             raw_task_text = candidate_path.read_text(encoding="utf-8", errors="replace").strip()
             if raw_task_text:
@@ -4032,8 +4076,10 @@ def record_task_submission_intent(
         raw_parts.append(f"Goal:\n{goal_text}")
     if uncovered_source_text:
         raw_parts.append(
-            f"Original task file clauses (`{uncovered_source_label}`):\n{uncovered_source_text}"
+            f"Uncovered original task clauses (`{uncovered_source_label}`):\n{uncovered_source_text}"
         )
+    if resolved_source_archive is not None:
+        raw_parts.append(f"Original `--task` archive on disk: `{resolved_source_archive}`")
 
     interpreted_parts: list[str] = []
     if comments_markdown:

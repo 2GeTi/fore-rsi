@@ -13,12 +13,14 @@ CLI harnesses (`codex`, `claude_code`, `antigravity`, `pi`).
 
 from __future__ import annotations
 
+import difflib
 import hashlib
 import json
 import re
 import sqlite3
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
+from dataclasses import dataclass
 from pathlib import Path
 
 from loguru import logger
@@ -62,6 +64,7 @@ __all__ = [
     "SEAT_SCRATCHPAD_HEADING",
     "WORKING_REGISTER_FILENAME",
     "WORKING_REGISTER_HEADING",
+    "OperatorIntentDeliveryState",
     "append_working_register_reminder",
     "archive_and_clear_seat_scratchpad",
     "build_and_persist_working_register",
@@ -76,6 +79,7 @@ __all__ = [
     "persist_operator_intent_delivery",
     "read_active_operator_intent_lines",
     "read_operator_intent_block_signatures",
+    "read_operator_intent_note_signatures",
     "read_operator_intent_snapshot",
     "restore_operator_intent_delivery",
     "working_register_path",
@@ -104,8 +108,12 @@ _PROBE_CMD_LEADING_RE = re.compile(
     r"^(?:[A-Z_][A-Z0-9_]*=\S+\s+)*(?:uv\s+run|pytest|python3?|bash|sh|mpirun|torchrun|cargo|forersi|\./\S+)(?:\s|$)"
 )
 _DELIVERED_INTENT_SOURCE_RE = re.compile(
-    r"^- Source:\s+`[^`\n]+`\s+\((?:revision=\d+,\s+)?sha256=`([0-9a-f]{16})`\)",
+    r"^- Source:\s+`[^`\n]+`\s+\((?:revision=(\d+),\s+)?sha256=`([0-9a-f]{16})`",
     re.MULTILINE,
+)
+_CHARTER_REV_HEADING_RE = re.compile(
+    r"Task requirements \(revision #(\d+)\)|Updated goal \(`rev #\d+ -> #(\d+)`\)",
+    re.IGNORECASE,
 )
 _DELIVERED_INTENT_POINTER_RE = re.compile(
     r"^- Task requirements\s+\(`[^`\n]*operator_intent\.md`,\s*(?:revision=(\d+),\s*)?"
@@ -125,6 +133,13 @@ _COMMON_CONSTRAINT_DELTA_RE = re.compile(
     r"^-\s*(?:Added|Updated|Removed)\s+`common_constraints\[([^\]]+)\]`"
 )
 _REVISION_FILE_NUM_RE = re.compile(r"^revision_(\d+)$")
+_CHARTER_SOURCE_PREFIXES: tuple[str, ...] = (
+    "Task requirements (revision #",
+    "Active task requirements (revision #",
+    "Consolidated active task requirements (revisions #",
+    "Coordinator expanded task charter (revision #",
+    "Task revision #",
+)
 _GENERIC_INTENT_BOILERPLATE_HEADINGS = frozenset(
     {"### follow-up checks", "### required downstream expansion"}
 )
@@ -438,6 +453,28 @@ def read_operator_intent_block_signatures(raw_text: str) -> tuple[str, ...]:
     return (norm_p,) if (norm_p := " ".join(preamble.split())) else ()
 
 
+def read_operator_intent_note_signatures(raw_text: str) -> tuple[str, ...]:
+    """Return normalized body signatures for all non-charter `## [...]` note blocks in `operator_intent.md`."""
+    if not raw_text.strip():
+        return ()
+    _, blocks = _split_intent_sections(raw_text)
+    return tuple(
+        sig
+        for full_sec, sig in blocks
+        if full_sec and sig and not _is_charter_block_heading(full_sec.splitlines()[0])
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class OperatorIntentDeliveryState:
+    """Single-owner persisted `shared/operator_intent.md` delivery watermark for one active conversation."""
+
+    digest: str = ""
+    delivered_blocks: tuple[str, ...] = ()
+    delivered_task_revision: int = 0
+    seen_note_blocks: tuple[str, ...] = ()
+
+
 def _utf8_trim_boundary(text: str, max_bytes: int) -> str:
     """Trim UTF-8 text cleanly at a word or sentence boundary within `max_bytes`."""
     cleaned = " ".join(text.split())
@@ -623,28 +660,240 @@ def format_operator_intent_context_block(session_dir: Path) -> tuple[str, str]:
     return f"{header}\n\n{body}", digest
 
 
+def _read_all_task_revisions(session_dir: Path) -> dict[int, Mapping[str, object]]:
+    """Load persisted `runtime/task/revision_*.json` submissions keyed by revision number."""
+    task_dir = session_dir.expanduser().resolve() / WorkflowConfig.RUNTIME_DIR_NAME / "task"
+    if not task_dir.is_dir():
+        return {}
+    revisions: dict[int, Mapping[str, object]] = {}
+    with suppress(OSError):
+        for path in task_dir.glob("revision_*.json"):
+            if (match := _REVISION_FILE_NUM_RE.match(path.stem)) is None:
+                continue
+            with suppress(OSError, UnicodeDecodeError, json.JSONDecodeError):
+                raw = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(raw, Mapping):
+                    sub = (
+                        nested
+                        if isinstance(nested := raw.get("task_submission"), Mapping)
+                        else raw
+                    )
+                    if isinstance(sub, Mapping):
+                        revisions[int(match.group(1))] = sub
+    return revisions
+
+
+def _build_task_revision_delta_lines(
+    session_dir: Path,
+    *,
+    previous_revision: int = 0,
+    max_bytes: int = DEFAULT_COMPACT_OPERATOR_INTENT_MAX_BYTES,
+) -> tuple[int, list[str]]:
+    """Compute concise changed-field bullet lines between a prior and latest `TaskRevision`."""
+    revs = _read_all_task_revisions(session_dir)
+    if not revs:
+        return 0, []
+    ordered_nums = sorted(revs)
+    latest_num = ordered_nums[-1]
+    if len(ordered_nums) < 2:
+        return latest_num, []
+
+    if previous_revision >= latest_num:
+        return latest_num, []
+    if previous_revision > 0:
+        earlier = [n for n in ordered_nums if n <= previous_revision]
+        base_num = earlier[-1] if earlier else ordered_nums[-2]
+    else:
+        base_num = ordered_nums[-2]
+    if base_num >= latest_num:
+        return latest_num, []
+
+    prev_sub = revs[base_num]
+    cur_sub = revs[latest_num]
+    delta_lines: list[str] = []
+
+    prev_goal = str(prev_sub.get("goal") or "").strip()
+    cur_goal = str(cur_sub.get("goal") or "").strip()
+    if cur_goal != prev_goal:
+        prev_lines = [ln.strip() for ln in prev_goal.splitlines() if ln.strip()]
+        cur_lines = [ln.strip() for ln in cur_goal.splitlines() if ln.strip()]
+        matcher = difflib.SequenceMatcher(a=prev_lines, b=cur_lines, autojunk=False)
+        added_goal: list[str] = []
+        removed_goal: list[str] = []
+        for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+            if tag in ("insert", "replace"):
+                added_goal.extend(cur_lines[j1:j2])
+            if tag in ("delete", "replace"):
+                removed_goal.extend(prev_lines[i1:i2])
+        if added_goal:
+            joined_add = _utf8_trim_boundary(" | ".join(added_goal), max(240, max_bytes // 3))
+            delta_lines.append(
+                f"- Updated goal (`rev #{base_num} -> #{latest_num}`): {joined_add}"
+            )
+        if removed_goal:
+            joined_rem = _utf8_trim_boundary(" | ".join(removed_goal), 200)
+            delta_lines.append(
+                f"- Removed/superseded goal clauses (`rev #{base_num} -> #{latest_num}`): {joined_rem}"
+            )
+
+    def _clean_str_list(raw: object) -> list[str]:
+        if not isinstance(raw, list):
+            return []
+        return [str(x).strip() for x in raw if x is not None and str(x).strip()]
+
+    prev_comments = _clean_str_list(prev_sub.get("task_comments"))
+    cur_comments = _clean_str_list(cur_sub.get("task_comments"))
+    prev_c_set, cur_c_set = set(prev_comments), set(cur_comments)
+    added_comments = [c for c in cur_comments if c not in prev_c_set]
+    removed_comments = [c for c in prev_comments if c not in cur_c_set]
+    for item in added_comments[:6]:
+        delta_lines.append(f"- Added requirement: {_utf8_trim_boundary(item, 240)}")
+    if len(added_comments) > 6:
+        delta_lines.append(f"- (+{len(added_comments) - 6} more added requirement(s) on disk)")
+    for item in removed_comments[:4]:
+        delta_lines.append(f"- Removed requirement: {_utf8_trim_boundary(item, 180)}")
+
+    raw_prev_cons = prev_sub.get("constraints")
+    prev_cons: Mapping[str, object] = raw_prev_cons if isinstance(raw_prev_cons, Mapping) else {}
+    raw_cur_cons = cur_sub.get("constraints")
+    cur_cons: Mapping[str, object] = raw_cur_cons if isinstance(raw_cur_cons, Mapping) else {}
+    prev_stops = _clean_str_list(prev_cons.get("stop_conditions"))
+    cur_stops = _clean_str_list(cur_cons.get("stop_conditions"))
+    if cur_stops != prev_stops:
+        added_stops = [s for s in cur_stops if s not in set(prev_stops)]
+        removed_stops = [s for s in prev_stops if s not in set(cur_stops)]
+        if added_stops:
+            delta_lines.append(f"- Added stop condition(s): {format_human_list(added_stops)}")
+        if removed_stops:
+            delta_lines.append(f"- Removed stop condition(s): {format_human_list(removed_stops)}")
+
+    raw_prev_cc = prev_cons.get("common_constraints")
+    prev_cc = dict(raw_prev_cc) if isinstance(raw_prev_cc, Mapping) else {}
+    raw_cur_cc = cur_cons.get("common_constraints")
+    cur_cc = dict(raw_cur_cc) if isinstance(raw_cur_cc, Mapping) else {}
+    for k in sorted(set(prev_cc) | set(cur_cc)):
+        if k not in prev_cc:
+            delta_lines.append(f"- Added invariant `{k}` = `{cur_cc[k]}`")
+        elif k not in cur_cc:
+            delta_lines.append(f"- Removed invariant `{k}`")
+        elif prev_cc[k] != cur_cc[k]:
+            delta_lines.append(f"- Updated invariant `{k}`: `{prev_cc[k]}` -> `{cur_cc[k]}`")
+
+    budget_changes: list[str] = []
+    for field_name, label in (
+        ("time_budget", "time_budget"),
+        ("token_budget", "token_budget"),
+        ("cost_budget", "cost_budget"),
+    ):
+        if prev_cons.get(field_name) != cur_cons.get(field_name):
+            budget_changes.append(f"`{label}`: {prev_cons.get(field_name)} -> {cur_cons.get(field_name)}")
+    if budget_changes:
+        delta_lines.append("- Updated budget limits: " + ", ".join(budget_changes))
+
+    return latest_num, delta_lines
+
+
+def _is_charter_block_heading(first_line: str) -> bool:
+    """Return whether a `## [...] <source>` heading belongs to the active synthesized task charter."""
+    _, _, source_title = first_line.strip().partition("] ")
+    return source_title.strip().startswith(_CHARTER_SOURCE_PREFIXES)
+
+
 def format_operator_intent_delta_block(
     session_dir: Path,
     *,
     delivered_blocks: Sequence[str],
+    delivered_task_revision: int = 0,
+    seen_note_blocks: Sequence[str] = (),
+    max_bytes: int = DEFAULT_COMPACT_OPERATOR_INTENT_MAX_BYTES,
 ) -> tuple[str, str, tuple[str, ...]]:
-    """Render newly added or modified `## [...]` blocks from `shared/operator_intent.md` in full."""
+    """Render concise revision deltas and all newly added/updated note blocks without re-dumping full text.
+
+    Protects active members' KV caches across mid-run `submit_task` and steering edits:
+    - Computes exact changed fields (`goal` additions & removals, added/removed `task_comments`,
+      `stop_conditions`, `common_constraints`, budgets) from `runtime/task/revision_*.json`.
+    - Compares non-charter `## [...]` note blocks against exact seen signatures (`seen_note_blocks`
+      or `delivered_blocks`), delivering every newly added or in-place-updated note in order
+      without relying on file `st_mtime` or tail-only indexing.
+    - Never falls back to blasting a multi-KB full charter back into an already-running seat.
+    """
     intent_path, digest, revision, full_text = read_operator_intent_snapshot(session_dir)
     if not full_text:
         return "", "", ()
     current_sigs = read_operator_intent_block_signatures(full_text)
     _, blocks = _split_intent_sections(full_text)
-    if not delivered_blocks or not blocks:
-        return format_operator_intent_context_block(session_dir)[0], digest, current_sigs
-    delivered_set = set(delivered_blocks)
-    deltas = [full_sec for full_sec, sig in blocks if sig and sig not in delivered_set]
-    if not deltas:
-        return "", digest, current_sigs
+    had_full_blocks = bool(delivered_blocks)
+    return_blocks = current_sigs if had_full_blocks else ()
     rev_c = f"revision={revision}, " if revision > 0 else ""
     header = (
-        f"{OPERATOR_INTENT_DELTA_HEADING}\n- Source: `{intent_path}` ({rev_c}sha256=`{digest}`)"
+        f"{OPERATOR_INTENT_DELTA_HEADING}\n"
+        f"- Source: `{intent_path}` ({rev_c}sha256=`{digest}`; "
+        "open directly via `read_file` whenever you need full verbatim clauses)"
     )
-    return f"{header}\n\n" + "\n\n".join(deltas).strip(), digest, current_sigs
+
+    _, rev_delta_lines = _build_task_revision_delta_lines(
+        session_dir,
+        previous_revision=delivered_task_revision,
+        max_bytes=max_bytes,
+    )
+    seen_notes_set = set(seen_note_blocks) | set(delivered_blocks)
+    note_blocks = [
+        (full_sec, sig)
+        for full_sec, sig in blocks
+        if full_sec and not _is_charter_block_heading(full_sec.splitlines()[0])
+    ]
+    new_notes = [
+        full_sec for full_sec, sig in note_blocks if sig and sig not in seen_notes_set
+    ]
+
+    body_sections: list[str] = []
+    if rev_delta_lines:
+        body_sections.append("\n".join(rev_delta_lines))
+    if new_notes:
+        trimmed_notes: list[str] = []
+        note_budget = max(1024, max_bytes)
+        used = 0
+        for note_sec in new_notes:
+            cleaned_note = "\n".join(
+                _strip_duplicate_intent_boilerplate(note_sec, seen_boilerplate_norms=set())
+            ).strip()
+            if not cleaned_note:
+                continue
+            cost = len(cleaned_note.encode("utf-8"))
+            if used + cost <= note_budget or not trimmed_notes:
+                trimmed_notes.append(
+                    cleaned_note
+                    if cost <= note_budget
+                    else _utf8_trim_boundary(cleaned_note, note_budget)
+                )
+                used += cost
+            else:
+                remaining_notes = len(new_notes) - len(trimmed_notes)
+                trimmed_notes.append(
+                    f"- (+{remaining_notes} additional steering note(s) on disk at `{intent_path}`)"
+                )
+                break
+        if trimmed_notes:
+            body_sections.append("\n\n".join(trimmed_notes))
+
+    if body_sections:
+        rendered = f"{header}\n\n" + "\n\n".join(body_sections).strip()
+        return rendered, digest, return_blocks
+
+    # Fallback when `operator_intent.md` was modified directly on disk without a new
+    # `revision_*.json` or note block: emit a compact bounded summary pointer, never a full dump.
+    compact_block, _, _ = format_operator_intent_compact_summary_block(
+        session_dir,
+        max_bytes=max_bytes,
+    )
+    if compact_block:
+        delta_compact = compact_block.replace(
+            OPERATOR_INTENT_CONTEXT_HEADING,
+            OPERATOR_INTENT_DELTA_HEADING,
+            1,
+        )
+        return delta_compact, digest, return_blocks
+    return header, digest, return_blocks
 
 
 def build_operator_intent_pointer_lines(session_dir: Path) -> list[str]:
@@ -701,10 +950,12 @@ def persist_operator_intent_delivery(
     *,
     delivered_digest: str,
     delivered_blocks: Sequence[str],
+    delivered_task_revision: int = 0,
+    seen_note_blocks: Sequence[str] = (),
     conversation_key: str = "",
     transcript_files: Sequence[Path] = (),
 ) -> None:
-    """Persist the exact `(delivered_digest, delivered_blocks)` accepted by the active conversation."""
+    """Persist the exact `OperatorIntentDeliveryState` accepted by the active conversation."""
     if not (clean_digest := delivered_digest.strip()):
         return
     target = _intent_delivery_ledger_path(session_directory, workgroup_name, agent_name)
@@ -713,6 +964,8 @@ def persist_operator_intent_delivery(
         "transcript_tokens": list(_transcript_identity_tokens(transcript_files)),
         "delivered_digest": clean_digest,
         "delivered_blocks": [sig for sig in delivered_blocks if isinstance(sig, str) and sig],
+        "delivered_task_revision": max(0, int(delivered_task_revision)),
+        "seen_note_blocks": [sig for sig in seen_note_blocks if isinstance(sig, str) and sig],
     }
     with suppress(OSError):
         target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -751,10 +1004,10 @@ def _extract_delivered_intent_from_single_jsonl(
     transcript_path: Path,
     *,
     intent_session_dir: Path,
-) -> tuple[str, tuple[str, ...]]:
-    """Recover `(last_delivered_digest, delivered_blocks)` from one JSONL transcript file."""
+) -> OperatorIntentDeliveryState:
+    """Recover `OperatorIntentDeliveryState` from one JSONL transcript file."""
     if not transcript_path.is_file():
-        return "", ()
+        return OperatorIntentDeliveryState()
     candidates: list[str] = []
     with suppress(OSError), transcript_path.open("r", encoding="utf-8", errors="replace") as stream:
         for raw_line in stream:
@@ -769,13 +1022,14 @@ def _extract_delivered_intent_from_single_jsonl(
                     if isinstance(record := json.loads(stripped), Mapping):
                         _collect_intent_strings_from_json(record, candidates)
     if not candidates:
-        return "", ()
+        return OperatorIntentDeliveryState()
 
     last_digest = ""
     last_was_compact_summary = False
     pointer_digest = ""
     pointer_latest_heading = ""
     pointer_revision = 0
+    observed_task_rev = 0
     norm_segments: list[str] = []
     consolidated_up_to_rev = 0
     for text in candidates:
@@ -785,7 +1039,9 @@ def _extract_delivered_intent_from_single_jsonl(
             anchor = OPERATOR_INTENT_CONTEXT_HEADING if has_full else OPERATOR_INTENT_DELTA_HEADING
             segment = text[text.find(anchor) :].split(f"\n{WORKING_REGISTER_HEADING}", 1)[0]
             if (src_match := _DELIVERED_INTENT_SOURCE_RE.search(segment)) is not None:
-                last_digest = src_match.group(1)
+                if src_match.group(1) and src_match.group(1) == "1" and observed_task_rev == 0:
+                    observed_task_rev = 1
+                last_digest = src_match.group(2)
                 if has_full:
                     norm_segments.clear()
                     last_was_compact_summary = (
@@ -795,11 +1051,16 @@ def _extract_delivered_intent_from_single_jsonl(
                 else:
                     last_was_compact_summary = False
                 norm_segments.append(" ".join(segment.split()))
+                for rev_match in _CHARTER_REV_HEADING_RE.finditer(segment):
+                    rev_tok = rev_match.group(1) or rev_match.group(2)
+                    if rev_tok and rev_tok.isdigit():
+                        observed_task_rev = max(observed_task_rev, int(rev_tok))
                 for full_sec, _ in _split_intent_sections(segment)[1]:
                     head = full_sec.splitlines()[0].strip()
                     for pat in (_CONSOLIDATED_SUPERSEDED_RE, _TASK_REVISION_UPDATE_HEADING_RE):
                         if m := pat.match(head):
                             consolidated_up_to_rev = max(consolidated_up_to_rev, int(m.group(1)))
+                            observed_task_rev = max(observed_task_rev, int(m.group(1)))
         if (
             "\n## 2. Recent Task & Watchdog Notes\n" not in text
             and (ptr_match := _DELIVERED_INTENT_POINTER_RE.search(text)) is not None
@@ -807,20 +1068,42 @@ def _extract_delivered_intent_from_single_jsonl(
             pointer_revision = int(ptr_match.group(1)) if ptr_match.group(1) else 0
             pointer_digest = ptr_match.group(2)
             pointer_latest_heading = (ptr_match.group(3) or "").strip()
+            if pointer_latest_heading and (
+                hm := _CHARTER_REV_HEADING_RE.search(pointer_latest_heading)
+            ):
+                tok = hm.group(1) or hm.group(2)
+                if tok and tok.isdigit():
+                    observed_task_rev = max(observed_task_rev, int(tok))
 
     effective_digest = last_digest or pointer_digest
     if not effective_digest:
-        return "", ()
+        return OperatorIntentDeliveryState()
     _, current_digest, _, full_text = read_operator_intent_snapshot(intent_session_dir)
+    current_task_rev, _ = task_state.read_latest_task_revision_with_number(intent_session_dir)
     if current_digest and effective_digest == current_digest:
+        resolved_rev = max(observed_task_rev, current_task_rev)
+        current_note_sigs = read_operator_intent_note_signatures(full_text)
         if last_was_compact_summary:
-            return effective_digest, ()
-        return effective_digest, read_operator_intent_block_signatures(full_text)
+            return OperatorIntentDeliveryState(
+                digest=effective_digest,
+                delivered_blocks=(),
+                delivered_task_revision=resolved_rev,
+                seen_note_blocks=current_note_sigs,
+            )
+        return OperatorIntentDeliveryState(
+            digest=effective_digest,
+            delivered_blocks=read_operator_intent_block_signatures(full_text),
+            delivered_task_revision=resolved_rev,
+            seen_note_blocks=current_note_sigs,
+        )
 
     blocks = _split_intent_sections(full_text)[1] if full_text else []
     if not norm_segments:
         if not blocks or not pointer_latest_heading:
-            return effective_digest, ()
+            return OperatorIntentDeliveryState(
+                digest=effective_digest,
+                delivered_task_revision=observed_task_rev,
+            )
         cutoff_idx = next(
             (
                 i
@@ -831,8 +1114,12 @@ def _extract_delivered_intent_from_single_jsonl(
             -1,
         )
         if cutoff_idx < 0:
-            return effective_digest, ()
+            return OperatorIntentDeliveryState(
+                digest=effective_digest,
+                delivered_task_revision=observed_task_rev,
+            )
         delivered_ptr_sigs: list[str] = []
+        seen_ptr_notes: list[str] = []
         for full_sec, sig in blocks[: cutoff_idx + 1]:
             if not sig or sig in delivered_ptr_sigs:
                 continue
@@ -840,16 +1127,25 @@ def _extract_delivered_intent_from_single_jsonl(
             if rev_m and pointer_revision > 0 and int(rev_m.group(1)) > pointer_revision:
                 continue
             delivered_ptr_sigs.append(sig)
-        return effective_digest, tuple(delivered_ptr_sigs)
+            if not _is_charter_block_heading(full_sec.splitlines()[0]):
+                seen_ptr_notes.append(sig)
+        return OperatorIntentDeliveryState(
+            digest=effective_digest,
+            delivered_blocks=tuple(delivered_ptr_sigs),
+            delivered_task_revision=observed_task_rev,
+            seen_note_blocks=tuple(seen_ptr_notes),
+        )
 
     delivered_sigs: list[str] = []
+    seen_note_sigs: list[str] = []
     corpus = "\n".join(norm_segments)
     for idx, (full_sec, sig) in enumerate(blocks):
         if not sig or sig in delivered_sigs:
             continue
+        is_charter = _is_charter_block_heading(full_sec.splitlines()[0])
         rev_m = _TASK_REVISION_UPDATE_HEADING_RE.match(full_sec.splitlines()[0].strip())
         matched = (
-            idx == 0
+            (idx == 0 and not last_was_compact_summary)
             or sig in corpus
             or bool(rev_m and int(rev_m.group(1)) <= consolidated_up_to_rev)
         )
@@ -865,29 +1161,37 @@ def _extract_delivered_intent_from_single_jsonl(
             stripped_sig = " ".join(" ".join(stripped_sec[1:]).split())
             matched = bool(stripped_sig and stripped_sig in corpus)
         if matched:
-            delivered_sigs.append(sig)
-    return effective_digest, tuple(delivered_sigs)
+            if not last_was_compact_summary:
+                delivered_sigs.append(sig)
+            if not is_charter:
+                seen_note_sigs.append(sig)
+    return OperatorIntentDeliveryState(
+        digest=effective_digest,
+        delivered_blocks=tuple(delivered_sigs),
+        delivered_task_revision=observed_task_rev,
+        seen_note_blocks=tuple(seen_note_sigs),
+    )
 
 
 def _extract_delivered_intent_from_transcript(
     transcript_path: Path,
     *,
     intent_session_dir: Path,
-) -> tuple[str, tuple[str, ...]]:
-    """Recover `(last_delivered_digest, delivered_blocks)` preferring untruncated `transcript_full.jsonl`."""
+) -> OperatorIntentDeliveryState:
+    """Recover `OperatorIntentDeliveryState` preferring untruncated `transcript_full.jsonl`."""
     ordered_paths = resolve_heritage_transcript_paths([transcript_path])
     if transcript_path.is_file():
         raw_resolved = transcript_path.resolve()
         if raw_resolved not in ordered_paths:
             ordered_paths.append(raw_resolved)
     for candidate_path in ordered_paths:
-        digest, blocks = _extract_delivered_intent_from_single_jsonl(
+        state = _extract_delivered_intent_from_single_jsonl(
             candidate_path,
             intent_session_dir=intent_session_dir,
         )
-        if digest:
-            return digest, blocks
-    return "", ()
+        if state.digest:
+            return state
+    return OperatorIntentDeliveryState()
 
 
 def restore_operator_intent_delivery(
@@ -898,8 +1202,8 @@ def restore_operator_intent_delivery(
     intent_session_dir: Path,
     conversation_key: str = "",
     transcript_files: Sequence[Path] = (),
-) -> tuple[str, tuple[str, ...]]:
-    """Restore the exact `(delivered_digest, delivered_blocks)` for an active saved conversation."""
+) -> OperatorIntentDeliveryState:
+    """Restore the single-owner `OperatorIntentDeliveryState` for an active saved conversation in one read."""
     ledger_path = _intent_delivery_ledger_path(session_directory, workgroup_name, agent_name)
     active_tokens = set(_transcript_identity_tokens(transcript_files))
     clean_conv = conversation_key.strip()
@@ -936,30 +1240,57 @@ def restore_operator_intent_delivery(
                         if isinstance(raw_b, list)
                         else ()
                     )
-                    if not has_explicit_blocks:
+                    raw_rev = parsed.get("delivered_task_revision")
+                    saved_rev = (
+                        int(raw_rev)
+                        if isinstance(raw_rev, int) and not isinstance(raw_rev, bool) and raw_rev > 0
+                        else 0
+                    )
+                    raw_notes = parsed.get("seen_note_blocks")
+                    has_explicit_notes = isinstance(raw_notes, list)
+                    seen_notes = (
+                        tuple(str(n) for n in raw_notes if isinstance(n, str) and n)
+                        if isinstance(raw_notes, list)
+                        else ()
+                    )
+                    if not has_explicit_blocks or not has_explicit_notes or saved_rev == 0:
                         _, cur_digest, _, cur_text = read_operator_intent_snapshot(
                             intent_session_dir
                         )
                         if cur_digest and saved_digest == cur_digest:
-                            blocks = read_operator_intent_block_signatures(cur_text)
-                    return saved_digest, blocks
+                            if not has_explicit_blocks:
+                                blocks = read_operator_intent_block_signatures(cur_text)
+                            if not has_explicit_notes:
+                                seen_notes = read_operator_intent_note_signatures(cur_text)
+                            if saved_rev == 0:
+                                saved_rev, _ = task_state.read_latest_task_revision_with_number(
+                                    intent_session_dir
+                                )
+                    return OperatorIntentDeliveryState(
+                        digest=saved_digest,
+                        delivered_blocks=blocks,
+                        delivered_task_revision=saved_rev,
+                        seen_note_blocks=seen_notes,
+                    )
 
     if transcript_files:
-        rec_digest, rec_blocks = _extract_delivered_intent_from_transcript(
+        recovered = _extract_delivered_intent_from_transcript(
             transcript_files[-1], intent_session_dir=intent_session_dir
         )
-        if rec_digest:
+        if recovered.digest:
             persist_operator_intent_delivery(
                 session_directory,
                 workgroup_name,
                 agent_name,
-                delivered_digest=rec_digest,
-                delivered_blocks=rec_blocks,
+                delivered_digest=recovered.digest,
+                delivered_blocks=recovered.delivered_blocks,
+                delivered_task_revision=recovered.delivered_task_revision,
+                seen_note_blocks=recovered.seen_note_blocks,
                 conversation_key=clean_conv,
                 transcript_files=transcript_files,
             )
-            return rec_digest, rec_blocks
-    return "", ()
+            return recovered
+    return OperatorIntentDeliveryState()
 
 
 # ------------------------------------------------------------------

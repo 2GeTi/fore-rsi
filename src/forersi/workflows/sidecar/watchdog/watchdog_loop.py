@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING
 from forersi.config import WorkflowConfig
 from forersi.reporting import BASELINE_ID
 from forersi.utils.paths import write_private_text
-from forersi.utils.prompt_renderer import merge_prompts
+from forersi.utils.prompt_renderer import merge_prompts, summarize_wake_reasons_compact
 from forersi.workflow_runtimes.exploration_pool import (
     SETTLED_EXPLORATION_STATUSES,
     ExplorationItem,
@@ -304,17 +304,19 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
             compacted_now = auditor.compaction_reanchor_due
             principles_refresh_reason = auditor.principles_refresh_reason(auditor.audit_tools.step)
             register_reanchor_due = auditor.reanchor_due
-            incremental_watchdog_turn = bool(
+            has_continuous_watchdog_context = bool(
                 workflow.checkpoint.initial_checkin_done
                 and auditor.agent_runtime.has_saved_conversation()
                 and not register_reanchor_due
                 and not compacted_now
-                and not is_owner_reflection_turn
                 and not standalone_one_shot
+            )
+            incremental_watchdog_turn = bool(
+                has_continuous_watchdog_context and not is_owner_reflection_turn
             )
             incremental_settled_skip = (
                 tuple(workflow.checkpoint.seen_reviewed_settled_ids)
-                if incremental_watchdog_turn
+                if has_continuous_watchdog_context
                 else ()
             )
             header = await asyncio.to_thread(
@@ -406,10 +408,11 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
                 if is_owner_reflection_turn
                 else "Incremental circuit-breaker check-in"
             )
+            compact_wake_tag = summarize_wake_reasons_compact(effective_wake_reasons, empty="initial")
             watchdog_register_lines = [
                 f"- Target session: `{target_dir}`"
                 + (f" | Managed inner session: `{inner_target_dir}`" if inner_target_dir else ""),
-                f"- Check-in `#{rev_num}` ({mode_tag}) | Wake reasons: {', '.join(f'`{r}`' for r in effective_wake_reasons) or 'initial'}",
+                f"- Check-in `#{rev_num}` ({mode_tag}) | Trigger: {compact_wake_tag}",
                 f"- Active wake policy: {active_policy_txt or 'default'}",
             ]
             if workflow.checkpoint.expected_delta_evidence:
@@ -523,7 +526,7 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
             workflow.checkpoint.last_heartbeat_summary = (
                 decision.summary.strip()[:240]
                 if decision.summary.strip()
-                else f"Check-in #{rev_num} (`{decision.action}`, quiet; woke on {', '.join(wake_reasons)[:160]})"
+                else f"Check-in #{rev_num} (`{decision.action}`, quiet; trigger: {summarize_wake_reasons_compact(wake_reasons)[:140]})"
             )
             new_interventions = capture_applied_interventions(
                 action=decision.action,
@@ -640,7 +643,9 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
             workflow.checkpoint.expected_delta_evidence = decision.expected_delta_evidence.strip()
             workflow.checkpoint.last_checkin_metrics = metrics_now
             workflow.checkpoint.initial_checkin_done = True
-            workflow.checkpoint.prior_due_reason = ", ".join(effective_wake_reasons)
+            workflow.checkpoint.prior_due_reason = summarize_wake_reasons_compact(
+                effective_wake_reasons, empty="initial"
+            )
             workflow.checkpoint.last_reviewed_tree_digest = current_tree_digest
             workflow.checkpoint.last_reviewed_file_digests = current_file_digests
             settled_seen = set(workflow.checkpoint.seen_reviewed_settled_ids)

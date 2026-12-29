@@ -32,7 +32,11 @@ from forersi.agent_runtimes.usage.summary import SessionUsageSummary, format_tok
 from forersi.config import WorkflowConfig
 from forersi.sessions.location import read_session_workflow_record
 from forersi.utils.paths import read_json_object, write_private_text
-from forersi.utils.prompt_renderer import format_human_list, format_human_wake_reasons
+from forersi.utils.prompt_renderer import (
+    format_human_list,
+    format_human_wake_reasons,
+    summarize_wake_reasons_compact,
+)
 from forersi.workflow_runtimes import exploration_pool as pool_mod
 from forersi.workflow_runtimes import loader
 from forersi.workflow_runtimes.evaluation import metrics as mc
@@ -266,6 +270,8 @@ def build_status_header(
     ]
     if include_spend:
         lines.append(_format_global_structural_io_ledger_line(ctx, metrics))
+        if health_pulse := _build_runtime_health_pulse_line(ctx, pulses=pulses):
+            lines.append(health_pulse)
     else:
         exec_eff = pool_mod.summarize_execution_efficiency(ctx.items) if show_eval else None
         eff_tail = (
@@ -305,7 +311,7 @@ def build_status_header(
 
     if prior_expectation:
         exp_txt = str(prior_expectation.get("expected_delta_evidence") or "").strip() or "none recorded"
-        reason_txt = format_human_wake_reasons(
+        reason_txt = summarize_wake_reasons_compact(
             str(prior_expectation.get("prior_due_reason") or "").strip() or "initial"
         )
         pmap = prev if isinstance(prev := prior_expectation.get("last_checkin_metrics"), Mapping) else {}
@@ -375,6 +381,7 @@ def build_status_header(
             include_spend=include_spend,
             pulses=pulses,
             already_reviewed_settled_ids=already_reviewed_settled_ids,
+            incremental_watchdog_turn=incremental_watchdog_turn,
             verification_workspaces=verification_workspaces,
         )
     )
@@ -893,8 +900,8 @@ def _compute_structural_io_ledger(
     cand_total: int,
     ext_grounded: int,
 ) -> dict[str, int | float]:
-    in_node_usd = sum(u.cost_usd for eid, u in ctx.usage.by_node.items() if eid and eid != BASELINE_ID)
-    in_node_tok = sum(u.total_tokens for eid, u in ctx.usage.by_node.items() if eid and eid != BASELINE_ID)
+    in_node_usd = sum(u.cost_usd for eid, u in ctx.usage.by_node.items() if eid)
+    in_node_tok = sum(u.total_tokens for eid, u in ctx.usage.by_node.items() if eid)
     own_usd = max(0.0, float(ctx.usage.total.cost_usd))
     own_tok = max(0, int(ctx.usage.total.total_tokens))
     clamped_in_usd = min(own_usd, max(0.0, in_node_usd))
@@ -907,6 +914,26 @@ def _compute_structural_io_ledger(
         off_share_pct = round(100.0 - in_share_pct, 1)
     else:
         in_share_pct, off_share_pct = 0.0, 0.0
+
+    zero_diff_retired_nodes = 0
+    zero_diff_retired_usd = 0.0
+    zero_diff_retired_tok = 0
+    for it in ctx.items:
+        eid = (it.exploration_id or "").strip()
+        if not eid or eid == BASELINE_ID or it.status != "retired" or it.reused_from is not None:
+            continue
+        if ledger_mod.collect_item_workspace_deltas(ctx.pool, ctx.items_by_id, it):
+            continue
+        zero_diff_retired_nodes += 1
+        if (nu := ctx.usage.by_node.get(eid)) is not None:
+            zero_diff_retired_usd += max(0.0, float(nu.cost_usd))
+            zero_diff_retired_tok += max(0, int(nu.total_tokens))
+    if own_usd > 0.0:
+        zero_diff_retired_share_pct = round(min(own_usd, zero_diff_retired_usd) / own_usd * 100.0, 1)
+    elif own_tok > 0:
+        zero_diff_retired_share_pct = round(min(own_tok, zero_diff_retired_tok) / own_tok * 100.0, 1)
+    else:
+        zero_diff_retired_share_pct = 0.0
 
     formal_evals = sum(
         1
@@ -977,6 +1004,10 @@ def _compute_structural_io_ledger(
         "off_node_cost_usd": round(off_node_usd, 4),
         "in_node_spend_share_pct": in_share_pct,
         "off_node_spend_share_pct": off_share_pct,
+        "zero_diff_retired_nodes": zero_diff_retired_nodes,
+        "zero_diff_retired_cost_usd": round(zero_diff_retired_usd, 4),
+        "zero_diff_retired_tokens": zero_diff_retired_tok,
+        "zero_diff_retired_spend_share_pct": zero_diff_retired_share_pct,
         "eval_hardware_busy_pct": hw_busy_pct,
         "eval_hardware_idle_pct": hw_idle_pct,
         "external_primary_read_seats": len(ext_reading_seats),
@@ -1031,13 +1062,23 @@ def _format_global_structural_io_ledger_line(
     )
     kb_share = float(metrics.get("knowledge_share_pct") or 0.0)
     kb_tail = f", knowledge {kb_share:.0f}%" if kb_share > 0.0 else ""
+    zd_n = int(metrics.get("zero_diff_retired_nodes") or 0)
+    zd_usd = float(metrics.get("zero_diff_retired_cost_usd") or 0.0)
+    zd_tok = int(metrics.get("zero_diff_retired_tokens") or 0)
+    zd_pct = float(metrics.get("zero_diff_retired_spend_share_pct") or 0.0)
+    zd_tail = (
+        f", zero-diff retired {zd_n} node(s) {zd_pct:.0f}%/{format_usd(zd_usd)}"
+        f" ({format_token_count(zd_tok)} tok)"
+        if zd_n > 0 and (zd_usd > 0.0 or zd_tok > 0)
+        else (f", zero-diff retired {zd_n} node(s)" if zd_n > 0 else "")
+    )
     spend_clause = (
         f"{elapsed}s{t_cap}, {format_token_count(cu.total_tokens)} tok, "
-        f"{format_usd(cu.cost_usd)}{c_cap} (in-node {float(metrics.get('in_node_spend_share_pct') or 0.0):.0f}%/"
+        f"{format_usd(cu.cost_usd)}{c_cap} (in-node incl. `#0` {float(metrics.get('in_node_spend_share_pct') or 0.0):.0f}%/"
         f"{format_usd(float(metrics.get('in_node_cost_usd') or 0.0))} vs "
         f"off-node {float(metrics.get('off_node_spend_share_pct') or 0.0):.0f}%/"
         f"{format_usd(float(metrics.get('off_node_cost_usd') or 0.0))}, "
-        f"oversight {float(metrics.get('oversight_share_pct') or 0.0):.0f}%{kb_tail}{leader_tail})"
+        f"oversight {float(metrics.get('oversight_share_pct') or 0.0):.0f}%{kb_tail}{zd_tail}{leader_tail})"
     )
     mature_n = int(metrics.get("mature_non_baseline") or 0)
     settled_n = int(metrics.get("settled_nodes") or 0)
@@ -1068,6 +1109,241 @@ def _format_global_structural_io_ledger_line(
         f"unexpected={int(metrics.get('unexpected_seat_resets') or 0)})"
     )
     return f"- Global input-output structural ledger: {spend_clause}; {hw_clause}; {ext_clause}; {rot_clause}."
+
+
+def _build_runtime_health_pulse_line(
+    ctx: _SessionTelemetryContext,
+    *,
+    pulses: Sequence[MemberInFlightPulse] = (),
+) -> str:
+    """Render one compact runtime-health pulse covering cache cliffs, account-pool lag, and long Experimenter study."""
+    clauses: list[str] = []
+
+    # 1. KV-cache cliff / single-call large uncached cold read (active non-retired seats with >=2 calls).
+    pulse_member_names = {p.member for p in pulses}
+    retired_seats = {
+        m
+        for m, e in ctx.agent_states.items()
+        if str(e.get("state") or "").strip().lower() in ("retired", "failed")
+    }
+    cliff_hits: list[tuple[int, str]] = []
+    for member_usage in ctx.usage.members:
+        trace = member_usage.active_prompt_trace
+        if trace is None or trace.call_count < 2:
+            continue
+        seat = f"{member_usage.workgroup}/{member_usage.agent}"
+        if seat in retired_seats:
+            continue
+        if (
+            ctx.agent_states
+            and seat not in ctx.agent_states
+            and seat not in pulse_member_names
+        ):
+            continue
+        latest_prompt = max(0, int(trace.latest_prompt_tokens))
+        latest_ratio = trace.latest_cache_read_ratio
+        samples = trace.cache_gap_samples
+        uncached_now = (
+            round(latest_prompt * (1.0 - latest_ratio))
+            if latest_prompt > 0 and latest_ratio is not None
+            else 0
+        )
+        steep_drop = (
+            len(samples) >= 2
+            and samples[-1].prompt_tokens >= 32_000
+            and samples[-1].cache_read_ratio < 0.45
+            and (samples[-2].cache_read_ratio - samples[-1].cache_read_ratio) >= 0.40
+        )
+        if (uncached_now >= 40_000 and latest_ratio is not None and latest_ratio < 0.45) or steep_drop:
+            gap_clause = (
+                f", gap {round(samples[-1].idle_gap_seconds)}s"
+                if samples and samples[-1].idle_gap_seconds >= 1.0
+                else ""
+            )
+            eff_uncached = (
+                uncached_now
+                if uncached_now > 0
+                else round(samples[-1].prompt_tokens * (1.0 - samples[-1].cache_read_ratio))
+            )
+            eff_ratio = (
+                latest_ratio if latest_ratio is not None else samples[-1].cache_read_ratio
+            )
+            cliff_hits.append(
+                (
+                    eff_uncached,
+                    f"`{seat}` {format_token_count(eff_uncached)} uncached "
+                    f"(hit {eff_ratio * 100.0:.0f}%{gap_clause})",
+                )
+            )
+    hit_rate = ctx.usage.total.cache_hit_rate
+    if cliff_hits:
+        cliff_hits.sort(key=lambda row: -row[0])
+        top_cliffs = ", ".join(desc for _, desc in cliff_hits[:3])
+        more_c = f" +{len(cliff_hits) - 3}" if len(cliff_hits) > 3 else ""
+        sess_hit = f"session {hit_rate * 100.0:.0f}%; " if hit_rate is not None else ""
+        clauses.append(f"cache cliff ({sess_hit}{top_cliffs}{more_c})")
+    elif hit_rate is not None and ctx.usage.total.total_input_tokens >= 20_000:
+        clauses.append(f"cache hit {hit_rate * 100.0:.0f}%")
+
+    # 2. Account-pool lag / quota pressure (scoped strictly to active session harnesses & models).
+    pool_alerts: list[str] = []
+    exh_seats = [
+        m for m, e in ctx.agent_states.items() if str(e.get("state") or "") == "quota_exhausted"
+    ]
+    if exh_seats:
+        pool_alerts.append(f"{len(exh_seats)} seat(s) quota-exhausted")
+    if ctx.auth_required_harnesses:
+        pool_alerts.append(
+            "auth required on " + ", ".join(f"`{h}`" for h in ctx.auth_required_harnesses[:3])
+        )
+    if ctx.quota_notices:
+        q_tags: list[str] = []
+        for qn in ctx.quota_notices[:3]:
+            hk = str(qn.get("harness") or "provider").strip()
+            eta = str(qn.get("reset_hint") or "").strip()
+            q_tags.append(f"`{hk}`" + (f" (resets {eta})" if eta else ""))
+        pool_alerts.append("quota pressure " + ", ".join(q_tags))
+    used_harnesses: set[str] = {
+        str(e.get("harness") or "").strip().lower()
+        for e in ctx.agent_states.values()
+        if str(e.get("harness") or "").strip()
+    } | {h.strip().lower() for h in ctx.usage.by_harness if h.strip()}
+    for qn in ctx.quota_notices:
+        if hk := str(qn.get("harness") or "").strip().lower():
+            used_harnesses.add(hk)
+    team_cfg = (
+        ctx.task_submission.get("agent_team")
+        if isinstance(ctx.task_submission, Mapping)
+        else None
+    )
+    roles_cfg = team_cfg.get("roles") if isinstance(team_cfg, Mapping) else None
+    if isinstance(roles_cfg, Mapping):
+        for allocs in roles_cfg.values():
+            if isinstance(allocs, list):
+                for alloc in allocs:
+                    if isinstance(alloc, Mapping) and (
+                        ah := str(alloc.get("harness") or "").strip().lower()
+                    ):
+                        used_harnesses.add(ah)
+    if used_harnesses:
+        with suppress(Exception):
+            from forersi.agent_runtimes.session_profiles import (
+                summarize_session_oauth_pool_health,
+            )
+
+            live_member_rows = tuple(ctx.agent_states.values())
+            degraded_fams: list[str] = []
+            seen_harnesses: set[str] = set()
+            for raw_h in sorted(used_harnesses):
+                norm_h = "antigravity" if raw_h == "agy" else raw_h
+                if norm_h in seen_harnesses:
+                    continue
+                seen_harnesses.add(norm_h)
+                health = summarize_session_oauth_pool_health(
+                    norm_h,
+                    ctx.session_dir,
+                    members=live_member_rows,
+                )
+                if health.enabled_count <= 0:
+                    continue
+                short_h = "agy" if health.harness == "antigravity" else health.harness
+                if health.family_pools:
+                    for fam in health.family_pools:
+                        if fam.enabled_count > 0 and (
+                            fam.healthy_count == 0 or fam.healthy_count * 2 <= fam.enabled_count
+                        ):
+                            eta_txt = (
+                                f" (resets {fam.earliest_reset_eta})"
+                                if fam.earliest_reset_eta
+                                else ""
+                            )
+                            degraded_fams.append(
+                                f"`{short_h}` {fam.family} {fam.healthy_count}/{fam.enabled_count}{eta_txt}"
+                            )
+                elif health.healthy_count == 0 or health.healthy_count * 2 <= health.enabled_count:
+                    eta_txt = (
+                        f" (resets {health.earliest_reset_eta})"
+                        if health.earliest_reset_eta
+                        else ""
+                    )
+                    degraded_fams.append(
+                        f"`{short_h}` {health.healthy_count}/{health.enabled_count}{eta_txt}"
+                    )
+            if degraded_fams:
+                pool_alerts.append("pool lag: " + ", ".join(degraded_fams[:3]))
+    if pool_alerts:
+        clauses.append("account pool: " + "; ".join(pool_alerts))
+
+    # 3. Long-running Experimenter study / unleased profiling turns (strictly current-turn signals).
+    cur_elapsed = (
+        ctx.own_elapsed_seconds
+        if ctx.own_elapsed_seconds > 0.0
+        else float(ctx.eff_budget.effective_elapsed_seconds or ctx.usage.active_seconds or 0.0)
+    )
+    pulse_by_member = {p.member: p for p in pulses}
+    exp_study_alerts: list[str] = []
+    seen_exp_members: set[str] = set()
+    for p in pulses:
+        if (p.role or "").strip() != "Experimenter" or p.state != "running":
+            continue
+        seen_exp_members.add(p.member)
+        step_low = (p.step or "").strip().lower()
+        raw_ts = (
+            p.turn_started_at_seconds
+            if p.turn_started_at_seconds is not None
+            else (ctx.agent_states.get(p.member) or {}).get("turn_started_at_seconds")
+        )
+        age_s = (
+            max(0, round(cur_elapsed - float(raw_ts)))
+            if isinstance(raw_ts, int | float) and not isinstance(raw_ts, bool)
+            else None
+        )
+        is_study = "study" in step_low or "prepare" in step_low or "calibrate" in step_low
+        if is_study and ((age_s is not None and age_s >= 180) or p.turn_tool_calls >= 15):
+            age_part = f" {_format_brief_node_seconds(age_s)}" if age_s is not None else ""
+            exp_study_alerts.append(
+                f"`{p.member}` on `{p.step}`{age_part} ({p.turn_tool_calls} turn tools)"
+            )
+        elif (
+            not p.leased_units
+            and step_low not in ("await_queue", "await_experiment")
+            and age_s is not None
+            and age_s >= 300
+        ):
+            exp_study_alerts.append(
+                f"`{p.member}` unleased on `{p.step}` {_format_brief_node_seconds(age_s)} "
+                f"({p.turn_tool_calls} turn tools)"
+            )
+    for m_key, entry in ctx.agent_states.items():
+        if (
+            m_key in seen_exp_members
+            or m_key in pulse_by_member
+            or entry.get("role") != "Experimenter"
+            or entry.get("state") != "running"
+        ):
+            continue
+        step_name = str(entry.get("step") or "").strip()
+        step_low = step_name.lower()
+        raw_ts = entry.get("turn_started_at_seconds")
+        age_s = (
+            max(0, round(cur_elapsed - float(raw_ts)))
+            if isinstance(raw_ts, int | float) and not isinstance(raw_ts, bool)
+            else None
+        )
+        if (
+            ("study" in step_low or "prepare" in step_low or "calibrate" in step_low)
+            and age_s is not None
+            and age_s >= 180
+        ):
+            exp_study_alerts.append(
+                f"`{m_key}` on `{step_name}` {_format_brief_node_seconds(age_s)}"
+            )
+    if exp_study_alerts:
+        clauses.append("Experimenter setup/study: " + ", ".join(exp_study_alerts[:2]))
+
+    if not clauses:
+        return ""
+    return f"- Runtime health pulse: {'; '.join(clauses)}."
 
 
 def _format_research_and_anchors_line(
@@ -2583,6 +2859,7 @@ def _build_inspected_nodes_lines(
     include_spend: bool,
     pulses: Sequence[MemberInFlightPulse] = (),
     already_reviewed_settled_ids: Sequence[str] | set[str] | frozenset[str] = (),
+    incremental_watchdog_turn: bool = False,
     verification_workspaces: Mapping[str, Path] | None = None,
 ) -> list[str]:
     if ctx.pool is None:
@@ -2594,26 +2871,23 @@ def _build_inspected_nodes_lines(
         else set()
     )
     tail_ids, active_st = {id(it) for it in ctx.items[-4:]}, pool_mod.ACTIVE_EXPLORATION_STATUSES
-    skipped_reviewed_tail: list[ExplorationItem] = []
+    folded_reviewed_settled: list[ExplorationItem] = []
     if targets:
         inspected = [it for it in ctx.items if it.exploration_id in targets]
     else:
         inspected = []
         for it in ctx.items:
             eid = (it.exploration_id or "").strip()
-            if it.status in active_st or (
-                eid
-                and reviewed_settled
-                and it.status in pool_mod.SETTLED_EXPLORATION_STATUSES
-                and eid not in reviewed_settled
-            ):
+            if it.status in active_st:
                 inspected.append(it)
-            elif id(it) in tail_ids:
-                if eid and eid in reviewed_settled:
-                    skipped_reviewed_tail.append(it)
+            elif eid and reviewed_settled and it.status in pool_mod.SETTLED_EXPLORATION_STATUSES:
+                if eid in reviewed_settled:
+                    folded_reviewed_settled.append(it)
                 else:
                     inspected.append(it)
-    if not inspected and not skipped_reviewed_tail:
+            elif id(it) in tail_ids:
+                inspected.append(it)
+    if not inspected and not folded_reviewed_settled:
         return []
 
     pulse_by_item = {iid: p for p in pulses for iid in p.item_ids}
@@ -2651,9 +2925,11 @@ def _build_inspected_nodes_lines(
             n_spec, n_sk, n_kb = _resolve_member_mounts(ctx, owner, pulse=bp)
             owner_tag = f", owner `{owner}`" if owner else ""
             spec_tag = f" ({n_spec})" if n_spec else ""
+            custom_sk = () if set(n_sk) == set(ctx.session_skill_slugs) else n_sk
+            custom_kb = () if set(n_kb) == set(ctx.session_knowledge_slugs) else n_kb
             node_sk_txt = (
                 f"{owner_tag}{spec_tag}"
-                f"{_format_member_mount_clause(ctx, n_sk, n_kb, prefix_mounted=True)}"
+                f"{_format_member_mount_clause(ctx, custom_sk, custom_kb, prefix_mounted=True)}"
             )
         adopted_txt = (
             f", adopted: {', '.join(f'`{c}`' for c in item.adopted_conditions) if item.adopted_conditions else 'none (stepping-stone / unpromoted)'}"
@@ -2740,7 +3016,11 @@ def _build_inspected_nodes_lines(
         out.extend(
             "  " + ln
             for ln in ledger_mod.collect_item_numstat_lines(
-                ctx.pool, ctx.items_by_id, item, workspace_override=ws_ovr
+                ctx.pool,
+                ctx.items_by_id,
+                item,
+                workspace_override=ws_ovr,
+                include_unchanged_inventory=False,
             )
         )
         if eid == BASELINE_ID:
@@ -2760,7 +3040,7 @@ def _build_inspected_nodes_lines(
                 f"  - cumulative `#0 -> #{eid}` workspace manifest ({basis_lbl}, {len(cum_deltas)} file(s), +{c_add}/-{c_rem} lines): {shown}{more}"
             )
         elif (
-            not reviewed_settled
+            not incremental_watchdog_turn
             and root_base is not None
             and not (
                 (p_item := ledger_mod.resolve_parent_exploration_item(item, ctx.items_by_id))
@@ -2768,6 +3048,12 @@ def _build_inspected_nodes_lines(
             )
             and eff_ws is not None
             and eff_ws.is_dir()
+            and not (
+                item.status == "retired"
+                and not ledger_mod.collect_item_workspace_deltas(
+                    ctx.pool, ctx.items_by_id, item, workspace_override=ws_ovr
+                )
+            )
             and (
                 (root_base.code_workspace_path and Path(root_base.code_workspace_path).is_dir())
                 or root_base.verified_workspace_fingerprint
@@ -2784,18 +3070,43 @@ def _build_inspected_nodes_lines(
                     baseline_label="baseline #0 (cumulative)",
                     use_patch=False,
                     workspace_override=ws_ovr,
+                    include_unchanged_inventory=False,
                 )
             )
-    if skipped_reviewed_tail:
-        compact_prev = ", ".join(
-            f"`#{it.exploration_id}` (`{it.status}`)"
-            for it in skipped_reviewed_tail
-            if it.exploration_id
-        )
+    if folded_reviewed_settled:
+        recent_folded = folded_reviewed_settled[-8:]
+        older_count = len(folded_reviewed_settled) - len(recent_folded)
+        older_note = f" (+{older_count} older in `{ctx.pool.directory}/`)" if older_count > 0 else ""
         out.append(
-            f"- Previously reviewed settled tail node(s) unchanged on disk: {compact_prev} "
-            f"(open `{ctx.pool.directory}/` directly if re-checking earlier settled blocks)."
+            f"- Previously reviewed settled nodes (1-line folded; open `{ctx.pool.directory}/` "
+            f"to re-inspect){older_note}:"
         )
+        for fit in recent_folded:
+            feid = fit.exploration_id or "?"
+            if feid == BASELINE_ID:
+                diff_tag = "baseline"
+            else:
+                f_deltas = ledger_mod.collect_item_workspace_deltas(ctx.pool, ctx.items_by_id, fit)
+                if f_deltas:
+                    f_add = sum(a for _, a, _ in f_deltas)
+                    f_del = sum(r for _, _, r in f_deltas)
+                    diff_tag = f"+{f_add}/-{f_del}L across {len(f_deltas)}f"
+                else:
+                    diff_tag = "+0/-0"
+            f_nu = ctx.usage.by_node.get(feid)
+            cost_tag = f", {format_usd(f_nu.cost_usd)}" if include_spend and f_nu and f_nu.cost_usd > 0 else ""
+            if fit.status == "mature":
+                note_tag = (
+                    f"adopted {', '.join(f'`{c}`' for c in fit.adopted_conditions[:2])}"
+                    if fit.adopted_conditions
+                    else "stepping-stone"
+                )
+            else:
+                raw_stop = " ".join((fit.branch_stop_reason or "retired").split())
+                note_tag = raw_stop[:80] + ("…" if len(raw_stop) > 80 else "")
+            out.append(
+                f"  - `#{feid}` (`{fit.status}`, {diff_tag}{cost_tag}): {fit.name} — {note_tag}"
+            )
     return out
 
 
