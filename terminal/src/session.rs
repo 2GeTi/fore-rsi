@@ -30,6 +30,7 @@ pub struct SessionInfo {
     pub connection_error: Option<String>,
     pub socket_path: String,
     pub session_dir: String,
+    pub snapshot_files: Vec<String>,
 }
 
 pub fn configure_from_args(args: &[String]) -> Result<Vec<String>, String> {
@@ -351,11 +352,14 @@ pub fn session_info(name: Option<&str>) -> SessionInfo {
     let display_name = name.unwrap_or(DEFAULT_SESSION_NAME).to_string();
     let socket_path = api_socket_path_for(name);
     let session_dir = data_dir_for(name);
-    let connection = crate::ipc::connect_local_stream(&socket_path);
-    let running = connection.is_ok();
+    let connection = crate::ipc::probe_local_server(&socket_path);
+    let busy = connection
+        .as_ref()
+        .is_err_and(|error| crate::ipc::is_busy_socket_connect_error(error.kind()));
+    let running = connection.is_ok() || busy;
     let connection_error = connection
         .err()
-        .filter(|error| !crate::cli::server_not_running_error(error))
+        .filter(|error| !busy && !crate::cli::server_not_running_error(error))
         .map(|error| error.to_string());
     SessionInfo {
         name: display_name,
@@ -364,6 +368,10 @@ pub fn session_info(name: Option<&str>) -> SessionInfo {
         connection_error,
         socket_path: socket_path.display().to_string(),
         session_dir: session_dir.display().to_string(),
+        snapshot_files: crate::persist::SESSION_SNAPSHOT_FILES
+            .iter()
+            .map(|name| (*name).to_string())
+            .collect(),
     }
 }
 
@@ -411,12 +419,14 @@ fn stop_socket_with_timeout(
         "method": "server.stop",
         "params": {}
     });
-    let stream = crate::ipc::connect_local_stream(&socket_path).map_err(|err| {
-        format!(
-            "{label} is not running or cannot be reached at {}: {err}",
-            socket_path.display()
-        )
-    })?;
+    let stopped = AtomicBool::new(false);
+    let stream = crate::ipc::connect_local_stream_cancellable(&socket_path, &stopped, deadline)
+        .map_err(|err| {
+            format!(
+                "{label} is not running or cannot be reached at {}: {err}",
+                socket_path.display()
+            )
+        })?;
     let stop_response = send_stop_request(stream, &request, deadline)?;
     if let Some(response) = stop_response {
         if let Some(error) = response.get("error") {
@@ -568,7 +578,13 @@ fn stop_request_error_allows_wait(err: &std::io::Error) -> bool {
 }
 
 fn is_running_at(socket_path: &Path) -> bool {
-    socket_path.exists() && crate::ipc::connect_local_stream(socket_path).is_ok()
+    if !socket_path.exists() {
+        return false;
+    }
+    match crate::ipc::probe_local_server(socket_path) {
+        Ok(()) => true,
+        Err(error) => crate::ipc::is_busy_socket_connect_error(error.kind()),
+    }
 }
 
 fn wait_until_stopped_until(socket_paths: &[PathBuf], deadline: Instant) -> bool {

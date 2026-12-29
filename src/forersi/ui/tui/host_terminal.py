@@ -5,14 +5,19 @@
 
 from __future__ import annotations
 
+import json
 import os
+import secrets
 import shlex
 import shutil
 import subprocess
 import sys
+import time
 from collections.abc import Mapping, Sequence
+from contextlib import suppress
 from pathlib import Path
 
+from forersi.config import user_state_dir
 from forersi.ui.tui.macos_bundle import (
     apple_terminal_font_size,
     calling_terminal_is_light,
@@ -21,8 +26,11 @@ from forersi.ui.tui.macos_bundle import (
     resolve_forersi_macos_icon,
 )
 from forersi.ui.tui.tui_runner import inside_forersi_pane
+from forersi.utils.paths import write_private_text
 
 __all__ = [
+    "HANDOFF_ENV_FILE_VAR",
+    "consume_handoff_environment",
     "detect_active_host_terminal",
     "format_workspace_handoff_notice",
     "maybe_handoff_to_gpu_terminal",
@@ -30,6 +38,44 @@ __all__ = [
     "resolve_macos_gpu_terminal_app",
     "resolve_windows_gpu_terminal",
 ]
+
+HANDOFF_ENV_FILE_VAR = "FORERSI_HANDOFF_ENV_FILE"
+_HANDOFF_ENV_MAX_AGE_SECONDS = 300.0
+_NEW_TERMINAL_OWNED_ENV_KEYS: frozenset[str] = frozenset(
+    {
+        "TERM",
+        "TERM_PROGRAM",
+        "TERM_PROGRAM_VERSION",
+        "TERM_SESSION_ID",
+        "TERMINFO",
+        "TERMINFO_DIRS",
+        "COLORTERM",
+        "COLORFGBG",
+        "GHOSTTY_RESOURCES_DIR",
+        "GHOSTTY_BIN_DIR",
+        "GHOSTTY_SHELL_FEATURES",
+        "KITTY_WINDOW_ID",
+        "KITTY_PID",
+        "KITTY_PUBLIC_KEY",
+        "KITTY_INSTALLATION_DIR",
+        "WEZTERM_PANE",
+        "WEZTERM_EXECUTABLE",
+        "WEZTERM_UNIX_SOCKET",
+        "ITERM_SESSION_ID",
+        "ITERM_PROFILE",
+        "WINDOWID",
+        "SHLVL",
+        "PWD",
+        "OLDPWD",
+        "_",
+        "__CFBundleIdentifier",
+        "__CF_USER_TEXT_ENCODING",
+        "Apple_PubSub_Socket_Render",
+        "SECURITYSESSIONID",
+        "XPC_SERVICE_NAME",
+        "XPC_FLAGS",
+    }
+)
 
 PREFERRED_MACOS_GPU_TERMINALS: tuple[tuple[str, str], ...] = (
     ("ghostty", "Ghostty.app"),
@@ -162,6 +208,68 @@ def build_handoff_child_env(environ: Mapping[str, str]) -> dict[str, str]:
     return cleaned
 
 
+def _write_macos_handoff_env_file(child_env: Mapping[str, str]) -> Path | None:
+    """Persist caller env vars into a `0600` one-shot JSON file so LaunchServices never drops them."""
+    handoff_dir = user_state_dir() / "handoff-env"
+    cutoff = time.time() - _HANDOFF_ENV_MAX_AGE_SECONDS
+    with suppress(OSError):
+        if handoff_dir.is_dir():
+            for stale in handoff_dir.glob("env-*.json"):
+                with suppress(OSError):
+                    if stale.stat().st_mtime < cutoff:
+                        stale.unlink(missing_ok=True)
+    exported = {
+        key: value
+        for key, value in child_env.items()
+        if key not in _NEW_TERMINAL_OWNED_ENV_KEYS and key != HANDOFF_ENV_FILE_VAR
+    }
+    target = handoff_dir / f"env-{os.getpid()}-{secrets.token_hex(8)}.json"
+    try:
+        write_private_text(target, json.dumps(exported, ensure_ascii=False))
+    except OSError:
+        return None
+    return target
+
+
+def consume_handoff_environment() -> None:
+    """Restore and immediately delete a one-shot macOS `open -na` environment handoff file."""
+    raw_path = os.environ.pop(HANDOFF_ENV_FILE_VAR, "").strip()
+    if not raw_path:
+        return
+    env_file = Path(raw_path)
+    handoff_root = (user_state_dir() / "handoff-env").resolve()
+    try:
+        if env_file.is_symlink() or not env_file.is_file():
+            return
+        resolved_parent = env_file.parent.resolve()
+        if resolved_parent != handoff_root:
+            return
+        resolved_file = resolved_parent / env_file.name
+        if resolved_file.is_symlink():
+            return
+    except OSError:
+        return
+    try:
+        loaded = json.loads(resolved_file.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, ValueError):
+        return
+    finally:
+        with suppress(OSError):
+            resolved_file.unlink(missing_ok=True)
+    if not isinstance(loaded, dict):
+        return
+    for key, value in loaded.items():
+        if (
+            isinstance(key, str)
+            and isinstance(value, str)
+            and key
+            and key not in _NEW_TERMINAL_OWNED_ENV_KEYS
+            and key != HANDOFF_ENV_FILE_VAR
+        ):
+            os.environ[key] = value
+    os.environ["FORERSI_HOST_TERMINAL"] = "current"
+
+
 def detect_active_host_terminal(
     environ: Mapping[str, str] | None = None,
 ) -> str | None:
@@ -290,9 +398,14 @@ def handoff_to_macos_gpu_terminal(
     unset_args = [
         arg for key in sorted(OUTER_WRAPPER_ENV_KEYS) if key in environ for arg in ("-u", key)
     ]
+    handoff_env_file = _write_macos_handoff_env_file(child_env)
+    handoff_env_args = (
+        [f"{HANDOFF_ENV_FILE_VAR}={handoff_env_file}"] if handoff_env_file is not None else []
+    )
     inner_cmd = [
         "env",
         *unset_args,
+        *handoff_env_args,
         "FORERSI_HOST_TERMINAL=current",
         sys.executable,
         "-m",
@@ -300,6 +413,7 @@ def handoff_to_macos_gpu_terminal(
         *arguments,
     ]
     spawn_env = dict(child_env)
+    launched = False
     try:
         if kind == "ghostty":
             configured_keys = ghostty_configured_keys()
@@ -353,6 +467,7 @@ def handoff_to_macos_gpu_terminal(
                 check=True,
                 capture_output=True,
             )
+            launched = True
             display_app = "ForeRSI" if launch_bundle.name == "ForeRSI.app" else "Ghostty"
             return format_workspace_handoff_notice(display_app, session_name)
         if kind == "kitty":
@@ -362,6 +477,7 @@ def handoff_to_macos_gpu_terminal(
                 check=True,
                 capture_output=True,
             )
+            launched = True
             return format_workspace_handoff_notice("Kitty", session_name)
         if kind == "wezterm":
             subprocess.run(
@@ -381,6 +497,7 @@ def handoff_to_macos_gpu_terminal(
                 check=True,
                 capture_output=True,
             )
+            launched = True
             return format_workspace_handoff_notice("WezTerm", session_name)
         if kind == "iterm":
             shell_line = f"cd {shlex.quote(cwd)} && exec " + " ".join(
@@ -399,9 +516,14 @@ def handoff_to_macos_gpu_terminal(
                 check=True,
                 capture_output=True,
             )
+            launched = True
             return format_workspace_handoff_notice("iTerm2", session_name)
     except (OSError, subprocess.SubprocessError):
         return None
+    finally:
+        if not launched and handoff_env_file is not None:
+            with suppress(OSError):
+                handoff_env_file.unlink(missing_ok=True)
     return None
 
 

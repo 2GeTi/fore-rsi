@@ -647,12 +647,12 @@ fn set_client_recv_timeout(
     timeout: Option<Duration>,
     context: &'static str,
     client_id: u64,
-) -> io::Result<()> {
+) -> io::Result<bool> {
     match stream.set_recv_timeout(timeout) {
-        Ok(()) => Ok(()),
+        Ok(()) => Ok(true),
         Err(err) if err.kind() == io::ErrorKind::Unsupported => {
             debug!(client_id, err = %err, context, "client socket receive timeout unavailable");
-            Ok(())
+            Ok(false)
         }
         Err(err) => Err(err),
     }
@@ -664,8 +664,49 @@ fn set_client_recv_timeout(
     timeout: Option<Duration>,
     _context: &'static str,
     _client_id: u64,
-) -> io::Result<()> {
-    stream.set_recv_timeout(timeout)
+) -> io::Result<bool> {
+    stream.set_recv_timeout(timeout)?;
+    Ok(true)
+}
+
+#[cfg(windows)]
+struct DeadlineLocalStreamReader<'a> {
+    stream: &'a mut LocalStream,
+    deadline: std::time::Instant,
+    should_quit: &'a AtomicBool,
+}
+
+#[cfg(windows)]
+impl io::Read for DeadlineLocalStreamReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            if self.should_quit.load(Ordering::Acquire) {
+                return Err(io::Error::new(
+                    io::ErrorKind::ConnectionAborted,
+                    "server shutting down during client handshake",
+                ));
+            }
+            match crate::ipc::poll_local_stream_read_count(self.stream, buf)? {
+                crate::ipc::LocalStreamReadCount::Data(read) => return Ok(read),
+                crate::ipc::LocalStreamReadCount::Closed => return Ok(0),
+                crate::ipc::LocalStreamReadCount::Pending => {
+                    let Some(remaining) = self
+                        .deadline
+                        .checked_duration_since(std::time::Instant::now())
+                    else {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "client handshake timed out",
+                        ));
+                    };
+                    crate::ipc::wait_local_stream_readable(self.stream, remaining)?;
+                }
+            }
+        }
+    }
 }
 
 /// Handles the client handshake on a blocking thread.
@@ -686,15 +727,34 @@ pub(crate) fn handle_client_handshake(
     // the handshake thread needs blocking I/O for read_message/write_message.
     stream.set_nonblocking(false)?;
 
-    set_client_recv_timeout(
+    let native_timeout_set = set_client_recv_timeout(
         &stream,
         Some(HANDSHAKE_TIMEOUT),
         "client handshake read timeout unavailable",
         client_id,
     )?;
 
-    // Read the handshake message.
-    let hello: ClientMessage = match protocol::read_message(&mut stream, MAX_FRAME_SIZE) {
+    // Read the handshake message, enforcing HANDSHAKE_TIMEOUT via PeekNamedPipe polling when
+    // Windows named pipes report `Unsupported` for native socket receive timeouts.
+    let hello_result: Result<ClientMessage, protocol::FramingError> = {
+        #[cfg(windows)]
+        if !native_timeout_set {
+            let mut timed_reader = DeadlineLocalStreamReader {
+                stream: &mut stream,
+                deadline: std::time::Instant::now() + HANDSHAKE_TIMEOUT,
+                should_quit,
+            };
+            protocol::read_message(&mut timed_reader, MAX_FRAME_SIZE)
+        } else {
+            protocol::read_message(&mut stream, MAX_FRAME_SIZE)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = native_timeout_set;
+            protocol::read_message(&mut stream, MAX_FRAME_SIZE)
+        }
+    };
+    let hello: ClientMessage = match hello_result {
         Ok(msg) => msg,
         Err(protocol::FramingError::UnexpectedEof) => {
             debug!(client_id, "client disconnected before handshake");
@@ -852,7 +912,7 @@ pub(crate) fn handle_client_handshake(
     };
     protocol::write_message(&mut stream, &welcome).map_err(|e| io::Error::other(e.to_string()))?;
 
-    set_client_recv_timeout(
+    let _ = set_client_recv_timeout(
         &stream,
         None,
         "failed to clear client handshake read timeout",

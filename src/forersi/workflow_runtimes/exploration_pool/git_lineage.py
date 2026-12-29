@@ -20,8 +20,6 @@ import re
 import sqlite3
 import subprocess
 import tempfile
-import threading
-import time
 from collections import deque
 from collections.abc import Callable, Collection, Generator, Mapping, Sequence
 from contextlib import contextmanager, suppress
@@ -34,6 +32,7 @@ from loguru import logger
 
 from forersi.config import WorkflowConfig
 from forersi.utils.paths import (
+    exclusive_file_lock,
     remove_directory_tree,
     replace_path,
     write_private_bytes,
@@ -108,10 +107,6 @@ MAX_SNAPSHOT_UNTRACKED_FILE_BYTES = 32 * 1024 * 1024
 MAX_SNAPSHOT_UNTRACKED_TOTAL_BYTES = 128 * 1024 * 1024
 LINEAGE_LOCK_TIMEOUT_SECONDS = 180.0
 SNAPSHOT_CACHE_VERSION = 1
-
-SESSION_LINEAGE_LOCK_GUARD = threading.Lock()
-SESSION_LINEAGE_THREAD_LOCKS: dict[str, threading.RLock] = {}
-HELD_SESSION_LINEAGE_LOCKS = threading.local()
 
 
 @dataclass(frozen=True, slots=True)
@@ -959,76 +954,12 @@ def iter_session_lineage_bundles(session_root: Path) -> list[Path]:
 def acquire_session_lineage_lock(session_root: Path) -> Generator[None]:
     """Serialize Git lineage metadata, bundle export, and reclamation across threads and processes."""
     resolved_session = session_root.resolve()
-    key = str(resolved_session)
-    held: set[str] | None = getattr(HELD_SESSION_LINEAGE_LOCKS, "keys", None)
-    if held is None:
-        held = set()
-        HELD_SESSION_LINEAGE_LOCKS.keys = held
-    if key in held:
+    if not resolved_session.is_dir():
         yield
         return
-
-    with SESSION_LINEAGE_LOCK_GUARD:
-        thread_lock = SESSION_LINEAGE_THREAD_LOCKS.get(key)
-        if thread_lock is None:
-            thread_lock = threading.RLock()
-            SESSION_LINEAGE_THREAD_LOCKS[key] = thread_lock
-
-    with thread_lock:
-        lineage_dir = session_lineage_directory(resolved_session)
-        fd: int | None = None
-        locked_os = False
-        if resolved_session.is_dir():
-            lock_file = lineage_dir / LINEAGE_LOCK_FILENAME
-            with suppress(OSError):
-                lineage_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-                fd = os.open(lock_file, os.O_CREAT | os.O_RDWR, 0o600)
-            if fd is not None:
-                try:
-                    if os.name == "nt":
-                        import msvcrt
-
-                        os.lseek(fd, 0, os.SEEK_SET)
-                        deadline = time.monotonic() + LINEAGE_LOCK_TIMEOUT_SECONDS
-                        while True:
-                            try:
-                                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)  # type: ignore[attr-defined]
-                                locked_os = True
-                                break
-                            except OSError:
-                                if time.monotonic() >= deadline:
-                                    raise TimeoutError(
-                                        f"Timed out waiting for Git lineage lock: {lock_file}"
-                                    ) from None
-                                time.sleep(0.02)
-                    else:
-                        import fcntl
-
-                        fcntl.flock(fd, fcntl.LOCK_EX)
-                        locked_os = True
-                except BaseException:
-                    with suppress(OSError):
-                        os.close(fd)
-                    raise
-        held.add(key)
-        try:
-            yield
-        finally:
-            held.discard(key)
-            if fd is not None:
-                if locked_os:
-                    with suppress(OSError):
-                        if os.name == "nt":
-                            import msvcrt
-
-                            os.lseek(fd, 0, os.SEEK_SET)
-                            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)  # type: ignore[attr-defined]
-                        else:
-                            import fcntl
-
-                            fcntl.flock(fd, fcntl.LOCK_UN)
-                with suppress(OSError):
-                    os.close(fd)
+    lock_file = session_lineage_directory(resolved_session) / LINEAGE_LOCK_FILENAME
+    with exclusive_file_lock(lock_file, timeout_seconds=LINEAGE_LOCK_TIMEOUT_SECONDS):
+        yield
 
 
 def read_session_snapshot_namespace_from_dir(session_root: Path) -> str | None:

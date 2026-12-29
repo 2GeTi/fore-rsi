@@ -1347,6 +1347,8 @@ async fn focus_events_are_forwarded_when_enabled() {
         detect_reset_notify: Arc::new(Notify::new()),
         pending_release: Arc::new(Mutex::new(None)),
         preserve_processes_on_drop: true,
+        #[cfg(windows)]
+        process_job: None,
         compression,
         detect_handle: Some(tokio::spawn(async {}).abort_handle()),
     };
@@ -1385,6 +1387,8 @@ async fn focus_events_are_suppressed_when_disabled() {
         detect_reset_notify: Arc::new(Notify::new()),
         pending_release: Arc::new(Mutex::new(None)),
         preserve_processes_on_drop: true,
+        #[cfg(windows)]
+        process_job: None,
         compression,
         detect_handle: Some(tokio::spawn(async {}).abort_handle()),
     };

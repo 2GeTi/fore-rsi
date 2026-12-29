@@ -6,10 +6,8 @@
 from __future__ import annotations
 
 import asyncio
-import errno
 import hashlib
 import json
-import os
 import sqlite3
 import subprocess
 from collections.abc import Generator
@@ -25,7 +23,11 @@ from forersi.sessions.location import (
     is_relocated_session_directory,
     is_valid_terminal_session_name,
 )
-from forersi.utils.paths import resolve_project_path
+from forersi.utils.paths import (
+    resolve_project_path,
+    try_lock_file_nonblocking,
+    unlock_file,
+)
 from forersi.utils.terminal import run_terminal, terminal_attached_clients
 from forersi.workflow_runtimes.runtime.workflow_runner import WorkflowRunner
 from forersi.workflow_runtimes.types import WorkflowState
@@ -259,23 +261,15 @@ def session_startup(name: str) -> Generator[None]:
     )
     lock_path = session_index_path().parent / "session-locks" / f"{lock_stem}.lock"
     lock_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with lock_path.open("ab") as lock:
-        try:
-            if os.name == "nt":
-                import msvcrt
-
-                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)  # type: ignore[attr-defined]
-            else:
-                import fcntl
-
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError as error:
-            if error.errno not in (errno.EACCES, errno.EAGAIN):
-                raise
+    with lock_path.open("a+b") as lock:
+        if not try_lock_file_nonblocking(lock):
             raise SystemExit(
                 f"forersi: Session {name!r} is already being opened or managed."
             ) from None
-        yield
+        try:
+            yield
+        finally:
+            unlock_file(lock)
 
 
 def resolve_session_storage(session_name: str | None, output_dir: Path) -> Path:

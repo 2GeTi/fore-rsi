@@ -520,6 +520,28 @@ fn restore_tab(
 
         let cwd = saved_cwd;
         let has_import = old_id.is_some_and(|old_id| imported_panes.contains_key(old_id));
+        if !has_import && saved_pane.is_some_and(|pane| pane.dormant) {
+            let terminal_id = TerminalId::alloc();
+            let mut terminal = TerminalState::new(terminal_id.clone(), cwd);
+            terminal.dormant = true;
+            if let Some(pane) = saved_pane {
+                terminal.managed_key = pane.managed_key.clone();
+                if let Some(label) = pane.label.clone() {
+                    terminal.set_manual_label(label);
+                }
+                if let Some(session) =
+                    restored_terminal_agent_session(pane.agent_session.as_ref(), false)
+                {
+                    terminal.set_persisted_agent_session(session);
+                }
+                if let Some(resume) = saved_reported_resume(pane) {
+                    terminal.restore_reported_resume(reported_resume_from_snapshot(resume));
+                }
+            }
+            panes.insert(*id, PaneState::new(terminal_id));
+            terminals.push(terminal);
+            continue;
+        }
         if !has_import && !cwd.is_dir() {
             let terminal = unavailable_restored_terminal(
                 saved_pane,
@@ -1579,6 +1601,7 @@ mod tests {
                             agent_resume: None,
                             launch_argv: None,
                             managed_key: None,
+                            dormant: false,
                         },
                     )]),
                     zoomed: false,
@@ -1629,6 +1652,86 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cold_restore_preserves_dormant_panes_without_spawning_shells() {
+        let cwd = std::env::current_dir().unwrap();
+        let snapshot = SessionSnapshot {
+            version: super::super::snapshot::SNAPSHOT_VERSION,
+            workspaces: vec![WorkspaceSnapshot {
+                id: Some("w-dormant".into()),
+                custom_name: None,
+                identity_cwd: cwd.clone(),
+                worktree_space: None,
+                public_pane_numbers: HashMap::from([(0, 1)]),
+                next_public_pane_number: 2,
+                public_tab_numbers: vec![1],
+                next_public_tab_number: 2,
+                tabs: vec![TabSnapshot {
+                    custom_name: None,
+                    layout: LayoutSnapshot::Pane(0),
+                    panes: HashMap::from([(
+                        0,
+                        super::super::snapshot::PaneSnapshot {
+                            cwd,
+                            label: Some("explorers/explorer-1".into()),
+                            agent_name: None,
+                            managed_agent_kind: None,
+                            agent_session: None,
+                            agent_resume: None,
+                            launch_argv: None,
+                            managed_key: Some("forersi.agent/explorers/explorer-1".into()),
+                            dormant: true,
+                        },
+                    )]),
+                    zoomed: false,
+                    focused: Some(0),
+                    root_pane: Some(0),
+                }],
+                active_tab: 0,
+            }],
+            active: Some(0),
+            selected: 0,
+            sidebar_width: None,
+            sidebar_section_split: None,
+            collapsed_space_keys: Default::default(),
+        };
+        let json = serde_json::to_string(&snapshot).unwrap();
+        let reparsed = super::super::snapshot::parse_snapshot(&json).unwrap();
+        let (events, _event_rx) = mpsc::channel(4);
+
+        let (_workspaces, terminals, runtimes) = restore(
+            &reparsed,
+            None,
+            24,
+            80,
+            0,
+            test_restore_shell(),
+            crate::config::ShellModeConfig::NonLogin,
+            true,
+            events,
+            Arc::new(Notify::new()),
+            Arc::new(RenderSignal::new()),
+        );
+
+        assert!(
+            runtimes.is_empty(),
+            "dormant panes must not spawn live PTY shells on cold restore"
+        );
+        let terminal = terminals
+            .values()
+            .next()
+            .expect("restored dormant terminal should exist");
+        assert!(terminal.dormant);
+        assert_eq!(
+            terminal.managed_key.as_deref(),
+            Some("forersi.agent/explorers/explorer-1")
+        );
+        assert_eq!(
+            terminal.manual_label.as_deref(),
+            Some("explorers/explorer-1")
+        );
+    }
+
+    #[tokio::test]
     async fn restore_preserves_public_id_mapping_after_pane_id_remap() {
         let cwd = std::env::current_dir().unwrap();
         let snapshot = SessionSnapshot {
@@ -1662,6 +1765,7 @@ mod tests {
                                 agent_resume: None,
                                 launch_argv: None,
                                 managed_key: None,
+                                dormant: false,
                             },
                         ),
                         (
@@ -1675,6 +1779,7 @@ mod tests {
                                 agent_resume: None,
                                 launch_argv: None,
                                 managed_key: None,
+                                dormant: false,
                             },
                         ),
                     ]),
@@ -1730,6 +1835,7 @@ mod tests {
                     agent_resume: None,
                     launch_argv: None,
                     managed_key: None,
+                    dormant: false,
                 },
             )
         };
@@ -1747,6 +1853,7 @@ mod tests {
             agent_resume: None,
             launch_argv: None,
             managed_key: None,
+            dormant: false,
         };
         let snapshot = SessionSnapshot {
             version: super::super::snapshot::SNAPSHOT_VERSION,
@@ -1900,6 +2007,7 @@ mod tests {
                             agent_resume: None,
                             launch_argv: None,
                             managed_key: None,
+                            dormant: false,
                         },
                     )]),
                     zoomed: false,
@@ -2209,6 +2317,7 @@ mod tests {
                 agent_resume: None,
                 launch_argv: None,
                 managed_key: None,
+                dormant: false,
             },
         );
         let mut history = SessionHistorySnapshot {

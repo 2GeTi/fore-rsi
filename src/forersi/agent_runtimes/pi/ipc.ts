@@ -2,8 +2,9 @@
 // SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 // Expose the interactive Pi session's state and message delivery through local IPC.
-import { chmodSync, existsSync, readFileSync, rmSync } from "node:fs";
+import { chmodSync, existsSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import type { AddressInfo } from "node:net";
 import { dirname } from "node:path";
 import {
   getAgentDir,
@@ -28,15 +29,18 @@ type PreemptRequest = {
 export default function serveIpc(pi: ExtensionAPI): void {
   const socketFlag = "forersi-ipc-socket";
   const portFlag = "forersi-ipc-port";
+  const portFileFlag = "forersi-ipc-port-file";
   const tokenFileFlag = "forersi-ipc-token-file";
   pi.registerFlag(socketFlag, { type: "string", description: "Private IPC socket for this workflow member" });
   pi.registerFlag(portFlag, { type: "string", description: "Private IPC port for this workflow member" });
+  pi.registerFlag(portFileFlag, { type: "string", description: "File where the bound IPC port is published" });
   pi.registerFlag(tokenFileFlag, { type: "string", description: "File containing this member's private IPC token" });
   configureContextWindow(pi);
 
   let server: Server | undefined;
   let editorWatchTimer: ReturnType<typeof setInterval> | undefined;
   let socketPath: string | undefined;
+  let portFilePath: string | undefined;
   let settledSequence = 0;
   let aborted = false;
   let compacting = false;
@@ -145,15 +149,17 @@ export default function serveIpc(pi: ExtensionAPI): void {
     if (context.mode !== "tui" && context.mode !== "rpc") return;
     const configuredSocket = pi.getFlag(socketFlag);
     const configuredPort = pi.getFlag(portFlag);
+    const configuredPortFile = pi.getFlag(portFileFlag);
     const configuredTokenFile = pi.getFlag(tokenFileFlag);
     const port = typeof configuredPort === "string" ? Number.parseInt(configuredPort, 10) : undefined;
     if (
       typeof configuredTokenFile !== "string" ||
-      (typeof configuredSocket !== "string" && !Number.isInteger(port))
+      (typeof configuredSocket !== "string" && !Number.isInteger(port) && typeof configuredPortFile !== "string")
     ) return;
     const configuredToken = readIpcToken(configuredTokenFile);
     if (!configuredToken) return;
     if (typeof configuredSocket === "string" && !existsSync(dirname(configuredSocket))) return;
+    if (typeof configuredPortFile === "string" && !existsSync(dirname(configuredPortFile))) return;
 
     if (editorWatchTimer) {
       clearInterval(editorWatchTimer);
@@ -291,9 +297,24 @@ export default function serveIpc(pi: ExtensionAPI): void {
       listener.once("error", reject);
       const listening = () => { listener.off("error", reject); resolve(); };
       if (typeof configuredSocket === "string") listener.listen(configuredSocket, listening);
-      else listener.listen({ host: "127.0.0.1", port: port ?? 0 }, listening);
+      else listener.listen({ host: "127.0.0.1", port: Number.isInteger(port) ? port : 0 }, listening);
     });
-    if (typeof configuredSocket === "string") chmodSync(configuredSocket, 0o600);
+    if (typeof configuredSocket === "string") {
+      chmodSync(configuredSocket, 0o600);
+    } else if (typeof configuredPortFile === "string") {
+      const bound = listener.address() as AddressInfo | null;
+      if (bound && typeof bound.port === "number" && bound.port > 0) {
+        const tempPortFile = `${configuredPortFile}.${process.pid}.tmp`;
+        try {
+          writeFileSync(tempPortFile, `${bound.port}\n`, { encoding: "utf8", mode: 0o600 });
+          renameSync(tempPortFile, configuredPortFile);
+          portFilePath = configuredPortFile;
+        } catch (error) {
+          rmSync(tempPortFile, { force: true });
+          throw error;
+        }
+      }
+    }
   });
 
   pi.on("session_shutdown", () => {
@@ -305,6 +326,10 @@ export default function serveIpc(pi: ExtensionAPI): void {
     if (socketPath) {
       rmSync(socketPath, { force: true });
       socketPath = undefined;
+    }
+    if (portFilePath) {
+      rmSync(portFilePath, { force: true });
+      portFilePath = undefined;
     }
   });
 }

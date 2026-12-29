@@ -236,8 +236,7 @@ async def call_terminal_rpc_or_stdin(
         if error.returncode == 2 and "herdr api call" not in combined:
             raise RuntimeError(
                 "The installed ForeRSI terminal executable is outdated and lacks `api call` "
-                "stdin JSON-RPC support. Reinstall ForeRSI "
-                "(`uv tool install --python 3.13 --reinstall -e .`)."
+                f"stdin JSON-RPC support. Reinstall ForeRSI (`{_reinstall_forersi_command()}`)."
             ) from error
         raise
     parsed = json.loads(proc.stdout or "{}")
@@ -631,6 +630,21 @@ def terminal_command(arguments: list[str], session: str | None = None) -> list[s
         command.extend(["--session", session])
     command.extend(arguments)
     return command
+
+
+@cache
+def _reinstall_forersi_command() -> str:
+    """Return an install-mode-accurate ForeRSI reinstall command based on PEP 610 `direct_url.json`."""
+    try:
+        raw = distribution("forersi").read_text("direct_url.json")
+        if raw:
+            parsed = json.loads(raw)
+            dir_info = parsed.get("dir_info") if isinstance(parsed, dict) else None
+            if isinstance(dir_info, dict) and dir_info.get("editable") is True:
+                return "uv tool install --python 3.13 --reinstall -e ."
+    except Exception:
+        pass
+    return "uv tool install --reinstall forersi"
 
 
 @cache

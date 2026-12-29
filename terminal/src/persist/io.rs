@@ -8,12 +8,16 @@ use super::snapshot::{
     SessionSnapshot, SNAPSHOT_VERSION,
 };
 
+pub(crate) const SESSION_FILENAME: &str = "session.json";
+pub(crate) const SESSION_HISTORY_FILENAME: &str = "session-history.json";
+pub(crate) const SESSION_SNAPSHOT_FILES: &[&str] = &[SESSION_FILENAME, SESSION_HISTORY_FILENAME];
+
 pub(super) fn session_path() -> PathBuf {
-    crate::session::data_dir().join("session.json")
+    crate::session::data_dir().join(SESSION_FILENAME)
 }
 
 fn session_history_path() -> PathBuf {
-    crate::session::data_dir().join("session-history.json")
+    crate::session::data_dir().join(SESSION_HISTORY_FILENAME)
 }
 
 // Follow symlinks manually so a write through a (possibly dangling) symlink

@@ -12,7 +12,7 @@ from hashlib import sha256
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from secrets import token_urlsafe
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 from uuid import uuid4
 
 from loguru import logger
@@ -24,13 +24,16 @@ from forersi.agent_runtimes.account_profiles import (
     resolve_profile_config_dir,
 )
 from forersi.agent_runtimes.codex.threads import CodexThread
+from forersi.agent_runtimes.ephemeral import spawn_headless_tree
 from forersi.agent_runtimes.lifecycle.context_window import infer_model_context_capacity
 from forersi.config import AgentConfig
 from forersi.utils.process import (
-    BACKGROUND_PROCESS_FLAGS,
     read_stream_line,
     terminate_process_tree,
 )
+
+if TYPE_CHECKING:
+    from forersi.agent_runtimes.lifecycle.windows_job import WindowsProcessJob
 
 __all__ = [
     "CodexAppServer",
@@ -102,6 +105,7 @@ class CodexAppServer:
         self.token = token_urlsafe(32)
         self.url: str | None = None
         self.process: asyncio.subprocess.Process | None = None
+        self.process_job: WindowsProcessJob | None = None
         self.connection: ClientConnection | None = None
         self.reader: asyncio.Task[None] | None = None
         self.diagnostics: asyncio.Task[None] | None = None
@@ -175,24 +179,24 @@ class CodexAppServer:
                     child_env.pop(key, None)
                 else:
                     child_env[key] = value
-        self.process = await asyncio.create_subprocess_exec(
-            str(executable),
-            "app-server",
-            *settings,
-            "--listen",
-            "ws://127.0.0.1:0",
-            "--ws-auth",
-            "capability-token",
-            "--ws-token-sha256",
-            sha256(self.token.encode()).hexdigest(),
-            cwd=str((cwd or Path.cwd()).expanduser().resolve()),
+        self.process, self.process_job = await spawn_headless_tree(
+            [
+                str(executable),
+                "app-server",
+                *settings,
+                "--listen",
+                "ws://127.0.0.1:0",
+                "--ws-auth",
+                "capability-token",
+                "--ws-token-sha256",
+                sha256(self.token.encode()).hexdigest(),
+            ],
+            cwd=(cwd or Path.cwd()).expanduser().resolve(),
             env=child_env,
-            stdin=asyncio.subprocess.DEVNULL,
-            stdout=asyncio.subprocess.DEVNULL,
-            stderr=asyncio.subprocess.PIPE,
+            stdin_mode=asyncio.subprocess.DEVNULL,
+            stdout_mode=asyncio.subprocess.DEVNULL,
+            stderr_mode=asyncio.subprocess.PIPE,
             limit=self.STDERR_STREAM_LIMIT_BYTES,
-            start_new_session=(os.name != "nt"),
-            creationflags=BACKGROUND_PROCESS_FLAGS,
         )
         # Port 0 lets the OS assign a free port atomically; read the bound port from stderr, then
         # drain remaining stderr lines asynchronously into debug logs.
@@ -606,6 +610,7 @@ class CodexAppServer:
         connection, self.connection = self.connection, None
         reader, self.reader = self.reader, None
         process, self.process = self.process, None
+        job, self.process_job = self.process_job, None
         diagnostics, self.diagnostics = self.diagnostics, None
         try:
             if connection is not None:
@@ -616,7 +621,15 @@ class CodexAppServer:
         finally:
             try:
                 if process is not None:
-                    await terminate_process_tree(process, timeout=self.TERMINATE_TIMEOUT_SECONDS)
+                    await terminate_process_tree(
+                        process,
+                        timeout=self.TERMINATE_TIMEOUT_SECONDS,
+                        job=job,
+                        assume_pgrp_leader=(os.name != "nt"),
+                    )
+                elif job is not None:
+                    with suppress(OSError):
+                        job.close()
             finally:
                 if diagnostics is not None:
                     # Descendant processes can retain stderr after the app-server exits on Windows.

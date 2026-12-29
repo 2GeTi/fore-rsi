@@ -37,6 +37,18 @@ pub(crate) struct SocketFileIdentity {
     marker: Vec<u8>,
 }
 
+pub(crate) fn probe_local_server(path: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        crate::platform::probe_local_server(path)
+    }
+
+    #[cfg(not(windows))]
+    {
+        connect_local_stream(path).map(|_| ())
+    }
+}
+
 pub(crate) fn connect_local_stream(path: &Path) -> io::Result<LocalStream> {
     #[cfg(unix)]
     {
@@ -183,8 +195,11 @@ pub(crate) fn prepare_socket_path(
         return Ok(());
     }
 
-    match connect_local_stream(path) {
-        Ok(_) => {
+    match probe_local_server(path) {
+        Ok(()) => {
+            return Err(io::Error::new(io::ErrorKind::AddrInUse, busy_message(path)));
+        }
+        Err(err) if is_busy_socket_connect_error(err.kind()) => {
             return Err(io::Error::new(io::ErrorKind::AddrInUse, busy_message(path)));
         }
         Err(err) if stale_socket_connect_error(err.kind()) => {}
@@ -200,11 +215,15 @@ pub(crate) fn prepare_socket_path(
     Ok(())
 }
 
+pub(crate) fn is_busy_socket_connect_error(kind: io::ErrorKind) -> bool {
+    matches!(kind, io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock)
+}
+
 fn stale_socket_connect_error(kind: io::ErrorKind) -> bool {
     matches!(
         kind,
         io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound
-    ) || (cfg!(windows) && matches!(kind, io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock))
+    )
 }
 
 pub(crate) fn local_stream_peer_closed(stream: &mut LocalStream) -> io::Result<bool> {
@@ -277,12 +296,17 @@ pub(crate) fn poll_local_stream_read_count(
         match windows_named_pipe_available(stream)? {
             None => Ok(LocalStreamReadCount::Closed),
             Some(0) => Ok(LocalStreamReadCount::Pending),
-            Some(_) => match stream.read(buf) {
-                Ok(0) => Ok(LocalStreamReadCount::Closed),
-                Ok(read) => Ok(LocalStreamReadCount::Data(read)),
-                Err(err) if is_connection_closed_error(&err) => Ok(LocalStreamReadCount::Closed),
-                Err(err) => Err(err),
-            },
+            Some(available) => {
+                let count = buf.len().min(available as usize);
+                match stream.read(&mut buf[..count]) {
+                    Ok(0) => Ok(LocalStreamReadCount::Closed),
+                    Ok(read) => Ok(LocalStreamReadCount::Data(read)),
+                    Err(err) if is_connection_closed_error(&err) => {
+                        Ok(LocalStreamReadCount::Closed)
+                    }
+                    Err(err) => Err(err),
+                }
+            }
         }
     }
 }
@@ -460,17 +484,13 @@ mod tests {
     use std::path::PathBuf;
 
     #[test]
-    fn stale_socket_connect_errors_keep_unix_would_block_strict() {
+    fn stale_socket_connect_errors_treat_busy_pipe_as_live_on_all_platforms() {
         assert!(stale_socket_connect_error(io::ErrorKind::ConnectionRefused));
         assert!(stale_socket_connect_error(io::ErrorKind::NotFound));
-        assert_eq!(
-            stale_socket_connect_error(io::ErrorKind::TimedOut),
-            cfg!(windows)
-        );
-        assert_eq!(
-            stale_socket_connect_error(io::ErrorKind::WouldBlock),
-            cfg!(windows)
-        );
+        assert!(!stale_socket_connect_error(io::ErrorKind::TimedOut));
+        assert!(!stale_socket_connect_error(io::ErrorKind::WouldBlock));
+        assert!(is_busy_socket_connect_error(io::ErrorKind::TimedOut));
+        assert!(is_busy_socket_connect_error(io::ErrorKind::WouldBlock));
     }
 
     #[cfg(windows)]

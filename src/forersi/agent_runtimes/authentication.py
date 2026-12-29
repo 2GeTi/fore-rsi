@@ -33,7 +33,7 @@ from forersi.agent_runtimes.account_profiles import (
 from forersi.agent_runtimes.account_profiles.provisioning import write_active_profile_marker
 from forersi.config import CanonicalHarness, ReasoningEffort, user_state_dir
 from forersi.utils.paths import read_json_object, write_private_text
-from forersi.utils.process import BACKGROUND_PROCESS_FLAGS
+from forersi.utils.process import BACKGROUND_PROCESS_FLAGS, terminate_process_tree
 from forersi.workflow_runtimes.exploration_pool.task_state import normalize_budget_harness_key
 
 __all__ = [
@@ -343,6 +343,7 @@ async def run_auth_probe(
         stdin=asyncio.subprocess.DEVNULL,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
+        start_new_session=(os.name != "nt"),
         creationflags=BACKGROUND_PROCESS_FLAGS,
     )
     try:
@@ -350,9 +351,11 @@ async def run_auth_probe(
             stdout, stderr = await process.communicate()
     except BaseException:
         if process.returncode is None:
-            with suppress(ProcessLookupError):
-                process.terminate()
-            await process.wait()
+            await terminate_process_tree(
+                process,
+                timeout=1.0,
+                assume_pgrp_leader=(os.name != "nt"),
+            )
         raise
     assert process.returncode is not None
     return (
@@ -393,9 +396,7 @@ async def run_interactive_login(
         return await process.wait()
     except BaseException:
         if process.returncode is None:
-            with suppress(ProcessLookupError):
-                process.terminate()
-            await process.wait()
+            await terminate_process_tree(process, timeout=1.0)
         raise
     finally:
         with suppress(OSError):

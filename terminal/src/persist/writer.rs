@@ -51,7 +51,7 @@ impl SessionWriter {
         // Optional history failure must not reclassify our committed layout as unloaded.
         self.protect_unloaded = false;
         self.preserve_snapshot_history();
-        let history_path = self.path.with_file_name("session-history.json");
+        let history_path = self.path.with_file_name(super::SESSION_HISTORY_FILENAME);
         if let Err(err) = super::io::save_history_to_path(&history_path, history) {
             crate::logging::session_save_failed(&history_path, &err.to_string());
         }
@@ -67,7 +67,7 @@ impl SessionWriter {
             crate::logging::session_clear_failed(&self.path, &err.to_string());
             return;
         }
-        let history_path = self.path.with_file_name("session-history.json");
+        let history_path = self.path.with_file_name(super::SESSION_HISTORY_FILENAME);
         if let Err(err) = super::io::clear_path(&history_path) {
             crate::logging::session_clear_failed(&history_path, &err.to_string());
         }

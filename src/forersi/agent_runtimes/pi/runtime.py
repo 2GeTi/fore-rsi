@@ -9,7 +9,6 @@ import os
 import secrets
 import shutil
 import signal
-import socket
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from dataclasses import replace
@@ -69,13 +68,13 @@ __all__ = [
 
 
 class IpcEndpoint(TypedDict):
-    """Bearer capability token, private token file, and `0700` Unix socket or loopback port."""
+    """Bearer capability token, private token file, and `0700` Unix socket or loopback port file."""
 
     token: str
     token_file: str
     socket_dir: NotRequired[str]
     socket_path: NotRequired[str]
-    port: NotRequired[int]
+    port_file: NotRequired[str]
 
 
 class PiAgentRuntime(AgentRuntime):
@@ -383,7 +382,14 @@ class PiAgentRuntime(AgentRuntime):
         if "socket_path" in endpoint:
             launch_arguments.extend(["--forersi-ipc-socket", endpoint["socket_path"]])
         else:
-            launch_arguments.extend(["--forersi-ipc-port", str(endpoint["port"])])
+            launch_arguments.extend(
+                [
+                    "--forersi-ipc-port",
+                    "0",
+                    "--forersi-ipc-port-file",
+                    endpoint["port_file"],
+                ]
+            )
         launch_arguments.extend(["--forersi-ipc-token-file", endpoint["token_file"]])
         member_profile_id = self.resolve_member_oauth_profile_id()
         effective_env = apply_harness_profile_environment(
@@ -732,7 +738,7 @@ class PiAgentRuntime(AgentRuntime):
         the terminal server, so this handshake refreshes `agent` until both channels agree on the
         active `.jsonl` transcript.
         """
-        last_error: RuntimeError | None = None
+        last_error: BaseException | None = None
         try:
             async with asyncio.timeout(self.readiness_timeout_seconds):
                 current = agent
@@ -740,7 +746,7 @@ class PiAgentRuntime(AgentRuntime):
                     try:
                         await self.bind_live_session(current, connect_retries=7)
                         return
-                    except RuntimeError as error:
+                    except (RuntimeError, OSError, httpx2.HTTPError) as error:
                         last_error = error
                         await asyncio.sleep(0.05)
                         refreshed = await self.get_agent()
@@ -749,7 +755,7 @@ class PiAgentRuntime(AgentRuntime):
                         current = refreshed
         except TimeoutError as error:
             if last_error is not None:
-                raise last_error from error
+                raise RuntimeError(str(last_error)) from error
             raise
 
     async def send_message(
@@ -1112,13 +1118,13 @@ class PiAgentRuntime(AgentRuntime):
                 endpoint["socket_path"] = socket_path
                 return endpoint
             shutil.rmtree(socket_dir, ignore_errors=True)
-        with socket.socket() as listener:
-            listener.bind(("127.0.0.1", 0))
-            endpoint["port"] = listener.getsockname()[1]
+        port_file = self.get_agent_file_path(f".ipc-port-{secrets.token_hex(6)}")
+        port_file.unlink(missing_ok=True)
+        endpoint["port_file"] = str(port_file)
         return endpoint
 
     def cleanup_ipc_endpoint(self) -> None:
-        """Remove this member's temporary IPC socket directory and `.ipc-token` file."""
+        """Remove this member's temporary IPC socket directory, port file, and `.ipc-token` file."""
         self.remote_compacting = False
         self.remote_active_tools = 0
         self.remote_idle = True
@@ -1126,10 +1132,26 @@ class PiAgentRuntime(AgentRuntime):
         self.get_agent_file_path(".ipc-token").unlink(missing_ok=True)
         if endpoint is None:
             return
+        if port_file := endpoint.get("port_file"):
+            Path(port_file).unlink(missing_ok=True)
         if socket_path := endpoint.get("socket_path"):
             Path(socket_path).unlink(missing_ok=True)
         if socket_dir := endpoint.get("socket_dir"):
             shutil.rmtree(socket_dir, ignore_errors=True)
+
+    def _resolve_ipc_port(self, endpoint: "IpcEndpoint") -> int:
+        """Read the current ephemeral loopback port published by `ipc.ts` on each connection."""
+        port_file_raw = endpoint.get("port_file")
+        if not port_file_raw:
+            raise ConnectionRefusedError("Pi IPC port file is not configured.")
+        try:
+            raw_port = Path(port_file_raw).read_text(encoding="utf-8").strip()
+            parsed_port = int(raw_port)
+        except (OSError, ValueError) as error:
+            raise ConnectionRefusedError("Pi IPC port file is not ready yet.") from error
+        if not (1 <= parsed_port <= 65535):
+            raise ConnectionRefusedError(f"Pi IPC published invalid port {parsed_port!r}.")
+        return parsed_port
 
     def ipc_client(self, *, connect_retries: int = 0) -> httpx2.AsyncClient:
         """Construct an `httpx2.AsyncClient` authenticated with this member's IPC bearer token."""
@@ -1140,7 +1162,9 @@ class PiAgentRuntime(AgentRuntime):
         transport = httpx2.AsyncHTTPTransport(
             uds=socket_path, retries=connect_retries, trust_env=False
         )
-        base_url = "http://pi" if socket_path else f"http://127.0.0.1:{endpoint['port']}"
+        base_url = (
+            "http://pi" if socket_path else f"http://127.0.0.1:{self._resolve_ipc_port(endpoint)}"
+        )
         return httpx2.AsyncClient(
             base_url=base_url,
             transport=transport,

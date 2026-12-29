@@ -144,6 +144,8 @@ pub struct PaneRuntime {
     detect_reset_notify: Arc<Notify>,
     pending_release: Arc<Mutex<Option<PendingAgentRelease>>>,
     preserve_processes_on_drop: bool,
+    #[cfg(windows)]
+    process_job: Option<crate::platform::PaneProcessJob>,
     // Task handles for deterministic shutdown
     compression: TerminalCompressionTask,
     detect_handle: Option<tokio::task::AbortHandle>,
@@ -439,6 +441,10 @@ impl PaneRuntime {
             Vec::new()
         };
         self.io.shutdown();
+        #[cfg(windows)]
+        if terminate_processes {
+            self.process_job = None;
+        }
         if terminate_processes && child_pid != 0 {
             if background_reap {
                 spawn_background_pane_reaper(
@@ -951,6 +957,8 @@ impl PaneRuntime {
         let detection_content_seq = Arc::new(AtomicU64::new(0));
         let full_lifecycle_authority_active = Arc::new(AtomicBool::new(false));
         let self_reported_agent_active = Arc::new(AtomicBool::new(false));
+        #[cfg(windows)]
+        let mut process_job: Option<crate::platform::PaneProcessJob> = None;
         {
             let child_pid = child_pid.clone();
             let child_wait_completed = child_wait_completed.clone();
@@ -959,6 +967,18 @@ impl PaneRuntime {
             let mut child = spawned.child;
             if let Some(pid) = child.process_id() {
                 child_pid.store(pid, Ordering::Release);
+                #[cfg(windows)]
+                {
+                    match crate::platform::PaneProcessJob::attach(pid) {
+                        Ok(job) => process_job = Some(job),
+                        Err(err) => warn!(
+                            pane = pane_id.raw(),
+                            pid,
+                            err = %err,
+                            "failed to attach Windows pane process to kill-on-close job"
+                        ),
+                    }
+                }
                 crate::logging::pane_spawned(pane_id.raw(), pid);
             }
             tokio::task::spawn_blocking(move || {
@@ -1097,6 +1117,8 @@ impl PaneRuntime {
             detect_reset_notify,
             pending_release,
             preserve_processes_on_drop: false,
+            #[cfg(windows)]
+            process_job,
             compression,
             detect_handle,
         })
@@ -1878,6 +1900,8 @@ impl PaneRuntime {
                 detect_reset_notify: Arc::new(Notify::new()),
                 pending_release: Arc::new(Mutex::new(None)),
                 preserve_processes_on_drop: true,
+                #[cfg(windows)]
+                process_job: None,
                 compression,
                 detect_handle: Some(tokio::spawn(async {}).abort_handle()),
             },

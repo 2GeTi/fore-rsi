@@ -40,7 +40,7 @@ from forersi.sessions.manager import (
 )
 from forersi.sessions.portability import rebase_relocated_session_directory
 from forersi.utils.paths import resolve_project_path, write_private_text
-from forersi.utils.process import process_create_time
+from forersi.utils.process import process_create_time, terminate_local_pid_tree
 from forersi.utils.terminal import run_terminal, terminal_attached_clients
 from forersi.workflow_runtimes.runtime.workflow_runner import WorkflowRunner
 from forersi.workflow_runtimes.types import WorkflowState
@@ -637,15 +637,8 @@ async def start_interactive_host(
 
     async def terminate_unstarted_host() -> None:
         if host.poll() is None:
-            with suppress(OSError):
-                host.terminate()
-            try:
-                await asyncio.wait_for(asyncio.to_thread(host.wait), timeout=2.0)
-            except TimeoutError:
-                with suppress(OSError):
-                    host.kill()
-                await asyncio.to_thread(host.wait)
-        else:
+            await terminate_local_pid_tree(host.pid, grace_seconds=1.5)
+        with suppress(OSError):
             await asyncio.to_thread(host.wait)
 
     startup_deadline = monotonic() + HOST_STARTUP_TIMEOUT_SECONDS
@@ -695,8 +688,14 @@ async def reset_stopped_terminal_session(name: str) -> None:
     if existing["running"] or existing.get("connection_error") is not None:
         await run_terminal(["session", "stop", "--", name], capture_output=True)
     session_dir = Path(existing["session_dir"])
-    (session_dir / "session.json").unlink(missing_ok=True)
-    (session_dir / "history.json").unlink(missing_ok=True)
+    raw_snapshot_files = existing.get("snapshot_files")
+    snapshot_files = (
+        [str(entry) for entry in raw_snapshot_files if isinstance(entry, str) and entry]
+        if isinstance(raw_snapshot_files, list) and raw_snapshot_files
+        else ["session.json", "session-history.json"]
+    )
+    for filename in snapshot_files:
+        (session_dir / filename).unlink(missing_ok=True)
 
 
 async def run_interactive_host(

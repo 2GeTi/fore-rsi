@@ -435,7 +435,7 @@ async def focus_exploration_item_pane(
 
 
 async def query_terminal_viewer_active(root_session_directory: Path) -> bool | None:
-    """Query `herdr.sock` `session.snapshot` to detect whether an attached client views this pane."""
+    """Query `session.snapshot` across POSIX RPC and Windows CLI to detect active viewers."""
     if not inside_forersi_pane():
         return None
     herdr_session = active_terminal_session_name(root_session_directory.name)
@@ -443,8 +443,8 @@ async def query_terminal_viewer_active(root_session_directory: Path) -> bool | N
     if not herdr_pane:
         return None
     with suppress(OSError, subprocess.SubprocessError, ValueError):
-        res = await call_terminal_rpc(herdr_session, "session.snapshot")
-        if isinstance(res, dict) and isinstance(snap := res.get("snapshot"), dict):
+        snap = await terminal_session_snapshot(herdr_session)
+        if isinstance(snap, dict):
             clients = snap.get("attached_clients")
             attached = int(clients) > 0 if isinstance(clients, int) else True
             viewed = snap.get("viewed_pane_ids")
@@ -597,9 +597,7 @@ async def resume_root_session(
         if current is not None and (
             current.get("standby_live") or current.get("remote_ssh_target")
         ):
-            write_private_text(
-                WorkflowRunner.resume_request_path(root_session_directory), payload
-            )
+            write_private_text(WorkflowRunner.resume_request_path(root_session_directory), payload)
             return 0.3
         await start_interactive_host(
             config,
