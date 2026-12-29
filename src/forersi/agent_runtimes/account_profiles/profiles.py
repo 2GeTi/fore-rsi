@@ -40,9 +40,11 @@ from .inspection import (
     LocalHarnessAccountSnapshot,
     claude_account_file_for_dir,
     compute_agy_oauth_digest,
+    compute_agy_oauth_match_digests,
     configured_pi_providers,
     default_harness_config_dir,
     inspect_profile_directory,
+    matches_agy_desktop_identity,
     parse_agy_oauth_token_dict,
     read_desktop_agy_oauth_payload,
     resolve_harness_cli_installed,
@@ -131,6 +133,7 @@ class SavedAccountProfile:
     fingerprint: str = ""
     quota_account_key: str = ""
     subscription_expires_at: float | None = None
+    credential_digests: frozenset[str] = frozenset()
 
 
 def _validate_subscription_expiry_epoch(
@@ -751,6 +754,7 @@ def list_account_profiles(
                     emails=(label, info.identity),
                     ledger_expiries=ledger_expiries,
                 ),
+                info.credential_digests,
             )
             isolated.append((profile, info.fingerprint))
 
@@ -812,6 +816,9 @@ def list_account_profiles(
     default_quota_key = _quota_key_from_seed(normalized, default_info.quota_account_seed) or (
         duplicate_profile.quota_account_key if duplicate_profile is not None else ""
     )
+    shared_digests: frozenset[str] = default_info.credential_digests.union(
+        *(profile.credential_digests for profile in matching_profiles)
+    )
     # Never silently mix an API-key-only `default` directory into an active OAuth subscription pool
     # for Codex or Pi; pay-as-you-go API keys require explicit binding (`api_keys.json` or sole default).
     default_allowed_in_pool = default_info.signed_in and not (
@@ -835,6 +842,7 @@ def list_account_profiles(
                 default_info.fingerprint,
                 default_quota_key,
                 default_expiry,
+                shared_digests,
             )
         )
     for profile, fingerprint in isolated:
@@ -846,6 +854,7 @@ def list_account_profiles(
                     exhausted_models=shared_exhaustion,
                     quota_account_key=profile.quota_account_key or default_quota_key,
                     subscription_expires_at=default_expiry,
+                    credential_digests=shared_digests,
                 )
                 if same_as_default
                 else profile
@@ -990,14 +999,21 @@ def inspect_desktop_agy_account(
     if not has_oauth:
         return DesktopAgyAccountStatus(False, "", "")
     fingerprint, _ = compute_agy_oauth_digest(email, refresh_token, access_token)
+    match_digests = compute_agy_oauth_match_digests(email, refresh_token, access_token)
     profiles = list_account_profiles("antigravity", home=home, now=now)
     email_lower = email.strip().lower() if "@" in email else ""
     matched = next(
         (
             profile
             for profile in profiles
-            if (fingerprint and profile.fingerprint == fingerprint)
-            or (email_lower and profile.label.strip().lower() == email_lower)
+            if matches_agy_desktop_identity(
+                profile_fingerprint=profile.fingerprint,
+                profile_label=profile.label,
+                profile_credential_digests=profile.credential_digests,
+                desktop_fingerprint=fingerprint,
+                desktop_email_lower=email_lower,
+                desktop_match_digests=match_digests,
+            )
         ),
         None,
     )
@@ -1037,14 +1053,21 @@ def import_desktop_agy_account(
 
     default_dir = default_harness_config_dir("antigravity", home=home)
     fingerprint, _ = compute_agy_oauth_digest(email, refresh_token, access_token)
+    match_digests = compute_agy_oauth_match_digests(email, refresh_token, access_token)
     profiles = list_account_profiles("antigravity", home=home)
     email_lower = email.strip().lower() if "@" in email else ""
     matched = next(
         (
             profile
             for profile in profiles
-            if (fingerprint and profile.fingerprint == fingerprint)
-            or (email_lower and profile.label.strip().lower() == email_lower)
+            if matches_agy_desktop_identity(
+                profile_fingerprint=profile.fingerprint,
+                profile_label=profile.label,
+                profile_credential_digests=profile.credential_digests,
+                desktop_fingerprint=fingerprint,
+                desktop_email_lower=email_lower,
+                desktop_match_digests=match_digests,
+            )
         ),
         None,
     )
@@ -1226,6 +1249,7 @@ def finalize_staged_account_profile(
         staged_info.fingerprint,
         _quota_key_from_seed(normalized, staged_info.quota_account_seed),
         _read_profile_subscription_expiry(metadata),
+        staged_info.credential_digests,
     )
 
 

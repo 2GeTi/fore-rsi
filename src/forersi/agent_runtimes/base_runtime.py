@@ -2548,12 +2548,15 @@ class AgentRuntime(ABC):
                 describe_session_auth(harness_key, inferred_session, default_model=model).mode
                 != "api_key"
             ):
-                current_profile = select_ephemeral_session_oauth_profile(
-                    harness_key,
-                    (context_scope_root, cwd, *extra_directories),
-                    shard_seed=shard_seed,
-                    default_model=model,
-                    exclude_profile_ids=tried_profiles,
+                current_profile = (
+                    await asyncio.to_thread(
+                        select_ephemeral_session_oauth_profile,
+                        harness_key,
+                        (context_scope_root, cwd, *extra_directories),
+                        shard_seed=shard_seed,
+                        default_model=model,
+                        exclude_profile_ids=tried_profiles,
+                    )
                 )[0]
             else:
                 current_profile = (
@@ -2780,14 +2783,17 @@ class AgentRuntime(ABC):
                                 or model
                                 or (exhausted_key if exhausted_key != "*" else None)
                             )
-                        next_profile = select_ephemeral_session_oauth_profile(
-                            harness_key,
-                            (context_scope_root, cwd, *extra_directories),
-                            shard_seed=shard_seed,
-                            default_model=target_model,
-                            exclude_profile_ids=tried_profiles,
-                            allow_unassessed_fallback=False,
-                            now=now,
+                        next_profile = (
+                            await asyncio.to_thread(
+                                select_ephemeral_session_oauth_profile,
+                                harness_key,
+                                (context_scope_root, cwd, *extra_directories),
+                                shard_seed=shard_seed,
+                                default_model=target_model,
+                                exclude_profile_ids=tried_profiles,
+                                allow_unassessed_fallback=False,
+                                now=now,
+                            )
                         )[0]
                         if (
                             next_profile

@@ -38,6 +38,9 @@ from .inspection import (
     ISOLATED_PROFILE_HARNESSES,
     SIGNED_OUT_PROFILE_ID,
     default_harness_config_dir,
+    desktop_agy_keychain_cache_generation,
+    desktop_agy_watch_paths,
+    is_local_desktop_host,
     resolve_host_home,
     state_root_for_home,
 )
@@ -904,6 +907,8 @@ def build_seat_resolution_signature(
         env.get("ANTHROPIC_API_KEYS"),
         env.get("PI_API_KEYS"),
         env.get(AGY_MEMBERSHIP_LEDGER_ENV_VAR) if normalized == "antigravity" else None,
+        is_local_desktop_host() if normalized == "antigravity" else False,
+        desktop_agy_keychain_cache_generation() if normalized == "antigravity" else 0,
         ledger_stat,
         tuple(_fast_stat_pair(p) for p in (*watched, *outer_watched)),
         tuple(meta_stats),
@@ -1127,7 +1132,11 @@ def _watched_paths_for_seat_resolution(
     acct_root = state_root / "account_profiles" / normalized
     default_dir = default_harness_config_dir(normalized, home=home)
     default_cred = (
-        (default_dir / AGY_FILE_TOKEN_FILENAME, default_dir / AGY_UNIFIED_TOKEN_FILENAME)
+        (
+            default_dir / AGY_FILE_TOKEN_FILENAME,
+            default_dir / AGY_UNIFIED_TOKEN_FILENAME,
+            *desktop_agy_watch_paths(home=home),
+        )
         if normalized == "antigravity"
         else (
             (default_dir / ".claude.json", resolved_home / ".claude.json")
