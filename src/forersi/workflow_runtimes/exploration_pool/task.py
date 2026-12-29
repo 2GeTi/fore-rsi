@@ -918,7 +918,7 @@ class Task:
     def reload_external_revisions(self) -> TaskRevision | None:
         """Sync externally written `revision_<N>.json` files and `stop.json` removals from disk.
 
-        Called by `TaskPoolWorkflow` revision polling/activation, `WorkflowRunner.write_session_record`,
+        Called by `TaskPoolWorkflow` revision polling/activation, `WorkflowRunner._write_session_record`,
         and `update_runtime_preferences` to reconcile external TUI or `--ssh` mirror edits.
         Returns the newest newly loaded `TaskRevision`, or `None` when no new `revision_<N>.json`
         exists. Even when returning `None`, an external `stop.json` deletion clears `recorded_stop`,

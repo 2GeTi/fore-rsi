@@ -29,7 +29,16 @@ from forersi.utils.paths import (
     unlock_file,
 )
 from forersi.utils.terminal import run_terminal, terminal_attached_clients
-from forersi.workflow_runtimes.runtime.workflow_runner import WorkflowRunner
+from forersi.workflow_runtimes.runtime.session_records import (
+    list_workflow_sessions,
+    read_workflow_session,
+    session_directory,
+    session_record_path,
+)
+from forersi.workflow_runtimes.runtime.session_teardown import (
+    delete_workflow_session,
+    stop_workflow_session,
+)
 from forersi.workflow_runtimes.types import WorkflowState
 
 __all__ = [
@@ -71,7 +80,7 @@ async def list_sessions(output_dir: Path) -> None:
         scan_directories.setdefault(resolve_project_path(candidate).resolve(), candidate)
     workflows: dict[str, dict[str, object]] = {}
     for canonical_dir, directory in scan_directories.items():
-        for session in WorkflowRunner.list_workflow_sessions(directory):
+        for session in list_workflow_sessions(directory):
             name = str(session["session_name"])
             if canonical_bindings.get(name, canonical_default) == canonical_dir:
                 workflows[name] = session
@@ -122,10 +131,10 @@ async def stop_session(
     bound_output_dir = read_session_bindings().get(name)
     if honor_binding:
         output_dir = resolve_session_storage(name, output_dir)
-    session_dir = WorkflowRunner.session_directory(output_dir, name)
+    session_dir = session_directory(output_dir, name)
     bound_record_exists = (
         bound_output_dir is not None
-        and WorkflowRunner.session_record_path(bound_output_dir, name).is_file()
+        and session_record_path(bound_output_dir, name).is_file()
     )
     owns_terminal = not is_relocated_session_directory(session_dir) and (
         honor_binding
@@ -160,9 +169,9 @@ async def stop_inactive_session(name: str, output_dir: Path) -> bool:
                 +-- `0` or `None`      --> re-verify not RUNNING --> stop standby host & terminal
     """
     output_dir = resolve_session_storage(name, output_dir)
-    session_dir = WorkflowRunner.session_directory(output_dir, name)
+    session_dir = session_directory(output_dir, name)
     try:
-        workflow = WorkflowRunner.read_workflow_session(session_dir)
+        workflow = read_workflow_session(session_dir)
     except (OSError, ValueError, TypeError, KeyError):
         workflow = None
     if workflow is not None and workflow.get("state") == WorkflowState.RUNNING.value:
@@ -177,7 +186,7 @@ async def stop_inactive_session(name: str, output_dir: Path) -> bool:
         return False
 
     try:
-        latest = WorkflowRunner.read_workflow_session(session_dir)
+        latest = read_workflow_session(session_dir)
     except (OSError, ValueError, TypeError, KeyError):
         latest = None
     if latest is not None and latest.get("state") == WorkflowState.RUNNING.value:
@@ -212,7 +221,7 @@ async def delete_session(
     bound_output_dir = read_session_bindings().get(name)
     if honor_binding and bound_output_dir is not None:
         output_dir = bound_output_dir
-    session_dir = WorkflowRunner.session_directory(output_dir, name)
+    session_dir = session_directory(output_dir, name)
     matches_binding = (
         bound_output_dir is not None
         and resolve_project_path(bound_output_dir).resolve()
@@ -220,7 +229,7 @@ async def delete_session(
     )
     bound_record_exists = (
         bound_output_dir is not None
-        and WorkflowRunner.session_record_path(bound_output_dir, name).is_file()
+        and session_record_path(bound_output_dir, name).is_file()
     )
     owns_terminal = not is_relocated_session_directory(session_dir) and (
         honor_binding or not bound_record_exists or matches_binding
@@ -239,7 +248,7 @@ async def delete_session(
         await run_terminal(["session", "delete", "--", name], capture_output=True)
 
     cleanup_session_agent_working_directories(session_dir)
-    await WorkflowRunner.delete_workflow_session(name, output_dir)
+    await delete_workflow_session(name, output_dir)
     if bound_output_dir is not None and (honor_binding or matches_binding):
         unbind_session_storage(name, bound_output_dir)
     print(f"deleted session {name}")
@@ -253,7 +262,7 @@ def session_startup(name: str) -> Generator[None]:
     or terminal server. Holds an exclusive OS file lock on a persistent per-session lockfile and
     exits cleanly if contended.
     """
-    WorkflowRunner.session_directory(Path(), name)
+    session_directory(Path(), name)
     lock_stem = (
         name
         if is_valid_terminal_session_name(name)
@@ -284,7 +293,7 @@ def get_workflow_session_directory(session_name: str) -> Path:
     output_dir = read_session_bindings().get(session_name)
     if output_dir is None:
         raise ValueError(f"Session {session_name!r} has no saved storage binding.")
-    return WorkflowRunner.session_directory(resolve_project_path(output_dir), session_name)
+    return session_directory(resolve_project_path(output_dir), session_name)
 
 
 def read_session_bindings() -> dict[str, Path]:
@@ -437,7 +446,7 @@ async def stop_workflow_and_terminal(
     teardown_leases: bool = True,
 ) -> WorkflowState | None:
     """Stop the workflow host first so agent panes close cleanly before stopping the terminal server."""
-    workflow_state = await WorkflowRunner.stop_workflow_session(
+    workflow_state = await stop_workflow_session(
         name,
         output_dir,
         best_effort=best_effort,

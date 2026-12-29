@@ -346,7 +346,7 @@ async def execute_subworkflow(
     except BaseException as error:
         if parent.storage_abandoned:
             runner.workflow.storage_abandoned = True
-        final_state, swallow = runner.workflow._run_settlement.resolve_exception_state(
+        final_state, swallow = runner.workflow.run_settlement.resolve_exception_state(
             runner.workflow,
             error,
             stop_marker_exists=parent.is_operator_host_stopping(),
@@ -441,7 +441,10 @@ async def execute_subworkflow(
 
 def discover_session_subworkflows(session_directory: Path) -> tuple[SubworkflowBinding, ...]:
     """Discover all subworkflows bound via `runtime/subworkflows.json` or `<session>/subworkflows/*`."""
-    from forersi.workflow_runtimes.runtime.workflow_runner import WorkflowRunner
+    from forersi.workflow_runtimes.runtime.session_records import (
+        infer_saved_workflow_name,
+        read_workflow_session,
+    )
 
     session_root = session_directory.resolve()
     by_name: dict[str, SubworkflowBinding] = {
@@ -465,7 +468,7 @@ def discover_session_subworkflows(session_directory: Path) -> tuple[SubworkflowB
                     raw_record = parsed
             observed_info: dict[str, object] | None = None
             with suppress(OSError, sqlite3.Error, ValueError, KeyError, TypeError):
-                observed_info = WorkflowRunner.read_workflow_session(child)
+                observed_info = read_workflow_session(child)
             live_state = (
                 str(
                     (observed_info or {}).get("state")
@@ -495,7 +498,7 @@ def discover_session_subworkflows(session_directory: Path) -> tuple[SubworkflowB
                 or (
                     prior.workflow_name
                     if prior and prior.workflow_name
-                    else WorkflowRunner.infer_saved_workflow_name(child, raw_record)
+                    else infer_saved_workflow_name(child, raw_record)
                 ),
                 directory=child.resolve(),
                 node_id=prior.node_id if (prior and prior.node_id is not None) else inferred_nid,
@@ -507,7 +510,7 @@ def discover_session_subworkflows(session_directory: Path) -> tuple[SubworkflowB
 
 def read_subworkflow_bindings(session_directory: Path) -> tuple[SubworkflowBinding, ...]:
     """Read persisted `SubworkflowBinding` entries from `<session>/runtime/subworkflows.json`."""
-    from forersi.workflow_runtimes.runtime.workflow_runner import WorkflowRunner
+    from forersi.workflow_runtimes.runtime.session_records import infer_saved_workflow_name
 
     record_file = subworkflows_record_path(session_directory)
     if not record_file.is_file():
@@ -548,7 +551,7 @@ def read_subworkflow_bindings(session_directory: Path) -> tuple[SubworkflowBindi
             continue
         wf_name = str(
             entry.get("workflow_name") or ""
-        ).strip() or WorkflowRunner.infer_saved_workflow_name(resolved_dir, entry)
+        ).strip() or infer_saved_workflow_name(resolved_dir, entry)
         raw_nid = entry.get("node_id")
         node_id = str(raw_nid).strip() if raw_nid is not None and str(raw_nid).strip() else None
         state = str(entry.get("state") or WorkflowState.UNKNOWN.value).strip().lower()
@@ -1194,7 +1197,7 @@ def resolve_resumable_subworkflow_name(
     resume: bool | None = None,
 ) -> tuple[str, bool]:
     """Resolve `(subworkflow_name, should_resume)` so named, `node_id`-scoped, or `resume=True` runs resume in place."""
-    from forersi.workflow_runtimes.runtime.workflow_runner import WorkflowRunner
+    from forersi.workflow_runtimes.runtime.session_records import read_workflow_session
 
     has_requested_name = bool(requested_name and requested_name.strip())
     slug = derive_subworkflow_base_slug(
@@ -1210,7 +1213,7 @@ def resolve_resumable_subworkflow_name(
         if wf_json.is_file():
             observed: dict[str, object] | None = None
             with suppress(OSError, sqlite3.Error, ValueError, KeyError, TypeError):
-                observed = WorkflowRunner.read_workflow_session(candidate_dir)
+                observed = read_workflow_session(candidate_dir)
             saved_state = str((observed or {}).get("state") or "").strip().lower()
             if resume is True or saved_state != WorkflowState.COMPLETED.value:
                 return slug, True

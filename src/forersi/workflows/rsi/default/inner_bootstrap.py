@@ -89,7 +89,11 @@ from forersi.workflow_runtimes.runtime.loader import (
     load_workflow_class,
     load_workflow_class_from_directory,
 )
-from forersi.workflow_runtimes.runtime.workflow_runner import WorkflowRunner
+from forersi.workflow_runtimes.runtime.session_records import (
+    infer_saved_workflow_name,
+    read_workflow_session,
+    runtime_directory,
+)
 from forersi.workflow_runtimes.types import WorkflowState
 
 from .candidate_overlay import seed_baseline_workflow_candidate
@@ -277,7 +281,7 @@ async def stage_managed_inner_session_files(
         raise ToolError(
             f"`{target_inner_session}` is a read-only `--reference` session; choose a fresh managed inner session name."
         )
-    record_file = WorkflowRunner.runtime_directory(inner_dir) / WorkflowConfig.SESSION_RECORD_NAME
+    record_file = runtime_directory(inner_dir) / WorkflowConfig.SESSION_RECORD_NAME
     if record_file.is_file():
         raise ToolError(
             f"Inner session `{inner_dir.name}` already has `runtime/workflow.json`; use `attach_inner_session` for an already-launched session or choose a new session name."
@@ -362,9 +366,7 @@ async def stage_managed_inner_session_files(
         )
         prepared_sub = base_sub.model_copy(update={"constraints": delegated_constraints})
         if explicit_inner_file is not None:
-            inner_source_task = (
-                WorkflowRunner.runtime_directory(inner_dir) / "task" / "source_task.md"
-            )
+            inner_source_task = runtime_directory(inner_dir) / "task" / "source_task.md"
             try:
                 raw_inner_task_text = explicit_inner_file.read_text(
                     encoding="utf-8", errors="replace"
@@ -722,7 +724,7 @@ def _allocate_unused_inner_session_name(workflow: RsiDefaultWorkflow) -> str:
 
 def _inspect_inner_bootstrap_record_state(inner_dir: Path) -> Literal["pending", "live", "failed"]:
     """Inspect `<inner>/runtime/workflow.json` during 0-token detached bootstrap startup."""
-    record = WorkflowRunner.read_workflow_session(inner_dir)
+    record = read_workflow_session(inner_dir)
     if not isinstance(record, Mapping):
         return "pending"
     state = str(record.get("state") or "").strip().lower()
@@ -928,8 +930,8 @@ async def _bootstrap_managed_inner_session_zero_token_locked(
     ):
         cmd.extend(["--account-profile", profile_spec])
     for ref in workflow.reference_sessions:
-        rec = WorkflowRunner.read_workflow_session(ref.directory)
-        if WorkflowRunner.infer_saved_workflow_name(ref.directory, rec) != workflow.workflow_name:
+        rec = read_workflow_session(ref.directory)
+        if infer_saved_workflow_name(ref.directory, rec) != workflow.workflow_name:
             cmd.extend(["--reference", str(ref.directory.resolve())])
 
     launch_ok = False

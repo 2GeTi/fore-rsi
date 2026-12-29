@@ -62,7 +62,7 @@ from forersi.workflow_runtimes.exploration_pool import format_seconds
 from forersi.workflow_runtimes.exploration_pool.task import TaskSubmission
 from forersi.workflow_runtimes.monitoring.budget_pacing import EffectiveSessionBudgetSnapshot
 from forersi.workflow_runtimes.runtime.agent_scheduler import AgentAllocation
-from forersi.workflow_runtimes.runtime.workflow_runner import WorkflowRunner
+from forersi.workflow_runtimes.runtime.session_records import display_session_name
 from forersi.workflow_runtimes.types import WorkflowState
 
 __all__ = [
@@ -265,7 +265,7 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
     def _compose_header(self) -> ComposeResult:
         snap = self._snapshot
         is_zh = self.is_zh
-        session_label = WorkflowRunner.display_session_name(snap.session_directory)
+        session_label = display_session_name(snap.session_directory)
         title = (
             f"账号、模型与预算 ({session_label})"
             if is_zh
@@ -278,7 +278,7 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
                 with Horizontal(id="budget-title-actions"):
                     if alternate is not None:
                         is_to_root = alternate == snap.root_session_directory
-                        alt_label = WorkflowRunner.display_session_name(alternate)
+                        alt_label = display_session_name(alternate)
                         switch_raw = (
                             (f"⇄ 父会话 {alt_label}" if is_to_root else f"⇄ 子会话 {alt_label}")
                             if is_zh
@@ -674,7 +674,7 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
 
         if not self.is_attached:
             return
-        session_label = WorkflowRunner.display_session_name(self._snapshot.session_directory)
+        session_label = display_session_name(self._snapshot.session_directory)
         notice_text = (
             f"已保存 {session_label} 第 {revision.revision_number} 版配置"
             if self.is_zh

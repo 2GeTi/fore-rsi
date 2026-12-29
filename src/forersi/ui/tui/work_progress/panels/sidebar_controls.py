@@ -88,11 +88,17 @@ from forersi.workflow_runtimes.handoffs.quota_recovery import (
     effective_quota_auto_resume_enabled,
     spawn_detached_session_resume,
 )
+from forersi.workflow_runtimes.runtime.session_records import (
+    read_workflow_session,
+    resolve_saved_workflow_class,
+    resume_request_path,
+    session_record_path,
+    stop_request_path,
+)
 from forersi.workflow_runtimes.runtime.subworkflows import (
     resolve_enclosing_parent_session_dir,
     resolve_root_owning_session_dir,
 )
-from forersi.workflow_runtimes.runtime.workflow_runner import WorkflowRunner
 from forersi.workflow_runtimes.types import WorkflowState
 
 __all__ = [
@@ -547,7 +553,7 @@ async def resume_child_session(
     resolved_target = target_directory.resolve()
     if resolve_enclosing_parent_session_dir(resolved_target) is not None:
         return False
-    child_record = await asyncio.to_thread(WorkflowRunner.read_workflow_session, resolved_target)
+    child_record = await asyncio.to_thread(read_workflow_session, resolved_target)
     if child_record is not None and child_record.get("state") == WorkflowState.RUNNING.value:
         return False
     if child_record is not None and (
@@ -556,7 +562,7 @@ async def resume_child_session(
         payload = "resume_preserve_pause\n" if preserve_pause_at_cost else "resume\n"
         await asyncio.to_thread(
             write_private_text,
-            WorkflowRunner.resume_request_path(resolved_target),
+            resume_request_path(resolved_target),
             payload,
         )
     else:
@@ -576,12 +582,12 @@ async def resume_root_session(
     preserve_pause_at_cost: bool = False,
 ) -> float:
     """Resume the root session via standby/SSH `resume.request` or `start_interactive_host`; return refresh delay."""
-    existing_record = WorkflowRunner.read_workflow_session(root_session_directory)
+    existing_record = read_workflow_session(root_session_directory)
     payload = "resume_preserve_pause\n" if preserve_pause_at_cost else "resume\n"
     if root_standby_live or (
         existing_record is not None and bool(existing_record.get("remote_ssh_target"))
     ):
-        write_private_text(WorkflowRunner.resume_request_path(root_session_directory), payload)
+        write_private_text(resume_request_path(root_session_directory), payload)
         return 0.3
 
     from forersi.cli.parser import parse_args
@@ -594,15 +600,15 @@ async def resume_root_session(
     host_args = ["--session", session_name, "--output-dir", str(output_dir)]
     config = parse_args(["resume", *host_args])
     config.output_dir = output_dir
-    record = WorkflowRunner.session_record_path(output_dir, session_name)
+    record = session_record_path(output_dir, session_name)
     with session_startup(session_name):
-        current = WorkflowRunner.read_workflow_session(root_session_directory)
+        current = read_workflow_session(root_session_directory)
         if current is not None and current.get("state") == WorkflowState.RUNNING.value:
             return 0.1
         if current is not None and (
             current.get("standby_live") or current.get("remote_ssh_target")
         ):
-            write_private_text(WorkflowRunner.resume_request_path(root_session_directory), payload)
+            write_private_text(resume_request_path(root_session_directory), payload)
             return 0.3
         await start_interactive_host(
             config,
@@ -622,15 +628,15 @@ async def terminate_root_session(
     root_standby_live: bool,
 ) -> None:
     """Signal a live/SSH root host to finish, or finalize a paused session stop directly on disk."""
-    existing_record = WorkflowRunner.read_workflow_session(root_session_directory)
+    existing_record = read_workflow_session(root_session_directory)
     if (
         root_workflow_state == WorkflowState.RUNNING
         or root_standby_live
         or (existing_record is not None and bool(existing_record.get("remote_ssh_target")))
     ):
-        write_private_text(WorkflowRunner.stop_request_path(root_session_directory), "finish\n")
+        write_private_text(stop_request_path(root_session_directory), "finish\n")
         return
-    wf_cls = WorkflowRunner.resolve_saved_workflow_class(root_session_directory)
+    wf_cls = resolve_saved_workflow_class(root_session_directory)
     await wf_cls.finalize_paused_session_stop(root_session_directory, "Stopped from UI")
 
 

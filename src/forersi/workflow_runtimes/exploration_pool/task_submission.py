@@ -54,7 +54,7 @@ from forersi.workflow_runtimes.exploration_pool.task_state import (
 )
 from forersi.workflow_runtimes.monitoring.budget_pacing import read_parent_outer_session_dir
 from forersi.workflow_runtimes.runtime.agent_scheduler import AgentAllocation
-from forersi.workflow_runtimes.runtime.workflow_runner import WorkflowRunner
+from forersi.workflow_runtimes.runtime.session_records import update_session_record_fields
 
 if TYPE_CHECKING:
     from forersi.workflow_runtimes.exploration_pool.task_pool_workflow import TaskPoolWorkflow
@@ -599,7 +599,7 @@ def sync_live_session_record_flags(
         updates["auto_resume_on_quota_reset"] = workflow.config.auto_resume_on_quota_reset
         if auto_resume_configured or workflow.config.auto_resume_on_quota_reset:
             updates["auto_resume_configured"] = True
-    WorkflowRunner.update_session_record_fields(workflow.session_directory, updates)
+    update_session_record_fields(workflow.session_directory, updates)
     if sync_auto_resume:
         if workflow.config.auto_resume_on_quota_reset and not workflow.standby:
             spawn_detached_host_guardian(

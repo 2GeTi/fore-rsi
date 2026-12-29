@@ -67,14 +67,17 @@ from forersi.workflow_runtimes.monitoring.budget_pacing import (
     resolve_effective_session_budget_and_usage,
 )
 from forersi.workflow_runtimes.runtime.agent_scheduler import AgentAllocation
+from forersi.workflow_runtimes.runtime.operator_pause import (
+    read_operator_pause_state,
+    write_operator_pause_state,
+)
+from forersi.workflow_runtimes.runtime.session_records import (
+    runtime_directory,
+    update_session_record_fields,
+)
 from forersi.workflow_runtimes.runtime.subworkflows import (
     resolve_enclosing_parent_session_dir,
     resolve_root_owning_session_dir,
-)
-from forersi.workflow_runtimes.runtime.workflow_runner import (
-    WorkflowRunner,
-    read_operator_pause_state,
-    write_operator_pause_state,
 )
 from forersi.workflow_runtimes.types import WorkflowState
 
@@ -537,7 +540,7 @@ def persist_budget_modal_revision(
             is_running=(workflow_state == WorkflowState.RUNNING),
         ),
     }
-    WorkflowRunner.update_session_record_fields(
+    update_session_record_fields(
         session_dir,
         record_updates,
         output_dir=snapshot.output_dir,
@@ -657,17 +660,14 @@ def _merge_concurrent_budget_revision(
 def _read_workflow_record(session_directory: Path) -> dict[str, object]:
     return (
         read_json_object(
-            WorkflowRunner.runtime_directory(session_directory) / WorkflowConfig.SESSION_RECORD_NAME
+            runtime_directory(session_directory) / WorkflowConfig.SESSION_RECORD_NAME
         )
         or {}
     )
 
 
 def _read_recorded_pool_counts(session_directory: Path) -> dict[str, int]:
-    states = (
-        read_json_object(WorkflowRunner.runtime_directory(session_directory) / "agent_states.json")
-        or {}
-    )
+    states = read_json_object(runtime_directory(session_directory) / "agent_states.json") or {}
     raw_pools = states.get("oauth_pools")
     if not isinstance(raw_pools, dict):
         return {}

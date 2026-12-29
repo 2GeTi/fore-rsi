@@ -89,11 +89,16 @@ from forersi.workflow_runtimes.monitoring.budget_pacing import (
 )
 from forersi.workflow_runtimes.monitoring.sidebar_panes import sync_workflow_sidebar_panes
 from forersi.workflow_runtimes.runtime.agent_scheduler import AgentAllocation
-from forersi.workflow_runtimes.runtime.workflow_runner import (
-    WorkflowRunner,
+from forersi.workflow_runtimes.runtime.operator_pause import (
     operator_pause_record_path,
     read_operator_pause_state,
     write_operator_pause_state,
+)
+from forersi.workflow_runtimes.runtime.session_records import (
+    read_workflow_session,
+    resume_request_path,
+    session_record_file,
+    stop_request_path,
 )
 from forersi.workflow_runtimes.types import WorkflowState
 from forersi.workflow_runtimes.workspaces.reclamation import reclaim_retired_workspaces
@@ -251,10 +256,7 @@ class TaskPoolWorkflow(BaseWorkflow):
             self.knowledge_store.package_roots = (
                 self.effective_knowledge_roots() or self.knowledge_dirs
             )
-        record_path = (
-            WorkflowRunner.runtime_directory(self.session_directory)
-            / WorkflowConfig.SESSION_RECORD_NAME
-        )
+        record_path = session_record_file(self.session_directory)
         try:
             record = read_json_object(record_path)
             if record is not None:
@@ -1204,8 +1206,8 @@ class TaskPoolWorkflow(BaseWorkflow):
         active_exception: BaseException | None = None,
     ) -> bool:
         """Return whether this workflow is concluding naturally (`COMPLETED`) rather than pausing."""
-        if self._run_settlement.is_latched:
-            return self._run_settlement.is_completed
+        if self.run_settlement.is_latched:
+            return self.run_settlement.is_completed
         if (
             self.pausing_on_shutdown
             or active_exception is not None
@@ -1232,7 +1234,7 @@ class TaskPoolWorkflow(BaseWorkflow):
         finish_task: bool = False,
     ) -> Literal["paused", "finished"]:
         """Record a resumable operator pause (`finish_task=False`) or task stop (`finish_task=True`)."""
-        if self._run_settlement.is_latched:
+        if self.run_settlement.is_latched:
             self.shutting_down = True
             self._wake_all_for_shutdown()
             self.after_operator_stop(finish_task=False)
@@ -1289,7 +1291,7 @@ class TaskPoolWorkflow(BaseWorkflow):
                           `asyncio.to_thread(resolve_effective_session_budget_and_usage)`
                           --> apply budget/pause enforcement on completion without blocking event loop
         """
-        request_file = WorkflowRunner.stop_request_path(self.session_directory)
+        request_file = stop_request_path(self.session_directory)
         coord_events_file = coordinator_events_path(self.session_directory)
         last_quota_reconcile_mono = 0.0
         last_coupled_budget_mono = 0.0
@@ -1361,7 +1363,7 @@ class TaskPoolWorkflow(BaseWorkflow):
                         self.coordinator_wake_event.set()
                     else:
                         await self.drain_coordinator_events_if_non_resident()
-                if self.shutting_down or self._run_settlement.is_latched:
+                if self.shutting_down or self.run_settlement.is_latched:
                     return
                 if request_file.is_file():
                     try:
@@ -1370,7 +1372,7 @@ class TaskPoolWorkflow(BaseWorkflow):
                         raw = "pause"
                     finally:
                         request_file.unlink(missing_ok=True)
-                    if self.shutting_down or self._run_settlement.is_latched:
+                    if self.shutting_down or self.run_settlement.is_latched:
                         return
                     finish_task = raw == "finish"
                     reason = "Stopped from UI" if finish_task else "Paused from UI"
@@ -1415,7 +1417,7 @@ class TaskPoolWorkflow(BaseWorkflow):
 
     async def watch_resume_requests(self) -> None:
         """Watch `<session>/runtime/.resume-request` and client presence while in standby."""
-        request_file = WorkflowRunner.resume_request_path(self.session_directory)
+        request_file = resume_request_path(self.session_directory)
         while not self.active_event.is_set() and not self.shutting_down:
             await self._poll_external_task_revision()
             if request_file.is_file():
@@ -1617,13 +1619,13 @@ class TaskPoolWorkflow(BaseWorkflow):
     async def handle_harness_budget_exhausted(self, harness_key: str, reason: str) -> None:
         """Fail over active role quotas off `harness_key`, or pause if no healthy harness remains."""
         has_fallback = await self.agent_scheduler.report_harness_exhausted(harness_key, reason)
-        if not has_fallback and not self.shutting_down and not self._run_settlement.is_latched:
+        if not has_fallback and not self.shutting_down and not self.run_settlement.is_latched:
             self.stop_reason = (
                 f"Per-harness budget reached ({reason}) and no fallback harness is configured."
             )
             self.operator_pause_reason = self.stop_reason
             self.report_outcome = self.stop_reason
-            self._run_settlement.latch_outcome(
+            self.run_settlement.latch_outcome(
                 self,
                 completed=False,
                 report_outcome=self.stop_reason,
@@ -1704,9 +1706,7 @@ class TaskPoolWorkflow(BaseWorkflow):
         stop_reason: str,
     ) -> None:
         """Update `runtime/workflow.json`, reclaim retired checkouts, and render final `report.md`."""
-        record_path = (
-            WorkflowRunner.runtime_directory(session_directory) / WorkflowConfig.SESSION_RECORD_NAME
-        )
+        record_path = session_record_file(session_directory)
         try:
             record = read_json_object(record_path)
             if record is not None:
@@ -2207,7 +2207,7 @@ class TaskPoolWorkflow(BaseWorkflow):
         outer_rev, outer_target = entry
         observed_state = WorkflowState.UNKNOWN
         with suppress(OSError, json.JSONDecodeError, KeyError, TypeError, ValueError):
-            rec = WorkflowRunner.read_workflow_session(resolved_outer)
+            rec = read_workflow_session(resolved_outer)
             if isinstance(rec, Mapping):
                 observed_state = WorkflowState(str(rec.get("state") or WorkflowState.UNKNOWN.value))
         if observed_state == WorkflowState.RUNNING:
@@ -2292,7 +2292,7 @@ class TaskPoolWorkflow(BaseWorkflow):
             target is None
             or self.shutting_down
             or self.standby
-            or self._run_settlement.is_latched
+            or self.run_settlement.is_latched
             or current_cost_usd < target
         ):
             return False
@@ -2307,7 +2307,7 @@ class TaskPoolWorkflow(BaseWorkflow):
         coupled_snapshot: EffectiveSessionBudgetSnapshot | None = None,
     ) -> None:
         """Re-evaluate local or authoritative outer `pause_at_cost_usd` against effective spend."""
-        if self.shutting_down or self.standby or self._run_settlement.is_latched:
+        if self.shutting_down or self.standby or self.run_settlement.is_latched:
             return
         eff = coupled_snapshot
         if eff is None:

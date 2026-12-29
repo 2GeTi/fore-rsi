@@ -62,8 +62,8 @@ from forersi.workflow_runtimes.monitoring.telemetry_snapshot import (
     collect_session_telemetry_metrics,
     summarize_full_evaluation_durations,
 )
+from forersi.workflow_runtimes.runtime.session_records import read_workflow_session
 from forersi.workflow_runtimes.runtime.subworkflows import discover_session_subworkflows
-from forersi.workflow_runtimes.runtime.workflow_runner import WorkflowRunner
 from forersi.workflow_runtimes.types import WorkflowState
 from forersi.workflows.task.default.overlay import (
     ACTIVE_WORKFLOW_STATE_NAME,
@@ -254,7 +254,7 @@ def _recover_first_lap_switch_on_disk(
 
     inner_record: Mapping[str, Any] | None = None
     with suppress(OSError, ValueError, KeyError, TypeError):
-        parsed_rec = WorkflowRunner.read_workflow_session(inner_dir)
+        parsed_rec = read_workflow_session(inner_dir)
         if isinstance(parsed_rec, Mapping):
             inner_record = parsed_rec
     if inner_record is None:
@@ -467,7 +467,7 @@ def revert_inner_workflow_if_active(
         if fallback_target is None:
             continue
 
-        inner_rec = WorkflowRunner.read_workflow_session(target_dir)
+        inner_rec = read_workflow_session(target_dir)
         inner_running = (
             isinstance(inner_rec, Mapping)
             and str(inner_rec.get("state") or "").strip().lower() == WorkflowState.RUNNING.value
@@ -547,7 +547,7 @@ def revert_inner_workflow_if_active(
         while pending_confirm and time.monotonic() < deadline:
             still_waiting: list[tuple[Path, Path]] = []
             for target_dir, bad_dir in pending_confirm:
-                rec = WorkflowRunner.read_workflow_session(target_dir)
+                rec = read_workflow_session(target_dir)
                 if not isinstance(rec, Mapping) or (
                     str(rec.get("state") or "").strip().lower() != WorkflowState.RUNNING.value
                 ):
@@ -962,7 +962,7 @@ def evaluate_inner_process_imbalance_wakeups(
     """Read-only check for genuine inner stalls on `inner_dir` without mutating checkpoint state."""
     if inner_dir is None or not inner_dir.is_dir():
         return [], None, None
-    rec = WorkflowRunner.read_workflow_session(inner_dir)
+    rec = read_workflow_session(inner_dir)
     if not isinstance(rec, Mapping) or rec.get("state") != WorkflowState.RUNNING.value:
         return [], None, None
 

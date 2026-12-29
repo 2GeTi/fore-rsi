@@ -336,7 +336,7 @@ async def run_teardown_sequence(
 
 async def execute_workflow_run(workflow: BaseWorkflow, workspace_id: str) -> WorkflowState:
     """Execute `workflow.run_workflow`, drain `subflow_tasks`, close members, and settle outcome."""
-    settlement_ctl = workflow._run_settlement
+    settlement_ctl = workflow.run_settlement
     current_task, entry_cancelling = settlement_ctl.begin_run(workflow)
     raw_outcome: WorkflowState | None = None
     caught_unlatched_cancel = False
@@ -548,7 +548,7 @@ def _format_unhandled_workflow_failure(workflow: BaseWorkflow, error: BaseExcept
 
 def _clear_collateral_host_stop_state(workflow: BaseWorkflow) -> None:
     """Scrub non-operator collateral teardown errors from `stop_reason` and `report_outcome`."""
-    if workflow.standby or workflow._run_settlement.is_latched:
+    if workflow.standby or workflow.run_settlement.is_latched:
         return
     task_store = getattr(workflow, "task", None)
     if task_store is not None and getattr(task_store, "recorded_stop", None) is not None:
@@ -579,8 +579,8 @@ async def _mount_post_run_transcript_panes(
             and workflow.enclosing_parent_workflow.shutting_down
         )
         or (
-            workflow._expected_terminal_socket is not None
-            and not workflow._expected_terminal_socket.exists()
+            workflow.expected_terminal_socket is not None
+            and not workflow.expected_terminal_socket.exists()
         )
     ):
         return

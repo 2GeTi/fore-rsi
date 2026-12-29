@@ -483,7 +483,7 @@ def stage_runtime_asset(source: Path, namespace: str) -> Path:
 def remove_directory_tree(path: Path, *, ignore_errors: bool = False) -> None:
     """Recursively remove `path`, clearing read-only file bits (such as Windows `.git/objects`).
 
-    Called by `WorkflowRunner.delete_workflow_session`, `reclaim_retired_workspaces`, and
+    Called by `session_teardown.delete_workflow_session`, `reclaim_retired_workspaces`, and
     `workspace_provisioning` so read-only Git packfiles on Windows never trigger `PermissionError`
     or survive best-effort `rmtree` passes. Missing `path` is treated as a no-op.
     """

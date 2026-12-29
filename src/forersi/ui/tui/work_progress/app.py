@@ -119,7 +119,10 @@ from forersi.ui.tui.work_progress.session.view_state import SessionViewState
 from forersi.workflow_runtimes.evaluation.ladder import AUTO_EVAL_AGENT_NAME
 from forersi.workflow_runtimes.exploration_pool import ExplorationItem
 from forersi.workflow_runtimes.handoffs.quota_recovery import spawn_detached_session_resume
-from forersi.workflow_runtimes.runtime.workflow_runner import WorkflowRunner
+from forersi.workflow_runtimes.runtime.session_records import (
+    resume_request_path,
+    stop_request_path,
+)
 from forersi.workflow_runtimes.types import WorkflowState
 
 from .i18n import COLOR_BLUE, COLOR_SKY, translate
@@ -1591,9 +1594,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             or self.view.resuming_session
         ):
             return
-        if consume_sidebar_request_file(
-            WorkflowRunner.resume_request_path(self.view.root_session_directory)
-        ):
+        if consume_sidebar_request_file(resume_request_path(self.view.root_session_directory)):
             await self.action_resume_session()
 
     async def _watch_sidebar_stop_request(self) -> None:
@@ -1606,7 +1607,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         ):
             return
         mode = consume_sidebar_request_file(
-            WorkflowRunner.stop_request_path(self.view.root_session_directory)
+            stop_request_path(self.view.root_session_directory)
         ).lower()
         if mode == "finish" and self.view.can_finish_session:
             await self._execute_terminate_session()

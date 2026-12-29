@@ -69,7 +69,12 @@ from forersi.utils.terminal import (
 from forersi.workflow_runtimes.exploration_pool.task_state import TASK_DIR_NAME, TASK_STOP_FILENAME
 from forersi.workflow_runtimes.handoffs.quota_recovery import quota_auto_resume_preference
 from forersi.workflow_runtimes.handoffs.roster import resolve_external_session_member_roster
-from forersi.workflow_runtimes.runtime.workflow_runner import WorkflowRunner
+from forersi.workflow_runtimes.runtime.operator_pause import read_operator_pause_state
+from forersi.workflow_runtimes.runtime.session_records import (
+    read_workflow_session,
+    resume_request_path,
+    stop_request_path,
+)
 from forersi.workflow_runtimes.types import WorkflowState
 
 __all__ = [
@@ -214,7 +219,7 @@ class RemoteSessionMirror:
 
     def remote_session_is_live(self) -> bool:
         """Return whether the mirrored workflow record currently reports `RUNNING`."""
-        record = WorkflowRunner.read_workflow_session(self.mirror_directory)
+        record = read_workflow_session(self.mirror_directory)
         return record is not None and str(record.get("state")) == WorkflowState.RUNNING.value
 
     def resolve_mirror_entry(self, relative_string: str) -> tuple[Path, str, str, str, Path] | None:
@@ -674,7 +679,7 @@ class RemoteSessionMirror:
                 self.synced_preferences[subworkflow_name] = current_preferences
 
         for subworkflow_name, target_root in workflow_roots:
-            stop_file = WorkflowRunner.stop_request_path(target_root)
+            stop_file = stop_request_path(target_root)
             if stop_file.is_file():
                 mode: str | None
                 try:
@@ -695,7 +700,7 @@ class RemoteSessionMirror:
                     with suppress(OSError):
                         stop_file.unlink(missing_ok=True)
 
-            resume_file = WorkflowRunner.resume_request_path(target_root)
+            resume_file = resume_request_path(target_root)
             if resume_file.is_file():
                 resume_mode: str | None
                 try:
@@ -862,7 +867,7 @@ class RemoteSessionMirror:
         if self.mounted_workspace_id is None:
             return
         viewed_pane_ids, panes_by_key = await query_outer_pane_views(self.local_session_name)
-        record = WorkflowRunner.read_workflow_session(self.mirror_directory) or {}
+        record = read_workflow_session(self.mirror_directory) or {}
         workflow_state = str(record.get("state") or WorkflowState.STOPPED.value)
         session_live = workflow_state == WorkflowState.RUNNING.value
         language = read_ui_language(ui_language_path())
@@ -1075,7 +1080,7 @@ class RemoteSessionMirror:
                 await self.cancel_member_pane_sync()
 
             await self._reset_failed_handshake()
-            resume_marker = WorkflowRunner.resume_request_path(self.mirror_directory)
+            resume_marker = resume_request_path(self.mirror_directory)
             waited = 0.0
             while not self._closing and waited < backoff_seconds:
                 if resume_marker.is_file():
@@ -1814,8 +1819,6 @@ def read_local_workflow_preferences(
     workflow_directory: Path,
 ) -> tuple[bool | None, str | None, str | None, float | None, bool]:
     """Read `(auto_resume, harness, entry_model, pause_at_cost_usd, armed_for_next_resume)`."""
-    from forersi.workflow_runtimes.runtime.workflow_runner import read_operator_pause_state
-
     auto_resume = quota_auto_resume_preference(workflow_directory)
     harness_name: str | None = None
     entry_model: str | None = None

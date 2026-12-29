@@ -73,7 +73,12 @@ from forersi.workflow_runtimes.monitoring.activity_pulse import (
     MemberInFlightPulse,
 )
 from forersi.workflow_runtimes.monitoring.watchdog_reports import WatchdogReports
-from forersi.workflow_runtimes.runtime.workflow_runner import WorkflowRunner
+from forersi.workflow_runtimes.runtime.session_records import (
+    host_log_path,
+    read_workflow_session,
+    runtime_directory,
+    session_directory,
+)
 from forersi.workflow_runtimes.types import BASELINE_ID
 
 __all__ = [
@@ -599,7 +604,7 @@ def resolve_monitored_session_target(
     if not leaf_name or leaf_name in {".", ".."} or (len(leaf_name) == 2 and leaf_name[1] == ":"):
         raise ValueError(f"Invalid monitored session path: {session_ref!r}")
     out_root = default_output_dir.resolve()
-    local_candidate = WorkflowRunner.session_directory(out_root, leaf_name).resolve()
+    local_candidate = session_directory(out_root, leaf_name).resolve()
     if local_candidate.is_dir():
         return leaf_name, out_root, local_candidate
     # Break import cycle with sessions.manager -> workflow_runner -> session_monitor.
@@ -608,7 +613,7 @@ def resolve_monitored_session_target(
     with suppress(OSError, sqlite3.Error):
         bound_root = resolve_session_storage(leaf_name, out_root).resolve()
         if bound_root != out_root:
-            bound_candidate = WorkflowRunner.session_directory(bound_root, leaf_name).resolve()
+            bound_candidate = session_directory(bound_root, leaf_name).resolve()
             if bound_candidate.is_dir():
                 return leaf_name, bound_root, bound_candidate
     if looks_like_path and not foreign_os_path:
@@ -1346,7 +1351,7 @@ def build_monitored_session_context(
             "coordinator_transcript_paths": coord_transcripts,
             "all_transcript_paths": all_transcript_paths,
             "knowledge_directory": str((session_dir / "knowledge").resolve()),
-            "workflow_log_path": str(WorkflowRunner.host_log_path(session_dir).resolve()),
+            "workflow_log_path": str(host_log_path(session_dir).resolve()),
             "report_path": str((session_dir / "report.md").resolve()),
             "report_assets_directory": str((session_dir / "report_assets").resolve()),
             "frontier_brief_path": str(
@@ -1484,11 +1489,11 @@ def collect_target_accessible_directories(
 
 def read_runtime_files(session_dir: Path) -> tuple[dict[str, object], list[dict[str, object]]]:
     """Read `runtime/workflow.json`, `active_workflow.json`, and `agent_states.json` without mutating disk."""
-    runtime_dir = WorkflowRunner.runtime_directory(session_dir)
+    runtime_dir = runtime_directory(session_dir)
     session_info: dict[str, object] = {}
     record: dict[str, object] | None = None
     try:
-        record = WorkflowRunner.read_workflow_session(session_dir)
+        record = read_workflow_session(session_dir)
     except (OSError, UnicodeError, json.JSONDecodeError, KeyError, TypeError, ValueError):
         raw_rec_file = runtime_dir / WorkflowConfig.SESSION_RECORD_NAME
         if raw_rec_file.is_file():

@@ -103,7 +103,11 @@ async def main(args: Sequence[str] | None = None) -> None:
         TuiRunner,
         nested_forersi_blocked,
     )
-    from forersi.workflow_runtimes.runtime.workflow_runner import WorkflowRunner
+    from forersi.workflow_runtimes.runtime.session_config import resolve_reference_sessions
+    from forersi.workflow_runtimes.runtime.session_records import (
+        session_directory,
+        session_record_path,
+    )
 
     if not config.detach:
         if not (sys.stdin.isatty() and sys.stdout.isatty()):
@@ -127,7 +131,7 @@ async def main(args: Sequence[str] | None = None) -> None:
         config,
         arguments,
         name=inspected_target.session_name,
-        record=WorkflowRunner.session_record_path(
+        record=session_record_path(
             inspected_target.output_dir,
             inspected_target.session_name,
         ),
@@ -154,7 +158,7 @@ async def main(args: Sequence[str] | None = None) -> None:
             )
         if not inspected_target.saved_record_exists and config.workflow.references:
             resolved_references = await asyncio.to_thread(
-                WorkflowRunner.resolve_reference_sessions,
+                resolve_reference_sessions,
                 config.workflow.references,
                 project_output_dir,
                 cache_dir=explicit_cache_dir,
@@ -167,7 +171,7 @@ async def main(args: Sequence[str] | None = None) -> None:
         usage_error(str(error))
     config.session = name
     config.output_dir = resolve_session_storage(name, config.output_dir)
-    record = WorkflowRunner.session_record_path(config.output_dir, name)
+    record = session_record_path(config.output_dir, name)
     saved = record.is_file()
 
     terminal = TuiRunner(name)
@@ -188,7 +192,7 @@ async def main(args: Sequence[str] | None = None) -> None:
         raise SystemExit(f"forersi: {error}") from None
 
     if config.detach:
-        session_dir = WorkflowRunner.session_directory(config.output_dir, name)
+        session_dir = session_directory(config.output_dir, name)
         verb = "Resumed" if config.session_action == "resume" else "Started"
         print(f"{verb} detached session {name!r} ({session_dir}).")
         return
@@ -399,8 +403,10 @@ def validate_session_launch_state(
     explicit_output_dir: bool = False,
 ) -> None:
     """Verify existing vs new session invariants before allocating terminal or host processes."""
-    # Lazy-import `WorkflowRunner` after `parse_args` fast-exit paths.
-    from forersi.workflow_runtimes.runtime.workflow_runner import WorkflowRunner
+    # Lazy-import session conflict validation after `parse_args` fast-exit paths.
+    from forersi.workflow_runtimes.runtime.session_config import (
+        conflicting_new_session_options,
+    )
 
     if saved and (
         config.session_action == "run" or (config.detach and config.session_action is None)
@@ -457,7 +463,7 @@ def validate_session_launch_state(
                 usage_error(str(error))
     if saved and config.session_action is None:
         try:
-            conflicts = WorkflowRunner.conflicting_new_session_options(
+            conflicts = conflicting_new_session_options(
                 record,
                 config.workflow,
                 supplied_option_names(arguments),

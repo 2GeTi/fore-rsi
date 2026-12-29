@@ -122,10 +122,16 @@ from forersi.workflow_runtimes.knowledge.store import (
     discover_effective_session_knowledge_roots,
 )
 from forersi.workflow_runtimes.monitoring.watchdog_reports import WatchdogReports
+from forersi.workflow_runtimes.runtime.operator_pause import read_operator_pause_state
+from forersi.workflow_runtimes.runtime.session_records import (
+    read_workflow_session,
+    runtime_directory,
+    session_record_file,
+    stop_request_path,
+)
 from forersi.workflow_runtimes.runtime.subworkflows import (
     discover_session_subworkflows,
 )
-from forersi.workflow_runtimes.runtime.workflow_runner import WorkflowRunner
 from forersi.workflow_runtimes.types import WorkflowState
 
 __all__ = [
@@ -333,7 +339,7 @@ class SessionPollCache:
         entry_archive_path: Path | None,
     ) -> SessionViewSnapshot:
         """Read incremental session updates on a worker thread and return an immutable snapshot."""
-        workflow = WorkflowRunner.read_workflow_session(self.session_directory)
+        workflow = read_workflow_session(self.session_directory)
         raw_state = None if workflow is None else str(workflow.get("state", WorkflowState.UNKNOWN))
         state_changed = raw_state != self.last_raw_state
         self.last_raw_state = raw_state
@@ -436,8 +442,6 @@ class SessionPollCache:
                 fallback_charts=bool(self.items and not report_paths),
             )
         )
-        from forersi.workflow_runtimes.runtime.workflow_runner import read_operator_pause_state
-
         pause_at_cost_usd = read_operator_pause_state(self.session_directory).pause_at_cost_usd
         sidecar_projection = self.sidecar_graph_cache.poll(
             session_directory=self.session_directory,
@@ -469,10 +473,7 @@ class SessionPollCache:
             stats_cache=self.inner_stats_cache,
             discovered_subworkflows=discovered_subs,
         )
-        workflow_signature = file_stat_signature(
-            WorkflowRunner.runtime_directory(self.session_directory)
-            / WorkflowConfig.SESSION_RECORD_NAME
-        )
+        workflow_signature = file_stat_signature(session_record_file(self.session_directory))
         if is_root_view:
             root_workflow = workflow
             root_task_stop = task_stop
@@ -487,11 +488,10 @@ class SessionPollCache:
             )
             inner_experiment_pulse = read_inner_experiment_pulse(self.session_directory)
         else:
-            root_workflow = WorkflowRunner.read_workflow_session(self.root_session_directory)
+            root_workflow = read_workflow_session(self.root_session_directory)
             root_task_stop = read_task_stop(self.root_session_directory)
             root_workflow_signature = file_stat_signature(
-                WorkflowRunner.runtime_directory(self.root_session_directory)
-                / WorkflowConfig.SESSION_RECORD_NAME
+                session_record_file(self.root_session_directory)
             )
             root_ckpt = read_json_object(
                 self.root_session_directory
@@ -1012,15 +1012,13 @@ def load_off_view_budget_context(
 ) -> _OffViewBudgetContext:
     """Load usage, workflow state, and pause diagnosis off-thread for `BudgetHarnessModal`."""
     usage_summary = collect_session_usage(target_dir)
-    workflow_record = WorkflowRunner.read_workflow_session(target_dir) or {}
+    workflow_record = read_workflow_session(target_dir) or {}
     raw_state = str(workflow_record.get("state") or "")
     workflow_state = (
         WorkflowState(raw_state) if raw_state in {s.value for s in WorkflowState} else None
     )
     task_stop = Task(target_dir, auto_start_clock=False).recorded_stop
-    workflow_sig = file_stat_signature(
-        WorkflowRunner.runtime_directory(target_dir) / WorkflowConfig.SESSION_RECORD_NAME
-    )
+    workflow_sig = file_stat_signature(session_record_file(target_dir))
     pause_diag = diagnose_session_pause(
         target_dir,
         state_value=workflow_state.value if workflow_state is not None else None,
@@ -1079,7 +1077,7 @@ def _resolve_running_stopping_mode(
             return "finish"
         if raw_mode == "pause":
             return "pause"
-    stop_file = WorkflowRunner.stop_request_path(root_session_directory)
+    stop_file = stop_request_path(root_session_directory)
     if stop_file.is_file():
         try:
             payload = stop_file.read_text(encoding="utf-8", errors="replace").strip().lower()
@@ -1120,7 +1118,7 @@ def _resolve_watchdog_reports_directory(
 
 def _read_ssh_disconnect_marker(session_directory: Path) -> str | None:
     """Read `<session>/runtime/.client-ssh-error` when a local `--ssh` mirror stream dropped."""
-    marker = WorkflowRunner.runtime_directory(session_directory) / ".client-ssh-error"
+    marker = runtime_directory(session_directory) / ".client-ssh-error"
     if not marker.is_file():
         return None
     try:
@@ -1134,7 +1132,7 @@ def _read_ssh_sync_warnings_marker(
     session_directory: Path,
 ) -> tuple[tuple[str, str, str], ...]:
     """Read `<session>/runtime/.client-ssh-sync-warnings.json` as `(path, reason, label)` tuples."""
-    marker = WorkflowRunner.runtime_directory(session_directory) / ".client-ssh-sync-warnings.json"
+    marker = runtime_directory(session_directory) / ".client-ssh-sync-warnings.json"
     if not marker.is_file():
         return ()
     try:

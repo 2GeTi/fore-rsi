@@ -35,7 +35,7 @@ from forersi.workflow_runtimes.handoffs.briefing import Turn1Briefing
 from forersi.workflow_runtimes.monitoring.activity_pulse import read_agent_state_rows
 from forersi.workflow_runtimes.monitoring.session_monitor import filter_non_report_primary_paths
 from forersi.workflow_runtimes.runtime.loader import load_workflow_class
-from forersi.workflow_runtimes.runtime.workflow_runner import WorkflowRunner
+from forersi.workflow_runtimes.runtime.session_records import infer_saved_workflow_name
 from forersi.workflow_runtimes.state_graph import ExpectedToolCalls
 from forersi.workflow_runtimes.types import RequiredText, SingleLineText
 from forersi.workflow_runtimes.workgroup import Workgroup
@@ -728,7 +728,7 @@ def resolve_target_workflow_definition(
         return workflow.attached_parent
     if target_dir is None or not target_dir.is_dir():
         return None
-    if not (saved_name := WorkflowRunner.infer_saved_workflow_name(target_dir)):
+    if not (saved_name := infer_saved_workflow_name(target_dir)):
         return None
     with suppress(Exception):
         return load_workflow_class(saved_name)

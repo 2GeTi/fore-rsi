@@ -37,7 +37,7 @@ from forersi.utils.terminal import (
     terminal_executable,
     terminal_session_snapshot,
 )
-from forersi.workflow_runtimes.runtime.workflow_runner import WorkflowRunner
+from forersi.workflow_runtimes.runtime.session_records import read_workflow_session
 from forersi.workflow_runtimes.types import WorkflowState
 
 __all__ = [
@@ -457,7 +457,7 @@ def is_session_running_locally(session_directory: Path) -> bool:
     """Return `True` when `session_directory` currently has a live running workflow host."""
     if not session_directory.is_dir():
         return False
-    record = WorkflowRunner.read_workflow_session(session_directory)
+    record = read_workflow_session(session_directory)
     if not isinstance(record, Mapping):
         return False
     return str(record.get("state") or "") == WorkflowState.RUNNING.value

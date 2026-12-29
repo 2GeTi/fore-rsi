@@ -406,7 +406,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             self._active_pool_workspace_id = None
             active_exc = sys.exc_info()[1]
             self._latch_pool_primary_exit(active_exc)
-            if active_exc is not None and not self._run_settlement.is_completed:
+            if active_exc is not None and not self.run_settlement.is_completed:
                 self.pausing_on_shutdown = True
             active_handles = tuple(self._pool_tasks)
             self._pool_tasks.clear()
@@ -467,7 +467,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
     def _latch_pool_primary_exit(self, active_exception: BaseException | None) -> None:
         """Idempotently latch `TaskDefaultWorkflow`'s primary outcome before sidecar/lease teardown."""
         if active_exception is not None:
-            self._run_settlement.latch_exception(self, active_exception)
+            self.run_settlement.latch_exception(self, active_exception)
             return
         task_stop = self.task.recorded_stop
         if task_stop is None:
@@ -475,10 +475,10 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                 self.operator_pause_reason
                 or "Workflow paused before completion. Run `forersi resume` to continue."
             )
-            self._run_settlement.latch_outcome(self, completed=False, report_outcome=outcome_text)
+            self.run_settlement.latch_outcome(self, completed=False, report_outcome=outcome_text)
             return
         if task_stop.is_budget_limit:
-            self._run_settlement.latch_outcome(
+            self.run_settlement.latch_outcome(
                 self,
                 completed=False,
                 report_outcome=task_stop.reason,
@@ -489,7 +489,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             if task_stop.evidence
             else task_stop.reason
         )
-        self._run_settlement.latch_outcome(
+        self.run_settlement.latch_outcome(
             self,
             completed=task_stop.cause != "operator",
             report_outcome=outcome_text,

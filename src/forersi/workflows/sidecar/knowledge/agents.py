@@ -1751,9 +1751,9 @@ class KnowledgeWorkflowBase[
 
         working_dir: Path | None = None
         with suppress(OSError, ValueError):
-            from forersi.workflow_runtimes.runtime.workflow_runner import WorkflowRunner
+            from forersi.workflow_runtimes.runtime.session_records import read_workflow_session
 
-            rec = WorkflowRunner.read_workflow_session(target_session)
+            rec = read_workflow_session(target_session)
             raw_wd = (
                 str(rec.get("working_directory") or "").strip() if isinstance(rec, Mapping) else ""
             )

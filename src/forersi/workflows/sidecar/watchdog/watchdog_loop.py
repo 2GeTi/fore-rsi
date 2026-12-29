@@ -53,7 +53,7 @@ from forersi.workflow_runtimes.monitoring.telemetry_snapshot import (
     collect_session_telemetry_metrics,
 )
 from forersi.workflow_runtimes.monitoring.watchdog_reports import WatchdogReports
-from forersi.workflow_runtimes.runtime.workflow_runner import WorkflowRunner
+from forersi.workflow_runtimes.runtime.session_records import read_workflow_session
 from forersi.workflow_runtimes.standards import resolve_principle_paths
 from forersi.workflow_runtimes.types import WorkflowState
 from forersi.workflow_runtimes.workspaces.change_summary import compute_session_tree_review_digest
@@ -117,7 +117,7 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
         pre_wait_watermarks = workflow.checkpoint.snapshot_watermarks()
         pre_wait_zero_probe_keys = set(workflow.alerted_zero_probe_keys)
         if standalone_one_shot:
-            rec = WorkflowRunner.read_workflow_session(target_dir)
+            rec = read_workflow_session(target_dir)
             target_live = isinstance(rec, dict) and rec.get("state") == WorkflowState.RUNNING.value
             if not target_live:
                 pulses = await asyncio.to_thread(
@@ -750,7 +750,7 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
                 workflow.save_checkpoint()
 
         if standalone_one_shot:
-            rec = WorkflowRunner.read_workflow_session(target_dir)
+            rec = read_workflow_session(target_dir)
             if not isinstance(rec, dict) or rec.get("state") != WorkflowState.RUNNING.value:
                 return
 

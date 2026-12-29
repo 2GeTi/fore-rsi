@@ -82,7 +82,7 @@ from forersi.workflow_runtimes.runtime.run_settlement import (
     drain_tasks_uncancelled,
     run_teardown_sequence,
 )
-from forersi.workflow_runtimes.runtime.workflow_runner import WorkflowRunner
+from forersi.workflow_runtimes.runtime.session_records import read_workflow_session
 from forersi.workflow_runtimes.types import WorkflowState
 from forersi.workflows.sidecar.knowledge.agents import (
     STAGING_STATE_FILENAME,
@@ -335,7 +335,7 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
     async def after_lead_subflow(self) -> None:
         """Pause or stop managed detached inner sessions on exit and write graduation handoff."""
         active_exc = sys.exc_info()[1]
-        settled_kind = self._run_settlement.kind
+        settled_kind = self.run_settlement.kind
         is_recoverable_fault = (
             active_exc is not None and first_recoverable_fault(active_exc) is not None
         )
@@ -473,7 +473,7 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
     def has_live_running_inner_session(self) -> bool:
         """Return `True` when the active or any managed inner session is currently `RUNNING`."""
         for resolved in self.list_existing_managed_inner_directories(exclude_references=False):
-            session = WorkflowRunner.read_workflow_session(resolved)
+            session = read_workflow_session(resolved)
             if (
                 session is not None
                 and str(session.get("state") or "").strip().lower() == WorkflowState.RUNNING.value
@@ -1648,7 +1648,7 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
         live_dirs = [
             cand
             for cand in managed
-            if isinstance(rec := WorkflowRunner.read_workflow_session(cand), Mapping)
+            if isinstance(rec := read_workflow_session(cand), Mapping)
             and rec.get("state") == WorkflowState.RUNNING.value
         ]
         return tuple(live_dirs) if live_dirs else (managed[-1],)

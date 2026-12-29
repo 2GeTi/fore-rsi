@@ -1732,7 +1732,7 @@ class AgentRuntime(ABC):
     async def remove_workflow_storage(cls, workflow_directory: Path) -> None:
         """Delete backend-owned external conversation records registered to `workflow_directory`.
 
-        Called by `WorkflowRunner.delete_workflow_session` before deleting `workflow_directory`
+        Called by `session_teardown.delete_workflow_session` before deleting `workflow_directory`
         on `forersi delete`. Backends storing data outside `workflow_directory` override this hook.
         """
 

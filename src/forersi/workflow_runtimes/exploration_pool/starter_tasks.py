@@ -98,7 +98,7 @@ def resolve_task_path(task: Path | str) -> Path | None:
     """Resolve a `--task` value to an existing local Markdown file or a built-in starter task.
 
     Called by `cli.validation.validate_config`, `sessions.host`, and
-    `WorkflowRunner.conflicting_new_session_options`. Existing local files always take precedence
+    `session_config.conflicting_new_session_options`. Existing local files always take precedence
     over built-in starter task names. Returns `None` when no local file or built-in starter matches.
     """
     raw_text = str(task).strip()

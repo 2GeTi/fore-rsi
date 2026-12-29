@@ -73,11 +73,15 @@ from forersi.workflow_runtimes.handoffs.quota_recovery import (
     set_quota_auto_resume_enabled,
 )
 from forersi.workflow_runtimes.monitoring.member_snapshot import read_preserved_pause_member_states
-from forersi.workflow_runtimes.runtime.subworkflows import resolve_enclosing_parent_session_dir
-from forersi.workflow_runtimes.runtime.workflow_runner import (
-    WorkflowRunner,
-    read_operator_pause_state,
+from forersi.workflow_runtimes.runtime.operator_pause import read_operator_pause_state
+from forersi.workflow_runtimes.runtime.session_records import (
+    display_session_name,
+    host_log_path,
+    read_workflow_session,
+    runtime_directory,
+    session_record_file,
 )
+from forersi.workflow_runtimes.runtime.subworkflows import resolve_enclosing_parent_session_dir
 
 _ACTIONABLE_PAUSE_KINDS: tuple[str, ...] = (
     "quota",
@@ -411,7 +415,7 @@ def _format_delegated_headline(target: PauseAlertTarget, language: UiLanguage) -
     headline = " ".join((diagnostic.short_masthead or diagnostic.title).split())
     if target.is_delegated:
         sep = "：" if language == "zh" else ": "
-        headline = f"{WorkflowRunner.display_session_name(target.session_directory)}{sep}{headline}"
+        headline = f"{display_session_name(target.session_directory)}{sep}{headline}"
     return headline
 
 
@@ -700,11 +704,9 @@ def resolve_child_pause_diagnostic(
         if child_directory.parent == subworkflows_root:
             continue
         child_stop = read_task_stop(child_directory)
-        child_workflow = WorkflowRunner.read_workflow_session(child_directory) or {}
+        child_workflow = read_workflow_session(child_directory) or {}
         raw_state = str(child_workflow.get("state") or child.state or "")
-        workflow_signature = file_stat_signature(
-            WorkflowRunner.runtime_directory(child_directory) / WorkflowConfig.SESSION_RECORD_NAME
-        )
+        workflow_signature = file_stat_signature(session_record_file(child_directory))
         child_auto_resume = effective_quota_auto_resume_enabled(
             child_directory,
             fallback_enabled=resolved_root_auto and child.managed,
@@ -867,14 +869,12 @@ def _load_pause_detail_context(target: PauseAlertTarget) -> _PauseDetailContext:
             diagnostic.kind
         )
     ):
-        preserved = read_preserved_pause_member_states(
-            WorkflowRunner.runtime_directory(session_dir)
-        )
+        preserved = read_preserved_pause_member_states(runtime_directory(session_dir))
         actor_member = next(
             (f"{wg}/{ag}" for (wg, ag), st in preserved.items() if st == desired),
             None,
         )
-    candidate_log = WorkflowRunner.host_log_path(session_dir)
+    candidate_log = host_log_path(session_dir)
     log_path = candidate_log if candidate_log.is_file() else None
     log_excerpt = (
         _extract_recent_log_error_block(candidate_log, already_shown=diagnostic.full_detail)
@@ -1167,7 +1167,7 @@ def _format_pause_detail_copy_text(context: _PauseDetailContext, language: UiLan
     diag = target.diagnostic
     lines = [diag.title]
     if target.is_delegated:
-        session_name = WorkflowRunner.display_session_name(target.session_directory)
+        session_name = display_session_name(target.session_directory)
         lines.append(
             f"{translate('Inner session', language)}: {session_name} ({target.session_directory})"
         )
@@ -1290,7 +1290,7 @@ class PauseDetailModal(ModalScreen[str | None]):
             meta_rows.append(
                 (
                     self._tr("Inner session"),
-                    WorkflowRunner.display_session_name(target.session_directory),
+                    display_session_name(target.session_directory),
                     f"bold {COLOR_SKY}",
                 )
             )
@@ -1323,7 +1323,7 @@ class PauseDetailModal(ModalScreen[str | None]):
         header = Text.assemble((f"{diag.glyph} {diag.title}", f"bold {accent}"))
         if target.is_delegated:
             header.append(
-                f"  ({WorkflowRunner.display_session_name(target.session_directory)})",
+                f"  ({display_session_name(target.session_directory)})",
                 style=COLOR_SKY,
             )
 

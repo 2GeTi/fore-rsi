@@ -42,12 +42,12 @@ _PARENT_CREATE_TIMES: dict[int, float] = {}
 async def ensure_work_progress_pane(session_name: str, archive: Path | None) -> str:
     """Create or reuse the session's `Work progress` pane and return its `workspace_id`."""
     from forersi.workflow_runtimes.exploration_pool.task_state import read_task_stop
-    from forersi.workflow_runtimes.runtime.workflow_runner import WorkflowRunner
+    from forersi.workflow_runtimes.runtime.session_records import read_workflow_session
 
     entry = [str(archive)] if archive is not None else ["-m", __name__]
     cwd = archive.parent if archive is not None else Path.cwd()
     session_dir = get_workflow_session_directory(session_name).resolve()
-    workflow = WorkflowRunner.read_workflow_session(session_dir)
+    workflow = read_workflow_session(session_dir)
     state = str(workflow.get("state")) if workflow is not None else ""
     task_stop = read_task_stop(session_dir)
     can_resume = state in RESUMABLE_STATES

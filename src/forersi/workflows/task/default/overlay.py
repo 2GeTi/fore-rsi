@@ -94,7 +94,7 @@ from forersi.workflow_runtimes.runtime.loader import (
     load_workflow_class_from_directory,
 )
 from forersi.workflow_runtimes.runtime.run_settlement import drain_tasks_uncancelled
-from forersi.workflow_runtimes.runtime.workflow_runner import WorkflowRunner
+from forersi.workflow_runtimes.runtime.session_records import runtime_directory
 from forersi.workflow_runtimes.types import WorkflowValidationError
 from forersi.workflows.sidecar.checker import PROMPTS_DIR as SIDECAR_CHECKER_PROMPTS_DIR
 from forersi.workflows.sidecar.knowledge.live import (
@@ -265,14 +265,11 @@ class WorkflowOverlayController:
     @staticmethod
     def switch_request_path(session_directory: Path) -> Path:
         """Return `<session>/runtime/.workflow-switch`."""
-        return WorkflowRunner.runtime_directory(session_directory) / WORKFLOW_SWITCH_REQUEST_NAME
+        return runtime_directory(session_directory) / WORKFLOW_SWITCH_REQUEST_NAME
 
     def active_state_path(self) -> Path:
         """Return `<session>/runtime/active_workflow.json`."""
-        return (
-            WorkflowRunner.runtime_directory(self._workflow.session_directory)
-            / ACTIVE_WORKFLOW_STATE_NAME
-        )
+        return runtime_directory(self._workflow.session_directory) / ACTIVE_WORKFLOW_STATE_NAME
 
     def dispatch(
         self,
@@ -1231,10 +1228,7 @@ class WorkflowOverlayController:
 
 def overlay_versions_root(session_directory: Path) -> Path:
     """Return `<session>/runtime/overlay_versions` holding inner-owned immutable overlay snapshots."""
-    return (
-        WorkflowRunner.runtime_directory(session_directory.expanduser().resolve())
-        / OVERLAY_VERSIONS_DIR_NAME
-    )
+    return runtime_directory(session_directory.expanduser().resolve()) / OVERLAY_VERSIONS_DIR_NAME
 
 
 def _compute_workflow_tree_digest(source_dir: Path) -> str:
@@ -1417,8 +1411,7 @@ def write_workflow_switch_request(
 ) -> Path:
     """Atomically persist a structured `deploy` or `rollback` request to `<session>/runtime/.workflow-switch`."""
     switch_path = (
-        WorkflowRunner.runtime_directory(session_directory.expanduser().resolve())
-        / WORKFLOW_SWITCH_REQUEST_NAME
+        runtime_directory(session_directory.expanduser().resolve()) / WORKFLOW_SWITCH_REQUEST_NAME
     )
     switch_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     payload: dict[str, object] = {
@@ -1786,7 +1779,7 @@ def write_active_workflow_state(
     snapshot_portable: bool = True,
 ) -> None:
     """Atomically write `<session>/runtime/active_workflow.json` and update portable snapshots if needed."""
-    state_path = WorkflowRunner.runtime_directory(session_directory) / ACTIVE_WORKFLOW_STATE_NAME
+    state_path = runtime_directory(session_directory) / ACTIVE_WORKFLOW_STATE_NAME
     payload: dict[str, object] = {
         "status": status,
         "workflow_dir": str(workflow_dir),
@@ -2041,9 +2034,7 @@ def _resolve_saved_overlay_directory(
     if resolved_dir is not None:
         return resolved_dir
     if allow_portable_active:
-        portable_active = (
-            WorkflowRunner.runtime_directory(session_directory) / PORTABLE_ACTIVE_WORKFLOW_DIR_NAME
-        )
+        portable_active = runtime_directory(session_directory) / PORTABLE_ACTIVE_WORKFLOW_DIR_NAME
         if (portable_active / "workflow.py").is_file():
             return portable_active.resolve()
     return resolve_archived_workflow_source(session_directory, raw_target)

@@ -338,14 +338,14 @@ class LeadCheckerPoolWorkflow[
                 if self.storage_abandoned:
                     return
                 task_stop = self.task.recorded_stop
-                if self._run_settlement.is_completed:
+                if self.run_settlement.is_completed:
                     concluded_reason = (
                         task_stop.reason if task_stop is not None else self.session_concluded_reason
                     )
                     self.retire_active_candidates(concluded_reason)
                     self.workgroups.clear_pending_inboxes()
                     self.save_checkpoint()
-                elif self._run_settlement.kind == "paused" and primary_exc is None:
+                elif self.run_settlement.kind == "paused" and primary_exc is None:
                     if task_stop is not None and not task_stop.is_budget_limit:
                         self.retire_active_candidates(task_stop.reason)
                         self.workgroups.clear_pending_inboxes()
@@ -353,7 +353,7 @@ class LeadCheckerPoolWorkflow[
                 elif (
                     isinstance(primary_exc, asyncio.CancelledError)
                     and not self.standby
-                    and not self._run_settlement.is_latched
+                    and not self.run_settlement.is_latched
                 ):
                     self.report_outcome = (
                         task_stop.reason
@@ -375,7 +375,7 @@ class LeadCheckerPoolWorkflow[
                 _finalize_lead_pool_state,
             )
 
-        return None if self._run_settlement.is_completed else WorkflowState.STOPPED
+        return None if self.run_settlement.is_completed else WorkflowState.STOPPED
 
     async def close_workflow(self) -> None:
         """Persist checkpoint, freeze the active task clock, and wake waiting monitors on shutdown."""
@@ -477,8 +477,8 @@ class LeadCheckerPoolWorkflow[
         active_exception: BaseException | None = None,
     ) -> bool:
         """Return whether `LeadCheckerPoolWorkflow.run_workflow` is concluding naturally (`None`)."""
-        if self._run_settlement.is_latched:
-            return self._run_settlement.is_completed
+        if self.run_settlement.is_latched:
+            return self.run_settlement.is_completed
         if (
             self.pausing_on_shutdown
             or active_exception is not None
@@ -1398,7 +1398,7 @@ class LeadCheckerPoolWorkflow[
     def _latch_lead_primary_exit(self, active_exception: BaseException | None = None) -> None:
         """Idempotently latch the `LeadCheckerPoolWorkflow` outcome before async sidecar teardown."""
         if active_exception is not None:
-            self._run_settlement.latch_exception(self, active_exception)
+            self.run_settlement.latch_exception(self, active_exception)
             return
         task_stop = self.task.recorded_stop
         if (
@@ -1411,7 +1411,7 @@ class LeadCheckerPoolWorkflow[
                 if task_stop is not None
                 else (self.operator_pause_reason or self.report_outcome)
             )
-            self._run_settlement.latch_outcome(
+            self.run_settlement.latch_outcome(
                 self,
                 completed=False,
                 report_outcome=outcome_text,
@@ -1426,7 +1426,7 @@ class LeadCheckerPoolWorkflow[
             if task_stop is not None
             else self.report_outcome
         )
-        self._run_settlement.latch_outcome(
+        self.run_settlement.latch_outcome(
             self,
             completed=True,
             report_outcome=outcome_text,

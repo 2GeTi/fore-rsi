@@ -338,7 +338,7 @@ class BaseWorkflow(ABC):
         self._initialize_session_knowledge()
         self.workgroups: Workgroups = Workgroups(self)
         self.terminal_session_name: str = self.session_directory.name
-        self._expected_terminal_socket: Path | None = None
+        self.expected_terminal_socket: Path | None = None
         self.subworkflow_pane_prefix: str | None = None
         self.active_workspace_id: str = ""
         self.resume = False
@@ -351,7 +351,7 @@ class BaseWorkflow(ABC):
         self._saved_tool_calls_warmed = False
         self.shutting_down = False
         self.host_cancelled = False
-        self._run_settlement = RunSettlement()
+        self.run_settlement = RunSettlement()
         self.pausing_on_shutdown = False
         self.storage_abandoned = False
         self.stop_reason: str | None = None
@@ -527,10 +527,7 @@ class BaseWorkflow(ABC):
         """Return `True` when this host or its root/enclosing parent is tearing down on explicit operator stop."""
         if self.host_cancelled:
             return True
-        if (
-            self._expected_terminal_socket is not None
-            and not self._expected_terminal_socket.exists()
-        ):
+        if self.expected_terminal_socket is not None and not self.expected_terminal_socket.exists():
             return True
         if (
             self.enclosing_parent_workflow is not None
@@ -1174,7 +1171,9 @@ class BaseWorkflow(ABC):
         retire: bool = False,
     ) -> None:
         """Release persisted background or external session resources on explicit stop or delete."""
-        from forersi.workflow_runtimes.runtime.workflow_runner import WorkflowRunner
+        from forersi.workflow_runtimes.runtime.session_records import (
+            resolve_saved_workflow_class,
+        )
 
         sub_root = session_directory / WorkflowConfig.SUBWORKFLOWS_DIR_NAME
         if not sub_root.is_dir():
@@ -1191,7 +1190,7 @@ class BaseWorkflow(ABC):
         for child_dir in child_dirs:
             if child_dir.resolve() == resolved_self:
                 continue
-            child_cls = WorkflowRunner.resolve_saved_workflow_class(child_dir)
+            child_cls = resolve_saved_workflow_class(child_dir)
             await child_cls.cleanup_stopped_session_resources(
                 child_dir,
                 reason=reason,
@@ -1211,7 +1210,7 @@ class BaseWorkflow(ABC):
             discover_persisted_session_knowledge_roots,
         )
         from forersi.workflow_runtimes.monitoring.budget_pacing import redact_worker_budget_figures
-        from forersi.workflow_runtimes.runtime.workflow_runner import WorkflowRunner
+        from forersi.workflow_runtimes.runtime.session_records import session_record_file
         from forersi.workflow_runtimes.workspaces.reclamation import (
             reclaim_retired_workspaces,
         )
@@ -1248,10 +1247,7 @@ class BaseWorkflow(ABC):
                 pool,
                 session_directory / WorkflowConfig.WORKSPACES_DIR_NAME,
             )
-            record_path = (
-                WorkflowRunner.runtime_directory(session_directory)
-                / WorkflowConfig.SESSION_RECORD_NAME
-            )
+            record_path = session_record_file(session_directory)
             try:
                 record = read_json_object(record_path)
                 if record is not None:
@@ -1951,7 +1947,7 @@ class BaseWorkflow(ABC):
         """Mark an active `RUNNING` `runtime/workflow.json` as shutting down (`pause` or `finish`).
 
         Bridges the cleanup/snapshot window between `publish_agent_states(paused_all=True)` and
-        `WorkflowRunner.write_session_record(WorkflowState.STOPPED)` so UI sidebars show
+        `WorkflowRunner._write_session_record(WorkflowState.STOPPED)` so UI sidebars show
         `Pausing…` / `Stopping…` instead of reverting to `Status: Running` + `[|| Pause]`.
         """
         if self.standby or self.storage_abandoned:

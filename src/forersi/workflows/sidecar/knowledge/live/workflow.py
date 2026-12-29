@@ -47,8 +47,8 @@ from forersi.workflow_runtimes.monitoring.telemetry_snapshot import (
     resolve_cache_subdirs,
     summarize_full_evaluation_durations,
 )
+from forersi.workflow_runtimes.runtime.session_records import read_workflow_session
 from forersi.workflow_runtimes.runtime.subworkflows import read_persisted_session_references
-from forersi.workflow_runtimes.runtime.workflow_runner import WorkflowRunner
 from forersi.workflow_runtimes.types import WorkflowState
 from forersi.workflow_runtimes.workspaces.provisioning import is_populated_checkout_directory
 
@@ -249,7 +249,7 @@ class SidecarKnowledgeLiveWorkflow(
             and not self.task.should_stop
         ):
             self.operator_interrupt.clear()
-            rec = WorkflowRunner.read_workflow_session(target_dir)
+            rec = read_workflow_session(target_dir)
             target_live = isinstance(rec, dict) and rec.get("state") == WorkflowState.RUNNING.value
 
             # Stage: resume any precheck-validated `staging_state.json` (`status="pending_review"`)

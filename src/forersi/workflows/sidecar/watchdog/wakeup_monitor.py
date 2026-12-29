@@ -56,7 +56,7 @@ from forersi.workflow_runtimes.monitoring.session_monitor import (
 from forersi.workflow_runtimes.monitoring.telemetry_snapshot import (
     collect_session_telemetry_metrics,
 )
-from forersi.workflow_runtimes.runtime.workflow_runner import WorkflowRunner
+from forersi.workflow_runtimes.runtime.session_records import read_workflow_session
 from forersi.workflow_runtimes.state_graph import discover_workflow_state_graphs
 from forersi.workflow_runtimes.types import WorkflowState
 from forersi.workflow_runtimes.workspaces.reclamation import (
@@ -706,7 +706,7 @@ async def wait_for_watchdog_anomaly(
             return list(dict.fromkeys(reasons)), pulses
 
         if parent is None:
-            rec = WorkflowRunner.read_workflow_session(target_dir)
+            rec = read_workflow_session(target_dir)
             if not isinstance(rec, dict) or rec.get("state") != WorkflowState.RUNNING.value:
                 return ["standalone_reference_inspection"], pulses
 

@@ -28,7 +28,7 @@ from forersi.workflow_runtimes.knowledge.shared_docs import (
     split_operator_intent_document,
 )
 from forersi.workflow_runtimes.monitoring.budget_pacing import read_parent_outer_session_dir
-from forersi.workflow_runtimes.runtime.workflow_runner import WorkflowRunner
+from forersi.workflow_runtimes.runtime.session_records import runtime_directory
 
 if TYPE_CHECKING:
     from forersi.workflow_runtimes.exploration_pool.task_pool_workflow import TaskPoolWorkflow
@@ -105,9 +105,7 @@ def coordinator_transcript_paths(session_directory: Path) -> list[str]:
 def bump_operator_intent_revision(session_directory: Path) -> int:
     """Increment and persist `<session>/runtime/.operator-intent-revision.json`."""
     next_revision = _read_operator_intent_revision(session_directory) + 1
-    state_path = (
-        WorkflowRunner.runtime_directory(session_directory) / _OPERATOR_INTENT_STATE_FILENAME
-    )
+    state_path = runtime_directory(session_directory) / _OPERATOR_INTENT_STATE_FILENAME
     state_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     write_private_text(state_path, json.dumps({"revision": next_revision}) + "\n")
     return next_revision
@@ -263,9 +261,7 @@ def record_task_submission_intent(
     if task_file is not None:
         expanded_task_file = task_file.expanduser()
         source_candidates.append((expanded_task_file.name, expanded_task_file))
-    portable_source = (
-        WorkflowRunner.runtime_directory(session_directory) / "task" / "source_task.md"
-    )
+    portable_source = runtime_directory(session_directory) / "task" / "source_task.md"
     source_candidates.append((portable_source.name, portable_source))
 
     uncovered_source_label = ""
@@ -409,9 +405,7 @@ def extract_operator_raw_texts(workflow: TaskPoolWorkflow) -> str:
 
 def _read_operator_intent_revision(session_directory: Path) -> int:
     """Return the persisted monotonic write counter for runtime `record_operator_intent` updates."""
-    state_path = (
-        WorkflowRunner.runtime_directory(session_directory) / _OPERATOR_INTENT_STATE_FILENAME
-    )
+    state_path = runtime_directory(session_directory) / _OPERATOR_INTENT_STATE_FILENAME
     if not state_path.is_file():
         return 0
     with suppress(OSError, UnicodeError, json.JSONDecodeError, ValueError, TypeError):

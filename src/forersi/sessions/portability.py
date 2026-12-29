@@ -702,8 +702,12 @@ def rebase_workflow_record_fields(
     prior_session_name: str | None = None,
 ) -> tuple[bool, Path, str, dict[str, str], bool]:
     """Rebase `runtime/workflow.json` fields in place and return `(changed, cache_dir, workflow_name, source_map, is_ssh)`."""
-    # Break import cycle with `workflow_runtimes.runtime.workflow_runner`.
-    from forersi.workflow_runtimes.runtime.workflow_runner import WorkflowRunner
+    # Break import cycle with `workflow_runtimes.runtime.session_records`.
+    from forersi.workflow_runtimes.runtime.session_records import (
+        has_valid_process_identity,
+        infer_saved_workflow_name,
+        matching_workflow_process,
+    )
 
     record_changed = False
     if name_changed:
@@ -742,17 +746,14 @@ def rebase_workflow_record_fields(
                 record_changed = True
     elif "standby_pid" in record or "standby_created_at" in record:
         # Un-relocated local session: preserve dead-PID `state == "running"` records untouched so
-        # `WorkflowRunner.observe_workflow_state` classifies local crashes as `INTERRUPTED`.
+        # `session_records.observe_workflow_state` classifies local crashes as `INTERRUPTED`.
         standby_pid = record.get("standby_pid")
         standby_created_at = record.get("standby_created_at")
         standby_live = (
-            WorkflowRunner.has_valid_process_identity(standby_pid, standby_created_at)
+            has_valid_process_identity(standby_pid, standby_created_at)
             and isinstance(standby_pid, int)
             and isinstance(standby_created_at, (int, float))
-            and (
-                WorkflowRunner.matching_workflow_process(standby_pid, float(standby_created_at))
-                is not None
-            )
+            and (matching_workflow_process(standby_pid, float(standby_created_at)) is not None)
         )
         if not standby_live:
             record.pop("standby_pid", None)
@@ -848,7 +849,7 @@ def rebase_workflow_record_fields(
                     record["task"] = str(rebased_task)
                     record_changed = True
 
-    workflow_name = WorkflowRunner.infer_saved_workflow_name(session_root, record)
+    workflow_name = infer_saved_workflow_name(session_root, record)
     workflow_source_map: dict[str, str] = {}
     if not is_ssh_mirror:
         saved_spec = str(record.get("workflow_spec") or workflow_name)

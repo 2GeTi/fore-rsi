@@ -73,7 +73,15 @@ from forersi.workflow_runtimes.runtime.loader import (
     discover_builtin_workflows,
     load_workflow_class,
 )
-from forersi.workflow_runtimes.runtime.workflow_runner import WorkflowRunner
+from forersi.workflow_runtimes.runtime.session_records import (
+    infer_saved_workflow_name,
+    read_workflow_session,
+    resolve_saved_workflow_class,
+    resume_request_path,
+    runtime_directory,
+    stop_request_path,
+)
+from forersi.workflow_runtimes.runtime.session_teardown import stop_workflow_session
 from forersi.workflow_runtimes.types import WorkflowState
 
 from .checkpoint import DEFAULT_OUTER_WAKE_EVENTS, MIN_OUTER_WAKE_EVENTS, RsiCheckpoint
@@ -147,11 +155,9 @@ async def validate_non_recursive_inner_session(
             "(such as the `#0` snapshot directory, `task-default`, or `task-inference`)."
         )
 
-    record_file = (
-        WorkflowRunner.runtime_directory(resolved_inner) / WorkflowConfig.SESSION_RECORD_NAME
-    )
+    record_file = runtime_directory(resolved_inner) / WorkflowConfig.SESSION_RECORD_NAME
     checkpoint_file = (
-        WorkflowRunner.runtime_directory(resolved_inner)
+        runtime_directory(resolved_inner)
         / WorkflowConfig.WORKFLOW_RUNTIME_DIR_NAME
         / "checkpoint.json"
     )
@@ -169,9 +175,7 @@ async def validate_non_recursive_inner_session(
 
     has_saved_identity = raw_record is not None or checkpoint_file.is_file()
     inferred_name = (
-        WorkflowRunner.infer_saved_workflow_name(resolved_inner, raw_record)
-        if has_saved_identity
-        else ""
+        infer_saved_workflow_name(resolved_inner, raw_record) if has_saved_identity else ""
     )
     raw_spec = str((raw_record or {}).get("workflow_spec") or "").strip()
     is_recursive_rsi = inferred_name == workflow.workflow_name or raw_spec == workflow.workflow_name
@@ -346,7 +350,7 @@ def default_outer_wave_events(
     target_dir = inner_dir or workflow.resolve_active_inner_directory()
     explorer_slots = 0
     if target_dir is not None and target_dir.is_dir():
-        states_file = WorkflowRunner.runtime_directory(target_dir) / "agent_states.json"
+        states_file = runtime_directory(target_dir) / "agent_states.json"
         if states_file.is_file():
             with suppress(OSError, UnicodeError, json.JSONDecodeError):
                 payload = json.loads(states_file.read_text(encoding="utf-8"))
@@ -467,12 +471,12 @@ def resolve_bootstrap_inner_workflow_target(workflow: RsiDefaultWorkflow) -> str
     ref_specs: list[str] = []
     for ref in workflow.reference_sessions:
         with suppress(OSError, ValueError):
-            rec = WorkflowRunner.read_workflow_session(ref.directory)
+            rec = read_workflow_session(ref.directory)
             if isinstance(rec, Mapping):
                 raw_spec = str(rec.get("workflow_spec") or "").strip()
                 if raw_spec:
                     ref_specs.append(raw_spec)
-            inferred = WorkflowRunner.infer_saved_workflow_name(ref.directory, rec)
+            inferred = infer_saved_workflow_name(ref.directory, rec)
             if inferred and inferred not in ref_specs:
                 ref_specs.append(inferred)
 
@@ -671,7 +675,7 @@ def sync_outer_operator_intent_to_inner(
         outer_charter_block = None if independent_inner_charter else raw_outer_charter
         inner_intent_path = operator_intent_file_path(target_inner)
         inner_record_exists = (
-            WorkflowRunner.runtime_directory(target_inner) / WorkflowConfig.SESSION_RECORD_NAME
+            runtime_directory(target_inner) / WorkflowConfig.SESSION_RECORD_NAME
         ).is_file()
         try:
             if not inner_intent_path.is_file():
@@ -800,11 +804,11 @@ async def resume_paused_managed_inner_sessions(workflow: RsiDefaultWorkflow) -> 
                 or not resolved_inner.is_dir()
             ):
                 continue
-            inner_record = WorkflowRunner.read_workflow_session(resolved_inner)
+            inner_record = read_workflow_session(resolved_inner)
             if inner_record is None:
                 continue
             if (
-                WorkflowRunner.infer_saved_workflow_name(resolved_inner, inner_record)
+                infer_saved_workflow_name(resolved_inner, inner_record)
                 == workflow.workflow_name
             ):
                 continue
@@ -849,7 +853,7 @@ async def resume_paused_managed_inner_sessions(workflow: RsiDefaultWorkflow) -> 
                 inner_record.get("remote_ssh_target")
             ):
                 write_private_text(
-                    WorkflowRunner.resume_request_path(resolved_inner),
+                    resume_request_path(resolved_inner),
                     "resume\n",
                 )
                 resumed.append(resolved_inner.name)
@@ -865,7 +869,7 @@ async def resume_paused_managed_inner_sessions(workflow: RsiDefaultWorkflow) -> 
         await _await_inner_resume_progress_aware(workflow, resumed_dirs)
         terminal_names: set[str] = set()
         for target_dir in resumed_dirs:
-            rec = WorkflowRunner.read_workflow_session(target_dir)
+            rec = read_workflow_session(target_dir)
             state = str((rec or {}).get("state") or "").strip().lower()
             if state in (WorkflowState.FAILED.value, WorkflowState.COMPLETED.value):
                 terminal_names.add(target_dir.name)
@@ -876,12 +880,12 @@ async def resume_paused_managed_inner_sessions(workflow: RsiDefaultWorkflow) -> 
 
 def _snapshot_inner_lifecycle_progress_token(inner_dir: Path) -> tuple[object, ...]:
     """Read an O(1) progress token across inner `runtime/` files and `report.md` to detect active shutdown/startup."""
-    runtime_dir = WorkflowRunner.runtime_directory(inner_dir)
-    rec = WorkflowRunner.read_workflow_session(inner_dir) or {}
+    runtime_dir = runtime_directory(inner_dir)
+    rec = read_workflow_session(inner_dir) or {}
     state = str(rec.get("state") or "").strip().lower()
     stopping_mode = str(rec.get("stopping_mode") or "").strip().lower()
-    stop_req_present = WorkflowRunner.stop_request_path(inner_dir).is_file()
-    resume_req_present = WorkflowRunner.resume_request_path(inner_dir).is_file()
+    stop_req_present = stop_request_path(inner_dir).is_file()
+    resume_req_present = resume_request_path(inner_dir).is_file()
     file_sigs: list[tuple[int, int]] = []
     for candidate in (
         runtime_dir / WorkflowConfig.SESSION_RECORD_NAME,
@@ -920,7 +924,7 @@ async def _await_inner_resume_progress_aware(
         now = monotonic()
         still_waiting: list[Path] = []
         for target_dir in pending_dirs:
-            rec = WorkflowRunner.read_workflow_session(target_dir)
+            rec = read_workflow_session(target_dir)
             state = str((rec or {}).get("state") or "").strip().lower()
             if state in (
                 WorkflowState.RUNNING.value,
@@ -958,7 +962,7 @@ async def _await_inner_pause_progress_aware(
     last_token = _snapshot_inner_lifecycle_progress_token(inner_dir)
     last_progress_at = started
     while monotonic() < hard_deadline:
-        current = WorkflowRunner.read_workflow_session(inner_dir)
+        current = read_workflow_session(inner_dir)
         if (
             current is None
             or str(current.get("state") or "").strip().lower() != WorkflowState.RUNNING.value
@@ -993,10 +997,10 @@ async def stop_managed_inner_sessions(
             if pause_only:
                 if snap.state != WorkflowState.RUNNING.value:
                     continue
-                write_private_text(WorkflowRunner.stop_request_path(inner_dir), "pause\n")
+                write_private_text(stop_request_path(inner_dir), "pause\n")
                 paused_cleanly = await _await_inner_pause_progress_aware(inner_dir)
                 if not paused_cleanly:
-                    await WorkflowRunner.stop_workflow_session(
+                    await stop_workflow_session(
                         snap.session_name,
                         inner_dir.parent,
                         best_effort=True,
@@ -1006,7 +1010,7 @@ async def stop_managed_inner_sessions(
             if snap.state == WorkflowState.RUNNING.value:
                 await stop_session(snap.session_name, inner_dir.parent)
             elif snap.state != WorkflowState.COMPLETED.value:
-                inner_cls = WorkflowRunner.resolve_saved_workflow_class(inner_dir)
+                inner_cls = resolve_saved_workflow_class(inner_dir)
                 target_cls = BaseWorkflow if issubclass(inner_cls, type(workflow)) else inner_cls
                 await target_cls.cleanup_stopped_session_resources(
                     inner_dir,
@@ -1024,7 +1028,7 @@ async def cleanup_managed_inner_sessions(
     """Cascade explicit stop/delete resource teardown across managed non-reference inner sessions."""
     for resolved_inner in iter_saved_managed_inner_directories(session_directory):
         stop_detached_recovery_helpers(resolved_inner)
-        inner_session = WorkflowRunner.read_workflow_session(resolved_inner)
+        inner_session = read_workflow_session(resolved_inner)
         if inner_session is None:
             continue
         inner_state = str(inner_session.get("state") or "").strip().lower()
@@ -1041,13 +1045,13 @@ async def cleanup_managed_inner_sessions(
                 stopped_via_manager = True
             if not stopped_via_manager:
                 with suppress(OSError, ValueError, RuntimeError):
-                    await WorkflowRunner.stop_workflow_session(
+                    await stop_workflow_session(
                         resolved_inner.name,
                         resolved_inner.parent,
                         best_effort=True,
                         teardown_leases=False,
                     )
-        inner_cls = WorkflowRunner.resolve_saved_workflow_class(resolved_inner, inner_session)
+        inner_cls = resolve_saved_workflow_class(resolved_inner, inner_session)
         target_cls = BaseWorkflow if issubclass(inner_cls, outer_workflow_cls) else inner_cls
         await target_cls.cleanup_stopped_session_resources(
             resolved_inner,
@@ -1066,7 +1070,7 @@ async def finalize_paused_managed_inner_sessions(
     for resolved_inner in iter_saved_managed_inner_directories(session_directory, saved_checkpoint):
         with suppress(OSError, ValueError, RuntimeError):
             stop_detached_recovery_helpers(resolved_inner)
-            inner_session = WorkflowRunner.read_workflow_session(resolved_inner)
+            inner_session = read_workflow_session(resolved_inner)
             if inner_session is None:
                 continue
             inner_state = str(inner_session.get("state") or "").strip().lower()
@@ -1076,20 +1080,20 @@ async def finalize_paused_managed_inner_sessions(
                 inner_session.get("standby_live")
             ):
                 write_private_text(
-                    WorkflowRunner.stop_request_path(resolved_inner),
+                    stop_request_path(resolved_inner),
                     "finish\n",
                 )
                 continue
             existing_stop = read_task_stop(resolved_inner)
             if existing_stop is not None and not existing_stop.is_budget_limit:
-                WorkflowRunner.stop_request_path(resolved_inner).unlink(missing_ok=True)
+                stop_request_path(resolved_inner).unlink(missing_ok=True)
                 continue
-            inner_cls = WorkflowRunner.resolve_saved_workflow_class(resolved_inner, inner_session)
+            inner_cls = resolve_saved_workflow_class(resolved_inner, inner_session)
             if issubclass(inner_cls, outer_workflow_cls):
                 await BaseWorkflow.finalize_paused_session_stop(resolved_inner, reason)
             else:
                 await inner_cls.finalize_paused_session_stop(resolved_inner, reason)
-            WorkflowRunner.stop_request_path(resolved_inner).unlink(missing_ok=True)
+            stop_request_path(resolved_inner).unlink(missing_ok=True)
 
 
 # ------------------------------------------------------------------
@@ -1113,12 +1117,10 @@ def _inner_owns_independent_task_charter(workflow: RsiDefaultWorkflow, target_in
     """Return `True` when `target_inner` owns an independent benchmark task charter distinct from outer RSI."""
     if detect_distinct_inner_task_file(workflow) is not None:
         return True
-    inner_source_task = WorkflowRunner.runtime_directory(target_inner) / "task" / "source_task.md"
+    inner_source_task = runtime_directory(target_inner) / "task" / "source_task.md"
     if inner_source_task.is_file():
         outer_source_candidates = [
-            WorkflowRunner.runtime_directory(workflow.session_directory)
-            / "task"
-            / "source_task.md",
+            runtime_directory(workflow.session_directory) / "task" / "source_task.md",
             *([workflow.config.task.expanduser()] if workflow.config.task is not None else []),
         ]
         outer_source = next((p for p in outer_source_candidates if p.is_file()), None)
