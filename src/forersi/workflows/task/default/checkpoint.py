@@ -144,6 +144,7 @@ class DeterministicSchedulerCheckpoint(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
     contract: DeterministicEvalContract | None = None
+    contract_owner: str | None = None
     readonly_manifest: ReadonlyIntegrityManifest | None = None
     fault_reason: str | None = None
     resident_topology_by_group: dict[str, str] = Field(default_factory=dict)

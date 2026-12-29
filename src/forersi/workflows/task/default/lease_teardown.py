@@ -26,7 +26,7 @@ import re
 import shlex
 import socket
 import sys
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from contextlib import suppress
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
@@ -43,6 +43,7 @@ from forersi.utils.process import (
     terminate_process_tree,
 )
 from forersi.workflow_runtimes.base_workflow import redact_worker_budget_figures
+from forersi.workflow_runtimes.evaluation.report import EXPERIMENT_REPORT_FILENAME
 from forersi.workflow_runtimes.exploration_pool import (
     EXPLORATION_DB_FILENAME,
     EXPLORATIONS_DIR_NAME,
@@ -64,6 +65,7 @@ __all__ = [
     "drain_active_experiment_leases",
     "find_units_requiring_cleanup_command",
     "is_pid_alive",
+    "resolve_cleanup_item_paths",
     "run_lease_cleanup_command",
     "teardown_experiment_lease",
     "teardown_invalidated_node_lease",
@@ -239,12 +241,35 @@ async def teardown_experiment_lease(
         else:
             local_dead = await terminate_local_pid_tree(lease.pid)
         if lease.cleanup_command and not cleanup_shared:
+            item_dir, workspace_path, parent_ws_path = resolve_cleanup_item_paths(
+                workflow.exploration_pool, eid
+            )
+            contract = table.deterministic.contract
+            resolved_rung = (
+                contract.resolve_rung(lease.evaluation_mode) if contract is not None else None
+            )
             cmd_ok, status_summary, _ = await run_lease_cleanup_command(
                 workflow.session_directory,
                 workflow.runtime_directory,
                 eid,
                 lease.cleanup_command,
                 reason=reason,
+                leased_units=lease.units,
+                shared_directory=workflow.shared_directory,
+                item_directory=item_dir,
+                workspace_path=workspace_path,
+                parent_workspace_path=parent_ws_path,
+                resident_topology=table.deterministic.resident_topology_by_group.get(
+                    ",".join(lease.units)
+                ),
+                evaluation_mode=lease.evaluation_mode,
+                rung_id=resolved_rung.rung_id if resolved_rung is not None else None,
+                evaluation_scope=(
+                    contract.scope_for(lease.evaluation_mode) if contract is not None else None
+                ),
+                execution_mode=lease.execution_mode,
+                topology_key=lease.topology_key,
+                milestone_file=contract.milestone_file if contract is not None else None,
             )
         elif pid_shared or cleanup_shared:
             status_summary = "shared_pipeline_sibling_preserved"
@@ -398,16 +423,48 @@ async def teardown_saved_checkpoint_leases(
 
     runtime_dir = session_directory / WorkflowConfig.RUNTIME_DIR_NAME
     active_items = list(ckpt.interrupted_runs.items())
+    has_pool_db = (session_directory / EXPLORATIONS_DIR_NAME / EXPLORATION_DB_FILENAME).is_file()
+    lookup_pool = ExplorationPool(session_directory, read_only=retire) if has_pool_db else None
+    saved_det = ckpt.deterministic_scheduler
+    saved_contract = saved_det.contract if saved_det is not None else None
+    saved_topos = saved_det.resident_topology_by_group if saved_det is not None else {}
 
-    async def _teardown_one(eid: str, saved_pid: int | None, cleanup_cmd: str) -> tuple[bool, str]:
+    async def _teardown_one(
+        eid: str,
+        saved_pid: int | None,
+        cleanup_cmd: str,
+        *,
+        units: Sequence[str],
+        evaluation_mode: EvaluationMode | None,
+        execution_mode: str | None,
+        topology_key: str,
+    ) -> tuple[bool, str]:
         local_dead = await terminate_local_pid_tree(saved_pid)
         if cleanup_cmd:
+            item_dir, workspace_path, parent_ws_path = resolve_cleanup_item_paths(lookup_pool, eid)
+            eff_mode = evaluation_mode or "full"
+            resolved_rung = (
+                saved_contract.resolve_rung(eff_mode) if saved_contract is not None else None
+            )
             cmd_ok, status_summary, _ = await run_lease_cleanup_command(
                 session_directory,
                 runtime_dir,
                 eid,
                 cleanup_cmd,
                 reason=reason,
+                leased_units=units,
+                item_directory=item_dir,
+                workspace_path=workspace_path,
+                parent_workspace_path=parent_ws_path,
+                resident_topology=saved_topos.get(",".join(units)),
+                evaluation_mode=evaluation_mode,
+                rung_id=resolved_rung.rung_id if resolved_rung is not None else None,
+                evaluation_scope=(
+                    saved_contract.scope_for(eff_mode) if saved_contract is not None else None
+                ),
+                execution_mode=execution_mode,
+                topology_key=topology_key,
+                milestone_file=saved_contract.milestone_file if saved_contract is not None else None,
             )
         else:
             cmd_ok = True
@@ -422,10 +479,20 @@ async def teardown_saved_checkpoint_leases(
         )
 
     outcomes = await asyncio.gather(
-        *(_teardown_one(eid, saved.pid, saved.cleanup_command) for eid, saved in active_items)
+        *(
+            _teardown_one(
+                eid,
+                saved.pid,
+                saved.cleanup_command,
+                units=saved.units,
+                evaluation_mode=saved.evaluation_mode,
+                execution_mode=saved.execution_mode,
+                topology_key=saved.topology_key,
+            )
+            for eid, saved in active_items
+        )
     )
-    has_pool_db = (session_directory / EXPLORATIONS_DIR_NAME / EXPLORATION_DB_FILENAME).is_file()
-    pool = ExplorationPool(session_directory) if has_pool_db and not retire else None
+    pool = lookup_pool if not retire else None
     results: list[tuple[str, bool, str]] = []
     requeued_front: list[tuple[str, EvaluationMode]] = []
     for (eid, saved), (ok, summary) in zip(active_items, outcomes, strict=True):
@@ -629,12 +696,35 @@ async def verify_and_release_interrupted_lease(
             lease.pid is not None and any(other.pid == lease.pid for other in sibling_leases)
         )
         if run_cleanup_command and lease.cleanup_command and not cleanup_shared:
+            item_dir, workspace_path, parent_ws_path = resolve_cleanup_item_paths(
+                workflow.exploration_pool, eid
+            )
+            contract = table.deterministic.contract
+            resolved_rung = (
+                contract.resolve_rung(lease.evaluation_mode) if contract is not None else None
+            )
             cmd_ok, cmd_status, _ = await run_lease_cleanup_command(
                 workflow.session_directory,
                 workflow.runtime_directory,
                 eid,
                 lease.cleanup_command,
                 reason=f"Experimenter release_interrupted_lease ({experimenter_name}): {cleaned_note}",
+                leased_units=lease.units,
+                shared_directory=workflow.shared_directory,
+                item_directory=item_dir,
+                workspace_path=workspace_path,
+                parent_workspace_path=parent_ws_path,
+                resident_topology=table.deterministic.resident_topology_by_group.get(
+                    ",".join(lease.units)
+                ),
+                evaluation_mode=lease.evaluation_mode,
+                rung_id=resolved_rung.rung_id if resolved_rung is not None else None,
+                evaluation_scope=(
+                    contract.scope_for(lease.evaluation_mode) if contract is not None else None
+                ),
+                execution_mode=lease.execution_mode,
+                topology_key=lease.topology_key,
+                milestone_file=contract.milestone_file if contract is not None else None,
             )
             cleanup_status = cmd_status
             if not cmd_ok:
@@ -695,6 +785,34 @@ def _lease_cleanup_log_path(runtime_directory: Path, exploration_id: str) -> Pat
     ).resolve()
 
 
+def resolve_cleanup_item_paths(
+    pool: ExplorationPool | None,
+    exploration_id: str,
+) -> tuple[Path | None, Path | None, Path | None]:
+    """Best-effort resolve `(item_directory, workspace_path, parent_workspace_path)` for cleanup env."""
+    if pool is None:
+        return None, None, None
+    with suppress(FileNotFoundError, OSError, ValueError):
+        item = pool.get(exploration_id)
+        item_dir = pool.item_directory(exploration_id, item.name)
+        ws_path = (
+            Path(item.code_workspace_path).resolve()
+            if item.code_workspace_path and Path(item.code_workspace_path).is_dir()
+            else None
+        )
+        parent_ws: Path | None = None
+        parent_id = item.provisioned_from_parent_id or (
+            item.parent_exploration_ids[0] if item.parent_exploration_ids else None
+        )
+        if parent_id:
+            with suppress(FileNotFoundError, OSError, ValueError):
+                parent_item = pool.get(parent_id)
+                if parent_item.code_workspace_path and Path(parent_item.code_workspace_path).is_dir():
+                    parent_ws = Path(parent_item.code_workspace_path).resolve()
+        return item_dir, ws_path, parent_ws
+    return None, None, None
+
+
 async def run_lease_cleanup_command(
     session_directory: Path,
     runtime_directory: Path,
@@ -703,16 +821,71 @@ async def run_lease_cleanup_command(
     *,
     reason: str,
     timeout_seconds: float = _LEASE_CLEANUP_TIMEOUT_SECONDS,
+    leased_units: Sequence[str] = (),
+    shared_directory: Path | None = None,
+    item_directory: Path | None = None,
+    workspace_path: Path | None = None,
+    parent_workspace_path: Path | None = None,
+    resident_topology: str | None = None,
+    evaluation_mode: str | None = None,
+    rung_id: str | None = None,
+    evaluation_scope: str | None = None,
+    execution_mode: str | None = None,
+    topology_key: str | None = None,
+    milestone_file: str | None = None,
 ) -> tuple[bool, str, Path]:
-    """Execute a lease's registered shell `cleanup_command` with hard timeout and atomic log capture."""
+    """Execute a lease's registered shell `cleanup_command` with all 17 `FRSI_*` env vars initialized."""
     eid = exploration_id.strip()
     log_path = _lease_cleanup_log_path(runtime_directory, eid)
-    session_dir_str = str(session_directory.resolve())
+    session_root = session_directory.resolve()
+    session_dir_str = str(session_root)
+    shared_dir_str = str(
+        shared_directory.resolve() if shared_directory is not None else (session_root / "shared")
+    )
+    clean_units = [str(unit).strip() for unit in leased_units if str(unit).strip()]
+    units_csv = ",".join(clean_units)
+    unit_count_str = str(len(clean_units))
+    if item_directory is not None:
+        resolved_item = item_directory.resolve()
+        item_dir_str = str(resolved_item)
+        artifacts_str = str((resolved_item / "artifacts").resolve())
+        report_str = str((resolved_item / EXPERIMENT_REPORT_FILENAME).resolve())
+        clean_milestone = (milestone_file or "artifacts/milestones.jsonl").strip().replace("\\", "/").lstrip("/")
+        milestones_str = str((resolved_item / (clean_milestone or "artifacts/milestones.jsonl")).resolve())
+    else:
+        item_dir_str = ""
+        artifacts_str = ""
+        report_str = ""
+        milestones_str = ""
+    workspace_str = str(workspace_path.resolve()) if workspace_path is not None else ""
+    parent_ws_str = (
+        str(parent_workspace_path.resolve()) if parent_workspace_path is not None else ""
+    )
+    clean_mode = (evaluation_mode or "").strip()
+    clean_rung = (rung_id or "").strip() or clean_mode
+    clean_scope = (evaluation_scope or "").strip()
     env = {
         **os.environ,
         "PYTHONUTF8": "1",
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "ARTIFACTS_DIR": artifacts_str,
         "FRSI_SESSION_DIR": session_dir_str,
+        "FRSI_SHARED_DIR": shared_dir_str,
+        "FRSI_ITEM_DIR": item_dir_str,
+        "FRSI_ARTIFACTS_DIR": artifacts_str,
+        "FRSI_REPORT_JSON": report_str,
+        "FRSI_MILESTONES_FILE": milestones_str,
+        "FRSI_WORKSPACE": workspace_str,
+        "FRSI_PARENT_WORKSPACE": parent_ws_str,
+        "FRSI_RESIDENT_TOPOLOGY": (resident_topology or "").strip(),
+        "FRSI_EXPECTED_EXECUTION_MODE": (execution_mode or "").strip(),
+        "FRSI_TOPOLOGY_KEY": (topology_key or "").strip(),
         "FRSI_EXPLORATION_ID": eid,
+        "FRSI_EVALUATION_MODE": clean_mode,
+        "FRSI_EVALUATION_RUNG": clean_rung,
+        "FRSI_EVALUATION_SCOPE": clean_scope,
+        "FRSI_LEASED_UNITS": units_csv,
+        "FRSI_UNIT_COUNT": unit_count_str,
     }
     timed_out = False
     exit_code: int | None = None
@@ -752,6 +925,7 @@ async def run_lease_cleanup_command(
 
     log_lines = [
         f"exploration_id: {eid}",
+        f"leased_units: {units_csv or '(none)'}",
         f"reason: {reason}",
         f"cleanup_command: {command}",
         f"timeout_seconds: {timeout_seconds}",

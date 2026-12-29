@@ -2128,12 +2128,19 @@ class ExperimenterAgent(BaseAgent):
         """Complete `STUDY_ENVIRONMENT` after writing `shared/experiment_runbook.md`.
 
         Pass `evaluation_contract` whenever the task's `EvaluationLadder` (`ladder={"rungs": [...]}`)
-        runs via a standard `--workspace` / `FRSI_*` parameterized command in `shared/` so the
-        runtime's 0-token `DeterministicEvalScheduler` and read-only integrity guard execute
-        routine batches without waking LLM turns (or pass `clear_evaluation_contract=True` when
-        custom interactive `Experimenter` orchestration is required). When updating
-        `resource_units`, pass `[{"unit_id": ..., "description": ...}]` describing only objective
-        hardware or concurrency topology (never transient node IDs or frontier scores).
+        runs via parameterized `shared/` commands consuming host-injected `FRSI_*` env vars
+        (`FRSI_SESSION_DIR`, `FRSI_SHARED_DIR`, `FRSI_ITEM_DIR`, `FRSI_ARTIFACTS_DIR`,
+        `FRSI_REPORT_JSON`, `FRSI_MILESTONES_FILE`, `FRSI_WORKSPACE`, `FRSI_PARENT_WORKSPACE`,
+        `FRSI_RESIDENT_TOPOLOGY`, `FRSI_EXPECTED_EXECUTION_MODE`, `FRSI_TOPOLOGY_KEY`,
+        `FRSI_EXPLORATION_ID`, `FRSI_EVALUATION_MODE`, `FRSI_EVALUATION_RUNG`,
+        `FRSI_EVALUATION_SCOPE`, `FRSI_LEASED_UNITS`, and `FRSI_UNIT_COUNT`, or `{workspace}` /
+        `{units}` / `{report_json}` placeholders) and atomically writing `ExperimentReportSubmission`
+        JSON to the file path `$FRSI_REPORT_JSON`, so the runtime's 0-token
+        `DeterministicEvalScheduler` and read-only integrity guard execute routine batches without
+        waking LLM turns (or pass `clear_evaluation_contract=True` when custom interactive
+        `Experimenter` orchestration is required). When updating `resource_units`, pass
+        `[{"unit_id": ..., "description": ...}]` describing only objective hardware or concurrency
+        topology (never transient node IDs or frontier scores).
         """
         self.require_tool_submission("complete_environment_study")
         if not self.workflow.runbook_path.is_file():
@@ -2189,7 +2196,17 @@ class ExperimenterAgent(BaseAgent):
         clear: bool = False,
         reason: str = "",
     ) -> dict[str, object]:
-        """Register, update, or clear the session's 0-token `DeterministicEvalContract` and read-only seal."""
+        """Register, update, or clear the session's 0-token `DeterministicEvalContract` and read-only seal.
+
+        Contract commands receive all 17 `DETERMINISTIC_ENV_VAR_NAMES` (`FRSI_SESSION_DIR`,
+        `FRSI_SHARED_DIR`, `FRSI_ITEM_DIR`, `FRSI_ARTIFACTS_DIR`, `FRSI_REPORT_JSON` as the
+        output file path for `ExperimentReportSubmission` JSON, `FRSI_MILESTONES_FILE`,
+        `FRSI_WORKSPACE`, `FRSI_PARENT_WORKSPACE`, `FRSI_RESIDENT_TOPOLOGY`,
+        `FRSI_EXPECTED_EXECUTION_MODE`, `FRSI_TOPOLOGY_KEY`, `FRSI_EXPLORATION_ID`,
+        `FRSI_EVALUATION_MODE`, `FRSI_EVALUATION_RUNG`, `FRSI_EVALUATION_SCOPE`,
+        `FRSI_LEASED_UNITS`, and `FRSI_UNIT_COUNT`, plus matching `{workspace}` / `{units}` /
+        `{report_json}` placeholders).
+        """
         if (evaluation_contract is not None) == bool(clear):
             raise ToolError(
                 "Pass either `evaluation_contract={...}` to arm/update 0-token deterministic "

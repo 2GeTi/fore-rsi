@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Any, Literal
 from loguru import logger
 
 from forersi.agent_runtimes import canonical_harness_name
+from forersi.agent_runtimes.usage.store import parse_member_seat_and_generation
 from forersi.reporting import (
     BASELINE_ID,
     comparable_groups,
@@ -98,6 +99,7 @@ from .experiment_timing import (
 )
 from .lease_teardown import (
     is_pid_alive,
+    resolve_cleanup_item_paths,
     run_lease_cleanup_command,
     teardown_owner_experiment_leases,
     terminate_local_pid_tree,
@@ -372,9 +374,16 @@ class ExperimentLeaseTable:
                     continue
                 if agent is not None and agent.needs_boundary_seat_account_switch():
                     await agent.apply_pending_seat_account_switch()
-                if worker_index > 0 and (
-                    not self.runbook_ready
-                    or self.deterministic.fault_reason is not None
+                infra_worker_idx = self._preferred_infra_worker_index(
+                    desired_workers,
+                    for_fault_repair=True,
+                )
+                if (
+                    (worker_index > 0 and not self.runbook_ready)
+                    or (
+                        self.deterministic.fault_reason is not None
+                        and worker_index != infra_worker_idx
+                    )
                     or self.study_in_progress
                 ):
                     await self.workflow.wait_for_first_signal(
@@ -398,7 +407,7 @@ class ExperimentLeaseTable:
                 self.deterministic.ensure_wave_supervisor()
                 if (
                     self.deterministic.fault_reason
-                    and worker_index == 0
+                    and worker_index == infra_worker_idx
                     and self.runbook_ready
                     and not self.study_in_progress
                 ):
@@ -457,10 +466,14 @@ class ExperimentLeaseTable:
                             )
                         if self.deterministic.fault_reason == fault_note:
                             if self.deterministic.contract is not None:
-                                await self.deterministic.register_contract(
-                                    self.deterministic.contract,
-                                    owner_id=agent.agent_name if agent is not None else None,
-                                )
+                                try:
+                                    await self.deterministic.register_contract(
+                                        self.deterministic.contract,
+                                        owner_id=agent.agent_name if agent is not None else None,
+                                    )
+                                except ValueError as contract_err:
+                                    self.deterministic.fault_reason = str(contract_err)
+                                    self.workflow.save_checkpoint()
                             else:
                                 self.deterministic.fault_reason = None
                                 self.workflow.save_checkpoint()
@@ -537,7 +550,8 @@ class ExperimentLeaseTable:
                     proactive_frontier = (
                         self.resolve_proactive_infra_frontier_item()
                         if (
-                            worker_index < desired_workers
+                            worker_index == self._preferred_infra_worker_index(desired_workers)
+                            and worker_index < desired_workers
                             and self.runbook_ready
                             and not self.study_in_progress
                             and not self.workflow.has_pending_closeout_request()
@@ -3307,12 +3321,39 @@ class ExperimentLeaseTable:
                         "`verification_note` before freeing leased units."
                     )
                 if cur_lease.cleanup_command and not cleanup_shared:
+                    cleanup_item_dir, cleanup_ws_path, cleanup_parent_ws = (
+                        resolve_cleanup_item_paths(self.workflow.exploration_pool, eid)
+                    )
+                    contract = self.deterministic.contract
+                    resolved_rung = (
+                        contract.resolve_rung(cur_lease.evaluation_mode)
+                        if contract is not None
+                        else None
+                    )
                     cmd_ok, cmd_status, _ = await run_lease_cleanup_command(
                         self.workflow.session_directory,
                         self.workflow.runtime_directory,
                         eid,
                         cur_lease.cleanup_command,
                         reason=f"Experimenter submit_experiment_report ({experimenter_name})",
+                        leased_units=cur_lease.units,
+                        shared_directory=self.workflow.shared_directory,
+                        item_directory=cleanup_item_dir,
+                        workspace_path=cleanup_ws_path,
+                        parent_workspace_path=cleanup_parent_ws,
+                        resident_topology=self.deterministic.resident_topology_by_group.get(
+                            ",".join(cur_lease.units)
+                        ),
+                        evaluation_mode=cur_lease.evaluation_mode,
+                        rung_id=resolved_rung.rung_id if resolved_rung is not None else None,
+                        evaluation_scope=(
+                            contract.scope_for(cur_lease.evaluation_mode)
+                            if contract is not None
+                            else None
+                        ),
+                        execution_mode=cur_lease.execution_mode,
+                        topology_key=cur_lease.topology_key,
+                        milestone_file=contract.milestone_file if contract is not None else None,
                     )
                     if not cmd_ok:
                         cur_lease.interrupted = True
@@ -3944,6 +3985,139 @@ class ExperimentLeaseTable:
         for lease in self.active_leases.values():
             if lease.owner == prior_owner:
                 lease.owner = new_owner
+        if self.deterministic.contract_owner == prior_owner:
+            self.deterministic.contract_owner = new_owner or None
+
+    def _is_worker_available_for_infra(
+        self,
+        worker_index: int,
+        desired_workers: int,
+    ) -> bool:
+        """Return `True` when `worker_index` is in-bounds and not busy with an LLM lease."""
+        if worker_index < 0 or worker_index >= desired_workers:
+            return False
+        if worker_index in self._workers_in_run_step:
+            return False
+        live = self._live_worker_agents.get(worker_index)
+        return not self.owned_lease_ids_for_worker(
+            worker_index,
+            live,
+            desired_workers=desired_workers,
+        )
+
+    def _find_worker_index_for_agent(
+        self,
+        agent_name: str,
+        desired_workers: int,
+    ) -> int | None:
+        """Resolve which worker slot (`0 <= idx < desired_workers`) owns `agent_name`."""
+        target = agent_name.strip()
+        if not target or desired_workers <= 0:
+            return None
+        group = self.workflow.workgroups.workgroups_by_name.get(EXPERIMENTERS_WORKGROUP_NAME)
+        for idx in range(desired_workers):
+            live = self._live_worker_agents.get(idx)
+            if (
+                live is not None
+                and not live.agent_runtime.closed
+                and live.state not in (AgentState.RETIRED, AgentState.FAILED)
+                and live.agent_name == target
+            ):
+                return idx
+        for idx in range(min(desired_workers, len(self.saved_agent_names))):
+            saved_name = self.saved_agent_names[idx]
+            if (
+                saved_name == target
+                and (group is None or not group.is_member_retired(saved_name))
+            ):
+                return idx
+        _, seat_num, _ = parse_member_seat_and_generation(target)
+        seat_idx = seat_num - 1
+        if 0 <= seat_idx < desired_workers:
+            live = self._live_worker_agents.get(seat_idx)
+            if (
+                live is not None
+                and not live.agent_runtime.closed
+                and live.state not in (AgentState.RETIRED, AgentState.FAILED)
+            ):
+                return seat_idx
+            if seat_idx < len(self.saved_agent_names) and self.saved_agent_names[seat_idx]:
+                saved_seat = self.saved_agent_names[seat_idx]
+                if group is None or not group.is_member_retired(saved_seat):
+                    return seat_idx
+        return None
+
+    def _worker_has_non_interrupted_active_lease(
+        self,
+        worker_index: int,
+        desired_workers: int,
+    ) -> bool:
+        """Return `True` when `worker_index` holds an active non-interrupted LLM hardware lease."""
+        if worker_index in self._workers_in_run_step:
+            return True
+        live = self._live_worker_agents.get(worker_index)
+        owned_ids = self.owned_lease_ids_for_worker(
+            worker_index,
+            live,
+            desired_workers=desired_workers,
+        )
+        return any(
+            (lease := self.active_leases.get(eid)) is not None and not lease.interrupted
+            for eid in owned_ids
+        )
+
+    def _preferred_infra_worker_index(
+        self,
+        desired_workers: int,
+        *,
+        for_fault_repair: bool = False,
+    ) -> int:
+        """Select the single authoritative worker slot for `deterministic_fault_repair` and `proactive_frontier_infra`.
+
+        Priority:
+            1. The seat that authored and registered `deterministic.contract` (`contract_owner`),
+               preserving its warm context whenever it is available (for fault repair, also pinned
+               when it only holds an interrupted lease awaiting cleanup rather than a live run).
+            2. An already-live or saved warm available `Experimenter` seat (handling pre-fix
+               checkpoints such as `["", "experimenter-2"]` where `contract_owner` was absent, or
+               when `contract_owner` is occupied with a long-running non-interrupted LLM lease).
+            3. The lowest available worker slot, falling back to `owner_idx` or `0`.
+        """
+        if desired_workers <= 1:
+            return 0
+        owner_idx: int | None = None
+        if owner_name := self.deterministic.contract_owner:
+            owner_idx = self._find_worker_index_for_agent(owner_name, desired_workers)
+            if owner_idx is not None:
+                owner_eligible = (
+                    not self._worker_has_non_interrupted_active_lease(owner_idx, desired_workers)
+                    if for_fault_repair
+                    else self._is_worker_available_for_infra(owner_idx, desired_workers)
+                )
+                if owner_eligible:
+                    return owner_idx
+        for idx in range(desired_workers):
+            live = self._live_worker_agents.get(idx)
+            if (
+                live is not None
+                and not live.agent_runtime.closed
+                and live.state not in (AgentState.RETIRED, AgentState.FAILED)
+                and self._is_worker_available_for_infra(idx, desired_workers)
+            ):
+                return idx
+        group = self.workflow.workgroups.workgroups_by_name.get(EXPERIMENTERS_WORKGROUP_NAME)
+        for idx in range(min(desired_workers, len(self.saved_agent_names))):
+            saved_name = self.saved_agent_names[idx]
+            if (
+                saved_name
+                and (group is None or not group.is_member_retired(saved_name))
+                and self._is_worker_available_for_infra(idx, desired_workers)
+            ):
+                return idx
+        for idx in range(desired_workers):
+            if self._is_worker_available_for_infra(idx, desired_workers):
+                return idx
+        return owner_idx if owner_idx is not None else 0
 
     def _all_lease_ids_handled_in_turn(
         self,

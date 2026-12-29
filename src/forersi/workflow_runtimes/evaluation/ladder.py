@@ -52,6 +52,7 @@ from forersi.workflow_runtimes.types import BASELINE_ID
 
 __all__ = [
     "AUTO_EVAL_AGENT_NAME",
+    "DETERMINISTIC_ENV_VAR_NAMES",
     "DETERMINISTIC_EVAL_LOG_RELPATH",
     "MAX_AFFINITY_BYPASS_COUNT",
     "MAX_INLINE_FAST_SCREEN_SECONDS",
@@ -116,7 +117,7 @@ _PLACEHOLDER_TOKEN_RE = re.compile(
     r"artifacts_dir|report_json|milestones_file|item_dir|"
     r"exploration_id|evaluation_mode|rung_id|evaluation_scope|session_dir|shared_dir|units|unit_count)\}"
 )
-_CONTRACT_ENV_VAR_NAMES: frozenset[str] = frozenset(
+DETERMINISTIC_ENV_VAR_NAMES: frozenset[str] = frozenset(
     {
         "FRSI_SESSION_DIR",
         "FRSI_SHARED_DIR",
@@ -137,17 +138,40 @@ _CONTRACT_ENV_VAR_NAMES: frozenset[str] = frozenset(
         "FRSI_UNIT_COUNT",
     }
 )
+_COMMON_FRSI_ENV_TYPOS: Mapping[str, tuple[str, str]] = {
+    "FRSI_WS": ("FRSI_WORKSPACE", "{workspace}"),
+    "FRSI_WORK_DIR": ("FRSI_WORKSPACE", "{workspace}"),
+    "FRSI_WORKDIR": ("FRSI_WORKSPACE", "{workspace}"),
+    "FRSI_RESOURCE_UNIT": ("FRSI_LEASED_UNITS", "{units}"),
+    "FRSI_RESOURCE_UNITS": ("FRSI_LEASED_UNITS", "{units}"),
+    "FRSI_UNIT": ("FRSI_LEASED_UNITS", "{units}"),
+    "FRSI_UNITS": ("FRSI_LEASED_UNITS", "{units}"),
+    "FRSI_UNIT_ID": ("FRSI_LEASED_UNITS", "{units}"),
+    "FRSI_SLOT": ("FRSI_LEASED_UNITS", "{units}"),
+    "FRSI_SLOTS": ("FRSI_LEASED_UNITS", "{units}"),
+    "FRSI_REPORT_PATH": ("FRSI_REPORT_JSON", "{report_json}"),
+    "FRSI_REPORT": ("FRSI_REPORT_JSON", "{report_json}"),
+    "FRSI_ARTIFACTS": ("FRSI_ARTIFACTS_DIR", "{artifacts_dir}"),
+    "FRSI_ARTIFACT_DIR": ("FRSI_ARTIFACTS_DIR", "{artifacts_dir}"),
+    "FRSI_EXP_ID": ("FRSI_EXPLORATION_ID", "{exploration_id}"),
+    "FRSI_NODE_ID": ("FRSI_EXPLORATION_ID", "{exploration_id}"),
+    "FRSI_RUNG": ("FRSI_EVALUATION_RUNG", "{rung_id}"),
+    "FRSI_MODE": ("FRSI_EVALUATION_MODE", "{evaluation_mode}"),
+    "FRSI_SCOPE": ("FRSI_EVALUATION_SCOPE", "{evaluation_scope}"),
+}
 _FRSI_ENV_ASSIGN_RE = re.compile(
-    r"""(?:^|[\s;&|('"`])(?:(?:export|local|readonly|declare|typeset)(?:\s+-[A-Za-z]+)*\s+)?(FRSI_[A-Za-z0-9_]+)\+?="""
+    r"""(?:^|[\s;&|()'"`])(?:(?:export|local|readonly|declare|typeset)(?:\s+-[A-Za-z]+)*\s+)?(FRSI_[A-Za-z0-9_]+)\+?="""
 )
 _FRSI_FOR_SELECT_BIND_RE = re.compile(
-    r"""(?:^|[\s;&|('"`])(?:for|select)\s+(FRSI_[A-Za-z0-9_]+)\b"""
+    r"""(?:^|[\s;&|()'"`])(?:for|select)\s+(FRSI_[A-Za-z0-9_]+)\b"""
 )
 _FRSI_PRINTF_V_BIND_RE = re.compile(r"""\bprintf\s+-v\s+(FRSI_[A-Za-z0-9_]+)\b""")
-_FRSI_READ_CMD_RE = re.compile(r"""(?:^|[\s;&|('"`])read\b((?:"[^"]*"|'[^']*'|[^;&|\n)`'"])+)""")
+_FRSI_READ_CMD_RE = re.compile(r"""(?:^|[\s;&|()'"`])read\b((?:"[^"]*"|'[^']*'|[^;&|\n)`'"])+)""")
 _FRSI_DEFAULT_ASSIGN_RE = re.compile(r"""\$\{(FRSI_[A-Za-z0-9_]+):?=""")
 _FRSI_IDENT_RE = re.compile(r"FRSI_[A-Za-z0-9_]+")
 _READ_FLAGS_WITH_VALUE = frozenset({"d", "i", "n", "N", "p", "t", "u"})
+_IGNORED_BYTECODE_DIR_NAMES = frozenset({"__pycache__"})
+_IGNORED_BYTECODE_SUFFIXES = frozenset({".pyc", ".pyo"})
 _SHARED_SCRIPT_REF_RE = re.compile(
     r"""(?:(?:\{shared_dir\}|\$\{?FRSI_SHARED_DIR\}?|\{session_dir\}/shared|\$\{?FRSI_SESSION_DIR\}?/shared)/|(?:^|[\s"'`=])(?:\./)?shared/)([A-Za-z0-9._/-]+)"""
 )
@@ -170,15 +194,19 @@ _SPEC_EXPLICIT_TOPOLOGY_RE = re.compile(
     re.IGNORECASE,
 )
 _CONFLICT_MARKER_RE = re.compile(r"^(?:<<<<<<< |=======$|>>>>>>> )", re.MULTILINE)
-_POSIX_INFRA_STDERR_SIGNATURES = (
+_UNAMBIGUOUS_INFRA_STDERR_SIGNATURES = (
     "no space left on device",
     "address already in use",
     "eaddrinuse",
+    "host key verification failed",
+    "all predefined address pools have been fully subnetted",
+    "could not find an available, non-overlapping ipv4 address pool",
+)
+_TAIL_INFRA_STDERR_SIGNATURES = (
     "connection refused",
     "connection timed out",
     "broken pipe",
     "network is unreachable",
-    "host key verification failed",
 )
 
 type _DeterministicEvalMode = str
@@ -1081,6 +1109,8 @@ def _verify_readonly_integrity_manifest(
     expected_paths: set[Path] = set()
 
     for entry in manifest.entries:
+        if _is_python_bytecode_path(Path(entry.path)):
+            continue
         path = _resolve_manifest_path(
             session_root, entry.path, in_session_shared=entry.in_session_shared
         )
@@ -1153,6 +1183,8 @@ def _verify_readonly_integrity_manifest(
         ws_root = workspace_path.resolve()
         expected_ws_paths: set[Path] = set()
         for entry in manifest.workspace_entries:
+            if _is_python_bytecode_path(Path(entry.path)):
+                continue
             rel = entry.path.strip().replace("\\", "/").lstrip("/")
             if not rel or ".." in Path(rel).parts:
                 return f"Invalid workspace-relative read-only path in manifest: `{entry.path}`."
@@ -1332,7 +1364,7 @@ def seal_readonly_integrity_manifest(
     seen_dirs: set[Path] = set()
 
     for root in roots:
-        if root.is_file() and root not in seen_files:
+        if root.is_file() and not _is_python_bytecode_path(root) and root not in seen_files:
             seen_files.add(root)
             files_to_seal.append(root)
         elif root.is_dir():
@@ -1970,7 +2002,7 @@ async def execute_deterministic_evaluation(
         )
         return _outcome(outcome_kind, detail, topo=kept_topo)
 
-    log_tail = await asyncio.to_thread(_read_log_tail, log_path)
+    log_tail, matched_infra_line = await asyncio.to_thread(_read_log_tail_and_infra_match, log_path)
     if exploration_id != BASELINE_ID and exit_code == _CANDIDATE_BOUNCE_EXIT_CODE:
         return _outcome(
             "candidate_bounced",
@@ -1978,22 +2010,32 @@ async def execute_deterministic_evaluation(
             topo="" if cleanup_ran else (resident_topology or ""),
         )
 
+    missing_report_on_exit_zero = not timed_out and not stalled and exit_code == 0
     failure_summary = (
         f"Evaluation timed out after {timeout_seconds:.0f}s"
         if timed_out
         else (
             f"Evaluation stalled with zero artifact/log progress for {stall_limit:.0f}s"
             if stalled and stall_limit is not None
-            else f"Evaluator exited with code {exit_code} without writing `{EXPERIMENT_REPORT_FILENAME}`"
+            else (
+                f"Evaluator exited with code 0 without writing `{EXPERIMENT_REPORT_FILENAME}` "
+                "at `$FRSI_REPORT_JSON` (contract harness must atomically write JSON to "
+                "`$FRSI_REPORT_JSON` / `{report_json}` rather than stdout)"
+                if missing_report_on_exit_zero
+                else f"Evaluator exited with code {exit_code} without writing `{EXPERIMENT_REPORT_FILENAME}`"
+            )
         )
     )
+    if matched_infra_line and matched_infra_line not in log_tail:
+        failure_summary = f"{failure_summary}: {matched_infra_line}"
     if log_tail:
         failure_summary = f"{failure_summary}: {log_tail}"
 
     is_infra = (
         exploration_id == BASELINE_ID
+        or missing_report_on_exit_zero
         or exit_code in (126, 127, 255)
-        or any(sig in log_tail.lower() for sig in _POSIX_INFRA_STDERR_SIGNATURES)
+        or bool(matched_infra_line)
     )
     return _outcome("infra_fault" if is_infra else "candidate_crashed", failure_summary)
 
@@ -2599,15 +2641,24 @@ def validate_contract_env_references(
     if contract.cleanup_command:
         labeled_commands.append(("cleanup_command", contract.cleanup_command))
 
-    ambient_allowed = frozenset(allowed_env_vars or ())
+    ambient_allowed = frozenset(allowed_env_vars or ()) - _COMMON_FRSI_ENV_TYPOS.keys()
     errors: list[str] = []
-    valid_list = ", ".join(sorted(_CONTRACT_ENV_VAR_NAMES))
+    valid_list = ", ".join(sorted(DETERMINISTIC_ENV_VAR_NAMES))
     for label, cmd in labeled_commands:
         inline_defined = _collect_inline_defined_frsi_vars(cmd)
-        allowed = _CONTRACT_ENV_VAR_NAMES | inline_defined | ambient_allowed
-        unknown = _find_unknown_frsi_env_refs(cmd, allowed_names=allowed)
+        allowed = DETERMINISTIC_ENV_VAR_NAMES | inline_defined | ambient_allowed
+        unknown = _find_unknown_frsi_env_refs(
+            cmd,
+            allowed_names=allowed,
+            inline_defined=inline_defined,
+        )
         if unknown:
-            bad_list = ", ".join(f"`${name}`" for name in unknown)
+            bad_list = ", ".join(
+                f"`${name}` (use `${hint[0]}` or `{hint[1]}`)"
+                if (hint := _COMMON_FRSI_ENV_TYPOS.get(name)) is not None
+                else f"`${name}`"
+                for name in unknown
+            )
             errors.append(
                 f"`{label}` references unknown `FRSI_*` environment variable(s) {bad_list} "
                 f"(supported contract variables: {valid_list})."
@@ -2648,7 +2699,12 @@ def _collect_inline_defined_frsi_vars(cmd: str) -> set[str]:
     return defined
 
 
-def _find_unknown_frsi_env_refs(cmd: str, *, allowed_names: Collection[str]) -> list[str]:
+def _find_unknown_frsi_env_refs(
+    cmd: str,
+    *,
+    allowed_names: Collection[str],
+    inline_defined: Collection[str] = (),
+) -> list[str]:
     """Scan unquoted and double-quoted shell text for active `$FRSI_*` references outside `allowed_names`."""
     unknown: set[str] = set()
     in_single = False
@@ -2675,15 +2731,21 @@ def _find_unknown_frsi_env_refs(cmd: str, *, allowed_names: Collection[str]) -> 
             continue
         if ch == "$" and i + 1 < n:
             if cmd[i + 1] == "{":
-                match = _FRSI_IDENT_RE.match(cmd, i + 2)
+                pos = i + 2
+                while pos < n and cmd[pos].isspace():
+                    pos += 1
+                if pos < n and cmd[pos] in ("#", "!"):
+                    pos += 1
+                match = _FRSI_IDENT_RE.match(cmd, pos)
                 if match is not None:
                     var_name = match.group(0)
                     end_idx = match.end()
                     rest = cmd[end_idx:]
-                    if (
-                        not rest.startswith((":-", ":=", ":+", "-", "=", "+"))
-                        and var_name not in allowed_names
-                    ):
+                    is_defaulted = rest.startswith((":-", ":=", ":+", "-", "=", "+"))
+                    is_known_typo = (
+                        var_name in _COMMON_FRSI_ENV_TYPOS and var_name not in inline_defined
+                    )
+                    if (not is_defaulted or is_known_typo) and var_name not in allowed_names:
                         unknown.add(var_name)
                     i = end_idx
                     continue
@@ -2697,6 +2759,13 @@ def _find_unknown_frsi_env_refs(cmd: str, *, allowed_names: Collection[str]) -> 
                     continue
         i += 1
     return sorted(unknown)
+
+
+def _is_python_bytecode_path(path: Path) -> bool:
+    """Return `True` for `__pycache__` directories or `.pyc`/`.pyo` bytecode artifacts."""
+    return path.suffix.lower() in _IGNORED_BYTECODE_SUFFIXES or any(
+        part in _IGNORED_BYTECODE_DIR_NAMES for part in path.parts
+    )
 
 
 def _purge_workspace_readonly_bytecode(
@@ -3150,9 +3219,10 @@ def _normalize_and_validate_report_file(
     )
 
 
-def _read_log_tail(log_path: Path, *, max_chars: int = 420) -> str:
+def _read_log_tail_and_infra_match(log_path: Path, *, max_chars: int = 420) -> tuple[str, str]:
+    """Return `(concise_tail, matched_infra_line)` scanning the tail and unambiguous 8 KiB host faults."""
     if not log_path.is_file():
-        return ""
+        return "", ""
     try:
         size = log_path.stat().st_size
         with log_path.open("rb") as stream:
@@ -3160,6 +3230,23 @@ def _read_log_tail(log_path: Path, *, max_chars: int = 420) -> str:
                 stream.seek(size - 8192)
             raw = stream.read().decode("utf-8", errors="replace")
     except OSError:
-        return ""
+        return "", ""
     lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
-    return (" | ".join(lines[-4:]))[-max_chars:] if lines else ""
+    if not lines:
+        return "", ""
+    tail_lines = lines[-4:]
+    tail = (" | ".join(tail_lines))[-max_chars:]
+    matched_line = ""
+    all_tail_sigs = (*_UNAMBIGUOUS_INFRA_STDERR_SIGNATURES, *_TAIL_INFRA_STDERR_SIGNATURES)
+    for line in reversed(tail_lines):
+        low = line.lower()
+        if any(sig in low for sig in all_tail_sigs):
+            matched_line = line[-max_chars:]
+            break
+    if not matched_line:
+        for line in reversed(lines[:-4]):
+            low = line.lower()
+            if any(sig in low for sig in _UNAMBIGUOUS_INFRA_STDERR_SIGNATURES):
+                matched_line = line[-max_chars:]
+                break
+    return tail, matched_line

@@ -96,6 +96,7 @@ from .experiment_timing import (
 from .lease_teardown import (
     find_units_requiring_cleanup_command,
     is_pid_alive,
+    resolve_cleanup_item_paths,
     run_lease_cleanup_command,
 )
 from .promotion_hooks import publish_runtime_hook_alert
@@ -255,6 +256,7 @@ class DeterministicEvalScheduler:
     def __init__(self, table: ExperimentLeaseTable) -> None:
         self.table = table
         self.contract: DeterministicEvalContract | None = None
+        self.contract_owner: str | None = None
         self.readonly_manifest: ReadonlyIntegrityManifest | None = None
         self.fault_reason: str | None = None
         self.resident_topology_by_group: dict[str, str] = {}
@@ -414,9 +416,10 @@ class DeterministicEvalScheduler:
         return (len(free_now) - needed) >= higher_priority_units
 
     def snapshot(self) -> DeterministicSchedulerCheckpoint | None:
-        """Serialize unified 0-token contract, read-only seal, fault, and resident topologies."""
+        """Serialize unified 0-token contract, owner seat, read-only seal, fault, and resident topologies."""
         if (
             self.contract is None
+            and self.contract_owner is None
             and self.readonly_manifest is None
             and self.fault_reason is None
             and not self.resident_topology_by_group
@@ -424,6 +427,7 @@ class DeterministicEvalScheduler:
             return None
         return DeterministicSchedulerCheckpoint(
             contract=self.contract,
+            contract_owner=self.contract_owner,
             readonly_manifest=self.readonly_manifest,
             fault_reason=self.fault_reason,
             resident_topology_by_group=dict(self.resident_topology_by_group),
@@ -434,8 +438,13 @@ class DeterministicEvalScheduler:
     # ------------------------------------------------------------------
 
     def restore_from_checkpoint(self, det: DeterministicSchedulerCheckpoint | None) -> None:
-        """Hydrate contract, read-only seal, preserved wave PIDs, and orphan tmp cleanup on resume."""
+        """Hydrate contract, owner seat, read-only seal, preserved wave PIDs, and orphan tmp cleanup on resume."""
         self.contract = det.contract if det is not None else None
+        self.contract_owner = (
+            det.contract_owner.strip()
+            if det is not None and det.contract_owner and det.contract_owner.strip()
+            else None
+        )
         self.readonly_manifest = det.readonly_manifest if det is not None else None
         self.fault_reason = det.fault_reason if det is not None else None
         self.resident_topology_by_group = (
@@ -582,7 +591,8 @@ class DeterministicEvalScheduler:
                 else "Multiple `evaluation_contract` validation errors:\n- "
                 + "\n- ".join(registration_errors)
             )
-        async with self.authorized_shared_edit_scope(owner_id=owner_id):
+        clean_owner = (owner_id or "").strip() or None
+        async with self.authorized_shared_edit_scope(owner_id=clean_owner):
             manifest = await asyncio.to_thread(
                 seal_readonly_integrity_manifest,
                 self.workflow.session_directory,
@@ -595,6 +605,8 @@ class DeterministicEvalScheduler:
                     manifest,
                 )
             self.contract = contract
+            if clean_owner is not None:
+                self.contract_owner = clean_owner
             self.readonly_manifest = manifest
             self.fault_reason = None
             self._consecutive_unknown_crashes = 0
@@ -614,6 +626,7 @@ class DeterministicEvalScheduler:
         async with self.authorized_shared_edit_scope(owner_id=owner_id):
             prior_manifest = self.readonly_manifest
             self.contract = None
+            self.contract_owner = None
             self.readonly_manifest = None
             self.fault_reason = None
             self._consecutive_unknown_crashes = 0
@@ -658,12 +671,38 @@ class DeterministicEvalScheduler:
                 self._pending_resume_cleanup_ids.discard(eid)
                 continue
             try:
+                cleanup_item_dir, cleanup_ws_path, cleanup_parent_ws = resolve_cleanup_item_paths(
+                    self.workflow.exploration_pool, eid
+                )
+                resolved_rung = (
+                    self.contract.resolve_rung(lease.evaluation_mode)
+                    if self.contract is not None
+                    else None
+                )
                 ok, summary, _ = await run_lease_cleanup_command(
                     self.workflow.session_directory,
                     self.workflow.runtime_directory,
                     eid,
                     lease.cleanup_command,
                     reason="resume_offline_exited_lease",
+                    leased_units=lease.units,
+                    shared_directory=self.workflow.shared_directory,
+                    item_directory=cleanup_item_dir,
+                    workspace_path=cleanup_ws_path,
+                    parent_workspace_path=cleanup_parent_ws,
+                    resident_topology=self.resident_topology_by_group.get(",".join(lease.units)),
+                    evaluation_mode=lease.evaluation_mode,
+                    rung_id=resolved_rung.rung_id if resolved_rung is not None else None,
+                    evaluation_scope=(
+                        self.contract.scope_for(lease.evaluation_mode)
+                        if self.contract is not None
+                        else None
+                    ),
+                    execution_mode=lease.execution_mode,
+                    topology_key=lease.topology_key,
+                    milestone_file=(
+                        self.contract.milestone_file if self.contract is not None else None
+                    ),
                 )
                 if ok:
                     pop_active_lease_and_advance_standby(self.table, eid)
@@ -2172,6 +2211,9 @@ class DeterministicEvalScheduler:
         )
         parent_ws = self._resolve_primary_parent_workspace(item)
         ancestors_baselines = self._build_ancestor_baselines_map(eid)
+        resolved_rung = contract.resolve_rung(evaluation_mode)
+        effective_rung_id = resolved_rung.rung_id if resolved_rung is not None else evaluation_mode
+        effective_scope = contract.scope_for(evaluation_mode)
         if contract.cleanup_command:
             lease.cleanup_command = render_contract_cleanup_command(
                 contract.cleanup_command,
@@ -2187,6 +2229,8 @@ class DeterministicEvalScheduler:
                 expected_execution_mode=planned_exec,
                 topology_key=topology_key,
                 milestone_file=contract.milestone_file,
+                rung_id=effective_rung_id,
+                evaluation_scope=effective_scope,
             )
         if cmd_tmpl := (contract.command_for(evaluation_mode) or ""):
             lease.experiment_commands = (cmd_tmpl,)
@@ -2208,6 +2252,18 @@ class DeterministicEvalScheduler:
                 eid,
                 rendered_cleanup_cmd,
                 reason=cleanup_reason,
+                leased_units=lease.units,
+                shared_directory=self.workflow.shared_directory,
+                item_directory=item_dir,
+                workspace_path=ws_path,
+                parent_workspace_path=parent_ws,
+                resident_topology=resident_topology,
+                evaluation_mode=evaluation_mode,
+                rung_id=effective_rung_id,
+                evaluation_scope=effective_scope,
+                execution_mode=planned_exec,
+                topology_key=topology_key,
+                milestone_file=contract.milestone_file,
             )
             return ok, summary
 
@@ -2466,7 +2522,11 @@ class DeterministicEvalScheduler:
             and self.contract.cleanup_command
             and not lease.cleanup_command
         ):
-            lease.cleanup_command = self.contract.cleanup_command
+            lease.cleanup_command = self._render_lease_cleanup_for_item(
+                eid,
+                lease,
+                self.contract.cleanup_command,
+            )
         detail = cleanup_detail.strip() or "cleanup_command failed"
         failure_detail = (
             f"cleanup_incomplete ({reason}): local_pid_dead={not local_alive}, {detail}"
@@ -2973,6 +3033,9 @@ class DeterministicEvalScheduler:
         )
         parent_ws = self._resolve_primary_parent_workspace(item) if item is not None else None
         group_label = ",".join(lease.units)
+        resolved_rung = (
+            self.contract.resolve_rung(lease.evaluation_mode) if self.contract is not None else None
+        )
         return render_contract_cleanup_command(
             raw_cleanup,
             session_directory=self.workflow.session_directory,
@@ -2990,6 +3053,14 @@ class DeterministicEvalScheduler:
                 self.contract.milestone_file
                 if self.contract is not None
                 else "artifacts/milestones.jsonl"
+            ),
+            rung_id=(
+                resolved_rung.rung_id if resolved_rung is not None else lease.evaluation_mode
+            ),
+            evaluation_scope=(
+                self.contract.scope_for(lease.evaluation_mode)
+                if self.contract is not None
+                else "global"
             ),
         )
 
