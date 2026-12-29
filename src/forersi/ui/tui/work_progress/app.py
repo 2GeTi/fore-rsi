@@ -299,6 +299,8 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         self.root_stopping_mode: Literal["pause", "finish"] | None = None
         self.ssh_disconnect_error: str | None = None
         self.root_ssh_disconnect_error: str | None = None
+        self.ssh_sync_warnings: tuple[tuple[str, str, str], ...] = ()
+        self._last_ssh_sync_warning_keys: tuple[tuple[str, str], ...] = ()
         self.root_auto_resume = False
         self.root_pause_diag: PauseDiagnostic | None = None
 
@@ -1102,6 +1104,8 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         self.root_stopping_mode = snapshot.root_stopping_mode
         self.ssh_disconnect_error = snapshot.ssh_disconnect_error
         self.root_ssh_disconnect_error = snapshot.root_ssh_disconnect_error
+        self.ssh_sync_warnings = snapshot.ssh_sync_warnings
+        self._flush_ssh_sync_warning_toast()
         self.reference_models = snapshot.reference_models
         self.viewed_auto_resume = snapshot.viewed_auto_resume
         self.root_auto_resume = snapshot.root_auto_resume
@@ -2447,6 +2451,26 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
                 self.query_one("#empty", EmptyBrandState).refresh()
             self.redraw()
 
+    def _flush_ssh_sync_warning_toast(self) -> None:
+        """Present skipped remote-file warnings once per `(path, reason)` set while the viewer is active."""
+        if not self.ssh_sync_warnings:
+            self._last_ssh_sync_warning_keys = ()
+            return
+        if not self.viewer_active:
+            return
+        warning_keys = tuple((path, reason) for path, reason, _ in self.ssh_sync_warnings)
+        if warning_keys == self._last_ssh_sync_warning_keys:
+            return
+        self._last_ssh_sync_warning_keys = warning_keys
+        labels = [label for _, _, label in self.ssh_sync_warnings]
+        shown = ", ".join(labels[:3])
+        if len(labels) > 3:
+            shown += f" (+{len(labels) - 3})"
+        notice = self.tr("Remote SSH mirror skipped oversized file(s): {files}").format(
+            files=shown
+        )
+        self.notify(notice, severity="warning", timeout=10.0)
+
     def set_viewer_active(self, active: bool) -> None:
         """Resume 14.3 FPS animations and flush pending redraws immediately when viewed; throttle when hidden."""
         if active == self.viewer_active:
@@ -2461,6 +2485,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             if self._pending_hidden_redraw:
                 self._pending_hidden_redraw = False
                 self.redraw()
+            self._flush_ssh_sync_warning_toast()
             self.call_later(self.refresh_items)
 
     def on_resize(self) -> None:

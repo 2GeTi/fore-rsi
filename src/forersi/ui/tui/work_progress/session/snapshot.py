@@ -47,6 +47,7 @@ from forersi.reporting import (
 )
 from forersi.sessions.location import owns_native_harness_storage
 from forersi.sessions.manager import resolve_session_storage
+from forersi.sessions.remote_mirror import format_ssh_sync_warning_entry
 from forersi.ui.tui.work_progress.graphs.sidecar_graphs import (
     CompanionSidecarBundle,
     SidecarGraphPollCache,
@@ -185,6 +186,7 @@ class SessionViewSnapshot:
     sidecar_projection: SidecarViewProjection | None = None
     report_timestamps: Mapping[Path, str] = field(default_factory=dict)
     item_record_paths: Mapping[str, tuple[Path, Path]] = field(default_factory=dict)
+    ssh_sync_warnings: tuple[tuple[str, str, str], ...] = ()
 
     def data_signature(self) -> tuple[object, ...]:
         """Return the structural tuple controlling full `WorkProgressApp.redraw()` passes."""
@@ -609,6 +611,7 @@ class SessionPollCache:
             if is_root_view
             else _read_ssh_disconnect_marker(self.root_session_directory)
         )
+        ssh_sync_warnings = _read_ssh_sync_warnings_marker(self.root_session_directory)
         root_auto_resume = effective_quota_auto_resume_enabled(self.root_session_directory)
         viewed_auto_resume = (
             root_auto_resume
@@ -755,6 +758,7 @@ class SessionPollCache:
             sidecar_projection=sidecar_projection,
             report_timestamps=report_timestamps,
             item_record_paths=effective_record_paths,
+            ssh_sync_warnings=ssh_sync_warnings,
         )
 
     def poll_usage_summary(
@@ -1123,6 +1127,35 @@ def _read_ssh_disconnect_marker(session_directory: Path) -> str | None:
     except OSError:
         return None
     return content or None
+
+
+def _read_ssh_sync_warnings_marker(
+    session_directory: Path,
+) -> tuple[tuple[str, str, str], ...]:
+    """Read `<session>/runtime/.client-ssh-sync-warnings.json` as `(path, reason, label)` tuples."""
+    marker = WorkflowRunner.runtime_directory(session_directory) / ".client-ssh-sync-warnings.json"
+    if not marker.is_file():
+        return ()
+    try:
+        parsed = json.loads(marker.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, json.JSONDecodeError, ValueError):
+        return ()
+    if not isinstance(parsed, Mapping):
+        return ()
+    raw_warnings = parsed.get("warnings")
+    if not isinstance(raw_warnings, list):
+        return ()
+    entries: list[tuple[str, str, str]] = []
+    for item in raw_warnings:
+        if not isinstance(item, Mapping):
+            continue
+        path = str(item.get("path") or "").strip()
+        if not path:
+            continue
+        reason = str(item.get("reason") or "").strip()
+        entries.append((path, reason, format_ssh_sync_warning_entry(item)))
+    entries.sort(key=lambda entry: (entry[0], entry[1]))
+    return tuple(entries)
 
 
 def _enrich_team_oauth_pools_and_members(

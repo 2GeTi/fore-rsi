@@ -1589,6 +1589,7 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Seat focus": "席位分工",
     "Open {member} terminal →": "进入 {member} 终端 →",
     "Copied full diagnostic details": "已复制完整诊断信息",
+    "Remote SSH mirror skipped oversized file(s): {files}": "远端文件超出同步上限已跳过：{files}",
 }
 
 
