@@ -14,7 +14,7 @@ from pathlib import Path
 from pydantic import ValidationError
 
 from forersi.agent_runtimes import canonical_harness_name
-from forersi.agent_runtimes.base_runtime import (
+from forersi.agent_runtimes.pane_state import (
     COMPLETED_WORKFLOW_TOKENS,
     RESUMABLE_PAUSED_WORKFLOW_TOKENS,
     resolve_inactive_member_state,

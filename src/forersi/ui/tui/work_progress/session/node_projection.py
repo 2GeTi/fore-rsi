@@ -8,7 +8,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
-from forersi.agent_runtimes.base_runtime import TERMINAL_PANE_STATES
+from forersi.agent_runtimes.pane_state import TERMINAL_PANE_STATES
 from forersi.agent_runtimes.usage.store import (
     parse_member_seat_and_generation,
     split_member_reference,

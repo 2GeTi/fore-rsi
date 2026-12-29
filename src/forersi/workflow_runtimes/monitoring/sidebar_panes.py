@@ -11,7 +11,7 @@ from contextlib import suppress
 from subprocess import CalledProcessError
 from typing import TYPE_CHECKING
 
-from forersi.agent_runtimes.base_runtime import (
+from forersi.agent_runtimes.pane_state import (
     AGENT_STATE_METADATA_KEY,
     AGENT_WAIT_TARGET_METADATA_KEY,
     member_pane_key,

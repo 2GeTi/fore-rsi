@@ -32,7 +32,7 @@ from pydantic import BaseModel, ValidationError
 from pydantic_core import PydanticUndefined
 
 from forersi.agent_runtimes import AgentTool
-from forersi.agent_runtimes.base_runtime import InboxMessage as RuntimeInboxMessage
+from forersi.agent_runtimes.pane_state import InboxMessage as RuntimeInboxMessage
 from forersi.workflow_runtimes.knowledge.shared_docs import SharedVisibilityScope
 
 if TYPE_CHECKING:

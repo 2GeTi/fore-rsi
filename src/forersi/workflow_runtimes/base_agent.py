@@ -28,14 +28,14 @@ from forersi.agent_runtimes.account_profiles import (
     has_pending_seat_assignment_switch,
     record_profile_quota_exhausted,
 )
-from forersi.agent_runtimes.base_runtime import (
-    PRESERVED_PAUSE_MEMBER_STATES,
-    MessageDeliveryMode,
-    PromptStartTimeout,
-)
 from forersi.agent_runtimes.lifecycle.cache_lifecycle import (
     WindowLifecycleDecision,
     evaluate_window_lifecycle,
+)
+from forersi.agent_runtimes.pane_state import (
+    PRESERVED_PAUSE_MEMBER_STATES,
+    MessageDeliveryMode,
+    PromptStartTimeout,
 )
 from forersi.agent_runtimes.tools.tool_mcp import register_agent_tool
 from forersi.agent_runtimes.tools.tool_output_folding import fold_oversized_mcp_result

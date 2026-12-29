@@ -33,7 +33,7 @@ from typing import Literal, Protocol
 from loguru import logger
 
 from forersi.agent_runtimes.account_profiles import REMOTE_ACCOUNT_CONTROL_FILENAME
-from forersi.agent_runtimes.base_runtime import (
+from forersi.agent_runtimes.pane_state import (
     AGENT_STATE_METADATA_KEY,
     member_pane_key,
     parse_member_pane_key,

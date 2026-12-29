@@ -38,22 +38,20 @@ from forersi.agent_runtimes.authentication import (
     run_auth_probe,
     run_interactive_login,
 )
-from forersi.agent_runtimes.base_runtime import (
-    AgentRuntime,
-    MessageDeliveryMode,
-    resolve_ephemeral_subagent_auth,
-)
+from forersi.agent_runtimes.base_runtime import AgentRuntime
 from forersi.agent_runtimes.ephemeral import (
     DEFAULT_EPHEMERAL_TIMEOUT_SECONDS,
     EphemeralSubagentError,
     EphemeralSubagentResult,
     iter_ndjson_objects,
+    resolve_ephemeral_subagent_auth,
     run_headless_cli,
     spawn_headless_tree,
     terminate_ephemeral_tree,
     unpriced_budget_model_error,
 )
 from forersi.agent_runtimes.installation import find_installed_cli, get_or_install_cli
+from forersi.agent_runtimes.pane_state import MessageDeliveryMode
 from forersi.agent_runtimes.pi.ephemeral import PiEphemeralStreamAccumulator
 from forersi.agent_runtimes.tools.tool_mcp import AgentTool, ToolMcpHost
 from forersi.agent_runtimes.tools.tool_output_folding import fold_oversized_text
@@ -1273,7 +1271,7 @@ class PiAgentRuntime(AgentRuntime):
     ) -> str | None:
         """Query offline `pi --mode rpc` `get_state` for the authoritative `provider/id` model.
 
-        Called by `AgentRuntime.run_ephemeral_subagent_with_failover` before launching a
+        Called by `run_ephemeral_subagent_with_failover` before launching a
         `--budget`-capped subagent so Pi itself evaluates `settings.json` (`enabledModels`
         wildcards and `defaultProvider`/`defaultModel`), custom `models.json` catalogs, and
         fuzzy `--model` patterns with zero network calls and zero token spend.

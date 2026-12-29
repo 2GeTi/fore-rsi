@@ -26,7 +26,10 @@ from forersi.agent_runtimes.account_profiles import (
     session_oauth_state_signature,
     summarize_session_oauth_pool_health,
 )
-from forersi.agent_runtimes.base_runtime import TERMINAL_PANE_STATES
+from forersi.agent_runtimes.pane_state import (
+    COMPLETED_WORKFLOW_TOKENS,
+    TERMINAL_PANE_STATES,
+)
 from forersi.agent_runtimes.quota_monitor import is_profile_quota_healthy
 from forersi.agent_runtimes.usage.store import split_member_reference
 from forersi.agent_runtimes.usage.summary import (
@@ -904,7 +907,6 @@ class SessionPollCache:
         dict[str, int | None],
     ]:
         """Backfill `tool_calls` and saved members from transcripts when `agent_states.json` is absent or legacy."""
-        from forersi.agent_runtimes.base_runtime import COMPLETED_WORKFLOW_TOKENS
         from forersi.agent_runtimes.usage.saved_transcript import (
             discover_saved_members,
             infer_member_role_name,

@@ -38,13 +38,7 @@ from forersi.agent_runtimes.authentication import (
     run_auth_probe,
     run_interactive_login,
 )
-from forersi.agent_runtimes.base_runtime import (
-    LOOPBACK_MCP_TIMEOUT_SECONDS,
-    AgentRuntime,
-    MessageDeliveryMode,
-    PromptStartTimeout,
-    resolve_ephemeral_subagent_auth,
-)
+from forersi.agent_runtimes.base_runtime import AgentRuntime
 from forersi.agent_runtimes.claude_code.context_window import (
     build_claude_isolated_settings_payload,
     resolve_claude_effective_compact_tokens,
@@ -70,6 +64,7 @@ from forersi.agent_runtimes.ephemeral import (
     HEADLESS_STDERR_DRAIN_TIMEOUT_SECONDS,
     EphemeralSubagentResult,
     iter_ndjson_objects,
+    resolve_ephemeral_subagent_auth,
     run_headless_cli,
     spawn_headless_tree,
     stop_headless_runner,
@@ -80,6 +75,11 @@ from forersi.agent_runtimes.ephemeral import (
 from forersi.agent_runtimes.installation import (
     get_or_install_cli,
     resolve_cli_executable,
+)
+from forersi.agent_runtimes.pane_state import (
+    LOOPBACK_MCP_TIMEOUT_SECONDS,
+    MessageDeliveryMode,
+    PromptStartTimeout,
 )
 from forersi.agent_runtimes.tools.tool_mcp import (
     AgentTool,

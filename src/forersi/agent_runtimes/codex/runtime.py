@@ -37,12 +37,7 @@ from forersi.agent_runtimes.authentication import (
     prompt_secret,
     run_interactive_login,
 )
-from forersi.agent_runtimes.base_runtime import (
-    LOOPBACK_MCP_TIMEOUT_SECONDS,
-    AgentRuntime,
-    MessageDeliveryMode,
-    resolve_ephemeral_subagent_auth,
-)
+from forersi.agent_runtimes.base_runtime import AgentRuntime
 from forersi.agent_runtimes.codex.app_server import (
     CodexAppServer,
     CodexAppServerError,
@@ -72,9 +67,14 @@ from forersi.agent_runtimes.ephemeral import (
     DEFAULT_EPHEMERAL_TIMEOUT_SECONDS,
     EphemeralSubagentResult,
     iter_jsonl_dicts,
+    resolve_ephemeral_subagent_auth,
     run_headless_cli,
 )
 from forersi.agent_runtimes.installation import find_installed_cli, get_or_install_cli
+from forersi.agent_runtimes.pane_state import (
+    LOOPBACK_MCP_TIMEOUT_SECONDS,
+    MessageDeliveryMode,
+)
 from forersi.agent_runtimes.tools.tool_mcp import AgentTool, ToolMcpHost
 from forersi.agent_runtimes.usage.pricing import int_field
 from forersi.config import AgentConfig, ReasoningEffort

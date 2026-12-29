@@ -36,6 +36,7 @@ from forersi.agent_runtimes.authentication import (
 from forersi.agent_runtimes.ephemeral import (
     DEFAULT_EPHEMERAL_TIMEOUT_SECONDS,
     EphemeralSubagentResult,
+    run_ephemeral_subagent_with_failover,
 )
 from forersi.agent_runtimes.tools.tool_output_folding import fold_oversized_text
 from forersi.agent_runtimes.usage.pricing import estimate_call_cost, load_pricing_overrides
@@ -1305,7 +1306,7 @@ async def delegate_subagent(
         if effective_effort is None:
             effective_effort = caller_cfg.effort
     short_harness = runtime_class.harness_name
-    if not await runtime_class.ensure_ephemeral_standby(
+    if not await runtime_class.can_open_standby(
         model=clean_model,
         session_dir=caller.base_workflow.session_directory,
     ):
@@ -1323,7 +1324,8 @@ async def delegate_subagent(
 
     try:
         async with caller.acquire_subagent_slot():
-            result = await runtime_class.run_ephemeral_subagent_with_failover(
+            result = await run_ephemeral_subagent_with_failover(
+                runtime_class,
                 executable,
                 prompt=prompt,
                 cwd=cwd,

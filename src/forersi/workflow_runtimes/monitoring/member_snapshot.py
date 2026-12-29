@@ -27,7 +27,7 @@ from forersi.agent_runtimes.account_profiles import (
     select_member_session_api_key,
     summarize_session_oauth_pool_health,
 )
-from forersi.agent_runtimes.base_runtime import (
+from forersi.agent_runtimes.pane_state import (
     PAUSED_PANE_STATES,
     PRESERVED_PAUSE_MEMBER_STATES,
     TERMINAL_PANE_STATES,

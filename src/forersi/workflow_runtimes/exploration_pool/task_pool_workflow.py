@@ -41,7 +41,7 @@ from forersi.agent_runtimes.authentication import (
     has_fast_local_harness_credentials,
     normalize_and_validate_harness_model_effort,
 )
-from forersi.agent_runtimes.base_runtime import member_pane_key
+from forersi.agent_runtimes.pane_state import member_pane_key
 from forersi.agent_runtimes.tools.tool_mcp import register_agent_tool
 from forersi.agent_runtimes.usage.pricing import resolve_model_pricing
 from forersi.agent_runtimes.usage.summary import (

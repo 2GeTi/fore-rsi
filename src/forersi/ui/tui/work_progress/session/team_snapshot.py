@@ -15,7 +15,7 @@ from forersi.agent_runtimes.account_profiles import (
     match_seat_assignment,
     normalize_member_base_seat,
 )
-from forersi.agent_runtimes.base_runtime import (
+from forersi.agent_runtimes.pane_state import (
     PAUSED_PANE_STATES,
     TERMINAL_PANE_STATES,
     resolve_inactive_member_state,

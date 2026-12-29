@@ -30,7 +30,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
-from forersi.agent_runtimes.base_runtime import (
+from forersi.agent_runtimes.pane_state import (
     COMPLETED_WORKFLOW_TOKENS,
     PAUSED_PANE_STATES,
     TERMINAL_PANE_STATES,

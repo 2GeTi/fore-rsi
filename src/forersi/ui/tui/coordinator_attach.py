@@ -25,7 +25,7 @@ from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from pathlib import Path
 
-from forersi.agent_runtimes.base_runtime import member_pane_key
+from forersi.agent_runtimes.pane_state import member_pane_key
 from forersi.config import WorkflowConfig, read_ui_language, ui_language_path
 from forersi.sessions.manager import resolve_session_storage
 from forersi.ui.tui.tui_runner import sanitized_terminal_env

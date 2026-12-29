@@ -30,7 +30,7 @@ from textual.geometry import Offset, Region
 from textual.screen import ModalScreen
 from textual.widgets import Button, Static
 
-from forersi.agent_runtimes.base_runtime import (
+from forersi.agent_runtimes.pane_state import (
     PAUSED_PANE_STATES,
     TERMINAL_PANE_STATES,
 )

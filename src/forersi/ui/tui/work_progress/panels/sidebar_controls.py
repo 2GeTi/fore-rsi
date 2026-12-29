@@ -19,7 +19,7 @@ from textual.containers import Horizontal
 from textual.css.query import NoMatches, WrongType
 from textual.widgets import Button, Static, Tab, Tabs
 
-from forersi.agent_runtimes.base_runtime import (
+from forersi.agent_runtimes.pane_state import (
     PAUSED_PANE_STATES,
     TERMINAL_PANE_STATES,
 )

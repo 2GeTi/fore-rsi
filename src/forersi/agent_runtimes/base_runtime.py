@@ -6,7 +6,6 @@
 import asyncio
 import json
 import os
-import random
 import subprocess
 import sys
 import time
@@ -14,48 +13,30 @@ from abc import ABC, abstractmethod
 from collections import deque
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import AsyncExitStack, suppress
-from dataclasses import replace
 from pathlib import Path
-from typing import ClassVar, Literal, Protocol, TypedDict, cast
-from urllib.parse import quote, unquote
+from typing import ClassVar
 
 from loguru import logger
-from mcp.server.mcpserver.exceptions import ToolError
 
 from forersi.agent_runtimes.account_profiles import (
     ISOLATED_PROFILE_HARNESSES,
-    SIGNED_OUT_PROFILE_ID,
     SessionApiKeyEntry,
     SessionAuthMode,
-    active_account_profile_id,
     active_account_profile_stamp,
     bind_member_session_oauth_lease,
-    classify_profile_quota_or_auth_fault,
-    clear_profile_quota_exhaustion,
     describe_session_auth,
-    extract_quota_reset_timestamp,
     harness_launch_environment_overrides,
-    infer_enclosing_session_dir,
-    is_burst_rate_limit_fault,
     list_session_enabled_profiles,
-    parse_burst_retry_delay_seconds,
     probe_session_api_key_pool,
-    record_profile_quota_exhausted,
     resolve_member_session_oauth_profile_id,
     resolve_profile_config_dir,
-    resolve_quota_exhaustion_key,
-    select_ephemeral_session_api_key,
-    select_ephemeral_session_oauth_profile,
     select_member_session_api_key,
     session_key_launch_overrides,
     session_member_credential_tag,
 )
 from forersi.agent_runtimes.ephemeral import (
     DEFAULT_EPHEMERAL_TIMEOUT_SECONDS,
-    EphemeralSubagentError,
     EphemeralSubagentResult,
-    merge_ephemeral_results,
-    unpriced_budget_model_error,
 )
 from forersi.agent_runtimes.lifecycle.cache_lifecycle import (
     CacheGapSample,
@@ -66,13 +47,22 @@ from forersi.agent_runtimes.lifecycle.cache_lifecycle import (
 )
 from forersi.agent_runtimes.lifecycle.context_window import resolve_auto_compact_tokens
 from forersi.agent_runtimes.lifecycle.pane_activation import get_pane_activation_manager
+from forersi.agent_runtimes.pane_state import (
+    AGENT_STATE_METADATA_KEY,
+    AGENT_WAIT_TARGET_METADATA_KEY,
+    PAUSED_PANE_STATES,
+    PRESERVED_PAUSE_MEMBER_STATES,
+    TERMINAL_PANE_STATES,
+    InboxMessage,
+    MessageDeliveryMode,
+    member_pane_key,
+)
 from forersi.agent_runtimes.quota_monitor import schedule_session_pool_quota_probe
 from forersi.agent_runtimes.tools.tool_mcp import (
     AgentTool,
     ToolMcpHost,
     create_tool_mcp,
 )
-from forersi.agent_runtimes.usage.pricing import resolve_model_pricing
 from forersi.config import AgentConfig, ReasoningEffort, WorkflowConfig
 from forersi.sessions.location import CONTEXT_SCOPE_ROOT_ENV
 from forersi.utils.paths import prune_covered_directories
@@ -89,124 +79,20 @@ from forersi.utils.terminal import (
 )
 from forersi.workflow_runtimes.exploration_pool.task_state import normalize_budget_harness_key
 
-type MessageDeliveryMode = Literal["queue", "steer"]
-
-AGENT_STATE_METADATA_KEY = "forersi_state"
-AGENT_WAIT_TARGET_METADATA_KEY = "forersi_wait_target"
-LOOPBACK_MCP_TIMEOUT_SECONDS = 86_400
 _MIN_HEADLESS_DAEMON_KEEPALIVE_SECONDS = 15.0
 _MAX_HEADLESS_DAEMON_KEEPALIVE_SECONDS = 1_800.0
-PAUSED_PANE_STATES: frozenset[str] = frozenset({"paused", "quota_exhausted"})
-TERMINAL_PANE_STATES: frozenset[str] = frozenset({"retired", "failed"})
-PRESERVED_PAUSE_MEMBER_STATES: frozenset[str] = frozenset(
-    {*TERMINAL_PANE_STATES, "quota_exhausted", "auth_required"}
-)
-STANDBY_ENTRY_PANE_STATES: frozenset[str] = frozenset(
+_WAIT_TARGET_PANE_STATES: frozenset[str] = frozenset({"waiting", "queued", "sleeping"})
+_STANDBY_ENTRY_PANE_STATES: frozenset[str] = frozenset(
     {*PAUSED_PANE_STATES, *PRESERVED_PAUSE_MEMBER_STATES}
 )
-HIBERNATABLE_PANE_STATES: frozenset[str] = frozenset(
+_HIBERNATABLE_PANE_STATES: frozenset[str] = frozenset(
     {"waiting", "sleeping", *PAUSED_PANE_STATES, *TERMINAL_PANE_STATES}
 )
-QUIESCENT_PANE_STATES: frozenset[str] = frozenset({"ready", *HIBERNATABLE_PANE_STATES})
-COMPLETED_WORKFLOW_TOKENS: frozenset[str] = frozenset({"completed", "stopped_condition"})
-RESUMABLE_PAUSED_WORKFLOW_TOKENS: frozenset[str] = frozenset(
-    {
-        "paused",
-        "paused_quota",
-        "paused_quota_ready",
-        "paused_auth",
-        "paused_fault",
-        "stopped",
-        "stopped_budget",
-        "stopped_deadline",
-        "interrupted",
-        "failed",
-    }
-)
-
-
-def resolve_inactive_member_state(
-    raw_state: str,
-    *,
-    completed: bool,
-    fallback: str = "paused",
-) -> str:
-    """Resolve an inactive session's member state (`retired` when completed, keeping faults/quota/auth)."""
-    if raw_state == "failed":
-        return "failed"
-    if completed:
-        return "retired"
-    if raw_state in PRESERVED_PAUSE_MEMBER_STATES:
-        return raw_state
-    return fallback
-
+_QUIESCENT_PANE_STATES: frozenset[str] = frozenset({"ready", *_HIBERNATABLE_PANE_STATES})
 
 __all__ = [
-    "AGENT_STATE_METADATA_KEY",
-    "COMPLETED_WORKFLOW_TOKENS",
-    "HIBERNATABLE_PANE_STATES",
-    "LOOPBACK_MCP_TIMEOUT_SECONDS",
-    "PAUSED_PANE_STATES",
-    "PRESERVED_PAUSE_MEMBER_STATES",
-    "QUIESCENT_PANE_STATES",
-    "RESUMABLE_PAUSED_WORKFLOW_TOKENS",
-    "STANDBY_ENTRY_PANE_STATES",
-    "TERMINAL_PANE_STATES",
     "AgentRuntime",
-    "InboxMessage",
-    "MessageDeliveryMode",
-    "PromptStartTimeout",
-    "member_pane_key",
-    "parse_member_pane_key",
-    "resolve_ephemeral_subagent_auth",
-    "resolve_inactive_member_state",
 ]
-
-
-class InboxMessage(TypedDict):
-    """Workflow notice with its original sender, including during native delivery."""
-
-    sender: str
-    message: str
-
-
-class PromptStartTimeout(RuntimeError):
-    """The caller stopped waiting for a start that the runtime can still acknowledge."""
-
-
-class BudgetCapableEphemeralRuntime(Protocol):
-    """Structural contract for runtimes (`supports_ephemeral_budget = True`) enforcing mid-run USD caps."""
-
-    async def resolve_ephemeral_model(
-        self,
-        executable: Path,
-        *,
-        model: str | None = None,
-        timeout_seconds: float | None = None,
-        context_scope_root: Path | None = None,
-    ) -> str | None:
-        """Resolve the effective model identifier used by `run_ephemeral_subagent`."""
-        ...
-
-    async def run_ephemeral_subagent(
-        self,
-        executable: Path,
-        *,
-        prompt: str,
-        cwd: Path,
-        model: str | None = None,
-        effort: ReasoningEffort | None = None,
-        timeout_seconds: float | None = DEFAULT_EPHEMERAL_TIMEOUT_SECONDS,
-        extra_directories: Sequence[Path] = (),
-        skill_directories: Sequence[Path] = (),
-        read_only: bool = False,
-        max_cost_usd: float | None = None,
-        auto_compact_tokens: int = AgentConfig.AUTO_COMPACT_TOKENS,
-        context_scope_root: Path | None = None,
-        profile_id: str | None = None,
-    ) -> EphemeralSubagentResult:
-        """Execute a headless ephemeral subagent enforcing `max_cost_usd` mid-run."""
-        ...
 
 
 class AgentRuntime(ABC):
@@ -495,17 +381,7 @@ class AgentRuntime(ABC):
             # dialogs are immediately visible to the human operator.
             is_root_entry = is_entry and self.inner_session_name is None
             if focus_pane if focus_pane is not None else is_root_entry:
-                rpc_focused = await call_terminal_rpc(
-                    self.terminal_session_name,
-                    "agent.focus",
-                    {"target": pane["terminal_id"]},
-                )
-                if rpc_focused is None:
-                    await run_terminal(
-                        ["agent", "focus", pane["terminal_id"]],
-                        self.terminal_session_name,
-                        capture_output=True,
-                    )
+                await self._focus_terminal_pane(pane["terminal_id"])
 
             # Step 6: Wait for both the native CLI pane and the workflow input channel.
             agent = await self.wait_for_terminal_ready(pane, is_entry=is_entry)
@@ -574,7 +450,7 @@ class AgentRuntime(ABC):
                 or self.turn_in_progress
                 or self.dormant
                 or not self.headless_active
-                or self.current_pane_state not in HIBERNATABLE_PANE_STATES
+                or self.current_pane_state not in _HIBERNATABLE_PANE_STATES
             ):
                 return
             await self.suspend_to_dormant_pane()
@@ -652,7 +528,7 @@ class AgentRuntime(ABC):
             await self.release_headless_for_pane_attach()
         executable = await self.ensure_installed()
         prior_pane_state = self.current_pane_state
-        promoted_entry = self.is_entry_pane and prior_pane_state in STANDBY_ENTRY_PANE_STATES
+        promoted_entry = self.is_entry_pane and prior_pane_state in _STANDBY_ENTRY_PANE_STATES
         try:
             await self._prepare_member_oauth_lease_and_quotas()
             await self.open_conversation()
@@ -712,17 +588,7 @@ class AgentRuntime(ABC):
             return
         await self.attach_live_pane_runtime()
         if focus and self.terminal_id is not None:
-            rpc_focused = await call_terminal_rpc(
-                self.terminal_session_name,
-                "agent.focus",
-                {"target": self.terminal_id},
-            )
-            if rpc_focused is None:
-                await run_terminal(
-                    ["agent", "focus", self.terminal_id],
-                    self.terminal_session_name,
-                    capture_output=True,
-                )
+            await self._focus_terminal_pane(self.terminal_id)
 
     async def activate_for_viewer(self) -> None:
         """Wake the entry Coordinator CLI on focus, or refresh a background member's transcript pane."""
@@ -777,7 +643,7 @@ class AgentRuntime(ABC):
                 or self.is_entry_pane
                 or self.dormant
                 or self.turn_in_progress
-                or self.current_pane_state not in HIBERNATABLE_PANE_STATES
+                or self.current_pane_state not in _HIBERNATABLE_PANE_STATES
             ):
                 return
             manager = get_pane_activation_manager(self.terminal_session_name)
@@ -881,6 +747,16 @@ class AgentRuntime(ABC):
         """Delete an unsettled zero-progress Turn-1 session binding without recording history."""
         return False
 
+    def _is_live_entry_pane(self) -> bool:
+        """Return whether this runtime currently owns a non-standby interactive entry pane."""
+        return (
+            bool(self.workspace_id)
+            and self.is_entry_pane
+            and self.has_live_pane_process()
+            and not self.closed
+            and self.current_pane_state not in _STANDBY_ENTRY_PANE_STATES
+        )
+
     async def discard_unsettled_conversation(self, *, rebind_entry_pane: bool = True) -> bool:
         """Stop active CLI processes and purge a zero-progress Turn-1 stub without archiving.
 
@@ -891,14 +767,7 @@ class AgentRuntime(ABC):
         if self.closed:
             return False
         async with self.lifecycle:
-            was_live_entry = (
-                bool(self.workspace_id)
-                and self.is_entry_pane
-                and not self.dormant
-                and self.has_live_pane_process()
-                and not self.closed
-                and self.current_pane_state not in STANDBY_ENTRY_PANE_STATES
-            )
+            was_live_entry = self._is_live_entry_pane()
             async with self.message_lock:
                 await self.prepare_for_conversation_reset()
                 purged = await self.purge_unsettled_conversation_files()
@@ -920,13 +789,7 @@ class AgentRuntime(ABC):
                 --> suspend non-dormant pane --> rebind live entry pane without stealing focus
         """
         async with self.lifecycle:
-            was_live_entry = (
-                bool(self.workspace_id)
-                and self.is_entry_pane
-                and self.has_live_pane_process()
-                and not self.closed
-                and self.current_pane_state not in STANDBY_ENTRY_PANE_STATES
-            )
+            was_live_entry = self._is_live_entry_pane()
             async with self.message_lock:
                 await self.prepare_for_conversation_reset()
                 archived = await self.archive_active_conversation()
@@ -1196,7 +1059,7 @@ class AgentRuntime(ABC):
                 if mtime >= started_wall - 1.0:
                     mapped = started_mono + max(0.0, mtime - started_wall)
                     latest_any = max(latest_any, mapped)
-                    if tail_has_closing_assistant_reply(path):
+                    if _tail_has_closing_assistant_reply(path):
                         latest_output = max(latest_output, mapped)
         return latest_any, latest_output
 
@@ -1675,11 +1538,9 @@ class AgentRuntime(ABC):
             self.current_pane_state = state
             if tool_calls is not None:
                 self.desired_pane_tool_calls = max(0, int(tool_calls))
-            resolved_wait = (
-                (wait_target or "").strip() if state in ("waiting", "queued", "sleeping") else ""
-            )
+            resolved_wait = (wait_target or "").strip() if state in _WAIT_TARGET_PANE_STATES else ""
             self.current_pane_wait_target = resolved_wait
-            if state in QUIESCENT_PANE_STATES:
+            if state in _QUIESCENT_PANE_STATES:
                 self.turn_in_progress = False
             if self.pane_id is None:
                 return
@@ -1701,7 +1562,7 @@ class AgentRuntime(ABC):
                     self.pane_id,
                     error,
                 )
-        if bool(self.workspace_id) and state in QUIESCENT_PANE_STATES:
+        if bool(self.workspace_id) and state in _QUIESCENT_PANE_STATES:
             if self.is_entry_pane:
                 get_pane_activation_manager(self.terminal_session_name).release_turn_permit(self)
             elif state != "ready":
@@ -1726,13 +1587,8 @@ class AgentRuntime(ABC):
 
     def effective_auto_compact_tokens(self) -> int:
         """Return the active conversation's effective auto-compaction trigger threshold."""
-        selected_model = (
-            self.live_model_selection[0]
-            if self.live_model_selection and self.live_model_selection[0]
-            else None
-        ) or self.agent_config.model
         return resolve_auto_compact_tokens(
-            selected_model,
+            self.active_model_identifier(),
             target=self.agent_config.auto_compact_tokens,
         )
 
@@ -2076,6 +1932,38 @@ class AgentRuntime(ABC):
             self.workflow_directory, self.workgroup_name, self.agent_name, suffix
         )
 
+    def _build_pane_metadata(self, initial_state: str) -> dict[str, str]:
+        """Build sidebar metadata tokens for `initial_state`."""
+        from forersi.agent_runtimes.usage.saved_transcript import workgroup_order
+
+        resolved_wait = (
+            self.current_pane_wait_target if initial_state in _WAIT_TARGET_PANE_STATES else ""
+        )
+        pane_metadata = {
+            "forersi_group": self.workgroup_name,
+            "forersi_group_order": workgroup_order(self.workgroup_name),
+            "forersi_member": self.agent_name,
+            AGENT_STATE_METADATA_KEY: initial_state,
+            AGENT_WAIT_TARGET_METADATA_KEY: resolved_wait,
+        }
+        if self.inner_session_name:
+            pane_metadata["forersi_inner_session"] = self.inner_session_name
+        return pane_metadata
+
+    async def _focus_terminal_pane(self, target: str) -> None:
+        """Focus `target` in the terminal server via RPC with CLI fallback."""
+        rpc_focused = await call_terminal_rpc(
+            self.terminal_session_name,
+            "agent.focus",
+            {"target": target},
+        )
+        if rpc_focused is None:
+            await run_terminal(
+                ["agent", "focus", target],
+                self.terminal_session_name,
+                capture_output=True,
+            )
+
     async def mount_dormant_pane(
         self,
         workspace_id: str,
@@ -2088,24 +1976,10 @@ class AgentRuntime(ABC):
             member_transcript_signature,
             normalize_transcript_model_label,
             sync_dormant_member_pane,
-            workgroup_order,
         )
 
         target_steps = max(0, int(self.desired_pane_tool_calls))
-        resolved_wait = (
-            self.current_pane_wait_target
-            if initial_state in ("waiting", "queued", "sleeping")
-            else ""
-        )
-        pane_metadata = {
-            "forersi_group": self.workgroup_name,
-            "forersi_group_order": workgroup_order(self.workgroup_name),
-            "forersi_member": self.agent_name,
-            AGENT_STATE_METADATA_KEY: initial_state,
-            AGENT_WAIT_TARGET_METADATA_KEY: resolved_wait,
-        }
-        if self.inner_session_name:
-            pane_metadata["forersi_inner_session"] = self.inner_session_name
+        pane_metadata = self._build_pane_metadata(initial_state)
         model_name, effort_name = self.model_selection()
         model_label = normalize_transcript_model_label(model_name, effort_name)
         live_headless = (
@@ -2199,22 +2073,7 @@ class AgentRuntime(ABC):
         Records `self.failed_pane_id` whenever a brand-new pane is created so
         `rollback_failed_start` can remove an orphaned pane if startup fails before completion.
         """
-        from forersi.agent_runtimes.usage.saved_transcript import workgroup_order
-
-        resolved_wait = (
-            self.current_pane_wait_target
-            if initial_state in ("waiting", "queued", "sleeping")
-            else ""
-        )
-        pane_metadata = {
-            "forersi_group": self.workgroup_name,
-            "forersi_group_order": workgroup_order(self.workgroup_name),
-            "forersi_member": self.agent_name,
-            AGENT_STATE_METADATA_KEY: initial_state,
-            AGENT_WAIT_TARGET_METADATA_KEY: resolved_wait,
-        }
-        if self.inner_session_name:
-            pane_metadata["forersi_inner_session"] = self.inner_session_name
+        pane_metadata = self._build_pane_metadata(initial_state)
         pane_environment: dict[str, str | None] = {
             CONTEXT_SCOPE_ROOT_ENV: str(self.context_scope_root),
             **self.launch_environment(),
@@ -2336,24 +2195,19 @@ class AgentRuntime(ABC):
             return None
         if rpc_res is not None:
             agent = rpc_res.get("agent")
-            if (
-                isinstance(agent, dict)
-                and agent.get("terminal_id") == self.terminal_id == agent.get("name")
-                and agent.get("agent") == self.harness_name
-            ):
-                return agent
-            return None
-        try:
-            result = await run_terminal(
-                ["agent", "get", self.terminal_id],
-                self.terminal_session_name,
-                capture_output=True,
-            )
-        except subprocess.CalledProcessError:
-            return None
-        agent = json.loads(result.stdout)["result"]["agent"]
+        else:
+            try:
+                result = await run_terminal(
+                    ["agent", "get", self.terminal_id],
+                    self.terminal_session_name,
+                    capture_output=True,
+                )
+            except subprocess.CalledProcessError:
+                return None
+            agent = json.loads(result.stdout)["result"]["agent"]
         if (
-            agent["terminal_id"] == self.terminal_id == agent.get("name")
+            isinstance(agent, dict)
+            and agent.get("terminal_id") == self.terminal_id == agent.get("name")
             and agent.get("agent") == self.harness_name
         ):
             return agent
@@ -2433,16 +2287,6 @@ class AgentRuntime(ABC):
             self.pane_id = self.terminal_id = None
 
     @classmethod
-    async def ensure_ephemeral_standby(
-        cls,
-        *,
-        model: str | None = None,
-        session_dir: Path | None = None,
-    ) -> bool:
-        """Verify `can_open_standby` across the session's enabled OAuth profile pool without mutating global `active.json`."""
-        return await cls.can_open_standby(model=model, session_dir=session_dir)
-
-    @classmethod
     async def run_ephemeral_subagent(
         cls,
         executable: Path,
@@ -2484,393 +2328,8 @@ class AgentRuntime(ABC):
             f"{cls.harness_name!r} does not expose a headless ephemeral subagent mode."
         )
 
-    @classmethod
-    async def run_ephemeral_subagent_with_failover(
-        cls,
-        executable: Path,
-        *,
-        prompt: str,
-        cwd: Path,
-        model: str | None = None,
-        effort: ReasoningEffort | None = None,
-        timeout_seconds: float | None = DEFAULT_EPHEMERAL_TIMEOUT_SECONDS,
-        extra_directories: Sequence[Path] = (),
-        skill_directories: Sequence[Path] = (),
-        read_only: bool = False,
-        max_cost_usd: float | None = None,
-        auto_compact_tokens: int = AgentConfig.AUTO_COMPACT_TOKENS,
-        context_scope_root: Path | None = None,
-    ) -> EphemeralSubagentResult:
-        """Execute `run_ephemeral_subagent`, preserving remaining time and USD budget across profile failover.
 
-        Forwards caller-supplied `skill_directories` unchanged across all four backends so blind
-        `read_only=True` checks (`skill_directories=()`) mount zero skills and block host personal
-        skills while callers passing explicit read-only `skill_directories` get symmetric mounting.
-        """
-        effective_skill_dirs: tuple[Path, ...] = tuple(skill_directories)
-        if max_cost_usd is not None and not cls.supports_ephemeral_budget:
-            raise RuntimeError(
-                f"Harness {cls.harness_name!r} does not report token usage mid-run and cannot "
-                "enforce a USD budget cap."
-            )
-        started_at = time.monotonic()
-        tried_profiles: set[str] = set()
-        auth_expired_records: list[tuple[str, float]] = []
-        burst_retries = 0
-        key_failover_retries = 0
-        harness_name = cls.harness_name
-        harness_key = normalize_budget_harness_key(harness_name)
-        supports_profiles = harness_key in ISOLATED_PROFILE_HARNESSES
-        inferred_session = infer_enclosing_session_dir(
-            (context_scope_root, cwd, *extra_directories)
-        )
-        shard_seed = f"{cwd}:{prompt[:256]}"
-        prior_usage: EphemeralSubagentResult | None = None
-        if supports_profiles and (
-            describe_session_auth(harness_key, inferred_session, default_model=model).mode
-            != "api_key"
-        ):
-            enabled_ephemeral = await asyncio.to_thread(
-                list_session_enabled_profiles,
-                harness_key,
-                inferred_session,
-            )
-            if len(enabled_ephemeral) >= 2:
-                schedule_session_pool_quota_probe(
-                    inferred_session,
-                    harness_key,
-                    enabled_ephemeral,
-                    model=model,
-                )
-
-        while True:
-            if supports_profiles and (
-                describe_session_auth(harness_key, inferred_session, default_model=model).mode
-                != "api_key"
-            ):
-                current_profile = (
-                    await asyncio.to_thread(
-                        select_ephemeral_session_oauth_profile,
-                        harness_key,
-                        (context_scope_root, cwd, *extra_directories),
-                        shard_seed=shard_seed,
-                        default_model=model,
-                        exclude_profile_ids=tried_profiles,
-                    )
-                )[0]
-            else:
-                current_profile = (
-                    active_account_profile_id(harness_key) if supports_profiles else "default"
-                )
-            tried_profiles.add(current_profile)
-            if timeout_seconds is not None:
-                remaining_timeout = timeout_seconds - (time.monotonic() - started_at)
-                if remaining_timeout <= 0.0:
-                    return merge_ephemeral_results(
-                        prior_usage,
-                        EphemeralSubagentResult(
-                            harness=harness_name,
-                            model=model,
-                            output="",
-                            timed_out=True,
-                        ),
-                    )
-            else:
-                remaining_timeout = None
-
-            resolved_model: str | None = None
-            if max_cost_usd is not None:
-                budget_runtime = cast(BudgetCapableEphemeralRuntime, cls)
-                try:
-                    resolved_model = await budget_runtime.resolve_ephemeral_model(
-                        executable,
-                        model=model,
-                        timeout_seconds=remaining_timeout,
-                        context_scope_root=inferred_session or context_scope_root or cwd,
-                    )
-                except TimeoutError as exc:
-                    if (
-                        timeout_seconds is not None
-                        and (time.monotonic() - started_at) >= timeout_seconds
-                    ):
-                        return merge_ephemeral_results(
-                            prior_usage,
-                            EphemeralSubagentResult(
-                                harness=harness_name,
-                                model=model,
-                                output="",
-                                timed_out=True,
-                            ),
-                        )
-                    raise RuntimeError(
-                        f"Timed out resolving effective {harness_name} model before USD budget check."
-                    ) from exc
-                if resolved_model is None or resolve_model_pricing(resolved_model) is None:
-                    clean_requested = model.strip() if model and model.strip() else None
-                    model_label = (
-                        repr(resolved_model)
-                        if resolved_model
-                        else (
-                            repr(clean_requested)
-                            if clean_requested
-                            else f"default {harness_name} model"
-                        )
-                    )
-                    raise unpriced_budget_model_error(model_label)
-                spent_so_far = (
-                    prior_usage.accumulated_cost_usd
-                    if prior_usage is not None and prior_usage.accumulated_cost_usd is not None
-                    else 0.0
-                )
-                remaining_budget = max_cost_usd - spent_so_far
-                if remaining_budget <= 0.0:
-                    assert prior_usage is not None
-                    return replace(prior_usage, output="", budget_exceeded=True)
-                if timeout_seconds is not None:
-                    remaining_timeout = timeout_seconds - (time.monotonic() - started_at)
-                    if remaining_timeout <= 0.0:
-                        return merge_ephemeral_results(
-                            prior_usage,
-                            EphemeralSubagentResult(
-                                harness=harness_name,
-                                model=resolved_model or model,
-                                output="",
-                                timed_out=True,
-                            ),
-                        )
-            else:
-                remaining_budget = None
-
-            try:
-                if remaining_budget is not None:
-                    attempt_result = await cast(
-                        BudgetCapableEphemeralRuntime, cls
-                    ).run_ephemeral_subagent(
-                        executable,
-                        prompt=prompt,
-                        cwd=cwd,
-                        model=model,
-                        effort=effort,
-                        timeout_seconds=remaining_timeout,
-                        extra_directories=extra_directories,
-                        skill_directories=effective_skill_dirs,
-                        read_only=read_only,
-                        max_cost_usd=remaining_budget,
-                        auto_compact_tokens=auto_compact_tokens,
-                        context_scope_root=context_scope_root,
-                        profile_id=current_profile if supports_profiles else None,
-                    )
-                else:
-                    attempt_result = await cls.run_ephemeral_subagent(
-                        executable,
-                        prompt=prompt,
-                        cwd=cwd,
-                        model=model,
-                        effort=effort,
-                        timeout_seconds=remaining_timeout,
-                        extra_directories=extra_directories,
-                        skill_directories=effective_skill_dirs,
-                        read_only=read_only,
-                        auto_compact_tokens=auto_compact_tokens,
-                        context_scope_root=context_scope_root,
-                        profile_id=current_profile if supports_profiles else None,
-                    )
-                return merge_ephemeral_results(prior_usage, attempt_result)
-            except ToolError as error:
-                if isinstance(error, EphemeralSubagentError) and error.partial_result is not None:
-                    prior_usage = merge_ephemeral_results(prior_usage, error.partial_result)
-                if (
-                    max_cost_usd is not None
-                    and prior_usage is not None
-                    and (prior_usage.accumulated_cost_usd or 0.0) > max_cost_usd
-                ):
-                    return replace(prior_usage, output="", budget_exceeded=True)
-                if (
-                    timeout_seconds is not None
-                    and (time.monotonic() - started_at) >= timeout_seconds
-                ):
-                    return merge_ephemeral_results(
-                        prior_usage,
-                        EphemeralSubagentResult(
-                            harness=harness_name,
-                            model=model,
-                            output="",
-                            timed_out=True,
-                        ),
-                    )
-                detail = str(error)
-                if is_burst_rate_limit_fault(detail) and burst_retries < 4:
-                    burst_retries += 1
-                    base_retry_delay = parse_burst_retry_delay_seconds(detail) or min(
-                        45.0, 10.0 * (2 ** (burst_retries - 1))
-                    )
-                    retry_delay = base_retry_delay * random.uniform(0.85, 1.30)
-                    if (
-                        timeout_seconds is None
-                        or (time.monotonic() - started_at) + retry_delay < timeout_seconds
-                    ):
-                        logger.warning(
-                            "Ephemeral {} subagent hit per-minute burst rate limit on profile '{}' "
-                            "(retry {}/4 in {:.1f}s): {}",
-                            harness_name,
-                            current_profile,
-                            burst_retries,
-                            retry_delay,
-                            detail[:240],
-                        )
-                        await asyncio.sleep(retry_delay)
-                        tried_profiles.discard(current_profile)
-                        continue
-                is_quota_fault, is_auth_fault = classify_profile_quota_or_auth_fault(detail)
-                if is_quota_fault or is_auth_fault:
-                    session_snap = describe_session_auth(
-                        harness_key, inferred_session, default_model=model
-                    )
-                    if (
-                        session_snap.mode == "api_key"
-                        and len(session_snap.all_keys) > 1
-                        and key_failover_retries < len(session_snap.all_keys) - 1
-                    ):
-                        report = await probe_session_api_key_pool(
-                            harness_key,
-                            inferred_session,
-                            default_model=model,
-                            use_cache=False,
-                            persist_quarantine=True,
-                        )
-                        if report.healthy_entries:
-                            key_failover_retries += 1
-                            tried_profiles.discard(current_profile)
-                            continue
-                    if (
-                        supports_profiles
-                        and session_snap.mode != "api_key"
-                        and current_profile != SIGNED_OUT_PROFILE_ID
-                    ):
-                        now = time.time()
-                        live_model = (
-                            prior_usage.model
-                            if prior_usage is not None and prior_usage.model
-                            else (resolved_model or model)
-                        )
-                        await asyncio.to_thread(
-                            record_profile_quota_exhausted,
-                            harness_key,
-                            current_profile,
-                            model=None if is_auth_fault else model,
-                            runtime_model=None if is_auth_fault else live_model,
-                            reason=detail,
-                            resets_at=(
-                                None
-                                if is_auth_fault
-                                else extract_quota_reset_timestamp(detail, now=now)
-                            ),
-                            auth_expired=is_auth_fault,
-                            now=now,
-                        )
-                        if is_auth_fault:
-                            auth_expired_records.append((current_profile, now))
-                            target_model = live_model or model
-                        else:
-                            exhausted_key = resolve_quota_exhaustion_key(
-                                harness_key,
-                                model,
-                                runtime_model=live_model,
-                                reason=detail,
-                            )
-                            target_model = (
-                                live_model
-                                or model
-                                or (exhausted_key if exhausted_key != "*" else None)
-                            )
-                        next_profile = (
-                            await asyncio.to_thread(
-                                select_ephemeral_session_oauth_profile,
-                                harness_key,
-                                (context_scope_root, cwd, *extra_directories),
-                                shard_seed=shard_seed,
-                                default_model=target_model,
-                                exclude_profile_ids=tried_profiles,
-                                allow_unassessed_fallback=False,
-                                now=now,
-                            )
-                        )[0]
-                        if (
-                            next_profile
-                            and next_profile != SIGNED_OUT_PROFILE_ID
-                            and next_profile not in tried_profiles
-                        ):
-                            continue
-                        for expired_pid, recorded_now in auth_expired_records:
-                            await asyncio.to_thread(
-                                clear_profile_quota_exhaustion,
-                                harness_key,
-                                expired_pid,
-                                exact_key="*",
-                                max_exhausted_at=recorded_now,
-                                now=recorded_now,
-                            )
-                raise
-
-
-def member_pane_key(workgroup_name: str, agent_name: str) -> str:
-    """Return the canonical managed pane key shared across live, dormant, and saved member views."""
-    return f"forersi.agent/{quote(workgroup_name, safe='')}/{quote(agent_name, safe='')}"
-
-
-def parse_member_pane_key(pane_key: str) -> tuple[str, str] | None:
-    """Decode `(workgroup_name, agent_name)` from a canonical `member_pane_key` string."""
-    if not pane_key.startswith("forersi.agent/"):
-        return None
-    raw_group, sep, raw_agent = pane_key.removeprefix("forersi.agent/").partition("/")
-    if not sep or not raw_group or not raw_agent or "/" in raw_agent:
-        return None
-    return (unquote(raw_group), unquote(raw_agent))
-
-
-def resolve_ephemeral_subagent_auth(
-    harness_key: str,
-    *,
-    cwd: Path,
-    context_scope_root: Path | None,
-    extra_directories: Sequence[Path],
-    prompt: str,
-    model: str | None,
-    profile_id: str | None,
-) -> tuple[SessionApiKeyEntry | None, Path | None, str | None, dict[str, str | None]]:
-    """Resolve `(key_entry, session_dir, effective_profile_id, key_overrides)` for ephemeral turns."""
-    shard_seed = f"{cwd}:{prompt[:256]}"
-    scope_paths = (context_scope_root, cwd, *extra_directories)
-    auth_mode, key_entry, session_dir = select_ephemeral_session_api_key(
-        harness_key,
-        scope_paths,
-        shard_seed=shard_seed,
-        default_model=model,
-    )
-    effective_profile = (
-        profile_id
-        if profile_id is not None
-        else (
-            select_ephemeral_session_oauth_profile(
-                harness_key,
-                scope_paths,
-                shard_seed=shard_seed,
-                default_model=model,
-            )[0]
-            if key_entry is None
-            else None
-        )
-    )
-    key_overrides = session_key_launch_overrides(
-        harness_key,
-        session_dir,
-        entry=key_entry,
-        auth_mode=auth_mode,
-    )
-    return key_entry, session_dir, effective_profile, key_overrides
-
-
-def tail_has_closing_assistant_reply(path: Path, *, max_bytes: int = 32768) -> bool:
+def _tail_has_closing_assistant_reply(path: Path, *, max_bytes: int = 32768) -> bool:
     """Return True when the latest message in JSONL transcript `path` is a tool-free assistant reply."""
     with path.open("rb") as handle:
         size = handle.seek(0, 2)

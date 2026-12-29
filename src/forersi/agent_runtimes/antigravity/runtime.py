@@ -25,18 +25,16 @@ from forersi.agent_runtimes.account_profiles import (
     resolve_host_home,
     resolve_profile_config_dir,
 )
-from forersi.agent_runtimes.base_runtime import (
-    AgentRuntime,
-    MessageDeliveryMode,
-    resolve_ephemeral_subagent_auth,
-)
+from forersi.agent_runtimes.base_runtime import AgentRuntime
 from forersi.agent_runtimes.ephemeral import (
     DEFAULT_EPHEMERAL_TIMEOUT_SECONDS,
     EphemeralSubagentResult,
+    resolve_ephemeral_subagent_auth,
     terminate_ephemeral_tree,
 )
 from forersi.agent_runtimes.installation import get_or_install_cli
 from forersi.agent_runtimes.lifecycle.context_window import resolve_auto_compact_tokens
+from forersi.agent_runtimes.pane_state import MessageDeliveryMode
 
 if TYPE_CHECKING:
     from forersi.agent_runtimes.lifecycle.windows_job import WindowsProcessJob
