@@ -16,6 +16,7 @@ import json
 import math
 import sqlite3
 import threading
+from collections import OrderedDict
 from collections.abc import Callable, Collection, Generator, Mapping, Sequence
 from contextlib import ExitStack, closing, contextmanager, suppress
 from pathlib import Path
@@ -90,6 +91,81 @@ type _DatabaseFileIdentity = tuple[
     tuple[int, int] | None,
 ]
 
+_MAX_SHARED_RO_POOL_SNAPSHOTS = 64
+_MAX_SHARED_RO_GENERATIONS = 512
+_SHARED_RO_SNAPSHOT_LOCK = threading.Lock()
+_SHARED_RO_SNAPSHOT_CACHE: OrderedDict[
+    Path,
+    tuple[DatabaseCommitToken, tuple[ExplorationItem, ...], SessionProgress],
+] = OrderedDict()
+_SHARED_RO_SNAPSHOT_GENERATIONS: OrderedDict[Path, int] = OrderedDict()
+
+
+def _shared_ro_snapshot_generation(database_path: Path) -> int:
+    """Return the current monotonic invalidation generation for `database_path`."""
+    with _SHARED_RO_SNAPSHOT_LOCK:
+        return _SHARED_RO_SNAPSHOT_GENERATIONS.get(database_path, 0)
+
+
+def _get_shared_ro_snapshot(
+    database_path: Path,
+    token: DatabaseCommitToken,
+) -> tuple[int, tuple[tuple[ExplorationItem, ...], SessionProgress] | None]:
+    """Return `(generation, cached_snapshot)` for `database_path`, matching `token` when present."""
+    with _SHARED_RO_SNAPSHOT_LOCK:
+        generation = _SHARED_RO_SNAPSHOT_GENERATIONS.get(database_path, 0)
+        cached = _SHARED_RO_SNAPSHOT_CACHE.get(database_path)
+        if cached is not None and cached[0] == token:
+            _SHARED_RO_SNAPSHOT_CACHE.move_to_end(database_path)
+            return generation, (cached[1], cached[2])
+        return generation, None
+
+
+def _store_shared_ro_snapshot(
+    database_path: Path,
+    token: DatabaseCommitToken,
+    items: tuple[ExplorationItem, ...],
+    progress: SessionProgress,
+    *,
+    expected_generation: int,
+) -> bool:
+    """Publish a commit-token-verified snapshot only if `database_path` stayed at `expected_generation`."""
+    with _SHARED_RO_SNAPSHOT_LOCK:
+        if _SHARED_RO_SNAPSHOT_GENERATIONS.get(database_path, 0) != expected_generation:
+            return False
+        _SHARED_RO_SNAPSHOT_CACHE[database_path] = (token, items, progress)
+        _SHARED_RO_SNAPSHOT_CACHE.move_to_end(database_path)
+        while len(_SHARED_RO_SNAPSHOT_CACHE) > _MAX_SHARED_RO_POOL_SNAPSHOTS:
+            _SHARED_RO_SNAPSHOT_CACHE.popitem(last=False)
+        return True
+
+
+def _evict_shared_ro_snapshot(
+    database_path: Path,
+    *,
+    only_if_cached: bool = False,
+) -> None:
+    """Invalidate any cached read-only snapshot for `database_path` and advance its generation.
+
+    When `only_if_cached` is True (used for absent or 0-byte DB probes), leaves
+    `_SHARED_RO_SNAPSHOT_GENERATIONS` untouched if `database_path` was not cached so repeated
+    cold-start polls on nonexistent databases never grow or bump the generation table.
+    """
+    with _SHARED_RO_SNAPSHOT_LOCK:
+        was_cached = _SHARED_RO_SNAPSHOT_CACHE.pop(database_path, None) is not None
+        if only_if_cached and not was_cached:
+            return
+        _SHARED_RO_SNAPSHOT_GENERATIONS[database_path] = (
+            _SHARED_RO_SNAPSHOT_GENERATIONS.get(database_path, 0) + 1
+        )
+        _SHARED_RO_SNAPSHOT_GENERATIONS.move_to_end(database_path)
+        if len(_SHARED_RO_SNAPSHOT_GENERATIONS) > _MAX_SHARED_RO_GENERATIONS:
+            for candidate in list(_SHARED_RO_SNAPSHOT_GENERATIONS):
+                if len(_SHARED_RO_SNAPSHOT_GENERATIONS) <= _MAX_SHARED_RO_GENERATIONS:
+                    break
+                if candidate not in _SHARED_RO_SNAPSHOT_CACHE:
+                    _SHARED_RO_SNAPSHOT_GENERATIONS.pop(candidate, None)
+
 
 class PoolChangeMonitor:
     """Self-healing read-only SQLite change monitor combining commit tokens with `PRAGMA data_version`.
@@ -150,7 +226,9 @@ class PoolChangeMonitor:
                     self._close_connection_locked()
                     changed = self._had_database or self._dirty_retry
                     if changed:
-                        self._pool._invalidate_snapshot_cache()
+                        self._pool._invalidate_snapshot_cache(
+                            only_if_cached=not self._had_database
+                        )
                     self._had_database = False
                     self._last_commit_token = None
                     self._dirty_retry = False
@@ -271,6 +349,7 @@ class ExplorationPool:
         self.closed_active_work_spans: dict[str, list[tuple[float, float]]] = {}
         self.progress_field_cache: dict[str, tuple[object, DatabaseCommitToken | None]] = {}
         self._cached_progress_token: DatabaseCommitToken | None = None
+        self._cached_snapshot_generation: int | None = None
         self._cached_session_progress: SessionProgress = SessionProgress()
         if not read_only:
             self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -365,9 +444,22 @@ class ExplorationPool:
     def read_progress(self) -> tuple[builtins.list[ExplorationItem], SessionProgress]:
         """Read a single transactional snapshot of all items and team scheduling metadata."""
         with self.cache_lock:
+            pre_gen = _shared_ro_snapshot_generation(self.database_path)
             token = database_commit_token(self.database_path)
             if token is None and not self.database_path.exists():
-                self._invalidate_snapshot_cache()
+                self._invalidate_snapshot_cache(only_if_cached=True)
+                self.cached_all_items = ()
+                self.cached_items_by_id = {}
+                self._cached_session_progress = SessionProgress()
+                return [], SessionProgress()
+            if (
+                self.read_only
+                and token is not None
+                and token.db_size == 0
+                and token.wal_size == 0
+            ):
+                # Concurrent writer created a 0-byte `lineage.sqlite3` before committing `initialize_schema`.
+                self._invalidate_snapshot_cache(only_if_cached=True)
                 self.cached_all_items = ()
                 self.cached_items_by_id = {}
                 self._cached_session_progress = SessionProgress()
@@ -376,18 +468,34 @@ class ExplorationPool:
                 token is not None
                 and token == self.cached_token
                 and token == self._cached_progress_token
+                and self._cached_snapshot_generation == pre_gen
             ):
                 return list(self.cached_all_items), self._cached_session_progress
+            if self.read_only and token is not None:
+                lookup_gen, shared = _get_shared_ro_snapshot(self.database_path, token)
+                if shared is not None:
+                    items_tuple, progress = shared
+                    self.cached_all_items = items_tuple
+                    self.cached_items_by_id = {
+                        item.exploration_id: item
+                        for item in items_tuple
+                        if item.exploration_id is not None
+                    }
+                    self.cached_catalog = None
+                    self.cached_catalog_landmarks = None
+                    self.cached_token = token
+                    self._cached_progress_token = token
+                    self._cached_snapshot_generation = lookup_gen
+                    self._cached_session_progress = progress
+                    return list(items_tuple), progress
+                pre_gen = lookup_gen
             try:
                 with self.connection() as database, database:
                     database.execute("BEGIN")
                     validate_exploration_schema(database)
-                    if token is not None and token == self.cached_token:
-                        items_tuple = self.cached_all_items
-                    else:
-                        items_tuple = tuple(
-                            read_items(database, session_directory=self.directory.parent)
-                        )
+                    items_tuple = tuple(
+                        read_items(database, session_directory=self.directory.parent)
+                    )
                     row = database.execute("SELECT * FROM session_progress").fetchone()
                     slots = (
                         None
@@ -401,7 +509,7 @@ class ExplorationPool:
                     )
                     post_token = database_commit_token(self.database_path)
             except FileNotFoundError:
-                self._invalidate_snapshot_cache()
+                self._invalidate_snapshot_cache(only_if_cached=True)
                 self.cached_all_items = ()
                 self.cached_items_by_id = {}
                 self._cached_session_progress = SessionProgress()
@@ -413,8 +521,23 @@ class ExplorationPool:
             self.cached_catalog = None
             self.cached_catalog_landmarks = None
             valid_token = post_token if post_token == token else None
-            self.cached_token = valid_token
-            self._cached_progress_token = valid_token
+            stored_ok = False
+            if valid_token is not None:
+                stored_ok = _store_shared_ro_snapshot(
+                    self.database_path,
+                    valid_token,
+                    items_tuple,
+                    progress,
+                    expected_generation=pre_gen,
+                )
+            if valid_token is not None and stored_ok:
+                self.cached_token = valid_token
+                self._cached_progress_token = valid_token
+                self._cached_snapshot_generation = pre_gen
+            else:
+                self.cached_token = None
+                self._cached_progress_token = None
+                self._cached_snapshot_generation = None
             self._cached_session_progress = progress
             return list(items_tuple), progress
 
@@ -1571,68 +1694,86 @@ class ExplorationPool:
             raise PermissionError("Cannot modify a read-only exploration pool.")
         post_token: DatabaseCommitToken | None = None
         external_write_seen = False
-        with self.connection() as database, ExitStack() as undo:
-            database.execute("BEGIN IMMEDIATE")
-            pre_data_version: int | None = None
-            if progress_field is not None:
-                pre_data_version = int(database.execute("PRAGMA data_version").fetchone()[0])
-            yield database, undo
-            database.commit()
-            undo.pop_all()
-            if progress_field is not None:
-                # Non-blocking WAL truncate (`busy_timeout = 0`) keeps `post_token` aligned with
-                # post-close disk state when idle without ever blocking on concurrent readers.
-                try:
-                    database.execute("PRAGMA busy_timeout = 0")
-                    with suppress(sqlite3.OperationalError):
-                        database.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-                finally:
-                    with suppress(sqlite3.OperationalError):
-                        database.execute(
-                            f"PRAGMA busy_timeout = {int(SQLITE_BUSY_TIMEOUT_SECONDS * 1000)}"
-                        )
-                post_token = database_commit_token(self.database_path)
-                post_data_version = int(database.execute("PRAGMA data_version").fetchone()[0])
-                external_write_seen = (
-                    pre_data_version is None or post_data_version != pre_data_version
-                )
-        with self.cache_lock:
-            # Always drop cached item snapshots on commit: a fresh SQLite connection's
-            # `PRAGMA data_version` starts at 1 and cannot rule out an earlier external in-place
-            # WAL write inside the same coarse `mtime_ns` tick as `cached_token`.
-            self.cached_token = None
-            self._cached_progress_token = None
-            self.cached_catalog = None
-            self.cached_catalog_landmarks = None
-            if progress_field is not None and not external_write_seen and post_token is not None:
-                self.progress_field_cache[progress_field] = (progress_value, post_token)
-            else:
-                self.progress_field_cache.clear()
+        committed = False
+        post_commit_ok = False
+        try:
+            with self.connection() as database, ExitStack() as undo:
+                database.execute("BEGIN IMMEDIATE")
+                pre_data_version: int | None = None
+                if progress_field is not None:
+                    pre_data_version = int(database.execute("PRAGMA data_version").fetchone()[0])
+                yield database, undo
+                database.commit()
+                committed = True
+                undo.pop_all()
+                if progress_field is not None:
+                    # Non-blocking WAL truncate (`busy_timeout = 0`) keeps `post_token` aligned with
+                    # post-close disk state when idle without ever blocking on concurrent readers.
+                    try:
+                        database.execute("PRAGMA busy_timeout = 0")
+                        with suppress(sqlite3.OperationalError):
+                            database.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                    finally:
+                        with suppress(sqlite3.OperationalError):
+                            database.execute(
+                                f"PRAGMA busy_timeout = {int(SQLITE_BUSY_TIMEOUT_SECONDS * 1000)}"
+                            )
+                    post_token = database_commit_token(self.database_path)
+                    post_data_version = int(database.execute("PRAGMA data_version").fetchone()[0])
+                    external_write_seen = (
+                        pre_data_version is None or post_data_version != pre_data_version
+                    )
+                post_commit_ok = True
+        finally:
+            if committed:
+                with self.cache_lock:
+                    # Always drop cached item snapshots on commit: a fresh SQLite connection's
+                    # `PRAGMA data_version` starts at 1 and cannot rule out an earlier external in-place
+                    # WAL write inside the same coarse `mtime_ns` tick as `cached_token`.
+                    self.cached_token = None
+                    self._cached_progress_token = None
+                    self._cached_snapshot_generation = None
+                    self.cached_catalog = None
+                    self.cached_catalog_landmarks = None
+                    _evict_shared_ro_snapshot(self.database_path)
+                    if (
+                        post_commit_ok
+                        and progress_field is not None
+                        and not external_write_seen
+                        and post_token is not None
+                    ):
+                        self.progress_field_cache[progress_field] = (progress_value, post_token)
+                    else:
+                        self.progress_field_cache.clear()
         if notify and self.on_update is not None:
             # Error Kernel: a report hook runs after COMMIT and must never trigger caller rollback.
             with logger.catch(message="Exploration committed but update notification failed"):
                 self.on_update()
 
-    def _invalidate_snapshot_cache(self) -> None:
+    def _invalidate_snapshot_cache(self, *, only_if_cached: bool = False) -> None:
         """Drop in-memory snapshot caches so the next read queries SQLite directly."""
         with self.cache_lock:
             self.cached_token = None
             self._cached_progress_token = None
+            self._cached_snapshot_generation = None
             self.cached_catalog = None
             self.cached_catalog_landmarks = None
             self.progress_field_cache.clear()
+            _evict_shared_ro_snapshot(self.database_path, only_if_cached=only_if_cached)
 
     def refresh_snapshot_cache(self, *, require_db: bool) -> tuple[ExplorationItem, ...]:
         """Refresh `cached_all_items` and `cached_items_by_id` when the SQLite/WAL commit token changes."""
+        pre_gen = _shared_ro_snapshot_generation(self.database_path)
         token = database_commit_token(self.database_path)
         if token is None and not self.database_path.exists():
-            self._invalidate_snapshot_cache()
+            self._invalidate_snapshot_cache(only_if_cached=True)
             self.cached_all_items = ()
             self.cached_items_by_id = {}
             self._cached_session_progress = SessionProgress()
             if require_db and self.read_only:
                 raise FileNotFoundError(self.database_path)
             if not self.read_only:
+                re_gen = _shared_ro_snapshot_generation(self.database_path)
                 with self.connection() as database:
                     items = tuple(read_items(database, session_directory=self.directory.parent))
                 self.cached_all_items = items
@@ -1641,7 +1782,13 @@ class ExplorationPool:
                 }
                 self.cached_catalog = None
                 self.cached_catalog_landmarks = None
-                self.cached_token = database_commit_token(self.database_path)
+                self._cached_progress_token = None
+                if _shared_ro_snapshot_generation(self.database_path) == re_gen:
+                    self.cached_token = database_commit_token(self.database_path)
+                    self._cached_snapshot_generation = re_gen
+                else:
+                    self.cached_token = None
+                    self._cached_snapshot_generation = None
                 return self.cached_all_items
             return ()
         if (
@@ -1652,13 +1799,35 @@ class ExplorationPool:
             and token.wal_size == 0
         ):
             # Concurrent writer created a 0-byte `lineage.sqlite3` before committing `initialize_schema`.
-            self._invalidate_snapshot_cache()
+            self._invalidate_snapshot_cache(only_if_cached=True)
             self.cached_all_items = ()
             self.cached_items_by_id = {}
             self._cached_session_progress = SessionProgress()
             return ()
-        if token is not None and token == self.cached_token:
+        if (
+            token is not None
+            and token == self.cached_token
+            and self._cached_snapshot_generation == pre_gen
+        ):
             return self.cached_all_items
+        if self.read_only and token is not None:
+            lookup_gen, shared = _get_shared_ro_snapshot(self.database_path, token)
+            if shared is not None:
+                items_tuple, progress = shared
+                self.cached_all_items = items_tuple
+                self.cached_items_by_id = {
+                    item.exploration_id: item
+                    for item in items_tuple
+                    if item.exploration_id is not None
+                }
+                self.cached_catalog = None
+                self.cached_catalog_landmarks = None
+                self.cached_token = token
+                self._cached_progress_token = token
+                self._cached_snapshot_generation = lookup_gen
+                self._cached_session_progress = progress
+                return self.cached_all_items
+            pre_gen = lookup_gen
         with self.connection() as database:
             items = tuple(read_items(database, session_directory=self.directory.parent))
             post_token = database_commit_token(self.database_path)
@@ -1668,7 +1837,13 @@ class ExplorationPool:
         }
         self.cached_catalog = None
         self.cached_catalog_landmarks = None
-        self.cached_token = post_token if post_token == token else None
+        self._cached_progress_token = None
+        if post_token == token and _shared_ro_snapshot_generation(self.database_path) == pre_gen:
+            self.cached_token = post_token
+            self._cached_snapshot_generation = pre_gen
+        else:
+            self.cached_token = None
+            self._cached_snapshot_generation = None
         return self.cached_all_items
 
     def fetch_item(self, database: sqlite3.Connection, exploration_id: str) -> ExplorationItem:
@@ -1725,68 +1900,71 @@ class ExplorationPool:
 
     def initialize_schema(self) -> None:
         """Create SQLite tables, indexes, and missing `progress.md` summaries on writable startup."""
-        with self.connection() as database, database:
-            with suppress(sqlite3.OperationalError):
-                database.execute("PRAGMA journal_mode=WAL")
-                database.execute("PRAGMA synchronous=NORMAL")
-            database.execute("BEGIN IMMEDIATE")
-            database.execute(CREATE_EXPLORATIONS_TABLE_SQL)
-            existing_cols = {
-                row["name"]
-                for row in database.execute("PRAGMA table_info(explorations)").fetchall()
-            }
-            added_active_work_col = "active_work_seconds" not in existing_cols
-            for col_name, col_def in ADDITIVE_EXPLORATION_COLUMNS.items():
-                if col_name not in existing_cols:
-                    database.execute(f"ALTER TABLE explorations ADD COLUMN {col_name} {col_def}")
-            if added_active_work_col:
-                now = self.sample_elapsed_seconds()
-                if now is not None:
-                    database.execute(
-                        "UPDATE explorations "
-                        "SET active_work_seconds = ROUND(MAX(0.0, ? - started_at_seconds), 3) "
-                        "WHERE active_work_seconds IS NULL "
-                        "AND reused_from IS NULL "
-                        "AND started_at_seconds IS NOT NULL "
-                        "AND status NOT IN ('mature', 'retired', 'rejected')",
-                        (now,),
-                    )
-            validate_exploration_schema(database)
-            database.execute(
-                """CREATE TABLE IF NOT EXISTS session_progress (
-                    id INTEGER PRIMARY KEY CHECK (id = 1),
-                    active_explorers INTEGER,
-                    explorer_quota NUMERIC,
-                    experiment_blocker TEXT,
-                    blocked_experiments TEXT NOT NULL DEFAULT '[]'
-                )"""
-            )
-            database.execute("INSERT OR IGNORE INTO session_progress (id) VALUES (1)")
-            database.execute(
-                """CREATE INDEX IF NOT EXISTS numeric_exploration_ids ON explorations
-                (length(ltrim(exploration_id, '0')), ltrim(exploration_id, '0'))
-                WHERE exploration_id NOT GLOB '*[^0-9]*'"""
-            )
-            for row in database.execute("SELECT * FROM explorations"):
-                decoded_item = item_from_row(row, session_directory=self.directory.parent)
-                item_dir = self.item_directory(row["exploration_id"], row["name"])
-                path = item_dir / PROGRESS_FILENAME
-                text = progress_markdown(decoded_item)
-                if not path.exists() or path.read_text(encoding="utf-8") != text:
-                    write_private_text(path, text)
-                rec_path = item_dir / EXPLORATION_RECORD_FILENAME
-                if not rec_path.exists() or rec_path.stat().st_size == 0:
-                    write_private_text(rec_path, record_markdown(decoded_item))
-                elif item_dir.is_dir():
-                    with ExitStack() as init_undo, suppress(OSError):
-                        sync_record_file(
-                            item_dir,
-                            decoded_item,
-                            decoded_item,
-                            init_undo,
-                            only_if_exists=True,
+        try:
+            with self.connection() as database, database:
+                with suppress(sqlite3.OperationalError):
+                    database.execute("PRAGMA journal_mode=WAL")
+                    database.execute("PRAGMA synchronous=NORMAL")
+                database.execute("BEGIN IMMEDIATE")
+                database.execute(CREATE_EXPLORATIONS_TABLE_SQL)
+                existing_cols = {
+                    row["name"]
+                    for row in database.execute("PRAGMA table_info(explorations)").fetchall()
+                }
+                added_active_work_col = "active_work_seconds" not in existing_cols
+                for col_name, col_def in ADDITIVE_EXPLORATION_COLUMNS.items():
+                    if col_name not in existing_cols:
+                        database.execute(f"ALTER TABLE explorations ADD COLUMN {col_name} {col_def}")
+                if added_active_work_col:
+                    now = self.sample_elapsed_seconds()
+                    if now is not None:
+                        database.execute(
+                            "UPDATE explorations "
+                            "SET active_work_seconds = ROUND(MAX(0.0, ? - started_at_seconds), 3) "
+                            "WHERE active_work_seconds IS NULL "
+                            "AND reused_from IS NULL "
+                            "AND started_at_seconds IS NOT NULL "
+                            "AND status NOT IN ('mature', 'retired', 'rejected')",
+                            (now,),
                         )
-                        init_undo.pop_all()
+                validate_exploration_schema(database)
+                database.execute(
+                    """CREATE TABLE IF NOT EXISTS session_progress (
+                        id INTEGER PRIMARY KEY CHECK (id = 1),
+                        active_explorers INTEGER,
+                        explorer_quota NUMERIC,
+                        experiment_blocker TEXT,
+                        blocked_experiments TEXT NOT NULL DEFAULT '[]'
+                    )"""
+                )
+                database.execute("INSERT OR IGNORE INTO session_progress (id) VALUES (1)")
+                database.execute(
+                    """CREATE INDEX IF NOT EXISTS numeric_exploration_ids ON explorations
+                    (length(ltrim(exploration_id, '0')), ltrim(exploration_id, '0'))
+                    WHERE exploration_id NOT GLOB '*[^0-9]*'"""
+                )
+                for row in database.execute("SELECT * FROM explorations"):
+                    decoded_item = item_from_row(row, session_directory=self.directory.parent)
+                    item_dir = self.item_directory(row["exploration_id"], row["name"])
+                    path = item_dir / PROGRESS_FILENAME
+                    text = progress_markdown(decoded_item)
+                    if not path.exists() or path.read_text(encoding="utf-8") != text:
+                        write_private_text(path, text)
+                    rec_path = item_dir / EXPLORATION_RECORD_FILENAME
+                    if not rec_path.exists() or rec_path.stat().st_size == 0:
+                        write_private_text(rec_path, record_markdown(decoded_item))
+                    elif item_dir.is_dir():
+                        with ExitStack() as init_undo, suppress(OSError):
+                            sync_record_file(
+                                item_dir,
+                                decoded_item,
+                                decoded_item,
+                                init_undo,
+                                only_if_exists=True,
+                            )
+                            init_undo.pop_all()
+        finally:
+            self._invalidate_snapshot_cache()
 
 
 def _stat_file_inode(path: Path) -> tuple[int, int] | None:

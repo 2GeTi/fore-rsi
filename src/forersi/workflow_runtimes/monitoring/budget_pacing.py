@@ -396,11 +396,13 @@ def resolve_session_proportional_pacing(
         resolved,
         own_usage=usage,
         active_seconds=active_seconds,
+        companion_session_directory=companion_session_directory,
     )
     split = compute_oversight_spend_breakdown(
         resolved,
         eff.own_usage,
         companion_session_directory=companion_session_directory,
+        effective_budget=eff,
     )
     combined_total = eff.combined_usage.total
     outer_total = eff.own_usage.total if eff.is_outer_session else split.outer_total_usage
@@ -442,26 +444,33 @@ def compute_oversight_spend_breakdown(
     usage: SessionUsageSummary,
     *,
     companion_session_directory: Path | None = None,
+    effective_budget: EffectiveSessionBudgetSnapshot | None = None,
 ) -> OversightSpendBreakdown:
     """Split cumulative session (+ paired outer/inner RSI session) spend into workers vs oversight."""
-    outer_session = is_outer_supervising_session(session_dir, usage)
-    outer_match = (
-        None
-        if outer_session
-        else find_outer_supervisor_usage(
-            session_dir,
-            companion_outer_directory=companion_session_directory,
+    if effective_budget is not None:
+        outer_session = effective_budget.is_outer_session
+        outer_match = None if outer_session else effective_budget.companion_usage
+        inner_match = effective_budget.companion_usage if outer_session else None
+        is_coupled = effective_budget.is_coupled
+    else:
+        outer_session = is_outer_supervising_session(session_dir, usage)
+        outer_match = (
+            None
+            if outer_session
+            else find_outer_supervisor_usage(
+                session_dir,
+                companion_outer_directory=companion_session_directory,
+            )
         )
-    )
-    inner_match = (
-        find_managed_inner_usage(
-            session_dir,
-            companion_inner_directory=companion_session_directory,
+        inner_match = (
+            find_managed_inner_usage(
+                session_dir,
+                companion_inner_directory=companion_session_directory,
+            )
+            if outer_session
+            else None
         )
-        if outer_session
-        else None
-    )
-    is_coupled = outer_session or (outer_match is not None)
+        is_coupled = outer_session or (outer_match is not None)
 
     worker_usage = TokenUsage()
     oversight_usage = TokenUsage()
@@ -724,6 +733,7 @@ class EffectiveSessionBudgetSnapshot:
     effective_elapsed_seconds: float
     outer_session_directory: Path | None = None
     managed_inner_directories: tuple[Path, ...] = ()
+    companion_usage: tuple[str, SessionUsageSummary] | None = None
 
 
 def parent_outer_session_path(session_dir: Path) -> Path:
@@ -958,6 +968,7 @@ def resolve_effective_session_budget_and_usage(
     *,
     own_usage: SessionUsageSummary | None = None,
     active_seconds: float | None = None,
+    companion_session_directory: Path | None = None,
 ) -> EffectiveSessionBudgetSnapshot:
     """Resolve authoritative `TaskBudgets` and merged real-time spend across coupled outer/inner RSI sessions.
 
@@ -973,7 +984,14 @@ def resolve_effective_session_budget_and_usage(
         else collect_richer_session_usage(resolved_session)
     )
     is_outer = is_outer_supervising_session(resolved_session, local_usage)
-    outer_dir = resolved_session if is_outer else find_outer_supervisor_directory(resolved_session)
+    outer_dir = (
+        resolved_session
+        if is_outer
+        else find_outer_supervisor_directory(
+            resolved_session,
+            companion_outer_directory=companion_session_directory,
+        )
+    )
 
     if outer_dir is None:
         elapsed = (
@@ -994,25 +1012,41 @@ def resolve_effective_session_budget_and_usage(
             effective_elapsed_seconds=elapsed,
             outer_session_directory=None,
             managed_inner_directories=(),
+            companion_usage=None,
         )
 
     inner_dirs = list(
         find_managed_inner_directories(
             outer_dir,
-            companion_inner_directory=None if is_outer else resolved_session,
+            companion_inner_directory=(
+                companion_session_directory if is_outer else resolved_session
+            ),
         )
     )
     if not is_outer and resolved_session not in inner_dirs:
         inner_dirs.append(resolved_session)
 
     outer_usage = local_usage if is_outer else collect_richer_session_usage(outer_dir)
-    component_summaries: list[SessionUsageSummary] = [outer_usage]
+    inner_summaries: list[SessionUsageSummary] = []
     for inner_dir in inner_dirs:
         if inner_dir == resolved_session and not is_outer:
-            component_summaries.append(local_usage)
+            inner_summaries.append(local_usage)
         else:
-            component_summaries.append(collect_richer_session_usage(inner_dir))
-    combined_usage = _merge_usage_summaries(component_summaries)
+            inner_summaries.append(collect_richer_session_usage(inner_dir))
+    combined_usage = _merge_usage_summaries([outer_usage, *inner_summaries])
+    companion_usage: tuple[str, SessionUsageSummary] | None
+    if is_outer:
+        if inner_dirs:
+            inner_label = (
+                inner_dirs[0].name
+                if len(inner_dirs) == 1
+                else f"{inner_dirs[0].name} (+{len(inner_dirs) - 1})"
+            )
+            companion_usage = (inner_label, _merge_usage_summaries(inner_summaries))
+        else:
+            companion_usage = None
+    else:
+        companion_usage = (outer_dir.name, outer_usage)
 
     outer_budgets = read_task_budgets(outer_dir)
     if (
@@ -1043,6 +1077,7 @@ def resolve_effective_session_budget_and_usage(
         effective_elapsed_seconds=effective_elapsed,
         outer_session_directory=outer_dir,
         managed_inner_directories=tuple(inner_dirs),
+        companion_usage=companion_usage,
     )
 
 

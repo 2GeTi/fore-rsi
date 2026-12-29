@@ -26,7 +26,6 @@ from loguru import logger
 
 from forersi.agent_runtimes.usage.saved_transcript import (
     discover_saved_members,
-    list_saved_member_transcript_files,
 )
 from forersi.agent_runtimes.usage.summary import SessionUsageSummary
 from forersi.config import WorkflowConfig
@@ -67,6 +66,9 @@ from forersi.workflow_runtimes.monitoring.activity_pulse import (
     load_agent_states_payload,
     resolve_live_transcript_path,
 )
+from forersi.workflow_runtimes.monitoring.member_tool_counts import (
+    list_cached_member_transcript_files,
+)
 from forersi.workflow_runtimes.monitoring.team_queueing import (
     TeamQueueingSnapshot,
     compute_team_queueing_snapshot,
@@ -84,6 +86,7 @@ __all__ = [
     "QueuedExperimentRow",
     "SessionTelemetryContext",
     "collect_session_telemetry_metrics",
+    "collect_watchdog_poll_metrics",
     "compute_session_team_queueing",
     "inspect_member_read_cursor",
     "load_session_telemetry_context",
@@ -91,6 +94,7 @@ __all__ = [
     "sample_session_pulses",
     "summarize_evaluation_queue_backlog",
     "summarize_full_evaluation_durations",
+    "summarize_idle_eval_units",
     "write_workflow_telemetry_summary",
 ]
 
@@ -118,6 +122,21 @@ _STANDARD_SHARED_DOC_NAMES = frozenset(
     }
 )
 _OVERSIGHT_ROLE_NAMES = frozenset({"coordinator", "watchdog", "auditor", "checker", "verifier"})
+
+
+@dataclass(frozen=True, slots=True)
+class _AgentStatesSnapshot:
+    """Normalized fields parsed from `runtime/agent_states.json`."""
+
+    agent_states: dict[str, Mapping[str, object]] = field(default_factory=dict)
+    hardware_leases: tuple[Mapping[str, object], ...] = ()
+    ordered_queued: tuple[Mapping[str, object], ...] = ()
+    experiment_resource_units: int = 0
+    free_experiment_units: int | None = None
+    last_hardware_busy_epoch: float | None = None
+    last_hardware_busy_elapsed: float | None = None
+    auth_required_harnesses: tuple[str, ...] = ()
+    quota_notices: tuple[Mapping[str, object], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -266,18 +285,17 @@ def load_session_telemetry_context(
     )
     res_usage = usage or spend_mod.collect_richer_session_usage(resolved, items=res_items)
     eff_budget = spend_mod.resolve_effective_session_budget_and_usage(
-        resolved, own_usage=res_usage, active_seconds=active_seconds
+        resolved,
+        own_usage=res_usage,
+        active_seconds=active_seconds,
+        companion_session_directory=companion_session_directory,
     )
     res_split = spend_mod.compute_oversight_spend_breakdown(
-        resolved, res_usage, companion_session_directory=companion_session_directory
+        resolved,
+        res_usage,
+        companion_session_directory=companion_session_directory,
+        effective_budget=eff_budget,
     )
-    agent_states: dict[str, Mapping[str, object]] = {}
-    hardware_leases: list[Mapping[str, object]] = []
-    ordered_queued: list[Mapping[str, object]] = []
-    exp_res_units = 0
-    free_exp_units: int | None = None
-    last_hw_busy: float | None = None
-    last_hw_busy_elapsed: float | None = None
     own_elapsed = (
         max(0.0, float(active_seconds))
         if active_seconds is not None
@@ -285,78 +303,13 @@ def load_session_telemetry_context(
             res_usage.active_seconds or spend_mod.read_persisted_elapsed_seconds(resolved) or 0.0
         )
     )
-    auth_slots: set[str] = set()
-    quota_notices: list[Mapping[str, object]] = []
-    if (payload := load_agent_states_payload(resolved)) is not None:
-        if isinstance(hl := payload.get("hardware_leases"), list):
-            hardware_leases = [row for row in hl if isinstance(row, Mapping)]
-        if isinstance(oq := payload.get("ordered_queued_experiments"), list):
-            ordered_queued = [row for row in oq if isinstance(row, Mapping)]
-        if isinstance(arh := payload.get("auth_required_harnesses"), list):
-            auth_slots.update(str(h).strip() for h in arh if str(h).strip())
-        if isinstance(qn := payload.get("quota_notices"), list):
-            quota_notices = [row for row in qn if isinstance(row, Mapping)]
-        if "experiment_resource_units" in payload:
-            exp_res_units = max(0, _coerce_int(payload.get("experiment_resource_units")))
-        if isinstance(raw_free := payload.get("free_experiment_units"), int) and not isinstance(
-            raw_free, bool
-        ):
-            free_exp_units = max(0, raw_free)
-        if (
-            isinstance(raw_lhb := payload.get("last_hardware_busy_epoch"), int | float)
-            and not isinstance(raw_lhb, bool)
-            and float(raw_lhb) > 0.0
-        ):
-            last_hw_busy = float(raw_lhb)
-        if (
-            isinstance(raw_lhbe := payload.get("last_hardware_busy_elapsed"), int | float)
-            and not isinstance(raw_lhbe, bool)
-            and float(raw_lhbe) >= 0.0
-        ):
-            last_hw_busy_elapsed = float(raw_lhbe)
-        if isinstance(members := payload.get("members"), list):
-            for entry in members:
-                if isinstance(entry, Mapping):
-                    if (
-                        entry.get("state") == "auth_required"
-                        and isinstance(eh := entry.get("harness"), str)
-                        and eh.strip()
-                    ):
-                        auth_slots.add(eh.strip())
-                    if (wg := str(entry.get("workgroup") or "").strip()) and (
-                        ag := str(entry.get("agent") or "").strip()
-                    ):
-                        agent_states[f"{wg}/{ag}"] = entry
-
-    rev_num, latest_rev = task_state.read_latest_task_revision_with_number(resolved)
-    raw_sub = (
-        latest_rev.get("task_submission", latest_rev) if isinstance(latest_rev, Mapping) else None
+    states = _parse_agent_states_fields(load_agent_states_payload(resolved))
+    rev_num, latest_rev, sub_map, exp_res_units = _resolve_task_revision_and_units(
+        resolved,
+        states.experiment_resource_units,
+        always_read_revision=True,
     )
-    sub_map = raw_sub if isinstance(raw_sub, Mapping) else None
-    if (
-        exp_res_units == 0
-        and isinstance(sub_map, Mapping)
-        and isinstance(cons := sub_map.get("constraints"), Mapping)
-        and isinstance(res_m := cons.get("resources"), Mapping)
-        and isinstance(er := res_m.get("experiment_resources"), Mapping)
-        and isinstance(units := er.get("units"), Mapping)
-    ):
-        exp_res_units = len(units)
-
-    wf_lines: tuple[str, ...] = ()
-    exp_flag: bool | None = None
-    sum_file = (
-        resolved
-        / WorkflowConfig.RUNTIME_DIR_NAME
-        / WorkflowConfig.WORKFLOW_RUNTIME_DIR_NAME
-        / _WORKFLOW_TELEMETRY_SUMMARY_FILENAME
-    )
-    sobj = read_json_object(sum_file)
-    if sobj is not None:
-        if isinstance(rl := sobj.get("lines"), list):
-            wf_lines = tuple(ln.strip() for ln in rl if isinstance(ln, str) and ln.strip())
-        if isinstance(ue := sobj.get("uses_experimenter"), bool):
-            exp_flag = ue
+    wf_lines, exp_flag = _read_telemetry_summary(resolved)
 
     ckpt = spend_mod.read_checkpoint_json(resolved)
     snap_skills = load_snapshotted_session_skills(resolved)
@@ -382,16 +335,16 @@ def load_session_telemetry_context(
         latest_revision=latest_rev,
         task_submission=sub_map,
         uses_experimenter=_infer_uses_experimenter(
-            resolved, res_items, exp_flag, sub_map, agent_states
+            resolved, res_items, exp_flag, sub_map, states.agent_states
         ),
         workflow_summary_lines=wf_lines,
-        agent_states=agent_states,
-        hardware_leases=tuple(hardware_leases),
-        ordered_queued_experiments=tuple(ordered_queued),
+        agent_states=states.agent_states,
+        hardware_leases=states.hardware_leases,
+        ordered_queued_experiments=states.ordered_queued,
         experiment_resource_units=exp_res_units,
-        free_experiment_units=free_exp_units,
-        last_hardware_busy_epoch=last_hw_busy,
-        last_hardware_busy_elapsed=last_hw_busy_elapsed,
+        free_experiment_units=states.free_experiment_units,
+        last_hardware_busy_epoch=states.last_hardware_busy_epoch,
+        last_hardware_busy_elapsed=states.last_hardware_busy_elapsed,
         own_elapsed_seconds=own_elapsed,
         session_skills_dir=(
             (session_skills_root(resolved) / "skills").resolve() if snap_skills else None
@@ -403,13 +356,13 @@ def load_session_telemetry_context(
         session_knowledge_slugs=tuple(kb.slug for kb in snap_kbs),
         session_knowledge_articles_count=len(kb_store.list_session()),
         available_knowledge_articles_count=len(kb_store.list_all()),
-        auth_required_harnesses=tuple(sorted(auth_slots)),
+        auth_required_harnesses=states.auth_required_harnesses,
         custom_shared_artifacts=custom_shared,
         exploration_policy=task_state.resolve_exploration_cadence_policy(
             resolved, revision_payload=latest_rev, revision_number=rev_num, checkpoint_data=ckpt
         ),
         experiment_blocker=exp_blocker,
-        quota_notices=tuple(quota_notices),
+        quota_notices=states.quota_notices,
         pool_read_error=pool_read_error,
     )
 
@@ -428,7 +381,14 @@ def compute_session_team_queueing(
     """
     q_snap = queue_backlog or summarize_evaluation_queue_backlog(ctx)
     resolved_cum_hw_pct = (
-        _compute_cumulative_hardware_busy_pct(ctx, q_snap)[0]
+        _compute_cumulative_hardware_busy_pct(
+            hardware_leases=ctx.hardware_leases,
+            total_units=q_snap.total_units,
+            elapsed_seconds=float(
+                ctx.eff_budget.effective_elapsed_seconds or ctx.usage.active_seconds or 0.0
+            ),
+            experiment_unit_seconds=float(ctx.usage.experiment_unit_seconds or 0),
+        )[0]
         if cum_hw_util_pct is None
         else float(cum_hw_util_pct)
     )
@@ -633,6 +593,172 @@ def collect_session_telemetry_metrics(
     }
 
 
+def collect_watchdog_poll_metrics(
+    session_directory: Path,
+    *,
+    items: Sequence[ExplorationItem],
+    states_payload: Mapping[str, object] | None = None,
+    usage: SessionUsageSummary | None = None,
+    active_seconds: float | None = None,
+    companion_session_directory: Path | None = None,
+    check_disk: bool = True,
+    cached_disk_status: tuple[float, str] | None = None,
+) -> tuple[dict[str, int | float | str], float | None]:
+    """Collect the lean Priority-0 circuit-breaker and pacing metrics needed by `wakeup_monitor`.
+
+    Reuses pre-loaded `(items, states_payload, usage)` in a single pass, skipping corpus cache
+    walks, `KnowledgeStore` index parsing, `shared/` scans, `activity.jsonl` re-parsing, retired
+    workspace diffing, and seat-rotation harness scans. Returns `(metrics_dict, cost_budget_usd)`.
+    """
+    resolved = session_directory.expanduser().resolve()
+    res_items = tuple(items)
+    settled = tuple(
+        it
+        for it in res_items
+        if it.exploration_id != BASELINE_ID and it.status in ("mature", "retired")
+    )
+    res_usage = usage or spend_mod.collect_richer_session_usage(resolved, items=res_items)
+    eff_budget = spend_mod.resolve_effective_session_budget_and_usage(
+        resolved,
+        own_usage=res_usage,
+        active_seconds=active_seconds,
+        companion_session_directory=companion_session_directory,
+    )
+    sp = spend_mod.compute_oversight_spend_breakdown(
+        resolved,
+        res_usage,
+        companion_session_directory=companion_session_directory,
+        effective_budget=eff_budget,
+    )
+    own_elapsed = (
+        max(0.0, float(active_seconds))
+        if active_seconds is not None
+        else float(
+            res_usage.active_seconds or spend_mod.read_persisted_elapsed_seconds(resolved) or 0.0
+        )
+    )
+    payload = states_payload if states_payload is not None else load_agent_states_payload(resolved)
+    states = _parse_agent_states_fields(payload)
+    _, _, sub_map, exp_res_units = _resolve_task_revision_and_units(
+        resolved,
+        states.experiment_resource_units,
+        always_read_revision=not states.agent_states,
+    )
+    _, exp_flag = _read_telemetry_summary(resolved)
+    uses_eval_pool = _infer_uses_experimenter(
+        resolved, res_items, exp_flag, sub_map, states.agent_states
+    )
+    q_snap = _compute_evaluation_queue_snapshot(
+        items=res_items,
+        hardware_leases=states.hardware_leases,
+        ordered_queued_experiments=states.ordered_queued,
+        experiment_resource_units=exp_res_units,
+        free_experiment_units=states.free_experiment_units,
+        agent_states=states.agent_states,
+        last_hardware_busy_epoch=states.last_hardware_busy_epoch,
+        last_hardware_busy_elapsed=states.last_hardware_busy_elapsed,
+        own_elapsed_seconds=(
+            own_elapsed if own_elapsed > 0.0 else float(res_usage.active_seconds or 0.0)
+        ),
+    )
+    _, hw_idle_pct = _compute_cumulative_hardware_busy_pct(
+        hardware_leases=states.hardware_leases,
+        total_units=q_snap.total_units,
+        elapsed_seconds=float(
+            eff_budget.effective_elapsed_seconds or res_usage.active_seconds or 0.0
+        ),
+        experiment_unit_seconds=float(res_usage.experiment_unit_seconds or 0),
+    )
+    _, _, _, off_share_pct = _compute_in_off_node_spend(res_usage)
+    formal_evals = _count_formal_evaluations(res_items)
+    resolved_full_p50 = summarize_full_evaluation_durations(
+        res_items, active_seconds=res_usage.active_seconds
+    )[0]
+    durs = [
+        d
+        for it in settled
+        if (d := it.node_duration_seconds(res_usage.active_seconds)) is not None and d >= 0
+    ]
+    eval_durs = [
+        float(exp_s)
+        for it in res_items
+        if it.reused_from is None and (exp_s := it.total_experiment_seconds()) > 0
+    ]
+    elapsed = int(eff_budget.effective_elapsed_seconds or res_usage.active_seconds or 0)
+    t_budget = eff_budget.budgets.time_budget
+    if check_disk or cached_disk_status is None:
+        disk_status = inspect_workspace_disk_waterline(resolved)
+        disk_free_gib = disk_status.free_gib if disk_status is not None else -1.0
+        disk_waterline = disk_status.severity if disk_status is not None else "ok"
+    else:
+        disk_free_gib, disk_waterline = cached_disk_status
+
+    metrics: dict[str, int | float | str] = {
+        "elapsed_seconds": elapsed,
+        "own_elapsed_seconds": int(own_elapsed),
+        "disk_free_gib": disk_free_gib,
+        "disk_waterline": disk_waterline,
+        "uses_eval_pool": 1 if uses_eval_pool else 0,
+        "non_deferred_queued_nodes": q_snap.non_deferred_queued_nodes,
+        "tier1_screen_verified_full_queued_nodes": q_snap.tier1_queued_nodes,
+        "experimenting_nodes": q_snap.experimenting_nodes,
+        "experiment_resource_units": q_snap.total_units,
+        "free_experiment_units": q_snap.free_units,
+        "oldest_queued_wait_seconds": q_snap.oldest_wait_seconds,
+        "idle_units_with_queue_seconds": q_snap.idle_gap_seconds,
+        "idle_hardware_empty_queue_seconds": q_snap.idle_empty_queue_seconds,
+        "eval_duration_p50_sec": round(float(median(eval_durs)), 1) if eval_durs else 0.0,
+        "node_duration_p50_sec": round(float(median(durs)), 1) if durs else 0.0,
+        "full_eval_node_duration_p50_sec": (
+            resolved_full_p50 if resolved_full_p50 is not None else 0.0
+        ),
+        "total_tokens": res_usage.total.total_tokens,
+        "total_cost_usd": round(res_usage.total.cost_usd, 4),
+        "combined_tokens": eff_budget.combined_usage.total.total_tokens,
+        "time_budget_seconds": float(t_budget) if t_budget is not None else 0.0,
+        "is_coupled_rsi": 1 if eff_budget.is_coupled else 0,
+        "worker_share_pct": round(sp.worker_share_pct, 2),
+        "oversight_cost_usd": round(sp.oversight_usage.cost_usd, 4),
+        "oversight_share_pct": round(sp.oversight_share_pct, 2),
+        "knowledge_share_pct": round(sp.knowledge_share_pct, 2),
+        "formal_evaluations": formal_evals,
+        "off_node_spend_share_pct": off_share_pct,
+        "eval_hardware_idle_pct": hw_idle_pct,
+    }
+    return metrics, eff_budget.budgets.cost_budget
+
+
+def summarize_idle_eval_units(
+    session_directory: Path,
+    *,
+    items: Sequence[ExplorationItem],
+    states_payload: Mapping[str, object] | None = None,
+    foundation_ready: bool = True,
+) -> tuple[int, int]:
+    """Return `(free_units, total_units)` when `foundation_ready` and queue is empty without usage scans."""
+    if not foundation_ready:
+        return (0, 0)
+    resolved = session_directory.expanduser().resolve()
+    payload = states_payload if states_payload is not None else load_agent_states_payload(resolved)
+    states = _parse_agent_states_fields(payload)
+    _, _, _, exp_res_units = _resolve_task_revision_and_units(
+        resolved,
+        states.experiment_resource_units,
+        always_read_revision=False,
+    )
+    q_snap = _compute_evaluation_queue_snapshot(
+        items=items,
+        hardware_leases=states.hardware_leases,
+        ordered_queued_experiments=states.ordered_queued,
+        experiment_resource_units=exp_res_units,
+        free_experiment_units=states.free_experiment_units,
+        agent_states=states.agent_states,
+    )
+    if q_snap.total_units <= 0 or q_snap.free_units <= 0 or q_snap.non_deferred_queued_nodes > 0:
+        return (0, 0)
+    return (q_snap.free_units, q_snap.total_units)
+
+
 def summarize_evaluation_queue_backlog(
     ctx: SessionTelemetryContext,
     *,
@@ -644,15 +770,45 @@ def summarize_evaluation_queue_backlog(
     Pure computation over `ctx` with zero disk writes or mutations; falls back cleanly to
     `own_elapsed_seconds` when wall-clock timestamps are absent.
     """
-    now = time.time() if now_epoch is None else now_epoch
     own_elapsed = (
         ctx.own_elapsed_seconds
         if ctx.own_elapsed_seconds > 0.0
         else float(ctx.usage.active_seconds or 0.0)
     )
+    return _compute_evaluation_queue_snapshot(
+        items=ctx.items,
+        hardware_leases=ctx.hardware_leases,
+        ordered_queued_experiments=ctx.ordered_queued_experiments,
+        experiment_resource_units=ctx.experiment_resource_units,
+        free_experiment_units=ctx.free_experiment_units,
+        agent_states=ctx.agent_states,
+        last_hardware_busy_epoch=ctx.last_hardware_busy_epoch,
+        last_hardware_busy_elapsed=ctx.last_hardware_busy_elapsed,
+        own_elapsed_seconds=own_elapsed,
+        checkpoint_data=ctx.checkpoint_data,
+        now_epoch=now_epoch,
+    )
+
+
+def _compute_evaluation_queue_snapshot(
+    *,
+    items: Sequence[ExplorationItem],
+    hardware_leases: Sequence[Mapping[str, object]],
+    ordered_queued_experiments: Sequence[Mapping[str, object]],
+    experiment_resource_units: int,
+    free_experiment_units: int | None,
+    agent_states: Mapping[str, Mapping[str, object]] | None = None,
+    last_hardware_busy_epoch: float | None = None,
+    last_hardware_busy_elapsed: float | None = None,
+    own_elapsed_seconds: float = 0.0,
+    checkpoint_data: Mapping[str, object] | None = None,
+    now_epoch: float | None = None,
+) -> EvaluationQueueSnapshot:
+    """Single-owner queue depth, hardware unit occupancy, and idle-gap calculator."""
+    now = time.time() if now_epoch is None else now_epoch
     standby_lease_ids = {
         iid
-        for row in ctx.hardware_leases
+        for row in hardware_leases
         if bool(row.get("co_lease_standby")) and (iid := str(row.get("item_id") or "").strip())
     }
     exploring_n = 0
@@ -661,7 +817,7 @@ def summarize_evaluation_queue_backlog(
     queued_by_id: dict[str, ExplorationItem] = {}
     rec_secs: list[int] = []
     any_measured = False
-    for it in ctx.items:
+    for it in items:
         if it.measurements or it.prior_stage_evaluations:
             any_measured = True
         if (
@@ -681,21 +837,21 @@ def summarize_evaluation_queue_backlog(
 
     leased_units = {
         str(u).strip()
-        for row in ctx.hardware_leases
+        for row in hardware_leases
         if isinstance(raw_u := row.get("units"), list)
         for u in raw_u
         if str(u).strip()
     }
-    total_units = max(ctx.experiment_resource_units, len(leased_units))
+    total_units = max(experiment_resource_units, len(leased_units))
     free_units = (
-        min(total_units, ctx.free_experiment_units)
-        if ctx.free_experiment_units is not None and total_units > 0
+        min(total_units, free_experiment_units)
+        if free_experiment_units is not None and total_units > 0
         else max(0, total_units - len(leased_units))
     )
 
     queue_rows: list[QueuedExperimentRow] = []
     seen_q: set[str] = set()
-    for row in ctx.ordered_queued_experiments:
+    for row in ordered_queued_experiments:
         qid = str(row.get("item_id") or "").strip()
         if not qid or qid not in queued_by_id or qid in seen_q:
             continue
@@ -723,9 +879,9 @@ def summarize_evaluation_queue_backlog(
     for qid, q_it in queued_by_id.items():
         if qid not in seen_q:
             wait_s = (
-                max(0, round(own_elapsed - float(q_it.started_at_seconds)))
+                max(0, round(own_elapsed_seconds - float(q_it.started_at_seconds)))
                 if q_it.started_at_seconds is not None
-                and own_elapsed >= float(q_it.started_at_seconds)
+                and own_elapsed_seconds >= float(q_it.started_at_seconds)
                 else None
             )
             queue_rows.append(
@@ -749,12 +905,12 @@ def summarize_evaluation_queue_backlog(
     idle_gap_s = 0
     idle_empty_q_s = 0
     if fit_non_def and free_units > 0 and not leased_units and not experimenting_ids:
-        if ctx.last_hardware_busy_elapsed is not None:
-            idle_gap_s = max(0, round(own_elapsed - ctx.last_hardware_busy_elapsed))
+        if last_hardware_busy_elapsed is not None:
+            idle_gap_s = max(0, round(own_elapsed_seconds - last_hardware_busy_elapsed))
             if oldest_fit_s > 0:
                 idle_gap_s = min(idle_gap_s, oldest_fit_s)
-        elif ctx.last_hardware_busy_epoch is not None:
-            idle_gap_s = max(0, round(now - ctx.last_hardware_busy_epoch))
+        elif last_hardware_busy_epoch is not None:
+            idle_gap_s = max(0, round(now - last_hardware_busy_epoch))
             if oldest_fit_s > 0:
                 idle_gap_s = min(idle_gap_s, oldest_fit_s)
         elif not any_measured:
@@ -766,36 +922,36 @@ def summarize_evaluation_queue_backlog(
         and not leased_units
         and not experimenting_ids
     ):
-        if ctx.last_hardware_busy_elapsed is not None:
-            idle_empty_q_s = max(0, round(own_elapsed - ctx.last_hardware_busy_elapsed))
-        elif ctx.last_hardware_busy_epoch is not None:
-            idle_empty_q_s = max(0, round(now - ctx.last_hardware_busy_epoch))
+        if last_hardware_busy_elapsed is not None:
+            idle_empty_q_s = max(0, round(own_elapsed_seconds - last_hardware_busy_elapsed))
+        elif last_hardware_busy_epoch is not None:
+            idle_empty_q_s = max(0, round(now - last_hardware_busy_epoch))
         else:
             own_measured_ends = [
                 float(it.completed_at_seconds)
-                for it in ctx.items
+                for it in items
                 if it.reused_from is None
                 and it.completed_at_seconds is not None
                 and (it.measurements or it.prior_stage_evaluations)
             ]
             if own_measured_ends:
-                idle_empty_q_s = max(0, round(own_elapsed - max(own_measured_ends)))
+                idle_empty_q_s = max(0, round(own_elapsed_seconds - max(own_measured_ends)))
             else:
-                idle_empty_q_s = max(0, round(own_elapsed))
+                idle_empty_q_s = max(0, round(own_elapsed_seconds))
 
     per_run_s = round(float(median(rec_secs[-6:]))) if rec_secs else 180
     exp_seats = max(
         1,
         sum(
             1
-            for e in ctx.agent_states.values()
+            for e in (agent_states or {}).values()
             if e.get("role") == "Experimenter" and e.get("state") not in ("retired", "failed")
         ),
     )
     est_drain_s = round(len(non_def) * per_run_s / exp_seats) if non_def else 0
     det_sched = (
-        ctx.checkpoint_data.get("deterministic_scheduler")
-        if isinstance(ctx.checkpoint_data, Mapping)
+        checkpoint_data.get("deterministic_scheduler")
+        if isinstance(checkpoint_data, Mapping)
         else None
     )
     det_fault_txt = (
@@ -955,18 +1111,65 @@ def inspect_member_read_cursor(
 # ------------------------------------------------------------------
 
 
+def _resolve_task_revision_and_units(
+    resolved: Path,
+    exp_res_units: int,
+    *,
+    always_read_revision: bool,
+) -> tuple[int, Mapping[str, object] | None, Mapping[str, object] | None, int]:
+    """Read the latest task revision when needed and fall back to declared `experiment_resources`."""
+    if not always_read_revision and exp_res_units > 0:
+        return 0, None, None, exp_res_units
+    rev_num, latest_rev = task_state.read_latest_task_revision_with_number(resolved)
+    raw_sub = (
+        latest_rev.get("task_submission", latest_rev) if isinstance(latest_rev, Mapping) else None
+    )
+    sub_map = raw_sub if isinstance(raw_sub, Mapping) else None
+    if (
+        exp_res_units == 0
+        and isinstance(sub_map, Mapping)
+        and isinstance(cons := sub_map.get("constraints"), Mapping)
+        and isinstance(res_m := cons.get("resources"), Mapping)
+        and isinstance(er := res_m.get("experiment_resources"), Mapping)
+        and isinstance(units := er.get("units"), Mapping)
+    ):
+        exp_res_units = len(units)
+    return rev_num, latest_rev, sub_map, exp_res_units
+
+
+def _read_telemetry_summary(resolved: Path) -> tuple[tuple[str, ...], bool | None]:
+    """Read optional workflow-authored summary lines and `uses_experimenter` flag."""
+    sum_file = (
+        resolved
+        / WorkflowConfig.RUNTIME_DIR_NAME
+        / WorkflowConfig.WORKFLOW_RUNTIME_DIR_NAME
+        / _WORKFLOW_TELEMETRY_SUMMARY_FILENAME
+    )
+    sobj = read_json_object(sum_file)
+    if sobj is None:
+        return (), None
+    wf_lines = (
+        tuple(ln.strip() for ln in rl if isinstance(ln, str) and ln.strip())
+        if isinstance(rl := sobj.get("lines"), list)
+        else ()
+    )
+    exp_flag = ue if isinstance(ue := sobj.get("uses_experimenter"), bool) else None
+    return wf_lines, exp_flag
+
+
 def _compute_cumulative_hardware_busy_pct(
-    ctx: SessionTelemetryContext,
-    queue_backlog: EvaluationQueueSnapshot,
+    *,
+    hardware_leases: Sequence[Mapping[str, object]],
+    total_units: int,
+    elapsed_seconds: float,
+    experiment_unit_seconds: float,
 ) -> tuple[float, float]:
     """Return `(busy_pct, idle_pct)` across completed unit-seconds plus live active leases."""
-    total_units = max(0, queue_backlog.total_units)
-    elapsed_f = max(
-        0.0, float(ctx.eff_budget.effective_elapsed_seconds or ctx.usage.active_seconds or 0.0)
-    )
+    clamped_units = max(0, total_units)
+    elapsed_f = max(0.0, float(elapsed_seconds))
     now_ep = time.time()
     live_unit_secs = 0.0
-    for lrow in ctx.hardware_leases:
+    for lrow in hardware_leases:
         if bool(lrow.get("co_lease_standby")) or bool(lrow.get("interrupted")):
             continue
         u_cnt = len(raw_u) if isinstance(raw_u := lrow.get("units"), list) and raw_u else 1
@@ -977,11 +1180,11 @@ def _compute_cumulative_hardware_busy_pct(
             and 0.0 < float(st_ep) < now_ep
         ):
             live_unit_secs += (now_ep - float(st_ep)) * u_cnt
-    total_unit_secs = float(ctx.usage.experiment_unit_seconds or 0) + live_unit_secs
-    if total_units > 0 and elapsed_f >= 1.0:
-        hw_busy_pct = min(100.0, round(total_unit_secs / (elapsed_f * total_units) * 100.0, 1))
+    total_unit_secs = float(experiment_unit_seconds) + live_unit_secs
+    if clamped_units > 0 and elapsed_f >= 1.0:
+        hw_busy_pct = min(100.0, round(total_unit_secs / (elapsed_f * clamped_units) * 100.0, 1))
         return hw_busy_pct, round(max(0.0, 100.0 - hw_busy_pct), 1)
-    return 0.0, (100.0 if total_units > 0 else 0.0)
+    return 0.0, (100.0 if clamped_units > 0 else 0.0)
 
 
 def _compute_recent_rolling_window_ledger(
@@ -1166,18 +1369,88 @@ def _compute_recent_rolling_window_ledger(
     }
 
 
-def _compute_structural_io_ledger(
-    ctx: SessionTelemetryContext,
-    *,
-    queue_backlog: EvaluationQueueSnapshot,
-    pulses: Sequence[MemberInFlightPulse],
-    cand_total: int,
-    ext_grounded: int,
-) -> dict[str, int | float]:
-    in_node_usd = sum(u.cost_usd for eid, u in ctx.usage.by_node.items() if eid)
-    in_node_tok = sum(u.total_tokens for eid, u in ctx.usage.by_node.items() if eid)
-    own_usd = max(0.0, float(ctx.usage.total.cost_usd))
-    own_tok = max(0, int(ctx.usage.total.total_tokens))
+def _parse_agent_states_fields(payload: Mapping[str, object] | None) -> _AgentStatesSnapshot:
+    """Extract normalized runtime member, lease, queue, and hardware fields from `agent_states.json`."""
+    if payload is None:
+        return _AgentStatesSnapshot()
+    agent_states: dict[str, Mapping[str, object]] = {}
+    hardware_leases = (
+        tuple(row for row in hl if isinstance(row, Mapping))
+        if isinstance(hl := payload.get("hardware_leases"), list)
+        else ()
+    )
+    ordered_queued = (
+        tuple(row for row in oq if isinstance(row, Mapping))
+        if isinstance(oq := payload.get("ordered_queued_experiments"), list)
+        else ()
+    )
+    auth_slots: set[str] = (
+        {str(h).strip() for h in arh if str(h).strip()}
+        if isinstance(arh := payload.get("auth_required_harnesses"), list)
+        else set()
+    )
+    quota_notices = (
+        tuple(row for row in qn if isinstance(row, Mapping))
+        if isinstance(qn := payload.get("quota_notices"), list)
+        else ()
+    )
+    exp_res_units = (
+        max(0, _coerce_int(payload.get("experiment_resource_units")))
+        if "experiment_resource_units" in payload
+        else 0
+    )
+    free_exp_units = (
+        max(0, raw_free)
+        if isinstance(raw_free := payload.get("free_experiment_units"), int)
+        and not isinstance(raw_free, bool)
+        else None
+    )
+    last_hw_busy = (
+        float(raw_lhb)
+        if isinstance(raw_lhb := payload.get("last_hardware_busy_epoch"), int | float)
+        and not isinstance(raw_lhb, bool)
+        and float(raw_lhb) > 0.0
+        else None
+    )
+    last_hw_busy_elapsed = (
+        float(raw_lhbe)
+        if isinstance(raw_lhbe := payload.get("last_hardware_busy_elapsed"), int | float)
+        and not isinstance(raw_lhbe, bool)
+        and float(raw_lhbe) >= 0.0
+        else None
+    )
+    if isinstance(members := payload.get("members"), list):
+        for entry in members:
+            if isinstance(entry, Mapping):
+                if (
+                    entry.get("state") == "auth_required"
+                    and isinstance(eh := entry.get("harness"), str)
+                    and eh.strip()
+                ):
+                    auth_slots.add(eh.strip())
+                if (wg := str(entry.get("workgroup") or "").strip()) and (
+                    ag := str(entry.get("agent") or "").strip()
+                ):
+                    agent_states[f"{wg}/{ag}"] = entry
+    return _AgentStatesSnapshot(
+        agent_states=agent_states,
+        hardware_leases=hardware_leases,
+        ordered_queued=ordered_queued,
+        experiment_resource_units=exp_res_units,
+        free_experiment_units=free_exp_units,
+        last_hardware_busy_epoch=last_hw_busy,
+        last_hardware_busy_elapsed=last_hw_busy_elapsed,
+        auth_required_harnesses=tuple(sorted(auth_slots)),
+        quota_notices=quota_notices,
+    )
+
+
+def _compute_in_off_node_spend(usage: SessionUsageSummary) -> tuple[float, float, float, float]:
+    """Return `(clamped_in_usd, off_node_usd, in_share_pct, off_share_pct)` for `usage`."""
+    in_node_usd = sum(u.cost_usd for eid, u in usage.by_node.items() if eid)
+    in_node_tok = sum(u.total_tokens for eid, u in usage.by_node.items() if eid)
+    own_usd = max(0.0, float(usage.total.cost_usd))
+    own_tok = max(0, int(usage.total.total_tokens))
     clamped_in_usd = min(own_usd, max(0.0, in_node_usd))
     off_node_usd = max(0.0, own_usd - clamped_in_usd)
     if own_usd > 0.0:
@@ -1188,6 +1461,31 @@ def _compute_structural_io_ledger(
         off_share_pct = round(100.0 - in_share_pct, 1)
     else:
         in_share_pct, off_share_pct = 0.0, 0.0
+    return clamped_in_usd, off_node_usd, in_share_pct, off_share_pct
+
+
+def _count_formal_evaluations(items: Sequence[ExplorationItem]) -> int:
+    """Count items with recorded formal or prior-stage measurements."""
+    return sum(
+        1
+        for it in items
+        if it.prior_stage_evaluations or any(m.value is not None for m in it.measurements)
+    )
+
+
+def _compute_structural_io_ledger(
+    ctx: SessionTelemetryContext,
+    *,
+    queue_backlog: EvaluationQueueSnapshot,
+    pulses: Sequence[MemberInFlightPulse],
+    cand_total: int,
+    ext_grounded: int,
+) -> dict[str, int | float]:
+    own_usd = max(0.0, float(ctx.usage.total.cost_usd))
+    own_tok = max(0, int(ctx.usage.total.total_tokens))
+    clamped_in_usd, off_node_usd, in_share_pct, off_share_pct = _compute_in_off_node_spend(
+        ctx.usage
+    )
 
     zero_diff_retired_ids: set[str] = set()
     zero_diff_retired_nodes = 0
@@ -1215,12 +1513,15 @@ def _compute_structural_io_ledger(
     else:
         zero_diff_retired_share_pct = 0.0
 
-    formal_evals = sum(
-        1
-        for it in ctx.items
-        if it.prior_stage_evaluations or any(m.value is not None for m in it.measurements)
+    formal_evals = _count_formal_evaluations(ctx.items)
+    hw_busy_pct, hw_idle_pct = _compute_cumulative_hardware_busy_pct(
+        hardware_leases=ctx.hardware_leases,
+        total_units=queue_backlog.total_units,
+        elapsed_seconds=float(
+            ctx.eff_budget.effective_elapsed_seconds or ctx.usage.active_seconds or 0.0
+        ),
+        experiment_unit_seconds=float(ctx.usage.experiment_unit_seconds or 0),
     )
-    hw_busy_pct, hw_idle_pct = _compute_cumulative_hardware_busy_pct(ctx, queue_backlog)
     recent_ledger = _compute_recent_rolling_window_ledger(
         ctx,
         queue_backlog,
@@ -1259,11 +1560,12 @@ def _compute_structural_io_ledger(
         scan_roots.extend(sorted(p for p in _safe_iterdir(sub_root) if p.is_dir()))
     for rdir in scan_roots:
         wf_rt = rdir / WorkflowConfig.RUNTIME_DIR_NAME / WorkflowConfig.WORKFLOW_RUNTIME_DIR_NAME
-        p_counts, k_counts = read_planned_rotation_counts(wf_rt), read_kick_respawn_counts(wf_rt)
+        p_counts = read_planned_rotation_counts(wf_rt)
+        k_counts = read_kick_respawn_counts(wf_rt)
         for wg_name, ag_name in discover_saved_members(rdir):
             if wg_name in ("checkers", "global"):
                 continue
-            resets = max(0, len(list_saved_member_transcript_files(rdir, wg_name, ag_name)) - 1)
+            resets = max(0, len(list_cached_member_transcript_files(rdir, wg_name, ag_name)) - 1)
             if resets <= 0:
                 continue
             m_id = f"{wg_name}/{ag_name}"

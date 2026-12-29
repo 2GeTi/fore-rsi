@@ -1908,18 +1908,22 @@ def prune_chart_cache_directory(
 
 def open_file_in_system_viewer(path: Path) -> None:
     """Open `path` non-blockingly in the platform's default desktop viewer."""
+    from forersi.utils.process import reap_detached_popen_in_background
+
     resolved = str(path.resolve())
     if sys.platform == "darwin":
-        subprocess.Popen(
+        proc = subprocess.Popen(
             ["open", resolved],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
+        reap_detached_popen_in_background(proc)
     elif os.name == "nt":
         os.startfile(resolved)  # type: ignore[attr-defined]
     else:
-        subprocess.Popen(
+        proc = subprocess.Popen(
             ["xdg-open", resolved],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
+        reap_detached_popen_in_background(proc)

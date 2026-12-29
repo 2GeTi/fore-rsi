@@ -22,7 +22,9 @@ Sampling & wakeup flow:
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
+import stat
 import threading
 from collections import OrderedDict
 from collections.abc import Mapping, Sequence
@@ -30,15 +32,17 @@ from contextlib import suppress
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
-from forersi.agent_runtimes.usage.saved_transcript import list_saved_member_transcript_files
 from forersi.agent_runtimes.usage.store import MemberUsage, stat_sig
-from forersi.agent_runtimes.usage.summary import collect_session_usage
+from forersi.agent_runtimes.usage.summary import SessionUsageSummary, collect_session_usage
 from forersi.utils.process import is_pid_alive
 from forersi.workflow_runtimes.exploration_pool import (
     EXPLORATION_DB_FILENAME,
     EXPLORATIONS_DIR_NAME,
     ExplorationItem,
     ExplorationPool,
+)
+from forersi.workflow_runtimes.monitoring.member_tool_counts import (
+    list_cached_member_transcript_files,
 )
 from forersi.workflow_runtimes.monitoring.transcript_cursor import (
     TranscriptCursorStore,
@@ -236,6 +240,8 @@ class InFlightPulseMonitor:
         *,
         live_agents: Sequence[Mapping[str, object]] | None = None,
         items: Sequence[ExplorationItem] | None = None,
+        states_payload: Mapping[str, object] | None = None,
+        usage_summary: SessionUsageSummary | None = None,
     ) -> tuple[MemberInFlightPulse, ...]:
         """Incrementally sample `MemberInFlightPulse` snapshots for running and queued members.
 
@@ -248,11 +254,15 @@ class InFlightPulseMonitor:
         if not resolved_session.is_dir():
             return ()
 
-        states_payload = load_agent_states_payload(resolved_session)
+        resolved_states = (
+            states_payload
+            if states_payload is not None
+            else load_agent_states_payload(resolved_session)
+        )
         agent_rows = (
             list(live_agents)
             if live_agents is not None
-            else _extract_agent_state_rows(states_payload)
+            else _extract_agent_state_rows(resolved_states)
         )
         active_rows = [
             row for row in agent_rows if str(row.get("state") or "") in ("running", "queued")
@@ -261,15 +271,19 @@ class InFlightPulseMonitor:
             return ()
 
         leases_by_owner = _read_live_leases_by_owner(
-            resolved_session, states_payload=states_payload
+            resolved_session, states_payload=resolved_states
         )
         resolved_items = (
             list(items) if items is not None else read_pool_items_safe(resolved_session)
         )
         items_by_id = {item.exploration_id: item for item in resolved_items if item.exploration_id}
-        usage_summary = collect_session_usage(resolved_session, items=resolved_items)
+        resolved_usage = (
+            usage_summary
+            if usage_summary is not None
+            else collect_session_usage(resolved_session, items=resolved_items)
+        )
         members_by_name: dict[str, MemberUsage] = {
-            f"{m.workgroup}/{m.agent}": m for m in usage_summary.members
+            f"{m.workgroup}/{m.agent}": m for m in resolved_usage.members
         }
 
         pulses: list[MemberInFlightPulse] = []
@@ -702,7 +716,7 @@ class InFlightPulseMonitor:
             and (item_ids or cur.active_step_signature)
         ):
             wg, ag = member_name.split("/", 1)
-            saved_files = list_saved_member_transcript_files(session_root, wg, ag)
+            saved_files = list_cached_member_transcript_files(session_root, wg, ag)
             resolved_cur = tx_path.resolve()
             prior_files = [p for p in saved_files if p.resolve() != resolved_cur]
             target_sig = cur.active_step_signature
@@ -788,14 +802,38 @@ class InFlightPulseMonitor:
 # ------------------------------------------------------------------
 
 
+_AGENT_STATES_CACHE_LOCK = threading.Lock()
+_AGENT_STATES_CACHE: OrderedDict[Path, tuple[tuple[int, int, int], Mapping[str, object]]] = (
+    OrderedDict()
+)
+_MAX_CACHED_AGENT_STATES = 128
+
+
 def load_agent_states_payload(session_dir: Path) -> Mapping[str, object] | None:
-    """Load `runtime/agent_states.json` once without mutating disk."""
+    """Load `runtime/agent_states.json` with `(mtime_ns, size, ino)` caching without mutating disk."""
     states_file = session_dir / "runtime" / "agent_states.json"
-    if not states_file.is_file():
+    try:
+        st = os.stat(states_file)
+    except OSError:
+        with _AGENT_STATES_CACHE_LOCK:
+            _AGENT_STATES_CACHE.pop(states_file, None)
         return None
+    if not stat.S_ISREG(st.st_mode):
+        return None
+    sig = (st.st_mtime_ns, st.st_size, st.st_ino)
+    with _AGENT_STATES_CACHE_LOCK:
+        cached = _AGENT_STATES_CACHE.get(states_file)
+        if cached is not None and cached[0] == sig:
+            _AGENT_STATES_CACHE.move_to_end(states_file)
+            return cached[1]
     with suppress(OSError, UnicodeError, json.JSONDecodeError):
         parsed = json.loads(states_file.read_text(encoding="utf-8"))
         if isinstance(parsed, Mapping):
+            with _AGENT_STATES_CACHE_LOCK:
+                _AGENT_STATES_CACHE[states_file] = (sig, parsed)
+                _AGENT_STATES_CACHE.move_to_end(states_file)
+                while len(_AGENT_STATES_CACHE) > _MAX_CACHED_AGENT_STATES:
+                    _AGENT_STATES_CACHE.popitem(last=False)
             return parsed
     return None
 
@@ -806,11 +844,12 @@ def read_agent_state_rows(session_dir: Path) -> list[dict[str, object]]:
 
 
 def read_pool_items_safe(session_dir: Path) -> list[ExplorationItem]:
-    """Read `ExplorationPool` items read-only when `lineage.sqlite3` exists."""
+    """Read `ExplorationPool` items read-only without deep-copying when `lineage.sqlite3` exists."""
     if not (session_dir / EXPLORATIONS_DIR_NAME / EXPLORATION_DB_FILENAME).is_file():
         return []
     with suppress(OSError, sqlite3.Error, ValueError):
-        return ExplorationPool(session_dir, read_only=True).list()
+        items, _ = ExplorationPool(session_dir, read_only=True).read_progress()
+        return items
     return []
 
 
@@ -828,7 +867,7 @@ def resolve_live_transcript_path(
         return candidate
     if "/" in member_name:
         wg, ag = member_name.split("/", 1)
-        if files := list_saved_member_transcript_files(session_dir, wg, ag):
+        if files := list_cached_member_transcript_files(session_dir, wg, ag):
             return files[-1]
     return None
 

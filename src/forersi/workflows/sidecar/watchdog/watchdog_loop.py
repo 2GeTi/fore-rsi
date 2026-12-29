@@ -60,6 +60,7 @@ from forersi.workflow_runtimes.workspaces.change_summary import compute_session_
 
 from .checkpoint import (
     capture_applied_interventions,
+    compute_pool_anomaly_streaks,
     format_active_wake_policy_summary,
     format_watchdog_self_utilization_telemetry,
     read_pending_agent_inboxes,
@@ -695,14 +696,23 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
             watermark_inner_items = (
                 post_inner_items if decision.action == "repair_pool" else inner_items_reviewed
             )
-            await asyncio.to_thread(
-                workflow.checkpoint.sync_pool_anomaly_watermarks,
+            target_streaks = (
+                await asyncio.to_thread(
+                    compute_pool_anomaly_streaks,
+                    target_dir,
+                    watermark_target_items,
+                )
+                if watermark_target_items
+                else None
+            )
+            workflow.checkpoint.sync_pool_anomaly_watermarks(
                 target_dir,
                 watermark_target_items,
                 stall_step=stall_floor,
                 base_stall_floor=stall_floor,
                 check_closed_door=(inner_target_dir is None),
                 inner=False,
+                precomputed_streaks=target_streaks,
             )
             if inner_target_dir is not None:
                 inner_wd_snap = workflow.target_monitor.snapshot(
@@ -713,15 +723,26 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
                     and inner_wd_snap.exists
                     and inner_wd_snap.state == WorkflowState.RUNNING.value
                 )
-                await asyncio.to_thread(
-                    workflow.checkpoint.sync_pool_anomaly_watermarks,
+                inner_zero_hw_mult = 2 if inner_has_wd else 1
+                inner_streaks = (
+                    await asyncio.to_thread(
+                        compute_pool_anomaly_streaks,
+                        inner_target_dir,
+                        watermark_inner_items,
+                        zero_hw_multiplier=inner_zero_hw_mult,
+                    )
+                    if watermark_inner_items
+                    else None
+                )
+                workflow.checkpoint.sync_pool_anomaly_watermarks(
                     inner_target_dir,
                     watermark_inner_items,
                     stall_step=stall_floor * 2 if inner_has_wd else stall_floor,
                     base_stall_floor=stall_floor,
-                    zero_hw_multiplier=2 if inner_has_wd else 1,
+                    zero_hw_multiplier=inner_zero_hw_mult,
                     check_closed_door=True,
                     inner=True,
+                    precomputed_streaks=inner_streaks,
                 )
             workflow.checkpoint.record_checkin_sample(
                 review_number=rev_num,

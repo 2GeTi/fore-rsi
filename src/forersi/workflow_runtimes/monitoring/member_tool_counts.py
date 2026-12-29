@@ -37,6 +37,7 @@ from forersi.workflow_runtimes.monitoring.transcript_cursor import TranscriptCur
 __all__ = [
     "count_member_tool_breakdown",
     "count_member_tool_calls",
+    "list_cached_member_transcript_files",
 ]
 
 
@@ -59,6 +60,35 @@ class _MemberToolCounter:
             tuple[tuple[object, ...], tuple[Path, ...]],
         ] = OrderedDict()
 
+    def list_saved_files(
+        self,
+        session_directory: Path,
+        workgroup_name: str,
+        agent_name: str,
+    ) -> tuple[Path, ...]:
+        """Return chronological saved transcripts gated behind binding-marker `stat` signatures."""
+        session_root = self._resolve_session_root(session_directory)
+        stem = encode_member_stem(workgroup_name, agent_name)
+        cache_key = (session_root, workgroup_name, agent_name)
+        binding_sig = self._member_binding_signature(session_root, stem)
+        with self._lock:
+            cached = self._saved_files_cache.get(cache_key)
+            if cached is not None and cached[0] == binding_sig:
+                self._saved_files_cache.move_to_end(cache_key)
+                return cached[1]
+        discovered = tuple(
+            list_saved_member_transcript_files(session_root, workgroup_name, agent_name)
+        )
+        # Never freeze a partial history list while a newly bound `.id` / `.session` (including
+        # 2nd+ in-place rotations) has not yet written its `.jsonl` file on disk.
+        if self._active_bindings_materialized(session_root, stem, discovered):
+            with self._lock:
+                self._saved_files_cache[cache_key] = (binding_sig, discovered)
+                self._saved_files_cache.move_to_end(cache_key)
+                while len(self._saved_files_cache) > self._MAX_CACHED_MEMBER_LISTS:
+                    self._saved_files_cache.popitem(last=False)
+        return discovered
+
     def count_breakdown(
         self,
         session_directory: Path,
@@ -68,32 +98,7 @@ class _MemberToolCounter:
         active_files: Sequence[Path] = (),
     ) -> tuple[int, int]:
         """Return `(total_tool_calls, non_mcp_native_tool_calls)` for `(workgroup_name, agent_name)`."""
-        session_root = self._resolve_session_root(session_directory)
-        stem = encode_member_stem(workgroup_name, agent_name)
-        cache_key = (session_root, workgroup_name, agent_name)
-        binding_sig = self._member_binding_signature(session_root, stem)
-        saved_files: tuple[Path, ...] | None = None
-        with self._lock:
-            cached = self._saved_files_cache.get(cache_key)
-            if cached is not None and cached[0] == binding_sig:
-                self._saved_files_cache.move_to_end(cache_key)
-                saved_files = cached[1]
-        if saved_files is None:
-            discovered = tuple(
-                list_saved_member_transcript_files(session_root, workgroup_name, agent_name)
-            )
-            # Never freeze a partial history list while a newly bound `.id` / `.session` (including
-            # 2nd+ in-place rotations) has not yet written its `.jsonl` file on disk.
-            if (
-                discovered or all(marker is None for marker in binding_sig[1:])
-            ) and self._active_bindings_materialized(session_root, stem, discovered):
-                with self._lock:
-                    self._saved_files_cache[cache_key] = (binding_sig, discovered)
-                    self._saved_files_cache.move_to_end(cache_key)
-                    while len(self._saved_files_cache) > self._MAX_CACHED_MEMBER_LISTS:
-                        self._saved_files_cache.popitem(last=False)
-            saved_files = discovered
-
+        saved_files = self.list_saved_files(session_directory, workgroup_name, agent_name)
         merged = _merge_member_transcript_paths(
             saved_files,
             active_files,
@@ -297,6 +302,23 @@ class _MemberToolCounter:
 
 
 _SHARED_MEMBER_TOOL_COUNTER = _MemberToolCounter()
+
+
+def list_cached_member_transcript_files(
+    session_directory: Path,
+    workgroup_name: str,
+    agent_name: str,
+) -> tuple[Path, ...]:
+    """Return chronological saved member transcripts gated behind binding-marker `stat` signatures.
+
+    Called by `activity_pulse.resolve_live_transcript_path` and `telemetry_snapshot` structural
+    rotation accounting so repeated polls avoid full-directory transcript rediscovery.
+    """
+    return _SHARED_MEMBER_TOOL_COUNTER.list_saved_files(
+        session_directory,
+        workgroup_name,
+        agent_name,
+    )
 
 
 def count_member_tool_breakdown(

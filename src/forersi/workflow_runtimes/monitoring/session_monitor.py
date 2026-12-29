@@ -899,10 +899,9 @@ def read_cached_pool_counters(session_dir: Path) -> PoolCounters:
                     settled_durations.append(float(dur))
             elif item.status in ("retired", "rejected"):
                 settled_items += 1
-                is_hw_settled = (
-                    not is_unprobed_draft_retirement(item)
-                    and not is_zero_hardware_local_retirement(item)
-                )
+                is_hw_settled = not is_unprobed_draft_retirement(
+                    item
+                ) and not is_zero_hardware_local_retirement(item)
                 if is_hw_settled:
                     hardware_settled_items += 1
                 if item.reused_from is not None:
@@ -1016,7 +1015,7 @@ def count_settled_nodes_for_workflow_source(
     with suppress(OSError, sqlite3.Error, ValueError):
         return sum(
             1
-            for item in ExplorationPool(session_dir, read_only=True).list()
+            for item in ExplorationPool(session_dir, read_only=True).read_progress()[0]
             if item.exploration_id != BASELINE_ID
             and item.reused_from is None
             and item.status in ("mature", "retired", "rejected")

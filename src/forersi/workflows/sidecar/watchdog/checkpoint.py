@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -93,12 +94,14 @@ __all__ = [
     "CHECKPOINT_FILENAME",
     "DEFAULT_FRONTIER_STALL_THRESHOLD",
     "DEFAULT_HIGH_SPEND_ZERO_PROBE_TOKENS",
+    "PoolAnomalyStreaks",
     "SidecarWatchdogCheckpoint",
     "WatchdogCheckinSample",
     "WatchdogInterventionRecord",
     "WatchdogWakePolicy",
     "build_inflight_criteria",
     "capture_applied_interventions",
+    "compute_pool_anomaly_streaks",
     "format_active_wake_policy_summary",
     "format_watchdog_self_utilization_telemetry",
     "member_matches_policy_list",
@@ -106,6 +109,67 @@ __all__ = [
     "read_pending_agent_inboxes",
     "reconcile_pending_interventions",
 ]
+
+
+@dataclass(frozen=True, slots=True)
+class PoolAnomalyStreaks:
+    """Pure read-only snapshot of pool stagnation and external-grounding streak counters."""
+
+    slots: int = 0
+    retired_streak: int = 0
+    self_retire_streak: int = 0
+    zero_hw_streak: int = 0
+    zero_hw_floor: int = 2
+    reference_lag: int = 0
+    closed_door_streak: int = 0
+
+
+def compute_pool_anomaly_streaks(
+    session_dir: Path,
+    items: Sequence[ExplorationItem],
+    *,
+    zero_hw_multiplier: int = 1,
+) -> PoolAnomalyStreaks:
+    """Compute read-only pool anomaly streak counters from `session_dir` and `items`.
+
+    Safe to run inside `asyncio.to_thread(...)` without touching `SidecarWatchdogCheckpoint`;
+    callers apply the returned `PoolAnomalyStreaks` back on the event loop thread.
+    """
+    if not items:
+        return PoolAnomalyStreaks()
+    landmarks = read_reference_landmarks(session_dir)
+    no_benchmarks = read_no_external_benchmarks_confirmed(session_dir)
+    wf_name, session_ext_refs = resolve_session_workflow_and_external_refs(session_dir)
+    slots = read_active_explorer_slot_count(session_dir)
+    item_list = list(items)
+
+    streak = max(
+        count_trailing_non_mature_candidates(item_list),
+        compute_settled_since_primary_advance(
+            item_list,
+            landmarks=landmarks,
+            workflow_name=wf_name,
+        ),
+    )
+    self_retire = measure_self_retire_escalation(item_list, active_explorer_slots=slots)
+    zero_hw = count_trailing_zero_hardware_retirements(item_list)
+    zero_hw_floor = max(2, slots) * max(1, zero_hw_multiplier)
+    ref_lag = count_settled_candidates_behind_external_reference(session_dir, item_list)
+    closed_door = count_trailing_closed_door_candidates(
+        item_list,
+        session_external_refs=session_ext_refs,
+        no_external_benchmarks=no_benchmarks,
+        workflow_name=wf_name,
+    )
+    return PoolAnomalyStreaks(
+        slots=slots,
+        retired_streak=streak,
+        self_retire_streak=self_retire,
+        zero_hw_streak=zero_hw,
+        zero_hw_floor=zero_hw_floor,
+        reference_lag=ref_lag,
+        closed_door_streak=closed_door,
+    )
 
 
 def normalize_watchdog_member_key(raw_key: str) -> str:
@@ -406,40 +470,6 @@ class SidecarWatchdogCheckpoint(LeadCheckerCheckpoint):
         self.pending_urgent_wake_reasons.clear()
         self.pending_interventions.clear()
 
-    def _compute_pool_anomaly_streaks(
-        self,
-        session_dir: Path,
-        items: Sequence[ExplorationItem],
-        *,
-        zero_hw_multiplier: int = 1,
-    ) -> tuple[int, int, int, int, int, int, int]:
-        """Compute `(slots, streak, self_retire, zero_hw, zero_hw_floor, ref_lag, closed_door)`."""
-        landmarks = read_reference_landmarks(session_dir)
-        no_benchmarks = read_no_external_benchmarks_confirmed(session_dir)
-        wf_name, session_ext_refs = resolve_session_workflow_and_external_refs(session_dir)
-        slots = read_active_explorer_slot_count(session_dir)
-        item_list = list(items)
-
-        streak = max(
-            count_trailing_non_mature_candidates(item_list),
-            compute_settled_since_primary_advance(
-                item_list,
-                landmarks=landmarks,
-                workflow_name=wf_name,
-            ),
-        )
-        self_retire = measure_self_retire_escalation(item_list, active_explorer_slots=slots)
-        zero_hw = count_trailing_zero_hardware_retirements(item_list)
-        zero_hw_floor = max(2, slots) * max(1, zero_hw_multiplier)
-        ref_lag = count_settled_candidates_behind_external_reference(session_dir, item_list)
-        closed_door = count_trailing_closed_door_candidates(
-            item_list,
-            session_external_refs=session_ext_refs,
-            no_external_benchmarks=no_benchmarks,
-            workflow_name=wf_name,
-        )
-        return (slots, streak, self_retire, zero_hw, zero_hw_floor, ref_lag, closed_door)
-
     def sync_pool_anomaly_watermarks(
         self,
         session_dir: Path,
@@ -450,17 +480,22 @@ class SidecarWatchdogCheckpoint(LeadCheckerCheckpoint):
         zero_hw_multiplier: int = 1,
         check_closed_door: bool = True,
         inner: bool = False,
+        precomputed_streaks: PoolAnomalyStreaks | None = None,
     ) -> None:
         """Advance streak watermarks for already-thresholded anomalies audited in a completed review.
 
         Sub-threshold streaks reset to `0` so the first crossing of `stall_step` still fires on
         future evaluations instead of being masked by intermediate settled-node check-ins.
+        Must be called on the event loop thread owning this checkpoint; pass `precomputed_streaks`
+        from `asyncio.to_thread(compute_pool_anomaly_streaks, ...)` to keep disk I/O off-loop.
         """
         if not items:
             return
         attr_prefix = "seen_inner_" if inner else "seen_"
-        slots, streak, self_retire, zero_hw, zero_hw_floor, ref_lag, closed_door = (
-            self._compute_pool_anomaly_streaks(
+        streaks = (
+            precomputed_streaks
+            if precomputed_streaks is not None
+            else compute_pool_anomaly_streaks(
                 session_dir,
                 items,
                 zero_hw_multiplier=zero_hw_multiplier,
@@ -471,24 +506,27 @@ class SidecarWatchdogCheckpoint(LeadCheckerCheckpoint):
         setattr(
             self,
             f"{attr_prefix}retired_streak_watermark",
-            streak if streak >= effective_step else 0,
+            streaks.retired_streak if streaks.retired_streak >= effective_step else 0,
         )
-        setattr(self, f"{attr_prefix}self_retire_streak_watermark", self_retire)
+        setattr(self, f"{attr_prefix}self_retire_streak_watermark", streaks.self_retire_streak)
         setattr(
             self,
             f"{attr_prefix}zero_hardware_retire_watermark",
-            zero_hw if zero_hw >= zero_hw_floor else 0,
+            streaks.zero_hw_streak if streaks.zero_hw_streak >= streaks.zero_hw_floor else 0,
         )
         setattr(
             self,
             f"{attr_prefix}reference_lag_watermark",
-            ref_lag if ref_lag >= effective_step else 0,
+            streaks.reference_lag if streaks.reference_lag >= effective_step else 0,
         )
         setattr(
             self,
             f"{attr_prefix}closed_door_streak_watermark",
-            closed_door
-            if (check_closed_door and closed_door >= max(effective_step, effective_floor, slots))
+            streaks.closed_door_streak
+            if (
+                check_closed_door
+                and streaks.closed_door_streak >= max(effective_step, effective_floor, streaks.slots)
+            )
             else 0,
         )
 
@@ -504,13 +542,15 @@ class SidecarWatchdogCheckpoint(LeadCheckerCheckpoint):
         check_closed_door: bool = True,
         allow_routine_streaks: bool = True,
         inner: bool = False,
+        precomputed_streaks: PoolAnomalyStreaks | None = None,
     ) -> list[str]:
-        """Advance pool blocker and routine streak watermarks uniformly.
+        """Advance pool blocker and routine streak watermarks uniformly on the event loop thread.
 
         Priority-0 `exploration_pool_blocked` always fires immediately; routine stagnation streaks
         (`frontier_stall_streak`, `external_reference_lag_streak`, self-retire, zero-hardware,
         and closed-door streaks) respect `allow_routine_streaks` so active `min_quiet_seconds`
-        windows stay undisturbed until expiry or `horizon_mode='tight'`.
+        windows stay undisturbed until expiry or `horizon_mode='tight'`. Pass `precomputed_streaks`
+        from `asyncio.to_thread(compute_pool_anomaly_streaks, ...)` to avoid blocking the loop.
         """
         attr_prefix = "seen_inner_" if inner else "seen_"
         reason_prefix = f"inner_session({session_dir.name}): " if inner else ""
@@ -526,8 +566,10 @@ class SidecarWatchdogCheckpoint(LeadCheckerCheckpoint):
         if not items or not allow_routine_streaks:
             return reasons
 
-        slots, streak, self_retire, zero_hw, zero_hw_floor, ref_lag, closed_door = (
-            self._compute_pool_anomaly_streaks(
+        streaks = (
+            precomputed_streaks
+            if precomputed_streaks is not None
+            else compute_pool_anomaly_streaks(
                 session_dir,
                 items,
                 zero_hw_multiplier=zero_hw_multiplier,
@@ -535,53 +577,62 @@ class SidecarWatchdogCheckpoint(LeadCheckerCheckpoint):
         )
 
         retired_attr = f"{attr_prefix}retired_streak_watermark"
-        if streak == 0:
+        if streaks.retired_streak == 0:
             setattr(self, retired_attr, 0)
-        elif streak >= stall_step and streak >= getattr(self, retired_attr) + stall_step:
-            setattr(self, retired_attr, streak)
-            reasons.append(f"{reason_prefix}frontier_stall_streak(non_advancing={streak})")
+        elif (
+            streaks.retired_streak >= stall_step
+            and streaks.retired_streak >= getattr(self, retired_attr) + stall_step
+        ):
+            setattr(self, retired_attr, streaks.retired_streak)
+            reasons.append(
+                f"{reason_prefix}frontier_stall_streak(non_advancing={streaks.retired_streak})"
+            )
 
         sr_attr = f"{attr_prefix}self_retire_streak_watermark"
-        if self_retire == 0:
+        if streaks.self_retire_streak == 0:
             setattr(self, sr_attr, 0)
-        elif self_retire > getattr(self, sr_attr):
-            setattr(self, sr_attr, self_retire)
+        elif streaks.self_retire_streak > getattr(self, sr_attr):
+            setattr(self, sr_attr, streaks.self_retire_streak)
             reasons.append(
                 f"{reason_prefix}local_self_retire_without_promotion_streak("
-                f"streak={self_retire},slots={slots})"
+                f"streak={streaks.self_retire_streak},slots={streaks.slots})"
             )
 
         zhw_attr = f"{attr_prefix}zero_hardware_retire_watermark"
-        if zero_hw < zero_hw_floor:
+        if streaks.zero_hw_streak < streaks.zero_hw_floor:
             setattr(self, zhw_attr, 0)
-        elif zero_hw > getattr(self, zhw_attr):
-            setattr(self, zhw_attr, zero_hw)
+        elif streaks.zero_hw_streak > getattr(self, zhw_attr):
+            setattr(self, zhw_attr, streaks.zero_hw_streak)
             reasons.append(
                 f"{reason_prefix}zero_hardware_local_self_retire_streak("
-                f"streak={zero_hw},slots={slots})"
+                f"streak={streaks.zero_hw_streak},slots={streaks.slots})"
             )
 
         ref_attr = f"{attr_prefix}reference_lag_watermark"
-        if ref_lag == 0:
+        if streaks.reference_lag == 0:
             setattr(self, ref_attr, 0)
-        elif ref_lag >= stall_step and ref_lag >= getattr(self, ref_attr) + stall_step:
-            setattr(self, ref_attr, ref_lag)
+        elif (
+            streaks.reference_lag >= stall_step
+            and streaks.reference_lag >= getattr(self, ref_attr) + stall_step
+        ):
+            setattr(self, ref_attr, streaks.reference_lag)
             reasons.append(
-                f"{reason_prefix}external_reference_lag_streak(settled_behind_reference={ref_lag})"
+                f"{reason_prefix}external_reference_lag_streak("
+                f"settled_behind_reference={streaks.reference_lag})"
             )
 
         cd_attr = f"{attr_prefix}closed_door_streak_watermark"
-        if closed_door < base_stall_floor:
+        if streaks.closed_door_streak < base_stall_floor:
             setattr(self, cd_attr, 0)
         elif (
             check_closed_door
-            and closed_door >= max(stall_step, slots)
-            and closed_door >= getattr(self, cd_attr) + stall_step
+            and streaks.closed_door_streak >= max(stall_step, streaks.slots)
+            and streaks.closed_door_streak >= getattr(self, cd_attr) + stall_step
         ):
-            setattr(self, cd_attr, closed_door)
+            setattr(self, cd_attr, streaks.closed_door_streak)
             reasons.append(
                 f"{reason_prefix}closed_door_zero_external_ref_streak("
-                f"streak={closed_door},slots={slots})"
+                f"streak={streaks.closed_door_streak},slots={streaks.slots})"
             )
         return reasons
 

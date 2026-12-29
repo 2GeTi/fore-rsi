@@ -293,7 +293,7 @@ def collect_session_usage(
 
         if (session_dir / EXPLORATIONS_DIR_NAME / EXPLORATION_DB_FILENAME).is_file():
             with suppress(OSError, sqlite3.Error, ValueError):
-                own_items = ExplorationPool(session_dir, read_only=True).list()
+                own_items, _ = ExplorationPool(session_dir, read_only=True).read_progress()
     exp_seconds, exp_unit_seconds = sum_experiment_compute(own_items, None)
     resolved_by_node = (
         dict(by_node) if by_node is not None else (dict(saved.by_node) if saved is not None else {})
