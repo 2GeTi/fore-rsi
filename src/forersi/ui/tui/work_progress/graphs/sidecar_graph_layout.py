@@ -4,7 +4,7 @@
 """Layout and pre-baked card builders for `sidecar-{knowledge,checker,watchdog}` upper graphs.
 
 Renders `SidecarViewProjection` domain nodes onto `ExplorationGraph`'s `VirtualizedCardCanvas`
-buffers (`cards`, `node_boxes`, `node_regions`, `edge_bits`, and directional arrowheads):
+buffers (`cards`, `node_boxes`, `node_regions`, and `wires: DagWireGrid`):
 - `_render_knowledge_sidecar_graph`: category swimlanes + cycle-safe Section-8 `.md` cross-link
   wires routed through conflict-free interval-colored gutters + runnable `<slug>/` script badges.
 - `_render_checker_sidecar_graph`: parent-child verification verdict DAG (`Adopted`,
@@ -24,7 +24,8 @@ from rich.text import Text
 from textual.geometry import Region
 
 from forersi.reporting import BASELINE_ID
-from forersi.ui.tui.work_progress.graphs.canvas_view import (
+from forersi.ui.tui.work_progress.graphs.canvas_geometry import (
+    ARROWHEAD,
     LINE_DOWN,
     LINE_LEFT,
     LINE_RIGHT,
@@ -46,6 +47,13 @@ from forersi.ui.tui.work_progress.graphs.dag_layout import (
     measure_card_natural_width,
     nodes_equal,
     wrap_card_title,
+)
+from forersi.ui.tui.work_progress.graphs.dag_wire_grid import (
+    ARROWHEAD_DOWN,
+    ARROWHEAD_LEFT,
+)
+from forersi.ui.tui.work_progress.graphs.exploration_card_projection import (
+    build_card_metric_or_stage_rows,
 )
 from forersi.ui.tui.work_progress.graphs.sidecar_graphs import (
     CheckerVerdictNode,
@@ -72,13 +80,8 @@ if TYPE_CHECKING:
     from forersi.ui.tui.work_progress.graphs.exploration_graph import ExplorationGraph
 
 __all__ = [
-    "ARROWHEAD_DOWN",
-    "ARROWHEAD_LEFT",
     "render_sidecar_exploration_graph",
 ]
-
-ARROWHEAD_LEFT = "◄"
-ARROWHEAD_DOWN = "▼"
 
 
 def render_sidecar_exploration_graph(
@@ -449,15 +452,15 @@ def _route_knowledge_links(
         if y0 == y1:
             lo, hi = (x0, x1) if x0 <= x1 else (x1, x0)
             for wx in range(lo, hi):
-                graph.add_edge_bits(wx, y0, LINE_RIGHT, pairs)
-                graph.add_edge_bits(wx + 1, y0, LINE_LEFT, pairs)
+                graph.wires.add_bits(wx, y0, LINE_RIGHT, pairs)
+                graph.wires.add_bits(wx + 1, y0, LINE_LEFT, pairs)
         elif x0 == x1:
             step = 1 if y1 > y0 else -1
             out_b = LINE_DOWN if step > 0 else LINE_UP
             in_b = LINE_UP if step > 0 else LINE_DOWN
             for wy in range(y0, y1, step):
-                graph.add_edge_bits(x0, wy, out_b, pairs)
-                graph.add_edge_bits(x0, wy + step, in_b, pairs)
+                graph.wires.add_bits(x0, wy, out_b, pairs)
+                graph.wires.add_bits(x0, wy + step, in_b, pairs)
 
     def _attach_card_to_track(
         card_x: int,
@@ -475,15 +478,14 @@ def _route_knowledge_links(
             if has_incoming_arrow:
                 arrow_pos = border_x + 1
                 stem_x = arrow_pos + 1
-                graph.edge_arrows_left.add((arrow_pos, port_y))
-                graph.record_cell_lineages(arrow_pos, port_y, pairs)
+                graph.wires.set_arrow(arrow_pos, port_y, ARROWHEAD_LEFT, pairs)
                 # Explicitly set `LINE_LEFT` on `stem_x` so `stem_x == track_x` still forms `╮/╯/┤`.
-                graph.add_edge_bits(stem_x, port_y, LINE_LEFT, pairs)
+                graph.wires.add_bits(stem_x, port_y, LINE_LEFT, pairs)
                 max_wire_x = max(max_wire_x, arrow_pos, stem_x, track_x)
                 if track_x > stem_x:
                     _connect_segment((stem_x, port_y), (track_x, port_y), pairs)
             else:
-                graph.add_edge_bits(border_x, port_y, LINE_LEFT, pairs)
+                graph.wires.add_bits(border_x, port_y, LINE_LEFT, pairs)
                 max_wire_x = max(max_wire_x, border_x, track_x)
                 _connect_segment((border_x, port_y), (track_x, port_y), pairs)
         else:
@@ -491,15 +493,14 @@ def _route_knowledge_links(
             if has_incoming_arrow:
                 arrow_pos = card_x - 2
                 stem_x = arrow_pos - 1
-                graph.edge_arrows.add((arrow_pos, port_y))
-                graph.record_cell_lineages(arrow_pos, port_y, pairs)
+                graph.wires.set_arrow(arrow_pos, port_y, ARROWHEAD, pairs)
                 # Explicitly set `LINE_RIGHT` on `stem_x` so `stem_x == track_x` still forms `╭/╰/├`.
-                graph.add_edge_bits(stem_x, port_y, LINE_RIGHT, pairs)
+                graph.wires.add_bits(stem_x, port_y, LINE_RIGHT, pairs)
                 max_wire_x = max(max_wire_x, arrow_pos, stem_x, track_x)
                 if track_x < stem_x:
                     _connect_segment((track_x, port_y), (stem_x, port_y), pairs)
             else:
-                graph.add_edge_bits(border_x, port_y, LINE_RIGHT, pairs)
+                graph.wires.add_bits(border_x, port_y, LINE_RIGHT, pairs)
                 max_wire_x = max(max_wire_x, border_x, track_x)
                 _connect_segment((track_x, port_y), (border_x, port_y), pairs)
 
@@ -539,9 +540,9 @@ def _route_knowledge_links(
                 has_incoming_arrow=a_to_b,
             )
             if ya != yb:
-                graph.junction_cells.add((track_x, ya))
+                graph.wires.add_junction(track_x, ya)
                 _connect_segment((track_x, ya), (track_x, yb), pairs)
-                graph.junction_cells.add((track_x, yb))
+                graph.wires.add_junction(track_x, yb)
             continue
 
         if abs(col_b - col_a) <= 1:
@@ -579,9 +580,9 @@ def _route_knowledge_links(
                 has_incoming_arrow=a_to_b,
             )
             if ya != yb:
-                graph.junction_cells.add((track_x, ya))
+                graph.wires.add_junction(track_x, ya)
                 _connect_segment((track_x, ya), (track_x, yb), pairs)
-                graph.junction_cells.add((track_x, yb))
+                graph.wires.add_junction(track_x, yb)
         elif swimlane_gap_rows:
             ya = _allocate_port_y(k_a, "R")
             yb = _allocate_port_y(k_b, "L")
@@ -600,13 +601,13 @@ def _route_knowledge_links(
                 pairs=pairs,
                 has_incoming_arrow=b_to_a,
             )
-            graph.junction_cells.add((t0, ya))
+            graph.wires.add_junction(t0, ya)
             _connect_segment((t0, ya), (t0, gap_y), pairs)
-            graph.junction_cells.add((t0, gap_y))
+            graph.wires.add_junction(t0, gap_y)
             _connect_segment((t0, gap_y), (t1, gap_y), pairs)
-            graph.junction_cells.add((t1, gap_y))
+            graph.wires.add_junction(t1, gap_y)
             _connect_segment((t1, gap_y), (t1, yb), pairs)
-            graph.junction_cells.add((t1, yb))
+            graph.wires.add_junction(t1, yb)
             _attach_card_to_track(
                 xb,
                 wb,
@@ -741,7 +742,7 @@ def _render_checker_sidecar_graph(
         column_x[d] = cursor_x
         cursor_x += cw + gutter_w
     positions = {k: (column_x[depths[k]], y) for k, (_, y) in base_positions.items()}
-    graph.draw_routed_dag_wires(
+    graph.wires.draw_routed_dag_wires(
         positions=positions,
         edges=edges,
         heights=heights,
@@ -1050,11 +1051,17 @@ def _checker_card_body_rows(
 
     if not is_compact:
         if node.item is not None and node.item.measurements:
+            items_by_id = graph.app.effective_items_by_id or {
+                it.exploration_id: it for it in graph.app.items if it.exploration_id is not None
+            }
             metric_rows = layout_card_rows(
-                graph.card_metric_or_stage_rows(
+                build_card_metric_or_stage_rows(
                     node.item,
                     node.item.status,
+                    baselines=graph.app.effective_baselines,
+                    items_by_id=items_by_id,
                     language=graph.app.language,
+                    inactive_label=graph.app.node_visual(node.item).inactive_label,
                 )[:1],
                 inner_width=inner_w,
             )
@@ -1188,41 +1195,25 @@ def _render_watchdog_sidecar_graph(
 
             if wd_cols == 1:
                 cx = wd_x0 + box_w // 2
-                graph.add_edge_bits(cx, cur_y - 2, LINE_UP | LINE_DOWN, pair)
-                graph.edge_arrows_down.add((cx, cur_y - 1))
-                graph.record_cell_lineages(cx, cur_y - 1, pair)
+                graph.wires.add_bits(cx, cur_y - 2, LINE_UP | LINE_DOWN, pair)
+                graph.wires.set_arrow(cx, cur_y - 1, ARROWHEAD_DOWN, pair)
             elif c_idx > 0:
                 prev_end = x - gutter_w
                 arrow_x = x - 2
-                graph.edge_arrows.add((arrow_x, wire_y))
-                graph.record_cell_lineages(arrow_x, wire_y, pair)
-                graph.draw_routed_edge(
+                graph.wires.set_arrow(arrow_x, wire_y, ARROWHEAD, pair)
+                graph.wires.draw_routed_edge(
                     (prev_end, wire_y), (arrow_x - 1, wire_y), prev_end + 2, pair
                 )
             else:
-                gap_y = prev_row_bottom
-                turn_right_x = prev_row_right_x + 1
-                turn_left_x = wd_x0 - 3
-                arrow_x = x - 2
-                graph.add_edge_bits(prev_row_right_x, prev_row_wire_y, LINE_LEFT | LINE_RIGHT, pair)
-                graph.add_edge_bits(turn_right_x, prev_row_wire_y, LINE_LEFT | LINE_DOWN, pair)
-                graph.junction_cells.add((turn_right_x, prev_row_wire_y))
-                for wy in range(prev_row_wire_y + 1, gap_y):
-                    graph.add_edge_bits(turn_right_x, wy, LINE_UP | LINE_DOWN, pair)
-                graph.add_edge_bits(turn_right_x, gap_y, LINE_LEFT | LINE_UP, pair)
-                graph.junction_cells.add((turn_right_x, gap_y))
-                for wx in range(turn_left_x + 1, turn_right_x):
-                    graph.add_edge_bits(wx, gap_y, LINE_LEFT | LINE_RIGHT, pair)
-                graph.add_edge_bits(turn_left_x, gap_y, LINE_RIGHT | LINE_DOWN, pair)
-                graph.junction_cells.add((turn_left_x, gap_y))
-                for wy in range(gap_y + 1, wire_y):
-                    graph.add_edge_bits(turn_left_x, wy, LINE_UP | LINE_DOWN, pair)
-                graph.add_edge_bits(turn_left_x, wire_y, LINE_RIGHT | LINE_UP, pair)
-                graph.junction_cells.add((turn_left_x, wire_y))
-                for wx in range(turn_left_x + 1, arrow_x):
-                    graph.add_edge_bits(wx, wire_y, LINE_LEFT | LINE_RIGHT, pair)
-                graph.edge_arrows.add((arrow_x, wire_y))
-                graph.record_cell_lineages(arrow_x, wire_y, pair)
+                graph.wires.draw_wrapped_chain_turn(
+                    prev_right_x=prev_row_right_x,
+                    prev_wire_y=prev_row_wire_y,
+                    gap_y=prev_row_bottom,
+                    turn_left_x=wd_x0 - 3,
+                    wire_y=wire_y,
+                    arrow_x=x - 2,
+                    pairs=pair,
+                )
 
         prev_row_wire_y = wire_y
         prev_row_right_x = wd_x0 + (len(row_slice) - 1) * (box_w + gutter_w) + box_w
