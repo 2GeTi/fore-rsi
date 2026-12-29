@@ -950,7 +950,12 @@ async fn run_client_loop(
                     }) {
                         supervisors.user_activity(now);
                     }
-                    if crate::input::raw_input::events_require_host_mode_refresh(&events) {
+                    if events.iter().any(|event| {
+                        matches!(
+                            event,
+                            crate::input::raw_input::RawInputEvent::OuterFocusGained
+                        )
+                    }) {
                         refresh_host_mouse_capture(
                             state.mouse_capture_active,
                             host_sgr_pixels_active.load(Ordering::Acquire),
@@ -1030,18 +1035,24 @@ async fn run_client_loop(
                     }
                 } else {
                     let events = crate::input::raw_input::parse_framed_input(&data);
-                    if crate::input::raw_input::events_require_host_surface_redraw(
-                        &events,
-                        state.redraw_on_focus_gained,
-                    ) {
+                    let focus_gained = events.iter().any(|event| {
+                        matches!(
+                            event,
+                            crate::input::raw_input::RawInputEvent::OuterFocusGained
+                        )
+                    });
+                    if focus_gained && state.redraw_on_focus_gained {
                         state.request_repaint();
                     }
-                    if crate::input::raw_input::events_require_host_terminal_appearance_query(
-                        &events,
-                    ) {
+                    if focus_gained {
                         query_host_terminal_appearance();
                     }
-                    if crate::input::raw_input::events_require_host_terminal_theme_query(&events) {
+                    if events.iter().any(|event| {
+                        matches!(
+                            event,
+                            crate::input::raw_input::RawInputEvent::HostColorSchemeChanged(_)
+                        )
+                    }) {
                         query_host_terminal_theme();
                     }
                     if let Some((width_px, height_px)) = reported_cell_size_from_events(&events) {
