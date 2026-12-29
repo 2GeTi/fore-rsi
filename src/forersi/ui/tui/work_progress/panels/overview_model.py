@@ -232,17 +232,17 @@ def build_overview_render_context(
     Pass `describe_member` from UI callers to keep `overview_model` free of Textual graph imports.
     """
     app = details.app
-    items = app.items
-    goal = clean_goal_display(app.task_goal)
-    pause_target = app.resolve_pause_alerts().active_bar_target
+    view = app.view
+    snap = view.snapshot
+    items = snap.items
+    goal = clean_goal_display(snap.task_goal)
+    pause_target = snap.pause_alerts.active_bar_target
     diag_for_overview = (
-        pause_target.diagnostic if pause_target is not None else app.current_pause_diagnostic()
+        pause_target.diagnostic if pause_target is not None else view.current_pause_diagnostic()
     )
-    is_root = bool(getattr(app, "is_root_view", True))
-    inner_sessions: tuple[InnerSessionSummary, ...] = (
-        tuple(getattr(app, "root_inner_sessions", ())) if is_root else ()
-    )
-    raw_resources: ResourceTelemetrySnapshot | None = getattr(app, "resource_telemetry", None)
+    is_root = view.is_root_view
+    inner_sessions: tuple[InnerSessionSummary, ...] = snap.root_inner_sessions if is_root else ()
+    raw_resources: ResourceTelemetrySnapshot | None = view.resource_telemetry
     resources = (
         raw_resources
         if raw_resources is not None
@@ -254,7 +254,7 @@ def build_overview_render_context(
         )
         else None
     )
-    inner_pulse = getattr(app, "inner_experiment_pulse", None) if is_root else None
+    inner_pulse = snap.inner_experiment_pulse if is_root else None
     avail_width = details.available_content_width()
     shows_pause_card = diag_for_overview is not None and (
         diag_for_overview.kind == "fault" or diag_for_overview.has_more_detail
@@ -269,18 +269,19 @@ def build_overview_render_context(
 
     prenode_rows = tuple(_active_prenode_activities(details, describe_member=describe_member))
     baseline_sig = tuple(
-        (key, base.value, base.source.exploration_id) for key, base in sorted(app.baselines.items())
+        (key, base.value, base.source.exploration_id)
+        for key, base in sorted(snap.baselines.items())
     )
     acct_sig = (
-        app.team_snapshot.oauth_pools,
+        snap.team_snapshot.oauth_pools,
         tuple(
             (m.workgroup, m.agent, m.account_profile, m.account_label)
-            for m in app.team_snapshot.members
+            for m in snap.team_snapshot.members
         ),
     )
     node_sessions_sig = (
-        tuple(sorted((eid, tuple(sessions)) for eid, sessions in app.node_inner_sessions.items()))
-        if app.node_inner_sessions
+        tuple(sorted((eid, tuple(sessions)) for eid, sessions in snap.node_inner_sessions.items()))
+        if snap.node_inner_sessions
         else ()
     )
     static_section_sig = tuple(
@@ -297,17 +298,11 @@ def build_overview_render_context(
     active_chart_kind = getattr(charts_view, "chart_kind", "milestones")
     requested_y_mode: ChartYMode = getattr(charts_view, "y_mode", "raw")
     items_tuple = tuple(items)
-    timing_with_minutes = app.active_nodes_timing_signature(include_minutes=True)
-    timing_without_minutes = app.active_nodes_timing_signature(include_minutes=False)
-    node_projection = getattr(app, "node_projection", None)
-    session_completed = bool(
-        node_projection.completed
-        if node_projection is not None
-        else getattr(app, "is_completed_session", False)
-    )
-    session_terminal_stopped = bool(
-        node_projection.terminal_stopped if node_projection is not None else False
-    )
+    timing_with_minutes = view.active_nodes_timing_signature(include_minutes=True)
+    timing_without_minutes = view.active_nodes_timing_signature(include_minutes=False)
+    node_projection = snap.node_projection
+    session_completed = bool(node_projection.completed)
+    session_terminal_stopped = bool(node_projection.terminal_stopped)
     needs_empty_placeholder = is_empty or (
         not items
         and not prenode_rows
@@ -317,10 +312,10 @@ def build_overview_render_context(
         and inner_pulse is None
         and not inner_sessions
     )
-    empty_placeholder = app.empty_message() if needs_empty_placeholder else ""
+    empty_placeholder = view.empty_message(app.language) if needs_empty_placeholder else ""
 
     static_key: tuple[object, ...] = (
-        app.session_directory,
+        view.session_directory,
         is_root,
         app.language,
         avail_width,
@@ -335,7 +330,7 @@ def build_overview_render_context(
         inner_sessions,
         node_sessions_sig,
         prenode_rows,
-        app.show_live_progress,
+        view.show_live_progress,
         session_completed,
         session_terminal_stopped,
         timing_with_minutes,
@@ -343,7 +338,7 @@ def build_overview_render_context(
     )
     # Width-independent so pane resizing reuses preclassified cells and only solves layout math.
     benchmark_skeleton_key: tuple[object, ...] = (
-        app.session_directory,
+        view.session_directory,
         is_root,
         app.language,
         items_tuple,
@@ -382,12 +377,14 @@ def _active_prenode_activities(
 ) -> list[PreNodeActivity]:
     """Return active or blocked pre-node seats shown below exploration branches."""
     app = details.app
-    if app.is_completed_session:
+    view = app.view
+    snap = view.snapshot
+    if view.is_completed_session:
         return []
-    live = app.show_live_progress
-    pnodes = app.provisional_nodes
+    live = view.show_live_progress
+    pnodes = view.provisional_nodes
     provisional_keys = {(p.workgroup, p.agent) for p in pnodes}
-    members_by_key = {(m.workgroup, m.agent): m for m in app.team_snapshot.members}
+    members_by_key = {(m.workgroup, m.agent): m for m in snap.team_snapshot.members}
     describer = describe_member
     rows: list[PreNodeActivity] = []
 
@@ -402,9 +399,9 @@ def _active_prenode_activities(
                 return describe_member_activity(
                     target,
                     eff_state,
-                    snapshot=app.team_snapshot,
+                    snapshot=snap.team_snapshot,
                     language=app.language,
-                    effective_items_by_id=app.effective_items_by_id,
+                    effective_items_by_id=view.effective_items_by_id,
                 )
 
             describer = _fallback
@@ -427,7 +424,7 @@ def _active_prenode_activities(
         rows.append(PreNodeActivity(actor, activity, (pnode.workgroup, pnode.agent)))
 
     if live:
-        for member in app.team_snapshot.members:
+        for member in snap.team_snapshot.members:
             if (
                 (member.workgroup, member.agent) in provisional_keys
                 or member.state != "running"
@@ -475,8 +472,8 @@ def format_subworkflow_progress_text(
 
 def active_benchmark_conditions(details: ProgressDetails) -> list[BenchmarkConditionSeries]:
     """Group numeric benchmark series by condition while preserving canonical `#0` metric order."""
-    app = details.app
-    comparable: dict[ComparisonKey, list[Observation]] = app.comparable_groups
+    snap = details.app.view.snapshot
+    comparable: dict[ComparisonKey, list[Observation]] = snap.comparable_groups
     if not comparable:
         return []
     by_condition: dict[str, list[tuple[ComparisonKey, list[Observation]]]] = defaultdict(list)
@@ -486,7 +483,7 @@ def active_benchmark_conditions(details: ProgressDetails) -> list[BenchmarkCondi
     active: list[BenchmarkConditionSeries] = []
     for condition, series in by_condition.items():
         has_numeric = any(
-            app.baselines.get(key) is not None
+            snap.baselines.get(key) is not None
             or any(obs.measurement.value is not None for obs in observations)
             for key, observations in series
         )
@@ -500,11 +497,11 @@ def collect_supported_y_modes(
     active_conditions: Sequence[BenchmarkConditionSeries],
 ) -> frozenset[ChartYMode]:
     """Return the union of Y-axis display modes supported by any active benchmark series."""
-    app = details.app
+    baselines = details.app.view.snapshot.baselines
     supported: set[ChartYMode] = {"raw"}
     for _, cond_series in active_conditions:
         for key, observations in cond_series:
-            supported.update(supported_chart_y_modes(key[3], app.baselines.get(key), observations))
+            supported.update(supported_chart_y_modes(key[3], baselines.get(key), observations))
     return frozenset(supported)
 
 
@@ -516,10 +513,10 @@ def build_benchmark_skeleton(
     is_zh: bool,
 ) -> BenchmarkSkeletonModel:
     """Precompute Y-mode-independent metric/node metadata and ancestor-gain cell classifications."""
-    app = details.app
+    view = details.app.view
     items_by_id = (
-        app.items_by_id
-        if (items is app.items and app.items_by_id)
+        view.items_by_id
+        if (items is view.snapshot.items and view.items_by_id)
         else {it.exploration_id: it for it in items if it.exploration_id is not None}
     )
 
@@ -658,13 +655,14 @@ def _build_node_meta(
     items_by_id: dict[str, ExplorationItem],
 ) -> BenchmarkNodeMeta:
     app = details.app
+    view = app.view
     eid = item.exploration_id or ""
-    status = app.node_visual(item).status
+    status = view.node_visual(item).status
     muted = eid == BASELINE_ID or status in ("retired", "rejected")
     node_color = resolve_node_display_color(
         item,
         status,
-        baselines=app.baselines,
+        baselines=view.snapshot.baselines,
         items_by_id=items_by_id,
     )
     raw_name = app.tr("Baseline") if eid == BASELINE_ID else " ".join(item.name.split())
@@ -685,7 +683,8 @@ def _preclassify_row_cells(
     items_by_id: dict[str, ExplorationItem],
 ) -> dict[str, PreclassifiedCell]:
     app = details.app
-    baseline = app.baselines.get(key)
+    baselines = app.view.snapshot.baselines
+    baseline = baselines.get(key)
     obs_by_id = {obs.exploration_id: obs for obs in observations}
     gains = (
         improvement_percent(obs.measurement, baseline)
@@ -755,7 +754,7 @@ def _preclassify_row_cells(
             continue
         item_obj = items_by_id.get(eid)
         tier: GainTier = (
-            classify_measurement_gain(item_obj, m, baselines=app.baselines, items_by_id=items_by_id)
+            classify_measurement_gain(item_obj, m, baselines=baselines, items_by_id=items_by_id)
             if item_obj is not None
             else ("parent" if gain > 0.05 else ("regressed" if gain < -0.05 else "neutral"))
         )

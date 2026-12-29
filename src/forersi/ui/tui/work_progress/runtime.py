@@ -293,11 +293,15 @@ def progress_runtime_stamp_path(entry_path: Path | None) -> Path | None:
 
 
 def installed_ui_package_mtime_ns() -> int:
-    """Return the latest `st_mtime_ns` across `forersi/__init__.py` and `ui/tui/work_progress/**/*.py`."""
+    """Return the latest `st_mtime_ns` across `forersi/__init__.py` and `ui/tui/work_progress/**/*.py|*.tcss`."""
     pkg_init = Path(forersi.__file__).resolve()
     ui_dir = pkg_init.parent / "ui" / "tui" / "work_progress"
+    candidates: list[Path] = [pkg_init]
+    if ui_dir.is_dir():
+        candidates.extend(ui_dir.rglob("*.py"))
+        candidates.extend(ui_dir.rglob("*.tcss"))
     latest = 0
-    for candidate in (pkg_init, *(ui_dir.rglob("*.py") if ui_dir.is_dir() else ())):
+    for candidate in candidates:
         try:
             latest = max(latest, candidate.stat().st_mtime_ns)
         except OSError:

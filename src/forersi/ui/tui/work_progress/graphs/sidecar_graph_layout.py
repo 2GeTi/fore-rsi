@@ -640,7 +640,7 @@ def _render_checker_sidecar_graph(
     scale = graph.zoom_percent / 100
     is_mini = graph.zoom_percent <= 50
     is_compact = graph.zoom_percent < 100
-    live = graph.app.show_live_progress
+    live = graph.app.view.show_live_progress
 
     if 0 < view_w < NARROW_VIEWPORT_THRESHOLD:
         return _render_narrow_checker_stream(
@@ -1051,17 +1051,18 @@ def _checker_card_body_rows(
 
     if not is_compact:
         if node.item is not None and node.item.measurements:
-            items_by_id = graph.app.effective_items_by_id or {
-                it.exploration_id: it for it in graph.app.items if it.exploration_id is not None
+            view = graph.app.view
+            items_by_id = view.effective_items_by_id or {
+                it.exploration_id: it for it in view.snapshot.items if it.exploration_id is not None
             }
             metric_rows = layout_card_rows(
                 build_card_metric_or_stage_rows(
                     node.item,
                     node.item.status,
-                    baselines=graph.app.effective_baselines,
+                    baselines=view.effective_baselines,
                     items_by_id=items_by_id,
                     language=graph.app.language,
-                    inactive_label=graph.app.node_visual(node.item).inactive_label,
+                    inactive_label=view.node_visual(node.item).inactive_label,
                 )[:1],
                 inner_width=inner_w,
             )

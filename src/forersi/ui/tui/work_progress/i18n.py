@@ -804,9 +804,16 @@ def _take_suffix_by_cells(text: str, max_cells: int) -> str:
     return "".join(out)
 
 
+def _snapshot_field(app: Any, name: str) -> Any:
+    """Read immutable snapshot attribute `name` from `app.view.snapshot`."""
+    view = getattr(app, "view", None)
+    snapshot = getattr(view, "snapshot", None) if view is not None else None
+    return getattr(snapshot, name, None)
+
+
 def is_multi_account_session(app: Any) -> bool:
     """Return `True` when `app`'s viewed session uses a 2+ account pool or multiple bound profiles."""
-    team_snapshot = getattr(app, "team_snapshot", None)
+    team_snapshot = _snapshot_field(app, "team_snapshot")
     if team_snapshot is None:
         return False
     oauth_pools = getattr(team_snapshot, "oauth_pools", ()) or ()
@@ -828,7 +835,7 @@ def collect_session_account_peer_labels(app: Any) -> tuple[str, ...]:
     """Collect all distinct account labels across enabled OAuth pools, pins, and team members."""
     labels: list[str] = []
     seen: set[str] = set()
-    team_snapshot = getattr(app, "team_snapshot", None)
+    team_snapshot = _snapshot_field(app, "team_snapshot")
     if team_snapshot is None:
         return ()
     for pool in getattr(team_snapshot, "oauth_pools", ()) or ():
@@ -871,7 +878,7 @@ def resolve_member_account_label(
         bare_ag or raw_ag,
     )
 
-    team_snapshot = getattr(app, "team_snapshot", None)
+    team_snapshot = _snapshot_field(app, "team_snapshot")
     if team_snapshot is None:
         return ""
     base_match = ""
@@ -1028,7 +1035,7 @@ def resolve_node_role_model(
         return clean_model_label(direct)
 
     if role == "explorer" and item.reused_from:
-        reference_models: Mapping[str, str] | None = getattr(app, "reference_models", None)
+        reference_models: Mapping[str, str] | None = _snapshot_field(app, "reference_models")
         return clean_model_label(
             reference_models.get(item.reused_from) if reference_models is not None else None
         )
@@ -1051,7 +1058,7 @@ def resolve_node_role_model(
         }[role]
     )
 
-    team_snapshot = getattr(app, "team_snapshot", None)
+    team_snapshot = _snapshot_field(app, "team_snapshot")
     if team_snapshot is not None:
         fallback_model = ""
         for member in team_snapshot.members:
@@ -1066,7 +1073,7 @@ def resolve_node_role_model(
         if fallback_model:
             return fallback_model
 
-    usage_summary = getattr(app, "usage_summary", None)
+    usage_summary = _snapshot_field(app, "usage_summary")
     if usage_summary is not None:
         fallback_usage_model = ""
         for member in usage_summary.members:
@@ -1101,7 +1108,7 @@ def resolve_node_agent_role(
     wg_hint, bare_agent = split_member_reference(agent_name)
     agent_candidates = {bare_agent, agent_name.strip()} - {""}
     effective_wg = workgroup_name or wg_hint or None
-    team_snapshot = getattr(app, "team_snapshot", None)
+    team_snapshot = _snapshot_field(app, "team_snapshot")
     if team_snapshot is not None:
         fallback_match = ""
         for member in team_snapshot.members:
@@ -1116,7 +1123,7 @@ def resolve_node_agent_role(
                     fallback_match = role_val
         if fallback_match:
             return fallback_match
-    usage_summary = getattr(app, "usage_summary", None)
+    usage_summary = _snapshot_field(app, "usage_summary")
     if usage_summary is not None:
         for member in usage_summary.members:
             if member.agent in agent_candidates and member.role:

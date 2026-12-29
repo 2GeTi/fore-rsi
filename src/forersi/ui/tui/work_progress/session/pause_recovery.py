@@ -1096,7 +1096,7 @@ def render_overview_pause_card(
                 expanded=show_full,
                 expand_label=app.tr("Expand"),
                 collapse_label=app.tr("Collapse"),
-                action=f"app.toggle_section('overview:pause_diag_full', {default_flag})",
+                action=f"toggle_section('overview:pause_diag_full', {default_flag})",
                 color=accent,
             )
         )
@@ -1156,7 +1156,7 @@ async def _copy_to_system_clipboard_async(payload: str) -> None:
 def copy_to_clipboard_nonblocking(app: Any, payload: str) -> None:
     """Emit immediate OSC 52 clipboard sequence and dispatch non-blocking async OS fallback."""
     app.copy_to_clipboard(payload)
-    spawn_fn = getattr(app, "_spawn_background_task", None)
+    spawn_fn = getattr(app, "spawn_background_task", None)
     if callable(spawn_fn):
         spawn_fn(_copy_to_system_clipboard_async(payload))
 

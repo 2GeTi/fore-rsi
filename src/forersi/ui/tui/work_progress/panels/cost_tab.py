@@ -121,11 +121,13 @@ def render_cost_view(details: ProgressDetails, summary: SessionUsageSummary) -> 
     state without mutating session stores.
     """
     app = details.app
-    budgets = app.task_budgets
-    resources = getattr(app, "resource_telemetry", None) or read_resource_telemetry(
-        app.session_directory, app.items
+    view = app.view
+    snap = view.snapshot
+    budgets = snap.task_budgets
+    resources = view.resource_telemetry or read_resource_telemetry(
+        view.session_directory, snap.items
     )
-    pause_at_cost_usd: float | None = getattr(app, "pause_at_cost_usd", None)
+    pause_at_cost_usd: float | None = snap.pause_at_cost_usd
     if (
         summary.is_empty
         and not budgets.has_any
@@ -158,7 +160,7 @@ def render_cost_view(details: ProgressDetails, summary: SessionUsageSummary) -> 
 
     if pause_at_cost_usd is not None:
         is_zh = app.language == "zh"
-        spent_for_pause = getattr(app, "pause_effective_spent_usd", None)
+        spent_for_pause = snap.pause_effective_spent_usd
         effective_spent = float(spent_for_pause) if spent_for_pause is not None else tot.cost_usd
         rem_usd = max(0.0, pause_at_cost_usd - effective_spent)
         pause_pill = Text(no_wrap=True)
@@ -356,9 +358,7 @@ def render_cost_view(details: ProgressDetails, summary: SessionUsageSummary) -> 
     if summary.by_node:
         if parts:
             parts.append(Text(""))
-        items_by_id = {
-            item.exploration_id: item for item in app.items if item.exploration_id is not None
-        }
+        items_by_id = view.items_by_id
         node_durations: dict[str, str] = {}
         node_rows: list[tuple[str, TokenUsage]] = []
         for node_id, node_usage in summary.by_node.items():
@@ -366,7 +366,7 @@ def render_cost_view(details: ProgressDetails, summary: SessionUsageSummary) -> 
             if matched_item is not None:
                 title = app.tr("Baseline") if node_id == BASELINE_ID else matched_item.name
                 label = f"#{node_id} {title}".strip()
-                timings = app.resolve_item_phase_timings(matched_item)
+                timings = view.resolve_item_phase_timings(matched_item)
                 if timings.total_seconds > 0 or timings.active_phase is not None:
                     node_durations[label] = format_minute_duration(timings.total_seconds)
                 elif matched_item.reused_from:
@@ -428,8 +428,7 @@ def _render_compute_and_host_section(
             max_chars=max(44, min(88, prose_cap - 24)),
         )
         has_extra_topology = (
-            compact_target != resources.deployment_summary
-            or len(resources.deployment_details) > 1
+            compact_target != resources.deployment_summary or len(resources.deployment_details) > 1
         )
         if not has_extra_topology:
             dep_line = ProseText()
@@ -446,7 +445,7 @@ def _render_compute_and_host_section(
                     expanded=False,
                     expand_label=app.tr("Expand"),
                     collapse_label=app.tr("Collapse"),
-                    action="app.toggle_section('cost:target_env_full', False)",
+                    action="toggle_section('cost:target_env_full', False)",
                 )
             )
             blocks.append(MaxWidthBlock(dep_line, max_width=prose_cap, indent=_BLOCK_INDENT))
@@ -458,7 +457,7 @@ def _render_compute_and_host_section(
                     expanded=True,
                     expand_label=app.tr("Expand"),
                     collapse_label=app.tr("Collapse"),
-                    action="app.toggle_section('cost:target_env_full', False)",
+                    action="toggle_section('cost:target_env_full', False)",
                 )
             )
             blocks.append(MaxWidthBlock(dep_head, max_width=prose_cap, indent=_BLOCK_INDENT))
@@ -583,12 +582,14 @@ def _build_harness_budget_table(
 ) -> RenderableType:
     """Render per-harness spend, concurrent pool count, caps, and per-account relay health."""
     app = details.app
+    view = app.view
+    snap = view.snapshot
     is_zh = app.language == "zh"
     narrow = budget < 64
-    budgets = app.task_budgets
-    pause_diag = app.current_pause_diagnostic()
+    budgets = snap.task_budgets
+    pause_diag = view.current_pause_diagnostic()
     wf_default_h = "antigravity"
-    oauth_pools = getattr(app.team_snapshot, "oauth_pools", ()) or ()
+    oauth_pools = snap.team_snapshot.oauth_pools
 
     harness_cells: list[Text] = []
     cost_cells: list[Text] = []
@@ -632,7 +633,7 @@ def _build_harness_budget_table(
         live_qn = next(
             (
                 q
-                for q in app.team_snapshot.quota_notices
+                for q in snap.team_snapshot.quota_notices
                 if q.harness == hk or display_harness_badge(q.harness) == badge
             ),
             None,

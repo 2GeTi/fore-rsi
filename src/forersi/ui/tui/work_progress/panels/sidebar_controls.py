@@ -1380,7 +1380,7 @@ def render_masthead_cost_badge(
     badge_widget.display = True
     avail_cols = getattr(badge_widget.app.size, "width", 0) or 120
     is_narrow_bar = 0 < avail_cols < 62
-    click = {"@click": "app.show_cost"}
+    click = {"@click": "app.open_detail_tab('cost-tab')"}
 
     def _build_candidate(
         *,

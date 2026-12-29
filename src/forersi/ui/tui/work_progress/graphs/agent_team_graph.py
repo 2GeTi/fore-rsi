@@ -129,8 +129,8 @@ class AgentTeamGraph(VirtualizedCardCanvas[TeamPlacedCard]):
             language=self.app.language,
             live=live,
             completed=completed,
-            effective_items_by_id=self.app.effective_items_by_id,
-            resource_telemetry=getattr(self.app, "resource_telemetry", None),
+            effective_items_by_id=self.app.view.effective_items_by_id,
+            resource_telemetry=self.app.view.resource_telemetry,
         )
         layout = compute_team_layout(
             snapshot,

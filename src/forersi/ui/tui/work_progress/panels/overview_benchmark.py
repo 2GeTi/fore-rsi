@@ -385,13 +385,13 @@ def _resolve_condition_scales(
     requested_y_mode: ChartYMode,
     is_zh: bool,
 ) -> dict[ComparisonKey, ChartScale | None]:
-    app = details.app
+    baselines = details.app.view.snapshot.baselines
     scales_by_key: dict[ComparisonKey, ChartScale | None] = {}
     for _, cond_series in active_conditions:
         for key, observations in cond_series:
             if key in scales_by_key:
                 continue
-            baseline = app.baselines.get(key)
+            baseline = baselines.get(key)
             eff_mode = resolve_effective_y_mode(requested_y_mode, key[3], baseline, observations)
             scales_by_key[key] = (
                 build_chart_scale(

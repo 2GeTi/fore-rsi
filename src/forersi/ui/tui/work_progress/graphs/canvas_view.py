@@ -369,7 +369,7 @@ class VirtualizedCardCanvas[CardT: AnimatedCanvasCard](CanvasPanScrollView):
             return
         if not self.is_mounted or not self.is_on_screen:
             return
-        if not self.app.show_live_progress:
+        if not self.app.view.show_live_progress:
             for card in self.active_nodes:
                 card.working = False
                 self.paint_card(card)
@@ -537,9 +537,7 @@ def bake_comet_box(
     if left_text.cell_len + right_text.cell_len > inner_top_w:
         if right_text.plain:
             right_budget = (
-                max(0, inner_top_w - left_text.cell_len - 1)
-                if left_text.plain
-                else inner_top_w
+                max(0, inner_top_w - left_text.cell_len - 1) if left_text.plain else inner_top_w
             )
             if right_budget >= 4:
                 header_right = truncate_cells(

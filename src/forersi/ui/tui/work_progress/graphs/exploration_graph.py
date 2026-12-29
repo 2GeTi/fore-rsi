@@ -180,15 +180,14 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
         status: DisplayStatus | None,
     ) -> Text:
         """Return a 1-line summary joining the card's colored metric or stage rows for `Overview`."""
+        view = self.app.view
         return build_card_footer(
             item,
             status,
-            baselines=self.app.effective_baselines,
+            baselines=view.effective_baselines,
             items_by_id=self._effective_items_by_id(),
             language=self.app.language,
-            inactive_label=(
-                self.app.node_visual(item).inactive_label if item is not None else None
-            ),
+            inactive_label=(view.node_visual(item).inactive_label if item is not None else None),
         )
 
     def build_canvas_row(self, y: int) -> Text:
@@ -247,21 +246,22 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
         if len(self._baked_card_cache) > _MAX_BAKED_CARD_CACHE_ENTRIES:
             self._baked_card_cache.clear()
 
-        by_id = self.app.items_by_id or {
+        view = self.app.view
+        by_id = view.items_by_id or {
             item.exploration_id: item for item in items if item.exploration_id is not None
         }
         visuals: dict[str, NodeVisualState] = {
-            key: self.app.node_visual(item) for key, item in by_id.items()
+            key: view.node_visual(item) for key, item in by_id.items()
         }
         statuses: dict[str, DisplayStatus] = {key: vis.status for key, vis in visuals.items()}
         selected_id = selected.exploration_id if isinstance(selected, ExplorationItem) else None
         selected_report = selected if isinstance(selected, Path) else None
-        live = self.app.show_live_progress
+        live = view.show_live_progress
         now_epoch = time.time()
         language = self.app.language
         reused_label = self.app.tr("Reused")
         external_ref_label = self.app.tr("External reference")
-        effective_baselines = self.app.effective_baselines
+        effective_baselines = view.effective_baselines
         effective_items = self._effective_items_by_id(by_id)
 
         # Stage: resolve single-pass header metadata and anti-jitter phase timings.
@@ -280,7 +280,7 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
                 )
             else:
                 color, glyph, raw_label = "default", "◦", external_ref_label
-            timings = self.app.resolve_item_phase_timings(
+            timings = view.resolve_item_phase_timings(
                 item, status=status, subphase=subphase, now_epoch=now_epoch
             )
             status_label, status_total_label = format_card_total_status_parts(
@@ -496,10 +496,10 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
                 wires=self.wires,
                 zoom=zoom,
                 live=live,
-                completed=self.app.is_completed_session,
+                completed=view.is_completed_session,
                 language=language,
                 viewport_cap=viewport_cap,
-                resolve_timing=lambda pnode: self.app.resolve_provisional_timing(
+                resolve_timing=lambda pnode: view.resolve_provisional_timing(
                     pnode, now_epoch=now_epoch
                 ),
             )
@@ -573,7 +573,8 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
 
     def tick_live_durations(self, *, now_epoch: float | None = None) -> None:
         """Incrementally update minute-granularity total and phase labels ONLY on minute crossings."""
-        if not self.cards or not self.app.show_live_progress:
+        view = self.app.view
+        if not self.cards or not view.show_live_progress:
             return
         resolved_now = time.time() if now_epoch is None else now_epoch
         is_compact = self.zoom_percent < 100
@@ -597,7 +598,7 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
             if isinstance(card.node, ProvisionalNode):
                 if not card.working:
                     continue
-                elapsed_s, has_elapsed = self.app.resolve_provisional_timing(
+                elapsed_s, has_elapsed = view.resolve_provisional_timing(
                     card.node,
                     now_epoch=resolved_now,
                 )
@@ -612,7 +613,7 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
                 continue
             if card.active_phase is None or card.mini or not isinstance(card.node, ExplorationItem):
                 continue
-            timings = self.app.resolve_item_phase_timings(
+            timings = view.resolve_item_phase_timings(
                 card.node,
                 status=card.display_status,
                 subphase=card.subphase,
@@ -729,7 +730,7 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
                 ),
                 None,
             )
-            if self.app.show_live_progress
+            if self.app.view.show_live_progress
             else None
         )
         target_region = prov_region or next(
@@ -779,7 +780,7 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
             self.display
             and self.app.initial_redraw_done
             and self.app.active_graph_mode == "exploration"
-            and self.app.provisional_nodes
+            and self.app.view.provisional_nodes
             and self.provisional_viewport_width_cap() != self._last_prov_width_cap
         ):
             self.app.render_active_upper_graph(
@@ -844,7 +845,9 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
                     await self._activate_node_target(node)
                 return
             if isinstance(node, ExplorationItem) and node.exploration_id:
-                node_sessions = self.app.node_inner_sessions.get(node.exploration_id, ())
+                node_sessions = self.app.view.snapshot.node_inner_sessions.get(
+                    node.exploration_id, ()
+                )
                 if node_sessions and (
                     event.chain >= 2 or self._clicked_session_row(node, point.y - region.y)
                 ):
@@ -893,11 +896,14 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
         fallback_by_id: Mapping[str, ExplorationItem] | None = None,
     ) -> Mapping[str, ExplorationItem]:
         """Return authoritative `items_by_id` including sidecar target sessions when mounted."""
-        if self.app.effective_items_by_id:
-            return self.app.effective_items_by_id
+        view = self.app.view
+        if view.effective_items_by_id:
+            return view.effective_items_by_id
         if fallback_by_id is not None:
             return fallback_by_id
-        return {it.exploration_id: it for it in self.app.items if it.exploration_id is not None}
+        return {
+            it.exploration_id: it for it in view.snapshot.items if it.exploration_id is not None
+        }
 
     def _resolve_zoom_card_body_rows(
         self,
@@ -911,15 +917,17 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
         """Return zoom-appropriate body rows with bounded caching on full-detail cards."""
         if self.zoom_percent <= 50 or item is None:
             return ()
+        view = self.app.view
+        snap = view.snapshot
         resolved_width = box_width if box_width is not None else self.box_width
         resolved_timings = (
-            self.app.resolve_item_phase_timings(item, status=status) if timings is None else timings
+            view.resolve_item_phase_timings(item, status=status) if timings is None else timings
         )
         node_sessions = (
-            self.app.node_inner_sessions.get(item.exploration_id, ()) if item.exploration_id else ()
+            snap.node_inner_sessions.get(item.exploration_id, ()) if item.exploration_id else ()
         )
         language = self.app.language
-        effective_baselines = self.app.effective_baselines
+        effective_baselines = view.effective_baselines
 
         cache_key = (
             body_rows_cache_key(
@@ -927,11 +935,11 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
                 status=status,
                 box_width=resolved_width,
                 language=language,
-                show_live_progress=self.app.show_live_progress,
+                show_live_progress=view.show_live_progress,
                 timings=resolved_timings,
                 node_sessions=node_sessions,
                 baselines=effective_baselines,
-                total_item_count=len(self.app.items),
+                total_item_count=len(snap.items),
             )
             if self.zoom_percent >= 100
             else None
@@ -952,7 +960,7 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
                 baselines=effective_baselines,
                 items_by_id=self._effective_items_by_id(),
                 language=language,
-                inactive_label=self.app.node_visual(item).inactive_label,
+                inactive_label=view.node_visual(item).inactive_label,
             )
             if metric_rows_memo is not None and eid is not None:
                 metric_rows_memo[eid] = rows_source
@@ -988,7 +996,7 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
             )
             return True
         if isinstance(node, ExplorationItem) and node.exploration_id:
-            node_sessions = self.app.node_inner_sessions.get(node.exploration_id, ())
+            node_sessions = self.app.view.snapshot.node_inner_sessions.get(node.exploration_id, ())
             if node_sessions:
                 await self.app.action_open_inner_session(
                     node_sessions[0].name,

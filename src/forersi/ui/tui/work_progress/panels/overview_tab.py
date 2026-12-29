@@ -115,6 +115,8 @@ def render_overview_view(
     unchanged sections preserve their rendered `MaxWidthBlock` caches without flicker.
     """
     app = details.app
+    view = app.view
+    snap = view.snapshot
     ctx = (
         context
         if context is not None
@@ -123,16 +125,16 @@ def render_overview_view(
             describe_member=lambda member, state: describe_member_activity(
                 member,
                 state,
-                snapshot=app.team_snapshot,
+                snapshot=snap.team_snapshot,
                 language=app.language,
-                effective_items_by_id=app.effective_items_by_id,
+                effective_items_by_id=view.effective_items_by_id,
             ),
         )
     )
     if ctx.is_empty:
         return Text(ctx.empty_placeholder, style="dim")
 
-    items = app.items
+    items = snap.items
     active_conditions = active_benchmark_conditions(details)
     cached_static = details.overview_static_cache
     if cached_static is not None and cached_static[0] == ctx.static_key:
@@ -243,7 +245,7 @@ def _render_goal_section(details: ProgressDetails, goal: str) -> list[Renderable
         expanded=show_full,
         expand_label=app.tr("Expand"),
         collapse_label=app.tr("Collapse"),
-        action="app.toggle_section('overview:goal_full', False)",
+        action="toggle_section('overview:goal_full', False)",
     )
     if not show_full:
         preview = ProseText(summarize_goal_preview(compact_goal, _GOAL_PREVIEW_CELLS))
@@ -703,14 +705,15 @@ def _render_explorations_section(
     prenode_rows: Sequence[PreNodeActivity],
 ) -> list[RenderableType]:
     app = details.app
+    view = app.view
     status_counts: dict[str, int] = defaultdict(int)
     for item in items:
-        status_counts[app.node_visual(item).status] += 1
+        status_counts[view.node_visual(item).status] += 1
 
     subtitle_parts = [app.tr("{count} nodes").format(count=len(items))]
     for status_key in _OVERVIEW_STATUS_ORDER:
         if count := status_counts.get(status_key, 0):
-            subtitle_parts.append(f"{count} {app.status_bucket_label(status_key)}")
+            subtitle_parts.append(f"{count} {view.status_bucket_label(status_key)}")
     exp_heading, exp_expanded = details.collapsible_section_heading(
         app.tr("Explorations"),
         section_key="overview:explorations",
@@ -725,13 +728,13 @@ def _render_explorations_section(
         key=lambda it: (
             0
             if it.exploration_id == BASELINE_ID
-            else _OVERVIEW_STATUS_PRIORITY.get(app.node_visual(it).status, 99),
+            else _OVERVIEW_STATUS_PRIORITY.get(view.node_visual(it).status, 99),
         ),
     )
     primary_items: list[ExplorationItem] = []
     unadopted_items: list[ExplorationItem] = []
     for it in ordered_items:
-        if it.exploration_id != BASELINE_ID and app.node_visual(it).status in (
+        if it.exploration_id != BASELINE_ID and view.node_visual(it).status in (
             "retired",
             "rejected",
         ):
@@ -781,11 +784,13 @@ def _append_branch_rows(
     branch_items: Sequence[ExplorationItem],
 ) -> None:
     app = details.app
-    distinct_conds = {cond for cond, *_ in app.comparable_groups}
+    view = app.view
+    snap = view.snapshot
+    distinct_conds = {cond for cond, *_ in snap.comparable_groups}
     prev_had_body = False
     for idx, item in enumerate(branch_items):
         eid = item.exploration_id or ""
-        vis = app.node_visual(item)
+        vis = view.node_visual(item)
         status = vis.status
         muted = status in ("retired", "rejected")
         target_tab = (
@@ -833,7 +838,7 @@ def _append_branch_rows(
             meta_parts.append(f"← {lineage}")
         if owner_badge := compact_node_owner_badge(app, item, max_cells=38, include_account=True):
             meta_parts.append(owner_badge)
-        if node_sessions := app.node_inner_sessions.get(eid):
+        if node_sessions := snap.node_inner_sessions.get(eid):
             any_live = any(sess.live for sess in node_sessions)
             prefix = (
                 ("● 任务 " if any_live else "任务 ")
@@ -850,7 +855,7 @@ def _append_branch_rows(
             )
 
         subphase = vis.subphase
-        timings = app.resolve_item_phase_timings(item, status=status, subphase=subphase)
+        timings = view.resolve_item_phase_timings(item, status=status, subphase=subphase)
         # Single-channel status rule: leading glyph encodes primary status and `#pause-bar` encodes
         # session pause; append text only when a specific sub-phase adds new truth.
         phase_qualifier = ""
@@ -860,11 +865,11 @@ def _append_branch_rows(
                     duration=format_minute_duration(timings.estimated_experiment_seconds)
                 )
             else:
-                phase_qualifier = app.status_phase_label(status)
+                phase_qualifier = view.status_phase_label(status, app.language)
         elif subphase is not None:
             phase_qualifier = vis.label
         elif status in ("queued_for_experiment", "pending_confirmation", "blocked"):
-            phase_qualifier = app.status_phase_label(status)
+            phase_qualifier = view.status_phase_label(status, app.language)
         if phase_qualifier:
             meta_parts.append(phase_qualifier)
         if timings.total_seconds > 0 or timings.active_phase is not None:

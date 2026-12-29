@@ -110,7 +110,9 @@ def render_proposal_view(details: ProgressDetails, item: ExplorationItem) -> Ren
     ]
 
     # Section 0: Associated subworkflows / subordinate sessions bound to this node.
-    if item.exploration_id and (node_sessions := app.node_inner_sessions.get(item.exploration_id)):
+    if item.exploration_id and (
+        node_sessions := app.view.snapshot.node_inner_sessions.get(item.exploration_id)
+    ):
         parts.extend(render_node_subworkflows_section(details, item.exploration_id, node_sessions))
         parts.append(Text(""))
 
@@ -149,7 +151,7 @@ def render_proposal_view(details: ProgressDetails, item: ExplorationItem) -> Ren
             label_style=f"bold {COLOR_AMBER}",
             value_style="",
         )
-    if blocker := app.node_visual(item).blocker:
+    if blocker := app.view.node_visual(item).blocker:
         append_meta_line(
             meta_callout,
             app.tr("Blocked"),
@@ -277,8 +279,8 @@ def render_provisional_proposal_view(
     app = details.app
     vis = resolve_provisional_visual(
         node,
-        live=app.show_live_progress,
-        completed=app.is_completed_session,
+        live=app.view.show_live_progress,
+        completed=app.view.is_completed_session,
         language=app.language,
     )
     working = vis.working
@@ -325,7 +327,7 @@ def render_provisional_proposal_view(
     member_usage = next(
         (
             m
-            for m in app.usage_summary.members
+            for m in app.view.snapshot.usage_summary.members
             if m.agent == node.agent and (not node.workgroup or m.workgroup == node.workgroup)
         ),
         None,
@@ -476,8 +478,8 @@ def render_proposal_expected_targets(
         return []
     app = details.app
     is_zh = app.language == "zh"
-    items_by_id = app.effective_items_by_id or {
-        it.exploration_id: it for it in app.items if it.exploration_id is not None
+    items_by_id = app.view.effective_items_by_id or {
+        it.exploration_id: it for it in app.view.snapshot.items if it.exploration_id is not None
     }
     by_condition: dict[str, list[ExperimentMetricResult]] = defaultdict(list)
     for target in targets:
@@ -677,7 +679,7 @@ def format_expected_target_cell(
     app = details.app
     anchor_note = ""
     if pid == BASELINE_ID:
-        baseline = app.effective_baselines.get(comparison_key(expected))
+        baseline = app.view.effective_baselines.get(comparison_key(expected))
         if baseline is None:
             return Text("—", style="dim", no_wrap=True)
         ref_value = baseline.value
@@ -769,7 +771,7 @@ def render_experiments_view(details: ProgressDetails, item: ExplorationItem) -> 
     """Format node banner, calm outcome summary, metric table, and progressive disclosures."""
     app = details.app
     parts: list[RenderableType] = [*render_node_header_block(details, item), Text("")]
-    vis = app.node_visual(item)
+    vis = app.view.node_visual(item)
     status = vis.status
     inactive = bool(vis.inactive_label)
 
@@ -858,7 +860,7 @@ def render_node_header_block(
 ) -> list[RenderableType]:
     """Build the node banner plus crisp 2-line attribution/spend and per-phase timing header."""
     app = details.app
-    vis = app.node_visual(item)
+    vis = app.view.node_visual(item)
     status = vis.status
     subphase = vis.subphase
     color = vis.color
@@ -996,7 +998,8 @@ def render_node_header_block(
 
     if (
         item.exploration_id is not None
-        and (node_usage := app.usage_summary.by_node.get(item.exploration_id)) is not None
+        and (node_usage := app.view.snapshot.usage_summary.by_node.get(item.exploration_id))
+        is not None
         and (node_usage.total_tokens > 0 or node_usage.cost_usd > 0.0)
     ):
         spend_bits: list[str] = []
@@ -1013,7 +1016,7 @@ def render_node_header_block(
         attribution_segments.append(compact_workspace_path(details, item.code_workspace_path))
 
     # Status Line 2: Full lifecycle phase timings (`Explore`, `Queue`, `Experiment`, `Review`, `Total`).
-    timings = app.resolve_item_phase_timings(item, status=status, subphase=subphase)
+    timings = app.view.resolve_item_phase_timings(item, status=status, subphase=subphase)
     timing_line = format_node_phase_timing_line(details, item, status=status, timings=timings)
 
     out: list[RenderableType] = [MaxWidthBlock(header, max_width=TABLE_MAX_WIDTH)]
@@ -1029,7 +1032,7 @@ def render_node_header_block(
     if (
         show_inline_sessions
         and item.exploration_id
-        and (node_sessions := app.node_inner_sessions.get(item.exploration_id))
+        and (node_sessions := app.view.snapshot.node_inner_sessions.get(item.exploration_id))
     ):
         sessions_line = Text()
         sessions_line.append(f"{app.tr('Subworkflows')}  ", style="dim")
@@ -1133,10 +1136,10 @@ def render_node_subworkflows_section(
 def render_measurements(details: ProgressDetails, item: ExplorationItem) -> list[RenderableType]:
     """Build condition-grouped `Measurements` tables comparing against `#0` and direct parents."""
     app = details.app
-    items_by_id = app.effective_items_by_id or {
-        it.exploration_id: it for it in app.items if it.exploration_id is not None
+    items_by_id = app.view.effective_items_by_id or {
+        it.exploration_id: it for it in app.view.snapshot.items if it.exploration_id is not None
     }
-    baselines = app.effective_baselines
+    baselines = app.view.effective_baselines
     strongest_id: str | None = None
 
     if item.exploration_id == BASELINE_ID:
@@ -1341,7 +1344,7 @@ def format_reference_comparison_cell(
     Screen-reference pairs keep amber values with an amber rise or rose drop, matching card rows.
     """
     app = details.app
-    baselines = app.effective_baselines
+    baselines = app.view.effective_baselines
     key = comparison_key(result)
     if item.exploration_id == BASELINE_ID:
         baseline = baselines.get(key)
@@ -1734,7 +1737,7 @@ def compact_workspace_path(details: ProgressDetails, raw_path: str) -> str:
         resolved = Path(raw_path).resolve()
     except OSError:
         return raw_path
-    session_dir = details.app.session_directory
+    session_dir = details.app.view.session_directory
     if resolved.is_relative_to(session_dir):
         return resolved.relative_to(session_dir).as_posix()
     if resolved.parent.name == "workspaces" and resolved.parent.parent != resolved.parent:

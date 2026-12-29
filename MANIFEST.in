@@ -15,6 +15,7 @@ include src/forersi/py.typed
 graft src/forersi/workflows
 recursive-include src/forersi/reporting/templates *.j2
 recursive-include src/forersi/ui/tui/assets *.png
+include src/forersi/ui/tui/work_progress/work_progress.tcss
 recursive-include src/forersi/workflow_runtimes/knowledge/templates *.md
 recursive-include src/forersi/workflow_runtimes/prompts *.j2
 recursive-include src/forersi/workflow_runtimes/standards *.j2 *.md
