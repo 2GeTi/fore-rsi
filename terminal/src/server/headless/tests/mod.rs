@@ -96,13 +96,17 @@ fn test_headless_server_with_event_hub(event_hub: api::EventHub) -> HeadlessServ
     let server_keybindings = app_keybindings(&app);
     let headless_size = app.state.headless_size;
 
+    #[cfg(unix)]
+    let client_listener = ClientListener::new(listener);
+    #[cfg(not(unix))]
+    let client_listener = ClientListener;
+
     HeadlessServer {
         app,
         #[cfg(unix)]
         api_tx: None,
         api_server: None,
-        #[cfg(unix)]
-        client_listener: listener,
+        client_listener,
         client_socket_path: socket_path,
         client_socket_identity,
         clients: HashMap::new(),
@@ -126,11 +130,10 @@ fn test_headless_server_with_event_hub(event_hub: api::EventHub) -> HeadlessServ
         next_activity_stamp: 1,
         headless_size,
         effective_size: headless_size,
-        shutting_down: false,
+        phase: ServerPhase::Running,
         host_shutdown_requested: Arc::new(AtomicBool::new(false)),
         host_shutdown_intent: Default::default(),
         host_shutdown_probe: crate::platform::host_shutdown_in_progress,
-        handoff_in_progress: false,
         #[cfg(unix)]
         pending_handoff_repaint_nudge: false,
         should_quit,
@@ -4216,7 +4219,7 @@ fn direct_terminal_observer_keeps_hidden_pty_source_renderable_with_client_shell
     assert!(server.pty_sources_visible_to_any_render_target(&HashSet::from([background_pane])));
     server.sync_immediate_pty_sources();
     assert!(server.app.render_dirty.request_pty(background_pane));
-    assert!(server.has_pending_presentation_work(false, false));
+    assert!(server.has_pending_presentation_work(PendingRender::None));
     assert!(server.app.render_dirty.request_pty(hidden_pane));
 }
 
