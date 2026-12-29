@@ -53,6 +53,7 @@ class InnerSleepBaseline(BaseModel):
     upstream_graduation_bytes: int = 0
     settled_items: int = 0
     hardware_settled_items: int = 0
+    non_baseline_mature_items: int | None = None
     failed_attempts: int = 0
     non_advancing_streak: int = 0
     external_reference_lag_count: int = 0
@@ -90,6 +91,7 @@ class InnerSleepBaseline(BaseModel):
             upstream_graduation_bytes=max(0, int(snapshot.upstream_graduation_bytes)),
             settled_items=max(0, int(snapshot.settled_items)),
             hardware_settled_items=max(0, int(snapshot.hardware_settled_items)),
+            non_baseline_mature_items=max(0, int(snapshot.non_baseline_mature_items)),
             failed_attempts=max(0, int(snapshot.failed_attempts)),
             non_advancing_streak=max(0, int(snapshot.non_advancing_streak)),
             external_reference_lag_count=max(0, int(snapshot.external_reference_lag_count)),
@@ -125,8 +127,11 @@ class InnerSleepBaseline(BaseModel):
                 self.upstream_graduation_bytes, current.upstream_graduation_bytes
             ),
             settled_items=min(self.settled_items, current.settled_items),
-            hardware_settled_items=min(
-                self.hardware_settled_items, current.hardware_settled_items
+            hardware_settled_items=min(self.hardware_settled_items, current.hardware_settled_items),
+            non_baseline_mature_items=(
+                min(self.non_baseline_mature_items, current.non_baseline_mature_items)
+                if self.non_baseline_mature_items is not None
+                else current.non_baseline_mature_items
             ),
             failed_attempts=min(self.failed_attempts, current.failed_attempts),
             non_advancing_streak=min(self.non_advancing_streak, current.non_advancing_streak),

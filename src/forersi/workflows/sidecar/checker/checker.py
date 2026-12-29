@@ -400,6 +400,10 @@ class CheckerAgent(BaseAgent):
         active_req = self._active_publication_request
         return tuple(active_req.specs) if active_req is not None else ()
 
+    def is_knowledge_review_usage(self) -> bool:
+        """Attribute active `check_knowledge` blind-review turns to knowledge spend accounting."""
+        return self._active_knowledge_request is not None
+
     def build_soft_timeout_wrapup_message(
         self,
         *,

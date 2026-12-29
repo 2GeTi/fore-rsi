@@ -424,6 +424,10 @@ class BaseAgent:
         """Return exploration ID(s) owning tokens consumed in the current turn, or `()` for session overhead."""
         return ()
 
+    def is_knowledge_review_usage(self) -> bool:
+        """Return `True` when tokens consumed in the active turn belong to knowledge blind review."""
+        return False
+
     def active_work_node_ids(self) -> tuple[str, ...]:
         """Return exploration ID(s) actively worked on at this instant of the turn."""
         return self.active_usage_node_ids()

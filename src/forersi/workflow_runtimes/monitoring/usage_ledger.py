@@ -25,7 +25,7 @@ import sqlite3
 import time
 from collections.abc import Sequence
 from contextlib import suppress
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -45,6 +45,7 @@ from forersi.agent_runtimes.lifecycle.cache_lifecycle import (
 )
 from forersi.agent_runtimes.usage.store import encode_member_stem
 from forersi.agent_runtimes.usage.summary import (
+    SUBWORKFLOW_KB_REVIEW_WATERMARK_PREFIX,
     MemberUsage,
     SessionUsageSummary,
     TokenUsage,
@@ -52,8 +53,10 @@ from forersi.agent_runtimes.usage.summary import (
     collect_session_usage,
     collect_single_member_usage,
     latest_member_prompt_tokens,
+    monotonic_max_token_usage,
     normalize_short_harness,
     read_saved_session_usage,
+    resolve_subworkflow_knowledge_review_usage,
     save_session_usage,
 )
 from forersi.config import WorkflowConfig
@@ -78,6 +81,7 @@ class ReportUsageSnapshotInputs:
     by_node: dict[str, TokenUsage]
     member_watermarks: dict[str, TokenUsage]
     ephemeral_members: tuple[MemberUsage, ...]
+    knowledge_review_usage: TokenUsage = field(default_factory=TokenUsage)
     post_close_shutdown: bool = False
 
 
@@ -98,6 +102,7 @@ class SessionUsageLedger:
         self._deferred_subworkflow_folds: list[tuple[str, SessionUsageSummary, str | None]] = []
         self._by_node_usage: dict[str, TokenUsage] = {}
         self._member_usage_watermarks: dict[str, TokenUsage] = {}
+        self._knowledge_review_usage: TokenUsage = TokenUsage()
         self.cached_member_usages: dict[tuple[str, str, str], MemberUsage] = {}
         self.cached_usage_summary: SessionUsageSummary | None = None
         self.endpoint_cache_sample_pool: EndpointCacheSamplePool = EndpointCacheSamplePool()
@@ -152,6 +157,7 @@ class SessionUsageLedger:
             tuple(self.cached_member_usages.values()),
             by_node=self._by_node_usage,
             member_watermarks=self._member_usage_watermarks,
+            knowledge_review_usage=self._knowledge_review_usage,
             active_seconds=self.resolved_live_active_seconds(),
             experiment_seconds=(
                 self.cached_usage_summary.experiment_seconds
@@ -187,11 +193,17 @@ class SessionUsageLedger:
             items=items,
             by_node=self._by_node_usage if self._node_usage_loaded else None,
             member_watermarks=self._member_usage_watermarks if self._node_usage_loaded else None,
+            knowledge_review_usage=(
+                self._knowledge_review_usage if self._node_usage_loaded else None
+            ),
         )
         self.cached_member_usages = {(m.workgroup, m.agent, m.harness): m for m in summary.members}
         if self._node_usage_loaded:
             self._by_node_usage = dict(summary.by_node)
             self._member_usage_watermarks = dict(summary.member_watermarks)
+            self._knowledge_review_usage = self._knowledge_review_usage.merge_max(
+                summary.knowledge_review_usage
+            )
         self.cached_usage_summary = summary
         if not workflow.shutting_down:
             self._ingest_member_cache_samples(summary.members)
@@ -247,6 +259,9 @@ class SessionUsageLedger:
                 role_names=role_names,
                 by_node=dict(saved.by_node) if saved is not None else None,
                 member_watermarks=dict(saved.member_watermarks) if saved is not None else None,
+                knowledge_review_usage=(
+                    saved.knowledge_review_usage if saved is not None else None
+                ),
             )
         return saved, live_baseline
 
@@ -262,6 +277,7 @@ class SessionUsageLedger:
         if saved is not None:
             self._by_node_usage = dict(saved.by_node)
             self._member_usage_watermarks = dict(saved.member_watermarks)
+            self._knowledge_review_usage = saved.knowledge_review_usage
             self.cached_member_usages = {
                 (m.workgroup, m.agent, m.harness): m for m in saved.members
             }
@@ -272,6 +288,9 @@ class SessionUsageLedger:
             }
             self._by_node_usage = dict(live_baseline.by_node)
             self._member_usage_watermarks = dict(live_baseline.member_watermarks)
+            self._knowledge_review_usage = self._knowledge_review_usage.merge_max(
+                live_baseline.knowledge_review_usage
+            )
             for member in live_baseline.members:
                 wm_key = f"{member.workgroup}/{member.agent}/{member.harness}"
                 existing_wm = self._member_usage_watermarks.get(wm_key)
@@ -283,7 +302,7 @@ class SessionUsageLedger:
                     self._member_usage_watermarks[wm_key] = (
                         member.usage
                         if existing_wm is None
-                        else _monotonic_max_token_usage(existing_wm, member.usage)
+                        else monotonic_max_token_usage(existing_wm, member.usage)
                     )
             self.cached_usage_summary = replace(
                 live_baseline,
@@ -356,6 +375,7 @@ class SessionUsageLedger:
         workflow = self._workflow
         if workflow.storage_abandoned:
             return
+        is_knowledge_review = agent.is_knowledge_review_usage()
 
         async def _run() -> None:
             with suppress(OSError, ValueError):
@@ -379,6 +399,7 @@ class SessionUsageLedger:
                     live_member=live_member,
                     fallback_prompt_tokens=fallback_prompt_tokens,
                     node_ids=node_ids,
+                    is_knowledge_review=is_knowledge_review,
                 )
 
         if not uncancelled:
@@ -425,6 +446,7 @@ class SessionUsageLedger:
         live_member: MemberUsage | None,
         fallback_prompt_tokens: int,
         node_ids: Sequence[str] = (),
+        is_knowledge_review: bool = False,
     ) -> None:
         """Apply one member's off-loop reading into memory, mark dirty, schedule write, and enforce caps."""
         workflow = self._workflow
@@ -493,6 +515,8 @@ class SessionUsageLedger:
 
         self._member_usage_watermarks[wm_key] = matched.usage
         self._mark_member_portable_dirty(short_harness, workgroup_name, agent_name)
+        if is_knowledge_review:
+            self._knowledge_review_usage = self._knowledge_review_usage.add(delta)
         clean_ids = tuple(dict.fromkeys(nid for nid in node_ids if nid))
         if clean_ids:
             for node_id, share in zip(clean_ids, delta.split(len(clean_ids)), strict=True):
@@ -571,6 +595,8 @@ class SessionUsageLedger:
             self.ensure_node_usage_loaded()
             if self.cached_usage_summary is None and not self.cached_member_usages:
                 self.collect_usage()
+            if agent.is_knowledge_review_usage():
+                self._knowledge_review_usage = self._knowledge_review_usage.add(call_usage)
             clean_ids = tuple(dict.fromkeys(nid for nid in node_ids if nid))
             if clean_ids:
                 for node_id, share in zip(clean_ids, call_usage.split(len(clean_ids)), strict=True):
@@ -897,6 +923,9 @@ class SessionUsageLedger:
             items=items,
             by_node=by_node_snap,
             member_watermarks=watermarks_snap,
+            knowledge_review_usage=(
+                self._knowledge_review_usage if self._node_usage_loaded else None
+            ),
         )
         merged = self._merge_collected_usage_on_loop(collected)
         if not merged.is_empty and not workflow.storage_abandoned and self._node_usage_loaded:
@@ -974,10 +1003,22 @@ class SessionUsageLedger:
                 next_wm = (
                     prefixed_member.usage
                     if existing_wm is None
-                    else _monotonic_max_token_usage(existing_wm, prefixed_member.usage)
+                    else monotonic_max_token_usage(existing_wm, prefixed_member.usage)
                 )
                 if existing_wm is None or next_wm != existing_wm:
                     self._member_usage_watermarks[wm_key] = next_wm
+                    changed = True
+
+            sub_kb = resolve_subworkflow_knowledge_review_usage(clean_sub, sub_summary)
+            if sub_kb.total_tokens > 0 or sub_kb.cost_usd > 0.0:
+                sub_kb_wm_key = f"{SUBWORKFLOW_KB_REVIEW_WATERMARK_PREFIX}{clean_sub}"
+                prior_kb_wm = self._member_usage_watermarks.get(sub_kb_wm_key, TokenUsage())
+                kb_delta = sub_kb.subtract(prior_kb_wm)
+                if kb_delta.total_tokens > 0 or kb_delta.cost_usd > 0.0:
+                    self._knowledge_review_usage = self._knowledge_review_usage.add(kb_delta)
+                    self._member_usage_watermarks[sub_kb_wm_key] = monotonic_max_token_usage(
+                        prior_kb_wm, sub_kb
+                    )
                     changed = True
 
             if clean_nid and (
@@ -990,7 +1031,7 @@ class SessionUsageLedger:
                     self._by_node_usage[clean_nid] = self._by_node_usage.get(
                         clean_nid, TokenUsage()
                     ).add(delta)
-                    self._member_usage_watermarks[sub_wm_key] = _monotonic_max_token_usage(
+                    self._member_usage_watermarks[sub_wm_key] = monotonic_max_token_usage(
                         prior_wm, sub_summary.total
                     )
                     changed = True
@@ -1019,6 +1060,7 @@ class SessionUsageLedger:
             by_node=dict(self._by_node_usage),
             member_watermarks=dict(self._member_usage_watermarks),
             ephemeral_members=ephemeral_members,
+            knowledge_review_usage=self._knowledge_review_usage,
             post_close_shutdown=self._post_close_shutdown_active,
         )
 
@@ -1181,22 +1223,30 @@ class SessionUsageLedger:
         for nid, nusage in usage_snapshot.by_node.items():
             prev_n = self._by_node_usage.get(nid)
             self._by_node_usage[nid] = (
-                nusage if prev_n is None else _monotonic_max_token_usage(prev_n, nusage)
+                nusage if prev_n is None else monotonic_max_token_usage(prev_n, nusage)
             )
         for wkey, wusage in usage_snapshot.member_watermarks.items():
             prev_w = self._member_usage_watermarks.get(wkey)
+            if wkey.startswith(SUBWORKFLOW_KB_REVIEW_WATERMARK_PREFIX):
+                unfolded_kb = wusage.subtract(prev_w if prev_w is not None else TokenUsage())
+                if unfolded_kb.total_tokens > 0 or unfolded_kb.cost_usd > 0.0:
+                    self._knowledge_review_usage = self._knowledge_review_usage.add(unfolded_kb)
             self._member_usage_watermarks[wkey] = (
-                wusage if prev_w is None else _monotonic_max_token_usage(prev_w, wusage)
+                wusage if prev_w is None else monotonic_max_token_usage(prev_w, wusage)
             )
         resolved_active = (
             max(active_seconds, usage_snapshot.active_seconds or 0) or usage_snapshot.active_seconds
             if active_seconds is not None
             else usage_snapshot.active_seconds
         )
+        self._knowledge_review_usage = self._knowledge_review_usage.merge_max(
+            usage_snapshot.knowledge_review_usage
+        )
         merged_summary = build_session_usage_summary(
             tuple(self.cached_member_usages.values()),
             by_node=self._by_node_usage,
             member_watermarks=self._member_usage_watermarks,
+            knowledge_review_usage=self._knowledge_review_usage,
             active_seconds=resolved_active,
             experiment_seconds=usage_snapshot.experiment_seconds,
             experiment_unit_seconds=usage_snapshot.experiment_unit_seconds,
@@ -1286,20 +1336,6 @@ class SessionUsageLedger:
                     conversation_key=trace.conversation_key,
                     samples=trace.cache_gap_samples,
                 )
-
-
-def _monotonic_max_token_usage(left: TokenUsage, right: TokenUsage) -> TokenUsage:
-    """Return element-wise monotonic maximum across two `TokenUsage` snapshots."""
-    return TokenUsage(
-        turns=max(left.turns, right.turns),
-        input_tokens=max(left.input_tokens, right.input_tokens),
-        cache_read_tokens=max(left.cache_read_tokens, right.cache_read_tokens),
-        cache_write_tokens=max(left.cache_write_tokens, right.cache_write_tokens),
-        output_tokens=max(left.output_tokens, right.output_tokens),
-        cost_usd=round(max(left.cost_usd, right.cost_usd), 6),
-        priced_tokens=max(left.priced_tokens, right.priced_tokens),
-        unpriced_tokens=max(left.unpriced_tokens, right.unpriced_tokens),
-    )
 
 
 def _seed_runtime_model_from_usage(agent: BaseAgent, trace: PromptTokenTrace | None) -> None:

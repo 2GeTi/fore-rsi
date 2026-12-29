@@ -289,12 +289,14 @@ class TaskReportPublisher:
                     items=items,
                     by_node=report_inputs.by_node,
                     member_watermarks=report_inputs.member_watermarks,
+                    knowledge_review_usage=report_inputs.knowledge_review_usage,
                 )
                 if report_inputs.ephemeral_members:
                     usage = build_session_usage_summary(
                         (*usage.members, *report_inputs.ephemeral_members),
                         by_node=usage.by_node,
                         member_watermarks=usage.member_watermarks,
+                        knowledge_review_usage=usage.knowledge_review_usage,
                         active_seconds=usage.active_seconds,
                         experiment_seconds=usage.experiment_seconds,
                         experiment_unit_seconds=usage.experiment_unit_seconds,

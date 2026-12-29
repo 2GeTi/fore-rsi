@@ -29,7 +29,11 @@ from forersi.sessions.location import resolve_local_workflow_spec_dir
 from forersi.utils.math_text import contains_cjk
 from forersi.utils.paths import read_jsonl_objects, safe_expanduser, write_private_text
 from forersi.workflow_runtimes.evaluation.report import ExperimentMetricResult, MetricTarget
-from forersi.workflow_runtimes.exploration_pool import ExplorationItem, ExplorationSubmission
+from forersi.workflow_runtimes.exploration_pool import (
+    ExplorationItem,
+    ExplorationSubmission,
+    extract_checker_followup_notes,
+)
 from forersi.workflow_runtimes.monitoring.budget_pacing import find_managed_inner_directories
 from forersi.workflow_runtimes.runtime.loader import (
     collect_workflow_files,
@@ -56,6 +60,7 @@ if TYPE_CHECKING:
     from .workflow import RsiDefaultWorkflow
 
 __all__ = [
+    "resolve_open_checker_followup_notes",
     "scaffold_overlay_workflow_directory",
     "seed_baseline_workflow_candidate",
     "supervisor_principle_file_paths",
@@ -472,6 +477,48 @@ def _compute_superseded_mature_ids(mature_items: list[ExplorationItem]) -> dict[
     return superseded_by
 
 
+def resolve_open_checker_followup_notes(
+    workflow: RsiDefaultWorkflow,
+    *,
+    active_item: ExplorationItem | None = None,
+) -> str:
+    """Return persisted Blind Checker follow-up notes for the active or latest unsuperseded mature candidate."""
+    rolled_back_dirs = _collect_rolled_back_overlay_dirs(workflow)
+    if active_item is not None:
+        active_dir = (
+            Path(active_item.code_workspace_path).resolve()
+            if active_item.code_workspace_path
+            else None
+        )
+        if active_dir is None or active_dir not in rolled_back_dirs:
+            if block := extract_checker_followup_notes(active_item.causal_notes):
+                return f"Open follow-ups on active workflow `#{active_item.exploration_id}` ({active_item.name}):\n{block}"
+            if (
+                active_item.status == "mature"
+                and active_item.exploration_id
+                and active_item.exploration_id != BASELINE_ID
+            ):
+                return ""
+    mature = [
+        it
+        for it in workflow.exploration_pool.list()
+        if it.status == "mature"
+        and it.exploration_id
+        and it.exploration_id != BASELINE_ID
+        and not (
+            it.code_workspace_path
+            and Path(it.code_workspace_path).resolve() in rolled_back_dirs
+        )
+    ]
+    superseded = _compute_superseded_mature_ids(mature)
+    for item in reversed(mature):
+        if item.exploration_id in superseded:
+            continue
+        if block := extract_checker_followup_notes(item.causal_notes):
+            return f"Open follow-ups on mature workflow `#{item.exploration_id}` ({item.name}):\n{block}"
+    return ""
+
+
 def write_upstream_graduation_handoff(workflow: RsiDefaultWorkflow) -> Path:
     """Recompute the pure read-only L2 -> L3 `<session>/shared/upstream_graduation.md` projection.
 
@@ -499,7 +546,9 @@ def write_upstream_graduation_handoff(workflow: RsiDefaultWorkflow) -> Path:
     active_mature: list[ExplorationItem] = []
     rolled_back_mature_notes: list[str] = []
     for item in mature:
-        cand_resolved = Path(item.code_workspace_path).resolve() if item.code_workspace_path else None
+        cand_resolved = (
+            Path(item.code_workspace_path).resolve() if item.code_workspace_path else None
+        )
         if cand_resolved is not None and cand_resolved in rolled_back_dirs:
             rolled_back_mature_notes.append(
                 f"- `#{item.exploration_id}` ({item.name}; `{cand_resolved}`): "
@@ -530,10 +579,14 @@ def write_upstream_graduation_handoff(workflow: RsiDefaultWorkflow) -> Path:
             else ""
         )
         summary_txt = " ".join((item.analysis_summary or item.experiment_summary or "").split())
+        followup_note = (
+            extract_checker_followup_notes(item.causal_notes) if eid not in superseded_by else ""
+        )
+        followup_suffix = f" ({' '.join(followup_note.splitlines())})" if followup_note else ""
         promoted_summaries.append(
             f"- `#{eid}` ({item.name}; parents: `{parents_str}`; "
             f"blind Checker: `{checker_tag}`{superseded_tag}): "
-            f"{summary_txt or 'See candidate directory and inner artifacts.'}"
+            f"{summary_txt or 'See candidate directory and inner artifacts.'}{followup_suffix}"
         )
         if eid in superseded_by:
             continue

@@ -136,6 +136,7 @@ class PoolCounters:
     active_explorer_slots: int = 1
     reused_settled_items: int = 0
     mature_items: int = 0
+    non_baseline_mature_items: int = 0
     stage_evaluations_count: int = 0
     failed_attempts: int = 0
     non_advancing_streak: int = 0
@@ -179,6 +180,7 @@ class SessionSnapshot:
     active_explorer_slots: int = 1
     reused_settled_items: int = 0
     mature_items: int = 0
+    non_baseline_mature_items: int = 0
     stage_evaluations_count: int = 0
     failed_attempts: int = 0
     non_advancing_streak: int = 0
@@ -263,6 +265,7 @@ class SessionMonitor:
         wake_on_cold_start_files: bool = False,
         wake_on_upstream_graduation: bool = False,
         wake_on_stagnation_streaks: bool = False,
+        wake_on_mature_settlement: bool = False,
         stall_threshold: int = 3,
         wake_on_watchdog_reports: bool = True,
         wake_on_inflight_pulses: bool = True,
@@ -321,12 +324,7 @@ class SessionMonitor:
             resolved_timeout = float(derived) if derived is not None else None
 
         started_at = monotonic()
-        routine_ready_at = started_at + max(
-            0.0,
-            min(float(min_routine_interval_seconds), resolved_timeout)
-            if resolved_timeout is not None
-            else float(min_routine_interval_seconds),
-        )
+        routine_ready_at = started_at + max(0.0, float(min_routine_interval_seconds))
         deadline = started_at + resolved_timeout if resolved_timeout is not None else None
         while True:
             if on_poll is not None:
@@ -338,7 +336,7 @@ class SessionMonitor:
 
             now = monotonic()
             deadline_reached = deadline is not None and now >= deadline
-            allow_routine = now >= routine_ready_at or deadline_reached
+            allow_routine = now >= routine_ready_at
             for ref in targets:
                 baseline = active_baselines.get(ref)
                 current = await self.snapshot_async(ref)
@@ -361,13 +359,13 @@ class SessionMonitor:
                     wake_on_cold_start_files=wake_on_cold_start_files,
                     wake_on_upstream_graduation=wake_on_upstream_graduation,
                     wake_on_stagnation_streaks=wake_on_stagnation_streaks,
+                    wake_on_mature_settlement=wake_on_mature_settlement,
                     stall_threshold=stall_threshold,
                     wake_on_watchdog_reports=wake_on_watchdog_reports,
                     include_stage_delta=include_stage_delta,
                 )
                 if (
                     cleaned_overlay
-                    and allow_routine
                     and ref == primary_ref
                     and current.exists
                     and current.settled_items != last_overlay_checked_settled
@@ -473,6 +471,7 @@ def evaluate_wakeup_reasons(
     wake_on_cold_start_files: bool = False,
     wake_on_upstream_graduation: bool = False,
     wake_on_stagnation_streaks: bool = False,
+    wake_on_mature_settlement: bool = False,
     stall_threshold: int = 3,
     wake_on_watchdog_reports: bool = True,
     include_stage_delta: bool = True,
@@ -500,6 +499,13 @@ def evaluate_wakeup_reasons(
 
     if not allow_routine:
         return reasons
+
+    if (
+        wake_on_mature_settlement
+        and current.non_baseline_mature_items > baseline.non_baseline_mature_items
+    ):
+        mature_delta = current.non_baseline_mature_items - baseline.non_baseline_mature_items
+        reasons.append(f"inner_mature_settled(mature=+{mature_delta})")
 
     if wake_on_cold_start_files:
         if (
@@ -766,6 +772,7 @@ def capture_session_snapshot(output_dir: Path, session_ref: str) -> SessionSnaps
         active_explorer_slots=counters.active_explorer_slots,
         reused_settled_items=counters.reused_settled_items,
         mature_items=counters.mature_items,
+        non_baseline_mature_items=counters.non_baseline_mature_items,
         stage_evaluations_count=counters.stage_evaluations_count,
         failed_attempts=counters.failed_attempts,
         non_advancing_streak=counters.non_advancing_streak,
@@ -845,6 +852,7 @@ def read_cached_pool_counters(session_dir: Path) -> PoolCounters:
     hardware_settled_items = 0
     reused_settled_items = 0
     mature_items = 0
+    non_baseline_mature_items = 0
     stage_evaluations_count = 0
     failed_attempts = 0
     baseline_settled = False
@@ -890,6 +898,7 @@ def read_cached_pool_counters(session_dir: Path) -> PoolCounters:
             elif item.status == "mature":
                 mature_items += 1
                 if exploration_id != BASELINE_ID:
+                    non_baseline_mature_items += 1
                     settled_items += 1
                     hardware_settled_items += 1
                     if item.reused_from is not None:
@@ -941,6 +950,7 @@ def read_cached_pool_counters(session_dir: Path) -> PoolCounters:
         active_explorer_slots=active_explorer_slots,
         reused_settled_items=reused_settled_items,
         mature_items=mature_items,
+        non_baseline_mature_items=non_baseline_mature_items,
         stage_evaluations_count=stage_evaluations_count,
         failed_attempts=failed_attempts,
         non_advancing_streak=non_advancing_streak,

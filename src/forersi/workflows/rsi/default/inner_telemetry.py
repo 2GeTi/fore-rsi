@@ -29,10 +29,12 @@ from forersi.agent_runtimes.usage.summary import (
 )
 from forersi.config import WorkflowConfig
 from forersi.reporting import BASELINE_ID
+from forersi.sessions.location import resolve_local_workflow_spec_dir
 from forersi.utils.paths import safe_expanduser
 from forersi.workflow_runtimes.exploration_pool import (
     EXPLORATION_DB_FILENAME,
     EXPLORATIONS_DIR_NAME,
+    ExplorationItem,
     ExplorationPool,
     compute_settled_since_primary_advance,
     count_trailing_zero_hardware_retirements,
@@ -45,13 +47,13 @@ from forersi.workflow_runtimes.exploration_pool import (
 from forersi.workflow_runtimes.exploration_pool.task_state import read_reference_landmarks
 from forersi.workflow_runtimes.handoffs.briefing import read_kick_respawn_counts
 from forersi.workflow_runtimes.monitoring.budget_pacing import (
-    OVERSIGHT_ROLE_NAMES,
-    SIDECAR_KNOWLEDGE_ROLE_NAMES,
     ProportionalPacingSnapshot,
+    accumulate_role_spend_buckets,
     collect_richer_session_usage,
     resolve_session_proportional_pacing,
 )
 from forersi.workflow_runtimes.monitoring.session_monitor import (
+    SessionSnapshot,
     count_settled_candidates_behind_external_reference,
     count_settled_nodes_for_workflow_source,
     derive_session_checkin_horizon_seconds,
@@ -97,6 +99,7 @@ __all__ = [
     "read_inner_stagnation_watermarks",
     "read_settled_non_baseline_count",
     "recover_first_lap_switch_on_inner_fault",
+    "resolve_inner_active_workflow_info",
     "revert_inner_workflow_if_active",
     "sanitize_inner_context_for_blind_checker",
 ]
@@ -657,21 +660,29 @@ def combined_spend_telemetry(workflow: RsiDefaultWorkflow) -> dict[str, object]:
     inner_total, _, inner_by_dir = collect_managed_inner_usages(workflow)
     worker_usage = TokenUsage()
     oversight_usage = TokenUsage()
+    role_buckets: dict[str, TokenUsage] = {}
+    is_coupled = bool(inner_by_dir)
+    worker_usage, oversight_usage = accumulate_role_spend_buckets(
+        outer,
+        layer_is_outer=True,
+        is_coupled=is_coupled,
+        worker_usage=worker_usage,
+        oversight_usage=oversight_usage,
+        role_buckets=role_buckets,
+    )
+    for inner_summary in inner_by_dir.values():
+        worker_usage, oversight_usage = accumulate_role_spend_buckets(
+            inner_summary,
+            layer_is_outer=False,
+            is_coupled=True,
+            worker_usage=worker_usage,
+            oversight_usage=oversight_usage,
+            role_buckets=role_buckets,
+        )
     knowledge_usage = TokenUsage()
-    for summary in (outer, *inner_by_dir.values()):
-        if summary.by_role:
-            for role_name, role_usage in summary.by_role.items():
-                role_low = role_name.strip().lower()
-                if role_low in OVERSIGHT_ROLE_NAMES:
-                    oversight_usage = oversight_usage.add(role_usage)
-                elif role_low in SIDECAR_KNOWLEDGE_ROLE_NAMES:
-                    knowledge_usage = knowledge_usage.add(role_usage)
-                else:
-                    worker_usage = worker_usage.add(role_usage)
-        elif summary is outer:
-            oversight_usage = oversight_usage.add(summary.total)
-        else:
-            worker_usage = worker_usage.add(summary.total)
+    for role_label, bucket in role_buckets.items():
+        if role_label.lower().endswith("knowledge"):
+            knowledge_usage = knowledge_usage.add(bucket)
 
     combined_cost = outer.total.cost_usd + inner_total.cost_usd
     combined_tokens = outer.total.total_tokens + inner_total.total_tokens
@@ -1141,7 +1152,10 @@ def filter_macro_outer_wake_reasons(
                 macro.append(f"repeated_inner_kick_respawns(delta=+{kick_delta_since_review})")
             continue
         if bare.startswith("overlay_progress_advanced"):
-            if not in_outer_cooldown:
+            macro.append(reason)
+            continue
+        if bare.startswith("inner_mature_settled"):
+            if not first_lap_unsettled and not observing_overlay and not in_outer_cooldown:
                 macro.append(reason)
             continue
         if bare.startswith("inner_progress_advanced"):
@@ -1210,6 +1224,49 @@ def filter_macro_outer_wake_reasons(
         if stagnation not in macro:
             macro.append(stagnation)
     return macro, next_stagnation_count, next_self_retire_watermark
+
+
+def resolve_inner_active_workflow_info(
+    workflow: RsiDefaultWorkflow,
+    inner_dir: Path | None,
+    inner_snap: SessionSnapshot | None = None,
+) -> tuple[str, ExplorationItem | None]:
+    """Resolve the active inner workflow version label and matching outer pool candidate from disk."""
+    pool_items = workflow.exploration_pool.list()
+    active_dir: Path | None = None
+    workflow_spec = (inner_snap.workflow_spec or "").strip() if inner_snap is not None else ""
+    if inner_dir is not None and inner_dir.is_dir():
+        active_wf_path = inner_dir / WorkflowConfig.RUNTIME_DIR_NAME / ACTIVE_WORKFLOW_STATE_NAME
+        if active_wf_path.is_file():
+            with suppress(OSError, UnicodeError, json.JSONDecodeError):
+                raw_aw = json.loads(active_wf_path.read_text(encoding="utf-8"))
+                if isinstance(raw_aw, Mapping):
+                    active_dir = effective_active_workflow_dir(raw_aw)
+        if not workflow_spec and isinstance(rec := read_workflow_session(inner_dir), Mapping):
+            workflow_spec = str(rec.get("workflow_spec") or "").strip()
+        if active_dir is None and workflow_spec and (spec_dir := resolve_local_workflow_spec_dir(workflow_spec)):
+            active_dir = spec_dir.resolve()
+    elif inner_snap is not None:
+        raw_dir = (
+            inner_snap.active_workflow_fallback_dir
+            if inner_snap.active_workflow_status in ("rolled_back", "rejected")
+            and inner_snap.active_workflow_fallback_dir
+            else inner_snap.active_workflow_dir
+        )
+        if raw_dir and (expanded := safe_expanduser(raw_dir)) is not None:
+            with suppress(OSError):
+                active_dir = expanded.resolve()
+
+    if active_dir is not None:
+        for item in reversed(pool_items):
+            if item.code_workspace_path:
+                with suppress(OSError):
+                    if Path(item.code_workspace_path).resolve() == active_dir:
+                        return f"#{item.exploration_id} ({item.name}, status={item.status})", item
+        return str(active_dir), None
+    if baseline := next((it for it in pool_items if it.exploration_id == BASELINE_ID), None):
+        return f"#{BASELINE_ID} ({(baseline.workflow_source or workflow_spec or 'baseline').strip()}, status={baseline.status})", baseline
+    return workflow_spec or "unknown", None
 
 
 def compute_first_lap_slot_summary(

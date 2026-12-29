@@ -23,7 +23,11 @@ from typing import TYPE_CHECKING, Any
 
 from forersi.reporting import BASELINE_ID
 from forersi.utils.prompt_renderer import merge_prompts
-from forersi.workflow_runtimes.exploration_pool import ACTIVE_EXPLORATION_STATUSES
+from forersi.workflow_runtimes.exploration_pool import (
+    ACTIVE_EXPLORATION_STATUSES,
+    clean_checker_followup_notes,
+    merge_checker_followup_into_causal_notes,
+)
 from forersi.workflow_runtimes.exploration_pool.operator_intent import operator_intent_file_path
 from forersi.workflow_runtimes.exploration_pool.task_state import read_task_stop
 from forersi.workflow_runtimes.handoffs.briefing import (
@@ -60,7 +64,10 @@ from forersi.workflow_runtimes.state_graph import ExpectedToolCalls, StateGraph,
 from forersi.workflow_runtimes.types import WorkflowState
 from forersi.workflows.rsi.change_ledger import compute_directory_overlay_ledger
 
-from .candidate_overlay import supervisor_principle_file_paths
+from .candidate_overlay import (
+    resolve_open_checker_followup_notes,
+    supervisor_principle_file_paths,
+)
 from .checkpoint import DEFAULT_OUTER_WAKE_EVENTS, MIN_OUTER_WAKE_EVENTS, InnerSleepBaseline
 from .inner_bootstrap import (
     bootstrap_managed_inner_session_zero_token,
@@ -79,6 +86,7 @@ from .inner_telemetry import (
     read_inner_stagnation_watermarks,
     read_settled_non_baseline_count,
     recover_first_lap_switch_on_inner_fault,
+    resolve_inner_active_workflow_info,
     revert_inner_workflow_if_active,
     sanitize_inner_context_for_blind_checker,
 )
@@ -411,11 +419,8 @@ async def run_supervision_subflow(
                     )
                 )
             elif configured_check_sec > 0:
-                normal_horizon_sec = float(
-                    max(
-                        round(outer_pacing.outer_min_review_gap_seconds),
-                        round(configured_check_sec * outer_pacing.outer_overhead_dilation),
-                    )
+                normal_horizon_sec = outer_pacing.resolve_outer_check_horizon_seconds(
+                    configured_check_sec
                 )
             else:
                 normal_horizon_sec = None
@@ -452,9 +457,7 @@ async def run_supervision_subflow(
                     sleep_deadline = sleep_started_monotonic + remaining_horizon
             else:
                 due_horizon = normal_horizon_sec if normal_horizon_sec is not None else stopped_cap
-                remaining_horizon = min(
-                    stopped_cap, max(0.0, due_horizon - elapsed_for_horizon)
-                )
+                remaining_horizon = min(stopped_cap, max(0.0, due_horizon - elapsed_for_horizon))
                 if in_outer_cooldown:
                     remaining_horizon = max(remaining_horizon, cooldown_remaining)
                 sleep_deadline = sleep_started_monotonic + remaining_horizon
@@ -579,6 +582,7 @@ async def run_supervision_subflow(
                         not in_cooldown_now and not has_pending_overlay_observation
                     ),
                     wake_on_stagnation_streaks=True,
+                    wake_on_mature_settlement=not has_pending_overlay_observation,
                     stall_threshold=macro_wave_target,
                     wake_on_watchdog_reports=False,
                     wake_on_inflight_pulses=False,
@@ -639,6 +643,17 @@ async def run_supervision_subflow(
                     )
                 if deadline_due and "scheduled_check_window" not in resolved_raw_reasons:
                     resolved_raw_reasons.append("scheduled_check_window")
+                post_wait_review_elapsed = (
+                    workflow.checkpoint.last_review_completed_elapsed_seconds
+                )
+                in_cooldown_after_wait = (
+                    post_wait_review_elapsed is not None
+                    and max(
+                        0.0,
+                        float(workflow.task.elapsed_seconds) - float(post_wait_review_elapsed),
+                    )
+                    < outer_pacing.outer_min_review_gap_seconds
+                )
                 (
                     macro_reasons,
                     next_stagnation_settled_count,
@@ -653,7 +668,7 @@ async def run_supervision_subflow(
                     last_self_retire_escalation_watermark=(
                         workflow.checkpoint.last_self_retire_escalation_watermark
                     ),
-                    in_outer_cooldown=in_cooldown_now,
+                    in_outer_cooldown=in_cooldown_after_wait,
                 )
                 watermarks_changed = False
                 if (
@@ -820,6 +835,14 @@ async def run_supervision_subflow(
             next_review_num // refl_interval if is_owner_reflection_turn else 0
         )
         launch_defaults = await asyncio.to_thread(build_inner_launch_defaults, workflow)
+        active_wf_label, active_wf_item = await asyncio.to_thread(
+            resolve_inner_active_workflow_info, workflow, inner_dir, inner_snap
+        )
+        active_wf_followups = await asyncio.to_thread(
+            resolve_open_checker_followup_notes,
+            workflow,
+            active_item=active_wf_item,
+        )
         common_ctx: dict[str, Any] = {
             "revision": rev.revision_number,
             "supervisor_review_number": next_review_num,
@@ -829,6 +852,8 @@ async def run_supervision_subflow(
             "task_file": rev.revision_file_path.resolve(),
             "output_directory": output_root,
             "active_inner_session": workflow.checkpoint.active_inner_session,
+            "active_inner_workflow_label": active_wf_label,
+            "active_workflow_followup_notes": active_wf_followups,
             "managed_inner_sessions": workflow.checkpoint.managed_inner_sessions,
             "auto_resume_on_quota_reset": bool(
                 workflow.config.auto_resume_on_quota_reset
@@ -964,7 +989,12 @@ async def run_supervision_subflow(
                             review.next_check_after_seconds
                         )
                     elif workflow.checkpoint.first_lap_hypothesis is None:
-                        workflow.checkpoint.next_check_after_seconds = 1800
+                        workflow.checkpoint.next_check_after_seconds = (
+                            await asyncio.to_thread(
+                                derive_inner_verification_horizon_seconds, workflow, inner_dir
+                            )
+                            or diag_pacing.outer_verification_horizon_seconds
+                        )
                     workflow.checkpoint.wake_after_inner_events = review.wake_after_inner_events
                     _mark_review_sleep_boundary(workflow)
                     feedback = None
@@ -1120,12 +1150,19 @@ async def run_supervision_subflow(
             effective_horizon = (
                 active_hyp.verification_horizon_sec
                 if active_hyp.verification_horizon_sec is not None
-                else derive_inner_verification_horizon_seconds(workflow, inner_dir)
+                else await asyncio.to_thread(
+                    derive_inner_verification_horizon_seconds, workflow, inner_dir
+                )
             )
             if effective_horizon is not None:
                 workflow.checkpoint.next_check_after_seconds = effective_horizon
         elif workflow.checkpoint.next_check_after_seconds <= 0:
-            workflow.checkpoint.next_check_after_seconds = 1800
+            workflow.checkpoint.next_check_after_seconds = (
+                await asyncio.to_thread(
+                    derive_inner_verification_horizon_seconds, workflow, inner_dir
+                )
+                or diag_pacing.outer_verification_horizon_seconds
+            )
         if decision.action == "retire_candidate":
             workflow.checkpoint.first_lap_hypothesis = None
             last_reviewed_overlay_settled = 0
@@ -1315,6 +1352,10 @@ async def run_supervision_subflow(
                 or workflow.checkpoint.observing_candidate_id == cid
             ):
                 workflow.checkpoint.observing_candidate_id = None
+            followup_notes = clean_checker_followup_notes(verdict.followup_notes)
+            followup_clause = (
+                f" Follow-up notes: {'; '.join(followup_notes)}" if followup_notes else ""
+            )
             if cid:
                 cand_item = workflow.exploration_pool.get(cid)
                 workflow.exploration_pool.update(
@@ -1325,6 +1366,15 @@ async def run_supervision_subflow(
                     measurements=decision.measurements or cand_item.measurements,
                     checker_name=checker.get_full_name(),
                     checker_model=checker.agent_runtime.agent_config.model,
+                    **(
+                        {
+                            "causal_notes": merge_checker_followup_into_causal_notes(
+                                cand_item.causal_notes, followup_notes
+                            )
+                        }
+                        if followup_notes
+                        else {}
+                    ),
                 )
             supervisor.active_candidate_id = None
             workflow.notify_knowledge_curation_progress()
@@ -1353,7 +1403,7 @@ async def run_supervision_subflow(
                     summary=(
                         f"Blind RSI Checker approved closeout on candidate `#{cid or '0'}`"
                         + (f" (`{stop_cond_txt}`)" if stop_cond_txt else "")
-                        + f": {verdict.reason}"
+                        + f": {verdict.reason}{followup_clause}"
                     ),
                 )
                 if approved_closeout:
@@ -1373,7 +1423,10 @@ async def run_supervision_subflow(
                     source="rsi-blind-checker",
                     candidate_id=cid,
                     coalesce_key="stage_checkpoint",
-                    summary=f"Promoted workflow candidate `#{cid or '0'}` to `mature`: {verdict.reason}",
+                    summary=(
+                        f"Promoted workflow candidate `#{cid or '0'}` to `mature`: "
+                        f"{verdict.reason}{followup_clause}"
+                    ),
                 )
             feedback = None
             _mark_review_sleep_boundary(workflow)
@@ -1912,6 +1965,10 @@ def build_supervisor_observe_briefing(
         TURN1_DISK_VERIFICATION_CONTRACT,
         "Keep every user requirement from outer/inner `shared/operator_intent.md` active across turns, track solved bottlenecks versus open floor or convergence gaps, and inspect full-module source, full rendered `.j2` prompts, and raw `artifacts/` outputs beyond `git diff`.",
     ]
+    if open_followups := resolve_open_checker_followup_notes(
+        workflow, active_item=resolve_inner_active_workflow_info(workflow, inner_dir)[1]
+    ):
+        invariants.append(open_followups)
     if hyp is not None:
         invariants.append(
             f"Active First-Lap Hypothesis on `{hyp.switched_workflow_dir}`: "

@@ -24,9 +24,11 @@ from forersi.agent_runtimes.usage.summary import (
     SessionUsageSummary,
     TokenUsage,
     collect_session_usage,
+    extract_summary_knowledge_review_usage,
     format_token_count,
     format_usd,
     read_saved_session_usage,
+    sum_checker_role_usage,
 )
 from forersi.config import WorkflowConfig
 from forersi.sessions.location import (
@@ -156,6 +158,15 @@ class ProportionalPacingSnapshot:
     proactive_knowledge_scout_allowed: bool
     knowledge_scope_max_cards: int
     default_knowledge_curation_interval: int
+
+    def resolve_outer_check_horizon_seconds(self, configured_check_seconds: int) -> float:
+        """Compute smoothly monotonic outer check-in horizon with bounded overhead dilation."""
+        extra_ratio = 1.0 - (1.0 / max(1.0, self.outer_overhead_dilation))
+        verif_target = max(1.0, float(self.outer_verification_horizon_seconds))
+        cfg = max(0.0, float(configured_check_seconds))
+        bounded_base = (cfg * verif_target) / (cfg + verif_target)
+        dilated = cfg + bounded_base * extra_ratio
+        return float(max(round(self.outer_min_review_gap_seconds), round(dilated)))
 
     def is_proactive_infra_amortized(
         self,
@@ -318,18 +329,18 @@ def compute_proportional_pacing(
         )
 
     team_cycle = est_cycle / math.sqrt(max(1, int(explorer_slots)))
-    routine_floor = 180.0 + 420.0 * h_scale
-    base_gap_cap = max(routine_floor, float(base_default) * 0.5)
-    excess_cycle = max(0.0, team_cycle - routine_floor)
-    outer_base_gap = routine_floor + (base_gap_cap - routine_floor) * (
-        excess_cycle / (excess_cycle + base_gap_cap)
-    )
-    outer_min_gap = min(float(base_default), outer_base_gap * outer_dilation)
+    routine_floor = 60.0 + 120.0 * h_scale
+    gap_scale = max(routine_floor, float(base_default) * 0.25)
+    raw_cycle_gap = team_cycle * (0.75 + 0.25 * h_scale)
+    excess_cycle = max(0.0, raw_cycle_gap - routine_floor)
+    outer_base_gap = routine_floor + gap_scale * (excess_cycle / (excess_cycle + gap_scale))
+    smooth_outer_dilation = 2.0 - (1.0 / max(1.0, outer_dilation))
+    outer_min_gap = min(float(base_default), outer_base_gap * smooth_outer_dilation)
     if valid_budget is not None:
-        outer_min_gap = min(outer_min_gap, max(120.0, valid_budget * 0.55))
+        outer_min_gap = min(outer_min_gap, max(60.0, valid_budget * 0.45))
 
-    verif_floor = 180.0 + 300.0 * h_scale
-    outer_verif_horizon = round(min(float(base_default * 2), max(team_cycle * 1.25, verif_floor)))
+    verif_floor = 120.0 + 180.0 * h_scale
+    outer_verif_horizon = round(min(float(base_default), max(team_cycle * 1.25, verif_floor)))
     if valid_budget is not None:
         outer_verif_horizon = min(outer_verif_horizon, max(120, round(valid_budget * 0.5)))
 
@@ -669,6 +680,35 @@ def canonicalize_oversight_role_label(role_name: str, *, layer_prefix: str = "")
     return f"{layer_prefix} {base_label}".strip()
 
 
+def _clamp_token_usage(usage: TokenUsage, ceiling: TokenUsage) -> TokenUsage:
+    """Bound `usage` component-wise by `ceiling` so reclassifications preserve exact totals."""
+    if (usage.total_tokens <= 0 and usage.cost_usd <= 0.0) or (
+        ceiling.total_tokens <= 0 and ceiling.cost_usd <= 0.0
+    ):
+        return TokenUsage()
+    input_tokens = min(usage.input_tokens, ceiling.input_tokens)
+    cache_read_tokens = min(usage.cache_read_tokens, ceiling.cache_read_tokens)
+    cache_write_tokens = min(usage.cache_write_tokens, ceiling.cache_write_tokens)
+    output_tokens = min(usage.output_tokens, ceiling.output_tokens)
+    clamped_total = input_tokens + cache_read_tokens + cache_write_tokens + output_tokens
+    priced_tokens = min(usage.priced_tokens, ceiling.priced_tokens, clamped_total)
+    unpriced_tokens = min(
+        usage.unpriced_tokens,
+        ceiling.unpriced_tokens,
+        max(0, clamped_total - priced_tokens),
+    )
+    return TokenUsage(
+        turns=min(usage.turns, ceiling.turns),
+        input_tokens=input_tokens,
+        cache_read_tokens=cache_read_tokens,
+        cache_write_tokens=cache_write_tokens,
+        output_tokens=output_tokens,
+        cost_usd=min(usage.cost_usd, ceiling.cost_usd),
+        priced_tokens=priced_tokens,
+        unpriced_tokens=unpriced_tokens,
+    )
+
+
 def accumulate_role_spend_buckets(
     summary: SessionUsageSummary,
     *,
@@ -704,6 +744,17 @@ def accumulate_role_spend_buckets(
                 ).add(role_usage)
             else:
                 worker_usage = worker_usage.add(role_usage)
+        kb_review = _clamp_token_usage(
+            extract_summary_knowledge_review_usage(summary),
+            sum_checker_role_usage(summary),
+        )
+        if kb_review.total_tokens > 0 or kb_review.cost_usd > 0.0:
+            oversight_usage = oversight_usage.subtract(kb_review)
+            checker_label = canonicalize_oversight_role_label("checker", layer_prefix=layer_prefix)
+            if checker_label in role_buckets:
+                role_buckets[checker_label] = role_buckets[checker_label].subtract(kb_review)
+            kb_label = canonicalize_oversight_role_label("knowledge", layer_prefix=layer_prefix)
+            role_buckets[kb_label] = role_buckets.get(kb_label, TokenUsage()).add(kb_review)
     elif layer_is_outer:
         oversight_usage = oversight_usage.add(summary.total)
         fallback_label = canonicalize_oversight_role_label(
@@ -819,15 +870,22 @@ def find_managed_inner_directories(
 
 
 def _merge_usage_summaries(summaries: Sequence[SessionUsageSummary]) -> SessionUsageSummary:
-    """Sum `total`, `by_role`, and `by_harness` across coupled outer and managed inner sessions."""
+    """Sum `total`, `by_role`, `by_harness`, and `knowledge_review_usage` across coupled RSI sessions."""
     merged_total = TokenUsage()
     merged_by_role: dict[str, TokenUsage] = {}
     merged_by_harness: dict[str, TokenUsage] = {}
+    merged_kb_review = TokenUsage()
     max_active_seconds = 0.0
     total_exp_seconds = 0
     total_unit_seconds = 0
     for item in summaries:
         merged_total = merged_total.add(item.total)
+        merged_kb_review = merged_kb_review.add(
+            _clamp_token_usage(
+                extract_summary_knowledge_review_usage(item),
+                sum_checker_role_usage(item),
+            )
+        )
         for role_name, role_usage in item.by_role.items():
             merged_by_role[role_name] = merged_by_role.get(role_name, TokenUsage()).add(role_usage)
         for harness_name, harness_usage in item.by_harness.items():
@@ -842,6 +900,7 @@ def _merge_usage_summaries(summaries: Sequence[SessionUsageSummary]) -> SessionU
         total=merged_total,
         by_role=merged_by_role,
         by_harness=merged_by_harness,
+        knowledge_review_usage=merged_kb_review,
         active_seconds=max_active_seconds,
         experiment_seconds=total_exp_seconds,
         experiment_unit_seconds=total_unit_seconds,
