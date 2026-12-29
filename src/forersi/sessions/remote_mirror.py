@@ -51,7 +51,11 @@ from forersi.sessions.location import (
 )
 from forersi.sessions.manager import unbind_session_storage
 from forersi.sessions.portability import rebase_relocated_session_directory
-from forersi.sessions.remote_responder import INNER_MIRROR_PREFIX, REMOTE_PROTOCOL_PREFIX
+from forersi.sessions.remote_responder import (
+    INNER_MIRROR_PREFIX,
+    REMOTE_PROTOCOL_PREFIX,
+    build_remote_responder_bundle,
+)
 from forersi.utils.paths import remove_directory_tree, replace_path, write_private_bytes
 from forersi.utils.process import read_stream_line
 from forersi.utils.terminal import (
@@ -78,7 +82,6 @@ __all__ = [
 ]
 
 HOST_SLUG_PATTERN = re.compile(r"[^A-Za-z0-9._-]+")
-REMOTE_RESPONDER_FILE = Path(__file__).with_name("remote_responder.py")
 MAX_CACHED_REMOTE_MIRRORS = 16
 REMOTE_MIRROR_MAX_AGE_SECONDS = 7 * 86_400
 MAX_PROTOCOL_FRAME_BYTES = 134_217_728
@@ -1803,8 +1806,8 @@ def build_ssh_invocation(ssh_target: str) -> list[str]:
 
 
 def encode_remote_responder_stdin_line() -> bytes:
-    """Compress `remote_responder.py` as a single newline-terminated Base64 stdin bootstrap line."""
-    return base64.b64encode(zlib.compress(REMOTE_RESPONDER_FILE.read_bytes(), level=6)) + b"\n"
+    """Compress the self-contained remote responder bundle as a Base64 stdin bootstrap line."""
+    return base64.b64encode(zlib.compress(build_remote_responder_bundle(), level=6)) + b"\n"
 
 
 def read_local_workflow_preferences(
