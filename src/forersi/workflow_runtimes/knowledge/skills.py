@@ -827,13 +827,9 @@ def _resolve_single_skill_spec(
 
     # Check relative path in `base_wd` if it exists and contains at least one leaf `SKILL.md`
     # (skipping a top-level `skills/` folder that contains only README files and zero skills).
-    local_candidate = safe_expanduser(base_wd / raw)
+    local_candidate = base_wd / raw
     root_paths = {root_dir for _, root_dir in roots}
-    if (
-        local_candidate is not None
-        and local_candidate.exists()
-        and local_candidate.resolve() not in root_paths
-    ):
+    if local_candidate.exists() and local_candidate.resolve() not in root_paths:
         if local_candidate.is_file() and local_candidate.name == SKILL_FILENAME:
             return [(local_candidate.parent.resolve(), "path")]
         if local_candidate.is_dir():

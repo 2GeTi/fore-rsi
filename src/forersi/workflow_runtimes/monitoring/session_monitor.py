@@ -1465,10 +1465,7 @@ def collect_target_accessible_directories(
             for item in pool_items:
                 if not item.code_workspace_path:
                     continue
-                expanded_ws = safe_expanduser(item.code_workspace_path)
-                if expanded_ws is None:
-                    continue
-                workspace_path = expanded_ws.resolve()
+                workspace_path = Path(item.code_workspace_path).resolve()
                 if not workspace_path.is_dir() or workspace_path.is_relative_to(resolved_target):
                     continue
                 # Collapse per-node worktree/checkout directories under a shared `workspaces/` or

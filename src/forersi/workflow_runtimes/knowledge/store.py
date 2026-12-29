@@ -200,9 +200,9 @@ class KnowledgeStore:
         package_roots: Sequence[Path] | None = None,
     ) -> None:
         """Bind `<session_directory>/knowledge` (or explicit `directory`) and read-only `package_roots`."""
-        self.session_directory = (safe_expanduser(session_directory) or session_directory).resolve()
+        self.session_directory = session_directory.resolve()
         self.directory = (
-            (safe_expanduser(directory) or directory).resolve()
+            directory.resolve()
             if directory is not None
             else (self.session_directory / KNOWLEDGE_DIR_NAME)
         )
@@ -212,9 +212,7 @@ class KnowledgeStore:
             else package_roots
         )
         self.package_roots: tuple[Path, ...] = tuple(
-            dict.fromkeys(
-                (safe_expanduser(Path(root)) or Path(root)).resolve() for root in resolved_roots
-            )
+            dict.fromkeys(Path(root).resolve() for root in resolved_roots)
         )
 
     @property
@@ -246,7 +244,7 @@ class KnowledgeStore:
         rows: list[tuple[str, int, int]] = list(self.session_signature())
         seen_manifests: set[Path] = set()
         for root in self.package_roots:
-            pkg = (safe_expanduser(root) or root).resolve().name
+            pkg = root.name
             rows.extend(_tree_signature(root, prefix=f"pkg:{pkg}"))
             manifest_file = root.parent / "manifest.json"
             if manifest_file not in seen_manifests:
@@ -378,7 +376,7 @@ def locate_public_knowledge_anchor(root: Path) -> tuple[Path, tuple[str, ...]] |
     excluding `local/knowledge/`, `runtime/knowledge/`, `outputs/`, `remote_sessions/`, and
     user-global `~/.config/forersi/knowledge/` trees.
     """
-    resolved = (safe_expanduser(root) or Path(root)).resolve()
+    resolved = root.resolve()
     with suppress(ImportError, OSError, RuntimeError):
         from forersi.config import user_config_dir
 
@@ -421,7 +419,7 @@ def resolve_knowledge_tree_visibility(
     """Classify `root` as `'public'` (`knowledge/[<group>/]<pkg>`), `'private'`, or `'session'`."""
     if source == "session":
         return "session"
-    resolved = (safe_expanduser(root) or Path(root)).resolve()
+    resolved = root.resolve()
     parts = resolved.parts
     for idx in range(len(parts) - 1):
         pair = (parts[idx], parts[idx + 1])
@@ -508,10 +506,7 @@ def read_snapshot_package_provenance(
     package_root: Path,
 ) -> tuple[str | None, KnowledgePackageOrigin | None, frozenset[str]]:
     """Read `(name, origin, local_overlay_files)` from `<session>/runtime/knowledge/manifest.json`."""
-    expanded = safe_expanduser(package_root)
-    if expanded is None:
-        return (None, None, frozenset())
-    resolved_root = expanded.resolve()
+    resolved_root = package_root.resolve()
     manifest = _load_knowledge_manifest(resolved_root.parent / "manifest.json")
     if manifest is None:
         return (None, None, frozenset())
@@ -524,10 +519,7 @@ def read_snapshot_package_provenance(
 
 def read_snapshot_shadowed_cards(package_root: Path) -> frozenset[str]:
     """Read `<category>/<slug>.md` cards pruned from `package_root` via `manifest.json`."""
-    expanded = safe_expanduser(package_root)
-    if expanded is None:
-        return frozenset()
-    resolved_root = expanded.resolve()
+    resolved_root = package_root.resolve()
     manifest = _load_knowledge_manifest(resolved_root.parent / "manifest.json")
     if manifest is None:
         return frozenset()
@@ -539,10 +531,7 @@ def read_snapshot_shadowed_cards(package_root: Path) -> frozenset[str]:
 
 def discover_persisted_session_knowledge_roots(session_directory: Path) -> tuple[Path, ...]:
     """Return snapshotted `<session>/runtime/knowledge/<slug>/` package roots on disk."""
-    expanded = safe_expanduser(session_directory)
-    if expanded is None:
-        return ()
-    runtime_kb_root = expanded.resolve() / "runtime" / KNOWLEDGE_DIR_NAME
+    runtime_kb_root = session_directory.resolve() / "runtime" / KNOWLEDGE_DIR_NAME
     if not runtime_kb_root.is_dir():
         return ()
     ordered: list[Path] = []
@@ -570,7 +559,7 @@ def resolve_session_knowledge_directory(
     raw_checkpoint: Mapping[str, object] | None = None,
 ) -> Path:
     """Resolve the output `knowledge/` directory owned or curated by `session_directory`."""
-    resolved = (safe_expanduser(session_directory) or session_directory).resolve()
+    resolved = session_directory.resolve()
     own_kb = (resolved / KNOWLEDGE_DIR_NAME).resolve()
     shares_parent_kb = resolved.parent.name == "subworkflows" and resolved.name.startswith(
         "sidecar-knowledge"
@@ -602,7 +591,7 @@ def resolve_session_knowledge_directory(
 
 def discover_effective_session_knowledge_roots(session_directory: Path) -> tuple[Path, ...]:
     """Return snapshotted `runtime/knowledge/*` package roots, inheriting parent roots on sidecars."""
-    resolved = (safe_expanduser(session_directory) or session_directory).resolve()
+    resolved = session_directory.resolve()
     roots = discover_persisted_session_knowledge_roots(resolved)
     if roots:
         return roots

@@ -1057,14 +1057,11 @@ def ensure_isolated_session_cwd(session_uuid: str) -> Path:
 
 def materialize_isolated_session_cwd_if_needed(directory: Path) -> Path:
     """Materialize `directory` when it targets `<user_state_dir>/session-cwds/<uuid>`, else return as-is."""
-    expanded = safe_expanduser(directory)
-    if expanded is None:
-        return directory
     try:
-        resolved = expanded.resolve()
+        resolved = directory.resolve()
         cwds_root = (user_state_dir() / SESSION_CWDS_DIR_NAME).resolve()
     except OSError:
-        return expanded
+        return directory
     if resolved.parent == cwds_root and SAFE_SESSION_UUID_RE.fullmatch(resolved.name):
         return ensure_isolated_session_cwd(resolved.name)
     return resolved
@@ -1072,12 +1069,9 @@ def materialize_isolated_session_cwd_if_needed(directory: Path) -> Path:
 
 def is_isolated_session_cwd(directory: Path) -> bool:
     """Return whether `directory` is a ForeRSI-managed `<user_state_dir>/session-cwds/<uuid>` folder."""
-    expanded = safe_expanduser(directory)
-    if expanded is None:
-        return False
     try:
         cwds_root = (user_state_dir() / SESSION_CWDS_DIR_NAME).resolve()
-        resolved = expanded.resolve()
+        resolved = directory.resolve()
     except OSError:
         return False
     return resolved != cwds_root and resolved.is_relative_to(cwds_root)
@@ -1205,12 +1199,9 @@ def _extract_record_session_cwd_uuids(record: Mapping[str, object]) -> set[str]:
 
 def session_orphan_gc_output_dirs(session_directory: Path) -> tuple[Path, ...]:
     """Return output directories covering `session_directory` and any enclosing root session for GC."""
-    expanded = safe_expanduser(session_directory)
-    if expanded is None:
-        return ()
-    current = expanded
+    current = session_directory
     with suppress(OSError):
-        current = expanded.resolve()
+        current = session_directory.resolve()
     dirs: list[Path] = []
     seen: set[Path] = set()
     while True:
@@ -1276,10 +1267,8 @@ def _collect_referenced_session_cwd_uuids(
             return None
 
     for output_dir in extra_output_dirs:
-        if (expanded_out := safe_expanduser(output_dir)) is None:
-            continue
         try:
-            resolved_out = expanded_out.resolve()
+            resolved_out = output_dir.resolve()
         except (FileNotFoundError, NotADirectoryError):
             continue
         except OSError:
@@ -1298,10 +1287,8 @@ def _collect_referenced_session_cwd_uuids(
     pending = list(session_roots)
     while pending:
         current = pending.pop()
-        if (expanded_cur := safe_expanduser(current)) is None:
-            continue
         try:
-            resolved_dir = expanded_cur.resolve()
+            resolved_dir = current.resolve()
         except (FileNotFoundError, NotADirectoryError):
             continue
         except OSError:

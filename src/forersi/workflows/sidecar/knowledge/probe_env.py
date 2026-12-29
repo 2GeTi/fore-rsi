@@ -208,7 +208,7 @@ def _collect_nested_strings(value: object, out: list[str]) -> None:
 
 
 def _normalize_task_python(path: Path) -> Path:
-    expanded = Path(os.path.abspath(safe_expanduser(path) or path))
+    expanded = Path(os.path.abspath(path))
     with suppress(OSError):
         return expanded.parent.resolve() / expanded.name
     return expanded
@@ -233,21 +233,18 @@ def _is_isolated_task_python(python_exe: Path) -> bool:
 
 
 def _venv_python_for_root(env_root: Path) -> Path | None:
-    expanded = safe_expanduser(env_root)
-    if expanded is None:
-        return None
     candidates = (
         (
-            expanded / "Scripts" / "python.exe",
-            expanded / "python.exe",
-            expanded / "bin" / "python3",
-            expanded / "bin" / "python",
+            env_root / "Scripts" / "python.exe",
+            env_root / "python.exe",
+            env_root / "bin" / "python3",
+            env_root / "bin" / "python",
         )
         if os.name == "nt"
         else (
-            expanded / "bin" / "python3",
-            expanded / "bin" / "python",
-            expanded / "Scripts" / "python.exe",
+            env_root / "bin" / "python3",
+            env_root / "bin" / "python",
+            env_root / "Scripts" / "python.exe",
         )
     )
     for cand in candidates:

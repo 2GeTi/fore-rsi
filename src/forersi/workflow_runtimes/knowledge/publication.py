@@ -28,7 +28,6 @@ from forersi.utils.paths import (
     exclusive_file_lock,
     remove_directory_tree,
     replace_path,
-    safe_expanduser,
     write_private_text,
 )
 from forersi.workflow_runtimes.knowledge.markdown import (
@@ -116,7 +115,7 @@ def rebuild_knowledge_index(
     and writes `<root>/index.md` atomically via `write_private_text`. Raises `ValueError`
     aggregating all article or naming errors without modifying `index.md` on failure.
     """
-    resolved_root = _require_expanded_path(root, label="knowledge root").resolve()
+    resolved_root = root.resolve()
     resolved_root.mkdir(mode=0o755, parents=True, exist_ok=True)
     index_path = resolved_root / INDEX_FILENAME
 
@@ -490,11 +489,9 @@ def snapshot_knowledge_files(
     overlay_root: Path | None = None,
 ) -> dict[str, bytes]:
     """Read `{rel_posix: raw_bytes}` across `root` (and optional `@local/` `overlay_root`) in `<0.5ms`."""
-    scan_targets: list[tuple[Path, str]] = []
-    if (expanded_root := safe_expanduser(root)) is not None:
-        scan_targets.append((expanded_root.resolve(), ""))
-    if overlay_root is not None and (expanded_ov := safe_expanduser(overlay_root)) is not None:
-        scan_targets.append((Path(os.path.abspath(expanded_ov)), LOCAL_OVERLAY_SNAPSHOT_PREFIX))
+    scan_targets: list[tuple[Path, str]] = [(root.resolve(), "")]
+    if overlay_root is not None:
+        scan_targets.append((Path(os.path.abspath(overlay_root)), LOCAL_OVERLAY_SNAPSHOT_PREFIX))
     snapshot: dict[str, bytes] = {}
     for directory, key_prefix in scan_targets:
         if not directory.is_dir() or directory.is_symlink():
@@ -615,7 +612,7 @@ def initialize_empty_knowledge_tree(
     title: str = "Knowledge Index",
 ) -> Path:
     """Create a schema-valid empty flat knowledge directory with `<destination_dir>/index.md`."""
-    resolved = _require_expanded_path(destination_dir, label="knowledge destination").resolve()
+    resolved = destination_dir.resolve()
     resolved.mkdir(mode=0o755, parents=True, exist_ok=True)
     index_file = resolved / INDEX_FILENAME
     if not index_file.is_file():
@@ -628,8 +625,8 @@ def initialize_empty_knowledge_tree(
 
 def copy_knowledge_tree(source_dir: Path, destination_dir: Path) -> Path:
     """Copy a flat knowledge tree cleanly into `destination_dir`, omitting cache noise."""
-    src = _require_expanded_path(source_dir, label="source knowledge directory").resolve()
-    dst = _require_expanded_path(destination_dir, label="destination knowledge directory").resolve()
+    src = source_dir.resolve()
+    dst = destination_dir.resolve()
     if not src.is_dir():
         raise ValueError(f"Source knowledge directory does not exist: {src}")
     if src == dst:
@@ -646,13 +643,10 @@ def copy_knowledge_tree(source_dir: Path, destination_dir: Path) -> Path:
 
 def cleanup_knowledge_bytecode_artifacts(root: Path) -> int:
     """Remove Python `__pycache__` directories and `.pyc`/`.pyo` files under `root` without following symlinks."""
-    expanded = safe_expanduser(root)
-    if expanded is None:
-        return 0
     try:
-        if expanded.is_symlink() or not expanded.is_dir():
+        if root.is_symlink() or not root.is_dir():
             return 0
-        resolved_root = expanded.resolve(strict=True)
+        resolved_root = root.resolve(strict=True)
     except OSError:
         return 0
     removed = 0
@@ -686,8 +680,8 @@ def mirror_knowledge_tree(
           --> _atomic_swap_directory(staging, target_dir) + best-effort parent fsync
         [swap error] --> restore backup -> target_dir (never deletes backup if restore failed)
     """
-    src = _require_expanded_path(source_dir, label="source knowledge directory").resolve()
-    dst = _require_expanded_path(target_dir, label="target knowledge directory").resolve()
+    src = source_dir.resolve()
+    dst = target_dir.resolve()
     effective_visibility = (
         resolve_knowledge_tree_visibility(dst) if visibility == "auto" else visibility
     )
@@ -719,7 +713,7 @@ def mirror_companion_overlay_tree(
     and prunes empty parent directories up to `local/` when `source_overlay` has zero regular files;
     otherwise validates against `base_package_root` and swaps atomically via `_atomic_swap_directory`.
     """
-    dst = Path(os.path.abspath(_require_expanded_path(target_overlay, label="target overlay")))
+    dst = Path(os.path.abspath(target_overlay))
     stop_root: Path | None = None
     for parent in dst.parents:
         if parent.name == KNOWLEDGE_DIR_NAME and parent.parent.name == "local":
@@ -754,7 +748,7 @@ def mirror_companion_overlay_tree(
                 break
         return None
 
-    src = _require_expanded_path(source_overlay, label="source overlay").resolve()
+    src = source_overlay.resolve()
     validate_companion_overlay_tree(src, base_package_root=base_package_root)
     if src == dst:
         return dst
@@ -783,7 +777,7 @@ def prune_shadowed_mounted_knowledge(session_directory: Path) -> dict[str, tuple
           --> remove matching `<pkg>/<cat>/<slug>.md`, companion `<pkg>/<cat>/<slug>/`, and empty `<pkg>/<cat>/`
           --> atomically rebuild `<pkg>/index.md` & refresh `entry_count`, `description`, and `local_overlay_files`
     """
-    session_root = _require_expanded_path(session_directory, label="session directory").resolve()
+    session_root = session_directory.resolve()
     runtime_kb_root = session_root / "runtime" / KNOWLEDGE_DIR_NAME
     if runtime_kb_root.is_symlink() or not runtime_kb_root.is_dir():
         return {}
@@ -967,16 +961,8 @@ def prune_shadowed_mounted_knowledge(session_directory: Path) -> dict[str, tuple
 
 
 # ------------------------------------------------------------------
-# Private path guard, asset validation, cache-filtered copy, & atomic swap
+# Private asset validation, cache-filtered copy, & atomic swap
 # ------------------------------------------------------------------
-
-
-def _require_expanded_path(path: Path, *, label: str) -> Path:
-    """Expand leading `~` on `path`, failing closed with `ValueError` on unresolvable tilde tokens."""
-    expanded = safe_expanduser(path)
-    if expanded is None:
-        raise ValueError(f"Invalid {label} path (could not expand home directory): {path!r}.")
-    return expanded
 
 
 def _remove_empty_category_dir(cat_dir: Path) -> None:

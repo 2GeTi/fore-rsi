@@ -122,7 +122,7 @@ def _is_usable_python_executable(candidate: Path) -> bool:
 
 def _abspath_preserve_symlink(path: Path) -> Path:
     """Return an absolute normalized path WITHOUT dereferencing a virtualenv `bin/python` symlink."""
-    return Path(os.path.abspath(safe_expanduser(path) or path))
+    return Path(os.path.abspath(path))
 
 
 def _is_isolated_env_python(python_exe: Path, envs_dir: Path | None = None) -> bool:

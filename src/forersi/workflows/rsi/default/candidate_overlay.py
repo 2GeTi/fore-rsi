@@ -499,10 +499,7 @@ def write_upstream_graduation_handoff(workflow: RsiDefaultWorkflow) -> Path:
     active_mature: list[ExplorationItem] = []
     rolled_back_mature_notes: list[str] = []
     for item in mature:
-        expanded_cand = (
-            safe_expanduser(item.code_workspace_path) if item.code_workspace_path else None
-        )
-        cand_resolved = expanded_cand.resolve() if expanded_cand is not None else None
+        cand_resolved = Path(item.code_workspace_path).resolve() if item.code_workspace_path else None
         if cand_resolved is not None and cand_resolved in rolled_back_dirs:
             rolled_back_mature_notes.append(
                 f"- `#{item.exploration_id}` ({item.name}; `{cand_resolved}`): "

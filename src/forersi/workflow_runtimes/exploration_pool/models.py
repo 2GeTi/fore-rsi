@@ -274,14 +274,11 @@ def _is_within_any_search_root(candidate: Path, search_roots: Sequence[Path]) ->
     cand_abs = Path(os.path.abspath(candidate))
     cand_resolved = candidate.resolve(strict=False)
     for root in search_roots:
-        expanded = safe_expanduser(root)
-        if expanded is None:
-            continue
         with suppress(OSError, ValueError):
-            root_abs = Path(os.path.abspath(expanded))
+            root_abs = Path(os.path.abspath(root))
             if cand_abs != root_abs and cand_abs.is_relative_to(root_abs):
                 return True
-            root_resolved = expanded.resolve(strict=False)
+            root_resolved = root.resolve(strict=False)
             if cand_resolved != root_resolved and cand_resolved.is_relative_to(root_resolved):
                 return True
     return False

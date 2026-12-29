@@ -31,7 +31,7 @@ from forersi.agent_runtimes.usage.transcript_heritage import (
     resolve_logical_seat_identity,
 )
 from forersi.config import WorkflowConfig
-from forersi.utils.paths import exclusive_file_lock, safe_expanduser, write_private_text
+from forersi.utils.paths import exclusive_file_lock, write_private_text
 from forersi.utils.prompt_renderer import format_human_kv, format_human_list
 from forersi.workflow_runtimes.exploration_pool import (
     EXPLORATION_DB_FILENAME,
@@ -1358,8 +1358,7 @@ def collect_pool_register_state(
                 for it in reversed(items)
                 if it.exploration_id
                 and it.code_workspace_path
-                and (ws_exp := safe_expanduser(it.code_workspace_path)) is not None
-                and ws_exp.resolve() == res_ovr
+                and Path(it.code_workspace_path).resolve() == res_ovr
             ),
             None,
         )

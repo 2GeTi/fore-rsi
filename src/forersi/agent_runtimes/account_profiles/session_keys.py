@@ -636,11 +636,8 @@ def infer_enclosing_session_dir(paths: Iterable[Path | None]) -> Path | None:
     for raw_path in paths:
         if raw_path is None:
             continue
-        expanded_raw = safe_expanduser(raw_path)
-        if expanded_raw is None:
-            continue
         with suppress(OSError):
-            resolved = expanded_raw.resolve()
+            resolved = raw_path.resolve()
             for candidate in (resolved, *resolved.parents):
                 if candidate in seen:
                     continue

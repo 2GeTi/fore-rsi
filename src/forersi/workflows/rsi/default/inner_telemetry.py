@@ -348,13 +348,9 @@ def _collect_retired_workspace_dirs(workflow: RsiDefaultWorkflow) -> set[Path]:
     """Return resolved workspace paths belonging to `retired` outer workflow candidates."""
     retired_dirs: set[Path] = set()
     for item in workflow.exploration_pool.list():
-        if (
-            item.status == "retired"
-            and item.code_workspace_path
-            and (expanded_ws := safe_expanduser(item.code_workspace_path)) is not None
-        ):
+        if item.status == "retired" and item.code_workspace_path:
             with suppress(OSError):
-                retired_dirs.add(expanded_ws.resolve())
+                retired_dirs.add(Path(item.code_workspace_path).resolve())
     return retired_dirs
 
 
@@ -383,10 +379,7 @@ def revert_inner_workflow_if_active(
         return None
     if not cand.code_workspace_path:
         return None
-    expanded_retired = safe_expanduser(cand.code_workspace_path)
-    if expanded_retired is None:
-        return None
-    retired_dir = expanded_retired.resolve()
+    retired_dir = Path(cand.code_workspace_path).resolve()
     retired_dirs = _collect_retired_workspace_dirs(workflow)
     retired_dirs.add(retired_dir)
 

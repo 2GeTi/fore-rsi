@@ -200,7 +200,7 @@ class KnowledgeWorkflowBase[
     def repository_root_or_cwd(self) -> Path:
         """Return enclosing repository root when detectable, else `Path.cwd()`."""
         for anchor in (self.session_directory, Path.cwd()):
-            cur = (safe_expanduser(anchor) or anchor).resolve()
+            cur = anchor.resolve()
             for candidate in (cur, *cur.parents):
                 if (candidate / "pyproject.toml").is_file() or (candidate / ".git").exists():
                     return candidate
@@ -272,14 +272,12 @@ class KnowledgeWorkflowBase[
     def resolve_paired_overlay_dir(self, target_dir: Path | None = None) -> Path | None:
         """Return the absolute `<base>/local/knowledge/[<group>/]<pkg>` companion overlay path for a public `target_dir`, or `None`."""
         effective_target = (
-            (safe_expanduser(target_dir) or target_dir).resolve()
-            if target_dir is not None
-            else self.resolve_target_knowledge_dir()
+            target_dir.resolve() if target_dir is not None else self.resolve_target_knowledge_dir()
         )
         cand = resolve_sibling_local_overlay_path(effective_target)
         if cand is None:
             return None
-        resolved_cand = Path(os.path.abspath(safe_expanduser(cand) or cand))
+        resolved_cand = Path(os.path.abspath(cand))
         if resolved_cand.exists() or resolved_cand.is_symlink():
             return resolved_cand.resolve() if is_companion_overlay_only_dir(resolved_cand) else None
         cur = resolved_cand.parent
@@ -392,9 +390,7 @@ class KnowledgeWorkflowBase[
             raw = hook() if callable(hook) else parent.extra_prompt_context()
             if isinstance(raw, Mapping):
                 inherited.update(raw)
-        local_session = (
-            safe_expanduser(self.session_directory) or self.session_directory
-        ).resolve()
+        local_session = self.session_directory.resolve()
         target_session = self.resolve_target_session_dir()
         target_kb = self.resolve_target_knowledge_dir()
         staging_kb = self.staging.knowledge_dir
@@ -599,16 +595,12 @@ class KnowledgeWorkflowBase[
 
     async def prune_shadowed_mounted_if_session_target(self, target_dir: Path) -> None:
         """Prune superseded mounted snapshots on disk whenever `target_dir` is `<session>/knowledge/`."""
-        resolved_target = (safe_expanduser(target_dir) or target_dir).resolve()
+        resolved_target = target_dir.resolve()
         candidate_sessions: list[Path] = []
         if self.attached_parent is not None:
-            parent_dir = self.attached_parent.session_directory
-            candidate_sessions.append((safe_expanduser(parent_dir) or parent_dir).resolve())
-        target_sess = self.resolve_target_session_dir()
-        candidate_sessions.append((safe_expanduser(target_sess) or target_sess).resolve())
-        candidate_sessions.append(
-            (safe_expanduser(self.session_directory) or self.session_directory).resolve()
-        )
+            candidate_sessions.append(self.attached_parent.session_directory.resolve())
+        candidate_sessions.append(self.resolve_target_session_dir().resolve())
+        candidate_sessions.append(self.session_directory.resolve())
         seen: set[Path] = set()
         for sess_dir in candidate_sessions:
             if sess_dir in seen:

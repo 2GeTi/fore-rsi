@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from forersi.config import WorkflowConfig
-from forersi.utils.paths import safe_expanduser, write_private_text
+from forersi.utils.paths import write_private_text
 from forersi.workflow_runtimes.exploration_pool.task import TaskRevision
 from forersi.workflow_runtimes.knowledge.shared_docs import (
     OPERATOR_INTENT_FILENAME,
@@ -364,10 +364,7 @@ def extract_operator_raw_texts(workflow: TaskPoolWorkflow) -> str:
     seen_txs: set[Path] = set()
     for sess_dir in candidate_session_dirs:
         for tx_raw in coordinator_transcript_paths(sess_dir):
-            expanded_tx = safe_expanduser(tx_raw)
-            if expanded_tx is None:
-                continue
-            tx_path = expanded_tx.resolve()
+            tx_path = Path(tx_raw).resolve()
             if tx_path in seen_txs or not tx_path.is_file():
                 continue
             seen_txs.add(tx_path)

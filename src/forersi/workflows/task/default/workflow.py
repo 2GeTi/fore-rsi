@@ -2138,12 +2138,10 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                 raise WorkflowValidationError(
                     "Record the executed evaluation command(s) in `experiment_commands` when reporting `'valid'` measurements."
                 )
-            if item.code_workspace_path:
-                ws_dir = safe_expanduser(item.code_workspace_path)
-                if ws_dir is None or not ws_dir.is_dir():
-                    raise WorkflowValidationError(
-                        f"Candidate workspace `{item.code_workspace_path}` is missing on disk for `'valid'` report submission."
-                    )
+            if item.code_workspace_path and not Path(item.code_workspace_path).is_dir():
+                raise WorkflowValidationError(
+                    f"Candidate workspace `{item.code_workspace_path}` is missing on disk for `'valid'` report submission."
+                )
             if item.exploration_id:
                 item_dir: Path | None = None
                 with suppress(FileNotFoundError):
@@ -2226,8 +2224,8 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                     "matching its verified workspace fingerprint."
                 )
             if item.code_workspace_path:
-                ws_dir = safe_expanduser(item.code_workspace_path)
-                if ws_dir is None or not ws_dir.is_dir():
+                ws_dir = Path(item.code_workspace_path)
+                if not ws_dir.is_dir():
                     raise WorkflowValidationError(
                         f"Cannot promote `#{item.exploration_id}` because its checkout "
                         f"`{item.code_workspace_path}` is missing on disk."

@@ -602,7 +602,7 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
                         switch_path.read_text(encoding="utf-8", errors="replace")
                     )
                     if req is not None:
-                        referenced_dirs.add(req.workflow_dir.expanduser().resolve())
+                        referenced_dirs.add(req.workflow_dir.resolve())
             db_file = inner_dir / EXPLORATIONS_DIR_NAME / EXPLORATION_DB_FILENAME
             if db_file.is_file():
                 with suppress(OSError, sqlite3.Error, ValueError):
@@ -617,13 +617,9 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
                                 referenced_dirs.add(src_path.resolve())
         if referenced_dirs:
             for item in self.exploration_pool.list():
-                if (
-                    item.exploration_id
-                    and item.code_workspace_path
-                    and (expanded_ws := safe_expanduser(item.code_workspace_path)) is not None
-                ):
+                if item.exploration_id and item.code_workspace_path:
                     with suppress(OSError):
-                        ws_resolved = expanded_ws.resolve()
+                        ws_resolved = Path(item.code_workspace_path).resolve()
                         if ws_resolved in referenced_dirs:
                             protected.add(item.exploration_id)
         return protected

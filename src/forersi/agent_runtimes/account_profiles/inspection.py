@@ -192,7 +192,7 @@ class ProfileDirectoryInspection:
 def resolve_host_home(home: Path | None = None) -> Path:
     """Resolve the baseline host home directory, unwrapping isolated `FORERSI_HOST_HOME` panes."""
     if home is not None:
-        return safe_expanduser(home) or home
+        return home.expanduser()
     candidate = Path.home().expanduser()
     if (
         (host_home := os.environ.get("FORERSI_HOST_HOME", "").strip())

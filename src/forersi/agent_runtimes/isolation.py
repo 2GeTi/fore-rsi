@@ -753,8 +753,7 @@ def _sync_isolated_credential_set(
 
 def _collect_leaf_skill_dirs_following_symlinks(root: Path) -> list[Path]:
     """Walk `root` following directory symlinks with `(st_dev, st_ino)` cycle guards."""
-    expanded_root = safe_expanduser(root)
-    if expanded_root is None or not expanded_root.is_dir():
+    if not root.is_dir():
         return []
     found: list[Path] = []
     visited: set[tuple[int, int]] = set()
@@ -781,7 +780,7 @@ def _collect_leaf_skill_dirs_following_symlinks(root: Path) -> list[Path]:
             if child.is_dir():
                 walk(child)
 
-    walk(expanded_root)
+    walk(root)
     return found
 
 

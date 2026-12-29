@@ -16,7 +16,7 @@ from typing import ClassVar, Literal
 from forersi.agent_runtimes import canonical_harness_name
 from forersi.config import WorkflowConfig
 from forersi.reporting import BASELINE_ID
-from forersi.utils.paths import prune_covered_directories, safe_expanduser
+from forersi.utils.paths import prune_covered_directories
 from forersi.workflow_runtimes.base_agent import BaseAgent
 from forersi.workflow_runtimes.exploration_pool.lead_checker_workflow import LeadCheckerPoolWorkflow
 from forersi.workflow_runtimes.exploration_pool.task import (
@@ -215,8 +215,8 @@ class ForersiMaintainWorkflow(
                 if inner_dir.is_dir() and inner_dir not in base_dirs:
                     base_dirs.append(inner_dir)
         raw_repo = (self.checkpoint.repository_root or "").strip()
-        if raw_repo and (expanded_repo := safe_expanduser(raw_repo)) is not None:
-            repo_path = expanded_repo.resolve()
+        if raw_repo:
+            repo_path = Path(raw_repo).resolve()
             if repo_path.is_dir() and repo_path not in base_dirs:
                 base_dirs.append(repo_path)
         return prune_covered_directories(base_dirs)

@@ -161,7 +161,7 @@ def resolve_knowledge_probe_python(
             return str(venv_py)
 
     if working_directory is not None:
-        resolved_wd = (safe_expanduser(working_directory) or working_directory).resolve()
+        resolved_wd = working_directory.resolve()
         for venv_name in (".venv", "venv"):
             if venv_py := _venv_python_executable(resolved_wd / venv_name):
                 return str(venv_py)
@@ -342,20 +342,10 @@ def verify_knowledge_turn_precheck(
           --> syntax-check touched companion `.py` files & execute `verify_probe.py` under `-B`
         [finally] --> cleanup bytecode (root + overlay)
     """
-    expanded_root = safe_expanduser(root)
-    if expanded_root is None:
-        raise ValueError(
-            f"Invalid knowledge root path (could not expand home directory): {root!r}."
-        )
-    resolved_root = expanded_root.resolve()
-    resolved_overlay: Path | None = None
-    if overlay_root is not None:
-        expanded_overlay = safe_expanduser(overlay_root)
-        if expanded_overlay is None:
-            raise ValueError(
-                f"Invalid knowledge overlay path (could not expand home directory): {overlay_root!r}."
-            )
-        resolved_overlay = Path(os.path.abspath(expanded_overlay))
+    resolved_root = root.resolve()
+    resolved_overlay: Path | None = (
+        Path(os.path.abspath(overlay_root)) if overlay_root is not None else None
+    )
 
     def _clean_bytecode() -> None:
         cleanup_knowledge_bytecode_artifacts(resolved_root)
@@ -416,7 +406,7 @@ def verify_knowledge_turn_precheck(
 
 def _normalize_executable_path(path: Path) -> Path:
     """Canonicalize parent directory while preserving the final executable symlink name (PEP 405)."""
-    expanded = Path(os.path.abspath(safe_expanduser(path) or path))
+    expanded = Path(os.path.abspath(path))
     with suppress(OSError):
         return expanded.parent.resolve() / expanded.name
     return expanded
