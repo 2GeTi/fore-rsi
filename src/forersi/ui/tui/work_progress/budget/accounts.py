@@ -768,7 +768,7 @@ class SavedProfileRow(Vertical):
             )
             st_style = COLOR_SKY
         elif st == "quota_exhausted":
-            tag = "! 限流待切" if self.is_zh else "! quota out"
+            tag = "! 待配额" if self.is_zh else "! quota out"
             st_style = f"bold {COLOR_AMBER}"
         elif st == "auth_required":
             tag = "! 需登录" if self.is_zh else "! sign in"
@@ -786,7 +786,7 @@ class SavedProfileRow(Vertical):
         else:
             is_coord = seat.base_agent == "coordinator"
             tag = (
-                ("○ 就绪" if is_coord else "○ 休眠")
+                ("○ 已就绪" if is_coord else "○ 休眠中")
                 if self.is_zh
                 else ("○ ready" if is_coord else "○ idle")
             )

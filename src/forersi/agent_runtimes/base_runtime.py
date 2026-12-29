@@ -92,8 +92,6 @@ from forersi.workflow_runtimes.exploration_pool.task_state import normalize_budg
 type MessageDeliveryMode = Literal["queue", "steer"]
 
 AGENT_STATE_METADATA_KEY = "forersi_state"
-AGENT_TOOL_CALLS_METADATA_KEY = "forersi_tool_calls"
-AGENT_SEAT_TOOL_CALLS_METADATA_KEY = "forersi_seat_tool_calls"
 AGENT_WAIT_TARGET_METADATA_KEY = "forersi_wait_target"
 LOOPBACK_MCP_TIMEOUT_SECONDS = 86_400
 _MIN_HEADLESS_DAEMON_KEEPALIVE_SECONDS = 15.0
@@ -145,7 +143,6 @@ def resolve_inactive_member_state(
 
 __all__ = [
     "AGENT_STATE_METADATA_KEY",
-    "AGENT_TOOL_CALLS_METADATA_KEY",
     "COMPLETED_WORKFLOW_TOKENS",
     "HIBERNATABLE_PANE_STATES",
     "LOOPBACK_MCP_TIMEOUT_SECONDS",
@@ -302,10 +299,7 @@ class AgentRuntime(ABC):
         self.preempt_lock = asyncio.Lock()
         self.current_pane_state = "ready"
         self.current_pane_wait_target = ""
-        self.current_pane_tool_calls = 0
         self.desired_pane_tool_calls = 0
-        self.current_pane_seat_tool_calls = 0
-        self.desired_pane_seat_tool_calls = 0
         self.step_completed = False
         self.step_completed_at: float | None = None
         self.last_stream_activity_at = 0.0
@@ -1674,26 +1668,13 @@ class AgentRuntime(ABC):
         state: str,
         *,
         tool_calls: int | None = None,
-        seat_tool_calls: int | None = None,
         wait_target: str | None = None,
     ) -> None:
-        """Publish `state`, `tool_calls`, accumulated `seat_tool_calls`, and `wait_target` to the sidebar."""
+        """Publish `state` and `wait_target` to the sidebar pane while tracking latest `tool_calls`."""
         async with self.pane_state_lock:
             self.current_pane_state = state
-            target_steps = max(
-                0,
-                int(self.desired_pane_tool_calls if tool_calls is None else tool_calls),
-            )
-            self.desired_pane_tool_calls = target_steps
-            target_seat_steps = max(
-                target_steps,
-                int(
-                    self.desired_pane_seat_tool_calls
-                    if seat_tool_calls is None
-                    else seat_tool_calls
-                ),
-            )
-            self.desired_pane_seat_tool_calls = target_seat_steps
+            if tool_calls is not None:
+                self.desired_pane_tool_calls = max(0, int(tool_calls))
             resolved_wait = (
                 (wait_target or "").strip() if state in ("waiting", "queued", "sleeping") else ""
             )
@@ -1702,8 +1683,6 @@ class AgentRuntime(ABC):
                 self.turn_in_progress = False
             if self.pane_id is None:
                 return
-            self.current_pane_tool_calls = target_steps
-            self.current_pane_seat_tool_calls = target_seat_steps
             try:
                 await report_terminal_metadata(
                     self.terminal_session_name,
@@ -1711,8 +1690,6 @@ class AgentRuntime(ABC):
                     self.pane_id,
                     {
                         AGENT_STATE_METADATA_KEY: state,
-                        AGENT_TOOL_CALLS_METADATA_KEY: str(target_steps),
-                        AGENT_SEAT_TOOL_CALLS_METADATA_KEY: str(target_seat_steps),
                         AGENT_WAIT_TARGET_METADATA_KEY: resolved_wait,
                     },
                 )
@@ -1729,51 +1706,6 @@ class AgentRuntime(ABC):
                 get_pane_activation_manager(self.terminal_session_name).release_turn_permit(self)
             elif state != "ready":
                 get_pane_activation_manager(self.terminal_session_name).notify_member_idle(self)
-
-    async def publish_tool_calls_to_pane(
-        self,
-        tool_calls: int,
-        *,
-        seat_tool_calls: int | None = None,
-    ) -> None:
-        """Publish updated `forersi_tool_calls` and `forersi_seat_tool_calls` integer badges mid-turn."""
-        target_steps = max(0, int(tool_calls))
-        async with self.pane_state_lock:
-            self.desired_pane_tool_calls = target_steps
-            target_seat_steps = max(
-                target_steps,
-                int(
-                    self.desired_pane_seat_tool_calls
-                    if seat_tool_calls is None
-                    else seat_tool_calls
-                ),
-            )
-            self.desired_pane_seat_tool_calls = target_seat_steps
-            if self.pane_id is None or (
-                target_steps == self.current_pane_tool_calls
-                and target_seat_steps == self.current_pane_seat_tool_calls
-            ):
-                return
-            self.current_pane_tool_calls = target_steps
-            self.current_pane_seat_tool_calls = target_seat_steps
-            try:
-                await report_terminal_metadata(
-                    self.terminal_session_name,
-                    "pane",
-                    self.pane_id,
-                    {
-                        AGENT_TOOL_CALLS_METADATA_KEY: str(target_steps),
-                        AGENT_SEAT_TOOL_CALLS_METADATA_KEY: str(target_seat_steps),
-                    },
-                )
-            except (OSError, subprocess.CalledProcessError) as error:
-                logger.warning(
-                    "Could not publish {} tool_calls {} to pane {}: {}",
-                    self.agent_name,
-                    target_steps,
-                    self.pane_id,
-                    error,
-                )
 
     def native_session_id(self) -> str | None:
         """Return this member's native CLI conversation, thread, or session identifier if bound."""
@@ -2160,9 +2092,6 @@ class AgentRuntime(ABC):
         )
 
         target_steps = max(0, int(self.desired_pane_tool_calls))
-        target_seat_steps = max(target_steps, int(self.desired_pane_seat_tool_calls))
-        self.current_pane_tool_calls = target_steps
-        self.current_pane_seat_tool_calls = target_seat_steps
         resolved_wait = (
             self.current_pane_wait_target
             if initial_state in ("waiting", "queued", "sleeping")
@@ -2173,8 +2102,6 @@ class AgentRuntime(ABC):
             "forersi_group_order": workgroup_order(self.workgroup_name),
             "forersi_member": self.agent_name,
             AGENT_STATE_METADATA_KEY: initial_state,
-            AGENT_TOOL_CALLS_METADATA_KEY: str(target_steps),
-            AGENT_SEAT_TOOL_CALLS_METADATA_KEY: str(target_seat_steps),
             AGENT_WAIT_TARGET_METADATA_KEY: resolved_wait,
         }
         if self.inner_session_name:
@@ -2200,7 +2127,7 @@ class AgentRuntime(ABC):
                 self.workgroup_name,
                 self.agent_name,
             )
-            desired_sig = (tx_sig, model_label, live_headless)
+            desired_sig = (tx_sig, model_label, live_headless, target_steps)
             if existing_ready and self._pushed_dormant_signature == desired_sig:
                 is_viewed = False
 
@@ -2223,6 +2150,7 @@ class AgentRuntime(ABC):
             model_label=model_label,
             live_headless=live_headless,
             hydrate_full=is_viewed,
+            tool_calls=target_steps,
             existing_pane_id=self.pane_id,
             existing_terminal_id=self.terminal_id,
             existing_dormant_ready=can_skip_pane_ensure,
@@ -2273,10 +2201,6 @@ class AgentRuntime(ABC):
         """
         from forersi.agent_runtimes.usage.saved_transcript import workgroup_order
 
-        target_steps = max(0, int(self.desired_pane_tool_calls))
-        target_seat_steps = max(target_steps, int(self.desired_pane_seat_tool_calls))
-        self.current_pane_tool_calls = target_steps
-        self.current_pane_seat_tool_calls = target_seat_steps
         resolved_wait = (
             self.current_pane_wait_target
             if initial_state in ("waiting", "queued", "sleeping")
@@ -2287,8 +2211,6 @@ class AgentRuntime(ABC):
             "forersi_group_order": workgroup_order(self.workgroup_name),
             "forersi_member": self.agent_name,
             AGENT_STATE_METADATA_KEY: initial_state,
-            AGENT_TOOL_CALLS_METADATA_KEY: str(target_steps),
-            AGENT_SEAT_TOOL_CALLS_METADATA_KEY: str(target_seat_steps),
             AGENT_WAIT_TARGET_METADATA_KEY: resolved_wait,
         }
         if self.inner_session_name:

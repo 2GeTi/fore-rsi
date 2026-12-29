@@ -1715,7 +1715,7 @@ class AgentTeamGraph(VirtualizedCardCanvas[TeamPlacedCard]):
         right_width: int = 0,
         muted: bool = False,
     ) -> Text:
-        """Render base seat name, shift badge (`第N棒`/`GN`), live `tool_calls`, and `@account` chip."""
+        """Render base seat name, shift badge (`第N棒`/`GN`), unit-labeled steps, and `@account` chip."""
         inner_w = max(8, width - 4)
         eff_right_w = (
             min(right_width, max(4, inner_w - max(8, inner_w // 2) - 1)) if right_width > 0 else 0
@@ -1723,13 +1723,19 @@ class AgentTeamGraph(VirtualizedCardCanvas[TeamPlacedCard]):
         avail = inner_w if eff_right_w <= 0 else max(6, inner_w - eff_right_w - 1)
         base_name, shift_tag = self._resolve_logical_seat_parts(member)
         min_name_w = _min_member_name_budget(base_name)
+        full_name_w = cell_len(base_name)
         shift_w = (1 + cell_len(shift_tag)) if shift_tag else 0
         show_shift = bool(shift_tag) and (avail - shift_w >= min_name_w)
         rem_after_shift = avail - (shift_w if show_shift else 0)
 
-        steps_str = str(member.tool_calls) if member.tool_calls > 0 else ""
-        show_steps = bool(steps_str) and (rem_after_shift - 1 - len(steps_str) >= min_name_w)
-        rem_w = rem_after_shift - (1 + len(steps_str) if show_steps else 0)
+        steps_str = _format_team_member_steps_badge(
+            member.tool_calls,
+            language=self.app.language,
+            max_cells=rem_after_shift - full_name_w - 1,
+        )
+        steps_w = (1 + cell_len(steps_str)) if steps_str else 0
+        show_steps = bool(steps_str)
+        rem_w = rem_after_shift - steps_w
 
         raw_acct = (
             member.account_label.strip()
@@ -1738,7 +1744,6 @@ class AgentTeamGraph(VirtualizedCardCanvas[TeamPlacedCard]):
         )
         shown_chip = ""
         if raw_acct:
-            full_name_w = Text(base_name, no_wrap=True).cell_len
             full_handle = format_compact_account_handle(
                 raw_acct,
                 max_cells=max(24, rem_w),
@@ -1781,7 +1786,7 @@ class AgentTeamGraph(VirtualizedCardCanvas[TeamPlacedCard]):
                     name_cell.cell_len
                     + 2
                     + cell_len(shift_tag)
-                    + (1 + len(steps_str) if show_steps else 0)
+                    + steps_w
                     + (1 + cell_len(shown_chip) if shown_chip else 0)
                     <= avail
                 )
@@ -2086,8 +2091,10 @@ class AgentTeamGraph(VirtualizedCardCanvas[TeamPlacedCard]):
             "quota_exhausted": "Awaiting quota",
             "waiting": "Awaiting slot",
             "sleeping": "Idle",
+            "pausing": "Pausing",
             "paused": "Paused",
             "retired": "Retired",
+            "completed": "Completed",
             "failed": "Failed",
         }
         return self.app.tr(state_labels.get(eff_state, eff_state.capitalize()))
@@ -2240,6 +2247,27 @@ class CoordinatorRefreshModal(ModalScreen[bool]):
     def action_cancel(self) -> None:
         """Cancel Coordinator rotation without touching the live terminal pane."""
         self.dismiss(False)
+
+
+def _format_team_member_steps_badge(
+    tool_calls: int,
+    *,
+    language: str,
+    max_cells: int,
+) -> str:
+    """Format a non-zero team-card step badge with units (`63 步` / `63 steps`) when width permits."""
+    steps = max(0, int(tool_calls))
+    if steps <= 0 or max_cells <= 0:
+        return ""
+    candidates = (
+        (f"{steps} 步", f"{steps}步")
+        if language == "zh"
+        else (("1 step",) if steps == 1 else (f"{steps} steps",))
+    )
+    for cand in candidates:
+        if cell_len(cand) <= max_cells:
+            return cand
+    return ""
 
 
 def _min_member_name_budget(agent_name: str) -> int:

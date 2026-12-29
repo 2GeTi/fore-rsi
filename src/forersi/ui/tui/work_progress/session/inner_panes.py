@@ -18,7 +18,6 @@ from loguru import logger
 
 from forersi.agent_runtimes.base_runtime import (
     AGENT_STATE_METADATA_KEY,
-    AGENT_TOOL_CALLS_METADATA_KEY,
     member_pane_key,
     parse_member_pane_key,
 )
@@ -402,7 +401,7 @@ class InnerSessionPaneRegistry:
                     hydrate_full_dormant,
                     member_state,
                     model_badge,
-                    tool_calls,
+                    tool_calls if hydrate_full_dormant else None,
                     language,
                     transcript_signature,
                 )
@@ -421,7 +420,6 @@ class InnerSessionPaneRegistry:
                     "forersi_group_order": workgroup_order(workgroup_name),
                     "forersi_member": agent_name,
                     AGENT_STATE_METADATA_KEY: member_state,
-                    AGENT_TOOL_CALLS_METADATA_KEY: str(max(0, int(tool_calls))),
                 }
                 try:
                     if attach_live_now:
@@ -454,6 +452,7 @@ class InnerSessionPaneRegistry:
                             live_headless=inner_session.live
                             and (member_state == "running" or is_live_coordinator),
                             hydrate_full=hydrate_full_dormant,
+                            tool_calls=tool_calls,
                             existing_pane_id=existing_pane_id,
                             existing_terminal_id=existing_pane[1] if existing_pane else None,
                             existing_dormant_ready=server_matches_mode

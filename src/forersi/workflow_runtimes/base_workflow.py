@@ -41,7 +41,6 @@ from forersi.agent_runtimes.lifecycle.cache_lifecycle import (
     resolve_vendor_cache_profile,
 )
 from forersi.agent_runtimes.usage.store import (
-    parse_member_seat_and_generation,
     resolve_canonical_member_target,
     stat_sig,
 )
@@ -2432,22 +2431,6 @@ class BaseWorkflow(ABC):
         """Return `agent`'s published state, surfacing `'auth_required'` on entry/Coordinator and resting waits."""
         return resolve_effective_member_state(self, agent)
 
-    def accumulated_seat_tool_calls(self, workgroup_name: str, agent_name: str) -> int:
-        """Sum recorded `member_tool_call_counts` across all rotated shifts of `(workgroup_name, agent_name)`."""
-        prefix, seat_num, _ = parse_member_seat_and_generation(agent_name)
-        if seat_num <= 0:
-            return max(0, self.member_tool_call_counts.get(f"{workgroup_name}/{agent_name}", 0))
-        total = 0
-        wg_prefix = f"{workgroup_name}/"
-        for full_key, count in self.member_tool_call_counts.items():
-            if not full_key.startswith(wg_prefix):
-                continue
-            cand_ag = full_key[len(wg_prefix) :]
-            c_pref, c_seat, _ = parse_member_seat_and_generation(cand_ag)
-            if c_pref == prefix and c_seat == seat_num and count > 0:
-                total += int(count)
-        return total
-
     def effective_sidebar_wait_target(
         self,
         agent: BaseAgent,
@@ -2910,7 +2893,7 @@ class BaseWorkflow(ABC):
         *,
         include_saved: bool = False,
     ) -> bool:
-        """Refresh `self.member_tool_call_counts` and live pane step badges off the `asyncio` event loop."""
+        """Refresh `self.member_tool_call_counts` off the `asyncio` event loop for team and header views."""
         from forersi.agent_runtimes.usage.saved_transcript import discover_saved_members
         from forersi.workflow_runtimes.monitoring.activity_pulse import count_member_tool_calls
 
@@ -2980,38 +2963,17 @@ class BaseWorkflow(ABC):
 
         computed_counts = await asyncio.to_thread(_compute_off_loop)
         snapshot_dirty = False
-        pane_updates: list[tuple[BaseAgent, int, int]] = []
         live_agent_by_pair = {(wg, ag): agent for wg, ag, agent, _ in live_targets}
         for (wg_name, ag_name), steps in computed_counts.items():
             member_key = f"{wg_name}/{ag_name}"
             if self.member_tool_call_counts.get(member_key) != steps:
                 self.member_tool_call_counts[member_key] = steps
                 snapshot_dirty = True
-        for (wg_name, ag_name), steps in computed_counts.items():
             live_agent = live_agent_by_pair.get((wg_name, ag_name))
             if live_agent is not None:
-                runtime = live_agent.agent_runtime
-                seat_steps = self.accumulated_seat_tool_calls(wg_name, ag_name)
-                runtime.desired_pane_tool_calls = steps
-                runtime.desired_pane_seat_tool_calls = seat_steps
-                if runtime.pane_id is not None and (
-                    runtime.current_pane_tool_calls != steps
-                    or runtime.current_pane_seat_tool_calls != seat_steps
-                ):
-                    pane_updates.append((live_agent, steps, seat_steps))
+                live_agent.agent_runtime.desired_pane_tool_calls = steps
         if include_saved:
             self._saved_tool_calls_warmed = True
-        if pane_updates:
-            await asyncio.gather(
-                *(
-                    ag.agent_runtime.publish_tool_calls_to_pane(
-                        steps,
-                        seat_tool_calls=seat_steps,
-                    )
-                    for ag, steps, seat_steps in pane_updates
-                ),
-                return_exceptions=True,
-            )
         return snapshot_dirty
 
     COURTESY_OPERATOR_TYPING_QUIET_MS: ClassVar[float] = 12_000.0

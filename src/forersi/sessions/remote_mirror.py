@@ -34,9 +34,7 @@ from loguru import logger
 
 from forersi.agent_runtimes.account_profiles import REMOTE_ACCOUNT_CONTROL_FILENAME
 from forersi.agent_runtimes.base_runtime import (
-    AGENT_SEAT_TOOL_CALLS_METADATA_KEY,
     AGENT_STATE_METADATA_KEY,
-    AGENT_TOOL_CALLS_METADATA_KEY,
     member_pane_key,
     parse_member_pane_key,
 )
@@ -46,7 +44,6 @@ from forersi.agent_runtimes.usage.saved_transcript import (
     sync_dormant_member_pane,
     workgroup_order,
 )
-from forersi.agent_runtimes.usage.store import parse_member_seat_and_generation
 from forersi.config import WorkflowConfig, read_ui_language, ui_language_path, user_state_dir
 from forersi.sessions.location import (
     discover_managed_inner_session_dirs,
@@ -815,11 +812,6 @@ class RemoteSessionMirror:
             return (pairs, resolved_roster)
 
         saved_pairs, roster = await asyncio.to_thread(_load_mirror_roster)
-        seat_steps_by_key: dict[tuple[str, str, int], int] = defaultdict(int)
-        for wg_item, ag_item, _, _, _, tc_item in roster:
-            pref, s_num, _ = parse_member_seat_and_generation(ag_item)
-            if s_num > 0 and tc_item > 0:
-                seat_steps_by_key[wg_item, pref, s_num] += int(tc_item)
         console_environment: dict[str, str] = {
             "TERM": os.environ.get("TERM") or "xterm-256color",
         }
@@ -863,12 +855,6 @@ class RemoteSessionMirror:
                     agent_name,
                     is_zh=(language == "zh"),
                 )
-            pref, s_num, _ = parse_member_seat_and_generation(agent_name)
-            seat_steps = (
-                seat_steps_by_key.get((workgroup_name, pref, s_num), max(0, int(tool_calls)))
-                if s_num > 0
-                else max(0, int(tool_calls))
-            )
             member_signature = (
                 session_live,
                 is_live_coordinator,
@@ -876,8 +862,7 @@ class RemoteSessionMirror:
                 hydrate_full_dormant,
                 member_state,
                 model_badge,
-                tool_calls,
-                seat_steps,
+                tool_calls if hydrate_full_dormant else None,
                 language,
                 transcript_signature,
             )
@@ -895,8 +880,6 @@ class RemoteSessionMirror:
                 "forersi_group_order": workgroup_order(workgroup_name),
                 "forersi_member": agent_name,
                 AGENT_STATE_METADATA_KEY: member_state,
-                AGENT_TOOL_CALLS_METADATA_KEY: str(max(0, int(tool_calls))),
-                AGENT_SEAT_TOOL_CALLS_METADATA_KEY: str(max(0, int(seat_steps))),
             }
             try:
                 if attach_live_now:
@@ -931,6 +914,7 @@ class RemoteSessionMirror:
                     live_headless=session_live
                     and (member_state == "running" or is_live_coordinator),
                     hydrate_full=hydrate_full_dormant,
+                    tool_calls=tool_calls,
                     existing_pane_id=existing_pane_id,
                     existing_terminal_id=existing_pane[1] if existing_pane else None,
                     existing_dormant_ready=server_matches_mode and existing_pane is not None,

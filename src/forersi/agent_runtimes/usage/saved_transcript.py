@@ -25,7 +25,6 @@ from forersi.agent_runtimes import (
 )
 from forersi.agent_runtimes.base_runtime import (
     AGENT_STATE_METADATA_KEY,
-    AGENT_TOOL_CALLS_METADATA_KEY,
     member_pane_key,
 )
 from forersi.agent_runtimes.usage.store import (
@@ -174,7 +173,7 @@ async def mount_saved_member_panes(
     Mount flow:
         scan `<session>/runtime/harnesses/*` for saved `(workgroup, agent)` pairs
             --> sort by `(int(workgroup_order), workgroup, agent)` and skip `skip_members`
-            --> `ensure_terminal_pane(key=member_pane_key(workgroup, agent), dormant=True, tokens={group, order, member, state, tool_calls})`
+            --> `ensure_terminal_pane(key=member_pane_key(workgroup, agent), dormant=True, tokens={group, order, member, state})`
     """
     from forersi.workflow_runtimes.monitoring.activity_pulse import count_member_tool_calls
 
@@ -229,7 +228,6 @@ async def mount_saved_member_panes(
             "forersi_group_order": workgroup_order(workgroup_name),
             "forersi_member": agent_name,
             AGENT_STATE_METADATA_KEY: state,
-            AGENT_TOOL_CALLS_METADATA_KEY: str(tool_calls),
         }
         base_key = member_pane_key(workgroup_name, agent_name)
         if inner_session_name:
@@ -251,6 +249,7 @@ async def mount_saved_member_panes(
             workgroup_name,
             agent_name,
             model_label=model_label,
+            tool_calls=tool_calls,
         )
         await ensure_terminal_pane(
             terminal_session_name,
@@ -341,18 +340,31 @@ def member_transcript_signature(
     return (resolved_zh, attribution.cache_signature(), file_sigs)
 
 
+def _format_member_steps_label(tool_calls: int, *, is_zh: bool) -> str:
+    """Format non-zero tool-call steps with clear localized units (`63 步` / `63 steps`)."""
+    steps = max(0, int(tool_calls))
+    if steps <= 0:
+        return ""
+    if is_zh:
+        return f"{steps} 步"
+    return "1 step" if steps == 1 else f"{steps} steps"
+
+
 def format_dormant_member_header(
     workgroup_name: str,
     agent_name: str,
     *,
     model_label: str = "",
+    tool_calls: int = 0,
     live_headless: bool = False,
     placeholder: bool = False,
 ) -> str:
     """Build a `<0.1ms` ANSI header (plus optional unviewed placeholder notice) without reading JSONLs."""
     is_zh = read_ui_language(ui_language_path()) == "zh"
     clean_model = normalize_transcript_model_label(model_label)
-    badge = f"  \x1b[2m{clean_model}\x1b[0m" if clean_model else ""
+    steps_label = _format_member_steps_label(tool_calls, is_zh=is_zh)
+    meta_parts = [part for part in (clean_model, steps_label) if part]
+    badge = f"  \x1b[2m{' · '.join(meta_parts)}\x1b[0m" if meta_parts else ""
     header = f"\x1b[1;36m{workgroup_name}/{agent_name}\x1b[0m{badge}"
     if not placeholder:
         return header
@@ -377,6 +389,7 @@ async def sync_dormant_member_pane(
     model_label: str,
     live_headless: bool,
     hydrate_full: bool,
+    tool_calls: int | None = None,
     existing_pane_id: str | None = None,
     existing_terminal_id: str | None = None,
     existing_dormant_ready: bool = False,
@@ -398,6 +411,7 @@ async def sync_dormant_member_pane(
             workgroup_name,
             agent_name,
             model_label=model_label,
+            tool_calls=tool_calls,
             live_headless=live_headless,
         )
     elif keep_existing_text:
@@ -407,6 +421,7 @@ async def sync_dormant_member_pane(
             workgroup_name,
             agent_name,
             model_label=model_label,
+            tool_calls=max(0, int(tool_calls or 0)),
             live_headless=live_headless,
             placeholder=True,
         )
@@ -428,14 +443,20 @@ def format_dormant_member_transcript(
     agent_name: str,
     *,
     model_label: str = "",
+    tool_calls: int | None = None,
     live_headless: bool = False,
 ) -> str:
     """Build the ANSI-styled header, full Turn-1-onward transcript body, and optional live footer."""
+    from forersi.workflow_runtimes.monitoring.activity_pulse import count_member_tool_calls
+
     is_zh = read_ui_language(ui_language_path()) == "zh"
+    counted_steps = count_member_tool_calls(session_directory, workgroup_name, agent_name)
+    resolved_steps = max(max(0, int(tool_calls or 0)), counted_steps)
     header = format_dormant_member_header(
         workgroup_name,
         agent_name,
         model_label=model_label,
+        tool_calls=resolved_steps,
     )
     body = render_saved_member_transcript(session_directory, workgroup_name, agent_name).strip()
     if live_headless:

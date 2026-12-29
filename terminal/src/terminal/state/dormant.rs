@@ -121,6 +121,32 @@ fn dormant_text_prefers_cjk(raw: &str) -> bool {
         .any(|ch| ('\u{4e00}'..='\u{9fff}').contains(&ch))
 }
 
+/// Extract the stable member identity prefix from dormant transcript header line 0.
+///
+/// Header line 0 has the form `\x1b[1;36m<workgroup>/<agent>\x1b[0m  \x1b[2m<model> · <steps>\x1b[0m`
+/// (or without the dim metadata suffix when model and step count are absent). Comparing only the
+/// leading identity segment keeps scroll position, upward history cap, and expanded folds intact
+/// as live tool-call counts increment or UI language toggles, while still resetting view state
+/// whenever a pane switches to a different member.
+fn dormant_header_identity(line: &str) -> &str {
+    let trimmed = line.trim();
+    let without_dim = trimmed
+        .split_once("\x1b[2m")
+        .map_or(trimmed, |(head, _)| head);
+    let without_double_space = without_dim
+        .split_once("  ")
+        .map_or(without_dim, |(head, _)| head);
+    let without_dot = without_double_space
+        .split_once(" · ")
+        .map_or(without_double_space, |(head, _)| head);
+    let identity = without_dot.trim();
+    if identity.is_empty() {
+        trimmed
+    } else {
+        identity
+    }
+}
+
 impl TerminalState {
     pub fn effective_dormant_text(&self) -> Option<&str> {
         self.dormant_view
@@ -262,7 +288,10 @@ impl TerminalState {
             .dormant_text
             .as_deref()
             .and_then(|s| s.lines().next())
-            .is_some_and(|prev_head| Some(prev_head) == next_text.lines().next());
+            .zip(next_text.lines().next())
+            .is_some_and(|(prev_head, next_head)| {
+                dormant_header_identity(prev_head) == dormant_header_identity(next_head)
+            });
         let prev_rendered_lines = self.dormant_view.line_fold_ids.len();
         self.dormant_text = Some(next_text);
         self.dormant_view.entries =
