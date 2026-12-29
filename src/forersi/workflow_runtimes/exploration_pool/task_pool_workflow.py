@@ -212,7 +212,6 @@ class TaskPoolWorkflow(BaseWorkflow):
         self.exploration_pool.on_update = self.request_report_refresh
         if self.owns_exploration_pool and not self.exploration_pool.read_only:
             self.exploration_pool.on_settled = self.request_workspace_reclamation
-        self.knowledge_store.on_update = self.request_report_refresh
 
     def has_owned_exploration_pool(self) -> bool:
         """Return `True` when this workflow owns its local session `ExplorationPool` and reports."""

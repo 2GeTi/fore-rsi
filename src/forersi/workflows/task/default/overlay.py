@@ -67,6 +67,7 @@ from forersi.utils.prompt_renderer import (
 )
 from forersi.workflow_runtimes.base_workflow import BaseWorkflow
 from forersi.workflow_runtimes.exploration_pool import ACTIVE_EXPLORATION_STATUSES
+from forersi.workflow_runtimes.knowledge.publication import validate_knowledge_tree
 from forersi.workflow_runtimes.knowledge.resolver import (
     ResolvedKnowledge,
     SnapshottedKnowledge,
@@ -81,10 +82,7 @@ from forersi.workflow_runtimes.knowledge.skills import (
     resolve_skill_specs,
     snapshot_session_skills,
 )
-from forersi.workflow_runtimes.knowledge.store import (
-    KNOWLEDGE_DIR_NAME,
-    validate_knowledge_tree,
-)
+from forersi.workflow_runtimes.knowledge.store import KNOWLEDGE_DIR_NAME
 from forersi.workflow_runtimes.runtime.agent_scheduler import AgentAllocation
 from forersi.workflow_runtimes.runtime.loader import (
     BUILTIN_WORKFLOWS_ROOT,

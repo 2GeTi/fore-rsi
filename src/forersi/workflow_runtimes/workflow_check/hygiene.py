@@ -119,7 +119,7 @@ def check_workflow_hygiene(
 
     kb_roots = _discover_knowledge_roots(resolved_root, target_paths=target_paths, files=files)
     if kb_roots:
-        from forersi.workflow_runtimes.knowledge.store import validate_knowledge_tree
+        from forersi.workflow_runtimes.knowledge.publication import validate_knowledge_tree
 
         for kb_root in kb_roots:
             rel_kb = (

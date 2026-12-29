@@ -46,20 +46,22 @@ from forersi.utils.paths import (
     safe_expanduser,
     write_private_text,
 )
+from forersi.workflow_runtimes.knowledge.publication import (
+    copy_knowledge_tree,
+    prune_shadowed_mounted_knowledge,
+    validate_companion_overlay_tree,
+    validate_knowledge_tree,
+)
 from forersi.workflow_runtimes.knowledge.store import (
     IGNORED_KNOWLEDGE_ASSET_NAMES,
     INDEX_FILENAME,
     KNOWLEDGE_DIR_NAME,
     KnowledgeEntry,
-    copy_knowledge_tree,
     is_companion_overlay_only_dir,
     locate_public_knowledge_anchor,
-    prune_shadowed_mounted_knowledge,
     read_snapshot_package_provenance,
     read_snapshot_shadowed_cards,
     resolve_sibling_local_overlay_dir,
-    validate_companion_overlay_tree,
-    validate_knowledge_tree,
 )
 
 __all__ = [
@@ -712,9 +714,7 @@ def resolve_knowledge_output_target(
     if output_scope == "session":
         if sess_kb is None:
             raise ValueError("Cannot resolve `output_scope='session'` without a session directory.")
-        cand_raw = (
-            expanded.resolve() if expanded.is_absolute() else (base_cwd / expanded).resolve()
-        )
+        cand_raw = expanded.resolve() if expanded.is_absolute() else (base_cwd / expanded).resolve()
         if cand_raw == sess_kb:
             return ("session", sess_kb)
         raise ValueError(
@@ -759,9 +759,7 @@ def resolve_knowledge_output_target(
 
     # Auto-detect scope (`output_scope is None`).
     if sess_kb is not None:
-        cand_raw = (
-            expanded.resolve() if expanded.is_absolute() else (base_cwd / expanded).resolve()
-        )
+        cand_raw = expanded.resolve() if expanded.is_absolute() else (base_cwd / expanded).resolve()
         if cand_raw == sess_kb:
             return ("session", sess_kb)
 
@@ -940,9 +938,7 @@ def snapshot_session_knowledge(
                         else {}
                     ),
                     **(
-                        {"shadowed_cards": list(item.shadowed_cards)}
-                        if item.shadowed_cards
-                        else {}
+                        {"shadowed_cards": list(item.shadowed_cards)} if item.shadowed_cards else {}
                     ),
                 }
                 for item in ordered

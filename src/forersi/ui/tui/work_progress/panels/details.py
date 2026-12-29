@@ -72,7 +72,7 @@ from forersi.ui.tui.work_progress.panels.overview_tab import render_overview_vie
 from forersi.ui.tui.work_progress.session.node_projection import ProvisionalNode
 from forersi.ui.tui.work_progress.session.node_timing import provisional_timing_signature
 from forersi.workflow_runtimes.exploration_pool import ExplorationItem
-from forersi.workflow_runtimes.knowledge.store import HTML_COMMENT_RE
+from forersi.workflow_runtimes.knowledge.markdown import HTML_COMMENT_RE
 from forersi.workflow_runtimes.types import BASELINE_ID
 
 if TYPE_CHECKING:

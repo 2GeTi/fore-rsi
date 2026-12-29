@@ -71,13 +71,13 @@ from forersi.workflow_runtimes.handoffs.roster import (
     read_saved_role_quota_caps,
     reconcile_checkpoint_seat_rosters,
 )
+from forersi.workflow_runtimes.knowledge.markdown import parse_knowledge_markdown
 from forersi.workflow_runtimes.knowledge.shared_docs import count_cached_corpus_entries
 from forersi.workflow_runtimes.knowledge.store import (
     INDEX_FILENAME,
     KNOWLEDGE_DIR_NAME,
     KnowledgeEntry,
     KnowledgeStore,
-    parse_knowledge_markdown,
     resolve_session_knowledge_directory,
 )
 from forersi.workflow_runtimes.monitoring.telemetry_snapshot import resolve_cache_subdirs

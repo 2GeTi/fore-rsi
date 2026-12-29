@@ -42,18 +42,22 @@ from forersi.workflow_runtimes.exploration_pool.task_submission import (
     TaskSubmissionInput,
 )
 from forersi.workflow_runtimes.handoffs.turn_errors import AgentStepSubmissionError
+from forersi.workflow_runtimes.knowledge.probes import (
+    build_probe_shell_environment,
+    resolve_knowledge_probe_python,
+    verify_knowledge_turn_precheck,
+)
+from forersi.workflow_runtimes.knowledge.publication import (
+    KnowledgeTurnDiff,
+    cleanup_knowledge_bytecode_artifacts,
+    compute_knowledge_tree_digest,
+    snapshot_knowledge_files,
+)
 from forersi.workflow_runtimes.knowledge.store import (
     IGNORED_KNOWLEDGE_ASSET_NAMES,
     INDEX_FILENAME,
     LOCAL_OVERLAY_SNAPSHOT_PREFIX,
-    KnowledgeTurnDiff,
-    build_probe_shell_environment,
-    cleanup_knowledge_bytecode_artifacts,
-    compute_knowledge_tree_digest,
-    resolve_knowledge_probe_python,
     resolve_knowledge_tree_visibility,
-    snapshot_knowledge_files,
-    verify_knowledge_turn_precheck,
 )
 from forersi.workflow_runtimes.monitoring.member_tool_counts import count_member_tool_breakdown
 from forersi.workflow_runtimes.monitoring.status_header import build_checker_header

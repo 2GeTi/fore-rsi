@@ -62,6 +62,11 @@ from forersi.workflow_runtimes.exploration_pool.git_lineage import (
     resolve_node_snapshot_ref,
 )
 from forersi.workflow_runtimes.exploration_pool.task_state import REFERENCE_LANDMARKS_FILENAME
+from forersi.workflow_runtimes.knowledge.markdown import validate_knowledge_markdown
+from forersi.workflow_runtimes.knowledge.publication import (
+    prune_shadowed_mounted_knowledge,
+    rebuild_knowledge_index,
+)
 from forersi.workflow_runtimes.knowledge.shared_docs import (
     CODE_EXTENSIONS,
     EPHEMERAL_SHARED_DIRS,
@@ -75,9 +80,6 @@ from forersi.workflow_runtimes.knowledge.store import (
     IGNORED_KNOWLEDGE_ASSET_NAMES,
     INDEX_FILENAME,
     KNOWLEDGE_DIR_NAME,
-    prune_shadowed_mounted_knowledge,
-    rebuild_knowledge_index,
-    validate_knowledge_markdown,
 )
 from forersi.workflow_runtimes.types import RequiredText, SingleLineText
 from forersi.workflow_runtimes.workspaces.patches import apply_archived_workspace_patch
@@ -1121,9 +1123,7 @@ def is_uncalibrated_shell_target_profile(profile_path: Path) -> bool:
             "- Archived prior profile",
             "- Prior reference archive directory",
         )
-        has_substantive_body = any(
-            not line.startswith(stub_bullet_prefixes) for line in body_lines
-        )
+        has_substantive_body = any(not line.startswith(stub_bullet_prefixes) for line in body_lines)
         if not has_level2_section and not has_substantive_body:
             return True
     return False

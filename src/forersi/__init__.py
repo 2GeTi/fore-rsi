@@ -43,6 +43,18 @@ if TYPE_CHECKING:
         VerifiedFact,
     )
     from forersi.workflow_runtimes.handoffs.turn_errors import AgentKickedTurnError
+    from forersi.workflow_runtimes.knowledge.markdown import (
+        knowledge_template_path,
+        validate_knowledge_markdown,
+    )
+    from forersi.workflow_runtimes.knowledge.publication import (
+        KnowledgeTurnDiff,
+        diff_knowledge_snapshots,
+        rebuild_knowledge_index,
+        snapshot_knowledge_files,
+        validate_companion_overlay_tree,
+        validate_knowledge_tree,
+    )
     from forersi.workflow_runtimes.knowledge.resolver import (
         ResolvedKnowledge,
         SnapshottedKnowledge,
@@ -58,14 +70,6 @@ if TYPE_CHECKING:
         CompanionAsset,
         KnowledgeEntry,
         KnowledgeStore,
-        KnowledgeTurnDiff,
-        diff_knowledge_snapshots,
-        knowledge_template_path,
-        rebuild_knowledge_index,
-        snapshot_knowledge_files,
-        validate_companion_overlay_tree,
-        validate_knowledge_markdown,
-        validate_knowledge_tree,
     )
     from forersi.workflow_runtimes.runtime.agent_scheduler import (
         AgentAllocation,
@@ -124,7 +128,7 @@ LAZY_EXPORTS = {
     "KickDirective": "forersi.workflow_runtimes.handoffs.briefing:KickDirective",
     "KnowledgeEntry": "forersi.workflow_runtimes.knowledge.store:KnowledgeEntry",
     "KnowledgeStore": "forersi.workflow_runtimes.knowledge.store:KnowledgeStore",
-    "KnowledgeTurnDiff": "forersi.workflow_runtimes.knowledge.store:KnowledgeTurnDiff",
+    "KnowledgeTurnDiff": "forersi.workflow_runtimes.knowledge.publication:KnowledgeTurnDiff",
     "LeadCheckerCheckpoint": "forersi.workflow_runtimes.exploration_pool.cycle_checkpoint:LeadCheckerCheckpoint",
     "LeadCheckerPoolWorkflow": "forersi.workflow_runtimes.exploration_pool.lead_checker_workflow:LeadCheckerPoolWorkflow",
     "MemberUsage": "forersi.agent_runtimes.usage.summary:MemberUsage",
@@ -159,17 +163,17 @@ LAZY_EXPORTS = {
     "WorkflowState": "forersi.workflow_runtimes.types:WorkflowState",
     "WorkflowValidationError": "forersi.workflow_runtimes.types:WorkflowValidationError",
     "collect_session_usage": "forersi.agent_runtimes.usage.summary:collect_session_usage",
-    "diff_knowledge_snapshots": "forersi.workflow_runtimes.knowledge.store:diff_knowledge_snapshots",
-    "knowledge_template_path": "forersi.workflow_runtimes.knowledge.store:knowledge_template_path",
+    "diff_knowledge_snapshots": "forersi.workflow_runtimes.knowledge.publication:diff_knowledge_snapshots",
+    "knowledge_template_path": "forersi.workflow_runtimes.knowledge.markdown:knowledge_template_path",
     "load_workflow_class_from_directory": "forersi.workflow_runtimes.runtime.loader:load_workflow_class_from_directory",
-    "rebuild_knowledge_index": "forersi.workflow_runtimes.knowledge.store:rebuild_knowledge_index",
+    "rebuild_knowledge_index": "forersi.workflow_runtimes.knowledge.publication:rebuild_knowledge_index",
     "register_agent_tool": "forersi.agent_runtimes.tools.tool_mcp:register_agent_tool",
     "resolve_knowledge_output_target": "forersi.workflow_runtimes.knowledge.resolver:resolve_knowledge_output_target",
     "resolve_knowledge_specs": "forersi.workflow_runtimes.knowledge.resolver:resolve_knowledge_specs",
-    "snapshot_knowledge_files": "forersi.workflow_runtimes.knowledge.store:snapshot_knowledge_files",
-    "validate_companion_overlay_tree": "forersi.workflow_runtimes.knowledge.store:validate_companion_overlay_tree",
-    "validate_knowledge_markdown": "forersi.workflow_runtimes.knowledge.store:validate_knowledge_markdown",
-    "validate_knowledge_tree": "forersi.workflow_runtimes.knowledge.store:validate_knowledge_tree",
+    "snapshot_knowledge_files": "forersi.workflow_runtimes.knowledge.publication:snapshot_knowledge_files",
+    "validate_companion_overlay_tree": "forersi.workflow_runtimes.knowledge.publication:validate_companion_overlay_tree",
+    "validate_knowledge_markdown": "forersi.workflow_runtimes.knowledge.markdown:validate_knowledge_markdown",
+    "validate_knowledge_tree": "forersi.workflow_runtimes.knowledge.publication:validate_knowledge_tree",
 }
 
 __all__ = [

@@ -38,6 +38,7 @@ from forersi.workflow_runtimes.exploration_pool.task_state import (
     read_no_external_benchmarks_confirmed,
     read_reference_landmarks,
 )
+from forersi.workflow_runtimes.knowledge.publication import validate_knowledge_tree
 from forersi.workflow_runtimes.knowledge.shared_docs import (
     list_cached_corpus_entries,
     list_cached_literature_stubs,
@@ -45,7 +46,6 @@ from forersi.workflow_runtimes.knowledge.shared_docs import (
 from forersi.workflow_runtimes.knowledge.store import (
     KnowledgeStore,
     discover_effective_session_knowledge_roots,
-    validate_knowledge_tree,
 )
 from forersi.workflow_runtimes.monitoring.budget_pacing import (
     resolve_session_workflow_and_external_refs,

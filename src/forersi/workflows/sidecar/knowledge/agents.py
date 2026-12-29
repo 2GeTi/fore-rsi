@@ -55,6 +55,25 @@ from forersi.workflow_runtimes.exploration_pool.task_state import read_latest_ta
 from forersi.workflow_runtimes.exploration_pool.task_submission import SubmissionFileInput
 from forersi.workflow_runtimes.handoffs.register import append_working_register_reminder
 from forersi.workflow_runtimes.handoffs.turn_errors import AgentStepSubmissionError
+from forersi.workflow_runtimes.knowledge.markdown import knowledge_template_path
+from forersi.workflow_runtimes.knowledge.probes import (
+    KNOWLEDGE_PROBE_PYTHON_ENV_VAR,
+    build_probe_shell_environment,
+    resolve_knowledge_probe_python,
+    verify_knowledge_turn_precheck,
+)
+from forersi.workflow_runtimes.knowledge.publication import (
+    KnowledgeTurnDiff,
+    cleanup_knowledge_bytecode_artifacts,
+    compute_knowledge_tree_digest,
+    copy_knowledge_tree,
+    diff_knowledge_snapshots,
+    initialize_empty_knowledge_tree,
+    mirror_companion_overlay_tree,
+    mirror_knowledge_tree,
+    prune_shadowed_mounted_knowledge,
+    snapshot_knowledge_files,
+)
 from forersi.workflow_runtimes.knowledge.resolver import (
     KnowledgeOutputScope,
     SnapshottedKnowledge,
@@ -65,26 +84,11 @@ from forersi.workflow_runtimes.knowledge.resolver import (
 from forersi.workflow_runtimes.knowledge.store import (
     INDEX_FILENAME,
     KNOWLEDGE_DIR_NAME,
-    KNOWLEDGE_PROBE_PYTHON_ENV_VAR,
     LOCAL_OVERLAY_SNAPSHOT_PREFIX,
-    KnowledgeTurnDiff,
-    build_probe_shell_environment,
-    cleanup_knowledge_bytecode_artifacts,
-    compute_knowledge_tree_digest,
-    copy_knowledge_tree,
-    diff_knowledge_snapshots,
-    initialize_empty_knowledge_tree,
     is_companion_overlay_only_dir,
-    knowledge_template_path,
     locate_public_knowledge_anchor,
-    mirror_companion_overlay_tree,
-    mirror_knowledge_tree,
-    prune_shadowed_mounted_knowledge,
-    resolve_knowledge_probe_python,
     resolve_knowledge_tree_visibility,
     resolve_sibling_local_overlay_path,
-    snapshot_knowledge_files,
-    verify_knowledge_turn_precheck,
 )
 from forersi.workflow_runtimes.monitoring.session_monitor import (
     collect_target_accessible_directories,
@@ -1316,10 +1320,9 @@ class KnowledgeWorkflowBase[
         """Resolve the 5-tier target knowledge directory purely read-only without mutating checkpoint state."""
         if self.attached_parent is not None:
             return self.attached_parent.knowledge_store.directory.resolve()
-        if (
-            (saved_out := (self.checkpoint.output_target_dir or "").strip())
-            and (expanded_out := safe_expanduser(saved_out)) is not None
-        ):
+        if (saved_out := (self.checkpoint.output_target_dir or "").strip()) and (
+            expanded_out := safe_expanduser(saved_out)
+        ) is not None:
             return expanded_out.resolve()
 
         rev = self.task.current_task
