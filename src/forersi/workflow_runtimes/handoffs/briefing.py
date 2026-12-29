@@ -1287,7 +1287,9 @@ def build_default_boundary_briefing(
     for anchor in extract_probe_and_cache_anchors(agent):
         facts.append(VerifiedFact(source=str(session_dir), fact=anchor.lstrip("- ").strip()))
 
-    reanchor_files = agent.compaction_reanchor_paths()
+    from forersi.workflow_runtimes.handoffs.turn_anchoring import resolve_compaction_reanchor_paths
+
+    reanchor_files = resolve_compaction_reanchor_paths(agent)
     principles: list[str] = list(CORE_HANDOFF_PRINCIPLES)
     if reanchor_files:
         principles.append(
@@ -1376,7 +1378,9 @@ def build_agent_turn1_briefing(
                 pred_agent,
             )
 
-    reanchor_files = agent.compaction_reanchor_paths()
+    from forersi.workflow_runtimes.handoffs.turn_anchoring import resolve_compaction_reanchor_paths
+
+    reanchor_files = resolve_compaction_reanchor_paths(agent)
     effective_briefing = (
         build_default_boundary_briefing(agent, kind=kind)
         if (briefing is None and kind in ("boundary", "overflow"))

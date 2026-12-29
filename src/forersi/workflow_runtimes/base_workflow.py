@@ -19,7 +19,6 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, replace
 from pathlib import Path
-from subprocess import CalledProcessError
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, TypeVar
 
 from loguru import logger
@@ -73,6 +72,7 @@ from forersi.workflow_runtimes.handoffs.briefing import (
     HandoffSection,
     has_pending_turn1_briefing,
 )
+from forersi.workflow_runtimes.handoffs.turn_recovery import rebind_member_credentials_in_place
 from forersi.workflow_runtimes.knowledge.resolver import (
     ResolvedKnowledge,
     SnapshottedKnowledge,
@@ -2576,29 +2576,12 @@ class BaseWorkflow(ABC):
             )
             if same_model_healthy and live_member_reusable:
                 if agent is not None:
-                    had_work = await asyncio.to_thread(agent.has_substantive_work_history)
-                    rt = agent.agent_runtime
-                    if not had_work:
-                        try:
-                            await rt.discard_unsettled_conversation(rebind_entry_pane=True)
-                        except (OSError, RuntimeError, ValueError, CalledProcessError) as exc:
-                            logger.debug(
-                                "Failed to discard unsettled conversation during in-place credential failover for {}: {}",
-                                agent.get_full_name(),
-                                exc,
-                            )
-                        agent.clear_prompt_observation_state()
-                    if had_work or rt.dormant or rt.has_pending_credential_reload():
-                        rt.profile_reload_pending = True
-                        try:
-                            await rt.try_reload_mid_turn_credentials()
-                        except (OSError, RuntimeError, ValueError, CalledProcessError) as exc:
-                            logger.debug(
-                                "Failed to reload mid-turn credentials for {}: {}",
-                                agent.get_full_name(),
-                                exc,
-                            )
-                    self.set_harness_auth_required(rt.harness_name, False)
+                    await rebind_member_credentials_in_place(
+                        agent,
+                        fail_fast=False,
+                        ready_if_idle=False,
+                        publish_states=False,
+                    )
                     if agent.state == AgentState.QUOTA_EXHAUSTED:
                         await agent.set_state(agent.idle_state)
                 self.save_checkpoint()
