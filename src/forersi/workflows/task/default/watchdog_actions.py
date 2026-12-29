@@ -591,7 +591,7 @@ def _eligible_live_members(
     *,
     role_name: str | None = None,
 ) -> tuple[BaseAgent, ...]:
-    """Collect deduplicated live/dormant members eligible for Watchdog steer or kick."""
+    """Collect deduplicated live members eligible for Watchdog steer or kick."""
     workgroup_members = tuple(
         member for wg in tuple(workflow.workgroups.values()) for member in wg.agents.values()
     )
@@ -600,7 +600,6 @@ def _eligible_live_members(
         for member in dict.fromkeys(
             (
                 *tuple(workflow.agent_scheduler.active_agents),
-                *tuple(workflow.agent_scheduler.dormant_agents),
                 *workgroup_members,
             )
         )

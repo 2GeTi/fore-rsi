@@ -625,10 +625,7 @@ class SidecarWatchdogWorkflow(
         if prompts_changed:
             self.parent_prompts_dirs = prompts_dirs
             self.synced_parent_prompts = prompts_dirs
-        for member in (
-            *tuple(self.agent_scheduler.active_agents),
-            *tuple(self.agent_scheduler.dormant_agents),
-        ):
+        for member in tuple(self.agent_scheduler.active_agents):
             if isinstance(member, AuditorAgent) and member.state != AgentState.RUNNING:
                 member.sync_extra_role_tools(self.extra_role_tools(member))
                 if prompts_changed:

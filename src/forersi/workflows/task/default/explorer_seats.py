@@ -222,9 +222,7 @@ class ExplorerSeatManager:
                 continue
             resolved: ModelSettings | None = None
             if slot.agent is not None:
-                bound = scheduler.active_agents.get(slot.agent) or scheduler.dormant_agents.get(
-                    slot.agent
-                )
+                bound = scheduler.active_agents.get(slot.agent)
                 if bound is not None:
                     resolved = bound[1]
                 else:

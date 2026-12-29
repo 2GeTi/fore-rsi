@@ -591,9 +591,7 @@ async def retire_over_quota_workgroup_seats(
     if mutated:
         remaining = [
             name
-            for name in group.active_member_names(
-                dormant_agents=frozenset(workflow.agent_scheduler.dormant_agents)
-            )
+            for name in group.active_member_names()
             if parse_member_seat_and_generation(name)[0] == role_prefix
         ]
         next_primary = remaining[0] if remaining else None

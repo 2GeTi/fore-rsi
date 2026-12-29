@@ -792,12 +792,6 @@ def resolve_steerable_target_members(
                     *tuple(parent.agent_scheduler.active_agents),
                     *workgroup_members,
                 )
-                if require_active_turn
-                else (
-                    *tuple(parent.agent_scheduler.active_agents),
-                    *tuple(parent.agent_scheduler.dormant_agents),
-                    *workgroup_members,
-                )
             )
         )
         for member in candidate_agents:

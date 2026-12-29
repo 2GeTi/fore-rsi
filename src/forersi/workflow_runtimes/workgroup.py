@@ -75,7 +75,7 @@ class Workgroup:
         return member
 
     def members_of_role[AgentT: BaseAgent](self, role: type[AgentT]) -> list[AgentT]:
-        """Return active and dormant members of `role` currently registered in this workgroup."""
+        """Return members of `role` currently registered in this workgroup."""
         return [agent for agent in tuple(self.agents.values()) if isinstance(agent, role)]
 
     def is_member_retired(self, agent_name: str) -> bool:
@@ -89,18 +89,12 @@ class Workgroup:
             or target in self.retired_records
         )
 
-    def active_member_names(
-        self,
-        *,
-        dormant_agents: Collection[BaseAgent] = (),
-    ) -> tuple[str, ...]:
+    def active_member_names(self) -> tuple[str, ...]:
         """Return live and reserved non-retired member names in logical `(seat, generation)` order."""
-        dormant_set = set(dormant_agents)
         candidates: list[str] = [
             name
             for name, agent in tuple(self.agents.items())
-            if (not agent.state.is_terminal or agent in dormant_set)
-            and not self.is_member_retired(name)
+            if not agent.state.is_terminal and not self.is_member_retired(name)
         ]
         for saved_name in (*self.saved_member_names, *self.saved_agent_names.values()):
             if saved_name and not self.is_member_retired(saved_name):
@@ -485,22 +479,17 @@ class Workgroup:
         )
 
     async def reactivate_members(self, workflow: BaseWorkflow) -> bool:
-        """Reactivate dormant `RETIRED` or quota-recovered `is_paused_like` members in place."""
+        """Discard retired or closed members and wake quota-recovered `is_paused_like` members in place."""
         await self.discard_failed_members(
             external_slot_ownership=workflow.owns_workgroup_member_names_externally(
                 self.workgroup_name
             )
         )
         for agent in tuple(self.agents.values()):
-            if agent.agent_runtime.closed:
+            if agent.agent_runtime.closed or agent.state == AgentState.RETIRED:
                 await self.discard_member(agent)
                 continue
-            if (
-                agent.state == AgentState.RETIRED
-                and not await workflow.agent_scheduler.reactivate_agent(agent)
-            ):
-                await self.discard_member(agent)
-            elif agent.state.is_paused_like and not workflow.standby:
+            if agent.state.is_paused_like and not workflow.standby:
                 cfg = agent.agent_runtime.agent_config
                 if not workflow.agent_scheduler.is_pair_exhausted(
                     canonical_harness_name(cfg.harness),
@@ -755,12 +744,11 @@ class Workgroups(Mapping[str, Workgroup]):
     ) -> dict[str, list[str]]:
         """Snapshot live and reserved non-retired member names per workgroup for `checkpoint.json`."""
         excluded = set(exclude_workgroups)
-        dormant = frozenset(self.workflow.agent_scheduler.dormant_agents)
         snapshots: dict[str, list[str]] = {}
         for wg_name, group in tuple(self.workgroups_by_name.items()):
             if wg_name in excluded:
                 continue
-            names = list(group.active_member_names(dormant_agents=dormant))
+            names = list(group.active_member_names())
             if names:
                 snapshots[wg_name] = names
         return snapshots

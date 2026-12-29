@@ -1366,14 +1366,11 @@ class BaseAgent:
         if not cleaned:
             raise ValueError("preempt_and_steer requires a non-empty factual message.")
         async with self.preempt_lock:
-            is_retired = (
-                self.state == AgentState.RETIRED and self not in self.agent_scheduler.dormant_agents
-            )
             if (
                 self.base_workflow.shutting_down
                 or self.agent_runtime.closed
                 or self.state == AgentState.FAILED
-                or is_retired
+                or self.state == AgentState.RETIRED
             ):
                 return False
             sender_label = self.sender_label(sender)
@@ -1429,9 +1426,7 @@ class BaseAgent:
                 not self.base_workflow.shutting_down
                 and self.state != AgentState.FAILED
                 and not self.agent_runtime.closed
-                and (
-                    self.state != AgentState.RETIRED or self in self.agent_scheduler.dormant_agents
-                )
+                and self.state != AgentState.RETIRED
             )
             if can_queue and queue_if_idle:
                 self.add_to_inbox(cleaned, sender=sender_label)

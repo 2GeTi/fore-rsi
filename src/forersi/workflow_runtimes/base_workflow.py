@@ -1510,7 +1510,7 @@ class BaseWorkflow(ABC):
         can_queue = (
             agent.state != AgentState.FAILED
             and not agent.agent_runtime.closed
-            and (agent.state != AgentState.RETIRED or agent in self.agent_scheduler.dormant_agents)
+            and agent.state != AgentState.RETIRED
         )
         if can_queue:
             agent.add_to_inbox(

@@ -990,10 +990,7 @@ class WorkflowOverlayController:
         wf.sync_scheduler_available_skills()
         wf.explorer_quota_cap = cap
         refresh_ids = set(refresh_explorer_item_ids) if refresh_explorer_item_ids else set()
-        for member in (
-            *tuple(wf.agent_scheduler.active_agents),
-            *tuple(wf.agent_scheduler.dormant_agents),
-        ):
+        for member in tuple(wf.agent_scheduler.active_agents):
             member.agent_runtime.skill_directories = member.mounted_skill_directories()
             member.sync_extra_role_tools(wf.extra_role_tools(member))
             if member.role_name == "Experimenter":

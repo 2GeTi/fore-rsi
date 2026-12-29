@@ -572,10 +572,7 @@ async def _try_rotate_expired_auth_profile(agent: BaseAgent, detail: str) -> boo
         return False
     target_profile_id = backup.profile_id
 
-    for member in (
-        *agent.agent_scheduler.active_agents,
-        *agent.agent_scheduler.dormant_agents,
-    ):
+    for member in tuple(agent.agent_scheduler.active_agents):
         if canonical_harness_name(member.agent_runtime.harness_name) == normalized:
             member.agent_runtime.sync_profile_reload_if_needed()
 

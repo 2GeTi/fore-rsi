@@ -213,7 +213,7 @@ class ExplorerPoolDriver:
                 )
             )
             if family_quota_blocked and not self._seats.session_has_other_live_progress(slot):
-                reason = self.workflow.agent_scheduler._describe_role_exhaustion(
+                reason = self.workflow.agent_scheduler.describe_role_exhaustion(
                     ExplorerAgent,
                     required_family=locked_family,
                 )

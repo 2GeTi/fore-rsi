@@ -744,10 +744,7 @@ def publish_runtime_hook_alert(workflow: TaskDefaultWorkflow, message: str) -> N
         message=cleaned,
     )
     delivered_experimenter = False
-    for member in (
-        *workflow.agent_scheduler.active_agents,
-        *workflow.agent_scheduler.dormant_agents,
-    ):
+    for member in tuple(workflow.agent_scheduler.active_agents):
         if member.role_name in ("Experimenter", "Watchdog"):
             member.add_to_inbox(cleaned, sender="workflow")
             if member.role_name == "Experimenter":

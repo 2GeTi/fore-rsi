@@ -657,9 +657,7 @@ def calibrate_scheduler_seat_counters(workflow: LeadCheckerPoolWorkflow[Any]) ->
                     1,
                 )
             continue
-        for member_name in group.active_member_names(
-            dormant_agents=frozenset(workflow.agent_scheduler.dormant_agents)
-        ):
+        for member_name in group.active_member_names():
             prefix, seat_num, _ = parse_member_seat_and_generation(member_name)
             if prefix and seat_num >= 1:
                 seats_by_prefix.setdefault(prefix, set()).add(seat_num)
@@ -956,12 +954,11 @@ def _saved_role_member_names(
     role_cls: type[BaseAgent],
 ) -> tuple[str, ...]:
     role_prefix = role_cls.role_name.lower()
-    dormant = frozenset(workflow.agent_scheduler.dormant_agents)
     collected: list[str] = []
     group = workflow.workgroups.workgroups_by_name.get(workgroup_name)
     if group is not None:
         for member in group.members_of_role(role_cls):
-            if (not member.state.is_terminal or member in dormant) and not (
+            if not member.state.is_terminal and not (
                 _is_retired_member_name(workflow, workgroup_name, member.agent_name)
             ):
                 collected.append(member.agent_name)
