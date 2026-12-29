@@ -33,7 +33,9 @@ from forersi.workflow_runtimes.exploration_pool.task_state import (
     read_task_revision_by_number,
     resolve_exploration_cadence_policy,
 )
-from forersi.workflow_runtimes.handoffs.register import build_operator_intent_pointer_lines
+from forersi.workflow_runtimes.handoffs.intent_projection import (
+    build_operator_intent_pointer_lines,
+)
 from forersi.workflow_runtimes.knowledge.resolver import (
     SnapshottedKnowledge,
     load_snapshotted_session_knowledge,

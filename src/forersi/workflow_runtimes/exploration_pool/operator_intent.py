@@ -25,6 +25,7 @@ from forersi.utils.paths import write_private_text
 from forersi.workflow_runtimes.exploration_pool.task import TaskRevision
 from forersi.workflow_runtimes.knowledge.shared_docs import (
     OPERATOR_INTENT_FILENAME,
+    is_task_charter_intent_source,
     split_operator_intent_document,
 )
 from forersi.workflow_runtimes.monitoring.budget_pacing import read_parent_outer_session_dir
@@ -38,7 +39,6 @@ __all__ = [
     "coordinator_transcript_paths",
     "extract_operator_raw_texts",
     "format_operator_steering_directive",
-    "is_task_charter_intent_source",
     "operator_intent_digest",
     "operator_intent_file_path",
     "record_operator_intent",
@@ -46,13 +46,6 @@ __all__ = [
 ]
 
 _OPERATOR_INTENT_STATE_FILENAME = ".operator-intent-revision.json"
-_TASK_CHARTER_INTENT_SOURCE_PREFIXES: tuple[str, ...] = (
-    "Task requirements (revision #",
-    "Active task requirements (revision #",
-    "Consolidated active task requirements (revisions #",
-    "Coordinator expanded task charter (revision #",
-    "Task revision #",
-)
 _SINGLE_SLOT_INTENT_SOURCES: frozenset[str] = frozenset(
     {
         "Coordinator closeout follow-up",
@@ -109,11 +102,6 @@ def bump_operator_intent_revision(session_directory: Path) -> int:
     state_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     write_private_text(state_path, json.dumps({"revision": next_revision}) + "\n")
     return next_revision
-
-
-def is_task_charter_intent_source(source_title: str) -> bool:
-    """Return whether `source_title` denotes a synthesized task-charter or revision-update block."""
-    return source_title.strip().startswith(_TASK_CHARTER_INTENT_SOURCE_PREFIXES)
 
 
 def record_operator_intent(

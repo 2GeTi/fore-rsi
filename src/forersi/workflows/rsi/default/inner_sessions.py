@@ -43,7 +43,6 @@ from forersi.workflow_runtimes.exploration_pool.coordinator_loop import enqueue_
 from forersi.workflow_runtimes.exploration_pool.cycle_checkpoint import load_pool_checkpoint
 from forersi.workflow_runtimes.exploration_pool.operator_intent import (
     bump_operator_intent_revision,
-    is_task_charter_intent_source,
     operator_intent_file_path,
 )
 from forersi.workflow_runtimes.exploration_pool.task import (
@@ -64,7 +63,10 @@ from forersi.workflow_runtimes.handoffs.quota_recovery import (
     spawn_detached_session_resume,
     stop_detached_recovery_helpers,
 )
-from forersi.workflow_runtimes.knowledge.shared_docs import split_operator_intent_document
+from forersi.workflow_runtimes.knowledge.shared_docs import (
+    is_task_charter_intent_source,
+    split_operator_intent_document,
+)
 from forersi.workflow_runtimes.monitoring.budget_pacing import write_parent_outer_session_pointer
 from forersi.workflow_runtimes.monitoring.session_monitor import resolve_monitored_session_target
 from forersi.workflow_runtimes.runtime.agent_scheduler import AgentAllocation

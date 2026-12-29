@@ -21,10 +21,8 @@ from forersi.workflow_runtimes.handoffs.briefing import (
     Turn1Briefing,
     VerifiedFact,
 )
-from forersi.workflow_runtimes.handoffs.register import (
-    match_sensitive_principle_paths,
-    working_register_path,
-)
+from forersi.workflow_runtimes.handoffs.register import working_register_path
+from forersi.workflow_runtimes.handoffs.register_projection import match_sensitive_principle_paths
 from forersi.workflow_runtimes.monitoring.status_header import build_checker_header
 from forersi.workflow_runtimes.monitoring.telemetry_snapshot import write_workflow_telemetry_summary
 from forersi.workflow_runtimes.state_graph import StateGraph, StepSpec

@@ -49,7 +49,7 @@ from forersi.workflow_runtimes.exploration_pool import collect_workspace_code_fo
 from forersi.workflow_runtimes.handoffs.briefing import (
     TURN1_DISK_VERIFICATION_CONTRACT,
 )
-from forersi.workflow_runtimes.handoffs.register import match_sensitive_principle_paths
+from forersi.workflow_runtimes.handoffs.register_projection import match_sensitive_principle_paths
 
 __all__ = [
     "compute_touched_file_line_deltas",

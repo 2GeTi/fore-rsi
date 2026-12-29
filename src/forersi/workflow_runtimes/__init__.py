@@ -77,9 +77,11 @@ if TYPE_CHECKING:
         WORKING_REGISTER_FILENAME,
         append_working_register_reminder,
         build_and_persist_working_register,
+        working_register_path,
+    )
+    from forersi.workflow_runtimes.handoffs.register_projection import (
         format_working_register_reminder,
         match_sensitive_principle_paths,
-        working_register_path,
     )
     from forersi.workflow_runtimes.handoffs.turn_errors import AgentKickedTurnError
     from forersi.workflow_runtimes.knowledge.markdown import (
@@ -265,11 +267,11 @@ LAZY_EXPORTS = {
     "diff_knowledge_snapshots": "forersi.workflow_runtimes.knowledge.publication:diff_knowledge_snapshots",
     "discover_available_knowledge": "forersi.workflow_runtimes.knowledge.resolver:discover_available_knowledge",
     "evaluate_wakeup_reasons": "forersi.workflow_runtimes.monitoring.session_monitor:evaluate_wakeup_reasons",
-    "format_working_register_reminder": "forersi.workflow_runtimes.handoffs.register:format_working_register_reminder",
+    "format_working_register_reminder": "forersi.workflow_runtimes.handoffs.register_projection:format_working_register_reminder",
     "initialize_empty_knowledge_tree": "forersi.workflow_runtimes.knowledge.publication:initialize_empty_knowledge_tree",
     "knowledge_template_path": "forersi.workflow_runtimes.knowledge.markdown:knowledge_template_path",
     "load_snapshotted_session_knowledge": "forersi.workflow_runtimes.knowledge.resolver:load_snapshotted_session_knowledge",
-    "match_sensitive_principle_paths": "forersi.workflow_runtimes.handoffs.register:match_sensitive_principle_paths",
+    "match_sensitive_principle_paths": "forersi.workflow_runtimes.handoffs.register_projection:match_sensitive_principle_paths",
     "mirror_knowledge_tree": "forersi.workflow_runtimes.knowledge.publication:mirror_knowledge_tree",
     "order_wave_candidates_by_affinity": "forersi.workflow_runtimes.evaluation.wave_planning:order_wave_candidates_by_affinity",
     "provision_workspace_checkout": "forersi.workflow_runtimes.workspaces.provisioning:provision_workspace_checkout",

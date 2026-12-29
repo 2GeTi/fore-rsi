@@ -42,6 +42,7 @@ __all__ = [
     "format_byte_size",
     "is_abstract_or_landing_stub_file",
     "is_operator_intent_entry_heading",
+    "is_task_charter_intent_source",
     "list_cached_corpus_entries",
     "list_cached_literature_stubs",
     "normalize_team_message_newlines",
@@ -63,6 +64,13 @@ CODEBASE_HOTSPOTS_FILENAME = "codebase_hotspots.md"
 _OPERATOR_INTENT_HEADING_RE = re.compile(r"^## \[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}Z\] \S.*$")
 _OPERATOR_INTENT_ENTRY_SPLIT_RE = re.compile(
     r"(?m)(?=^## \[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}Z\] \S)"
+)
+_TASK_CHARTER_INTENT_SOURCE_PREFIXES: tuple[str, ...] = (
+    "Task requirements (revision #",
+    "Active task requirements (revision #",
+    "Consolidated active task requirements (revisions #",
+    "Coordinator expanded task charter (revision #",
+    "Task revision #",
 )
 MESSAGES_DIR_NAME = "messages"
 WORKGROUPS_SHARED_DIR_NAME = "workgroups"
@@ -642,9 +650,9 @@ def extract_target_profile_top_bottleneck(
         active_headings = " | ".join(title for _, title in heading_stack)
         if _DEAD_END_SECTION_RE.search(active_headings):
             continue
-        section_headings = " | ".join(
-            title for level, title in heading_stack if level >= 2
-        ) or active_headings
+        section_headings = (
+            " | ".join(title for level, title in heading_stack if level >= 2) or active_headings
+        )
 
         if stripped.startswith("|") and "|" in stripped[1:]:
             next_stripped = raw_lines[idx + 1].strip() if idx + 1 < len(raw_lines) else ""
@@ -852,9 +860,7 @@ def is_abstract_or_landing_stub_file(path: Path) -> bool:
     head_low = head_text.lower()
     if suffix not in (".html", ".htm"):
         prefix_low = head_low[:4096].lstrip()
-        if not (
-            prefix_low.startswith(("<!doctype html", "<html")) or "<html" in prefix_low[:1024]
-        ):
+        if not (prefix_low.startswith(("<!doctype html", "<html")) or "<html" in prefix_low[:1024]):
             return False
     if any(marker in head_low for marker in _FULLTEXT_HTML_MARKERS):
         return False
@@ -1192,6 +1198,11 @@ def list_cached_corpus_entries(
 def is_operator_intent_entry_heading(line: str) -> bool:
     """Return whether `line` is a UTC-timestamped `operator_intent.md` top-level entry heading."""
     return bool(_OPERATOR_INTENT_HEADING_RE.match(line.strip()))
+
+
+def is_task_charter_intent_source(source_title: str) -> bool:
+    """Return whether `source_title` denotes a synthesized task-charter or revision-update block."""
+    return source_title.strip().startswith(_TASK_CHARTER_INTENT_SOURCE_PREFIXES)
 
 
 def extract_operator_intent_headings(raw_text: str) -> list[str]:

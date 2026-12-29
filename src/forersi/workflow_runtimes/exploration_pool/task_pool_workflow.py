@@ -472,7 +472,9 @@ class TaskPoolWorkflow(BaseWorkflow):
         """Return non-duplicated task revision directives and `operator_intent.md` pointer for non-blind roles."""
         if agent.role_name == "Checker":
             return ()
-        from forersi.workflow_runtimes.handoffs.register import build_operator_intent_pointer_lines
+        from forersi.workflow_runtimes.handoffs.intent_projection import (
+            build_operator_intent_pointer_lines,
+        )
 
         directive_lines: list[str] = []
         intent_path = operator_intent_file_path(self.session_directory)

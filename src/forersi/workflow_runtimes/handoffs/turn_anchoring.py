@@ -40,16 +40,18 @@ from forersi.workflow_runtimes.handoffs.history import (
     live_heritage_path,
     refresh_seat_live_heritage,
 )
-from forersi.workflow_runtimes.handoffs.register import (
-    append_working_register_reminder,
+from forersi.workflow_runtimes.handoffs.intent_projection import (
     format_operator_intent_compact_summary_block,
     format_operator_intent_context_block,
     format_operator_intent_delta_block,
-    persist_operator_intent_delivery,
     read_active_operator_intent_lines,
     read_operator_intent_block_signatures,
     read_operator_intent_note_signatures,
     read_operator_intent_snapshot,
+)
+from forersi.workflow_runtimes.handoffs.register import (
+    append_working_register_reminder,
+    persist_operator_intent_delivery,
 )
 from forersi.workflow_runtimes.handoffs.turn_errors import TURN_RUNTIME_EXCEPTIONS
 from forersi.workflow_runtimes.state_graph import InboxMessage, format_bounded_inbox_notes
@@ -125,9 +127,7 @@ def resolve_mounted_skills(
         return ()
     requested_set = set(requested_names)
     return tuple(
-        skill
-        for skill in all_skills
-        if skill.slug in requested_set or skill.name in requested_set
+        skill for skill in all_skills if skill.slug in requested_set or skill.name in requested_set
     )
 
 
@@ -353,7 +353,9 @@ def commit_delivered_operator_intent(agent: BaseAgent) -> None:
                 agent.last_dispatched_operator_intent_task_revision
             )
         agent.last_dispatched_operator_intent_task_revision = 0
-        agent.delivered_operator_intent_seen_notes = agent.last_dispatched_operator_intent_seen_notes
+        agent.delivered_operator_intent_seen_notes = (
+            agent.last_dispatched_operator_intent_seen_notes
+        )
         agent.last_dispatched_operator_intent_seen_notes = ()
         updated = True
     elif agent.last_dispatched_operator_intent_blocks:
@@ -412,7 +414,8 @@ async def prepare_queued_turn_dispatch(
 
     try:
         if (
-            proactive_rotation_reason := agent.agent_runtime.consume_missing_session_briefing_reason()
+            proactive_rotation_reason
+            := agent.agent_runtime.consume_missing_session_briefing_reason()
         ) is not None:
             agent.clear_prompt_observation_state()
             if agent.role_name != "Checker":
@@ -460,11 +463,16 @@ async def prepare_queued_turn_dispatch(
         agent.last_reanchored_compaction_events = agent.observed_compaction_events
 
         intent_session_dir = agent.resolve_operator_intent_session_dir()
-        intent_path, current_digest, _, full_intent_text = read_operator_intent_snapshot(
-            intent_session_dir
-        )
+        intent_snapshot = read_operator_intent_snapshot(intent_session_dir)
+        current_digest = intent_snapshot.digest
+        full_intent_text = intent_snapshot.full_text
         active_intent_lines = (
-            read_active_operator_intent_lines(intent_path.parent) if current_digest else []
+            read_active_operator_intent_lines(
+                intent_snapshot.path.parent,
+                raw_text=full_intent_text,
+            )
+            if current_digest
+            else []
         )
         expected_intent_body = (
             "\n".join(active_intent_lines).strip() if active_intent_lines else full_intent_text
@@ -530,15 +538,22 @@ async def prepare_queued_turn_dispatch(
                     delivered_blocks=agent.delivered_operator_intent_blocks,
                     delivered_task_revision=agent.delivered_operator_intent_task_revision,
                     seen_note_blocks=agent.delivered_operator_intent_seen_notes,
+                    snapshot=intent_snapshot,
                 )
             elif use_compact_summary:
                 (
                     intent_context_block,
                     _,
                     current_intent_blocks,
-                ) = format_operator_intent_compact_summary_block(intent_session_dir)
+                ) = format_operator_intent_compact_summary_block(
+                    intent_session_dir,
+                    snapshot=intent_snapshot,
+                )
             else:
-                intent_context_block, _ = format_operator_intent_context_block(intent_session_dir)
+                intent_context_block, _ = format_operator_intent_context_block(
+                    intent_session_dir,
+                    snapshot=intent_snapshot,
+                )
             agent.last_dispatched_operator_intent_digest = current_digest
             agent.last_dispatched_operator_intent_blocks = current_intent_blocks
             agent.last_dispatched_operator_intent_task_revision = current_task_rev
@@ -840,12 +855,17 @@ async def apply_interactive_tool_result_anchors(
 def _build_interactive_compaction_reanchor_payload(agent: BaseAgent) -> str:
     """Assemble uncapped 4D re-anchor context (`operator_intent.md`, heritage, register) for Coordinator."""
     intent_session_dir = agent.resolve_operator_intent_session_dir()
-    _, current_digest, _, full_intent_text = read_operator_intent_snapshot(intent_session_dir)
+    intent_snapshot = read_operator_intent_snapshot(intent_session_dir)
+    current_digest = intent_snapshot.digest
+    full_intent_text = intent_snapshot.full_text
     intent_block = ""
     if current_digest:
         from forersi.workflow_runtimes.exploration_pool import task_state
 
-        intent_block, _ = format_operator_intent_context_block(intent_session_dir)
+        intent_block, _ = format_operator_intent_context_block(
+            intent_session_dir,
+            snapshot=intent_snapshot,
+        )
         current_task_rev, _ = task_state.read_latest_task_revision_with_number(intent_session_dir)
         agent.last_dispatched_operator_intent_digest = current_digest
         agent.last_dispatched_operator_intent_blocks = read_operator_intent_block_signatures(
