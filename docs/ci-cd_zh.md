@@ -11,7 +11,7 @@ ForeRSI 直接针对用户实际安装的发行包做自动化测试：每次 CI
 
 ## 测试原则
 
-- 只维护简单实用的真实端到端主链路，不新增孤立单测：在连贯的真实会话流程里一次验通安装包导入、`forersi-terminal` 启停、回环 MCP 调用、SQLite 与 Git 谱系存储、`.workflow-switch` 故障回滚、报表渲染与进展界面；日常开发不往 `tests/` 新增针对内部函数或局部类的单元测试，深层分支正确性依靠开发期真数据一次性探针（验完即清）与完整模块调用链逻辑核查。
+- 只维护简单实用的真实端到端主链路，不新增孤立单测：在连贯的真实会话流程里一次验通安装包导入、`forersi-terminal` 启停、回环 MCP 调用、SQLite 与 Git 谱系存储、`.workflow-switch` 故障回滚、报表渲染与进展界面。日常开发不往 `tests/` 新增针对内部函数或局部类的单元测试，依靠开发期真数据一次性探针（验完即清）与完整模块调用链逻辑核查保证正确性。
 - 真实进程，零 Mock，零接口费用：测试直接跑在真实的 SQLite 数据库、本地套接字与终端服务进程上，不打假桩，也不在测试或 CI 中请求外部付费大模型接口。
 - 在仓库外验证构建产物：可编辑安装（`-e .`）直接读取源码目录，容易漏掉未写进 `package-data` 的资源文件；CI 统一先构建 `.whl`，再装进仓库外独立目录运行测试。
 
@@ -38,7 +38,8 @@ pull_request / push (main)
   |
   --> pre-commit（YAML/JSON/TOML、actionlint、ruff、三平台 ty 检查、仓库卫生检查；
                   改动涉及 terminal/ 或 docs/assets/ 时加跑三平台 rustfmt 与 clippy）
-  --> [仅修改 Markdown 文档、非随包 tasks/*.md 或 site/ 时自动跳过构建]
+  --> [仅修改非随包文档、非随包 tasks/*.md 或 site/ 时自动跳过构建；
+       随包分发的 README.md 与 tasks/kaggle/* 变动仍执行 wheel 与端到端验证]
         uv build --wheel --> twine check --strict
           --> 隔离环境 `uv run --isolated --no-project --with dist/*.whl`
               运行 `pytest tests/`
@@ -48,13 +49,13 @@ pull_request / push (main)
 
 ## Pull Request 自动标签与发版分类
 
-[.github/workflows/labeler.yaml](../.github/workflows/labeler.yaml) 通过 `actions/labeler@v6`（开启 `sync-labels: true`）按 [.github/labeler.yml](../.github/labeler.yml) 同步模块标签，并根据标题前导方括号标签同步类型标签（`[Feat]` 对应 `enhancement`，`[Fix]` 与 `[Bug]` 对应 `bug`）。仓内分支发起的 Pull Request 在 `pull_request` 事件（`opened`、`synchronize`、`reopened`、`edited`）上即时运行；外部 Fork 发起的 Pull Request 则在 `CI` 完成后通过 `workflow_run` 于 `main` 分支受信任上下文运行。两条路径都只申请 `contents: read` 与 `pull-requests: write` 权限，全程通过 GitHub API 读写元数据，不检出不可信的分支代码。
+[.github/workflows/labeler.yaml](../.github/workflows/labeler.yaml) 通过 `actions/labeler@v6` 按 [.github/labeler.yml](../.github/labeler.yml) 同步模块标签，并将标题前导方括号映射为类型标签（`[Feat]` 对应 `enhancement`，`[Fix]` 与 `[Bug]` 对应 `bug`）。仓内分支发起的 Pull Request 在 `pull_request` 事件上即时运行；外部 Fork 发起的 Pull Request 在 `CI` 完成后通过 `workflow_run` 于 `main` 受信任上下文运行。两条路径只申请只读内容权限与 PR 标签写权限，全程通过 GitHub API 读写元数据，不检出不可信分支代码。
 
 推送版本标签发版时，[.github/release.yml](../.github/release.yml) 按同一套模块标签自动分栏生成 GitHub Release 说明，并过滤带有 `duplicate` 标签的条目。
 
 ## 持续交付（`release.yaml`）
 
-[setup.py](../setup.py) 将 `forersi-terminal` 编译为独立可执行文件，输出不绑定特定 Python 小版本 ABI 的平台包（`py3-none-<platform>`）。每次发版只需构建 5 个原生平台 wheel 和 1 个源码包（`sdist`）。
+[setup.py](../setup.py) 将 `forersi-terminal` 编译为独立可执行文件，输出不绑定特定 Python 小版本 ABI 的平台包（`py3-none-<platform>`）。每次发版构建 5 个原生平台 wheel 和 1 个源码包（`sdist`），无需按 Python 小版本成倍重复打包。
 
 [.github/workflows/release.yaml](../.github/workflows/release.yaml) 支持手动触发 `workflow_dispatch` 演练与推送 `v*` 标签正式发版：
 

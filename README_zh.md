@@ -23,16 +23,16 @@ ForeRSI 是一个开源命令行工具与内置终端工作区，把本机已安
 uv tool install --python 3.13 forersi
 ```
 
-安装后可在任意目录直接运行内置 CPU [房价回归预测](tasks/kaggle/house-prices-cpu_zh.md)示例（免 GPU、免克隆、免手动下载；省略 `--workflow` 默认走双层 `rsi-default`，加 `--workflow task-default` 可跑 10 分钟单层直跑模式），或进入你的任意 Git 仓库省略 `--task` 直接对话启动：
+安装后可在任意目录直接运行内置 CPU [房价回归预测](tasks/kaggle/house-prices-cpu_zh.md)示例，免 GPU、免克隆、免手动下载。省略 `--workflow` 默认启动双层 `rsi-default`，传入 `--workflow task-default` 则跑 10 分钟单层直跑模式。你也可以进入自有 Git 仓库省略 `--task` 直接对话启动：
 
 ```bash
 forersi --session house-prices --task house-prices-cpu_zh
 forersi --session my-task --harness claude
 ```
 
-若本机尚未安装对应 Agent CLI，启动时会自动下载并引导终端登录，随后打开成员窗格与 `Work progress` 界面。默认后端为 `pi`，通过 `--harness` 与 `--model` 可切换为 `claude`、`codex` 或 `agy`（`agy` 默认 `gemini-4-neon` 与 `high` 推理强度，其余后端默认 `medium`）。
+若本机尚未安装对应 Agent CLI，启动时会自动下载并引导终端登录，随后打开成员窗格与 `Work progress` 界面。默认后端为 `pi`，传入 `--harness` 与 `--model` 可切换为 `claude`、`codex` 或 `agy`。Antigravity（`agy`）默认选用 `gemini-4-neon` 与高档推理强度，其余后端默认中等强度。
 
-会话默认设置 `$80` 美元预算上限（双层 `rsi-default` 下合并覆盖内外层开销）。如果想先低成本试跑（例如限制 `$5` 或 10 分钟），可在任务文件或 Coordinator 对话里直接说明预算，或在会话打开后按 `b` 实时调低（命令行 `--budget` 参数仅适用于 `forersi check`）。
+会话默认设置 $80 美元预算上限，在双层 `rsi-default` 下合并覆盖内外层开销。想先小成本试跑（例如限制 $5 或 10 分钟），可在任务文件或 Coordinator 对话里直接说明预算，或在面板打开后按 `b` 实时调低。命令行 `--budget` 参数仅适用于 `forersi check`。
 
 <details>
 <summary>更多安装方式（pip、源码可编辑安装、更新卸载与 HTTP 代理）</summary>
@@ -99,25 +99,25 @@ export NO_PROXY=localhost,127.0.0.1,::1
 <details>
 <summary>沐曦 24 卡 1P2D 七项子机制归因、四重防作弊护栏与透明边界</summary>
 
-从已开启全套生产配置的基线 `#0`（1,792 条完整 ShareGPT `3072` 输入 / `1024` 输出零截断压测下，`c=32` `1818.70 tok/s`、`c=64` `2978.59 tok/s`、`c=128` `3633.46 tok/s`，`GSM8K 29/30 = 96.67%`）出发，ForeRSI 经三阶段累计 `61.9 小时`活跃运行时长的演进，在算子、静态图、通信与调度上取得净增益。
+从已开启全套生产配置的基线 #0 出发（1,792 条完整 ShareGPT 3072 输入 / 1024 输出零截断压测下，c=32 为 1818.70 tok/s、c=64 为 2978.59 tok/s、c=128 为 3633.46 tok/s，GSM8K 29/30 = 96.67%），ForeRSI 经三阶段累计 61.9 小时活跃运行时长演进，在算子、静态图、通信与调度上取得净增益。
 
-核心吞吐提升来自七项经核验的机制，最终合流至统一主干 `#81`（`c=128` `6465.21 tok/s`、`c=64` `4768.76 tok/s`、`c=32` `3046.75 tok/s`，TPOT `8.95 ms`）：
+核心吞吐提升来自七项经核验的机制，最终合流至统一主干 #81（c=128 为 6465.21 tok/s、c=64 为 4768.76 tok/s、c=32 为 3046.75 tok/s，TPOT 8.95 ms）：
 
-- 线性注意力验证核：编写适配 `64-lane` 波前几何的 `WY6` 六阶并行 KDA 核函数。
+- 线性注意力验证核：编写适配 64-lane 波前几何的 `WY6` 六阶并行 KDA 核函数。
 - FFN 前置量化通信：在全 45 层 FFN 集合通信之前完成 INT8 量化，压缩跨卡流量。
-- 多网卡 KV 传输：按双 PCIe 根亲和将 Mooncake 连续页条带化到四张 `200 Gb/s` RoCEv2 网卡。
+- 多网卡 KV 传输：按双 PCIe 根亲和将 Mooncake 连续页条带化到四张 200 Gb/s RoCEv2 网卡。
 - 头岛分片与精确采样：四卡 `MX1` 头岛分片配合保序 64 位整数 `argmax`，消除汇总热点。
-- 投机草稿早裁剪：在 NextN 写入 KV 后将激活从 `6x` 提前裁剪为 `1x`。
-- 双流专家分发：采用无损专家双流即时门铃与原地清零计数（`#69`，`c=32` 峰值 `3052.80 tok/s`，TPOT `8.96 ms`，与 `#43` 逐位一致 `k3_kl_max = 3.350301` 零漂移）。
-- 预填重放与满桶合流：对齐预填重放槽位并解除 `POST_REPLAY` 双缓冲同步等待（`#73`，`6446.34 tok/s`），通过满桶门控预填栅栏将 `#69` 与 `#73` 合流进 `#81`。
+- 投机草稿早裁剪：在 NextN 写入 KV 后将激活从 6x 提前裁剪为 1x。
+- 双流专家分发：采用无损专家双流即时门铃与原地清零计数（#69，c=32 峰值 3052.80 tok/s，TPOT 8.96 ms，与 #43 逐位一致 `k3_kl_max = 3.350301` 零漂移）。
+- 预填重放与满桶合流：对齐预填重放槽位并解除 `POST_REPLAY` 双缓冲同步等待（#73，6446.34 tok/s），通过满桶门控预填栅栏将 #69 与 #73 合流进 #81。
 
-每一项晋升成绩都受四重防评测作弊物理护栏约束。正式压测双端关闭前缀缓存（`--disable-radix-cache` 并在各阶段前后显式执行 `/flush_cache`，核验 `1792 / 1792` 零报错且 `#cached-token = 0`），其中 `#69` 与 `#73` 运行无热钩子冷启动 `--hot-hook 0`，合流主干 `#81` 在洁净 `#69` 常驻容器上通过 `hot_reload` 满量验证。输出校验覆盖无缓存与前缀缓存双态 teacher-forced KL 散度、GSM8K 零精度回退（`#0` 与 Stage 3 晋升主干均为 `29/30 = 96.67%` 严格持平）以及客户端重分词误差控制在 `0.034%` 以内。评测脚本加操作系统只读权限与 SHA-256 校验锁，全新零历史会话中的 `Checker` 通读相对 `#0` 的累积代码差异，作弊作废节点为 `0` 个（本场作者与 `Checker` 同为 `gemini-4-carbon`，框架支持另行配置异构模型家族）。
+每一项晋升成绩都受四重防评测作弊物理护栏约束。正式压测双端关闭前缀缓存（`--disable-radix-cache` 并在各阶段前后显式执行 `/flush_cache`，核验 1792/1792 零报错且零前缀缓存命中），其中 #69 与 #73 运行无热钩子冷启动 `--hot-hook 0`，合流主干 #81 在洁净 #69 常驻容器上通过 `hot_reload` 满量验证。输出校验覆盖无缓存与前缀缓存双态 teacher-forced KL 散度、GSM8K 零精度回退（#0 与 Stage 3 主干均为 29/30 = 96.67% 严格持平）以及客户端重分词误差控制在 0.034% 以内。评测脚本加操作系统只读权限与 SHA-256 校验锁，全新零历史会话中的 `Checker` 通读相对 #0 的累积代码差异，作弊作废节点为 0 个。本场作者与 `Checker` 同为 `gemini-4-carbon`，框架支持另行配置异构模型家族。
 
-两项透明边界同样前置披露。`bfloat16` KDA 循环状态池相对 `#0` 的 `float32` 回退减半了显存与跨机状态带宽，属于有损精度折中，32K 至 64K 超长上下文递推漂移仍需单独补测覆盖。网卡拓扑方面，`#0` 采用单网卡默认参数 `mlx5_2`，调优阶段启用四张 PCIe 亲和网卡，同代码单网卡对照实验（`#184`，`5490.49` 对比 `5770.30 tok/s`）证实四网卡在 `c=128` 净贡献 `+279.81 tok/s`（`+5.10%`），其余端到端增益均来自算子、静态图与调度架构优化。
+两项透明边界同样前置披露。`bfloat16` KDA 循环状态池相对 #0 的 `float32` 回退减半了显存与跨机状态带宽，属于有损精度折中，32K 至 64K 超长上下文递推漂移仍需单独补测覆盖。网卡拓扑方面，#0 采用单网卡默认参数 `mlx5_2`，调优阶段启用四张 PCIe 亲和网卡；同代码单网卡对照实验（#184，5490.49 对比 5770.30 tok/s）证实四网卡在 c=128 净贡献 +279.81 tok/s（+5.10%），其余端到端增益均来自算子、静态图与调度架构优化。
 
 </details>
 
-ForeRSI 同时在 `knowledge/{general,inference,quantum,workflows}` 下随包提供 57 篇九小节纯 Markdown 领域知识文章（`general` 18 篇、`inference` 19 篇、`quantum` 14 篇、`workflows` 6 篇），每篇均附带独立 `verify_probe.py` 验证脚本并在 15 秒时限内验证通过（详见[知识包目录](knowledge/README_zh.md)）。
+ForeRSI 同时在 `knowledge/` 下随包提供 57 篇九小节纯 Markdown 领域知识文章（general 18 篇、inference 19 篇、quantum 14 篇、workflows 6 篇），每篇均附带独立 `verify_probe.py` 验证脚本并在 15 秒时限内验证通过（详见[知识包目录](knowledge/README_zh.md)）。
 
 ## 运行自有任务与控制会话
 
@@ -139,7 +139,7 @@ forersi --session my-serving \
 
 - 选对 `--workflow`：省略 `--workflow` 默认运行双层 `rsi-default`，无需额外的外层冷启动推理开销即可直接拉起内层任务会话，内层健康推进期外层保持 0 Token 休眠，仅在浮现流程瓶颈或整波结算时唤醒改进工作流。需要纯单层直跑时，代码工程、算法竞赛与表格建模传 `--workflow task-default`，大模型推理优化传 `--workflow task-inference` 并自动挂载内置五项推理加速技能。
 - 写好 `my-task.md`：写清目标指标与不可退让的公平边界、结果写入 `$ARTIFACTS_DIR` 的评测命令、本地显卡配额或通过免密 `ssh` 与 `rsync` 驱动远端常驻容器的方式，以及角色并发和时长或费用预算（见[编写任务说明](docs/guide_zh.md#编写任务说明)与[示例任务](tasks/README_zh.md)）。
-- 挂载技能与知识包：在命令行传入 `--skill` 或 `--knowledge` 指定目录路径，或指定放在 Git 忽略目录 `local/skills/`、`local/knowledge/` 及用户配置目录里的名称，ForeRSI 会将它们快照进会话 `runtime/skills/` 与 `runtime/knowledge/`（见[挂载自定义与私有技能](docs/guide_zh.md#挂载自定义与私有技能)与[挂载自定义与私有知识包](docs/guide_zh.md#挂载自定义与私有知识包)）。
+- 挂载技能与知识包：传入 `--skill` 或 `--knowledge` 指定目录路径，或填写放在 Git 忽略目录 `local/` 与用户配置目录里的名称。ForeRSI 会将其快照进会话运行目录，并在全部四个 CLI 后端上隔离宿主机无关个人技能（见[挂载自定义与私有技能](docs/guide_zh.md#挂载自定义与私有技能)与[挂载自定义与私有知识包](docs/guide_zh.md#挂载自定义与私有知识包)）。
 - 单队列多方向开 `--elastic-slots`：多条 `Explorer` 探索分支共用单台实验机或单个远端容器排队评测时，加上 `--elastic-slots` 允许角色在前序分支等待评测期间扩展至最高 2 倍槽位继续写新方案，防止实验排队堵住探索。
 
 ### 调大并发、多账号池与集群规模
@@ -171,7 +171,7 @@ SESSION       WORKFLOW     WORKFLOW_STATE  TERMINAL_SERVER
 house-prices  rsi-default  running         running
 ```
 
-当会话因触达时长、美元（默认 `$80`）或 Token 预算上限暂停时，执行 `forersi --session house-prices` 打开面板点击顶部提示栏的 `[+2h 并恢复]` 或 `[+$80 并恢复]`（或按 `b` 修改预算上限）。想开启新一轮会话并只读继承上一轮已验证的前沿节点时，传入 `--reference house-prices`。
+当会话因触达时长、美元（默认 $80）或 Token 预算上限暂停时，执行 `forersi --session house-prices` 打开面板，点击顶部提示栏的 `[+2h 并恢复]` 或 `[+$80 并恢复]`，或按 `b` 修改预算。如果希望长任务在不压低总预算的前提下分段复盘，启动或恢复时传入 `--pause-after-cost USD`（或在 `b` 面板设置再花自动暂停）。想开启新一轮会话并只读继承上一轮已验证的前沿节点时，传入 `--reference house-prices`。
 
 正式启动长任务前，可用 `forersi check` 做半秒级零 Token 静态校验或打开交互式只读走查，核对工作流状态图、工具签名与完整渲染提示词（无头 `--timeout` 与 `--budget` 参数见 [CLI 参考](docs/cli_zh.md)）：
 

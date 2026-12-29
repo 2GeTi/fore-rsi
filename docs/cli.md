@@ -7,7 +7,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 English | [简体中文](cli_zh.md)
 
-Command syntax, subcommands, option defaults, environment variables, exit codes, and session directory layout for `forersi` (with aliases fore-rsi and frsi).
+Command syntax, subcommands, option defaults, environment variables, exit codes, and session directory layout for `forersi` (with aliases `fore-rsi` and `frsi`).
 
 - Task setup, sign-in, and `Work progress`: see the [User Guide](guide.md)
 - Built-in workflow map and Python SDK reference: see [Custom Workflows](workflows.md)
@@ -93,7 +93,7 @@ Inside an attached workspace, click the detach button in the sidebar footer or p
 | `--detach` | `False` | Start a new session or `resume` a saved one in the background; on `forersi check`, print reports directly to standard output without opening the TUI |
 | `--static-only` | `False` | Valid with `forersi check` only: run zero-token static contract and compiler checks and exit immediately |
 | `--allow-risk` | `False` | Valid with `forersi check` only: exit `0` instead of `3` when Layer 2 reports `RISK` findings with zero `BLOCKED` pillars |
-| `--timeout SECONDS` | None | Valid with `forersi check` only: wall-clock timeout in seconds for the Layer 2 read-only source walkthrough (uses the built-in limit when omitted) |
+| `--timeout SECONDS` | `900` | Valid with `forersi check` only: wall-clock timeout in seconds for the Layer 2 read-only source walkthrough |
 | `--budget USD` | None | Valid with `forersi check` on `pi` only: stop Layer 2 once estimated spend exceeds `USD` (task session runtime, USD, and token budgets live in `--task` or the `b` / `a` Accounts & Budgets panel) |
 
 ## Workflow and agent options
@@ -105,18 +105,18 @@ The Scope column below shows whether each option applies on initial launch, `res
 | `--workflow TARGET` | `rsi-default` | Run / Resume / Check | Built-in workflow name, installed plugin, local directory, Python script path, or `module:ClassName` |
 | `--task PATH` / `NAME` | None | Run / Check | Markdown task file path or built-in starter name (`house-prices-cpu`, `house-prices-cpu_zh`) |
 | `--reference SESSION [...]` | None | Run / Check | Mount one or more prior session names or directories read-only; accepts space-separated, comma-separated, or repeated flags (see [User Guide](guide.md#continue-or-migrate-sessions)) |
-| `--skill TARGET [...]` | None | Run / Resume / Check | Mount one or more optional Agent Skills by bare name, category subpath, or local directory path (`local/skills/`, `<user_config_dir>/skills/`, or `skills/`; mentioning a skill in `--task` alone does not load it); expands parent category folders, snapshots into `<session>/runtime/skills/` (additive on `resume`), isolates seats from unrelated host personal skills across all four CLI backends, and excludes blind `Checker` reviews and read-only `check` walkthroughs |
-| `--knowledge TARGET [...]` | None | Run / Resume / Check | Mount read-only knowledge packages or `<pkg>/<category>` slices by name or directory path across `local/knowledge/`, `knowledge/`, and `<user_config_dir>/knowledge/`. Validates nine-section `index.md` trees, merges matching `local/knowledge/` private companion overlays into `<session>/runtime/knowledge/` (additive on `resume`), and excludes blind `Checker` reviews and `check` walkthroughs (see [Knowledge Guide](../knowledge/README.md)) |
+| `--skill TARGET [...]` | None | Run / Resume / Check | Mount optional Agent Skills by explicit path, bare name, or category subpath in precedence order: explicit path, `local/skills/`, project `skills/`, `<user_config_dir>/skills/`, and packaged `skills/`. Expands parent folders, snapshots into `<session>/runtime/skills/` (additive on `resume`), isolates seats from unrelated host personal skills across all four CLI backends, and skips blind `Checker` and `check` runs (mentioning a skill in `--task` alone does not load it) |
+| `--knowledge TARGET [...]` | None | Run / Resume / Check | Mount read-only knowledge packages or `<pkg>/<category>` slices by explicit path or name in precedence order: explicit path, `local/knowledge/`, project `knowledge/`, `<user_config_dir>/knowledge/`, and packaged `knowledge/`. Validates nine-section `index.md` trees, merges `local/knowledge/` companion overlays into `<session>/runtime/knowledge/` (additive on `resume`), and skips blind `Checker` and `check` runs (see [Knowledge Guide](../knowledge/README.md)) |
 | `--account-profile SPEC [...]` | All saved profiles | Run / Resume | Select this session's enabled OAuth profile subset or pin `<seat>=<profile>` (`<seat>=all` to unpin) by email label or profile ID (`default`, `acct-*`), with optional `agy:`, `codex:`, `claude:`, or `pi:` prefixes |
 | `--harness {pi,codex,claude,agy}` | `pi` | Run / Check | Default CLI backend for roles without a per-role assignment (`antigravity` accepted as alias) |
-| `--model STR` | Backend default | Run / Resume / Check | Model identifier for the entry role (or read-only walkthrough reviewer on `check`; `agy` defaults to `gemini-4-neon`) |
-| `--effort LEVEL` | Backend default | Run / Resume / Check | Reasoning effort level (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`) for the entry role or read-only walkthrough reviewer (`agy` defaults to `high`, others to `medium`) |
+| `--model STR` | Backend default | Run / Resume / Check | Model identifier for the entry role (or read-only walkthrough reviewer on `check`; `agy` OAuth/ADC defaults to `gemini-4-neon`) |
+| `--effort LEVEL` | Backend default | Run / Resume / Check | Reasoning effort for the entry role or read-only walkthrough reviewer: `agy` supports `low` to `xhigh` (default `high`), `claude` supports `low` to `max` (default `medium`), `codex` supports `minimal` to `xhigh` (default `medium`), and `pi` supports `off` to `max` (default `medium`); unsupported combinations exit `2` |
 | `--max-attempts INT` | `3` | Run / Resume | Maximum retry rounds per required tool call, proposal, review, or completion check (at least `1`) |
 | `--elastic-slots` | `False` | Run / Resume | Allow roles to open up to 2x concurrent slots while earlier members await downstream evaluations |
 | `--auto-resume-on-quota-reset` | `False` | Run / Resume | Resume automatically from checkpoint after rolling quota resets and unexpected host process kills |
-| `--pause-after-cost USD` | None | Run / Resume | Pause cleanly at a one-shot review checkpoint after spending an additional `USD` from this launch or resume (counts combined outer and managed inner spend on `rsi-default`, stays hidden from all agents without altering total task budgets, preserves the remaining watermark across quota auto-resume, and clears once triggered or on a plain `forersi resume`) |
+| `--pause-after-cost USD` | None | Run / Resume | Arm a one-shot review pause after spending an additional `USD` from this launch or resume. Sums outer and managed inner spend on `rsi-default`, stays hidden from all agents without changing total budgets, survives quota auto-resume, and clears once triggered or on a plain `forersi resume` |
 
-Each `--account-profile` entry writes `<session>/runtime/harnesses/<harness>/oauth_profiles.json` (`0600`) without modifying global `active.json`. Pass a profile list (`codex:default,acct-99a1b2c3`), `<seat>=<profile>` to pin a seat across `-2` and `-3` rotations while leaving remaining profiles enabled for other seats, `<seat>=all` to clear a seat pin, or `agy:all` on `resume` to re-enable all saved accounts and clear prior pins:
+Each `--account-profile` entry writes `<session>/runtime/harnesses/<harness>/oauth_profiles.json` (mode `0600`) without modifying global `active.json`. Pass a profile list (`codex:default,acct-99a1b2c3`), pin a seat across `-2` and `-3` rotations (`<seat>=<profile>`) while leaving remaining saved profiles enabled for other seats, clear a seat pin with `<seat>=all`, or pass `agy:all` on `resume` to re-enable all saved accounts and clear prior pins:
 
 ```bash
 forersi --session multi-acct --harness agy \
