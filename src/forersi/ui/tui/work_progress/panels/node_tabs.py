@@ -66,10 +66,8 @@ from forersi.ui.tui.work_progress.panels.detail_widgets import (
     format_overview_number,
     split_balanced_chunks,
 )
-from forersi.ui.tui.work_progress.panels.overview_tab import (
-    build_measurement_color_legend,
-    format_subworkflow_progress_text,
-)
+from forersi.ui.tui.work_progress.panels.overview_benchmark import build_measurement_color_legend
+from forersi.ui.tui.work_progress.panels.overview_model import format_subworkflow_progress_text
 from forersi.ui.tui.work_progress.session.node_projection import (
     ProvisionalNode,
     resolve_provisional_visual,

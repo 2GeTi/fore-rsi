@@ -28,6 +28,7 @@ from forersi.ui.tui.work_progress.graphs.sidecar_graphs import (
     WatchdogAuditNode,
     extract_watchdog_review_number,
 )
+from forersi.ui.tui.work_progress.graphs.team_cards import describe_member_activity
 from forersi.ui.tui.work_progress.i18n import (
     COLOR_AMBER,
     COLOR_BLUE,
@@ -62,11 +63,12 @@ from forersi.ui.tui.work_progress.panels.node_tabs import (
     render_proposal_view,
     render_provisional_proposal_view,
 )
-from forersi.ui.tui.work_progress.panels.overview_tab import (
+from forersi.ui.tui.work_progress.panels.overview_model import (
     OVERVIEW_NOTE_CELLS,
-    active_prenode_activities,
-    render_overview_view,
+    BenchmarkSkeletonModel,
+    build_overview_render_context,
 )
+from forersi.ui.tui.work_progress.panels.overview_tab import render_overview_view
 from forersi.ui.tui.work_progress.session.node_projection import ProvisionalNode
 from forersi.ui.tui.work_progress.session.node_timing import provisional_timing_signature
 from forersi.workflow_runtimes.exploration_pool import ExplorationItem
@@ -173,7 +175,7 @@ class ProgressDetails(Vertical):
         self.overview_static_cache: (
             tuple[object, list[RenderableType], list[RenderableType]] | None
         ) = None
-        self.overview_benchmark_cache: tuple[object, object] | None = None
+        self.overview_benchmark_cache: tuple[object, BenchmarkSkeletonModel] | None = None
         self._next_render_token: int = 1
         self.last_resize_width: int = -1
         self.read_error = ""
@@ -400,70 +402,38 @@ class ProgressDetails(Vertical):
         is_root = self.app.is_root_view
         session_scope = (self.app.session_directory, is_root)
         section_sig = tuple(sorted(self.section_states.items()))
-        charts_view = getattr(self.app, "charts_view", None)
-        active_chart_kind = getattr(charts_view, "chart_kind", "milestones")
-        active_y_mode = getattr(charts_view, "y_mode", "raw")
-        pause_target = self.app.resolve_pause_alerts().active_bar_target
-        pause_sig = (
-            pause_target.diagnostic
-            if pause_target is not None
-            else self.app.current_pause_diagnostic()
-        )
 
         # Mode 1a: Leftmost session-wide `Overview` (concise goal, highlights, metrics, branches).
         if self.tab == "overview-tab":
-            baseline_sig = tuple(
-                (key, base.value, base.source.exploration_id)
-                for key, base in sorted(self.app.baselines.items())
-            )
-            avail_width = self.available_content_width()
-            prenode_sig = tuple(active_prenode_activities(self))
-            active_timing_sig = self.app.active_nodes_timing_signature(include_minutes=True)
-            acct_sig = (
-                self.app.team_snapshot.oauth_pools,
-                tuple(
-                    (m.workgroup, m.agent, m.account_profile, m.account_label)
-                    for m in self.app.team_snapshot.members
+            overview_ctx = build_overview_render_context(
+                self,
+                describe_member=lambda member, state: describe_member_activity(
+                    member,
+                    state,
+                    snapshot=self.app.team_snapshot,
+                    language=self.app.language,
+                    effective_items_by_id=self.app.effective_items_by_id,
                 ),
             )
-            sig = (
-                session_scope,
-                lang,
-                avail_width,
-                self.app.task_goal,
-                self.app.workflow_state,
-                self.app.stop_reason,
-                self.app.task_stop,
-                self.app.show_live_progress,
-                round(self.app.usage_summary.active_seconds or 0.0) // 60,
-                pause_sig,
-                self.app.has_task_report,
-                tuple(self.app.report_paths),
-                self.app.session_progress,
-                prenode_sig,
-                active_timing_sig,
-                tuple(self.app.items),
-                self.app.root_inner_sessions if is_root else (),
-                getattr(self.app, "inner_experiment_pulse", None) if is_root else None,
-                getattr(self.app, "resource_telemetry", None),
-                baseline_sig,
-                acct_sig,
-                active_chart_kind,
-                active_y_mode,
-                section_sig,
-            )
+            sig = overview_ctx.pane_signature
             if self.pane_signatures.get(pane_id) != sig:
                 hit = self._lookup_cached_pane_render(pane_id, sig)
                 self.update_pane_if_changed(
                     pane_id,
                     body_id,
                     sig,
-                    hit[1] if hit is not None else render_overview_view(self),
+                    hit[1] if hit is not None else render_overview_view(self, context=overview_ctx),
                 )
             return
 
         # Mode 1b: Session-wide `Cost & usage` breakdown (`<session>/runtime/usage.json`).
         if self.tab == "cost-tab":
+            pause_target = self.app.resolve_pause_alerts().active_bar_target
+            pause_sig = (
+                pause_target.diagnostic
+                if pause_target is not None
+                else self.app.current_pause_diagnostic()
+            )
             usage = self.app.usage_summary
             hb_sig = tuple(sorted(self.app.task_budgets.harness_budgets.items()))
             members_sig = tuple(
