@@ -22,11 +22,9 @@ from forersi.config import Config
 from forersi.logging import setup_logging
 from forersi.sessions.host import reset_stopped_terminal_session
 from forersi.sessions.manager import bind_session_storage, session_startup, unbind_session_storage
-from forersi.sessions.remote_mirror import (
-    RemoteSessionMirror,
-    prune_stale_remote_mirrors,
-    run_oneshot_remote_query,
-)
+from forersi.sessions.remote_mirror.protocol import run_oneshot_remote_query
+from forersi.sessions.remote_mirror.session import RemoteSessionMirror
+from forersi.sessions.remote_mirror.storage import prune_stale_remote_mirrors
 from forersi.ui.tui.host_terminal import maybe_handoff_to_gpu_terminal
 from forersi.ui.tui.tui_runner import (
     TuiRunner,
@@ -134,8 +132,7 @@ async def view_remote_ssh_session(
             storage_bound = True
             await terminal.start_server(saved=True)
             workspace_id = await terminal.prepare()
-            mirror.mounted_workspace_id = workspace_id
-            mirror.entry_archive_path = terminal.progress_archive
+            mirror.mount_workspace(workspace_id, entry_archive_path=terminal.progress_archive)
         sync_task = asyncio.create_task(mirror.run_sync_loop())
         await terminal.run(progress=True, live=False)
     finally:

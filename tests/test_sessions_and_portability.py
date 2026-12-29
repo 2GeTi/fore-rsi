@@ -32,11 +32,9 @@ from forersi.sessions.manager import (
     stop_inactive_session,
 )
 from forersi.sessions.portability import rebase_relocated_session_directory
-from forersi.sessions.remote_mirror import (
-    RemoteSessionMirror,
-    local_mirror_identity,
-    read_next_protocol_frame,
-)
+from forersi.sessions.remote_mirror.protocol import read_next_protocol_frame
+from forersi.sessions.remote_mirror.session import RemoteSessionMirror
+from forersi.sessions.remote_mirror.storage import local_mirror_identity
 from forersi.sessions.remote_responder import REMOTE_HOST_RESOURCES_RELATIVE_PATH
 from forersi.ui.tui.work_progress.session.resource_status import read_resource_telemetry
 from forersi.utils.paths import write_private_text
@@ -370,7 +368,11 @@ async def test_remote_session_mirror_batch_atomic_deltas_and_control_forwarding(
             assert missing_telemetry.host.disk_total_gib == 0.0
 
             # Verify control forwarding pauses while an incremental multi-chunk batch is open.
-            mirror.batch_in_progress = True
+            mirror.apply_delta_frame(
+                {"type": "delta", "batch_complete": False, "updates": {}},
+                initial=False,
+            )
+            assert mirror.batch_in_progress is True
             write_private_text(stop_request_path(mirror.mirror_directory), "finish\n")
             await mirror.forward_local_controls()
             assert stop_request_path(mirror.mirror_directory).is_file()
@@ -378,7 +380,11 @@ async def test_remote_session_mirror_batch_atomic_deltas_and_control_forwarding(
 
             # Unlocking the batch forwards `push_task_revision`, `clear_task_stop`, `stop_request`,
             # and `resume_request` over live stdio to `remote_responder.py`, which applies them in order.
-            mirror.batch_in_progress = False
+            mirror.apply_delta_frame(
+                {"type": "delta", "batch_complete": True, "updates": {}},
+                initial=False,
+            )
+            assert mirror.batch_in_progress is False
             mirrored_root_stop = mirror.mirror_directory / "runtime" / "task" / "stop.json"
             assert mirrored_root_stop.is_file()
             mirrored_root_stop.unlink()

@@ -48,7 +48,7 @@ from forersi.reporting import (
 )
 from forersi.sessions.location import owns_native_harness_storage
 from forersi.sessions.manager import resolve_session_storage
-from forersi.sessions.remote_mirror import format_ssh_sync_warning_entry
+from forersi.sessions.remote_mirror.storage import format_ssh_sync_warning_entry
 from forersi.ui.tui.work_progress.graphs.sidecar_graphs import SidecarGraphPollCache
 from forersi.ui.tui.work_progress.graphs.sidecar_models import (
     CompanionSidecarBundle,

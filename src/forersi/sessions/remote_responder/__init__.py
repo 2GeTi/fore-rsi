@@ -69,7 +69,7 @@ if __name__ == "__main__":
 def build_remote_responder_bundle() -> bytes:
     """Assemble the seven stdlib responder modules into one executable UTF-8 Python 3.8+ script.
 
-    Called by `forersi.sessions.remote_mirror.encode_remote_responder_stdin_line` so remote hosts
+    Called by `forersi.sessions.remote_mirror.protocol.open_remote_responder_handshake` so remote hosts
     run the exact package source in memory over `ssh -T` stdin without writing temporary files or
     requiring `forersi` on the remote Python's `sys.path`.
     """

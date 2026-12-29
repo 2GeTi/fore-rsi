@@ -47,7 +47,7 @@ _STDIN_POLL_TIMEOUT_SECONDS = 0.5
 def run_remote_stdio_responder(encoded_argument: str | None = None) -> None:
     """Decode Base64 startup arguments and serve `list`, control, or continuous delta streaming.
 
-    Called as the entry point of the remote SSH bundle executed by `remote_mirror.py`.
+    Called as the entry point of the remote SSH bundle executed by `sessions/remote_mirror/protocol.py`.
 
     Responder flow:
         decode Base64 JSON request --> validate explicit `--output-dir` via `safe_expanduser`
