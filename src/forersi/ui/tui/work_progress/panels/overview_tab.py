@@ -34,6 +34,7 @@ from forersi.reporting.chart_layout import (
     supported_chart_y_modes,
 )
 from forersi.ui.tui.work_progress.graphs.charts_view import CHART_Y_MODE_OPTIONS
+from forersi.ui.tui.work_progress.graphs.team_cards import describe_member_activity
 from forersi.ui.tui.work_progress.i18n import (
     COLOR_AMBER,
     COLOR_BLUE,
@@ -1830,7 +1831,13 @@ def active_prenode_activities(
         actor = f"{wg_label} ({pnode.agent})"
         matched_member = members_by_key.get((pnode.workgroup, pnode.agent))
         activity = (
-            app.team_graph.describe_member_activity(matched_member, eff_state)
+            describe_member_activity(
+                matched_member,
+                eff_state,
+                snapshot=app.team_snapshot,
+                language=app.language,
+                effective_items_by_id=app.effective_items_by_id,
+            )
             if matched_member is not None
             else provisional_step_label(pnode.step, app.language)
         )
@@ -1848,7 +1855,13 @@ def active_prenode_activities(
             if member.step in ("study_environment", "check_reference_adoption", "resume_guidance"):
                 wg_label = localize_workgroup_name(member.workgroup, app.language, role=member.role)
                 actor = f"{wg_label} ({member.agent})"
-                activity = app.team_graph.describe_member_activity(member, "running")
+                activity = describe_member_activity(
+                    member,
+                    "running",
+                    snapshot=app.team_snapshot,
+                    language=app.language,
+                    effective_items_by_id=app.effective_items_by_id,
+                )
                 rows.append((actor, activity, None))
     return rows
 

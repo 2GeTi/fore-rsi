@@ -11,12 +11,17 @@ import subprocess
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from pathlib import Path
+from typing import ClassVar
 
 from loguru import logger
 from rich.style import Style
 from rich.text import Text
-from textual.containers import Horizontal
+from textual import on
+from textual.app import ComposeResult
+from textual.binding import Binding, BindingType
+from textual.containers import Horizontal, Vertical
 from textual.css.query import NoMatches, WrongType
+from textual.screen import ModalScreen
 from textual.widgets import Button, Static, Tab, Tabs
 
 from forersi.agent_runtimes.pane_state import (
@@ -32,7 +37,6 @@ from forersi.agent_runtimes.usage.summary import (
 from forersi.config import Config, UiLanguage, WorkflowConfig
 from forersi.ui.tui.tui_runner import active_terminal_session_name, inside_forersi_pane
 from forersi.ui.tui.work_progress.budget.modal import BudgetHarnessModal
-from forersi.ui.tui.work_progress.graphs.agent_team_graph import CoordinatorRefreshModal
 from forersi.ui.tui.work_progress.i18n import (
     ACTIVE_STATUSES,
     COLOR_AMBER,
@@ -92,6 +96,7 @@ from forersi.workflow_runtimes.runtime.workflow_runner import WorkflowRunner
 from forersi.workflow_runtimes.types import WorkflowState
 
 __all__ = [
+    "CoordinatorRefreshModal",
     "MastheadTabLabelsSig",
     "SidebarControlTuple",
     "available_masthead_cost_columns",
@@ -694,6 +699,107 @@ async def build_budget_settings_modal(
         pause_diag=target_diag,
         quota_notices=target_notices,
     )
+
+
+class CoordinatorRefreshModal(ModalScreen[bool]):
+    """Lightweight user-confirmation dialog for in-place lossless `Coordinator` session refresh."""
+
+    BINDINGS: ClassVar[list[BindingType]] = [
+        Binding("escape", "cancel", show=False),
+        Binding("enter,r", "confirm", show=False),
+    ]
+
+    CSS = """
+    CoordinatorRefreshModal {
+        align: center middle;
+        background: $background 78%;
+        #coord-refresh-dialog {
+            width: 72;
+            max-width: 94%;
+            height: auto;
+            background: $background;
+            color: $text;
+            border: round #c27803;
+            padding: 1 2;
+        }
+        #coord-refresh-title {
+            text-style: bold;
+            margin-bottom: 1;
+        }
+        #coord-refresh-body {
+            margin-bottom: 1;
+        }
+        #coord-refresh-actions {
+            height: 1;
+            align-horizontal: right;
+        }
+        #coord-refresh-actions > Button {
+            height: 1;
+            min-height: 1;
+            width: auto;
+            min-width: 0;
+            margin-left: 1;
+            padding: 0;
+            border: none !important;
+            tint: transparent;
+            text-style: bold;
+        }
+        #coord-refresh-confirm {
+            padding: 0 1;
+            background: #2563eb !important;
+            color: #ffffff !important;
+        }
+        #coord-refresh-confirm:hover, #coord-refresh-confirm:focus {
+            background: #1d4ed8 !important;
+            color: #ffffff !important;
+        }
+        #coord-refresh-cancel {
+            background: $background !important;
+            color: $text-muted !important;
+        }
+        #coord-refresh-cancel:hover, #coord-refresh-cancel:focus {
+            background: $background !important;
+            color: $text !important;
+        }
+    }
+    """
+
+    def __init__(
+        self,
+        *,
+        title_text: str,
+        body_text: str,
+        confirm_label: str,
+        cancel_label: str,
+    ) -> None:
+        """Bind localized dialog strings for operator confirmation."""
+        super().__init__()
+        self.title_text = title_text
+        self.body_text = body_text
+        self.confirm_label = confirm_label
+        self.cancel_label = cancel_label
+
+    def compose(self) -> ComposeResult:
+        """Compose title, Class-1 carry-over explanation, and Confirm / Cancel buttons."""
+        cancel_clean = self.cancel_label.strip()
+        if not (cancel_clean.startswith("[") and cancel_clean.endswith("]")):
+            cancel_clean = f"[{cancel_clean}]"
+        with Vertical(id="coord-refresh-dialog"):
+            yield Static(self.title_text, id="coord-refresh-title")
+            yield Static(self.body_text, id="coord-refresh-body")
+            with Horizontal(id="coord-refresh-actions"):
+                yield Button(Text(cancel_clean), id="coord-refresh-cancel")
+                yield Button(Text(self.confirm_label.strip()), id="coord-refresh-confirm")
+
+    @on(Button.Pressed, "#coord-refresh-confirm")
+    def action_confirm(self) -> None:
+        """Confirm lossless in-place Coordinator rotation."""
+        self.dismiss(True)
+
+    @on(Button.Pressed, "#coord-refresh-cancel")
+    def action_cancel(self) -> None:
+        """Cancel Coordinator rotation without touching the live terminal pane."""
+        self.dismiss(False)
 
 
 def build_coordinator_refresh_modal(

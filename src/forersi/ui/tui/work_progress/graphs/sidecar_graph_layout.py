@@ -29,6 +29,7 @@ from forersi.ui.tui.work_progress.graphs.canvas_view import (
     LINE_LEFT,
     LINE_RIGHT,
     LINE_UP,
+    NARROW_VIEWPORT_THRESHOLD,
     node_midpoint,
 )
 from forersi.ui.tui.work_progress.graphs.dag_layout import (
@@ -78,7 +79,6 @@ __all__ = [
 
 ARROWHEAD_LEFT = "◄"
 ARROWHEAD_DOWN = "▼"
-_NARROW_GRAPH_THRESHOLD = 86
 
 
 def render_sidecar_exploration_graph(
@@ -151,7 +151,7 @@ def _render_knowledge_sidecar_graph(
     )
     undirected_count = len({frozenset((u, v)) for u, v in directed_edges})
 
-    is_narrow = 0 < view_w < _NARROW_GRAPH_THRESHOLD
+    is_narrow = 0 < view_w < NARROW_VIEWPORT_THRESHOLD
     pad_x = 2 if is_narrow else CANVAS_PAD_X
     if is_narrow or len(ordered_cats) <= 1:
         grid_cols = 1
@@ -641,7 +641,7 @@ def _render_checker_sidecar_graph(
     is_compact = graph.zoom_percent < 100
     live = graph.app.show_live_progress
 
-    if 0 < view_w < _NARROW_GRAPH_THRESHOLD:
+    if 0 < view_w < NARROW_VIEWPORT_THRESHOLD:
         return _render_narrow_checker_stream(
             graph,
             nodes,
@@ -1086,7 +1086,7 @@ def _render_watchdog_sidecar_graph(
     scale = graph.zoom_percent / 100
     is_mini = graph.zoom_percent <= 50
     is_compact = graph.zoom_percent < 100
-    is_narrow = 0 < view_w < _NARROW_GRAPH_THRESHOLD
+    is_narrow = 0 < view_w < NARROW_VIEWPORT_THRESHOLD
 
     if is_narrow:
         wd_cols = 1
