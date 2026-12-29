@@ -868,6 +868,7 @@ class SidecarGraphPollCache:
             disk_lit, disk_repos = count_cached_corpus_entries(
                 literature_dir=lit_dir,
                 repos_dir=repos_dir,
+                session_dir=session_directory,
             )
             ckpt_lit = (
                 len(raw_lit)

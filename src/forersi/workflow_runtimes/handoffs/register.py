@@ -1479,7 +1479,11 @@ def build_and_persist_working_register(
         target_session, resolved_items, active_workspace_override=active_workspace
     )
     lit_dir, repos_dir = resolve_cache_subdirs(target_session)
-    papers_n, repos_n = count_cached_corpus_entries(literature_dir=lit_dir, repos_dir=repos_dir)
+    papers_n, repos_n = count_cached_corpus_entries(
+        literature_dir=lit_dir,
+        repos_dir=repos_dir,
+        session_dir=target_session,
+    )
 
     reg_file = working_register_path(resolved, active_member)
     reg_lock_path = reg_file.with_suffix(f"{reg_file.suffix}.lock")

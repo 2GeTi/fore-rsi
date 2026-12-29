@@ -462,12 +462,15 @@ async def test_task_default_full_lifecycle_with_attached_checker_and_watchdog(
 ) -> None:
     """Run `TaskDefaultWorkflow` + attached `sidecar-checker` + `sidecar-watchdog` end-to-end over loopback MCP."""
     async with asyncio.timeout(110.0):
+        sess_name = "e2e-task-default"
         custom_cache = isolated_forersi_sandbox.root / "shared-cache"
         for paper_id in ("2502_00001", "2502_00002"):
-            paper_dir = custom_cache / "literature" / paper_id
+            paper_dir = custom_cache / "literature" / sess_name / paper_id
             paper_dir.mkdir(parents=True, exist_ok=True)
             write_private_text(paper_dir / "main.tex", "\\section{Kernel Tiling}\n")
-        (custom_cache / "repos" / "sgl-project__sglang" / ".git").mkdir(parents=True, exist_ok=True)
+        (custom_cache / "repos" / sess_name / "sgl-project__sglang" / ".git").mkdir(
+            parents=True, exist_ok=True
+        )
 
         task_file = isolated_forersi_sandbox.root / "kernel_task.md"
         write_private_text(
@@ -476,7 +479,6 @@ async def test_task_default_full_lifecycle_with_attached_checker_and_watchdog(
             "Maximize `c16` throughput (`>= 160 tok/s`) while preserving fp16 numerical parity.\n",
         )
 
-        sess_name = "e2e-task-default"
         sess_dir = isolated_forersi_sandbox.output_dir / sess_name
         write_private_text(
             sess_dir / "runtime" / "task" / "elapsed.json",

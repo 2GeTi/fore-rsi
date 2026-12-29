@@ -49,11 +49,13 @@ __all__ = [
     "SynthesisCadenceSummary",
     "UnabsorbedAdoptableNodes",
     "build_comparison_catalog",
+    "canonical_external_reference_key",
     "collect_workspace_code_footprint",
     "compute_settled_since_primary_advance",
     "count_trailing_closed_door_candidates",
     "count_trailing_local_self_retirements",
     "count_trailing_zero_hardware_retirements",
+    "deduplicate_external_references",
     "find_unabsorbed_adoptable_nodes",
     "format_synthesis_cadence_summary",
     "has_external_primary_grounding",
@@ -794,6 +796,199 @@ def normalize_external_reference(ref: str) -> str | None:
     return core
 
 
+_ARXIV_NEW_OR_OLD_ID_RE = re.compile(
+    r"(?:arxiv:\s*|arxiv\.org/(?:abs|pdf|html|src|e-print)/|ar5iv\.labs\.arxiv\.org/html/)"
+    r"(\d{4}\.\d{4,5}|[a-z-]+/\d{7})(?:v\d+)?(?:\.pdf|\.html?|\.tex)?",
+    re.IGNORECASE,
+)
+_CACHE_FILENAME_ARXIV_ID_RE = re.compile(
+    r"(?<![0-9])(\d{4}\.\d{4,5})(?:v\d+)?(?![0-9])",
+)
+_DOI_EXTRACT_RE = re.compile(
+    r"(?:^(?:doi:\s*|https?://(?:dx\.)?doi\.org/)|^)(10\.\d{4,9}/\S+)",
+    re.IGNORECASE,
+)
+_OPENREVIEW_EXTRACT_RE = re.compile(
+    r"(?:^openreview:\s*|openreview\.net/(?:forum|pdf)\?[^#\s]*\bid=)([A-Za-z0-9_-]+)",
+    re.IGNORECASE,
+)
+_OPENALEX_EXTRACT_RE = re.compile(
+    r"(?:^openalex:\s*|openalex\.org/)(W\d+)",
+    re.IGNORECASE,
+)
+_CODE_HOST_URL_RE = re.compile(
+    r"^(?:https?://(?:www\.)?)?(github\.com|gitlab\.com|bitbucket\.org|huggingface\.co|hf\.co)/"
+    r"(?:(?:datasets|spaces|models)/)?"
+    r"([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+?)(?:\.git)?(?:/(issues|pull|discussions)/(\d+)|(?:/.*)?)$",
+    re.IGNORECASE,
+)
+_REPO_SHORTHAND_EXTRACT_RE = re.compile(
+    r"^(?:(?:repo|gh|github):\s*)?([A-Za-z0-9][A-Za-z0-9_.-]{0,38})/([A-Za-z0-9][A-Za-z0-9_.-]{0,99}?)(?:\.git)?(?:#(\d+)|@[A-Za-z0-9_./-]+)?$",
+    re.IGNORECASE,
+)
+_GIT_ORIGIN_URL_RE = re.compile(r"^\s*url\s*=\s*(\S+)\s*$", re.MULTILINE)
+
+
+def _extract_cache_relpath(normalized_slashes: str) -> tuple[str, str] | None:
+    """Return `('literature' | 'repos', '<relpath>')` when `normalized_slashes` points into `SharedCache`."""
+    lower = normalized_slashes.lower()
+    for kind in ("literature", "repos"):
+        prefix = f"cache/{kind}/"
+        if lower.startswith(prefix):
+            rel = normalized_slashes[len(prefix) :].strip("/")
+            return (kind, rel) if rel else None
+        if (idx := lower.find(f"/{prefix}")) >= 0:
+            rel = normalized_slashes[idx + len(prefix) + 1 :].strip("/")
+            return (kind, rel) if rel else None
+    return None
+
+
+def _read_cached_repo_origin_url(repo_path: Path) -> str | None:
+    """Read the `remote "origin"` URL from a cached Git repository without spawning subprocesses."""
+    git_entry = repo_path / ".git"
+    config_candidates: list[Path] = []
+    if git_entry.is_dir():
+        config_candidates.append(git_entry / "config")
+    elif (repo_path / "config").is_file() and (repo_path / "HEAD").is_file():
+        config_candidates.append(repo_path / "config")
+    elif git_entry.is_file():
+        with suppress(OSError, UnicodeError):
+            first_line = git_entry.read_text(encoding="utf-8", errors="replace").splitlines()[0]
+            if first_line.lower().startswith("gitdir:"):
+                raw_gitdir = first_line.split(":", 1)[1].strip()
+                gd = Path(raw_gitdir)
+                resolved_gd = gd if gd.is_absolute() else (repo_path / gd)
+                config_candidates.append(resolved_gd / "config")
+    for cfg in config_candidates:
+        if not cfg.is_file():
+            continue
+        with suppress(OSError, UnicodeError):
+            text = cfg.read_text(encoding="utf-8", errors="replace")
+            in_origin = False
+            for line in text.splitlines():
+                stripped = line.strip()
+                if stripped.startswith("["):
+                    in_origin = stripped.lower() == '[remote "origin"]'
+                elif in_origin and (m := _GIT_ORIGIN_URL_RE.match(line)):
+                    raw_url = m.group(1).strip()
+                    if raw_url.startswith("git@") and ":" in raw_url:
+                        host_part, path_part = raw_url.removeprefix("git@").split(":", 1)
+                        return f"https://{host_part}/{path_part}"
+                    return raw_url
+    return None
+
+
+def canonical_external_reference_key(
+    ref: str,
+    *,
+    repos_dir: Path | None = None,
+) -> str:
+    """Return a canonical paper/repo identity key so paired URL + `cache/` refs deduplicate cleanly.
+
+    Collapses equivalent arXiv URLs/IDs/cached PDFs (`arxiv:<id>`), DOIs (`doi:<id>`), OpenReview
+    IDs (`openreview:<id>`), OpenAlex IDs (`openalex:<wid>`), GitHub/GitLab/HF/Bitbucket repo
+    URLs/shorthands/cached clones (`github:<org>/<repo>`), and duplicate `cache/{literature,repos}`
+    paths into one deterministic key.
+    """
+    normalized = normalize_external_reference(ref) or " ".join(str(ref).split()).strip()
+    if not normalized:
+        return ""
+    norm_slashes = normalized.replace("\\", "/")
+
+    if arxiv_match := _ARXIV_NEW_OR_OLD_ID_RE.search(norm_slashes):
+        return f"arxiv:{arxiv_match.group(1).lower()}"
+
+    if doi_match := _DOI_EXTRACT_RE.match(norm_slashes):
+        return f"doi:{doi_match.group(1).lower().rstrip('/')}"
+
+    if or_match := _OPENREVIEW_EXTRACT_RE.search(norm_slashes):
+        return f"openreview:{or_match.group(1)}"
+
+    if oa_match := _OPENALEX_EXTRACT_RE.search(norm_slashes):
+        return f"openalex:{oa_match.group(1).upper()}"
+
+    if cache_pair := _extract_cache_relpath(norm_slashes):
+        kind, rel = cache_pair
+        if kind == "literature":
+            stem = Path(rel).name
+            if lit_arxiv := _CACHE_FILENAME_ARXIV_ID_RE.search(stem):
+                return f"arxiv:{lit_arxiv.group(1).lower()}"
+            return f"cache:literature/{rel.lower()}"
+        if kind == "repos" and repos_dir is not None:
+            repo_cand = Path(norm_slashes) if Path(norm_slashes).is_absolute() else (repos_dir / rel)
+            if not repo_cand.is_dir():
+                repo_cand = repos_dir / rel
+            if repo_cand.is_dir():
+                origin_url = _read_cached_repo_origin_url(repo_cand)
+                if origin_url:
+                    origin_key = canonical_external_reference_key(origin_url)
+                    if origin_key:
+                        return origin_key
+        return f"cache:repos/{rel.lower()}"
+
+    if host_match := _CODE_HOST_URL_RE.match(norm_slashes):
+        raw_host = host_match.group(1).lower()
+        host_tag = (
+            "github"
+            if raw_host == "github.com"
+            else (
+                "gitlab"
+                if raw_host == "gitlab.com"
+                else ("bitbucket" if raw_host == "bitbucket.org" else "hf")
+            )
+        )
+        org, repo = host_match.group(2).lower(), host_match.group(3).lower()
+        item_kind, item_num = host_match.group(4), host_match.group(5)
+        suffix = f"#{item_num}" if (item_kind and item_num) else ""
+        return f"{host_tag}:{org}/{repo}{suffix}"
+
+    if "://" not in norm_slashes and (short_match := _REPO_SHORTHAND_EXTRACT_RE.match(norm_slashes)):
+        org, repo, issue_num = (
+            short_match.group(1).lower(),
+            short_match.group(2).lower(),
+            short_match.group(3),
+        )
+        suffix = f"#{issue_num}" if issue_num else ""
+        return f"github:{org}/{repo}{suffix}"
+
+    lower = norm_slashes.lower()
+    if lower.startswith(("http://", "https://")):
+        stripped = lower.split("#", 1)[0].rstrip("/")
+        if stripped.startswith("http://"):
+            stripped = "https://" + stripped[len("http://") :]
+        return stripped
+    return lower
+
+
+def deduplicate_external_references(
+    refs: Sequence[str],
+    *,
+    repos_dir: Path | None = None,
+) -> list[str]:
+    """Deduplicate normalized external references by canonical paper/repo ID preserving first-seen order."""
+    deduped: list[str] = []
+    seen_keys: set[str] = set()
+    repo_basenames_seen: set[str] = set()
+    for raw_ref in refs:
+        canonical = normalize_external_reference(raw_ref)
+        if canonical is None:
+            continue
+        key = canonical_external_reference_key(canonical, repos_dir=repos_dir)
+        if not key or key in seen_keys:
+            continue
+        # Also collapse `cache/repos/<repo>` against an already-listed `github:<org>/<repo>` when
+        # no `.git/config` remote was readable on disk.
+        if key.startswith("cache:repos/"):
+            tail_name = Path(key.removeprefix("cache:repos/")).name.lower()
+            if tail_name in repo_basenames_seen:
+                continue
+        seen_keys.add(key)
+        if key.startswith(("github:", "gitlab:", "hf:", "bitbucket:")) and "#" not in key:
+            repo_basenames_seen.add(key.split("/", 1)[-1].lower())
+        deduped.append(canonical)
+    return deduped
+
+
 def is_genuine_external_reference(ref: str) -> bool:
     """Return `True` strictly for external URLs, paper/repo IDs, or `cache/{repos,literature}/<asset>`."""
     return normalize_external_reference(ref) is not None
@@ -889,8 +1084,8 @@ def summarize_research_grounding(
     session_external_refs: Sequence[str] = (),
     no_external_benchmarks: bool = False,
     workflow_name: str = "",
-) -> tuple[int, int, int, int]:
-    """Return `(non_baseline_candidates, externally_grounded_count, distinct_mechanism_families, trailing_closed_door_streak)`."""
+) -> tuple[int, int, int]:
+    """Return `(non_baseline_candidates, externally_grounded_count, trailing_closed_door_streak)`."""
     non_base = [
         item
         for item in items
@@ -908,15 +1103,9 @@ def summarize_research_grounding(
         if session_grounded
         else sum(1 for item in non_base if has_external_primary_grounding(item))
     )
-    families = {
-        item.mechanism_family.strip().lower()
-        for item in non_base
-        if item.mechanism_family and item.mechanism_family.strip()
-    }
     return (
         len(non_base),
         grounded,
-        len(families),
         count_trailing_closed_door_candidates(
             items,
             session_external_refs=session_external_refs,

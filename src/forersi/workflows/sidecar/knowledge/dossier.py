@@ -205,8 +205,9 @@ def write_empirical_dossier(
         lit_entries, repo_entries = list_cached_corpus_entries(
             literature_dir=lit_dir,
             repos_dir=repos_dir,
+            session_dir=session_dir,
         )
-        lit_stubs = list_cached_literature_stubs(lit_dir)
+        lit_stubs = list_cached_literature_stubs(lit_dir, session_dir=session_dir)
         for label, cdir, valid_entries in (
             ("Literature cache", lit_dir, lit_entries),
             ("Repository cache", repos_dir, repo_entries),
@@ -229,7 +230,7 @@ def write_empirical_dossier(
 
         pool, items, pool_load_error = _load_pool_readonly(session_dir)
         if items:
-            total_cand, ext_grounded, fam_count, closed_streak = summarize_research_grounding(
+            total_cand, ext_grounded, closed_streak = summarize_research_grounding(
                 items,
                 session_external_refs=session_ext_refs,
                 no_external_benchmarks=no_benchmarks,
@@ -247,7 +248,7 @@ def write_empirical_dossier(
                     "",
                     "### Blind-Spot & External Research Coverage Snapshot",
                     f"- External grounding across `{total_cand}` non-baseline candidate(s): "
-                    f"`{ext_grounded}` externally grounded, `{fam_count}` distinct mechanism family/families, "
+                    f"`{ext_grounded}` externally grounded, "
                     f"trailing closed-door zero-external-ref streak `{closed_streak}`, "
                     f"settled-since-primary-advance streak `{stagnant_streak}`"
                     + (" (`no_external_benchmarks=True` confirmed)." if no_benchmarks else "."),

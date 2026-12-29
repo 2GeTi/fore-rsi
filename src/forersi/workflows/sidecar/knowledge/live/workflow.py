@@ -36,6 +36,7 @@ from forersi.workflow_runtimes.handoffs.turn_errors import AgentTurnError
 from forersi.workflow_runtimes.knowledge.shared_docs import (
     list_cached_corpus_entries,
     probe_network_reachability,
+    resolve_scoped_cache_namespace,
 )
 from forersi.workflow_runtimes.monitoring.budget_pacing import (
     ProportionalPacingSnapshot,
@@ -590,6 +591,7 @@ class SidecarKnowledgeLiveWorkflow(
                     and it.status in ("mature", "retired")
                     for it in pool_items
                 )
+        scope_ns = resolve_scoped_cache_namespace(target_session)
         outcome = await self.execute_knowledge_turn_with_review(
             agent,
             template_name="knowledge/curate_batch.j2",
@@ -602,8 +604,8 @@ class SidecarKnowledgeLiveWorkflow(
                 "target_profile_exists": target_profile_exists,
                 "baseline_settled": baseline_settled,
                 "network_reachability": net_state,
-                "literature_cache_dir": lit_dir.resolve(),
-                "repos_cache_dir": repos_dir.resolve(),
+                "literature_cache_dir": lit_dir.resolve() / scope_ns,
+                "repos_cache_dir": repos_dir.resolve() / scope_ns,
                 "dossier_path": dossier_path,
                 "knowledge_scope_max_cards": effective_pacing.knowledge_scope_max_cards,
             },
@@ -737,6 +739,7 @@ def evaluate_proactive_scout_plan(
         lit_entries, repo_entries = list_cached_corpus_entries(
             literature_dir=lit_dir,
             repos_dir=repos_dir,
+            session_dir=resolved_session,
         )
         has_cached_corpus = bool(lit_entries or repo_entries)
     pre_baseline_opening_ready = (

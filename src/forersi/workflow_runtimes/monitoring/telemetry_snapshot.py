@@ -476,8 +476,12 @@ def collect_session_telemetry_metrics(
     elapsed = int(ctx.eff_budget.effective_elapsed_seconds or ctx.usage.active_seconds or 0)
     t_budget = ctx.eff_budget.budgets.time_budget
     lit_dir, repos_dir = resolve_cache_subdirs(ctx.session_dir)
-    papers_n, repos_n = count_cached_corpus_entries(literature_dir=lit_dir, repos_dir=repos_dir)
-    stubs_n = len(list_cached_literature_stubs(lit_dir))
+    papers_n, repos_n = count_cached_corpus_entries(
+        literature_dir=lit_dir,
+        repos_dir=repos_dir,
+        session_dir=ctx.session_dir,
+    )
+    stubs_n = len(list_cached_literature_stubs(lit_dir, session_dir=ctx.session_dir))
     durs = [
         d
         for it in ctx.settled_candidates
@@ -500,7 +504,7 @@ def collect_session_telemetry_metrics(
     wf_name, session_ext_refs = spend_mod.resolve_session_workflow_and_external_refs(
         ctx.session_dir, checkpoint_data=ctx.checkpoint_data
     )
-    cand_total, ext_grounded, mech_fams, closed_streak = pool_mod.summarize_research_grounding(
+    cand_total, ext_grounded, closed_streak = pool_mod.summarize_research_grounding(
         ctx.items,
         session_external_refs=session_ext_refs,
         no_external_benchmarks=task_state.read_no_external_benchmarks_confirmed(ctx.session_dir),
@@ -555,7 +559,6 @@ def collect_session_telemetry_metrics(
         "closed_door_zero_ref_streak": closed_streak,
         "externally_grounded_nodes": ext_grounded,
         "non_baseline_candidates": cand_total,
-        "distinct_mechanism_families": mech_fams,
         "hot_reload_runs": exec_eff.hot_reload_runs,
         "warm_reuse_runs": exec_eff.warm_reuse_runs,
         "cold_start_runs": exec_eff.cold_start_runs,

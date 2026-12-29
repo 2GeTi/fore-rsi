@@ -14,6 +14,7 @@ from pydantic import Field
 
 from forersi.workflow_runtimes.base_agent import BaseAgent
 from forersi.workflow_runtimes.handoffs.turn_errors import AgentStepSubmissionError
+from forersi.workflow_runtimes.knowledge.shared_docs import resolve_scoped_cache_namespace
 from forersi.workflow_runtimes.state_graph import StateGraph, StepSpec
 
 from ..agents import (
@@ -116,6 +117,9 @@ class SidecarKnowledgeSurveyWorkflow(
             if cache_sub.is_dir() and cache_sub.resolve() not in evidence_paths:
                 evidence_paths.append(cache_sub.resolve())
 
+        scope_ns = resolve_scoped_cache_namespace(self.session_directory)
+        lit_cache_dir = self.shared_cache.literature_dir.resolve() / scope_ns
+        repos_cache_dir = self.shared_cache.repos_dir.resolve() / scope_ns
         await self.execute_knowledge_turn_with_review(
             agent,
             template_name="knowledge/author_knowledge.j2",
@@ -125,8 +129,8 @@ class SidecarKnowledgeSurveyWorkflow(
                 "cached_repos": list(self.checkpoint.cached_repos),
                 "cached_literature": list(self.checkpoint.cached_literature),
                 "credibility_and_probe_plan": self.checkpoint.credibility_and_probe_plan,
-                "literature_cache_dir": self.shared_cache.literature_dir.resolve(),
-                "repos_cache_dir": self.shared_cache.repos_dir.resolve(),
+                "literature_cache_dir": lit_cache_dir,
+                "repos_cache_dir": repos_cache_dir,
             },
             evidence_paths=tuple(evidence_paths),
             register_lines=(
@@ -144,8 +148,9 @@ class SidecarKnowledgeSurveyWorkflow(
     ) -> None:
         """Run Phase 1 (`SURVEY_AND_SCREEN`) pulling multi-source evidence into `SharedCache`."""
         paired_overlay_dir = self.resolve_paired_overlay_dir(target_kb_dir)
-        lit_dir = self.shared_cache.literature_dir.resolve()
-        repos_dir = self.shared_cache.repos_dir.resolve()
+        scope_ns = resolve_scoped_cache_namespace(self.session_directory)
+        lit_dir = self.shared_cache.literature_dir.resolve() / scope_ns
+        repos_dir = self.shared_cache.repos_dir.resolve() / scope_ns
         screening_lines = [f"- Target knowledge directory: `{target_kb_dir}`"]
         if paired_overlay_dir is not None:
             screening_lines.append(

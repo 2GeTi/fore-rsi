@@ -263,7 +263,7 @@ class KernelTaskWorkflow(TaskDefaultWorkflow):
 
 放在 `PACKAGE_DIR / "prompts"` 下的模板可通过 `{% extends "task-default/explorer/exploration.j2" %}` 按需覆盖指定模板块。在 `task-default` 与 `forersi-maintain` 候选工作树中，ForeRSI 跨语言扫描 Python、Rust、Go、JVM、C#、Swift、JS/TS、C/C++/CUDA、Zig、Ruby、Lua 与 SQL 源码，自动生成小于 4 KB 的 `shared/codebase_hotspots.md` 符号行号地图供各角色直接跳读。首屏简报与热索引还会汇总前沿相对 `#0` 的净增删行数、最大修改模块体量、实验周转耗时比、`TaskConstraints` 节律参数、相对最强父节点的预期净增幅、待合流垫脚石、头号未闭合瓶颈占比以及已证伪死路三元组。
 
-团队按任务的启动与运行耗时结构配置按需可选的 `EvaluationLadder`（`DeterministicEvalContract.ladder`）。完整评测很快时直接跑单层正式评测，免去 `#0` 重复双跑；完整评测昂贵或可拆分子问题时，可配 15 秒内微基准探针、带适用范围（如 `invsqrt`、`dqi`、`prefill`、`fold-0`）的分方向快筛与顶层正式评测。常规评测命令直通零 Token 的 `DeterministicEvalScheduler`，以只读权限和 SHA-256 锁定评测脚本与参考真值，在租约外 0.1 秒内退回语法或构建坏单，按驻留拓扑亲和度重排共租批次并在 5 秒内结算 `experiment_report.json`，让 `Experimenter` 平时保持零空闲 Token 休眠。在无独占常驻服务、评测单元空闲且快筛不超过 60 秒的场景下，探索席位可在进程内完成只读快筛，并将未改码优胜方案当轮直通正式评测。
+团队按任务的启动与运行耗时结构配置按需可选的 `EvaluationLadder`（`DeterministicEvalContract.ladder`）。完整评测很快时直接跑单层正式评测，免去 `#0` 重复双跑；完整评测昂贵或可拆分子问题时，可配 15 秒内微基准探针、带适用范围（如 `invsqrt`、`dqi`、`prefill`、`fold-0`）的分方向快筛与顶层正式评测。常规评测命令直通零 Token 的 `DeterministicEvalScheduler`，以只读权限和 SHA-256 锁定评测脚本与参考真值，在租约外 0.1 秒内退回语法或构建坏单，按驻留拓扑亲和度重排共租批次并在 5 秒内结算 `experiment_report.json`，让 `Experimenter` 平时保持零空闲 Token 休眠。在无独占常驻服务、评测单元空闲且快筛不超过 300 秒的场景下，探索席位可在进程内完成只读快筛，并将未改码优胜方案当轮直通正式评测。
 
 在旧父节点上验证通过的正交子模块突破、正确性或评测保真度修复、可复用评测工具以及高上限新求解范式的干净首版地基，均可通过空 `adopted_conditions` 晋升为 `mature` 垫脚石节点，不会覆盖正式工况领跑者。全局工况领跑的 `mature` 晋升始终要求对齐的正式评测数据与跨家族盲审通过，`starting_anchors` 与 `explorations/frontier_brief.md` 会单列未并入主干的垫脚石和带可复用资产的已结算节点，直到被新晋主干合流吸纳。
 

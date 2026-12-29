@@ -438,6 +438,7 @@ class AttachedCheckerSidecar:
                     self.synced_checker_allocations = next_checker_allocs
             await sub_wf.agent_scheduler.sync_exhaustion_from(self.parent.agent_scheduler)
             await sub_wf.retire_over_quota_idle_checkers(sync_tools=True)
+            await sub_wf.notify_checker_pool_waiters()
             sub_wf.publish_agent_states()
             await sync_workflow_sidebar_panes(sub_wf)
 

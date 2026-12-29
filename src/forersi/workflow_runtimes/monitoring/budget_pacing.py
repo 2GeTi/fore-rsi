@@ -156,8 +156,6 @@ class ProportionalPacingSnapshot:
     proactive_knowledge_scout_allowed: bool
     knowledge_scope_max_cards: int
     default_knowledge_curation_interval: int
-    primary_study_target_sources: int
-    primary_study_target_leads: int
 
     def is_proactive_infra_amortized(
         self,
@@ -342,8 +340,6 @@ def compute_proportional_pacing(
         2,
         round(1.5 + (long_kb_interval - 1.5) * (h_scale**1.25)),
     )
-    study_sources = max(1, round(1.0 + 13.0 * h_scale))
-    study_leads = max(3, round(3.0 + 27.0 * h_scale))
 
     return ProportionalPacingSnapshot(
         horizon_scale=round(h_scale, 4),
@@ -374,8 +370,6 @@ def compute_proportional_pacing(
         proactive_knowledge_scout_allowed=proactive_kb_allowed,
         knowledge_scope_max_cards=kb_max_cards,
         default_knowledge_curation_interval=default_kb_interval,
-        primary_study_target_sources=study_sources,
-        primary_study_target_leads=study_leads,
     )
 
 

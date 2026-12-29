@@ -9,7 +9,7 @@ single-standby lookahead, wide-job anti-starvation, idle standby work-stealing, 
 quarantine, ancestor-settlement ordering, and 0-token transient SSH transport retries. Sibling
 modules own orthogonal concerns:
   - `harness_rw_lock.py`: `SharedHarnessRWLock` & `shared/` edit-scope contract sealing.
-  - `inline_fast_screen.py`: non-exclusive `<= 60s` in-process `Explorer` fast-screen channel.
+  - `inline_fast_screen.py`: non-exclusive `<= 300s` in-process `Explorer` fast-screen channel.
   - `baseline_calibration.py`: `#0` reference auto-calibration, ancestor baselines & crash reports.
 
 Wave orchestration lifecycle:
@@ -262,7 +262,7 @@ class DeterministicEvalScheduler:
         evaluation_mode: EvaluationMode = "screen",
         required_units: int = 1,
     ) -> bool:
-        """Return `True` when non-exclusive `t_rung <= 60s` ladder rung can execute in-process."""
+        """Return `True` when non-exclusive `t_rung <= 300s` ladder rung can execute in-process."""
         return can_run_inline_fast_screen(
             self,
             exploration_id,
@@ -420,7 +420,32 @@ class DeterministicEvalScheduler:
         """Record or clear the resident topology key left warm on `unit_group` after a run."""
         group_label = ",".join(unit_group)
         if result.cleanup_ran or not result.settled_topology_key:
-            self.resident_topology_by_group.pop(group_label, None)
+            cleared_topo = self.resident_topology_by_group.pop(group_label, None)
+            still_resident = set(self.resident_topology_by_group.values())
+            for wave_entry in self._wave_entries.values():
+                if not wave_entry.precheck_cache:
+                    continue
+                stale_keys = [
+                    cache_key
+                    for cache_key, cached_outcome in wave_entry.precheck_cache.items()
+                    if (
+                        cleared_topo is not None
+                        and cache_key[1] == cleared_topo
+                        and cleared_topo not in still_resident
+                    )
+                    or (
+                        result.cleanup_ran
+                        and cache_key[1] == ""
+                        and (
+                            cached_outcome.warm_reuse_compatible
+                            or cached_outcome.hot_reload_compatible
+                            or cached_outcome.explicit_execution_mode
+                            in ("warm_reuse", "hot_reload")
+                        )
+                    )
+                ]
+                for stale_key in stale_keys:
+                    wave_entry.precheck_cache.pop(stale_key, None)
         else:
             self.resident_topology_by_group[group_label] = result.settled_topology_key
 
@@ -670,7 +695,7 @@ class DeterministicEvalScheduler:
         rounds_used_after: int = 1,
         max_rounds_in_turn: int = 4,
     ) -> dict[str, object] | None:
-        """Execute a non-exclusive `t_rung <= 60s` read-only ladder screen in-process for `Explorer`."""
+        """Execute a non-exclusive `t_rung <= 300s` read-only ladder screen in-process for `Explorer`."""
         return await execute_inline_fast_screen(
             self,
             exploration_id,

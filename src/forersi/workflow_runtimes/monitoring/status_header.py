@@ -1620,6 +1620,7 @@ def _format_cache_recency_clause(ctx: SessionTelemetryContext) -> str:
     lit_entries, repo_entries = list_cached_corpus_entries(
         literature_dir=lit_dir,
         repos_dir=repos_dir,
+        session_dir=ctx.session_dir,
     )
     mtimes: list[float] = []
     for entry in (*lit_entries, *repo_entries):

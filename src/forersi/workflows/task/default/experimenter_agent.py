@@ -26,6 +26,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from forersi.agent_runtimes.tools.tool_mcp import register_agent_tool
 from forersi.config import AgentConfig
 from forersi.reporting import BASELINE_ID
+from forersi.utils.process import is_pid_alive
 from forersi.workflow_runtimes.base_agent import BaseAgent
 from forersi.workflow_runtimes.evaluation.ladder import DeterministicEvalContract
 from forersi.workflow_runtimes.evaluation.report import (
@@ -37,7 +38,6 @@ from forersi.workflow_runtimes.types import RequiredText
 from forersi.workflow_runtimes.workgroup import Workgroup
 
 from .experiment_timing import (
-    has_overlapping_active_runner,
     resolve_tracked_lease_duration_targets,
     settle_lease_standby_wait,
 )
@@ -584,14 +584,106 @@ class ExperimenterAgent(BaseAgent):
                 )
             except ValueError as error:
                 raise ToolError(str(error)) from error
-        elif lease.co_lease_standby and not has_overlapping_active_runner(
-            self.workflow.experiments,
-            lease,
-        ):
-            settle_lease_standby_wait(self.workflow.experiments, lease)
+        elif lease.co_lease_standby:
+            lease_unit_set = set(lease.units)
+            overlapping_runners = [
+                other
+                for other in self.workflow.experiments.active_leases.values()
+                if other.item_id != lease.item_id
+                and not other.co_lease_standby
+                and (
+                    bool(set(other.units) & lease_unit_set)
+                    if (other.units and lease_unit_set)
+                    else True
+                )
+            ]
+            if not overlapping_runners:
+                settle_lease_standby_wait(self.workflow.experiments, lease)
+            else:
+                runners_desc = ", ".join(
+                    f"`#{o.item_id}` (units={list(o.units)}, pid={o.pid})"
+                    for o in overlapping_runners
+                )
+                active_runner_pids = {o.pid for o in overlapping_runners if o.pid is not None}
+                active_runner_cleanups = {
+                    " ".join(o.cleanup_command.split())
+                    for o in overlapping_runners
+                    if o.cleanup_command.strip()
+                }
+                active_runner_cmds = {
+                    " ".join(cmd.split())
+                    for o in overlapping_runners
+                    for cmd in o.experiment_commands
+                    if str(cmd).strip()
+                }
+                effective_pid = pid if pid is not None else lease.pid
+                norm_cleanup = " ".join(effective_cleanup.split())
+                norm_cmds = [
+                    " ".join(str(cmd).split())
+                    for cmd in effective_commands
+                    if str(cmd).strip()
+                ]
+                standby_declares_execution = (
+                    effective_pid is not None or bool(norm_cleanup) or bool(norm_cmds)
+                )
+                primary_has_anchor = bool(
+                    active_runner_pids or active_runner_cleanups or active_runner_cmds
+                )
+                if standby_declares_execution and not primary_has_anchor:
+                    raise ToolError(
+                        f"Call `track_experiment` on the primary active runner(s) {runners_desc} "
+                        f"before tracking co-leased standby `#{eid}` (`co_lease_standby=true`): "
+                        "the primary runner has no recorded `pid`, `cleanup_command`, or "
+                        "`experiment_commands` yet, so shared sequential pipeline anchoring "
+                        "cannot be verified."
+                    )
+                has_independent_pid = (
+                    effective_pid is not None and effective_pid not in active_runner_pids
+                )
+                has_independent_remote = (
+                    effective_pid is None
+                    and bool(norm_cleanup)
+                    and norm_cleanup not in active_runner_cleanups
+                )
+                has_independent_commands = (
+                    effective_pid is None
+                    and bool(norm_cmds)
+                    and (
+                        not active_runner_cmds
+                        or any(c not in active_runner_cmds for c in norm_cmds)
+                    )
+                )
+                if has_independent_pid or has_independent_remote or has_independent_commands:
+                    if has_independent_pid and effective_pid is not None:
+                        pid_state = "live " if is_pid_alive(effective_pid) else ""
+                        conflict_clause = (
+                            f"with an independent {pid_state}PID `{effective_pid}` while "
+                            f"overlapping active runner(s) {runners_desc} still hold the same "
+                            "hardware unit(s)"
+                        )
+                    elif has_independent_remote:
+                        conflict_clause = (
+                            "with an independent remote `cleanup_command` while overlapping "
+                            f"active runner(s) {runners_desc} still hold the same hardware unit(s)"
+                        )
+                    else:
+                        conflict_clause = (
+                            "with independent `experiment_commands` and no shared runner PID while "
+                            f"overlapping active runner(s) {runners_desc} still hold the same "
+                            "hardware unit(s)"
+                        )
+                    raise ToolError(
+                        f"Refusing to run standby co-lease `#{eid}` (`co_lease_standby=true`) "
+                        f"{conflict_clause}. Concurrent execution on shared hardware units starves "
+                        "the active runner and invalidates timings: terminate the conflicting "
+                        "process (or settle/release the active runner first via "
+                        f"`submit_experiment_report` / `release_experiment_units` so `#{eid}` "
+                        "promotes out of standby, or claim free uncontended units)."
+                    )
         prev_exec_mode = lease.execution_mode
         lease.owner = self.agent_name
-        lease.pid = pid
+        if pid is not None:
+            lease.pid = pid
         lease.note = note.strip()
         if execution_mode is not None and lease.execution_mode != execution_mode:
             lease.execution_mode = execution_mode

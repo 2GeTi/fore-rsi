@@ -5,13 +5,16 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Mapping, Sequence
+from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from forersi.agent_runtimes.usage.summary import TokenUsage, format_token_count, format_usd
+from forersi.config import WorkflowConfig
 from forersi.workflow_runtimes.exploration_pool import (
     ExplorationItem,
     compute_settled_since_primary_advance,
@@ -100,6 +103,7 @@ __all__ = [
     "format_watchdog_self_utilization_telemetry",
     "member_matches_policy_list",
     "normalize_watchdog_member_key",
+    "read_pending_agent_inboxes",
     "reconcile_pending_interventions",
 ]
 
@@ -129,6 +133,7 @@ class WatchdogInterventionRecord(BaseModel):
     action: str
     target: str
     directive_summary: str
+    message_fingerprint: str = ""
     baseline_step: str = ""
     baseline_item_ids: list[str] = Field(default_factory=list)
     baseline_turn_started_at: float | None = None
@@ -741,14 +746,35 @@ def _compact_directive_summary(raw_text: str, *, max_chars: int = 140) -> str:
     return single if len(single) <= max_chars else single[: max_chars - 1].rstrip() + "…"
 
 
+def _lookup_member_entry[T](
+    member: str,
+    mapping: Mapping[str, T],
+) -> T | None:
+    """Resolve `member` against `mapping` by exact key, normalized key, or unique short agent name."""
+    if (direct := mapping.get(member)) is not None:
+        return direct
+    target_norm = normalize_watchdog_member_key(member)
+    if not target_norm:
+        return None
+    target_short = target_norm.rsplit("/", 1)[-1]
+    short_matches: list[T] = []
+    for key, val in mapping.items():
+        key_norm = normalize_watchdog_member_key(key)
+        if key_norm == target_norm:
+            return val
+        if key_norm.rsplit("/", 1)[-1] == target_short:
+            short_matches.append(val)
+    return short_matches[0] if len(short_matches) == 1 else None
+
+
 def _extract_member_live_tuple(
     member: str,
     pulse_by_member: Mapping[str, MemberInFlightPulse],
     state_by_member: Mapping[str, Mapping[str, object]],
 ) -> tuple[MemberInFlightPulse | None, str, str, list[str], float | None, str]:
     """Resolve `(pulse, state, step, item_ids, turn_started_at, transcript_path)` for `member`."""
-    p = pulse_by_member.get(member)
-    st = state_by_member.get(member, {})
+    p = _lookup_member_entry(member, pulse_by_member)
+    st = _lookup_member_entry(member, state_by_member) or {}
     cur_state = p.state if p is not None else str(st.get("state") or "idle")
     cur_step = str((p.step if p is not None else st.get("step")) or "").strip()
     raw_ids = list(p.item_ids) if p is not None else (st.get("item_ids") or [])
@@ -795,6 +821,7 @@ def capture_applied_interventions(
             action=kind,
             target=member,
             directive_summary=_compact_directive_summary(text),
+            message_fingerprint=" ".join(text.split()).strip()[:200],
             baseline_step=cur_step,
             baseline_item_ids=item_ids,
             baseline_turn_started_at=turn_ts,
@@ -840,14 +867,106 @@ def capture_applied_interventions(
     return out
 
 
+def read_pending_agent_inboxes(
+    target_dir: Path,
+    *,
+    parent_workflow: object | None = None,
+) -> dict[str, list[dict[str, str]]] | None:
+    """Read live (or persisted `checkpoint.json`) `pending_agent_inboxes`, or `None` if unavailable."""
+    raw_inboxes: Mapping[str, object] | None = None
+    if parent_workflow is not None:
+        workgroups = getattr(parent_workflow, "workgroups", None)
+        snap_fn = getattr(workgroups, "snapshot_pending_inboxes", None)
+        if callable(snap_fn):
+            with suppress(Exception):
+                snap = snap_fn()
+                if isinstance(snap, Mapping):
+                    raw_inboxes = snap
+    if raw_inboxes is None:
+        ckpt_file = (
+            target_dir
+            / WorkflowConfig.RUNTIME_DIR_NAME
+            / WorkflowConfig.WORKFLOW_RUNTIME_DIR_NAME
+            / CHECKPOINT_FILENAME
+        )
+        if ckpt_file.is_file():
+            with suppress(OSError, UnicodeError, json.JSONDecodeError):
+                parsed = json.loads(ckpt_file.read_text(encoding="utf-8"))
+                if isinstance(parsed, Mapping) and isinstance(
+                    disk_inboxes := parsed.get("pending_agent_inboxes"), Mapping
+                ):
+                    raw_inboxes = disk_inboxes
+    if raw_inboxes is None:
+        return None
+    if not raw_inboxes:
+        return {}
+
+    normalized: dict[str, list[dict[str, str]]] = {}
+    for raw_member, raw_entries in raw_inboxes.items():
+        member_key = str(raw_member or "").strip()
+        if not member_key or not isinstance(raw_entries, Sequence) or isinstance(
+            raw_entries, str | bytes
+        ):
+            continue
+        cleaned_entries: list[dict[str, str]] = []
+        for entry in raw_entries:
+            if isinstance(entry, Mapping):
+                sender = str(entry.get("sender") or "").strip()
+                msg = str(entry.get("message") or "").strip()
+                ckey = str(entry.get("coalesce_key") or "").strip()
+            else:
+                sender = str(getattr(entry, "sender", "") or "").strip()
+                msg = str(getattr(entry, "message", "") or "").strip()
+                ckey = str(getattr(entry, "coalesce_key", "") or "").strip()
+            if msg:
+                cleaned_entries.append({"sender": sender, "message": msg, "coalesce_key": ckey})
+        if cleaned_entries:
+            normalized[member_key] = cleaned_entries
+    return normalized
+
+
+def _is_intervention_pending_in_inbox(
+    rec: WatchdogInterventionRecord,
+    pending_agent_inboxes: Mapping[str, Sequence[Mapping[str, object]]],
+) -> bool:
+    """Return `True` when `rec`'s notice is still sitting unread inside `pending_agent_inboxes`."""
+    if not pending_agent_inboxes:
+        return False
+    target_norm = normalize_watchdog_member_key(rec.target)
+    target_short = target_norm.rsplit("/", 1)[-1]
+    matched_notices: list[Mapping[str, object]] = []
+    for member_key, entries in pending_agent_inboxes.items():
+        key_norm = normalize_watchdog_member_key(str(member_key))
+        if key_norm == target_norm or key_norm.rsplit("/", 1)[-1] == target_short:
+            matched_notices.extend(entries)
+    if not matched_notices:
+        return False
+
+    fp = " ".join(rec.message_fingerprint.split()).strip()
+    summary_prefix = " ".join(rec.directive_summary.rstrip("…").split()).strip()
+    for notice in matched_notices:
+        msg = " ".join(str(notice.get("message") or "").split()).strip()
+        sender = str(notice.get("sender") or "").strip().lower()
+        if not msg:
+            continue
+        if fp and (msg.startswith(fp) or fp in msg):
+            return True
+        if summary_prefix and len(summary_prefix) >= 12 and summary_prefix in msg:
+            return True
+        if not fp and ("watchdog" in sender or "auditor" in sender):
+            return True
+    return False
+
+
 def reconcile_pending_interventions(
     records: Sequence[WatchdogInterventionRecord],
     *,
     pulses: Sequence[MemberInFlightPulse],
     agent_state_rows: Sequence[Mapping[str, object]],
     items: Sequence[ExplorationItem],
+    pending_agent_inboxes: Mapping[str, Sequence[Mapping[str, object]]] | None = None,
 ) -> tuple[list[str], list[WatchdogInterventionRecord]]:
-    """Reconcile prior Watchdog interventions against live step boundaries, exec deltas, and node outcomes."""
+    """Reconcile prior Watchdog interventions against `pending_agent_inboxes`, live steps, and node outcomes."""
     if not records:
         return [], []
     pulse_by_member = {p.member: p for p in pulses}
@@ -865,6 +984,22 @@ def reconcile_pending_interventions(
             p, cur_state, cur_step, cur_items, cur_ts, cur_tx = _extract_member_live_tuple(
                 rec.target, pulse_by_member, state_by_member
             )
+            still_unread_in_inbox = (
+                pending_agent_inboxes is not None
+                and rec.action in ("queue_steer", "preempt_steer")
+                and _is_intervention_pending_in_inbox(rec, pending_agent_inboxes)
+            )
+            if still_unread_in_inbox:
+                kind_lbl = "queued note" if rec.action == "queue_steer" else "steer notice"
+                followups.append(
+                    f"Check-in #{rec.review_number} {kind_lbl} to `{rec.target}` "
+                    f'("{rec.directive_summary}"): still unread in `pending_agent_inboxes` '
+                    f"(`{rec.target}` is currently `{cur_state}` on `{cur_step or 'idle'}`; "
+                    "avoid sending duplicate steers)."
+                )
+                still_open.append(rec)
+                continue
+
             same_inflight_turn = (
                 cur_state == "running"
                 and cur_step == rec.baseline_step
@@ -876,7 +1011,7 @@ def reconcile_pending_interventions(
                     or cur_tx == rec.baseline_transcript_path
                 )
             )
-            if rec.action == "queue_steer" and same_inflight_turn:
+            if pending_agent_inboxes is None and rec.action == "queue_steer" and same_inflight_turn:
                 followups.append(
                     f"Check-in #{rec.review_number} queued note to `{rec.target}` "
                     f'("{rec.directive_summary}"): waiting for next step boundary (`{rec.target}` '
@@ -902,11 +1037,23 @@ def reconcile_pending_interventions(
             ]
             node_clause = f"; prior bound node(s): {', '.join(prior_nodes)}" if prior_nodes else ""
             if rec.action == "queue_steer":
-                followups.append(
-                    f"Check-in #{rec.review_number} queued note to `{rec.target}` "
-                    f'("{rec.directive_summary}"): delivered across step boundary -> `{rec.target}` '
-                    f"is now `{cur_state}` on `{cur_step or 'idle'}` (items: {cur_it_txt}{delta_txt}{node_clause})."
-                )
+                if cur_state in ("retired", "failed"):
+                    followups.append(
+                        f"Check-in #{rec.review_number} queued note to `{rec.target}` "
+                        f'("{rec.directive_summary}"): target seat is now `{cur_state}` '
+                        f"(not active; items: {cur_it_txt}{node_clause})."
+                    )
+                else:
+                    inbox_verified = (
+                        "drained from `pending_agent_inboxes`"
+                        if pending_agent_inboxes is not None
+                        else "delivered across step boundary"
+                    )
+                    followups.append(
+                        f"Check-in #{rec.review_number} queued note to `{rec.target}` "
+                        f'("{rec.directive_summary}"): {inbox_verified} -> `{rec.target}` '
+                        f"is now `{cur_state}` on `{cur_step or 'idle'}` (items: {cur_it_txt}{delta_txt}{node_clause})."
+                    )
             elif rec.action == "preempt_steer":
                 followups.append(
                     f"Check-in #{rec.review_number} mid-turn preempt steer to `{rec.target}` "

@@ -893,8 +893,14 @@ class ExecutionEfficiencySummary:
 
 def summarize_execution_efficiency(
     items: Sequence[ExplorationItem],
+    *,
+    include_reused: bool = False,
 ) -> ExecutionEfficiencySummary:
-    """Aggregate session-native `hot_reload / warm_reuse / cold_start` counts and load/eval times."""
+    """Aggregate `hot_reload / warm_reuse / cold_start` counts and load/eval times.
+
+    Defaults to session-native items (`include_reused=False`) for live reporting; pass
+    `include_reused=True` when falling back to `--reference`-adopted runs before native runs land.
+    """
     total_runs = 0
     hot_n = 0
     warm_n = 0
@@ -927,7 +933,7 @@ def summarize_execution_efficiency(
                 eval_secs += float(active_s)
 
     for item in items:
-        if item.reused_from is not None or item.status == "rejected":
+        if (not include_reused and item.reused_from is not None) or item.status == "rejected":
             continue
         for stage in item.prior_stage_evaluations:
             if (
@@ -974,60 +980,89 @@ def summarize_evaluation_turnaround_telemetry(
     *,
     oldest_queued_wait_seconds: int = 0,
 ) -> str:
-    """Summarize domain-neutral `t_screen / t_full` ratio, startup share, warm/hot reuse, and queue wait."""
-    screen_durs: list[float] = []
-    full_durs: list[float] = []
+    """Summarize domain-neutral `t_screen / t_full` ratio, startup share, warm/hot reuse, and queue wait.
+
+    Prioritizes session-native measurements per tier (`screen` / `full`) and falls back to
+    `--reference`-adopted (`reused_from`) runs for any tier or efficiency split not yet observed
+    natively so `--reference` sessions surface turnaround economics from Turn 1.
+    """
+    native_screen_durs: list[float] = []
+    native_full_durs: list[float] = []
+    reused_screen_durs: list[float] = []
+    reused_full_durs: list[float] = []
 
     def record_run(
         dur: float | None,
         load_s: float | None,
         active_s: float | None,
         measurements: Sequence[ExperimentMetricResult],
+        *,
+        is_reused: bool,
     ) -> None:
         eff_dur = float(dur or 0.0) or (float(load_s or 0.0) + float(active_s or 0.0))
         if eff_dur <= 0.0:
             return
+        target_full = reused_full_durs if is_reused else native_full_durs
+        target_screen = reused_screen_durs if is_reused else native_screen_durs
         if any(m.status == "valid" and m.value is not None for m in measurements):
-            full_durs.append(eff_dur)
+            target_full.append(eff_dur)
         elif any(m.status == "reference" and m.value is not None for m in measurements):
-            screen_durs.append(eff_dur)
+            target_screen.append(eff_dur)
 
     for item in items:
-        if item.reused_from is not None or item.status == "rejected":
+        if item.status == "rejected":
             continue
+        is_reused = item.reused_from is not None
         for st in item.prior_stage_evaluations:
             record_run(
                 st.duration_seconds,
                 st.startup_load_seconds,
                 st.active_eval_seconds,
                 st.measurements,
+                is_reused=is_reused,
             )
         record_run(
             item.experiment_duration_seconds,
             item.startup_load_seconds,
             item.active_eval_seconds,
             item.measurements,
+            is_reused=is_reused,
         )
 
     exec_eff = summarize_execution_efficiency(items)
-    recent_screen, recent_full = screen_durs[-8:], full_durs[-8:]
+    used_reused_eff = False
+    if exec_eff.total_runs == 0:
+        reused_eff = summarize_execution_efficiency(items, include_reused=True)
+        if reused_eff.total_runs > 0:
+            exec_eff = reused_eff
+            used_reused_eff = True
+
+    used_reused_screen = not native_screen_durs and bool(reused_screen_durs)
+    used_reused_full = not native_full_durs and bool(reused_full_durs)
+    recent_screen = (native_screen_durs or reused_screen_durs)[-8:]
+    recent_full = (native_full_durs or reused_full_durs)[-8:]
     t_screen = round(float(median(recent_screen))) if recent_screen else None
     t_full = round(float(median(recent_full))) if recent_full else None
     ratio = (float(t_screen) / float(t_full)) if (t_screen is not None and t_full) else None
 
     clauses: list[str] = []
+    screen_origin = ", --reference" if used_reused_screen else ""
+    full_origin = ", --reference" if used_reused_full else ""
     if t_screen is not None and t_full is not None and ratio is not None:
         clauses.append(
-            f"recent `screen` median {t_screen}s (n={len(recent_screen)}) vs `full` median {t_full}s "
-            f"(n={len(recent_full)}), `t_screen/t_full`={ratio:.2f}"
+            f"recent `screen` median {t_screen}s (n={len(recent_screen)}{screen_origin}) vs "
+            f"`full` median {t_full}s (n={len(recent_full)}{full_origin}), `t_screen/t_full`={ratio:.2f}"
         )
     elif t_full is not None:
-        clauses.append(f"recent `full` median {t_full}s (n={len(recent_full)}, 0 `screen` runs)")
+        clauses.append(
+            f"recent `full` median {t_full}s (n={len(recent_full)}{full_origin}, 0 `screen` runs)"
+        )
     elif t_screen is not None:
         clauses.append(
-            f"recent `screen` median {t_screen}s (n={len(recent_screen)}, 0 `full` runs)"
+            f"recent `screen` median {t_screen}s (n={len(recent_screen)}{screen_origin}, 0 `full` runs)"
         )
 
+    eff_origin = " (--reference)" if used_reused_eff else ""
     span = exec_eff.startup_load_seconds + exec_eff.active_eval_seconds
     startup_share = (
         (exec_eff.startup_load_seconds / span) if (exec_eff.timed_runs > 0 and span > 0.0) else None
@@ -1035,12 +1070,12 @@ def summarize_evaluation_turnaround_telemetry(
     if startup_share is not None:
         clauses.append(
             f"startup/load share {round(startup_share * 100.0)}% ({round(exec_eff.startup_load_seconds)}s startup vs "
-            f"{round(exec_eff.active_eval_seconds)}s active eval across {exec_eff.timed_runs} timed run(s))"
+            f"{round(exec_eff.active_eval_seconds)}s active eval across {exec_eff.timed_runs} timed run(s){eff_origin})"
         )
     if exec_eff.classified_runs > 0:
         hit_pct = round(exec_eff.warm_or_hot_runs / exec_eff.classified_runs * 100.0)
         clauses.append(
-            f"warm/hot reuse {hit_pct}% ({exec_eff.warm_or_hot_runs}/{exec_eff.classified_runs})"
+            f"warm/hot reuse {hit_pct}% ({exec_eff.warm_or_hot_runs}/{exec_eff.classified_runs}{eff_origin})"
         )
     if oldest_queued_wait_seconds > 0:
         clauses.append(f"oldest queued wait {oldest_queued_wait_seconds}s")

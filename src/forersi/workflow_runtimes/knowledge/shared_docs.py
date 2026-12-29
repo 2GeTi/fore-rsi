@@ -10,6 +10,7 @@ import os
 import re
 import shutil
 import socket
+import sqlite3
 import time
 from contextlib import suppress
 from dataclasses import dataclass
@@ -44,6 +45,7 @@ __all__ = [
     "list_cached_literature_stubs",
     "normalize_team_message_newlines",
     "probe_network_reachability",
+    "resolve_scoped_cache_namespace",
     "split_operator_intent_document",
 ]
 
@@ -858,17 +860,207 @@ def is_abstract_or_landing_stub_file(path: Path) -> bool:
     return False
 
 
-def list_cached_literature_stubs(literature_dir: Path | None) -> tuple[Path, ...]:
-    """Return on-disk HTML abstract/landing stub files inside `literature_dir` excluded from full texts."""
-    stubs: list[Path] = []
-    if literature_dir is not None and literature_dir.is_dir():
-        with suppress(OSError):
-            for entry in sorted(
-                literature_dir.iterdir(),
-                key=lambda p: (-_entry_mtime_ns(p), p.name),
+_CACHE_STAGING_SUFFIXES = (".tmp", ".part", ".partial", ".lock")
+
+
+def _is_cache_staging_name(name: str) -> bool:
+    """Return `True` for dot-hidden or in-flight atomic download/clone staging filenames."""
+    if not name or name.startswith("."):
+        return True
+    lower = name.lower()
+    return lower.endswith(_CACHE_STAGING_SUFFIXES) or ".tmp-" in lower or ".tmp." in lower
+
+
+def resolve_scoped_cache_namespace(session_dir: Path) -> str:
+    """Return the logical `SharedCache` subdirectory name matching `session_dir.name` when path-safe."""
+    resolved = session_dir.expanduser().resolve()
+    raw_name = (resolved.name or "").strip()
+    if (
+        raw_name
+        and raw_name not in (".", "..")
+        and "/" not in raw_name
+        and "\\" not in raw_name
+        and "\x00" not in raw_name
+        and not _is_cache_staging_name(raw_name)
+    ):
+        return raw_name
+    try:
+        return sanitize_scope_token(raw_name or "session")
+    except ValueError:
+        return "session"
+
+
+def _read_session_cited_cache_relpaths(
+    session_dir: Path,
+) -> tuple[frozenset[str], frozenset[str]]:
+    """Return `(literature_rels, repo_rels)` explicitly cited in `session_dir`'s `external_refs`."""
+    db_path = session_dir.expanduser().resolve() / "explorations" / "lineage.sqlite3"
+    if not db_path.is_file():
+        return frozenset(), frozenset()
+    lit_rels: set[str] = set()
+    repo_rels: set[str] = set()
+    with suppress(OSError, sqlite3.Error, ValueError, TypeError):
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=1.0)
+        try:
+            rows = conn.execute("SELECT external_refs FROM explorations").fetchall()
+        finally:
+            conn.close()
+        for (raw_val,) in rows:
+            if not isinstance(raw_val, str) or not raw_val.strip():
+                continue
+            with suppress(json.JSONDecodeError):
+                refs = json.loads(raw_val)
+                if not isinstance(refs, list):
+                    continue
+                for entry in refs:
+                    if not isinstance(entry, str):
+                        continue
+                    norm = entry.replace("\\", "/").strip()
+                    low = norm.lower()
+                    for kind, target_set in (("literature", lit_rels), ("repos", repo_rels)):
+                        marker = f"cache/{kind}/"
+                        rel: str | None = None
+                        if low.startswith(marker):
+                            rel = norm[len(marker) :].strip("/")
+                        elif (idx := low.find(f"/{marker}")) >= 0:
+                            rel = norm[idx + len(marker) + 1 :].strip("/")
+                        if rel and ".." not in Path(rel).parts:
+                            target_set.add(rel)
+    return frozenset(lit_rels), frozenset(repo_rels)
+
+
+_LATEX_BUNDLE_EXTENSIONS = frozenset({".tex", ".bib", ".sty", ".cls"})
+
+
+def _is_nonempty_literature_entry(path: Path) -> bool:
+    """Return `True` for a non-empty file (`st_size > 0`) or a directory holding at least one non-empty file."""
+    if path.is_file():
+        try:
+            return path.stat().st_size > 0
+        except OSError:
+            return False
+    if not path.is_dir():
+        return False
+    with suppress(OSError):
+        for child in path.iterdir():
+            if _is_cache_staging_name(child.name):
+                continue
+            if child.is_file():
+                with suppress(OSError):
+                    if child.stat().st_size > 0:
+                        return True
+            elif child.is_dir():
+                with suppress(OSError):
+                    for grand in child.iterdir():
+                        if not _is_cache_staging_name(grand.name) and grand.is_file():
+                            with suppress(OSError):
+                                if grand.stat().st_size > 0:
+                                    return True
+    return False
+
+
+def _is_latex_paper_bundle_dir(path: Path) -> bool:
+    """Return `True` when `path` is a single unpacked LaTeX paper source directory (not a session scope dir)."""
+    if not path.is_dir():
+        return False
+    with suppress(OSError):
+        for child in path.iterdir():
+            if (
+                not _is_cache_staging_name(child.name)
+                and child.is_file()
+                and child.suffix.lower() in _LATEX_BUNDLE_EXTENSIONS
             ):
-                if not entry.name.startswith(".") and is_abstract_or_landing_stub_file(entry):
-                    stubs.append(entry)
+                return True
+    return False
+
+
+def _iter_unscoped_literature_candidates(literature_dir: Path) -> list[Path]:
+    """Yield flat files, single LaTeX paper bundle dirs, and 1-level children of session-scoped subdirs."""
+    candidates: list[Path] = []
+    with suppress(OSError):
+        for entry in literature_dir.iterdir():
+            if _is_cache_staging_name(entry.name):
+                continue
+            if entry.is_file():
+                candidates.append(entry)
+            elif entry.is_dir():
+                if _is_latex_paper_bundle_dir(entry):
+                    candidates.append(entry)
+                else:
+                    with suppress(OSError):
+                        for nested in entry.iterdir():
+                            if not _is_cache_staging_name(nested.name):
+                                candidates.append(nested)
+    return candidates
+
+
+def _resolve_effective_cache_scope(
+    *,
+    scope: str | None,
+    session_dir: Path | None,
+) -> str | None:
+    if scope and scope.strip():
+        raw_scope = scope.strip()
+        if (
+            raw_scope not in (".", "..")
+            and "/" not in raw_scope
+            and "\\" not in raw_scope
+            and "\x00" not in raw_scope
+            and not _is_cache_staging_name(raw_scope)
+        ):
+            return raw_scope
+        return sanitize_scope_token(raw_scope)
+    if session_dir is not None:
+        return resolve_scoped_cache_namespace(session_dir)
+    return None
+
+
+def _is_git_repo_dir(path: Path) -> bool:
+    """Return `True` when `path` is a Git working tree or bare repository directory."""
+    return path.is_dir() and ((path / ".git").exists() or (path / "HEAD").is_file())
+
+
+def list_cached_literature_stubs(
+    literature_dir: Path | None,
+    *,
+    scope: str | None = None,
+    session_dir: Path | None = None,
+) -> tuple[Path, ...]:
+    """Return on-disk HTML abstract/landing stub files inside `literature_dir` excluded from full texts.
+
+    When `scope` or `session_dir` is given, inspects only that session/domain's scoped subdirectory
+    plus any flat files explicitly cited by `session_dir`, isolating stub views across sibling domains.
+    """
+    stubs: list[Path] = []
+    if literature_dir is None or not literature_dir.is_dir():
+        return ()
+    effective_scope = _resolve_effective_cache_scope(scope=scope, session_dir=session_dir)
+    candidates: list[Path] = []
+    seen: set[Path] = set()
+    if effective_scope is not None:
+        scoped_dir = literature_dir / effective_scope
+        if scoped_dir.is_dir():
+            with suppress(OSError):
+                for entry in scoped_dir.iterdir():
+                    if not _is_cache_staging_name(entry.name) and entry not in seen:
+                        seen.add(entry)
+                        candidates.append(entry)
+        if session_dir is not None:
+            lit_rels, _ = _read_session_cited_cache_relpaths(session_dir)
+            for rel in lit_rels:
+                cand = literature_dir / rel
+                if cand.is_file() and not _is_cache_staging_name(cand.name) and cand not in seen:
+                    seen.add(cand)
+                    candidates.append(cand)
+    else:
+        for entry in _iter_unscoped_literature_candidates(literature_dir):
+            if entry not in seen:
+                seen.add(entry)
+                candidates.append(entry)
+
+    for entry in sorted(candidates, key=lambda p: (-_entry_mtime_ns(p), p.name)):
+        if is_abstract_or_landing_stub_file(entry):
+            stubs.append(entry)
     return tuple(stubs)
 
 
@@ -876,34 +1068,107 @@ def list_cached_corpus_entries(
     *,
     literature_dir: Path | None,
     repos_dir: Path | None,
+    scope: str | None = None,
+    session_dir: Path | None = None,
 ) -> tuple[tuple[Path, ...], tuple[Path, ...]]:
-    """Return `(cached_fulltext_entries, cached_git_repo_dirs)` sorted newest-first by `mtime`."""
+    """Return `(cached_fulltext_entries, cached_git_repo_dirs)` sorted newest-first by `mtime`.
+
+    When `scope` or `session_dir` is provided, isolates display & counts to that logical
+    `<scope>/` namespace plus any flat cache entries explicitly referenced by `session_dir`'s
+    `ExplorationPool` (preventing unrelated sibling domains on the same machine from flooding
+    Top-8 previews or counts), while filtering out in-flight `.tmp` / `.part` staging files.
+    """
+    effective_scope = _resolve_effective_cache_scope(scope=scope, session_dir=session_dir)
+    cited_lit_rels: frozenset[str] = frozenset()
+    cited_repo_rels: frozenset[str] = frozenset()
+    if session_dir is not None:
+        cited_lit_rels, cited_repo_rels = _read_session_cited_cache_relpaths(session_dir)
+
     papers: list[Path] = []
+    seen_papers: set[Path] = set()
     if literature_dir is not None and literature_dir.is_dir():
-        with suppress(OSError):
-            for entry in sorted(
-                literature_dir.iterdir(),
-                key=lambda p: (-_entry_mtime_ns(p), p.name),
-            ):
+        if effective_scope is not None:
+            scoped_lit = literature_dir / effective_scope
+            if scoped_lit.is_dir():
+                with suppress(OSError):
+                    for entry in scoped_lit.iterdir():
+                        if (
+                            not _is_cache_staging_name(entry.name)
+                            and _is_nonempty_literature_entry(entry)
+                            and not is_abstract_or_landing_stub_file(entry)
+                            and entry not in seen_papers
+                        ):
+                            seen_papers.add(entry)
+                            papers.append(entry)
+            for rel in cited_lit_rels:
+                cand = literature_dir / rel
                 if (
-                    not entry.name.startswith(".")
-                    and (entry.is_dir() or entry.is_file())
+                    _is_nonempty_literature_entry(cand)
+                    and not _is_cache_staging_name(cand.name)
+                    and not is_abstract_or_landing_stub_file(cand)
+                    and cand not in seen_papers
+                ):
+                    seen_papers.add(cand)
+                    papers.append(cand)
+        else:
+            for entry in _iter_unscoped_literature_candidates(literature_dir):
+                if (
+                    _is_nonempty_literature_entry(entry)
                     and not is_abstract_or_landing_stub_file(entry)
+                    and entry not in seen_papers
                 ):
+                    seen_papers.add(entry)
                     papers.append(entry)
+    papers.sort(key=lambda p: (-_entry_mtime_ns(p), p.name))
+
     repos: list[Path] = []
+    seen_repos: set[Path] = set()
     if repos_dir is not None and repos_dir.is_dir():
-        with suppress(OSError):
-            for entry in sorted(
-                repos_dir.iterdir(),
-                key=lambda p: (-_entry_mtime_ns(p), p.name),
-            ):
+        if effective_scope is not None:
+            scoped_repos = repos_dir / effective_scope
+            if scoped_repos.is_dir():
+                with suppress(OSError):
+                    for entry in scoped_repos.iterdir():
+                        if (
+                            not _is_cache_staging_name(entry.name)
+                            and _is_git_repo_dir(entry)
+                            and entry not in seen_repos
+                        ):
+                            seen_repos.add(entry)
+                            repos.append(entry)
+            for rel in cited_repo_rels:
+                top_cand = repos_dir / rel
+                cand = top_cand
+                while cand != repos_dir and cand != cand.parent and not _is_git_repo_dir(cand):
+                    cand = cand.parent
                 if (
-                    not entry.name.startswith(".")
-                    and entry.is_dir()
-                    and ((entry / ".git").exists() or (entry / "HEAD").is_file())
+                    cand != repos_dir
+                    and _is_git_repo_dir(cand)
+                    and not _is_cache_staging_name(cand.name)
+                    and cand not in seen_repos
                 ):
-                    repos.append(entry)
+                    seen_repos.add(cand)
+                    repos.append(cand)
+        else:
+            with suppress(OSError):
+                for entry in repos_dir.iterdir():
+                    if _is_cache_staging_name(entry.name) or not entry.is_dir():
+                        continue
+                    if _is_git_repo_dir(entry):
+                        if entry not in seen_repos:
+                            seen_repos.add(entry)
+                            repos.append(entry)
+                    else:
+                        with suppress(OSError):
+                            for nested in entry.iterdir():
+                                if (
+                                    not _is_cache_staging_name(nested.name)
+                                    and _is_git_repo_dir(nested)
+                                    and nested not in seen_repos
+                                ):
+                                    seen_repos.add(nested)
+                                    repos.append(nested)
+    repos.sort(key=lambda p: (-_entry_mtime_ns(p), p.name))
     return tuple(papers), tuple(repos)
 
 
@@ -948,7 +1213,14 @@ def count_cached_corpus_entries(
     *,
     literature_dir: Path | None,
     repos_dir: Path | None,
+    scope: str | None = None,
+    session_dir: Path | None = None,
 ) -> tuple[int, int]:
-    """Return `(cached_fulltext_papers, cached_git_repos)` on disk in O(entries)."""
-    papers, repos = list_cached_corpus_entries(literature_dir=literature_dir, repos_dir=repos_dir)
+    """Return `(cached_fulltext_papers, cached_git_repos)` on disk, optionally scoped to `scope`/`session_dir`."""
+    papers, repos = list_cached_corpus_entries(
+        literature_dir=literature_dir,
+        repos_dir=repos_dir,
+        scope=scope,
+        session_dir=session_dir,
+    )
     return len(papers), len(repos)

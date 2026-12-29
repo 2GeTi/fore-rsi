@@ -62,6 +62,7 @@ from .checkpoint import (
     capture_applied_interventions,
     format_active_wake_policy_summary,
     format_watchdog_self_utilization_telemetry,
+    read_pending_agent_inboxes,
     reconcile_pending_interventions,
 )
 from .tools import (
@@ -218,12 +219,18 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
             target_state_rows, target_items, inner_items_reviewed = await asyncio.to_thread(
                 load_target_snapshot
             )
+            pre_pending_inboxes = (
+                read_pending_agent_inboxes(target_dir, parent_workflow=workflow.attached_parent)
+                if workflow.attached_parent is not None
+                else await asyncio.to_thread(read_pending_agent_inboxes, target_dir)
+            )
             header_lead_ws = _resolve_lead_workspace(target_items)
             intervention_followups, still_open_interventions = reconcile_pending_interventions(
                 workflow.checkpoint.pending_interventions,
                 pulses=pulses,
                 agent_state_rows=target_state_rows,
                 items=target_items,
+                pending_agent_inboxes=pre_pending_inboxes,
             )
             landed_interventions = max(
                 0, len(intervention_followups) - len(still_open_interventions)
@@ -531,6 +538,15 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
                 pulses=pulses,
                 review_number=rev_num,
             )
+            # Resample live post-turn state so intervention baselines, telemetry, step-snooze
+            # anchors, and anomaly watermarks reflect current reality rather than stale pre-turn state.
+            post_pulses = await asyncio.to_thread(
+                workflow.target_monitor.pulse_monitor.sample_session,
+                target_dir,
+            )
+            post_state_rows, post_items, post_inner_items = await asyncio.to_thread(
+                load_target_snapshot
+            )
             workflow.checkpoint.review_number = rev_num
             workflow.checkpoint.last_heartbeat_summary = (
                 decision.summary.strip()[:240]
@@ -547,8 +563,8 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
                 demote_mature_node_ids=decision.demote_mature_node_ids,
                 role_quotas=decision.role_quotas_map(),
                 intent_ambiguity_notice=decision.intent_ambiguity_notice,
-                pulses=pulses,
-                agent_state_rows=target_state_rows,
+                pulses=post_pulses,
+                agent_state_rows=post_state_rows,
                 review_number=rev_num,
             )
             workflow.checkpoint.pending_interventions = [
@@ -574,7 +590,8 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
             metrics_now = await asyncio.to_thread(
                 collect_session_telemetry_metrics,
                 target_dir,
-                pulses=pulses,
+                pulses=post_pulses,
+                items=post_items,
             )
             post_pacing = await asyncio.to_thread(
                 resolve_session_proportional_pacing,
@@ -606,7 +623,7 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
                 workflow,
                 target_dir,
                 raw_horizon,
-                pulses=pulses,
+                pulses=post_pulses,
                 has_active_items=has_active_work,
                 inner_dir=inner_target_dir,
                 pacing=post_pacing,
@@ -640,7 +657,7 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
             ]
             workflow.checkpoint.update_snoozed_member_steps(
                 next_policy=decision.wake_policy,
-                pulses=pulses,
+                pulses=post_pulses,
                 intervened_targets=intervened_targets,
             )
             workflow.checkpoint.next_check_after_seconds = resolved_horizon
@@ -672,10 +689,16 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
             if reviewed_settled_candidates:
                 workflow.checkpoint.record_seen_settled_candidates(reviewed_settled_candidates)
             stall_floor = max(1, int(active_policy.frontier_stall_threshold))
+            watermark_target_items = (
+                post_items if decision.action == "repair_pool" else target_items
+            )
+            watermark_inner_items = (
+                post_inner_items if decision.action == "repair_pool" else inner_items_reviewed
+            )
             await asyncio.to_thread(
                 workflow.checkpoint.sync_pool_anomaly_watermarks,
                 target_dir,
-                target_items,
+                watermark_target_items,
                 stall_step=stall_floor,
                 base_stall_floor=stall_floor,
                 check_closed_door=(inner_target_dir is None),
@@ -693,7 +716,7 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
                 await asyncio.to_thread(
                     workflow.checkpoint.sync_pool_anomaly_watermarks,
                     inner_target_dir,
-                    inner_items_reviewed,
+                    watermark_inner_items,
                     stall_step=stall_floor * 2 if inner_has_wd else stall_floor,
                     base_stall_floor=stall_floor,
                     zero_hw_multiplier=2 if inner_has_wd else 1,

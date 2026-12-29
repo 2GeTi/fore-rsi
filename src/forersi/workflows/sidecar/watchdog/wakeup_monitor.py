@@ -112,6 +112,7 @@ async def wait_for_watchdog_anomaly(
     initial_pulses = await asyncio.to_thread(pulse_monitor.sample_session, target_dir)
     pulse_monitor.seed_baseline(session_key, initial_pulses)
     seeded_inner_keys: set[str] = set()
+    flushed_probe_disproof_ids: set[str] = set()
     if (initial_inner_dir := workflow.resolve_managed_inner_session_dir(target_dir)) is not None:
         inner_key = str(initial_inner_dir.resolve())
         inner_init_pulses = await asyncio.to_thread(pulse_monitor.sample_session, initial_inner_dir)
@@ -444,11 +445,19 @@ async def wait_for_watchdog_anomaly(
                     or "target_profile" in it.causal_notes
                 )
             ]
+            new_probe_counter_evidence = [
+                it
+                for it in probe_counter_evidence
+                if it.exploration_id and it.exploration_id not in flushed_probe_disproof_ids
+            ]
             if (
-                probe_counter_evidence
+                new_probe_counter_evidence
                 and parent is not None
                 and resolve_exploration_cadence_policy(target_dir).knowledge_curation_interval > 0
             ):
+                for it in new_probe_counter_evidence:
+                    if it.exploration_id:
+                        flushed_probe_disproof_ids.add(it.exploration_id)
                 flush_fn = getattr(parent, "request_knowledge_curation_flush", None)
                 if callable(flush_fn):
                     flush_fn(
@@ -468,10 +477,9 @@ async def wait_for_watchdog_anomaly(
                 and pacing.overhead_dilation > 1.15
                 else base_batch
             )
-            if (
-                settled_delta >= effective_batch
-                and (not in_quiet_window or ckpt.horizon_mode == "tight")
-            ) or probe_counter_evidence:
+            if settled_delta >= effective_batch and (
+                not in_quiet_window or ckpt.horizon_mode == "tight"
+            ):
                 ckpt.record_seen_settled_candidates(newly_settled_candidates)
                 settled_tags = ",".join(
                     f"#{it.exploration_id}:{it.status}"
@@ -1167,32 +1175,34 @@ def _evaluate_queue_circuit_breakers(
             and p.state == "running"
             and (p.step or "").strip().lower() in ("implement_and_probe", "select_direction")
         ]
-        unsnoozed_explorers = [
-            p
-            for p in active_explorers
-            if not _is_member_step_snoozed(ckpt, p)
-        ]
-        if (
+        hardware_all_idle_empty_queue = (
             baseline_settled
             and total_u > 0
             and free_u >= total_u
             and non_def_q == 0
-            and unsnoozed_explorers
-        ):
-            est_cycle = pacing.estimated_node_cycle_seconds if pacing is not None else 180.0
-            dilation = pacing.overhead_dilation if pacing is not None else 1.0
+        )
+        if not hardware_all_idle_empty_queue:
+            ckpt.seen_idle_empty_hw_watermark = 0
+        elif active_explorers:
+            # Anchor hardware-idle grace strictly on exogenous `eval_duration_p50_sec` (never
+            # endogenous `node_duration_p50` or `overhead_dilation`) and never reset on unrelated
+            # check-ins or transient step-transition gaps while hardware stays completely idle.
+            raw_eval_p50 = float(q_metrics.get("eval_duration_p50_sec") or 0.0)
+            exogenous_eval_s = raw_eval_p50 if raw_eval_p50 > 0.0 else 180.0
+            exogenous_grace = max(180.0, min(600.0, exogenous_eval_s * 1.5))
             h_scale = pacing.horizon_scale if pacing is not None else 1.0
             rem_time = pacing.remaining_time_seconds if pacing is not None else None
             tb = pacing.time_budget_seconds if pacing is not None else None
-            min_actionable_rem = max(45.0, min(120.0, est_cycle * 0.45))
+            min_actionable_rem = max(45.0, min(120.0, exogenous_eval_s * 0.45))
             has_time_to_act = rem_time is None or rem_time >= min_actionable_rem
             if tb is not None and rem_time is not None:
-                horizon_grace = tb * (0.14 + 0.04 * h_scale)
-                cycle_grace = est_cycle * 1.5
-                base_grace = min(max(horizon_grace, cycle_grace), rem_time * 0.55)
-                grace_s = max(90, round(min(base_grace * dilation, rem_time * 0.70)))
+                horizon_grace = tb * (0.10 + 0.04 * h_scale)
+                grace_s = max(
+                    90,
+                    round(min(exogenous_grace, max(90.0, horizon_grace), rem_time * 0.50)),
+                )
             else:
-                grace_s = max(600, round(est_cycle * 1.5 * dilation))
+                grace_s = max(180, round(exogenous_grace))
             raw_own_elapsed = q_metrics.get("own_elapsed_seconds")
             own_elapsed_s = (
                 int(raw_own_elapsed)
@@ -1204,68 +1214,29 @@ def _evaluate_queue_circuit_breakers(
             max_step_age = max(
                 (
                     max(0, round(own_elapsed_s - float(p.turn_started_at_seconds)))
-                    for p in unsnoozed_explorers
+                    for p in active_explorers
                     if p.turn_started_at_seconds is not None
                 ),
                 default=0,
             )
-            prev_checkin_elapsed = ckpt.last_checkin_metrics.get(
-                "own_elapsed_seconds",
-                ckpt.last_checkin_metrics.get("elapsed_seconds"),
-            )
-            if (
-                ckpt.checkin_history
-                and isinstance(prev_checkin_elapsed, int | float)
-                and not isinstance(prev_checkin_elapsed, bool)
-            ):
-                since_last_checkin = max(0.0, float(own_elapsed_s) - float(prev_checkin_elapsed))
-            elif ckpt.checkin_history and ckpt.checkin_history[-1].wall_epoch > 0.0:
-                since_last_checkin = max(0.0, time.time() - ckpt.checkin_history[-1].wall_epoch)
-            else:
-                since_last_checkin = float(grace_s)
-            min_step_age = min(grace_s, max(90, round(grace_s * 0.45)))
-            min_checkin_gap = max(60.0, round(grace_s * 0.55))
-            stride_s = max(150, round(grace_s * max(1.0, dilation)))
+            stride_s = max(150, grace_s)
             if (
                 has_time_to_act
                 and idle_empty_q_s >= grace_s
-                and max_step_age >= min_step_age
-                and since_last_checkin >= min_checkin_gap
                 and (
                     ckpt.seen_idle_empty_hw_watermark == 0
                     or idle_empty_q_s >= ckpt.seen_idle_empty_hw_watermark + stride_s
                 )
             ):
                 ckpt.seen_idle_empty_hw_watermark = idle_empty_q_s
+                ckpt.unsnooze_role_members(pulses, "Explorer")
                 rem_clause = f",remaining={int(rem_time)}s" if rem_time is not None else ""
                 reasons.append(
                     f"idle_hardware_empty_queue_explorer_grind("
                     f"free_units={free_u}/{total_u},idle_seconds={idle_empty_q_s},"
-                    f"max_explorer_step_s={max_step_age}{rem_clause})"
+                    f"grace_s={grace_s},max_explorer_step_s={max_step_age}{rem_clause})"
                 )
-        else:
-            ckpt.seen_idle_empty_hw_watermark = 0
     return reasons
-
-
-def _is_member_step_snoozed(
-    ckpt: object,
-    pulse: MemberInFlightPulse,
-) -> bool:
-    """Return whether `pulse` is explicitly step-snoozed on its current `(step, item_ids)` anchor."""
-    from .checkpoint import SidecarWatchdogCheckpoint
-
-    assert isinstance(ckpt, SidecarWatchdogCheckpoint)
-    if not ckpt.snoozed_member_steps:
-        return False
-    cur_anchor = ((pulse.step or "").strip().lower(), list(pulse.item_ids))
-    short = pulse.member.rsplit("/", 1)[-1]
-    snooze_key = (
-        pulse.member
-        if pulse.member in ckpt.snoozed_member_steps
-        else (short if short in ckpt.snoozed_member_steps else None)
-    )
-    return snooze_key is not None and ckpt.snoozed_member_steps[snooze_key] == cur_anchor
 
 
 def _resolve_idle_eval_units(

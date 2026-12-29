@@ -41,11 +41,13 @@ from forersi.workflow_runtimes.exploration_pool import (
     validate_and_select_parent_anchors,
 )
 from forersi.workflow_runtimes.exploration_pool.lineage_queries import (
+    deduplicate_external_references,
     transitive_non_baseline_ancestors,
 )
 from forersi.workflow_runtimes.exploration_pool.models import (
     NODE_PREFIX_PATH_RE,
     looks_like_local_file_path_description,
+    normalize_knowledge_ref_entry,
 )
 from forersi.workflow_runtimes.exploration_pool.task import ReferenceBenchmark
 from forersi.workflow_runtimes.exploration_pool.task_state import (
@@ -61,6 +63,9 @@ from forersi.workflow_runtimes.handoffs.turn_errors import (
 from forersi.workflow_runtimes.knowledge.shared_docs import (
     is_abstract_or_landing_stub_file,
     probe_network_reachability,
+)
+from forersi.workflow_runtimes.knowledge.store import (
+    discover_effective_session_knowledge_roots,
 )
 from forersi.workflow_runtimes.types import RequiredText, SingleLineText
 from forersi.workflow_runtimes.workgroup import Workgroup
@@ -145,6 +150,8 @@ class ExplorerAgent(BaseAgent):
         self.step_completed_ready: bool = False
         self._inline_screen_rounds_in_turn: int = 0
         self._settled_inline_screen_in_turn: bool = False
+        self._turn_frontier_seen_ids: set[str] | None = None
+        self._turn_frontier_cas_bounced: bool = False
 
         tools = [
             register_agent_tool(self.complete_primary_study),
@@ -206,6 +213,72 @@ class ExplorerAgent(BaseAgent):
         """Wake `ExplorerPoolDriver` when a direct peer or oversight notice arrives."""
         _ = sender
         self.workflow.explorers.wake_all(reconsider_parked=False)
+
+    async def request_submission(self, *args: Any, **kwargs: Any) -> bool:
+        """Snapshot frontier generation at turn entry for optimistic concurrency collision checks."""
+        self._snapshot_turn_frontier()
+        try:
+            return await super().request_submission(*args, **kwargs)
+        finally:
+            self._turn_frontier_seen_ids = None
+            self._turn_frontier_cas_bounced = False
+
+    def _snapshot_turn_frontier(self) -> None:
+        """Capture current exploration pool IDs right as this Explorer turn starts."""
+        self._turn_frontier_seen_ids = {
+            eid
+            for existing in self.workflow.exploration_pool.list()
+            if (eid := (existing.exploration_id or "").strip())
+        }
+        self._turn_frontier_cas_bounced = False
+
+    def _check_frontier_cas_collision(
+        self,
+        pool_items_now: Sequence[ExplorationItem],
+        *,
+        exclude_exploration_id: str | None = None,
+    ) -> None:
+        """Bounce once with concise new-peer summary when siblings registered after this turn's snapshot."""
+        if self._turn_frontier_seen_ids is None or self._turn_frontier_cas_bounced:
+            return
+        new_peers = [
+            it
+            for it in pool_items_now
+            if (peer_id := (it.exploration_id or "").strip())
+            and peer_id != BASELINE_ID
+            and peer_id != exclude_exploration_id
+            and peer_id not in self._turn_frontier_seen_ids
+            and it.explorer_name != self.agent_name
+            and it.status not in ("rejected", "retired")
+        ]
+        if not new_peers:
+            return
+        self._turn_frontier_seen_ids = {
+            eid for it in pool_items_now if (eid := (it.exploration_id or "").strip())
+        }
+        self._turn_frontier_cas_bounced = True
+        peer_lines: list[str] = []
+        for peer in new_peers[-6:]:
+            parents_txt = (
+                ", ".join(f"#{p}" for p in peer.parent_exploration_ids)
+                if peer.parent_exploration_ids
+                else "#0"
+            )
+            fam_txt = f" [family: {peer.mechanism_family}]" if peer.mechanism_family else ""
+            peer_lines.append(
+                f"- `#{peer.exploration_id}` ({peer.status}, by `{peer.explorer_name or 'peer'}`, "
+                f"parents: {parents_txt}){fam_txt}: {peer.name}"
+            )
+        extra_note = f"\n- ... and {len(new_peers) - 6} more" if len(new_peers) > 6 else ""
+        raise ToolError(
+            f"Frontier changed after your turn snapshot: {len(new_peers)} new peer node(s) "
+            "registered while you were scoping:\n"
+            + "\n".join(peer_lines)
+            + extra_note
+            + "\nReview these new peers before committing: if your direction overlaps, pivot to "
+            "an orthogonal mechanism or parent branch; if it is genuinely distinct, re-submit in "
+            "this same turn (your frontier snapshot has been refreshed)."
+        )
 
     async def complete_primary_study(
         self,
@@ -556,8 +629,13 @@ class ExplorerAgent(BaseAgent):
                 external_refs,
                 is_baseline=is_baseline,
                 literature_dir=self.workflow.shared_cache.literature_dir,
+                repos_dir=self.workflow.shared_cache.repos_dir,
             )
-            clean_kb_refs = _normalize_text_entries(knowledge_refs)
+            clean_kb_refs = _validate_knowledge_refs_exist(
+                knowledge_refs,
+                session_directory=self.workflow.session_directory,
+                knowledge_directory=self.workflow.knowledge_store.directory,
+            )
             normalized_units = self._validate_requested_experiment_units(
                 required_units,
                 is_baseline=is_baseline,
@@ -675,6 +753,8 @@ class ExplorerAgent(BaseAgent):
             )
             is not None
         )
+        # Atomic CAS check immediately before `exploration_pool.add` (no `await` in between).
+        self._check_frontier_cas_collision(self.workflow.exploration_pool.list())
         eid = self.workflow.exploration_pool.add(
             ExplorationItem(
                 name=sub.name,
@@ -878,11 +958,19 @@ class ExplorerAgent(BaseAgent):
                     external_refs,
                     is_baseline=(eid == BASELINE_ID),
                     literature_dir=self.workflow.shared_cache.literature_dir,
+                    repos_dir=self.workflow.shared_cache.repos_dir,
                 )
             except ValueError as error:
                 raise ToolError(str(error)) from error
         if knowledge_refs is not None:
-            updates["knowledge_refs"] = _normalize_text_entries(knowledge_refs)
+            try:
+                updates["knowledge_refs"] = _validate_knowledge_refs_exist(
+                    knowledge_refs,
+                    session_directory=self.workflow.session_directory,
+                    knowledge_directory=self.workflow.knowledge_store.directory,
+                )
+            except ValueError as error:
+                raise ToolError(str(error)) from error
         if reusable_contributions is not None:
             updates["reusable_contributions"] = _normalize_text_entries(reusable_contributions)
 
@@ -988,6 +1076,24 @@ class ExplorerAgent(BaseAgent):
             )
         except ValueError as error:
             raise ToolError(str(error)) from error
+
+        if eid != BASELINE_ID:
+            prior_family_low = (item.mechanism_family or "").strip().lower()
+            next_family_low = (
+                str(updates["mechanism_family"]).strip().lower()
+                if "mechanism_family" in updates
+                else ""
+            )
+            is_cross_direction_change = (
+                parent_exploration_ids is not None
+                and list(effective_parents) != list(item.parent_exploration_ids)
+            ) or bool(prior_family_low and next_family_low and next_family_low != prior_family_low)
+            if is_cross_direction_change:
+                # Enforce Frontier CAS before any irreversible pool/disk mutation or retirement.
+                self._check_frontier_cas_collision(
+                    self.workflow.exploration_pool.list(),
+                    exclude_exploration_id=eid,
+                )
 
         if validated_supersede_ids:
             await self._retire_superseded_queued_items(
@@ -1162,9 +1268,16 @@ class ExplorerAgent(BaseAgent):
         eid = exploration_id.strip()
         item = self.workflow.exploration_pool.get(eid)
         clean_adopted = [c.strip() for c in (adopted_conditions or []) if c.strip()]
-        clean_kb_refs = (
-            _normalize_text_entries(knowledge_refs) if knowledge_refs is not None else None
-        )
+        clean_kb_refs: list[str] | None = None
+        if knowledge_refs is not None:
+            try:
+                clean_kb_refs = _validate_knowledge_refs_exist(
+                    knowledge_refs,
+                    session_directory=self.workflow.session_directory,
+                    knowledge_directory=self.workflow.knowledge_store.directory,
+                )
+            except ValueError as error:
+                raise ToolError(str(error)) from error
         clean_reusable = (
             tuple(_normalize_text_entries(reusable_contributions))
             if reusable_contributions is not None
@@ -1790,25 +1903,37 @@ def _clean_exploration_ids(
     )
 
 
-def _resolve_cached_literature_ref_path(ref: str, literature_dir: Path | None) -> Path | None:
-    """Resolve a `cache/literature/...` external reference onto an existing file path when present."""
+def _resolve_cached_external_ref_path(
+    ref: str,
+    *,
+    literature_dir: Path | None,
+    repos_dir: Path | None,
+) -> tuple[str | None, Path | None]:
+    """Return `('literature' | 'repos' | None, resolved_path)` for a `cache/{literature,repos}/...` ref."""
     normalized = ref.replace("\\", "/").strip()
     if normalized.startswith(("http://", "https://")):
-        return None
-    direct = Path(normalized).expanduser()
-    if direct.is_file():
-        return direct
-    if literature_dir is not None:
-        lower = normalized.lower()
-        marker = "cache/literature/"
-        idx = lower.find(marker)
-        if idx >= 0:
-            rel = normalized[idx + len(marker) :].lstrip("/")
-            if rel:
-                candidate = literature_dir / rel
-                if candidate.is_file():
-                    return candidate
-    return None
+        return None, None
+    lower = normalized.lower()
+    for kind, base_dir in (("literature", literature_dir), ("repos", repos_dir)):
+        marker = f"cache/{kind}/"
+        rel: str | None = None
+        if lower.startswith(marker):
+            rel = normalized[len(marker) :].lstrip("/")
+        elif (idx := lower.find(f"/{marker}")) >= 0:
+            rel = normalized[idx + len(marker) + 1 :].lstrip("/")
+        if rel is None:
+            continue
+        direct = Path(normalized).expanduser()
+        if direct.is_absolute():
+            if direct.exists():
+                return kind, direct
+            if base_dir is not None:
+                return kind, base_dir / rel
+            return kind, direct
+        if base_dir is not None:
+            return kind, base_dir / rel
+        return kind, direct
+    return None, None
 
 
 def _normalize_and_validate_external_refs(
@@ -1816,8 +1941,9 @@ def _normalize_and_validate_external_refs(
     *,
     is_baseline: bool,
     literature_dir: Path | None = None,
+    repos_dir: Path | None = None,
 ) -> list[str]:
-    """Normalize `external_refs`, stripping parenthetical notes and rejecting local/bare-`cache/` paths or abstract stubs."""
+    """Normalize, verify on-disk `cache/` existence, reject stubs, and deduplicate `external_refs` by canonical ID."""
     cleaned = _normalize_text_entries(external_refs)
     if not is_baseline and cleaned:
         normalized: list[str] = []
@@ -1839,11 +1965,39 @@ def _normalize_and_validate_external_refs(
                 "automatically; pass `knowledge/<category>/<slug>.md` in `knowledge_refs=[...]` "
                 "instead, or leave `external_refs=[]` when no external source applies)."
             )
+        missing_cache: list[str] = []
+        empty_cache: list[str] = []
         abstract_stubs: list[str] = []
         for ref in normalized:
-            resolved_lit = _resolve_cached_literature_ref_path(ref, literature_dir)
-            if resolved_lit is not None and is_abstract_or_landing_stub_file(resolved_lit):
+            cache_kind, resolved_path = _resolve_cached_external_ref_path(
+                ref,
+                literature_dir=literature_dir,
+                repos_dir=repos_dir,
+            )
+            if cache_kind is None:
+                continue
+            if resolved_path is None or not resolved_path.exists():
+                missing_cache.append(ref)
+                continue
+            if resolved_path.is_file():
+                with suppress(OSError):
+                    if resolved_path.stat().st_size == 0:
+                        empty_cache.append(ref)
+                        continue
+            if cache_kind == "literature" and is_abstract_or_landing_stub_file(resolved_path):
                 abstract_stubs.append(ref)
+        if missing_cache:
+            raise ValueError(
+                f"`external_refs` entries {missing_cache} point to non-existent `SharedCache` "
+                "paths on disk. Download or clone the source atomically into `SharedCache` and "
+                "read it first, or pass the real existing path / canonical external paper or repo ID."
+            )
+        if empty_cache:
+            raise ValueError(
+                f"`external_refs` entries {empty_cache} point to 0-byte empty files in "
+                "`SharedCache`. Re-download the full source atomically (`mktemp` + `mv`) and "
+                "verify its contents before citing it."
+            )
         if abstract_stubs:
             raise ValueError(
                 f"`external_refs` entries {abstract_stubs} point to abstract/landing HTML stub "
@@ -1852,7 +2006,53 @@ def _normalize_and_validate_external_refs(
                 "LaTeX source, official tutorial, or shallow-cloned repository into "
                 "`cache/literature/` or `cache/repos/` and inspect its derivations or code before citing it."
             )
-        return normalized
+        return deduplicate_external_references(normalized, repos_dir=repos_dir)
+    return cleaned
+
+
+def _validate_knowledge_refs_exist(
+    knowledge_refs: Sequence[str] | None,
+    *,
+    session_directory: Path,
+    knowledge_directory: Path,
+) -> list[str]:
+    """Verify every cited `knowledge_refs` path resolves to a real on-disk session or mounted knowledge file."""
+    cleaned = _normalize_text_entries(knowledge_refs)
+    if not cleaned:
+        return []
+    session_root = session_directory.expanduser().resolve()
+    kb_root_dir = knowledge_directory.expanduser().resolve()
+    mounted_roots = discover_effective_session_knowledge_roots(session_root)
+    missing: list[str] = []
+    for raw_ref in cleaned:
+        norm_path, _ = normalize_knowledge_ref_entry(raw_ref, allow_bare_category=True)
+        if not norm_path or ".." in Path(norm_path).parts:
+            missing.append(raw_ref)
+            continue
+        candidates: list[Path] = [session_root / norm_path]
+        if norm_path.startswith("knowledge/"):
+            tail = norm_path.removeprefix("knowledge/")
+            candidates.append(kb_root_dir / tail)
+            for mounted in mounted_roots:
+                candidates.append(mounted / tail)
+                candidates.append(mounted.parent / tail)
+        elif norm_path.startswith("local/knowledge/"):
+            tail = norm_path.removeprefix("local/knowledge/")
+            for mounted in mounted_roots:
+                candidates.append(mounted / tail)
+                candidates.append(mounted.parent / tail)
+        raw_path_text = raw_ref.split(" (", 1)[0].strip().strip("`'\"")
+        raw_p = Path(raw_path_text).expanduser()
+        if raw_p.is_absolute():
+            candidates.append(raw_p)
+        if not any(cand.exists() for cand in candidates):
+            missing.append(raw_ref)
+    if missing:
+        raise ValueError(
+            f"`knowledge_refs` entries {missing} do not exist under `<session>/knowledge/` or "
+            "mounted `runtime/knowledge/*` roots. Cite only verified existing knowledge card or "
+            "companion probe paths (or pass `knowledge_refs=[]` when none apply)."
+        )
     return cleaned
 
 

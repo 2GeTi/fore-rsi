@@ -53,6 +53,7 @@ from forersi.workflow_runtimes.evaluation.report import (
     ExperimentMetricResult,
     ExperimentReportSubmission,
     ParentMetricValue,
+    split_evidence_locator,
 )
 from forersi.workflow_runtimes.exploration_pool import ExplorationItem
 from forersi.workflow_runtimes.exploration_pool.task_state import read_reference_landmarks
@@ -604,11 +605,14 @@ def _resolve_ancestor_evidence_path(
 ) -> str:
     ref_dir = workflow.exploration_pool.item_directory(anc_id, anc_item.name)
     raw_ev = raw_evidence.strip()
-    ev_base, _, ev_tail = raw_ev.partition("#")
-    ev_frag = f"#{ev_tail}" if "#" in raw_ev else ""
-    if ev_base.strip() and not Path(ev_base.strip()).is_absolute():
-        cand_ev = (ref_dir / ev_base.strip()).resolve()
-        if cand_ev.exists():
+    if raw_ev and not Path(raw_ev).is_absolute():
+        direct_cand = (ref_dir / raw_ev).resolve()
+        if direct_cand.exists():
+            return str(direct_cand)
+    ev_base, ev_frag = split_evidence_locator(raw_ev)
+    if ev_base and not Path(ev_base).is_absolute():
+        cand_ev = (ref_dir / ev_base).resolve()
+        if cand_ev.is_file() if ev_frag else cand_ev.exists():
             return f"{cand_ev}{ev_frag}"
         if (ref_dir / EXPERIMENT_REPORT_FILENAME).is_file():
             return str((ref_dir / EXPERIMENT_REPORT_FILENAME).resolve())

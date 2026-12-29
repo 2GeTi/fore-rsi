@@ -78,13 +78,13 @@ __all__ = [
 
 AUTO_EVAL_AGENT_NAME = "auto-eval"
 DETERMINISTIC_EVAL_LOG_RELPATH = "artifacts/deterministic_eval.log"
-MAX_INLINE_FAST_SCREEN_SECONDS = 60.0
+MAX_INLINE_FAST_SCREEN_SECONDS = 300.0
 MAX_AFFINITY_BYPASS_COUNT = 4
 
 _CANDIDATE_BOUNCE_EXIT_CODE = 65
 
 _DEFAULT_MILESTONES_RELPATH = "artifacts/milestones.jsonl"
-_MAX_INLINE_SCREEN_TIMEOUT_SECONDS = 90.0
+_MAX_INLINE_SCREEN_TIMEOUT_SECONDS = 450.0
 _LARGE_EXTERNAL_FILE_BYTES = 64 * 1024 * 1024
 _EXTERNAL_SAMPLE_CHUNK_BYTES = 1024 * 1024
 _MAX_PRECHECK_FILE_BYTES = 2 * 1024 * 1024
@@ -309,7 +309,15 @@ class EvaluationRung(BaseModel):
             else (self.tier == 100 and clean_scope.lower() == "global")
         )
         if self.timeout_seconds is None:
-            self.timeout_seconds = 7200.0 if resolved_canonical else 300.0
+            if resolved_canonical:
+                self.timeout_seconds = 7200.0
+            else:
+                declared_cap = (
+                    float(self.declared_seconds) * 2.5
+                    if self.declared_seconds is not None
+                    else 0.0
+                )
+                self.timeout_seconds = max(_MAX_INLINE_SCREEN_TIMEOUT_SECONDS, declared_cap)
         self.rung_id = clean_id
         self.command = clean_cmd
         self.scope = clean_scope
@@ -587,9 +595,20 @@ class DeterministicEvalContract(BaseModel):
         limit = (
             float(rung.timeout_seconds)
             if rung is not None and rung.timeout_seconds is not None
-            else (7200.0 if self.is_canonical_mode(mode) else 300.0)
+            else (
+                7200.0
+                if self.is_canonical_mode(mode)
+                else _MAX_INLINE_SCREEN_TIMEOUT_SECONDS
+            )
         )
-        return min(limit, _MAX_INLINE_SCREEN_TIMEOUT_SECONDS) if inline else limit
+        if not inline:
+            return limit
+        declared_cap = (
+            float(rung.declared_seconds) * 2.5
+            if rung is not None and rung.declared_seconds is not None
+            else 0.0
+        )
+        return min(limit, max(_MAX_INLINE_SCREEN_TIMEOUT_SECONDS, declared_cap))
 
     def resolve_early_stop_max_regression_pct(
         self,
@@ -747,9 +766,14 @@ def order_wave_candidates_by_affinity(
             lead = min(
                 starved, key=lambda c: (c.priority_tier, c.arrival_order, c.estimated_seconds)
             )
+            starved_explicit = (
+                lead.explicit_execution_mode
+                if (cur_topology is None or cur_topology == lead.topology_key)
+                else None
+            )
             _emit(
                 lead,
-                _reuse_mode(lead) or lead.explicit_execution_mode or "cold_start",
+                _reuse_mode(lead) or starved_explicit or "cold_start",
                 jumped=False,
             )
             continue
@@ -797,7 +821,8 @@ def order_wave_candidates_by_affinity(
         )
         lead_mode: ExecutionMode = (
             lead.explicit_execution_mode
-            if lead.explicit_execution_mode is not None and cur_topology == best_topo
+            if lead.explicit_execution_mode is not None
+            and (cur_topology is None or cur_topology == best_topo)
             else "cold_start"
         )
         earliest = min(c.arrival_order for c in remaining)
@@ -1795,21 +1820,30 @@ async def execute_deterministic_evaluation(
             if stop_note:
                 early_stop_reason = stop_note
 
-        is_clean_bounce = await asyncio.to_thread(
-            _is_non_destructive_candidate_bounce,
+        is_clean_exit = await asyncio.to_thread(
+            _is_non_destructive_clean_exit,
             exploration_id=exploration_id,
+            evaluation_mode=evaluation_mode,
+            is_canonical_rung=is_canonical_rung,
+            rung_id=effective_rung_id,
+            evaluation_scope=effective_scope,
+            executed_command=rendered_cmd,
+            default_execution_mode=planned_execution_mode,
+            wall_seconds=max(0.001, prior_elapsed + (time.monotonic() - started_mono)),
             exit_code=exit_code,
             report_json_path=report_json_path,
             timed_out=timed_out,
             stalled=stalled,
             aborted=aborted,
             early_stopped=(early_stop_reason is not None),
+            target_terminated=target_terminated,
+            ancestor_baselines=baselines,
         )
-        is_clean_bounce_confirmed = is_clean_bounce
+        is_clean_bounce_confirmed = is_clean_exit
         if (
             rendered_cleanup
             and run_cleanup_fn is not None
-            and not is_clean_bounce
+            and not is_clean_exit
             and (
                 timed_out
                 or stalled
@@ -1991,15 +2025,19 @@ async def execute_deterministic_evaluation(
             completed_milestones=collected_milestones,
             ancestor_baselines=baselines,
         )
-        kept_topo = (
-            ""
-            if cleanup_ran or not resident_kept
-            else (
-                topology_key
-                if outcome_kind == "settled"
-                else ((resident_topology or "") if outcome_kind == "candidate_bounced" else "")
-            )
-        )
+        if cleanup_ran or not resident_kept:
+            kept_topo = ""
+        elif outcome_kind == "settled":
+            if exit_code in (0, None):
+                kept_topo = topology_key
+            elif resident_topology and topology_key == resident_topology:
+                kept_topo = resident_topology
+            else:
+                kept_topo = ""
+        elif outcome_kind == "candidate_bounced":
+            kept_topo = resident_topology or ""
+        else:
+            kept_topo = ""
         return _outcome(outcome_kind, detail, topo=kept_topo)
 
     log_tail, matched_infra_line = await asyncio.to_thread(_read_log_tail_and_infra_match, log_path)
@@ -2045,26 +2083,65 @@ async def execute_deterministic_evaluation(
 # ------------------------------------------------------------------
 
 
-def _is_non_destructive_candidate_bounce(
+def _is_non_destructive_clean_exit(
     *,
     exploration_id: str,
+    evaluation_mode: _DeterministicEvalMode,
+    is_canonical_rung: bool,
+    rung_id: str | None,
+    evaluation_scope: str,
+    executed_command: str,
+    default_execution_mode: ExecutionMode,
+    wall_seconds: float,
     exit_code: int | None,
     report_json_path: Path,
     timed_out: bool,
     stalled: bool,
     aborted: bool,
     early_stopped: bool,
+    target_terminated: bool,
+    ancestor_baselines: Mapping[tuple[str, str, str], tuple[ParentMetricValue, ...]],
 ) -> bool:
-    if exploration_id == BASELINE_ID or timed_out or stalled or aborted or early_stopped:
+    """Return `True` when a self-exited run bounced cleanly or already wrote a valid released report.
+
+    Prevents redundant SSH `cleanup_command` teardowns and resident-topology wipes when a business-
+    side evaluation failure exits non-zero after writing a schema-valid `$FRSI_REPORT_JSON` that
+    explicitly confirms `resources_released=true` without stopping the resident service.
+    """
+    if timed_out or stalled or aborted or early_stopped or target_terminated:
+        return False
+    # Signal kills (`< 0` or `>= 128`), shell command-not-found/permission faults (`126`/`127`),
+    # and SSH transport aborts (`255`) must always trigger `cleanup_command`.
+    if exit_code is not None and (exit_code < 0 or exit_code >= 126):
         return False
     if report_json_path.is_file():
         with suppress(OSError, UnicodeError, json.JSONDecodeError):
-            if (
-                isinstance(obj := json.loads(report_json_path.read_text(encoding="utf-8")), dict)
-                and str(obj.get("bounce_reason") or "").strip()
-            ):
-                return not bool(obj.get("resident_service_stopped", False))
-    return exit_code == _CANDIDATE_BOUNCE_EXIT_CODE
+            obj = json.loads(report_json_path.read_text(encoding="utf-8"))
+            if isinstance(obj, dict):
+                if str(obj.get("infra_fault") or "").strip():
+                    return False
+                if exploration_id != BASELINE_ID and str(obj.get("bounce_reason") or "").strip():
+                    return not bool(obj.get("resident_service_stopped", False))
+                if (
+                    obj.get("resources_released") is True
+                    and not bool(obj.get("resident_service_stopped", False))
+                ):
+                    validated, _ = _validate_report_payload_dict(
+                        dict(obj),
+                        exploration_id=exploration_id,
+                        evaluation_mode=evaluation_mode,
+                        is_canonical_rung=is_canonical_rung,
+                        rung_id=rung_id,
+                        evaluation_scope=evaluation_scope,
+                        executed_command=executed_command,
+                        default_execution_mode=default_execution_mode,
+                        wall_seconds=wall_seconds,
+                        exit_code=exit_code,
+                        ancestor_baselines=ancestor_baselines,
+                    )
+                    if validated is not None and validated.resources_released:
+                        return True
+    return exploration_id != BASELINE_ID and exit_code == _CANDIDATE_BOUNCE_EXIT_CODE
 
 
 def _matches_any_glob(rel_posix: str, patterns: Sequence[str]) -> bool:
@@ -3102,6 +3179,81 @@ def _write_early_stopped_report(
     return None
 
 
+def _validate_report_payload_dict(
+    raw_obj: dict[str, object],
+    *,
+    exploration_id: str,
+    evaluation_mode: _DeterministicEvalMode,
+    is_canonical_rung: bool = False,
+    rung_id: str | None = None,
+    evaluation_scope: str = "global",
+    executed_command: str,
+    default_execution_mode: ExecutionMode,
+    wall_seconds: float,
+    exit_code: int | None,
+    ancestor_baselines: Mapping[tuple[str, str, str], tuple[ParentMetricValue, ...]],
+) -> tuple[ExperimentReportSubmission | None, str]:
+    """Normalize and validate an in-memory report dict into `ExperimentReportSubmission`."""
+    payload = dict(raw_obj)
+    payload.pop("resident_service_stopped", None)
+    declared_eid = payload.get("exploration_id")
+    if declared_eid is None or not str(declared_eid).strip():
+        payload["exploration_id"] = exploration_id
+    elif str(declared_eid).strip() != exploration_id:
+        return (
+            None,
+            f"`{EXPERIMENT_REPORT_FILENAME}` exploration_id {declared_eid!r} mismatches {exploration_id!r}.",
+        )
+
+    if not payload.get("experiment_commands"):
+        payload["experiment_commands"] = [executed_command] if executed_command else []
+    payload.setdefault("resources_released", True)
+    if payload.get("execution_mode") is None:
+        payload["execution_mode"] = default_execution_mode
+    if payload.get("startup_load_seconds") is None and payload.get("active_eval_seconds") is None:
+        payload["startup_load_seconds"] = 0.0
+        payload["active_eval_seconds"] = round(wall_seconds, 2)
+    elif payload.get("active_eval_seconds") is None:
+        raw_load = payload.get("startup_load_seconds")
+        load_s = (
+            float(raw_load)
+            if isinstance(raw_load, int | float) and not isinstance(raw_load, bool)
+            else 0.0
+        )
+        payload["active_eval_seconds"] = round(max(0.0, wall_seconds - load_s), 2)
+
+    if isinstance(raw_rows := payload.get("measurements"), list):
+        payload["measurements"] = [
+            _normalize_raw_measurement_dict(
+                r,
+                evaluation_mode=evaluation_mode,
+                is_canonical_rung=is_canonical_rung,
+                rung_id=rung_id,
+                evaluation_scope=evaluation_scope,
+                exploration_id=exploration_id,
+                ancestor_baselines=ancestor_baselines,
+            )
+            if isinstance(r, Mapping)
+            else r
+            for r in raw_rows
+        ]
+
+    payload["experiment_summary"] = " ".join(
+        str(payload.get("experiment_summary") or "").split()
+    ) or (
+        f"Deterministic `{evaluation_mode}` evaluation completed in {wall_seconds:.1f}s."
+        if exit_code in (0, None)
+        else f"Deterministic `{evaluation_mode}` evaluation exited with code {exit_code}."
+    )
+    try:
+        validated = ExperimentReportSubmission.model_validate(payload)
+    except ValueError as err:
+        return (None, f"`{EXPERIMENT_REPORT_FILENAME}` failed schema validation: {err}")
+    if not validated.resources_released:
+        return (None, f"`{EXPERIMENT_REPORT_FILENAME}` reported `resources_released=false`.")
+    return (validated, "")
+
+
 def _normalize_and_validate_report_file(
     *,
     report_json_path: Path,
@@ -3137,6 +3289,7 @@ def _normalize_and_validate_report_file(
         }
 
     resident_stopped = bool(raw_obj.pop("resident_service_stopped", False))
+    explicit_resources_released = raw_obj.get("resources_released") is True
     if infra_msg := str(raw_obj.get("infra_fault") or "").strip():
         report_json_path.unlink(missing_ok=True)
         return ("infra_fault", infra_msg, False)
@@ -3146,76 +3299,42 @@ def _normalize_and_validate_report_file(
             return ("infra_fault", f"Baseline `#0` reported bounce_reason: {bounce_reason}", False)
         return ("candidate_bounced", bounce_reason, not resident_stopped)
 
-    declared_eid = raw_obj.get("exploration_id")
-    if declared_eid is None or not str(declared_eid).strip():
-        raw_obj["exploration_id"] = exploration_id
-    elif str(declared_eid).strip() != exploration_id:
-        return (
-            "infra_fault",
-            f"`{EXPERIMENT_REPORT_FILENAME}` exploration_id {declared_eid!r} mismatches {exploration_id!r}.",
-            False,
-        )
-
-    if not raw_obj.get("experiment_commands"):
-        raw_obj["experiment_commands"] = [executed_command] if executed_command else []
-    raw_obj.setdefault("resources_released", True)
-    if raw_obj.get("execution_mode") is None:
-        raw_obj["execution_mode"] = default_execution_mode
-    if raw_obj.get("startup_load_seconds") is None and raw_obj.get("active_eval_seconds") is None:
-        raw_obj["startup_load_seconds"] = 0.0
-        raw_obj["active_eval_seconds"] = round(wall_seconds, 2)
-    elif raw_obj.get("active_eval_seconds") is None:
-        raw_load = raw_obj.get("startup_load_seconds")
-        load_s = (
-            float(raw_load)
-            if isinstance(raw_load, int | float) and not isinstance(raw_load, bool)
-            else 0.0
-        )
-        raw_obj["active_eval_seconds"] = round(max(0.0, wall_seconds - load_s), 2)
-
-    if isinstance(raw_rows := raw_obj.get("measurements"), list):
-        raw_obj["measurements"] = [
-            _normalize_raw_measurement_dict(
-                r,
-                evaluation_mode=evaluation_mode,
-                is_canonical_rung=is_canonical_rung,
-                rung_id=rung_id,
-                evaluation_scope=evaluation_scope,
-                exploration_id=exploration_id,
-                ancestor_baselines=ancestor_baselines,
-            )
-            if isinstance(r, Mapping)
-            else r
-            for r in raw_rows
-        ]
-
-    raw_obj["experiment_summary"] = " ".join(
-        str(raw_obj.get("experiment_summary") or "").split()
-    ) or (
-        f"Deterministic `{evaluation_mode}` evaluation completed in {wall_seconds:.1f}s."
-        if exit_code in (0, None)
-        else f"Deterministic `{evaluation_mode}` evaluation exited with code {exit_code}."
+    validated, validation_err = _validate_report_payload_dict(
+        raw_obj,
+        exploration_id=exploration_id,
+        evaluation_mode=evaluation_mode,
+        is_canonical_rung=is_canonical_rung,
+        rung_id=rung_id,
+        evaluation_scope=evaluation_scope,
+        executed_command=executed_command,
+        default_execution_mode=default_execution_mode,
+        wall_seconds=wall_seconds,
+        exit_code=exit_code,
+        ancestor_baselines=ancestor_baselines,
     )
-    try:
-        validated = ExperimentReportSubmission.model_validate(raw_obj)
-    except ValueError as err:
-        return (
-            "infra_fault",
-            f"`{EXPERIMENT_REPORT_FILENAME}` failed schema validation: {err}",
-            False,
-        )
-    if not validated.resources_released:
-        return (
-            "infra_fault",
-            f"`{EXPERIMENT_REPORT_FILENAME}` reported `resources_released=false`.",
-            False,
-        )
+    if validated is None:
+        return ("infra_fault", validation_err, False)
 
     write_private_text(report_json_path, validated.model_dump_json(indent=2) + "\n")
+    exit_is_signal_or_transport = exit_code is not None and (exit_code < 0 or exit_code >= 126)
+    has_valid_or_ref = any(
+        m.status in ("valid", "reference") and m.value is not None
+        for m in validated.measurements
+    )
+    confirmed_resident_alive = (
+        explicit_resources_released
+        and not resident_stopped
+        and (has_valid_or_ref or validated.execution_mode in ("warm_reuse", "hot_reload"))
+    )
+    resident_kept = (
+        not exit_is_signal_or_transport
+        and not resident_stopped
+        and (exit_code in (0, None) or confirmed_resident_alive)
+    )
     return (
         "settled",
         validated.experiment_summary,
-        (exit_code in (0, None)) and not resident_stopped,
+        resident_kept,
     )
 
 

@@ -73,7 +73,6 @@ from forersi.workflow_runtimes.knowledge.shared_docs import (
 )
 from forersi.workflow_runtimes.monitoring.budget_pacing import (
     ProportionalPacingSnapshot,
-    compute_proportional_pacing,
     resolve_session_proportional_pacing,
 )
 from forersi.workflow_runtimes.monitoring.frontier_ledger import extract_dead_end_triples
@@ -595,12 +594,16 @@ def select_starting_anchor_entries(
 def _inspect_shared_cache_inventory(
     workflow: TaskDefaultWorkflow,
 ) -> SharedCacheInventory:
-    """Read current `SharedCache` full-text literature, stub, and cloned repository names."""
+    """Read session-scoped `SharedCache` full-text literature, stub, and cloned repository names."""
     lit_entries, repo_entries = list_cached_corpus_entries(
         literature_dir=workflow.shared_cache.literature_dir,
         repos_dir=workflow.shared_cache.repos_dir,
+        session_dir=workflow.session_directory,
     )
-    lit_stubs = list_cached_literature_stubs(workflow.shared_cache.literature_dir)
+    lit_stubs = list_cached_literature_stubs(
+        workflow.shared_cache.literature_dir,
+        session_dir=workflow.session_directory,
+    )
     return SharedCacheInventory(
         cached_literature_names=tuple(p.name for p in lit_entries[:8]),
         cached_literature_stub_names=tuple(p.name for p in lit_stubs[:6]),
@@ -669,10 +672,6 @@ def _render_slot_step_body(
 
     if slot.state == ExplorerStep.STUDY_PRIMARY:
         study_time_budget = resolve_effective_time_budget(workflow.session_directory)
-        study_pacing = compute_proportional_pacing(
-            time_budget_seconds=study_time_budget,
-            elapsed_seconds=workflow.task.elapsed_seconds,
-        )
         ctx.update(
             {
                 "study_mode": slot.study_mode or "cold_start",
@@ -680,8 +679,6 @@ def _render_slot_step_body(
                 "literature_dir": workflow.shared_cache.literature_dir,
                 "network_reachability": reachability,
                 "time_budget_seconds": study_time_budget,
-                "primary_study_target_leads": study_pacing.primary_study_target_leads,
-                "primary_study_target_sources": study_pacing.primary_study_target_sources,
                 "target_profile_ready_for_fast_calibration": (
                     workflow.target_profile_path.is_file()
                     and not is_uncalibrated_shell_target_profile(workflow.target_profile_path)

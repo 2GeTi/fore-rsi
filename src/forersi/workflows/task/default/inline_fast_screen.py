@@ -1,13 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Non-exclusive `<= 60s` in-process `Explorer` fast-screen evaluation channel.
+"""Non-exclusive `<= 300s` in-process `Explorer` fast-screen evaluation channel.
 
 Owns eligibility gating, 4D-bucket rung duration estimation, and end-to-end execution of
 non-exclusive read-only ladder screens run directly inside an `Explorer` turn without waking
 `Experimenter` or disturbing higher-priority queued benchmarks:
 
-    can_run_inline_fast_screen (non-#0, no shared/ writer, non-exclusive, t_rung <= 60s,
+    can_run_inline_fast_screen (non-#0, no shared/ writer, non-exclusive, t_rung <= 300s,
                                 free units cover candidate + all higher-priority tier < 2 runs)
         --> execute_inline_fast_screen
             --> await_ancestor_settlements
@@ -95,7 +95,7 @@ def can_run_inline_fast_screen(
     evaluation_mode: EvaluationMode = "screen",
     required_units: int = 1,
 ) -> bool:
-    """Return `True` when a non-exclusive `t_rung <= 60s` ladder rung can run in-process.
+    """Return `True` when a non-exclusive `t_rung <= 300s` ladder rung can run in-process.
 
     Purpose: verify that inline execution will not contend with `#0`, exclusive resident services,
         active/pending `shared/` writers, or higher-priority (`tier < 2`) queued evaluations.
@@ -162,7 +162,7 @@ async def execute_inline_fast_screen(
     rounds_used_after: int = 1,
     max_rounds_in_turn: int = 4,
 ) -> dict[str, object] | None:
-    """Execute a non-exclusive `t_rung <= 60s` read-only ladder screen in-process for `Explorer`.
+    """Execute a non-exclusive `t_rung <= 300s` read-only ladder screen in-process for `Explorer`.
 
     Purpose: run a bounded fast screen directly inside an `Explorer` tool turn so valid candidates
         see immediate baseline deltas and can refine or fast-track to formal evaluation without an
@@ -298,6 +298,7 @@ async def execute_inline_fast_screen(
             activity_step="inline_fast_screen",
         )
         scheduler.clear_aborted(eid)
+        scheduler.update_resident_topology(tuple(lease.units), result)
 
         # Stage: reconcile cleanup integrity, faults, bounces, crashes, and report publication.
         if not result.cleanup_ok:

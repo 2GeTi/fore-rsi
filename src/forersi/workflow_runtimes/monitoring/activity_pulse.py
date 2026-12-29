@@ -30,6 +30,7 @@ from forersi.agent_runtimes.usage.saved_transcript import (
 )
 from forersi.agent_runtimes.usage.store import MemberUsage, stat_sig
 from forersi.agent_runtimes.usage.summary import collect_session_usage
+from forersi.config import WorkflowConfig
 from forersi.utils.process import is_pid_alive
 from forersi.workflow_runtimes.exploration_pool import (
     EXPLORATION_DB_FILENAME,
@@ -91,6 +92,120 @@ EXEC_TOOL_TOKENS = frozenset(
     {"bash", "shell", "run_command", "exec_command", "terminal", "execute"}
 )
 SLICE_READ_TOOL_TOKENS = frozenset({"read", "read_file", "view", "view_file"})
+_DIR_PROBE_TOOL_TOKENS = frozenset({"ls", "list_dir", "find", "find_by_name", "glob", "tree"})
+_SHELL_SEGMENT_SPLIT_RE = re.compile(r"(?:&&|\|\||[;|\n])")
+_SHELL_ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+_SHELL_WRAPPER_VERBS = frozenset({"env", "nice", "nohup", "command", "sudo", "time"})
+_SHELL_NON_READ_VERBS = frozenset(
+    {
+        "ls",
+        "ll",
+        "la",
+        "dir",
+        "find",
+        "tree",
+        "stat",
+        "du",
+        "wc",
+        "file",
+        "test",
+        "[",
+        "mkdir",
+        "rmdir",
+        "rm",
+        "mv",
+        "cp",
+        "touch",
+        "chmod",
+        "chown",
+        "ln",
+        "readlink",
+        "realpath",
+        "basename",
+        "dirname",
+        "echo",
+        "printf",
+        "pwd",
+        "cd",
+    }
+)
+_STEP_IMPLEMENT_RE = re.compile(
+    r"^\s*Implement and probe item\s+`?#([A-Za-z0-9._-]+)`?", re.IGNORECASE | re.MULTILINE
+)
+_STEP_CONCLUDE_RE = re.compile(
+    r"^\s*(?:Conclude|Reconcile)\b[^.\n]{0,80}`?#([A-Za-z0-9._-]+)`?",
+    re.IGNORECASE | re.MULTILINE,
+)
+_STEP_SLOT_REGISTER_RE = re.compile(
+    r"^-\s+Slot #\d+:\s*step=`([^`]+)`,\s*active_node=`([^`]+)`",
+    re.IGNORECASE | re.MULTILINE,
+)
+_STEP_SELECT_RE = re.compile(
+    r"^\s*Select our next exploration direction\b", re.MULTILINE
+)
+_STEP_STUDY_RE = re.compile(r"^\s*Primary study round\s+(\d+)\b", re.MULTILINE)
+_STEP_PREPARE_BASE_RE = re.compile(
+    r"^\s*(?:Set up unmodified baseline checkout|Attached `--reference` session\(s\) are available|Feedback to address on `#0` setup:|Prepare baseline|Adopt verified `--reference`|Register `#0` baseline)(?!\w)",
+    re.IGNORECASE | re.MULTILINE,
+)
+_STEP_EXP_ENV_RE = re.compile(
+    r"^\s*(?:Initial environment bring-up for|Bounded `AWAIT_QUEUE` idle window|The 0-token deterministic evaluation runner paused|Handle host, dependency, or shared-harness requests)",
+    re.MULTILINE,
+)
+_STEP_EXP_MEASURE_ONE_RE = re.compile(
+    r"^\s*Measure assigned item\s+`?#([A-Za-z0-9._-]+)`?", re.IGNORECASE | re.MULTILINE
+)
+_STEP_EXP_ASSIGNED_ITEM_RE = re.compile(
+    r"^###\s+Assigned Item\s+`?#([A-Za-z0-9._-]+)`?", re.IGNORECASE | re.MULTILINE
+)
+_STEP_EXP_TRIAGE_RE = re.compile(
+    r"^\s*(?:Triage, claim, and launch from the pending queue|Measure \d+ assigned item(?:\(s\)|s)|Claim queued|Run experiment)(?!\w)",
+    re.IGNORECASE | re.MULTILINE,
+)
+_STEP_EXP_CHECK_RE = re.compile(
+    r"^\s*(?:Check due background experiment\(s\)|Monitor detached|Check active experiment)(?!\w)",
+    re.IGNORECASE | re.MULTILINE,
+)
+_STEP_EXP_ITEM_ELAPSED_RE = re.compile(
+    r"^-\s+Item\s+`?#([A-Za-z0-9._-]+)`?[^\n]*?\belapsed\s+(\d+)s\b",
+    re.IGNORECASE | re.MULTILINE,
+)
+_STEP_WATCHDOG_RE = re.compile(r"^-\s+Check-in `#\d+`", re.MULTILINE)
+_REPO_ROOT_SUBDIRS = frozenset(
+    {
+        "src",
+        "lib",
+        "tests",
+        "test",
+        "docs",
+        "doc",
+        "scripts",
+        "examples",
+        "benchmarks",
+        "python",
+        "csrc",
+        "include",
+        "pkg",
+        "cmd",
+        "app",
+        "config",
+        "configs",
+        "data",
+        "tools",
+        "utils",
+        "core",
+        "eval",
+        "models",
+        "modules",
+        "packages",
+        "crates",
+        "internal",
+        "third_party",
+        "bench",
+        "kernels",
+        "assets",
+    }
+)
 EXTERNAL_FETCH_CMD_RE = re.compile(
     r"(?:git\s+clone\b|curl\s+|wget\s+|gh\s+repo\b|gh\s+search\b|arxiv\.org|huggingface\.co|api\.openalex\.org)",
     re.IGNORECASE,
@@ -282,6 +397,8 @@ class TranscriptIncrementalCursor:
     file_size: int = 0
     turn_index: int = 0
     in_turn_preamble: bool = False
+    has_seen_step_prompt: bool = False
+    active_step_signature: str = ""
     turn_tool_calls: int = 0
     turn_read_calls: int = 0
     turn_write_calls: int = 0
@@ -322,6 +439,26 @@ class TranscriptIncrementalCursor:
 
 
 @dataclass(slots=True)
+class _NodeTurnCarryState:
+    """Cumulative per-`(item_ids, step)` tool-call offset preserved across restarts and rotations."""
+
+    scope_key: tuple[tuple[str, ...], str]
+    last_tx_path: str = ""
+    offset_tool_calls: int = 0
+    offset_read_calls: int = 0
+    offset_write_calls: int = 0
+    offset_exec_calls: int = 0
+    offset_file_slice_reads: int = 0
+    offset_micro_slice_reads: int = 0
+    last_cur_tool_calls: int = 0
+    last_cur_read_calls: int = 0
+    last_cur_write_calls: int = 0
+    last_cur_exec_calls: int = 0
+    last_cur_file_slice_reads: int = 0
+    last_cur_micro_slice_reads: int = 0
+
+
+@dataclass(slots=True)
 class MemberWakeWatermark:
     """Per-member wakeup progression watermarks preventing repeated wakeups on unchanged state."""
 
@@ -330,15 +467,15 @@ class MemberWakeWatermark:
     alerted_compaction_count: int = 0
     error_streak_watermark: int = 0
     unprobed_writes_watermark: int = 0
-    turn_anchor: tuple[str, tuple[str, ...], float | None] = ("", (), None)
+    turn_anchor: tuple[str, tuple[str, ...]] = ("", ())
     last_turn_tool_calls: int = 0
     turn_churn_watermark: int = 0
     turn_micro_slice_watermark: int = 0
     idle_lease_calls_watermark: int = 0
     idle_lease_slices_watermark: int = 0
 
-    def reset_turn_watermarks(self, turn_anchor: tuple[str, tuple[str, ...], float | None]) -> None:
-        """Reset single-turn tool-churn and idle-lease watermarks on a new step or turn."""
+    def reset_turn_watermarks(self, turn_anchor: tuple[str, tuple[str, ...]]) -> None:
+        """Reset single-turn tool-churn and idle-lease watermarks on a new step or node."""
         self.turn_anchor = turn_anchor
         self.turn_churn_watermark = 0
         self.turn_micro_slice_watermark = 0
@@ -370,9 +507,9 @@ def _dedup_str_tuple(raw: object) -> tuple[str, ...]:
     return tuple(dict.fromkeys(str(item).strip() for item in raw if str(item).strip()))
 
 
-def _pulse_turn_anchor(pulse: MemberInFlightPulse) -> tuple[str, tuple[str, ...], float | None]:
-    """Build the `(step, item_ids, turn_started_at_seconds)` identity tuple for a worker turn."""
-    return ((pulse.step or "").strip().lower(), pulse.item_ids, pulse.turn_started_at_seconds)
+def _pulse_turn_anchor(pulse: MemberInFlightPulse) -> tuple[str, tuple[str, ...]]:
+    """Build the restart-stable `(step, item_ids)` identity tuple for a worker turn."""
+    return ((pulse.step or "").strip().lower(), pulse.item_ids)
 
 
 class InFlightPulseMonitor:
@@ -390,7 +527,122 @@ class InFlightPulseMonitor:
             Path,
             tuple[tuple[object, ...], tuple[int, int, int, int]],
         ] = OrderedDict()
-        self.wake_watermarks: dict[tuple[str, str], MemberWakeWatermark] = {}
+        self.wake_watermarks: OrderedDict[tuple[str, str], MemberWakeWatermark] = OrderedDict()
+        self._node_turn_carry: OrderedDict[tuple[str, str], _NodeTurnCarryState] = OrderedDict()
+
+    def _resolve_cumulative_turn_counts(
+        self,
+        *,
+        session_root: Path,
+        member_name: str,
+        step: str | None,
+        item_ids: tuple[str, ...],
+        tx_path: Path | None,
+        cur: TranscriptIncrementalCursor,
+        current_compactions: int,
+    ) -> tuple[int, int, int, int, int, int]:
+        """Compute node-cumulative `(turn_calls, reads, writes, execs, slices, micro_slices)` across restarts and rotations."""
+        base_totals = (
+            cur.turn_tool_calls,
+            cur.turn_read_calls,
+            cur.turn_write_calls,
+            cur.turn_exec_calls,
+            cur.turn_file_slice_reads,
+            cur.turn_micro_slice_reads,
+        )
+        step_key = (step or "").strip().lower()
+        scope_key = (item_ids, step_key)
+        tx_str = str(tx_path) if tx_path is not None else ""
+        carry_key = (str(session_root), member_name)
+
+        with self.lock:
+            existing = self._node_turn_carry.get(carry_key)
+            need_archive_scan = existing is None or existing.scope_key != scope_key
+
+        # Across host restarts on a rotated transcript, recover matching trailing counts from
+        # prior saved transcripts only on cold start or scope change (never on hot 0.4s polls).
+        archived_carry = (0, 0, 0, 0, 0, 0)
+        if (
+            need_archive_scan
+            and "/" in member_name
+            and tx_path is not None
+            and (item_ids or cur.active_step_signature)
+        ):
+            wg, ag = member_name.split("/", 1)
+            saved_files = list_saved_member_transcript_files(session_root, wg, ag)
+            resolved_cur = tx_path.resolve()
+            prior_files = [p for p in saved_files if p.resolve() != resolved_cur]
+            target_sig = cur.active_step_signature
+            if not target_sig and item_ids and step_key:
+                target_sig = f"{step_key}:#{item_ids[0]}"
+            if prior_files and target_sig:
+                c0 = c1 = c2 = c3 = c4 = c5 = 0
+                for prev_path in reversed(prior_files[-4:]):
+                    prev_cur = self.advance_transcript_cursor(
+                        prev_path,
+                        current_compactions=current_compactions,
+                    )
+                    if prev_cur.active_step_signature == target_sig:
+                        c0 += prev_cur.turn_tool_calls
+                        c1 += prev_cur.turn_read_calls
+                        c2 += prev_cur.turn_write_calls
+                        c3 += prev_cur.turn_exec_calls
+                        c4 += prev_cur.turn_file_slice_reads
+                        c5 += prev_cur.turn_micro_slice_reads
+                    else:
+                        break
+                archived_carry = (c0, c1, c2, c3, c4, c5)
+
+        with self.lock:
+            carry = self._node_turn_carry.get(carry_key)
+            if carry is None or carry.scope_key != scope_key:
+                carry = _NodeTurnCarryState(
+                    scope_key=scope_key,
+                    last_tx_path=tx_str,
+                    offset_tool_calls=archived_carry[0],
+                    offset_read_calls=archived_carry[1],
+                    offset_write_calls=archived_carry[2],
+                    offset_exec_calls=archived_carry[3],
+                    offset_file_slice_reads=archived_carry[4],
+                    offset_micro_slice_reads=archived_carry[5],
+                    last_cur_tool_calls=base_totals[0],
+                    last_cur_read_calls=base_totals[1],
+                    last_cur_write_calls=base_totals[2],
+                    last_cur_exec_calls=base_totals[3],
+                    last_cur_file_slice_reads=base_totals[4],
+                    last_cur_micro_slice_reads=base_totals[5],
+                )
+                self._node_turn_carry[carry_key] = carry
+            else:
+                rotated_or_reset = (
+                    (bool(tx_str) and bool(carry.last_tx_path) and tx_str != carry.last_tx_path)
+                    or base_totals[0] < carry.last_cur_tool_calls
+                )
+                if rotated_or_reset:
+                    carry.offset_tool_calls += carry.last_cur_tool_calls
+                    carry.offset_read_calls += carry.last_cur_read_calls
+                    carry.offset_write_calls += carry.last_cur_write_calls
+                    carry.offset_exec_calls += carry.last_cur_exec_calls
+                    carry.offset_file_slice_reads += carry.last_cur_file_slice_reads
+                    carry.offset_micro_slice_reads += carry.last_cur_micro_slice_reads
+                carry.last_tx_path = tx_str or carry.last_tx_path
+                carry.last_cur_tool_calls = base_totals[0]
+                carry.last_cur_read_calls = base_totals[1]
+                carry.last_cur_write_calls = base_totals[2]
+                carry.last_cur_exec_calls = base_totals[3]
+                carry.last_cur_file_slice_reads = base_totals[4]
+                carry.last_cur_micro_slice_reads = base_totals[5]
+            self._node_turn_carry.move_to_end(carry_key)
+            while len(self._node_turn_carry) > self.MAX_CACHED_CURSORS:
+                self._node_turn_carry.popitem(last=False)
+            return (
+                carry.offset_tool_calls + base_totals[0],
+                carry.offset_read_calls + base_totals[1],
+                carry.offset_write_calls + base_totals[2],
+                carry.offset_exec_calls + base_totals[3],
+                carry.offset_file_slice_reads + base_totals[4],
+                carry.offset_micro_slice_reads + base_totals[5],
+            )
 
     def sample_session(
         self,
@@ -478,6 +730,22 @@ class InFlightPulseMonitor:
                 if cur.last_principle_read_compaction >= 0
                 else compactions_now
             )
+            (
+                eff_turn_calls,
+                eff_turn_reads,
+                eff_turn_writes,
+                eff_turn_execs,
+                eff_turn_slices,
+                eff_turn_micro_slices,
+            ) = self._resolve_cumulative_turn_counts(
+                session_root=resolved_session,
+                member_name=member_name,
+                step=str(row["step"]) if row.get("step") else None,
+                item_ids=item_ids,
+                tx_path=tx_path,
+                cur=cur,
+                current_compactions=compactions_now,
+            )
             pulses.append(
                 MemberInFlightPulse(
                     member=member_name,
@@ -502,12 +770,12 @@ class InFlightPulseMonitor:
                     ),
                     compaction_events=compactions_now,
                     call_count=prompt_trace.call_count if prompt_trace is not None else 0,
-                    turn_tool_calls=cur.turn_tool_calls,
-                    turn_read_calls=cur.turn_read_calls,
-                    turn_write_calls=cur.turn_write_calls,
-                    turn_exec_calls=cur.turn_exec_calls,
-                    turn_file_slice_reads=cur.turn_file_slice_reads,
-                    turn_micro_slice_reads=cur.turn_micro_slice_reads,
+                    turn_tool_calls=eff_turn_calls,
+                    turn_read_calls=eff_turn_reads,
+                    turn_write_calls=eff_turn_writes,
+                    turn_exec_calls=eff_turn_execs,
+                    turn_file_slice_reads=eff_turn_slices,
+                    turn_micro_slice_reads=eff_turn_micro_slices,
                     tool_calls_total=cur.tool_calls_total,
                     read_calls=cur.read_calls,
                     write_calls=cur.write_calls,
@@ -574,8 +842,7 @@ class InFlightPulseMonitor:
                     last_turn_tool_calls=pulse.turn_tool_calls,
                 )
                 if (
-                    same_tx
-                    and prior is not None
+                    prior is not None
                     and prior.turn_anchor == anchor
                     and pulse.turn_tool_calls >= prior.last_turn_tool_calls
                 ):
@@ -584,6 +851,9 @@ class InFlightPulseMonitor:
                     wm.idle_lease_calls_watermark = prior.idle_lease_calls_watermark
                     wm.idle_lease_slices_watermark = prior.idle_lease_slices_watermark
                 self.wake_watermarks[key] = wm
+                self.wake_watermarks.move_to_end(key)
+                while len(self.wake_watermarks) > self.MAX_CACHED_CURSORS:
+                    self.wake_watermarks.popitem(last=False)
 
     def evaluate_wakeup_signals(
         self,
@@ -607,13 +877,23 @@ class InFlightPulseMonitor:
                 tx_key = pulse.transcript_path or ""
                 anchor = _pulse_turn_anchor(pulse)
                 step_key = anchor[0]
-                if wm is None or wm.transcript_path != tx_key:
+                if wm is None:
                     wm = self.wake_watermarks[key] = MemberWakeWatermark(
                         transcript_path=tx_key, turn_anchor=anchor
                     )
-                elif wm.turn_anchor != anchor or pulse.turn_tool_calls < wm.last_turn_tool_calls:
-                    wm.reset_turn_watermarks(anchor)
-                wm.last_turn_tool_calls = pulse.turn_tool_calls
+                else:
+                    if wm.transcript_path != tx_key:
+                        wm.transcript_path = tx_key
+                        wm.compaction_events = 0
+                        wm.alerted_compaction_count = 0
+                        wm.error_streak_watermark = 0
+                        wm.unprobed_writes_watermark = 0
+                    if wm.turn_anchor != anchor:
+                        wm.reset_turn_watermarks(anchor)
+                self.wake_watermarks.move_to_end(key)
+                while len(self.wake_watermarks) > self.MAX_CACHED_CURSORS:
+                    self.wake_watermarks.popitem(last=False)
+                wm.last_turn_tool_calls = max(wm.last_turn_tool_calls, pulse.turn_tool_calls)
                 wm.compaction_events = max(wm.compaction_events, pulse.compaction_events)
 
                 suppressed = pulse.member in suppress_routine_members
@@ -1014,6 +1294,39 @@ def _extract_knowledge_article_path(
     return None
 
 
+def _extract_shell_read_segments(command: str) -> list[str]:
+    """Return shell command segments excluding directory probes (`ls`/`find`/`tree`/`stat`/`du`) and FS mutations."""
+    kept: list[str] = []
+    for raw_segment in _SHELL_SEGMENT_SPLIT_RE.split(command):
+        seg = raw_segment.strip()
+        if not seg:
+            continue
+        tokens = seg.split()
+        idx = 0
+        while idx < len(tokens):
+            tok = tokens[idx].lstrip("({")
+            if _SHELL_ENV_ASSIGN_RE.match(tok):
+                idx += 1
+                continue
+            verb = Path(tok).name.lower()
+            if verb == "timeout":
+                idx += 1
+                while idx < len(tokens) and tokens[idx].startswith("-"):
+                    idx += 1
+                if idx < len(tokens):
+                    idx += 1
+                continue
+            if verb in _SHELL_WRAPPER_VERBS:
+                idx += 1
+                continue
+            if verb in _SHELL_NON_READ_VERBS:
+                seg = ""
+            break
+        if seg:
+            kept.append(seg)
+    return kept
+
+
 def _record_genuine_read_paths(
     cursor: TranscriptIncrementalCursor,
     raw_text: str,
@@ -1024,42 +1337,69 @@ def _record_genuine_read_paths(
     if not raw_text:
         return
     norm = raw_text.replace("\\", "/")
-    if not (is_shell_command and _CACHE_DOWNLOAD_WRITE_RE.search(norm)):
-        for match in _CACHE_PATH_RE.finditer(norm):
-            kind, entry, subpath = match.group(1), match.group(2).strip("."), match.group(3) or ""
+    segments = _extract_shell_read_segments(norm) if is_shell_command else [norm]
+    if not segments:
+        return
+    for seg in segments:
+        if not (is_shell_command and _CACHE_DOWNLOAD_WRITE_RE.search(seg)):
+            for match in _CACHE_PATH_RE.finditer(seg):
+                kind, entry, subpath = (
+                    match.group(1),
+                    match.group(2).strip("."),
+                    (match.group(3) or "").strip("/"),
+                )
+                if (
+                    entry
+                    and entry not in ("literature", "repos")
+                    and not (is_shell_command and kind == "repos" and not subpath)
+                ):
+                    if kind == "literature" and subpath:
+                        first_sub = subpath.split("/", 1)[0].strip(".,;:")
+                        cache_label = (
+                            f"{kind}/{entry}/{first_sub}" if first_sub else f"{kind}/{entry}"
+                        )
+                    elif kind == "repos" and "/" in subpath:
+                        first_sub = subpath.split("/", 1)[0].strip(".,;:")
+                        if (
+                            first_sub
+                            and "." not in first_sub
+                            and first_sub.lower() not in _REPO_ROOT_SUBDIRS
+                        ):
+                            cache_label = f"{kind}/{entry}/{first_sub}"
+                        else:
+                            cache_label = f"{kind}/{entry}"
+                    else:
+                        cache_label = f"{kind}/{entry}"
+                    cursor.cache_sources_read = _append_bounded_evidence(
+                        cursor.cache_sources_read, cache_label
+                    )
+        if not (is_shell_command and _KNOWLEDGE_SHELL_SKIP_RE.search(seg)):
+            for km in _KNOWLEDGE_PATH_RE.finditer(seg):
+                article_ref = _extract_knowledge_article_path(
+                    km.group(1) or "",
+                    km.group(2),
+                    km.group(3),
+                    km.group(4) or "",
+                )
+                if article_ref:
+                    cursor.knowledge_articles_read = _append_bounded_evidence(
+                        cursor.knowledge_articles_read, article_ref
+                    )
+        for match in _SKILL_PATH_RE.finditer(seg):
+            if (slug := match.group(1).strip(".")) and slug != "skills":
+                cursor.mounted_skills_read = _append_bounded_evidence(
+                    cursor.mounted_skills_read, slug
+                )
+        for match in _SHARED_PATH_RE.finditer(seg):
+            rel = match.group(1).strip("/")
             if (
-                entry
-                and entry not in ("literature", "repos")
-                and not (is_shell_command and kind == "repos" and not subpath)
+                rel
+                and rel not in _IGNORED_SHARED_READ_RELS
+                and not rel.startswith(("messages/", "workgroups/"))
             ):
-                cursor.cache_sources_read = _append_bounded_evidence(
-                    cursor.cache_sources_read, f"{kind}/{entry}"
+                cursor.shared_artifacts_read = _append_bounded_evidence(
+                    cursor.shared_artifacts_read, rel
                 )
-    if not (is_shell_command and _KNOWLEDGE_SHELL_SKIP_RE.search(norm)):
-        for km in _KNOWLEDGE_PATH_RE.finditer(norm):
-            article_ref = _extract_knowledge_article_path(
-                km.group(1) or "",
-                km.group(2),
-                km.group(3),
-                km.group(4) or "",
-            )
-            if article_ref:
-                cursor.knowledge_articles_read = _append_bounded_evidence(
-                    cursor.knowledge_articles_read, article_ref
-                )
-    for match in _SKILL_PATH_RE.finditer(norm):
-        if (slug := match.group(1).strip(".")) and slug != "skills":
-            cursor.mounted_skills_read = _append_bounded_evidence(cursor.mounted_skills_read, slug)
-    for match in _SHARED_PATH_RE.finditer(norm):
-        rel = match.group(1).strip("/")
-        if (
-            rel
-            and rel not in _IGNORED_SHARED_READ_RELS
-            and not rel.startswith(("messages/", "workgroups/"))
-        ):
-            cursor.shared_artifacts_read = _append_bounded_evidence(
-                cursor.shared_artifacts_read, rel
-            )
 
 
 def _record_external_fetch_tokens(cursor: TranscriptIncrementalCursor, raw_text: str) -> None:
@@ -1083,11 +1423,95 @@ def _record_external_fetch_tokens(cursor: TranscriptIncrementalCursor, raw_text:
             )
 
 
-def _reset_cursor_turn_counters(cursor: TranscriptIncrementalCursor) -> None:
-    """Start a fresh single-turn tool counter window on a new root user prompt."""
+def _extract_user_prompt_text(raw_content: object) -> str:
+    """Extract head + tail text from a user message payload for workflow step classification."""
+    if isinstance(raw_content, str):
+        text = raw_content.strip()
+    elif isinstance(raw_content, list):
+        parts: list[str] = []
+        for block in raw_content:
+            if isinstance(block, str) and block.strip():
+                parts.append(block.strip())
+            elif isinstance(block, Mapping):
+                btype = str(block.get("type") or "")
+                if btype in ("tool_result", "mcp_tool_result", "toolResult"):
+                    continue
+                if isinstance(txt := block.get("text"), str) and txt.strip():
+                    parts.append(txt.strip())
+        text = "\n".join(parts)
+    else:
+        return ""
+    if len(text) <= 5120:
+        return text
+    return f"{text[:3072]}\n{text[-2048:]}"
+
+
+def _classify_user_prompt_step_signature(user_text: str) -> tuple[bool, str]:
+    """Classify whether `user_text` is a workflow step dispatch (`(True, sig)`) vs peer notice/steer."""
+    if not user_text:
+        return False, ""
+    if slot_m := _STEP_SLOT_REGISTER_RE.search(user_text):
+        step_tok = slot_m.group(1).strip().lower()
+        node_tok = slot_m.group(2).strip().lstrip("#")
+        if step_tok == "study_primary" and (study_m := _STEP_STUDY_RE.search(user_text[:3072])):
+            return True, f"study_primary:r{study_m.group(1)}"
+        return True, (f"{step_tok}:#{node_tok}" if node_tok and node_tok != "none" else step_tok)
+    head = user_text[:3072]
+    if impl_m := _STEP_IMPLEMENT_RE.search(head):
+        return True, f"implement_and_probe:#{impl_m.group(1)}"
+    if concl_m := _STEP_CONCLUDE_RE.search(head):
+        return True, f"conclude_exploration:#{concl_m.group(1)}"
+    if _STEP_SELECT_RE.search(head):
+        return True, "select_direction"
+    if study_m := _STEP_STUDY_RE.search(head):
+        return True, f"study_primary:r{study_m.group(1)}"
+    if _STEP_PREPARE_BASE_RE.search(head):
+        return True, "prepare_baseline"
+    if _STEP_EXP_ENV_RE.search(head):
+        return True, "study_environment"
+    if meas_m := _STEP_EXP_MEASURE_ONE_RE.search(head):
+        return True, f"experimenter_run:#{meas_m.group(1)}"
+    if _STEP_EXP_CHECK_RE.search(head):
+        items_sig = ",".join(
+            f"#{m.group(1)}@{m.group(2)}s" for m in _STEP_EXP_ITEM_ELAPSED_RE.finditer(head)
+        )
+        return True, (f"check_experiments:{items_sig}" if items_sig else "check_experiments")
+    if first_match := _STEP_EXP_TRIAGE_RE.search(head):
+        assigned_ids = [
+            f"#{m.group(1)}" for m in _STEP_EXP_ASSIGNED_ITEM_RE.finditer(user_text[:4096])
+        ]
+        if assigned_ids:
+            return True, f"experimenter_run_batch:{','.join(assigned_ids)}"
+        line_end = head.find("\n", first_match.start())
+        line_txt = head[first_match.start() : (line_end if line_end >= 0 else None)].strip()[:96]
+        return True, (f"experimenter_triage:{line_txt}" if line_txt else "experimenter_triage")
+    if wd_m := _STEP_WATCHDOG_RE.search(user_text):
+        return True, f"watchdog:{wd_m.group(0)}"
+    if WorkflowConfig.WORKING_REGISTER_HEADING in user_text:
+        first_line = next((ln.strip() for ln in user_text.splitlines() if ln.strip()), "")
+        return True, f"register:{first_line[:96]}"
+    return False, ""
+
+
+def _reset_cursor_turn_counters(
+    cursor: TranscriptIncrementalCursor,
+    *,
+    user_text: str = "",
+) -> None:
+    """Start a fresh turn counter window only on genuine new workflow steps (never on peer notices or same-node restarts)."""
     _close_assistant_step(cursor)
     if cursor.in_turn_preamble:
         return
+    is_step_prompt, step_sig = _classify_user_prompt_step_signature(user_text)
+    if cursor.has_seen_step_prompt:
+        if not is_step_prompt:
+            return
+        if step_sig and step_sig == cursor.active_step_signature:
+            return
+        cursor.active_step_signature = step_sig
+    elif is_step_prompt:
+        cursor.has_seen_step_prompt = True
+        cursor.active_step_signature = step_sig
     cursor.turn_index += 1
     cursor.in_turn_preamble = True
     cursor.turn_tool_calls = cursor.turn_read_calls = cursor.turn_write_calls = 0
@@ -1163,7 +1587,10 @@ def apply_pulse_jsonl_record(
         elif role == "user":
             if isinstance(content, str):
                 if not is_sidechain and content.strip():
-                    _reset_cursor_turn_counters(cursor)
+                    _reset_cursor_turn_counters(
+                        cursor,
+                        user_text=_extract_user_prompt_text(content),
+                    )
             elif isinstance(content, list):
                 has_tool_result = has_user_prompt = False
                 for block in content:
@@ -1186,7 +1613,10 @@ def apply_pulse_jsonl_record(
                         elif str(block.get("text") or "").strip():
                             has_user_prompt = True
                 if not is_sidechain and has_user_prompt and not has_tool_result:
-                    _reset_cursor_turn_counters(cursor)
+                    _reset_cursor_turn_counters(
+                        cursor,
+                        user_text=_extract_user_prompt_text(content),
+                    )
         return
 
     if row_type == "response_item" and isinstance(payload := record.get("payload"), Mapping):
@@ -1194,7 +1624,10 @@ def apply_pulse_jsonl_record(
         if ptype == "message":
             prole = str(payload.get("role") or "")
             if prole == "user" and not is_sidechain:
-                _reset_cursor_turn_counters(cursor)
+                _reset_cursor_turn_counters(
+                    cursor,
+                    user_text=_extract_user_prompt_text(payload.get("content")),
+                )
             elif prole in ("assistant", "agent") and not is_sidechain:
                 cursor.in_turn_preamble = False
                 _note_visible_assistant_prose(cursor, payload.get("content"))
@@ -1236,7 +1669,12 @@ def apply_pulse_jsonl_record(
     if row_type == "event_msg" and isinstance(ev_payload := record.get("payload"), Mapping):
         ev_type = str(ev_payload.get("type") or "")
         if ev_type == "user_message" and not is_sidechain:
-            _reset_cursor_turn_counters(cursor)
+            _reset_cursor_turn_counters(
+                cursor,
+                user_text=_extract_user_prompt_text(
+                    ev_payload.get("message") or ev_payload.get("text")
+                ),
+            )
         elif ev_type == "agent_message" and not is_sidechain:
             cursor.in_turn_preamble = False
             _note_visible_assistant_prose(cursor, ev_payload.get("message"))
@@ -1244,7 +1682,12 @@ def apply_pulse_jsonl_record(
 
     if row_type == "USER_INPUT":
         if not is_sidechain:
-            _reset_cursor_turn_counters(cursor)
+            _reset_cursor_turn_counters(
+                cursor,
+                user_text=_extract_user_prompt_text(
+                    record.get("content") or record.get("text") or record.get("input")
+                ),
+            )
         return
     if row_type == "PLANNER_RESPONSE":
         if not is_sidechain:
@@ -1465,6 +1908,8 @@ def record_tool_invocation(
     elif inner_leaf in READ_TOOL_TOKENS:
         cursor.read_calls += 1
         cursor.turn_read_calls += 1
+        if inner_leaf in _DIR_PROBE_TOOL_TOKENS:
+            return
         target_path = _unwrap_tool_arg_str(
             args.get("Path")
             or args.get("path")
