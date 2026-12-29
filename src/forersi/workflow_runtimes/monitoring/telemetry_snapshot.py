@@ -27,7 +27,11 @@ from loguru import logger
 from forersi.agent_runtimes.usage.saved_transcript import (
     discover_saved_members,
 )
-from forersi.agent_runtimes.usage.summary import SessionUsageSummary
+from forersi.agent_runtimes.usage.summary import (
+    SessionUsageSummary,
+    TokenUsage,
+    read_saved_session_usage,
+)
 from forersi.config import WorkflowConfig
 from forersi.sessions.location import read_session_workflow_record
 from forersi.utils.paths import read_json_object, safe_expanduser, write_private_text
@@ -51,7 +55,7 @@ from forersi.workflow_runtimes.knowledge.shared_docs import (
     CODEBASE_HOTSPOTS_FILENAME,
     NETWORK_REACHABILITY_ENV_VAR,
     SHARED_DIR_NAME,
-    count_cached_corpus_entries,
+    list_cached_corpus_entries,
     list_cached_literature_stubs,
 )
 from forersi.workflow_runtimes.knowledge.skills import (
@@ -82,6 +86,7 @@ from forersi.workflow_runtimes.workspaces import change_summary as ledger_mod
 from forersi.workflow_runtimes.workspaces.reclamation import inspect_workspace_disk_waterline
 
 __all__ = [
+    "CacheCorpusSnapshot",
     "EvaluationQueueSnapshot",
     "QueuedExperimentRow",
     "SessionTelemetryContext",
@@ -91,7 +96,9 @@ __all__ = [
     "inspect_member_read_cursor",
     "load_session_telemetry_context",
     "resolve_cache_subdirs",
+    "resolve_network_reachability",
     "sample_session_pulses",
+    "summarize_cache_corpus",
     "summarize_evaluation_queue_backlog",
     "summarize_full_evaluation_durations",
     "summarize_idle_eval_units",
@@ -137,6 +144,18 @@ class _AgentStatesSnapshot:
     last_hardware_busy_elapsed: float | None = None
     auth_required_harnesses: tuple[str, ...] = ()
     quota_notices: tuple[Mapping[str, object], ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class CacheCorpusSnapshot:
+    """Single-pass read-only snapshot of session-scoped `cache/` papers, stubs, repos, and recency."""
+
+    fulltext_papers: int
+    literature_stubs: int
+    external_repos: int
+    added_in_session: int
+    newest_entry_age_seconds: int | None
+    entry_names_lower: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True, slots=True)
@@ -225,12 +244,26 @@ class SessionTelemetryContext:
     experiment_blocker: str | None = None
     quota_notices: tuple[Mapping[str, object], ...] = ()
     pool_read_error: str | None = None
+    execution_efficiency: pool_mod.ExecutionEfficiencySummary = field(
+        default_factory=pool_mod.ExecutionEfficiencySummary
+    )
 
     @property
     def uses_eval_pool(self) -> bool:
         """Return `True` when the session uses an evaluation pool or has recorded measurements."""
         return self.uses_experimenter or any(
             it.measurements or it.prior_stage_evaluations for it in self.items
+        )
+
+    @property
+    def effective_elapsed_seconds(self) -> float:
+        """Return best available active session elapsed seconds (`own_elapsed` -> coupled -> usage)."""
+        return (
+            self.own_elapsed_seconds
+            if self.own_elapsed_seconds > 0.0
+            else float(
+                self.eff_budget.effective_elapsed_seconds or self.usage.active_seconds or 0.0
+            )
         )
 
 
@@ -242,18 +275,22 @@ def load_session_telemetry_context(
     usage: SessionUsageSummary | None = None,
     active_seconds: float | None = None,
     companion_session_directory: Path | None = None,
+    include_spend: bool = True,
 ) -> SessionTelemetryContext:
     """Load a pure read-only on-disk snapshot of `session_directory` without mutating stores.
 
     Called by `collect_session_telemetry_metrics` and audience renderers in `status_header.py`.
     Returns an immutable `SessionTelemetryContext` covering read-only `ExplorationPool` state,
     coupled budget/spend splits, `agent_states.json`, skills/knowledge mounts, and cadence policy.
+    When `include_spend=False`, skips transcript usage collection and coupled spend/budget scans
+    entirely, resolving only persisted `active_seconds` into minimal usage/budget/split records.
     On SQLite read failure, degrades gracefully by recording `pool_read_error` instead of raising.
 
     Snapshot flow:
         open ExplorationPool(read_only=True) (skip read_progress if caller supplied items & progress)
           +-- [OSError / sqlite3.Error / ValueError] --> capture pool_read_error & keep empty items
-          +-> resolve usage, coupled budget & oversight split
+          +-> [include_spend=True]  resolve usage, coupled budget & oversight split
+          +-> [include_spend=False] lightweight active_seconds only (zero transcript scans)
           --> read runtime/agent_states.json, latest task revision & telemetry_summary.json
           --> scan snapshotted skills, knowledge articles & custom shared/ diagnostics
     """
@@ -283,26 +320,68 @@ def load_session_telemetry_context(
         for it in res_items
         if it.exploration_id != BASELINE_ID and it.status in ("mature", "retired")
     )
-    res_usage = usage or spend_mod.collect_richer_session_usage(resolved, items=res_items)
-    eff_budget = spend_mod.resolve_effective_session_budget_and_usage(
-        resolved,
-        own_usage=res_usage,
-        active_seconds=active_seconds,
-        companion_session_directory=companion_session_directory,
-    )
-    res_split = spend_mod.compute_oversight_spend_breakdown(
-        resolved,
-        res_usage,
-        companion_session_directory=companion_session_directory,
-        effective_budget=eff_budget,
-    )
-    own_elapsed = (
-        max(0.0, float(active_seconds))
-        if active_seconds is not None
-        else float(
-            res_usage.active_seconds or spend_mod.read_persisted_elapsed_seconds(resolved) or 0.0
+    if include_spend:
+        res_usage = usage or spend_mod.collect_richer_session_usage(resolved, items=res_items)
+        eff_budget = spend_mod.resolve_effective_session_budget_and_usage(
+            resolved,
+            own_usage=res_usage,
+            active_seconds=active_seconds,
+            companion_session_directory=companion_session_directory,
         )
-    )
+        res_split = spend_mod.compute_oversight_spend_breakdown(
+            resolved,
+            res_usage,
+            companion_session_directory=companion_session_directory,
+            effective_budget=eff_budget,
+        )
+        own_elapsed = (
+            max(0.0, float(active_seconds))
+            if active_seconds is not None
+            else float(
+                res_usage.active_seconds
+                or spend_mod.read_persisted_elapsed_seconds(resolved)
+                or 0.0
+            )
+        )
+    else:
+        if usage is not None:
+            res_usage = usage
+            own_elapsed = (
+                max(0.0, float(active_seconds))
+                if active_seconds is not None
+                else float(
+                    usage.active_seconds
+                    or spend_mod.read_persisted_elapsed_seconds(resolved)
+                    or 0.0
+                )
+            )
+        else:
+            persisted_active = _read_lightweight_active_seconds(
+                resolved, explicit_seconds=active_seconds
+            )
+            res_usage = SessionUsageSummary(active_seconds=persisted_active)
+            own_elapsed = max(0.0, float(persisted_active or 0.0))
+        eff_budget = spend_mod.EffectiveSessionBudgetSnapshot(
+            session_directory=resolved,
+            authoritative_session_directory=resolved,
+            is_coupled=False,
+            is_outer_session=False,
+            budgets=task_state.TaskBudgets(),
+            own_usage=res_usage,
+            combined_usage=res_usage,
+            effective_elapsed_seconds=own_elapsed,
+        )
+        empty_usage = TokenUsage()
+        res_split = spend_mod.OversightSpendBreakdown(
+            outer_session_name=None,
+            outer_total_usage=empty_usage,
+            worker_usage=empty_usage,
+            oversight_usage=empty_usage,
+            oversight_by_role=(),
+            worker_share_pct=0.0,
+            oversight_share_pct=0.0,
+            share_basis="usd",
+        )
     states = _parse_agent_states_fields(load_agent_states_payload(resolved))
     rev_num, latest_rev, sub_map, exp_res_units = _resolve_task_revision_and_units(
         resolved,
@@ -364,6 +443,7 @@ def load_session_telemetry_context(
         experiment_blocker=exp_blocker,
         quota_notices=states.quota_notices,
         pool_read_error=pool_read_error,
+        execution_efficiency=pool_mod.summarize_execution_efficiency(res_items),
     )
 
 
@@ -392,11 +472,7 @@ def compute_session_team_queueing(
         if cum_hw_util_pct is None
         else float(cum_hw_util_pct)
     )
-    elapsed_seconds = (
-        ctx.own_elapsed_seconds
-        if ctx.own_elapsed_seconds > 0.0
-        else float(ctx.eff_budget.effective_elapsed_seconds or ctx.usage.active_seconds or 0.0)
-    )
+    elapsed_seconds = ctx.effective_elapsed_seconds
     return compute_team_queueing_snapshot(
         session_dir=ctx.session_dir,
         items=ctx.items,
@@ -412,6 +488,77 @@ def compute_session_team_queueing(
     )
 
 
+def resolve_network_reachability(
+    ctx: SessionTelemetryContext,
+    *,
+    network_reachability: str | None = None,
+) -> str:
+    """Resolve effective network reachability from explicit override, env var, or checkpoint.
+
+    Called by `collect_session_telemetry_metrics` and `status_header` renderers so blind and
+    full headers share one single-source resolution rule. Pure read-only lookup.
+    """
+    return (
+        network_reachability
+        or os.environ.get(NETWORK_REACHABILITY_ENV_VAR, "").strip().lower()
+        or str(ctx.checkpoint_data.get("network_reachability") or "").strip()
+        or "unknown"
+    )
+
+
+def summarize_cache_corpus(
+    ctx: SessionTelemetryContext,
+    *,
+    now_epoch: float | None = None,
+) -> CacheCorpusSnapshot:
+    """Scan session-scoped `cache/literature/` and `cache/repos/` once for counts, recency, and names.
+
+    Called by `collect_session_telemetry_metrics` and `status_header` renderers so corpus counts,
+    recency timestamps, and per-node grounding lookups share a single filesystem pass.
+    Pure read-only inspection with zero disk writes.
+    """
+    lit_dir, repos_dir = resolve_cache_subdirs(ctx.session_dir)
+    lit_entries, repo_entries = list_cached_corpus_entries(
+        literature_dir=lit_dir,
+        repos_dir=repos_dir,
+        session_dir=ctx.session_dir,
+    )
+    stubs_n = len(list_cached_literature_stubs(lit_dir, session_dir=ctx.session_dir))
+    mtimes: list[float] = []
+    entry_names: set[str] = set()
+    for entry in (*lit_entries, *repo_entries):
+        entry_names.add(entry.name.lower())
+        with suppress(OSError):
+            mtimes.append(entry.stat().st_mtime)
+    for root in (lit_dir, repos_dir):
+        if root.is_dir():
+            for child in _safe_iterdir(root):
+                if not child.name.startswith("."):
+                    entry_names.add(child.name.lower())
+    added_n = 0
+    newest_age_s: int | None = None
+    if mtimes:
+        now_ep = time.time() if now_epoch is None else now_epoch
+        cur_el = max(
+            0.0, float(ctx.eff_budget.effective_elapsed_seconds or ctx.usage.active_seconds or 0.0)
+        )
+        birth_ep = now_ep - cur_el - 60.0
+        rev_file = ctx.session_dir / WorkflowConfig.RUNTIME_DIR_NAME / "task" / "revision_1.json"
+        if rev_file.is_file():
+            with suppress(OSError):
+                birth_ep = min(birth_ep, rev_file.stat().st_mtime - 5.0)
+        added_n = sum(1 for mt in mtimes if mt >= birth_ep)
+        newest_age_s = max(0, round(now_ep - max(mtimes)))
+    return CacheCorpusSnapshot(
+        fulltext_papers=len(lit_entries),
+        literature_stubs=stubs_n,
+        external_repos=len(repo_entries),
+        added_in_session=added_n,
+        newest_entry_age_seconds=newest_age_s,
+        entry_names_lower=frozenset(entry_names),
+    )
+
+
 def collect_session_telemetry_metrics(
     session_directory: Path,
     *,
@@ -422,14 +569,15 @@ def collect_session_telemetry_metrics(
     full_eval_p50: float | Literal[_Unset.TOKEN] | None = _UNSET,
     queue_backlog: EvaluationQueueSnapshot | None = None,
     team_queueing: TeamQueueingSnapshot | None = None,
+    cache_corpus: CacheCorpusSnapshot | None = None,
 ) -> dict[str, int | float | str]:
     """Collect deterministic physical pacing, corpus cache, and spend-split telemetry metrics.
 
     Called by `sidecar-watchdog`, `rsi-default`, and `status_header` renderers.
     Returns a flat numeric/string dictionary suitable for checkpoint diffing and pacing
     calculations without writing to disk. Reuses `context`, `full_eval_p50` (only when
-    explicitly passed), `queue_backlog`, and `team_queueing` when precomputed by the caller
-    to avoid redundant SQLite, queue, or `activity.jsonl` scans.
+    explicitly passed), `queue_backlog`, `team_queueing`, and `cache_corpus` when precomputed
+    by the caller to avoid redundant SQLite, queue, corpus, or `activity.jsonl` scans.
     """
     ctx = context or load_session_telemetry_context(session_directory, items=items)
     resolved_full_p50 = (
@@ -439,13 +587,10 @@ def collect_session_telemetry_metrics(
     )
     elapsed = int(ctx.eff_budget.effective_elapsed_seconds or ctx.usage.active_seconds or 0)
     t_budget = ctx.eff_budget.budgets.time_budget
-    lit_dir, repos_dir = resolve_cache_subdirs(ctx.session_dir)
-    papers_n, repos_n = count_cached_corpus_entries(
-        literature_dir=lit_dir,
-        repos_dir=repos_dir,
-        session_dir=ctx.session_dir,
-    )
-    stubs_n = len(list_cached_literature_stubs(lit_dir, session_dir=ctx.session_dir))
+    corpus = cache_corpus or summarize_cache_corpus(ctx)
+    papers_n = corpus.fulltext_papers
+    repos_n = corpus.external_repos
+    stubs_n = corpus.literature_stubs
     durs = [
         d
         for it in ctx.settled_candidates
@@ -456,15 +601,10 @@ def collect_session_telemetry_metrics(
         for it in ctx.items
         if it.reused_from is None and (exp_s := it.total_experiment_seconds()) > 0
     ]
-    net_state = (
-        network_reachability
-        or os.environ.get(NETWORK_REACHABILITY_ENV_VAR, "").strip().lower()
-        or str(ctx.checkpoint_data.get("network_reachability") or "").strip()
-        or "unknown"
-    )
+    net_state = resolve_network_reachability(ctx, network_reachability=network_reachability)
     sp = ctx.spend_split
     settled_n = len(ctx.settled_candidates)
-    exec_eff = pool_mod.summarize_execution_efficiency(ctx.items)
+    exec_eff = ctx.execution_efficiency
     wf_name, session_ext_refs = spend_mod.resolve_session_workflow_and_external_refs(
         ctx.session_dir, checkpoint_data=ctx.checkpoint_data
     )
@@ -475,12 +615,16 @@ def collect_session_telemetry_metrics(
         workflow_name=wf_name,
     )
     q_snap = queue_backlog or summarize_evaluation_queue_backlog(ctx)
+    precomputed_cum_busy = (
+        team_queueing.cumulative_hardware_utilization_pct if team_queueing is not None else None
+    )
     io_ledger = _compute_structural_io_ledger(
         ctx,
         queue_backlog=q_snap,
         pulses=pulses,
         cand_total=cand_total,
         ext_grounded=ext_grounded,
+        precomputed_cum_hw_busy_pct=precomputed_cum_busy,
     )
     queueing = team_queueing or compute_session_team_queueing(
         ctx,
@@ -1111,6 +1255,23 @@ def inspect_member_read_cursor(
 # ------------------------------------------------------------------
 
 
+def _read_lightweight_active_seconds(
+    session_dir: Path,
+    *,
+    explicit_seconds: float | None = None,
+) -> float | None:
+    """Resolve persisted active seconds from `explicit_seconds`, `elapsed.json`, or `usage.json` with zero transcript scans."""
+    if explicit_seconds is not None:
+        return max(0.0, float(explicit_seconds))
+    persisted = spend_mod.read_persisted_elapsed_seconds(session_dir)
+    if persisted > 0.0:
+        return persisted
+    saved = read_saved_session_usage(session_dir)
+    if saved is not None and saved.active_seconds is not None and saved.active_seconds > 0.0:
+        return float(saved.active_seconds)
+    return None
+
+
 def _resolve_task_revision_and_units(
     resolved: Path,
     exp_res_units: int,
@@ -1157,6 +1318,31 @@ def _read_telemetry_summary(resolved: Path) -> tuple[tuple[str, ...], bool | Non
     return wf_lines, exp_flag
 
 
+def _sum_active_lease_unit_seconds(
+    hardware_leases: Sequence[Mapping[str, object]],
+    *,
+    now_epoch: float,
+    cap_seconds: float | None = None,
+) -> tuple[float, bool]:
+    """Sum active non-standby, non-interrupted lease unit-seconds and report whether any lease is live."""
+    live_unit_secs = 0.0
+    has_live_lease = False
+    for lrow in hardware_leases:
+        if bool(lrow.get("co_lease_standby")) or bool(lrow.get("interrupted")):
+            continue
+        has_live_lease = True
+        u_cnt = len(raw_u) if isinstance(raw_u := lrow.get("units"), list) and raw_u else 1
+        st_ep = lrow.get("started_at_epoch")
+        if (
+            isinstance(st_ep, int | float)
+            and not isinstance(st_ep, bool)
+            and 0.0 < float(st_ep) < now_epoch
+        ):
+            dur = now_epoch - float(st_ep)
+            live_unit_secs += (min(dur, cap_seconds) if cap_seconds is not None else dur) * u_cnt
+    return live_unit_secs, has_live_lease
+
+
 def _compute_cumulative_hardware_busy_pct(
     *,
     hardware_leases: Sequence[Mapping[str, object]],
@@ -1167,19 +1353,7 @@ def _compute_cumulative_hardware_busy_pct(
     """Return `(busy_pct, idle_pct)` across completed unit-seconds plus live active leases."""
     clamped_units = max(0, total_units)
     elapsed_f = max(0.0, float(elapsed_seconds))
-    now_ep = time.time()
-    live_unit_secs = 0.0
-    for lrow in hardware_leases:
-        if bool(lrow.get("co_lease_standby")) or bool(lrow.get("interrupted")):
-            continue
-        u_cnt = len(raw_u) if isinstance(raw_u := lrow.get("units"), list) and raw_u else 1
-        st_ep = lrow.get("started_at_epoch")
-        if (
-            isinstance(st_ep, int | float)
-            and not isinstance(st_ep, bool)
-            and 0.0 < float(st_ep) < now_ep
-        ):
-            live_unit_secs += (now_ep - float(st_ep)) * u_cnt
+    live_unit_secs, _ = _sum_active_lease_unit_seconds(hardware_leases, now_epoch=time.time())
     total_unit_secs = float(experiment_unit_seconds) + live_unit_secs
     if clamped_units > 0 and elapsed_f >= 1.0:
         hw_busy_pct = min(100.0, round(total_unit_secs / (elapsed_f * clamped_units) * 100.0, 1))
@@ -1196,15 +1370,7 @@ def _compute_recent_rolling_window_ledger(
     cum_hw_idle_pct: float,
 ) -> dict[str, int | float]:
     """Compute smooth rolling recent-window hardware utilization and zero-diff retirement churn."""
-    own_elapsed = max(
-        0.0,
-        float(
-            ctx.own_elapsed_seconds
-            or ctx.eff_budget.effective_elapsed_seconds
-            or ctx.usage.active_seconds
-            or 0.0
-        ),
-    )
+    own_elapsed = max(0.0, ctx.effective_elapsed_seconds)
     recent_window_s = (
         min(own_elapsed, 1800.0 * own_elapsed / (own_elapsed + 1800.0))
         if own_elapsed > 0.0
@@ -1214,22 +1380,11 @@ def _compute_recent_rolling_window_ledger(
     total_units = max(0, queue_backlog.total_units)
 
     # 1. Recent rolling hardware busy/idle percentage across completed runs and live leases.
-    now_ep = time.time()
-    live_unit_secs = 0.0
-    has_live_lease = False
-    for lrow in ctx.hardware_leases:
-        if bool(lrow.get("co_lease_standby")) or bool(lrow.get("interrupted")):
-            continue
-        has_live_lease = True
-        u_cnt = len(raw_u) if isinstance(raw_u := lrow.get("units"), list) and raw_u else 1
-        st_ep = lrow.get("started_at_epoch")
-        if (
-            isinstance(st_ep, int | float)
-            and not isinstance(st_ep, bool)
-            and 0.0 < float(st_ep) < now_ep
-        ):
-            live_dur = now_ep - float(st_ep)
-            live_unit_secs += min(live_dur, recent_window_s) * u_cnt
+    live_unit_secs, has_live_lease = _sum_active_lease_unit_seconds(
+        ctx.hardware_leases,
+        now_epoch=time.time(),
+        cap_seconds=recent_window_s,
+    )
 
     recent_completed_unit_secs = 0.0
     any_hw_item_timestamped = False
@@ -1480,6 +1635,7 @@ def _compute_structural_io_ledger(
     pulses: Sequence[MemberInFlightPulse],
     cand_total: int,
     ext_grounded: int,
+    precomputed_cum_hw_busy_pct: float | None = None,
 ) -> dict[str, int | float]:
     own_usd = max(0.0, float(ctx.usage.total.cost_usd))
     own_tok = max(0, int(ctx.usage.total.total_tokens))
@@ -1514,14 +1670,20 @@ def _compute_structural_io_ledger(
         zero_diff_retired_share_pct = 0.0
 
     formal_evals = _count_formal_evaluations(ctx.items)
-    hw_busy_pct, hw_idle_pct = _compute_cumulative_hardware_busy_pct(
-        hardware_leases=ctx.hardware_leases,
-        total_units=queue_backlog.total_units,
-        elapsed_seconds=float(
-            ctx.eff_budget.effective_elapsed_seconds or ctx.usage.active_seconds or 0.0
-        ),
-        experiment_unit_seconds=float(ctx.usage.experiment_unit_seconds or 0),
-    )
+    if precomputed_cum_hw_busy_pct is not None:
+        hw_busy_pct = round(float(precomputed_cum_hw_busy_pct), 1)
+        hw_idle_pct = (
+            round(max(0.0, 100.0 - hw_busy_pct), 1) if queue_backlog.total_units > 0 else 0.0
+        )
+    else:
+        hw_busy_pct, hw_idle_pct = _compute_cumulative_hardware_busy_pct(
+            hardware_leases=ctx.hardware_leases,
+            total_units=queue_backlog.total_units,
+            elapsed_seconds=float(
+                ctx.eff_budget.effective_elapsed_seconds or ctx.usage.active_seconds or 0.0
+            ),
+            experiment_unit_seconds=float(ctx.usage.experiment_unit_seconds or 0),
+        )
     recent_ledger = _compute_recent_rolling_window_ledger(
         ctx,
         queue_backlog,

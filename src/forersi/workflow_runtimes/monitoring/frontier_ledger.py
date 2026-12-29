@@ -26,7 +26,6 @@ from forersi.workflow_runtimes.evaluation.metrics import (
 from forersi.workflow_runtimes.exploration_pool import ExplorationItem, task_state
 from forersi.workflow_runtimes.exploration_pool.task_state import ReferenceLandmark
 from forersi.workflow_runtimes.knowledge.shared_docs import SHARED_DIR_NAME
-from forersi.workflow_runtimes.monitoring.telemetry_snapshot import resolve_cache_subdirs
 
 __all__ = [
     "FrontierSummary",
@@ -213,10 +212,13 @@ def summarize_frontier_ledger(
         rows = [txt for _, txt in ranked_rows]
 
     rows.extend(heads_up)
-    if (
-        session_directory is not None
-        and (repos_dir := resolve_cache_subdirs(session_directory)[1]).is_dir()
-    ):
+    if session_directory is not None:
+        from forersi.workflow_runtimes.monitoring.telemetry_snapshot import resolve_cache_subdirs
+
+        repos_dir = resolve_cache_subdirs(session_directory)[1]
+    else:
+        repos_dir = None
+    if session_directory is not None and repos_dir is not None and repos_dir.is_dir():
         local_cache = repos_dir.resolve().is_relative_to(session_directory.resolve())
         c_parts = [lm.source_ref for lm in landmarks if lm.source_ref]
         if (p := session_directory / SHARED_DIR_NAME / "target_profile.md").is_file():
@@ -401,7 +403,7 @@ def best_node_net_gain_vs_strongest_parent(
 ) -> tuple[float | None, str]:
     """Return `(best_relative_improvement_pct, parent_label)` for `item` across valid/reference runs.
 
-    Called by node velocity and token-ROI formatters in `status_header.py`.
+    Called by node velocity and token-ROI analysis in `status_diagnostics.py`.
     Evaluates adopted conditions first and preserves `allow_reference` parity for screen-only runs.
     """
     valid_ms = [m for m in item.measurements if m.status == "valid" and m.value is not None]
