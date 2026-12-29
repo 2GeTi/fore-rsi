@@ -39,7 +39,7 @@ from forersi.workflow_runtimes.monitoring.budget_pacing import (
     resolve_session_proportional_pacing,
     resolve_session_workflow_and_external_refs,
 )
-from forersi.workflow_runtimes.monitoring.status_header import (
+from forersi.workflow_runtimes.monitoring.telemetry_snapshot import (
     resolve_cache_subdirs,
     summarize_full_evaluation_durations,
 )

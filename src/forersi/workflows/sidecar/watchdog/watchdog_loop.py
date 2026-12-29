@@ -48,8 +48,8 @@ from forersi.workflow_runtimes.monitoring.activity_pulse import (
     read_pool_items_safe,
 )
 from forersi.workflow_runtimes.monitoring.budget_pacing import resolve_session_proportional_pacing
-from forersi.workflow_runtimes.monitoring.status_header import (
-    build_status_header,
+from forersi.workflow_runtimes.monitoring.status_header import build_status_header
+from forersi.workflow_runtimes.monitoring.telemetry_snapshot import (
     collect_session_telemetry_metrics,
 )
 from forersi.workflow_runtimes.monitoring.watchdog_reports import WatchdogReports

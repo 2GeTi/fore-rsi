@@ -101,13 +101,13 @@ from forersi.workflow_runtimes.monitoring.budget_pacing import (
     compute_proportional_pacing,
     resolve_session_proportional_pacing,
 )
+from forersi.workflow_runtimes.monitoring.frontier_ledger import extract_dead_end_triples
 from forersi.workflow_runtimes.monitoring.session_monitor import (
     count_settled_candidates_behind_external_reference,
     read_active_explorer_slot_count,
 )
 from forersi.workflow_runtimes.monitoring.sidebar_panes import sync_workflow_sidebar_panes
-from forersi.workflow_runtimes.monitoring.status_header import (
-    extract_dead_end_triples,
+from forersi.workflow_runtimes.monitoring.telemetry_snapshot import (
     summarize_full_evaluation_durations,
 )
 from forersi.workflow_runtimes.runtime.agent_scheduler import ModelSettings, infer_model_family

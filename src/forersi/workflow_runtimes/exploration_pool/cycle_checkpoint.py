@@ -37,7 +37,7 @@ from forersi.workflow_runtimes.handoffs.briefing import (
 )
 from forersi.workflow_runtimes.handoffs.roster import reconcile_checkpoint_seat_rosters
 from forersi.workflow_runtimes.monitoring.member_snapshot import build_saved_member_state_entry
-from forersi.workflow_runtimes.monitoring.status_header import write_workflow_telemetry_summary
+from forersi.workflow_runtimes.monitoring.telemetry_snapshot import write_workflow_telemetry_summary
 from forersi.workflow_runtimes.monitoring.watchdog_reports import WatchdogReports
 from forersi.workflow_runtimes.state_graph import StepModelValidator
 from forersi.workflow_runtimes.types import WorkflowState

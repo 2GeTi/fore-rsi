@@ -32,7 +32,9 @@ from forersi.workflow_runtimes.monitoring.budget_pacing import (
     resolve_session_proportional_pacing,
 )
 from forersi.workflow_runtimes.monitoring.sidebar_panes import sync_workflow_sidebar_panes
-from forersi.workflow_runtimes.monitoring.status_header import summarize_full_evaluation_durations
+from forersi.workflow_runtimes.monitoring.telemetry_snapshot import (
+    summarize_full_evaluation_durations,
+)
 from forersi.workflow_runtimes.runtime.agent_scheduler import AgentAllocation, infer_model_family
 from forersi.workflow_runtimes.runtime.subworkflows import (
     await_attached_subworkflow_startup,

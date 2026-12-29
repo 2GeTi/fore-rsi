@@ -36,8 +36,8 @@ from forersi.workflow_runtimes.exploration_pool.cycle_checkpoint import load_poo
 from forersi.workflow_runtimes.exploration_pool.task import read_task_active_windows
 from forersi.workflow_runtimes.knowledge.store import validate_knowledge_tree
 from forersi.workflow_runtimes.monitoring.activity_log import read_activity_records
-from forersi.workflow_runtimes.monitoring.status_header import (
-    build_status_header,
+from forersi.workflow_runtimes.monitoring.status_header import build_status_header
+from forersi.workflow_runtimes.monitoring.telemetry_snapshot import (
     collect_session_telemetry_metrics,
 )
 from forersi.workflow_runtimes.runtime.loader import (

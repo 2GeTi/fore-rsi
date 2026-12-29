@@ -50,7 +50,7 @@ from forersi.workflow_runtimes.knowledge.store import (
 from forersi.workflow_runtimes.monitoring.budget_pacing import (
     resolve_session_workflow_and_external_refs,
 )
-from forersi.workflow_runtimes.monitoring.status_header import resolve_cache_subdirs
+from forersi.workflow_runtimes.monitoring.telemetry_snapshot import resolve_cache_subdirs
 from forersi.workflow_runtimes.monitoring.watchdog_reports import WatchdogReports
 from forersi.workflow_runtimes.workspaces.change_summary import (
     WORKSPACE_PATCH_FILENAME,

@@ -51,7 +51,9 @@ from forersi.workflow_runtimes.monitoring.session_monitor import (
     filter_non_report_primary_paths,
     resolve_monitored_session_target,
 )
-from forersi.workflow_runtimes.monitoring.status_header import collect_session_telemetry_metrics
+from forersi.workflow_runtimes.monitoring.telemetry_snapshot import (
+    collect_session_telemetry_metrics,
+)
 from forersi.workflow_runtimes.runtime.loader import copy_workflow_tree
 from forersi.workflow_runtimes.types import RequiredText
 from forersi.workflow_runtimes.workgroup import Workgroup

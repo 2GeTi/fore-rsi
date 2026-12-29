@@ -43,6 +43,7 @@ __all__ = [
     "InFlightPulseMonitor",
     "InFlightWakeCriteria",
     "MemberInFlightPulse",
+    "TranscriptIncrementalCursor",
     "count_member_tool_breakdown",
     "count_member_tool_calls",
     "is_live_pid",

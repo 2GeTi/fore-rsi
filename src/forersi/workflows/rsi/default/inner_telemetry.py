@@ -55,7 +55,7 @@ from forersi.workflow_runtimes.monitoring.session_monitor import (
     normalize_workflow_source_targets,
     read_active_explorer_slot_count,
 )
-from forersi.workflow_runtimes.monitoring.status_header import (
+from forersi.workflow_runtimes.monitoring.telemetry_snapshot import (
     collect_session_telemetry_metrics,
     summarize_full_evaluation_durations,
 )

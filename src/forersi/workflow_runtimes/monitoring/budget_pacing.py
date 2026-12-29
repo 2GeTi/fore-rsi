@@ -84,6 +84,7 @@ __all__ = [
     "parent_outer_session_path",
     "read_checkpoint_json",
     "read_parent_outer_session_dir",
+    "read_persisted_elapsed_seconds",
     "resolve_effective_session_budget_and_usage",
     "resolve_session_proportional_pacing",
     "resolve_session_reference_directory",
@@ -921,8 +922,13 @@ def find_outer_supervisor_usage(
     return outer_dir.name, collect_richer_session_usage(outer_dir)
 
 
-def _read_persisted_elapsed_seconds(session_dir: Path) -> float:
-    """Read `<session>/runtime/task/elapsed.json` without instantiating a mutable `Task` clock."""
+def read_persisted_elapsed_seconds(session_dir: Path) -> float:
+    """Read `<session>/runtime/task/elapsed.json` without instantiating a mutable `Task` clock.
+
+    Called by coupled budget resolvers, team-queueing collectors, and read-only telemetry
+    snapshot loaders. Returns elapsed active seconds (`>= 0.0`) with zero disk mutations;
+    falls back to `0.0` when the persisted file is missing, unreadable, or malformed.
+    """
     elapsed_path = (
         session_dir / WorkflowConfig.RUNTIME_DIR_NAME / TASK_DIR_NAME / TASK_ELAPSED_FILENAME
     )
@@ -964,7 +970,7 @@ def resolve_effective_session_budget_and_usage(
             float(active_seconds)
             if active_seconds is not None
             else float(
-                local_usage.active_seconds or _read_persisted_elapsed_seconds(resolved_session)
+                local_usage.active_seconds or read_persisted_elapsed_seconds(resolved_session)
             )
         )
         return EffectiveSessionBudgetSnapshot(
@@ -1008,11 +1014,11 @@ def resolve_effective_session_budget_and_usage(
     ):
         outer_budgets = read_task_budgets(resolved_session)
 
-    outer_elapsed = float(outer_usage.active_seconds or _read_persisted_elapsed_seconds(outer_dir))
+    outer_elapsed = float(outer_usage.active_seconds or read_persisted_elapsed_seconds(outer_dir))
     local_elapsed = (
         float(active_seconds)
         if active_seconds is not None
-        else float(local_usage.active_seconds or _read_persisted_elapsed_seconds(resolved_session))
+        else float(local_usage.active_seconds or read_persisted_elapsed_seconds(resolved_session))
     )
     effective_elapsed = max(outer_elapsed, local_elapsed)
 

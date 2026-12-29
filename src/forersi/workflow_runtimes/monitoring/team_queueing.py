@@ -5,7 +5,7 @@
 
 Single owner of `TeamQueueingSnapshot`, `compute_team_queueing_snapshot`, and
 `collect_team_queueing_snapshot`. Reads primary session stores (or preloaded
-`status_header` inputs) without depending on `status_header.py`.
+`telemetry_snapshot` inputs) without depending on `telemetry_snapshot.py` or `status_header.py`.
 """
 
 from __future__ import annotations
@@ -156,7 +156,9 @@ def collect_team_queueing_snapshot(
     own_elapsed = (
         max(0.0, float(active_seconds))
         if active_seconds is not None
-        else float(res_usage.active_seconds or _read_persisted_elapsed_seconds(resolved) or 0.0)
+        else float(
+            res_usage.active_seconds or spend_mod.read_persisted_elapsed_seconds(resolved) or 0.0
+        )
     )
 
     agent_states: dict[str, Mapping[str, object]] = {}
@@ -766,23 +768,6 @@ def _compute_queue_stats(
         "oldest_wait_seconds": max(non_def_waits, default=0),
         "idle_empty_queue_seconds": idle_empty_q_s,
     }
-
-
-def _read_persisted_elapsed_seconds(session_dir: Path) -> float:
-    """Read `<session>/runtime/task/elapsed.json` without instantiating a mutable `Task` clock."""
-    elapsed_path = (
-        session_dir
-        / WorkflowConfig.RUNTIME_DIR_NAME
-        / task_state.TASK_DIR_NAME
-        / task_state.TASK_ELAPSED_FILENAME
-    )
-    obj = read_json_object(elapsed_path)
-    if obj is None:
-        return 0.0
-    raw_val = obj.get("elapsed_seconds")
-    if isinstance(raw_val, int | float) and not isinstance(raw_val, bool):
-        return max(0.0, float(raw_val))
-    return 0.0
 
 
 def _coerce_int(raw: object) -> int:

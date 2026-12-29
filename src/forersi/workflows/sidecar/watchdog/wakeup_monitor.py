@@ -53,7 +53,9 @@ from forersi.workflow_runtimes.monitoring.session_monitor import (
     derive_session_checkin_horizon_seconds,
     read_active_explorer_slot_count,
 )
-from forersi.workflow_runtimes.monitoring.status_header import collect_session_telemetry_metrics
+from forersi.workflow_runtimes.monitoring.telemetry_snapshot import (
+    collect_session_telemetry_metrics,
+)
 from forersi.workflow_runtimes.runtime.workflow_runner import WorkflowRunner
 from forersi.workflow_runtimes.state_graph import discover_workflow_state_graphs
 from forersi.workflow_runtimes.types import WorkflowState
