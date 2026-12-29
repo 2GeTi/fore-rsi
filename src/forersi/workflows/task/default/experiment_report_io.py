@@ -190,7 +190,7 @@ class ExperimentReportIO:
             Guard `finally` and fault-recovery paths against ghost `experimenting` items left
             without an active hardware lease after early unit release.
         Callers:
-            `ExperimentLeaseTable.run_experimenter_worker` and `_execute_measurement_turn`.
+            `ExperimenterWorkerPool.run_worker` and `_execute_measurement_turn`.
         Outputs & side effects:
             Pops matching archived runs, restores unsettled standby wait onto `node_queued_seconds`,
             resets pool status to `queued_for_experiment`, prepends to `fifo_queue`, and wakes queue.

@@ -97,7 +97,7 @@ def count_settled_evaluations(
         Track empirical evaluation progress so `proactive_frontier_infra` rescans the same
         frontier only after new empirical results land.
     Callers:
-        `ExperimentLeaseTable.run_experimenter_worker` (`AWAIT_QUEUE` idle scan and settlement).
+        `ExperimenterMaintenanceController.maybe_run_proactive_frontier_infra`.
     Outputs & side effects:
         Pure read-only `int >= 0`; zero mutations.
     Failure & rollback invariants:
@@ -125,7 +125,8 @@ def resolve_proactive_infra_frontier_item(
         Identify the canonical frontier anchor node whose workspace, artifacts, and measurements
         govern idle infrastructure auditing.
     Callers:
-        `ExperimentLeaseTable.run_experimenter_worker` and `has_idle_proactive_infra_window`.
+        `ExperimenterMaintenanceController.maybe_run_proactive_frontier_infra` and
+        `has_idle_proactive_infra_window`.
     Outputs & side effects:
         Pure read-only `ExplorationItem | None`; zero mutations.
     Failure & rollback invariants:
@@ -372,7 +373,7 @@ def audit_frontier_infra_gaps(
         unstaged live hot-reload harnesses, and unstaged sublayer capture/replay scripts.
     Callers:
         `prepare_idle_infra_snapshot`, `should_wake_proactive_infra_on_frontier`, and
-        `ExperimentLeaseTable.run_experimenter_worker` (post-turn convergence check).
+        `ExperimenterMaintenanceController.maybe_run_proactive_frontier_infra` (post-turn convergence check).
     Outputs & side effects:
         Pure read-only `list[str]`; zero mutations.
     Failure & rollback invariants:
@@ -529,7 +530,7 @@ def prepare_idle_infra_snapshot(
         Share a single pool list and `FrontierDiagnosticSnapshot` scan between gap auditing and
         efficiency brief rendering before invoking `proactive_frontier_infra`.
     Callers:
-        `ExperimentLeaseTable.run_experimenter_worker` via `asyncio.to_thread`.
+        `ExperimenterMaintenanceController.maybe_run_proactive_frontier_infra` via `asyncio.to_thread`.
     Outputs & side effects:
         Pure read-only `(gaps, brief)` tuple; zero mutations.
     Failure & rollback invariants:
@@ -566,7 +567,7 @@ def should_wake_proactive_infra_on_frontier(
         Prevent zero-yield idle waking when the frontier already has fresh diagnostics, amortized
         eval cost does not justify an extra turn, or turnaround overhead is already low.
     Callers:
-        `ExperimentLeaseTable.run_experimenter_worker` (via `asyncio.to_thread`) and
+        `ExperimenterMaintenanceController.maybe_run_proactive_frontier_infra` (via `asyncio.to_thread`) and
         `has_idle_proactive_infra_window`.
     Outputs & side effects:
         Pure read-only `bool`; zero mutations.
@@ -657,15 +658,15 @@ def has_idle_proactive_infra_window(table: ExperimentLeaseTable) -> bool:
         Determine whether releasing/draining units should wake an idle worker for deterministic
         fault repair or frontier infrastructure polishing.
     Callers:
-        `ExperimentLeaseTable.run_experimenter_worker` (`RUN_EXPERIMENT` exit) and
+        `ExperimenterWorkerPool._step_run_experiment` (`RUN_EXPERIMENT` exit) and
         `ExperimentLeaseTable.claim_units`.
     Outputs & side effects:
         Pure read-only `bool`; zero mutations.
     Failure & rollback invariants:
-        Returns `False` whenever `study_in_progress`, no free units exist, or queued work can claim.
+        Returns `False` whenever `maintenance.study_in_progress`, no free units exist, or queued work can claim.
     """
     if (
-        table.study_in_progress
+        table.maintenance.study_in_progress
         or not table.free_units()
         or table.has_claimable_queued_experiment()
     ):
@@ -675,19 +676,19 @@ def has_idle_proactive_infra_window(table: ExperimentLeaseTable) -> bool:
     if not table.deterministic.can_enter_idle_shared_maintenance():
         return False
     frontier = resolve_proactive_infra_frontier_item(table.workflow)
-    if not table.proactive_infra_ready:
+    if not table.maintenance.proactive_infra_ready:
         return frontier is not None
     if (
         frontier is None
         or frontier.exploration_id is None
-        or frontier.exploration_id == table.last_infra_frontier_id
+        or frontier.exploration_id == table.maintenance.last_infra_frontier_id
     ):
         return False
     return should_wake_proactive_infra_on_frontier(
         table,
         frontier,
         None,
-        prior_frontier_id=table.last_infra_frontier_id,
+        prior_frontier_id=table.maintenance.last_infra_frontier_id,
     )
 
 

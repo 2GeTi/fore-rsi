@@ -159,7 +159,7 @@ class DeterministicEvalScheduler:
             `shared/` write lock whenever an urgent/oversight write is draining, 0-token reads are
             active, deterministic leases are in flight, or deterministic candidates/calibrations
             are waiting to dispatch.
-        Caller: `ExperimentLeaseTable.run_experimenter_worker`, `_run_authorized_shared_turn`,
+        Caller: `ExperimenterWorkerPool`, `ExperimenterMaintenanceController._run_authorized_shared_turn`,
             `has_idle_proactive_infra_window`.
         Output and side effects: pure read-only `bool`; zero state mutation.
         Failure invariants: short-circuits on O(1) lock and active-lease checks while evaluations run.

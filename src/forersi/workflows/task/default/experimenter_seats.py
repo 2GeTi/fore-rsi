@@ -53,7 +53,7 @@ from forersi.workflow_runtimes.handoffs.briefing import (
 )
 from forersi.workflow_runtimes.handoffs.turn_errors import AgentQuotaExhaustedError
 from forersi.workflow_runtimes.runtime.agent_scheduler import AllocationProfileTuple, ModelSettings
-from forersi.workflow_runtimes.state_graph import is_direct_oversight_sender
+from forersi.workflow_runtimes.state_graph import InboxMessage, is_direct_oversight_sender
 
 from .checkpoint import EXPERIMENTERS_WORKGROUP_NAME
 from .deterministic_scheduler import is_deterministic_lease
@@ -64,7 +64,13 @@ if TYPE_CHECKING:
 
 __all__ = [
     "ExperimenterSeatPool",
+    "has_oversight_inbox_message",
 ]
+
+
+def has_oversight_inbox_message(messages: Sequence[InboxMessage]) -> bool:
+    """Return `True` when any unread notice comes from an oversight, coordination, or system sender."""
+    return any(is_direct_oversight_sender(str(entry.get("sender") or "")) for entry in messages)
 
 
 class ExperimenterSeatPool:
@@ -227,7 +233,7 @@ class ExperimenterSeatPool:
         )
         if not oversight_only:
             return bool(saved)
-        return any(is_direct_oversight_sender(str(entry.get("sender") or "")) for entry in saved)
+        return has_oversight_inbox_message(saved)
 
     def snapshot_agent_names(self) -> list[str]:
         """Return slot-indexed active and saved `Experimenter` member names for `checkpoint.json`.
@@ -447,7 +453,7 @@ class ExperimenterSeatPool:
             `ensure_worker_agent` and `rotate_over_quota_idle_agents` so the same worker instance
             can never be retired twice or split lease ownership across racing callers.
         Callers:
-            `ExperimentLeaseTable.run_experimenter_worker`.
+            `ExperimenterWorkerPool.run_worker`.
         Outputs & side effects:
             Returns `True` when `agent` was retired; transfers active hardware leases via
             `table.transfer_owned_leases` without terminating background benchmark processes,
@@ -491,7 +497,7 @@ class ExperimenterSeatPool:
             boundaries, preserving `(harness, model, effort)`, seat specialty/skills, and live
             hardware leases across generations.
         Callers:
-            `ExperimentLeaseTable.run_experimenter_worker` at step boundaries.
+            `ExperimenterWorkerPool.run_worker` at step boundaries.
         Outputs & side effects:
             Returns `agent` unchanged if rotation is not due; returns `None` after retiring onto
             its successor seat, transferring leases, and optionally binding an idle OAuth switch.
@@ -713,8 +719,8 @@ class ExperimenterSeatPool:
             its successor, transferring any active hardware leases without killing healthy running
             processes, and delegating quota exhaustion resolution to `workflow.resolve_quota_exhaustion`.
         Callers:
-            `ExperimentLeaseTable.run_experimenter_worker` and
-            `ExperimentLeaseTable._run_authorized_shared_turn`.
+            `ExperimenterWorkerPool.run_worker` and
+            `ExperimenterMaintenanceController._run_authorized_shared_turn`.
         Outputs & side effects:
             Updates `saved_agent_names`, `_preferred_worker_settings`, and lease ownership; re-raises
             `error` when no backup quota or pause recovery is available.

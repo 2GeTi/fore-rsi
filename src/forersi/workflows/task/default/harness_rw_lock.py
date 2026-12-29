@@ -308,7 +308,7 @@ async def authorized_shared_edit_scope(
         active. Pass `wait=False` for opportunistic idle maintenance so it yields `False`
         immediately without queueing behind long-running reads or blocking free evaluation slots.
     Caller: `DeterministicEvalScheduler.authorized_shared_edit_scope`,
-        `ExperimentLeaseTable._run_authorized_shared_turn`, `register_contract`, `clear_contract`.
+        `ExperimenterMaintenanceController._run_authorized_shared_turn`, `register_contract`, `clear_contract`.
     Output and side effects: yields `True` when exclusive access is held (unlocking existing
         read-only paths on outermost entry, re-sealing and checkpointing `scheduler.readonly_manifest`
         on outermost exit when a contract is active, and restarting the wave supervisor plus queue

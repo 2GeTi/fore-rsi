@@ -526,7 +526,7 @@ async def execute_watchdog_kick(
     workflow.save_checkpoint()
     workflow.publish_agent_states()
     await sync_workflow_sidebar_panes(workflow)
-    workflow.experiments.mark_proactive_infra_dirty()
+    workflow.experiments.maintenance.mark_proactive_infra_dirty()
     workflow.experiments.notify_queue()
     return True
 
