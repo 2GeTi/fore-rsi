@@ -144,7 +144,7 @@ Non-session management subcommands write diagnostic logs to standard error. Work
 | `PI_CODING_AGENT_DIR` | Override Pi profile directory (`~/.pi/agent` by default) |
 | `CODEX_HOME` | Override Codex profile directory |
 | `CLAUDE_CONFIG_DIR` | Override Claude Code configuration directory |
-| `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `CLAUDE_CODE_OAUTH_TOKEN`, `GEMINI_API_KEY`, `GOOGLE_API_KEY` | Headless backend credentials read at launch or `resume`; switching modes in Accounts & Budgets, writing `<session>/runtime/harnesses/<harness>/api_key` (`0600`), or passing updated keys to `forersi resume` refreshes credentials in place without restarting `forersi-terminal` |
+| `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `CLAUDE_CODE_OAUTH_TOKEN`, `GEMINI_API_KEY`, `GOOGLE_API_KEY` | Headless backend credentials read when explicit API-key mode is active or no OAuth profile is signed in; under default OAuth mode, each backend strips its own ambient API keys (`OPENAI_API_KEY` on `codex`, `ANTHROPIC_API_KEY` on `claude`, `GEMINI_API_KEY` on `agy`, and provider keys such as `GOOGLE_API_KEY` on `pi`) so runs never fall back silently to pay-as-you-go billing. Switching modes in Accounts & Budgets, writing `<session>/runtime/harnesses/<harness>/api_key` (`0600`), or passing updated keys to `forersi resume` refreshes credentials in place without restarting `forersi-terminal` |
 | `GEMINI_API_KEYS`, `OPENAI_API_KEYS`, `ANTHROPIC_API_KEYS`, `PI_API_KEYS` | Comma- or whitespace-separated explicit API key pools sharded deterministically per member slot across `agy`, `codex`, `claude`, and `pi` (`PI_API_KEYS` accepts `provider:key` tokens such as `deepseek:sk-...`); verified by a 1-token generation check and configurable live per session in Accounts & Budgets or `<session>/runtime/harnesses/<harness>/api_keys.json` (`0600`) |
 | `DEEPSEEK_API_KEY`, `OPENROUTER_API_KEY`, `MOONSHOT_API_KEY` | Pi provider keys and live balance endpoints queried in Accounts & Budgets |
 | `AGY_ADC_AUTH` | Set `true` to authenticate Antigravity with Google Cloud ADC (`gcloud auth application-default login`) |
@@ -190,6 +190,6 @@ Shared user-level files outside individual sessions live in standard OS director
 | `<user_config_dir>/skills/` | Optional user-level private Agent Skills searched by `--skill` |
 | `<user_config_dir>/knowledge/` | Optional user-level private knowledge packages searched by `--knowledge` |
 | `<user_state_dir>/sessions.sqlite3` | Local index mapping `--session` short names to canonical session directories |
-| `<user_state_dir>/account_profiles/` | Directory-isolated account profiles, active account markers, quota state ledgers, and digest-only 1-token API key probe caches |
+| `<user_state_dir>/account_profiles/` | Directory-isolated account profiles, active account markers, quota state ledgers, host-wide `active_occupancy.json` concurrency ledgers, and digest-only 1-token API key probe caches |
 | `<user_state_dir>/subscription_quota/` | 5-minute cached provider quota snapshots |
 | `<user_state_dir>/remote_sessions/` | Local delta mirrors synced during interactive `--ssh` sessions |

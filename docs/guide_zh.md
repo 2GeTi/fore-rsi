@@ -194,7 +194,7 @@ forersi resume --session serving-opt --skill ./new-trace-skill --detach
 
 ## 挂载自定义与私有知识包
 
-启动时在命令行传入 `--knowledge`，ForeRSI 会将对应只读知识包或 `<pkg>/<category>` 子专题切片快照至 `<session>/runtime/knowledge/`。跨场输入与单场运行期间写入 `<output-dir>/<session>/knowledge/` 的九小节知识卡片清晰隔开，维护卡片的 `sidecar-knowledge-live` 运行状态、对话轨迹与工作区则存放在 `subworkflows/sidecar-knowledge-live/`。
+启动时在命令行传入 `--knowledge`，ForeRSI 会将对应只读知识包或 `<pkg>/<category>` 子专题切片快照至 `<session>/runtime/knowledge/`。跨场输入与单场运行期间经盲审后发布到 `<output-dir>/<session>/knowledge/` 的九小节知识卡片清晰隔开，维护卡片的 `sidecar-knowledge-live` 则把自己的运行状态、对话轨迹与草稿暂存目录留在 `subworkflows/sidecar-knowledge-live/`。本场发布的知识卡片会覆盖同名 `<category>/<slug>.md` 的已挂载旧卡，并在 `explorations/frontier_brief.md` 中标出覆盖标记与可运行探针入口。
 
 Coordinator 在解析任务书时也会自动发现 `local/knowledge/` 与 `knowledge/` 下尚未挂载的可选知识包按需快照，`--reference` 接力会话则自动继承前序快照。内置工作流通过 `BaseWorkflow.knowledge` 默认挂载配套知识包：`task-default` 挂载 `general`，`task-inference` 挂载 `general` 与 `inference`，`rsi-default` 与 `forersi-maintain` 挂载 `workflows`，`sidecar-knowledge-*` 默认挂载 `general/research-and-learning` 元知识切片并继承宿主会话已挂载的领域知识包。
 
@@ -286,7 +286,7 @@ forersi --session work --harness claude
 }
 ```
 
-默认配置下，省略 `--model` 时各后端直接沿用当前账号的原生默认模型；未传 `--effort` 时入口 `Coordinator` 在模型支持的前提下默认使用 `low` 档加速冷启动建档，工作角色在支持推理强度的 `agy` 模型上默认使用 `high`（standalone 模型不附带推理强度）、在 `codex`、`claude` 与 `pi` 上默认使用 `medium`。四个后端的团队成员统一在上下文满 512K Token 时触发自动压缩（物理窗口不足 512K 的模型在接近自身物理上限处触发），第 1 次压缩后留在原窗口走轻量同窗重锚以继续复用热 KV 缓存，仅在满 2 次压缩且上下文回涨达到 55% 水位时，才于干净边界带着四维无损首轮简报轮换至 `-2`、`-3` 继任席位。你可以在任务文件中说明，或在运行中向 Coordinator 发送消息调整自动压缩的 Token 阈值。
+默认配置下，省略 `--model` 时各后端直接沿用当前账号的原生默认模型；未传 `--effort` 时入口 `Coordinator` 在模型支持的前提下默认使用 `low` 档加速冷启动建档，工作角色在支持推理强度的 `agy` 模型上默认使用 `high`（standalone 模型不附带推理强度）、在 `codex`、`claude` 与 `pi` 上默认使用 `medium`。四个后端上已建立的活跃或恢复对话都会冻结磁盘系统提示词前缀，并避免因可访问目录变化重启在途对话（其中 `agy` 还会跨恢复持久冻结 `--add-dir` 目录列表，而 `pi` 本身没有 `--add-dir` 参数），后续引导变更通过排队用户消息一次性递送以保护提示词 KV 缓存。团队成员统一在上下文满 512K Token 时触发自动压缩（物理窗口不足 512K 的模型在接近自身物理上限处触发），第 1 次压缩后留在原窗口走轻量同窗重锚以继续复用热 KV 缓存，仅在满 2 次压缩且上下文回涨达到 55% 水位时，才于干净边界带着四维无损首轮简报轮换至 `-2`、`-3` 继任席位。你可以在任务文件中说明，或在运行中向 Coordinator 发送消息调整自动压缩的 Token 阈值。
 
 如果会话使用了自建网关模型或内置价目表未收录的模型，并启用了美元费用预算，可在 `~/.config/forersi/pricing.toml` 补充每百万 Token 的美元单价：
 
@@ -323,7 +323,7 @@ ForeRSI 将单场会话的账单消耗与账号剩余额度分开记录，支持
 
 四个后端行右侧均提供 `[API Key]` 入口，用于按当前会话配置按量付费密钥池（以 `0600` 权限保存在 `<session>/runtime/harnesses/<agy|codex|claude|pi>/api_keys.json`）：
 
-- 显式人工授权：OAuth 订阅额度耗尽时，ForeRSI 不会自动滑落到付费 API 密钥池。只有当你在当前会话显式填入并启用密钥（或在命令行传入 `GEMINI_API_KEYS`、`OPENAI_API_KEYS`、`ANTHROPIC_API_KEYS`、`PI_API_KEYS`）时才会走按量密钥；点击 `[用本机账号]` 可在下一轮直接切回订阅或本地账号。
+- 显式人工授权：OAuth 订阅额度耗尽时，ForeRSI 不会自动滑落到付费 API 密钥池。默认 OAuth 模式下，各后端还会剥离各自对应的环境 API 密钥变量（如 `codex` 剥离 `OPENAI_API_KEY`、`claude` 剥离 `ANTHROPIC_API_KEY`、`agy` 剥离 `GEMINI_API_KEY`、`pi` 剥离 `GOOGLE_API_KEY` 等供应商密钥），避免订阅会话静默走按量计费。只有当你在当前会话显式填入并启用密钥（或在命令行传入 `GEMINI_API_KEYS`、`OPENAI_API_KEYS`、`ANTHROPIC_API_KEYS`、`PI_API_KEYS`）时才会走按量密钥；点击 `[用本机账号]` 可在下一轮直接切回订阅或本地账号。
 - 按成员槽位固定分流：填入多把以逗号或空格分隔的密钥时（`pi` 后端可写成 `deepseek:sk-...` 这类带供应商前缀的形式），每个成员槽位跨轮次固定绑定同一把密钥，既保留各成员的提示词缓存，又成倍放大单把密钥的每分钟请求与消费速率上限。
 - 1-Token 真实生成验活与限流隔离：保存密钥或启动预检时，系统会并发向每把密钥发送 1 个 Token 的最小生成请求，替代免配额的模型列表检查。遇到 `401`（密钥无效）或 `403`（未开启计费或无权限）会按序号与尾号掩码提示具体原因并拦截保存；若多把密钥中有部分触发 `429` 月度消费封顶而其余密钥正常，系统会自动将触顶密钥记入 `disabled_keys` 隔离并启用剩余可用密钥分流，防止探索槽位分到失效密钥。
 
@@ -339,7 +339,9 @@ forersi --session multi-acct --harness agy \
   --account-profile codex:default,bob@example.com
 ```
 
-在自动最优分流模式下为新席位选号时，调度器严格按真实物理作废时间 `min(周刷时间, subscription_expires_at)` 与剩余时间裕度排序（永久断续日可来自账号元数据、`--account-profile <harness>:<profile>@expires=YYYY-MM-DD`，未显式覆盖时对 `agy` 账号可选兜底读取本机 `~/.gemini/antigravity/agy_membership_ledger.json`）。今晚周刷作废的额度与明天会员到期作废的额度价值等价，永久断续只在相差不到 1 小时的同一紧迫小时内作为平手决胜，不会跨日插到今晚重置的账号前面。为集中消耗最紧迫账号的 5 小时配额桶并规避单号并发过高触发风控，调度器按模型为单号设置防风控软上限（普通与默认模型如 `neon` 约 25 权重席，重推理模型如 `carbon` 收紧至 15 权重席），同时给 `Coordinator`、`Watchdog`、`Knowledge`、`Checker` 等低耗控制席赋 0.15 轻权重，避免轻控制席挤占主力工人名额。只有当前本机桌面端 `Antigravity.app` 在线交互账号会在 5 小时桶跌破 20% 时保留交互缓冲；其余非桌面后台账号（包括远端服务器上的全部会话账号）不做 20% 提前限速，按真实截止日优先级一路满额消耗到自然耗尽或触发真实 `429` 冷却。只要第 1 紧迫号未达软上限、未进入 `429` 冷却（若为本机桌面在线号则 5 小时桶不低于 20%），新席位与干净换班边界优先集中绑定它；一旦达到软上限、触底冷却或本机桌面号触及 20% 交互缓冲，新席位顺滑溢流到第 2、第 3 个次紧迫账号，不平摊给长周期号。活跃消耗中的账号每 15 至 20 分钟自动轻刷配额快照，遇到瞬时超时保留上次有效读数；在途连续对话保持粘性以护住提示词缓存，仅在干净对话边界按同一瀑布顺位上移。
+在自动最优分流模式下为新席位选号时，调度器严格按真实物理作废时间 `min(周刷时间, subscription_expires_at)` 与剩余时间裕度排序（永久断续日可来自账号元数据、`--account-profile <harness>:<profile>@expires=YYYY-MM-DD`，未显式覆盖时对 `agy` 账号可选兜底读取本机 `~/.gemini/antigravity/agy_membership_ledger.json`）。今晚周刷作废的额度与明天会员到期作废的额度价值等价，永久断续只在相差不到 1 小时的同一紧迫小时内作为平手决胜，不会跨日插到今晚重置的账号前面。
+
+为集中消耗最紧迫账号的 5 小时配额桶并规避单号并发过高触发风控，调度器按模型为单号设置防风控软上限（普通与默认模型如 `neon` 约 25 权重席，重推理模型如 `carbon` 收紧至 15 权重席），通过 `<user_state_dir>/account_profiles/<harness>/active_occupancy.json` 在同宿主机多场并发会话间共享实时占用，并给 `Coordinator`、`Watchdog`、`Knowledge`、`Checker` 等低耗控制席赋 0.15 轻权重，避免轻控制席挤占主力工人名额。只有当前本机桌面端 `Antigravity.app` 在线交互账号会在 5 小时桶跌破 20% 时保留交互缓冲；其余非桌面账号（包括远端服务器上的全部会话账号）不做 20% 提前限速，按真实截止日优先级一路满额消耗到自然耗尽或触发真实 `429` 冷却。只要第 1 紧迫号未达软上限、未进入 `429` 冷却（若为本机桌面在线号则 5 小时桶不低于 20%），新席位与干净换班边界优先集中绑定它；一旦达到软上限、触底冷却或本机桌面号触及 20% 交互缓冲，新席位顺滑溢流到第 2、第 3 个次紧迫账号，不平摊给长周期号。活跃消耗中的账号每 15 至 20 分钟自动轻刷配额快照，遇到瞬时超时保留上次有效读数；在途连续对话保持粘性以护住提示词缓存，仅在干净对话边界按同一瀑布顺位上移。
 
 ### 后台启动、重连面板与开启弹性槽位
 
@@ -427,7 +429,7 @@ forersi resume --session /data/runs/sglang-round1
 已启用的伴随子工作流（`sidecar-checker`、`sidecar-watchdog` 与 `sidecar-knowledge-live`）在任务发布时即以零 Token 预挂载到 `<session>/subworkflows/<sidecar>/`，在各自子目录下保存运行状态、对话轨迹与工作区，并将核验通过的九小节知识卡片写入外层 `<session>/knowledge/`。
 
 - Watchdog 增量熔断与周期反思：内置 Watchdog 在运行平稳时保持零 Token 休眠，常规唤醒只核对代码差异、退出码、待测队列积压、算力空置下的长回合空转与碎读，以及各席位预期对比测量轨迹；方向健康时保持 `normal` 免打扰姿态，跑偏或空转时即时纠偏或以干净交接书重开。每满 `watchdog_reflection_interval` 周期（默认 5 轮，设为 0 关闭，可随时动态调整并同步至 `rsi-default` 托管内层），Watchdog 会对照头号瓶颈、单节点净进展幅度、波次迭代提速趋势、单节点费用效率、搜索树多样性与监督花费占比做一次全局战略反思。
-- 实时知识提炼与主动拓荒：`sidecar-knowledge-live` 在未指定 `knowledge_curation_interval` 时，按任务时长与活跃 `Explorer` 槽位数平滑缩放已结算节点批次步长（从 2 个节点过渡至 `max(6, explorer_slots)`）。在 `#0`、`target_profile.md` 与 `reference_landmarks.json` 就绪后，它会按剩余周期触发一次受控首轮拓荒（无外部基准的自包含任务或极短探针保持休眠），并在前沿停滞、本地探针连续证伪或收到 Coordinator 与 Watchdog 补盲请求时异步拉取一手文献与仓库并运行 15 秒内探针。每次提交先完成九小节结构、引用范围与 15 秒探针快检，再经 `sidecar-checker` 运行探针并盲审通过后写入 `<session>/knowledge/`，立即刷新 `explorations/frontier_brief.md`。
+- 实时知识提炼与主动拓荒：`sidecar-knowledge-live` 在未指定 `knowledge_curation_interval` 时，按任务时长与活跃 `Explorer` 槽位数平滑缩放已结算节点批次步长（从 2 个节点过渡至 `max(6, explorer_slots)`）。在 `#0`、`target_profile.md` 与 `reference_landmarks.json` 就绪后（长评测任务在 `#0` 工作区与运行手册或语料就绪时即可提前触发），它会按剩余周期触发一次受控首轮拓荒，并在前沿停滞、本地探针连续证伪或收到 Coordinator 与 Watchdog 补盲请求时异步拉取一手资料并跑通 15 秒内探针（无外部基准的自包含任务或极短探针保持休眠）。所有草稿都会留在私有暂存区，直到通过结构校验、15 秒探针验证以及 `sidecar-checker` 整批或逐卡盲审（含 1 轮返工机会）后，才会原子发布至 `<session>/knowledge/` 并立即刷新 `explorations/frontier_brief.md`（暂存与探针环境细节见 [sidecar-knowledge-live](../src/forersi/workflows/sidecar/knowledge/live/README.md)）。
 - 外部独立运行：你也可以用 `sidecar-watchdog` 搭配 `--reference` 在外部体检任意会话，用 `sidecar-knowledge-distill` 从已完成会话提炼持久知识包，或运行 `sidecar-knowledge-survey` 交叉调研外部源码与论文构建领域知识包。
 
 <details>
@@ -528,4 +530,4 @@ forersi resume --session /data/runs/sglang-round1
 - 任务概览与核心指标进展：汇总当前优化目标、最新巡查报告链接，以及各评测工况相对基线 `#0` 的最优成绩。
 - 效率与成本明细：按角色、模型与探索节点统计活跃运行时长、实验算力耗时、热加载与常驻热复用相对冷启动的命中次数、启动加载与有效压测耗时占比、跨分支去重后的 Token 消耗、调用次数和预估美元花费。
 - 探索节点、知识与实验对比：列出基线、活跃、领先、已晋升及近期尝试的关键节点（完整未裁剪历史保存在 `explorations/lineage.sqlite3`），连同已入库的知识文章、按工况分组的测量对比表，以及待确认资源清理提示。
-- 里程碑与搜索轨迹图：同时生成动态 SVG 与高清 PNG 图表，对比采纳主干里程碑与全量搜索轨迹，在按活跃时间展开的曲线下方同步绘出各成员工作区间与花费泳道，并在折叠块内附带按活跃时间和按评测步数排列的双横轴视图。
+- 里程碑与搜索轨迹图：在低优先级后台子进程中同时渲染动态 SVG 与高清 PNG 图表，不拖慢主工作流节奏；图表对比采纳主干里程碑与全量搜索轨迹，在按活跃时间展开的曲线下方同步绘出各成员工作区间与花费泳道，并在折叠块内附带按活跃时间和按评测步数排列的双横轴视图。

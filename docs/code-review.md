@@ -30,7 +30,7 @@ Once Pass 0 holds, inspect the change in four separate passes, setting aside ear
 ### Pass 1: full-module causal logic and related paths
 
 - Read complete modified files along with their callers and readers on disk rather than diff hunks alone, tracing startup, concurrency locks and cancellation safety, SQLite transaction boundaries, timeouts, rollback recovery, and cleanup end to end.
-- When changing `.j2` prompts, tool schemas, or step transitions, read the rendered template alongside `base_agent.py` turn-start inbox delivery and step guards, asking what a model with zero outside context will do first.
+- When changing `.j2` prompts, tool schemas, or step transitions, read the rendered template alongside `base_agent.py` and `handoffs/turn_anchoring.py` turn anchoring, inbox delivery, and step guards, asking what a model with zero outside context will do first.
 - Check related symmetric surfaces in the same sweep (lifecycle commands, live panes versus offline replay, all four CLI backends, three workflow layers plus sidecars, all roles, Linux/macOS/Windows, packaging manifests, `1440px`/`375px` visual originals, and paired EN/ZH docs), retroactively closing any asymmetric gap left behind by earlier patches in the touched subsystem. Report only reachable bugs with concrete triggers.
 
 ### Pass 2: Git history, single ownership, and dead-code deletion

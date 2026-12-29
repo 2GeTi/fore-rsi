@@ -144,7 +144,7 @@ forersi --session multi-acct --harness agy \
 | `PI_CODING_AGENT_DIR` | 覆盖 Pi 配置目录（默认 `~/.pi/agent`） |
 | `CODEX_HOME` | 覆盖 Codex 配置目录 |
 | `CLAUDE_CONFIG_DIR` | 覆盖 Claude Code 配置目录 |
-| `OPENAI_API_KEY`、`ANTHROPIC_API_KEY`、`CLAUDE_CODE_OAUTH_TOKEN`、`GEMINI_API_KEY`、`GOOGLE_API_KEY` | 启动或 `resume` 时读取的无头后端认证密钥；在账号与预算面板切换凭据模式、写入 `<session>/runtime/harnesses/<harness>/api_key`（`0600`）或携带新密钥执行 `forersi resume` 均可原地热更新，无需重启 `forersi-terminal` |
+| `OPENAI_API_KEY`、`ANTHROPIC_API_KEY`、`CLAUDE_CODE_OAUTH_TOKEN`、`GEMINI_API_KEY`、`GOOGLE_API_KEY` | 在显式 API 密钥模式或未登录 OAuth 账号时读取的无头后端认证密钥；默认 OAuth 模式下，各后端会剥离各自对应的环境 API 密钥（`codex` 为 `OPENAI_API_KEY`、`claude` 为 `ANTHROPIC_API_KEY`、`agy` 为 `GEMINI_API_KEY`、`pi` 为 `GOOGLE_API_KEY` 等供应商密钥），防止订阅会话静默落入按量计费。在账号与预算面板切换凭据模式、写入 `<session>/runtime/harnesses/<harness>/api_key`（`0600`）或携带新密钥执行 `forersi resume` 均可原地热更新，无需重启 `forersi-terminal` |
 | `GEMINI_API_KEYS`、`OPENAI_API_KEYS`、`ANTHROPIC_API_KEYS`、`PI_API_KEYS` | 以逗号或空白分隔的显式 API 密钥池，在 `agy`、`codex`、`claude` 与 `pi` 上按成员槽位确定性分流绑定（`PI_API_KEYS` 支持 `deepseek:sk-...` 这类 `provider:key` 前缀）；经 1 个 Token 最小生成请求验活，支持在账号与预算面板或 `<session>/runtime/harnesses/<harness>/api_keys.json`（`0600`）按会话在线切换并在回合边界热生效 |
 | `DEEPSEEK_API_KEY`、`OPENROUTER_API_KEY`、`MOONSHOT_API_KEY` | 供 Pi 调用模型及在账号与预算面板中查询可用余额的密钥 |
 | `AGY_ADC_AUTH` | 设为 `true` 时使用 Google Cloud ADC（`gcloud auth application-default login`）认证 Antigravity |
@@ -190,6 +190,6 @@ forersi --session multi-acct --harness agy \
 | `<user_config_dir>/skills/` | 供 `--skill` 检索的用户级私有 Agent Skill 目录 |
 | `<user_config_dir>/knowledge/` | 供 `--knowledge` 检索的用户级私有知识包目录 |
 | `<user_state_dir>/sessions.sqlite3` | 记录 `--session` 短名称与本地会话目录的绑定索引 |
-| `<user_state_dir>/account_profiles/` | 目录隔离多账号配置、当前激活标记、额度状态记录与仅存摘要哈希的 1-Token 密钥验活缓存 |
+| `<user_state_dir>/account_profiles/` | 目录隔离多账号配置、当前激活标记、额度状态记录、同宿主机跨会话共享的 `active_occupancy.json` 并发占用记录与仅存摘要哈希的 1-Token 密钥验活缓存 |
 | `<user_state_dir>/subscription_quota/` | 本地缓存 5 分钟的各后端额度查询快照 |
 | `<user_state_dir>/remote_sessions/` | `--ssh` 前景连接同步到本地的增量会话镜像 |
