@@ -535,7 +535,7 @@ class BaseAgent:
     def evaluate_window_lifecycle_decision(self) -> WindowLifecycleDecision:
         """Evaluate vendor-aware and empirically calibrated KV-cache retention vs. lean recycling."""
         rt = self.agent_runtime
-        self.base_workflow.ensure_endpoint_cache_samples_hydrated()
+        self.base_workflow.usage_ledger.ensure_endpoint_cache_samples_hydrated()
         if (
             self.last_observed_prompt_tokens == 0
             and self.observed_compaction_events == 0

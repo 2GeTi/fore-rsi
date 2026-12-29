@@ -1548,8 +1548,8 @@ class TaskPoolWorkflow(BaseWorkflow):
     @classmethod
     async def finalize_paused_session_stop(cls, session_directory: Path, reason: str) -> None:
         """Finalize an already-paused pool session offline from `forersi stop` or the UI."""
-        from forersi.workflow_runtimes.base_workflow import redact_worker_budget_figures
         from forersi.workflow_runtimes.exploration_pool import ACTIVE_EXPLORATION_STATUSES
+        from forersi.workflow_runtimes.monitoring.budget_pacing import redact_worker_budget_figures
         from forersi.workflow_runtimes.types import BASELINE_ID
 
         task = Task(session_directory, auto_start_clock=False)

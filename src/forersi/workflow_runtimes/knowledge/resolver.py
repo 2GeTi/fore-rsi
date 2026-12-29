@@ -64,9 +64,13 @@ __all__ = [
     "KnowledgeOrigin",
     "KnowledgeOutputScope",
     "ResolvedKnowledge",
+    "SessionKnowledgeAssembly",
     "SnapshottedKnowledge",
     "candidate_knowledge_roots",
     "discover_available_knowledge",
+    "discover_unmounted_session_knowledge",
+    "inherit_reference_session_knowledge",
+    "initialize_session_knowledge",
     "is_knowledge_package_dir",
     "load_snapshotted_session_knowledge",
     "packaged_builtin_knowledge_roots",
@@ -198,6 +202,16 @@ class SnapshottedKnowledge:
                 f"(available categories: {list(self.available_categories())})."
             )
         return target
+
+
+@dataclass(frozen=True, slots=True)
+class SessionKnowledgeAssembly:
+    """Resolved session knowledge snapshots plus custom knowledge directories for one workflow."""
+
+    snapshots: tuple[SnapshottedKnowledge, ...]
+    snapshots_root: Path
+    custom_dirs: tuple[Path, ...]
+    unsnapshotted_custom_dirs: tuple[Path, ...]
 
 
 def session_knowledge_snapshots_root(session_directory: Path) -> Path:
@@ -993,6 +1007,185 @@ def load_snapshotted_session_knowledge(
     return tuple(loaded)
 
 
+def initialize_session_knowledge(
+    session_directory: Path,
+    *,
+    declared_knowledge: Sequence[str | Path],
+    declared_knowledge_dirs: Sequence[Path],
+    config_knowledge: Sequence[str | Path],
+    working_directory: Path,
+    workflow_base_dir: Path,
+) -> SessionKnowledgeAssembly:
+    """Resolve workflow declarations, custom directories, and CLI `--knowledge` into session snapshots.
+
+    Called by `BaseWorkflow.__init__`. Keeps existing resumed snapshots additive and preserves
+    any non-package custom directories in `unsnapshotted_custom_dirs`.
+    """
+    existing_snapshots = load_snapshotted_session_knowledge(session_directory)
+    has_existing = bool(existing_snapshots)
+    existing_names = {
+        *(snap.slug.lower() for snap in existing_snapshots),
+        *(snap.name.lower() for snap in existing_snapshots),
+    }
+    existing_sources = {
+        str(Path(snap.source_directory).expanduser().resolve())
+        for snap in existing_snapshots
+        if snap.source_directory
+    }
+
+    declared_specs_resolved: list[ResolvedKnowledge] = []
+    for spec in declared_knowledge:
+        declared_specs_resolved.extend(
+            _resolve_declared_knowledge_spec(
+                spec,
+                working_directory=working_directory,
+                workflow_base_dir=workflow_base_dir,
+            )
+        )
+    default_builtin_dirs = {
+        resolve_builtin_knowledge_dir(item.name).resolve() for item in declared_specs_resolved
+    } | {item.source_directory.resolve() for item in declared_specs_resolved}
+
+    custom_dirs: list[Path] = []
+    custom_resolved: list[ResolvedKnowledge] = []
+    unsnapshotted_custom: list[Path] = []
+    for raw_dir in declared_knowledge_dirs:
+        resolved_dir = Path(raw_dir).expanduser().resolve()
+        if resolved_dir in default_builtin_dirs or resolved_dir in custom_dirs:
+            continue
+        custom_dirs.append(resolved_dir)
+        if has_existing and (
+            resolved_dir.name.lower() in existing_names or str(resolved_dir) in existing_sources
+        ):
+            continue
+        if is_knowledge_package_dir(resolved_dir):
+            try:
+                custom_resolved.extend(
+                    resolve_knowledge_specs((resolved_dir,), working_directory=workflow_base_dir)
+                )
+            except ValueError:
+                unsnapshotted_custom.append(resolved_dir)
+        elif resolved_dir.is_dir():
+            unsnapshotted_custom.append(resolved_dir)
+
+    default_to_snapshot = [
+        item
+        for item in (*custom_resolved, *declared_specs_resolved)
+        if not has_existing
+        or (
+            item.slug.lower() not in existing_names
+            and item.name.lower() not in existing_names
+            and str(item.source_directory.resolve()) not in existing_sources
+        )
+    ]
+
+    cli_resolved: list[ResolvedKnowledge] = []
+    if config_knowledge:
+        cli_resolved.extend(
+            resolve_knowledge_specs(
+                config_knowledge,
+                working_directory=Path.cwd().resolve(),
+            )
+        )
+
+    resolved_list = [*default_to_snapshot, *cli_resolved]
+    snapshots_root = session_knowledge_snapshots_root(session_directory)
+    if resolved_list:
+        snapshots = snapshot_session_knowledge(
+            session_directory,
+            resolved_list,
+            additive=has_existing,
+        )
+    elif has_existing:
+        snapshots = existing_snapshots
+    else:
+        snapshots = ()
+    return SessionKnowledgeAssembly(
+        snapshots=snapshots,
+        snapshots_root=snapshots_root,
+        custom_dirs=tuple(custom_dirs),
+        unsnapshotted_custom_dirs=tuple(unsnapshotted_custom),
+    )
+
+
+def discover_unmounted_session_knowledge(
+    working_directory: Path,
+    mounted_knowledge: Sequence[SnapshottedKnowledge],
+    *,
+    excluded_builtin_slugs: frozenset[str] = frozenset({"workflows"}),
+) -> tuple[ResolvedKnowledge, ...]:
+    """Return valid optional knowledge packages in `local/knowledge/` and `knowledge/` not yet mounted."""
+    mounted_keys = {
+        *(kb.slug.lower() for kb in mounted_knowledge),
+        *(kb.name.lower() for kb in mounted_knowledge),
+        *(
+            str(Path(kb.source_directory).resolve())
+            for kb in mounted_knowledge
+            if kb.source_directory
+        ),
+    }
+    discovered = discover_available_knowledge(working_directory=working_directory)
+    return tuple(
+        item
+        for item in discovered
+        if not (item.origin == "builtin" and item.slug.lower() in excluded_builtin_slugs)
+        and item.slug.lower() not in mounted_keys
+        and item.name.lower() not in mounted_keys
+        and str(item.source_directory.resolve()) not in mounted_keys
+    )
+
+
+def inherit_reference_session_knowledge(
+    session_directory: Path,
+    reference_directories: Sequence[Path],
+    mounted_knowledge: Sequence[SnapshottedKnowledge],
+) -> tuple[SnapshottedKnowledge, ...] | None:
+    """Additively snapshot knowledge packages from `--reference` sessions not already mounted.
+
+    Returns the updated `SnapshottedKnowledge` tuple when new reference packages were snapshotted,
+    or `None` when nothing changed or snapshot resolution failed safely.
+    """
+    existing_kb_keys = {
+        *(kb.slug.lower() for kb in mounted_knowledge),
+        *(kb.name.lower() for kb in mounted_knowledge),
+        *(
+            str(Path(kb.source_directory).resolve())
+            for kb in mounted_knowledge
+            if kb.source_directory
+        ),
+    }
+    inherited_kbs: list[ResolvedKnowledge] = []
+    for ref_dir in reference_directories:
+        for snap_kb in load_snapshotted_session_knowledge(ref_dir):
+            if (
+                is_knowledge_package_dir(snap_kb.directory)
+                and snap_kb.slug.lower() not in existing_kb_keys
+                and snap_kb.name.lower() not in existing_kb_keys
+            ):
+                existing_kb_keys.add(snap_kb.slug.lower())
+                existing_kb_keys.add(snap_kb.name.lower())
+                inherited_kbs.append(
+                    ResolvedKnowledge(
+                        slug=snap_kb.slug,
+                        name=snap_kb.name,
+                        description=snap_kb.description,
+                        entry_count=snap_kb.entry_count,
+                        source_directory=snap_kb.directory,
+                        origin=snap_kb.origin,
+                        local_overlay_files=snap_kb.local_overlay_files,
+                    )
+                )
+    if not inherited_kbs:
+        return None
+    with suppress(OSError, ValueError):
+        return snapshot_session_knowledge(
+            session_directory,
+            inherited_kbs,
+            additive=True,
+        )
+    return None
+
+
 # ------------------------------------------------------------------
 # Private five-tier resolution, subtopic slicing, and summary helpers
 # ------------------------------------------------------------------
@@ -1411,3 +1604,21 @@ def _copy_companion_overlay_into_snapshot(overlay_dir: Path, snapshot_pkg_dir: P
 
 def _slugify_name(raw: str) -> str:
     return _SLUG_CLEAN_RE.sub("-", raw.strip().lower()).strip("-_")
+
+
+def _resolve_declared_knowledge_spec(
+    spec: str | Path,
+    *,
+    working_directory: Path,
+    workflow_base_dir: Path,
+) -> tuple[ResolvedKnowledge, ...]:
+    """Resolve a `cls.knowledge` spec against `working_directory`, falling back to `workflow_base_dir`."""
+    raw = str(spec).strip()
+    if raw.startswith("."):
+        return resolve_knowledge_specs((spec,), working_directory=workflow_base_dir)
+    try:
+        return resolve_knowledge_specs((spec,), working_directory=working_directory)
+    except ValueError:
+        if workflow_base_dir != working_directory:
+            return resolve_knowledge_specs((spec,), working_directory=workflow_base_dir)
+        raise

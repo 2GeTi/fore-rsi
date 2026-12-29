@@ -64,7 +64,10 @@ __all__ = [
     "build_antigravity_skills_manifest",
     "candidate_skill_roots",
     "discover_available_skills",
+    "discover_unmounted_session_skills",
     "ensure_claude_skill_plugin_dir",
+    "inherit_reference_session_skills",
+    "initialize_session_skills",
     "load_snapshotted_session_skills",
     "parse_skill_frontmatter",
     "remove_isolated_agy_home",
@@ -968,6 +971,94 @@ def remove_isolated_agy_workflow_homes(
                     member_root.rmdir()
     with suppress(OSError):
         wf_root.rmdir()
+
+
+def initialize_session_skills(
+    session_directory: Path,
+    *,
+    declared_skills: Sequence[str | Path],
+    config_skills: Sequence[str | Path],
+    workflow_base_dir: Path,
+) -> tuple[SnapshottedSkill, ...]:
+    """Resolve workflow + CLI skill specs and materialize `<session>/runtime/skills/`.
+
+    Called by `BaseWorkflow.__init__`. Preserves already-snapshotted skills additively on resume
+    and reloads existing snapshots when no new specs are supplied.
+    """
+    has_existing = (session_skills_root(session_directory) / SESSION_SKILLS_DIR_NAME).is_dir()
+    resolved_list: list[ResolvedSkill] = []
+    if declared_skills:
+        resolved_list.extend(
+            resolve_skill_specs(declared_skills, working_directory=workflow_base_dir)
+        )
+    if config_skills:
+        resolved_list.extend(
+            resolve_skill_specs(config_skills, working_directory=Path.cwd().resolve())
+        )
+    if resolved_list:
+        return snapshot_session_skills(
+            session_directory,
+            resolved_list,
+            additive=has_existing,
+        )
+    if has_existing:
+        return load_snapshotted_session_skills(session_directory)
+    return ()
+
+
+def discover_unmounted_session_skills(
+    working_directory: Path,
+    mounted_skills: Sequence[SnapshottedSkill],
+) -> tuple[ResolvedSkill, ...]:
+    """Return valid optional skills in `local/skills/` and `skills/` not yet mounted on a session."""
+    mounted_keys = {
+        *(skill.slug.lower() for skill in mounted_skills),
+        *(skill.name.lower() for skill in mounted_skills),
+        *(str(Path(skill.source_directory).resolve()) for skill in mounted_skills),
+    }
+    discovered = discover_available_skills(working_directory)
+    return tuple(
+        item
+        for item in discovered
+        if item.slug.lower() not in mounted_keys
+        and item.name.lower() not in mounted_keys
+        and str(item.source_directory.resolve()) not in mounted_keys
+    )
+
+
+def inherit_reference_session_skills(
+    session_directory: Path,
+    reference_directories: Sequence[Path],
+    mounted_skills: Sequence[SnapshottedSkill],
+    *,
+    workflow_base_dir: Path,
+) -> tuple[SnapshottedSkill, ...] | None:
+    """Additively snapshot skills from `--reference` sessions not already mounted on this session.
+
+    Returns the updated `SnapshottedSkill` tuple when new reference skills were snapshotted, or
+    `None` when nothing changed or snapshot resolution failed safely.
+    """
+    existing_keys = {
+        *(skill.slug.lower() for skill in mounted_skills),
+        *(skill.name.lower() for skill in mounted_skills),
+        *(str(Path(skill.source_directory).resolve()) for skill in mounted_skills),
+    }
+    inherited_dirs: list[Path] = []
+    for ref_dir in reference_directories:
+        for snap in load_snapshotted_session_skills(ref_dir):
+            if (
+                snap.skill_file.is_file()
+                and snap.slug.lower() not in existing_keys
+                and snap.name.lower() not in existing_keys
+                and snap.directory not in inherited_dirs
+            ):
+                inherited_dirs.append(snap.directory)
+    if not inherited_dirs:
+        return None
+    with suppress(OSError, ValueError):
+        resolved_extra = resolve_skill_specs(inherited_dirs, working_directory=workflow_base_dir)
+        return snapshot_session_skills(session_directory, resolved_extra, additive=True)
+    return None
 
 
 # ------------------------------------------------------------------

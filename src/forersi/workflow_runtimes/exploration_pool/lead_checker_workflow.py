@@ -29,7 +29,6 @@ from forersi.agent_runtimes.usage.store import resolve_canonical_member_target
 from forersi.config import WorkflowConfig
 from forersi.utils.prompt_renderer import render_prompt_from_dirs
 from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent
-from forersi.workflow_runtimes.base_workflow import redact_worker_budget_figures
 from forersi.workflow_runtimes.exploration_pool import (
     ACTIVE_EXPLORATION_STATUSES,
     EXPLORATION_DB_FILENAME,
@@ -80,6 +79,7 @@ from forersi.workflow_runtimes.handoffs.briefing import (
 )
 from forersi.workflow_runtimes.handoffs.turn_errors import AgentQuotaExhaustedError
 from forersi.workflow_runtimes.knowledge.shared_docs import SharedDocs
+from forersi.workflow_runtimes.monitoring.budget_pacing import redact_worker_budget_figures
 from forersi.workflow_runtimes.monitoring.sidebar_panes import sync_workflow_sidebar_panes
 from forersi.workflow_runtimes.runtime.agent_scheduler import (
     AgentAllocation,

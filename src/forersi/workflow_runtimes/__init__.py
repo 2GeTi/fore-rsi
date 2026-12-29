@@ -15,10 +15,7 @@ if TYPE_CHECKING:
         TokenUsage,
         collect_session_usage,
     )
-    from forersi.workflow_runtimes.base_agent import (
-        AgentState,
-        BaseAgent,
-    )
+    from forersi.workflow_runtimes.base_agent import BaseAgent
     from forersi.workflow_runtimes.base_workflow import (
         BaseWorkflow,
         ReferenceSession,
@@ -153,7 +150,7 @@ if TYPE_CHECKING:
         StepSpec,
         TransitionRecord,
     )
-    from forersi.workflow_runtimes.types import WorkflowState
+    from forersi.workflow_runtimes.types import AgentState, WorkflowState
     from forersi.workflow_runtimes.workflow_check.hygiene import (
         WorkflowHygieneReport,
         check_workflow_hygiene,
@@ -171,7 +168,7 @@ LAZY_EXPORTS = {
     "AgentAllocation": "forersi.workflow_runtimes.runtime.agent_scheduler:AgentAllocation",
     "AgentKickedTurnError": "forersi.workflow_runtimes.handoffs.turn_errors:AgentKickedTurnError",
     "AgentScheduler": "forersi.workflow_runtimes.runtime.agent_scheduler:AgentScheduler",
-    "AgentState": "forersi.workflow_runtimes.base_agent:AgentState",
+    "AgentState": "forersi.workflow_runtimes.types:AgentState",
     "AttributionCategory": "forersi.workflow_runtimes.handoffs.briefing:AttributionCategory",
     "BaseAgent": "forersi.workflow_runtimes.base_agent:BaseAgent",
     "BaseCoordinatorAgent": "forersi.workflow_runtimes.exploration_pool.coordinator:BaseCoordinatorAgent",

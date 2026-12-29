@@ -62,7 +62,6 @@ from forersi.utils.paths import remove_directory_tree
 from forersi.utils.prompt_renderer import render_prompt_from_dirs
 from forersi.workflow_runtimes import HandoffSection
 from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent
-from forersi.workflow_runtimes.base_workflow import redact_worker_budget_figures
 from forersi.workflow_runtimes.evaluation.metrics import evaluate_landmark_gaps
 from forersi.workflow_runtimes.evaluation.report import ExperimentReport
 from forersi.workflow_runtimes.exploration_pool import (
@@ -113,6 +112,7 @@ from forersi.workflow_runtimes.knowledge.shared_docs import (
 )
 from forersi.workflow_runtimes.knowledge.skills import snapshot_session_skills
 from forersi.workflow_runtimes.monitoring.budget_pacing import (
+    redact_worker_budget_figures,
     resolve_effective_session_budget_and_usage,
 )
 from forersi.workflow_runtimes.monitoring.member_snapshot import build_saved_member_state_entry

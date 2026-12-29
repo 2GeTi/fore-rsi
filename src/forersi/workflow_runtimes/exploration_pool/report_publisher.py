@@ -37,7 +37,6 @@ from __future__ import annotations
 import asyncio
 import sqlite3
 import subprocess
-import time
 from contextlib import suppress
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -45,17 +44,14 @@ from typing import TYPE_CHECKING
 from loguru import logger
 
 from forersi.agent_runtimes.usage.summary import (
-    MemberUsage,
     SessionUsageSummary,
     build_session_usage_summary,
     collect_session_usage,
-    save_session_usage,
 )
 from forersi.sessions.snapshots import (
     snapshot_external_baseline_workspace,
     snapshot_portable_harness_storage,
 )
-from forersi.workflow_runtimes.base_workflow import monotonic_max_token_usage
 from forersi.workflow_runtimes.runtime.run_settlement import drain_tasks_uncancelled
 from forersi.workflow_runtimes.workspaces.reclamation import reclaim_retired_workspaces
 
@@ -237,37 +233,15 @@ class TaskReportPublisher:
                 and wf.frontier_brief_path.is_file()
             ):
                 return True
-            if wf.pending_usage_handle is not None:
-                wf.pending_usage_handle.cancel()
-                wf.pending_usage_handle = None
-            wf.pending_usage_summary = None
-            wf.ensure_node_usage_loaded()
-
+            report_inputs = wf.usage_ledger.prepare_report_usage_inputs(
+                has_final_outcome=effective_outcome is not None,
+            )
             active_secs = wf.task.elapsed_seconds
-            snap_by_node = dict(wf.by_node_usage)
-            snap_watermarks = dict(wf.member_usage_watermarks)
-            snap_ephemeral = tuple(
-                m for key, m in wf.cached_member_usages.items() if key[2].startswith("ephemeral:")
-            )
             role_names = tuple(wf.agent_roles.keys())
-
-            now_mono = time.monotonic()
-            recently_snapshotted = (
-                not wf.shutting_down
-                and wf.last_portable_snapshot_at is not None
-                and (now_mono - wf.last_portable_snapshot_at) < 5.0
-            )
-            should_snapshot_harnesses = not recently_snapshotted and (
-                effective_outcome is not None
-                or wf.shutting_down
-                or wf.last_portable_snapshot_at is None
-                or (now_mono - wf.last_portable_snapshot_at)
-                >= wf.PORTABLE_SNAPSHOT_MIN_INTERVAL_SECONDS
-            )
             skip_baseline_copy = wf.is_operator_host_stopping()
 
             def render_snapshot() -> SessionUsageSummary:
-                if should_snapshot_harnesses:
+                if report_inputs.should_snapshot_harnesses:
                     snapshot_portable_harness_storage(wf.session_directory)
                 items = wf.exploration_pool.list()
                 usage = collect_session_usage(
@@ -275,12 +249,12 @@ class TaskReportPublisher:
                     role_names=role_names,
                     active_seconds=active_secs,
                     items=items,
-                    by_node=snap_by_node,
-                    member_watermarks=snap_watermarks,
+                    by_node=report_inputs.by_node,
+                    member_watermarks=report_inputs.member_watermarks,
                 )
-                if snap_ephemeral:
+                if report_inputs.ephemeral_members:
                     usage = build_session_usage_summary(
-                        (*usage.members, *snap_ephemeral),
+                        (*usage.members, *report_inputs.ephemeral_members),
                         by_node=usage.by_node,
                         member_watermarks=usage.member_watermarks,
                         active_seconds=usage.active_seconds,
@@ -311,58 +285,11 @@ class TaskReportPublisher:
                 logger.exception("Could not refresh {}", wf.overview_report_path)
                 return False
             else:
-                merged_members: dict[tuple[str, str, str], MemberUsage] = dict(
-                    wf.cached_member_usages
+                merged_summary = wf.usage_ledger.merge_report_usage_snapshot(
+                    usage_snapshot,
+                    active_seconds=int(wf.task.elapsed_seconds),
+                    snapshotted_harnesses=report_inputs.should_snapshot_harnesses,
                 )
-                for member in usage_snapshot.members:
-                    mkey = (member.workgroup, member.agent, member.harness)
-                    existing_m = merged_members.get(mkey)
-                    if existing_m is None or (
-                        member.usage.total_tokens,
-                        member.usage.turns,
-                        member.usage.cost_usd,
-                    ) >= (
-                        existing_m.usage.total_tokens,
-                        existing_m.usage.turns,
-                        existing_m.usage.cost_usd,
-                    ):
-                        merged_members[mkey] = member
-                wf.cached_member_usages = merged_members
-
-                for nid, nusage in usage_snapshot.by_node.items():
-                    prev_n = wf.by_node_usage.get(nid)
-                    wf.by_node_usage[nid] = (
-                        nusage if prev_n is None else monotonic_max_token_usage(prev_n, nusage)
-                    )
-                for wkey, wusage in usage_snapshot.member_watermarks.items():
-                    prev_w = wf.member_usage_watermarks.get(wkey)
-                    wf.member_usage_watermarks[wkey] = (
-                        wusage if prev_w is None else monotonic_max_token_usage(prev_w, wusage)
-                    )
-                merged_summary = build_session_usage_summary(
-                    tuple(wf.cached_member_usages.values()),
-                    by_node=wf.by_node_usage,
-                    member_watermarks=wf.member_usage_watermarks,
-                    active_seconds=max(
-                        int(wf.task.elapsed_seconds),
-                        usage_snapshot.active_seconds or 0,
-                    )
-                    or usage_snapshot.active_seconds,
-                    experiment_seconds=usage_snapshot.experiment_seconds,
-                    experiment_unit_seconds=usage_snapshot.experiment_unit_seconds,
-                )
-                wf.cached_usage_summary = merged_summary
-                if should_snapshot_harnesses:
-                    wf.last_portable_snapshot_at = time.monotonic()
-                if not wf.storage_abandoned and not merged_summary.is_empty:
-                    try:
-                        save_session_usage(wf.session_directory, merged_summary)
-                    except OSError as error:
-                        logger.warning(
-                            "Could not persist session usage summary for {}: {}",
-                            wf.session_directory,
-                            error,
-                        )
                 await self.refresh_frontier_brief(outcome=effective_outcome)
                 self._flushed_seq = max(self._flushed_seq, captured_seq)
                 self._last_published_kb_sig = wf.knowledge_store.combined_signature()

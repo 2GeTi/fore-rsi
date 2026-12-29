@@ -23,7 +23,6 @@ from __future__ import annotations
 import asyncio
 import json
 import sqlite3
-import time
 from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass
 from subprocess import CalledProcessError
@@ -350,7 +349,7 @@ async def execute_workflow_run(workflow: BaseWorkflow, workspace_id: str) -> Wor
                 exc,
             )
     if workflow.resume:
-        workflow.ensure_node_usage_loaded()
+        workflow.usage_ledger.ensure_node_usage_loaded()
     if workflow.resume or workflow.standby:
         try:
             await workflow.refresh_member_tool_calls(include_saved=True)
@@ -402,7 +401,7 @@ async def execute_workflow_run(workflow: BaseWorkflow, workspace_id: str) -> Wor
                 workflow,
                 fallback_outcome=raw_outcome,
             )
-            workflow.flush_pending_usage()
+            workflow.usage_ledger.flush_pending_usage()
             final_paused = settlement_ctl.is_pausing(workflow, raw_outcome=settled_state)
             workflow.pausing_on_shutdown = final_paused
             if final_paused:
@@ -432,34 +431,7 @@ async def execute_workflow_run(workflow: BaseWorkflow, workspace_id: str) -> Wor
             if not final_paused and not workflow.standby and not workflow.storage_abandoned:
                 workflow.publish_agent_states(completed_all=True)
             if not workflow.standby and not workflow.storage_abandoned:
-                if (
-                    workflow.portable_snapshot_task is not None
-                    and not workflow.portable_snapshot_task.done()
-                ):
-                    try:
-                        await workflow.portable_snapshot_task
-                    except asyncio.CancelledError:
-                        pass
-                    except (OSError, sqlite3.Error) as exc:
-                        logger.warning(
-                            "In-flight portable harness snapshot failed during shutdown: {}", exc
-                        )
-                try:
-                    from forersi.sessions.snapshots import (
-                        snapshot_portable_harness_storage,
-                    )
-
-                    await asyncio.to_thread(
-                        snapshot_portable_harness_storage,
-                        workflow.session_directory,
-                    )
-                    workflow.last_portable_snapshot_at = time.monotonic()
-                except (OSError, sqlite3.Error) as exc:
-                    logger.warning(
-                        "Final portable harness snapshot failed for {}: {}",
-                        workflow.session_directory,
-                        exc,
-                    )
+                await workflow.usage_ledger.drain_and_snapshot_portable_storage()
                 try:
                     await workflow.refresh_member_tool_calls(include_saved=True)
                     workflow.publish_agent_states(

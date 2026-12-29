@@ -26,10 +26,7 @@ if TYPE_CHECKING:
         ReasoningEffort,
         WorkflowConfig,
     )
-    from forersi.workflow_runtimes.base_agent import (
-        AgentState,
-        BaseAgent,
-    )
+    from forersi.workflow_runtimes.base_agent import BaseAgent
     from forersi.workflow_runtimes.base_workflow import BaseWorkflow, SharedCache
     from forersi.workflow_runtimes.exploration_pool.coordinator import BaseCoordinatorAgent
     from forersi.workflow_runtimes.exploration_pool.cycle_checkpoint import LeadCheckerCheckpoint
@@ -85,7 +82,7 @@ if TYPE_CHECKING:
         ExpectedToolCalls,
         InboxMessage,
     )
-    from forersi.workflow_runtimes.types import WorkflowState
+    from forersi.workflow_runtimes.types import AgentState, WorkflowState
     from forersi.workflow_runtimes.workgroup import Workgroup, Workgroups
     from forersi.workflows.maintain.default.workflow import ForersiMaintainWorkflow
     from forersi.workflows.rsi.default.workflow import RsiDefaultWorkflow
@@ -110,7 +107,7 @@ LAZY_EXPORTS = {
     "AgentHarness": "forersi.config:AgentHarness",
     "AgentKickedTurnError": "forersi.workflow_runtimes.handoffs.turn_errors:AgentKickedTurnError",
     "AgentScheduler": "forersi.workflow_runtimes.runtime.agent_scheduler:AgentScheduler",
-    "AgentState": "forersi.workflow_runtimes.base_agent:AgentState",
+    "AgentState": "forersi.workflow_runtimes.types:AgentState",
     "AgentTool": "forersi.agent_runtimes.tools.tool_mcp:AgentTool",
     "AttributionCategory": "forersi.workflow_runtimes.handoffs.briefing:AttributionCategory",
     "BaseAgent": "forersi.workflow_runtimes.base_agent:BaseAgent",

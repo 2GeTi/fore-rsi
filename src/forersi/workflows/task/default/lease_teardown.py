@@ -42,13 +42,13 @@ from forersi.utils.process import (
     terminate_local_pid_tree,
     terminate_process_tree,
 )
-from forersi.workflow_runtimes.base_workflow import redact_worker_budget_figures
 from forersi.workflow_runtimes.evaluation.report import EXPERIMENT_REPORT_FILENAME
 from forersi.workflow_runtimes.exploration_pool import (
     EXPLORATION_DB_FILENAME,
     EXPLORATIONS_DIR_NAME,
     ExplorationPool,
 )
+from forersi.workflow_runtimes.monitoring.budget_pacing import redact_worker_budget_figures
 
 from .checkpoint import EvaluationMode, checkpoint_file_path, load_checkpoint, save_checkpoint
 from .experiment_timing import (

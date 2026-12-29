@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field
@@ -85,6 +86,7 @@ __all__ = [
     "read_checkpoint_json",
     "read_parent_outer_session_dir",
     "read_persisted_elapsed_seconds",
+    "redact_worker_budget_figures",
     "resolve_effective_session_budget_and_usage",
     "resolve_session_proportional_pacing",
     "resolve_session_reference_directory",
@@ -1114,3 +1116,21 @@ def resolve_session_workflow_and_external_refs(
         ):
             clean_wf = "rsi-default"
     return clean_wf, ext_refs
+
+
+def redact_worker_budget_figures(text: str) -> str:
+    """Strip explicit USD dollar figures from worker-visible `branch_stop_reason` strings.
+
+    Called by workflow stop and retirement paths (`BaseWorkflow`, `TaskPoolWorkflow`,
+    `LeadCheckerPoolWorkflow`, `TaskDefaultWorkflow`, and `lease_teardown`) so global spend
+    dollars remain confined to supervisory/orchestration layers.
+    """
+    if not text or ("$" not in text and "USD" not in text):
+        return text
+    without_parens = re.sub(r"\s*\([^()\n]*(?:\$\d|\bUSD\b)[^()\n]*\)", "", text)
+    redacted = re.sub(
+        r"(?:<=|>=|<|>|~)?\$\d[\d,]*(?:\.\d+)?(?:\s*USD)?|\b\d[\d,]*(?:\.\d+)?\s*USD\b",
+        "configured budget",
+        without_parens,
+    )
+    return " ".join(redacted.split()).strip()

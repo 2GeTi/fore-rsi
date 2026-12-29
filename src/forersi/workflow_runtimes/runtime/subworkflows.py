@@ -13,10 +13,11 @@ single store without workflow-specific special cases.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import re
 import sqlite3
-from collections.abc import Callable, Coroutine, Mapping
+from collections.abc import Callable, Coroutine, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -50,6 +51,7 @@ if TYPE_CHECKING:
     from forersi.workflow_runtimes.base_agent import BaseAgent
     from forersi.workflow_runtimes.base_workflow import BaseWorkflow
     from forersi.workflow_runtimes.exploration_pool import ExplorationItem
+    from forersi.workflow_runtimes.exploration_pool.task import TaskSubmission
 
 __all__ = [
     "SubworkflowBinding",
@@ -58,6 +60,7 @@ __all__ = [
     "build_subworkflow_result",
     "delegate_subagent",
     "discover_session_subworkflows",
+    "execute_subworkflow",
     "is_attached_parent_stopping",
     "materialize_subworkflow_task",
     "publish_attached_sidecar_submission",
@@ -167,6 +170,231 @@ class SubworkflowResult:
     knowledge_dir: Path | None
     mature_items: tuple[ExplorationItem, ...]
     usage: SessionUsageSummary
+
+
+async def execute_subworkflow(
+    parent: BaseWorkflow,
+    workflow: str | Path | type[BaseWorkflow],
+    *,
+    task: str | Path | TaskSubmission,
+    name: str | None = None,
+    node_id: str | None = None,
+    references: Sequence[str | Path] = (),
+    harness: str | None = None,
+    model: str | None = None,
+    effort: ReasoningEffort | None = None,
+    max_attempts: int | None = None,
+    resume: bool | None = None,
+    configure_workflow: Callable[[BaseWorkflow], None] | None = None,
+) -> SubworkflowResult:
+    """Execute or resume a subordinate workflow under `<parent>/subworkflows/<name>/`.
+
+    Called by `BaseWorkflow.run_subworkflow`. Shares the parent's `ToolMcpHost`, `SharedCache`,
+    and terminal workspace (for 1st-level subworkflows), propagates usage and auth state upward,
+    and aborts + reclaims empty directories immediately when the parent host is stopping.
+
+    Lifecycle flow:
+        check parent stopping --> resolve target & resumable name --> stage task & WorkflowRunner
+                              --> _abort_if_parent_stopping (pre-configure)
+                              --> configure_workflow --> _abort_if_parent_stopping (post-configure)
+                              --> register active_subworkflows & binding --> runner.run()
+        [finally]             --> detach parent listeners & active_subworkflows
+                              --> persist task digest & flush child usage
+                              --> update final binding & refresh parent usage summary
+    """
+    if parent.is_operator_host_stopping():
+        raise asyncio.CancelledError("Aborted subworkflow launch because parent host is stopping.")
+
+    from forersi.workflow_runtimes.exploration_pool.task import Task, TaskSubmission
+    from forersi.workflow_runtimes.runtime.workflow_runner import WorkflowRunner
+
+    workflow_cls, workflow_spec = resolve_subworkflow_target(workflow)
+    clean_node_id = node_id.strip() if node_id and node_id.strip() else None
+    sub_root = subworkflows_directory(parent.session_directory)
+    sub_name, should_resume = resolve_resumable_subworkflow_name(
+        parent.session_directory,
+        workflow_name=workflow_cls.workflow_name,
+        requested_name=name,
+        node_id=clean_node_id,
+        resume=resume,
+    )
+    sub_dir = (sub_root / sub_name).resolve()
+    had_existing_record = (
+        sub_dir / WorkflowConfig.RUNTIME_DIR_NAME / WorkflowConfig.SESSION_RECORD_NAME
+    ).is_file()
+    digest_file = sub_dir / WorkflowConfig.RUNTIME_DIR_NAME / "subworkflow_task.sha256"
+    previous_task_digest = (
+        digest_file.read_text(encoding="utf-8").strip() if digest_file.is_file() else None
+    )
+    current_task_digest: str | None = None
+    if isinstance(task, TaskSubmission):
+        pre_submission: TaskSubmission | None = task
+        task_path: Path | None = None
+    else:
+        pre_submission = None
+        task_path = materialize_subworkflow_task(task, subworkflow_directory=sub_dir)
+        current_task_digest = hashlib.sha256(task_path.read_bytes()).hexdigest()
+
+    child_config = WorkflowConfig(
+        workflow_name=workflow_spec,
+        task=task_path,
+        references=tuple(str(ref) for ref in references if str(ref).strip()),
+        harness=harness or parent.default_agent_config.harness,
+        entry_model=model if model is not None else parent.config.entry_model,
+        entry_effort=effort if effort is not None else parent.config.entry_effort,
+        max_attempts=max_attempts if max_attempts is not None else parent.config.max_attempts,
+        elastic_slots=parent.config.elastic_slots,
+        auto_resume_on_quota_reset=parent.config.auto_resume_on_quota_reset,
+    )
+    if not parent.storage_abandoned:
+        parent.runtime_directory.mkdir(parents=True, exist_ok=True)
+    runner = WorkflowRunner(
+        workflow_class=workflow_cls,
+        workflow_config=child_config,
+        session_name=sub_name,
+        output_dir=sub_root,
+        cache_dir=parent.cache_directory,
+        resume=should_resume,
+        workflow_spec=workflow_spec,
+        shared_tool_mcp_host=parent.tool_mcp_host,
+        parent_node_id=clean_node_id,
+        override_references=bool(child_config.references),
+    )
+
+    async def _abort_if_parent_stopping() -> None:
+        if not parent.is_operator_host_stopping():
+            return
+        runner.workflow.mark_host_cancelled()
+        runner.workflow.enclosing_parent_workflow = None
+        if not had_existing_record and not runner.record_path.is_file():
+            await reclaim_disabled_subworkflow_if_empty(
+                parent.session_directory,
+                sub_name,
+                isolated_agent_working_directory=runner.workflow.agent_working_directory,
+            )
+        raise asyncio.CancelledError(
+            f"Aborted subworkflow `{sub_name}` launch because parent host is stopping."
+        )
+
+    await _abort_if_parent_stopping()
+    child_task_store = getattr(runner.workflow, "task", None)
+    if should_resume:
+        if isinstance(child_task_store, Task) and child_task_store.recorded_stop is not None:
+            child_task_store.clear_stop()
+        if runner.prior_state == WorkflowState.COMPLETED:
+            runner.prior_state = WorkflowState.STOPPED
+            runner.workflow.prior_state = WorkflowState.STOPPED
+    if pre_submission is not None and isinstance(child_task_store, Task):
+        current_rev = child_task_store.current_task
+        if current_rev is None or current_rev.task_submission != pre_submission:
+            child_task_store.publish_task(pre_submission, allow_clear_stop=True)
+        with suppress(OSError):
+            digest_file.unlink(missing_ok=True)
+    elif (
+        should_resume
+        and current_task_digest is not None
+        and isinstance(child_task_store, Task)
+        and child_task_store.current_task is not None
+        and previous_task_digest != current_task_digest
+    ):
+        runner.workflow.subworkflow_reparse_task = True
+    runner.workflow.enclosing_parent_workflow = parent
+    if configure_workflow is not None:
+        configure_workflow(runner.workflow)
+    await _abort_if_parent_stopping()
+    runner.workflow.parent_usage_listener = parent.usage_ledger.refresh_from_subworkflow_usage
+    runner.workflow.parent_auth_listener = parent.set_harness_auth_required
+    if not parent.storage_abandoned:
+        upsert_subworkflow_binding(
+            parent.session_directory,
+            SubworkflowBinding(
+                name=sub_name,
+                workflow_name=workflow_cls.workflow_name,
+                directory=sub_dir,
+                node_id=clean_node_id,
+                state=WorkflowState.RUNNING.value,
+            ),
+        )
+
+    final_state = WorkflowState.FAILED
+    summary = ""
+    runner.workflow.parent_active_work_target = (
+        (parent, clean_node_id)
+        if clean_node_id is not None
+        and not parent.storage_abandoned
+        and parent.active_work_pool() is not None
+        else parent.parent_active_work_target
+    )
+    parent.active_subworkflows[sub_name] = runner.workflow
+    try:
+        child_workspace_id = (
+            parent.active_workspace_id if parent.subworkflow_pane_prefix is None else ""
+        )
+        if child_workspace_id:
+            runner.workflow.terminal_session_name = parent.terminal_session_name
+            runner.workflow.subworkflow_pane_prefix = sub_name
+        final_state = await runner.run(child_workspace_id)
+    except BaseException as error:
+        if parent.storage_abandoned:
+            runner.workflow.storage_abandoned = True
+        final_state, swallow = runner.workflow._run_settlement.resolve_exception_state(
+            runner.workflow,
+            error,
+            stop_marker_exists=parent.is_operator_host_stopping(),
+        )
+        if not swallow:
+            raise
+    finally:
+        parent.active_subworkflows.pop(sub_name, None)
+        runner.workflow.enclosing_parent_workflow = None
+        runner.workflow.parent_active_work_target = None
+        if parent.storage_abandoned:
+            runner.workflow.storage_abandoned = True
+        if (
+            current_task_digest is not None
+            and not runner.workflow.storage_abandoned
+            and isinstance(child_task_store, Task)
+            and child_task_store.current_task is not None
+            and not runner.workflow.subworkflow_reparse_task
+        ):
+            try:
+                write_private_text(digest_file, f"{current_task_digest}\n")
+            except OSError as error:
+                logger.warning(
+                    "Failed to persist subworkflow task digest {}: {}", digest_file, error
+                )
+        runner.workflow.parent_usage_listener = None
+        runner.workflow.parent_auth_listener = None
+        summary = summarize_subworkflow_outcome(
+            sub_dir,
+            fallback_reason=runner.workflow.stop_reason or "",
+        )
+        if not runner.workflow.standby and not runner.workflow.storage_abandoned:
+            with suppress(OSError, ValueError):
+                runner.workflow.flush_usage(force=True)
+        if not parent.storage_abandoned:
+            upsert_subworkflow_binding(
+                parent.session_directory,
+                SubworkflowBinding(
+                    name=sub_name,
+                    workflow_name=workflow_cls.workflow_name,
+                    directory=sub_dir,
+                    node_id=clean_node_id,
+                    state=final_state.value,
+                    summary=summary,
+                ),
+            )
+            parent.usage_ledger.refresh_from_subworkflow_usage()
+
+    return build_subworkflow_result(
+        name=sub_name,
+        workflow_name=workflow_cls.workflow_name,
+        state=final_state,
+        subworkflow_directory=sub_dir,
+        node_id=clean_node_id,
+        summary=summary,
+        usage=runner.workflow.collect_usage(),
+    )
 
 
 def discover_session_subworkflows(session_directory: Path) -> tuple[SubworkflowBinding, ...]:
@@ -1411,7 +1639,7 @@ def record_ephemeral_subagent_usage(
         priced_tokens=total_tokens if is_priced else 0,
         unpriced_tokens=0 if is_priced else total_tokens,
     )
-    caller.base_workflow.record_ephemeral_member_usage(
+    caller.base_workflow.usage_ledger.record_ephemeral_member_usage(
         caller,
         harness=result.harness,
         model_label=model_label,
