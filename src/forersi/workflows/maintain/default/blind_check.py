@@ -181,6 +181,7 @@ async def execute_maintenance_decision(
             cand,
         )
         patch_path: Path | None = None
+        pre_check_fp: str | None = None
         if cand.code_workspace_path and worktree_path.is_dir():
             patch_path = (
                 workflow.exploration_pool.item_directory(decision.candidate_id, cand.name)
@@ -192,6 +193,7 @@ async def execute_maintenance_decision(
                 patch_path,
                 base_checkout=parent_wt or base_repo,
             )
+            pre_check_fp = await asyncio.to_thread(compute_workspace_fingerprint, worktree_path)
         workflow.exploration_pool.update(decision.candidate_id, status="pending_confirmation")
         prior_stage = workflow.checkpoint.current_stage
         workflow.checkpoint.current_stage = MaintainStep.BLIND_CHECK.value
@@ -322,11 +324,31 @@ async def execute_maintenance_decision(
             if verdict.followup_notes
             else ""
         )
-        verified_fp = (
+        post_check_fp = (
             await asyncio.to_thread(compute_workspace_fingerprint, worktree_path)
             if cand.code_workspace_path and worktree_path.is_dir()
             else cand.verified_workspace_fingerprint
         )
+        if pre_check_fp is not None and post_check_fp != pre_check_fp:
+            drift_notice = (
+                f"Candidate #{decision.candidate_id} worktree fingerprint changed during blind "
+                f"review (`{pre_check_fp}` -> `{post_check_fp}`); promotion blocked until the "
+                "worktree is stabilized and re-verified cleanly."
+            )
+            workflow.exploration_pool.update(
+                decision.candidate_id,
+                status="exploring",
+                checker_name=checker_name,
+                checker_model=checker_model,
+                record_entry=f"\n## Blind Checker Review (FINGERPRINT DRIFT BLOCKED)\n\n{drift_notice}\n",
+            )
+            workflow.checkpoint.pending_feedback = (
+                f"{workflow.checkpoint.pending_feedback}\n\n{drift_notice}"
+                if workflow.checkpoint.pending_feedback
+                else drift_notice
+            )
+            return False, ("worktree_fingerprint_drifted_during_blind_check",)
+        verified_fp = post_check_fp
         workflow.exploration_pool.update(
             decision.candidate_id,
             status="mature",
@@ -383,6 +405,33 @@ async def execute_maintenance_decision(
         return False, ("candidate_promoted_continue",)
 
     target_candidate = resolve_finish_target_candidate(workflow, decision.candidate_id)
+    target_wt: Path | None = (
+        Path(target_candidate.code_workspace_path).resolve()
+        if (
+            target_candidate is not None
+            and target_candidate.code_workspace_path
+            and Path(target_candidate.code_workspace_path).is_dir()
+        )
+        else None
+    )
+    pre_finish_fp: str | None = None
+    if target_candidate is not None and target_wt is not None:
+        pre_finish_fp = await asyncio.to_thread(compute_workspace_fingerprint, target_wt)
+        if (
+            target_candidate.verified_workspace_fingerprint
+            and pre_finish_fp != target_candidate.verified_workspace_fingerprint
+        ):
+            drift_notice = (
+                f"Mature candidate #{target_candidate.exploration_id} worktree drifted on disk "
+                f"after promotion (`{target_candidate.verified_workspace_fingerprint}` -> "
+                f"`{pre_finish_fp}`); finish blocked until the worktree is re-verified."
+            )
+            workflow.checkpoint.pending_feedback = (
+                f"{workflow.checkpoint.pending_feedback}\n\n{drift_notice}"
+                if workflow.checkpoint.pending_feedback
+                else drift_notice
+            )
+            return False, ("mature_worktree_fingerprint_drifted",)
     finish_blind_cid = (
         target_candidate.exploration_id
         if target_candidate is not None
@@ -427,6 +476,19 @@ async def execute_maintenance_decision(
             else notice
         )
         return False, ("checker_finish_rejected",)
+    if pre_finish_fp is not None and target_wt is not None:
+        post_finish_fp = await asyncio.to_thread(compute_workspace_fingerprint, target_wt)
+        if post_finish_fp != pre_finish_fp:
+            drift_notice = (
+                f"Candidate #{finish_blind_cid} worktree fingerprint changed during closeout "
+                f"blind review (`{pre_finish_fp}` -> `{post_finish_fp}`); finish blocked."
+            )
+            workflow.checkpoint.pending_feedback = (
+                f"{workflow.checkpoint.pending_feedback}\n\n{drift_notice}"
+                if workflow.checkpoint.pending_feedback
+                else drift_notice
+            )
+            return False, ("worktree_fingerprint_drifted_during_blind_check",)
     stop_cond = verdict.confirmed_stop_condition or decision.confirmed_stop_condition
     finish_cid = (
         target_candidate.exploration_id if target_candidate is not None else decision.candidate_id

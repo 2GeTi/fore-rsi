@@ -881,13 +881,22 @@ async def apply_watchdog_decision(
         report_lines.append(f"- Escalation to Coordinator: {cleaned_ambiguity}")
 
     if cleaned_graduation and parent is not None:
-        grad_path = await asyncio.to_thread(
-            parent.record_upstream_graduation_note,
-            cleaned_graduation,
-            source=auditor.get_full_name(),
-            review_number=review_number,
-            inspected_paths=decision.inspected_paths,
-        )
+        async_record_fn = getattr(parent, "record_upstream_graduation_note_async", None)
+        if callable(async_record_fn):
+            grad_path = await async_record_fn(
+                cleaned_graduation,
+                source=auditor.get_full_name(),
+                review_number=review_number,
+                inspected_paths=decision.inspected_paths,
+            )
+        else:
+            grad_path = await asyncio.to_thread(
+                parent.record_upstream_graduation_note,
+                cleaned_graduation,
+                source=auditor.get_full_name(),
+                review_number=review_number,
+                inspected_paths=decision.inspected_paths,
+            )
         applied_meta["upstream_graduation_path"] = str(grad_path)
         report_lines.append(f"- Upstream graduation recorded (`{grad_path}`): {cleaned_graduation}")
 

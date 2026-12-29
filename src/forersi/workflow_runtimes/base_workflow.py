@@ -828,6 +828,9 @@ class BaseWorkflow(ABC):
         overlay_dir = getattr(active_overlay, "package_dir", None)
         if not isinstance(overlay_dir, Path):
             return False
+        overlay_source_dir = getattr(active_overlay, "source_dir", None)
+        if not isinstance(overlay_source_dir, Path):
+            overlay_source_dir = overlay_dir
 
         clean_fault_nodes = tuple(str(nid).strip() for nid in fault_node_ids if str(nid).strip())
         if clean_fault_nodes:
@@ -849,7 +852,11 @@ class BaseWorkflow(ABC):
                 normalize_workflow_source_targets,
             )
 
-            targets = normalize_workflow_source_targets(str(overlay_dir))
+            targets = normalize_workflow_source_targets(str(overlay_dir)) | (
+                normalize_workflow_source_targets(str(overlay_source_dir))
+                if overlay_source_dir != overlay_dir
+                else frozenset()
+            )
             try:
                 items = await asyncio.to_thread(pool.list)
                 settled_on_overlay = sum(

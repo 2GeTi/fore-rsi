@@ -72,6 +72,7 @@ class RsiCheckpoint(LeadCheckerCheckpoint):
     wake_after_inner_events: int = DEFAULT_OUTER_WAKE_EVENTS
     first_lap_hypothesis: FirstLapHypothesis | None = None
     upstream_host_gaps: list[dict[str, str]] = Field(default_factory=list)
+    watchdog_graduation_notes: list[dict[str, object]] = Field(default_factory=list)
     exploration_policy_revision: int = 0
     knowledge_curation_interval_override: int | None = None
     watchdog_reflection_interval_override: int | None = None
@@ -82,6 +83,7 @@ class RsiCheckpoint(LeadCheckerCheckpoint):
     staged_inner_task_file: str | None = None
     auto_launch_inner_session: bool | None = None
     last_reviewed_graduation_bytes: int = 0
+    last_review_completed_elapsed_seconds: float | None = None
     last_zero_eval_burn_bucket: int = 0
     last_process_imbalance_bucket: int = 0
 

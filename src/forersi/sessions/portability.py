@@ -1226,6 +1226,9 @@ def rebase_active_workflow_record(
     for aux_key, use_portable in (
         ("fallback_dir", not is_active_status),
         ("previous_workflow_dir", False),
+        ("snapshot_dir", False),
+        ("fallback_snapshot_dir", False),
+        ("previous_snapshot_dir", False),
     ):
         raw_aux = str(payload.get(aux_key) or "").strip()
         if not raw_aux:

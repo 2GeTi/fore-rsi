@@ -253,6 +253,24 @@ class MaintenanceCheckDecision(BaseModel):
 # ------------------------------------------------------------------
 
 
+def _has_live_derived_candidates(workflow: ForersiMaintainWorkflow) -> bool:
+    """Return `True` when any non-retired derived (`#1+`) worktree candidate exists in the pool."""
+    return any(
+        item.exploration_id != BASELINE_ID and item.status != "retired"
+        for item in workflow.exploration_pool.list()
+    )
+
+
+def _is_evolve_enforced(
+    workflow: ForersiMaintainWorkflow,
+    *,
+    plan_mode: MaintenanceMode | None = None,
+) -> bool:
+    """Return `True` whenever `evolve` gates must be enforced regardless of `plan.mode` claims."""
+    effective_mode = plan_mode or workflow.checkpoint.active_mode
+    return effective_mode == "evolve" or workflow.checkpoint.locked_mode == "evolve"
+
+
 def validate_scope_and_design_plan(
     maintainer: MaintainerAgent,
     plan: ScopeAndDesignPlan,
@@ -263,7 +281,8 @@ def validate_scope_and_design_plan(
 
     Called by `run_maintainer_graph_cycle` via `cycle.run_step` (and on crash-resume restore).
     Persists validated repo root, active mode/scope, external refs, and frozen slices into
-    `workflow.checkpoint`; raises `ToolError` on missing primary paths, tradeoffs, or slices.
+    `workflow.checkpoint`; raises `ToolError` on missing primary paths, tradeoffs, slices, or
+    mode self-downgrade attempts.
     """
     workflow = maintainer.workflow
     raw_repo_path = Path(plan.repository_root).expanduser()
@@ -271,6 +290,28 @@ def validate_scope_and_design_plan(
         repository_root = raw_repo_path.resolve()
     else:
         repository_root = resolve_git_repository_root(raw_repo_path)
+
+    cleaned_deletions = clean_nonempty_texts(plan.superseded_paths_to_delete)
+    if plan.mode == "audit" and (
+        plan.requires_new_worktree_execution or plan.planned_slices or cleaned_deletions
+    ):
+        raise ToolError(
+            "Cannot declare `mode='audit'` when worktree execution, `planned_slices`, or "
+            "`superseded_paths_to_delete` are present; declare `mode='evolve'` instead."
+        )
+    if not is_restored:
+        locked = workflow.checkpoint.locked_mode
+        if locked is not None and plan.mode != locked:
+            raise ToolError(
+                f"Maintenance mode is locked to `{locked}` for this session; `Maintainer` cannot "
+                f"change `plan.mode` to `{plan.mode}`."
+            )
+        if plan.mode == "audit" and _has_live_derived_candidates(workflow):
+            raise ToolError(
+                "Cannot downgrade `plan.mode` to `audit` while derived `#1+` candidate worktrees "
+                "exist in the pool."
+            )
+
     workflow.checkpoint.repository_root = str(repository_root)
     workflow.checkpoint.active_mode = plan.mode
     workflow.checkpoint.active_scope = plan.scope
@@ -346,6 +387,8 @@ def validate_scope_and_design_plan(
     workflow.checkpoint.planned_slices = [
         slice_item.model_dump(mode="json") for slice_item in plan.planned_slices
     ]
+    if plan.mode == "evolve" and (plan.requires_new_worktree_execution or plan.planned_slices):
+        workflow.checkpoint.locked_mode = "evolve"
     if not is_restored:
         workflow.checkpoint.completed_slice_ids = []
         workflow.save_checkpoint()
@@ -433,6 +476,9 @@ def validate_slice_execution(
         if maintainer.current_plan is not None
         else workflow.checkpoint.active_mode
     )
+    if active_mode == "audit":
+        raise ToolError("Read-only `audit` mode cannot submit `#1+` worktree slice executions.")
+    enforce_evolve = _is_evolve_enforced(workflow, plan_mode=active_mode)
 
     has_verified_probe = any(
         not _NOOP_REPRO_COMMAND_RE.search(cmd) and cmd in commands for cmd in probes
@@ -452,7 +498,7 @@ def validate_slice_execution(
                     "`<3s` `fast_probe_command`. Stabilize the current slice and pass its fast "
                     "probe first so the host can relay cleanly on the intact worktree."
                 )
-            if active_mode == "evolve":
+            if enforce_evolve:
                 enforce_evolve_worktree_cleanliness(
                     worktree_base,
                     target_paths=touched or modules,
@@ -472,7 +518,7 @@ def validate_slice_execution(
         else None
     )
 
-    if active_mode == "evolve" and report.action == "ready_to_settle":
+    if enforce_evolve and report.action == "ready_to_settle":
         plan_deletions = (
             maintainer.current_plan.superseded_paths_to_delete
             if maintainer.current_plan is not None
@@ -553,7 +599,13 @@ def commit_maintenance_turn(
             if maintainer.current_plan is not None
             else workflow.checkpoint.active_mode
         )
-        if decision.action == "promote_candidate" and active_mode == "evolve":
+        if decision.action == "promote_candidate" and active_mode == "audit":
+            raise ToolError(
+                "Read-only `audit` mode cannot promote `#1+` candidate worktrees; use `mode='evolve'`."
+            )
+        if decision.action == "promote_candidate" and _is_evolve_enforced(
+            workflow, plan_mode=active_mode
+        ):
             latest_exec = maintainer.current_execution
             if latest_exec is not None and not latest_exec.local_verification_passed:
                 raise ToolError(
@@ -686,7 +738,7 @@ def validate_blind_technical_review(
             "`complete_modules_read`."
         )
     if (
-        workflow.checkpoint.active_mode == "evolve"
+        _is_evolve_enforced(workflow)
         and base_directory is not None
         and (base_directory / ".git").exists()
     ):
@@ -729,7 +781,7 @@ def validate_maintenance_check(
     blocking = clean_nonempty_texts(decision.blocking_defects)
     followups = clean_nonempty_texts(decision.followup_notes)
     if decision.approved:
-        enforce_wt = workflow.checkpoint.active_mode == "evolve"
+        enforce_wt = _is_evolve_enforced(workflow)
         failed: list[str] = []
         all_blocking = list(blocking)
         if pass1 is not None:

@@ -94,6 +94,7 @@ SKIPPED_WORKFLOW_COPY_NAMES: frozenset[str] = frozenset(
     {
         ".git",
         ".DS_Store",
+        ".overlay_mounts",
         "__pycache__",
         ".mypy_cache",
         ".pytest_cache",
@@ -755,13 +756,16 @@ def archive_prior_session_workflow(
     *,
     action: str,
     switched_at_elapsed_seconds: float | None = None,
+    previous_snapshot_dir: Path | None = None,
 ) -> dict[str, object] | None:
     """Archive `session_dir`'s previously active local workflow directory before switching or reloading.
 
     Inspects `<session>/runtime/active_workflow.json` and `<session>/runtime/workflow.json` to
     locate the previously active workflow spec. When that spec differs from `next_workflow_spec`,
-    snapshots any local workflow directory under `<session>/runtime/workflow_archive/<seq>-<slug>/`
-    and appends provenance to `<session>/runtime/workflow_archive/history.jsonl`.
+    reuses any immutable inner `<session>/runtime/overlay_versions/` snapshot directly (avoiding
+    redundant copies and deleted-external-workspace races) or snapshots external local directories
+    under `<session>/runtime/workflow_archive/<seq>-<slug>/`, appending provenance to
+    `<session>/runtime/workflow_archive/history.jsonl`.
     """
     if not session_dir.is_dir():
         return None
@@ -794,14 +798,32 @@ def archive_prior_session_workflow(
         if isinstance(raw_seq, int) and not isinstance(raw_seq, bool):
             max_seq = max(max_seq, raw_seq)
     seq = max_seq + 1
+    overlay_versions_dir = (runtime_dir / "overlay_versions").resolve()
+    effective_prev_snapshot: Path | None = None
+    for candidate_snap in (
+        previous_snapshot_dir,
+        detect_active_session_workflow_snapshot_dir(session_dir),
+    ):
+        if candidate_snap is None:
+            continue
+        with suppress(OSError):
+            resolved_snap = candidate_snap.expanduser().resolve()
+            if resolved_snap.is_dir() and (resolved_snap / "workflow.py").is_file():
+                effective_prev_snapshot = resolved_snap
+                break
+
     archived_dir_str: str | None = None
-    if prev_dir is not None:
-        if existing_archives and workflow_trees_equal(existing_archives[-1], prev_dir):
+    if effective_prev_snapshot is not None and effective_prev_snapshot.is_relative_to(
+        overlay_versions_dir
+    ):
+        archived_dir_str = str(effective_prev_snapshot)
+    elif (copy_source := effective_prev_snapshot or prev_dir) is not None:
+        if existing_archives and workflow_trees_equal(existing_archives[-1], copy_source):
             archived_dir_str = str(existing_archives[-1])
         else:
-            slug = sanitize_archive_slug(prev_dir.name)
+            slug = sanitize_archive_slug(copy_source.name)
             dest_dir = archive_root / f"{seq:03d}-{slug}"
-            copy_workflow_tree(prev_dir, dest_dir)
+            copy_workflow_tree(copy_source, dest_dir)
             archived_dir_str = str(dest_dir)
             existing_archives.append(dest_dir)
             prune_workflow_archive_directories(existing_archives)
@@ -845,6 +867,7 @@ def append_workflow_transition_history(
     previous_workflow_spec: str,
     next_workflow_spec: str,
     switched_at_elapsed_seconds: float | None = None,
+    archived_workflow_dir: str | Path | None = None,
 ) -> None:
     """Append a lightweight transition boundary (such as `"rollback"`) to `workflow_archive/history.jsonl`."""
     if not session_dir.is_dir() or not previous_workflow_spec.strip():
@@ -861,7 +884,9 @@ def append_workflow_transition_history(
         "timestamp_utc": datetime.now(UTC).isoformat(),
         "action": action,
         "previous_workflow_spec": previous_workflow_spec.strip(),
-        "archived_workflow_dir": None,
+        "archived_workflow_dir": (
+            str(archived_workflow_dir).strip() if archived_workflow_dir else None
+        ),
         "next_workflow_dir": next_workflow_spec.strip(),
         "switched_at_elapsed_seconds": (
             round(float(switched_at_elapsed_seconds), 3)
@@ -872,6 +897,24 @@ def append_workflow_transition_history(
     line = json.dumps(entry, ensure_ascii=False)
     merged = f"{prior.rstrip()}\n{line}\n" if prior.strip() else f"{line}\n"
     write_private_text(history_path, merged, newline="\n")
+
+
+def detect_active_session_workflow_snapshot_dir(session_dir: Path) -> Path | None:
+    """Return the immutable in-session snapshot directory recorded in `active_workflow.json`, if present."""
+    runtime_dir = session_dir / WorkflowConfig.RUNTIME_DIR_NAME
+    parsed_active = read_json_object(runtime_dir / "active_workflow.json")
+    if parsed_active is None:
+        return None
+    raw_snap = (
+        parsed_active.get("snapshot_dir")
+        if parsed_active.get("status") == "active"
+        else parsed_active.get("fallback_snapshot_dir")
+    )
+    if isinstance(raw_snap, str) and raw_snap.strip():
+        cand = Path(raw_snap.strip()).expanduser()
+        if cand.is_dir() and (cand / "workflow.py").is_file():
+            return cand.resolve()
+    return None
 
 
 def detect_active_session_workflow_spec(session_dir: Path) -> str | None:

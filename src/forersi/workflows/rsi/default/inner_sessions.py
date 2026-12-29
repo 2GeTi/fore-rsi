@@ -30,6 +30,7 @@ from loguru import logger
 from mcp.server.mcpserver.exceptions import ToolError
 
 from forersi.config import WorkflowConfig
+from forersi.sessions.host import HOST_STARTUP_TIMEOUT_SECONDS
 from forersi.sessions.location import read_session_workflow_record
 from forersi.sessions.manager import (
     find_terminal_session,
@@ -837,29 +838,7 @@ async def resume_paused_managed_inner_sessions(workflow: RsiDefaultWorkflow) -> 
                 resumed.append(resolved_inner.name)
                 resumed_dirs.append(resolved_inner)
     if resumed_dirs:
-        deadline = monotonic() + 10.0
-        pending_dirs = list(resumed_dirs)
-        while (
-            pending_dirs
-            and monotonic() < deadline
-            and not workflow.shutting_down
-            and not workflow.stop_requested.is_set()
-            and not workflow.task.should_stop
-        ):
-            still_waiting: list[Path] = []
-            for target_dir in pending_dirs:
-                rec = WorkflowRunner.read_workflow_session(target_dir)
-                state = str((rec or {}).get("state") or "").strip().lower()
-                if state not in (
-                    WorkflowState.RUNNING.value,
-                    WorkflowState.FAILED.value,
-                    WorkflowState.COMPLETED.value,
-                ):
-                    still_waiting.append(target_dir)
-            if not still_waiting:
-                break
-            pending_dirs = still_waiting
-            await asyncio.sleep(0.15)
+        await _await_inner_resume_progress_aware(workflow, resumed_dirs)
         terminal_names: set[str] = set()
         for target_dir in resumed_dirs:
             rec = WorkflowRunner.read_workflow_session(target_dir)
@@ -869,6 +848,107 @@ async def resume_paused_managed_inner_sessions(workflow: RsiDefaultWorkflow) -> 
         if terminal_names:
             resumed = [name for name in resumed if name not in terminal_names]
     return resumed
+
+
+def _snapshot_inner_lifecycle_progress_token(inner_dir: Path) -> tuple[object, ...]:
+    """Read an O(1) progress token across inner `runtime/` files and `report.md` to detect active shutdown/startup."""
+    runtime_dir = WorkflowRunner.runtime_directory(inner_dir)
+    rec = WorkflowRunner.read_workflow_session(inner_dir) or {}
+    state = str(rec.get("state") or "").strip().lower()
+    stopping_mode = str(rec.get("stopping_mode") or "").strip().lower()
+    stop_req_present = WorkflowRunner.stop_request_path(inner_dir).is_file()
+    resume_req_present = WorkflowRunner.resume_request_path(inner_dir).is_file()
+    file_sigs: list[tuple[int, int]] = []
+    for candidate in (
+        runtime_dir / WorkflowConfig.SESSION_RECORD_NAME,
+        runtime_dir / "agent_states.json",
+        runtime_dir / WorkflowConfig.USAGE_RECORD_NAME,
+        runtime_dir / WorkflowConfig.HOST_LOG_NAME,
+        runtime_dir / WorkflowConfig.WORKFLOW_RUNTIME_DIR_NAME / "checkpoint.json",
+        inner_dir / "report.md",
+    ):
+        try:
+            st = candidate.stat()
+            file_sigs.append((int(st.st_mtime_ns), int(st.st_size)))
+        except OSError:
+            file_sigs.append((0, 0))
+    return (state, stopping_mode, stop_req_present, resume_req_present, tuple(file_sigs))
+
+
+async def _await_inner_resume_progress_aware(
+    workflow: RsiDefaultWorkflow,
+    resumed_dirs: Sequence[Path],
+) -> None:
+    """Wait for resumed detached inner sessions using progress-aware startup checks up to `HOST_STARTUP_TIMEOUT_SECONDS`."""
+    hard_cap = monotonic() + float(HOST_STARTUP_TIMEOUT_SECONDS)
+    stall_window = 20.0
+    last_progress: dict[Path, tuple[tuple[object, ...], float]] = {
+        d: (_snapshot_inner_lifecycle_progress_token(d), monotonic()) for d in resumed_dirs
+    }
+    pending_dirs = list(resumed_dirs)
+    while (
+        pending_dirs
+        and monotonic() < hard_cap
+        and not workflow.shutting_down
+        and not workflow.stop_requested.is_set()
+        and not workflow.task.should_stop
+    ):
+        now = monotonic()
+        still_waiting: list[Path] = []
+        for target_dir in pending_dirs:
+            rec = WorkflowRunner.read_workflow_session(target_dir)
+            state = str((rec or {}).get("state") or "").strip().lower()
+            if state in (
+                WorkflowState.RUNNING.value,
+                WorkflowState.FAILED.value,
+                WorkflowState.COMPLETED.value,
+            ):
+                continue
+            token = _snapshot_inner_lifecycle_progress_token(target_dir)
+            prev_token, last_change_at = last_progress[target_dir]
+            if token != prev_token:
+                last_progress[target_dir] = (token, now)
+                still_waiting.append(target_dir)
+            elif now - last_change_at < stall_window:
+                still_waiting.append(target_dir)
+        if not still_waiting:
+            break
+        pending_dirs = still_waiting
+        await asyncio.sleep(0.2)
+
+
+async def _await_inner_pause_progress_aware(
+    inner_dir: Path,
+    *,
+    stall_grace_seconds: float = 20.0,
+    max_wait_seconds: float | None = None,
+) -> bool:
+    """Wait cooperatively for `inner_dir` to finish pausing as long as shutdown progress advances."""
+    hard_ceiling = (
+        float(max_wait_seconds)
+        if max_wait_seconds is not None
+        else max(60.0, float(WorkflowConfig.STOP_TIMEOUT_SECONDS) * 2.0)
+    )
+    started = monotonic()
+    hard_deadline = started + hard_ceiling
+    last_token = _snapshot_inner_lifecycle_progress_token(inner_dir)
+    last_progress_at = started
+    while monotonic() < hard_deadline:
+        current = WorkflowRunner.read_workflow_session(inner_dir)
+        if (
+            current is None
+            or str(current.get("state") or "").strip().lower() != WorkflowState.RUNNING.value
+        ):
+            return True
+        now = monotonic()
+        token = _snapshot_inner_lifecycle_progress_token(inner_dir)
+        if token != last_token:
+            last_token = token
+            last_progress_at = now
+        elif now - last_progress_at >= stall_grace_seconds:
+            return False
+        await asyncio.sleep(0.2)
+    return False
 
 
 async def stop_managed_inner_sessions(
@@ -890,17 +970,8 @@ async def stop_managed_inner_sessions(
                 if snap.state != WorkflowState.RUNNING.value:
                     continue
                 write_private_text(WorkflowRunner.stop_request_path(inner_dir), "pause\n")
-                deadline = monotonic() + 15.0
-                while monotonic() < deadline:
-                    current = WorkflowRunner.read_workflow_session(inner_dir)
-                    if (
-                        current is None
-                        or str(current.get("state") or "").strip().lower()
-                        != WorkflowState.RUNNING.value
-                    ):
-                        break
-                    await asyncio.sleep(0.15)
-                else:
+                paused_cleanly = await _await_inner_pause_progress_aware(inner_dir)
+                if not paused_cleanly:
                     await WorkflowRunner.stop_workflow_session(
                         snap.session_name,
                         inner_dir.parent,

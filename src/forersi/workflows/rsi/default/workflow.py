@@ -12,11 +12,15 @@ validation/graduation handoff live in `candidate_overlay.py`.
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
+import hashlib
 import json
+import sqlite3
 import sys
 from asyncio import CancelledError
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
+from datetime import UTC, datetime
 from pathlib import Path
 from time import monotonic
 from typing import Any, ClassVar, Literal, cast
@@ -30,9 +34,16 @@ from forersi.agent_runtimes.usage.summary import (
 )
 from forersi.config import WorkflowConfig
 from forersi.reporting import BASELINE_ID
+from forersi.sessions.location import resolve_local_workflow_spec_dir
 from forersi.utils.paths import prune_covered_directories
 from forersi.workflow_runtimes.base_agent import BaseAgent
-from forersi.workflow_runtimes.exploration_pool import ExplorationItem
+from forersi.workflow_runtimes.exploration_pool import (
+    ACTIVE_EXPLORATION_STATUSES,
+    EXPLORATION_DB_FILENAME,
+    EXPLORATIONS_DIR_NAME,
+    ExplorationItem,
+    ExplorationPool,
+)
 from forersi.workflow_runtimes.exploration_pool.cycle_checkpoint import load_pool_checkpoint
 from forersi.workflow_runtimes.exploration_pool.lead_checker_workflow import (
     LeadCheckerPoolWorkflow,
@@ -74,8 +85,17 @@ from forersi.workflow_runtimes.runtime.run_settlement import (
 from forersi.workflow_runtimes.runtime.workflow_runner import WorkflowRunner
 from forersi.workflow_runtimes.types import WorkflowState
 from forersi.workflows.sidecar.knowledge.dossier import collect_settled_empirical_node_ids
-from forersi.workflows.sidecar.knowledge.live.attach import AttachedKnowledgeLiveSidecar
+from forersi.workflows.sidecar.knowledge.live.attach import (
+    ATTACHED_KNOWLEDGE_LIVE_SIDECAR_NAME,
+    AttachedKnowledgeLiveSidecar,
+)
 from forersi.workflows.sidecar.watchdog.attach import run_attached_watchdog_sidecar
+from forersi.workflows.task.default.overlay import (
+    ACTIVE_WORKFLOW_STATE_NAME,
+    WORKFLOW_SWITCH_REQUEST_NAME,
+    effective_active_workflow_dir,
+    parse_workflow_switch_request,
+)
 
 from . import KNOWLEDGE_DIR, PROMPTS_DIR
 from .candidate_overlay import write_upstream_graduation_handoff
@@ -155,19 +175,76 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
         self._cadence_synced_inners: set[Path] = set()
         self._pending_inner_roles_sync: dict[str, list[Any]] | None = None
         self.knowledge_live_sidecar = AttachedKnowledgeLiveSidecar(self)
+        self._knowledge_sidecar_task: asyncio.Task[None] | None = None
+        self._lead_subflow_active: bool = False
+        self._running_loop: asyncio.AbstractEventLoop | None = None
+
+    def _has_persisted_outer_knowledge_sidecar_state(self) -> bool:
+        """Return `True` when `<outer>/subworkflows/sidecar-knowledge-live/` holds prior work or pending review."""
+        sidecar_dir = (
+            self.session_directory
+            / WorkflowConfig.SUBWORKFLOWS_DIR_NAME
+            / ATTACHED_KNOWLEDGE_LIVE_SIDECAR_NAME
+        )
+        if not sidecar_dir.is_dir():
+            return False
+        wf_rt = sidecar_dir / WorkflowConfig.RUNTIME_DIR_NAME / WorkflowConfig.WORKFLOW_RUNTIME_DIR_NAME
+        if (wf_rt / "pending_review").is_dir() or (wf_rt / "pending_draft").is_dir():
+            return True
+        ckpt_file = wf_rt / "checkpoint.json"
+        if ckpt_file.is_file():
+            with suppress(OSError, ValueError, TypeError):
+                raw = json.loads(ckpt_file.read_text(encoding="utf-8"))
+                if isinstance(raw, Mapping) and (
+                    int(raw.get("curation_turn_number") or 0) > 0
+                    or bool(raw.get("pending_scout_focuses"))
+                    or bool((raw.get("pending_feedback") or "").strip())
+                ):
+                    return True
+        return False
+
+    def _should_start_outer_knowledge_sidecar(self) -> bool:
+        """Return `True` only when outer `rsi-default` has genuine outer knowledge work to curate."""
+        return (
+            self._has_unprocessed_outer_empirical_nodes()
+            or self._has_persisted_outer_knowledge_sidecar_state()
+        )
+
+    def _ensure_outer_knowledge_sidecar_running(self) -> None:
+        """Lazily spawn `self.knowledge_live_sidecar.run()` only when outer knowledge work exists."""
+        if (
+            self.shutting_down
+            or not self._lead_subflow_active
+            or self.stop_requested.is_set()
+            or self.task.should_stop
+        ):
+            return
+        if self._knowledge_sidecar_task is not None and not self._knowledge_sidecar_task.done():
+            return
+        with suppress(RuntimeError):
+            loop = asyncio.get_running_loop()
+            self._knowledge_sidecar_task = loop.create_task(self.knowledge_live_sidecar.run())
+
+    def notify_knowledge_curation_progress(self) -> None:
+        """Lazily start outer `knowledge_live_sidecar` once outer empirical candidates settle."""
+        if self._has_unprocessed_outer_empirical_nodes():
+            self._ensure_outer_knowledge_sidecar_running()
+        super().notify_knowledge_curation_progress()
 
     # ------------------------------------------------------------------
     # Primary lifecycle entry and teardown
     # ------------------------------------------------------------------
 
     async def run_lead_subflow(self, workspace_id: str) -> None:
-        """Drive `RSI_STATE_GRAPH` concurrently with attached `Watchdog` and `Knowledge` sidecars.
+        """Drive `RSI_STATE_GRAPH` concurrently with attached `Watchdog` and lazy `Knowledge` sidecar.
 
         Lifecycle flow:
             [resume] --> resume_paused_managed_inner_sessions
-            --> spawn Watchdog + Knowledge sidecars alongside `run_supervision_subflow`
-            --> [finally]: latch primary exit + drain sidecars uncancelled
+            --> spawn Watchdog sidecar (+ lazy Knowledge sidecar only when outer empirical work exists)
+            --> `run_supervision_subflow`
+            --> [finally]: latch primary exit + drain spawned sidecars uncancelled
         """
+        self._running_loop = asyncio.get_running_loop()
         self.lead_subflow_concluded = False
         if self.checkpoint.managed_inner_sessions:
             await self.refresh_combined_budget_usage_async(force=True)
@@ -178,8 +255,10 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
         resumed_inners: list[str] = []
         if self.resume and not self.standby:
             resumed_inners = await resume_paused_managed_inner_sessions(self)
+        self._lead_subflow_active = True
         watchdog_task = asyncio.create_task(run_attached_watchdog_sidecar(self))
-        knowledge_task = asyncio.create_task(self.knowledge_live_sidecar.run())
+        if self._should_start_outer_knowledge_sidecar():
+            self._ensure_outer_knowledge_sidecar_running()
         try:
             self.lead_subflow_concluded = await run_supervision_subflow(
                 self,
@@ -187,22 +266,43 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
                 resumed_inner_sessions=resumed_inners,
             )
         finally:
+            self._lead_subflow_active = False
             active_exc = sys.exc_info()[1]
             self._latch_lead_primary_exit(active_exc)
             concluding_completed = self.lead_subflow_concluded or self.is_concluding_as_completed()
             if active_exc is not None and not concluding_completed:
                 self.pausing_on_shutdown = True
-            await run_teardown_sequence(
-                lambda: drain_tasks_uncancelled((watchdog_task, knowledge_task), cancel=True),
-                lambda: self.knowledge_live_sidecar.close(completed=concluding_completed),
+            sidecar_tasks: list[asyncio.Task[Any]] = [watchdog_task]
+            if self._knowledge_sidecar_task is not None:
+                sidecar_tasks.append(self._knowledge_sidecar_task)
+            knowledge_started = (
+                self._knowledge_sidecar_task is not None
+                or self.knowledge_live_sidecar.subworkflow is not None
             )
+            await run_teardown_sequence(
+                lambda: drain_tasks_uncancelled(tuple(sidecar_tasks), cancel=True),
+                *(
+                    (lambda: self.knowledge_live_sidecar.close(completed=concluding_completed),)
+                    if knowledge_started
+                    else ()
+                ),
+            )
+            self._knowledge_sidecar_task = None
 
     async def close_workflow(self) -> None:
-        """Wake and close attached `Watchdog` and `Knowledge` sidecars before releasing workflow resources."""
+        """Wake and close attached `Watchdog` and any started `Knowledge` sidecar before releasing resources."""
         self.watchdog_wake.set()
         concluding_completed = self.lead_subflow_concluded or self.is_concluding_as_completed()
+        knowledge_started = (
+            self._knowledge_sidecar_task is not None
+            or self.knowledge_live_sidecar.subworkflow is not None
+        )
         await run_teardown_sequence(
-            lambda: self.knowledge_live_sidecar.close(completed=concluding_completed),
+            *(
+                (lambda: self.knowledge_live_sidecar.close(completed=concluding_completed),)
+                if knowledge_started
+                else ()
+            ),
             super().close_workflow,
         )
 
@@ -414,6 +514,78 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
         """Restore resident Coordinator state and refresh combined outer + inner budget accounting."""
         super().after_checkpoint_restored()
         self.refresh_combined_budget_usage(force=True)
+
+    def live_protected_workspace_ids(self) -> set[str]:
+        """Protect active/observed outer candidates AND any outer workspaces still referenced by managed inner sessions."""
+        protected = super().live_protected_workspace_ids()
+        if self.checkpoint.blind_check_candidate_id:
+            protected.add(self.checkpoint.blind_check_candidate_id.strip())
+        referenced_dirs: set[Path] = set()
+        if (
+            self.checkpoint.first_lap_hypothesis is not None
+            and self.checkpoint.first_lap_hypothesis.switched_workflow_dir.strip()
+        ):
+            with suppress(OSError):
+                referenced_dirs.add(
+                    Path(self.checkpoint.first_lap_hypothesis.switched_workflow_dir)
+                    .expanduser()
+                    .resolve()
+                )
+        for inner_dir in self.list_existing_managed_inner_directories(exclude_references=True):
+            runtime_dir = inner_dir / WorkflowConfig.RUNTIME_DIR_NAME
+            rec_path = runtime_dir / WorkflowConfig.SESSION_RECORD_NAME
+            if rec_path.is_file():
+                with suppress(OSError, UnicodeError, json.JSONDecodeError):
+                    rec_payload = json.loads(rec_path.read_text(encoding="utf-8"))
+                    if isinstance(rec_payload, Mapping):
+                        spec_dir = resolve_local_workflow_spec_dir(
+                            str(rec_payload.get("workflow_spec") or "")
+                        )
+                        if spec_dir is not None:
+                            referenced_dirs.add(spec_dir.resolve())
+            active_wf_path = runtime_dir / ACTIVE_WORKFLOW_STATE_NAME
+            if active_wf_path.is_file():
+                with suppress(OSError, UnicodeError, json.JSONDecodeError):
+                    payload = json.loads(active_wf_path.read_text(encoding="utf-8"))
+                    if isinstance(payload, Mapping):
+                        eff_dir = effective_active_workflow_dir(payload)
+                        if eff_dir is not None:
+                            referenced_dirs.add(eff_dir)
+                        prev_raw = str(payload.get("previous_workflow_dir") or "").strip()
+                        if (
+                            str(payload.get("status") or "").strip().lower() == "active"
+                            and prev_raw
+                        ):
+                            referenced_dirs.add(Path(prev_raw).expanduser().resolve())
+            switch_path = runtime_dir / WORKFLOW_SWITCH_REQUEST_NAME
+            if switch_path.is_file():
+                with suppress(OSError):
+                    req = parse_workflow_switch_request(
+                        switch_path.read_text(encoding="utf-8", errors="replace")
+                    )
+                    if req is not None:
+                        referenced_dirs.add(req.workflow_dir.expanduser().resolve())
+            db_file = inner_dir / EXPLORATIONS_DIR_NAME / EXPLORATION_DB_FILENAME
+            if db_file.is_file():
+                with suppress(OSError, sqlite3.Error, ValueError):
+                    for inner_item in ExplorationPool(inner_dir, read_only=True).list():
+                        if inner_item.status not in ACTIVE_EXPLORATION_STATUSES:
+                            continue
+                        raw_src = (inner_item.workflow_source or "").strip()
+                        if raw_src:
+                            src_path = Path(raw_src).expanduser()
+                            if src_path.name == "workflow.py":
+                                src_path = src_path.parent
+                            if src_path.exists():
+                                referenced_dirs.add(src_path.resolve())
+        if referenced_dirs:
+            for item in self.exploration_pool.list():
+                if item.exploration_id and item.code_workspace_path:
+                    with suppress(OSError):
+                        ws_resolved = Path(item.code_workspace_path).expanduser().resolve()
+                        if ws_resolved in referenced_dirs:
+                            protected.add(item.exploration_id)
+        return protected
 
     def extra_retire_cleanup(self) -> None:
         """Clear `observing_candidate_id` when retiring active candidates."""
@@ -727,27 +899,200 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
         self,
         gaps: Sequence[Mapping[str, str]],
         *,
+        candidate_id: str | None = None,
         flush_handoff: bool = True,
     ) -> None:
-        """Persist verified host read-only layer `file:line` gaps and update `upstream_graduation.md`."""
-        existing = {
-            str(e.get("host_file_line") or "").strip() for e in self.checkpoint.upstream_host_gaps
+        """Persist verified host read-only layer `file:line` gaps and recompute `upstream_graduation.md`."""
+        clean_cid = (candidate_id or "").strip().lstrip("#") or None
+        existing_by_loc = {
+            str(e.get("host_file_line") or "").strip(): idx
+            for idx, e in enumerate(self.checkpoint.upstream_host_gaps)
+            if str(e.get("host_file_line") or "").strip()
         }
         for raw_gap in gaps:
             loc = str(raw_gap.get("host_file_line") or "").strip()
             summary = str(raw_gap.get("summary") or "").strip()
-            if loc and summary and loc not in existing:
-                self.checkpoint.upstream_host_gaps.append(
-                    {
-                        "host_file_line": loc,
-                        "evidence_path": str(raw_gap.get("evidence_path") or "").strip(),
-                        "summary": summary,
-                    }
-                )
-                existing.add(loc)
+            if not loc or not summary:
+                continue
+            entry: dict[str, str] = {
+                "host_file_line": loc,
+                "evidence_path": str(raw_gap.get("evidence_path") or "").strip(),
+                "summary": summary,
+                "status": "open",
+            }
+            if clean_cid:
+                entry["candidate_id"] = clean_cid
+            if loc in existing_by_loc:
+                self.checkpoint.upstream_host_gaps[existing_by_loc[loc]] = entry
+            else:
+                existing_by_loc[loc] = len(self.checkpoint.upstream_host_gaps)
+                self.checkpoint.upstream_host_gaps.append(entry)
         self.save_checkpoint()
         if flush_handoff:
             write_upstream_graduation_handoff(self)
+
+    def reconcile_upstream_host_gaps(
+        self,
+        *,
+        resolved_or_falsified_locs: Sequence[str] = (),
+        invalidated_candidate_id: str | None = None,
+        flush_handoff: bool = True,
+    ) -> int:
+        """Remove falsified/resolved host gaps from `checkpoint.upstream_host_gaps` and recompute graduation."""
+        drop_locs = {loc.strip() for loc in resolved_or_falsified_locs if loc and loc.strip()}
+        drop_cid = (invalidated_candidate_id or "").strip().lstrip("#") or None
+        if not drop_locs and not drop_cid:
+            return 0
+        kept: list[dict[str, str]] = []
+        removed = 0
+        for entry in self.checkpoint.upstream_host_gaps:
+            loc = str(entry.get("host_file_line") or "").strip()
+            entry_cid = str(entry.get("candidate_id") or "").strip().lstrip("#")
+            if (loc and loc in drop_locs) or (drop_cid and entry_cid == drop_cid):
+                removed += 1
+                continue
+            kept.append(entry)
+        if removed:
+            self.checkpoint.upstream_host_gaps = kept
+            self.save_checkpoint()
+        if flush_handoff and (removed or drop_cid):
+            write_upstream_graduation_handoff(self)
+        return removed
+
+    def _stage_upstream_graduation_note_on_loop(
+        self,
+        note: str,
+        *,
+        source: str,
+        review_number: int | None,
+        inspected_paths: Sequence[str],
+    ) -> tuple[Path, str]:
+        """Persist a deduplicated outer Watchdog graduation note on the event-loop thread."""
+        cleaned = note.strip()
+        handoff_path = (self.shared_directory / "upstream_graduation.md").resolve()
+        if not cleaned:
+            return handoff_path, ""
+        norm_note = " ".join(cleaned.split())
+        existing_notes = {
+            " ".join(str(entry.get("note") or "").split())
+            for entry in self.checkpoint.watchdog_graduation_notes
+            if isinstance(entry, Mapping)
+        }
+        if norm_note not in existing_notes:
+            entry: dict[str, object] = {
+                "timestamp": datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%SZ"),
+                "source": source,
+                "note": cleaned,
+                "inspected_paths": [
+                    str(p).strip() for p in list(inspected_paths)[:6] if str(p).strip()
+                ],
+            }
+            if review_number is not None:
+                entry["review_number"] = int(review_number)
+            self.checkpoint.watchdog_graduation_notes.append(entry)
+            self.save_checkpoint()
+        return handoff_path, cleaned
+
+    def _notify_upstream_graduation_note_on_loop(
+        self,
+        handoff_path: Path,
+        cleaned: str,
+        source: str,
+    ) -> None:
+        """Emit the Coordinator graduation intent notice strictly on the event-loop thread."""
+        if not cleaned or self.shutting_down:
+            return
+        norm_note = " ".join(cleaned.split())
+        digest = hashlib.sha256(norm_note.encode("utf-8")).hexdigest()[:12]
+        self.emit_coordinator_event(
+            kind="intent_notice",
+            source=source,
+            summary=f"Recorded upstream graduation note in `{handoff_path}`: {cleaned}",
+            coalesce_key=f"upstream_graduation:{digest}",
+            relay_to_team=False,
+        )
+
+    async def record_upstream_graduation_note_async(
+        self,
+        note: str,
+        *,
+        source: str = "sidecar-watchdog",
+        review_number: int | None = None,
+        inspected_paths: Sequence[str] = (),
+    ) -> Path:
+        """Persist Watchdog graduation note on the event loop and project `upstream_graduation.md` off-loop."""
+        handoff_path, cleaned = self._stage_upstream_graduation_note_on_loop(
+            note,
+            source=source,
+            review_number=review_number,
+            inspected_paths=inspected_paths,
+        )
+        if not cleaned:
+            return handoff_path
+        handoff_path = await asyncio.to_thread(write_upstream_graduation_handoff, self)
+        self._notify_upstream_graduation_note_on_loop(handoff_path, cleaned, source=source)
+        return handoff_path
+
+    def record_upstream_graduation_note(
+        self,
+        note: str,
+        *,
+        source: str = "sidecar-watchdog",
+        review_number: int | None = None,
+        inspected_paths: Sequence[str] = (),
+    ) -> Path:
+        """Persist outer Watchdog graduation notes in `RsiCheckpoint` and project `upstream_graduation.md`.
+
+        Marshals checkpoint writes and Coordinator wakeups onto the workflow event loop if invoked
+        from a worker thread (`asyncio.to_thread`).
+        """
+        current_loop: asyncio.AbstractEventLoop | None = None
+        with suppress(RuntimeError):
+            current_loop = asyncio.get_running_loop()
+        target_loop = self._running_loop
+        if current_loop is None and target_loop is not None and not target_loop.is_closed():
+            stage_fut: concurrent.futures.Future[tuple[Path, str]] = concurrent.futures.Future()
+
+            def _run_stage() -> None:
+                if stage_fut.cancelled():
+                    return
+                try:
+                    stage_fut.set_result(
+                        self._stage_upstream_graduation_note_on_loop(
+                            note,
+                            source=source,
+                            review_number=review_number,
+                            inspected_paths=inspected_paths,
+                        )
+                    )
+                except BaseException as exc:
+                    stage_fut.set_exception(exc)
+
+            target_loop.call_soon_threadsafe(_run_stage)
+            handoff_path, cleaned = stage_fut.result(timeout=15.0)
+            if not cleaned:
+                return handoff_path
+            handoff_path = write_upstream_graduation_handoff(self)
+            if not target_loop.is_closed():
+                target_loop.call_soon_threadsafe(
+                    self._notify_upstream_graduation_note_on_loop,
+                    handoff_path,
+                    cleaned,
+                    source,
+                )
+            return handoff_path
+
+        handoff_path, cleaned = self._stage_upstream_graduation_note_on_loop(
+            note,
+            source=source,
+            review_number=review_number,
+            inspected_paths=inspected_paths,
+        )
+        if not cleaned:
+            return handoff_path
+        handoff_path = write_upstream_graduation_handoff(self)
+        self._notify_upstream_graduation_note_on_loop(handoff_path, cleaned, source=source)
+        return handoff_path
 
     def write_upstream_graduation_handoff(self) -> Path:
         """Publish `<session>/shared/upstream_graduation.md` for Infrastructure-layer graduation."""
@@ -958,13 +1303,16 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
         reason: str,
     ) -> dict[str, object]:
         """Invalidate flawed outer workflow measurements, demote bad `mature` candidates, or update quotas."""
-        return await self._execute_lead_watchdog_pool_repair(
+        result = await self._execute_lead_watchdog_pool_repair(
             invalidate_node_ids=invalidate_node_ids,
             demote_mature_node_ids=demote_mature_node_ids,
             role_quotas=role_quotas,
             reason=reason,
             active_id_attr="observing_candidate_id",
         )
+        if result.get("demoted") or result.get("invalidated"):
+            await asyncio.to_thread(write_upstream_graduation_handoff, self)
+        return result
 
     def apply_watchdog_exploration_policy(
         self,
@@ -1082,6 +1430,7 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
             return
 
         if target_layer == "outer":
+            self._ensure_outer_knowledge_sidecar_running()
             if flush_unsettled_batch:
                 self.knowledge_live_sidecar.request_flush(scout_focus=clean_focus)
             elif clean_focus is not None:
@@ -1103,6 +1452,7 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
                 and clean_focus is None
                 and self._has_unprocessed_outer_empirical_nodes()
             ):
+                self._ensure_outer_knowledge_sidecar_running()
                 self.knowledge_live_sidecar.request_flush()
             return
 
@@ -1113,6 +1463,7 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
                 and clean_focus is None
                 and self._has_unprocessed_outer_empirical_nodes()
             ):
+                self._ensure_outer_knowledge_sidecar_running()
                 self.knowledge_live_sidecar.request_flush()
             if not self.checkpoint.pending_inner_knowledge_flush:
                 self.checkpoint.pending_inner_knowledge_flush = True

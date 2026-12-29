@@ -148,7 +148,9 @@ def build_inner_launch_defaults(workflow: RsiDefaultWorkflow) -> dict[str, objec
     """Build exact host CLI inheritance defaults for launching a managed inner Task-layer session."""
     output_dir = str(workflow.session_directory.parent.resolve())
     cache_dir = str(workflow.cache_directory.resolve())
-    harness = str(workflow.config.harness or workflow.default_agent_config.harness)
+    harness = canonical_harness_name(
+        str(workflow.config.harness or workflow.default_agent_config.harness)
+    )
     entry_model = workflow.config.entry_model
     entry_effort = workflow.config.entry_effort
     elastic_slots = bool(workflow.config.elastic_slots)

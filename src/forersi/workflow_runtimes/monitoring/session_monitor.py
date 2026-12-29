@@ -362,6 +362,7 @@ class SessionMonitor:
                 )
                 if (
                     cleaned_overlay
+                    and allow_routine
                     and ref == primary_ref
                     and current.exists
                     and current.settled_items != last_overlay_checked_settled
@@ -990,7 +991,11 @@ def count_settled_nodes_for_workflow_source(
     session_dir: Path | None,
     workflow_dir: str,
 ) -> int:
-    """Count non-baseline settled (`mature`, `retired`, `rejected`) items matching `workflow_dir`."""
+    """Count substantive hardware-settled non-baseline items matching `workflow_dir`.
+
+    Excludes unprobed throwaway drafts, zero-hardware local retirements, and reused `--reference`
+    imports so overlay progress matches `hardware_settled_items` and `read_settled_non_baseline_count`.
+    """
     if (
         session_dir is None
         or not (session_dir / EXPLORATIONS_DIR_NAME / EXPLORATION_DB_FILENAME).is_file()
@@ -1004,7 +1009,10 @@ def count_settled_nodes_for_workflow_source(
             1
             for item in ExplorationPool(session_dir, read_only=True).list()
             if item.exploration_id != BASELINE_ID
+            and item.reused_from is None
             and item.status in ("mature", "retired", "rejected")
+            and not is_unprobed_draft_retirement(item)
+            and not is_zero_hardware_local_retirement(item)
             and matches_workflow_source(item.workflow_source, targets)
         )
     return 0

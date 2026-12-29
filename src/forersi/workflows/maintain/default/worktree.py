@@ -362,7 +362,30 @@ def provision_candidate_git_worktree(
     parent_workspace: Path,
 ) -> None:
     """Materialize `worktree_dir` from a derived parent checkout or detached `git worktree add`."""
-    if git_revision == "HEAD" and chosen_primary != BASELINE_ID and parent_workspace.is_dir():
+    if chosen_primary != BASELINE_ID and parent_workspace.is_dir():
+        if git_revision != "HEAD":
+            if is_git_working_tree_dirty(parent_workspace):
+                raise ToolError(
+                    f"Refusing explicit `git_revision={git_revision!r}` on non-baseline parent "
+                    f"#{chosen_primary} (`{parent_workspace}`) because it has uncommitted edits; "
+                    "keep `git_revision='HEAD'` to inherit the parent worktree, or anchor to "
+                    f"baseline `#{BASELINE_ID}`."
+                )
+            resolved_target = run_git_query(
+                repository_root, ["rev-parse", f"{git_revision}^{{commit}}"]
+            ).strip()
+            if not resolved_target:
+                raise ToolError(
+                    f"Unknown or invalid `git_revision` {git_revision!r} in `{repository_root}`."
+                )
+            parent_head = run_git_query(parent_workspace, ["rev-parse", "HEAD"]).strip()
+            if parent_head and resolved_target != parent_head:
+                raise ToolError(
+                    f"Explicit `git_revision={git_revision!r}` ({resolved_target[:12]}) conflicts "
+                    f"with non-baseline parent #{chosen_primary} HEAD ({parent_head[:12]}); "
+                    "keep `git_revision='HEAD'` to build on the parent worktree, or anchor to "
+                    f"baseline `#{BASELINE_ID}`."
+                )
         if not provision_workspace_checkout(
             parent_workspace, worktree_dir, overwrite_non_empty=True
         ):

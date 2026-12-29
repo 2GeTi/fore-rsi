@@ -455,8 +455,7 @@ class WorkflowRunner:
         process = psutil.Process()
         self.host_process = process
         stop_request = self.record_path.with_name(f".stop-{process.pid}")
-        if os.name == "nt":
-            stop_request.unlink(missing_ok=True)
+        stop_request.unlink(missing_ok=True)
 
         # Stage: drop resume/stop requests addressed to an earlier host before publishing this
         # host's identity, so a request written after publication is never discarded.
@@ -512,8 +511,7 @@ class WorkflowRunner:
                 with suppress(OSError, ValueError):
                     self.workflow.flush_usage(force=True)
             self.host_process = None
-            if os.name == "nt":
-                stop_request.unlink(missing_ok=True)
+            stop_request.unlink(missing_ok=True)
 
     # ------------------------------------------------------------------
     # Canonical session directory, process identity, and read-only queries
@@ -835,7 +833,12 @@ class WorkflowRunner:
         if isinstance(workflow_spec := record.get("workflow_spec"), str) and workflow_spec:
             session["workflow_spec"] = workflow_spec
         if isinstance(saved_harness := record.get("harness"), str) and saved_harness.strip():
-            session["harness"] = saved_harness.strip()
+            from forersi.agent_runtimes import canonical_harness_name
+
+            raw_harness = saved_harness.strip()
+            with suppress(ValueError):
+                raw_harness = canonical_harness_name(raw_harness)
+            session["harness"] = raw_harness
         if "state" in record:
             recorded_state = WorkflowState(record["state"])
             if is_ssh_mirror:
@@ -1389,6 +1392,11 @@ class WorkflowRunner:
                 session_root=session_root,
             )
         )
+        from forersi.agent_runtimes import canonical_harness_name
+
+        raw_saved_harness = str(record.get("harness") or AgentConfig.harness)
+        with suppress(ValueError):
+            raw_saved_harness = canonical_harness_name(raw_saved_harness)
         merged = WorkflowConfig(
             workflow_name=workflow_spec,
             task=resolved_task,
@@ -1398,7 +1406,7 @@ class WorkflowRunner:
             account_profiles=(
                 overrides.account_profiles if "--account-profile" in supplied_options else ()
             ),
-            harness=str(record.get("harness") or AgentConfig.harness),
+            harness=raw_saved_harness,
             entry_model=(
                 overrides.entry_model
                 if "--model" in supplied_options
@@ -1463,7 +1471,7 @@ class WorkflowRunner:
             read runtime/workflow.json (missing -> return None)
                 --> already terminal & no standby_pid --> return recorded state
                 --> match live host process by (pid, created_at)
-                    +-- live process found --> terminate (or write `.stop-<pid>` on Windows)
+                    +-- live process found --> write `.stop-<pid>` & terminate on POSIX
                                            --> poll until process exits
                                            +-- STOP_TIMEOUT elapsed --> kill descendants, then the host
                 --> re-read runtime/workflow.json --> verify clean terminal state --> return final_state
@@ -1554,123 +1562,129 @@ class WorkflowRunner:
             raise RuntimeError("Cancel the local runner task instead of stopping its own host.")
 
         stop_markers: list[Path] = []
-        for pid, _ in targets:
-            stop_marker = record_path.with_name(f".stop-{pid}")
-            try:
-                write_private_text(stop_marker, "stop\n")
-                stop_markers.append(stop_marker)
-            except OSError as error:
-                if not best_effort:
-                    raise
-                logger.warning("Failed to write stop marker {}: {}", stop_marker, error)
-
-        for pid, created_at in targets:
-            try:
-                process = WorkflowRunner.matching_workflow_process(pid, created_at)
-            except psutil.AccessDenied as error:
-                raise RuntimeError(
-                    f"Cannot inspect workflow host process {pid} for session {session_name!r}."
-                ) from error
-            if process is None:
-                continue
-            if os.name != "nt":
+        try:
+            for pid, _ in targets:
+                stop_marker = record_path.with_name(f".stop-{pid}")
                 try:
-                    process.terminate()
-                except psutil.NoSuchProcess:
-                    pass
+                    write_private_text(stop_marker, "stop\n")
+                    stop_markers.append(stop_marker)
+                except OSError as error:
+                    if not best_effort:
+                        raise
+                    logger.warning("Failed to write stop marker {}: {}", stop_marker, error)
+
+            for pid, created_at in targets:
+                try:
+                    process = WorkflowRunner.matching_workflow_process(pid, created_at)
                 except psutil.AccessDenied as error:
                     raise RuntimeError(
-                        f"Cannot stop workflow host process {pid} for session {session_name!r}."
+                        f"Cannot inspect workflow host process {pid} for session {session_name!r}."
                     ) from error
-            deadline = monotonic() + WorkflowConfig.STOP_TIMEOUT_SECONDS
-            killed = False
-            poll_interval = 0.015
-            while True:
-                try:
-                    current = WorkflowRunner.matching_workflow_process(pid, created_at)
-                except psutil.AccessDenied:
-                    current = None
-                if current is None:
-                    break
-                if not killed and monotonic() >= deadline:
-                    logger.warning(
-                        "Workflow host {} for session {!r} did not exit within {:.0f}s; killing its process tree.",
-                        pid,
-                        session_name,
-                        WorkflowConfig.STOP_TIMEOUT_SECONDS,
-                    )
-                    # Kill descendants first: once the host dies they are re-parented and can no
-                    # longer be found, leaving tool commands from app-server style runtimes behind.
+                if process is None:
+                    continue
+                if os.name != "nt":
                     try:
-                        descendants = current.children(recursive=True)
-                    except psutil.Error:
-                        descendants = []
-                    for descendant in descendants:
-                        with suppress(psutil.NoSuchProcess, psutil.AccessDenied):
-                            descendant.kill()
+                        process.terminate()
+                    except psutil.NoSuchProcess:
+                        pass
+                    except psutil.AccessDenied as error:
+                        raise RuntimeError(
+                            f"Cannot stop workflow host process {pid} for session {session_name!r}."
+                        ) from error
+                deadline = monotonic() + WorkflowConfig.STOP_TIMEOUT_SECONDS
+                killed = False
+                poll_interval = 0.015
+                while True:
                     try:
-                        current.kill()
-                    except (psutil.NoSuchProcess, psutil.AccessDenied):
+                        current = WorkflowRunner.matching_workflow_process(pid, created_at)
+                    except psutil.AccessDenied:
+                        current = None
+                    if current is None:
                         break
-                    killed = True
-                    deadline = monotonic() + 5.0
-                elif killed and monotonic() >= deadline:
-                    break
-                await asyncio.sleep(poll_interval)
-                poll_interval = min(WorkflowConfig.STOP_POLL_INTERVAL_SECONDS, poll_interval * 1.8)
+                    if not killed and monotonic() >= deadline:
+                        logger.warning(
+                            "Workflow host {} for session {!r} did not exit within {:.0f}s; killing its process tree.",
+                            pid,
+                            session_name,
+                            WorkflowConfig.STOP_TIMEOUT_SECONDS,
+                        )
+                        # Kill descendants first: once the host dies they are re-parented and can no
+                        # longer be found, leaving tool commands from app-server style runtimes behind.
+                        try:
+                            descendants = current.children(recursive=True)
+                        except psutil.Error:
+                            descendants = []
+                        for descendant in descendants:
+                            with suppress(psutil.NoSuchProcess, psutil.AccessDenied):
+                                descendant.kill()
+                        try:
+                            current.kill()
+                        except (psutil.NoSuchProcess, psutil.AccessDenied):
+                            break
+                        killed = True
+                        deadline = monotonic() + 5.0
+                    elif killed and monotonic() >= deadline:
+                        break
+                    await asyncio.sleep(poll_interval)
+                    poll_interval = min(
+                        WorkflowConfig.STOP_POLL_INTERVAL_SECONDS, poll_interval * 1.8
+                    )
 
-        stop_detached_recovery_helpers(session_dir)
+            stop_detached_recovery_helpers(session_dir)
 
-        if best_effort:
-            try:
-                settled_record = read_json_object(record_path)
-                if settled_record is not None and (
-                    settled_record.get("state") == WorkflowState.RUNNING.value
-                    or "pid" in settled_record
-                    or "standby_pid" in settled_record
-                ):
-                    if settled_record.get("state") == WorkflowState.RUNNING.value:
-                        settled_record["state"] = WorkflowState.STOPPED.value
-                    for field_name in (
-                        "pid",
-                        "process_created_at",
-                        "standby_pid",
-                        "standby_created_at",
+            if best_effort:
+                try:
+                    settled_record = read_json_object(record_path)
+                    if settled_record is not None and (
+                        settled_record.get("state") == WorkflowState.RUNNING.value
+                        or "pid" in settled_record
+                        or "standby_pid" in settled_record
                     ):
-                        settled_record.pop(field_name, None)
-                    write_private_text(record_path, json.dumps(settled_record, indent=2) + "\n")
-            except OSError as error:
-                logger.warning("Failed to persist stopped state to {}: {}", record_path, error)
-            return WorkflowState.STOPPED
+                        if settled_record.get("state") == WorkflowState.RUNNING.value:
+                            settled_record["state"] = WorkflowState.STOPPED.value
+                        for field_name in (
+                            "pid",
+                            "process_created_at",
+                            "standby_pid",
+                            "standby_created_at",
+                        ):
+                            settled_record.pop(field_name, None)
+                        write_private_text(record_path, json.dumps(settled_record, indent=2) + "\n")
+                except OSError as error:
+                    logger.warning("Failed to persist stopped state to {}: {}", record_path, error)
+                return WorkflowState.STOPPED
 
-        final_record = json.loads(record_path.read_text(encoding="utf-8"))
-        if not allow_relocated_record and final_record["session_name"] != session_name:
-            raise RuntimeError(f"Workflow session {session_name!r} changed while stopping.")
-        final_state = WorkflowRunner.observe_workflow_state(
-            WorkflowState(final_record["state"]),
-            final_record.get("pid"),
-            final_record.get("process_created_at"),
-        )
-        stale_standby = "standby_pid" in final_record or "standby_created_at" in final_record
-        if final_state == WorkflowState.INTERRUPTED or stale_standby:
-            if final_state == WorkflowState.INTERRUPTED:
-                final_record["state"] = WorkflowState.STOPPED
-                final_state = WorkflowState.STOPPED
-                for field_name in ("pid", "process_created_at"):
-                    final_record.pop(field_name, None)
-            for field_name in ("standby_pid", "standby_created_at"):
-                final_record.pop(field_name, None)
-            write_private_text(record_path, json.dumps(final_record, indent=2) + "\n")
-        for stop_marker in stop_markers:
-            with suppress(OSError):
-                stop_marker.unlink(missing_ok=True)
-        if not best_effort and teardown_leases:
-            workflow_cls = WorkflowRunner.resolve_saved_workflow_class(session_dir, final_record)
-            await workflow_cls.cleanup_stopped_session_resources(
-                session_dir,
-                reason=f"Session {session_name!r} stopped via CLI",
+            final_record = json.loads(record_path.read_text(encoding="utf-8"))
+            if not allow_relocated_record and final_record["session_name"] != session_name:
+                raise RuntimeError(f"Workflow session {session_name!r} changed while stopping.")
+            final_state = WorkflowRunner.observe_workflow_state(
+                WorkflowState(final_record["state"]),
+                final_record.get("pid"),
+                final_record.get("process_created_at"),
             )
-        return final_state
+            stale_standby = "standby_pid" in final_record or "standby_created_at" in final_record
+            if final_state == WorkflowState.INTERRUPTED or stale_standby:
+                if final_state == WorkflowState.INTERRUPTED:
+                    final_record["state"] = WorkflowState.STOPPED
+                    final_state = WorkflowState.STOPPED
+                    for field_name in ("pid", "process_created_at"):
+                        final_record.pop(field_name, None)
+                for field_name in ("standby_pid", "standby_created_at"):
+                    final_record.pop(field_name, None)
+                write_private_text(record_path, json.dumps(final_record, indent=2) + "\n")
+            if teardown_leases:
+                workflow_cls = WorkflowRunner.resolve_saved_workflow_class(
+                    session_dir, final_record
+                )
+                await workflow_cls.cleanup_stopped_session_resources(
+                    session_dir,
+                    reason=f"Session {session_name!r} stopped via CLI",
+                )
+            return final_state
+        finally:
+            for stop_marker in stop_markers:
+                with suppress(OSError):
+                    stop_marker.unlink(missing_ok=True)
 
     @staticmethod
     async def delete_workflow_session(session_name: str, output_dir: Path) -> None:
@@ -1854,6 +1868,9 @@ class WorkflowRunner:
         workflow = asyncio.create_task(self.workflow.run(workspace_id))
         workflow_cancel_sent = False
 
+        def stop_marker_exists() -> bool:
+            return stop_request.is_file()
+
         def cancel_workflow_once() -> None:
             nonlocal workflow_cancel_sent
             if not workflow_cancel_sent:
@@ -1865,7 +1882,7 @@ class WorkflowRunner:
             ownership_deadline = monotonic() + 2.0
             while True:
                 await asyncio.sleep(WorkflowConfig.STOP_POLL_INTERVAL_SECONDS)
-                if stop_request.is_file() or self.workflow.is_operator_host_stopping():
+                if stop_marker_exists() or self.workflow.is_operator_host_stopping():
                     self.workflow.mark_host_cancelled()
                     cancel_workflow_once()
                     return
@@ -1908,7 +1925,7 @@ class WorkflowRunner:
             current_task = asyncio.current_task()
             if (
                 self.workflow.is_operator_host_stopping()
-                or stop_request.is_file()
+                or stop_marker_exists()
                 or (
                     not workflow_failed_on_its_own
                     and current_task is not None
@@ -1932,7 +1949,7 @@ class WorkflowRunner:
                     await asyncio.wait(pending)
                 except asyncio.CancelledError:
                     outer_cancelled = True
-                    if self.workflow.is_operator_host_stopping() or stop_request.is_file():
+                    if self.workflow.is_operator_host_stopping() or stop_marker_exists():
                         self.workflow.mark_host_cancelled()
                     cancel_workflow_once()
             self.workflow._expected_terminal_socket = None
@@ -1942,7 +1959,7 @@ class WorkflowRunner:
             if (
                 not self.workflow._run_settlement.is_latched
                 and not outer_cancelled
-                and (self.workflow.is_operator_host_stopping() or stop_request.is_file())
+                and (self.workflow.is_operator_host_stopping() or stop_marker_exists())
             ):
                 self.workflow.mark_host_cancelled()
                 return WorkflowState.STOPPED
@@ -1956,7 +1973,7 @@ class WorkflowRunner:
         return self.workflow._run_settlement.apply_before_persistence(
             self.workflow,
             fallback_outcome=workflow.result(),
-            stop_marker_exists=stop_request.is_file(),
+            stop_marker_exists=stop_marker_exists(),
         )
 
     def _resolve_initial_operator_pause_state(
@@ -2085,11 +2102,16 @@ class WorkflowRunner:
                         else:
                             prior_paused_at = prior_stat.st_mtime_ns / 1_000_000_000.0
 
+        from forersi.agent_runtimes import canonical_harness_name
+
+        canonical_harness = self.workflow.default_agent_config.harness
+        with suppress(ValueError):
+            canonical_harness = canonical_harness_name(canonical_harness)
         record: dict[str, object] = {
             "session_name": self.session_name,
             "workflow_name": self.workflow.workflow_name,
             "workflow_spec": self.workflow_spec,
-            "harness": self.workflow.default_agent_config.harness,
+            "harness": canonical_harness,
             "entry_model": workflow_config.entry_model,
             "entry_effort": workflow_config.entry_effort,
             "max_attempts": workflow_config.max_attempts,

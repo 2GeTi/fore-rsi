@@ -38,6 +38,7 @@ class ForersiMaintainCheckpoint(LeadCheckerCheckpoint):
     active_candidate_id: str | None = None
     blind_check_candidate_id: str | None = None
     active_mode: Literal["evolve", "audit", "review_pr"] = "evolve"
+    locked_mode: Literal["evolve", "audit", "review_pr"] | None = None
     active_scope: Literal["small_local", "major_structural"] = "major_structural"
     allow_remote_pr_actions: bool = False
     current_stage: str = "scope_and_design"

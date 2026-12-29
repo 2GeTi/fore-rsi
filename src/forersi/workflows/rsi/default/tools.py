@@ -25,7 +25,8 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from forersi.agent_runtimes.tools.tool_mcp import register_agent_tool
 from forersi.config import AgentConfig, WorkflowConfig
 from forersi.reporting import BASELINE_ID
-from forersi.utils.paths import write_private_text
+from forersi.sessions.location import resolve_local_workflow_spec_dir
+from forersi.utils.paths import read_jsonl_objects, write_private_text
 from forersi.utils.prompt_renderer import merge_prompts
 from forersi.workflow_runtimes.base_agent import BaseAgent, ExpectedToolCalls
 from forersi.workflow_runtimes.evaluation.report import ExperimentMetricResult, MetricTarget
@@ -58,6 +59,13 @@ from forersi.workflow_runtimes.runtime.loader import copy_workflow_tree
 from forersi.workflow_runtimes.types import RequiredText
 from forersi.workflow_runtimes.workgroup import Workgroup
 from forersi.workflows.sidecar.watchdog.wakeup_monitor import WATCHDOG_CAUSAL_RESET_FILENAME
+from forersi.workflows.task.default.overlay import (
+    ACTIVE_WORKFLOW_STATE_NAME,
+    WORKFLOW_SWITCH_REQUEST_NAME,
+    effective_active_workflow_dir,
+    parse_workflow_switch_request,
+    write_workflow_switch_request,
+)
 
 from .candidate_overlay import (
     seed_baseline_workflow_candidate,
@@ -158,6 +166,7 @@ class EvidenceAndDynamicsReview(BaseModel):
     dynamics_and_imbalance_diagnosis: RequiredText = "Healthy inner dynamics."
     discovered_issues: list[str] = Field(default_factory=list)
     upstream_host_gaps: list[UpstreamHostGap] = Field(default_factory=list)
+    resolved_or_falsified_host_gaps: list[str] = Field(default_factory=list)
     requires_workflow_change: bool
     ready_to_settle_candidate_or_finish: bool = False
     is_structural_change: bool = False
@@ -229,6 +238,7 @@ class WorkflowCheckDecision(BaseModel):
     evidence_and_dynamics_defects: list[str] = Field(default_factory=list)
     approved: bool
     rejection_kind: RsiRejectionKind | None = None
+    falsified_host_gaps: list[str] = Field(default_factory=list)
     reason: RequiredText
     followup_notes: list[str] = Field(default_factory=list)
     confirmed_stop_condition: str | None = None
@@ -517,6 +527,7 @@ class SupervisorAgent(BaseAgent):
         dynamics_and_imbalance_diagnosis: str = "Healthy inner dynamics.",
         discovered_issues: list[str] | None = None,
         upstream_host_gaps: list[UpstreamHostGap] | None = None,
+        resolved_or_falsified_host_gaps: list[str] | None = None,
         ready_to_settle_candidate_or_finish: bool = False,
         is_structural_change: bool = False,
         target_bottleneck_summary: str | None = None,
@@ -545,6 +556,7 @@ class SupervisorAgent(BaseAgent):
                 dynamics_and_imbalance_diagnosis=dynamics_and_imbalance_diagnosis,
                 discovered_issues=discovered_issues or [],
                 upstream_host_gaps=upstream_host_gaps or [],
+                resolved_or_falsified_host_gaps=resolved_or_falsified_host_gaps or [],
                 requires_workflow_change=requires_workflow_change,
                 ready_to_settle_candidate_or_finish=ready_to_settle_candidate_or_finish,
                 is_structural_change=is_structural_change,
@@ -581,11 +593,20 @@ class SupervisorAgent(BaseAgent):
             raise ToolError(
                 "Provide `target_bottleneck_summary` when `requires_workflow_change=True`."
             )
+        if review.resolved_or_falsified_host_gaps:
+            self.workflow.reconcile_upstream_host_gaps(
+                resolved_or_falsified_locs=review.resolved_or_falsified_host_gaps,
+                flush_handoff=False,
+            )
         if review.upstream_host_gaps:
             self.workflow.record_upstream_host_gaps(
                 [g.model_dump(mode="json") for g in review.upstream_host_gaps],
+                candidate_id=(
+                    self.active_candidate_id or self.workflow.checkpoint.observing_candidate_id
+                ),
                 flush_handoff=False,
             )
+        if review.upstream_host_gaps or review.resolved_or_falsified_host_gaps:
             await asyncio.to_thread(self.workflow.write_upstream_graduation_handoff)
         self.current_review = review.model_copy(update={"inspected_files": verified})
         await asyncio.to_thread(write_latest_rsi_review_ledger, self.workflow, self.current_review)
@@ -748,9 +769,12 @@ class SupervisorAgent(BaseAgent):
             inner_ref,
             require_existing_record=False,
         )
-        switch_file = inner_dir / WorkflowConfig.RUNTIME_DIR_NAME / ".workflow-switch"
-        switch_file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        write_private_text(switch_file, str(cand_dir) + "\n")
+        switch_file = write_workflow_switch_request(
+            inner_dir,
+            action="deploy",
+            workflow_dir=cand_dir,
+            reason=target_mechanism.strip() or item.name,
+        )
         self.workflow.register_managed_inner_session(inner_ref, make_active=True)
         self.workflow.record_candidate_inner_session(cid, inner_ref, register_managed=True)
         self.workflow.checkpoint.observing_candidate_id = cid
@@ -817,6 +841,7 @@ class SupervisorAgent(BaseAgent):
         *,
         candidate_id: str | None = None,
         deployment_mode: WorkflowDeploymentMode | None = None,
+        deployed_inner_session: str | None = None,
         active_inner_session: str | None = None,
         observing_candidate_id: str | None = None,
         changed_files: list[str] | None = None,
@@ -841,6 +866,7 @@ class SupervisorAgent(BaseAgent):
                 action=action,
                 candidate_id=candidate_id,
                 deployment_mode=deployment_mode,
+                deployed_inner_session=deployed_inner_session,
                 active_inner_session=active_inner_session,
                 observing_candidate_id=observing_candidate_id,
                 changed_files=changed_files or [],
@@ -881,49 +907,19 @@ class SupervisorAgent(BaseAgent):
                     label=f"Candidate `#{cid}`",
                     require_hot_switch_compatible=(decision.deployment_mode == "hot_switch"),
                 )
-                if cid != BASELINE_ID and self.workflow.checkpoint.active_inner_session:
-                    _, _, inner_dir = resolve_monitored_session_target(
-                        self.workflow.session_directory.parent.resolve(),
-                        self.workflow.checkpoint.active_inner_session,
+                if cid != BASELINE_ID and (
+                    decision.deployed_inner_session
+                    or self.workflow.checkpoint.active_inner_session
+                    or self.workflow.checkpoint.candidate_inner_sessions.get(cid)
+                ):
+                    await asyncio.to_thread(
+                        _verify_candidate_inner_adoption_on_disk,
+                        self.workflow,
+                        candidate_id=cid,
+                        cand_dir=cand_dir,
+                        deployment_mode=decision.deployment_mode,
+                        deployed_inner_session=decision.deployed_inner_session,
                     )
-                    runtime_dir = inner_dir / WorkflowConfig.RUNTIME_DIR_NAME
-                    pending_switch = runtime_dir / ".workflow-switch"
-                    if pending_switch.is_file():
-                        staged_target = pending_switch.read_text(
-                            encoding="utf-8", errors="replace"
-                        ).strip()
-                        if staged_target == str(cand_dir):
-                            raise ToolError(
-                                f"Candidate `#{cid}` is still staged in `{pending_switch}` awaiting "
-                                f"inner turn-boundary adoption; submit `action='observe'` first and "
-                                "verify post-switch inner execution before `promote_candidate`."
-                            )
-                    if (
-                        decision.deployment_mode not in ("resume_reload", "clean_relaunch")
-                        and (runtime_dir / WorkflowConfig.SESSION_RECORD_NAME).is_file()
-                    ):
-                        active_wf_path = runtime_dir / "active_workflow.json"
-                        adopted_dir = ""
-                        if active_wf_path.is_file():
-                            try:
-                                active_payload = json.loads(
-                                    active_wf_path.read_text(encoding="utf-8")
-                                )
-                            except (OSError, json.JSONDecodeError):
-                                active_payload = {}
-                            if (
-                                isinstance(active_payload, dict)
-                                and active_payload.get("status") == "active"
-                            ):
-                                adopted_dir = str(active_payload.get("workflow_dir") or "").strip()
-                        if adopted_dir != str(cand_dir):
-                            raise ToolError(
-                                f"Candidate `#{cid}` has not been adopted as active in `{active_wf_path}` "
-                                "yet (or was rolled back on fault); deploy via `switch_inner_workflow` "
-                                "and `action='observe'` so post-switch inner nodes execute cleanly before "
-                                "`promote_candidate` (or set `deployment_mode='resume_reload'` / "
-                                "`'clean_relaunch'` only when relaunching offline)."
-                            )
             decision = decision.model_copy(update={"candidate_id": cid})
 
         self.pending_turn_decision = decision
@@ -1033,6 +1029,7 @@ class CheckerAgent(BaseAgent):
         substantive_velocity_and_synthesis_verified: bool = True,
         evidence_and_dynamics_defects: list[str] | None = None,
         rejection_kind: RsiRejectionKind | None = None,
+        falsified_host_gaps: list[str] | None = None,
         followup_notes: list[str] | None = None,
         confirmed_stop_condition: str | None = None,
     ) -> dict[str, object]:
@@ -1046,6 +1043,7 @@ class CheckerAgent(BaseAgent):
                 evidence_and_dynamics_defects=evidence_and_dynamics_defects or [],
                 approved=approved,
                 rejection_kind=rejection_kind,
+                falsified_host_gaps=falsified_host_gaps or [],
                 reason=reason,
                 followup_notes=followup_notes or [],
                 confirmed_stop_condition=confirmed_stop_condition,
@@ -1074,3 +1072,162 @@ class CheckerAgent(BaseAgent):
                 raise ToolError(f"`confirmed_stop_condition` must be in {allowed!r}.")
         self.pending_pass2 = decision
         return {"recorded": True, "approved": decision.approved}
+
+
+def _matches_candidate_workflow_path(raw_path: object, cand_dir: Path) -> bool:
+    """Return `True` when a saved `workflow_dir` / `workflow_spec` resolves to `cand_dir`."""
+    if not isinstance(raw_path, str) or not raw_path.strip():
+        return False
+    resolved_dir = resolve_local_workflow_spec_dir(raw_path.strip())
+    if resolved_dir is not None and resolved_dir.resolve() == cand_dir:
+        return True
+    with suppress(OSError):
+        raw_p = Path(raw_path.strip()).expanduser().resolve()
+        if raw_p == cand_dir or (raw_p.name == "workflow.py" and raw_p.parent == cand_dir):
+            return True
+    return False
+
+
+def _verify_candidate_inner_adoption_on_disk(
+    workflow: RsiDefaultWorkflow,
+    *,
+    candidate_id: str,
+    cand_dir: Path,
+    deployment_mode: WorkflowDeploymentMode | None,
+    deployed_inner_session: str | None,
+) -> None:
+    """Verify concrete on-disk inner adoption evidence across `hot_switch`, `resume_reload`, and `clean_relaunch`."""
+    output_root = workflow.session_directory.parent.resolve()
+    raw_refs: list[str] = []
+    if deployed_inner_session and deployed_inner_session.strip():
+        raw_refs.append(deployed_inner_session.strip())
+    if workflow.checkpoint.active_inner_session:
+        raw_refs.append(workflow.checkpoint.active_inner_session.strip())
+    for bound_ref in workflow.checkpoint.candidate_inner_sessions.get(candidate_id, ()):
+        if bound_ref and bound_ref.strip():
+            raw_refs.append(bound_ref.strip())
+
+    target_dirs: list[Path] = []
+    for ref in dict.fromkeys(raw_refs):
+        with suppress(ValueError):
+            _, _, candidate_inner = resolve_monitored_session_target(output_root, ref)
+            resolved_inner = candidate_inner.resolve()
+            if resolved_inner not in target_dirs:
+                target_dirs.append(resolved_inner)
+    if not target_dirs:
+        return
+
+    primary_inner = target_dirs[0]
+    primary_runtime = primary_inner / WorkflowConfig.RUNTIME_DIR_NAME
+    pending_switch = primary_runtime / WORKFLOW_SWITCH_REQUEST_NAME
+    if pending_switch.is_file():
+        pending_req = None
+        with suppress(OSError):
+            pending_req = parse_workflow_switch_request(
+                pending_switch.read_text(encoding="utf-8", errors="replace")
+            )
+        if (
+            pending_req is not None
+            and pending_req.action == "deploy"
+            and _matches_candidate_workflow_path(str(pending_req.workflow_dir), cand_dir)
+        ):
+            raise ToolError(
+                f"Candidate `#{candidate_id}` is still staged in `{pending_switch}` awaiting "
+                "inner turn-boundary adoption; submit `action='observe'` first and "
+                "verify post-switch inner execution before `promote_candidate`."
+            )
+
+    def _active_workflow_adopted(runtime_dir: Path) -> tuple[bool, bool]:
+        active_wf_path = runtime_dir / ACTIVE_WORKFLOW_STATE_NAME
+        if not active_wf_path.is_file():
+            return False, False
+        try:
+            active_payload = json.loads(active_wf_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return False, False
+        if not isinstance(active_payload, dict):
+            return False, False
+        status = str(active_payload.get("status") or "").strip().lower()
+        eff_dir = effective_active_workflow_dir(active_payload)
+        is_effective_active = eff_dir is not None and _matches_candidate_workflow_path(
+            str(eff_dir), cand_dir
+        )
+        is_rejected_or_rolled_back = (
+            status in ("rolled_back", "rejected")
+            and _matches_candidate_workflow_path(active_payload.get("workflow_dir"), cand_dir)
+            and not is_effective_active
+        )
+        return is_effective_active, is_rejected_or_rolled_back
+
+    def _workflow_record_adopted(runtime_dir: Path) -> bool:
+        rec_path = runtime_dir / WorkflowConfig.SESSION_RECORD_NAME
+        if not rec_path.is_file():
+            return False
+        try:
+            rec_payload = json.loads(rec_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return False
+        if not isinstance(rec_payload, dict):
+            return False
+        return _matches_candidate_workflow_path(rec_payload.get("workflow_spec"), cand_dir)
+
+    def _history_reload_adopted(runtime_dir: Path) -> bool:
+        history_path = runtime_dir / "workflow_archive" / "history.jsonl"
+        if not history_path.is_file():
+            return False
+        entries = read_jsonl_objects(history_path)
+        for entry in reversed(entries):
+            action = str(entry.get("action") or "").strip().lower()
+            if action == "rollback" and _matches_candidate_workflow_path(
+                entry.get("previous_workflow_spec"), cand_dir
+            ):
+                return False
+            if action == "resume_reload" and _matches_candidate_workflow_path(
+                entry.get("next_workflow_dir"), cand_dir
+            ):
+                return True
+        return False
+
+    if deployment_mode == "clean_relaunch":
+        for inner_dir in target_dirs:
+            runtime_dir = inner_dir / WorkflowConfig.RUNTIME_DIR_NAME
+            _, rolled_back = _active_workflow_adopted(runtime_dir)
+            if not rolled_back and _workflow_record_adopted(runtime_dir):
+                return
+        raise ToolError(
+            f"Candidate `#{candidate_id}` declared `deployment_mode='clean_relaunch'`, but no "
+            "attached or `deployed_inner_session` `runtime/workflow.json` records `workflow_spec` "
+            f"pointing to `{cand_dir}`. Relaunch and attach the inner session on `{cand_dir}` "
+            "before calling `promote_candidate`."
+        )
+
+    if deployment_mode == "resume_reload":
+        for inner_dir in target_dirs:
+            runtime_dir = inner_dir / WorkflowConfig.RUNTIME_DIR_NAME
+            active_ok, rolled_back = _active_workflow_adopted(runtime_dir)
+            if not _workflow_record_adopted(runtime_dir):
+                continue
+            if _history_reload_adopted(runtime_dir):
+                return
+            if not rolled_back and (
+                active_ok or not (runtime_dir / ACTIVE_WORKFLOW_STATE_NAME).is_file()
+            ):
+                return
+        raise ToolError(
+            f"Candidate `#{candidate_id}` declared `deployment_mode='resume_reload'`, but no "
+            "managed inner session's `runtime/workflow.json` (`workflow_spec`) confirms reload onto "
+            f"`{cand_dir}`. Run `forersi resume --workflow {cand_dir}` and observe post-reload "
+            "execution before calling `promote_candidate`."
+        )
+
+    if not (primary_runtime / WorkflowConfig.SESSION_RECORD_NAME).is_file():
+        return
+    active_ok, rolled_back = _active_workflow_adopted(primary_runtime)
+    if rolled_back or (not active_ok and not _workflow_record_adopted(primary_runtime)):
+        active_wf_path = primary_runtime / ACTIVE_WORKFLOW_STATE_NAME
+        raise ToolError(
+            f"Candidate `#{candidate_id}` has not been adopted as active in `{active_wf_path}` "
+            "yet (or was rolled back on fault); deploy via `switch_inner_workflow` "
+            "and `action='observe'` so post-switch inner nodes execute cleanly before "
+            "`promote_candidate`."
+        )

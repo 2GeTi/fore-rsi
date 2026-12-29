@@ -70,10 +70,12 @@ from forersi.workflow_runtimes.exploration_pool.task_state import (
 )
 from forersi.workflow_runtimes.handoffs.briefing import Turn1Briefing
 from forersi.workflow_runtimes.handoffs.roster import MAX_ON_DEMAND_PARALLEL_CHECKERS
+from forersi.workflow_runtimes.knowledge.resolver import SnapshottedKnowledge
 from forersi.workflow_runtimes.knowledge.shared_docs import (
     CODEBASE_HOTSPOTS_FILENAME,
     NETWORK_REACHABILITY_ENV_VAR,
 )
+from forersi.workflow_runtimes.knowledge.skills import SnapshottedSkill
 from forersi.workflow_runtimes.monitoring.budget_pacing import redact_worker_budget_figures
 from forersi.workflow_runtimes.monitoring.member_snapshot import build_saved_member_state_entry
 from forersi.workflow_runtimes.monitoring.sidebar_panes import sync_workflow_sidebar_panes
@@ -118,9 +120,12 @@ from .lease_teardown import (
     teardown_saved_checkpoint_leases,
 )
 from .overlay import (
+    BASE_VALIDATED_HOOK,
     WorkflowOverlay,
     WorkflowOverlayController,
     WorkflowValidationError,
+    merge_overlay_knowledge_mounts,
+    merge_overlay_skill_mounts,
     normalize_team_role_allocations,
 )
 from .pool_telemetry import (
@@ -173,7 +178,6 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
     knowledge_dirs: ClassVar[tuple[Path, ...]] = (KNOWLEDGE_DIR,)
     uses_resident_coordinator: ClassVar[bool] = True
     default_requires_warm_state_hygiene: ClassVar[bool] = False
-    explorer_quota_cap: int | None = None
     companion_role_names: ClassVar[frozenset[str]] = frozenset({"Checker", "Watchdog", "Knowledge"})
     required_team_role_names: ClassVar[tuple[str, ...]] = ("Explorer", "Checker")
     watchdog_preemptable_role_names: ClassVar[frozenset[str]] = frozenset(
@@ -197,6 +201,8 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         *,
         cache_directory: Path | None = None,
     ) -> None:
+        self._base_session_skills: tuple[SnapshottedSkill, ...] = ()
+        self._base_session_knowledge: tuple[SnapshottedKnowledge, ...] = ()
         self.overlays = WorkflowOverlayController(self)
         super().__init__(config, session_directory, cache_directory=cache_directory)
         self.overlays.refresh_base_knowledge_roots()
@@ -208,7 +214,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         self.checkpoint = TaskDefaultWorkflowCheckpoint()
         self.coordinator: CoordinatorAgent | None = None
 
-        self.explorer_quota_cap: int | None = type(self).explorer_quota_cap
+        self._explorer_quota_cap: int | None = type(self)._class_explorer_quota_cap()
         self.promotion_hooks = MaturePromotionHookRunner(self)
         self.checker_sidecar = AttachedCheckerSidecar(
             self,
@@ -252,6 +258,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                 --> on stop signal or worker fault: cancel workers & close Checker sidecar
                 --> finalize_run_outcome() (None on confirmed completion, STOPPED on pause/stop)
         """
+        self.overlays.bind_running_loop()
         if self.task.current_task is not None and not self.subworkflow_reparse_task:
             await self.apply_saved_task_quotas(self.task.current_task)
         if self.resume or self.standby:
@@ -615,6 +622,109 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
     # ------------------------------------------------------------------
     # Read-only session, quota, TUI, telemetry, and overlay queries
     # ------------------------------------------------------------------
+
+    @classmethod
+    def _class_explorer_quota_cap(cls) -> int | None:
+        """Read any integer `explorer_quota_cap` declared on a `TaskDefaultWorkflow` subclass."""
+        for base in cls.__mro__:
+            if base is TaskDefaultWorkflow or base.__name__ == "TaskDefaultWorkflow":
+                break
+            if "explorer_quota_cap" in base.__dict__:
+                raw_val = base.__dict__["explorer_quota_cap"]
+                if isinstance(raw_val, int) and not isinstance(raw_val, bool) and raw_val >= 1:
+                    return raw_val
+                if raw_val is None:
+                    return None
+        return None
+
+    @property
+    def explorer_quota_cap(self) -> int | None:
+        """Return active explorer concurrency cap (delegating reads to host on overlay delegates)."""
+        host = self.__dict__.get("_overlay_host")
+        if host is not None:
+            return host.explorer_quota_cap
+        return self._explorer_quota_cap
+
+    @explorer_quota_cap.setter
+    def explorer_quota_cap(self, value: int | None) -> None:
+        if "_overlay_host" in self.__dict__:
+            return
+        self._explorer_quota_cap = value
+
+    def __getattr__(self, name: str) -> Any:
+        """Read through host attributes on stateless overlay policy delegates without aliasing `__dict__`."""
+        host = self.__dict__.get("_overlay_host")
+        if host is not None:
+            return getattr(host, name)
+        raise AttributeError(f"{type(self).__name__!r} object has no attribute {name!r}")
+
+    @property
+    def base_session_skills(self) -> tuple[SnapshottedSkill, ...]:
+        """Return base session skills without transient active-overlay additions."""
+        host = self.__dict__.get("_overlay_host")
+        if host is not None:
+            return host.base_session_skills
+        return self._base_session_skills
+
+    @property
+    def base_session_knowledge(self) -> tuple[SnapshottedKnowledge, ...]:
+        """Return base session knowledge packages without transient active-overlay additions."""
+        host = self.__dict__.get("_overlay_host")
+        if host is not None:
+            return host.base_session_knowledge
+        return self._base_session_knowledge
+
+    @property
+    def session_skills(self) -> tuple[SnapshottedSkill, ...]:
+        """Return declarative derived skill mounts (base session skills plus active overlay skills)."""
+        host = self.__dict__.get("_overlay_host")
+        if host is not None:
+            binding = self.__dict__.get("_overlay_binding")
+            if isinstance(binding, WorkflowOverlay):
+                return merge_overlay_skill_mounts(
+                    host.base_session_skills,
+                    binding.snapshotted_extra_skills,
+                )
+            return host.session_skills
+        overlay = self.active_overlay
+        if overlay is None or not overlay.snapshotted_extra_skills:
+            return self._base_session_skills
+        return merge_overlay_skill_mounts(
+            self._base_session_skills,
+            overlay.snapshotted_extra_skills,
+        )
+
+    @session_skills.setter
+    def session_skills(self, value: tuple[SnapshottedSkill, ...]) -> None:
+        if "_overlay_host" in self.__dict__:
+            return
+        self._base_session_skills = tuple(value)
+
+    @property
+    def session_knowledge(self) -> tuple[SnapshottedKnowledge, ...]:
+        """Return declarative derived knowledge mounts (base packages plus active overlay packages)."""
+        host = self.__dict__.get("_overlay_host")
+        if host is not None:
+            binding = self.__dict__.get("_overlay_binding")
+            if isinstance(binding, WorkflowOverlay):
+                return merge_overlay_knowledge_mounts(
+                    host.base_session_knowledge,
+                    binding.snapshotted_extra_knowledge,
+                )
+            return host.session_knowledge
+        overlay = self.active_overlay
+        if overlay is None or not overlay.snapshotted_extra_knowledge:
+            return self._base_session_knowledge
+        return merge_overlay_knowledge_mounts(
+            self._base_session_knowledge,
+            overlay.snapshotted_extra_knowledge,
+        )
+
+    @session_knowledge.setter
+    def session_knowledge(self, value: tuple[SnapshottedKnowledge, ...]) -> None:
+        if "_overlay_host" in self.__dict__:
+            return
+        self._base_session_knowledge = tuple(value)
 
     @property
     def active_overlay(self) -> WorkflowOverlay | None:
@@ -1710,9 +1820,31 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         """Pin the active workflow overlay onto `exploration_id` so in-flight rules stay consistent."""
         self.overlays.pin_node(exploration_id)
 
-    async def activate_workflow_directory(self, candidate_dir: Path) -> WorkflowOverlay:
-        """Hot-switch this live session to `candidate_dir` while pinning in-flight nodes."""
-        return await self.overlays.activate_directory(candidate_dir)
+    async def activate_workflow_directory(
+        self,
+        candidate_dir: Path,
+        *,
+        push_to_fallback: bool = True,
+    ) -> WorkflowOverlay:
+        """Hot-switch this live session to an immutable inner snapshot of `candidate_dir`."""
+        return await self.overlays.activate_directory(
+            candidate_dir,
+            push_to_fallback=push_to_fallback,
+        )
+
+    async def rollback_workflow_directory(
+        self,
+        fallback_dir: Path,
+        *,
+        revoked_dir: Path | None = None,
+        reason: str = "",
+    ) -> WorkflowOverlay | None:
+        """Explicitly revoke a rejected overlay and roll back to `fallback_dir`."""
+        return await self.overlays.rollback_directory(
+            fallback_dir,
+            revoked_dir=revoked_dir,
+            reason=reason,
+        )
 
     def rollback_overlay(
         self,
@@ -1844,6 +1976,11 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         record_markdown: str | None = None,
     ) -> None:
         """Validate a derived candidate direction proposal before SQLite registration."""
+        if (
+            "_overlay_host" in self.__dict__
+            and BASE_VALIDATED_HOOK.get() == "validate_direction_submission"
+        ):
+            return
         if not submission.parent_exploration_ids:
             raise WorkflowValidationError(
                 "Derived exploration proposals require at least one parent anchor in `parent_exploration_ids`."
@@ -1887,6 +2024,11 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         evaluation_mode: EvaluationMode | None,
     ) -> None:
         """Validate physical submission contracts and dispatch optional workflow-overlay hooks."""
+        if (
+            "_overlay_host" in self.__dict__
+            and BASE_VALIDATED_HOOK.get() == "validate_exploration_submission"
+        ):
+            return
         effective_record = (
             render_exploration_record_markdown(item) if record_markdown is None else record_markdown
         )
@@ -1929,6 +2071,11 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         report: ExperimentReport,
     ) -> None:
         """Validate physical cleanup, evidence, and `artifacts/` contracts on `ExperimentReport` before persisting."""
+        if (
+            "_overlay_host" in self.__dict__
+            and BASE_VALIDATED_HOOK.get() == "validate_experiment_report"
+        ):
+            return
         if not report.resources_released:
             raise WorkflowValidationError(
                 "Release all per-item processes, ports, and hardware locks and set `resources_released=true` in `experiment_report.json` before submitting."
@@ -2019,6 +2166,11 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         conclusion_markdown: str | None = None,
     ) -> None:
         """Validate physical workspace and `'valid'`-measurement backing on conclusion or promotion submissions."""
+        if (
+            "_overlay_host" in self.__dict__
+            and BASE_VALIDATED_HOOK.get() == "validate_conclusion_submission"
+        ):
+            return
         if not analysis_summary.strip():
             raise WorkflowValidationError(
                 "Provide a non-empty `analysis_summary` explaining the measured outcome or promotion basis."

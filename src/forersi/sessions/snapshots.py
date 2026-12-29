@@ -175,6 +175,17 @@ def _snapshot_active_workflow_overlay_checked(session_directory: Path) -> tuple[
         return None, False
     if not isinstance(payload, dict):
         return None, True
+    raw_snapshot_dir = (
+        str(payload.get("snapshot_dir") or "").strip()
+        if payload.get("status") == "active"
+        else str(payload.get("fallback_snapshot_dir") or "").strip()
+    )
+    if raw_snapshot_dir:
+        snap_candidate = resolve_local_workflow_spec_dir(raw_snapshot_dir)
+        if snap_candidate is not None and is_inside(snap_candidate, session_root):
+            if portable_active.exists():
+                remove_directory_tree(portable_active, ignore_errors=True)
+            return None, True
     raw_effective_dir = (
         str(payload.get("workflow_dir") or "").strip()
         if payload.get("status") == "active"

@@ -14,15 +14,20 @@ Owns all outer candidate directory operations for `RsiDefaultWorkflow`:
 from __future__ import annotations
 
 import asyncio
+import json
+from collections.abc import Mapping
+from contextlib import suppress
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import ValidationError
 
+from forersi.config import WorkflowConfig
 from forersi.reporting import BASELINE_ID
+from forersi.sessions.location import resolve_local_workflow_spec_dir
 from forersi.utils.math_text import contains_cjk
-from forersi.utils.paths import write_private_text
+from forersi.utils.paths import read_jsonl_objects, write_private_text
 from forersi.workflow_runtimes.evaluation.report import ExperimentMetricResult, MetricTarget
 from forersi.workflow_runtimes.exploration_pool import ExplorationItem, ExplorationSubmission
 from forersi.workflow_runtimes.monitoring.budget_pacing import find_managed_inner_directories
@@ -35,7 +40,11 @@ from forersi.workflow_runtimes.runtime.loader import (
 from forersi.workflow_runtimes.standards import PRINCIPLES_DIR, resolve_principle_paths
 from forersi.workflow_runtimes.workflow_check import verify_workflow_contracts
 from forersi.workflow_runtimes.workflow_check.hygiene import check_workflow_hygiene
-from forersi.workflows.task.default.overlay import find_hot_switch_incompatible_overrides
+from forersi.workflows.task.default.overlay import (
+    ACTIVE_WORKFLOW_STATE_NAME,
+    effective_active_workflow_dir,
+    find_hot_switch_incompatible_overrides,
+)
 
 from .inner_sessions import validate_non_recursive_inner_session
 
@@ -307,13 +316,146 @@ def write_latest_rsi_review_ledger(
     return review_file
 
 
-def write_upstream_graduation_handoff(workflow: RsiDefaultWorkflow) -> Path:
-    """Publish the structured L2 -> L3 `<session>/shared/upstream_graduation.md` handoff contract.
+def _collect_rolled_back_overlay_dirs(workflow: RsiDefaultWorkflow) -> set[Path]:
+    """Return candidate workflow directories whose latest inner state ended in `rolled_back` or `rejected`.
 
-    Called by `RsiDefaultWorkflow.write_upstream_graduation_handoff` after blind promotion, host-gap
-    recording, and session closeout. Consumed directly by Layer-3 `forersi-maintain --reference <session>`
-    to generalize verified delta-only workflow upgrades and host gaps back into core ForeRSI modules
-    with anti-regression reconciliation.
+    Replays `history.jsonl` chronologically per managed inner session tracking a single current
+    active overlay per inner session, then overlays that inner session's `active_workflow.json`
+    final state (including `fallback_dir` when rolled back or rejected) and `workflow.json`
+    `workflow_spec`.
+    """
+    rolled_back: set[Path] = set()
+    active_dirs: set[Path] = set()
+    for inner_dir in find_managed_inner_directories(workflow.session_directory):
+        runtime_dir = inner_dir / WorkflowConfig.RUNTIME_DIR_NAME
+        inner_rolled_back: set[Path] = set()
+        inner_current_active: Path | None = None
+        last_history_action: dict[Path, str] = {}
+
+        history_path = runtime_dir / "workflow_archive" / "history.jsonl"
+        if history_path.is_file():
+            for entry in read_jsonl_objects(history_path):
+                action = str(entry.get("action") or "").strip().lower()
+                prev_raw = str(entry.get("previous_workflow_spec") or "").strip()
+                next_raw = str(
+                    entry.get("next_workflow_dir") or entry.get("next_workflow_spec") or ""
+                ).strip()
+                if action == "rollback":
+                    if prev_raw:
+                        with suppress(OSError):
+                            prev_resolved = Path(prev_raw).expanduser().resolve()
+                            inner_rolled_back.add(prev_resolved)
+                            if inner_current_active == prev_resolved:
+                                inner_current_active = None
+                            last_history_action[prev_resolved] = "rollback"
+                    if next_raw:
+                        resolved_fb = resolve_local_workflow_spec_dir(next_raw)
+                        if resolved_fb is not None:
+                            fb_path = resolved_fb.resolve()
+                            inner_rolled_back.discard(fb_path)
+                            inner_current_active = fb_path
+                            last_history_action[fb_path] = "rollback_fallback"
+                        else:
+                            inner_current_active = None
+                elif action in ("hot_switch", "resume_reload") and next_raw:
+                    resolved_next = resolve_local_workflow_spec_dir(next_raw)
+                    if resolved_next is not None:
+                        next_resolved = resolved_next.resolve()
+                        inner_rolled_back.discard(next_resolved)
+                        inner_current_active = next_resolved
+                        last_history_action[next_resolved] = action
+                    else:
+                        with suppress(OSError):
+                            next_resolved = Path(next_raw).expanduser().resolve()
+                            inner_rolled_back.discard(next_resolved)
+                            inner_current_active = next_resolved
+                            last_history_action[next_resolved] = action
+
+        rec_spec_dir: Path | None = None
+        rec_path = runtime_dir / WorkflowConfig.SESSION_RECORD_NAME
+        if rec_path.is_file():
+            with suppress(OSError, UnicodeError, json.JSONDecodeError):
+                rec_payload = json.loads(rec_path.read_text(encoding="utf-8"))
+                if isinstance(rec_payload, Mapping):
+                    resolved_rec = resolve_local_workflow_spec_dir(
+                        str(rec_payload.get("workflow_spec") or "")
+                    )
+                    if resolved_rec is not None:
+                        rec_spec_dir = resolved_rec.resolve()
+
+        active_path = runtime_dir / ACTIVE_WORKFLOW_STATE_NAME
+        if active_path.is_file():
+            with suppress(OSError, UnicodeError, json.JSONDecodeError):
+                payload = json.loads(active_path.read_text(encoding="utf-8"))
+                if isinstance(payload, Mapping):
+                    status = str(payload.get("status") or "").strip().lower()
+                    eff_dir = effective_active_workflow_dir(payload)
+                    if status == "active":
+                        inner_current_active = eff_dir
+                        if eff_dir is not None:
+                            inner_rolled_back.discard(eff_dir)
+                    elif status in ("rolled_back", "rejected"):
+                        wf_raw = str(payload.get("workflow_dir") or "").strip()
+                        failed_dir: Path | None = None
+                        if wf_raw:
+                            with suppress(OSError):
+                                failed_dir = Path(wf_raw).expanduser().resolve()
+                        reloaded_after_rollback = (
+                            failed_dir is not None
+                            and rec_spec_dir == failed_dir
+                            and last_history_action.get(failed_dir) == "resume_reload"
+                        )
+                        if reloaded_after_rollback and failed_dir is not None:
+                            inner_rolled_back.discard(failed_dir)
+                            inner_current_active = failed_dir
+                        else:
+                            if failed_dir is not None:
+                                inner_rolled_back.add(failed_dir)
+                            if eff_dir is not None and eff_dir != failed_dir:
+                                inner_rolled_back.discard(eff_dir)
+                                inner_current_active = eff_dir
+                            else:
+                                inner_current_active = None
+        elif rec_spec_dir is not None:
+            inner_rolled_back.discard(rec_spec_dir)
+            inner_current_active = rec_spec_dir
+
+        rolled_back |= inner_rolled_back
+        if inner_current_active is not None:
+            active_dirs.add(inner_current_active)
+    return rolled_back - active_dirs
+
+
+def _compute_superseded_mature_ids(mature_items: list[ExplorationItem]) -> dict[str, list[str]]:
+    """Map each superseded mature `exploration_id` to the mature descendant IDs that cover its lineage."""
+    mature_by_id = {
+        it.exploration_id: it for it in mature_items if it.exploration_id is not None
+    }
+    superseded_by: dict[str, list[str]] = {}
+    for item in mature_items:
+        desc_id = item.exploration_id
+        if not desc_id or desc_id == BASELINE_ID:
+            continue
+        stack = [pid for pid in item.parent_exploration_ids if pid in mature_by_id]
+        visited: set[str] = set()
+        while stack:
+            anc_id = stack.pop()
+            if anc_id in visited or anc_id in (desc_id, BASELINE_ID):
+                continue
+            visited.add(anc_id)
+            superseded_by.setdefault(anc_id, []).append(desc_id)
+            anc_item = mature_by_id.get(anc_id)
+            if anc_item is not None:
+                stack.extend(pid for pid in anc_item.parent_exploration_ids if pid in mature_by_id)
+    return superseded_by
+
+
+def write_upstream_graduation_handoff(workflow: RsiDefaultWorkflow) -> Path:
+    """Recompute the pure read-only L2 -> L3 `<session>/shared/upstream_graduation.md` projection.
+
+    Recomputed automatically on every state-machine mutation (promotion, retirement, blind-check
+    rejection, Watchdog demotion, first-lap rollback, host-gap reconciliation, and closeout) so
+    falsified host gaps, rolled-back overlays, and superseded ancestor deltas never poison L3.
     """
     handoff_path = (workflow.session_directory / "shared" / "upstream_graduation.md").resolve()
     handoff_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -324,47 +466,111 @@ def write_upstream_graduation_handoff(workflow: RsiDefaultWorkflow) -> Path:
         if it.status == "mature"
         and (it.exploration_id != BASELINE_ID or workflow.checkpoint.cold_start_baseline)
     ]
+    rolled_back_dirs = _collect_rolled_back_overlay_dirs(workflow)
     baseline_dir = workflow.baseline_workspace_path()
     baseline_files = (
         collect_workflow_files(baseline_dir)
         if baseline_dir is not None and baseline_dir.is_dir()
         else {}
     )
+
+    active_mature: list[ExplorationItem] = []
+    rolled_back_mature_notes: list[str] = []
+    for item in mature:
+        cand_resolved = (
+            Path(item.code_workspace_path).expanduser().resolve()
+            if item.code_workspace_path
+            else None
+        )
+        if cand_resolved is not None and cand_resolved in rolled_back_dirs:
+            rolled_back_mature_notes.append(
+                f"- `#{item.exploration_id}` ({item.name}; `{cand_resolved}`): "
+                "excluded from active graduation because inner runtime rolled back or rejected this overlay."
+            )
+            continue
+        active_mature.append(item)
+
+    superseded_by = _compute_superseded_mature_ids(active_mature)
     changed_labels: list[str] = []
     blind_verified_changed_labels: list[str] = []
     promoted_summaries: list[str] = []
-    for item in mature:
+
+    # Traverse frontier heads (non-superseded mature candidates) first so superseded ancestors
+    # do not emit obsolete duplicate file entries for files already superseded by a mature child.
+    frontier_mature = [
+        it for it in active_mature if (it.exploration_id or "") not in superseded_by
+    ]
+    ancestor_mature = [
+        it for it in active_mature if (it.exploration_id or "") in superseded_by
+    ]
+    for item in (*frontier_mature, *ancestor_mature):
+        eid = item.exploration_id or ""
         parents_str = ", ".join(f"#{p}" for p in item.parent_exploration_ids) or "root"
         checker_tag = item.checker_name or "unrecorded"
         is_blind_verified_non_baseline = (
-            item.exploration_id != BASELINE_ID
+            eid != BASELINE_ID
             and bool(item.checker_name)
             and item.checker_name != "host-bootstrap"
         )
+        superseded_tag = (
+            f"; superseded by {', '.join(f'`#{d}`' for d in superseded_by[eid])}"
+            if eid in superseded_by
+            else ""
+        )
         summary_txt = " ".join((item.analysis_summary or item.experiment_summary or "").split())
         promoted_summaries.append(
-            f"- `#{item.exploration_id}` ({item.name}; parents: `{parents_str}`; "
-            f"blind Checker: `{checker_tag}`): {summary_txt or 'See candidate directory and inner artifacts.'}"
+            f"- `#{eid}` ({item.name}; parents: `{parents_str}`; "
+            f"blind Checker: `{checker_tag}`{superseded_tag}): "
+            f"{summary_txt or 'See candidate directory and inner artifacts.'}"
         )
+        if eid in superseded_by:
+            continue
         if not item.code_workspace_path or not Path(item.code_workspace_path).is_dir():
             continue
         cand_dir = Path(item.code_workspace_path).resolve()
         cand_files = collect_workflow_files(cand_dir)
         for rel_path, content in sorted(cand_files.items()):
             if baseline_files.get(rel_path) != content:
-                label = f"- `#{item.exploration_id}` `{rel_path}` (`{cand_dir / rel_path}`)"
+                label = f"- `#{eid}` `{rel_path}` (`{cand_dir / rel_path}`)"
                 changed_labels.append(label)
                 if is_blind_verified_non_baseline:
                     blind_verified_changed_labels.append(label)
         for rel_path in sorted(set(baseline_files) - set(cand_files)):
-            label = f"- `#{item.exploration_id}` `{rel_path}` (deleted)"
+            label = f"- `#{eid}` `{rel_path}` (deleted)"
             changed_labels.append(label)
             if is_blind_verified_non_baseline:
                 blind_verified_changed_labels.append(label)
 
+    open_host_gaps = [
+        g
+        for g in workflow.checkpoint.upstream_host_gaps
+        if str(g.get("status") or "open").strip().lower() == "open"
+        and str(g.get("host_file_line") or "").strip()
+        and str(g.get("summary") or "").strip()
+    ]
+
+    watchdog_note_lines: list[str] = []
+    for raw_note in workflow.checkpoint.watchdog_graduation_notes:
+        if not isinstance(raw_note, Mapping):
+            continue
+        body = str(raw_note.get("note") or "").strip()
+        if not body:
+            continue
+        stamp = str(raw_note.get("timestamp") or "").strip()
+        source = str(raw_note.get("source") or "sidecar-watchdog").strip()
+        rev_num = raw_note.get("review_number")
+        rev_tag = f" check-in #{rev_num}" if isinstance(rev_num, int) and not isinstance(rev_num, bool) else ""
+        header_line = f"### [{stamp}] `{source}`{rev_tag}" if stamp else f"### `{source}`{rev_tag}"
+        watchdog_note_lines.extend(["", header_line, body])
+        raw_ev = raw_note.get("inspected_paths")
+        if isinstance(raw_ev, list):
+            ev_text = ", ".join(f"`{p}`" for p in raw_ev[:6] if str(p).strip())
+            if ev_text:
+                watchdog_note_lines.append(f"- Primary evidence: {ev_text}")
+
     if blind_verified_changed_labels:
         graduation_status = "ready_for_l3_graduation"
-    elif workflow.checkpoint.upstream_host_gaps:
+    elif open_host_gaps or watchdog_note_lines:
         graduation_status = "host_gaps_only_unverified"
     else:
         graduation_status = "baseline_only"
@@ -400,16 +606,26 @@ def write_upstream_graduation_handoff(workflow: RsiDefaultWorkflow) -> Path:
         "## Blind-Verified Mature Workflow Candidates",
         *(promoted_summaries or ["- None promoted beyond baseline #0 yet."]),
         "",
-        "## Verified Mature Delta Files",
+        "## Verified Mature Delta Files (Active Frontier Coverage)",
         *(changed_labels or ["- None promoted beyond baseline #0 yet."]),
+        *(
+            ["", "## Rolled-Back / Excluded Candidates", *rolled_back_mature_notes]
+            if rolled_back_mature_notes
+            else []
+        ),
         "",
         "## Reported Host Read-Only Layer Gaps (Pending Independent L3 Verification)",
         *(
             [
                 f"- `{g.get('host_file_line')}`: {g.get('summary')} (`{g.get('evidence_path')}`)"
-                for g in workflow.checkpoint.upstream_host_gaps
+                for g in open_host_gaps
             ]
             or ["- None recorded."]
+        ),
+        *(
+            ["", "## Outer Watchdog Graduation Notes", *watchdog_note_lines]
+            if watchdog_note_lines
+            else []
         ),
     ]
     write_private_text(handoff_path, "\n".join(lines).rstrip() + "\n")

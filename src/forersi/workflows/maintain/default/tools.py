@@ -47,6 +47,7 @@ from forersi.workflows.rsi.change_ledger import run_git_query
 from .validators import (
     BlindTechnicalReview,
     MaintenanceCheckDecision,
+    MaintenanceMode,
     MaintenanceTurnDecision,
     ScopeAndDesignPlan,
     SliceExecutionReport,
@@ -103,6 +104,7 @@ class CoordinatorAgent(BaseCoordinatorAgent):
         task_submission: TaskSubmissionInput = None,
         submission_file: SubmissionFileInput = None,
         *,
+        maintenance_mode: MaintenanceMode | None = None,
         allow_remote_pr_actions: bool | None = None,
         flush_knowledge_curation: bool = False,
         knowledge_scout_focus: str | None = None,
@@ -112,6 +114,8 @@ class CoordinatorAgent(BaseCoordinatorAgent):
         prior_revision = workflow.task.current_task
         prior_watchdog_auto = workflow.checkpoint.watchdog_auto_allocation
         prior_allow_remote = workflow.checkpoint.allow_remote_pr_actions
+        prior_active_mode = workflow.checkpoint.active_mode
+        prior_locked_mode = workflow.checkpoint.locked_mode
         if prior_revision is not None:
             resolved = resolve_coordinator_task_submission(
                 task_submission,
@@ -122,6 +126,9 @@ class CoordinatorAgent(BaseCoordinatorAgent):
                 prior_revision.task_submission.agent_team.roles,
                 resolved.agent_team.roles,
             )
+        if maintenance_mode is not None:
+            workflow.checkpoint.active_mode = maintenance_mode
+            workflow.checkpoint.locked_mode = maintenance_mode
         if allow_remote_pr_actions is not None:
             workflow.checkpoint.allow_remote_pr_actions = bool(allow_remote_pr_actions)
         elif prior_revision is None:
@@ -140,10 +147,14 @@ class CoordinatorAgent(BaseCoordinatorAgent):
         except BaseException:
             workflow.checkpoint.watchdog_auto_allocation = prior_watchdog_auto
             workflow.checkpoint.allow_remote_pr_actions = prior_allow_remote
+            workflow.checkpoint.active_mode = prior_active_mode
+            workflow.checkpoint.locked_mode = prior_locked_mode
             raise
         workflow.save_checkpoint()
         return {
             **result,
+            "maintenance_mode": workflow.checkpoint.active_mode,
+            "locked_mode": workflow.checkpoint.locked_mode,
             "allow_remote_pr_actions": workflow.checkpoint.allow_remote_pr_actions,
             **workflow.apply_coordinator_knowledge_curation_directive(
                 reason="Coordinator requested live knowledge curation or blind-spot scouting.",
@@ -302,6 +313,16 @@ async def create_maintenance_candidate(
             "Complete Stage 1 (`submit_scope_and_design_plan`) before calling "
             "`create_maintenance_candidate`."
         )
+    effective_mode = (
+        maintainer.current_plan.mode
+        if maintainer.current_plan is not None
+        else workflow.checkpoint.active_mode
+    )
+    if effective_mode == "audit" or workflow.checkpoint.locked_mode == "audit":
+        raise ToolError(
+            "Read-only `audit` mode cannot allocate `#1+` candidate worktrees; use `mode='evolve'` "
+            "for repository modifications."
+        )
 
     raw_repo = (
         repository_path.strip()
@@ -405,6 +426,9 @@ async def create_maintenance_candidate(
     head_sha = (await asyncio.to_thread(run_git_query, worktree_dir, ["rev-parse", "HEAD"])).strip()
     if head_sha:
         workflow.checkpoint.candidate_base_revisions[created_id] = head_sha
+    if effective_mode != "review_pr":
+        workflow.checkpoint.active_mode = "evolve"
+        workflow.checkpoint.locked_mode = "evolve"
     maintainer.active_candidate_id = created_id
     workflow.checkpoint.active_candidate_id = created_id
     maintainer.sync_turn_active_work_bindings()
