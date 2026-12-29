@@ -23,6 +23,7 @@ from textual.widgets import Button, Input, Static
 from forersi.agent_runtimes.account_profiles import (
     ISOLATED_PROFILE_HARNESSES,
     ApiKeyProbeError,
+    SessionAuthSnapshot,
     active_account_profile_id,
     active_account_profile_stamp,
     apply_account_pool_action,
@@ -39,22 +40,25 @@ from forersi.agent_runtimes.quota_monitor import (
     refresh_account,
 )
 from forersi.agent_runtimes.usage.summary import TokenUsage
-from forersi.ui.tui.work_progress.budget.accounts import (
-    AccountActionButton,
-    DesktopAgySyncRow,
+from forersi.ui.tui.work_progress.budget.account_model import (
     HarnessAccountStatus,
-    SavedProfileRow,
     apikey_toggle_action_label,
     bracket_button_label,
-    execute_account_action_button,
+    execute_account_action,
     format_session_api_keys_placeholder,
     logout_action_label,
     oauth_mode_action_label,
-    open_harness_login_pane,
+    owning_budget_session_dir,
     primary_login_action_label,
     render_harness_account_summary,
     switch_session_to_local_oauth,
 )
+from forersi.ui.tui.work_progress.budget.accounts import (
+    AccountActionButton,
+    DesktopAgySyncRow,
+    SavedProfileRow,
+)
+from forersi.ui.tui.work_progress.budget.login_runner import open_harness_login_pane
 from forersi.ui.tui.work_progress.budget.revision import (
     BudgetSessionSnapshot,
     probe_all_harness_statuses,
@@ -164,13 +168,14 @@ class HarnessAccountsPanel(Vertical):
             self._remote_poll_timer = self.set_interval(0.5, self._poll_remote_account_pools_delta)
 
     def on_unmount(self) -> None:
-        """Stop active external/remote polling timers when the panel unmounts."""
+        """Stop active external/remote polling timers and cancel panel-owned workers on unmount."""
         if self._external_poll_timer is not None:
             self._external_poll_timer.stop()
             self._external_poll_timer = None
         if self._remote_poll_timer is not None:
             self._remote_poll_timer.stop()
             self._remote_poll_timer = None
+        self.workers.cancel_node(self)
 
     def compose(self) -> ComposeResult:
         """Render optional remote/offline banner plus all backend account rows and pool cards."""
@@ -195,11 +200,19 @@ class HarnessAccountsPanel(Vertical):
         for harness_key in ALL_HARNESS_KEYS:
             yield from self._compose_harness_block(harness_key)
 
+    def _session_auth(self, harness_key: str) -> SessionAuthSnapshot:
+        owning_dir = (
+            owning_budget_session_dir(self._snapshot.session_directory)
+            or self._snapshot.session_directory
+        )
+        return describe_session_auth(harness_key, owning_dir)
+
     def _compose_harness_block(self, harness_key: str) -> ComposeResult:
         snap = self._snapshot
         is_zh = self.is_zh
         status = self.account_statuses[harness_key]
         supports_sign_out = harness_key in ISOLATED_PROFILE_HARNESSES
+        auth_snap = self._session_auth(harness_key) if snap.owns_local_storage else None
         with Container(classes="account-row"):
             with Container(classes="account-identity-row"):
                 yield Static(status.provider_title, classes="account-provider")
@@ -208,7 +221,7 @@ class HarnessAccountsPanel(Vertical):
                     id=f"acct-head-{harness_key}",
                     classes="account-status",
                 )
-            if snap.owns_local_storage:
+            if snap.owns_local_storage and auth_snap is not None:
                 logout_spacer = Static(
                     "",
                     id=f"spacer-logout-{harness_key}",
@@ -216,13 +229,10 @@ class HarnessAccountsPanel(Vertical):
                 )
                 logout_spacer.display = (not supports_sign_out) or (not status.signed_in)
                 with Horizontal(classes="account-actions-row"):
-                    key_active = (
-                        describe_session_auth(harness_key, snap.session_directory).mode == "api_key"
-                    )
+                    key_active = auth_snap.mode == "api_key"
                     yield _HarnessActionButton(
                         apikey_toggle_action_label(
-                            harness_key,
-                            snap.session_directory,
+                            auth_snap,
                             expanded=(harness_key in self._expanded_key_harnesses),
                         ),
                         harness_key=harness_key,
@@ -260,7 +270,7 @@ class HarnessAccountsPanel(Vertical):
             quota_static.display = False
             yield quota_static
 
-        if snap.owns_local_storage:
+        if snap.owns_local_storage and auth_snap is not None:
             auth_row = Container(id=f"auth-row-{harness_key}", classes="harness-auth-row")
             auth_row.display = harness_key in self._expanded_key_harnesses
             with auth_row:
@@ -270,7 +280,7 @@ class HarnessAccountsPanel(Vertical):
                         classes="account-provider",
                     )
                     yield _HarnessActionButton(
-                        oauth_mode_action_label(harness_key, snap.session_directory, is_zh=is_zh),
+                        oauth_mode_action_label(auth_snap, is_zh=is_zh),
                         harness_key=harness_key,
                         action_kind="use_oauth",
                         id=f"btn-use-oauth-{harness_key}",
@@ -282,7 +292,7 @@ class HarnessAccountsPanel(Vertical):
                         password=True,
                         placeholder=format_session_api_keys_placeholder(
                             harness_key,
-                            snap.session_directory,
+                            auth_snap,
                             is_zh=is_zh,
                         ),
                         id=f"in-apikeys-{harness_key}",
@@ -328,7 +338,7 @@ class HarnessAccountsPanel(Vertical):
         for auth_row in self.query(".harness-auth-row"):
             auth_row.set_class(0 < width < 94, "-stacked")
         for profile_row in self.query(SavedProfileRow):
-            profile_row.set_narrow(is_narrow)
+            profile_row.narrow = is_narrow
         for harness_key in ALL_HARNESS_KEYS:
             with suppress(NoMatches, WrongType):
                 self.query_one(f"#acct-head-{harness_key}", Static).update(
@@ -342,7 +352,11 @@ class HarnessAccountsPanel(Vertical):
         if self._snapshot.owns_local_storage:
             self.account_pool_mutated = True
             await self._reprobe_active_session_key_pools()
+            if not self.is_attached:
+                return
             await self.refresh_account_statuses()
+            if not self.is_attached:
+                return
             self.query_subscription_quota(force=True)
         elif self._snapshot.is_remote_ssh:
             self.account_pool_mutated = True
@@ -352,6 +366,8 @@ class HarnessAccountsPanel(Vertical):
                 {"action": "refresh_quotas"},
                 remote_ssh=True,
             )
+            if not self.is_attached:
+                return
             self.app.notify(
                 "正在刷新远端节点账号与额度状态…"
                 if self.is_zh
@@ -371,6 +387,14 @@ class HarnessAccountsPanel(Vertical):
                     return False
         return True
 
+    @on(SavedProfileRow.PoolCardsVisibilityChanged)
+    def _on_pool_cards_visibility_changed(
+        self, event: SavedProfileRow.PoolCardsVisibilityChanged
+    ) -> None:
+        if event.visible:
+            with suppress(NoMatches, WrongType):
+                self.query_one(f"#quota-{event.harness}", Static).display = False
+
     @on(Button.Pressed)
     async def _handle_button_pressed(self, event: Button.Pressed) -> None:
         btn = event.button
@@ -379,14 +403,14 @@ class HarnessAccountsPanel(Vertical):
             await self._dispatch_harness_action(btn)
         elif isinstance(btn, AccountActionButton):
             event.stop()
-            outcome = await execute_account_action_button(
-                btn,
+            outcome = await execute_account_action(
+                btn.account_action,
                 session_directory=self._snapshot.session_directory,
                 is_zh=self.is_zh,
                 owns_local_storage=self._snapshot.owns_local_storage,
                 remote_ssh=self._snapshot.is_remote_ssh,
             )
-            if outcome is None:
+            if outcome is None or not self.is_attached:
                 return
             if not outcome.ok:
                 if outcome.notice_text:
@@ -418,12 +442,16 @@ class HarnessAccountsPanel(Vertical):
                 is_zh=self.is_zh,
                 root_session_directory=self._snapshot.root_session_directory,
             )
+            if not self.is_attached:
+                return
             if launched:
                 self.post_message(self.LoginPaneOpened(message))
             else:
                 self.post_message(self.StatusFeedback(error=message))
         elif btn.action_kind == "logout":
             await asyncio.to_thread(sign_out_active_profile, hk)
+            if not self.is_attached:
+                return
             await self._finish_account_mutation(refresh_harness=hk, clear_quota=True)
 
     def query_subscription_quota(self, *, force: bool = False) -> None:
@@ -440,10 +468,7 @@ class HarnessAccountsPanel(Vertical):
             self.clear_account_quota(harness)
             return
         requested = time() if force else 0.0
-        if (
-            status.signed_in
-            and describe_session_auth(harness, self._snapshot.session_directory).mode != "api_key"
-        ):
+        if status.signed_in and self._session_auth(harness).mode != "api_key":
             self.run_worker(
                 self._show_account_quota(harness, requested, stagger_index=stagger_index),
                 group=f"account-quota-{harness}",
@@ -485,6 +510,8 @@ class HarnessAccountsPanel(Vertical):
             pause_diag=self._pause_diag,
             refresh_stop_reason=True,
         )
+        if not self.is_attached:
+            return
         for harness_key in ALL_HARNESS_KEYS:
             account_status = refreshed[harness_key]
             self.account_statuses[harness_key] = account_status
@@ -520,13 +547,19 @@ class HarnessAccountsPanel(Vertical):
         if snap.owns_local_storage:
             with suppress(NoMatches, WrongType):
                 desktop_status = await self.query_one(DesktopAgySyncRow).reload_desktop_status()
+                if not self.is_attached:
+                    return
                 self._desktop_agy_status = desktop_status
                 self._desktop_agy_fingerprint = desktop_status.fingerprint
                 if desktop_status.signed_in:
                     desktop_matched_id = desktop_status.matched_profile_id
         for row in self.query(SavedProfileRow):
+            if not self.is_attached:
+                return
             matched_id = desktop_matched_id if row.harness == "antigravity" else None
             changed = await row.reload_profiles(desktop_matched_profile_id=matched_id)
+            if not self.is_attached:
+                return
             if changed and snap.owns_local_storage:
                 if row.shows_pool_cards:
                     with suppress(NoMatches, WrongType):
@@ -537,22 +570,21 @@ class HarnessAccountsPanel(Vertical):
             return
         for harness_key in ALL_HARNESS_KEYS:
             with suppress(NoMatches, WrongType):
-                auth_snap = describe_session_auth(harness_key, snap.session_directory)
+                auth_snap = self._session_auth(harness_key)
                 toggle_btn = self.query_one(f"#btn-keytoggle-{harness_key}", Button)
                 toggle_btn.label = apikey_toggle_action_label(
-                    harness_key,
-                    snap.session_directory,
+                    auth_snap,
                     expanded=(harness_key in self._expanded_key_harnesses),
                 )
                 toggle_btn.set_class(auth_snap.mode == "api_key", "-key-active")
                 self.query_one(
                     f"#btn-use-oauth-{harness_key}", Button
-                ).label = oauth_mode_action_label(harness_key, snap.session_directory, is_zh=is_zh)
+                ).label = oauth_mode_action_label(auth_snap, is_zh=is_zh)
                 self.query_one(
                     f"#in-apikeys-{harness_key}", Input
                 ).placeholder = format_session_api_keys_placeholder(
                     harness_key,
-                    snap.session_directory,
+                    auth_snap,
                     is_zh=is_zh,
                 )
 
@@ -673,6 +705,8 @@ class HarnessAccountsPanel(Vertical):
             active_account_profile_id(harness) if harness in ISOLATED_PROFILE_HARNESSES else None
         )
         cached = await asyncio.to_thread(peek_cached_account_quota, harness, profile_id=profile_id)
+        if not self.is_attached:
+            return
         if cached is not None and cached.readings:
             self._active_quotas[harness] = cached
             if profile_id is not None:
@@ -683,6 +717,8 @@ class HarnessAccountsPanel(Vertical):
         self._render_single_account_quota(harness, cached)
 
         def checking() -> None:
+            if not self.is_attached:
+                return
             if profile_id is not None and self._pool_row_displays_quotas(harness):
                 with suppress(NoMatches, WrongType):
                     self.query_one(f"#profiles-{harness}", SavedProfileRow).mark_profile_checking(
@@ -700,6 +736,8 @@ class HarnessAccountsPanel(Vertical):
             )
         elif requested > 0.0 and stagger_index > 0:
             await asyncio.sleep(stagger_index * random.uniform(0.35, 0.75))
+        if not self.is_attached:
+            return
 
         try:
             quota = await refresh_account(
@@ -710,6 +748,8 @@ class HarnessAccountsPanel(Vertical):
                 requested=requested,
                 on_checking=checking,
             )
+            if not self.is_attached:
+                return
             if quota is None:
                 if self._pool_row_displays_quotas(harness) or not label.display:
                     label.display = False
@@ -725,6 +765,8 @@ class HarnessAccountsPanel(Vertical):
                     )
             self._render_single_account_quota(harness, quota, fallback_unknown=True)
         except (OSError, ValueError, OverflowError):
+            if not self.is_attached:
+                return
             self._active_quotas.pop(harness, None)
             self._render_single_account_quota(harness, None, fallback_unknown=True)
 
@@ -742,9 +784,11 @@ class HarnessAccountsPanel(Vertical):
             if clear_quota and refresh_harness:
                 self.clear_account_quota(refresh_harness)
             await self.refresh_account_statuses()
+            if not self.is_attached:
+                return
             if refresh_harness:
                 self.query_account_quota(refresh_harness, force=force_quota)
-        if notice_text:
+        if notice_text and self.is_attached:
             self.app.notify(notice_text, timeout=4.0, markup=False)
 
     def _toggle_harness_key_row(self, harness_key: str) -> None:
@@ -759,8 +803,7 @@ class HarnessAccountsPanel(Vertical):
             row.set_class(0 < self.screen.size.width < 94, "-stacked")
             toggle_btn = self.query_one(f"#btn-keytoggle-{harness_key}", Button)
             toggle_btn.label = apikey_toggle_action_label(
-                harness_key,
-                self._snapshot.session_directory,
+                self._session_auth(harness_key),
                 expanded=expanded,
             )
             if expanded:
@@ -769,9 +812,7 @@ class HarnessAccountsPanel(Vertical):
     async def _reprobe_active_session_key_pools(self) -> None:
         snap = self._snapshot
         active_harnesses = [
-            hk
-            for hk in ALL_HARNESS_KEYS
-            if describe_session_auth(hk, snap.session_directory).mode == "api_key"
+            hk for hk in ALL_HARNESS_KEYS if self._session_auth(hk).mode == "api_key"
         ]
         if not active_harnesses:
             return
@@ -797,6 +838,8 @@ class HarnessAccountsPanel(Vertical):
                 for hk in active_harnesses
             )
         )
+        if not self.is_attached:
+            return
         notices = [
             report.format_quarantine_notice(is_zh=self.is_zh)
             for report in reports
@@ -812,7 +855,10 @@ class HarnessAccountsPanel(Vertical):
                 self._snapshot.session_directory,
             )
         except OSError as exc:
-            self.post_message(self.StatusFeedback(error=str(exc)))
+            if self.is_attached:
+                self.post_message(self.StatusFeedback(error=str(exc)))
+            return
+        if not self.is_attached:
             return
         self.post_message(self.StatusFeedback(warning=""))
         with suppress(NoMatches, WrongType):
@@ -867,25 +913,32 @@ class HarnessAccountsPanel(Vertical):
                 is_zh=self.is_zh,
             )
         except ApiKeyProbeError as exc:
-            self.post_message(
-                self.StatusFeedback(
-                    error=exc.report.format_failure_summary(is_zh=self.is_zh),
-                    warning="",
+            if self.is_attached:
+                self.post_message(
+                    self.StatusFeedback(
+                        error=exc.report.format_failure_summary(is_zh=self.is_zh),
+                        warning="",
+                    )
                 )
-            )
             return False
         except (ValueError, OSError) as exc:
-            self.post_message(self.StatusFeedback(error=str(exc), warning=""))
+            if self.is_attached:
+                self.post_message(self.StatusFeedback(error=str(exc), warning=""))
             return False
         finally:
-            apply_btn.disabled = False
+            if self.is_attached:
+                apply_btn.disabled = False
 
+        if not self.is_attached:
+            return False
         input_widget.value = ""
         self.account_pool_mutated = True
         quarantine_notice = report.format_quarantine_notice(is_zh=self.is_zh)
         self.post_message(self.StatusFeedback(warning=quarantine_notice))
         self.clear_account_quota(harness_key)
         await self.refresh_account_statuses()
+        if not self.is_attached:
+            return True
         badge = display_harness_badge(harness_key)
         count = len(report.healthy_entries)
         notice_text = quarantine_notice or (

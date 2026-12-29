@@ -29,7 +29,7 @@ from forersi.agent_runtimes.usage.summary import (
     format_usd,
 )
 from forersi.config import UiLanguage
-from forersi.ui.tui.work_progress.budget.accounts import bracket_button_label
+from forersi.ui.tui.work_progress.budget.account_model import bracket_button_label
 from forersi.ui.tui.work_progress.budget.accounts_panel import HarnessAccountsPanel
 from forersi.ui.tui.work_progress.budget.revision import (
     BudgetFormInput,

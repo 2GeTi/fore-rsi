@@ -35,7 +35,7 @@ from forersi.ui.tui.work_progress.i18n import (
     COLOR_ROSE,
     display_harness_badge,
 )
-from forersi.ui.tui.work_progress.panels.detail_widgets import display_cell_len
+from forersi.ui.tui.work_progress.panels.text_format import display_cell_len
 from forersi.workflow_runtimes.exploration_pool import format_seconds
 from forersi.workflow_runtimes.exploration_pool.task import TaskRevision
 from forersi.workflow_runtimes.exploration_pool.task_state import normalize_budget_harness_key
@@ -922,53 +922,50 @@ def _render_wide_backup_readings(
         else:
             grouped[index_by_family[family]][1].append(row)
 
-    has_family = any(family for family, _ in grouped)
+    formatted_groups: list[tuple[str, list[tuple[str, str, str, str]]]] = []
+    for family, items in grouped:
+        formatted_items: list[tuple[str, str, str, str]] = []
+        for row in items:
+            amount = _format_reading_amount(row)
+            formatted_items.append(
+                (
+                    _format_window_duration(row.minutes, is_zh=is_zh),
+                    f"剩余 {amount}" if is_zh else f"{amount} left",
+                    _format_reset_runway_clause(row.resets_at, is_zh=is_zh, narrow=False, now=now),
+                    _reading_amount_style(row),
+                )
+            )
+        formatted_groups.append((family, formatted_items))
+
+    has_family = any(family for family, _ in formatted_groups)
     family_width = (
-        max(12, *(display_cell_len(family) + 2 for family, _ in grouped if family))
+        max(12, *(display_cell_len(family) + 2 for family, _ in formatted_groups if family))
         if has_family
         else 0
     )
-    col0_formatted: list[tuple[str, str, str]] = []
-    for _, items in grouped:
-        if len(items) > 1:
-            r0 = items[0]
-            d0 = _format_window_duration(r0.minutes, is_zh=is_zh)
-            a0 = _format_reading_amount(r0)
-            b0 = f"剩余 {a0}" if is_zh else f"{a0} left"
-            rst0 = _format_reset_runway_clause(r0.resets_at, is_zh=is_zh, narrow=False, now=now)
-            col0_formatted.append((d0, b0, rst0))
-    dur0_width = max((display_cell_len(d) + 1 for d, _, _ in col0_formatted if d), default=5)
-    bal0_width = max((display_cell_len(b) + 1 for _, b, _ in col0_formatted), default=11)
-    rst0_width = max((display_cell_len(r) for _, _, r in col0_formatted), default=19)
+    col0_formatted = [items[0] for _, items in formatted_groups if len(items) > 1]
+    dur0_width = max((display_cell_len(d) + 1 for d, _, _, _ in col0_formatted if d), default=5)
+    bal0_width = max((display_cell_len(b) + 1 for _, b, _, _ in col0_formatted), default=11)
+    rst0_width = max((display_cell_len(r) for _, _, r, _ in col0_formatted), default=19)
 
     out = Text()
-    for row_idx, (family, items) in enumerate(grouped):
+    for row_idx, (family, items) in enumerate(formatted_groups):
         if row_idx:
             out.append("\n")
         if family_width:
             _append_padded(out, family, family_width, style="bold" if family else "")
-        for col_idx, row in enumerate(items):
+        for col_idx, (duration, balance, reset, amount_style) in enumerate(items):
             if col_idx:
                 out.append("   ")
-            duration = _format_window_duration(row.minutes, is_zh=is_zh)
-            amount = _format_reading_amount(row)
-            balance = f"剩余 {amount}" if is_zh else f"{amount} left"
-            reset = _format_reset_runway_clause(
-                row.resets_at,
-                is_zh=is_zh,
-                narrow=False,
-                now=now,
-            )
-
             if col_idx == 0 and len(items) > 1:
                 if duration:
                     _append_padded(out, duration, dur0_width, style="dim")
-                _append_padded(out, balance, bal0_width, style=_reading_amount_style(row))
+                _append_padded(out, balance, bal0_width, style=amount_style)
                 _append_padded(out, reset, rst0_width, style="dim")
             else:
                 if duration:
                     out.append(f"{duration} ", style="dim")
-                out.append(balance, style=_reading_amount_style(row))
+                out.append(balance, style=amount_style)
                 if reset:
                     out.append(f" {reset}", style="dim")
     return out

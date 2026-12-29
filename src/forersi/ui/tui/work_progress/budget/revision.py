@@ -24,7 +24,7 @@ from forersi.agent_runtimes.authentication import (
 from forersi.agent_runtimes.usage.summary import SessionUsageSummary, format_usd
 from forersi.config import AgentConfig, UiLanguage, WorkflowConfig
 from forersi.sessions.location import owns_native_harness_storage, resolve_remote_ssh_mirror
-from forersi.ui.tui.work_progress.budget.accounts import (
+from forersi.ui.tui.work_progress.budget.account_model import (
     HarnessAccountStatus,
     probe_harness_account_status,
     resolve_paused_quota_harnesses,
