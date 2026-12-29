@@ -34,6 +34,7 @@ from forersi.workflow_runtimes.exploration_pool import (
     ExplorationPool,
     compute_settled_since_primary_advance,
     is_unprobed_draft_retirement,
+    is_zero_hardware_local_retirement,
     item_settlement_order_key,
     measure_self_retire_escalation,
 )
@@ -683,6 +684,7 @@ def read_settled_non_baseline_count(inner_dir: Path | None) -> int:
             and item.reused_from is None
             and item.status in ("mature", "retired", "rejected")
             and not is_unprobed_draft_retirement(item)
+            and not is_zero_hardware_local_retirement(item)
         )
     return 0
 
@@ -718,6 +720,7 @@ def detect_inner_frontier_or_gap_stagnation(inner_dir: Path | None) -> str | Non
             and item.reused_from is None
             and item.status in ("mature", "retired", "rejected")
             and not is_unprobed_draft_retirement(item)
+            and not is_zero_hardware_local_retirement(item)
         ]
         landmarks = read_reference_landmarks(inner_dir)
         if len(hardware_settled) >= MIN_OUTER_WAKE_EVENTS:

@@ -8,6 +8,9 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
+import shlex
+import sqlite3
 import sys
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
@@ -35,6 +38,7 @@ from forersi.workflow_runtimes.exploration_pool.lead_checker_workflow import (
     steer_lead_member_tool,
     submit_lead_checker_task,
 )
+from forersi.workflow_runtimes.exploration_pool.sqlite_store import read_only_sqlite_uri
 from forersi.workflow_runtimes.exploration_pool.task import TaskSubmission
 from forersi.workflow_runtimes.exploration_pool.task_pool_workflow import (
     BaseCoordinatorAgent,
@@ -43,6 +47,7 @@ from forersi.workflow_runtimes.exploration_pool.task_pool_workflow import (
     operator_intent_file_path,
     record_operator_intent,
 )
+from forersi.workflow_runtimes.exploration_pool.task_state import read_latest_task_revision
 from forersi.workflow_runtimes.handoffs.register import append_working_register_reminder
 from forersi.workflow_runtimes.handoffs.turn_errors import AgentStepSubmissionError
 from forersi.workflow_runtimes.knowledge.resolver import (
@@ -55,6 +60,7 @@ from forersi.workflow_runtimes.knowledge.resolver import (
 from forersi.workflow_runtimes.knowledge.store import (
     INDEX_FILENAME,
     KNOWLEDGE_DIR_NAME,
+    KNOWLEDGE_PROBE_PYTHON_ENV_VAR,
     LOCAL_OVERLAY_SNAPSHOT_PREFIX,
     KnowledgeTurnDiff,
     cleanup_knowledge_bytecode_artifacts,
@@ -1039,7 +1045,7 @@ class KnowledgeWorkflowBase[
         return {
             **inherited,
             "session_directory": self.session_directory,
-            "workspaces_directory": self.workspaces_directory,
+            "workspaces_directory": (target_session / "workspaces").resolve(),
             "target_session_directory": target_session,
             "target_knowledge_dir": target_kb,
             "target_index_path": (target_kb / "index.md").resolve(),
@@ -1202,14 +1208,57 @@ class KnowledgeWorkflowBase[
         return outbound, feedback
 
     def resolve_probe_environment(self) -> tuple[dict[str, str], Path | None]:
-        """Return `(task_env, working_directory)` from the attached parent or own active task revision."""
-        rev = (
+        """Return `(task_env, working_directory)` resolved from the true target task session.
+
+        Works symmetrically for attached sidecars AND standalone `--reference <task_session>` runs
+        (`sidecar-knowledge-distill` / `sidecar-knowledge-live`) by reading `target_session`'s
+        latest task revision (`read_latest_task_revision`), read-only `explorations` commands
+        (`read_only_sqlite_uri(..., zero_touch=True)`), and `shared/experiment_runbook.md`,
+        populating `FORERSI_PROBE_PYTHON` when a task-scoped Python environment is discovered.
+        """
+        target_session = self.resolve_target_session_dir()
+        env_vars: dict[str, str] = {}
+        task_texts: list[str] = []
+
+        target_rev_raw = read_latest_task_revision(target_session)
+        if isinstance(target_rev_raw, Mapping):
+            sub_map = (
+                target_rev_raw.get("task_submission")
+                if isinstance(target_rev_raw.get("task_submission"), Mapping)
+                else target_rev_raw
+            )
+            if isinstance(sub_map, Mapping):
+                raw_env = sub_map.get("environment_variables")
+                if isinstance(raw_env, Mapping):
+                    for k, v in raw_env.items():
+                        if isinstance(k, str) and k.strip() and isinstance(v, str):
+                            env_vars[k.strip()] = v
+                constraints = sub_map.get("constraints")
+                if isinstance(constraints, Mapping):
+                    _collect_nested_strings(constraints.get("resources"), task_texts)
+                    _collect_nested_strings(constraints.get("common_constraints"), task_texts)
+                _collect_nested_strings(sub_map.get("goal"), task_texts)
+                _collect_nested_strings(sub_map.get("task_comments"), task_texts)
+
+        live_rev = (
             self.attached_parent.task.current_task
             if self.attached_parent is not None
             else self.task.current_task
         )
-        env_vars = dict(rev.task_submission.environment_variables or {}) if rev is not None else {}
-        target_session = self.resolve_target_session_dir()
+        if live_rev is not None and live_rev.task_submission.environment_variables:
+            for k, v in live_rev.task_submission.environment_variables.items():
+                if k.strip():
+                    env_vars[k.strip()] = v
+
+        if not env_vars.get(KNOWLEDGE_PROBE_PYTHON_ENV_VAR, "").strip():
+            discovered_py = _discover_target_session_python(
+                target_session,
+                env_vars=env_vars,
+                task_texts=task_texts,
+            )
+            if discovered_py:
+                env_vars[KNOWLEDGE_PROBE_PYTHON_ENV_VAR] = discovered_py
+
         working_dir: Path | None = None
         with suppress(OSError, ValueError):
             from forersi.workflow_runtimes.runtime.workflow_runner import WorkflowRunner
@@ -1355,6 +1404,7 @@ class KnowledgeWorkflowBase[
                     verified_executed_probes=tuple(manifest.verified_executed_probes),
                     task_env=task_env,
                     working_directory=working_dir,
+                    target_session_dir=self.resolve_target_session_dir(),
                 ),
                 author=author,
             )
@@ -1662,6 +1712,7 @@ class KnowledgeWorkflowBase[
                     verified_executed_probes=validated_precheck_probes,
                     task_env=task_env,
                     working_directory=working_dir,
+                    target_session_dir=self.resolve_target_session_dir(),
                 ),
                 author=agent,
             )
@@ -1754,6 +1805,7 @@ class KnowledgeWorkflowBase[
                         verified_executed_probes=validated_precheck_probes,
                         task_env=task_env,
                         working_directory=working_dir,
+                        target_session_dir=self.resolve_target_session_dir(),
                     ),
                     author=agent,
                 )
@@ -2022,3 +2074,191 @@ def _extract_knowledge_task_submission(
 
     base_submission = TaskSubmission.model_validate(parsed.model_dump(exclude={"output_dir"}))
     return base_submission, parsed.output_dir
+
+
+_TASK_PYTHON_EXE_RE = re.compile(r"^python(?:\d+(?:\.\d+)*)?(?:\.exe)?$", re.IGNORECASE)
+_TASK_PYTHON_PATH_RE = re.compile(
+    r"(?:[A-Za-z]:)?[^\s'\"`=,;()<>|&]+[/\\](?:bin|Scripts)[/\\]python(?:\d+(?:\.\d+)*)?(?:\.exe)?",
+    re.IGNORECASE,
+)
+_TASK_VENV_ASSIGN_RE = re.compile(
+    r"""(?:VIRTUAL_ENV|CONDA_PREFIX)=(?:"([^"\r\n]+)"|'([^'\r\n]+)'|([^\s'"`,;()<>|&]+))"""
+)
+
+
+def _collect_nested_strings(value: object, out: list[str]) -> None:
+    if isinstance(value, str):
+        if value.strip():
+            out.append(value)
+    elif isinstance(value, Mapping):
+        for v in value.values():
+            _collect_nested_strings(v, out)
+    elif isinstance(value, Sequence) and not isinstance(value, bytes | bytearray):
+        for item in value:
+            _collect_nested_strings(item, out)
+
+
+def _normalize_task_python(path: Path) -> Path:
+    expanded = Path(os.path.abspath(path.expanduser()))
+    with suppress(OSError):
+        return expanded.parent.resolve() / expanded.name
+    return expanded
+
+
+def _is_usable_task_python(candidate: Path) -> bool:
+    with suppress(OSError):
+        return (
+            candidate.is_file()
+            and bool(_TASK_PYTHON_EXE_RE.fullmatch(candidate.name))
+            and (os.name == "nt" or os.access(candidate, os.X_OK))
+        )
+    return False
+
+
+def _is_isolated_task_python(python_exe: Path) -> bool:
+    bin_dir = python_exe.parent
+    env_root = bin_dir.parent
+    return bin_dir.name.lower() in ("bin", "scripts") and (
+        (env_root / "pyvenv.cfg").is_file() or (env_root / "conda-meta").is_dir()
+    )
+
+
+def _venv_python_for_root(env_root: Path) -> Path | None:
+    expanded = env_root.expanduser()
+    candidates = (
+        (
+            expanded / "Scripts" / "python.exe",
+            expanded / "python.exe",
+            expanded / "bin" / "python3",
+            expanded / "bin" / "python",
+        )
+        if os.name == "nt"
+        else (
+            expanded / "bin" / "python3",
+            expanded / "bin" / "python",
+            expanded / "Scripts" / "python.exe",
+        )
+    )
+    for cand in candidates:
+        if _is_usable_task_python(cand):
+            return _normalize_task_python(cand)
+    return None
+
+
+def _extract_python_from_texts(
+    texts: Sequence[str],
+    *,
+    prefer_isolated_only: bool = False,
+) -> Path | None:
+    """Extract a task-scoped Python binary from command strings or structured task metadata."""
+    host_python = str(_normalize_task_python(Path(sys.executable)))
+    fallback_system: Path | None = None
+    for raw_text in texts:
+        if not raw_text or not raw_text.strip():
+            continue
+        tokens: list[str] = []
+        try:
+            tokens.extend(shlex.split(raw_text, posix=(os.name != "nt")))
+        except ValueError:
+            tokens.extend(raw_text.split())
+        candidate_paths: list[str] = []
+        for tok in tokens:
+            cleaned = tok.strip("`'\",;()[]{}")
+            if not cleaned:
+                continue
+            if "=" in cleaned:
+                _, rhs = cleaned.split("=", 1)
+                cleaned = rhs.strip("`'\",;()[]{}")
+            if cleaned:
+                candidate_paths.append(cleaned)
+        for match in _TASK_PYTHON_PATH_RE.finditer(raw_text):
+            candidate_paths.append(match.group(0).rstrip(".,;:)]}'\"`"))
+
+        for raw_path in candidate_paths:
+            cand = Path(raw_path).expanduser()
+            if not cand.is_absolute() or not _is_usable_task_python(cand):
+                continue
+            normalized = _normalize_task_python(cand)
+            if _is_isolated_task_python(normalized):
+                if os.path.normcase(str(normalized)) != os.path.normcase(host_python):
+                    return normalized
+                if fallback_system is None:
+                    fallback_system = normalized
+            elif (
+                fallback_system is None
+                and not prefer_isolated_only
+                and os.path.normcase(str(normalized)) != os.path.normcase(host_python)
+            ):
+                fallback_system = normalized
+
+        for match in _TASK_VENV_ASSIGN_RE.finditer(raw_text):
+            raw_dir = (match.group(1) or match.group(2) or match.group(3) or "").rstrip(".,;:)]}")
+            if not raw_dir:
+                continue
+            venv_dir = Path(raw_dir).expanduser()
+            if venv_dir.is_absolute() and (found := _venv_python_for_root(venv_dir)) is not None:
+                return found
+    return fallback_system
+
+
+def _discover_target_session_python(
+    target_session_dir: Path,
+    *,
+    env_vars: Mapping[str, str],
+    task_texts: Sequence[str],
+) -> str | None:
+    """Discover a task-scoped Python binary strictly from `target_session_dir` metadata and commands."""
+    if not target_session_dir.is_dir():
+        return None
+    # Explicit env bindings win even when ForeRSI is editable-installed in the same venv.
+    for env_key in ("FRSI_PYTHON", "PYTHON"):
+        if raw_py := env_vars.get(env_key, "").strip():
+            cand = Path(raw_py).expanduser()
+            if cand.is_absolute() and _is_usable_task_python(cand):
+                return str(_normalize_task_python(cand))
+    for env_key in ("VIRTUAL_ENV", "CONDA_PREFIX"):
+        if raw_dir := env_vars.get(env_key, "").strip():
+            venv_dir = Path(raw_dir).expanduser()
+            if venv_dir.is_absolute() and (found := _venv_python_for_root(venv_dir)) is not None:
+                return str(found)
+
+    if py_from_task := _extract_python_from_texts(task_texts, prefer_isolated_only=True):
+        return str(py_from_task)
+
+    db_path = target_session_dir / "explorations" / "lineage.sqlite3"
+    if db_path.is_file():
+        pool_cmds: list[str] = []
+        with suppress(OSError, sqlite3.Error, json.JSONDecodeError, ValueError):
+            conn = sqlite3.connect(
+                read_only_sqlite_uri(db_path, zero_touch=True),
+                uri=True,
+                timeout=1.0,
+            )
+            try:
+                rows = conn.execute(
+                    "SELECT experiment_commands FROM explorations "
+                    "ORDER BY CASE WHEN exploration_id = '0' THEN 0 ELSE 1 END, "
+                    "CAST(exploration_id AS INTEGER) ASC LIMIT 12"
+                ).fetchall()
+            finally:
+                conn.close()
+            for (raw_cmds,) in rows:
+                cmds = json.loads(raw_cmds) if isinstance(raw_cmds, str) else raw_cmds
+                if isinstance(cmds, list):
+                    pool_cmds.extend(str(c) for c in cmds if isinstance(c, str) and c.strip())
+        if py_from_pool := _extract_python_from_texts(pool_cmds):
+            return str(py_from_pool)
+
+    runbook_path = target_session_dir / "shared" / "experiment_runbook.md"
+    if runbook_path.is_file():
+        with suppress(OSError, UnicodeError):
+            rb_text = runbook_path.read_text(encoding="utf-8", errors="ignore")[:65_536]
+            if py_from_runbook := _extract_python_from_texts(
+                (rb_text,),
+                prefer_isolated_only=True,
+            ):
+                return str(py_from_runbook)
+
+    if py_from_task_any := _extract_python_from_texts(task_texts, prefer_isolated_only=False):
+        return str(py_from_task_any)
+    return None

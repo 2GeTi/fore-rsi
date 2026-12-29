@@ -2476,17 +2476,18 @@ class LeadCheckerPoolWorkflow[
                 and exploration_id is not None
                 and callable(ctx_hook := getattr(parent, "active_prompt_context", None))
             ):
+                target_ws = merged.get("workspaces_directory", self.workspaces_directory)
                 node_ctx = ctx_hook(exploration_id)
                 if isinstance(node_ctx, Mapping):
                     merged.update(node_ctx)
                     merged.pop("overview_report_path", None)
                     merged["session_directory"] = self.session_directory
-                    merged["workspaces_directory"] = self.workspaces_directory
+                    merged["workspaces_directory"] = target_ws
                     merged["shared_docs"] = eff_docs
             if context:
                 merged.update(context)
             target_overlay = None
-            eff_parent_dirs = parent_dirs
+            eff_parent_dirs = tuple(Path(p).resolve() for p in parent_dirs)
             if parent is not None and callable(
                 ov_hook := getattr(parent, "overlay_for_node", None)
             ):
@@ -2495,7 +2496,14 @@ class LeadCheckerPoolWorkflow[
                     eff_parent_dirs = tuple(Path(p).resolve() for p in target_overlay.prompts_dirs)
                 elif not eff_parent_dirs or use_node_overlay:
                     eff_parent_dirs = tuple(Path(p).resolve() for p in parent.prompts_dirs)
-            search_dirs = tuple(dict.fromkeys((*eff_parent_dirs, *self.prompts_dirs)))
+            own_dirs = tuple(Path(p).resolve() for p in self.prompts_dirs)
+            if template.startswith("common/"):
+                # Sidecars own `common/system.j2` and `common/user.j2`; parent `task-default`
+                # base prompts must sit behind `self.prompts_dirs` so they never hijack the
+                # sidecar's own contract or inject parent-session directories.
+                search_dirs = tuple(dict.fromkeys((*own_dirs, *eff_parent_dirs)))
+            else:
+                search_dirs = tuple(dict.fromkeys((*eff_parent_dirs, *own_dirs)))
             try:
                 return render_prompt_from_dirs(template, search_dirs, merged)
             except (TemplateError, TypeError, ValueError) as error:

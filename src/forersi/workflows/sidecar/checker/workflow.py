@@ -439,7 +439,7 @@ class SidecarCheckerWorkflow(
         return {
             **inherited,
             "session_directory": self.session_directory,
-            "workspaces_directory": self.workspaces_directory,
+            "workspaces_directory": (target_root / "workspaces").resolve(),
             "target_session_directory": target_root,
             "shared_directory": (target_root / "shared").resolve(),
             "shared_docs": self.target_shared_docs(),

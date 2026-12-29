@@ -794,6 +794,13 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
         """Poll merged outer+inner spend against `pause_at_cost_usd` during active supervision."""
         if self.pause_at_cost_usd is None or self.shutting_down:
             return
+        if coupled_snapshot is not None and coupled_snapshot.is_coupled:
+            effective_cost = max(
+                self.task.used_cost_usd, coupled_snapshot.combined_usage.total.cost_usd
+            )
+            if self._check_pause_at_cost_limit(effective_cost, coupled_snapshot=coupled_snapshot):
+                self.operator_interrupt.set()
+            return
         if self.checkpoint.managed_inner_sessions:
             self.refresh_combined_budget_usage()
         else:

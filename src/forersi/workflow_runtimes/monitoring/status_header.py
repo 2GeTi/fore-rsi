@@ -764,7 +764,10 @@ def collect_session_telemetry_metrics(
         "estimated_queue_drain_seconds": q_stats["estimated_drain_seconds"],
         "settled_nodes": settled_n,
         "hardware_settled_nodes": sum(
-            1 for it in ctx.settled_candidates if not pool_mod.is_unprobed_draft_retirement(it)
+            1
+            for it in ctx.settled_candidates
+            if not pool_mod.is_unprobed_draft_retirement(it)
+            and not pool_mod.is_zero_hardware_local_retirement(it)
         ),
         "mature_non_baseline": len(ctx.mature_candidates),
         "settled_since_primary_advance": pool_mod.compute_settled_since_primary_advance(

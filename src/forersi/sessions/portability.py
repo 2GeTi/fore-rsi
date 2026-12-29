@@ -1217,6 +1217,12 @@ def rebase_active_workflow_record(
                 payload["workflow_dir"] = rebased_missing
                 changed = True
 
+    raw_host_spec = str(payload.get("host_workflow_spec") or "").strip()
+    raw_host_norm = (
+        split_workflow_spec_class_suffix(raw_host_spec)[0].replace("\\", "/").rstrip("/")
+        if raw_host_spec
+        else ""
+    )
     for aux_key, use_portable in (
         ("fallback_dir", not is_active_status),
         ("previous_workflow_dir", False),
@@ -1224,13 +1230,24 @@ def rebase_active_workflow_record(
         raw_aux = str(payload.get(aux_key) or "").strip()
         if not raw_aux:
             continue
+        raw_aux_norm = split_workflow_spec_class_suffix(raw_aux)[0].replace("\\", "/").rstrip("/")
+        matches_host_root = bool(
+            raw_host_norm
+            and raw_aux_norm
+            and (
+                raw_aux_norm == raw_host_norm
+                or f"{raw_aux_norm}/workflow.py" == raw_host_norm
+                or raw_aux_norm == f"{raw_host_norm}/workflow.py"
+            )
+        )
+        effective_use_portable = use_portable and not matches_host_root
         resolved_aux = rebase_single_overlay_dir_field(
             raw_aux,
             session_root=session_root,
             output_root=output_root,
             fallback_workflow_name=fallback_workflow_name,
             portable_active=portable_active,
-            allow_portable_active=use_portable,
+            allow_portable_active=effective_use_portable,
             prefer_portable_overlay=prefer_portable_overlay,
             name_changed=name_changed,
             workflow_source_map=workflow_source_map,

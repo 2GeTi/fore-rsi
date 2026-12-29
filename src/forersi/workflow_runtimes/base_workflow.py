@@ -3030,7 +3030,8 @@ class BaseWorkflow(ABC):
         if agent.needs_boundary_seat_account_switch():
             if await self._is_operator_typing_active(agent):
                 return False
-            return await agent.apply_pending_seat_account_switch()
+            if await agent.apply_pending_seat_account_switch():
+                return True
 
         if runtime.sync_profile_reload_if_needed():
             if await self._is_operator_typing_active(agent):

@@ -30,6 +30,7 @@ from forersi.workflow_runtimes.handoffs.briefing import (
     VerifiedFact,
 )
 from forersi.workflow_runtimes.handoffs.turn_errors import snapshot_git_workspace_patch
+from forersi.workflow_runtimes.monitoring.budget_pacing import find_managed_inner_directories
 from forersi.workflow_runtimes.monitoring.watchdog_reports import WatchdogReports
 from forersi.workflow_runtimes.runtime.agent_scheduler import AgentAllocation
 from forersi.workflow_runtimes.runtime.run_settlement import (
@@ -207,8 +208,12 @@ class ForersiMaintainWorkflow(
         return f"{base}, {plan_clause}" if base else f"Active cycle {plan_clause}"
 
     def workflow_accessible_directories(self) -> tuple[Path, ...]:
-        """Include `checkpoint.repository_root` when maintaining an external checkout."""
+        """Include `checkpoint.repository_root` and sibling managed inner sessions for L2 -> L3 graduation."""
         base_dirs = list(super().workflow_accessible_directories())
+        for ref in self.reference_sessions:
+            for inner_dir in find_managed_inner_directories(ref.directory):
+                if inner_dir.is_dir() and inner_dir not in base_dirs:
+                    base_dirs.append(inner_dir)
         raw_repo = (self.checkpoint.repository_root or "").strip()
         if raw_repo:
             repo_path = Path(raw_repo).expanduser().resolve()

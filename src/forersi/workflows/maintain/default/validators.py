@@ -22,6 +22,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from forersi.reporting import BASELINE_ID
 from forersi.workflow_runtimes.exploration_pool.task_pool_workflow import operator_intent_file_path
 from forersi.workflow_runtimes.handoffs.briefing import check_boundary_rotation_due
+from forersi.workflow_runtimes.monitoring.budget_pacing import find_managed_inner_directories
 from forersi.workflow_runtimes.monitoring.session_monitor import filter_non_report_primary_paths
 from forersi.workflow_runtimes.standards import resolve_principle_paths
 from forersi.workflow_runtimes.types import RequiredText
@@ -900,17 +901,19 @@ def build_maintain_shared_context(
     grad_paths: list[str] = []
     seen_grads: set[Path] = set()
     for ref in workflow.reference_sessions:
-        grad_candidate = (ref.directory / "shared" / "upstream_graduation.md").resolve()
-        if grad_candidate.is_file() and grad_candidate not in seen_grads:
-            seen_grads.add(grad_candidate)
-            grad_paths.append(str(grad_candidate))
-        subworkflows_dir = ref.directory / "subworkflows"
-        if subworkflows_dir.is_dir():
-            for child_grad in sorted(subworkflows_dir.glob("*/shared/upstream_graduation.md")):
-                resolved_child = child_grad.resolve()
-                if resolved_child.is_file() and resolved_child not in seen_grads:
-                    seen_grads.add(resolved_child)
-                    grad_paths.append(str(resolved_child))
+        candidate_roots = (ref.directory, *find_managed_inner_directories(ref.directory))
+        for session_root in candidate_roots:
+            grad_candidate = (session_root / "shared" / "upstream_graduation.md").resolve()
+            if grad_candidate.is_file() and grad_candidate not in seen_grads:
+                seen_grads.add(grad_candidate)
+                grad_paths.append(str(grad_candidate))
+            subworkflows_dir = session_root / "subworkflows"
+            if subworkflows_dir.is_dir():
+                for child_grad in sorted(subworkflows_dir.glob("*/shared/upstream_graduation.md")):
+                    resolved_child = child_grad.resolve()
+                    if resolved_child.is_file() and resolved_child not in seen_grads:
+                        seen_grads.add(resolved_child)
+                        grad_paths.append(str(resolved_child))
     principle_paths = [
         str(path)
         for path in resolve_principle_paths(

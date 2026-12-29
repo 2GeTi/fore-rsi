@@ -556,7 +556,7 @@ def is_zero_hardware_local_retirement(item: ExplorationItem) -> bool:
     """Return `True` when a candidate self-retired or was superseded locally with zero hardware run."""
     if item.exploration_id == BASELINE_ID or item.status != "retired":
         return False
-    if item.cleanup_pending:
+    if item.checker_name is not None or item.cleanup_pending:
         return False
     stop_reason = (item.branch_stop_reason or "").strip()
     if stop_reason.startswith(WATCHDOG_RESPAWN_STOP_PREFIX):

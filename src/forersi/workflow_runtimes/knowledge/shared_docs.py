@@ -525,9 +525,31 @@ def format_byte_size(num_bytes: int) -> str:
 
 
 _BOTTLENECK_SIGNAL_RE = re.compile(
-    r"(?:\b\d+(?:\.\d+)?\s*%|\bbottleneck\b|\bdominant\b|\bsink\b|\bshare\b|\bheadroom\b|瓶颈|占比|耗时)",
+    r"(?:(?<!\d)\d+(?:\.\d+)?\s*%|\bbottleneck\b|\bdominant\b|\bsink\b|\bshare\b|\bheadroom\b|瓶颈|占比|耗时)",
     flags=re.IGNORECASE,
 )
+_BOTTLENECK_SECTION_RE = re.compile(
+    r"(?:\bbottleneck|\bsink\b|\bsinks\b|\bhot\s*spot|\bheadroom|\bcost\s+breakdown|\bshare|\bfailure\s+sink|瓶颈|耗时|占比|余量)",
+    flags=re.IGNORECASE,
+)
+_DEAD_END_SECTION_RE = re.compile(
+    r"(?:\bdisproof|\bdisproved|\bfalsifi|\bdead[\s-]*end|\bruled[\s-]*out|\banti[\s-]*pattern|\bpitfall|\berrata|\bcard\s+repair|\bknowledge\s+card\s+repair|\bdo\s+not\b|证伪|死路|排除|禁区|勘误|避坑|反面)",
+    flags=re.IGNORECASE,
+)
+_DEAD_END_LINE_RE = re.compile(
+    r"(?:\bdisproof\b|\bdisproved\b|\bfalsified\b|\bis\s+falsified\b|\bruled[\s-]*out\b|\bdead[\s-]*end\b|\bdirectly\s+refuted\b|\bphysically\s+infeasible\b|已证伪|物理证伪|死路|直接反驳)",
+    flags=re.IGNORECASE,
+)
+_MARKDOWN_HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
+_BULLET_SUBHEADING_RE = re.compile(r"^(\s*)[-*]\s+\*\*([^*]+)\*\*\s*:?\s*$")
+
+
+def _entry_mtime_ns(path: Path) -> int:
+    """Return `st_mtime_ns` for sorting cache entries newest-first, falling back to `0`."""
+    try:
+        return int(path.stat().st_mtime_ns)
+    except OSError:
+        return 0
 
 
 def extract_target_profile_top_bottleneck(
@@ -557,20 +579,54 @@ def extract_target_profile_top_bottleneck(
         return ""
 
     scored_lines: list[tuple[int, int, str]] = []
+    fallback_lines: list[str] = []
     in_fence = False
+    heading_stack: list[tuple[int, str]] = []
+    excluded_indent: int | None = None
     raw_lines = raw_text.splitlines()
     for idx, raw_line in enumerate(raw_lines):
         stripped = raw_line.strip()
         if stripped.startswith("```"):
+            if len(stripped) > 3 and stripped.endswith("```"):
+                continue
             in_fence = not in_fence
             continue
+        if in_fence or not stripped:
+            continue
+
+        heading_match = _MARKDOWN_HEADING_RE.match(stripped)
+        if heading_match is not None:
+            level = len(heading_match.group(1))
+            title = clean_shared_preview_line(heading_match.group(2))
+            while heading_stack and heading_stack[-1][0] >= level:
+                heading_stack.pop()
+            heading_stack.append((level, title))
+            excluded_indent = None
+            continue
+
+        indent = len(raw_line) - len(raw_line.lstrip(" "))
+        if excluded_indent is not None and indent <= excluded_indent:
+            excluded_indent = None
+
+        sub_match = _BULLET_SUBHEADING_RE.match(raw_line)
+        if sub_match is not None and _DEAD_END_SECTION_RE.search(sub_match.group(2)):
+            excluded_indent = len(sub_match.group(1))
+            continue
+
         if (
-            in_fence
-            or not stripped
-            or stripped.startswith(("#", "---", "<!--", "| ---", "|---"))
+            excluded_indent is not None
+            or stripped.startswith(("---", "<!--", "| ---", "|---"))
             or DOC_AUDIENCE_BOILERPLATE_RE.search(stripped)
         ):
             continue
+
+        active_headings = " | ".join(title for _, title in heading_stack)
+        if _DEAD_END_SECTION_RE.search(active_headings):
+            continue
+        section_headings = " | ".join(
+            title for level, title in heading_stack if level >= 2
+        ) or active_headings
+
         if stripped.startswith("|") and "|" in stripped[1:]:
             next_stripped = raw_lines[idx + 1].strip() if idx + 1 < len(raw_lines) else ""
             if next_stripped.startswith("|") and set(next_stripped.replace(" ", "")) <= {
@@ -588,11 +644,17 @@ def extract_target_profile_top_bottleneck(
             cleaned = clean_shared_preview_line(stripped)
         if len(cleaned) < 12:
             continue
+        if _DEAD_END_LINE_RE.search(cleaned):
+            continue
+
+        fallback_lines.append(cleaned)
         score = 0
-        if re.search(r"\b\d+(?:\.\d+)?\s*%", cleaned):
+        if re.search(r"(?<!\d)\d+(?:\.\d+)?\s*%", cleaned):
             score += 4
         if _BOTTLENECK_SIGNAL_RE.search(cleaned):
             score += 3
+        if _BOTTLENECK_SECTION_RE.search(section_headings):
+            score += 5
         if stripped.startswith(("-", "*", "1.")):
             score += 1
         if score > 0:
@@ -604,9 +666,8 @@ def extract_target_profile_top_bottleneck(
         joined = "; ".join(chosen)
         return (joined[: max_chars - 3].rstrip() + "...") if len(joined) > max_chars else joined
 
-    for raw_line in raw_text.splitlines():
-        cleaned = clean_shared_preview_line(raw_line)
-        if len(cleaned) >= 16 and not raw_line.lstrip().startswith("#"):
+    for cleaned in fallback_lines:
+        if len(cleaned) >= 16:
             return (
                 (cleaned[: max_chars - 3].rstrip() + "...") if len(cleaned) > max_chars else cleaned
             )
@@ -802,7 +863,10 @@ def list_cached_literature_stubs(literature_dir: Path | None) -> tuple[Path, ...
     stubs: list[Path] = []
     if literature_dir is not None and literature_dir.is_dir():
         with suppress(OSError):
-            for entry in sorted(literature_dir.iterdir(), key=lambda p: p.name):
+            for entry in sorted(
+                literature_dir.iterdir(),
+                key=lambda p: (-_entry_mtime_ns(p), p.name),
+            ):
                 if not entry.name.startswith(".") and is_abstract_or_landing_stub_file(entry):
                     stubs.append(entry)
     return tuple(stubs)
@@ -813,11 +877,14 @@ def list_cached_corpus_entries(
     literature_dir: Path | None,
     repos_dir: Path | None,
 ) -> tuple[tuple[Path, ...], tuple[Path, ...]]:
-    """Return `(cached_fulltext_entries, cached_git_repo_dirs)` validated on disk in O(entries)."""
+    """Return `(cached_fulltext_entries, cached_git_repo_dirs)` sorted newest-first by `mtime`."""
     papers: list[Path] = []
     if literature_dir is not None and literature_dir.is_dir():
         with suppress(OSError):
-            for entry in sorted(literature_dir.iterdir(), key=lambda p: p.name):
+            for entry in sorted(
+                literature_dir.iterdir(),
+                key=lambda p: (-_entry_mtime_ns(p), p.name),
+            ):
                 if (
                     not entry.name.startswith(".")
                     and (entry.is_dir() or entry.is_file())
@@ -827,7 +894,10 @@ def list_cached_corpus_entries(
     repos: list[Path] = []
     if repos_dir is not None and repos_dir.is_dir():
         with suppress(OSError):
-            for entry in sorted(repos_dir.iterdir(), key=lambda p: p.name):
+            for entry in sorted(
+                repos_dir.iterdir(),
+                key=lambda p: (-_entry_mtime_ns(p), p.name),
+            ):
                 if (
                     not entry.name.startswith(".")
                     and entry.is_dir()

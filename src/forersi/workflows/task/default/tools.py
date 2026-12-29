@@ -494,6 +494,15 @@ class ExplorerAgent(BaseAgent):
             raise ToolError(
                 f"Write `{self.workflow.target_profile_path}` on disk before finishing `complete_primary_study(continue_study=False)`."
             )
+        if not continue_study and is_uncalibrated_shell_target_profile(
+            self.workflow.target_profile_path
+        ):
+            raise ToolError(
+                f"`{self.workflow.target_profile_path}` still contains only the uncalibrated "
+                "adopted-baseline placeholder stub (or headings without calibrated findings). "
+                "Replace the placeholder line with verified bottleneck shares, hard bounds, and "
+                "testable hypotheses before calling `complete_primary_study(continue_study=False)`."
+            )
         if discovered_landmarks and no_external_benchmarks:
             raise ToolError(
                 "Pass either `discovered_landmarks=[...]` or `no_external_benchmarks=True`, not both."

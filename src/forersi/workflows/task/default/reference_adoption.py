@@ -1089,7 +1089,11 @@ def require_reference_session(
 
 
 def is_uncalibrated_shell_target_profile(profile_path: Path) -> bool:
-    """Return `True` when `profile_path` is absent, empty, or an uncalibrated `--reference` shell stub."""
+    """Return `True` when `profile_path` is absent, empty, or an uncalibrated `--reference` shell stub.
+
+    Allows calibrated profiles that keep the adopted `#0` H1 title once the placeholder instruction
+    line has been removed and real sections or substantive non-stub body lines have been written.
+    """
     if not profile_path.is_file() or profile_path.is_symlink():
         return True
     try:
@@ -1098,14 +1102,26 @@ def is_uncalibrated_shell_target_profile(profile_path: Path) -> bool:
         return True
     if not text:
         return True
-    if (
-        ADOPTED_TARGET_PROFILE_STUB_MARKER in text
-        or "Refresh active bottleneck shares and ceiling bounds in place against `#0`" in text
-    ):
+    if "Refresh active bottleneck shares and ceiling bounds in place against `#0`" in text:
         return True
-    return not any(
-        line.strip() and not line.lstrip().startswith("#") for line in text.splitlines()
-    )
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    body_lines = [line for line in lines if not line.startswith("#")]
+    if not body_lines:
+        return True
+    if ADOPTED_TARGET_PROFILE_STUB_MARKER in text:
+        has_level2_section = any(line.startswith("## ") for line in lines)
+        stub_bullet_prefixes = (
+            "- Seeded baseline `#0`",
+            "- Active `#0` checkout:",
+            "- Archived prior profile",
+            "- Prior reference archive directory",
+        )
+        has_substantive_body = any(
+            not line.startswith(stub_bullet_prefixes) for line in body_lines
+        )
+        if not has_level2_section and not has_substantive_body:
+            return True
+    return False
 
 
 def import_reference_session_knowledge(workflow: TaskDefaultWorkflow) -> int:

@@ -137,6 +137,7 @@ class KnowledgeReviewSpec:
     verified_executed_probes: tuple[str, ...] = ()
     task_env: Mapping[str, str] | None = None
     working_directory: Path | None = None
+    target_session_dir: Path | None = None
 
 
 class PublicationVerdict(BaseModel):
@@ -882,7 +883,16 @@ class CheckerAgent(BaseAgent):
     async def verify_knowledge_turn(self, spec: KnowledgeReviewSpec) -> KnowledgeCheckVerdict:
         """Run a fresh zero-context blind check on an in-place `knowledge-1` add/edit/merge/delete turn."""
         async with self._review_lock:
-            target_dir = self.workflow.resolve_target_session_dir()
+            if spec.target_session_dir is not None:
+                target_dir = spec.target_session_dir.expanduser().resolve()
+            else:
+                parent = self.workflow.attached_parent
+                if parent is not None and callable(
+                    parent_target_fn := getattr(parent, "resolve_target_session_dir", None)
+                ):
+                    target_dir = Path(parent_target_fn()).expanduser().resolve()
+                else:
+                    target_dir = self.workflow.resolve_target_session_dir()
             local_intent_path, steering_feedback = await self.workflow.acquire_steering_context(
                 self,
                 target_dir,

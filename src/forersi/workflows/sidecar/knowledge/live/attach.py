@@ -274,6 +274,18 @@ class AttachedKnowledgeLiveSidecar:
                 stop_wait.cancel()
                 await asyncio.gather(stop_wait, return_exceptions=True)
 
+    def _has_disk_pending_scout_focuses_sync(self) -> bool:
+        """Return `True` when the persisted sidecar checkpoint holds deferred `pending_scout_focuses`."""
+        sidecar_dir = (
+            subworkflows_directory(self.parent.session_directory)
+            / ATTACHED_KNOWLEDGE_LIVE_SIDECAR_NAME
+        )
+        saved_ckpt = read_checkpoint_json(sidecar_dir)
+        raw_focuses = saved_ckpt.get("pending_scout_focuses")
+        return isinstance(raw_focuses, list) and any(
+            isinstance(foc, str) and foc.strip() for foc in raw_focuses
+        )
+
     def _has_unprocessed_disproved_knowledge_ref_sync(self) -> bool:
         """Return `True` when any unprocessed settled empirical node flags `is_disproved=True` on a knowledge card."""
         if self.parent.exploration_pool.is_empty():
@@ -349,6 +361,10 @@ class AttachedKnowledgeLiveSidecar:
                 or (
                     self.subworkflow is not None
                     and bool(self.subworkflow.checkpoint.pending_scout_focuses)
+                )
+                or (
+                    self.subworkflow is None
+                    and await asyncio.to_thread(self._has_disk_pending_scout_focuses_sync)
                 )
             )
             pending_sub_steering = bool(

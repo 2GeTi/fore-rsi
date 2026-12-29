@@ -476,6 +476,14 @@ async def run_supervision_subflow(
                     sleep_deadline is None or monotonic() < sleep_deadline - 0.5
                 ):
                     raw_reasons = []
+                if any("inner_session_stopped" in r for r in raw_reasons):
+                    await workflow.refresh_combined_budget_usage_async(force=True)
+                    if (
+                        workflow.shutting_down
+                        or workflow.stop_requested.is_set()
+                        or workflow.task.should_stop
+                    ):
+                        return False
                 resolved_raw_reasons = _drain_pending_outer_wake_reasons(workflow, raw_reasons)
                 sleep_inner_dir = resolve_active_inner_dir(workflow)
                 spend_snapshot = workflow.combined_spend_telemetry()

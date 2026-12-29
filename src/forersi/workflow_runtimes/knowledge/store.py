@@ -35,6 +35,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -1110,6 +1111,48 @@ def _normalize_executable_path(path: Path) -> Path:
     return expanded
 
 
+_PYTHON_EXE_NAME_RE = re.compile(
+    r"^python(?:\d+(?:\.\d+)*)?(?:\.exe)?$",
+    re.IGNORECASE,
+)
+
+
+def _is_python_executable_file(path: Path) -> bool:
+    """Return `True` strictly for concrete executable Python interpreter binaries."""
+    with suppress(OSError):
+        if not path.is_file():
+            return False
+        if not _PYTHON_EXE_NAME_RE.fullmatch(path.name):
+            return False
+        return os.name == "nt" or os.access(path, os.X_OK)
+    return False
+
+
+def _probe_python_from_shebang(script_path: Path) -> str | None:
+    """Extract an explicit concrete Python interpreter from line-1 `#!` of `script_path`."""
+    with suppress(OSError, UnicodeError):
+        with script_path.open("rb") as fh:
+            first_line = fh.readline(512).decode("utf-8", errors="ignore").strip()
+        if not first_line.startswith("#!"):
+            return None
+        body = first_line[2:].strip()
+        if not body:
+            return None
+        direct = Path(body.strip("\"'")).expanduser()
+        if direct.name.lower() != "env" and direct.is_absolute() and _is_python_executable_file(direct):
+            return str(_normalize_executable_path(direct))
+        try:
+            parts = shlex.split(body, posix=(os.name != "nt"))
+        except ValueError:
+            parts = body.split()
+        if not parts:
+            return None
+        head = Path(parts[0].strip("\"'")).expanduser()
+        if head.name.lower() != "env" and head.is_absolute() and _is_python_executable_file(head):
+            return str(_normalize_executable_path(head))
+    return None
+
+
 def _venv_python_executable(env_root: Path) -> Path | None:
     """Return the executable Python binary inside a virtual or conda environment root, if present."""
     expanded = env_root.expanduser()
@@ -1128,9 +1171,8 @@ def _venv_python_executable(env_root: Path) -> Path | None:
         )
     )
     for cand in candidates:
-        with suppress(OSError):
-            if cand.is_file() and os.access(cand, os.X_OK):
-                return _normalize_executable_path(cand)
+        if _is_python_executable_file(cand):
+            return _normalize_executable_path(cand)
     return None
 
 
@@ -1141,12 +1183,11 @@ def _resolve_python_spec(raw_spec: str, *, search_path: str | None = None) -> st
         return None
     if os.sep in cleaned or (os.altsep and os.altsep in cleaned) or cleaned.startswith("~"):
         cand = Path(cleaned).expanduser()
-        with suppress(OSError):
-            if cand.is_file() and os.access(cand, os.X_OK):
-                return str(_normalize_executable_path(cand))
+        if _is_python_executable_file(cand):
+            return str(_normalize_executable_path(cand))
         return None
     found = shutil.which(cleaned, path=search_path)
-    if found:
+    if found and _is_python_executable_file(Path(found)):
         return str(_normalize_executable_path(Path(found)))
     return None
 
@@ -2071,24 +2112,69 @@ def _verify_entry_companion_probes(
     if not probe_targets:
         return (), errors
 
-    merged_env = dict(os.environ)
-    if task_env:
-        merged_env.update(task_env)
+    base_env = dict(os.environ)
     py_path_entries = [str(d) for d in (overlay_assets_dir, base_assets_dir) if d is not None]
-    existing_py_path = merged_env.get("PYTHONPATH", "").strip()
-    if existing_py_path:
+    env_lookup_ci = {k.upper(): k for k in base_env} if os.name == "nt" else {}
+    if task_env:
+        for raw_key, raw_val in task_env.items():
+            key_upper = raw_key.upper()
+            if key_upper == "PYTHONPATH":
+                if raw_val.strip():
+                    py_path_entries.append(raw_val.strip())
+                continue
+            if key_upper == "PATH":
+                target_key = env_lookup_ci.get("PATH", raw_key) if os.name == "nt" else "PATH"
+                host_path = base_env.get(target_key, "")
+                expanded_val = raw_val.replace("$PATH", host_path).replace("${PATH}", host_path)
+                if os.name == "nt":
+                    expanded_val = re.sub(r"%PATH%", host_path, expanded_val, flags=re.IGNORECASE)
+                if host_path and host_path not in expanded_val:
+                    base_env[target_key] = f"{expanded_val}{os.pathsep}{host_path}"
+                else:
+                    base_env[target_key] = expanded_val
+                continue
+            target_key = env_lookup_ci.get(key_upper, raw_key) if os.name == "nt" else raw_key
+            base_env[target_key] = raw_val
+
+    py_path_key = env_lookup_ci.get("PYTHONPATH", "PYTHONPATH") if os.name == "nt" else "PYTHONPATH"
+    existing_py_path = base_env.get(py_path_key, "").strip()
+    if existing_py_path and existing_py_path not in py_path_entries:
         py_path_entries.append(existing_py_path)
-    probe_env = {
-        **merged_env,
-        "PYTHONDONTWRITEBYTECODE": "1",
-        "PYTHONPATH": os.pathsep.join(py_path_entries),
-    }
+    base_env["PYTHONDONTWRITEBYTECODE"] = "1"
+    base_env[py_path_key] = os.pathsep.join(py_path_entries)
 
     executed: list[str] = []
     for target_py, owning_assets_dir, rel_label in probe_targets:
+        effective_python = _probe_python_from_shebang(target_py) or probe_python
+        probe_env = dict(base_env)
+        py_path = _normalize_executable_path(Path(effective_python))
+        bin_dir = py_path.parent
+        env_root = bin_dir.parent
+        is_venv = bin_dir.name.lower() in ("bin", "scripts") and (env_root / "pyvenv.cfg").is_file()
+        is_conda = (
+            (bin_dir.name.lower() in ("bin", "scripts") and (env_root / "conda-meta").is_dir())
+            or (bin_dir / "conda-meta").is_dir()
+        )
+        probe_env.pop("PYTHONHOME", None)
+        if is_venv:
+            probe_env["VIRTUAL_ENV"] = str(env_root)
+            probe_env.pop("CONDA_PREFIX", None)
+        elif is_conda:
+            conda_root = env_root if (env_root / "conda-meta").is_dir() else bin_dir
+            probe_env["CONDA_PREFIX"] = str(conda_root)
+            probe_env.pop("VIRTUAL_ENV", None)
+        elif str(py_path) != str(_normalize_executable_path(Path(sys.executable))):
+            probe_env.pop("VIRTUAL_ENV", None)
+            probe_env.pop("CONDA_PREFIX", None)
+        if is_venv or is_conda:
+            path_key = env_lookup_ci.get("PATH", "PATH") if os.name == "nt" else "PATH"
+            existing_path = probe_env.get(path_key, "")
+            bin_str = str(bin_dir)
+            parts = [p for p in existing_path.split(os.pathsep) if p and p != bin_str]
+            probe_env[path_key] = os.pathsep.join([bin_str, *parts])
         try:
             completed = subprocess.run(
-                [probe_python, "-B", str(target_py)],
+                [effective_python, "-B", str(target_py)],
                 cwd=str(owning_assets_dir),
                 env=probe_env,
                 stdin=subprocess.DEVNULL,
@@ -2102,19 +2188,19 @@ def _verify_entry_companion_probes(
         except subprocess.TimeoutExpired:
             errors.append(
                 f"Companion probe `{rel_label}` exceeded `{timeout_seconds:.1f}s` budget "
-                f"(python: `{probe_python}`)."
+                f"(python: `{effective_python}`)."
             )
             continue
         except OSError as error:
             errors.append(
-                f"Companion probe `{rel_label}` could not launch `{probe_python}`: {error}"
+                f"Companion probe `{rel_label}` could not launch `{effective_python}`: {error}"
             )
             continue
         if completed.returncode != 0:
             tail = (completed.stderr or completed.stdout or "").strip()[-400:]
             errors.append(
                 f"Companion probe `{rel_label}` exited with code `{completed.returncode}` "
-                f"(python: `{probe_python}`): {tail or 'no output'}"
+                f"(python: `{effective_python}`): {tail or 'no output'}"
             )
             continue
         executed.append(rel_label)

@@ -650,7 +650,10 @@ def evaluate_proactive_scout_plan(
 
     Enforces Iron Guardrail 1 (zero unbounded token burn, zero blocking on `Explorer`/`Experimenter`):
         1. Explicit `pending_focuses` (`Watchdog` or `Coordinator` `knowledge_scout_focus`) fire
-           at most once per unique normalized focus signature (`focus:<sha1>`).
+           at most once per unique normalized focus signature (`focus:<sha1>`). On live Task-layer
+           sessions (`allow_automatic_triggers=True` and not `forersi-maintain` / `rsi-default`),
+           they wait for `#0` baseline settlement (`has_settled_baseline`) so early streaming
+           slices never trigger premature card authoring before `#0` lands.
         2. Automatic external triggers fire strictly when `allow_automatic_triggers` is `True`,
            `interval > 0` (`constraints.knowledge_curation_interval` is the single state owner;
            setting it to `0` skips automatic opening and stagnation scouting cleanly),
@@ -671,17 +674,30 @@ def evaluate_proactive_scout_plan(
     signatures: list[str] = []
     descriptions: list[str] = []
     explicit_focuses: list[str] = []
+    resolved_session = target_session_dir.expanduser().resolve()
+    resolved_wf, session_ext_refs = resolve_session_workflow_and_external_refs(
+        resolved_session,
+        workflow_name=workflow_name,
+    )
+    has_settled_baseline = any(
+        (it.exploration_id or "").strip() == BASELINE_ID and it.status in ("mature", "retired")
+        for it in items
+    )
+    require_settled_baseline_for_focuses = (
+        allow_automatic_triggers and resolved_wf not in ("forersi-maintain", "rsi-default")
+    )
 
-    for raw_focus in pending_focuses:
-        cleaned = normalize_scout_focus(raw_focus)
-        if not cleaned:
-            continue
-        sig = scout_focus_signature(cleaned)
-        if sig in seen_sigs or sig in signatures:
-            continue
-        signatures.append(sig)
-        explicit_focuses.append(cleaned)
-        descriptions.append(f"explicit blind-spot focus (`{sig}`): {cleaned}")
+    if not require_settled_baseline_for_focuses or has_settled_baseline:
+        for raw_focus in pending_focuses:
+            cleaned = normalize_scout_focus(raw_focus)
+            if not cleaned:
+                continue
+            sig = scout_focus_signature(cleaned)
+            if sig in seen_sigs or sig in signatures:
+                continue
+            signatures.append(sig)
+            explicit_focuses.append(cleaned)
+            descriptions.append(f"explicit blind-spot focus (`{sig}`): {cleaned}")
 
     if not allow_automatic_triggers or interval <= 0 or network_reachability != "open":
         return ProactiveScoutPlan(
@@ -690,7 +706,6 @@ def evaluate_proactive_scout_plan(
             explicit_focuses=tuple(explicit_focuses),
         )
 
-    resolved_session = target_session_dir.expanduser().resolve()
     if read_no_external_benchmarks_confirmed(resolved_session):
         return ProactiveScoutPlan(
             trigger_signatures=tuple(signatures),
@@ -719,16 +734,8 @@ def evaluate_proactive_scout_plan(
             explicit_focuses=tuple(explicit_focuses),
         )
 
-    resolved_wf, session_ext_refs = resolve_session_workflow_and_external_refs(
-        resolved_session,
-        workflow_name=workflow_name,
-    )
     profile_ready = (resolved_session / "shared" / "target_profile.md").is_file()
     has_baseline_node = any((it.exploration_id or "").strip() == BASELINE_ID for it in items)
-    has_settled_baseline = any(
-        (it.exploration_id or "").strip() == BASELINE_ID and it.status in ("mature", "retired")
-        for it in items
-    )
     has_mature_non_baseline = any(
         (it.exploration_id or "").strip() not in ("", BASELINE_ID)
         and it.reused_from is None

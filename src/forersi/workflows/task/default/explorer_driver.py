@@ -45,6 +45,7 @@ from forersi.workflow_runtimes.exploration_pool import (
     find_unabsorbed_adoptable_nodes,
     format_synthesis_cadence_summary,
     is_unprobed_draft_retirement,
+    is_zero_hardware_local_retirement,
     measure_self_retire_escalation,
     summarize_evaluation_turnaround_telemetry,
 )
@@ -874,9 +875,13 @@ class ExplorerPoolDriver:
         foundation_ready = self.is_foundation_ready()
         foundation_study = self.is_foundation_study_active()
         has_base = self.workflow.has_baseline_item()
+        has_calibrated_profile = (
+            self.workflow.target_profile_path.is_file()
+            and not is_uncalibrated_shell_target_profile(self.workflow.target_profile_path)
+        )
         parallel_cold_start = max_slots >= 2 and (
             not self.workflow.reference_sessions
-            or (has_base and self.workflow.target_profile_path.is_file())
+            or (has_base and has_calibrated_profile)
         )
         mid_run_study_slots = (
             1 if (self.primary_study_owner_slot is not None and not foundation_study) else 0
@@ -2222,7 +2227,7 @@ class ExplorerPoolDriver:
             slot.state = ExplorerStep.SELECT_DIRECTION
         if self.primary_study_owner_slot == slot.slot_index:
             return True
-        if not self.workflow.target_profile_path.is_file():
+        if is_uncalibrated_shell_target_profile(self.workflow.target_profile_path):
             if self.primary_study_owner_slot in (None, slot.slot_index):
                 self.primary_study_owner_slot = slot.slot_index
                 slot.state = ExplorerStep.STUDY_PRIMARY
@@ -2969,6 +2974,7 @@ class ExplorerPoolDriver:
             if it.exploration_id != BASELINE_ID
             and it.status in ("mature", "retired")
             and not is_unprobed_draft_retirement(it)
+            and not is_zero_hardware_local_retirement(it)
         ]
         hardware_settled_delta = (
             len(settled) - self.workflow.checkpoint.last_impasse_restudy_settled_count

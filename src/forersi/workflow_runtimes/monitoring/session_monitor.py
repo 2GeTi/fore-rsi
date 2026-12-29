@@ -891,13 +891,18 @@ def read_cached_pool_counters(session_dir: Path) -> PoolCounters:
                     settled_durations.append(float(dur))
             elif item.status in ("retired", "rejected"):
                 settled_items += 1
-                if not is_unprobed_draft_retirement(item):
+                is_hw_settled = (
+                    not is_unprobed_draft_retirement(item)
+                    and not is_zero_hardware_local_retirement(item)
+                )
+                if is_hw_settled:
                     hardware_settled_items += 1
                 if item.reused_from is not None:
                     reused_settled_items += 1
-                dur = item.node_duration_seconds(None) or item.total_experiment_seconds()
-                if dur is not None and dur > 0:
-                    settled_durations.append(float(dur))
+                if is_hw_settled:
+                    dur = item.node_duration_seconds(None) or item.total_experiment_seconds()
+                    if dur is not None and dur > 0:
+                        settled_durations.append(float(dur))
             stage_evaluations_count += len(item.prior_stage_evaluations)
             if exploration_id:
                 failed_attempts += pool.archived_attempt_count(exploration_id, name=item.name)

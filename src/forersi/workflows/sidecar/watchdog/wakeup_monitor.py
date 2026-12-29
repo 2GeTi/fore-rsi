@@ -46,6 +46,7 @@ from forersi.workflow_runtimes.monitoring.activity_pulse import (
 from forersi.workflow_runtimes.monitoring.budget_pacing import (
     ProportionalPacingSnapshot,
     compute_proportional_pacing,
+    resolve_effective_session_budget_and_usage,
     resolve_session_proportional_pacing,
 )
 from forersi.workflow_runtimes.monitoring.session_monitor import (
@@ -323,6 +324,23 @@ async def wait_for_watchdog_anomaly(
 
         # Stage: Priority-0 evaluation throughput, idle-unit, & structural imbalance circuit breakers (never muted).
         if q_metrics is not None:
+            active_leases_count = 0
+            if parent is not None:
+                parent_leases = getattr(
+                    getattr(parent, "experiments", None), "active_leases", None
+                )
+                if isinstance(parent_leases, Mapping):
+                    active_leases_count = len(parent_leases)
+            watchdog_own_cost = (
+                float(workflow.cached_usage_summary.total.cost_usd)
+                if parent is not None and workflow.cached_usage_summary is not None
+                else 0.0
+            )
+            eff_budget_snap = await asyncio.to_thread(
+                resolve_effective_session_budget_and_usage,
+                target_dir,
+            )
+            cost_budget_usd = eff_budget_snap.budgets.cost_budget
             reasons.extend(
                 _evaluate_queue_circuit_breakers(
                     ckpt=ckpt,
@@ -331,6 +349,9 @@ async def wait_for_watchdog_anomaly(
                     state_rows=state_rows,
                     pacing=pacing,
                     baseline_settled=baseline_settled_now,
+                    active_leases_count=active_leases_count,
+                    watchdog_own_cost_usd=watchdog_own_cost,
+                    cost_budget_usd=cost_budget_usd,
                 )
             )
             disk_severity = str(q_metrics.get("disk_waterline") or "ok")
@@ -1007,6 +1028,9 @@ def _evaluate_queue_circuit_breakers(
     state_rows: Sequence[Mapping[str, object]],
     pacing: ProportionalPacingSnapshot | None = None,
     baseline_settled: bool = False,
+    active_leases_count: int = 0,
+    watchdog_own_cost_usd: float = 0.0,
+    cost_budget_usd: float | None = None,
 ) -> list[str]:
     """Check Priority-0 idle-hardware-with-queue, sustained idle-empty-queue, and queue-backlog circuit breakers."""
     from .checkpoint import SidecarWatchdogCheckpoint
@@ -1075,25 +1099,55 @@ def _evaluate_queue_circuit_breakers(
         elapsed_s = int(q_metrics.get("elapsed_seconds") or 0)
         formal_evals = int(q_metrics.get("formal_evaluations") or 0)
         tot_cost = float(q_metrics.get("total_cost_usd") or 0.0)
+        is_coupled_rsi = bool(int(q_metrics.get("is_coupled_rsi") or 0))
+        oversight_cost = (
+            float(q_metrics.get("oversight_cost_usd") or 0.0) if not is_coupled_rsi else 0.0
+        )
+        excluded_self_cost = max(0.0, float(watchdog_own_cost_usd), oversight_cost)
+        non_watchdog_cost = max(0.0, tot_cost - excluded_self_cost)
         off_pct = float(q_metrics.get("off_node_spend_share_pct") or 0.0)
         hw_idle_pct = float(q_metrics.get("eval_hardware_idle_pct") or 0.0)
         total_u = int(q_metrics.get("experiment_resource_units") or 0)
+        eff_active_leases = max(
+            0,
+            int(active_leases_count),
+            int(q_metrics.get("experimenting_nodes") or 0),
+        )
+        dilation = max(1.0, pacing.overhead_dilation) if pacing is not None else 1.0
         stall_window_s = max(180, pacing.cold_start_stall_seconds) if pacing is not None else 900
-        if formal_evals == 0:
-            zero_bucket = max(int(tot_cost // 4.0), elapsed_s // stall_window_s)
+        if cost_budget_usd is not None and cost_budget_usd > 0.0:
+            raw_step = min(cost_budget_usd * 0.15, math.sqrt(cost_budget_usd) * 1.2)
+            spend_step: float | None = min(
+                cost_budget_usd * 0.50,
+                max(0.01, raw_step * dilation),
+            )
+        else:
+            spend_step = None
+        if formal_evals == 0 and eff_active_leases == 0:
+            dilated_stall_s = max(180, round(stall_window_s * dilation))
+            time_bucket = elapsed_s // dilated_stall_s
+            spend_bucket = int(non_watchdog_cost // spend_step) if spend_step is not None else 0
+            zero_bucket = max(spend_bucket, time_bucket)
             if zero_bucket >= 1 and zero_bucket > ckpt.seen_zero_eval_burn_watermark:
                 ckpt.seen_zero_eval_burn_watermark = zero_bucket
                 reasons.append(
-                    f"zero_eval_burn_imbalance(formal_evals=0,cost=${tot_cost:.2f},elapsed={elapsed_s}s)"
+                    f"zero_eval_burn_imbalance(formal_evals=0,cost=${non_watchdog_cost:.2f},elapsed={elapsed_s}s)"
                 )
-        else:
+        elif formal_evals > 0:
             ckpt.seen_zero_eval_burn_watermark = 0
 
-        imb_window_s = max(300, stall_window_s)
-        imb_bucket = int(tot_cost // 5.0) + (elapsed_s // imb_window_s)
+        imb_window_s = max(300, round(stall_window_s * dilation))
+        imb_spend_bucket = (
+            int(non_watchdog_cost // spend_step) if spend_step is not None else 0
+        )
+        imb_bucket = imb_spend_bucket + (elapsed_s // imb_window_s)
+        has_nonzero_imbalance_spend = (
+            non_watchdog_cost >= spend_step if spend_step is not None else non_watchdog_cost > 0.0
+        )
         if (
-            elapsed_s >= imb_window_s
-            and tot_cost >= 4.0
+            eff_active_leases == 0
+            and elapsed_s >= imb_window_s
+            and has_nonzero_imbalance_spend
             and off_pct >= 75.0
             and (total_u == 0 or hw_idle_pct > 90.0)
             and imb_bucket > ckpt.seen_off_node_imbalance_watermark
@@ -1101,7 +1155,7 @@ def _evaluate_queue_circuit_breakers(
             ckpt.seen_off_node_imbalance_watermark = imb_bucket
             reasons.append(
                 f"off_node_idle_hardware_imbalance(off_node={off_pct:.0f}%,"
-                f"hw_idle={hw_idle_pct:.0f}%,cost=${tot_cost:.2f})"
+                f"hw_idle={hw_idle_pct:.0f}%,cost=${non_watchdog_cost:.2f})"
             )
 
         active_explorers = [

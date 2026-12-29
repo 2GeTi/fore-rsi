@@ -3918,14 +3918,29 @@ class BaseAgent:
             return reconnected
         return False
 
+    def _holds_substantive_saved_conversation_fast(self) -> bool:
+        """Return `True` in O(1) when this member already holds an active multi-turn conversation."""
+        if not self.agent_runtime.has_saved_conversation():
+            return False
+        if self._turns_settled_in_window > 0 or self.observed_call_count > 0:
+            return True
+        if self.step_tool_calls is not None and (
+            bool(self.step_tool_calls.successful_tools)
+            or self.step_tool_calls.successful_mcp_calls_in_attempt > 0
+        ):
+            return True
+        return self.base_workflow.member_tool_call_counts.get(self.get_full_name(), 0) > 0
+
     def needs_boundary_seat_account_switch(self) -> bool:
-        """Return `True` when a deferred explicit UI/CLI seat assignment awaits a clean boundary."""
+        """Return `True` when a deferred explicit UI/CLI seat assignment awaits a clean/new conversation."""
         runtime = self.agent_runtime
         if (
             runtime.closed
             or self.base_workflow.shutting_down
             or self.state in (AgentState.RETIRED, AgentState.FAILED)
         ):
+            return False
+        if self._holds_substantive_saved_conversation_fast():
             return False
         normalized = normalize_budget_harness_key(runtime.harness_name)
         if normalized not in ISOLATED_PROFILE_HARNESSES or runtime.session_auth_mode() == "api_key":
@@ -3940,7 +3955,14 @@ class BaseAgent:
         )
 
     async def apply_pending_seat_account_switch(self) -> bool:
-        """Apply any deferred seat-account assignment in place while preserving conversation ID."""
+        """Apply a deferred explicit seat-account switch only at a clean/new conversation boundary.
+
+        Switching accounts mid-conversation while carrying a substantive `conversation_id` forces
+        uncached full-prefix replay (`cr=0`), wiping KV cache and thought continuity. Explicit
+        manual seat-pin switches therefore wait until the conversation resets or rotates cleanly,
+        whereas live credential/token reloads (`has_pending_credential_reload()`) still apply
+        immediately without being blocked.
+        """
         runtime = self.agent_runtime
         if (
             runtime.closed
@@ -3956,18 +3978,25 @@ class BaseAgent:
             self.agent_name,
             default_model=model,
         )
-        if not pending_pin and not runtime.has_pending_credential_reload():
+        pending_cred_reload = runtime.has_pending_credential_reload()
+        if not pending_pin and not pending_cred_reload:
             return False
-        await asyncio.to_thread(
-            bind_member_session_oauth_lease,
-            runtime.harness_name,
-            runtime.workflow_directory,
-            self.workgroup.workgroup_name,
-            self.agent_name,
-            default_model=model,
-            allow_idle_ignition=True,
-        )
         had_substantive_work = await asyncio.to_thread(self.has_substantive_work_history)
+        can_apply_pin_switch = not (runtime.has_saved_conversation() and had_substantive_work)
+        applied_pin = False
+        if pending_pin and can_apply_pin_switch:
+            await asyncio.to_thread(
+                bind_member_session_oauth_lease,
+                runtime.harness_name,
+                runtime.workflow_directory,
+                self.workgroup.workgroup_name,
+                self.agent_name,
+                default_model=model,
+                allow_idle_ignition=True,
+            )
+            applied_pin = True
+        elif not pending_cred_reload:
+            return False
         purged_stub = False
         if not had_substantive_work:
             runtime.consume_missing_session_briefing_reason()
@@ -3979,7 +4008,7 @@ class BaseAgent:
             if runtime.has_saved_conversation() or bool(runtime.conversation_files()):
                 await runtime.discard_unsettled_conversation(rebind_entry_pane=True)
                 purged_stub = True
-        changed = runtime.sync_profile_reload_if_needed() or pending_pin or purged_stub
+        changed = runtime.sync_profile_reload_if_needed() or applied_pin or purged_stub
         if runtime.profile_reload_pending:
             await self.refresh_tools_if_needed()
         if changed:

@@ -784,8 +784,8 @@ def find_managed_inner_directories(
     if not raw_refs:
         return ()
 
-    parent_dir = outer_session_dir.parent
     outer_resolved = outer_session_dir.resolve()
+    parent_dir = outer_resolved.parent
     resolved_dirs: list[Path] = []
     seen_resolved: set[Path] = set()
     for ref in raw_refs:

@@ -25,6 +25,7 @@ from forersi.utils.math_text import contains_cjk
 from forersi.utils.paths import write_private_text
 from forersi.workflow_runtimes.evaluation.report import ExperimentMetricResult, MetricTarget
 from forersi.workflow_runtimes.exploration_pool import ExplorationItem, ExplorationSubmission
+from forersi.workflow_runtimes.monitoring.budget_pacing import find_managed_inner_directories
 from forersi.workflow_runtimes.runtime.loader import (
     collect_workflow_files,
     copy_workflow_tree,
@@ -330,10 +331,16 @@ def write_upstream_graduation_handoff(workflow: RsiDefaultWorkflow) -> Path:
         else {}
     )
     changed_labels: list[str] = []
+    blind_verified_changed_labels: list[str] = []
     promoted_summaries: list[str] = []
     for item in mature:
         parents_str = ", ".join(f"#{p}" for p in item.parent_exploration_ids) or "root"
         checker_tag = item.checker_name or "unrecorded"
+        is_blind_verified_non_baseline = (
+            item.exploration_id != BASELINE_ID
+            and bool(item.checker_name)
+            and item.checker_name != "host-bootstrap"
+        )
         summary_txt = " ".join((item.analysis_summary or item.experiment_summary or "").split())
         promoted_summaries.append(
             f"- `#{item.exploration_id}` ({item.name}; parents: `{parents_str}`; "
@@ -342,17 +349,33 @@ def write_upstream_graduation_handoff(workflow: RsiDefaultWorkflow) -> Path:
         if not item.code_workspace_path or not Path(item.code_workspace_path).is_dir():
             continue
         cand_dir = Path(item.code_workspace_path).resolve()
-        for rel_path, content in sorted(collect_workflow_files(cand_dir).items()):
+        cand_files = collect_workflow_files(cand_dir)
+        for rel_path, content in sorted(cand_files.items()):
             if baseline_files.get(rel_path) != content:
-                changed_labels.append(
-                    f"- `#{item.exploration_id}` `{rel_path}` (`{cand_dir / rel_path}`)"
-                )
+                label = f"- `#{item.exploration_id}` `{rel_path}` (`{cand_dir / rel_path}`)"
+                changed_labels.append(label)
+                if is_blind_verified_non_baseline:
+                    blind_verified_changed_labels.append(label)
+        for rel_path in sorted(set(baseline_files) - set(cand_files)):
+            label = f"- `#{item.exploration_id}` `{rel_path}` (deleted)"
+            changed_labels.append(label)
+            if is_blind_verified_non_baseline:
+                blind_verified_changed_labels.append(label)
 
-    has_actionable = bool(changed_labels or workflow.checkpoint.upstream_host_gaps)
-    graduation_status = "ready_for_l3_graduation" if has_actionable else "baseline_only"
+    if blind_verified_changed_labels:
+        graduation_status = "ready_for_l3_graduation"
+    elif workflow.checkpoint.upstream_host_gaps:
+        graduation_status = "host_gaps_only_unverified"
+    else:
+        graduation_status = "baseline_only"
     spend = workflow.combined_spend_telemetry()
     latest_review_path = (workflow.session_directory / "shared" / "latest_rsi_review.md").resolve()
     inner_dir = workflow.resolve_active_inner_directory()
+    inner_grad_paths = [
+        str((d / "shared" / "upstream_graduation.md").resolve())
+        for d in find_managed_inner_directories(workflow.session_directory)
+        if (d / "shared" / "upstream_graduation.md").is_file()
+    ]
     lines = [
         "# Upstream Graduation Handoff (Layer 2 `rsi-default` -> Layer 3 `forersi-maintain`)",
         "",
@@ -361,6 +384,11 @@ def write_upstream_graduation_handoff(workflow: RsiDefaultWorkflow) -> Path:
         f"- Latest principle & raw-evidence diagnosis: `{latest_review_path}`",
         f"- Active inner session: `{workflow.checkpoint.active_inner_session or 'none'}`"
         + (f" (`{inner_dir}`)" if inner_dir is not None else ""),
+        *(
+            [f"- Managed inner graduation notes: {', '.join(f'`{p}`' for p in inner_grad_paths)}"]
+            if inner_grad_paths
+            else []
+        ),
         f"- Combined usage: {spend['combined_tokens']} tokens (${spend['combined_cost_usd']})",
         f"- Suggested L3 intake command: `forersi --workflow forersi-maintain --reference {workflow.session_directory.resolve()}`",
         "",
@@ -375,7 +403,7 @@ def write_upstream_graduation_handoff(workflow: RsiDefaultWorkflow) -> Path:
         "## Verified Mature Delta Files",
         *(changed_labels or ["- None promoted beyond baseline #0 yet."]),
         "",
-        "## Verified Host Read-Only Layer Gaps",
+        "## Reported Host Read-Only Layer Gaps (Pending Independent L3 Verification)",
         *(
             [
                 f"- `{g.get('host_file_line')}`: {g.get('summary')} (`{g.get('evidence_path')}`)"
