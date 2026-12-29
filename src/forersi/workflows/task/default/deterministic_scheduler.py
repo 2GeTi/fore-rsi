@@ -22,6 +22,7 @@ non-exclusive `<= 60s` in-process `Explorer` fast-screen runs:
 from __future__ import annotations
 
 import asyncio
+import os
 import shutil
 import sqlite3
 import time
@@ -60,6 +61,7 @@ from forersi.workflow_runtimes.evaluation.ladder import (
     run_candidate_wave_precheck,
     seal_readonly_integrity_manifest,
     unlock_shared_readonly_paths,
+    validate_contract_env_references,
 )
 from forersi.workflow_runtimes.evaluation.metrics import (
     ComparisonKey,
@@ -554,7 +556,7 @@ class DeterministicEvalScheduler:
         *,
         owner_id: str | None = None,
     ) -> ReadonlyIntegrityManifest:
-        """Validate remote cleanup rules, seal read-only paths under write lock, and arm 0-token waves."""
+        """Validate contract env refs and remote cleanup rules, seal read-only paths, and arm waves."""
         commands = [
             cmd for cmd in contract.all_commands() if cmd and cmd != contract.precheck_command
         ]
@@ -563,11 +565,22 @@ class DeterministicEvalScheduler:
             self.table.resource_units,
             experiment_commands=commands,
         )
+        registration_errors = validate_contract_env_references(
+            contract,
+            allowed_env_vars=os.environ,
+        )
         if remote_units and not contract.cleanup_command:
-            raise ValueError(
+            registration_errors.append(
                 f"Remote or off-box evaluation unit(s) {remote_units} require a non-empty "
                 "`cleanup_command` in `evaluation_contract` so timeouts, kicks, or early stops "
                 "reclaim remote compute cleanly."
+            )
+        if registration_errors:
+            raise ValueError(
+                registration_errors[0]
+                if len(registration_errors) == 1
+                else "Multiple `evaluation_contract` validation errors:\n- "
+                + "\n- ".join(registration_errors)
             )
         async with self.authorized_shared_edit_scope(owner_id=owner_id):
             manifest = await asyncio.to_thread(

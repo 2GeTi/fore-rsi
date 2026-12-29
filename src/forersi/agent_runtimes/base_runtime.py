@@ -1187,7 +1187,14 @@ class AgentRuntime(ABC):
         """Return `(latest_any_activity, latest_transcript_or_assistant_activity)` monotonic timestamps."""
         latest_any = self.last_stream_activity_at
         latest_output = self.last_assistant_activity_at
-        if latest_any > 0.0:
+        completed_at = self.step_completed_at
+        need_transcript_fallback = latest_any <= 0.0 or (
+            self.step_completed
+            and completed_at is not None
+            and latest_output <= completed_at + 0.25
+            and (time.monotonic() - max(completed_at, latest_any)) >= 4.0
+        )
+        if not need_transcript_fallback:
             return latest_any, latest_output
         with suppress(OSError, RuntimeError, ValueError):
             for path in self.conversation_files():
@@ -2956,7 +2963,18 @@ def tail_has_closing_assistant_reply(path: Path, *, max_bytes: int = 32768) -> b
         if not isinstance(entry, dict):
             continue
         msg = entry.get("message") if isinstance(entry.get("message"), dict) else entry
-        role = msg.get("role") or entry.get("type")
+        entry_type = entry.get("type")
+        if entry_type in ("USER_INPUT", "GENERIC", "SYSTEM_MESSAGE"):
+            return False
+        if entry_type == "PLANNER_RESPONSE":
+            if str(entry.get("status") or "").upper() != "DONE":
+                return False
+            tool_calls = entry.get("tool_calls")
+            if isinstance(tool_calls, list) and tool_calls:
+                return False
+            content = entry.get("content")
+            return isinstance(content, str) and bool(content.strip())
+        role = msg.get("role") or entry_type
         if role in ("user", "toolResult"):
             return False
         if role not in ("assistant", "agent"):

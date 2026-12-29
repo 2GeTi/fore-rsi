@@ -20,11 +20,12 @@ import os
 import re
 import shlex
 import shutil
+import sqlite3
 import stat
 import subprocess
 import sys
 import time
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
@@ -71,6 +72,7 @@ __all__ = [
     "run_candidate_wave_precheck",
     "seal_readonly_integrity_manifest",
     "unlock_shared_readonly_paths",
+    "validate_contract_env_references",
 ]
 
 AUTO_EVAL_AGENT_NAME = "auto-eval"
@@ -114,6 +116,38 @@ _PLACEHOLDER_TOKEN_RE = re.compile(
     r"artifacts_dir|report_json|milestones_file|item_dir|"
     r"exploration_id|evaluation_mode|rung_id|evaluation_scope|session_dir|shared_dir|units|unit_count)\}"
 )
+_CONTRACT_ENV_VAR_NAMES: frozenset[str] = frozenset(
+    {
+        "FRSI_SESSION_DIR",
+        "FRSI_SHARED_DIR",
+        "FRSI_ITEM_DIR",
+        "FRSI_ARTIFACTS_DIR",
+        "FRSI_REPORT_JSON",
+        "FRSI_MILESTONES_FILE",
+        "FRSI_WORKSPACE",
+        "FRSI_PARENT_WORKSPACE",
+        "FRSI_RESIDENT_TOPOLOGY",
+        "FRSI_EXPECTED_EXECUTION_MODE",
+        "FRSI_TOPOLOGY_KEY",
+        "FRSI_EXPLORATION_ID",
+        "FRSI_EVALUATION_MODE",
+        "FRSI_EVALUATION_RUNG",
+        "FRSI_EVALUATION_SCOPE",
+        "FRSI_LEASED_UNITS",
+        "FRSI_UNIT_COUNT",
+    }
+)
+_FRSI_ENV_ASSIGN_RE = re.compile(
+    r"""(?:^|[\s;&|('"`])(?:(?:export|local|readonly|declare|typeset)(?:\s+-[A-Za-z]+)*\s+)?(FRSI_[A-Za-z0-9_]+)\+?="""
+)
+_FRSI_FOR_SELECT_BIND_RE = re.compile(
+    r"""(?:^|[\s;&|('"`])(?:for|select)\s+(FRSI_[A-Za-z0-9_]+)\b"""
+)
+_FRSI_PRINTF_V_BIND_RE = re.compile(r"""\bprintf\s+-v\s+(FRSI_[A-Za-z0-9_]+)\b""")
+_FRSI_READ_CMD_RE = re.compile(r"""(?:^|[\s;&|('"`])read\b((?:"[^"]*"|'[^']*'|[^;&|\n)`'"])+)""")
+_FRSI_DEFAULT_ASSIGN_RE = re.compile(r"""\$\{(FRSI_[A-Za-z0-9_]+):?=""")
+_FRSI_IDENT_RE = re.compile(r"FRSI_[A-Za-z0-9_]+")
+_READ_FLAGS_WITH_VALUE = frozenset({"d", "i", "n", "N", "p", "t", "u"})
 _SHARED_SCRIPT_REF_RE = re.compile(
     r"""(?:(?:\{shared_dir\}|\$\{?FRSI_SHARED_DIR\}?|\{session_dir\}/shared|\$\{?FRSI_SESSION_DIR\}?/shared)/|(?:^|[\s"'`=])(?:\./)?shared/)([A-Za-z0-9._/-]+)"""
 )
@@ -127,6 +161,8 @@ _MUTABLE_SESSION_TOP_DIRS = frozenset(
         "explorations",
         "subworkflows",
         "knowledge",
+        "cache",
+        "report_assets",
     }
 )
 _SPEC_EXPLICIT_TOPOLOGY_RE = re.compile(
@@ -355,7 +391,15 @@ class DeterministicEvalContract(BaseModel):
     precheck_timeout_seconds: FiniteFloat = Field(default=15.0, ge=0.5)
     readonly_paths: list[str] = Field(
         default_factory=list,
-        description="Evaluator scripts and reference truth files/directories sealed against tampering.",
+        description=(
+            "Evaluator scripts and reference truth files/directories sealed against tampering. "
+            "Session-level paths (`shared/...`, `{shared_dir}/...`, `{session_dir}/...`) resolve "
+            "under `<session>` and are OS-locked read-only in `shared/`; absolute external paths "
+            "are hash-verified in place; workspace-relative paths (`{workspace}/...`, "
+            "`$FRSI_WORKSPACE/...`, or bare relative paths present in the baseline workspace such "
+            "as `verifiers`) are hash-verified against each candidate checkout before and after "
+            "evaluation without mutating source permissions."
+        ),
     )
     topology_paths: list[str] = Field(
         default_factory=list,
@@ -408,10 +452,11 @@ class DeterministicEvalContract(BaseModel):
 
     @model_validator(mode="after")
     def _validate_commands_and_paths(self) -> Self:
+        errors: list[str] = []
         self.precheck_command = (self.precheck_command or "").strip() or None
         clean_milestone = self.milestone_file.strip().replace("\\", "/").lstrip("/")
         if not clean_milestone or ".." in Path(clean_milestone).parts:
-            raise ValueError(
+            errors.append(
                 "`milestone_file` must be a non-empty relative path inside `<item_dir>/` without `..`."
             )
         clean_specs: list[str] = []
@@ -420,11 +465,18 @@ class DeterministicEvalContract(BaseModel):
                 try:
                     re.compile(pat)
                 except re.error as err:
-                    raise ValueError(
-                        f"Invalid regex in `topology_spec_patterns` ({pat!r}): {err}"
-                    ) from err
-                if pat not in clean_specs:
-                    clean_specs.append(pat)
+                    errors.append(f"Invalid regex in `topology_spec_patterns` ({pat!r}): {err}")
+                else:
+                    if pat not in clean_specs:
+                        clean_specs.append(pat)
+
+        if errors:
+            raise ValueError(
+                errors[0]
+                if len(errors) == 1
+                else "Multiple `DeterministicEvalContract` validation errors:\n- "
+                + "\n- ".join(errors)
+            )
 
         def _norm_globs(items: Sequence[str]) -> list[str]:
             return list(
@@ -543,13 +595,15 @@ class _ReadonlyFileEntry(BaseModel):
 
 
 class ReadonlyIntegrityManifest(BaseModel):
-    """Sealed read-only baseline storing portable session-relative paths for in-session assets."""
+    """Sealed read-only baseline storing portable session-relative and workspace-relative paths."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     declared_roots: list[str] = Field(default_factory=list)
     locked_shared_dirs: list[str] = Field(default_factory=list)
     entries: list[_ReadonlyFileEntry] = Field(default_factory=list)
+    workspace_readonly_roots: list[str] = Field(default_factory=list)
+    workspace_entries: list[_ReadonlyFileEntry] = Field(default_factory=list)
 
 
 @dataclass(frozen=True, slots=True)
@@ -984,6 +1038,7 @@ def _render_deterministic_command(
     env = {
         **os.environ,
         "PYTHONUTF8": "1",
+        "PYTHONDONTWRITEBYTECODE": "1",
         "ARTIFACTS_DIR": artifacts_str,
         "FRSI_SESSION_DIR": session_str,
         "FRSI_SHARED_DIR": shared_str,
@@ -1016,6 +1071,7 @@ def _verify_readonly_integrity_manifest(
     manifest: ReadonlyIntegrityManifest | None,
     *,
     check_shared_mode_bits: bool = True,
+    workspace_path: Path | None = None,
 ) -> str | None:
     """Verify SHA-256, file-set, symlink, and read-only permission parity against `manifest`."""
     if manifest is None:
@@ -1088,6 +1144,74 @@ def _verify_readonly_integrity_manifest(
             for disc in cur_files:
                 if disc not in expected_paths:
                     return f"Unexpected unsealed file added inside protected read-only directory `{resolved_root}`: `{disc}`."
+
+    if (
+        workspace_path is not None
+        and workspace_path.is_dir()
+        and (manifest.workspace_entries or manifest.workspace_readonly_roots)
+    ):
+        ws_root = workspace_path.resolve()
+        expected_ws_paths: set[Path] = set()
+        for entry in manifest.workspace_entries:
+            rel = entry.path.strip().replace("\\", "/").lstrip("/")
+            if not rel or ".." in Path(rel).parts:
+                return f"Invalid workspace-relative read-only path in manifest: `{entry.path}`."
+            path = ws_root / rel
+            try:
+                st = os.lstat(path)
+            except OSError:
+                return f"Protected workspace read-only file is missing in checkout: `{rel}` (`{path}`)."
+            if stat.S_ISLNK(st.st_mode):
+                return f"Protected workspace read-only file was replaced by a symlink: `{rel}` (`{path}`)."
+            if not stat.S_ISREG(st.st_mode):
+                return f"Protected workspace read-only path is no longer a regular file: `{rel}` (`{path}`)."
+            resolved_file = path.resolve()
+            if not resolved_file.is_relative_to(ws_root):
+                return f"Protected workspace read-only file escapes checkout root: `{rel}` (`{path}`)."
+            expected_ws_paths.add(resolved_file)
+            if st.st_size != entry.size_bytes:
+                return (
+                    f"Protected workspace read-only file `{rel}` size changed "
+                    f"({entry.size_bytes} -> {st.st_size} bytes)."
+                )
+            digest = _compute_file_digest(
+                path,
+                size_bytes=st.st_size,
+                mtime_ns=st.st_mtime_ns,
+                full_hash=not entry.sha256.startswith("chunked:"),
+            )
+            if digest != entry.sha256:
+                return f"Protected workspace read-only file `{rel}` content SHA-256 mismatch."
+
+        for raw_ws_root in manifest.workspace_readonly_roots:
+            rel_root = raw_ws_root.strip().replace("\\", "/").lstrip("/")
+            if not rel_root or ".." in Path(rel_root).parts:
+                return f"Invalid workspace-relative read-only root in manifest: `{raw_ws_root}`."
+            ws_target = ws_root / rel_root
+            if not ws_target.exists():
+                return f"Protected workspace read-only root is missing in checkout: `{rel_root}` (`{ws_target}`)."
+            if ws_target.is_symlink():
+                return f"Protected workspace read-only root was replaced by a symlink: `{rel_root}` (`{ws_target}`)."
+            resolved_ws_target = ws_target.resolve()
+            if not resolved_ws_target.is_relative_to(ws_root):
+                return f"Protected workspace read-only root escapes checkout root: `{rel_root}` (`{ws_target}`)."
+            if resolved_ws_target.is_dir():
+                try:
+                    cur_ws_files = _walk_protected_files(
+                        resolved_ws_target,
+                        session_root=session_root,
+                        shared_root=shared_root,
+                        workspace_readonly=True,
+                    )
+                except ValueError as walk_err:
+                    return str(walk_err)
+                for disc in cur_ws_files:
+                    if disc not in expected_ws_paths:
+                        rel_disc = disc.relative_to(ws_root).as_posix()
+                        return (
+                            f"Unexpected unsealed file added inside protected workspace read-only "
+                            f"directory `{rel_root}`: `{rel_disc}`."
+                        )
     return None
 
 
@@ -1197,10 +1321,10 @@ def seal_readonly_integrity_manifest(
     session_directory: Path,
     contract: DeterministicEvalContract,
 ) -> ReadonlyIntegrityManifest:
-    """Hash protected read-only files (storing session-relative paths inside `<session>`) and lock `shared/`."""
+    """Hash protected read-only files (session/external + workspace-relative) and lock `shared/`."""
     session_root = session_directory.resolve()
     shared_root = (session_root / "shared").resolve()
-    roots = _collect_contract_readonly_roots(session_root, contract)
+    roots, workspace_roots = _collect_contract_readonly_roots(session_root, contract)
 
     files_to_seal: list[Path] = []
     seen_files: set[Path] = set()
@@ -1240,7 +1364,7 @@ def seal_readonly_integrity_manifest(
     entries: list[_ReadonlyFileEntry] = []
     for fpath in sorted(files_to_seal, key=str):
         st = os.lstat(fpath)
-        in_session = fpath.is_relative_to(session_root)
+        in_session = fpath.is_relative_to(shared_root)
         entries.append(
             _ReadonlyFileEntry(
                 path=_encode(fpath),
@@ -1256,10 +1380,53 @@ def seal_readonly_integrity_manifest(
             )
         )
 
+    ws_declared_roots: list[str] = []
+    ws_files_to_seal: list[tuple[str, Path]] = []
+    seen_ws_rel_files: set[str] = set()
+    for rel_root, canonical_target, ws_root in workspace_roots:
+        if rel_root not in ws_declared_roots:
+            ws_declared_roots.append(rel_root)
+        if canonical_target.is_file():
+            rel_file = canonical_target.relative_to(ws_root).as_posix()
+            if rel_file not in seen_ws_rel_files:
+                seen_ws_rel_files.add(rel_file)
+                ws_files_to_seal.append((rel_file, canonical_target))
+        elif canonical_target.is_dir():
+            for fpath in _walk_protected_files(
+                canonical_target,
+                session_root=session_root,
+                shared_root=shared_root,
+                workspace_readonly=True,
+            ):
+                rel_file = fpath.relative_to(ws_root).as_posix()
+                if rel_file not in seen_ws_rel_files:
+                    seen_ws_rel_files.add(rel_file)
+                    ws_files_to_seal.append((rel_file, fpath))
+
+    ws_entries: list[_ReadonlyFileEntry] = []
+    for rel_file, fpath in sorted(ws_files_to_seal, key=lambda pair: pair[0]):
+        st = os.lstat(fpath)
+        ws_entries.append(
+            _ReadonlyFileEntry(
+                path=rel_file,
+                in_session_shared=False,
+                size_bytes=st.st_size,
+                sha256=_compute_file_digest(
+                    fpath,
+                    size_bytes=st.st_size,
+                    mtime_ns=st.st_mtime_ns,
+                    full_hash=st.st_size <= _LARGE_EXTERNAL_FILE_BYTES,
+                ),
+                is_executable=bool(st.st_mode & 0o111),
+            )
+        )
+
     manifest = ReadonlyIntegrityManifest(
         declared_roots=[_encode(r) for r in roots],
         locked_shared_dirs=[_encode(d) for d in locked_dirs],
         entries=entries,
+        workspace_readonly_roots=ws_declared_roots,
+        workspace_entries=ws_entries,
     )
     relock_shared_readonly_paths(session_root, manifest)
     return manifest
@@ -1395,6 +1562,7 @@ async def execute_deterministic_evaluation(
             session_directory,
             manifest,
             check_shared_mode_bits=True,
+            workspace_path=workspace_path,
         )
         if pre_tamper is not None:
             await asyncio.to_thread(relock_shared_readonly_paths, session_directory, manifest)
@@ -1450,6 +1618,7 @@ async def execute_deterministic_evaluation(
             run_tmp_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
             report_json_path.unlink(missing_ok=True)
             milestones_path.unlink(missing_ok=True)
+            _purge_workspace_readonly_bytecode(workspace_path, manifest)
 
         await asyncio.to_thread(_prepare_dirs)
         env["TMPDIR"] = env["TMP"] = env["TEMP"] = str(run_tmp_dir)
@@ -1734,6 +1903,7 @@ async def execute_deterministic_evaluation(
         session_directory,
         manifest,
         check_shared_mode_bits=True,
+        workspace_path=workspace_path,
     )
     if post_tamper is not None:
         await asyncio.to_thread(report_json_path.unlink, True)
@@ -2140,13 +2310,107 @@ def _is_sealable_session_path(target: Path, *, session_root: Path, shared_root: 
     return bool(rel_parts and rel_parts[0] not in _MUTABLE_SESSION_TOP_DIRS)
 
 
+_WORKSPACE_READONLY_TOKEN_PREFIXES: tuple[str, ...] = (
+    "{workspace}/",
+    "${FRSI_WORKSPACE}/",
+    "$FRSI_WORKSPACE/",
+)
+_READONLY_CACHE_DIRS: frozenset[str] = frozenset(
+    {
+        "__pycache__",
+        ".pytest_cache",
+        ".mypy_cache",
+        ".ruff_cache",
+    }
+)
+
+
+def _extract_explicit_workspace_readonly_relpath(raw_entry: str) -> str | None:
+    """Return the normalized workspace-relative path when `raw_entry` uses `{workspace}/...` or `$FRSI_WORKSPACE/...`."""
+    norm = raw_entry.strip().replace("\\", "/")
+    if norm in ("{workspace}", "${FRSI_WORKSPACE}", "$FRSI_WORKSPACE"):
+        raise ValueError(
+            f"Declared `readonly_paths` entry `{raw_entry}` must name a specific file or "
+            "subdirectory inside `{workspace}/...` rather than the entire mutable workspace root."
+        )
+    for prefix in _WORKSPACE_READONLY_TOKEN_PREFIXES:
+        if norm.startswith(prefix):
+            raw_rel = norm[len(prefix) :].strip("/")
+            rel = PurePosixPath(raw_rel).as_posix() if raw_rel else ""
+            if not rel or rel == "." or ".." in PurePosixPath(rel).parts or _is_abs_posix_or_drive(rel):
+                raise ValueError(
+                    f"Declared `readonly_paths` entry `{raw_entry}` must be a clean relative path "
+                    "inside `{workspace}/` without `..`."
+                )
+            return rel
+    return None
+
+
+def _resolve_reference_workspace_candidates(session_root: Path) -> tuple[Path, ...]:
+    """Return prioritized baseline/source workspace roots (`#0` checkout -> `workspaces/0-*` -> `working_directory`)."""
+    candidates: list[Path] = []
+    seen: set[Path] = set()
+
+    def _push(raw: str | Path | None) -> None:
+        if not raw:
+            return
+        with suppress(OSError, ValueError):
+            p = Path(raw).expanduser().resolve()
+            if p.is_dir() and p != session_root and p not in seen:
+                seen.add(p)
+                candidates.append(p)
+
+    db_path = session_root / "explorations" / "lineage.sqlite3"
+    if db_path.is_file():
+        with suppress(OSError, sqlite3.Error):
+            conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=1.0)
+            try:
+                row = conn.execute(
+                    "SELECT code_workspace_path FROM explorations WHERE exploration_id = ? LIMIT 1",
+                    (BASELINE_ID,),
+                ).fetchone()
+                if row and isinstance(row[0], str) and row[0].strip():
+                    _push(row[0].strip())
+            finally:
+                conn.close()
+
+    workspaces_dir = session_root / "workspaces"
+    if workspaces_dir.is_dir():
+        with suppress(OSError):
+            for child in sorted(workspaces_dir.iterdir()):
+                if child.is_dir() and (
+                    child.name == BASELINE_ID or child.name.startswith(f"{BASELINE_ID}-")
+                ):
+                    _push(child)
+
+    wf_record = session_root / "runtime" / "workflow.json"
+    if wf_record.is_file():
+        with suppress(OSError, UnicodeError, json.JSONDecodeError):
+            payload = json.loads(wf_record.read_text(encoding="utf-8"))
+            if isinstance(payload, Mapping):
+                for key in ("working_directory", "agent_working_directory"):
+                    raw_dir = payload.get(key)
+                    if isinstance(raw_dir, str) and raw_dir.strip():
+                        _push(raw_dir.strip())
+    return tuple(candidates)
+
+
 def _collect_contract_readonly_roots(
     session_root: Path,
     contract: DeterministicEvalContract,
-) -> list[Path]:
+) -> tuple[list[Path], list[tuple[str, Path, Path]]]:
     shared_root = (session_root / "shared").resolve()
     resolved_roots: list[Path] = []
     seen: set[Path] = set()
+    workspace_roots: list[tuple[str, Path, Path]] = []
+    seen_ws_rels: set[str] = set()
+    ref_workspaces: tuple[Path, ...] | None = None
+
+    def _get_ref_workspaces() -> tuple[Path, ...]:
+        nonlocal ref_workspaces
+        if ref_workspaces is None:
+            ref_workspaces = _resolve_reference_workspace_candidates(session_root)
+        return ref_workspaces
 
     def _add(raw_path: Path, *, explicit: bool) -> None:
         if raw_path.is_symlink():
@@ -2175,14 +2439,103 @@ def _collect_contract_readonly_roots(
             seen.add(canonical)
             resolved_roots.append(canonical)
 
+    def _first_symlink_component(target: Path, stop_root: Path) -> Path | None:
+        cur = target
+        while cur != stop_root and cur != cur.parent:
+            if cur.is_symlink():
+                return cur
+            cur = cur.parent
+        return None
+
+    def _try_add_workspace_rel(rel_posix: str, *, raw_entry: str) -> bool:
+        for ws_root in _get_ref_workspaces():
+            cand = ws_root / rel_posix
+            sym_component = _first_symlink_component(cand, ws_root)
+            if not cand.exists() and sym_component is None:
+                continue
+            if sym_component is not None:
+                if not cand.exists():
+                    raise ValueError(
+                        f"Workspace read-only path `{raw_entry}` (`{cand}`) is a broken symlink."
+                    )
+                target = cand.resolve()
+                if not target.is_relative_to(ws_root):
+                    raise ValueError(
+                        f"Workspace read-only path `{raw_entry}` (`{cand}`) is a symlink escaping `{ws_root}`."
+                    )
+                resolved_rel = target.relative_to(ws_root).as_posix()
+                sym_rel = sym_component.relative_to(ws_root).as_posix()
+                raise ValueError(
+                    f"Workspace read-only path `{raw_entry}` traverses symlink `{sym_rel}`; "
+                    f"list the resolved relative target path `{resolved_rel}` directly in `readonly_paths`."
+                )
+            canonical = cand.resolve()
+            if not canonical.is_relative_to(ws_root):
+                raise ValueError(
+                    f"Workspace read-only path `{raw_entry}` (`{cand}`) escapes `{ws_root}`."
+                )
+            if rel_posix not in seen_ws_rels:
+                seen_ws_rels.add(rel_posix)
+                workspace_roots.append((rel_posix, canonical, ws_root))
+            return True
+        return False
+
+    readonly_errors: list[str] = []
     for raw_entry in contract.readonly_paths:
-        expanded_entry = _expand_contract_session_tokens(
-            raw_entry,
-            session_root=session_root,
-            shared_root=shared_root,
+        try:
+            explicit_ws_rel = _extract_explicit_workspace_readonly_relpath(raw_entry)
+            if explicit_ws_rel is not None:
+                if not _try_add_workspace_rel(explicit_ws_rel, raw_entry=raw_entry):
+                    checked = (
+                        ", ".join(f"`{w}`" for w in _get_ref_workspaces())
+                        or "(no baseline workspace provisioned yet)"
+                    )
+                    readonly_errors.append(
+                        f"Declared workspace `readonly_paths` entry `{raw_entry}` does not exist under "
+                        f"reference workspace(s): {checked}."
+                    )
+                continue
+
+            expanded_entry = _expand_contract_session_tokens(
+                raw_entry,
+                session_root=session_root,
+                shared_root=shared_root,
+            )
+            p = Path(expanded_entry).expanduser()
+            if p.is_absolute():
+                _add(p, explicit=True)
+                continue
+
+            raw_rel = expanded_entry.replace("\\", "/").strip("/")
+            rel_posix = PurePosixPath(raw_rel).as_posix() if raw_rel else ""
+            if not rel_posix or rel_posix == "." or ".." in PurePosixPath(rel_posix).parts:
+                readonly_errors.append(
+                    f"Declared relative `readonly_paths` entry `{raw_entry}` must not be empty or contain `..`."
+                )
+                continue
+            session_cand = session_root / rel_posix
+            if session_cand.exists() or rel_posix == "shared" or rel_posix.startswith("shared/"):
+                _add(session_cand, explicit=True)
+                continue
+            if _try_add_workspace_rel(rel_posix, raw_entry=raw_entry):
+                continue
+            checked_ws = ", ".join(f"`{w / rel_posix}`" for w in _get_ref_workspaces())
+            ws_clause = f" or baseline workspace ({checked_ws})" if checked_ws else ""
+            readonly_errors.append(
+                f"Declared `readonly_paths` entry `{raw_entry}` does not exist under session root "
+                f"(`{session_cand}`){ws_clause}. Use `shared/...` / `{{shared_dir}}/...` for session "
+                "assets, `{workspace}/...` (or a path present in `#0`'s workspace) for per-candidate "
+                "read-only paths, or an absolute host path for external truth files."
+            )
+        except ValueError as err:
+            readonly_errors.append(str(err))
+
+    if readonly_errors:
+        raise ValueError(
+            readonly_errors[0]
+            if len(readonly_errors) == 1
+            else "Multiple `readonly_paths` resolution errors:\n- " + "\n- ".join(readonly_errors)
         )
-        p = Path(expanded_entry).expanduser()
-        _add(p if p.is_absolute() else (session_root / p), explicit=True)
 
     for cmd in contract.all_commands():
         if not cmd:
@@ -2222,7 +2575,197 @@ def _collect_contract_readonly_roots(
                             shared_root=shared_root,
                         ):
                             _add(resolved_tp, explicit=False)
-    return resolved_roots
+    return resolved_roots, workspace_roots
+
+
+def validate_contract_env_references(
+    contract: DeterministicEvalContract,
+    *,
+    allowed_env_vars: Collection[str] | None = None,
+) -> list[str]:
+    """Return validation errors for unknown `$FRSI_*` variable references in `contract` commands.
+
+    Called at contract registration time (never during Pydantic `checkpoint.json` deserialization)
+    so persisted sessions never fail to reload across ambient shell environment differences.
+    Respects single-quoted literals, backslash-escaped `\\$`, POSIX defaulted/conditional expansions
+    (`${FRSI_X:-...}`, `:=`, `:+`, `-`, `=`, `+`), and inline shell bindings (`=`, `+=`, `for`,
+    `select`, `read`, `printf -v`).
+    """
+    labeled_commands: list[tuple[str, str]] = [
+        (f"ladder.rungs[{rung.rung_id!r}].command", rung.command) for rung in contract.ladder.rungs
+    ]
+    if contract.precheck_command:
+        labeled_commands.append(("precheck_command", contract.precheck_command))
+    if contract.cleanup_command:
+        labeled_commands.append(("cleanup_command", contract.cleanup_command))
+
+    ambient_allowed = frozenset(allowed_env_vars or ())
+    errors: list[str] = []
+    valid_list = ", ".join(sorted(_CONTRACT_ENV_VAR_NAMES))
+    for label, cmd in labeled_commands:
+        inline_defined = _collect_inline_defined_frsi_vars(cmd)
+        allowed = _CONTRACT_ENV_VAR_NAMES | inline_defined | ambient_allowed
+        unknown = _find_unknown_frsi_env_refs(cmd, allowed_names=allowed)
+        if unknown:
+            bad_list = ", ".join(f"`${name}`" for name in unknown)
+            errors.append(
+                f"`{label}` references unknown `FRSI_*` environment variable(s) {bad_list} "
+                f"(supported contract variables: {valid_list})."
+            )
+    return errors
+
+
+def _collect_inline_defined_frsi_vars(cmd: str) -> set[str]:
+    """Collect `FRSI_*` variable names bound inline via shell assignment, `for`, `select`, `read`, or `printf -v`."""
+    defined: set[str] = set()
+    for pattern in (
+        _FRSI_ENV_ASSIGN_RE,
+        _FRSI_FOR_SELECT_BIND_RE,
+        _FRSI_PRINTF_V_BIND_RE,
+        _FRSI_DEFAULT_ASSIGN_RE,
+    ):
+        for match in pattern.finditer(cmd):
+            defined.add(match.group(1))
+    for read_match in _FRSI_READ_CMD_RE.finditer(cmd):
+        tail = read_match.group(1)
+        try:
+            tokens = shlex.split(tail)
+        except ValueError:
+            tokens = tail.split()
+        skip_next = False
+        for tok in tokens:
+            if skip_next:
+                skip_next = False
+                continue
+            if tok == "--":
+                continue
+            if tok.startswith("-") and len(tok) > 1:
+                if tok[-1] in _READ_FLAGS_WITH_VALUE:
+                    skip_next = True
+                continue
+            if _FRSI_IDENT_RE.fullmatch(tok):
+                defined.add(tok)
+    return defined
+
+
+def _find_unknown_frsi_env_refs(cmd: str, *, allowed_names: Collection[str]) -> list[str]:
+    """Scan unquoted and double-quoted shell text for active `$FRSI_*` references outside `allowed_names`."""
+    unknown: set[str] = set()
+    in_single = False
+    in_double = False
+    i = 0
+    n = len(cmd)
+    while i < n:
+        ch = cmd[i]
+        if in_single:
+            if ch == "'":
+                in_single = False
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < n:
+            i += 2
+            continue
+        if not in_double and ch == "'":
+            in_single = True
+            i += 1
+            continue
+        if ch == '"':
+            in_double = not in_double
+            i += 1
+            continue
+        if ch == "$" and i + 1 < n:
+            if cmd[i + 1] == "{":
+                match = _FRSI_IDENT_RE.match(cmd, i + 2)
+                if match is not None:
+                    var_name = match.group(0)
+                    end_idx = match.end()
+                    rest = cmd[end_idx:]
+                    if (
+                        not rest.startswith((":-", ":=", ":+", "-", "=", "+"))
+                        and var_name not in allowed_names
+                    ):
+                        unknown.add(var_name)
+                    i = end_idx
+                    continue
+            else:
+                match = _FRSI_IDENT_RE.match(cmd, i + 1)
+                if match is not None:
+                    var_name = match.group(0)
+                    if var_name not in allowed_names:
+                        unknown.add(var_name)
+                    i = match.end()
+                    continue
+        i += 1
+    return sorted(unknown)
+
+
+def _purge_workspace_readonly_bytecode(
+    workspace_path: Path | None,
+    manifest: ReadonlyIntegrityManifest | None,
+) -> None:
+    """Purge pre-existing `.pyc`/`.pyo`/`__pycache__` inside writable workspace read-only paths before eval."""
+    if (
+        workspace_path is None
+        or manifest is None
+        or not manifest.workspace_readonly_roots
+        or not workspace_path.is_dir()
+    ):
+        return
+    ws_root = workspace_path.resolve()
+    for raw_ws_root in manifest.workspace_readonly_roots:
+        rel_root = raw_ws_root.strip().replace("\\", "/").lstrip("/")
+        if not rel_root or ".." in Path(rel_root).parts:
+            continue
+        ws_target = ws_root / rel_root
+        if ws_target.is_symlink() or not ws_target.exists():
+            continue
+        resolved_target = ws_target.resolve()
+        if not resolved_target.is_relative_to(ws_root):
+            continue
+        if resolved_target.is_file():
+            pycache_dir = resolved_target.parent / "__pycache__"
+            if pycache_dir.is_dir() and not pycache_dir.is_symlink():
+                stem = resolved_target.stem
+                for suffix in (".pyc", ".pyo"):
+                    for cached in pycache_dir.glob(f"{stem}.*{suffix}"):
+                        if cached.is_file() and not cached.is_symlink():
+                            with suppress(OSError):
+                                cached.unlink(missing_ok=True)
+            for suffix in (".pyc", ".pyo"):
+                direct = resolved_target.with_suffix(suffix)
+                if direct != resolved_target and direct.is_file() and not direct.is_symlink():
+                    with suppress(OSError):
+                        direct.unlink(missing_ok=True)
+        elif resolved_target.is_dir():
+            for dirpath_str, dirnames, filenames in os.walk(
+                resolved_target, topdown=True, followlinks=False
+            ):
+                cur_dir = Path(dirpath_str)
+                for dname in list(dirnames):
+                    if dname == "__pycache__":
+                        cdir = cur_dir / dname
+                        if not cdir.is_symlink():
+                            shutil.rmtree(cdir, ignore_errors=True)
+                        dirnames.remove(dname)
+                for fname in filenames:
+                    if fname.lower().endswith((".pyc", ".pyo")):
+                        cfile = cur_dir / fname
+                        if not cfile.is_symlink():
+                            with suppress(OSError):
+                                cfile.unlink(missing_ok=True)
+
+
+def _is_ephemeral_readonly_cache_entry(path: Path, root: Path) -> bool:
+    """Skip ephemeral bytecode/tooling caches created inside any protected read-only directory."""
+    try:
+        rel_parts = path.relative_to(root).parts
+    except ValueError:
+        return False
+    if not rel_parts:
+        return False
+    if any(p in _READONLY_CACHE_DIRS or ".tmp-" in p for p in rel_parts):
+        return True
+    return path.suffix.lower() in (".pyc", ".pyo")
 
 
 def _is_excluded_shared_entry(path: Path, shared_root: Path) -> bool:
@@ -2237,14 +2780,24 @@ def _is_excluded_shared_entry(path: Path, shared_root: Path) -> bool:
     return any(p == "__pycache__" or p.startswith(".") or ".tmp-" in p for p in rel_parts)
 
 
-def _walk_protected_files(root: Path, *, session_root: Path, shared_root: Path) -> list[Path]:
-    in_shared = root == shared_root or root.is_relative_to(shared_root)
+def _walk_protected_files(
+    root: Path,
+    *,
+    session_root: Path,
+    shared_root: Path,
+    workspace_readonly: bool = False,
+) -> list[Path]:
+    in_shared = (not workspace_readonly) and (
+        root == shared_root or root.is_relative_to(shared_root)
+    )
     collected: list[Path] = []
     for dirpath_str, dirnames, filenames in os.walk(root, topdown=True, followlinks=False):
         cur_dir = Path(dirpath_str)
         kept: list[str] = []
         for dname in sorted(dirnames):
             cdir = cur_dir / dname
+            if _is_ephemeral_readonly_cache_entry(cdir, root):
+                continue
             if in_shared and _is_excluded_shared_entry(cdir, shared_root):
                 continue
             if cdir.is_symlink():
@@ -2255,6 +2808,8 @@ def _walk_protected_files(root: Path, *, session_root: Path, shared_root: Path) 
         dirnames[:] = kept
         for fname in sorted(filenames):
             cfile = cur_dir / fname
+            if _is_ephemeral_readonly_cache_entry(cfile, root):
+                continue
             if in_shared and _is_excluded_shared_entry(cfile, shared_root):
                 continue
             if cfile.is_symlink() and (in_shared or not cfile.resolve().is_relative_to(root)):

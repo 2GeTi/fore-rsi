@@ -218,6 +218,10 @@ class AntigravityAgentRuntime(AgentRuntime):
         self.headless_job: WindowsProcessJob | None = None
         self.headless_in_flight_steps: set[str] = set()
         self.headless_stop_error: str | None = None
+        self.headless_stop_settled_at: float | None = None
+        self.headless_stop_fully_idle = False
+        self.headless_stop_event = asyncio.Event()
+        self.headless_active_subagents = 0
         self.headless_awaiting_background = False
         self.headless_steer_preempted = False
         self.kick_in_progress = False
@@ -695,6 +699,10 @@ class AntigravityAgentRuntime(AgentRuntime):
         self.headless_executable = await self.ensure_installed()
         self.prepare_dormant_identity(system_prompt=self.effective_system_prompt())
         self.subagents.reset_watermark(self.conversation_files())
+        self.headless_stop_settled_at = None
+        self.headless_stop_fully_idle = False
+        self.headless_stop_event.clear()
+        self.headless_active_subagents = 0
         self.failure = None
         return True
 
@@ -1086,10 +1094,15 @@ class AntigravityAgentRuntime(AgentRuntime):
             with suppress(OSError):
                 await asyncio.to_thread(self.snapshot_active_conversation)
 
+    async def refresh_foreground_work_state(self) -> None:
+        """Refresh headless subagent activity off the event loop before polling step completion."""
+        if self.headless_active:
+            self.headless_active_subagents = await asyncio.to_thread(self.native_active_subagents)
+
     def has_active_foreground_work(self) -> bool:
         """Return whether native `agy` is running an active invocation or foreground tool call."""
         if self.headless_active:
-            return bool(self.headless_in_flight_steps) or self.native_active_subagents() > 0
+            return bool(self.headless_in_flight_steps) or self.headless_active_subagents > 0
         sync_agy_status_from_disk(self)
         return (
             self.active_turn
@@ -1100,6 +1113,8 @@ class AntigravityAgentRuntime(AgentRuntime):
     async def interrupt_completed_turn(self) -> None:
         """Settle a completed `agy` turn once native execution is idle without cancelling active work."""
         if self.headless_active:
+            active_subagents = await asyncio.to_thread(self.native_active_subagents)
+            self.headless_active_subagents = active_subagents
             process: asyncio.subprocess.Process | None = None
             job: WindowsProcessJob | None = None
             async with self.changed:
@@ -1108,10 +1123,10 @@ class AntigravityAgentRuntime(AgentRuntime):
                     and not self.awaiting_turn_start
                     and not self.has_pending_prompt
                     and not self.headless_in_flight_steps
-                    and self.native_active_subagents() == 0
+                    and active_subagents == 0
                 ):
                     live_proc = self.headless_process
-                    if live_proc is not None and live_proc.returncode is None:
+                    if live_proc is not None:
                         self.completed_step_cancelled = True
                         process = live_proc
                         job = self.headless_job
@@ -1121,7 +1136,11 @@ class AntigravityAgentRuntime(AgentRuntime):
                         self.headless_awaiting_background = False
                         self.completed_step_cancelled = False
                     self.changed.notify_all()
-            if process is not None and process.returncode is None:
+            if process is not None:
+                if process.stdin is not None:
+                    with suppress(OSError):
+                        if not process.stdin.is_closing():
+                            process.stdin.close()
                 await terminate_ephemeral_tree(process, job)
             return
 

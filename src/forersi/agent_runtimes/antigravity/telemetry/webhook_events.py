@@ -200,6 +200,10 @@ async def handle_agy_turn_event(runtime: AntigravityAgentRuntime, request: Reque
             runtime.record_stream_activity(assistant_output=False)
             if runtime.headless_active:
                 runtime.headless_awaiting_background = False
+                runtime.headless_in_flight_steps.clear()
+                runtime.headless_stop_settled_at = None
+                runtime.headless_stop_fully_idle = False
+                runtime.headless_stop_event.clear()
                 injected: list[dict[str, object]] = []
                 if (
                     not runtime.completed_step_cancelled
@@ -355,6 +359,15 @@ async def handle_agy_turn_event(runtime: AntigravityAgentRuntime, request: Reque
                     and not runtime.completed_step_cancelled
                     and not runtime.headless_steer_preempted
                 )
+                if (
+                    accepted
+                    and runtime.step_completed
+                    and not runtime.completed_step_cancelled
+                    and not runtime.headless_steer_preempted
+                ):
+                    runtime.headless_stop_settled_at = time.monotonic()
+                    runtime.headless_stop_fully_idle = fully_idle
+                    runtime.headless_stop_event.set()
                 if (
                     not accepted
                     and not runtime.headless_steer_preempted

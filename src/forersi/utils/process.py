@@ -135,6 +135,7 @@ async def terminate_process_tree(
     *,
     timeout: float = 0.8,
     job: CloseableProcessJob | None = None,
+    assume_pgrp_leader: bool = False,
 ) -> None:
     """Terminate `process` and all descendant tool/subagent processes across macOS, Linux, and Windows.
 
@@ -169,8 +170,18 @@ async def terminate_process_tree(
     snapshot_descendants()
     is_pgrp_leader = False
     if sys.platform != "win32":
+        host_pgid = -1
         with suppress(ProcessLookupError, PermissionError, OSError):
-            is_pgrp_leader = os.getpgid(pid) == pid
+            host_pgid = os.getpgid(os.getpid())
+        try:
+            is_pgrp_leader = os.getpgid(pid) == pid and pid != host_pgid
+        except ProcessLookupError:
+            # POSIX retains a process group ID until its last surviving member exits, so a
+            # leader launched with `start_new_session=True` can safely reap orphaned descendants
+            # via `os.killpg(pid, SIGKILL)` even after the leader itself was already reaped.
+            is_pgrp_leader = assume_pgrp_leader and pid > 0 and pid != host_pgid
+        except (PermissionError, OSError):
+            is_pgrp_leader = False
 
     try:
         if process.returncode is None and timeout > 0:

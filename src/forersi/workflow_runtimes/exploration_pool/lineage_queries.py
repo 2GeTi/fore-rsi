@@ -65,6 +65,7 @@ __all__ = [
     "item_settlement_order_key",
     "map_superseded_parents",
     "measure_self_retire_escalation",
+    "normalize_external_reference",
     "summarize_research_grounding",
     "summarize_synthesis_cadence",
     "transitive_non_baseline_ancestors",
@@ -95,6 +96,7 @@ _GITHUB_ORG_REPO_SHORTHAND_RE = re.compile(
 )
 _LOCAL_TOP_SEGMENTS = frozenset(
     {
+        "cache",
         "workspaces",
         "workspace",
         "explorations",
@@ -677,33 +679,124 @@ def count_trailing_zero_hardware_retirements(items: Sequence[ExplorationItem]) -
     return streak
 
 
-def is_genuine_external_reference(ref: str) -> bool:
-    """Return `True` strictly for external URLs, paper/repo IDs, or `cache/{repos,literature}/` assets."""
-    cleaned = " ".join(str(ref).split()).strip()
-    if not cleaned:
+_MARKDOWN_LINK_RE = re.compile(
+    r"""^\[[^\]]*\]\(\s*(?:<([^<>\s]+)>|([^()\s]+(?:\([^()]*\)[^()\s]*)*))(?:\s+(?:"[^"]*"|'[^']*'|\([^)]*\)))?\s*\)$"""
+)
+_SESSION_INTERNAL_CACHE_PARENT_DIRS = frozenset(
+    {
+        "workspace",
+        "runtime",
+        "shared",
+        "artifacts",
+        "attempts",
+        "revisions",
+        "knowledge",
+    }
+)
+_SESSION_INTERNAL_CACHE_GRANDPARENT_DIRS = frozenset(
+    {
+        "workspaces",
+        "explorations",
+        "subworkflows",
+    }
+)
+
+
+def _strip_trailing_parenthetical_notes(text: str) -> str:
+    """Strip trailing English ` (...)` or Chinese `（...）` remarks without harming balanced URL parens."""
+    cur = text.strip()
+    while cur:
+        close_ch = cur[-1]
+        if close_ch not in (")", "）"):
+            break
+        open_ch = "(" if close_ch == ")" else "（"
+        depth = 0
+        match_idx = -1
+        for idx in range(len(cur) - 1, -1, -1):
+            ch = cur[idx]
+            if ch == close_ch:
+                depth += 1
+            elif ch == open_ch:
+                depth -= 1
+                if depth == 0:
+                    match_idx = idx
+                    break
+        if match_idx <= 0:
+            break
+        # Fullwidth Chinese `（...）` is never part of an ASCII URL/ID; ASCII `(...)` is treated as
+        # a trailing annotation only when separated by whitespace so URLs like Wikipedia links stay intact.
+        if close_ch == ")" and not cur[match_idx - 1].isspace():
+            break
+        cur = cur[:match_idx].rstrip()
+    return cur
+
+
+def _has_valid_cache_external_subpath(normalized_slashes: str) -> bool:
+    """Return `True` only for non-empty `cache/repos/<asset>` or `cache/literature/<asset>` paths."""
+    if any(ch.isspace() for ch in normalized_slashes) or "://" in normalized_slashes:
         return False
-    normalized_slashes = cleaned.replace("\\", "/")
+    all_parts = [seg for seg in normalized_slashes.split("/") if seg]
+    if not all_parts or ".." in all_parts:
+        return False
     lower = normalized_slashes.lower()
-    if (
-        lower.startswith(("cache/repos/", "cache/literature/"))
-        or "/cache/repos/" in lower
-        or "/cache/literature/" in lower
-    ):
-        return True
-    if _EXPLICIT_EXTERNAL_ID_RE.match(cleaned):
-        return True
+    is_abs = normalized_slashes.startswith("/") or bool(re.match(r"^[a-zA-Z]:/", normalized_slashes))
+    for prefix in ("cache/repos/", "cache/literature/"):
+        tail: str | None = None
+        if lower.startswith(prefix):
+            tail = normalized_slashes[len(prefix) :].strip("/")
+        elif is_abs and (idx := lower.find(f"/{prefix}")) >= 0:
+            prefix_parts = [seg.lower() for seg in normalized_slashes[:idx].split("/") if seg]
+            if prefix_parts and prefix_parts[-1] in _SESSION_INTERNAL_CACHE_PARENT_DIRS:
+                return False
+            if len(prefix_parts) >= 2 and prefix_parts[-2] in _SESSION_INTERNAL_CACHE_GRANDPARENT_DIRS:
+                return False
+            tail = normalized_slashes[idx + len(prefix) + 1 :].strip("/")
+        if tail is not None:
+            parts = [seg for seg in tail.split("/") if seg]
+            return bool(parts) and any(seg != "." for seg in parts)
+    return False
+
+
+def normalize_external_reference(ref: str) -> str | None:
+    """Extract and validate a canonical external URL, paper/repo ID, or `cache/{repos,literature}/<asset>`.
+
+    Strips outer quotes/backticks, Markdown `[label](url)` wrappers, and trailing English ` (...)`
+    or Chinese `（...）` annotations while rejecting local workspace paths, bare `cache/` relative
+    paths outside `cache/{repos,literature}/<asset>`, and path traversal segments.
+    """
+    cleaned = " ".join(str(ref).split()).strip().strip("`'\"").strip()
+    if not cleaned:
+        return None
+    stripped_outer = _strip_trailing_parenthetical_notes(cleaned).strip().strip("`'\"").strip()
+    if md_match := _MARKDOWN_LINK_RE.match(stripped_outer):
+        stripped_outer = (md_match.group(1) or md_match.group(2) or "").strip()
+    core = _strip_trailing_parenthetical_notes(stripped_outer).strip().strip("`'\"").strip()
+    if not core:
+        return None
+    normalized_slashes = core.replace("\\", "/")
+    if _has_valid_cache_external_subpath(normalized_slashes):
+        return normalized_slashes
+    if _EXPLICIT_EXTERNAL_ID_RE.match(core):
+        return core
     if normalized_slashes.startswith(("/", "./", "../", "~/")) or re.match(
         r"^[a-zA-Z]:/", normalized_slashes
     ):
-        return False
-    match = _GITHUB_ORG_REPO_SHORTHAND_RE.match(cleaned)
+        return None
+    match = _GITHUB_ORG_REPO_SHORTHAND_RE.match(core)
     if match is None:
-        return False
+        return None
     org, repo = match.group(1), match.group(2)
     if org.lower() in _LOCAL_TOP_SEGMENTS:
-        return False
+        return None
     repo_base = repo.removesuffix(".git")
-    return Path(repo_base).suffix.lower() not in _SOURCE_FILE_EXTENSIONS
+    if Path(repo_base).suffix.lower() in _SOURCE_FILE_EXTENSIONS:
+        return None
+    return core
+
+
+def is_genuine_external_reference(ref: str) -> bool:
+    """Return `True` strictly for external URLs, paper/repo IDs, or `cache/{repos,literature}/<asset>`."""
+    return normalize_external_reference(ref) is not None
 
 
 def has_external_primary_grounding(item: ExplorationItem) -> bool:

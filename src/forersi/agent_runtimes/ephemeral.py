@@ -387,4 +387,9 @@ async def terminate_ephemeral_tree(
     job: WindowsProcessJob | None,
 ) -> None:
     """Release the headless invocation's Windows job or POSIX process group immediately."""
-    await terminate_process_tree(process, timeout=0.0, job=job)
+    await terminate_process_tree(
+        process,
+        timeout=0.0,
+        job=job,
+        assume_pgrp_leader=(os.name != "nt"),
+    )

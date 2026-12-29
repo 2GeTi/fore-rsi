@@ -53,6 +53,7 @@ from forersi.workflow_runtimes.exploration_pool import (
     count_trailing_zero_hardware_retirements,
     database_commit_token,
     is_unprobed_draft_retirement,
+    is_zero_hardware_local_retirement,
     item_settlement_order_key,
     measure_self_retire_escalation,
 )
@@ -1027,7 +1028,12 @@ def count_settled_candidates_behind_external_reference(
     session_dir: Path,
     items: Sequence[ExplorationItem],
 ) -> int:
-    """Return substantive settled candidate count while any comparable axis trails an external floor/target."""
+    """Return formally evaluated settled candidate count while any comparable axis trails an external floor/target.
+
+    Excludes unprobed throwaway drafts and zero-hardware local mathematical/probe falsifications
+    (which never ran formal evaluation against the external reference and are tracked separately by
+    `count_trailing_zero_hardware_retirements`).
+    """
     item_list = list(items)
     settled_candidates = [
         item
@@ -1035,6 +1041,14 @@ def count_settled_candidates_behind_external_reference(
         if item.exploration_id != BASELINE_ID
         and item.status in ("mature", "retired", "rejected")
         and not is_unprobed_draft_retirement(item)
+        and not is_zero_hardware_local_retirement(item)
+        and (
+            bool(item.measurements)
+            or bool(item.prior_stage_evaluations)
+            or item.experiment_result is not None
+            or bool(item.experiment_commands)
+            or item.total_experiment_seconds() > 0
+        )
     ]
     if not settled_candidates:
         return 0

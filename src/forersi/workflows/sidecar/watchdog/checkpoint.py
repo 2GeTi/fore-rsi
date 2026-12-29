@@ -401,33 +401,14 @@ class SidecarWatchdogCheckpoint(LeadCheckerCheckpoint):
         self.pending_urgent_wake_reasons.clear()
         self.pending_interventions.clear()
 
-    def evaluate_pool_anomaly_streaks(
+    def _compute_pool_anomaly_streaks(
         self,
         session_dir: Path,
         items: Sequence[ExplorationItem],
         *,
-        blocker: str,
-        stall_step: int,
-        base_stall_floor: int,
         zero_hw_multiplier: int = 1,
-        check_closed_door: bool = True,
-        inner: bool = False,
-    ) -> list[str]:
-        """Advance pool blocker, stall, self-retire, reference-lag, and closed-door watermarks uniformly."""
-        attr_prefix = "seen_inner_" if inner else "seen_"
-        reason_prefix = f"inner_session({session_dir.name}): " if inner else ""
-        reasons: list[str] = []
-
-        blocker_attr = f"{attr_prefix}experiment_blocker"
-        if not blocker:
-            setattr(self, blocker_attr, "")
-        elif blocker != getattr(self, blocker_attr):
-            setattr(self, blocker_attr, blocker)
-            reasons.append(f"{reason_prefix}exploration_pool_blocked({blocker})")
-
-        if not items:
-            return reasons
-
+    ) -> tuple[int, int, int, int, int, int, int]:
+        """Compute `(slots, streak, self_retire, zero_hw, zero_hw_floor, ref_lag, closed_door)`."""
         landmarks = read_reference_landmarks(session_dir)
         no_benchmarks = read_no_external_benchmarks_confirmed(session_dir)
         wf_name, session_ext_refs = resolve_session_workflow_and_external_refs(session_dir)
@@ -442,6 +423,112 @@ class SidecarWatchdogCheckpoint(LeadCheckerCheckpoint):
                 workflow_name=wf_name,
             ),
         )
+        self_retire = measure_self_retire_escalation(item_list, active_explorer_slots=slots)
+        zero_hw = count_trailing_zero_hardware_retirements(item_list)
+        zero_hw_floor = max(2, slots) * max(1, zero_hw_multiplier)
+        ref_lag = count_settled_candidates_behind_external_reference(session_dir, item_list)
+        closed_door = count_trailing_closed_door_candidates(
+            item_list,
+            session_external_refs=session_ext_refs,
+            no_external_benchmarks=no_benchmarks,
+            workflow_name=wf_name,
+        )
+        return (slots, streak, self_retire, zero_hw, zero_hw_floor, ref_lag, closed_door)
+
+    def sync_pool_anomaly_watermarks(
+        self,
+        session_dir: Path,
+        items: Sequence[ExplorationItem],
+        *,
+        stall_step: int,
+        base_stall_floor: int,
+        zero_hw_multiplier: int = 1,
+        check_closed_door: bool = True,
+        inner: bool = False,
+    ) -> None:
+        """Advance streak watermarks for already-thresholded anomalies audited in a completed review.
+
+        Sub-threshold streaks reset to `0` so the first crossing of `stall_step` still fires on
+        future evaluations instead of being masked by intermediate settled-node check-ins.
+        """
+        if not items:
+            return
+        attr_prefix = "seen_inner_" if inner else "seen_"
+        slots, streak, self_retire, zero_hw, zero_hw_floor, ref_lag, closed_door = (
+            self._compute_pool_anomaly_streaks(
+                session_dir,
+                items,
+                zero_hw_multiplier=zero_hw_multiplier,
+            )
+        )
+        effective_step = max(1, int(stall_step))
+        effective_floor = max(1, int(base_stall_floor))
+        setattr(
+            self,
+            f"{attr_prefix}retired_streak_watermark",
+            streak if streak >= effective_step else 0,
+        )
+        setattr(self, f"{attr_prefix}self_retire_streak_watermark", self_retire)
+        setattr(
+            self,
+            f"{attr_prefix}zero_hardware_retire_watermark",
+            zero_hw if zero_hw >= zero_hw_floor else 0,
+        )
+        setattr(
+            self,
+            f"{attr_prefix}reference_lag_watermark",
+            ref_lag if ref_lag >= effective_step else 0,
+        )
+        setattr(
+            self,
+            f"{attr_prefix}closed_door_streak_watermark",
+            closed_door
+            if (check_closed_door and closed_door >= max(effective_step, effective_floor, slots))
+            else 0,
+        )
+
+    def evaluate_pool_anomaly_streaks(
+        self,
+        session_dir: Path,
+        items: Sequence[ExplorationItem],
+        *,
+        blocker: str,
+        stall_step: int,
+        base_stall_floor: int,
+        zero_hw_multiplier: int = 1,
+        check_closed_door: bool = True,
+        allow_routine_streaks: bool = True,
+        inner: bool = False,
+    ) -> list[str]:
+        """Advance pool blocker and routine streak watermarks uniformly.
+
+        Priority-0 `exploration_pool_blocked` always fires immediately; routine stagnation streaks
+        (`frontier_stall_streak`, `external_reference_lag_streak`, self-retire, zero-hardware,
+        and closed-door streaks) respect `allow_routine_streaks` so active `min_quiet_seconds`
+        windows stay undisturbed until expiry or `horizon_mode='tight'`.
+        """
+        attr_prefix = "seen_inner_" if inner else "seen_"
+        reason_prefix = f"inner_session({session_dir.name}): " if inner else ""
+        reasons: list[str] = []
+
+        blocker_attr = f"{attr_prefix}experiment_blocker"
+        if not blocker:
+            setattr(self, blocker_attr, "")
+        elif blocker != getattr(self, blocker_attr):
+            setattr(self, blocker_attr, blocker)
+            reasons.append(f"{reason_prefix}exploration_pool_blocked({blocker})")
+
+        if not items or not allow_routine_streaks:
+            return reasons
+
+        slots, streak, self_retire, zero_hw, zero_hw_floor, ref_lag, closed_door = (
+            self._compute_pool_anomaly_streaks(
+                session_dir,
+                items,
+                zero_hw_multiplier=zero_hw_multiplier,
+            )
+        )
+
         retired_attr = f"{attr_prefix}retired_streak_watermark"
         if streak == 0:
             setattr(self, retired_attr, 0)
@@ -449,7 +536,6 @@ class SidecarWatchdogCheckpoint(LeadCheckerCheckpoint):
             setattr(self, retired_attr, streak)
             reasons.append(f"{reason_prefix}frontier_stall_streak(non_advancing={streak})")
 
-        self_retire = measure_self_retire_escalation(item_list, active_explorer_slots=slots)
         sr_attr = f"{attr_prefix}self_retire_streak_watermark"
         if self_retire == 0:
             setattr(self, sr_attr, 0)
@@ -460,8 +546,6 @@ class SidecarWatchdogCheckpoint(LeadCheckerCheckpoint):
                 f"streak={self_retire},slots={slots})"
             )
 
-        zero_hw = count_trailing_zero_hardware_retirements(item_list)
-        zero_hw_floor = max(2, slots) * max(1, zero_hw_multiplier)
         zhw_attr = f"{attr_prefix}zero_hardware_retire_watermark"
         if zero_hw < zero_hw_floor:
             setattr(self, zhw_attr, 0)
@@ -472,7 +556,6 @@ class SidecarWatchdogCheckpoint(LeadCheckerCheckpoint):
                 f"streak={zero_hw},slots={slots})"
             )
 
-        ref_lag = count_settled_candidates_behind_external_reference(session_dir, item_list)
         ref_attr = f"{attr_prefix}reference_lag_watermark"
         if ref_lag == 0:
             setattr(self, ref_attr, 0)
@@ -482,12 +565,6 @@ class SidecarWatchdogCheckpoint(LeadCheckerCheckpoint):
                 f"{reason_prefix}external_reference_lag_streak(settled_behind_reference={ref_lag})"
             )
 
-        closed_door = count_trailing_closed_door_candidates(
-            item_list,
-            session_external_refs=session_ext_refs,
-            no_external_benchmarks=no_benchmarks,
-            workflow_name=wf_name,
-        )
         cd_attr = f"{attr_prefix}closed_door_streak_watermark"
         if closed_door < base_stall_floor:
             setattr(self, cd_attr, 0)

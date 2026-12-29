@@ -35,8 +35,8 @@ from forersi.workflow_runtimes.exploration_pool import (
     ExplorationItem,
     ExplorationNameInput,
     ExplorationSubmission,
-    is_genuine_external_reference,
     is_multi_parent_synthesis,
+    normalize_external_reference,
     record_markdown,
     summarize_synthesis_cadence,
     validate_and_select_parent_anchors,
@@ -179,22 +179,30 @@ def _normalize_and_validate_external_refs(
     is_baseline: bool,
     literature_dir: Path | None = None,
 ) -> list[str]:
-    """Normalize `external_refs`, rejecting local workspace paths and cached abstract-only HTML stubs."""
+    """Normalize `external_refs`, stripping parenthetical notes and rejecting local/bare-`cache/` paths or abstract stubs."""
     cleaned = [" ".join(r.split()) for r in (external_refs or ()) if str(r).strip()]
     if not is_baseline and cleaned:
-        invalid = [r for r in cleaned if not is_genuine_external_reference(r)]
+        normalized: list[str] = []
+        invalid: list[str] = []
+        for raw_ref in cleaned:
+            canonical = normalize_external_reference(raw_ref)
+            if canonical is None:
+                invalid.append(raw_ref)
+            elif canonical not in normalized:
+                normalized.append(canonical)
         if invalid:
             raise ValueError(
-                f"`external_refs` entries {invalid} look like local workspace, session, or "
-                "container paths rather than external primary sources. Pass external URLs "
-                "(`https://...`), paper IDs (`arxiv:...`, `doi:...`, `openreview:...`), external "
-                "repositories (`<org>/<repo>`, `github.com/...`), or `SharedCache` paths under "
-                "`cache/repos/...` and `cache/literature/...` (pass session or mounted "
-                "`knowledge/<category>/<slug>.md` paths in `knowledge_refs=[...]` instead, or leave "
-                "`external_refs=[]` when no external source applies)."
+                f"`external_refs` entries {invalid} are not valid external primary references "
+                "(local workspace/session/container paths and bare `cache/` relative paths are "
+                "rejected). Pass external URLs (`https://...`), paper IDs (`arxiv:...`, "
+                "`doi:...`, `openreview:...`), external repositories (`<org>/<repo>`, "
+                "`github.com/...`), or specific `SharedCache` assets under `cache/repos/<name>` "
+                "and `cache/literature/<file>` (brief trailing parenthetical notes are stripped "
+                "automatically; pass `knowledge/<category>/<slug>.md` in `knowledge_refs=[...]` "
+                "instead, or leave `external_refs=[]` when no external source applies)."
             )
         abstract_stubs: list[str] = []
-        for ref in cleaned:
+        for ref in normalized:
             resolved_lit = _resolve_cached_literature_ref_path(ref, literature_dir)
             if resolved_lit is not None and is_abstract_or_landing_stub_file(resolved_lit):
                 abstract_stubs.append(ref)
@@ -206,6 +214,7 @@ def _normalize_and_validate_external_refs(
                 "LaTeX source, official tutorial, or shallow-cloned repository into "
                 "`cache/literature/` or `cache/repos/` and inspect its derivations or code before citing it."
             )
+        return normalized
     return cleaned
 
 
@@ -2151,7 +2160,7 @@ class ExperimenterAgent(BaseAgent):
                     evaluation_contract,
                     owner_id=self.agent_name,
                 )
-                sealed_files = len(manifest.entries)
+                sealed_files = len(manifest.entries) + len(manifest.workspace_entries)
             except DOMAIN_TOOL_ERRORS as error:
                 raise ToolError(str(error)) from error
         self.completed_infra_ready = None if infra_ready is None else bool(infra_ready)
@@ -2202,7 +2211,7 @@ class ExperimenterAgent(BaseAgent):
             raise ToolError(str(error)) from error
         return {
             "deterministic_contract_active": True,
-            "readonly_sealed_files": len(manifest.entries),
+            "readonly_sealed_files": len(manifest.entries) + len(manifest.workspace_entries),
             "exclusive_service": evaluation_contract.exclusive_service,
             "supports_hot_reload": evaluation_contract.supports_hot_reload,
             "supports_warm_reuse": evaluation_contract.supports_warm_reuse,

@@ -19,6 +19,7 @@ from forersi.utils.prompt_renderer import merge_prompts, summarize_wake_reasons_
 from forersi.workflow_runtimes.exploration_pool import (
     SETTLED_EXPLORATION_STATUSES,
     ExplorationItem,
+    is_unprobed_draft_retirement,
 )
 from forersi.workflow_runtimes.exploration_pool.task_pool_workflow import operator_intent_file_path
 from forersi.workflow_runtimes.handoffs.briefing import (
@@ -205,10 +206,17 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
 
             def load_target_snapshot(
                 session_root: Path = target_dir,
-            ) -> tuple[list[dict[str, object]], list[ExplorationItem]]:
-                return read_agent_state_rows(session_root), read_pool_items_safe(session_root)
+                inner_root: Path | None = inner_target_dir,
+            ) -> tuple[list[dict[str, object]], list[ExplorationItem], list[ExplorationItem]]:
+                return (
+                    read_agent_state_rows(session_root),
+                    read_pool_items_safe(session_root),
+                    read_pool_items_safe(inner_root) if inner_root is not None else [],
+                )
 
-            target_state_rows, target_items = await asyncio.to_thread(load_target_snapshot)
+            target_state_rows, target_items, inner_items_reviewed = await asyncio.to_thread(
+                load_target_snapshot
+            )
             header_lead_ws = _resolve_lead_workspace(target_items)
             intervention_followups, still_open_interventions = reconcile_pending_interventions(
                 workflow.checkpoint.pending_interventions,
@@ -649,11 +657,48 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
             workflow.checkpoint.last_reviewed_tree_digest = current_tree_digest
             workflow.checkpoint.last_reviewed_file_digests = current_file_digests
             settled_seen = set(workflow.checkpoint.seen_reviewed_settled_ids)
+            reviewed_settled_candidates: list[ExplorationItem] = []
             for it in target_items:
                 eid = (it.exploration_id or "").strip()
-                if eid and it.status in SETTLED_EXPLORATION_STATUSES and eid not in settled_seen:
-                    workflow.checkpoint.seen_reviewed_settled_ids.append(eid)
-                    settled_seen.add(eid)
+                if eid and it.status in SETTLED_EXPLORATION_STATUSES:
+                    if eid not in settled_seen:
+                        workflow.checkpoint.seen_reviewed_settled_ids.append(eid)
+                        settled_seen.add(eid)
+                    if eid != BASELINE_ID and (
+                        inner_target_dir is not None or not is_unprobed_draft_retirement(it)
+                    ):
+                        reviewed_settled_candidates.append(it)
+            if reviewed_settled_candidates:
+                workflow.checkpoint.record_seen_settled_candidates(reviewed_settled_candidates)
+            stall_floor = max(1, int(active_policy.frontier_stall_threshold))
+            await asyncio.to_thread(
+                workflow.checkpoint.sync_pool_anomaly_watermarks,
+                target_dir,
+                target_items,
+                stall_step=stall_floor,
+                base_stall_floor=stall_floor,
+                check_closed_door=(inner_target_dir is None),
+                inner=False,
+            )
+            if inner_target_dir is not None:
+                inner_wd_snap = workflow.target_monitor.snapshot(
+                    str(inner_target_dir / WorkflowConfig.SUBWORKFLOWS_DIR_NAME / "sidecar-watchdog")
+                )
+                inner_has_wd = bool(
+                    inner_wd_snap
+                    and inner_wd_snap.exists
+                    and inner_wd_snap.state == WorkflowState.RUNNING.value
+                )
+                await asyncio.to_thread(
+                    workflow.checkpoint.sync_pool_anomaly_watermarks,
+                    inner_target_dir,
+                    inner_items_reviewed,
+                    stall_step=stall_floor * 2 if inner_has_wd else stall_floor,
+                    base_stall_floor=stall_floor,
+                    zero_hw_multiplier=2 if inner_has_wd else 1,
+                    check_closed_door=True,
+                    inner=True,
+                )
             workflow.checkpoint.record_checkin_sample(
                 review_number=rev_num,
                 wall_epoch=now_wall,

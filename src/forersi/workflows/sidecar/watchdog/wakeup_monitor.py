@@ -458,6 +458,7 @@ async def wait_for_watchdog_anomaly(
                 reasons.append(f"candidate_nodes_settled({settled_tags})")
                 newly_settled_candidates = []
 
+        allow_routine_streaks = not in_quiet_window or ckpt.horizon_mode == "tight"
         reasons.extend(
             ckpt.evaluate_pool_anomaly_streaks(
                 target_dir,
@@ -466,6 +467,7 @@ async def wait_for_watchdog_anomaly(
                 stall_step=stall_threshold,
                 base_stall_floor=stall_threshold,
                 check_closed_door=(inner_dir is None),
+                allow_routine_streaks=allow_routine_streaks,
                 inner=False,
             )
         )
@@ -552,6 +554,7 @@ async def wait_for_watchdog_anomaly(
                         else stall_threshold,
                         base_stall_floor=stall_threshold,
                         zero_hw_multiplier=2 if inner_has_own_watchdog else 1,
+                        allow_routine_streaks=allow_routine_streaks,
                         inner=True,
                     )
                 )
