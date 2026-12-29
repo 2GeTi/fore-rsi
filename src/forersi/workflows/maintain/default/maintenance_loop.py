@@ -335,7 +335,7 @@ async def run_maintainer_graph_cycle(
     maintainer.active_candidate_id = workflow.checkpoint.active_candidate_id
     maintainer.current_plan = None
     maintainer.current_execution = None
-    await workflow.ensure_fresh_report()
+    await workflow.report_publisher.ensure_fresh_report()
 
     s1_spec = MAINTAIN_STATE_GRAPH.get(MaintainStep.SCOPE_AND_DESIGN)
     assert s1_spec.template is not None

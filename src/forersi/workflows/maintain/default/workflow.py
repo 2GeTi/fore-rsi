@@ -24,6 +24,9 @@ from forersi.workflow_runtimes.exploration_pool.task import (
     check_team_backends_ready,
     find_unpriced_budget_models,
 )
+from forersi.workflow_runtimes.exploration_pool.team_quotas import (
+    apply_watchdog_cadence_overrides,
+)
 from forersi.workflow_runtimes.handoffs.briefing import (
     KickDirective,
     Turn1Briefing,
@@ -369,7 +372,7 @@ class ForersiMaintainWorkflow(
                 alloc.quota != 0
                 for alloc in self.agent_scheduler.companion_allocations.get("Watchdog", ())
             ):
-                await self.apply_saved_task_quotas(revision)
+                await self.team_quotas.apply_saved_task_quotas(revision)
             return False
 
         chosen_alloc = await self._select_auto_watchdog_allocation(revision, effective_now)
@@ -377,7 +380,7 @@ class ForersiMaintainWorkflow(
             return False
         self.checkpoint.watchdog_auto_allocation = chosen_alloc
         self.save_checkpoint()
-        await self.apply_saved_task_quotas(revision)
+        await self.team_quotas.apply_saved_task_quotas(revision)
         return True
 
     def build_quota_failover_briefing(
@@ -578,7 +581,8 @@ class ForersiMaintainWorkflow(
     ) -> dict[str, int]:
         """Persist Watchdog-tuned knowledge and reflection cadences on `ForersiMaintainCheckpoint`."""
         _ = (max_inflight_syntheses, min_non_merge_nodes_between_syntheses, impasse_restudy_streak)
-        applied = self._apply_watchdog_cadence_overrides(
+        applied = apply_watchdog_cadence_overrides(
+            self,
             knowledge_curation_interval=knowledge_curation_interval,
             watchdog_reflection_interval=watchdog_reflection_interval,
         )

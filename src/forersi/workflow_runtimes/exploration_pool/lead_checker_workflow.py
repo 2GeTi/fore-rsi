@@ -71,8 +71,19 @@ from forersi.workflow_runtimes.exploration_pool.operator_intent import (
     format_operator_steering_directive,
     record_operator_intent,
 )
+from forersi.workflow_runtimes.exploration_pool.pool_lifecycle import (
+    collect_checkpoint_retired_records,
+    prompt_coordinator_for_resume_decision,
+    restore_common_checkpoint_fields,
+    start_coordinator_or_standby,
+    watch_resume_requests,
+    watch_stop_requests,
+)
 from forersi.workflow_runtimes.exploration_pool.task import TaskRevision, TaskStop
 from forersi.workflow_runtimes.exploration_pool.task_pool_workflow import TaskPoolWorkflow
+from forersi.workflow_runtimes.exploration_pool.team_quotas import (
+    sync_checkpoint_cadence_overrides,
+)
 from forersi.workflow_runtimes.handoffs.briefing import (
     HandoffSection,
     Turn1Briefing,
@@ -177,7 +188,7 @@ class LeadCheckerPoolWorkflow[
         return {}
 
     @classmethod
-    def _reset_paused_stop_checkpoint(cls, session_directory: Path) -> None:
+    def reset_paused_stop_checkpoint(cls, session_directory: Path) -> None:
         reset_paused_stop_checkpoint(
             session_directory,
             cls.checkpoint_cls,
@@ -190,7 +201,7 @@ class LeadCheckerPoolWorkflow[
             self.release_unowned_empty_exploration_pool()
         if self.resume or self.standby:
             if self.task.current_task is not None and not self.subworkflow_reparse_task:
-                await self.apply_saved_task_quotas(self.task.current_task)
+                await self.team_quotas.apply_saved_task_quotas(self.task.current_task)
             self.restore_saved_checkpoint()
         if self.shutting_down or self.stop_requested.is_set():
             return await self._settle_early_stop()
@@ -223,7 +234,8 @@ class LeadCheckerPoolWorkflow[
         coordinator = (
             None
             if skip_subworkflow_coordinator
-            else await self.start_coordinator_or_standby(
+            else await start_coordinator_or_standby(
+                self,
                 self.coordinator_role_cls,
                 workspace_id,
                 saved_coordinator_name=self.checkpoint.coordinator_name,
@@ -232,19 +244,19 @@ class LeadCheckerPoolWorkflow[
 
         if not self.standby and not needs_operator_update:
             if self.task.current_task is not None and not self.subworkflow_reparse_task:
-                await self.apply_saved_task_quotas(self.task.current_task)
+                await self.team_quotas.apply_saved_task_quotas(self.task.current_task)
                 self.was_activated = True
                 self.active_event.set()
-                self.request_workspace_reclamation()
+                self.report_publisher.request_workspace_reclamation()
             elif self.config.task is not None:
                 self.was_activated = True
                 self.active_event.set()
-                self.request_workspace_reclamation()
+                self.report_publisher.request_workspace_reclamation()
 
-        self.subflow_tasks.create_task(self.watch_stop_requests())
-        self.subflow_tasks.create_task(self.watch_resume_requests())
+        self.subflow_tasks.create_task(watch_stop_requests(self))
+        self.subflow_tasks.create_task(watch_resume_requests(self))
         if self.has_owned_exploration_pool():
-            self.subflow_tasks.create_task(self.publish_task_reports())
+            self.subflow_tasks.create_task(self.report_publisher.run_report_publisher_loop())
         if coordinator is not None and self.is_resident_coordinator_enabled():
             receive_task_worker = (
                 self.subflow_tasks.create_task(coordinator.receive_task())
@@ -260,7 +272,7 @@ class LeadCheckerPoolWorkflow[
                 else None
             )
         if not self.standby and needs_operator_update:
-            self.subflow_tasks.create_task(self.prompt_coordinator_for_resume_decision())
+            self.subflow_tasks.create_task(prompt_coordinator_for_resume_decision(self))
 
         await self.wait_until_active()
         if self.shutting_down or self.stop_requested.is_set():
@@ -942,7 +954,7 @@ class LeadCheckerPoolWorkflow[
     ) -> None:
         """Transition out of `standby` (when needed), restore quotas, and wake `wait_until_active`."""
         if self.task.current_task is not None:
-            await self.apply_saved_task_quotas(self.task.current_task)
+            await self.team_quotas.apply_saved_task_quotas(self.task.current_task)
         await super().activate_from_coordinator(preserve_pause_at_cost=preserve_pause_at_cost)
 
     async def wait_for_terminal_stop(self) -> None:
@@ -1100,7 +1112,8 @@ class LeadCheckerPoolWorkflow[
         current: TaskRevision | None,
     ) -> None:
         """Yield Watchdog knowledge and reflection cadence overrides when a newer revision edits `TaskConstraints`."""
-        self._sync_checkpoint_cadence_overrides(
+        sync_checkpoint_cadence_overrides(
+            self,
             ("knowledge_curation_interval", "watchdog_reflection_interval"),
             previous=previous,
             current=current,
@@ -1114,7 +1127,7 @@ class LeadCheckerPoolWorkflow[
     ) -> None:
         """Apply updated role quotas, retire idle over-quota members, and wake idle lead only on requirement deltas."""
         self.sync_knowledge_policy_on_revision(previous, revision)
-        await self.apply_saved_task_quotas(revision)
+        await self.team_quotas.apply_saved_task_quotas(revision)
         for wg_name, role_cls in self.managed_role_workgroups:
             await self.retire_over_quota_workgroup_seats(wg_name, role_cls)
         self.publish_agent_states()
@@ -1137,7 +1150,7 @@ class LeadCheckerPoolWorkflow[
             self.task.task_revisions[-2] if len(self.task.task_revisions) >= 2 else None
         )
         self.sync_knowledge_policy_on_revision(prior_revision, revision)
-        await self.apply_saved_task_quotas(revision)
+        await self.team_quotas.apply_saved_task_quotas(revision)
         for wg_name, role_cls in self.managed_role_workgroups:
             await self.retire_over_quota_workgroup_seats(
                 wg_name,
@@ -1186,7 +1199,8 @@ class LeadCheckerPoolWorkflow[
                         item.exploration_id,
                         status=self.recover_interrupted_confirmation_status(item),
                     )
-        self._restore_common_checkpoint_fields(
+        restore_common_checkpoint_fields(
+            self,
             self.checkpoint,
             coordinator_role_name=self.coordinator_role_cls.role_name,
         )
@@ -1198,7 +1212,7 @@ class LeadCheckerPoolWorkflow[
         """Refresh `self.checkpoint` in memory from live workgroup and coordinator state on the event loop."""
         if self.standby or self.storage_abandoned:
             return None
-        retired_records = self._collect_checkpoint_retired_records(self.checkpoint.retired_records)
+        retired_records = collect_checkpoint_retired_records(self, self.checkpoint.retired_records)
         return build_checkpoint_snapshot(self, retired_records=retired_records)
 
     def _build_checkpoint_flush(self, snapshot: CheckpointT) -> Callable[[], None]:
@@ -1517,9 +1531,10 @@ class LeadCheckerPoolWorkflow[
             reason=reason,
             active_id_attr=active_id_attr,
         )
-        updated_quotas = await self.apply_watchdog_role_quotas(
+        updated_quotas = await self.team_quotas.rebalance(
             role_quotas,
             required_role_names=(self.lead_role_cls.role_name, self.checker_role_cls.role_name),
+            persist_revision=False,
         )
         if invalidated or demoted or updated_quotas:
             await self.save_checkpoint_now()

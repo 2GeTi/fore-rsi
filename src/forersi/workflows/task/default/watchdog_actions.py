@@ -561,9 +561,10 @@ async def execute_watchdog_pool_repair(
         demote_mature_node_ids=demote_mature_node_ids,
         reason=reason,
     )
-    updated_quotas = await workflow.apply_watchdog_role_quotas(
+    updated_quotas = await workflow.team_quotas.rebalance(
         role_quotas,
         required_role_names=workflow.required_team_role_names,
+        persist_revision=False,
     )
     if updated_quotas:
         workflow.ensure_worker_pool_capacity()

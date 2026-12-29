@@ -59,15 +59,26 @@ from forersi.workflow_runtimes.exploration_pool.operator_intent import (
     operator_intent_file_path,
     record_operator_intent,
 )
-from forersi.workflow_runtimes.exploration_pool.task import TaskRevision, TaskStop
-from forersi.workflow_runtimes.exploration_pool.task_pool_workflow import (
+from forersi.workflow_runtimes.exploration_pool.pool_lifecycle import (
     SESSION_RECOVERY_COALESCE_KEY,
-    TaskPoolWorkflow,
+    build_resume_notice,
+    collect_checkpoint_retired_records,
+    prompt_coordinator_for_resume_decision,
+    restore_common_checkpoint_fields,
+    start_coordinator_or_standby,
+    watch_resume_requests,
+    watch_stop_requests,
 )
+from forersi.workflow_runtimes.exploration_pool.task import TaskRevision, TaskStop
+from forersi.workflow_runtimes.exploration_pool.task_pool_workflow import TaskPoolWorkflow
 from forersi.workflow_runtimes.exploration_pool.task_state import (
     ExplorationCadencePolicy,
     resolve_default_knowledge_curation_interval,
     resolve_exploration_cadence_policy,
+)
+from forersi.workflow_runtimes.exploration_pool.team_quotas import (
+    apply_watchdog_cadence_overrides,
+    sync_checkpoint_cadence_overrides,
 )
 from forersi.workflow_runtimes.handoffs.briefing import Turn1Briefing
 from forersi.workflow_runtimes.handoffs.roster import MAX_ON_DEMAND_PARALLEL_CHECKERS
@@ -262,11 +273,11 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         """
         self.overlays.bind_running_loop()
         if self.task.current_task is not None and not self.subworkflow_reparse_task:
-            await self.apply_saved_task_quotas(self.task.current_task)
+            await self.team_quotas.apply_saved_task_quotas(self.task.current_task)
         if self.resume or self.standby:
             self.restore_saved_state()
             if self.task.current_task is not None and not self.subworkflow_reparse_task:
-                await self.apply_saved_task_quotas(self.task.current_task)
+                await self.team_quotas.apply_saved_task_quotas(self.task.current_task)
 
         needs_operator_update = (
             bool(workspace_id)
@@ -277,21 +288,22 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         )
         self.can_clear_task_stop = bool(self.resume or self.standby)
 
-        coordinator = await self.start_coordinator_or_standby(
+        coordinator = await start_coordinator_or_standby(
+            self,
             CoordinatorAgent,
             workspace_id,
             saved_coordinator_name=self.checkpoint.coordinator_name,
         )
         if self.resume and (self.standby or not needs_operator_update):
             coordinator.add_to_inbox(
-                self.build_resume_notice(needs_operator_update),
+                build_resume_notice(self, needs_operator_update),
                 coalesce_key=SESSION_RECOVERY_COALESCE_KEY,
             )
 
-        self.subflow_tasks.create_task(self.watch_stop_requests())
-        self.subflow_tasks.create_task(self.watch_resume_requests())
+        self.subflow_tasks.create_task(watch_stop_requests(self))
+        self.subflow_tasks.create_task(watch_resume_requests(self))
         self.subflow_tasks.create_task(self.overlays.watch_switches())
-        self.subflow_tasks.create_task(self.publish_task_reports())
+        self.subflow_tasks.create_task(self.report_publisher.run_report_publisher_loop())
         if self.is_resident_coordinator_enabled():
             receive_task_worker = (
                 self.subflow_tasks.create_task(coordinator.receive_task())
@@ -303,7 +315,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         else:
             receive_task_worker = self.subflow_tasks.create_task(coordinator.receive_task())
         if not self.standby and needs_operator_update:
-            self.subflow_tasks.create_task(self.prompt_coordinator_for_resume_decision())
+            self.subflow_tasks.create_task(prompt_coordinator_for_resume_decision(self))
 
         if (
             not self.standby
@@ -345,7 +357,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         self.was_activated = True
         self.can_clear_task_stop = False
         if not self.subworkflow_reparse_task:
-            await self.apply_saved_task_quotas(revision)
+            await self.team_quotas.apply_saved_task_quotas(revision)
         self.experiments.sync_units_from_revision()
         self.sync_exploration_policy_from_revision()
         self._sync_authorized_worker_concurrency_cap(revision, is_operator_revision=False)
@@ -622,7 +634,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         )
 
     @classmethod
-    def _reset_paused_stop_checkpoint(cls, session_directory: Path) -> None:
+    def reset_paused_stop_checkpoint(cls, session_directory: Path) -> None:
         ckpt = load_checkpoint(session_directory)
         ckpt.pending_agent_inboxes.clear()
         save_checkpoint(session_directory, ckpt)
@@ -932,7 +944,8 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         current: TaskRevision | None = None,
     ) -> None:
         """Preserve Watchdog cadence overrides across unrelated revisions while yielding to explicit `TaskConstraints` edits."""
-        self._sync_checkpoint_cadence_overrides(
+        sync_checkpoint_cadence_overrides(
+            self,
             (
                 "max_inflight_syntheses",
                 "min_non_merge_nodes_between_syntheses",
@@ -954,7 +967,8 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         watchdog_reflection_interval: int | None = None,
     ) -> dict[str, int]:
         """Atomically persist Watchdog-tuned synthesis, restudy, knowledge, and reflection cadence overrides."""
-        applied = self._apply_watchdog_cadence_overrides(
+        applied = apply_watchdog_cadence_overrides(
+            self,
             max_inflight_syntheses=max_inflight_syntheses,
             min_non_merge_nodes_between_syntheses=min_non_merge_nodes_between_syntheses,
             impasse_restudy_streak=impasse_restudy_streak,
@@ -1176,7 +1190,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         """Atomically persist `<session>/runtime/workflow/checkpoint.json`."""
         if self.standby or self.storage_abandoned:
             return
-        retired_records = self._collect_checkpoint_retired_records(self.checkpoint.retired_records)
+        retired_records = collect_checkpoint_retired_records(self, self.checkpoint.retired_records)
         snapshot = self.checkpoint.model_copy(
             update={
                 "agent_name_counters": dict(self.agent_scheduler.agent_name_counters),
@@ -1343,7 +1357,8 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
     def restore_saved_state(self) -> None:
         """Restore `checkpoint.json`, member counters, retired transcripts, overlays, and subflow drivers."""
         self.checkpoint = load_checkpoint(self.session_directory)
-        self._restore_common_checkpoint_fields(
+        restore_common_checkpoint_fields(
+            self,
             self.checkpoint,
             coordinator_role_name=CoordinatorAgent.role_name,
         )
@@ -1646,7 +1661,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                 normalized["Checker"] = checker_ceiling
 
         try:
-            updated = await self.rebalance_team_quotas(
+            updated = await self.team_quotas.rebalance(
                 normalized,
                 required_role_names=self.required_team_role_names,
                 persist_revision=True,
@@ -1733,7 +1748,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         prior_revision = (
             self.task.task_revisions[-2] if len(self.task.task_revisions) >= 2 else None
         )
-        await self.apply_saved_task_quotas(revision)
+        await self.team_quotas.apply_saved_task_quotas(revision)
         self.experiments.sync_units_from_revision(previous=prior_revision, current=revision)
         self.sync_exploration_policy_from_revision(previous=prior_revision, current=revision)
         self._sync_authorized_worker_concurrency_cap(revision, is_operator_revision=True)
@@ -2379,7 +2394,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             **self.active_prompt_context(exploration_id),
             **(context or {}),
         }
-        self._apply_coordinator_prompt_defaults(template, merged)
+        self.apply_coordinator_prompt_defaults(template, merged)
         overlay = self.overlays.for_node(self, exploration_id)
         if overlay is not None:
             try:
@@ -2390,7 +2405,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                     **self.active_prompt_context(exploration_id),
                     **(context or {}),
                 }
-                self._apply_coordinator_prompt_defaults(template, fallback_merged)
+                self.apply_coordinator_prompt_defaults(template, fallback_merged)
                 fallback_dirs = self.active_prompts_dirs()
                 if fallback_dirs != tuple(Path(p).resolve() for p in self.prompts_dirs):
                     try:

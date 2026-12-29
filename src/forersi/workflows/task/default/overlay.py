@@ -1043,7 +1043,7 @@ class WorkflowOverlayController:
                     return
                 synced_generation = self._generation
                 team = current_rev.task_submission.agent_team
-                effective_roles = await wf.with_standby_harness_allocations(
+                effective_roles = await wf.team_quotas.with_standby_harness_allocations(
                     wf.effective_team_roles(team.roles),
                     constraints=current_rev.task_submission.constraints,
                 )

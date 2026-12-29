@@ -481,7 +481,7 @@ async def commit_coordinator_task_submission(
 
     try:
         team = task_submission.agent_team
-        scheduler_roles = await workflow.with_standby_harness_allocations(
+        scheduler_roles = await workflow.team_quotas.with_standby_harness_allocations(
             effective_roles,
             constraints=task_submission.constraints,
         )
@@ -490,7 +490,7 @@ async def commit_coordinator_task_submission(
             auto_compact_tokens=team.effective_auto_compact_tokens,
             elastic_slots=team.elastic_slots,
         ):
-            workflow.clear_watchdog_quota_overrides()
+            workflow.team_quotas.clear_watchdog_overrides()
             previous = workflow.task.current_task
             force_new_revision = False
             if previous is not None and explicit_cadence_fields:

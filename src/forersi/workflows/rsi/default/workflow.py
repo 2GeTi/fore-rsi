@@ -60,6 +60,10 @@ from forersi.workflow_runtimes.exploration_pool.task_state import (
     read_task_revision_by_number,
     resolve_exploration_cadence_policy,
 )
+from forersi.workflow_runtimes.exploration_pool.team_quotas import (
+    apply_watchdog_cadence_overrides,
+    sync_checkpoint_cadence_overrides,
+)
 from forersi.workflow_runtimes.handoffs.briefing import KickDirective, Turn1Briefing
 from forersi.workflow_runtimes.handoffs.quota_recovery import (
     effective_quota_auto_resume_enabled,
@@ -274,7 +278,7 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
         if self.checkpoint.managed_inner_sessions:
             await self.refresh_combined_budget_usage_async(force=True)
         else:
-            self._poll_pause_at_cost_limit()
+            self.poll_pause_at_cost_limit()
         if self.shutting_down or self.stop_requested.is_set() or self.task.should_stop:
             return
         resumed_inners: list[str] = []
@@ -704,7 +708,8 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
         current: TaskRevision | None = None,
     ) -> None:
         """Yield outer Watchdog cadence overrides to explicit outer `TaskRevision` edits and sync managed inner tasks."""
-        rev = self._sync_checkpoint_cadence_overrides(
+        rev = sync_checkpoint_cadence_overrides(
+            self,
             ("knowledge_curation_interval", "watchdog_reflection_interval"),
             previous=previous,
             current=current,
@@ -884,7 +889,7 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
             return
         canonical, inner_dir = resolved
         self.checkpoint.active_inner_session = canonical
-        self._coupled_budget_dirty = True
+        self.budget_guard.mark_coupled_dirty()
         if inner_dir is not None:
             write_parent_outer_session_pointer(inner_dir, self.session_directory)
             sync_outer_operator_intent_to_inner(self, inner_dir)
@@ -902,7 +907,7 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
             self.checkpoint.managed_inner_sessions.append(canonical)
         if make_active:
             self.checkpoint.active_inner_session = canonical
-        self._coupled_budget_dirty = True
+        self.budget_guard.mark_coupled_dirty()
         if inner_dir is not None:
             from forersi.agent_runtimes.account_profiles import seed_child_session_oauth_profiles
 
@@ -1137,7 +1142,7 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
         """Publish `<session>/shared/upstream_graduation.md` for Infrastructure-layer graduation."""
         return write_upstream_graduation_handoff(self)
 
-    def _apply_coupled_session_budget_snapshot(
+    def on_coupled_budget_snapshot(
         self,
         eff: EffectiveSessionBudgetSnapshot | None,
     ) -> EffectiveSessionBudgetSnapshot | None:
@@ -1156,7 +1161,7 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
                 if (delta := hu.subtract(raw_own_by_harness.get(hk, TokenUsage()))).total_tokens > 0
                 or delta.cost_usd > 0.0
             }
-        applied = super()._apply_coupled_session_budget_snapshot(eff)
+        applied = super().on_coupled_budget_snapshot(eff)
         if (
             applied is not None
             and applied.is_coupled
@@ -1205,8 +1210,8 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
             inner_total, inner_by_harness = precomputed_inner
         elif not self.checkpoint.managed_inner_sessions:
             inner_total, inner_by_harness = TokenUsage(), {}
-        elif self._coupled_budget_watcher_active and self.active_event.is_set():
-            self._coupled_budget_dirty = True
+        elif self.budget_guard.coupled_watcher_active and self.active_event.is_set():
+            self.budget_guard.mark_coupled_dirty()
             inner_total, inner_by_harness = (
                 self._cached_inner_usage
                 if self._cached_inner_usage is not None
@@ -1223,13 +1228,14 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
         combined_priced = summary.total.priced_tokens + inner_total.priced_tokens
         combined_unpriced = summary.total.unpriced_tokens + inner_total.unpriced_tokens
         coupled_eff: EffectiveSessionBudgetSnapshot | None = None
+        latest_coupled = self.budget_guard.latest_coupled_snapshot
         if (
             self.checkpoint.managed_inner_sessions
-            and self._latest_coupled_budget_snapshot is not None
-            and self._latest_coupled_budget_snapshot.is_coupled
+            and latest_coupled is not None
+            and latest_coupled.is_coupled
         ):
-            coupled_eff = self._merge_coupled_budget_snapshot_monotonically(
-                self._latest_coupled_budget_snapshot,
+            coupled_eff = self.budget_guard.merge_coupled_snapshot_monotonically(
+                latest_coupled,
                 own_override=summary,
             )
             combined_tokens = max(combined_tokens, coupled_eff.combined_usage.total.total_tokens)
@@ -1250,7 +1256,7 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
             priced_tokens=combined_priced,
             unpriced_tokens=combined_unpriced,
         )
-        if self.task.should_stop or self._check_pause_at_cost_limit(
+        if self.task.should_stop or self.budget_guard.check_pause_at_cost_limit(
             max(self.task.used_cost_usd, combined_cost),
             coupled_snapshot=coupled_eff,
         ):
@@ -1259,7 +1265,7 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
             if hk not in self.agent_scheduler.exhausted_harnesses:
                 self.subflow_tasks.create_task(self.handle_harness_budget_exhausted(hk, reason))
 
-    def _poll_pause_at_cost_limit(
+    def poll_pause_at_cost_limit(
         self,
         *,
         coupled_snapshot: EffectiveSessionBudgetSnapshot | None = None,
@@ -1277,35 +1283,39 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
         )
         fallback_cost = max(self.task.used_cost_usd, own_cost + inner_cost)
         if coupled_snapshot is not None and coupled_snapshot.is_coupled:
-            projected = self._merge_coupled_budget_snapshot_monotonically(
+            projected = self.budget_guard.merge_coupled_snapshot_monotonically(
                 coupled_snapshot,
                 own_override=self.cached_usage_summary,
             )
             effective_cost = max(fallback_cost, projected.combined_usage.total.cost_usd)
-            if self._check_pause_at_cost_limit(effective_cost, coupled_snapshot=projected):
+            if self.budget_guard.check_pause_at_cost_limit(
+                effective_cost,
+                coupled_snapshot=projected,
+            ):
                 self.operator_interrupt.set()
             return
         if self.checkpoint.managed_inner_sessions:
-            if self._coupled_budget_watcher_active and self.active_event.is_set():
-                cached_eff = self._latest_coupled_budget_snapshot
+            if self.budget_guard.coupled_watcher_active and self.active_event.is_set():
+                cached_eff = self.budget_guard.latest_coupled_snapshot
                 if cached_eff is not None and cached_eff.is_coupled:
-                    projected = self._merge_coupled_budget_snapshot_monotonically(
+                    projected = self.budget_guard.merge_coupled_snapshot_monotonically(
                         cached_eff,
                         own_override=self.cached_usage_summary,
                     )
                     effective_cost = max(fallback_cost, projected.combined_usage.total.cost_usd)
-                    if self._check_pause_at_cost_limit(
-                        effective_cost, coupled_snapshot=projected
+                    if self.budget_guard.check_pause_at_cost_limit(
+                        effective_cost,
+                        coupled_snapshot=projected,
                     ):
                         self.operator_interrupt.set()
                     return
-                self._coupled_budget_dirty = True
-                if self._check_pause_at_cost_limit(fallback_cost):
+                self.budget_guard.mark_coupled_dirty()
+                if self.budget_guard.check_pause_at_cost_limit(fallback_cost):
                     self.operator_interrupt.set()
                 return
             self.refresh_combined_budget_usage()
         else:
-            super()._poll_pause_at_cost_limit(coupled_snapshot=coupled_snapshot)
+            super().poll_pause_at_cost_limit(coupled_snapshot=coupled_snapshot)
 
     @staticmethod
     def _collect_combined_budget_poll_snapshot_readonly(
@@ -1586,7 +1596,8 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
         watchdog_reflection_interval: int | None = None,
     ) -> dict[str, int]:
         """Apply Watchdog cadence overrides locally and forward inner-task cadence updates."""
-        applied = self._apply_watchdog_cadence_overrides(
+        applied = apply_watchdog_cadence_overrides(
+            self,
             max_inflight_syntheses=max_inflight_syntheses,
             min_non_merge_nodes_between_syntheses=min_non_merge_nodes_between_syntheses,
             impasse_restudy_streak=impasse_restudy_streak,

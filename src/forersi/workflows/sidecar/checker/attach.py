@@ -363,7 +363,9 @@ class AttachedCheckerSidecar:
                 assert isinstance(sub_base, SidecarCheckerWorkflow)
                 sub_base.attached_parent = self.parent
                 sub_base.attached_ready = ready_event
-                sub_base.cached_standby_targets = self.parent.cached_standby_targets
+                sub_base.team_quotas.cached_standby_targets = (
+                    self.parent.team_quotas.cached_standby_targets
+                )
                 sub_base.parent_prompts_dirs = prompts_dirs
                 self.subworkflow = sub_base
 
@@ -596,7 +598,7 @@ def build_checker_sidecar_submission(
 ) -> TaskSubmission:
     """Derive a budget-neutral `TaskSubmission` for `SidecarCheckerWorkflow` strictly within authorized `team_roles`."""
     parent_sub = revision.task_submission
-    effective_roles = parent.effective_revision_team_roles(revision)
+    effective_roles = parent.team_quotas.effective_revision_roles(revision)
     required_roles = set(getattr(parent, "required_team_role_names", ()))
     default_harness = canonical_harness_name(parent.default_agent_config.harness)
     checker_allocs = derive_checker_sidecar_allocations(

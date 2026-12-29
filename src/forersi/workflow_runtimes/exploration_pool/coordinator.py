@@ -38,7 +38,6 @@ from forersi.workflow_runtimes.exploration_pool.coordinator_loop import (
 )
 from forersi.workflow_runtimes.exploration_pool.operator_intent import record_operator_intent
 from forersi.workflow_runtimes.exploration_pool.task import check_team_backends_ready
-from forersi.workflow_runtimes.exploration_pool.task_pool_workflow import stop_pool_workflow
 from forersi.workflow_runtimes.handoffs.briefing import (
     TURN1_DISK_VERIFICATION_CONTRACT,
     Turn1Briefing,
@@ -172,7 +171,10 @@ class BaseCoordinatorAgent(BaseAgent):
         cleaned = reason.strip()
         if not cleaned:
             raise ToolError("`reason` must be non-empty.")
-        return stop_pool_workflow(workflow, cleaned, finish_task=finish_task)
+        if workflow.shutting_down:
+            return {"stopping": True, "mode": "finished" if finish_task else "paused"}
+        mode = workflow.request_operator_stop(cleaned, finish_task=finish_task)
+        return {"stopping": True, "mode": mode, "reason": cleaned}
 
     async def rotate_coordinator_session(self) -> dict[str, object]:
         """Refresh this Coordinator conversation losslessly after explicit user confirmation."""

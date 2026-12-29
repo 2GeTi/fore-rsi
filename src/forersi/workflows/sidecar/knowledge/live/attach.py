@@ -773,7 +773,9 @@ class AttachedKnowledgeLiveSidecar:
                 sub_base.attached_parent = self.parent
                 sub_base.attached_ready = ready_event
                 sub_base.parent_checker_sidecar = self.checker_sidecar
-                sub_base.cached_standby_targets = self.parent.cached_standby_targets
+                sub_base.team_quotas.cached_standby_targets = (
+                    self.parent.team_quotas.cached_standby_targets
+                )
                 sub_base.parent_prompts_dirs = prompts_dirs
                 sub_base.on_session_knowledge_refreshed()
                 sub_base.on_operator_interrupt = self.notify_progress
@@ -887,7 +889,7 @@ def build_knowledge_live_sidecar_submission(
     if not allow_zero_quota and _remaining_parent_budgets(parent, revision) is None:
         return None
     parent_sub = revision.task_submission
-    effective_roles = parent.effective_revision_team_roles(revision)
+    effective_roles = parent.team_quotas.effective_revision_roles(revision)
     raw_allocs = list(effective_roles.get("Knowledge", ()))
     if raw_allocs and not any(a.quota != 0 for a in raw_allocs) and not allow_zero_quota:
         return None

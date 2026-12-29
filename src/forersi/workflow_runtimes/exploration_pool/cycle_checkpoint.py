@@ -541,7 +541,7 @@ def configured_role_quota_cap(
         )
         if raw_role and not any(alloc.quota != 0 for alloc in raw_role):
             return 0
-        effective = workflow.effective_revision_team_roles(workflow.task.current_task)
+        effective = workflow.team_quotas.effective_revision_roles(workflow.task.current_task)
         active_allocs = [
             alloc for alloc in effective.get(role_cls.role_name, ()) if alloc.quota != 0
         ]

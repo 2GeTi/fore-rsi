@@ -38,7 +38,6 @@ from forersi.workflow_runtimes.exploration_pool.operator_intent import (
     operator_intent_file_path,
     record_operator_intent,
 )
-from forersi.workflow_runtimes.exploration_pool.task_pool_workflow import stop_pool_workflow
 from forersi.workflow_runtimes.exploration_pool.task_state import read_latest_task_revision
 from forersi.workflow_runtimes.exploration_pool.task_submission import (
     SubmissionFileInput,
@@ -583,7 +582,8 @@ class SidecarCheckerWorkflow(
         if self.coordinator is not None and not self.coordinator.agent_runtime.closed:
             with suppress(Exception):
                 await self.coordinator.send_message(reason, mode="queue")
-        stop_pool_workflow(self, reason, finish_task=False)
+        if not self.shutting_down:
+            self.request_operator_stop(reason, finish_task=False)
 
     def has_active_checker_leases(self) -> bool:
         """Return `True` when any `CheckerAgent` is currently leased or mid-spawn."""
