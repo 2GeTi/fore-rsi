@@ -18,10 +18,12 @@ synchronized external reference lines:
 from __future__ import annotations
 
 import io
+import logging
 import math
 import threading
 import warnings
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Generator, Sequence
+from contextlib import contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
@@ -385,11 +387,8 @@ def _render_chart_pair(
                             "svg.fonttype": "none",
                         }
                     ),
-                    warnings.catch_warnings(),
+                    _suppress_matplotlib_font_warnings(),
                 ):
-                    warnings.filterwarnings(
-                        "ignore", message=r"Glyph .* missing from font", category=UserWarning
-                    )
                     if need_m:
                         m_encoder = _render_milestones_chart(
                             milestones_path.stem,
@@ -1836,6 +1835,25 @@ def _draw_empty_notice(axis: Axes, message: str) -> None:
         fontsize=10.5,
         color=pal.ink_muted,
     )
+
+
+@contextmanager
+def _suppress_matplotlib_font_warnings() -> Generator[None]:
+    """Silence missing-glyph UserWarnings and font-weight fallback logger spam during Agg rendering."""
+    fm_logger = logging.getLogger("matplotlib.font_manager")
+    previous_level = fm_logger.level
+    fm_logger.setLevel(logging.ERROR)
+    try:
+        with warnings.catch_warnings():
+            warnings.filterwarnings(
+                "ignore", message=r"Glyph .* missing from font", category=UserWarning
+            )
+            warnings.filterwarnings(
+                "ignore", category=UserWarning, module=r"matplotlib\.font_manager"
+            )
+            yield
+    finally:
+        fm_logger.setLevel(previous_level)
 
 
 def _resolve_chart_fonts() -> list[str]:

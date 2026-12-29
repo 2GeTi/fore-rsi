@@ -286,6 +286,22 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
     # Core member lifecycle (launch command, prompt dispatch, settlement)
     # -------------------------------------------------------------------------
 
+    def _write_instructions_if_unfrozen(self, system_prompt: str | None) -> Path:
+        """Persist `.instructions.md` unless a saved conversation already froze a non-empty file."""
+        instructions = self.get_agent_file_path(".instructions.md")
+        if system_prompt is None:
+            return instructions
+        if self.has_saved_conversation() and instructions.is_file():
+            with suppress(OSError):
+                if instructions.stat().st_size > 0:
+                    return instructions
+        if instructions.is_file():
+            with suppress(OSError, UnicodeDecodeError):
+                if instructions.read_text(encoding="utf-8") == system_prompt:
+                    return instructions
+        write_private_text(instructions, system_prompt)
+        return instructions
+
     def prepare_claude_command_options(
         self,
         *,
@@ -362,9 +378,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                     options.extend(["--add-dir", str(skill_plugin_dir)])
         if disable_slash_commands_when_no_skills and skill_plugin_dir is None:
             options.append("--disable-slash-commands")
-        instructions = self.get_agent_file_path(".instructions.md")
-        if system_prompt is not None:
-            write_private_text(instructions, system_prompt)
+        instructions = self._write_instructions_if_unfrozen(system_prompt)
         return options, profile, instructions
 
     def build_launch_command(
@@ -391,8 +405,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         ).resolve()
         self.profile_environment = {}
         _, self.conversation_id = prepare_claude_session(self.get_agent_file_path(""), profile)
-        if system_prompt is not None:
-            write_private_text(self.get_agent_file_path(".instructions.md"), system_prompt)
+        self._write_instructions_if_unfrozen(system_prompt)
 
     async def open_headless_turn(self) -> bool:
         """Prepare PTY-less `claude -p --output-format stream-json` execution for background turns."""
@@ -910,11 +923,28 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
             finally:
                 await self.finalize_kicked_pane_and_permits()
 
-    def refresh_agent_config(self) -> None:
-        """Rewrite `.instructions.md` and schedule a resume restart if subagent, tool, or profile changed."""
-        self.sync_profile_reload_if_needed()
+    def frozen_system_prompt_on_disk(self) -> str | None:
+        """Return the frozen `.instructions.md` system prompt on disk for an active conversation."""
+        if not self.has_saved_conversation():
+            return None
         instructions = self.get_agent_file_path(".instructions.md")
-        if instructions.is_file() and (prompt := self.effective_system_prompt()) is not None:
+        if not instructions.is_file():
+            return None
+        with suppress(OSError, UnicodeDecodeError):
+            body = instructions.read_text(encoding="utf-8", errors="replace").strip()
+            return body or None
+        return None
+
+    def refresh_agent_config(self) -> None:
+        """Rewrite `.instructions.md` for fresh conversations; freeze prefix on established ones."""
+        self.sync_profile_reload_if_needed()
+        has_live_conversation = self.has_saved_conversation()
+        instructions = self.get_agent_file_path(".instructions.md")
+        if (
+            not has_live_conversation
+            and instructions.is_file()
+            and (prompt := self.effective_system_prompt()) is not None
+        ):
             write_private_text(instructions, prompt)
         current_tools = tuple(tool.__name__ for tool in self.tools)
         current_context = self.agent_config.auto_compact_tokens
@@ -922,8 +952,13 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
             (self.launched_max_subagents == 0) != (self.agent_config.max_subagents == 0)
             or self.launched_context_settings != current_context
             or self.launched_tool_names != current_tools
-            or self.launched_directories != self.accessible_directories()
-            or self.launched_skill_directories != self.skill_directories
+            or (
+                not has_live_conversation
+                and (
+                    self.launched_directories != self.accessible_directories()
+                    or self.launched_skill_directories != self.skill_directories
+                )
+            )
         ):
             self.config_restart_pending = True
 

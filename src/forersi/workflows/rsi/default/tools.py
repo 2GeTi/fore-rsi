@@ -966,14 +966,16 @@ class CheckerAgent(BaseAgent):
             register_agent_tool(self.submit_workflow_check),
         ]
         super().__init__(agent_name, workgroup, agent_config, workflow=workflow, tools=tools)
-        self.system_prompt = merge_prompts(
-            [
-                workflow.render_role_prompt("common/system.j2", {"role_name": self.role_name}),
-                workflow.render_role_prompt(
-                    "checker/system.j2",
-                    {"role_name": self.role_name},
-                ),
-            ]
+        self.update_system_prompt(
+            merge_prompts(
+                [
+                    workflow.render_role_prompt("common/system.j2", {"role_name": self.role_name}),
+                    workflow.render_role_prompt(
+                        "checker/system.j2",
+                        {"role_name": self.role_name},
+                    ),
+                ]
+            )
         )
 
     def active_usage_node_ids(self) -> tuple[str, ...]:

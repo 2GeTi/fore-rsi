@@ -405,7 +405,9 @@ class CodexAgentRuntime(AgentRuntime):
             settings.extend(["-c", f"sqlite_home={json.dumps(str(resolved_profile_home))}"])
         self.launched_max_subagents = self.agent_config.max_subagents
         self.launched_context_settings = self.agent_config.auto_compact_tokens
-        self.launched_system_prompt = self.effective_system_prompt()
+        self.launched_system_prompt = (
+            self.frozen_system_prompt_on_disk() or self.effective_system_prompt()
+        )
         self.launched_directories = self.accessible_directories()
         self.launched_skill_directories = self.skill_directories
         self.acknowledge_profile_reload()
@@ -478,19 +480,58 @@ class CodexAgentRuntime(AgentRuntime):
         self.last_native_config = None
         self.last_codex_home = None
 
+    def frozen_system_prompt_on_disk(self) -> str | None:
+        """Return the frozen `.instructions.md` baseline persisted for an active Codex thread."""
+        if not self.has_saved_conversation():
+            return None
+        instructions = self.get_agent_file_path(".instructions.md")
+        if not instructions.is_file():
+            return None
+        with suppress(OSError, UnicodeDecodeError):
+            body = instructions.read_text(encoding="utf-8", errors="replace").strip()
+            return body or None
+        return None
+
+    def _resolve_developer_instructions_for_thread(self, *, resuming: bool) -> str | None:
+        """Freeze `.instructions.md` on thread resume and refresh it on fresh thread creation."""
+        instructions = self.get_agent_file_path(".instructions.md")
+        if resuming and instructions.is_file():
+            with suppress(OSError, UnicodeDecodeError):
+                body = instructions.read_text(encoding="utf-8", errors="replace").strip()
+                if body:
+                    return body
+        current = self.effective_system_prompt()
+        if current is not None and current.strip():
+            write_private_text(instructions, current)
+            return current
+        if not resuming:
+            with suppress(OSError):
+                instructions.unlink(missing_ok=True)
+        return current
+
     def refresh_agent_config(self) -> None:
-        """Schedule an `app_server` restart on the next idle boundary when subagent, compaction, directory, prompt, or account profile changes."""
+        """Schedule an `app_server` restart on the next idle boundary when launch settings change."""
         if self.sync_profile_reload_if_needed():
             self.on_session_credentials_updated()
+        has_live_conversation = self.has_saved_conversation()
+        if not has_live_conversation:
+            instructions = self.get_agent_file_path(".instructions.md")
+            if instructions.is_file() and (prompt := self.effective_system_prompt()) is not None:
+                write_private_text(instructions, prompt)
         current_context = self.agent_config.auto_compact_tokens
         if self.launched_context_settings != current_context:
             self.launched_auto_compact_tokens = None
         if self.app_server is not None and (
             self.launched_max_subagents != self.agent_config.max_subagents
             or self.launched_context_settings != current_context
-            or self.launched_system_prompt != self.effective_system_prompt()
-            or self.launched_directories != self.accessible_directories()
-            or self.launched_skill_directories != self.skill_directories
+            or (
+                not has_live_conversation
+                and (
+                    self.launched_system_prompt != self.effective_system_prompt()
+                    or self.launched_directories != self.accessible_directories()
+                    or self.launched_skill_directories != self.skill_directories
+                )
+            )
         ):
             self.config_restart_pending = True
 
@@ -528,6 +569,8 @@ class CodexAgentRuntime(AgentRuntime):
         self.launched_auto_compact_tokens = None
         with suppress(OSError):
             self.get_agent_file_path(".workspace-scope").unlink(missing_ok=True)
+        with suppress(OSError):
+            self.get_agent_file_path(".instructions.md").unlink(missing_ok=True)
 
     def _prepare_cross_workspace_resume_if_needed(
         self,
@@ -987,9 +1030,13 @@ class CodexAgentRuntime(AgentRuntime):
         Binding flow:
             open thread --> register ownership --> name and persist history --> attach-ready
         """
+        dev_instructions = self._resolve_developer_instructions_for_thread(
+            resuming=(existing is not None)
+        )
+        self.launched_system_prompt = dev_instructions
         thread = await server.open_member(
             thread_id=existing,
-            developer_instructions=self.launched_system_prompt,
+            developer_instructions=dev_instructions,
             model=self.agent_config.model,
             effort=self.agent_config.effort,
             auto_compact_tokens=self.agent_config.auto_compact_tokens,

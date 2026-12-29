@@ -346,6 +346,22 @@ class PiAgentRuntime(AgentRuntime):
     # Core member lifecycle (launch command, prompt dispatch, settlement)
     # -------------------------------------------------------------------------
 
+    def _write_instructions_if_unfrozen(self, system_prompt: str | None) -> Path:
+        """Persist `.instructions.md` unless a saved conversation already froze a non-empty file."""
+        instructions = self.get_agent_file_path(".instructions.md")
+        if system_prompt is None:
+            return instructions
+        if self.has_saved_conversation() and instructions.is_file():
+            with suppress(OSError):
+                if instructions.stat().st_size > 0:
+                    return instructions
+        if instructions.is_file():
+            with suppress(OSError, UnicodeDecodeError):
+                if instructions.read_text(encoding="utf-8") == system_prompt:
+                    return instructions
+        write_private_text(instructions, system_prompt)
+        return instructions
+
     def build_launch_command(
         self,
         executable: Path,
@@ -438,9 +454,7 @@ class PiAgentRuntime(AgentRuntime):
             launch_arguments.extend(["--model", effective_model])
         if self.agent_config.effort is not None:
             launch_arguments.extend(["--thinking", self.agent_config.effort])
-        instructions = self.get_agent_file_path(".instructions.md")
-        if system_prompt is not None:
-            write_private_text(instructions, system_prompt)
+        instructions = self._write_instructions_if_unfrozen(system_prompt)
         if instructions.is_file():
             launch_arguments.extend(["--append-system-prompt", str(instructions)])
         self.acknowledge_profile_reload()
@@ -525,8 +539,7 @@ class PiAgentRuntime(AgentRuntime):
         """Persist `.instructions.md` and member session directory before mounting a dormant pane."""
         self.harness_directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.session_directory.mkdir(parents=True, mode=0o700, exist_ok=True)
-        if system_prompt is not None:
-            write_private_text(self.get_agent_file_path(".instructions.md"), system_prompt)
+        self._write_instructions_if_unfrozen(system_prompt)
 
     async def archive_active_conversation(self) -> bool:
         """Move `session.jsonl` to `archive-<hex>.jsonl` and clear cached session watermarks."""
@@ -618,16 +631,30 @@ class PiAgentRuntime(AgentRuntime):
         """Clear cached Pi compaction budget when dormant credentials change."""
         self.live_auto_compact_tokens = None
 
+    def frozen_system_prompt_on_disk(self) -> str | None:
+        """Return the frozen `.instructions.md` system prompt on disk for an active conversation."""
+        if not self.has_saved_conversation():
+            return None
+        instructions = self.get_agent_file_path(".instructions.md")
+        if not instructions.is_file():
+            return None
+        with suppress(OSError, UnicodeDecodeError):
+            body = instructions.read_text(encoding="utf-8", errors="replace").strip()
+            return body or None
+        return None
+
     def refresh_agent_config(self) -> None:
-        """Refresh instructions and reconnect when the live daemon needs new launch settings."""
+        """Refresh instructions for fresh conversations; freeze prefix on established ones."""
         if self.sync_profile_reload_if_needed():
             self.on_session_credentials_updated()
+        has_live_conversation = self.has_saved_conversation()
         instructions = self.get_agent_file_path(".instructions.md")
         prompt = self.effective_system_prompt()
-        if instructions.is_file() and prompt is not None:
+        if not has_live_conversation and instructions.is_file() and prompt is not None:
             write_private_text(instructions, prompt)
-        if self.launched_skill_directories != self.skill_directories or (
-            self.headless_active and self.launched_system_prompt != prompt
+        if not has_live_conversation and (
+            self.launched_skill_directories != self.skill_directories
+            or (self.headless_active and self.launched_system_prompt != prompt)
         ):
             self.config_restart_pending = True
         if self.launched_auto_compact_tokens != self.agent_config.auto_compact_tokens:

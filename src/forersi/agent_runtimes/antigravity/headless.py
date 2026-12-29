@@ -293,13 +293,7 @@ def build_agy_headless_command(
     conv_id = runtime.native_session_id()
     safe_prompt = sanitize_composer_prompt(prompt)
     add_dir_args: list[str] = []
-    for directory in dict.fromkeys(
-        (
-            *runtime.accessible_directories(),
-            runtime.agent_working_directory,
-            runtime.member_workspace.resolve(),
-        )
-    ):
+    for directory in runtime.resolved_add_directories():
         add_dir_args.extend(["--add-dir", str(directory)])
     command = [
         str(executable),

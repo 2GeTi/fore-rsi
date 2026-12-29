@@ -45,6 +45,7 @@ __all__ = [
     "materialize_agy_ephemeral_workspace",
     "materialize_agy_member_workspace",
     "normalize_and_validate_agy_model_effort",
+    "read_frozen_agy_role_rule_body",
     "read_user_statusline_config",
     "refresh_agy_member_rules_and_skills",
     "resolve_agy_model_args",
@@ -661,8 +662,13 @@ def materialize_agy_member_workspace(
     skill_directories: Sequence[Path],
     effective_prompt: str | None,
     use_gemini_api_key: bool,
+    preserve_existing_role_rule: bool = False,
 ) -> tuple[str | None, bool]:
     """Materialize member-private `.agents/` (`mcp_config.json`, rules, skills, hooks) and `settings.json`.
+
+    When `preserve_existing_role_rule=True`, leaves an existing non-empty
+    `.agents/rules/forersi-role.md` untouched on disk so live resumed conversations keep their
+    prompt-cached system prefix intact.
 
     Returns `(user_statusline_command, has_mounted_skills)`.
     """
@@ -670,8 +676,7 @@ def materialize_agy_member_workspace(
 
     mcp_path = agents_root / "mcp_config.json"
     if has_tools:
-        write_private_text(
-            mcp_path,
+        mcp_text = (
             json.dumps(
                 {
                     "mcpServers": {
@@ -684,13 +689,26 @@ def materialize_agy_member_workspace(
                 ensure_ascii=False,
                 indent=2,
             )
-            + "\n",
+            + "\n"
         )
+        _write_private_text_if_changed(mcp_path, mcp_text)
     else:
         mcp_path.unlink(missing_ok=True)
 
-    has_mounted_skills = write_agy_skills_manifest(agents_root, skill_directories)
-    _write_agy_role_rule(agents_root, effective_prompt, has_tools=has_tools)
+    if preserve_existing_role_rule:
+        skills_path = agents_root / "skills.json"
+        has_mounted_skills = False
+        if skills_path.is_file():
+            with suppress(OSError):
+                has_mounted_skills = skills_path.stat().st_size > 0
+    else:
+        has_mounted_skills = write_agy_skills_manifest(agents_root, skill_directories)
+    _write_agy_role_rule(
+        agents_root,
+        effective_prompt,
+        has_tools=has_tools,
+        preserve_existing=preserve_existing_role_rule,
+    )
 
     hook_command = agy_python_command("FORERSI_AGY_TURN_HOOK")
     matcher = (
@@ -710,7 +728,10 @@ def materialize_agy_member_workspace(
             "Stop": [{"type": "command", "command": hook_command, "timeout": 15}],
         }
     }
-    write_private_text(agents_root / "hooks.json", json.dumps(hooks_config, indent=2) + "\n")
+    _write_private_text_if_changed(
+        agents_root / "hooks.json",
+        json.dumps(hooks_config, indent=2) + "\n",
+    )
 
     user_sl_cmd, user_stack_default = read_user_statusline_config()
     stack_default = user_stack_default if user_sl_cmd else True
@@ -727,7 +748,7 @@ def materialize_agy_member_workspace(
         )
     if use_gemini_api_key:
         settings["modelProvider"] = "gemini"
-    write_private_text(settings_file, json.dumps(settings, ensure_ascii=False) + "\n")
+    _write_private_text_if_changed(settings_file, json.dumps(settings, ensure_ascii=False) + "\n")
     return user_sl_cmd, has_mounted_skills
 
 
@@ -736,13 +757,35 @@ def refresh_agy_member_rules_and_skills(
     *,
     skill_directories: Sequence[Path],
     effective_prompt: str | None,
+    preserve_existing_role_rule: bool = False,
 ) -> None:
-    """Update `.agents/skills.json` and `.agents/rules/forersi-role.md` in place."""
+    """Update `.agents/skills.json` and `.agents/rules/forersi-role.md` unless frozen for a live conversation."""
     agents_root = member_workspace / ".agents"
     if not agents_root.is_dir():
         return
-    write_agy_skills_manifest(agents_root, skill_directories)
-    _write_agy_role_rule(agents_root, effective_prompt, has_tools=True)
+    if not preserve_existing_role_rule:
+        write_agy_skills_manifest(agents_root, skill_directories)
+    _write_agy_role_rule(
+        agents_root,
+        effective_prompt,
+        has_tools=True,
+        preserve_existing=preserve_existing_role_rule,
+    )
+
+
+def read_frozen_agy_role_rule_body(member_workspace: Path) -> str | None:
+    """Return the prompt body stored in `.agents/rules/forersi-role.md` (without frontmatter/cadence note)."""
+    rule_path = member_workspace / ".agents" / "rules" / "forersi-role.md"
+    if not rule_path.is_file():
+        return None
+    try:
+        raw = rule_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    body = raw.removeprefix(_AGY_ROLE_RULE_FRONTMATTER).strip()
+    if body.endswith(_AGY_ROLE_CADENCE_NOTE):
+        body = body[: -len(_AGY_ROLE_CADENCE_NOTE)].rstrip()
+    return body or None
 
 
 def materialize_agy_ephemeral_workspace(
@@ -802,13 +845,31 @@ def write_agy_skills_manifest(
 
         manifest = build_antigravity_skills_manifest(skill_directories)
         if manifest is not None:
-            write_private_text(
+            _write_private_text_if_changed(
                 skills_path,
                 json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
             )
             return True
     skills_path.unlink(missing_ok=True)
     return False
+
+
+_AGY_ROLE_RULE_FRONTMATTER = "---\ntrigger: always_on\n---\n\n"
+_AGY_ROLE_CADENCE_NOTE = (
+    "Execution cadence note: in headless step runs, an assistant turn containing "
+    "prose alone with zero tool calls ends the active turn immediately. Keep your "
+    "plain-language causal reasoning in the same response as your next native tool "
+    "call or step exit MCP tool call (including right after background task wakeups)."
+)
+
+
+def _write_private_text_if_changed(path: Path, text: str) -> None:
+    """Write `text` atomically only when `path` is missing or its UTF-8 content differs."""
+    if path.is_file():
+        with suppress(OSError, UnicodeDecodeError):
+            if path.read_text(encoding="utf-8") == text:
+                return
+    write_private_text(path, text)
 
 
 def _ensure_agy_workspace_git_and_agents_dir(workspace_dir: Path) -> Path:
@@ -828,24 +889,23 @@ def _write_agy_role_rule(
     effective_prompt: str | None,
     *,
     has_tools: bool,
+    preserve_existing: bool = False,
 ) -> None:
-    """Write or remove `.agents/rules/forersi-role.md` (`trigger: always_on`)."""
+    """Write or remove `.agents/rules/forersi-role.md` (`trigger: always_on`), freezing live conversations."""
     rules_dir = agents_root / "rules"
     (rules_dir / "fore-rsi-role.md").unlink(missing_ok=True)
     rule_path = rules_dir / "forersi-role.md"
+    if preserve_existing and rule_path.is_file():
+        with suppress(OSError):
+            if rule_path.stat().st_size > 0:
+                return
     if effective_prompt:
         body = effective_prompt.strip()
         if has_tools:
-            body = (
-                f"{body}\n\n"
-                "Execution cadence note: in headless step runs, an assistant turn containing "
-                "prose alone with zero tool calls ends the active turn immediately. Keep your "
-                "plain-language causal reasoning in the same response as your next native tool "
-                "call or step exit MCP tool call (including right after background task wakeups)."
-            )
-        write_private_text(
+            body = f"{body}\n\n{_AGY_ROLE_CADENCE_NOTE}"
+        _write_private_text_if_changed(
             rule_path,
-            f"---\ntrigger: always_on\n---\n\n{body}\n",
+            f"{_AGY_ROLE_RULE_FRONTMATTER}{body}\n",
         )
     elif has_tools:
         rule_path.unlink(missing_ok=True)

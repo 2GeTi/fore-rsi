@@ -86,6 +86,7 @@ class TurnDispatchAnchorSnapshot:
     previous_dispatched_intent_blocks: tuple[str, ...]
     previous_dispatched_intent_task_rev: int
     previous_dispatched_intent_seen_notes: tuple[str, ...]
+    previous_dispatched_system_prompt_digest: str
     previous_reanchored_events: int
     previous_turns_since_principles_refresh: int
     previous_last_principles_refresh_step: str | None
@@ -369,6 +370,7 @@ def commit_delivered_operator_intent(agent: BaseAgent) -> None:
             conversation_key=agent.observed_conversation_key,
             transcript_files=agent.agent_runtime.conversation_files(),
         )
+    agent.commit_delivered_system_prompt_delta()
 
 
 # ------------------------------------------------------------------
@@ -395,6 +397,7 @@ async def prepare_queued_turn_dispatch(
     previous_dispatched_intent_blocks = agent.last_dispatched_operator_intent_blocks
     previous_dispatched_intent_task_rev = agent.last_dispatched_operator_intent_task_revision
     previous_dispatched_intent_seen_notes = agent.last_dispatched_operator_intent_seen_notes
+    previous_dispatched_system_prompt_digest = agent.last_dispatched_system_prompt_digest
     previous_reanchored_events = agent.last_reanchored_compaction_events
     previous_turns_since_principles_refresh = agent.turns_since_principles_refresh
     previous_last_principles_refresh_step = agent.last_principles_refresh_step
@@ -558,6 +561,7 @@ async def prepare_queued_turn_dispatch(
             previous_dispatched_intent_blocks=previous_dispatched_intent_blocks,
             previous_dispatched_intent_task_rev=previous_dispatched_intent_task_rev,
             previous_dispatched_intent_seen_notes=previous_dispatched_intent_seen_notes,
+            previous_dispatched_system_prompt_digest=previous_dispatched_system_prompt_digest,
             previous_reanchored_events=previous_reanchored_events,
             previous_turns_since_principles_refresh=previous_turns_since_principles_refresh,
             previous_last_principles_refresh_step=previous_last_principles_refresh_step,
@@ -598,6 +602,7 @@ async def prepare_queued_turn_dispatch(
                 previous_dispatched_intent_blocks=previous_dispatched_intent_blocks,
                 previous_dispatched_intent_task_rev=previous_dispatched_intent_task_rev,
                 previous_dispatched_intent_seen_notes=previous_dispatched_intent_seen_notes,
+                previous_dispatched_system_prompt_digest=previous_dispatched_system_prompt_digest,
                 previous_reanchored_events=previous_reanchored_events,
                 previous_turns_since_principles_refresh=previous_turns_since_principles_refresh,
                 previous_last_principles_refresh_step=previous_last_principles_refresh_step,
@@ -628,6 +633,7 @@ def rollback_queued_turn_dispatch(
     agent.last_dispatched_operator_intent_seen_notes = (
         snapshot.previous_dispatched_intent_seen_notes
     )
+    agent.last_dispatched_system_prompt_digest = snapshot.previous_dispatched_system_prompt_digest
     if snapshot.reanchor_triggered and not snapshot.pending_handoff_present:
         agent.compaction_detected_since_last_step = True
 
@@ -645,6 +651,10 @@ def compose_anchored_turn_prompt(
     composed = message
     if intent_context_block and intent_context_block not in composed:
         composed = f"{intent_context_block}\n\n{composed}"
+    if (
+        delta_note := agent.pending_system_prompt_delta_for_queued_turn()
+    ) and delta_note not in composed:
+        composed = f"{delta_note}\n\n{composed}"
     if pending_handoff:
         composed = f"{pending_handoff}\n\n{composed}"
     elif reanchor_triggered:

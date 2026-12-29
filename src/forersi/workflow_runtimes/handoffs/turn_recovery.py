@@ -149,7 +149,8 @@ async def rebind_member_credentials_in_place(
     runtime = agent.agent_runtime
     if not had_substantive_work:
         try:
-            await runtime.discard_unsettled_conversation(rebind_entry_pane=True)
+            async with agent.sync_runtime_system_prompt_across_reset():
+                await runtime.discard_unsettled_conversation(rebind_entry_pane=True)
         except caught_errors as exc:
             if fail_fast:
                 return False
@@ -491,7 +492,8 @@ async def try_rollback_first_lap_overlay_on_fault(
         )
     else:
         with suppress(*TURN_RUNTIME_EXCEPTIONS):
-            await agent.agent_runtime.discard_unsettled_conversation(rebind_entry_pane=True)
+            async with agent.sync_runtime_system_prompt_across_reset():
+                await agent.agent_runtime.discard_unsettled_conversation(rebind_entry_pane=True)
     agent.clear_prompt_observation_state()
     if not agent.agent_runtime.closed and not await agent.agent_runtime.is_healthy():
         with suppress(*TURN_RUNTIME_EXCEPTIONS):
@@ -775,9 +777,10 @@ async def _recover_after_turn_error(
                 )
                 if reloaded_ext and not await asyncio.to_thread(agent.has_substantive_work_history):
                     try:
-                        await agent.agent_runtime.discard_unsettled_conversation(
-                            rebind_entry_pane=True
-                        )
+                        async with agent.sync_runtime_system_prompt_across_reset():
+                            await agent.agent_runtime.discard_unsettled_conversation(
+                                rebind_entry_pane=True
+                            )
                     except TURN_RUNTIME_EXCEPTIONS as exc:
                         logger.debug(
                             "Failed to discard unsettled Turn-1 conversation after mid-turn credential reload for {}: {}",
@@ -1021,6 +1024,7 @@ async def _settle_post_submission_fault(
             agent.get_full_name(),
         )
     agent.last_dispatched_handoff = False
+    await agent.refresh_turn_usage_and_tool_counts()
     detail = str(error).strip() or type(error).__name__
     label = (
         f"{agent.get_full_name()} ({agent.agent_runtime.agent_config.model})"
@@ -1175,9 +1179,10 @@ async def _reset_or_purge_conversation_for_recovery(
                 allow_operator_chat_reset=allow_operator_chat_reset
             )
         else:
-            reset_ok = await agent.agent_runtime.discard_unsettled_conversation(
-                rebind_entry_pane=True
-            )
+            async with agent.sync_runtime_system_prompt_across_reset():
+                reset_ok = await agent.agent_runtime.discard_unsettled_conversation(
+                    rebind_entry_pane=True
+                )
     except TURN_RUNTIME_EXCEPTIONS as exc:
         logger.debug(
             "Failed to reset or discard conversation during {} for {}: {}",

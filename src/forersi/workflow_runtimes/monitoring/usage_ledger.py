@@ -287,6 +287,7 @@ class SessionUsageLedger:
                         compaction_events=trace.compaction_events,
                         call_count=trace.call_count,
                         conversation_key=trace.conversation_key,
+                        compaction_pending=trace.compaction_pending,
                     )
                 elif trace is None:
                     latest_prompt = latest_member_prompt_tokens(
@@ -590,6 +591,25 @@ class SessionUsageLedger:
         with suppress(OSError, ValueError):
             self.ensure_node_usage_loaded()
             updated = self.collect_usage(active_seconds=self.resolved_live_active_seconds())
+            sidecar_watermarks_advanced = False
+            for member in updated.members:
+                # Advance watermarks strictly for nested sidecar members (`<sidecar>/<wg>`),
+                # never disturbing root-member watermarks used for per-node attribution.
+                if "/" not in member.workgroup:
+                    continue
+                wm_key = f"{member.workgroup}/{member.agent}/{member.harness}"
+                existing_wm = self._member_usage_watermarks.get(wm_key)
+                next_wm = (
+                    member.usage
+                    if existing_wm is None
+                    else _monotonic_max_token_usage(existing_wm, member.usage)
+                )
+                if existing_wm is None or next_wm != existing_wm:
+                    self._member_usage_watermarks[wm_key] = next_wm
+                    sidecar_watermarks_advanced = True
+            if sidecar_watermarks_advanced:
+                updated = replace(updated, member_watermarks=dict(self._member_usage_watermarks))
+                self.cached_usage_summary = updated
             if not updated.is_empty:
                 if workflow.shutting_down:
                     save_session_usage(workflow.session_directory, updated)

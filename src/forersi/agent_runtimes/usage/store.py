@@ -172,6 +172,7 @@ class PromptTokenTrace:
     cache_gap_samples: tuple[CacheGapSample, ...] = ()
     latest_call_timestamp: float | None = None
     latest_cache_read_ratio: float | None = None
+    compaction_pending: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -676,7 +677,12 @@ class PromptTracker:
         self.seen_call_ids.add(call_id)
         self.call_count += 1
 
-    def record_compaction(self, event_id: object | None = None) -> None:
+    def record_compaction(
+        self,
+        event_id: object | None = None,
+        *,
+        summary_tokens: int = 0,
+    ) -> None:
         """Record an explicit transcript compaction marker and clear pre-compaction watermarks."""
         if event_id is not None:
             if event_id in self.seen_call_ids:
@@ -691,7 +697,7 @@ class PromptTracker:
         self.committed_peak = 0
         self.last_committed_total_input_tokens = 0
         self.active_call_id = None
-        self.active_prompt_tokens = 0
+        self.active_prompt_tokens = max(0, int(summary_tokens))
         self.active_cache_read_tokens = 0
         self.active_total_input_tokens = 0
         self.active_timestamp_seconds = None
@@ -814,6 +820,7 @@ class PromptTracker:
             cache_gap_samples=tuple(samples),
             latest_call_timestamp=latest_ts,
             latest_cache_read_ratio=latest_ratio,
+            compaction_pending=self.explicit_compaction_pending,
         )
 
     def clone(self) -> PromptTracker:

@@ -559,9 +559,10 @@ async def isolate_local_worker_fault(
         if had_substantive_work:
             reset_ok = await agent.reset_conversation()
         else:
-            reset_ok = await agent.agent_runtime.discard_unsettled_conversation(
-                rebind_entry_pane=True
-            )
+            async with agent.sync_runtime_system_prompt_across_reset():
+                reset_ok = await agent.agent_runtime.discard_unsettled_conversation(
+                    rebind_entry_pane=True
+                )
     except TURN_RUNTIME_EXCEPTIONS as exc:
         logger.debug(
             "Failed to reset or discard conversation during local worker fault isolation for {}: {}",

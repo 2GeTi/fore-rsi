@@ -548,6 +548,8 @@ def discard_member_thread(workflow: Path, record: Path) -> bool:
                     _evict_rollout_dir_index_cache(candidate_home / "sessions")
                     _evict_rollout_dir_index_cache(candidate_home / "archived_sessions")
             _purge_codex_native_sqlite_threads(recorded_sqlite_homes, unreferenced_ids)
+    with suppress(OSError):
+        record.with_suffix(".instructions.md").unlink(missing_ok=True)
     return removed_row or had_file
 
 
@@ -564,6 +566,8 @@ def archive_member_thread(workflow: Path, record: Path) -> bool:
             row = cursor.fetchone()
         if row is None:
             record.unlink(missing_ok=True)
+            with suppress(OSError):
+                record.with_suffix(".instructions.md").unlink(missing_ok=True)
             return False
         thread_id, codex_home, sqlite_home, log_dir = row
         with closing(
@@ -583,6 +587,8 @@ def archive_member_thread(workflow: Path, record: Path) -> bool:
         ):
             pass
     record.unlink(missing_ok=True)
+    with suppress(OSError):
+        record.with_suffix(".instructions.md").unlink(missing_ok=True)
     return True
 
 

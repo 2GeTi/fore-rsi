@@ -448,6 +448,8 @@ def reconcile_agy_relocated_storage(workflow_directory: Path, agy_directory: Pat
         (agy_directory / "mcp-name").unlink(missing_ok=True)
         for member_mcp_file in agy_directory.glob("member-*.mcp-name"):
             member_mcp_file.unlink(missing_ok=True)
+        for member_add_dirs_file in agy_directory.glob("member-*.add-dirs.json"):
+            member_add_dirs_file.unlink(missing_ok=True)
     except OSError as error:
         logger.warning(
             "Failed to clean relocated agy MCP cache markers in {}: {}", agy_directory, error

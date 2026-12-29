@@ -15,8 +15,11 @@ import asyncio
 import hashlib
 import json
 import os
+import sqlite3
+import time
 from collections.abc import Collection, Coroutine, Mapping, Sequence
 from contextlib import suppress
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, ClassVar, Literal, TypeVar
@@ -150,6 +153,8 @@ class TaskPoolWorkflow(BaseWorkflow):
     supports_progress_charts: ClassVar[bool] = True
     WORKSPACES_DIR_NAME: ClassVar[str] = "workspaces"
     owns_exploration_pool: ClassVar[bool] = True
+    QUOTA_RECOVERY_POLL_INTERVAL_SECONDS: ClassVar[float] = 1.5
+    COUPLED_BUDGET_POLL_INTERVAL_SECONDS: ClassVar[float] = 3.0
 
     def __init__(
         self,
@@ -201,6 +206,10 @@ class TaskPoolWorkflow(BaseWorkflow):
             Path | None, tuple[int, int, int] | None, tuple[int, float] | None
         ] = (None, None, None)
         self._live_outer_pause_latch: tuple[Path, int, float] | None = None
+        self._latest_coupled_budget_snapshot: EffectiveSessionBudgetSnapshot | None = None
+        self._coupled_budget_task: asyncio.Task[EffectiveSessionBudgetSnapshot] | None = None
+        self._coupled_budget_dirty = False
+        self._coupled_budget_watcher_active = False
         self.report_publisher = TaskReportPublisher(self)
         self.exploration_pool.on_update = self.request_report_refresh
         if self.owns_exploration_pool and not self.exploration_pool.read_only:
@@ -1263,38 +1272,112 @@ class TaskPoolWorkflow(BaseWorkflow):
         self.report_publisher.request_workspace_reclamation()
 
     async def watch_stop_requests(self) -> None:
-        """Watch `<session>/runtime/.stop-request`, external task revisions, coupled budgets, and events."""
+        """Watch `<session>/runtime/.stop-request` at 0.1s while running coupled budget scans off-loop.
+
+        Decoupling flow:
+            0.1s loop --> lightweight file checks (`.stop-request`, `revision_<N>`, `operator_pause.json`,
+                          `knowledge_curation_requests.json`, `coordinator_events.json`)
+                      --> every `QUOTA_RECOVERY_POLL_INTERVAL_SECONDS`: `reconcile_live_quota_recovery()`
+                      --> every `COUPLED_BUDGET_POLL_INTERVAL_SECONDS` (or dirty): singleflight
+                          `asyncio.to_thread(resolve_effective_session_budget_and_usage)`
+                          --> apply budget/pause enforcement on completion without blocking event loop
+        """
         request_file = WorkflowRunner.stop_request_path(self.session_directory)
-        while not self.shutting_down:
-            await self._poll_external_task_revision()
-            self._sync_external_pause_at_cost()
-            if self.active_event.is_set() and not self.shutting_down:
-                self.drain_external_knowledge_curation_requests()
-                await self.reconcile_live_quota_recovery()
-                eff = self._check_coupled_session_budget_limit()
-                self._poll_pause_at_cost_limit(coupled_snapshot=eff)
-            if not self.shutting_down:
-                if self.is_resident_coordinator_enabled():
-                    if coordinator_events_path(self.session_directory).is_file():
+        coord_events_file = coordinator_events_path(self.session_directory)
+        last_quota_reconcile_mono = 0.0
+        last_coupled_budget_mono = 0.0
+        self._coupled_budget_watcher_active = True
+        try:
+            while not self.shutting_down:
+                now_mono = time.monotonic()
+                await self._poll_external_task_revision()
+                self._sync_external_pause_at_cost()
+                if self.active_event.is_set() and not self.shutting_down:
+                    self.drain_external_knowledge_curation_requests()
+                    if (
+                        now_mono - last_quota_reconcile_mono
+                        >= self.QUOTA_RECOVERY_POLL_INTERVAL_SECONDS
+                    ):
+                        last_quota_reconcile_mono = now_mono
+                        await self.reconcile_live_quota_recovery()
+
+                    if self._coupled_budget_task is not None and self._coupled_budget_task.done():
+                        finished_task = self._coupled_budget_task
+                        self._coupled_budget_task = None
+                        try:
+                            eff = finished_task.result()
+                        except asyncio.CancelledError:
+                            eff = None
+                        except (OSError, sqlite3.Error, ValueError, RuntimeError) as error:
+                            logger.warning(
+                                "Background coupled-session budget check skipped: {}",
+                                error,
+                            )
+                            eff = None
+                        if eff is not None and not self.shutting_down:
+                            self._apply_coupled_session_budget_snapshot(eff)
+                            self._poll_pause_at_cost_limit(coupled_snapshot=eff)
+                    elif self.pause_at_cost_usd is not None:
+                        self._poll_pause_at_cost_limit(
+                            coupled_snapshot=self._latest_coupled_budget_snapshot
+                        )
+
+                    if (
+                        not self.shutting_down
+                        and not self.subworkflow_reparse_task
+                        and self.task.recorded_stop is None
+                        and self._coupled_budget_task is None
+                        and (
+                            self._coupled_budget_dirty
+                            or (
+                                now_mono - last_coupled_budget_mono
+                                >= self.COUPLED_BUDGET_POLL_INTERVAL_SECONDS
+                            )
+                        )
+                    ):
+                        self._coupled_budget_dirty = False
+                        last_coupled_budget_mono = now_mono
+                        own_snapshot = self.cached_usage_summary
+                        elapsed_snapshot = self.task.elapsed_seconds
+                        self._coupled_budget_task = asyncio.create_task(
+                            asyncio.to_thread(
+                                resolve_effective_session_budget_and_usage,
+                                self.session_directory,
+                                own_usage=own_snapshot,
+                                active_seconds=elapsed_snapshot,
+                            ),
+                            name="coupled-budget-poll",
+                        )
+
+                if not self.shutting_down and coord_events_file.is_file():
+                    if self.is_resident_coordinator_enabled():
                         self.coordinator_wake_event.set()
-                else:
-                    await self.drain_coordinator_events_if_non_resident()
-            if self.shutting_down or self._run_settlement.is_latched:
-                return
-            if request_file.is_file():
-                try:
-                    raw = request_file.read_text(encoding="utf-8", errors="replace").strip().lower()
-                except OSError:
-                    raw = "pause"
-                finally:
-                    request_file.unlink(missing_ok=True)
+                    else:
+                        await self.drain_coordinator_events_if_non_resident()
                 if self.shutting_down or self._run_settlement.is_latched:
                     return
-                finish_task = raw == "finish"
-                reason = "Stopped from UI" if finish_task else "Paused from UI"
-                self.request_operator_stop(reason, finish_task=finish_task)
-                return
-            await asyncio.sleep(WorkflowConfig.STOP_POLL_INTERVAL_SECONDS)
+                if request_file.is_file():
+                    try:
+                        raw = request_file.read_text(encoding="utf-8", errors="replace").strip().lower()
+                    except OSError:
+                        raw = "pause"
+                    finally:
+                        request_file.unlink(missing_ok=True)
+                    if self.shutting_down or self._run_settlement.is_latched:
+                        return
+                    finish_task = raw == "finish"
+                    reason = "Stopped from UI" if finish_task else "Paused from UI"
+                    self.request_operator_stop(reason, finish_task=finish_task)
+                    return
+                await asyncio.sleep(WorkflowConfig.STOP_POLL_INTERVAL_SECONDS)
+        finally:
+            self._coupled_budget_watcher_active = False
+            pending_task = self._coupled_budget_task
+            self._coupled_budget_task = None
+            if pending_task is not None and not pending_task.done():
+                pending_task.cancel()
+                with suppress(BaseException):
+                    await pending_task
 
     def drain_external_knowledge_curation_requests(self) -> bool:
         """Consume cross-process `knowledge_curation_requests.json` once `TaskRevision` #1 is persisted."""
@@ -1500,7 +1583,17 @@ class TaskPoolWorkflow(BaseWorkflow):
             priced_tokens=summary.total.priced_tokens,
             unpriced_tokens=summary.total.unpriced_tokens,
         )
-        eff = self._check_coupled_session_budget_limit(own_usage=summary)
+        if self._coupled_budget_watcher_active and self.active_event.is_set():
+            self._coupled_budget_dirty = True
+            eff = self._latest_coupled_budget_snapshot
+            if eff is not None and eff.is_coupled:
+                projected_eff = self._merge_coupled_budget_snapshot_monotonically(
+                    eff,
+                    own_override=summary,
+                )
+                eff = self._apply_coupled_session_budget_snapshot(projected_eff)
+        else:
+            eff = self._check_coupled_session_budget_limit(own_usage=summary)
         effective_cost = (
             max(self.task.used_cost_usd, eff.combined_usage.total.cost_usd)
             if eff is not None and eff.is_coupled
@@ -1897,23 +1990,101 @@ class TaskPoolWorkflow(BaseWorkflow):
         else:
             await self.on_standby_external_task_revision(ext_rev)
 
-    def _check_coupled_session_budget_limit(
+    def _merge_coupled_budget_snapshot_monotonically(
         self,
-        own_usage: SessionUsageSummary | None = None,
-    ) -> EffectiveSessionBudgetSnapshot | None:
-        """Enforce the authoritative outer `TaskRevision` budget across coupled outer+inner RSI processes."""
+        eff: EffectiveSessionBudgetSnapshot,
+        *,
+        own_override: SessionUsageSummary | None = None,
+    ) -> EffectiveSessionBudgetSnapshot:
+        """Keep coupled spend/token/elapsed watermarks monotonic against newer in-memory usage."""
+        if not eff.is_coupled:
+            return eff
+        live_own = own_override if own_override is not None else self.cached_usage_summary
+        own_delta_cost = 0.0
+        own_delta_tokens = 0
+        merged_own = eff.own_usage
+        if live_own is not None:
+            own_delta_cost = max(0.0, live_own.total.cost_usd - eff.own_usage.total.cost_usd)
+            own_delta_tokens = max(0, live_own.total.total_tokens - eff.own_usage.total.total_tokens)
+            if (
+                live_own.total.cost_usd >= eff.own_usage.total.cost_usd
+                and live_own.total.total_tokens >= eff.own_usage.total.total_tokens
+            ):
+                merged_own = live_own
+
+        prior = self._latest_coupled_budget_snapshot
+        same_scope_prior = (
+            prior
+            if (
+                prior is not None
+                and prior.is_coupled
+                and prior.authoritative_session_directory == eff.authoritative_session_directory
+            )
+            else None
+        )
+        merged_cost = max(
+            eff.combined_usage.total.cost_usd + own_delta_cost,
+            same_scope_prior.combined_usage.total.cost_usd if same_scope_prior is not None else 0.0,
+        )
+        merged_tokens = max(
+            eff.combined_usage.total.total_tokens + own_delta_tokens,
+            same_scope_prior.combined_usage.total.total_tokens
+            if same_scope_prior is not None
+            else 0,
+        )
+        extra_tokens = max(0, merged_tokens - eff.combined_usage.total.total_tokens)
+        merged_elapsed = max(
+            eff.effective_elapsed_seconds,
+            self.task.elapsed_seconds,
+            same_scope_prior.effective_elapsed_seconds if same_scope_prior is not None else 0.0,
+        )
         if (
-            self.shutting_down
+            merged_own is eff.own_usage
+            and merged_cost == eff.combined_usage.total.cost_usd
+            and extra_tokens == 0
+            and merged_elapsed == eff.effective_elapsed_seconds
+        ):
+            return eff
+        merged_combined = (
+            replace(
+                eff.combined_usage,
+                total=replace(
+                    eff.combined_usage.total,
+                    cost_usd=merged_cost,
+                    input_tokens=eff.combined_usage.total.input_tokens + extra_tokens,
+                ),
+            )
+            if (merged_cost != eff.combined_usage.total.cost_usd or extra_tokens > 0)
+            else eff.combined_usage
+        )
+        return EffectiveSessionBudgetSnapshot(
+            session_directory=eff.session_directory,
+            authoritative_session_directory=eff.authoritative_session_directory,
+            is_coupled=eff.is_coupled,
+            is_outer_session=eff.is_outer_session,
+            budgets=eff.budgets,
+            own_usage=merged_own,
+            combined_usage=merged_combined,
+            effective_elapsed_seconds=merged_elapsed,
+            outer_session_directory=eff.outer_session_directory,
+            managed_inner_directories=eff.managed_inner_directories,
+        )
+
+    def _apply_coupled_session_budget_snapshot(
+        self,
+        eff: EffectiveSessionBudgetSnapshot | None,
+    ) -> EffectiveSessionBudgetSnapshot | None:
+        """Apply a pre-computed `EffectiveSessionBudgetSnapshot` in pure memory without disk I/O."""
+        if eff is not None:
+            eff = self._merge_coupled_budget_snapshot_monotonically(eff)
+            self._latest_coupled_budget_snapshot = eff
+        if (
+            eff is None
+            or not eff.is_coupled
+            or self.shutting_down
             or self.subworkflow_reparse_task
             or self.task.recorded_stop is not None
         ):
-            return None
-        eff = resolve_effective_session_budget_and_usage(
-            self.session_directory,
-            own_usage=own_usage if own_usage is not None else self.cached_usage_summary,
-            active_seconds=self.task.elapsed_seconds,
-        )
-        if not eff.is_coupled:
             return eff
         budgets = eff.budgets
         combined = eff.combined_usage
@@ -1957,6 +2128,24 @@ class TaskPoolWorkflow(BaseWorkflow):
                 )
             )
         return eff
+
+    def _check_coupled_session_budget_limit(
+        self,
+        own_usage: SessionUsageSummary | None = None,
+    ) -> EffectiveSessionBudgetSnapshot | None:
+        """Enforce the authoritative outer `TaskRevision` budget across coupled outer+inner RSI processes."""
+        if (
+            self.shutting_down
+            or self.subworkflow_reparse_task
+            or self.task.recorded_stop is not None
+        ):
+            return None
+        eff = resolve_effective_session_budget_and_usage(
+            self.session_directory,
+            own_usage=own_usage if own_usage is not None else self.cached_usage_summary,
+            active_seconds=self.task.elapsed_seconds,
+        )
+        return self._apply_coupled_session_budget_snapshot(eff)
 
     def _stat_operator_pause_file(
         self,
@@ -2115,15 +2304,18 @@ class TaskPoolWorkflow(BaseWorkflow):
             return
         eff = coupled_snapshot
         if eff is None:
-            eff = resolve_effective_session_budget_and_usage(
-                self.session_directory,
-                own_usage=self.cached_usage_summary,
-                active_seconds=self.task.elapsed_seconds,
-            )
+            if self._coupled_budget_watcher_active and self.active_event.is_set():
+                eff = self._latest_coupled_budget_snapshot
+            else:
+                eff = resolve_effective_session_budget_and_usage(
+                    self.session_directory,
+                    own_usage=self.cached_usage_summary,
+                    active_seconds=self.task.elapsed_seconds,
+                )
         target, _ = self._resolve_effective_pause_target(eff)
         if target is None:
             return
-        if eff.is_coupled:
+        if eff is not None and eff.is_coupled:
             effective_cost = max(self.task.used_cost_usd, eff.combined_usage.total.cost_usd)
         else:
             cached_cost = (

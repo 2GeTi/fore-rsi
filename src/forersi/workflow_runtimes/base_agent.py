@@ -20,6 +20,8 @@ Lock and turn control-plane invariants:
 from __future__ import annotations
 
 import asyncio
+import difflib
+import hashlib
 import inspect
 import sqlite3
 import time
@@ -188,6 +190,11 @@ class BaseAgent:
         self._allocated_skill_names: tuple[str, ...] = agent_config.skills
         self._allocated_knowledge_names: tuple[str, ...] = agent_config.knowledge
         self.system_prompt: str | None = None
+        self._frozen_system_prompt_baseline: str | None = None
+        self._pending_system_prompt_delta: str | None = None
+        self._pending_system_prompt_digest: str = ""
+        self.last_dispatched_system_prompt_digest: str = ""
+        self._delivered_system_prompt_digest: str = ""
         self.model_verified = False
         self.state = AgentState.READY
         self.active_step_name: str | None = None
@@ -838,17 +845,21 @@ class BaseAgent:
                         )
                         await self.raise_if_turn_kicked(active_generation, cause=error)
                         if already_completed:
+                            loop_state.reset_turn_recovery_counters()
+                            if expected is not None:
+                                self.log_step_attempt(
+                                    expected,
+                                    status="submitted",
+                                    limit=loop_state.effective_limit,
+                                    attempt_elapsed=time.monotonic() - attempt_started,
+                                    total_elapsed=time.monotonic() - started,
+                                )
                             return True
                         continue
 
                     loop_state.reset_turn_recovery_counters()
                     loop_state.sent_this_attempt = False
-                    with suppress(OSError, ValueError, sqlite3.Error):
-                        self.base_workflow.record_member_turn_usage(
-                            self,
-                            node_ids=self.active_usage_node_ids() or self.temporary_bound_node_ids,
-                        )
-                    live_non_mcp_tools = await self._refresh_live_non_mcp_tool_count()
+                    live_non_mcp_tools = await self.refresh_turn_usage_and_tool_counts()
                     current_ws_sig = await asyncio.to_thread(
                         self.active_workspace_progress_signature
                     )
@@ -997,6 +1008,8 @@ class BaseAgent:
                     raise pending_quota_error
                 self.base_workflow.set_harness_auth_required(self.agent_runtime.harness_name, False)
             self.sync_accessible_directories()
+            if not self.agent_runtime.has_saved_conversation():
+                self.sync_fresh_conversation_system_prompt()
             await self.refresh_tools_if_needed()
             await self.agent_runtime.wait_for_operator_turn()
             # The previous dispatch owns its notices until its delivery is resolved.
@@ -1439,7 +1452,8 @@ class BaseAgent:
             if self.foreground_turn_lock.locked() or self.agent_runtime.turn_active:
                 self.pending_kick = (self.turn_attempt_generation, directive)
             try:
-                await self.agent_runtime.kick_and_archive_conversation()
+                async with self.sync_runtime_system_prompt_across_reset():
+                    await self.agent_runtime.kick_and_archive_conversation()
             finally:
                 self.base_workflow.record_member_turn_usage(
                     self,
@@ -1642,16 +1656,217 @@ class BaseAgent:
             self.agent_runtime.refresh_agent_config()
         return cap_changed
 
-    def update_system_prompt(self, system_prompt: str) -> None:
-        """Update `self.system_prompt` and refresh on-disk/runtime instructions when bytes change."""
-        if (
-            self.system_prompt == system_prompt
-            and self.agent_runtime.system_prompt_text == system_prompt
-        ):
+    def _system_prompt_delta_digest_path(self) -> Path:
+        """Return per-member sidecar file recording the latest delivered system-prompt delta digest."""
+        return self.agent_runtime.get_agent_file_path(".sysprompt-delta-digest")
+
+    def _updated_role_guidance_path(self) -> Path:
+        """Return non-autoloaded file outside `.agents/rules/` storing oversized updated guidance."""
+        return self.agent_runtime.get_agent_file_path(".updated-role.md")
+
+    def _read_delivered_system_prompt_digest(self) -> str:
+        """Return the latest delivered system-prompt digest for the active conversation."""
+        if self._delivered_system_prompt_digest:
+            return self._delivered_system_prompt_digest
+        digest_file = self._system_prompt_delta_digest_path()
+        if digest_file.is_file():
+            with suppress(OSError, UnicodeDecodeError):
+                loaded = digest_file.read_text(encoding="utf-8", errors="replace").strip()
+                if loaded:
+                    self._delivered_system_prompt_digest = loaded
+                    return loaded
+        return ""
+
+    def clear_system_prompt_delta_state(self) -> None:
+        """Clear cached frozen-prefix baseline and delivered/pending delta markers for a fresh conversation."""
+        self._frozen_system_prompt_baseline = None
+        self._pending_system_prompt_delta = None
+        self._pending_system_prompt_digest = ""
+        self.last_dispatched_system_prompt_digest = ""
+        self._delivered_system_prompt_digest = ""
+        with suppress(OSError):
+            self._system_prompt_delta_digest_path().unlink(missing_ok=True)
+        with suppress(OSError):
+            self._updated_role_guidance_path().unlink(missing_ok=True)
+
+    def sync_fresh_conversation_system_prompt(self, *, refresh_runtime: bool = True) -> None:
+        """Sync latest `self.system_prompt` into runtime and clear delta state when no saved conversation exists."""
+        if self.agent_runtime.has_saved_conversation():
             return
+        self.clear_system_prompt_delta_state()
+        if self.system_prompt is None:
+            return
+        self.agent_runtime.system_prompt_text = self.system_prompt
+        if refresh_runtime:
+            self.agent_runtime.refresh_agent_config()
+
+    @asynccontextmanager
+    async def sync_runtime_system_prompt_across_reset(self) -> AsyncGenerator[None]:
+        """Stage latest `self.system_prompt` for fresh pane rebinds, rolling back if conversation stays live."""
+        prior_rt_prompt = self.agent_runtime.system_prompt_text
+        if self.system_prompt is not None:
+            self.agent_runtime.system_prompt_text = self.system_prompt
+        try:
+            yield
+        finally:
+            if self.agent_runtime.has_saved_conversation():
+                self.agent_runtime.system_prompt_text = prior_rt_prompt
+            else:
+                self.sync_fresh_conversation_system_prompt()
+
+    def pending_system_prompt_delta_for_queued_turn(self) -> str | None:
+        """Return any pending live-conversation guidance delta for a queued turn and latch its digest."""
+        if not self._pending_system_prompt_delta:
+            return None
+        if not self.agent_runtime.has_saved_conversation():
+            self.sync_fresh_conversation_system_prompt()
+            return None
+        self.last_dispatched_system_prompt_digest = self._pending_system_prompt_digest
+        return self._pending_system_prompt_delta
+
+    def commit_delivered_system_prompt_delta(self) -> None:
+        """Persist the latest accepted system-prompt delta digest so resumes never re-inject it."""
+        if not self.last_dispatched_system_prompt_digest:
+            return
+        self._delivered_system_prompt_digest = self.last_dispatched_system_prompt_digest
+        self.last_dispatched_system_prompt_digest = ""
+        if self._pending_system_prompt_digest == self._delivered_system_prompt_digest:
+            self._pending_system_prompt_delta = None
+            self._pending_system_prompt_digest = ""
+        if not self.base_workflow.storage_abandoned:
+            with suppress(OSError):
+                from forersi.utils.paths import write_private_text
+
+                write_private_text(
+                    self._system_prompt_delta_digest_path(),
+                    f"{self._delivered_system_prompt_digest}\n",
+                )
+
+    def _build_system_prompt_delta_note(
+        self,
+        baseline_prompt: str,
+        updated_prompt: str,
+    ) -> str | None:
+        """Compute a compact user-turn note summarizing paragraphs added, revised, or removed vs `baseline_prompt`."""
+        old_blocks = [b.strip() for b in baseline_prompt.strip().split("\n\n") if b.strip()]
+        new_blocks = [b.strip() for b in updated_prompt.strip().split("\n\n") if b.strip()]
+        if old_blocks == new_blocks:
+            return None
+        matcher = difflib.SequenceMatcher(None, old_blocks, new_blocks, autojunk=False)
+        changed_blocks: list[str] = []
+        removed_blocks: list[str] = []
+        for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+            if tag in ("insert", "replace"):
+                changed_blocks.extend(new_blocks[j1:j2])
+            elif tag == "delete":
+                removed_blocks.extend(old_blocks[i1:i2])
+        if not changed_blocks and not removed_blocks:
+            return None
+        sections: list[str] = []
+        if changed_blocks:
+            sections.append("\n\n".join(changed_blocks))
+        if removed_blocks:
+            removed_lines = [
+                f"- {block[:240].rstrip()}{'...' if len(block) > 240 else ''}"
+                for block in removed_blocks
+            ]
+            sections.append(
+                "Removed guidance (no longer applies):\n" + "\n".join(removed_lines)
+            )
+        joined = "\n\n".join(sections)
+        max_inline_chars = 3600
+        if len(joined) > max_inline_chars:
+            guidance_path = self._updated_role_guidance_path()
+            with suppress(OSError):
+                from forersi.utils.paths import write_private_text
+
+                write_private_text(guidance_path, updated_prompt.strip() + "\n")
+            excerpt = joined[:max_inline_chars].rstrip()
+            return (
+                "Role guidance was updated while this conversation was already active "
+                "(your system prefix stays frozen to preserve KV cache; full updated text is "
+                f"saved at `{guidance_path}`):\n\n{excerpt}\n\n[truncated; see `{guidance_path}`]"
+            )
+        return (
+            "Role guidance was updated while this conversation was already active "
+            "(your system prefix stays frozen to preserve KV cache):\n\n"
+            f"{joined}"
+        )
+
+    def update_system_prompt(self, system_prompt: str) -> None:
+        """Update `self.system_prompt`, freezing on-disk prefixes on established conversations.
+
+        For brand-new conversations (`not has_saved_conversation()`), updates the runtime's
+        on-disk system prompt file directly. For established live or resumed conversations, leaves
+        the existing on-disk system prefix untouched so KV cache stays warm and queues any newly
+        added, revised, removed, or rolled-back guidance to be delivered once in the next user message.
+        """
+        has_live_conv = self.agent_runtime.has_saved_conversation()
+        if not has_live_conv:
+            self.clear_system_prompt_delta_state()
+            if (
+                self.system_prompt == system_prompt
+                and self.agent_runtime.system_prompt_text == system_prompt
+            ):
+                return
+            self.system_prompt = system_prompt
+            self.agent_runtime.system_prompt_text = system_prompt
+            self.agent_runtime.refresh_agent_config()
+            return
+
+        effective_new = (
+            self.agent_runtime.effective_system_prompt(system_prompt) or system_prompt
+        ).strip()
+        baseline = self._frozen_system_prompt_baseline
+        if baseline is None:
+            frozen_reader = getattr(self.agent_runtime, "frozen_system_prompt_on_disk", None)
+            if callable(frozen_reader):
+                raw_frozen = frozen_reader()
+                if isinstance(raw_frozen, str) and raw_frozen.strip():
+                    baseline = raw_frozen.strip()
+            if baseline is None and self.system_prompt:
+                baseline = (
+                    self.agent_runtime.effective_system_prompt(self.system_prompt)
+                    or self.system_prompt
+                ).strip()
+            if baseline is None and self.agent_runtime.system_prompt_text:
+                baseline = (
+                    self.agent_runtime.effective_system_prompt(
+                        self.agent_runtime.system_prompt_text
+                    )
+                    or self.agent_runtime.system_prompt_text
+                ).strip()
+            if baseline is None:
+                self.system_prompt = system_prompt
+                self.agent_runtime.system_prompt_text = system_prompt
+                self.agent_runtime.refresh_agent_config()
+                self._frozen_system_prompt_baseline = effective_new
+                return
+            self._frozen_system_prompt_baseline = baseline
+
         self.system_prompt = system_prompt
-        self.agent_runtime.system_prompt_text = system_prompt
-        self.agent_runtime.refresh_agent_config()
+        new_digest = hashlib.sha256(effective_new.encode("utf-8")).hexdigest()[:16]
+        baseline_digest = hashlib.sha256(baseline.encode("utf-8")).hexdigest()[:16]
+        delivered_digest = self._read_delivered_system_prompt_digest()
+        if new_digest == delivered_digest:
+            self._pending_system_prompt_delta = None
+            self._pending_system_prompt_digest = ""
+            return
+        if new_digest == baseline_digest:
+            if not delivered_digest:
+                self._pending_system_prompt_delta = None
+                self._pending_system_prompt_digest = ""
+                return
+            self._pending_system_prompt_delta = (
+                "Role guidance was rolled back to the original frozen system prefix; "
+                "disregard earlier mid-conversation guidance updates and follow your frozen "
+                "system prefix."
+            )
+            self._pending_system_prompt_digest = baseline_digest
+            return
+        delta_note = self._build_system_prompt_delta_note(baseline, effective_new)
+        self._pending_system_prompt_delta = delta_note
+        self._pending_system_prompt_digest = new_digest if delta_note else ""
 
     def extra_system_prompt_context(self) -> dict[str, Any]:
         """Return role-specific template variables merged into `<role>/system.j2`."""
@@ -1843,6 +2058,7 @@ class BaseAgent:
         compaction_events: int | None = None,
         call_count: int | None = None,
         conversation_key: str | None = None,
+        compaction_pending: bool = False,
     ) -> bool:
         """Detect harness-agnostic context compaction across single calls and multi-tool steps."""
         return observe_agent_prompt_tokens(
@@ -1851,6 +2067,7 @@ class BaseAgent:
             compaction_events=compaction_events,
             call_count=call_count,
             conversation_key=conversation_key,
+            compaction_pending=compaction_pending,
         )
 
     def seed_active_prompt_trace(
@@ -1923,6 +2140,7 @@ class BaseAgent:
         self.last_dispatched_operator_intent_task_revision = 0
         self.delivered_operator_intent_seen_notes = ()
         self.last_dispatched_operator_intent_seen_notes = ()
+        self.clear_system_prompt_delta_state()
         if not self.base_workflow.storage_abandoned:
             clear_operator_intent_delivery(
                 self.base_workflow.session_directory,
@@ -2005,7 +2223,8 @@ class BaseAgent:
         ):
             return False
         pre_reset_files = self.agent_runtime.conversation_files()
-        reset = await self.agent_runtime.reset_conversation()
+        async with self.sync_runtime_system_prompt_across_reset():
+            reset = await self.agent_runtime.reset_conversation()
         if (
             (reset or pre_reset_files)
             and preserve_heritage
@@ -2044,9 +2263,10 @@ class BaseAgent:
         """Purge a zero-step Turn-1 synthetic API error conversation without recording history."""
         discarded = False
         try:
-            discarded = await self.agent_runtime.discard_unsettled_conversation(
-                rebind_entry_pane=rebind_entry_pane
-            )
+            async with self.sync_runtime_system_prompt_across_reset():
+                discarded = await self.agent_runtime.discard_unsettled_conversation(
+                    rebind_entry_pane=rebind_entry_pane
+                )
         except TURN_RUNTIME_EXCEPTIONS as exc:
             logger.debug(
                 "Failed to discard unsettled conversation for {}: {}",
@@ -2164,7 +2384,8 @@ class BaseAgent:
             )
             self.clear_prompt_observation_state()
             if runtime.has_saved_conversation() or bool(runtime.conversation_files()):
-                await runtime.discard_unsettled_conversation(rebind_entry_pane=True)
+                async with self.sync_runtime_system_prompt_across_reset():
+                    await runtime.discard_unsettled_conversation(rebind_entry_pane=True)
                 purged_stub = True
         changed = runtime.sync_profile_reload_if_needed() or applied_pin or purged_stub
         if runtime.profile_reload_pending:
@@ -2356,6 +2577,7 @@ class BaseAgent:
         if turn_settled:
             if accepted:
                 commit_delivered_operator_intent(self)
+            self.last_dispatched_system_prompt_digest = ""
             self.last_dispatched_operator_intent_digest = ""
             self.last_dispatched_operator_intent_blocks = ()
             self.last_dispatched_operator_intent_task_revision = 0
@@ -2367,6 +2589,7 @@ class BaseAgent:
                 )
             self.last_dispatched_handoff = False
         elif not accepted:
+            self.last_dispatched_system_prompt_digest = ""
             self.last_dispatched_operator_intent_digest = ""
             self.last_dispatched_operator_intent_blocks = ()
             self.last_dispatched_operator_intent_task_revision = 0
@@ -2684,6 +2907,15 @@ class BaseAgent:
         if self.state == AgentState.RUNNING:
             with suppress(*TURN_RUNTIME_EXCEPTIONS):
                 await self.set_state(self.idle_state)
+
+    async def refresh_turn_usage_and_tool_counts(self) -> int | None:
+        """Record settled turn usage and refresh live sidebar tool-call counters off-loop."""
+        with suppress(OSError, ValueError, sqlite3.Error):
+            self.base_workflow.record_member_turn_usage(
+                self,
+                node_ids=self.active_usage_node_ids() or self.temporary_bound_node_ids,
+            )
+        return await self._refresh_live_non_mcp_tool_count()
 
     async def _refresh_live_non_mcp_tool_count(self) -> int | None:
         if self.base_workflow.storage_abandoned or self.agent_runtime.closed:

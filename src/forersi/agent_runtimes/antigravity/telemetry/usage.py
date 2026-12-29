@@ -664,7 +664,10 @@ def apply_agy_record(ledger: IncrementalFileLedger, parsed: dict[str, object]) -
                 prompt_tokens=0,
                 track_root_model=False,
             )
-        ledger.prompt_tracker.record_compaction(checkpoint_key)
+        ledger.prompt_tracker.record_compaction(
+            checkpoint_key,
+            summary_tokens=output_tokens,
+        )
         return
     if (
         rec_type == "GENERIC"

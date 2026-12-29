@@ -46,6 +46,7 @@ from .oauth_pool import (
     resolve_coupled_oauth_session_dirs,
     resolve_default_session_node_label,
     set_session_profile_enabled,
+    sync_session_host_occupancy,
     write_or_clear_leases,
 )
 from .pool_health import (
@@ -172,6 +173,7 @@ def clear_session_seat_assignments(
                     normalized,
                     replace(current_pool, assignments={}, seat_leases=dict(raw_leases)),
                     raw_leases,
+                    workflow_directory=sdir,
                     clean_group=seat.workgroup,
                     base_agent=seat.base_agent,
                     base_full_seat=seat.base_full_seat,
@@ -185,6 +187,15 @@ def clear_session_seat_assignments(
                 write_or_clear_leases(payload, raw_leases)
             if had_assignments or leases_changed:
                 payload["updated_at"] = base_now
+            mirrored_leases = dict(raw_leases)
+        if leases_changed:
+            sync_session_host_occupancy(
+                normalized,
+                sdir,
+                mirrored_leases,
+                home=home,
+                now=base_now,
+            )
     invalidate_seat_resolution_cache()
     return describe_session_oauth_pool(normalized, local_root, home=home, now=base_now)
 

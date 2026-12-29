@@ -24,6 +24,7 @@ import asyncio
 import json
 import sqlite3
 from collections.abc import Awaitable, Callable, Iterable
+from contextlib import suppress
 from dataclasses import dataclass
 from subprocess import CalledProcessError
 from typing import TYPE_CHECKING, Any, Literal
@@ -442,6 +443,16 @@ async def execute_workflow_run(workflow: BaseWorkflow, workspace_id: str) -> Wor
                     logger.warning("Final member state publication failed during shutdown: {}", exc)
                 await _mount_post_run_transcript_panes(workflow, workspace_id, paused=final_paused)
             settlement_ctl.apply_before_persistence(workflow, fallback_outcome=raw_outcome)
+            if workflow.enclosing_parent_workflow is None:
+                from forersi.agent_runtimes.account_profiles import (
+                    clear_session_host_occupancy,
+                )
+
+                with suppress(OSError, ValueError, RuntimeError):
+                    await asyncio.to_thread(
+                        clear_session_host_occupancy,
+                        workflow.session_directory,
+                    )
             await workflow.after_run_teardown()
 
         teardown_task = asyncio.create_task(_complete_run_teardown())

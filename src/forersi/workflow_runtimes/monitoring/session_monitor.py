@@ -1405,6 +1405,11 @@ def collect_target_accessible_directories(
 
     resolved_target = target_dir.expanduser().resolve()
     directories: list[Path] = [resolved_target]
+    workspaces_root = resolved_target / WorkflowConfig.WORKSPACES_DIR_NAME
+    if workspaces_root.exists():
+        resolved_ws_root = workspaces_root.resolve()
+        if resolved_ws_root.is_dir() and not resolved_ws_root.is_relative_to(resolved_target):
+            directories.append(resolved_ws_root)
     skills_root = session_skills_root(resolved_target)
     if skills_root.is_dir():
         directories.append(skills_root.resolve())
@@ -1445,12 +1450,20 @@ def collect_target_accessible_directories(
                 if not item.code_workspace_path:
                     continue
                 workspace_path = Path(item.code_workspace_path).expanduser().resolve()
+                if not workspace_path.is_dir() or workspace_path.is_relative_to(resolved_target):
+                    continue
+                # Collapse per-node worktree/checkout directories under a shared `workspaces/` or
+                # `worktrees/` parent into that stable parent so `--add-dir` never churns per node.
+                candidate_dir = workspace_path
                 if (
-                    workspace_path.is_dir()
-                    and not workspace_path.is_relative_to(resolved_target)
-                    and workspace_path not in directories
+                    item.exploration_id
+                    and workspace_path.name.startswith(f"{item.exploration_id}-")
+                    and workspace_path.parent.name in ("workspaces", "worktrees")
+                    and workspace_path.parent.is_dir()
                 ):
-                    directories.append(workspace_path)
+                    candidate_dir = workspace_path.parent
+                if candidate_dir not in directories:
+                    directories.append(candidate_dir)
     return prune_covered_directories(directories)
 
 

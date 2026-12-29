@@ -108,14 +108,16 @@ class BaseCoordinatorAgent(BaseAgent):
                 ]
             )
         super().__init__(agent_name, workgroup, agent_config, workflow=workflow, tools=tools)
-        self.system_prompt = merge_prompts(
-            [
-                workflow.render_role_prompt("common/system.j2", {"role_name": self.role_name}),
-                workflow.render_role_prompt(
-                    "coordinator/system.j2",
-                    {"role_name": self.role_name},
-                ),
-            ]
+        self.update_system_prompt(
+            merge_prompts(
+                [
+                    workflow.render_role_prompt("common/system.j2", {"role_name": self.role_name}),
+                    workflow.render_role_prompt(
+                        "coordinator/system.j2",
+                        {"role_name": self.role_name},
+                    ),
+                ]
+            )
         )
 
     def deliver_inbox_message(
@@ -536,9 +538,10 @@ class BaseCoordinatorAgent(BaseAgent):
                 if first_recoverable_fault(error) is not None:
                     if not await asyncio.to_thread(self.has_substantive_work_history):
                         try:
-                            await self.agent_runtime.discard_unsettled_conversation(
-                                rebind_entry_pane=False
-                            )
+                            async with self.sync_runtime_system_prompt_across_reset():
+                                await self.agent_runtime.discard_unsettled_conversation(
+                                    rebind_entry_pane=False
+                                )
                         except TURN_RUNTIME_EXCEPTIONS as exc:
                             logger.debug(
                                 "Failed to discard unsettled Coordinator conversation on recoverable fault for {}: {}",

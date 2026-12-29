@@ -478,6 +478,7 @@ def observe_agent_prompt_tokens(
     compaction_events: int | None = None,
     call_count: int | None = None,
     conversation_key: str | None = None,
+    compaction_pending: bool = False,
 ) -> bool:
     """Update `agent` prompt-token/call watermarks and detect root-conversation compactions."""
     if (
@@ -520,7 +521,19 @@ def observe_agent_prompt_tokens(
     if by_event or by_ratio:
         agent.peak_prompt_tokens = clamped_tokens
         agent.compaction_detected_since_last_step = True
-        logger.info(f"Detected compaction on {name} ({prior} -> {clamped_tokens} tokens).")
+        if compaction_pending or clamped_tokens <= 0:
+            if clamped_tokens > 0:
+                logger.info(
+                    f"Detected compaction on {name} (events={agent.observed_compaction_events}, "
+                    f"prior={prior} tokens, checkpoint summary ~{clamped_tokens} tokens)."
+                )
+            else:
+                logger.info(
+                    f"Detected compaction on {name} (events={agent.observed_compaction_events}, "
+                    f"prior={prior} tokens; awaiting next post-compaction prompt)."
+                )
+        else:
+            logger.info(f"Detected compaction on {name} ({prior} -> {clamped_tokens} tokens).")
         return True
     agent.peak_prompt_tokens = max(prior, clamped_tokens)
     return False

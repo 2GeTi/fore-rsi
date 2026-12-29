@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import re
 import shutil
@@ -89,6 +90,7 @@ from .customizations import (
     cleanup_agy_mcp_server_caches,
     ensure_agy_mcp_server_name,
     materialize_agy_member_workspace,
+    read_frozen_agy_role_rule_body,
     refresh_agy_member_rules_and_skills,
     resolve_agy_model_args,
     sanitize_composer_prompt,
@@ -181,7 +183,9 @@ class AntigravityAgentRuntime(AgentRuntime):
         self.settings_file = self.get_agent_file_path(".settings.json")
         self.status_file = self.get_agent_file_path(".status.json")
         self.id_file = self.get_agent_file_path(".id")
+        self.add_dirs_file = self.get_agent_file_path(".add-dirs.json")
         self.mcp_name_file = self.get_agent_file_path(".mcp-name")
+        self._frozen_add_dirs: tuple[Path, ...] | None = None
         self.user_statusline_command: str | None = None
 
         self.changed = asyncio.Condition()
@@ -375,9 +379,7 @@ class AntigravityAgentRuntime(AgentRuntime):
         self.launched_skill_directories = self.skill_directories
         self.config_restart_pending = False
         add_dir_args: list[str] = []
-        for directory in dict.fromkeys(
-            (*accessible_dirs, self.agent_working_directory, self.member_workspace.resolve())
-        ):
+        for directory in self.resolved_add_directories():
             add_dir_args.extend(["--add-dir", str(directory)])
         command = [
             sys.executable,
@@ -719,7 +721,9 @@ class AntigravityAgentRuntime(AgentRuntime):
 
     def _clear_active_id_state(self, watermark_files: Sequence[Path]) -> None:
         self.id_file.unlink(missing_ok=True)
+        self.add_dirs_file.unlink(missing_ok=True)
         self.status_file.unlink(missing_ok=True)
+        self._frozen_add_dirs = None
         self.conversation_id = None
         self.transcript_published = False
         self.expected_launch_id = None
@@ -1521,8 +1525,91 @@ class AntigravityAgentRuntime(AgentRuntime):
                 return not bool(ANSI_DIM_COMPOSER_RE.search(raw_lines[idx - 1]))
         return False
 
+    def frozen_system_prompt_on_disk(self) -> str | None:
+        """Return the frozen role rule prompt currently persisted on disk for an active conversation."""
+        if not self.has_saved_conversation():
+            return None
+        return read_frozen_agy_role_rule_body(self.member_workspace)
+
+    def resolved_add_directories(self) -> tuple[Path, ...]:
+        """Return a stable `--add-dir` directory tuple frozen for the lifetime of an active conversation."""
+        resolved_wf = self.workflow_directory.resolve()
+        resolved_ws = self.member_workspace.resolve()
+        resolved_cwd = self.agent_working_directory.resolve()
+        current_dirs = tuple(
+            dict.fromkeys(
+                (
+                    *self.accessible_directories(),
+                    resolved_cwd,
+                    resolved_ws,
+                )
+            )
+        )
+
+        def _is_covered(candidate: Path, roots: Sequence[Path]) -> bool:
+            for root in roots:
+                with suppress(ValueError, OSError):
+                    if candidate == root or candidate.is_relative_to(root):
+                        return True
+            return False
+
+        if self.has_saved_conversation():
+            if self._frozen_add_dirs is None and self.add_dirs_file.is_file():
+                with suppress(OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError):
+                    raw = json.loads(self.add_dirs_file.read_text(encoding="utf-8"))
+                    if isinstance(raw, list):
+                        parsed = tuple(
+                            Path(entry)
+                            for entry in raw
+                            if isinstance(entry, str) and entry.strip()
+                        )
+                        if parsed:
+                            self._frozen_add_dirs = parsed
+            if self._frozen_add_dirs:
+                existing = tuple(
+                    directory
+                    for directory in self._frozen_add_dirs
+                    if directory == resolved_wf or directory.exists()
+                )
+                covers_core = (
+                    bool(existing)
+                    and _is_covered(resolved_wf, existing)
+                    and _is_covered(resolved_ws, existing)
+                    and _is_covered(resolved_cwd, existing)
+                )
+                if covers_core:
+                    # Monotonically append any newly created external stable parent (e.g. a
+                    # `workspaces/` or `worktrees/` parent created after Turn 1) without dropping
+                    # or reordering earlier `--add-dir` entries.
+                    additions = tuple(
+                        directory
+                        for directory in current_dirs
+                        if directory.exists() and not _is_covered(directory, existing)
+                    )
+                    if not additions:
+                        return existing
+                    expanded = tuple(dict.fromkeys((*existing, *additions)))
+                    self._frozen_add_dirs = expanded
+                    with suppress(OSError):
+                        write_private_text(
+                            self.add_dirs_file,
+                            json.dumps([str(directory) for directory in expanded]) + "\n",
+                        )
+                    return expanded
+
+        self._frozen_add_dirs = current_dirs
+        with suppress(OSError):
+            write_private_text(
+                self.add_dirs_file,
+                json.dumps([str(directory) for directory in current_dirs]) + "\n",
+            )
+        return current_dirs
+
     def prepare_member_customizations(self, *, system_prompt: str | None) -> bool:
         """Materialize member-private `.agents/` files (`mcp_config.json`, rules, `hooks.json`) and settings.
+
+        Preserves existing `.agents/rules/forersi-role.md` on disk whenever this member already has
+        a saved conversation so hot restarts and step transitions never invalidate KV-cached prefixes.
 
         Returns `True` when at least one valid leaf skill was written to `.agents/skills.json`.
         """
@@ -1538,12 +1625,14 @@ class AntigravityAgentRuntime(AgentRuntime):
             skill_directories=self.skill_directories,
             effective_prompt=self.effective_system_prompt(system_prompt),
             use_gemini_api_key=(self.resolve_member_api_key_entry() is not None),
+            preserve_existing_role_rule=self.has_saved_conversation(),
         )
         return self.has_mounted_skills
 
     def refresh_agent_config(self) -> None:
-        """Update `.agents/rules/forersi-role.md` and schedule pane restart when dirs, skills, or keys change."""
-        if (
+        """Update `.agents/rules/forersi-role.md` for fresh conversations; freeze prefix on live ones."""
+        has_live_conversation = self.has_saved_conversation()
+        if not has_live_conversation and (
             self.launched_directories != self.accessible_directories()
             or self.launched_skill_directories != self.skill_directories
         ):
@@ -1553,6 +1642,7 @@ class AntigravityAgentRuntime(AgentRuntime):
             self.member_workspace,
             skill_directories=self.skill_directories,
             effective_prompt=self.effective_system_prompt(),
+            preserve_existing_role_rule=has_live_conversation,
         )
 
     def ensure_mcp_server_name(self) -> str:
