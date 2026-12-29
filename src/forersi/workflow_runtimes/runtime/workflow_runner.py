@@ -32,11 +32,13 @@ from forersi.sessions.location import (
     is_foreign_os_path,
     is_inside,
     is_relocated_session_directory,
+    prune_orphan_session_cwds,
     read_session_workflow_record,
     rebase_session_internal_path,
     rebase_task_file_path,
     rebase_workflow_spec,
     resolve_session_agent_working_directory,
+    session_orphan_gc_output_dirs,
 )
 from forersi.sessions.portability import (
     rebase_relocated_session_directory,
@@ -365,6 +367,11 @@ class WorkflowRunner:
             session_directory=self.session_dir,
             cache_directory=resolved_cache,
         )
+        saved_for_resolution = (
+            read_session_workflow_record(self.session_dir)
+            if resume
+            else {"session_uuid": self.workflow.session_uuid}
+        )
         (
             self.workflow.session_uuid,
             self.workflow.agent_working_directory,
@@ -373,7 +380,7 @@ class WorkflowRunner:
             self.session_dir,
             binds_launch_repository_cwd=self.workflow.binds_launch_repository_cwd,
             launch_working_directory=self.working_directory,
-            record=read_session_workflow_record(self.session_dir) if resume else None,
+            record=saved_for_resolution,
         )
         if shared_tool_mcp_host is not None:
             self.workflow.tool_mcp_host = shared_tool_mcp_host
@@ -468,6 +475,12 @@ class WorkflowRunner:
             self.write_session_record(self.prior_state, process, standby=True)
         else:
             self.write_session_record(WorkflowState.RUNNING, process)
+            with suppress(OSError):
+                await asyncio.to_thread(
+                    prune_orphan_session_cwds,
+                    extra_output_dirs=session_orphan_gc_output_dirs(self.session_dir),
+                    keep_uuids=(self.workflow.session_uuid,),
+                )
         try:
             if self.owns_mcp_host:
                 async with self.workflow.tool_mcp_host.serve():

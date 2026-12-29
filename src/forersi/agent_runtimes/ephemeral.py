@@ -420,7 +420,24 @@ async def run_ephemeral_subagent_with_failover(
                     context_scope_root=context_scope_root,
                     profile_id=current_profile if supports_profiles else None,
                 )
-            return _merge_ephemeral_results(prior_usage, attempt_result)
+            merged = _merge_ephemeral_results(prior_usage, attempt_result)
+            if (
+                not attempt_result.timed_out
+                and supports_profiles
+                and current_profile != SIGNED_OUT_PROFILE_ID
+                and describe_session_auth(harness_key, inferred_session, default_model=model).mode
+                != "api_key"
+            ):
+                completed_now = time.time()
+                await asyncio.to_thread(
+                    clear_profile_quota_exhaustion,
+                    harness_key,
+                    current_profile,
+                    only_auth_expired=True,
+                    max_exhausted_at=completed_now,
+                    now=completed_now,
+                )
+            return merged
         except ToolError as error:
             if isinstance(error, EphemeralSubagentError) and error.partial_result is not None:
                 prior_usage = _merge_ephemeral_results(prior_usage, error.partial_result)

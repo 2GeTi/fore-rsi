@@ -41,6 +41,7 @@ from forersi.agent_runtimes.account_profiles import (
     SIGNED_OUT_PROFILE_ID,
     clear_profile_quota_exhaustion,
     failover_member_oauth_profile,
+    is_session_auth_expired_error,
     record_profile_quota_exhausted,
 )
 from forersi.agent_runtimes.pane_state import PromptStartTimeout
@@ -52,7 +53,6 @@ from forersi.workflow_runtimes.handoffs.briefing import (
 from forersi.workflow_runtimes.handoffs.turn_anchoring import commit_delivered_operator_intent
 from forersi.workflow_runtimes.handoffs.turn_errors import (
     INVALID_API_KEY_RE,
-    SESSION_AUTH_EXPIRED_RE,
     TRANSIENT_CONTINUATION_PROMPT,
     TURN_RUNTIME_EXCEPTIONS,
     AgentContextOverflowError,
@@ -704,7 +704,7 @@ async def _recover_after_turn_error(
         ):
             raise error
         detail = str(error).strip() or type(error).__name__
-        if SESSION_AUTH_EXPIRED_RE.search(detail) or INVALID_API_KEY_RE.search(detail):
+        if is_session_auth_expired_error(detail) or INVALID_API_KEY_RE.search(detail):
             profile_before = _active_recovery_profile_key(agent)
             rotated_auth = (
                 loop_state.credential_recovery_attempts < agent.CREDENTIAL_RECOVERY_RETRY_LIMIT
@@ -1029,7 +1029,7 @@ async def _settle_post_submission_fault(
         else agent.get_full_name()
     )
     rotated_expired_auth = False
-    if SESSION_AUTH_EXPIRED_RE.search(detail) or INVALID_API_KEY_RE.search(detail):
+    if is_session_auth_expired_error(detail) or INVALID_API_KEY_RE.search(detail):
         rotated_expired_auth = await _try_rotate_expired_auth_profile(agent, detail)
         if not rotated_expired_auth:
             agent.base_workflow.set_harness_auth_required(agent.agent_runtime.harness_name, True)
@@ -1091,7 +1091,7 @@ async def _try_continue_after_preempt_interruption(
         )
         or isinstance(error, TurnWallClockTimeoutError)
         or is_missing_native_session_error(error)
-        or bool(SESSION_AUTH_EXPIRED_RE.search(str(error)))
+        or is_session_auth_expired_error(str(error))
         or agent.base_workflow.shutting_down
     ):
         return False

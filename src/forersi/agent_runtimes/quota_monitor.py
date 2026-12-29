@@ -1954,6 +1954,13 @@ def _reconcile_quota_state_from_readings(
                         target_ids.append(entry_dir.name)
 
     for target_pid in target_ids:
+        clear_profile_quota_exhaustion(
+            normalized,
+            target_pid,
+            only_auth_expired=True,
+            max_exhausted_at=quota.checked,
+            now=quota.checked,
+        )
         exhausted = profile_exhausted_models(
             normalized,
             target_pid,

@@ -64,7 +64,10 @@ from forersi.agent_runtimes.tools.tool_mcp import (
     create_tool_mcp,
 )
 from forersi.config import AgentConfig, ReasoningEffort, WorkflowConfig
-from forersi.sessions.location import CONTEXT_SCOPE_ROOT_ENV
+from forersi.sessions.location import (
+    CONTEXT_SCOPE_ROOT_ENV,
+    materialize_isolated_session_cwd_if_needed,
+)
 from forersi.utils.paths import prune_covered_directories
 from forersi.utils.terminal import (
     PaneLocation,
@@ -353,6 +356,7 @@ class AgentRuntime(ABC):
             )
 
             # Step 3: Initialize or resume the member's native conversation.
+            self.ensure_agent_working_directory()
             await self.open_conversation()
 
             # Step 4: Build the replayable CLI command and claim the terminal pane under a
@@ -483,6 +487,7 @@ class AgentRuntime(ABC):
                 if self.workspace_id is None:
                     raise RuntimeError("Start the runtime before dispatching a workflow turn.")
                 await self._prepare_member_oauth_lease_and_quotas()
+                self.ensure_agent_working_directory()
                 if not self.is_entry_pane:
                     await manager.acquire_headless_turn_permit(self)
                     try:
@@ -531,6 +536,7 @@ class AgentRuntime(ABC):
         promoted_entry = self.is_entry_pane and prior_pane_state in _STANDBY_ENTRY_PANE_STATES
         try:
             await self._prepare_member_oauth_lease_and_quotas()
+            self.ensure_agent_working_directory()
             await self.open_conversation()
             command = self.build_launch_command(
                 executable, system_prompt=self.effective_system_prompt()
@@ -1346,6 +1352,13 @@ class AgentRuntime(ABC):
         self.acknowledge_profile_reload()
         return True
 
+    def ensure_agent_working_directory(self) -> Path:
+        """Materialize an isolated `session-cwds/<uuid>` directory lazily before launching a CLI process."""
+        self.agent_working_directory = materialize_isolated_session_cwd_if_needed(
+            self.agent_working_directory
+        )
+        return self.agent_working_directory
+
     def effective_working_directory(self) -> Path:
         """Return the directory passed as process `cwd` for panes and headless background turns."""
         return self.agent_working_directory
@@ -2089,6 +2102,7 @@ class AgentRuntime(ABC):
             CONTEXT_SCOPE_ROOT_ENV: str(self.context_scope_root),
             **self.launch_environment(),
         }
+        self.ensure_agent_working_directory()
         pane = await ensure_terminal_pane(
             self.terminal_session_name,
             key=self.pane_key,

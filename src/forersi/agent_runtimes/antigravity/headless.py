@@ -91,6 +91,7 @@ async def run_agy_headless_turn_loop(runtime: AntigravityAgentRuntime) -> None:
 
             executable = runtime.headless_executable or await runtime.ensure_installed()
             runtime.headless_executable = executable
+            runtime.ensure_agent_working_directory()
             command, env, stdin_payload = build_agy_headless_command(runtime, executable, prompt)
             await ensure_agy_headless_auth(
                 executable,

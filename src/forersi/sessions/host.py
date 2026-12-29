@@ -323,7 +323,7 @@ async def resume_existing_workflow(
             and Path(saved_wd).is_dir()
         ):
             os.chdir(saved_wd)
-        ensure_saved_session_agent_working_directory(session_dir)
+        ensure_saved_session_agent_working_directory(session_dir, materialize=False)
         validate_workflow_spec(workflow_spec)
         validate_saved_workflow_session(workflow_spec, session_dir)
         runtime_class = get_agent_runtime_class(merged_workflow.harness_or_default)

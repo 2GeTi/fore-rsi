@@ -1031,17 +1031,26 @@ class AgentScheduler:
             healthy_model,
             profile_id=resolved_profile,
         )
+        completed_at = time.time()
         await asyncio.to_thread(
             clear_profile_quota_exhaustion,
             harness,
             resolved_profile,
             model=clear_model,
             max_exhausted_at=turn_started_at,
+            now=completed_at,
+        )
+        await asyncio.to_thread(
+            clear_profile_quota_exhaustion,
+            harness,
+            resolved_profile,
+            only_auth_expired=True,
+            max_exhausted_at=completed_at,
+            now=completed_at,
         )
         if harness not in ISOLATED_PROFILE_HARNESSES:
             return
 
-        completed_at = time.time()
         should_refresh = await asyncio.to_thread(
             needs_post_ignition_quota_refresh,
             harness,

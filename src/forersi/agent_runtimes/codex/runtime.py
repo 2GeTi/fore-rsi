@@ -363,6 +363,7 @@ class CodexAgentRuntime(AgentRuntime):
         """Launch this member's `CodexAppServer` with its MCP bridge."""
         if self.app_server is not None:
             raise RuntimeError("This runtime already owns a Codex app-server.")
+        self.ensure_agent_working_directory()
         writable_roots = [str(directory) for directory in self.accessible_directories()]
         server = self.app_server = CodexAppServer(
             on_activity=lambda assistant: self.record_stream_activity(assistant_output=assistant),

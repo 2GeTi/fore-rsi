@@ -403,6 +403,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         session_arguments, self.conversation_id = prepare_claude_session(
             self.get_agent_file_path(""), profile
         )
+        self.ensure_agent_working_directory()
         selected_model, auto_compact_window, context_env = resolve_claude_launch_context(
             profile,
             self.agent_working_directory,
@@ -560,6 +561,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                     profile_id=self.resolve_member_oauth_profile_id(),
                     extra_overrides=self.launch_environment(),
                 )
+                self.ensure_agent_working_directory()
                 process, job = await spawn_headless_tree(
                     command,
                     cwd=self.agent_working_directory,

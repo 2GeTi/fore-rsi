@@ -1517,6 +1517,8 @@ async def delegate_subagent(
             "pass `harness='agy'`, `'codex'`, `'claude'`, or `'pi'`."
         )
 
+    from forersi.sessions.location import materialize_isolated_session_cwd_if_needed
+
     if working_directory:
         expanded_cwd = safe_expanduser(working_directory)
         if expanded_cwd is None:
@@ -1525,7 +1527,7 @@ async def delegate_subagent(
             )
         cwd = expanded_cwd.resolve()
     else:
-        cwd = caller.base_workflow.agent_working_directory
+        cwd = materialize_isolated_session_cwd_if_needed(caller.base_workflow.agent_working_directory)
     if not cwd.is_dir():
         raise ToolError(f"working_directory does not exist or is not a directory: {cwd}")
     session_root = caller.base_workflow.session_directory.resolve()

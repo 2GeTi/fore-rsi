@@ -286,21 +286,31 @@ def run_full_local_verification(
                 f"skipping {scope_label} 3-OS cargo clippy (pass --full-terminal to force).\n"
             )
             sys.stdout.flush()
+        state_tmp_parent = resolve_local_verify_tmp_root(resolved_root)
+        state_tmp_parent.mkdir(parents=True, exist_ok=True)
         try:
-            if not run_step(
-                "pre-commit",
-                ("uvx", "pre-commit", "run", "--all-files", "--show-diff-on-failure"),
-                cwd=resolved_root,
-                env=verify_env,
-            ):
-                return 1
+            with tempfile.TemporaryDirectory(
+                prefix="verify-state-", dir=state_tmp_parent
+            ) as verify_state_dir:
+                isolated_verify_env = {
+                    **verify_env,
+                    "XDG_STATE_HOME": str(Path(verify_state_dir).resolve()),
+                }
+                if not run_step(
+                    "pre-commit",
+                    ("uvx", "pre-commit", "run", "--all-files", "--show-diff-on-failure"),
+                    cwd=resolved_root,
+                    env=isolated_verify_env,
+                ):
+                    return 1
 
-            if not skip_wheel_e2e and not run_wheel_and_e2e_steps(
-                resolved_root,
-                verify_env=verify_env,
-            ):
-                return 1
+                if not skip_wheel_e2e and not run_wheel_and_e2e_steps(
+                    resolved_root,
+                    verify_env=isolated_verify_env,
+                ):
+                    return 1
         finally:
+            prune_empty_local_tmp_root(state_tmp_parent, resolved_root)
             cleanup_temporary_build_dirs(resolved_root)
 
     from forersi.workflow_runtimes.workflow_check.hygiene import find_stray_build_artifacts
@@ -720,8 +730,7 @@ def resolve_and_prepare_remote_root(
         f"{shlex.quote(normalized_root + '/.cache_home/uv-tools')} "
         f"{shlex.quote(normalized_root + '/.cache_home/uv-python')} "
         f"{shlex.quote(normalized_root + '/.cache_home/matplotlib')} "
-        f"{shlex.quote(normalized_root + '/.cache_home/xdg-data')} "
-        f"{shlex.quote(normalized_root + '/.cache_home/xdg-state')}; "
+        f"{shlex.quote(normalized_root + '/.cache_home/xdg-data')}; "
         f"mount_target=$(df -Pk {quoted_root} | awk 'NR==2 {{print $NF}}'); "
         f"avail_kb=$(df -Pk {quoted_root} | awk 'NR==2 {{print $4}}'); "
         'if [ "$mount_target" = "/home" ] || [ "${mount_target#/home/}" != "$mount_target" ] || '
@@ -777,9 +786,9 @@ export UV_TOOL_DIR={shlex.quote(cache_home + '/uv-tools')}
 export UV_PYTHON_INSTALL_DIR={shlex.quote(cache_home + '/uv-python')}
 export MPLCONFIGDIR={shlex.quote(cache_home + '/matplotlib')}
 export XDG_DATA_HOME={shlex.quote(cache_home + '/xdg-data')}
-export XDG_STATE_HOME={shlex.quote(cache_home + '/xdg-state')}
 export TMPDIR="/dev/shm/forersi-verify-{slug}-$$"
-mkdir -p "$TMPDIR" "$CARGO_TARGET_DIR" "$ZIG_LOCAL_CACHE_DIR"
+export XDG_STATE_HOME="$TMPDIR/xdg-state"
+mkdir -p "$TMPDIR" "$XDG_STATE_HOME" "$CARGO_TARGET_DIR" "$ZIG_LOCAL_CACHE_DIR"
 trap 'rm -rf "$TMPDIR"' EXIT
 exec 9>{shlex.quote(remote_workspace + '.lock')}
 flock -x 9

@@ -28,6 +28,7 @@ from forersi.agent_runtimes.account_profiles import (
     SESSION_AUTH_EXPIRED_RE,
     classify_profile_quota_or_auth_fault,
     is_burst_rate_limit_fault,
+    is_session_auth_expired_error,
     parse_burst_retry_delay_seconds,
 )
 from forersi.agent_runtimes.antigravity.customizations import is_known_agy_model
@@ -377,7 +378,7 @@ def classify_turn_error(
             if (
                 invalid_model_hit
                 or UPSTREAM_TRANSIENT_RE.search(detail)
-                or SESSION_AUTH_EXPIRED_RE.search(detail)
+                or is_session_auth_expired_error(detail)
             )
             else 2.0
         )
@@ -459,7 +460,7 @@ def is_preempt_interruption_error(typed_error: AgentTurnError) -> bool:
         detail = str(typed_error)
         return not (
             INVALID_API_KEY_RE.search(detail)
-            or SESSION_AUTH_EXPIRED_RE.search(detail)
+            or is_session_auth_expired_error(detail)
             or _GLOBAL_LOCATION_OR_ACCESS_ABORT_RE.search(detail)
         )
     return False
@@ -488,7 +489,7 @@ def is_conversation_local_turn_fault(
     if include_exhausted_transient and isinstance(error, AgentTransientTurnError):
         if (
             INVALID_API_KEY_RE.search(detail)
-            or SESSION_AUTH_EXPIRED_RE.search(detail)
+            or is_session_auth_expired_error(detail)
             or DETERMINISTIC_MODEL_ARG_RE.search(detail)
         ):
             return False

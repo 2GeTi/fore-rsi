@@ -499,6 +499,7 @@ class PiAgentRuntime(AgentRuntime):
             profile_id=self.resolve_member_oauth_profile_id(),
             extra_overrides=self.launch_environment(),
         )
+        self.ensure_agent_working_directory()
         self.headless_process, self.headless_job = await spawn_headless_tree(
             command,
             cwd=self.agent_working_directory,
