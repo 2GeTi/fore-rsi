@@ -40,7 +40,7 @@ from typing import Literal
 
 from forersi.config import WorkflowConfig, user_config_dir
 from forersi.sessions.location import resolve_enclosing_git_root
-from forersi.utils.paths import remove_directory_tree, write_private_text
+from forersi.utils.paths import remove_directory_tree, safe_expanduser, write_private_text
 from forersi.workflow_runtimes.knowledge.store import (
     IGNORED_KNOWLEDGE_ASSET_NAMES,
     INDEX_FILENAME,
@@ -677,7 +677,9 @@ def resolve_knowledge_output_target(
             ),
         )
 
-    expanded = Path(raw).expanduser()
+    expanded = safe_expanduser(raw)
+    if expanded is None:
+        raise ValueError(f"Invalid knowledge output target {raw!r}.")
     is_win_drive_or_unc = _is_windows_drive_or_unc(raw)
     if is_win_drive_or_unc and (os.name != "nt" or not expanded.is_absolute()):
         raise ValueError(f"Invalid knowledge output target {raw!r}.")
@@ -1028,9 +1030,10 @@ def initialize_session_knowledge(
         *(snap.name.lower() for snap in existing_snapshots),
     }
     existing_sources = {
-        str(Path(snap.source_directory).expanduser().resolve())
+        str(expanded_src.resolve())
         for snap in existing_snapshots
         if snap.source_directory
+        and (expanded_src := safe_expanduser(snap.source_directory)) is not None
     }
 
     declared_specs_resolved: list[ResolvedKnowledge] = []
@@ -1290,7 +1293,9 @@ def _resolve_single_spec(
     roots: Sequence[tuple[KnowledgeOrigin, Path]],
 ) -> list[tuple[KnowledgeOrigin, Path, str | None, str | None]]:
     raw = raw_spec.strip()
-    expanded_path = Path(raw).expanduser()
+    expanded_path = safe_expanduser(raw)
+    if expanded_path is None:
+        raise ValueError(f"Knowledge path does not exist: {raw_spec!r}.")
     looks_explicit = (
         expanded_path.is_absolute()
         or raw.startswith((".", "~", "/", "\\"))

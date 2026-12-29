@@ -29,6 +29,7 @@ from pydantic import Field, ValidationError
 from forersi.agent_runtimes import canonical_harness_name
 from forersi.agent_runtimes.authentication import normalize_and_validate_harness_model_effort
 from forersi.config import WorkflowConfig, user_pricing_path
+from forersi.utils.paths import safe_expanduser
 from forersi.workflow_runtimes.exploration_pool.coordinator_loop import (
     CoordinatorStep,
     write_coordinator_register,
@@ -128,7 +129,9 @@ def resolve_coordinator_task_submission(
             "quoted payload during tool-call serialization: write the JSON object via "
             f"`write_file` to `{suggested_path}` and call `submit_task(submission_file=...)`."
         )
-    candidate = Path(clean_file).expanduser()
+    candidate = safe_expanduser(clean_file)
+    if candidate is None:
+        raise ToolError(f"`submission_file` does not exist or is not a file: {clean_file}")
     resolved = (
         candidate.resolve()
         if candidate.is_absolute()

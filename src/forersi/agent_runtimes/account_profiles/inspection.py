@@ -25,7 +25,7 @@ from typing import Any, Literal
 
 from forersi.agent_runtimes.installation import find_installed_cli, resolve_cli_executable
 from forersi.config import user_state_dir
-from forersi.utils.paths import read_json_object
+from forersi.utils.paths import read_json_object, safe_expanduser
 from forersi.workflow_runtimes.exploration_pool.task_state import normalize_budget_harness_key
 
 __all__ = [
@@ -192,10 +192,12 @@ class ProfileDirectoryInspection:
 def resolve_host_home(home: Path | None = None) -> Path:
     """Resolve the baseline host home directory, unwrapping isolated `FORERSI_HOST_HOME` panes."""
     if home is not None:
-        return home.expanduser()
+        return safe_expanduser(home) or home
     candidate = Path.home().expanduser()
-    if host_home := os.environ.get("FORERSI_HOST_HOME", "").strip():
-        host_path = Path(host_home).expanduser()
+    if (
+        (host_home := os.environ.get("FORERSI_HOST_HOME", "").strip())
+        and (host_path := safe_expanduser(host_home)) is not None
+    ):
         profile_roots = [
             user_state_dir() / "account_profiles",
             host_path / ".local" / "state" / "forersi" / "account_profiles",
@@ -232,10 +234,11 @@ def default_harness_config_dir(harness_key: str, *, home: Path | None = None) ->
     """Return the baseline host configuration directory for `harness_key` without profile overrides."""
     normalized = normalize_budget_harness_key(harness_key)
     resolved_home = resolve_host_home(home)
-    if (env_var := HARNESS_DIR_ENV_VAR.get(normalized)) is not None and (
-        env_value := os.environ.get(env_var, "").strip()
+    if (
+        (env_var := HARNESS_DIR_ENV_VAR.get(normalized)) is not None
+        and (env_value := os.environ.get(env_var, "").strip())
+        and (env_path := safe_expanduser(env_value)) is not None
     ):
-        env_path = Path(env_value).expanduser()
         with suppress(OSError):
             resolved_env = env_path.resolve()
             profiles_root = (state_root_for_home(home) / "account_profiles").resolve()
@@ -253,7 +256,12 @@ def default_harness_config_dir(harness_key: str, *, home: Path | None = None) ->
 def find_claude_cli(home: Path | None = None) -> Path | None:
     """Locate the `claude` executable, honoring `$FORERSI_CLAUDE_EXECUTABLE` when configured."""
     if launcher := os.environ.get("FORERSI_CLAUDE_EXECUTABLE", "").strip():
-        return resolve_cli_executable(os.path.expanduser(launcher))
+        expanded_launcher = safe_expanduser(launcher)
+        return (
+            resolve_cli_executable(str(expanded_launcher))
+            if expanded_launcher is not None
+            else None
+        )
     resolved_home = resolve_host_home(home)
     return find_installed_cli(
         "claude", resolved_home / ".local/bin" / ("claude.exe" if os.name == "nt" else "claude")
@@ -1031,7 +1039,8 @@ def has_local_pi_credentials(environment: Mapping[str, str], *, home: Path | Non
     default_dir = default_harness_config_dir("pi", home=home)
     effective_env = dict(environment) if "PATH" in environment else (os.environ | dict(environment))
     override = effective_env.get("PI_CODING_AGENT_DIR")
-    profile_dir = Path(override).expanduser().absolute() if override else default_dir
+    expanded_override = safe_expanduser(override) if override else None
+    profile_dir = expanded_override.absolute() if expanded_override is not None else default_dir
     is_default = True
     with suppress(OSError):
         is_default = profile_dir.resolve() == default_dir.resolve()
@@ -1299,10 +1308,12 @@ def adapt_pi_google_model_provider(
     """
     if config_dir is not None:
         effective_dir = config_dir.expanduser()
-    elif environment is not None and (
-        raw_env_dir := str(environment.get("PI_CODING_AGENT_DIR") or "").strip()
+    elif (
+        environment is not None
+        and (raw_env_dir := str(environment.get("PI_CODING_AGENT_DIR") or "").strip())
+        and (expanded_env_dir := safe_expanduser(raw_env_dir)) is not None
     ):
-        effective_dir = Path(raw_env_dir).expanduser()
+        effective_dir = expanded_env_dir
     else:
         effective_dir = default_harness_config_dir("pi", home=home)
 

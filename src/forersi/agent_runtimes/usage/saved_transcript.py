@@ -945,6 +945,7 @@ def _collect_claude_binding_candidates(
         return
     from forersi.agent_runtimes.claude_code.record_file import is_bound_claude_transcript
     from forersi.sessions.location import is_foreign_os_path
+    from forersi.utils.paths import safe_expanduser
 
     raw_id = payload.get("id")
     conversation_id = raw_id.strip() if isinstance(raw_id, str) else ""
@@ -967,7 +968,9 @@ def _collect_claude_binding_candidates(
             clean_link = raw_link.strip()
             if is_foreign_os_path(clean_link):
                 continue
-            link_path = Path(clean_link).expanduser()
+            link_path = safe_expanduser(clean_link)
+            if link_path is None:
+                continue
             if not can_use_claude_transcript_link(link_path, claude_dir=claude_dir):
                 continue
             candidates.append(link_path)
@@ -999,8 +1002,12 @@ def _collect_claude_binding_candidates(
     if owns_native and not bound_link_present:
         raw_profile = str(payload.get("native_profile") or "").strip()
         profile_dirs: list[Path] = []
-        if raw_profile and not is_foreign_os_path(raw_profile):
-            profile_dirs.append(Path(raw_profile).expanduser())
+        if (
+            raw_profile
+            and not is_foreign_os_path(raw_profile)
+            and (prof_path := safe_expanduser(raw_profile)) is not None
+        ):
+            profile_dirs.append(prof_path)
         for fb_prof in fallback_profiles:
             if fb_prof not in profile_dirs:
                 profile_dirs.append(fb_prof)

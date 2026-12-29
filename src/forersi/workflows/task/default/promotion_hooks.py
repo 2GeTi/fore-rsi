@@ -35,7 +35,7 @@ from typing import TYPE_CHECKING
 from loguru import logger
 
 from forersi.reporting import BASELINE_ID
-from forersi.utils.paths import write_private_text
+from forersi.utils.paths import safe_expanduser, write_private_text
 from forersi.utils.process import BACKGROUND_PROCESS_FLAGS, terminate_process_tree
 from forersi.workflow_runtimes.runtime.run_settlement import drain_tasks_uncancelled
 
@@ -118,7 +118,7 @@ def _is_usable_python_executable(candidate: Path) -> bool:
 
 def _abspath_preserve_symlink(path: Path) -> Path:
     """Return an absolute normalized path WITHOUT dereferencing a virtualenv `bin/python` symlink."""
-    return Path(os.path.abspath(path.expanduser()))
+    return Path(os.path.abspath(safe_expanduser(path) or path))
 
 
 def _is_isolated_env_python(python_exe: Path, envs_dir: Path | None = None) -> bool:
@@ -175,8 +175,13 @@ def _python_from_shebang(script_path: Path) -> Path | None:
         if not body:
             return None
         # Check the whole unquoted shebang line first so unquoted paths with spaces work.
-        direct = Path(_strip_matching_quotes(body)).expanduser()
-        if direct.name.lower() != "env" and direct.is_absolute() and _is_usable_python_executable(direct):
+        direct = safe_expanduser(_strip_matching_quotes(body))
+        if (
+            direct is not None
+            and direct.name.lower() != "env"
+            and direct.is_absolute()
+            and _is_usable_python_executable(direct)
+        ):
             return _abspath_preserve_symlink(direct)
         try:
             parts = shlex.split(body, posix=(os.name != "nt"))
@@ -184,8 +189,8 @@ def _python_from_shebang(script_path: Path) -> Path | None:
             parts = body.split()
         if not parts:
             return None
-        head = Path(_strip_matching_quotes(parts[0])).expanduser()
-        if head.name.lower() == "env":
+        head = safe_expanduser(_strip_matching_quotes(parts[0]))
+        if head is None or head.name.lower() == "env":
             return None
         if head.is_absolute() and _is_usable_python_executable(head):
             return _abspath_preserve_symlink(head)
@@ -212,8 +217,8 @@ def _python_from_command_strings(
             raw_path = match.group("dq") or match.group("sq") or match.group("plain") or ""
             if not raw_path:
                 continue
-            cand = Path(raw_path).expanduser()
-            if not cand.is_absolute() or not _is_usable_python_executable(cand):
+            cand = safe_expanduser(raw_path)
+            if cand is None or not cand.is_absolute() or not _is_usable_python_executable(cand):
                 continue
             normalized = _abspath_preserve_symlink(cand)
             if _is_same_executable(normalized, host_python):
@@ -226,9 +231,10 @@ def _python_from_command_strings(
             raw_dir = match.group("dq") or match.group("sq") or match.group("plain") or ""
             if not raw_dir:
                 continue
-            venv_dir = Path(raw_dir).expanduser()
+            venv_dir = safe_expanduser(raw_dir)
             if (
-                venv_dir.is_absolute()
+                venv_dir is not None
+                and venv_dir.is_absolute()
                 and (found := _venv_python_in_dir(venv_dir)) is not None
                 and not _is_same_executable(found, host_python)
             ):

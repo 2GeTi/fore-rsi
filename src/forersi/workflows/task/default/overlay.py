@@ -51,7 +51,12 @@ from forersi.sessions.location import (
     resolve_local_workflow_spec_dir,
 )
 from forersi.sessions.snapshots import snapshot_active_workflow_overlay
-from forersi.utils.paths import remove_directory_tree, replace_path, write_private_text
+from forersi.utils.paths import (
+    remove_directory_tree,
+    replace_path,
+    safe_expanduser,
+    write_private_text,
+)
 from forersi.utils.prompt_renderer import (
     build_prompt_environment,
     invalidate_prompt_template_snapshots,
@@ -434,13 +439,12 @@ class WorkflowOverlayController:
         ):
             return
 
-        target_source_dir = (
-            Path(rebase_session_internal_path(raw_target, wf.session_directory))
-            .expanduser()
-            .resolve()
+        expanded_target = (
+            safe_expanduser(rebase_session_internal_path(raw_target, wf.session_directory))
             if raw_target
             else None
         )
+        target_source_dir = expanded_target.resolve() if expanded_target is not None else None
         if target_source_dir is not None and self._matches_launch_host_workflow(target_source_dir):
             return
 
@@ -511,12 +515,13 @@ class WorkflowOverlayController:
                 and prev_dir.resolve() != overlay.package_dir
                 and (launch_dir is None or prev_dir.resolve() != launch_dir.resolve())
             ):
-                prev_source = (
-                    Path(rebase_session_internal_path(raw_prev, wf.session_directory))
-                    .expanduser()
-                    .resolve()
+                expanded_prev = (
+                    safe_expanduser(rebase_session_internal_path(raw_prev, wf.session_directory))
                     if raw_prev
-                    else prev_dir.resolve()
+                    else None
+                )
+                prev_source = (
+                    expanded_prev.resolve() if expanded_prev is not None else prev_dir.resolve()
                 )
                 with suppress(*_OVERLAY_COMPILE_ERRORS):
                     prev_immutable = materialize_immutable_overlay_snapshot(
@@ -554,13 +559,16 @@ class WorkflowOverlayController:
                 self.node_overlays[eid] = None
                 continue
             archived = resolve_archived_workflow_source(wf.session_directory, src)
-            src_path = Path(rebase_session_internal_path(src, wf.session_directory)).expanduser()
-            if src_path.is_file() and src_path.name == "workflow.py":
+            src_path = safe_expanduser(rebase_session_internal_path(src, wf.session_directory))
+            if src_path is not None and src_path.is_file() and src_path.name == "workflow.py":
                 src_path = src_path.parent
-            logical_source = src_path.resolve() if src_path.exists() else (archived or src_path)
+            if src_path is not None:
+                logical_source = src_path.resolve() if src_path.exists() else (archived or src_path)
+            else:
+                logical_source = archived
             if archived is not None and (archived / "workflow.py").is_file():
                 load_dir = archived.resolve()
-            elif src_path.is_dir() and (src_path / "workflow.py").is_file():
+            elif src_path is not None and src_path.is_dir() and (src_path / "workflow.py").is_file():
                 load_dir = src_path.resolve()
             else:
                 continue
@@ -1316,8 +1324,9 @@ def effective_active_workflow_dir(active_payload: Mapping[str, Any] | None) -> P
         return None
     if not raw_dir:
         return None
-    with suppress(OSError):
-        return Path(raw_dir).expanduser().resolve()
+    if (expanded := safe_expanduser(raw_dir)) is not None:
+        with suppress(OSError):
+            return expanded.resolve()
     return None
 
 
@@ -1349,15 +1358,35 @@ def parse_workflow_switch_request(raw_text: str) -> WorkflowSwitchRequest | None
         raw_dir = str(payload.get("workflow_dir") or payload.get("target") or "").strip()
         if not raw_dir:
             return None
+        expanded_dir = safe_expanduser(raw_dir)
+        if expanded_dir is None:
+            logger.warning(
+                "Ignoring JSON `.workflow-switch` payload with invalid `workflow_dir`: {}",
+                raw_dir[:160],
+            )
+            return None
         raw_revoked = str(payload.get("revoked_workflow_dir") or "").strip()
+        expanded_revoked: Path | None = None
+        if raw_revoked:
+            expanded_revoked = safe_expanduser(raw_revoked)
+            if expanded_revoked is None:
+                logger.warning(
+                    "Ignoring JSON `.workflow-switch` payload with invalid `revoked_workflow_dir`: {}",
+                    raw_revoked[:160],
+                )
+                return None
         reason = str(payload.get("reason") or "").strip()
         return WorkflowSwitchRequest(
             action=action,
-            workflow_dir=Path(raw_dir).expanduser(),
-            revoked_workflow_dir=(Path(raw_revoked).expanduser() if raw_revoked else None),
+            workflow_dir=expanded_dir,
+            revoked_workflow_dir=expanded_revoked,
             reason=reason,
         )
-    return WorkflowSwitchRequest(action="deploy", workflow_dir=Path(cleaned).expanduser())
+    expanded_clean = safe_expanduser(cleaned)
+    if expanded_clean is None:
+        logger.warning("Ignoring `.workflow-switch` payload with invalid path: {}", cleaned[:160])
+        return None
+    return WorkflowSwitchRequest(action="deploy", workflow_dir=expanded_clean)
 
 
 def write_workflow_switch_request(

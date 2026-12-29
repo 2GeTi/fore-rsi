@@ -33,6 +33,7 @@ __all__ = [
     "remove_directory_tree",
     "replace_path",
     "resolve_project_path",
+    "safe_expanduser",
     "stage_runtime_asset",
     "try_lock_file_nonblocking",
     "unlink_link_or_junction",
@@ -45,6 +46,47 @@ WINDOWS_TRANSIENT_REPLACE_WINERRORS = frozenset({5, 32})
 WINDOWS_REPLACE_RETRY_DELAYS_SECONDS = (0.01, 0.02, 0.04, 0.08, 0.1, 0.15, 0.2, 0.25, 0.3)
 
 
+def safe_expanduser(path: str | Path) -> Path | None:
+    """Expand a leading `~` / `~user` home prefix without crashing on non-home tilde tokens.
+
+    Returns `None` for empty/whitespace strings, embedded NUL bytes, or unresolvable tilde
+    tokens such as prose quantities (`~50`, `./~50`, `~8GB`, `~30s`, `~..`) where Python's
+    `Path.expanduser()` raises `RuntimeError` on POSIX or synthesizes a nonexistent/parent
+    profile under `C:\\Users\\<token>` on Windows. Valid `~`, `~/...`, `~\\...`, existing
+    `~user/...`, absolute, and relative paths return the same `Path` as `Path(path).expanduser()`.
+    """
+    if isinstance(path, str):
+        if not path.strip() or "\x00" in path:
+            return None
+        candidate = Path(path)
+    else:
+        if "\x00" in str(path):
+            return None
+        candidate = path
+    try:
+        if (
+            os.name == "nt"
+            and not (candidate.drive or candidate.root)
+            and candidate.parts
+            and candidate.parts[0].startswith("~")
+            and candidate.parts[0] != "~"
+        ):
+            tilde_head = candidate.parts[0]
+            target_user = tilde_head[1:]
+            if target_user in (".", ".."):
+                return None
+            current_user = os.environ.get("USERNAME", "").strip()
+            is_current_user = (
+                bool(current_user) and target_user.casefold() == current_user.casefold()
+            )
+            expanded_home = Path(tilde_head).expanduser()
+            if not is_current_user and not expanded_home.is_dir():
+                return None
+        return candidate.expanduser()
+    except (RuntimeError, OSError, ValueError):
+        return None
+
+
 def resolve_project_path(path: Path, *, anchor_to_cwd: bool = False) -> Path:
     """Resolve relative `path` against `Path.cwd()` (when anchored) or enclosing `.git` root.
 
@@ -55,7 +97,10 @@ def resolve_project_path(path: Path, *, anchor_to_cwd: bool = False) -> Path:
     climbing to an unrelated ancestor `.git`. Absolute paths (after `~` expansion) are returned
     unchanged.
     """
-    path = path.expanduser()
+    expanded = safe_expanduser(path)
+    if expanded is None:
+        raise ValueError(f"Invalid path (could not expand home directory): {path!r}.")
+    path = expanded
     if path.is_absolute():
         return path
     startup_dir = Path.cwd()

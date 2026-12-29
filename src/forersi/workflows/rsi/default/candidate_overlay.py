@@ -27,7 +27,7 @@ from forersi.config import WorkflowConfig
 from forersi.reporting import BASELINE_ID
 from forersi.sessions.location import resolve_local_workflow_spec_dir
 from forersi.utils.math_text import contains_cjk
-from forersi.utils.paths import read_jsonl_objects, write_private_text
+from forersi.utils.paths import read_jsonl_objects, safe_expanduser, write_private_text
 from forersi.workflow_runtimes.evaluation.report import ExperimentMetricResult, MetricTarget
 from forersi.workflow_runtimes.exploration_pool import ExplorationItem, ExplorationSubmission
 from forersi.workflow_runtimes.monitoring.budget_pacing import find_managed_inner_directories
@@ -168,7 +168,10 @@ async def seed_baseline_workflow_candidate(
             builtin_target=decl.target,
         )
     else:
-        src_path = Path(clean_source).expanduser().resolve()
+        expanded_src = safe_expanduser(clean_source)
+        if expanded_src is None:
+            raise ToolError(f"`source_workflow` directory not found: {clean_source}")
+        src_path = expanded_src.resolve()
         if not src_path.is_dir():
             raise ToolError(f"`source_workflow` directory not found: {src_path}")
         await asyncio.to_thread(copy_workflow_tree, src_path, ws_dir)
@@ -341,9 +344,9 @@ def _collect_rolled_back_overlay_dirs(workflow: RsiDefaultWorkflow) -> set[Path]
                     entry.get("next_workflow_dir") or entry.get("next_workflow_spec") or ""
                 ).strip()
                 if action == "rollback":
-                    if prev_raw:
+                    if prev_raw and (expanded_prev := safe_expanduser(prev_raw)) is not None:
                         with suppress(OSError):
-                            prev_resolved = Path(prev_raw).expanduser().resolve()
+                            prev_resolved = expanded_prev.resolve()
                             inner_rolled_back.add(prev_resolved)
                             if inner_current_active == prev_resolved:
                                 inner_current_active = None
@@ -364,9 +367,9 @@ def _collect_rolled_back_overlay_dirs(workflow: RsiDefaultWorkflow) -> set[Path]
                         inner_rolled_back.discard(next_resolved)
                         inner_current_active = next_resolved
                         last_history_action[next_resolved] = action
-                    else:
+                    elif (expanded_next := safe_expanduser(next_raw)) is not None:
                         with suppress(OSError):
-                            next_resolved = Path(next_raw).expanduser().resolve()
+                            next_resolved = expanded_next.resolve()
                             inner_rolled_back.discard(next_resolved)
                             inner_current_active = next_resolved
                             last_history_action[next_resolved] = action
@@ -397,9 +400,9 @@ def _collect_rolled_back_overlay_dirs(workflow: RsiDefaultWorkflow) -> set[Path]
                     elif status in ("rolled_back", "rejected"):
                         wf_raw = str(payload.get("workflow_dir") or "").strip()
                         failed_dir: Path | None = None
-                        if wf_raw:
+                        if wf_raw and (expanded_wf := safe_expanduser(wf_raw)) is not None:
                             with suppress(OSError):
-                                failed_dir = Path(wf_raw).expanduser().resolve()
+                                failed_dir = expanded_wf.resolve()
                         reloaded_after_rollback = (
                             failed_dir is not None
                             and rec_spec_dir == failed_dir
@@ -477,11 +480,10 @@ def write_upstream_graduation_handoff(workflow: RsiDefaultWorkflow) -> Path:
     active_mature: list[ExplorationItem] = []
     rolled_back_mature_notes: list[str] = []
     for item in mature:
-        cand_resolved = (
-            Path(item.code_workspace_path).expanduser().resolve()
-            if item.code_workspace_path
-            else None
+        expanded_cand = (
+            safe_expanduser(item.code_workspace_path) if item.code_workspace_path else None
         )
+        cand_resolved = expanded_cand.resolve() if expanded_cand is not None else None
         if cand_resolved is not None and cand_resolved in rolled_back_dirs:
             rolled_back_mature_notes.append(
                 f"- `#{item.exploration_id}` ({item.name}; `{cand_resolved}`): "

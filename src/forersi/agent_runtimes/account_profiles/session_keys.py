@@ -34,6 +34,7 @@ from forersi.config import WorkflowConfig
 from forersi.utils.paths import (
     read_json_object,
     read_text_optional,
+    safe_expanduser,
     try_lock_file_nonblocking,
     unlock_file,
     write_private_text,
@@ -634,8 +635,11 @@ def infer_enclosing_session_dir(paths: Iterable[Path | None]) -> Path | None:
     for raw_path in paths:
         if raw_path is None:
             continue
+        expanded_raw = safe_expanduser(raw_path)
+        if expanded_raw is None:
+            continue
         with suppress(OSError):
-            resolved = Path(raw_path).expanduser().resolve()
+            resolved = expanded_raw.resolve()
             for candidate in (resolved, *resolved.parents):
                 if candidate in seen:
                     continue
@@ -819,8 +823,12 @@ def _resolve_coupled_outer_session_dir(session_directory: Path) -> Path | None:
         if not raw_ref or raw_ref in {".", ".."}:
             continue
         normalized_ref = raw_ref.replace("\\", "/").rstrip("/")
-        direct = Path(raw_ref).expanduser()
-        if ("/" in normalized_ref or direct.is_absolute()) and direct.is_dir():
+        direct = safe_expanduser(raw_ref)
+        if (
+            direct is not None
+            and ("/" in normalized_ref or direct.is_absolute())
+            and direct.is_dir()
+        ):
             resolved_direct = direct.resolve()
             if resolved_direct != resolved_inner:
                 return resolved_direct

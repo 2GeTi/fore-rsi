@@ -14,6 +14,7 @@ from typing import Any
 from loguru import logger
 
 from forersi.config import LoggingConfig
+from forersi.utils.paths import safe_expanduser
 
 __all__ = [
     "setup_logging",
@@ -68,8 +69,11 @@ def setup_logging(config: LoggingConfig, *, interactive_log: Path | None = None)
     handlers: list[Any] = [{**settings, "sink": sys.stderr}] if interactive_log is None else []
     log_file = config.file or interactive_log
     if log_file is not None:
+        expanded_log = safe_expanduser(log_file)
+        if expanded_log is None:
+            raise ValueError(f"Invalid --log-file path: {str(log_file)!r}.")
         # Escape braces so literal directory names are not parsed as Loguru format tokens.
-        filename = str(log_file.expanduser()).replace("{", "{{").replace("}", "}}")
+        filename = str(expanded_log).replace("{", "{{").replace("}", "}}")
         handlers.append(
             {
                 **settings,

@@ -37,6 +37,7 @@ from forersi.config import AgentConfig, WorkflowConfig
 from forersi.reporting import BASELINE_ID
 from forersi.reporting.frontier_lineage import rank_mature_frontier_nodes
 from forersi.sessions.location import read_session_workflow_record
+from forersi.utils.paths import safe_expanduser
 from forersi.utils.prompt_renderer import render_prompt_from_dirs
 from forersi.workflow_runtimes import HandoffSection
 from forersi.workflow_runtimes.base_agent import BaseAgent
@@ -784,11 +785,14 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
 
         record = read_session_workflow_record(self.session_directory) or {}
         raw_wd = record.get("working_directory")
+        expanded_wd = (
+            safe_expanduser(raw_wd.strip())
+            if isinstance(raw_wd, str) and raw_wd.strip()
+            else None
+        )
         root_wd = (
-            Path(raw_wd.strip()).expanduser().resolve()
-            if isinstance(raw_wd, str)
-            and raw_wd.strip()
-            and Path(raw_wd.strip()).expanduser().is_dir()
+            expanded_wd.resolve()
+            if expanded_wd is not None and expanded_wd.is_dir()
             else self.agent_working_directory
         )
         if (ws_path / ".git").exists():
@@ -1996,13 +2000,12 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             raise WorkflowValidationError(
                 "Provide a non-empty mechanism hypothesis and expected net delta in `description`."
             )
-        if (
-            submission.code_workspace_path is not None
-            and not Path(submission.code_workspace_path).expanduser().is_dir()
-        ):
-            raise WorkflowValidationError(
-                f"Declared `code_workspace_path` does not exist on disk: `{submission.code_workspace_path}`."
-            )
+        if submission.code_workspace_path is not None:
+            ws_dir = safe_expanduser(submission.code_workspace_path)
+            if ws_dir is None or not ws_dir.is_dir():
+                raise WorkflowValidationError(
+                    f"Declared `code_workspace_path` does not exist on disk: `{submission.code_workspace_path}`."
+                )
         overlay = self.overlays.dispatch(self, self.overlays.active_overlay)
         if overlay is not None:
             self.overlays.invoke_hook(
@@ -2121,13 +2124,12 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                 raise WorkflowValidationError(
                     "Record the executed evaluation command(s) in `experiment_commands` when reporting `'valid'` measurements."
                 )
-            if (
-                item.code_workspace_path
-                and not Path(item.code_workspace_path).expanduser().is_dir()
-            ):
-                raise WorkflowValidationError(
-                    f"Candidate workspace `{item.code_workspace_path}` is missing on disk for `'valid'` report submission."
-                )
+            if item.code_workspace_path:
+                ws_dir = safe_expanduser(item.code_workspace_path)
+                if ws_dir is None or not ws_dir.is_dir():
+                    raise WorkflowValidationError(
+                        f"Candidate workspace `{item.code_workspace_path}` is missing on disk for `'valid'` report submission."
+                    )
             if item.exploration_id:
                 item_dir: Path | None = None
                 with suppress(FileNotFoundError):
@@ -2210,8 +2212,8 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                     "matching its verified workspace fingerprint."
                 )
             if item.code_workspace_path:
-                ws_dir = Path(item.code_workspace_path).expanduser()
-                if not ws_dir.is_dir():
+                ws_dir = safe_expanduser(item.code_workspace_path)
+                if ws_dir is None or not ws_dir.is_dir():
                     raise WorkflowValidationError(
                         f"Cannot promote `#{item.exploration_id}` because its checkout "
                         f"`{item.code_workspace_path}` is missing on disk."

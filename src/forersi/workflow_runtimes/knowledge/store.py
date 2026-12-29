@@ -57,7 +57,12 @@ from forersi.agent_runtimes.account_profiles.inspection import (
 )
 from forersi.agent_runtimes.account_profiles.provisioning import HARNESS_AMBIENT_API_KEYS
 from forersi.utils.math_text import contains_cjk
-from forersi.utils.paths import remove_directory_tree, replace_path, write_private_text
+from forersi.utils.paths import (
+    remove_directory_tree,
+    replace_path,
+    safe_expanduser,
+    write_private_text,
+)
 
 __all__ = [
     "DEFAULT_KNOWLEDGE_PROBE_TIMEOUT_SECONDS",
@@ -1174,7 +1179,7 @@ def validate_knowledge_tree(
 
 def _normalize_executable_path(path: Path) -> Path:
     """Canonicalize parent directory while preserving the final executable symlink name (PEP 405)."""
-    expanded = Path(os.path.abspath(path.expanduser()))
+    expanded = Path(os.path.abspath(safe_expanduser(path) or path))
     with suppress(OSError):
         return expanded.parent.resolve() / expanded.name
     return expanded
@@ -1207,8 +1212,13 @@ def _probe_python_from_shebang(script_path: Path) -> str | None:
         body = first_line[2:].strip()
         if not body:
             return None
-        direct = Path(body.strip("\"'")).expanduser()
-        if direct.name.lower() != "env" and direct.is_absolute() and _is_python_executable_file(direct):
+        direct = safe_expanduser(body.strip("\"'"))
+        if (
+            direct is not None
+            and direct.name.lower() != "env"
+            and direct.is_absolute()
+            and _is_python_executable_file(direct)
+        ):
             return str(_normalize_executable_path(direct))
         try:
             parts = shlex.split(body, posix=(os.name != "nt"))
@@ -1216,15 +1226,22 @@ def _probe_python_from_shebang(script_path: Path) -> str | None:
             parts = body.split()
         if not parts:
             return None
-        head = Path(parts[0].strip("\"'")).expanduser()
-        if head.name.lower() != "env" and head.is_absolute() and _is_python_executable_file(head):
+        head = safe_expanduser(parts[0].strip("\"'"))
+        if (
+            head is not None
+            and head.name.lower() != "env"
+            and head.is_absolute()
+            and _is_python_executable_file(head)
+        ):
             return str(_normalize_executable_path(head))
     return None
 
 
 def _venv_python_executable(env_root: Path) -> Path | None:
     """Return the executable Python binary inside a virtual or conda environment root, if present."""
-    expanded = env_root.expanduser()
+    expanded = safe_expanduser(env_root)
+    if expanded is None:
+        return None
     candidates = (
         (
             expanded / "Scripts" / "python.exe",
@@ -1251,8 +1268,8 @@ def _resolve_python_spec(raw_spec: str, *, search_path: str | None = None) -> st
     if not cleaned:
         return None
     if os.sep in cleaned or (os.altsep and os.altsep in cleaned) or cleaned.startswith("~"):
-        cand = Path(cleaned).expanduser()
-        if _is_python_executable_file(cand):
+        cand = safe_expanduser(cleaned)
+        if cand is not None and _is_python_executable_file(cand):
             return str(_normalize_executable_path(cand))
         return None
     found = shutil.which(cleaned, path=search_path)
@@ -2067,14 +2084,15 @@ def resolve_session_knowledge_directory(
     if isinstance(ckpt, Mapping):
         raw_out = ckpt.get("output_target_dir")
         if isinstance(raw_out, str) and raw_out.strip():
-            cand = Path(raw_out.strip()).expanduser()
-            if cand.exists():
+            cand = safe_expanduser(raw_out.strip())
+            if cand is not None:
+                if cand.exists():
+                    return cand.resolve()
+                if (own_kb / INDEX_FILENAME).is_file():
+                    return own_kb
+                if parent_kb is not None and (parent_kb / INDEX_FILENAME).is_file():
+                    return parent_kb
                 return cand.resolve()
-            if (own_kb / INDEX_FILENAME).is_file():
-                return own_kb
-            if parent_kb is not None and (parent_kb / INDEX_FILENAME).is_file():
-                return parent_kb
-            return cand.resolve()
     if (own_kb / INDEX_FILENAME).is_file():
         return own_kb
     if parent_kb is not None and ((parent_kb / INDEX_FILENAME).is_file() or not own_kb.is_dir()):

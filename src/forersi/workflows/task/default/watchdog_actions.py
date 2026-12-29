@@ -24,6 +24,7 @@ from forersi.agent_runtimes.usage.store import (
 )
 from forersi.reporting import BASELINE_ID
 from forersi.sessions.location import read_session_workflow_record
+from forersi.utils.paths import safe_expanduser
 from forersi.workflow_runtimes.base_agent import BaseAgent
 from forersi.workflow_runtimes.exploration_pool import ExplorationItem
 from forersi.workflow_runtimes.handoffs.briefing import (
@@ -658,8 +659,8 @@ def _resolve_item_patch_base(
     record = read_session_workflow_record(workflow.session_directory) or {}
     raw_wd = record.get("working_directory")
     if isinstance(raw_wd, str) and raw_wd.strip():
-        root_path = Path(raw_wd.strip()).expanduser()
-        if root_path.is_dir():
+        root_path = safe_expanduser(raw_wd.strip())
+        if root_path is not None and root_path.is_dir():
             resolved_root = root_path.resolve()
             return str(resolved_root), resolve_git_head(resolved_root)
     return None, None

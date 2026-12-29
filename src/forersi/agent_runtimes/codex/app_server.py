@@ -27,6 +27,7 @@ from forersi.agent_runtimes.codex.threads import CodexThread
 from forersi.agent_runtimes.ephemeral import spawn_headless_tree
 from forersi.agent_runtimes.lifecycle.context_window import infer_model_context_capacity
 from forersi.config import AgentConfig
+from forersi.utils.paths import safe_expanduser
 from forersi.utils.process import (
     read_stream_line,
     terminate_process_tree,
@@ -166,9 +167,8 @@ class CodexAppServer:
                 --> RPC `initialize` --> notify `initialized` (or `close()` on any startup failure)
         """
         effective_dir = (
-            Path(codex_home).expanduser()
-            if codex_home
-            else resolve_profile_config_dir("codex", ensure_links=True)
+            (safe_expanduser(codex_home) if codex_home else None)
+            or resolve_profile_config_dir("codex", ensure_links=True)
         )
         child_env = {**os.environ, "CODEX_HOME": str(effective_dir)}
         child_env.pop("OPENAI_API_KEYS", None)
@@ -1075,8 +1075,10 @@ def resolve_codex_model_window_spec(
     active_model: str | None,
 ) -> tuple[int | None, int, bool]:
     """Return `(max_context_window, effective_context_window_percent, allow_window_unlock)`."""
-    if catalog_setting := native.get("model_catalog_json"):
-        catalog_path = Path(str(catalog_setting)).expanduser()
+    if (
+        (catalog_setting := native.get("model_catalog_json"))
+        and (catalog_path := safe_expanduser(str(catalog_setting))) is not None
+    ):
         if not catalog_path.is_absolute():
             catalog_path = codex_home / catalog_path
         effective_slug = active_model or default_catalog_model_slug(catalog_path)

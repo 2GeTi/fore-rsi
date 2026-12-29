@@ -27,6 +27,7 @@ from pathlib import Path
 
 from forersi.agent_runtimes.antigravity.acp import extract_user_request, format_tool_label
 from forersi.agent_runtimes.usage.store import parse_member_seat_and_generation
+from forersi.utils.paths import safe_expanduser
 
 __all__ = [
     "TranscriptTurnRecord",
@@ -818,7 +819,8 @@ def is_synthetic_api_error_record(rec: Mapping[str, object]) -> bool:
 
 def normalize_path_key(raw_path: str | Path) -> str:
     """Normalize a file path for cross-symlink and case-tolerant standard-read matching."""
-    try:
-        return str(Path(raw_path).expanduser().resolve()).replace("\\", "/").lower()
-    except OSError:
-        return str(raw_path).strip().replace("\\", "/").lower()
+    expanded = safe_expanduser(raw_path)
+    if expanded is not None:
+        with suppress(OSError):
+            return str(expanded.resolve()).replace("\\", "/").lower()
+    return str(raw_path).strip().replace("\\", "/").lower()

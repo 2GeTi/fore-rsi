@@ -19,6 +19,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
+from forersi.utils.paths import safe_expanduser
+
 __all__ = [
     "EXCLUDED_WALK_DIRECTORIES",
     "WorkflowHygieneReport",
@@ -97,7 +99,9 @@ def check_workflow_hygiene(
         raw = str(deleted_entry).strip()
         if not raw or (" " in raw and "/" not in raw):
             continue
-        cand = Path(raw).expanduser()
+        cand = safe_expanduser(raw)
+        if cand is None:
+            continue
         cand = cand.resolve() if cand.is_absolute() else (resolved_root / cand).resolve()
         if cand.exists() and cand.is_relative_to(resolved_root):
             violations.append(
@@ -383,7 +387,9 @@ def _discover_knowledge_roots(
 
     if target_paths:
         for entry in target_paths:
-            cand = Path(entry).expanduser()
+            cand = safe_expanduser(entry)
+            if cand is None:
+                continue
             cand = cand.resolve() if cand.is_absolute() else (resolved_root / cand).resolve()
             if cand.is_dir():
                 scan_subtree(
@@ -421,7 +427,9 @@ def _resolve_targets(
     if target_paths:
         out: list[Path] = []
         for entry in target_paths:
-            cand = Path(entry).expanduser()
+            cand = safe_expanduser(entry)
+            if cand is None:
+                continue
             cand = cand.resolve() if cand.is_absolute() else (root_directory / cand).resolve()
             if cand.is_file():
                 out.append(cand)

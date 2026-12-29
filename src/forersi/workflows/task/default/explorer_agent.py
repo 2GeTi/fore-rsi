@@ -26,6 +26,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from forersi.agent_runtimes.tools.tool_mcp import register_agent_tool
 from forersi.config import AgentConfig
 from forersi.reporting import BASELINE_ID
+from forersi.utils.paths import safe_expanduser
 from forersi.workflow_runtimes.base_agent import BaseAgent
 from forersi.workflow_runtimes.evaluation.metrics import compute_ancestors_map
 from forersi.workflow_runtimes.evaluation.report import MetricTarget
@@ -680,12 +681,13 @@ class ExplorerAgent(BaseAgent):
         rev_num = rev.revision_number if rev is not None else 1
 
         if is_baseline:
-            if not code_workspace_path or not Path(code_workspace_path).expanduser().is_dir():
+            ws_cand = safe_expanduser(code_workspace_path) if code_workspace_path else None
+            if ws_cand is None or not ws_cand.is_dir():
                 raise ToolError(
                     f"Create `#0` workspace under `{self.workflow.workspaces_directory}/0-<name>` "
                     "and pass its path in `code_workspace_path`."
                 )
-            ws_path = Path(code_workspace_path).expanduser().resolve()
+            ws_path = ws_cand.resolve()
             fp = await asyncio.to_thread(compute_workspace_fingerprint, ws_path)
             has_eval = spec_md is not None or bool(sub.target_metrics)
             queues_experiment = has_eval and self.workflow.has_team_experimenter()
@@ -779,10 +781,9 @@ class ExplorerAgent(BaseAgent):
             task_revision_number=rev_num,
         )
         await self._retire_superseded_queued_items(validated_supersede_ids, superseded_by_id=eid)
+        ws_cand = safe_expanduser(code_workspace_path) if code_workspace_path else None
         explicit_ws = (
-            Path(code_workspace_path).expanduser().resolve()
-            if (code_workspace_path and Path(code_workspace_path).expanduser().is_dir())
-            else None
+            ws_cand.resolve() if ws_cand is not None and ws_cand.is_dir() else None
         )
         scratch_ws = (
             Path(slot.scratch_workspace_path).resolve() if slot.scratch_workspace_path else None
@@ -1514,9 +1515,12 @@ class ExplorerAgent(BaseAgent):
             self.workflow.workspaces_directory,
             self.agent_runtime.effective_working_directory(),
         ]
-        if code_workspace_path and code_workspace_path.strip():
-            with suppress(OSError, ValueError):
-                search_roots.append(Path(code_workspace_path.strip()).expanduser())
+        if (
+            code_workspace_path
+            and code_workspace_path.strip()
+            and (ws_root := safe_expanduser(code_workspace_path.strip())) is not None
+        ):
+            search_roots.append(ws_root)
         node_roots: dict[str, list[Path]] = {}
         candidate_node_ids: list[str] = []
         if not is_baseline:
@@ -1534,10 +1538,11 @@ class ExplorerAgent(BaseAgent):
                 parent_item = self.workflow.exploration_pool.get(clean_pid)
                 roots_for_node = node_roots.setdefault(clean_pid, [])
                 if parent_item.code_workspace_path:
-                    ws_p = Path(parent_item.code_workspace_path).expanduser()
-                    roots_for_node.append(ws_p)
-                    if not is_baseline:
-                        search_roots.append(ws_p)
+                    ws_p = safe_expanduser(parent_item.code_workspace_path)
+                    if ws_p is not None:
+                        roots_for_node.append(ws_p)
+                        if not is_baseline:
+                            search_roots.append(ws_p)
                 item_dir = self.workflow.exploration_pool.item_directory(
                     clean_pid,
                     parent_item.name,
@@ -1923,8 +1928,8 @@ def _resolve_cached_external_ref_path(
             rel = normalized[idx + len(marker) + 1 :].lstrip("/")
         if rel is None:
             continue
-        direct = Path(normalized).expanduser()
-        if direct.is_absolute():
+        direct = safe_expanduser(normalized)
+        if direct is not None and direct.is_absolute():
             if direct.exists():
                 return kind, direct
             if base_dir is not None:
@@ -1932,7 +1937,7 @@ def _resolve_cached_external_ref_path(
             return kind, direct
         if base_dir is not None:
             return kind, base_dir / rel
-        return kind, direct
+        return kind, direct or Path(normalized)
     return None, None
 
 
@@ -2042,8 +2047,8 @@ def _validate_knowledge_refs_exist(
                 candidates.append(mounted / tail)
                 candidates.append(mounted.parent / tail)
         raw_path_text = raw_ref.split(" (", 1)[0].strip().strip("`'\"")
-        raw_p = Path(raw_path_text).expanduser()
-        if raw_p.is_absolute():
+        raw_p = safe_expanduser(raw_path_text)
+        if raw_p is not None and raw_p.is_absolute():
             candidates.append(raw_p)
         if not any(cand.exists() for cand in candidates):
             missing.append(raw_ref)

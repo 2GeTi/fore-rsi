@@ -31,7 +31,7 @@ from forersi.agent_runtimes.usage.saved_transcript import (
 from forersi.agent_runtimes.usage.summary import SessionUsageSummary
 from forersi.config import WorkflowConfig
 from forersi.sessions.location import read_session_workflow_record
-from forersi.utils.paths import read_json_object, write_private_text
+from forersi.utils.paths import read_json_object, safe_expanduser, write_private_text
 from forersi.workflow_runtimes import exploration_pool as pool_mod
 from forersi.workflow_runtimes.evaluation.metrics import BASELINE_ID
 from forersi.workflow_runtimes.exploration_pool import (
@@ -905,8 +905,13 @@ def resolve_cache_subdirs(session_dir: Path) -> tuple[Path, Path]:
         rec = read_json_object(
             root_dir / WorkflowConfig.RUNTIME_DIR_NAME / WorkflowConfig.SESSION_RECORD_NAME
         )
-        if rec is not None and isinstance(saved := rec.get("cache_dir"), str) and saved.strip():
-            croot = Path(saved.strip()).expanduser().resolve()
+        if (
+            rec is not None
+            and isinstance(saved := rec.get("cache_dir"), str)
+            and saved.strip()
+            and (expanded_cache := safe_expanduser(saved.strip())) is not None
+        ):
+            croot = expanded_cache.resolve()
             return croot / "literature", croot / "repos"
     sibling = session_dir.parent.parent / "cache"
     for cand in (sibling, session_dir.parent / "cache", session_dir / "cache"):

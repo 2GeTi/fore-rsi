@@ -53,6 +53,7 @@ from forersi.agent_runtimes.installation import find_installed_cli, resolve_cli_
 from forersi.config import user_state_dir
 from forersi.utils.paths import (
     exclusive_file_lock,
+    safe_expanduser,
     try_lock_file_nonblocking,
     unlock_file,
     write_private_text,
@@ -580,13 +581,18 @@ def _resolve_agy_cli_dir_from_environment(environment: Mapping[str, str] | None)
     )
 
     if environment is not None:
-        if raw_source := str(environment.get(AGY_SOURCE_CLI_DIR_ENV) or "").strip():
-            candidate_src = Path(raw_source).expanduser()
+        if (
+            (raw_source := str(environment.get(AGY_SOURCE_CLI_DIR_ENV) or "").strip())
+            and (candidate_src := safe_expanduser(raw_source)) is not None
+        ):
             with suppress(OSError):
                 return candidate_src.resolve()
             return candidate_src
-        if raw_home := str(environment.get("HOME") or environment.get("USERPROFILE") or "").strip():
-            candidate = Path(raw_home).expanduser() / ".gemini" / "antigravity-cli"
+        if (
+            (raw_home := str(environment.get("HOME") or environment.get("USERPROFILE") or "").strip())
+            and (expanded_home := safe_expanduser(raw_home)) is not None
+        ):
+            candidate = expanded_home / ".gemini" / "antigravity-cli"
             if (pointed := read_isolated_agy_source_cli_dir(candidate)) is not None:
                 return pointed
             with suppress(OSError):

@@ -20,6 +20,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import BaseModel, ConfigDict, Field
 
 from forersi.reporting import BASELINE_ID
+from forersi.utils.paths import safe_expanduser
 from forersi.workflow_runtimes.exploration_pool.operator_intent import operator_intent_file_path
 from forersi.workflow_runtimes.handoffs.briefing import check_boundary_rotation_due
 from forersi.workflow_runtimes.monitoring.budget_pacing import find_managed_inner_directories
@@ -285,7 +286,9 @@ def validate_scope_and_design_plan(
     mode self-downgrade attempts.
     """
     workflow = maintainer.workflow
-    raw_repo_path = Path(plan.repository_root).expanduser()
+    raw_repo_path = safe_expanduser(plan.repository_root)
+    if raw_repo_path is None:
+        raise ToolError(f"`repository_root` is not a valid path: `{plan.repository_root}`.")
     if is_restored and (raw_repo_path / ".git").exists():
         repository_root = raw_repo_path.resolve()
     else:
@@ -347,7 +350,11 @@ def validate_scope_and_design_plan(
 
     clean_proto: str | None = None
     if plan.readonly_prototype_path and plan.readonly_prototype_path.strip():
-        proto = Path(plan.readonly_prototype_path.strip()).expanduser()
+        proto = safe_expanduser(plan.readonly_prototype_path.strip())
+        if proto is None:
+            raise ToolError(
+                f"`readonly_prototype_path` does not exist on disk: {plan.readonly_prototype_path}"
+            )
         if not proto.is_absolute():
             proto = (workflow.session_directory / proto).resolve()
         if not proto.is_file():
@@ -890,7 +897,9 @@ def validate_zero_code_closure_disproof(
             cand_anchor = spec[idx + 1 :].strip()
             if not raw_path or not cand_anchor:
                 continue
-            cand_in = Path(raw_path).expanduser()
+            cand_in = safe_expanduser(raw_path)
+            if cand_in is None:
+                continue
             if cand_in.is_absolute():
                 roots = [cand_in.resolve()]
             else:
@@ -1004,7 +1013,11 @@ def resolve_paths(
     """Validate and resolve relative or absolute existing file paths against `base_dir`."""
     verified: list[str] = []
     for raw in clean_nonempty_texts(raw_paths):
-        cand = Path(raw).expanduser()
+        cand = safe_expanduser(raw)
+        if cand is None:
+            if must_exist:
+                raise ToolError(f"{label} `{raw}` does not exist inside `{base_dir}`.")
+            continue
         resolved = cand if (cand.is_absolute() or base_dir is None) else (base_dir / cand)
         if not resolved.exists():
             if must_exist:

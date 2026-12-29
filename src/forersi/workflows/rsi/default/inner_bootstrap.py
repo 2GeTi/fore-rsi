@@ -52,7 +52,7 @@ from forersi.sessions.manager import (
     stop_workflow_and_terminal,
     unbind_session_storage,
 )
-from forersi.utils.paths import remove_directory_tree, write_private_text
+from forersi.utils.paths import remove_directory_tree, safe_expanduser, write_private_text
 from forersi.utils.process import BACKGROUND_PROCESS_FLAGS
 from forersi.utils.terminal import run_terminal
 from forersi.workflow_runtimes.exploration_pool import EXPLORATIONS_DIR_NAME
@@ -285,7 +285,9 @@ async def stage_managed_inner_session_files(
 
     explicit_inner_file: Path | None = None
     if inner_task_file and inner_task_file.strip():
-        raw_inner_task = Path(inner_task_file.strip()).expanduser()
+        raw_inner_task = safe_expanduser(inner_task_file.strip())
+        if raw_inner_task is None:
+            raise ToolError(f"`inner_task_file` does not exist on disk: {inner_task_file}")
         resolved_inner_task = (
             raw_inner_task.resolve()
             if raw_inner_task.is_absolute()
@@ -1030,10 +1032,10 @@ def _resolve_target_inner_workflow_defaults(
 
     for raw_spec in candidates:
         with suppress(Exception):
-            spec_path = Path(raw_spec).expanduser()
+            spec_path = safe_expanduser(raw_spec)
             loaded_cls = (
                 load_workflow_class_from_directory(spec_path.resolve())
-                if spec_path.is_dir()
+                if spec_path is not None and spec_path.is_dir()
                 else load_workflow_class(raw_spec)
             )
             if loaded_cls.workflow_name != workflow.workflow_name:

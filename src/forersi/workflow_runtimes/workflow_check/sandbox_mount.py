@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any, cast
 
 from forersi.config import AgentConfig, WorkflowConfig
+from forersi.utils.paths import safe_expanduser
 from forersi.workflow_runtimes.base_agent import BaseAgent
 from forersi.workflow_runtimes.base_workflow import BaseWorkflow, ReferenceSession
 from forersi.workflow_runtimes.runtime import loader
@@ -909,8 +910,12 @@ def _read_recorded_session_workflow_spec(session_dir: Path) -> str | None:
             payload = json.loads(active_wf.read_text(encoding="utf-8"))
             if isinstance(payload, Mapping) and payload.get("status") == "active":
                 wf_dir = str(payload.get("workflow_dir") or "").strip()
-                if wf_dir and Path(wf_dir).expanduser().is_dir():
-                    return str(Path(wf_dir).expanduser().resolve())
+                if (
+                    wf_dir
+                    and (expanded_wf := safe_expanduser(wf_dir)) is not None
+                    and expanded_wf.is_dir()
+                ):
+                    return str(expanded_wf.resolve())
                 host_spec = str(payload.get("host_workflow_spec") or "").strip()
                 if host_spec and host_spec != "generic":
                     return host_spec

@@ -39,7 +39,7 @@ from forersi.sessions.manager import (
     unbind_session_storage,
 )
 from forersi.sessions.portability import rebase_relocated_session_directory
-from forersi.utils.paths import resolve_project_path, write_private_text
+from forersi.utils.paths import resolve_project_path, safe_expanduser, write_private_text
 from forersi.utils.process import process_create_time, terminate_local_pid_tree
 from forersi.utils.terminal import run_terminal, terminal_attached_clients
 from forersi.workflow_runtimes.runtime.workflow_runner import WorkflowRunner
@@ -130,8 +130,9 @@ async def run_new_workflow(config: Config, terminal: TuiRunner, arguments: Seque
                     config.workflow.workflow_name
                 )
                 config.workflow.references = tuple(
-                    str(Path(reference).expanduser().resolve())
-                    if Path(reference).expanduser().is_dir()
+                    str(expanded_ref.resolve())
+                    if (expanded_ref := safe_expanduser(reference)) is not None
+                    and expanded_ref.is_dir()
                     else reference
                     for reference in config.workflow.references
                 )
@@ -567,7 +568,10 @@ async def start_interactive_host(
                 +-- published --> spawn daemon reaper thread --> return
     """
     session_dir = WorkflowRunner.session_directory(config.output_dir, cast(str, config.session))
-    log_path = (config.logging.file or WorkflowRunner.host_log_path(session_dir)).expanduser()
+    raw_log = config.logging.file or WorkflowRunner.host_log_path(session_dir)
+    log_path = safe_expanduser(raw_log)
+    if log_path is None:
+        raise ValueError(f"Invalid --log-file path: {str(raw_log)!r}.")
     log_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     boot_log_path = log_path.with_name(".workflow-boot.log")
     from forersi.workflow_runtimes.handoffs.quota_recovery import (

@@ -29,6 +29,7 @@ from forersi.agent_runtimes.usage.summary import (
 )
 from forersi.config import WorkflowConfig
 from forersi.reporting import BASELINE_ID
+from forersi.utils.paths import safe_expanduser
 from forersi.workflow_runtimes.exploration_pool import (
     EXPLORATION_DB_FILENAME,
     EXPLORATIONS_DIR_NAME,
@@ -331,9 +332,13 @@ def _collect_retired_workspace_dirs(workflow: RsiDefaultWorkflow) -> set[Path]:
     """Return resolved workspace paths belonging to `retired` outer workflow candidates."""
     retired_dirs: set[Path] = set()
     for item in workflow.exploration_pool.list():
-        if item.status == "retired" and item.code_workspace_path:
+        if (
+            item.status == "retired"
+            and item.code_workspace_path
+            and (expanded_ws := safe_expanduser(item.code_workspace_path)) is not None
+        ):
             with suppress(OSError):
-                retired_dirs.add(Path(item.code_workspace_path).expanduser().resolve())
+                retired_dirs.add(expanded_ws.resolve())
     return retired_dirs
 
 
@@ -362,7 +367,10 @@ def revert_inner_workflow_if_active(
         return None
     if not cand.code_workspace_path:
         return None
-    retired_dir = Path(cand.code_workspace_path).expanduser().resolve()
+    expanded_retired = safe_expanduser(cand.code_workspace_path)
+    if expanded_retired is None:
+        return None
+    retired_dir = expanded_retired.resolve()
     retired_dirs = _collect_retired_workspace_dirs(workflow)
     retired_dirs.add(retired_dir)
 
@@ -371,10 +379,11 @@ def revert_inner_workflow_if_active(
         target_dirs.append(inner_dir.resolve())
     output_root = workflow.session_directory.parent.resolve()
     for ref in workflow.checkpoint.candidate_inner_sessions.get(cid, ()):
+        expanded_ref = safe_expanduser(ref)
+        if expanded_ref is None:
+            continue
         cand_inner = (
-            Path(ref).expanduser().resolve()
-            if Path(ref).is_absolute()
-            else (output_root / ref).resolve()
+            expanded_ref.resolve() if expanded_ref.is_absolute() else (output_root / ref).resolve()
         )
         if cand_inner.is_dir() and cand_inner not in target_dirs:
             target_dirs.append(cand_inner)
@@ -478,9 +487,13 @@ def revert_inner_workflow_if_active(
                 revoked_class_name = str(active_payload.get("class_name") or "")
                 raw_prev_wf = str(active_payload.get("previous_workflow_dir") or "").strip()
                 raw_prev_snap = str(active_payload.get("previous_snapshot_dir") or "").strip()
-                if raw_prev_wf and raw_prev_snap:
+                if (
+                    raw_prev_wf
+                    and raw_prev_snap
+                    and (expanded_prev_wf := safe_expanduser(raw_prev_wf)) is not None
+                ):
                     with suppress(OSError):
-                        if Path(raw_prev_wf).expanduser().resolve() == fallback_target.resolve():
+                        if expanded_prev_wf.resolve() == fallback_target.resolve():
                             fallback_snapshot_dir = Path(raw_prev_snap)
             elif active_status in ("rolled_back", "rejected"):
                 raw_fb_snap = str(active_payload.get("fallback_snapshot_dir") or "").strip()
@@ -550,7 +563,8 @@ def _resolve_stable_fallback_workflow_dir(
     retired_dirs: set[Path] | None = None,
 ) -> Path | None:
     """Resolve the prior non-retired stable workflow directory (`previous_workflow_dir`, latest mature, or `#0`)."""
-    suspect = Path(suspect_dir.strip()).expanduser().resolve() if suspect_dir.strip() else None
+    expanded_suspect = safe_expanduser(suspect_dir.strip()) if suspect_dir.strip() else None
+    suspect = expanded_suspect.resolve() if expanded_suspect is not None else None
     excluded = (
         set(retired_dirs) if retired_dirs is not None else _collect_retired_workspace_dirs(workflow)
     )
@@ -559,14 +573,14 @@ def _resolve_stable_fallback_workflow_dir(
     active_status = str(active_payload.get("status") or "").strip().lower()
     if active_status in ("rolled_back", "rejected"):
         rejected_wf = str(active_payload.get("workflow_dir") or "").strip()
-        if rejected_wf:
+        if rejected_wf and (expanded_rejected := safe_expanduser(rejected_wf)) is not None:
             with suppress(OSError):
-                excluded.add(Path(rejected_wf).expanduser().resolve())
+                excluded.add(expanded_rejected.resolve())
 
     raw_prev = str(active_payload.get("previous_workflow_dir") or "").strip()
-    if raw_prev:
+    if raw_prev and (expanded_prev := safe_expanduser(raw_prev)) is not None:
         with suppress(OSError):
-            prev_resolved = Path(raw_prev).expanduser().resolve()
+            prev_resolved = expanded_prev.resolve()
             if prev_resolved.is_dir() and prev_resolved not in excluded:
                 return prev_resolved
     mature_dirs = [

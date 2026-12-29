@@ -45,6 +45,7 @@ from forersi.utils.paths import (
     read_json_object,
     read_jsonl_objects,
     resolve_project_path,
+    safe_expanduser,
     write_private_text,
 )
 from forersi.workflow_runtimes.knowledge.store import KNOWLEDGE_DIR_NAME
@@ -290,7 +291,11 @@ def canonicalize_workflow_spec(workflow_spec: str) -> str:
         return spec
 
     raw_path, class_suffix = split_workflow_spec_class_suffix(spec)
-    candidate = Path(raw_path).expanduser()
+    candidate = safe_expanduser(raw_path)
+    if candidate is None:
+        if looks_like_workflow_path_spec(raw_path):
+            raise ValueError(f"Workflow path could not be expanded: {workflow_spec!r}.")
+        return spec
     if looks_like_workflow_path_spec(raw_path) or (
         candidate.is_dir() and (candidate / "workflow.py").is_file()
     ):
@@ -911,8 +916,8 @@ def detect_active_session_workflow_snapshot_dir(session_dir: Path) -> Path | Non
         else parsed_active.get("fallback_snapshot_dir")
     )
     if isinstance(raw_snap, str) and raw_snap.strip():
-        cand = Path(raw_snap.strip()).expanduser()
-        if cand.is_dir() and (cand / "workflow.py").is_file():
+        cand = safe_expanduser(raw_snap.strip())
+        if cand is not None and cand.is_dir() and (cand / "workflow.py").is_file():
             return cand.resolve()
     return None
 
@@ -945,7 +950,9 @@ def resolve_local_workflow_directory(
 ) -> Path | None:
     """Resolve `spec` (`<dir>`, `<dir>/workflow.py`, or `<dir>/workflow.py:Class`) to `<dir>` when local."""
     if isinstance(spec, Path):
-        expanded = spec.expanduser()
+        expanded = safe_expanduser(spec)
+        if expanded is None:
+            return None
         if expanded.is_dir():
             return expanded.resolve()
         if expanded.is_file() and expanded.name == "workflow.py":
@@ -955,7 +962,9 @@ def resolve_local_workflow_directory(
     if not cleaned or cleaned in discover_builtin_workflows():
         return None
     raw_path, _ = split_workflow_spec_class_suffix(cleaned)
-    candidate = Path(raw_path).expanduser()
+    candidate = safe_expanduser(raw_path)
+    if candidate is None:
+        return None
     if not candidate.is_absolute() and base_dir is not None and (base_dir / candidate).exists():
         candidate = base_dir / candidate
     if candidate.is_dir() and (candidate / "workflow.py").is_file():

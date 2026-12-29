@@ -12,6 +12,7 @@ from typing import ClassVar
 
 from pydantic import Field
 
+from forersi.utils.paths import safe_expanduser
 from forersi.workflow_runtimes.base_agent import BaseAgent
 from forersi.workflow_runtimes.handoffs.turn_errors import AgentStepSubmissionError
 from forersi.workflow_runtimes.knowledge.shared_docs import resolve_scoped_cache_namespace
@@ -108,11 +109,11 @@ class SidecarKnowledgeSurveyWorkflow(
         if await self.rotate_lead_if_needed(agent):
             agent = await self.ensure_lead_member(workspace_id)
 
-        evidence_paths = [
-            Path(raw).expanduser().resolve()
-            for raw in (*self.checkpoint.cached_repos, *self.checkpoint.cached_literature)
-            if Path(raw).expanduser().exists()
-        ]
+        evidence_paths: list[Path] = []
+        for raw in (*self.checkpoint.cached_repos, *self.checkpoint.cached_literature):
+            expanded = safe_expanduser(raw)
+            if expanded is not None and expanded.exists():
+                evidence_paths.append(expanded.resolve())
         for cache_sub in (self.shared_cache.repos_dir, self.shared_cache.literature_dir):
             if cache_sub.is_dir() and cache_sub.resolve() not in evidence_paths:
                 evidence_paths.append(cache_sub.resolve())

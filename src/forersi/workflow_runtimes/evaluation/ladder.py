@@ -33,7 +33,7 @@ from typing import Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, FiniteFloat, model_validator
 
-from forersi.utils.paths import write_private_text
+from forersi.utils.paths import safe_expanduser, write_private_text
 from forersi.utils.process import (
     BACKGROUND_PROCESS_FLAGS,
     is_pid_alive,
@@ -2473,8 +2473,11 @@ def _resolve_reference_workspace_candidates(session_root: Path) -> tuple[Path, .
     def _push(raw: str | Path | None) -> None:
         if not raw:
             return
+        expanded = safe_expanduser(raw)
+        if expanded is None:
+            return
         with suppress(OSError, ValueError):
-            p = Path(raw).expanduser().resolve()
+            p = expanded.resolve()
             if p.is_dir() and p != session_root and p not in seen:
                 seen.add(p)
                 candidates.append(p)
@@ -2620,7 +2623,12 @@ def _collect_contract_readonly_roots(
                 session_root=session_root,
                 shared_root=shared_root,
             )
-            p = Path(expanded_entry).expanduser()
+            p = safe_expanduser(expanded_entry)
+            if p is None:
+                readonly_errors.append(
+                    f"Declared `readonly_paths` entry `{raw_entry}` could not be expanded as a valid path."
+                )
+                continue
             if p.is_absolute():
                 _add(p, explicit=True)
                 continue

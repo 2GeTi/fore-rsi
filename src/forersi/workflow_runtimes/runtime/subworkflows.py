@@ -43,7 +43,7 @@ from forersi.agent_runtimes.tools.tool_output_folding import fold_oversized_text
 from forersi.agent_runtimes.usage.pricing import estimate_call_cost, load_pricing_overrides
 from forersi.agent_runtimes.usage.summary import TokenUsage
 from forersi.config import ReasoningEffort, WorkflowConfig
-from forersi.utils.paths import remove_directory_tree, write_private_text
+from forersi.utils.paths import remove_directory_tree, safe_expanduser, write_private_text
 from forersi.workflow_runtimes.types import RequiredText, WorkflowState
 
 if TYPE_CHECKING:
@@ -498,7 +498,10 @@ def read_subworkflow_bindings(session_directory: Path) -> tuple[SubworkflowBindi
         ):
             resolved_dir = local_fallback
         else:
-            resolved_dir = Path(raw_dir).expanduser().resolve()
+            expanded_raw_dir = safe_expanduser(raw_dir)
+            resolved_dir = (
+                expanded_raw_dir.resolve() if expanded_raw_dir is not None else local_fallback
+            )
         if resolved_dir == session_root:
             continue
         wf_name = str(
@@ -1107,12 +1110,14 @@ def materialize_subworkflow_task(task: str | Path, *, subworkflow_directory: Pat
         if not task_path.is_file():
             raise FileNotFoundError(f"Subworkflow task file does not exist: {task_path}")
         return task_path
-    maybe_path = Path(task).expanduser()
     is_existing_file = False
+    maybe_path: Path | None = None
     if "\n" not in task and len(task) <= 1024:
-        with suppress(OSError):
-            is_existing_file = maybe_path.is_file()
-    if is_existing_file:
+        maybe_path = safe_expanduser(task)
+        if maybe_path is not None:
+            with suppress(OSError):
+                is_existing_file = maybe_path.is_file()
+    if is_existing_file and maybe_path is not None:
         return maybe_path.resolve()
     task_text = task.strip()
     if not task_text:
@@ -1512,11 +1517,15 @@ async def delegate_subagent(
             "pass `harness='agy'`, `'codex'`, `'claude'`, or `'pi'`."
         )
 
-    cwd = (
-        Path(working_directory).expanduser().resolve()
-        if working_directory
-        else caller.base_workflow.agent_working_directory
-    )
+    if working_directory:
+        expanded_cwd = safe_expanduser(working_directory)
+        if expanded_cwd is None:
+            raise ToolError(
+                f"working_directory does not exist or is not a directory: {working_directory}"
+            )
+        cwd = expanded_cwd.resolve()
+    else:
+        cwd = caller.base_workflow.agent_working_directory
     if not cwd.is_dir():
         raise ToolError(f"working_directory does not exist or is not a directory: {cwd}")
     session_root = caller.base_workflow.session_directory.resolve()

@@ -49,6 +49,7 @@ from forersi.utils.paths import (
     read_json_object,
     remove_directory_tree,
     resolve_project_path,
+    safe_expanduser,
     write_private_text,
 )
 from forersi.utils.process import process_create_time
@@ -330,8 +331,9 @@ class WorkflowRunner:
                 cache_dir is None
                 and isinstance(saved_cache := record.get("cache_dir"), str)
                 and saved_cache
+                and (expanded_cache := safe_expanduser(saved_cache)) is not None
             ):
-                resolved_cache = Path(saved_cache).expanduser().resolve()
+                resolved_cache = expanded_cache.resolve()
             observed = self.observe_workflow_state(
                 WorkflowState(record.get("state", WorkflowState.UNKNOWN)),
                 record.get("pid"),
@@ -956,9 +958,11 @@ class WorkflowRunner:
             saved_builtin: str | None = None
             if isinstance(saved_task, str) and saved_task:
                 rebased_internal_task = rebase_session_internal_path(saved_task, session_root)
-                candidate_task = Path(rebased_internal_task).expanduser()
-                if candidate_task.is_file() and (
-                    not relocated_copy or is_inside(candidate_task, session_root)
+                candidate_task = safe_expanduser(rebased_internal_task)
+                if (
+                    candidate_task is not None
+                    and candidate_task.is_file()
+                    and (not relocated_copy or is_inside(candidate_task, session_root))
                 ):
                     saved_resolved = candidate_task.resolve()
                 else:
@@ -970,8 +974,12 @@ class WorkflowRunner:
                 saved_builtin = builtin_task_name_for_path(
                     saved_resolved if saved_resolved is not None else saved_task
                 )
+            requested_expanded = (
+                safe_expanduser(requested.task) if requested.task is not None else None
+            )
             requested_resolved = (
-                resolve_task_path(requested.task) or requested.task.expanduser().resolve()
+                resolve_task_path(requested.task)
+                or (requested_expanded.resolve() if requested_expanded is not None else None)
                 if requested.task is not None
                 else None
             )
@@ -1357,10 +1365,10 @@ class WorkflowRunner:
         resolved_task: Path | None = None
         if isinstance(saved_task, str) and saved_task:
             rebased_internal_task = rebase_session_internal_path(saved_task, session_root)
-            candidate_task = Path(rebased_internal_task).expanduser()
+            candidate_task = safe_expanduser(rebased_internal_task)
             resolved_task = (
                 candidate_task.resolve()
-                if candidate_task.is_file()
+                if candidate_task is not None and candidate_task.is_file()
                 else rebase_task_file_path(saved_task, session_root=session_root)
             )
         sibling_cache = (sibling_output_dir.parent / "cache").resolve()
@@ -1380,8 +1388,9 @@ class WorkflowRunner:
             and isinstance(saved_cache, str)
             and saved_cache
             and is_directory_usable_for_cache(saved_cache)
+            and (expanded_cache := safe_expanduser(saved_cache)) is not None
         ):
-            resolved_cache = Path(saved_cache).expanduser().resolve()
+            resolved_cache = expanded_cache.resolve()
         saved_refs = tuple(
             ref.name
             if ref.directory.parent == sibling_output_dir and ref.directory.name == ref.name
@@ -1771,10 +1780,11 @@ class WorkflowRunner:
                             ):
                                 external_git_common_dirs.add(common)
         cache_root = (
-            Path(saved_cache_dir).expanduser().resolve()
+            expanded_saved_cache.resolve()
             if isinstance(saved_cache_dir, str)
             and saved_cache_dir
             and is_directory_usable_for_cache(saved_cache_dir)
+            and (expanded_saved_cache := safe_expanduser(saved_cache_dir)) is not None
             else resolve_project_path(Path("./cache"))
         )
         if owned_cleanup_targets:
@@ -2202,9 +2212,8 @@ def parse_saved_reference_sessions(
         directory = entry.get("directory")
         if isinstance(name, str) and name and isinstance(directory, str) and directory:
             sibling_dir = (output_dir / name).resolve() if output_dir is not None else None
-            resolved_dir = (
-                None if is_foreign_os_path(directory) else Path(directory).expanduser().resolve()
-            )
+            expanded_dir = None if is_foreign_os_path(directory) else safe_expanduser(directory)
+            resolved_dir = expanded_dir.resolve() if expanded_dir is not None else None
             if (
                 prefer_sibling
                 and sibling_dir is not None

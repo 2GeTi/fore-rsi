@@ -49,6 +49,7 @@ from forersi.utils.paths import (
     merge_and_link_shared_subdir,
     read_unique_lines,
     remove_directory_tree,
+    safe_expanduser,
     unlink_link_or_junction,
     write_private_bytes,
     write_private_text,
@@ -1382,10 +1383,13 @@ def _normalize_raw_skill_specs(
         raw = str(entry).strip()
         if not raw:
             continue
-        expanded = Path(raw).expanduser()
-        path_exists = expanded.exists() or (
-            not expanded.is_absolute() and (base_wd / expanded).exists()
-        )
+        expanded = safe_expanduser(raw)
+        path_exists = False
+        if expanded is not None:
+            with suppress(OSError):
+                path_exists = expanded.exists() or (
+                    not expanded.is_absolute() and (base_wd / expanded).exists()
+                )
         parts = (raw,) if ("," not in raw or path_exists) else tuple(raw.split(","))
         for part in parts:
             cleaned = part.strip()
@@ -1426,9 +1430,9 @@ def _resolve_single_skill_spec(
 
     # Check relative path in `base_wd` if it exists and contains at least one leaf `SKILL.md`
     # (skipping a top-level `skills/` folder that contains only README files and zero skills).
-    local_candidate = (base_wd / raw).expanduser()
+    local_candidate = safe_expanduser(base_wd / raw)
     root_paths = {root_dir for _, root_dir in roots}
-    if local_candidate.exists() and local_candidate.resolve() not in root_paths:
+    if local_candidate is not None and local_candidate.exists() and local_candidate.resolve() not in root_paths:
         if local_candidate.is_file() and local_candidate.name == SKILL_FILENAME:
             return [(local_candidate.parent.resolve(), "path")]
         if local_candidate.is_dir():
@@ -1582,7 +1586,9 @@ def _expand_explicit_skill_path(
     raw_label: str,
 ) -> list[Path]:
     """Validate an explicit filesystem skill path and expand it to 1+ leaf skill directories."""
-    expanded = path_spec.expanduser()
+    expanded = safe_expanduser(path_spec)
+    if expanded is None:
+        raise ValueError(f"Skill path not found: {raw_label}")
     candidate = expanded.resolve() if expanded.is_absolute() else (base_wd / expanded).resolve()
     if not candidate.exists():
         raise ValueError(f"Skill path not found: {raw_label}")
@@ -2068,8 +2074,8 @@ def _read_source_dir_pointer(pointer_path: Path) -> Path | None:
         return None
     with suppress(OSError, UnicodeError):
         raw = pointer_path.read_text(encoding="utf-8", errors="replace").strip()
-        if raw:
-            return Path(raw).expanduser().resolve()
+        if raw and (expanded := safe_expanduser(raw)) is not None:
+            return expanded.resolve()
     return None
 
 

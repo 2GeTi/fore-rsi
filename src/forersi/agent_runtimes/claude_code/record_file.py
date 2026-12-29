@@ -30,6 +30,7 @@ from forersi.utils.paths import (
     link_directory,
     read_json_object,
     read_jsonl_objects,
+    safe_expanduser,
     unlink_link_or_junction,
     write_private_text,
 )
@@ -95,7 +96,10 @@ def prepare_claude_session(member: Path, profile: Path) -> tuple[list[str], str]
         write_private_text(record, json.dumps(binding))
 
     conversation = str(UUID(str(binding["id"])))
-    old_profile = Path(str(binding["native_profile"])).expanduser().resolve()
+    expanded_old_profile = safe_expanduser(str(binding["native_profile"]))
+    old_profile = (
+        expanded_old_profile.resolve() if expanded_old_profile is not None else resolved_profile
+    )
     if old_profile != resolved_profile:
         if "transcript_link" not in binding and (old_projects := old_profile / "projects").is_dir():
             for candidate in sorted(old_projects.glob(f"*/{conversation}.jsonl")):
@@ -644,7 +648,7 @@ def mirror_claude_binding(
     ):
         return True
     raw_profile = str(binding.get("native_profile") or "").strip()
-    profile_dir = Path(raw_profile).expanduser() if raw_profile else default_profile
+    profile_dir = (safe_expanduser(raw_profile) if raw_profile else None) or default_profile
     native_candidates: list[Path] = []
     bound_link_present = False
     raw_prev = binding.get("previous_transcript_links")

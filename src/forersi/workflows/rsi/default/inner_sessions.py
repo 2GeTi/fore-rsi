@@ -37,7 +37,7 @@ from forersi.sessions.manager import (
     stop_session,
     stop_workflow_and_terminal,
 )
-from forersi.utils.paths import write_private_text
+from forersi.utils.paths import safe_expanduser, write_private_text
 from forersi.workflow_runtimes.base_workflow import BaseWorkflow
 from forersi.workflow_runtimes.exploration_pool.coordinator_loop import enqueue_coordinator_event
 from forersi.workflow_runtimes.exploration_pool.cycle_checkpoint import load_pool_checkpoint
@@ -209,9 +209,13 @@ def extract_reference_session_directories(
                     resolved_refs.add(ref_dir.resolve())
                 continue
             raw_dir = entry.get("directory") if isinstance(entry, Mapping) else None
-            if isinstance(raw_dir, str) and raw_dir.strip():
+            if (
+                isinstance(raw_dir, str)
+                and raw_dir.strip()
+                and (expanded_dir := safe_expanduser(raw_dir)) is not None
+            ):
                 with suppress(OSError):
-                    resolved_refs.add(Path(raw_dir).expanduser().resolve())
+                    resolved_refs.add(expanded_dir.resolve())
     return frozenset(resolved_refs)
 
 
@@ -378,16 +382,17 @@ def detect_distinct_inner_task_file(workflow: RsiDefaultWorkflow) -> Path | None
     """Return a distinct `--task <path>` declared inside the outer RSI task requirements, if any."""
     outer_task = workflow.config.task.resolve() if workflow.config.task is not None else None
     if workflow.checkpoint.staged_inner_task_file:
-        staged_raw = Path(workflow.checkpoint.staged_inner_task_file).expanduser()
-        for candidate in (
-            staged_raw.resolve()
-            if staged_raw.is_absolute()
-            else (workflow.session_directory / staged_raw).resolve(),
-            (workflow.working_directory / staged_raw).resolve(),
-            (Path.cwd() / staged_raw).resolve(),
-        ):
-            if candidate.is_file() and candidate != outer_task:
-                return candidate
+        staged_raw = safe_expanduser(workflow.checkpoint.staged_inner_task_file)
+        if staged_raw is not None:
+            for candidate in (
+                staged_raw.resolve()
+                if staged_raw.is_absolute()
+                else (workflow.session_directory / staged_raw).resolve(),
+                (workflow.working_directory / staged_raw).resolve(),
+                (Path.cwd() / staged_raw).resolve(),
+            ):
+                if candidate.is_file() and candidate != outer_task:
+                    return candidate
 
     texts: list[str] = []
     if outer_task is not None and outer_task.is_file():
@@ -407,7 +412,9 @@ def detect_distinct_inner_task_file(workflow: RsiDefaultWorkflow) -> Path | None
             token = match.group(1).strip().strip("\"'`")
             if not token or token.startswith("$"):
                 continue
-            raw_cand = Path(token).expanduser()
+            raw_cand = safe_expanduser(token)
+            if raw_cand is None:
+                continue
             if raw_cand.is_absolute():
                 search_candidates: list[Path] = [raw_cand.resolve()]
             else:

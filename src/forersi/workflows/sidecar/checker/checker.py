@@ -22,7 +22,7 @@ from forersi.agent_runtimes.tools.tool_mcp import register_agent_tool
 from forersi.agent_runtimes.usage.saved_transcript import list_saved_member_transcript_files
 from forersi.config import AgentConfig, WorkflowConfig
 from forersi.reporting import BASELINE_ID
-from forersi.utils.paths import write_private_text
+from forersi.utils.paths import safe_expanduser, write_private_text
 from forersi.utils.prompt_renderer import format_human_list
 from forersi.workflow_runtimes.base_agent import BaseAgent, ExpectedToolCalls
 from forersi.workflow_runtimes.evaluation.report import (
@@ -1146,7 +1146,8 @@ class CheckerAgent(BaseAgent):
         except ValidationError as error:
             raise ToolError(str(error)) from error
         for raw_path in verdict.inspected_primary_paths:
-            if not Path(raw_path).expanduser().exists():
+            expanded = safe_expanduser(raw_path)
+            if expanded is None or not expanded.exists():
                 raise ToolError(
                     f"`inspected_primary_paths` entry `{raw_path}` does not exist on disk."
                 )
@@ -1331,7 +1332,8 @@ class CheckerAgent(BaseAgent):
         for cid, spec in active_req.specs.items():
             verdict = by_id[cid]
             for raw_path in verdict.inspected_primary_paths:
-                if not Path(raw_path).expanduser().exists():
+                expanded = safe_expanduser(raw_path)
+                if expanded is None or not expanded.exists():
                     raise ToolError(
                         f"`inspected_primary_paths` entry `{raw_path}` does not exist on disk."
                     )
@@ -1652,10 +1654,10 @@ def _normalize_verdict_card_list(
         cleaned = raw.strip().strip("`'\"").replace("\\", "/")
         if not cleaned:
             continue
-        cand_path = Path(cleaned)
+        cand_path = safe_expanduser(cleaned)
         rel_str = cleaned
-        if cand_path.is_absolute():
-            resolved_cand = cand_path.expanduser().resolve(strict=False)
+        if cand_path is not None and cand_path.is_absolute():
+            resolved_cand = cand_path.resolve(strict=False)
             if resolved_cand.is_relative_to(resolved_staging):
                 rel_str = resolved_cand.relative_to(resolved_staging).as_posix()
             elif resolved_published is not None and resolved_cand.is_relative_to(resolved_published):

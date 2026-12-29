@@ -36,6 +36,7 @@ from forersi.utils.paths import (
     exclusive_file_lock,
     is_link_or_junction,
     read_unique_lines,
+    safe_expanduser,
     write_private_text,
 )
 
@@ -157,7 +158,7 @@ def recorded_member_sqlite_home(workflow: Path, record: Path) -> Path | None:
         row = cursor.fetchone()
     if row is None or not row[0]:
         return None
-    return Path(str(row[0])).expanduser()
+    return safe_expanduser(str(row[0]))
 
 
 def _strip_encrypted_content_fields(payload: object) -> bool:
@@ -430,10 +431,12 @@ def discard_member_thread(workflow: Path, record: Path) -> bool:
                 recorded_homes.append(resolved_h)
             if resolved_h not in recorded_sqlite_homes:
                 recorded_sqlite_homes.append(resolved_h)
-        if sqlite_str:
-            sqlite_path = Path(sqlite_str).expanduser()
-            if sqlite_path not in recorded_sqlite_homes:
-                recorded_sqlite_homes.append(sqlite_path)
+        if (
+            sqlite_str
+            and (sqlite_path := safe_expanduser(sqlite_str)) is not None
+            and sqlite_path not in recorded_sqlite_homes
+        ):
+            recorded_sqlite_homes.append(sqlite_path)
 
     with open_thread_index(write=True) as index:
         for active_table in ("codex_threads", "codex_subagent_threads"):
@@ -526,10 +529,12 @@ def discard_member_thread(workflow: Path, record: Path) -> bool:
                     recorded_homes.append(extra_home)
                 if extra_home not in recorded_sqlite_homes:
                     recorded_sqlite_homes.append(extra_home)
-            if env_sqlite := os.environ.get("CODEX_SQLITE_HOME", "").strip():
-                env_sqlite_path = Path(env_sqlite).expanduser()
-                if env_sqlite_path not in recorded_sqlite_homes:
-                    recorded_sqlite_homes.append(env_sqlite_path)
+            if (
+                (env_sqlite := os.environ.get("CODEX_SQLITE_HOME", "").strip())
+                and (env_sqlite_path := safe_expanduser(env_sqlite)) is not None
+                and env_sqlite_path not in recorded_sqlite_homes
+            ):
+                recorded_sqlite_homes.append(env_sqlite_path)
             for candidate_home in recorded_homes:
                 if not candidate_home.is_dir():
                     continue
@@ -709,20 +714,26 @@ async def remove_codex_workflow_storage(
         codex_home_raw, sqlite_home_raw, _, thread_id = row
         is_in_session_home = False
         with suppress(OSError):
-            codex_home_path = Path(codex_home_raw).expanduser()
-            resolved_codex_home = codex_home_path.resolve()
-            sqlite_inside = not sqlite_home_raw or Path(
-                sqlite_home_raw
-            ).expanduser().resolve().is_relative_to(resolved_workflow)
-            sessions_dir = codex_home_path / "sessions"
-            sessions_inside = not (
-                sessions_dir.exists() or is_link_or_junction(sessions_dir)
-            ) or sessions_dir.resolve().is_relative_to(resolved_workflow)
-            is_in_session_home = (
-                resolved_codex_home.is_relative_to(resolved_workflow)
-                and sqlite_inside
-                and sessions_inside
-            )
+            codex_home_path = safe_expanduser(codex_home_raw)
+            if codex_home_path is not None:
+                resolved_codex_home = codex_home_path.resolve()
+                if not sqlite_home_raw:
+                    sqlite_inside = True
+                else:
+                    sqlite_expanded = safe_expanduser(sqlite_home_raw)
+                    sqlite_inside = (
+                        sqlite_expanded is not None
+                        and sqlite_expanded.resolve().is_relative_to(resolved_workflow)
+                    )
+                sessions_dir = codex_home_path / "sessions"
+                sessions_inside = not (
+                    sessions_dir.exists() or is_link_or_junction(sessions_dir)
+                ) or sessions_dir.resolve().is_relative_to(resolved_workflow)
+                is_in_session_home = (
+                    resolved_codex_home.is_relative_to(resolved_workflow)
+                    and sqlite_inside
+                    and sessions_inside
+                )
         if is_in_session_home:
             in_session_thread_ids.append(thread_id)
         else:

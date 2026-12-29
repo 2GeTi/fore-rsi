@@ -29,6 +29,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from forersi.agent_runtimes import canonical_harness_name
 from forersi.agent_runtimes.tools.tool_mcp import register_agent_tool
 from forersi.config import AgentConfig, WorkflowConfig
+from forersi.utils.paths import safe_expanduser
 from forersi.utils.prompt_renderer import merge_prompts
 from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent
 from forersi.workflow_runtimes.exploration_pool.coordinator_loop import (
@@ -256,7 +257,11 @@ class BaseCoordinatorAgent(BaseAgent):
             "complete_closeout_verification", summary, followup_directions
         )
         for raw_path in (p.strip() for p in (inspected_primary_paths or ()) if p and p.strip()):
-            resolved = Path(raw_path).expanduser()
+            resolved = safe_expanduser(raw_path)
+            if resolved is None:
+                raise ToolError(
+                    f"`inspected_primary_paths` entry `{raw_path}` does not exist on disk."
+                )
             if not resolved.is_absolute():
                 resolved = (self.workflow.session_directory / resolved).resolve()
             if not resolved.exists():

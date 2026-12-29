@@ -59,7 +59,12 @@ from forersi.agent_runtimes.tools.tool_output_folding import fold_oversized_text
 from forersi.agent_runtimes.usage.pricing import load_pricing_overrides
 from forersi.config import AgentConfig, ReasoningEffort
 from forersi.sessions.location import CONTEXT_SCOPE_ROOT_ENV
-from forersi.utils.paths import replace_path, stage_runtime_asset, write_private_text
+from forersi.utils.paths import (
+    replace_path,
+    safe_expanduser,
+    stage_runtime_asset,
+    write_private_text,
+)
 from forersi.utils.terminal import terminal_executable
 from forersi.workflow_runtimes.knowledge.skills import (
     stage_isolated_pi_dir,
@@ -686,9 +691,10 @@ class PiAgentRuntime(AgentRuntime):
             **self.member_session_key_overrides(),
         }
         raw_pi_dir = base_overrides.get("PI_CODING_AGENT_DIR")
+        expanded_pi_dir = safe_expanduser(raw_pi_dir) if raw_pi_dir else None
         source_pi_dir = (
-            Path(raw_pi_dir).expanduser().resolve()
-            if raw_pi_dir
+            expanded_pi_dir.resolve()
+            if expanded_pi_dir is not None
             else resolve_profile_config_dir("pi", profile_id, ensure_links=True).resolve()
         )
         isolated_pi_dir = stage_isolated_pi_dir(
@@ -1253,9 +1259,10 @@ class PiAgentRuntime(AgentRuntime):
         """Probe offline whether Pi has valid credentials, caching positive checks on disk."""
         model = adapt_pi_google_model_provider(model, environment=environment)
         raw_pi_dir = (environment.get("PI_CODING_AGENT_DIR") or "").strip()
+        expanded_pi_dir = safe_expanduser(raw_pi_dir) if raw_pi_dir else None
         pi_dir = (
-            Path(raw_pi_dir).expanduser().resolve()
-            if raw_pi_dir
+            expanded_pi_dir.resolve()
+            if expanded_pi_dir is not None
             else default_harness_config_dir("pi").resolve()
         )
         env_key_digest = hashlib.sha256(
@@ -1593,9 +1600,10 @@ class PiAgentRuntime(AgentRuntime):
             pricing_overrides=load_pricing_overrides(),
         )
         raw_pi_dir = (environment.get("PI_CODING_AGENT_DIR") or "").strip()
+        expanded_pi_dir = safe_expanduser(raw_pi_dir) if raw_pi_dir else None
         source_pi_dir = (
-            Path(raw_pi_dir).expanduser().resolve()
-            if raw_pi_dir
+            expanded_pi_dir.resolve()
+            if expanded_pi_dir is not None
             else resolve_profile_config_dir("pi", effective_profile, ensure_links=True).resolve()
         )
         with TemporaryDirectory(prefix="forersi-pi-iso-") as isolated_root:

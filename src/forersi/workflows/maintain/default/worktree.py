@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING
 from mcp.server.mcpserver.exceptions import ToolError
 
 from forersi.reporting import BASELINE_ID
+from forersi.utils.paths import safe_expanduser
 from forersi.utils.process import BACKGROUND_PROCESS_FLAGS
 from forersi.workflow_runtimes.exploration_pool import ExplorationItem
 from forersi.workflow_runtimes.workflow_check.hygiene import (
@@ -119,8 +120,12 @@ def resolve_active_maintainer_worktree(maintainer: MaintainerAgent) -> Path:
                 return Path(item.code_workspace_path).resolve()
         except FileNotFoundError:
             pass
-    if maintainer.workflow.checkpoint.repository_root:
-        repo = Path(maintainer.workflow.checkpoint.repository_root).expanduser().resolve()
+    if (
+        maintainer.workflow.checkpoint.repository_root
+        and (expanded_repo := safe_expanduser(maintainer.workflow.checkpoint.repository_root))
+        is not None
+    ):
+        repo = expanded_repo.resolve()
         if repo.is_dir():
             return repo
     return Path.cwd().resolve()
@@ -168,8 +173,11 @@ def resolve_authoritative_hotspot_root(
         ):
             return Path(item.code_workspace_path).resolve()
 
-    if workflow.checkpoint.repository_root:
-        repo = Path(workflow.checkpoint.repository_root).expanduser().resolve()
+    if (
+        workflow.checkpoint.repository_root
+        and (expanded_repo := safe_expanduser(workflow.checkpoint.repository_root)) is not None
+    ):
+        repo = expanded_repo.resolve()
         if repo.is_dir():
             return repo
 
@@ -245,8 +253,11 @@ def resolve_worktree_base_revision(
             merge_base = run_git_query(resolved_wt, ["merge-base", ref_name, "HEAD"]).strip()
             if merge_base and merge_base != cur_head:
                 return merge_base
-        if workflow.checkpoint.repository_root:
-            repo_path = Path(workflow.checkpoint.repository_root).expanduser().resolve()
+        if (
+            workflow.checkpoint.repository_root
+            and (expanded_repo := safe_expanduser(workflow.checkpoint.repository_root)) is not None
+        ):
+            repo_path = expanded_repo.resolve()
             repo_head = run_git_query(repo_path, ["rev-parse", "HEAD"]).strip()
             if repo_head and repo_head != cur_head:
                 return (
@@ -260,8 +271,11 @@ def resolve_worktree_base_revision(
         parent_sha = run_git_query(parent, ["rev-parse", "HEAD"]).strip()
         if parent_sha:
             return parent_sha
-    if workflow.checkpoint.repository_root:
-        repo_path = Path(workflow.checkpoint.repository_root).expanduser().resolve()
+    if (
+        workflow.checkpoint.repository_root
+        and (expanded_repo := safe_expanduser(workflow.checkpoint.repository_root)) is not None
+    ):
+        repo_path = expanded_repo.resolve()
         if (repo_path / ".git").exists():
             return run_git_query(repo_path, ["rev-parse", "HEAD"]).strip() or None
     return None

@@ -7,9 +7,12 @@ from __future__ import annotations
 
 import os
 import tempfile
+from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, ClassVar, Literal
+
+from forersi.utils.paths import safe_expanduser
 
 if TYPE_CHECKING:
     from tyro.conf import Positional, Suppress, arg
@@ -37,6 +40,16 @@ type CanonicalHarness = Literal["pi", "codex", "claude", "antigravity"]
 type ReasoningEffort = Literal["off", "minimal", "low", "medium", "high", "xhigh", "max"]
 type UiLanguage = Literal["en", "zh"]
 type WorkspacePermission = Literal["read_only", "read_exec", "read_write"]
+
+
+def _expanded_path_exists(raw_path: str) -> bool:
+    """Return whether `raw_path` expands to an existing path without failing on invalid tildes."""
+    expanded = safe_expanduser(raw_path)
+    if expanded is None:
+        return False
+    with suppress(OSError):
+        return expanded.exists()
+    return False
 
 
 @dataclass
@@ -142,11 +155,7 @@ class WorkflowConfig:
             raise ValueError("--max-attempts must be at least 1.")
         normalized_refs: list[str] = []
         for entry in self.references:
-            parts = (
-                (entry,)
-                if "," not in entry or Path(entry).expanduser().exists()
-                else entry.split(",")
-            )
+            parts = (entry,) if "," not in entry or _expanded_path_exists(entry) else entry.split(",")
             for part in parts:
                 cleaned = part.strip()
                 if cleaned and cleaned not in normalized_refs:
@@ -154,11 +163,7 @@ class WorkflowConfig:
         self.references = tuple(normalized_refs)
         normalized_skills: list[str] = []
         for entry in self.skills:
-            parts = (
-                (entry,)
-                if "," not in entry or Path(entry).expanduser().exists()
-                else entry.split(",")
-            )
+            parts = (entry,) if "," not in entry or _expanded_path_exists(entry) else entry.split(",")
             for part in parts:
                 cleaned = part.strip()
                 if cleaned and cleaned not in normalized_skills:
@@ -166,11 +171,7 @@ class WorkflowConfig:
         self.skills = tuple(normalized_skills)
         normalized_kbs: list[str] = []
         for entry in self.knowledge:
-            parts = (
-                (entry,)
-                if "," not in entry or Path(entry).expanduser().exists()
-                else entry.split(",")
-            )
+            parts = (entry,) if "," not in entry or _expanded_path_exists(entry) else entry.split(",")
             for part in parts:
                 cleaned = part.strip()
                 if cleaned and cleaned not in normalized_kbs:

@@ -35,7 +35,7 @@ from forersi.agent_runtimes.usage.saved_transcript import (
 from forersi.agent_runtimes.usage.summary import collect_session_usage
 from forersi.config import WorkflowConfig
 from forersi.sessions.location import is_foreign_os_path
-from forersi.utils.paths import prune_covered_directories
+from forersi.utils.paths import prune_covered_directories, safe_expanduser
 from forersi.workflow_runtimes.evaluation.metrics import (
     FRONTIER_BRIEF_FILENAME,
     comparable_groups,
@@ -581,7 +581,9 @@ def resolve_monitored_session_target(
         raise ValueError(f"Invalid monitored session reference: {session_ref!r}")
     normalized = cleaned.replace("\\", "/").rstrip("/")
     foreign_os_path = is_foreign_os_path(cleaned)
-    raw_path = Path(cleaned).expanduser() if not foreign_os_path else Path(normalized)
+    raw_path = safe_expanduser(cleaned) if not foreign_os_path else Path(normalized)
+    if raw_path is None:
+        raise ValueError(f"Invalid monitored session path: {session_ref!r}")
     looks_like_path = (
         foreign_os_path or "/" in normalized or raw_path.is_absolute() or len(raw_path.parts) > 1
     )
@@ -964,12 +966,13 @@ def normalize_workflow_source_targets(workflow_dir: str) -> frozenset[str]:
     if not cleaned:
         return frozenset()
     targets = {cleaned}
-    with suppress(OSError):
-        resolved = Path(cleaned).expanduser().resolve()
-        if resolved.name == "workflow.py":
-            resolved = resolved.parent
-        targets.add(str(resolved))
-        targets.add(str(resolved / "workflow.py"))
+    if (expanded := safe_expanduser(cleaned)) is not None:
+        with suppress(OSError):
+            resolved = expanded.resolve()
+            if resolved.name == "workflow.py":
+                resolved = resolved.parent
+            targets.add(str(resolved))
+            targets.add(str(resolved / "workflow.py"))
     return frozenset(targets)
 
 
@@ -980,10 +983,11 @@ def matches_workflow_source(raw_source: str | None, targets: frozenset[str]) -> 
         return False
     if cleaned in targets:
         return True
-    with suppress(OSError):
-        resolved = Path(cleaned).expanduser().resolve()
-        package_dir = resolved.parent if resolved.name == "workflow.py" else resolved
-        return str(resolved) in targets or str(package_dir) in targets
+    if (expanded := safe_expanduser(cleaned)) is not None:
+        with suppress(OSError):
+            resolved = expanded.resolve()
+            package_dir = resolved.parent if resolved.name == "workflow.py" else resolved
+            return str(resolved) in targets or str(package_dir) in targets
     return False
 
 
@@ -1457,7 +1461,10 @@ def collect_target_accessible_directories(
             for item in pool_items:
                 if not item.code_workspace_path:
                     continue
-                workspace_path = Path(item.code_workspace_path).expanduser().resolve()
+                expanded_ws = safe_expanduser(item.code_workspace_path)
+                if expanded_ws is None:
+                    continue
+                workspace_path = expanded_ws.resolve()
                 if not workspace_path.is_dir() or workspace_path.is_relative_to(resolved_target):
                     continue
                 # Collapse per-node worktree/checkout directories under a shared `workspaces/` or

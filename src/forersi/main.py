@@ -57,8 +57,11 @@ async def main(args: Sequence[str] | None = None) -> None:
         )
 
         anchor_cwd = builtin_task_name_for_path(config.workflow.task) is not None
-    config.output_dir = resolve_project_path(config.output_dir, anchor_to_cwd=anchor_cwd)
-    config.cache_dir = resolve_project_path(config.cache_dir, anchor_to_cwd=anchor_cwd)
+    try:
+        config.output_dir = resolve_project_path(config.output_dir, anchor_to_cwd=anchor_cwd)
+        config.cache_dir = resolve_project_path(config.cache_dir, anchor_to_cwd=anchor_cwd)
+    except ValueError as error:
+        usage_error(str(error))
     supplied_options = supplied_option_names(arguments)
     explicit_output_dir = "--output-dir" in supplied_options
     explicit_cache_dir = config.cache_dir if "--cache-dir" in supplied_options else None

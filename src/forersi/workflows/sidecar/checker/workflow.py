@@ -23,7 +23,7 @@ from pydantic import ValidationError
 from forersi.agent_runtimes import canonical_harness_name
 from forersi.config import WorkflowConfig
 from forersi.reporting import BASELINE_ID
-from forersi.utils.paths import prune_covered_directories
+from forersi.utils.paths import prune_covered_directories, safe_expanduser
 from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent
 from forersi.workflow_runtimes.exploration_pool import (
     ACTIVE_EXPLORATION_STATUSES,
@@ -553,21 +553,22 @@ class SidecarCheckerWorkflow(
             if isinstance(raw_comments, Sequence) and not isinstance(raw_comments, str):
                 extra_texts.extend(str(c) for c in raw_comments if c)
         if submission_file:
-            raw_file = Path(submission_file.strip()).expanduser()
-            file_path = (
-                raw_file.resolve()
-                if raw_file.is_absolute()
-                else (self.session_directory.resolve() / raw_file).resolve()
-            )
-            if file_path.is_file():
-                with suppress(OSError, UnicodeError, json.JSONDecodeError):
-                    parsed = json.loads(file_path.read_text(encoding="utf-8"))
-                    if isinstance(parsed, Mapping):
-                        if isinstance(parsed.get("goal"), str):
-                            extra_texts.append(parsed["goal"])
-                        comments = parsed.get("task_comments")
-                        if isinstance(comments, Sequence) and not isinstance(comments, str):
-                            extra_texts.extend(str(c) for c in comments if c)
+            raw_file = safe_expanduser(submission_file.strip())
+            if raw_file is not None:
+                file_path = (
+                    raw_file.resolve()
+                    if raw_file.is_absolute()
+                    else (self.session_directory.resolve() / raw_file).resolve()
+                )
+                if file_path.is_file():
+                    with suppress(OSError, UnicodeError, json.JSONDecodeError):
+                        parsed = json.loads(file_path.read_text(encoding="utf-8"))
+                        if isinstance(parsed, Mapping):
+                            if isinstance(parsed.get("goal"), str):
+                                extra_texts.append(parsed["goal"])
+                            comments = parsed.get("task_comments")
+                            if isinstance(comments, Sequence) and not isinstance(comments, str):
+                                extra_texts.extend(str(c) for c in comments if c)
         resolved = self.resolve_target_session_dir(extra_texts=extra_texts)
         db_file = resolved / EXPLORATIONS_DIR_NAME / EXPLORATION_DB_FILENAME
         if resolved == self.session_directory.resolve() or not db_file.is_file():

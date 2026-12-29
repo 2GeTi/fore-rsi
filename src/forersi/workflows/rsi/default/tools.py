@@ -26,7 +26,7 @@ from forersi.agent_runtimes.tools.tool_mcp import register_agent_tool
 from forersi.config import AgentConfig, WorkflowConfig
 from forersi.reporting import BASELINE_ID
 from forersi.sessions.location import resolve_local_workflow_spec_dir
-from forersi.utils.paths import read_jsonl_objects, write_private_text
+from forersi.utils.paths import read_jsonl_objects, safe_expanduser, write_private_text
 from forersi.utils.prompt_renderer import merge_prompts
 from forersi.workflow_runtimes.base_agent import BaseAgent, ExpectedToolCalls
 from forersi.workflow_runtimes.evaluation.report import ExperimentMetricResult, MetricTarget
@@ -570,8 +570,8 @@ class SupervisorAgent(BaseAgent):
 
         verified: list[str] = []
         for raw in review.inspected_files:
-            p = Path(raw.strip()).expanduser()
-            if not p.exists():
+            p = safe_expanduser(raw.strip())
+            if p is None or not p.exists():
                 raise ToolError(f"`inspected_files` path `{raw}` does not exist on disk.")
             verified.append(str(p.resolve()))
         primary_evidence = [
@@ -1004,7 +1004,8 @@ class CheckerAgent(BaseAgent):
             raise ToolError(str(error)) from error
 
         for raw in audit.inspected_candidate_files:
-            if not Path(raw.strip()).expanduser().exists():
+            p = safe_expanduser(raw.strip())
+            if p is None or not p.exists():
                 raise ToolError(f"`inspected_candidate_files` entry `{raw}` does not exist.")
         if (
             self.audit_candidate_dir is not None
@@ -1052,7 +1053,8 @@ class CheckerAgent(BaseAgent):
             raise ToolError(str(error)) from error
 
         for raw in decision.inspected_inner_records:
-            if not Path(raw.strip()).expanduser().exists():
+            p = safe_expanduser(raw.strip())
+            if p is None or not p.exists():
                 raise ToolError(f"`inspected_inner_records` entry `{raw}` does not exist.")
         if (
             decision.approved
@@ -1081,10 +1083,11 @@ def _matches_candidate_workflow_path(raw_path: object, cand_dir: Path) -> bool:
     resolved_dir = resolve_local_workflow_spec_dir(raw_path.strip())
     if resolved_dir is not None and resolved_dir.resolve() == cand_dir:
         return True
-    with suppress(OSError):
-        raw_p = Path(raw_path.strip()).expanduser().resolve()
-        if raw_p == cand_dir or (raw_p.name == "workflow.py" and raw_p.parent == cand_dir):
-            return True
+    if (expanded := safe_expanduser(raw_path.strip())) is not None:
+        with suppress(OSError):
+            raw_p = expanded.resolve()
+            if raw_p == cand_dir or (raw_p.name == "workflow.py" and raw_p.parent == cand_dir):
+                return True
     return False
 
 

@@ -28,6 +28,7 @@ from forersi.config import AgentConfig, WorkflowConfig
 from forersi.utils.paths import (
     prune_covered_directories,
     remove_directory_tree,
+    safe_expanduser,
     write_private_text,
 )
 from forersi.utils.prompt_renderer import merge_prompts
@@ -638,7 +639,8 @@ class KnowledgeAgent(BaseAgent):
             raise ToolError(str(error)) from error
 
         for raw_path in submission.inspected_primary_paths:
-            if not Path(raw_path).expanduser().exists():
+            expanded = safe_expanduser(raw_path)
+            if expanded is None or not expanded.exists():
                 raise ToolError(
                     f"`inspected_primary_paths` entry `{raw_path}` does not exist on disk."
                 )
@@ -804,7 +806,8 @@ class SurveyKnowledgeAgent(KnowledgeAgent):
             ("cached_literature", screening.cached_literature),
         ):
             for raw_path in raw_list:
-                if not Path(raw_path).expanduser().exists():
+                expanded = safe_expanduser(raw_path)
+                if expanded is None or not expanded.exists():
                     raise ToolError(f"`{field_label}` entry `{raw_path}` does not exist on disk.")
 
         self.pending_screening = screening
@@ -969,8 +972,11 @@ class KnowledgeWorkflowBase[
         """Resolve the 5-tier target knowledge directory purely read-only without mutating checkpoint state."""
         if self.attached_parent is not None:
             return self.attached_parent.knowledge_store.directory.resolve()
-        if saved_out := (self.checkpoint.output_target_dir or "").strip():
-            return Path(saved_out).expanduser().resolve()
+        if (
+            (saved_out := (self.checkpoint.output_target_dir or "").strip())
+            and (expanded_out := safe_expanduser(saved_out)) is not None
+        ):
+            return expanded_out.resolve()
 
         rev = self.task.current_task
         env_out = (
@@ -1407,8 +1413,8 @@ class KnowledgeWorkflowBase[
                 else ""
             )
             if raw_wd:
-                cand = Path(raw_wd).expanduser()
-                if cand.is_dir():
+                cand = safe_expanduser(raw_wd)
+                if cand is not None and cand.is_dir():
                     working_dir = cand.resolve()
         if working_dir is None:
             fallback_wd = self.repository_root_or_cwd()
@@ -1494,12 +1500,20 @@ class KnowledgeWorkflowBase[
 
         expected_target_dir = self.resolve_target_knowledge_dir()
         expected_overlay_dir = self.resolve_paired_overlay_dir(expected_target_dir)
-        target_dir = Path(state.target_knowledge_dir).expanduser().resolve()
-        paired_overlay_dir = (
-            Path(state.overlay_knowledge_dir).expanduser().resolve()
-            if state.overlay_knowledge_dir
-            else None
+        expanded_target = safe_expanduser(state.target_knowledge_dir)
+        expanded_overlay = (
+            safe_expanduser(state.overlay_knowledge_dir) if state.overlay_knowledge_dir else None
         )
+        if expanded_target is None or (state.overlay_knowledge_dir and expanded_overlay is None):
+            logger.warning(
+                "Clearing staged knowledge under {} because persisted target path is invalid.",
+                staging_dir,
+            )
+            await asyncio.to_thread(self.clear_staging_workspace)
+            self._refresh_mounted_knowledge_stores()
+            return None
+        target_dir = expanded_target.resolve()
+        paired_overlay_dir = expanded_overlay.resolve() if expanded_overlay is not None else None
         if target_dir != expected_target_dir or paired_overlay_dir != expected_overlay_dir:
             logger.warning(
                 "Clearing staged knowledge under {} because target changed ({} -> {}).",
@@ -1580,16 +1594,28 @@ class KnowledgeWorkflowBase[
         # Stage: reuse matching private staging tree on resume (`pending_review` jumps straight to
         # blind review at 0 authoring tokens; `drafting` repairs in place without losing edits).
         existing_state = await asyncio.to_thread(self.read_staged_state)
+        existing_target = (
+            safe_expanduser(existing_state.target_knowledge_dir)
+            if existing_state is not None
+            else None
+        )
+        existing_overlay = (
+            safe_expanduser(existing_state.overlay_knowledge_dir)
+            if existing_state is not None and existing_state.overlay_knowledge_dir
+            else None
+        )
         staging_matches = (
             existing_state is not None
             and staging_dir.is_dir()
-            and Path(existing_state.target_knowledge_dir).expanduser().resolve() == target_dir
+            and existing_target is not None
+            and existing_target.resolve() == target_dir
             and (
-                Path(existing_state.overlay_knowledge_dir).expanduser().resolve()
+                (existing_overlay.resolve() if existing_overlay is not None else None)
                 if existing_state.overlay_knowledge_dir
                 else None
             )
             == paired_overlay_dir
+            and (not existing_state.overlay_knowledge_dir or existing_overlay is not None)
             and existing_state.base_tree_digest == before_digest
         )
         if (
@@ -2150,7 +2176,9 @@ def _extract_knowledge_task_submission(
 
     parsed: KnowledgeTaskSubmission
     if submission_file:
-        raw_path = Path(submission_file.strip()).expanduser()
+        raw_path = safe_expanduser(submission_file.strip())
+        if raw_path is None:
+            raise ToolError(f"`submission_file` does not exist on disk: `{submission_file}`.")
         target_path = (
             raw_path.resolve()
             if raw_path.is_absolute()
@@ -2200,7 +2228,7 @@ def _collect_nested_strings(value: object, out: list[str]) -> None:
 
 
 def _normalize_task_python(path: Path) -> Path:
-    expanded = Path(os.path.abspath(path.expanduser()))
+    expanded = Path(os.path.abspath(safe_expanduser(path) or path))
     with suppress(OSError):
         return expanded.parent.resolve() / expanded.name
     return expanded
@@ -2225,7 +2253,9 @@ def _is_isolated_task_python(python_exe: Path) -> bool:
 
 
 def _venv_python_for_root(env_root: Path) -> Path | None:
-    expanded = env_root.expanduser()
+    expanded = safe_expanduser(env_root)
+    if expanded is None:
+        return None
     candidates = (
         (
             expanded / "Scripts" / "python.exe",
@@ -2276,8 +2306,8 @@ def _extract_python_from_texts(
             candidate_paths.append(match.group(0).rstrip(".,;:)]}'\"`"))
 
         for raw_path in candidate_paths:
-            cand = Path(raw_path).expanduser()
-            if not cand.is_absolute() or not _is_usable_task_python(cand):
+            cand = safe_expanduser(raw_path)
+            if cand is None or not cand.is_absolute() or not _is_usable_task_python(cand):
                 continue
             normalized = _normalize_task_python(cand)
             if _is_isolated_task_python(normalized):
@@ -2296,8 +2326,12 @@ def _extract_python_from_texts(
             raw_dir = (match.group(1) or match.group(2) or match.group(3) or "").rstrip(".,;:)]}")
             if not raw_dir:
                 continue
-            venv_dir = Path(raw_dir).expanduser()
-            if venv_dir.is_absolute() and (found := _venv_python_for_root(venv_dir)) is not None:
+            venv_dir = safe_expanduser(raw_dir)
+            if (
+                venv_dir is not None
+                and venv_dir.is_absolute()
+                and (found := _venv_python_for_root(venv_dir)) is not None
+            ):
                 return found
     return fallback_system
 
@@ -2334,13 +2368,17 @@ def _extract_env_var_assignments(var_name: str, texts: Sequence[str]) -> list[st
             val = (match.group(1) or match.group(2) or match.group(3) or "").strip()
             if not val:
                 continue
-            cleaned_parts = [
-                part.strip()
-                for part in val.split(os.pathsep)
-                if part.strip()
-                and not part.strip().startswith("$")
-                and Path(part.strip()).expanduser().is_dir()
-            ]
+            cleaned_parts: list[str] = []
+            for raw_part in val.split(os.pathsep):
+                part = raw_part.strip()
+                if not part or part.startswith("$"):
+                    continue
+                expanded_part = safe_expanduser(part)
+                if expanded_part is None:
+                    continue
+                with suppress(OSError):
+                    if expanded_part.is_dir():
+                        cleaned_parts.append(part)
             if cleaned_parts:
                 found.append(os.pathsep.join(cleaned_parts))
     return found
@@ -2381,8 +2419,8 @@ def _inspect_target_session_pool_env_clues(
                     "experimenting",
                     "queued_for_experiment",
                 ):
-                    ws_cand = Path(raw_ws.strip()).expanduser()
-                    if ws_cand.is_dir():
+                    ws_cand = safe_expanduser(raw_ws.strip())
+                    if ws_cand is not None and ws_cand.is_dir():
                         resolved_ws = ws_cand.resolve()
                         if resolved_ws not in seen_ws:
                             seen_ws.add(resolved_ws)
@@ -2424,13 +2462,17 @@ def _discover_target_session_python(
     # Explicit env bindings win even when ForeRSI is editable-installed in the same venv.
     for env_key in ("FRSI_PYTHON", "PYTHON"):
         if raw_py := env_vars.get(env_key, "").strip():
-            cand = Path(raw_py).expanduser()
-            if cand.is_absolute() and _is_usable_task_python(cand):
+            cand = safe_expanduser(raw_py)
+            if cand is not None and cand.is_absolute() and _is_usable_task_python(cand):
                 return str(_normalize_task_python(cand))
     for env_key in ("VIRTUAL_ENV", "CONDA_PREFIX"):
         if raw_dir := env_vars.get(env_key, "").strip():
-            venv_dir = Path(raw_dir).expanduser()
-            if venv_dir.is_absolute() and (found := _venv_python_for_root(venv_dir)) is not None:
+            venv_dir = safe_expanduser(raw_dir)
+            if (
+                venv_dir is not None
+                and venv_dir.is_absolute()
+                and (found := _venv_python_for_root(venv_dir)) is not None
+            ):
                 return str(found)
 
     if py_from_task := _extract_python_from_texts(task_texts, prefer_isolated_only=True):

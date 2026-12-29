@@ -27,6 +27,7 @@ from forersi.utils.paths import (
     merge_and_link_shared_subdir,
     read_json_object,
     remove_directory_tree,
+    safe_expanduser,
     unlink_link_or_junction,
     write_private_bytes,
     write_private_text,
@@ -159,10 +160,12 @@ def _resolve_primary_home_for_profiles_root(
     with suppress(OSError):
         if marker.is_file():
             raw_recorded = marker.read_text(encoding="utf-8", errors="replace").strip()
-            if raw_recorded:
-                recorded_path = Path(raw_recorded).expanduser()
-                if recorded_path.is_dir():
-                    return recorded_path.resolve()
+            if (
+                raw_recorded
+                and (recorded_path := safe_expanduser(raw_recorded)) is not None
+                and recorded_path.is_dir()
+            ):
+                return recorded_path.resolve()
     inferred = _infer_existing_primary_home(profiles_root, harness=harness)
     owner = inferred if inferred is not None else resolved_home
     if persist:
@@ -214,8 +217,11 @@ def is_promoted_profile_dir(profile_dir: Path) -> bool:
 
 def is_known_local_claude_profile(profile_path: str | Path, *, home: Path | None = None) -> bool:
     """Return whether `profile_path` is the local default `~/.claude` or an isolated Claude profile."""
+    expanded = safe_expanduser(profile_path)
+    if expanded is None:
+        return False
     try:
-        candidate = Path(profile_path).expanduser().resolve()
+        candidate = expanded.resolve()
     except OSError:
         return False
     if candidate == default_harness_config_dir("claude", home=home).resolve():
@@ -416,7 +422,11 @@ def harness_launch_environment_overrides(
             else {}
         )
         ambient = os.environ.get(env_var, "").strip()
-        if ambient and default_dir == Path(ambient).expanduser():
+        if (
+            ambient
+            and (expanded_ambient := safe_expanduser(ambient)) is not None
+            and default_dir == expanded_ambient
+        ):
             return {**default_unsets, env_var: ambient}
         return {
             **default_unsets,

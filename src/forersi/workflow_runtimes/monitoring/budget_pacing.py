@@ -33,7 +33,7 @@ from forersi.sessions.location import (
     is_foreign_os_path,
     read_session_workflow_record,
 )
-from forersi.utils.paths import write_private_text
+from forersi.utils.paths import safe_expanduser, write_private_text
 from forersi.workflow_runtimes.exploration_pool.task_state import (
     DEFAULT_KNOWLEDGE_CURATION_INTERVAL,
     TASK_DIR_NAME,
@@ -1043,8 +1043,12 @@ def resolve_session_reference_directory(
     normalized = cleaned.replace("\\", "/").rstrip("/")
     foreign_path = is_foreign_os_path(cleaned)
     if not foreign_path:
-        direct_candidate = Path(cleaned).expanduser()
-        if ("/" in normalized or direct_candidate.is_absolute()) and direct_candidate.is_dir():
+        direct_candidate = safe_expanduser(cleaned)
+        if (
+            direct_candidate is not None
+            and ("/" in normalized or direct_candidate.is_absolute())
+            and direct_candidate.is_dir()
+        ):
             return direct_candidate.resolve()
     leaf_name = normalized.rsplit("/", 1)[-1].strip()
     if not leaf_name or leaf_name in {".", ".."}:

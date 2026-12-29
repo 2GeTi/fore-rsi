@@ -65,6 +65,7 @@ from forersi.config import AgentConfig, ReasoningEffort
 from forersi.sessions.location import is_isolated_session_cwd
 from forersi.utils.paths import (
     append_unique_lines,
+    safe_expanduser,
     write_private_text,
 )
 from forersi.utils.terminal import (
@@ -417,7 +418,9 @@ class AntigravityAgentRuntime(AgentRuntime):
         )
         host_home = resolve_host_home().resolve()
         source_home_raw = profile_overrides.get("HOME") or profile_overrides.get("USERPROFILE")
-        source_home = Path(source_home_raw).expanduser() if source_home_raw else host_home
+        source_home = (
+            (safe_expanduser(source_home_raw) if source_home_raw else None) or host_home
+        )
         member_home_root = (
             agy_isolated_workflow_homes_root(self.workflow_directory, home=host_home)
             / self.get_agent_file_path("").name

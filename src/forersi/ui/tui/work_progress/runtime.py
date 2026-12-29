@@ -18,7 +18,7 @@ from urllib.parse import urlparse
 from urllib.request import url2pathname
 
 import forersi
-from forersi.utils.paths import replace_path, write_private_text
+from forersi.utils.paths import replace_path, safe_expanduser, write_private_text
 from forersi.utils.terminal import run_terminal
 
 __all__ = [
@@ -196,9 +196,10 @@ def consume_staged_runtime_pythonpath() -> None:
     for raw_entry in raw_pythonpath.split(os.pathsep):
         if not raw_entry:
             continue
-        candidate = Path(raw_entry).expanduser()
-        if candidate.name == PROGRESS_RUNTIME_DIR_NAME or (
-            active_runtime is not None and candidate == active_runtime
+        candidate = safe_expanduser(raw_entry)
+        if candidate is not None and (
+            candidate.name == PROGRESS_RUNTIME_DIR_NAME
+            or (active_runtime is not None and candidate == active_runtime)
         ):
             continue
         kept_entries.append(raw_entry)

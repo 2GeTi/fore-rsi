@@ -87,7 +87,12 @@ from forersi.agent_runtimes.tools.tool_mcp import (
 )
 from forersi.agent_runtimes.usage.pricing import float_field, int_field
 from forersi.config import AgentConfig, ReasoningEffort, WorkspacePermission
-from forersi.utils.paths import append_unique_lines, stage_runtime_asset, write_private_text
+from forersi.utils.paths import (
+    append_unique_lines,
+    safe_expanduser,
+    stage_runtime_asset,
+    write_private_text,
+)
 from forersi.workflow_runtimes.handoffs.turn_errors import CLAUDE_THINKING_SIGNATURE_RE
 
 __all__ = [
@@ -262,7 +267,12 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         Called by `sessions.host` before session creation and by `AgentRuntime.start()`.
         """
         if launcher := os.environ.get("FORERSI_CLAUDE_EXECUTABLE"):
-            executable = resolve_cli_executable(os.path.expanduser(launcher))
+            expanded_launcher = safe_expanduser(launcher)
+            executable = (
+                resolve_cli_executable(str(expanded_launcher))
+                if expanded_launcher is not None
+                else None
+            )
             if executable is None:
                 raise FileNotFoundError(
                     f"FORERSI_CLAUDE_EXECUTABLE is not an executable: {launcher!r}"
@@ -889,8 +899,12 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                             if isinstance(item, str) and item:
                                 candidate_links.append(Path(item))
                     raw_prof = parsed.get("native_profile")
-                    if isinstance(raw_prof, str) and raw_prof.strip():
-                        native_profiles.append(Path(raw_prof.strip()).expanduser())
+                    if (
+                        isinstance(raw_prof, str)
+                        and raw_prof.strip()
+                        and (prof_path := safe_expanduser(raw_prof.strip())) is not None
+                    ):
+                        native_profiles.append(prof_path)
         if conv_id:
             owned_jsonl = session_directory(self.get_agent_file_path("")) / f"{conv_id}.jsonl"
             for link_path in candidate_links:
@@ -1521,10 +1535,10 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
     @classmethod
     async def is_authenticated(cls, executable: Path, environment: dict[str, str]) -> bool:
         """Return whether `claude auth status --json` reports `loggedIn: true`."""
+        raw_claude_dir = environment.get("CLAUDE_CONFIG_DIR")
         config_dir = (
-            Path(environment["CLAUDE_CONFIG_DIR"]).expanduser()
-            if environment.get("CLAUDE_CONFIG_DIR")
-            else resolve_profile_config_dir("claude")
+            (safe_expanduser(raw_claude_dir) if raw_claude_dir else None)
+            or resolve_profile_config_dir("claude")
         )
         is_default = config_dir.resolve() == default_harness_config_dir("claude").resolve()
         effective_environment = (

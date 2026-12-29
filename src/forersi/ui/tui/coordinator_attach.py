@@ -29,7 +29,7 @@ from forersi.agent_runtimes.pane_state import member_pane_key
 from forersi.config import WorkflowConfig, read_ui_language, ui_language_path
 from forersi.sessions.manager import resolve_session_storage
 from forersi.ui.tui.tui_runner import sanitized_terminal_env
-from forersi.utils.paths import read_json_object
+from forersi.utils.paths import read_json_object, safe_expanduser
 from forersi.utils.process import BACKGROUND_PROCESS_FLAGS
 from forersi.utils.terminal import (
     list_terminal_panes,
@@ -197,11 +197,13 @@ def run_coordinator_attach_cli(argv: Sequence[str] | None = None) -> int:
     target_session = parsed.session.strip()
     if not target_session:
         return 2
-    session_directory = (
-        Path(parsed.session_dir).expanduser().resolve()
-        if parsed.session_dir
-        else resolve_default_session_directory(target_session)
-    )
+    if parsed.session_dir:
+        expanded_session_dir = safe_expanduser(parsed.session_dir)
+        if expanded_session_dir is None:
+            return 2
+        session_directory = expanded_session_dir.resolve()
+    else:
+        session_directory = resolve_default_session_directory(target_session)
     return run_local_coordinator_attach(
         session_name=target_session,
         session_directory=session_directory,

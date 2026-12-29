@@ -22,6 +22,7 @@ from pathlib import Path
 from forersi.utils.paths import (
     exclusive_file_lock,
     read_json_object,
+    safe_expanduser,
     write_private_bytes,
     write_private_text,
 )
@@ -266,8 +267,11 @@ def _read_profile_subscription_expiry(metadata: Mapping[str, object] | None) -> 
 
 def resolve_agy_membership_ledger_path(*, home: Path | None = None) -> Path:
     """Return optional local `agy_membership_ledger.json` path (overridable via env var)."""
-    if override := os.environ.get(AGY_MEMBERSHIP_LEDGER_ENV_VAR, "").strip():
-        return Path(override).expanduser()
+    if (
+        (override := os.environ.get(AGY_MEMBERSHIP_LEDGER_ENV_VAR, "").strip())
+        and (expanded_override := safe_expanduser(override)) is not None
+    ):
+        return expanded_override
     return resolve_host_home(home) / ".gemini" / "antigravity" / "agy_membership_ledger.json"
 
 

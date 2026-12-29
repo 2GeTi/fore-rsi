@@ -31,6 +31,7 @@ from pydantic import (
     field_validator,
 )
 
+from forersi.utils.paths import safe_expanduser
 from forersi.workflow_runtimes.evaluation.report import (
     ExecutionMode,
     ExperimentMetricResult,
@@ -227,15 +228,17 @@ def looks_like_local_file_path_description(
                         node_roots=node_roots,
                     )
                 )
-            candidate = Path(raw_path_text).expanduser()
-            probes.append(candidate)
-            if not candidate.is_absolute():
-                probes.extend(root / candidate for root in search_roots)
+            candidate = safe_expanduser(raw_path_text)
+            if candidate is not None:
+                probes.append(candidate)
+                if not candidate.is_absolute():
+                    probes.extend(root / candidate for root in search_roots)
             for probe in probes:
                 if probe.exists() and probe.resolve() != Path(probe.anchor or "/"):
                     return True
             if (
-                candidate.is_absolute()
+                candidate is not None
+                and candidate.is_absolute()
                 and not any(ch in cleaned for ch in _SENTENCE_PUNCTUATION_CHARS)
                 and _is_within_any_search_root(candidate, search_roots)
             ):
@@ -271,8 +274,10 @@ def _is_within_any_search_root(candidate: Path, search_roots: Sequence[Path]) ->
     cand_abs = Path(os.path.abspath(candidate))
     cand_resolved = candidate.resolve(strict=False)
     for root in search_roots:
+        expanded = safe_expanduser(root)
+        if expanded is None:
+            continue
         with suppress(OSError, ValueError):
-            expanded = root.expanduser()
             root_abs = Path(os.path.abspath(expanded))
             if cand_abs != root_abs and cand_abs.is_relative_to(root_abs):
                 return True

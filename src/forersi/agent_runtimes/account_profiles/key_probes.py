@@ -31,7 +31,7 @@ from urllib.parse import urlsplit
 import httpx2
 
 from forersi.agent_runtimes.installation import find_installed_cli
-from forersi.utils.paths import read_json_object, write_private_text
+from forersi.utils.paths import read_json_object, safe_expanduser, write_private_text
 from forersi.workflow_runtimes.exploration_pool.task_state import normalize_budget_harness_key
 
 from .inspection import (
@@ -847,8 +847,10 @@ def resolve_runtime_endpoint_hints(
 
     if norm_harness == "claude":
         candidate_dirs: list[Path] = []
-        if env_dir := environ.get("CLAUDE_CONFIG_DIR", "").strip():
-            candidate_dirs.append(Path(env_dir).expanduser())
+        if (env_dir := environ.get("CLAUDE_CONFIG_DIR", "").strip()) and (
+            expanded_dir := safe_expanduser(env_dir)
+        ) is not None:
+            candidate_dirs.append(expanded_dir)
         if profile_dir is not None:
             candidate_dirs.append(profile_dir)
         with suppress(OSError):
@@ -873,8 +875,10 @@ def resolve_runtime_endpoint_hints(
 
     if norm_harness == "codex":
         codex_dirs: list[Path] = []
-        if env_codex := environ.get("CODEX_HOME", "").strip():
-            codex_dirs.append(Path(env_codex).expanduser())
+        if (env_codex := environ.get("CODEX_HOME", "").strip()) and (
+            expanded_codex := safe_expanduser(env_codex)
+        ) is not None:
+            codex_dirs.append(expanded_codex)
         if profile_dir is not None:
             codex_dirs.append(profile_dir)
         with suppress(OSError):
@@ -900,8 +904,10 @@ def resolve_runtime_endpoint_hints(
     # Pi (`norm_harness == "pi"`): consult `settings.json` (`defaultProvider` / `defaultModel`)
     # and `models.json` from the active isolated profile or `PI_CODING_AGENT_DIR`.
     pi_dirs: list[Path] = []
-    if env_pi := environ.get("PI_CODING_AGENT_DIR", "").strip():
-        pi_dirs.append(Path(env_pi).expanduser())
+    if (env_pi := environ.get("PI_CODING_AGENT_DIR", "").strip()) and (
+        expanded_pi := safe_expanduser(env_pi)
+    ) is not None:
+        pi_dirs.append(expanded_pi)
     if profile_dir is not None:
         pi_dirs.append(profile_dir)
     with suppress(OSError):

@@ -36,6 +36,7 @@ from forersi.sessions.location import (
 from forersi.utils.paths import (
     remove_directory_tree,
     replace_path,
+    safe_expanduser,
     write_private_bytes,
     write_private_text,
 )
@@ -249,8 +250,10 @@ def _snapshot_external_baseline_workspace_checked(
         return None, False
     if not raw_baseline_path:
         return None, True
-    source_directory = Path(raw_baseline_path).expanduser()
-    if not source_directory.is_dir() or is_inside(source_directory, session_root):
+    source_directory = safe_expanduser(raw_baseline_path)
+    if source_directory is None or not source_directory.is_dir() or is_inside(
+        source_directory, session_root
+    ):
         return None, True
 
     resolved_source = source_directory.resolve()
@@ -470,8 +473,12 @@ def collect_portable_excluded_roots(resolved_source: Path, session_root: Path) -
             raw_record = json.loads(record_file.read_text(encoding="utf-8"))
             if isinstance(raw_record, dict):
                 saved_cache = raw_record.get("cache_dir")
-                if isinstance(saved_cache, str) and saved_cache.strip():
-                    candidates.append(Path(saved_cache).expanduser().resolve())
+                if (
+                    isinstance(saved_cache, str)
+                    and saved_cache.strip()
+                    and (expanded_cache := safe_expanduser(saved_cache)) is not None
+                ):
+                    candidates.append(expanded_cache.resolve())
     sibling_cache = (output_root.parent / "cache").resolve()
     if any((sibling_cache / subdir).exists() for subdir in ("repos", "workflows", "build", "envs")):
         candidates.append(sibling_cache)

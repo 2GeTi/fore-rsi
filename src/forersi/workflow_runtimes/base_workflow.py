@@ -44,6 +44,7 @@ from forersi.utils.paths import (
     prune_covered_directories,
     read_json_object,
     resolve_project_path,
+    safe_expanduser,
     write_private_text,
 )
 from forersi.utils.prompt_renderer import render_prompt_from_dirs
@@ -283,11 +284,14 @@ class BaseWorkflow(ABC):
         )
         saved_record = read_session_workflow_record(self.session_directory)
         raw_saved_wd = saved_record.get("working_directory") if saved_record is not None else None
+        expanded_saved_wd = (
+            safe_expanduser(raw_saved_wd)
+            if isinstance(raw_saved_wd, str) and raw_saved_wd.strip()
+            else None
+        )
         self.working_directory: Path = (
-            Path(raw_saved_wd).expanduser().resolve()
-            if isinstance(raw_saved_wd, str)
-            and raw_saved_wd.strip()
-            and Path(raw_saved_wd).expanduser().is_dir()
+            expanded_saved_wd.resolve()
+            if expanded_saved_wd is not None and expanded_saved_wd.is_dir()
             else Path.cwd().resolve()
         )
         (

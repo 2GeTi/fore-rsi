@@ -35,7 +35,7 @@ from forersi.agent_runtimes.usage.summary import (
 from forersi.config import WorkflowConfig
 from forersi.reporting import BASELINE_ID
 from forersi.sessions.location import resolve_local_workflow_spec_dir
-from forersi.utils.paths import prune_covered_directories
+from forersi.utils.paths import prune_covered_directories, safe_expanduser
 from forersi.workflow_runtimes.base_agent import BaseAgent
 from forersi.workflow_runtimes.exploration_pool import (
     ACTIVE_EXPLORATION_STATUSES,
@@ -524,13 +524,15 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
         if (
             self.checkpoint.first_lap_hypothesis is not None
             and self.checkpoint.first_lap_hypothesis.switched_workflow_dir.strip()
+            and (
+                expanded_switched := safe_expanduser(
+                    self.checkpoint.first_lap_hypothesis.switched_workflow_dir
+                )
+            )
+            is not None
         ):
             with suppress(OSError):
-                referenced_dirs.add(
-                    Path(self.checkpoint.first_lap_hypothesis.switched_workflow_dir)
-                    .expanduser()
-                    .resolve()
-                )
+                referenced_dirs.add(expanded_switched.resolve())
         for inner_dir in self.list_existing_managed_inner_directories(exclude_references=True):
             runtime_dir = inner_dir / WorkflowConfig.RUNTIME_DIR_NAME
             rec_path = runtime_dir / WorkflowConfig.SESSION_RECORD_NAME
@@ -555,8 +557,9 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
                         if (
                             str(payload.get("status") or "").strip().lower() == "active"
                             and prev_raw
+                            and (expanded_prev := safe_expanduser(prev_raw)) is not None
                         ):
-                            referenced_dirs.add(Path(prev_raw).expanduser().resolve())
+                            referenced_dirs.add(expanded_prev.resolve())
             switch_path = runtime_dir / WORKFLOW_SWITCH_REQUEST_NAME
             if switch_path.is_file():
                 with suppress(OSError):
@@ -572,17 +575,20 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
                         if inner_item.status not in ACTIVE_EXPLORATION_STATUSES:
                             continue
                         raw_src = (inner_item.workflow_source or "").strip()
-                        if raw_src:
-                            src_path = Path(raw_src).expanduser()
+                        if raw_src and (src_path := safe_expanduser(raw_src)) is not None:
                             if src_path.name == "workflow.py":
                                 src_path = src_path.parent
                             if src_path.exists():
                                 referenced_dirs.add(src_path.resolve())
         if referenced_dirs:
             for item in self.exploration_pool.list():
-                if item.exploration_id and item.code_workspace_path:
+                if (
+                    item.exploration_id
+                    and item.code_workspace_path
+                    and (expanded_ws := safe_expanduser(item.code_workspace_path)) is not None
+                ):
                     with suppress(OSError):
-                        ws_resolved = Path(item.code_workspace_path).expanduser().resolve()
+                        ws_resolved = expanded_ws.resolve()
                         if ws_resolved in referenced_dirs:
                             protected.add(item.exploration_id)
         return protected

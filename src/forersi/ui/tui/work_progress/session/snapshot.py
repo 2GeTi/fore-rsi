@@ -95,6 +95,7 @@ from forersi.ui.tui.work_progress.session.team_snapshot import (
     AgentTeamSnapshot,
     build_agent_team_snapshot,
 )
+from forersi.utils.paths import safe_expanduser
 from forersi.workflow_runtimes.exploration_pool import (
     ExplorationItem,
     ExplorationPool,
@@ -1107,8 +1108,8 @@ def _resolve_watchdog_reports_directory(
     if raw_ckpt is not None:
         raw_target = raw_ckpt.get("target_session") or raw_ckpt.get("target_session_dir")
         if isinstance(raw_target, str) and raw_target.strip():
-            target_path = Path(raw_target.strip()).expanduser()
-            if (target_path / "watchdog" / "published.json").is_file():
+            target_path = safe_expanduser(raw_target.strip())
+            if target_path is not None and (target_path / "watchdog" / "published.json").is_file():
                 return target_path.resolve()
     if resolved.parent.name == "subworkflows":
         parent_session = resolved.parent.parent
