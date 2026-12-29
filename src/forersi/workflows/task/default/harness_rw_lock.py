@@ -4,13 +4,17 @@
 """Cancellation-safe owner-reentrant RW lock and `shared/` edit-scope contract sealing.
 
 Owns the synchronization and read-only integrity sealing plane shared between authorized
-`Experimenter` maintenance turns (`STUDY_ENVIRONMENT`, fault repair, contract registration) and
-concurrent 0-token deterministic wave/inline evaluations:
+`Experimenter` maintenance turns (`STUDY_ENVIRONMENT`, fault repair, contract registration,
+oversight `host_maintenance`, and opportunistic idle maintenance) and concurrent 0-token
+deterministic wave/inline evaluations:
 
-    authorized_shared_edit_scope(scheduler, owner_id=...)
-        --> SharedHarnessRWLock.acquire_write(owner_id) [writer-preferring, same-owner reentrant]
+    authorized_shared_edit_scope(scheduler, owner_id=..., wait=True|False)
+        --> [wait=True]  SharedHarnessRWLock.acquire_write(owner_id) [mandatory/oversight gentle drain]
+            +-- [cancelled before acquire] --> wake wave supervisor + queue if no writers remain
+        --> [wait=False] SharedHarnessRWLock.try_acquire_write(owner_id) [opportunistic idle, 0-wait]
+            +-- [busy] --> yield False immediately (never increments waiting_writers / never blocks reads)
         --> [outermost entry & manifest present] unlock_shared_readonly_paths(...)
-        --> yield (caller edits `shared/` or registers/clears contract)
+        --> yield True (caller edits `shared/` or registers/clears contract)
         --> [finally, outermost writer & contract active] seal_readonly_integrity_manifest(...)
             +-- [seal error] --> scheduler.trip_eval_fault(...)
         --> SharedHarnessRWLock.release_write()
@@ -55,13 +59,17 @@ __all__ = [
 
 
 class SharedHarnessRWLock:
-    """Cancellation-safe, writer-preferring, owner-reentrant async RW lock for `shared/` access.
+    """Cancellation-safe, urgent-writer-preferring, owner-reentrant async RW lock for `shared/`.
 
     Multiple concurrent 0-token evaluations hold read locks (`acquire_read` / `read_lock`) while
-    authorized `Experimenter` maintenance holds an exclusive write lock keyed by `owner_id`.
-    Waiting writers block new readers to prevent starvation, same-owner nested writes re-enter
-    without deadlocking, and cancelling any waiting reader or writer cleans up its waiter queue
-    entry and wakes eligible peers without leaking lock state.
+    mandatory or oversight `shared/` edits (`STUDY_ENVIRONMENT`, fault repair, contract updates,
+    and `Coordinator`/`Watchdog`/`Supervisor` maintenance directives) acquire writer-preferring
+    exclusive access (`acquire_write`), letting active reads finish naturally while pausing new
+    waves so oversight fixes never starve under continuous queueing. Opportunistic idle maintenance
+    (`proactive_frontier_infra` and routine peer mail) uses non-blocking `try_acquire_write` so it
+    never queues behind long-running reads and never head-of-line blocks free hardware slots.
+    Same-owner nested writes re-enter without deadlocking, and cancelling any waiting reader or
+    writer cleans up its waiter queue entry and wakes eligible peers without leaking lock state.
     """
 
     def __init__(self) -> None:
@@ -74,8 +82,13 @@ class SharedHarnessRWLock:
         self._write_waiters: deque[asyncio.Future[None]] = deque()
 
     @property
+    def active_readers(self) -> int:
+        """Return the number of active concurrent read-lock holders."""
+        return self._readers
+
+    @property
     def has_writer_or_waiting(self) -> bool:
-        """Return `True` while any writer holds or is queued for exclusive `shared/` access."""
+        """Return `True` while any writer holds or is queued for urgent exclusive `shared/` access."""
         return self._active_writers > 0 or self._waiting_writers > 0
 
     @property
@@ -83,8 +96,20 @@ class SharedHarnessRWLock:
         """Return the current reentrant nesting depth of the active writer (`0` when unlocked)."""
         return self._active_writers
 
+    @property
+    def waiting_writers(self) -> int:
+        """Return the number of urgent writers currently waiting for readers/writers to drain."""
+        return self._waiting_writers
+
+    def _normalize_owner(self, owner_id: str | None) -> str:
+        clean_owner = (owner_id or "").strip()
+        if clean_owner:
+            return clean_owner
+        self._anon_seq += 1
+        return f"_anon_writer_{self._anon_seq}"
+
     async def acquire_read(self) -> None:
-        """Acquire shared read access, yielding to any active or queued writer."""
+        """Acquire shared read access, yielding to any active or queued urgent writer."""
         loop = asyncio.get_running_loop()
         while self._active_writers > 0 or self._waiting_writers > 0:
             fut: asyncio.Future[None] = loop.create_future()
@@ -110,22 +135,41 @@ class SharedHarnessRWLock:
         finally:
             self.release_read()
 
-    async def acquire_write(self, owner_id: str | None = None) -> bool:
-        """Acquire exclusive write access for `owner_id`; returns `True` on outermost entry.
+    def try_acquire_write(self, owner_id: str | None = None) -> bool | None:
+        """Attempt non-blocking exclusive write access without queueing behind or blocking readers.
 
-        Purpose: serialize `shared/` mutations against 0-token read-locked runs while permitting
-            reentrant calls (for example `register_contract` inside `STUDY_ENVIRONMENT`) by the
-            same `owner_id`.
-        Caller: `authorized_shared_edit_scope`.
+        Purpose: let opportunistic idle maintenance (`proactive_frontier_infra`, `host_maintenance`)
+            claim `shared/` only when the lock is genuinely idle, without incrementing
+            `_waiting_writers` or stalling free evaluation slots while long reads are active.
+        Caller: `authorized_shared_edit_scope(..., wait=False)`.
+        Output and side effects: returns `True` on outermost acquisition, `False` on same-owner
+            reentry, or `None` with zero state mutation when any reader, other writer, or queued
+            urgent writer is active.
+        Failure invariants: synchronous and zero-`await`; never mutates waiter queues.
+        """
+        clean_owner = self._normalize_owner(owner_id)
+        if self._active_writers > 0 and self._write_owner == clean_owner:
+            self._active_writers += 1
+            return False
+        if self._active_writers > 0 or self._readers > 0 or self._waiting_writers > 0:
+            return None
+        self._write_owner = clean_owner
+        self._active_writers = 1
+        return True
+
+    async def acquire_write(self, owner_id: str | None = None) -> bool:
+        """Acquire urgent exclusive write access for `owner_id`; returns `True` on outermost entry.
+
+        Purpose: serialize mandatory `shared/` mutations against 0-token read-locked runs while
+            permitting reentrant calls (for example `register_contract` inside `STUDY_ENVIRONMENT`)
+            by the same `owner_id`.
+        Caller: `authorized_shared_edit_scope(..., wait=True)`.
         Output and side effects: increments `_active_writers` and binds `_write_owner`; returns
             `False` on same-owner reentry and `True` on outermost acquisition.
         Failure invariants: if cancelled while waiting, removes the waiter future, decrements
             `_waiting_writers`, and wakes the next eligible writer or queued readers.
         """
-        clean_owner = (owner_id or "").strip()
-        if not clean_owner:
-            self._anon_seq += 1
-            clean_owner = f"_anon_writer_{self._anon_seq}"
+        clean_owner = self._normalize_owner(owner_id)
         if self._active_writers > 0 and self._write_owner == clean_owner:
             self._active_writers += 1
             return False
@@ -162,7 +206,7 @@ class SharedHarnessRWLock:
     def _wake(self) -> None:
         if self._active_writers > 0:
             return
-        if self._write_waiters:
+        if self._waiting_writers > 0:
             if self._readers == 0:
                 while self._write_waiters:
                     writer_fut = self._write_waiters.popleft()
@@ -253,22 +297,40 @@ async def authorized_shared_edit_scope(
     scheduler: DeterministicEvalScheduler,
     *,
     owner_id: str | None = None,
-) -> AsyncGenerator[None]:
+    wait: bool = True,
+) -> AsyncGenerator[bool]:
     """Acquire exclusive `shared/` write access, unlock read-only bits, and re-seal on exit.
 
     Purpose: serialize authorized `Experimenter` maintenance and contract registration against
         concurrent 0-token read-locked runs while keeping `shared/` sealed whenever no writer is
-        active.
+        active. Pass `wait=False` for opportunistic idle maintenance so it yields `False`
+        immediately without queueing behind long-running reads or blocking free evaluation slots.
     Caller: `DeterministicEvalScheduler.authorized_shared_edit_scope`,
         `ExperimentLeaseTable._run_authorized_shared_turn`, `register_contract`, `clear_contract`.
-    Output and side effects: unlocks existing read-only paths on outermost entry, re-seals and
-        checkpoints `scheduler.readonly_manifest` on outermost exit when a contract is active,
-        and restarts the wave supervisor plus queue waiters on release.
-    Failure invariants: never called while holding `scheduler.wave_dispatch_lock`; `finally`
-        always releases the write lock even on exception or cancellation, tripping `fault_reason`
-        if post-edit re-sealing fails so waves do not run against unsealed `shared/` assets.
+    Output and side effects: yields `True` when exclusive access is held (unlocking existing
+        read-only paths on outermost entry, re-sealing and checkpointing `scheduler.readonly_manifest`
+        on outermost exit when a contract is active, and restarting the wave supervisor plus queue
+        waiters on release), or yields `False` with zero state mutation when `wait=False` and the
+        lock is busy.
+    Failure invariants: never called while holding `scheduler.wave_dispatch_lock`; cancelling a
+        blocking writer before acquisition wakes the wave supervisor and queue when no writers
+        remain; `finally` always releases an acquired write lock even on exception or cancellation,
+        tripping `fault_reason` if post-edit re-sealing fails so waves do not run unsealed.
     """
-    outermost_entry = await scheduler.shared_rw_lock.acquire_write(owner_id)
+    if wait:
+        try:
+            outermost_entry = await scheduler.shared_rw_lock.acquire_write(owner_id)
+        except BaseException:
+            if not scheduler.shared_rw_lock.has_writer_or_waiting:
+                scheduler.ensure_wave_supervisor()
+                scheduler.table.notify_queue()
+            raise
+    else:
+        acquired = scheduler.shared_rw_lock.try_acquire_write(owner_id)
+        if acquired is None:
+            yield False
+            return
+        outermost_entry = acquired
     unlock_interrupted = False
     try:
         if outermost_entry and scheduler.readonly_manifest is not None:
@@ -281,7 +343,7 @@ async def authorized_shared_edit_scope(
             except BaseException:
                 unlock_interrupted = True
                 raise
-        yield
+        yield True
     finally:
         try:
             if scheduler.shared_rw_lock.active_writers == 1 and scheduler.contract is not None:

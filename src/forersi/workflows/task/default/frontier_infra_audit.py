@@ -672,6 +672,8 @@ def has_idle_proactive_infra_window(table: ExperimentLeaseTable) -> bool:
         return False
     if table.deterministic.fault_reason is not None:
         return True
+    if not table.deterministic.can_enter_idle_shared_maintenance():
+        return False
     frontier = resolve_proactive_infra_frontier_item(table.workflow)
     if not table.proactive_infra_ready:
         return frontier is not None

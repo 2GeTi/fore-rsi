@@ -263,6 +263,21 @@ class Workgroup:
             messages_directory=self.messages_directory,
         )
 
+    def peek_saved_inbox(
+        self,
+        agent_name: str,
+        *,
+        role_prefix: str | None = None,
+        extra_reserved_names: Sequence[str] = (),
+    ) -> list[InboxMessage]:
+        """Return eligible unread notices for `agent_name` without consuming `saved_inboxes`."""
+        return self._collect_saved_inbox(
+            agent_name,
+            role_prefix=role_prefix,
+            extra_reserved_names=extra_reserved_names,
+            consume=False,
+        )
+
     def has_saved_inbox_for(
         self,
         agent_name: str,
@@ -272,11 +287,10 @@ class Workgroup:
     ) -> bool:
         """Return whether `saved_inboxes` holds at least one eligible unread notice for `agent_name`."""
         return bool(
-            self._collect_saved_inbox(
+            self.peek_saved_inbox(
                 agent_name,
                 role_prefix=role_prefix,
                 extra_reserved_names=extra_reserved_names,
-                consume=False,
             )
         )
 

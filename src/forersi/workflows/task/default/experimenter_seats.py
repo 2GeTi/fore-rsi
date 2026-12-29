@@ -49,6 +49,7 @@ from forersi.workflow_runtimes.handoffs.briefing import (
 )
 from forersi.workflow_runtimes.handoffs.turn_errors import AgentQuotaExhaustedError
 from forersi.workflow_runtimes.runtime.agent_scheduler import AllocationProfileTuple, ModelSettings
+from forersi.workflow_runtimes.state_graph import is_direct_oversight_sender
 
 from .checkpoint import EXPERIMENTERS_WORKGROUP_NAME
 from .deterministic_scheduler import is_deterministic_lease
@@ -201,20 +202,28 @@ class ExperimenterSeatPool:
             return self.resolve_worker_seat_name(worker_index, ckpt_names[worker_index])
         return self.resolve_worker_seat_name(worker_index)
 
-    def worker_has_saved_inbox(self, worker_index: int) -> bool:
+    def worker_has_saved_inbox(
+        self,
+        worker_index: int,
+        *,
+        oversight_only: bool = False,
+    ) -> bool:
         """Return whether `EXPERIMENTERS_WORKGROUP_NAME.saved_inboxes` holds unread mail for `worker_index`."""
         workflow = self.table.workflow
         group = workflow.workgroups.workgroups_by_name.get(EXPERIMENTERS_WORKGROUP_NAME)
         if group is None or not group.saved_inboxes:
             return False
         expected_name = self.expected_worker_seat_name(worker_index)
-        return group.has_saved_inbox_for(
+        saved = group.peek_saved_inbox(
             expected_name,
             role_prefix="experimenter",
             extra_reserved_names=workflow.saved_workgroup_member_names(
                 EXPERIMENTERS_WORKGROUP_NAME
             ),
         )
+        if not oversight_only:
+            return bool(saved)
+        return any(is_direct_oversight_sender(str(entry.get("sender") or "")) for entry in saved)
 
     def snapshot_agent_names(self) -> list[str]:
         """Return slot-indexed active and saved `Experimenter` member names for `checkpoint.json`.
@@ -459,6 +468,11 @@ class ExperimenterSeatPool:
                         self.saved_agent_names.pop()
                     self.table.workflow.save_checkpoint()
                 self.table.workflow.publish_agent_states()
+                if (
+                    not self.table.deterministic.is_draining_for_shared_write
+                    and self.table.deterministic.has_pending_work()
+                ):
+                    self.table.notify_queue()
             return retired
 
     async def rotate_worker_agent_if_needed(

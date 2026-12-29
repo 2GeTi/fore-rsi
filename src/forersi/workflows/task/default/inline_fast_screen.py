@@ -109,7 +109,7 @@ def can_run_inline_fast_screen(
     contract = scheduler.contract
     if (
         eid == BASELINE_ID
-        or scheduler.shared_rw_lock.has_writer_or_waiting
+        or scheduler.is_draining_for_shared_write
         or contract is None
         or contract.is_canonical_mode(evaluation_mode)
         or not scheduler.can_evaluate(eid, evaluation_mode=evaluation_mode)
@@ -225,7 +225,11 @@ async def execute_inline_fast_screen(
     try:
         item = workflow.exploration_pool.get(eid)
         await scheduler.await_ancestor_settlements(item)
-        if scheduler.contract is None or scheduler.fault_reason is not None:
+        if (
+            scheduler.contract is None
+            or scheduler.fault_reason is not None
+            or scheduler.is_draining_for_shared_write
+        ):
             table.release_item_lease(eid, requeue=True)
             lease_settled = True
             return None
@@ -238,6 +242,14 @@ async def execute_inline_fast_screen(
             evaluation_mode=evaluation_mode,
             resident_topology=None,
         )
+        if (
+            scheduler.contract is None
+            or scheduler.fault_reason is not None
+            or scheduler.is_draining_for_shared_write
+        ):
+            table.release_item_lease(eid, requeue=True)
+            lease_settled = True
+            return None
         if precheck.is_infra_fault:
             table.release_item_lease(eid, requeue=True)
             lease_settled = True
