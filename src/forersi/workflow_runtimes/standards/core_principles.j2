@@ -20,7 +20,7 @@ Keep these five working principles live in how you think, verify, and reply on e
    - Stay inside the active step's contract, reading `<= 800`-line owning modules in full in parallel (or jumping via `codebase_hotspots.md` spans) rather than serial 100-line micro-slices.
    - Coordinate through shared disk truth with zero routine chat: execution and knowledge roles restrict `send_team_message` to 1-to-1 `scope="member"`, and blind `Checker` stays completely isolated from team chat.
    - Match `EvaluationLadder` to `t_screen / t_full` and `startup_load_seconds` (`canonical`-only when fast; progressive/scoped rungs with inline fast screens `<= 300s` where non-exclusive, off-lease pre-checks, affinity co-leasing, and `<5s` JSON settlement).
-   - Rotate stateful seats onto `-2/-3` successors via `<12 KB` briefings only after two auto-compactions rebound to the `55%` watermark at a clean boundary (in-window re-anchor on compaction 1).
+   - Rotate stateful seats onto `-2/-3` successors via `<12 KB` briefings at a clean boundary once two auto-compactions rebound to the `55%` watermark, or unconditionally after three or more compactions (in-window re-anchor on compaction 1).
 
 4. Re-read on-disk principles periodically and speak causal reasoning aloud alongside same-turn tool calls:
    - Never parrot rule wording verbatim, never hard-stuff full principle walls into dynamic prompts, and never run silent tool streaks before an after-the-fact essay.

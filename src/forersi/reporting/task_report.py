@@ -13,6 +13,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
@@ -134,6 +135,8 @@ def write_task_report(
     usage: SessionUsageSummary | None = None,
     knowledge_store: KnowledgeStore | None = None,
     write_brief: bool = True,
+    render_charts: bool = True,
+    chart_abort_event: threading.Event | None = None,
 ) -> Path:
     """Render `report.md` and PNG/SVG progress charts from one `pool` and usage snapshot.
 
@@ -217,7 +220,7 @@ def write_task_report(
             knowledge_store=resolved_kb,
         )
 
-    needs_assets = bool(groups)
+    needs_assets = bool(groups) and render_charts
     assets_directory = directory / REPORT_ASSETS_DIRECTORY
     if needs_assets:
         assets_directory.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -244,8 +247,10 @@ def write_task_report(
                 session_directory=directory,
                 include_alternate_axes=paused,
                 incremental_series_reuse=not paused,
+                render_charts=render_charts,
+                chart_abort_event=chart_abort_event,
             )
-            if staging is not None and groups
+            if groups
             else ([], {}, set())
         )
         catalog_entries = parse_catalog_entries(pool.comparison_catalog())
@@ -549,15 +554,34 @@ def _read_chart_worker_result(
     return verified_rendered, verified_digests
 
 
+def _terminate_chart_worker_process(proc: subprocess.Popen[bytes], *, wait_seconds: float = 1.5) -> None:
+    """Terminate an isolated chart worker process cleanly, escalating to `kill()` on stall."""
+    if proc.poll() is not None:
+        return
+    with suppress(OSError):
+        proc.terminate()
+    try:
+        proc.wait(timeout=wait_seconds)
+    except subprocess.TimeoutExpired:
+        with suppress(OSError):
+            proc.kill()
+        with suppress(OSError, subprocess.TimeoutExpired):
+            proc.wait(timeout=wait_seconds)
+
+
 def _run_chart_worker_subprocess(
     staging: Path,
     *,
     cache_directory: Path | None,
     tasks: Sequence[ChartWorkerTask],
+    abort_event: threading.Event | None = None,
 ) -> tuple[dict[str, dict[str, object]], dict[str, str]]:
     """Run dirty Matplotlib chart rendering in an isolated single-threaded child process."""
+    if abort_event is not None and abort_event.is_set():
+        raise InterruptedError("Off-process chart worker aborted before launch for shutdown.")
     request_path = staging / _CHART_WORKER_REQUEST_NAME
     result_path = staging / _CHART_WORKER_RESULT_NAME
+    stderr_path = staging / ".chart-worker.stderr"
     with request_path.open("wb") as handle:
         pickle.dump(
             {
@@ -578,56 +602,51 @@ def _run_chart_worker_subprocess(
         "NUMEXPR_NUM_THREADS": "1",
         "VECLIB_MAXIMUM_THREADS": "1",
     }
-    proc = subprocess.Popen(
-        [
-            sys.executable,
-            "-m",
-            "forersi.reporting.chart_worker",
-            str(request_path),
-            str(result_path),
-        ],
-        env=child_env,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.PIPE,
-        creationflags=BACKGROUND_PROCESS_FLAGS,
-    )
-    try:
-        _, stderr_bytes = proc.communicate(timeout=_CHART_WORKER_TIMEOUT_SECONDS)
-    except subprocess.TimeoutExpired:
-        with suppress(OSError):
-            proc.terminate()
+    with stderr_path.open("wb") as stderr_handle:
+        proc = subprocess.Popen(
+            [
+                sys.executable,
+                "-m",
+                "forersi.reporting.chart_worker",
+                str(request_path),
+                str(result_path),
+            ],
+            env=child_env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=stderr_handle,
+            creationflags=BACKGROUND_PROCESS_FLAGS,
+        )
+        deadline = time.monotonic() + _CHART_WORKER_TIMEOUT_SECONDS
         try:
-            proc.wait(timeout=2.0)
-        except subprocess.TimeoutExpired:
-            with suppress(OSError):
-                proc.kill()
-            with suppress(OSError, subprocess.TimeoutExpired):
-                proc.wait(timeout=2.0)
-        raise TimeoutError(
-            f"Off-process chart worker timed out after {_CHART_WORKER_TIMEOUT_SECONDS:.0f}s."
-        ) from None
-    except BaseException:
-        if proc.poll() is None:
-            with suppress(OSError):
-                proc.terminate()
-            try:
-                proc.wait(timeout=1.5)
-            except subprocess.TimeoutExpired:
-                with suppress(OSError):
-                    proc.kill()
-                with suppress(OSError, subprocess.TimeoutExpired):
-                    proc.wait(timeout=1.5)
-        raise
-    finally:
-        if proc.stderr is not None:
-            with suppress(OSError):
-                proc.stderr.close()
+            while True:
+                if abort_event is not None and abort_event.is_set():
+                    _terminate_chart_worker_process(proc)
+                    raise InterruptedError(
+                        "Off-process chart worker aborted for workflow shutdown."
+                    )
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    _terminate_chart_worker_process(proc, wait_seconds=2.0)
+                    raise TimeoutError(
+                        f"Off-process chart worker timed out after {_CHART_WORKER_TIMEOUT_SECONDS:.0f}s."
+                    )
+                wait_slice = min(remaining, 0.25) if abort_event is not None else remaining
+                try:
+                    proc.wait(timeout=wait_slice)
+                    break
+                except subprocess.TimeoutExpired:
+                    continue
+        except BaseException:
+            _terminate_chart_worker_process(proc)
+            raise
 
     if proc.returncode != 0 or not result_path.is_file():
-        err_tail = stderr_bytes.decode("utf-8", errors="replace").strip()[-600:]
+        stderr_text = ""
+        with suppress(OSError):
+            stderr_text = stderr_path.read_bytes().decode("utf-8", errors="replace").strip()[-600:]
         raise RuntimeError(
-            f"Off-process chart worker exited with status {proc.returncode}: {err_tail or 'no output'}"
+            f"Off-process chart worker exited with status {proc.returncode}: {stderr_text or 'no output'}"
         )
     return _read_chart_worker_result(result_path, staging)
 
@@ -688,7 +707,7 @@ def _resolve_existing_disk_chart_urls(
 
 
 def render_comparisons(
-    staging: Path,
+    staging: Path | None,
     groups: dict[ComparisonKey, list[Observation]],
     baseline_index: int | None,
     *,
@@ -702,6 +721,8 @@ def render_comparisons(
     session_directory: Path | None = None,
     include_alternate_axes: bool = True,
     incremental_series_reuse: bool = False,
+    render_charts: bool = True,
+    chart_abort_event: threading.Event | None = None,
 ) -> tuple[list[dict[str, object]], dict[str, str], set[str]]:
     """Generate milestone and search PNG/SVG charts incrementally in an isolated subprocess.
 
@@ -843,22 +864,23 @@ def render_comparisons(
                     is_fresh = primary_fresh
 
         expected_outputs[stem] = (milestones_name, search_name, alt_pair_names)
-        if is_fresh:
-            reused_outputs[stem] = (milestones_name, search_name, alt_pair_names)
-        else:
-            dirty_tasks.append(
-                ChartWorkerTask(
-                    stem=stem,
-                    chart_title=chart_title,
-                    direction=direction,
-                    observations=tuple(observations),
-                    baseline_index=baseline_index,
-                    baseline=baseline,
-                    meta=chart_meta,
-                    include_alternate_axes=include_alternate_axes,
-                    series_digest=series_digest,
+        if render_charts and staging is not None:
+            if is_fresh:
+                reused_outputs[stem] = (milestones_name, search_name, alt_pair_names)
+            else:
+                dirty_tasks.append(
+                    ChartWorkerTask(
+                        stem=stem,
+                        chart_title=chart_title,
+                        direction=direction,
+                        observations=tuple(observations),
+                        baseline_index=baseline_index,
+                        baseline=baseline,
+                        meta=chart_meta,
+                        include_alternate_axes=include_alternate_axes,
+                        series_digest=series_digest,
+                    )
                 )
-            )
 
         results: dict[str, dict[str, object]] = {}
         for row in observations:
@@ -904,12 +926,13 @@ def render_comparisons(
 
     rendered_map: dict[str, dict[str, object]] = {}
     digest_updates: dict[str, str] = {}
-    if dirty_tasks:
+    if render_charts and staging is not None and dirty_tasks:
         try:
             rendered_map, digest_updates = _run_chart_worker_subprocess(
                 staging,
                 cache_directory=cache_directory,
                 tasks=dirty_tasks,
+                abort_event=chart_abort_event,
             )
         except (OSError, RuntimeError, TimeoutError, ValueError, json.JSONDecodeError) as error:
             # Invariant: Never import Matplotlib/NumPy into the workflow host on worker failure.
@@ -922,8 +945,9 @@ def render_comparisons(
                 )
             salvaged = sum(1 for task in dirty_tasks if task.stem in rendered_map)
             deferred = len(dirty_tasks) - salvaged
-            logger.warning(
-                "Off-process chart render failed ({}); salvaged {}/{} dirty group(s) and deferred "
+            log_fn = logger.info if isinstance(error, InterruptedError) else logger.warning
+            log_fn(
+                "Off-process chart render stopped ({}); salvaged {}/{} dirty group(s) and deferred "
                 "{} group(s) to the next refresh while keeping existing on-disk charts and "
                 "avoiding in-process Matplotlib rendering.",
                 error,

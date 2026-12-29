@@ -85,6 +85,7 @@ class RunSettlement:
         task = asyncio.current_task()
         entry_cancelling = task.cancelling() if task is not None else 0
         workflow.pausing_on_shutdown = False
+        workflow.usage_ledger.reset_shutdown_state()
         return task, entry_cancelling
 
     def is_pausing(
@@ -408,6 +409,13 @@ async def execute_workflow_run(workflow: BaseWorkflow, workspace_id: str) -> Wor
             if final_paused:
                 workflow.mark_session_stopping_mode("pause")
                 workflow.publish_agent_states(paused_all=True)
+            closing_member_pairs = tuple(
+                dict.fromkeys(
+                    (group.workgroup_name, agent.agent_name)
+                    for group in tuple(workflow.workgroups.values())
+                    for agent in tuple(group.agents.values())
+                )
+            )
             if workflow.workgroups:
                 results = await asyncio.gather(
                     *(
@@ -423,6 +431,7 @@ async def execute_workflow_run(workflow: BaseWorkflow, workspace_id: str) -> Wor
                         logger.warning(
                             "Workgroup member cleanup failed during shutdown: {}", result
                         )
+            workflow.usage_ledger.begin_post_close_shutdown()
             settled_state = settlement_ctl.apply_before_persistence(
                 workflow,
                 fallback_outcome=raw_outcome,
@@ -434,7 +443,10 @@ async def execute_workflow_run(workflow: BaseWorkflow, workspace_id: str) -> Wor
             if not workflow.standby and not workflow.storage_abandoned:
                 await workflow.usage_ledger.drain_and_snapshot_portable_storage()
                 try:
-                    await workflow.refresh_member_tool_calls(include_saved=True)
+                    await workflow.refresh_member_tool_calls(
+                        include_saved=not workflow.saved_tool_calls_warmed,
+                        force_pairs=closing_member_pairs,
+                    )
                     workflow.publish_agent_states(
                         paused_all=final_paused,
                         completed_all=not final_paused,

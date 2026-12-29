@@ -766,14 +766,14 @@ async def maybe_steer_inflight_compaction_or_watermark(
         if lifecycle.should_recycle:
             watermark_wrapup_steered = True
             wrapup_msg = (
-                "Context window watermark reached after 2 compactions ("
-                f"{lifecycle.reason or 'post-2-compaction 55% watermark'}). "
+                "Context rotation threshold reached ("
+                f"{lifecycle.reason or 'post-compaction rotation'}). "
                 "Finish your current verification check and submit the active review "
                 "tool now."
                 if agent.role_name == "Checker"
                 else (
-                    "Context window reached the post-2-compaction 55% watermark ("
-                    f"{lifecycle.reason or '55% watermark'}). Finish stabilizing your "
+                    "Context rotation threshold reached ("
+                    f"{lifecycle.reason or 'post-compaction rotation'}). Finish stabilizing your "
                     "current probe or edit, flush your live working register on disk, "
                     "and submit/checkpoint the active step tool now so we can continue "
                     "losslessly in a fresh successor conversation window."
@@ -821,7 +821,7 @@ async def apply_interactive_tool_result_anchors(
             **folded_result,
             "context_rotation_notice": (
                 f"Heads-up ({rotation_reason}): your Coordinator conversation has "
-                "reached the post-2-compaction 55% context watermark. After answering "
+                "reached its post-compaction rotation threshold. After answering "
                 "the user's current request, ask naturally in one plain sentence "
                 "whether they would like to refresh the Coordinator conversation now "
                 "(preserving all verbatim user prompts, recent visible dialogue, and "

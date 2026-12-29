@@ -355,6 +355,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         self.task.start_clock()
         self.save_checkpoint()
         self.request_report_refresh()
+        self.promotion_hooks.schedule_pending_resume_hooks()
 
         self._active_pool_workspace_id = workspace_id
         self._pool_tasks.clear()
@@ -1203,6 +1204,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                 },
                 "interrupted_runs": self.experiments.snapshot_interrupted_runs(),
                 "pending_agent_inboxes": self.workgroups.snapshot_pending_inboxes(),
+                "pending_promotion_hook_ids": self.promotion_hooks.snapshot_pending_ids(),
                 "retired_records": retired_records,
                 "coordinator_decision_log": list(self.coordinator_decision_log),
                 "coordinator_open_watchpoints": list(self.coordinator_open_watchpoints),
@@ -1341,6 +1343,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         self.overlays.restore_active_overlay()
         self.overlays.restore_pinned_node_overlays()
         self.sync_exploration_policy_from_revision()
+        self.promotion_hooks.restore_from_checkpoint()
         self.experiments.restore_from_checkpoint()
         self.explorers.restore_from_checkpoint()
         if any(slot.saved_agent_name for slot in self.explorers.slots):

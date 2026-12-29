@@ -72,8 +72,18 @@ def snapshot_portable_session_assets(
     *,
     task_path: Path | None = None,
     workflow_spec: str | None = None,
+    refresh_static_specs: bool = True,
+    include_baseline_workspace: bool = True,
+    include_git_lineage: bool = True,
+    include_harness_storage: bool = True,
 ) -> None:
-    """Snapshot external `task_path` and directory-based `workflow_spec` inside `<session>/runtime/`."""
+    """Snapshot external `task_path`, `workflow_spec`, overlays, baseline, Git lineage, and transcripts.
+
+    Callers on graceful shutdown pass `refresh_static_specs=False` and `include_harness_storage=False`
+    (after `drain_and_snapshot_portable_storage` already mirrored transcripts post-close) — and skip
+    heavy external baseline walks and `git bundle` exports while racing `STOP_TIMEOUT_SECONDS` — so
+    final `workflow.json` publication never duplicates multi-second I/O.
+    """
     session_root = session_directory.resolve()
     runtime_directory = session_root / WorkflowConfig.RUNTIME_DIR_NAME
     all_ok = True
@@ -81,7 +91,7 @@ def snapshot_portable_session_assets(
     if task_path is not None:
         source_task = task_path.expanduser()
         portable_task = runtime_directory / "task" / PORTABLE_TASK_FILENAME
-        if source_task.is_file():
+        if source_task.is_file() and (refresh_static_specs or not portable_task.is_file()):
             try:
                 if not portable_task.is_file() or source_task.resolve() != portable_task.resolve():
                     portable_task.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -105,29 +115,34 @@ def snapshot_portable_session_assets(
         spec_directory = resolve_local_workflow_spec_dir(workflow_spec)
         if spec_directory is not None and not is_inside(spec_directory, session_root):
             portable_workflow = runtime_directory / PORTABLE_WORKFLOW_DIR_NAME
-            copied_workflow = copy_portable_directory_atomic(
-                spec_directory,
-                portable_workflow,
-                session_root=session_root,
-                replace_existing=True,
-                mark_git_pointer=False,
-            )
-            if copied_workflow is None:
-                all_ok = False
+            if refresh_static_specs or not portable_workflow.is_dir():
+                copied_workflow = copy_portable_directory_atomic(
+                    spec_directory,
+                    portable_workflow,
+                    session_root=session_root,
+                    replace_existing=True,
+                    mark_git_pointer=False,
+                )
+                if copied_workflow is None:
+                    all_ok = False
 
     _, overlay_ok = _snapshot_active_workflow_overlay_checked(session_root)
     if not overlay_ok:
         all_ok = False
-    _, baseline_ok = _snapshot_external_baseline_workspace_checked(session_root)
-    if not baseline_ok:
-        all_ok = False
-    try:
-        if snapshot_portable_git_lineage(session_root) is False:
+    if include_baseline_workspace:
+        _, baseline_ok = _snapshot_external_baseline_workspace_checked(session_root)
+        if not baseline_ok:
             all_ok = False
-    except (OSError, ValueError, RuntimeError) as error:
-        logger.warning("Failed to snapshot portable Git lineage for {}: {}", session_root, error)
-        all_ok = False
-    if not _snapshot_portable_harness_storage_checked(session_root, stamp_marker=False):
+    if include_git_lineage:
+        try:
+            if snapshot_portable_git_lineage(session_root) is False:
+                all_ok = False
+        except (OSError, ValueError, RuntimeError) as error:
+            logger.warning("Failed to snapshot portable Git lineage for {}: {}", session_root, error)
+            all_ok = False
+    if include_harness_storage and not _snapshot_portable_harness_storage_checked(
+        session_root, stamp_marker=False
+    ):
         all_ok = False
 
     if not all_ok:
@@ -136,6 +151,8 @@ def snapshot_portable_session_assets(
             HOST_LOCATION_MARKER_NAME,
             session_root,
         )
+        return
+    if not (include_baseline_workspace and include_git_lineage and include_harness_storage):
         return
     try:
         runtime_directory.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -324,9 +341,9 @@ def _snapshot_external_baseline_workspace_checked(
     return copied, meta_ok
 
 
-def snapshot_portable_harness_storage(session_directory: Path) -> None:
+def snapshot_portable_harness_storage(session_directory: Path) -> bool:
     """Snapshot external native CLI transcripts into `session_directory` and any child `subworkflows/*`."""
-    _snapshot_portable_harness_storage_checked(session_directory, stamp_marker=True)
+    return _snapshot_portable_harness_storage_checked(session_directory, stamp_marker=True)
 
 
 def _snapshot_portable_harness_storage_checked(

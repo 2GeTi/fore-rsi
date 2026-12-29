@@ -2173,12 +2173,23 @@ class WorkflowRunner:
         elif process is not None:
             record["pid"] = process.pid
             record["process_created_at"] = process_create_time(process)
+        is_shutdown_write = state != WorkflowState.RUNNING and self.initial_record_written
+        host_stopping = self.workflow.is_operator_host_stopping()
+        pausing_shutdown = is_shutdown_write and (
+            host_stopping or self.workflow.pausing_on_shutdown
+        )
         write_private_text(self.record_path, json.dumps(record, indent=2) + "\n")
         self.initial_record_written = True
         snapshot_portable_session_assets(
             self.session_dir,
             task_path=workflow_config.task,
             workflow_spec=self.workflow_spec,
+            refresh_static_specs=not is_shutdown_write,
+            include_baseline_workspace=not pausing_shutdown,
+            include_git_lineage=not pausing_shutdown,
+            include_harness_storage=not (
+                is_shutdown_write and self.workflow.usage_ledger.has_completed_shutdown_snapshot
+            ),
         )
         if state == WorkflowState.RUNNING and not standby and process is not None:
             # Break import cycle with quota_recovery -> workflow_runtimes.

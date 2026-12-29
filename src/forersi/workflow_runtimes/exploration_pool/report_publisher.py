@@ -37,6 +37,7 @@ from __future__ import annotations
 import asyncio
 import sqlite3
 import subprocess
+import threading
 from contextlib import suppress
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -74,6 +75,7 @@ class TaskReportPublisher:
         self._workflow = workflow
         self._report_requested = asyncio.Event()
         self._shutdown_event = asyncio.Event()
+        self._background_chart_abort_event = threading.Event()
         self._report_lock = asyncio.Lock()
         self._frontier_brief_lock = asyncio.Lock()
         self._publisher_active = False
@@ -106,7 +108,8 @@ class TaskReportPublisher:
         self._mark_report_dirty_on_loop()
 
     def wake_for_shutdown(self) -> None:
-        """Unblock any waiting background report loop during stop or cancellation."""
+        """Unblock any waiting background report loop and abort stale mid-run chart renders."""
+        self._background_chart_abort_event.set()
 
         def _signal_shutdown() -> None:
             self._shutdown_event.set()
@@ -202,6 +205,7 @@ class TaskReportPublisher:
         wf = self._workflow
         if not wf.shutting_down:
             self._shutdown_event.clear()
+            self._background_chart_abort_event.clear()
         self._publisher_active = True
         try:
             while not wf.shutting_down:
@@ -271,11 +275,17 @@ class TaskReportPublisher:
             )
             active_secs = wf.task.elapsed_seconds
             role_names = tuple(wf.agent_roles.keys())
-            skip_baseline_copy = wf.is_operator_host_stopping()
+            host_stopping = wf.is_operator_host_stopping()
+            skip_baseline_copy = host_stopping or wf.pausing_on_shutdown
+            render_charts = not (wf.pausing_on_shutdown or host_stopping)
+            chart_abort_event = (
+                None if wf.shutting_down else self._background_chart_abort_event
+            )
 
-            def render_snapshot() -> SessionUsageSummary:
+            def render_snapshot() -> tuple[SessionUsageSummary, bool]:
+                snapshotted_harnesses = False
                 if report_inputs.should_snapshot_harnesses:
-                    snapshot_portable_harness_storage(wf.session_directory)
+                    snapshotted_harnesses = snapshot_portable_harness_storage(wf.session_directory)
                 items = wf.exploration_pool.list()
                 usage = collect_session_usage(
                     wf.session_directory,
@@ -301,16 +311,18 @@ class TaskReportPublisher:
                     usage=usage,
                     knowledge_store=wf.knowledge_store,
                     write_brief=False,
+                    render_charts=render_charts,
+                    chart_abort_event=chart_abort_event,
                 )
                 if not skip_baseline_copy:
                     snapshot_external_baseline_workspace(wf.session_directory)
-                return usage
+                return usage, snapshotted_harnesses
 
             captured_seq = max(1, self._dirty_seq)
             publication = asyncio.create_task(asyncio.to_thread(render_snapshot))
             # Invariant: Wait uncancelled for any in-flight staged replacement before propagating cancellation.
             try:
-                usage_snapshot = await asyncio.shield(publication)
+                usage_snapshot, snapshotted_harnesses = await asyncio.shield(publication)
             except asyncio.CancelledError:
                 await drain_tasks_uncancelled((publication,), cancel=False)
                 raise
@@ -321,7 +333,8 @@ class TaskReportPublisher:
                 merged_summary = wf.usage_ledger.merge_report_usage_snapshot(
                     usage_snapshot,
                     active_seconds=int(wf.task.elapsed_seconds),
-                    snapshotted_harnesses=report_inputs.should_snapshot_harnesses,
+                    snapshotted_harnesses=snapshotted_harnesses,
+                    post_close_shutdown=report_inputs.post_close_shutdown,
                 )
                 await self.refresh_frontier_brief(outcome=effective_outcome)
                 self._flushed_seq = max(self._flushed_seq, captured_seq)

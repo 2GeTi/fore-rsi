@@ -19,7 +19,7 @@ forersi --session watchdog-forensics \
   --reference my-session
 ```
 
-When attached in-process, `sidecar-watchdog` inherits the parent's `Watchdog` quota, prompt overlays, read-only `extra_role_tools`, and exhaustion state, and participates in cross-subworkflow `send_team_message` (`watchdogs/watchdog-*`). `Watchdog` keeps one continuous KV-cached conversation across wakeups, maintaining a working register under `runtime/registers/` and persisting heritage files under `runtime/workflow/heritage/` (uncapped per-shift `<workgroup>--<seat_base>/shift_<NN>_<gen>.md` logs, a compact `<= 8 KB` `..._lineage_heritage.md` cross-generation TOC, and first-compaction `..._live_heritage.md` re-anchors). It rotates only after two auto-compactions rebound to 55% context, and resets cleanly on causal missed-interception accountability or outer replacement.
+When attached in-process, `sidecar-watchdog` inherits the parent's `Watchdog` quota, prompt overlays, read-only `extra_role_tools`, and exhaustion state, and participates in cross-subworkflow `send_team_message` (`watchdogs/watchdog-*`). `Watchdog` keeps one continuous KV-cached conversation across wakeups, maintaining a working register under `runtime/registers/` and persisting heritage files under `runtime/workflow/heritage/` (uncapped per-shift `<workgroup>--<seat_base>/shift_<NN>_<gen>.md` logs, a compact `<= 8 KB` `..._lineage_heritage.md` cross-generation TOC, and first-compaction `..._live_heritage.md` re-anchors). It rotates at a clean boundary once two auto-compactions rebound to 55% context or unconditionally after three or more compactions, and resets cleanly on causal missed-interception accountability or outer replacement.
 
 ## Two-gear rhythm, visibility, and actions
 

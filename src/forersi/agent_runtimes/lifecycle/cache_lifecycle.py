@@ -20,7 +20,8 @@ safety ceiling:
         --> `calibrate_effective_cache_horizon()`
         --> `evaluate_window_lifecycle()`
             +-- `< 2` compactions & `< 115%` ceiling --> retain active conversation (preserve warm KV cache)
-            +-- `>= 2` compactions & `>= 55%` watermark (or `>= 115%` overflow ceiling)
+            +-- `== 2` compactions & `>= 55%` watermark, `>= 3` compactions (regardless of post-compaction
+                token drop), or `>= 115%` overflow ceiling
                 --> archive lossless 4D disk heritage and switch to a fresh successor window
 """
 
@@ -67,6 +68,7 @@ _TIMESCALE_EVIDENCE_RATIO = 0.85
 _WARM_HIT_RATIO_FLOOR = 0.45
 _COLD_MISS_RATIO_CEILING = 0.20
 _MIN_COMPACTIONS_FOR_ROTATION = 2
+_UNCONDITIONAL_ROTATION_COMPACTIONS = _MIN_COMPACTIONS_FOR_ROTATION + 1
 _POST_COMPACTION_ROTATION_RATIO = 0.55
 _UNCOMPACTED_ROTATION_RATIO = 1.15
 
@@ -578,7 +580,7 @@ def evaluate_window_lifecycle(
     profile: VendorCacheProfile | None = None,
     samples: Sequence[CacheGapSample] = (),
 ) -> WindowLifecycleDecision:
-    """Decide whether to retain a warm conversation window or rotate after 2 compactions at 55% watermark.
+    """Decide whether to retain a warm conversation window or rotate cleanly onto a successor seat.
 
     Single repository-wide owner for conversation window lifecycle across all roles (`Coordinator`,
     `Explorer`, `Experimenter`, `Supervisor`, `Watchdog`, `Knowledge`, `Maintainer`, and host CLI
@@ -587,13 +589,30 @@ def evaluate_window_lifecycle(
          across consecutive nodes and passive waits to preserve warm KV caches and longitudinal seat
          memory (re-anchoring in-window via `_live_heritage.md` on the first compaction), recycling
          only above the `115%` overflow safety ceiling (`_UNCOMPACTED_ROTATION_RATIO`).
-      2. Once a conversation has compacted at least twice (`compaction_events >= 2`) and refilled to
-         `55%` of `auto_compact_tokens` (`_POST_COMPACTION_ROTATION_RATIO`), it recycles cleanly at
-         the current small-step boundary with a four-dimensional lossless on-disk handoff.
+      2. Once a conversation has compacted twice (`compaction_events == 2`) and refilled to `55%`
+         of `auto_compact_tokens` (`_POST_COMPACTION_ROTATION_RATIO`), it recycles cleanly at the
+         current small-step boundary with a four-dimensional lossless on-disk handoff.
+      3. Once a conversation has reached `_UNCONDITIONAL_ROTATION_COMPACTIONS` (`>= 3`) compactions
+         (for example, compacting again inside a long step before hitting a clean boundary), it
+         always recycles unconditionally even if `latest_prompt_tokens` just dropped below `55%`
+         after the latest compaction, preventing multi-compaction rotation deadlocks.
     """
     eff_profile = profile or _DEFAULT_NEUTRAL_PROFILE
     horizon = calibrate_effective_cache_horizon(eff_profile, samples).effective_horizon_seconds
     cur_tokens = max(0, int(latest_prompt_tokens))
+
+    if compaction_events >= _UNCONDITIONAL_ROTATION_COMPACTIONS:
+        token_detail = (
+            f"{cur_tokens}/{auto_compact_tokens}" if auto_compact_tokens > 0 else str(cur_tokens)
+        )
+        return WindowLifecycleDecision(
+            should_recycle=True,
+            reason=(
+                f"multi_compaction_rotation(compactions={compaction_events},"
+                f"prompt_tokens={token_detail})"
+            ),
+            effective_horizon_seconds=horizon,
+        )
 
     if auto_compact_tokens > 0:
         post_compaction_ceiling = max(

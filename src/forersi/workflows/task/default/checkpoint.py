@@ -189,6 +189,7 @@ class TaskDefaultWorkflowCheckpoint(BaseModel):
     retired_records: dict[str, list[str]] = Field(default_factory=dict)
     pending_closeout_candidate_id: str | None = None
     pending_closeout_hook_due: bool = False
+    pending_promotion_hook_ids: list[str] = Field(default_factory=list)
     pending_stop_condition: str | None = None
     pending_stop_evidence: str | None = None
     pending_closeout_is_finish: bool = False

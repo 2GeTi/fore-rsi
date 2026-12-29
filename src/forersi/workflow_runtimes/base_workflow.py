@@ -11,6 +11,7 @@ import json
 import math
 import os
 import sqlite3
+import threading
 import time
 from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable, Mapping, Sequence
@@ -1116,6 +1117,8 @@ class BaseWorkflow(ABC):
         usage: SessionUsageSummary | None = None,
         knowledge_store: KnowledgeStore | None = None,
         write_brief: bool = True,
+        render_charts: bool = True,
+        chart_abort_event: threading.Event | None = None,
     ) -> None:
         """Render `<session>/report.md` (and optional `frontier_brief.md`) via the default report publisher."""
         from forersi.reporting.task_report import write_task_report
@@ -1127,6 +1130,8 @@ class BaseWorkflow(ABC):
             usage=usage,
             knowledge_store=knowledge_store,
             write_brief=write_brief,
+            render_charts=render_charts,
+            chart_abort_event=chart_abort_event,
         )
 
     @classmethod
@@ -2173,10 +2178,16 @@ class BaseWorkflow(ABC):
                         seeded[f"{wg}/{ag}"] = max(0, int(raw_tc))
         return seeded
 
+    @property
+    def saved_tool_calls_warmed(self) -> bool:
+        """Return `True` once historical saved-member tool-call counts have been warmed from disk."""
+        return self._saved_tool_calls_warmed
+
     async def refresh_member_tool_calls(
         self,
         *,
         include_saved: bool = False,
+        force_pairs: Sequence[tuple[str, str]] = (),
     ) -> bool:
         """Refresh `self.member_tool_call_counts` off the `asyncio` event loop for team and header views."""
         from forersi.agent_runtimes.usage.saved_transcript import discover_saved_members
@@ -2199,6 +2210,11 @@ class BaseWorkflow(ABC):
                     )
                 )
 
+        forced_pairs: set[tuple[str, str]] = {
+            (wg_name.strip(), ag_name.strip())
+            for wg_name, ag_name in force_pairs
+            if wg_name.strip() and ag_name.strip()
+        }
         known_saved_pairs: set[tuple[str, str]] = set()
         if include_saved:
             known_saved_pairs.update(self.paused_checkpoint_members())
@@ -2228,9 +2244,15 @@ class BaseWorkflow(ABC):
                     ag_name,
                     active_files=active_files,
                 )
+            for wg_name, ag_name in forced_pairs - live_pairs:
+                computed[wg_name, ag_name] = count_member_tool_calls(
+                    session_dir,
+                    wg_name,
+                    ag_name,
+                )
             if include_saved:
                 all_saved = known_saved_pairs | discover_saved_members(session_dir)
-                for wg_name, ag_name in all_saved - live_pairs:
+                for wg_name, ag_name in all_saved - live_pairs - forced_pairs:
                     member_key = f"{wg_name}/{ag_name}"
                     if already_warmed and member_key in persisted_counts:
                         continue
@@ -2243,7 +2265,7 @@ class BaseWorkflow(ABC):
                     )
             return computed
 
-        if not live_targets and not include_saved:
+        if not live_targets and not forced_pairs and not include_saved:
             return False
 
         computed_counts = await asyncio.to_thread(_compute_off_loop)
