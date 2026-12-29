@@ -52,13 +52,10 @@ from forersi.workflow_runtimes.runtime.subworkflows import read_persisted_sessio
 from forersi.workflow_runtimes.types import WorkflowState
 from forersi.workflow_runtimes.workspaces.provisioning import is_populated_checkout_directory
 
-from ..agents import (
-    KnowledgeAgent,
-    KnowledgeCheckpointBase,
-    KnowledgeTurnOutcome,
-    KnowledgeWorkflowBase,
-)
+from ..agents import KnowledgeAgent, KnowledgeCheckpointBase
 from ..dossier import collect_settled_empirical_node_ids, write_empirical_dossier
+from ..staging import KnowledgeTurnOutcome
+from ..workflow_base import KnowledgeWorkflowBase
 from . import COMMON_PROMPTS_DIR, PROMPTS_DIR
 
 __all__ = [
@@ -167,7 +164,7 @@ class SidecarKnowledgeLiveWorkflow(
         approved: bool,
     ) -> None:
         """Persist `processed_node_ids`, `scouted_trigger_signatures`, and consumed focuses."""
-        async with self._steering_lock:
+        async with self.mutate_checkpoint():
             self.checkpoint.pending_wake_reasons.clear()
             seen_nodes = set(self.checkpoint.processed_node_ids)
             if approved:
@@ -205,7 +202,6 @@ class SidecarKnowledgeLiveWorkflow(
                     for foc in self.checkpoint.pending_scout_focuses
                     if normalize_scout_focus(foc) not in consumed
                 ]
-            self.save_checkpoint()
 
     async def resume_pending_live_review(
         self,
@@ -256,7 +252,7 @@ class SidecarKnowledgeLiveWorkflow(
             # under capped exponential backoff before scheduling new authoring turns.
             steering_feedback = (self.checkpoint.pending_feedback or "").strip()
             wake_reasons_key = tuple(self.checkpoint.pending_wake_reasons)
-            staged_state = await asyncio.to_thread(self.read_staged_state)
+            staged_state = await asyncio.to_thread(self.staging.read_state)
             if staged_state is not None and staged_state.status == "pending_review":
                 saw_target_stopped = False
                 try:

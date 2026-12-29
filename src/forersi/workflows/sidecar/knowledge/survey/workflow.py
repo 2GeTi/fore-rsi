@@ -21,9 +21,9 @@ from forersi.workflow_runtimes.state_graph import StateGraph, StepSpec
 from ..agents import (
     KnowledgeCheckpointBase,
     KnowledgeCoordinatorAgent,
-    KnowledgeWorkflowBase,
     SurveyKnowledgeAgent,
 )
+from ..workflow_base import KnowledgeWorkflowBase
 from . import COMMON_PROMPTS_DIR, PROMPTS_DIR
 
 __all__ = [
@@ -160,8 +160,8 @@ class SidecarKnowledgeSurveyWorkflow(
         screening_lines.extend(
             (f"- Literature cache: `{lit_dir}`", f"- Repository cache: `{repos_dir}`")
         )
-        _, _, resolved_probe_py = self.apply_probe_shell_environment(agent)
-        outbound, feedback = await self._build_knowledge_step_prompt(
+        resolved_probe = self.apply_probe_shell_environment(agent)
+        outbound, feedback = await self.build_knowledge_step_prompt(
             agent,
             template_name="knowledge/survey_and_screen.j2",
             tool_name="complete_survey_screening",
@@ -170,7 +170,7 @@ class SidecarKnowledgeSurveyWorkflow(
             paired_overlay_dir=paired_overlay_dir,
             published_dir=target_kb_dir,
             published_overlay_dir=paired_overlay_dir,
-            probe_python_path=resolved_probe_py,
+            probe_python_path=resolved_probe.probe_python,
             prompt_context={"literature_cache_dir": lit_dir, "repos_cache_dir": repos_dir},
             section_title="Multi-Source Survey & Credibility Screening",
             section_lines=screening_lines,
@@ -192,12 +192,11 @@ class SidecarKnowledgeSurveyWorkflow(
                 step=SurveyStep.SURVEY_AND_SCREEN.value,
             )
         sc = agent.pending_screening
-        async with self._steering_lock:
+        async with self.mutate_checkpoint():
             self.consume_pending_feedback_blocks(feedback)
             self.checkpoint.screening_completed = True
             self.checkpoint.screened_topics = list(sc.topics)
             self.checkpoint.cached_repos = list(sc.cached_repos)
             self.checkpoint.cached_literature = list(sc.cached_literature)
             self.checkpoint.credibility_and_probe_plan = sc.credibility_and_probe_plan
-            self.save_checkpoint()
         await self.rotate_lead_if_needed(agent, allow_active_worktree_relay=True)

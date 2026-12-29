@@ -49,12 +49,9 @@ from forersi.workflows.sidecar.checker.attach import (
     build_checker_sidecar_submission,
 )
 
-from ..agents import (
-    STAGING_STATE_FILENAME,
-    KnowledgeAgent,
-    read_staged_knowledge_state,
-)
+from ..agents import KnowledgeAgent
 from ..dossier import collect_settled_empirical_node_ids
+from ..staging import STAGING_STATE_FILENAME, read_staged_knowledge_state
 from .workflow import (
     ProactiveScoutPlan,
     SidecarKnowledgeLiveWorkflow,
@@ -711,8 +708,7 @@ class AttachedKnowledgeLiveSidecar:
             await sub_wf.agent_scheduler.sync_exhaustion_from(self.parent.agent_scheduler)
             sub_wf.publish_agent_states()
             await sync_workflow_sidebar_panes(sub_wf)
-            if sub_wf._owned_checker_sidecar is not None:
-                await sub_wf._owned_checker_sidecar.sync_with_parent(sub_wf.task.current_task)
+            await sub_wf.sync_owned_checker_sidecar()
 
     async def close(self, *, completed: bool = False) -> None:
         """Stop the resident `SidecarKnowledgeLiveWorkflow` cleanly when parent exits."""

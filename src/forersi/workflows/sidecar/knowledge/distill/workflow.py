@@ -13,12 +13,9 @@ from pydantic import Field
 
 from forersi.config import WorkflowConfig
 
-from ..agents import (
-    KnowledgeAgent,
-    KnowledgeCheckpointBase,
-    KnowledgeWorkflowBase,
-)
+from ..agents import KnowledgeAgent, KnowledgeCheckpointBase
 from ..dossier import write_empirical_dossier
+from ..workflow_base import KnowledgeWorkflowBase
 from . import COMMON_PROMPTS_DIR, PROMPTS_DIR
 
 __all__ = ["SidecarKnowledgeDistillCheckpoint", "SidecarKnowledgeDistillWorkflow"]
@@ -60,9 +57,8 @@ class SidecarKnowledgeDistillWorkflow(
         if (resumed := await self.resume_pending_blind_review(workspace_id=workspace_id)) is not None:
             _, resumed_outcome = resumed
             if resumed_outcome.approved:
-                async with self._steering_lock:
+                async with self.mutate_checkpoint():
                     self.checkpoint.distilled_session_dirs = [str(d) for d in ref_dirs]
-                    self.save_checkpoint()
             return
         target_kb_dir = self.resolve_target_knowledge_dir()
         dossier_file = self.workflow_runtime_directory / "dossiers" / "distill-reference-dossier.md"
@@ -93,6 +89,5 @@ class SidecarKnowledgeDistillWorkflow(
             ),
         )
         if outcome.approved:
-            async with self._steering_lock:
+            async with self.mutate_checkpoint():
                 self.checkpoint.distilled_session_dirs = [str(d) for d in ref_dirs]
-                self.save_checkpoint()

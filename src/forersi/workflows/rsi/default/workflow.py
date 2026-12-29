@@ -84,14 +84,14 @@ from forersi.workflow_runtimes.runtime.run_settlement import (
 )
 from forersi.workflow_runtimes.runtime.session_records import read_workflow_session
 from forersi.workflow_runtimes.types import WorkflowState
-from forersi.workflows.sidecar.knowledge.agents import (
-    STAGING_STATE_FILENAME,
-    read_staged_knowledge_state,
-)
 from forersi.workflows.sidecar.knowledge.dossier import collect_settled_empirical_node_ids
 from forersi.workflows.sidecar.knowledge.live.attach import (
     ATTACHED_KNOWLEDGE_LIVE_SIDECAR_NAME,
     AttachedKnowledgeLiveSidecar,
+)
+from forersi.workflows.sidecar.knowledge.staging import (
+    STAGING_STATE_FILENAME,
+    read_staged_knowledge_state,
 )
 from forersi.workflows.sidecar.watchdog.attach import run_attached_watchdog_sidecar
 from forersi.workflows.task.default.overlay import (
