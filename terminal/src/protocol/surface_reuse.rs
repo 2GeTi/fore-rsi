@@ -28,12 +28,7 @@ pub(crate) fn message(
     };
     // JSON can expand non-cell data (for example escaped hyperlink URLs). A
     // failed compact encoding must fall back, not strand a newer snapshot.
-    let size = bincode::serde::encode_into_std_write(
-        &message,
-        &mut std::io::sink(),
-        bincode::config::standard(),
-    );
-    match size {
+    match super::encoded_bincode_size(&message) {
         Ok(size) => Ok((size <= super::MAX_FRAME_SIZE).then_some(message)),
         Err(error) => {
             tracing::warn!(%error, "failed to size surface reuse");

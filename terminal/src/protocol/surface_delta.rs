@@ -104,10 +104,7 @@ fn changed_rows<'a>(
 }
 
 fn encoded_size(value: &impl Serialize) -> Result<usize, String> {
-    let mut writer = bincode::enc::write::SizeWriter::default();
-    bincode::serde::encode_into_writer(value, &mut writer, bincode::config::standard())
-        .map_err(|error| error.to_string())?;
-    Ok(writer.bytes_written)
+    super::encoded_bincode_size(value).map_err(|error| error.to_string())
 }
 
 pub(crate) fn message(
