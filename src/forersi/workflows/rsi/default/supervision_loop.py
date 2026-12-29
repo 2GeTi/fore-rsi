@@ -96,6 +96,9 @@ __all__ = [
 ]
 
 
+_SUPPRESSED_POLL_BACKOFF_SECONDS: tuple[float, ...] = (2.5, 5.0, 15.0, 30.0)
+
+
 class RsiStep(StrEnum):
     """Explicit small-step cognitive states for Workflow-layer `RsiDefaultWorkflow`."""
 
@@ -344,8 +347,20 @@ async def run_supervision_subflow(
                 )
             else:
                 horizon_sec = None
+            sleep_baselines: dict[str, SessionSnapshot] = {}
+            active_ref = (workflow.checkpoint.active_inner_session or "").strip()
+            if active_ref and pre_sleep_snap is not None:
+                sleep_baselines[active_ref] = pre_sleep_snap
+            for managed_ref in workflow.checkpoint.managed_inner_sessions:
+                clean_ref = (managed_ref or "").strip()
+                if clean_ref and clean_ref not in sleep_baselines:
+                    managed_snap = await workflow.inner_monitor.snapshot_async(clean_ref)
+                    if managed_snap is not None:
+                        sleep_baselines[clean_ref] = managed_snap
+
             sleep_deadline = monotonic() + horizon_sec if horizon_sec is not None else None
             macro_reasons: list[str] = []
+            suppressed_backoff_index = 0
             while not macro_reasons:
                 remaining_seconds: float | None = None
                 if sleep_deadline is not None:
@@ -384,14 +399,20 @@ async def run_supervision_subflow(
                     if workflow.checkpoint.active_inner_session
                     else None
                 )
-                elapsed_progress = (
-                    max(0, cur_snap.hardware_settled_items - pre_sleep_settled)
-                    if cur_snap is not None
-                    else max(
-                        0, read_settled_non_baseline_count(sleep_inner_dir) - pre_sleep_settled
-                    )
-                )
-                remaining_wave = max(1, macro_wave_target - elapsed_progress)
+                for candidate_ref in (
+                    workflow.checkpoint.active_inner_session,
+                    *workflow.checkpoint.managed_inner_sessions,
+                ):
+                    clean_cand = (candidate_ref or "").strip()
+                    if clean_cand and clean_cand not in sleep_baselines:
+                        cand_snap = (
+                            cur_snap
+                            if clean_cand == (workflow.checkpoint.active_inner_session or "").strip()
+                            and cur_snap is not None
+                            else await workflow.inner_monitor.snapshot_async(clean_cand)
+                        )
+                        if cand_snap is not None:
+                            sleep_baselines[clean_cand] = cand_snap
                 active_hyp = workflow.checkpoint.first_lap_hypothesis
                 if monotonic() - pacing_refreshed_at >= 60.0:
                     outer_pacing = await asyncio.to_thread(
@@ -406,16 +427,23 @@ async def run_supervision_subflow(
                         companion_session_directory=sleep_inner_dir,
                     )
                     pacing_refreshed_at = monotonic()
-                in_cooldown_now = (
-                    last_review_completed_monotonic > 0.0
-                    and (monotonic() - last_review_completed_monotonic)
-                    < outer_pacing.outer_min_review_gap_seconds
+                cooldown_remaining_now = (
+                    max(
+                        0.0,
+                        outer_pacing.outer_min_review_gap_seconds
+                        - (monotonic() - last_review_completed_monotonic),
+                    )
+                    if last_review_completed_monotonic > 0.0
+                    else 0.0
                 )
+                in_cooldown_now = cooldown_remaining_now > 0.0
                 _, raw_reasons = await workflow.inner_monitor.wait_for_wakeup(
                     workflow.checkpoint.active_inner_session,
                     extra_session_refs=workflow.checkpoint.managed_inner_sessions,
+                    baselines=sleep_baselines,
                     timeout_seconds=poll_window,
-                    wake_after_events=remaining_wave,
+                    wake_after_events=macro_wave_target,
+                    min_routine_interval_seconds=cooldown_remaining_now,
                     wake_on_upstream_graduation=(
                         not in_cooldown_now and not has_pending_overlay_observation
                     ),
@@ -441,6 +469,9 @@ async def run_supervision_subflow(
                     return False
                 if workflow.operator_interrupt.is_set():
                     workflow.operator_interrupt.clear()
+                suppressed_non_timeout_reasons = bool(
+                    raw_reasons and raw_reasons != ["scheduled_check_window"]
+                )
                 if raw_reasons == ["scheduled_check_window"] and (
                     sleep_deadline is None or monotonic() < sleep_deadline - 0.5
                 ):
@@ -489,6 +520,27 @@ async def run_supervision_subflow(
                     r.startswith("inner_process_imbalance(") for r in macro_reasons
                 ):
                     workflow.checkpoint.last_process_imbalance_bucket = next_imbalance_bucket
+                if not macro_reasons and suppressed_non_timeout_reasons:
+                    backoff_sec = _SUPPRESSED_POLL_BACKOFF_SECONDS[
+                        min(suppressed_backoff_index, len(_SUPPRESSED_POLL_BACKOFF_SECONDS) - 1)
+                    ]
+                    suppressed_backoff_index += 1
+                    pace_sleep = (
+                        min(backoff_sec, max(0.2, sleep_deadline - monotonic()))
+                        if sleep_deadline is not None
+                        else backoff_sec
+                    )
+                    with suppress(TimeoutError):
+                        await asyncio.wait_for(
+                            workflow.wait_for_first_signal(
+                                workflow.operator_interrupt.wait(),
+                                workflow.stop_requested.wait(),
+                                workflow.task.wait_for_stop(),
+                            ),
+                            timeout=pace_sleep,
+                        )
+                elif not suppressed_non_timeout_reasons:
+                    suppressed_backoff_index = 0
 
             woken_inner_dir = resolve_active_inner_dir(workflow)
             last_reviewed_kicks = read_inner_kick_counts(woken_inner_dir)

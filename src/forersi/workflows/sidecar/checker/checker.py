@@ -20,7 +20,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from forersi.agent_runtimes.tools.tool_mcp import register_agent_tool
 from forersi.agent_runtimes.usage.saved_transcript import list_saved_member_transcript_files
-from forersi.config import AgentConfig
+from forersi.config import AgentConfig, WorkflowConfig
 from forersi.reporting import BASELINE_ID
 from forersi.utils.paths import write_private_text
 from forersi.utils.prompt_renderer import format_human_list
@@ -663,7 +663,10 @@ class CheckerAgent(BaseAgent):
                         eff_exec_mode = rep_sub.execution_mode
                     if rep_sub.warm_state_hygiene is not None:
                         hyg = rep_sub.warm_state_hygiene
-                        surfaces = ", ".join(f"`{s}`" for s in hyg.flushed_surfaces)
+                        surfaces = (
+                            ", ".join(f"`{s}`" for s in hyg.flushed_surfaces)
+                            or "none (stateless)"
+                        )
                         warm_hygiene_summary = (
                             f"flushed {surfaces}, residual `{hyg.cached_hit_residual:g}`, "
                             f"workload `{hyg.observed_workload_units:g}/{hyg.expected_workload_units:g}` "
@@ -687,9 +690,6 @@ class CheckerAgent(BaseAgent):
                         "baseline_changed_file_coordinates"
                     ],
                     "execution_mode": eff_exec_mode,
-                    "warm_hygiene_required": bool(
-                        not spec.is_baseline and eff_exec_mode in ("warm_reuse", "hot_reload")
-                    ),
                     "warm_hygiene_summary": warm_hygiene_summary,
                     "artifacts_dir": artifacts_dir,
                     "artifacts_inventory": artifacts_inventory,
@@ -1066,6 +1066,42 @@ class CheckerAgent(BaseAgent):
         active_req.verdict = verdict
         return {"recorded": True, "approved": verdict.approved}
 
+    def _target_requires_warm_state_hygiene(self, target_dir: Path) -> bool:
+        """Resolve whether `target_dir`'s active contract or workflow requires `warm_state_hygiene`."""
+        parent = self.workflow.attached_parent
+        if parent is not None:
+            parent_fn = getattr(parent, "requires_warm_state_hygiene", None)
+            if callable(parent_fn):
+                return bool(parent_fn())
+        runtime_dir = target_dir / WorkflowConfig.RUNTIME_DIR_NAME
+        ckpt_path = runtime_dir / WorkflowConfig.WORKFLOW_RUNTIME_DIR_NAME / "checkpoint.json"
+        if ckpt_path.is_file():
+            with suppress(OSError, UnicodeError, json.JSONDecodeError):
+                raw_ckpt = json.loads(ckpt_path.read_text(encoding="utf-8"))
+                det = raw_ckpt.get("deterministic_scheduler") if isinstance(raw_ckpt, dict) else None
+                contract = det.get("contract") if isinstance(det, dict) else None
+                explicit = (
+                    contract.get("requires_warm_state_hygiene")
+                    if isinstance(contract, dict)
+                    else None
+                )
+                if isinstance(explicit, bool):
+                    return explicit
+        session_path = runtime_dir / WorkflowConfig.SESSION_RECORD_NAME
+        if session_path.is_file():
+            with suppress(OSError, UnicodeError, json.JSONDecodeError):
+                raw_sess = json.loads(session_path.read_text(encoding="utf-8"))
+                wf_spec = (
+                    str(raw_sess.get("workflow_spec") or "").strip().replace("\\", "/").lower()
+                    if isinstance(raw_sess, dict)
+                    else ""
+                )
+                if wf_spec == "task-inference" or wf_spec.endswith(
+                    ("/task-inference", "/task/inference")
+                ):
+                    return True
+        return False
+
     async def submit_publication_check(
         self,
         verdicts: list[PublicationVerdict],
@@ -1134,33 +1170,39 @@ class CheckerAgent(BaseAgent):
                     m.status in ("valid", "reference") and m.value is not None
                     for m in cand_item.measurements
                 )
+                has_failed = any(m.status == "failed" for m in cand_item.measurements)
                 if eff_exec_mode in ("warm_reuse", "hot_reload") and has_comparable:
-                    if rep_sub is None or rep_sub.warm_state_hygiene is None:
+                    if rep_sub is not None and rep_sub.warm_state_hygiene is not None:
+                        local_roots = [cand_dir, target_dir]
+                        if (
+                            cand_item.code_workspace_path
+                            and Path(cand_item.code_workspace_path).is_dir()
+                        ):
+                            local_roots.append(Path(cand_item.code_workspace_path).resolve())
+                        try:
+                            validate_local_evidence(
+                                rep_sub.warm_state_hygiene.evidence,
+                                local_roots=tuple(local_roots),
+                                relative_base=cand_dir,
+                            )
+                        except ValueError as ev_err:
+                            raise ToolError(
+                                f"Cannot approve `{eff_exec_mode}` candidate `#{cid}`: "
+                                f"`warm_state_hygiene.evidence` is invalid ({ev_err})."
+                            ) from ev_err
+                        if verdict.warm_state_hygiene_verified is not True:
+                            raise ToolError(
+                                f"Candidate `#{cid}` was measured via `{eff_exec_mode}`; inspect "
+                                f"`warm_state_hygiene` in `{rep_file}` and `{rep_sub.warm_state_hygiene.evidence}` "
+                                "directly, then pass `warm_state_hygiene_verified=True` on approval "
+                                "(or reject if resident state leaked or workload volume drifted)."
+                            )
+                    elif not has_failed and self._target_requires_warm_state_hygiene(target_dir):
                         raise ToolError(
-                            f"Cannot approve `{eff_exec_mode}` candidate `#{cid}` without a valid "
-                            f"structured `warm_state_hygiene` receipt in `{rep_file}` proving "
-                            "mutable cache/KV flush and workload output conservation."
-                        )
-                    local_roots = [cand_dir, target_dir]
-                    if cand_item.code_workspace_path and Path(cand_item.code_workspace_path).is_dir():
-                        local_roots.append(Path(cand_item.code_workspace_path).resolve())
-                    try:
-                        validate_local_evidence(
-                            rep_sub.warm_state_hygiene.evidence,
-                            local_roots=tuple(local_roots),
-                            relative_base=cand_dir,
-                        )
-                    except ValueError as ev_err:
-                        raise ToolError(
-                            f"Cannot approve `{eff_exec_mode}` candidate `#{cid}`: "
-                            f"`warm_state_hygiene.evidence` is invalid ({ev_err})."
-                        ) from ev_err
-                    if verdict.warm_state_hygiene_verified is not True:
-                        raise ToolError(
-                            f"Candidate `#{cid}` was measured via `{eff_exec_mode}`; inspect "
-                            f"`warm_state_hygiene` in `{rep_file}` and `{rep_sub.warm_state_hygiene.evidence}` "
-                            "directly, then pass `warm_state_hygiene_verified=True` on approval "
-                            "(or reject if resident state leaked or workload volume drifted)."
+                            f"Cannot approve `{eff_exec_mode}` candidate `#{cid}`: the active "
+                            "stateful `evaluation_contract` or workflow requires a structured "
+                            "`warm_state_hygiene` receipt in `experiment_report.json` proving "
+                            "resident state flush and workload conservation."
                         )
             if verdict.approved and not spec.is_baseline and adopted:
                 item = cand_item or pool.get(cid)

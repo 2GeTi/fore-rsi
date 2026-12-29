@@ -372,6 +372,15 @@ class DeterministicEvalContract(BaseModel):
     exclusive_service: bool = False
     supports_hot_reload: bool = False
     supports_warm_reuse: bool = False
+    requires_warm_state_hygiene: bool | None = Field(
+        default=None,
+        description=(
+            "Whether completed non-`#0` `warm_reuse`/`hot_reload` evaluations require a structured "
+            "`warm_state_hygiene` receipt (`True` enforces stateful cache-flush & workload parity, "
+            "`False` explicitly opts out for stateless resident workers, `None` inherits the "
+            "workflow default)."
+        ),
+    )
     stall_timeout_seconds: FiniteFloat | None = Field(default=None, ge=1.0)
     early_stop_max_regression_pct: FiniteFloat | None = Field(default=None, gt=0)
     early_stop_max_regression_by_metric: dict[str, FiniteFloat] = Field(

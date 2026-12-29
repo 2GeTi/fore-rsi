@@ -9,6 +9,7 @@ from contextlib import suppress
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
+from loguru import logger
 from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import BaseModel, ConfigDict, Field, NonNegativeInt, ValidationError, field_validator
 
@@ -485,6 +486,7 @@ class AuditorAgent(BaseAgent):
                     "audit findings publish to `watchdog/`."
                 )
 
+        auto_routed_to_queued: list[str] = []
         if decision.steers or decision.queued_steers or decision.kick_target_member is not None:
             queue_alias_map, queue_members = resolve_steerable_target_members(
                 self.workflow,
@@ -512,52 +514,87 @@ class AuditorAgent(BaseAgent):
                     )
                 return canonical
 
-            def resolve_preempt_member(field_label: str, raw_key: str) -> str:
-                canonical = preempt_alias_map.get(raw_key) or resolve_canonical_member_target(
-                    raw_key,
-                    preempt_members,
+            resolved_steers: list[WatchdogSteer] = []
+            resolved_queued_steers: list[WatchdogSteer] = [
+                WatchdogSteer(
+                    target=resolve_queued_member("queued_steers", entry.target),
+                    message=entry.message,
                 )
-                if canonical is not None:
-                    return canonical
-                resting_seat = queue_alias_map.get(raw_key) or resolve_canonical_member_target(
-                    raw_key,
-                    queue_members,
-                )
-                if resting_seat is not None:
-                    raise ToolError(
-                        f"`{field_label}` target `{raw_key}` (`{resting_seat}`) is currently "
-                        "waiting or sleeping at 0 tokens with no active turn to preempt; use "
-                        "`action='queue_steer'` or `queued_steers` to deliver guidance to its "
-                        f"persistent inbox for the next wakeup. Currently running preemptable "
-                        f"members: {allowed_preempt}."
+                for entry in decision.queued_steers
+            ]
+
+            if decision.action == "preempt_steer":
+                queued_by_target: dict[str, int] = {
+                    entry.target: idx for idx, entry in enumerate(resolved_queued_steers)
+                }
+                for entry in decision.steers:
+                    preempt_canonical = preempt_alias_map.get(
+                        entry.target
+                    ) or resolve_canonical_member_target(
+                        entry.target,
+                        preempt_members,
                     )
-                raise ToolError(
-                    f"`{field_label}` target `{raw_key}` is not a preemptable active member of "
-                    f"the monitored session. Currently running preemptable members: "
-                    f"{allowed_preempt} (all steerable seats: {allowed_queue})."
+                    if preempt_canonical is not None:
+                        resolved_steers.append(
+                            WatchdogSteer(target=preempt_canonical, message=entry.message)
+                        )
+                        continue
+                    resting_seat = queue_alias_map.get(
+                        entry.target
+                    ) or resolve_canonical_member_target(
+                        entry.target,
+                        queue_members,
+                    )
+                    if resting_seat is not None:
+                        auto_routed_to_queued.append(resting_seat)
+                        if resting_seat in queued_by_target:
+                            existing_idx = queued_by_target[resting_seat]
+                            existing_msg = resolved_queued_steers[existing_idx].message
+                            if entry.message.strip() not in existing_msg:
+                                resolved_queued_steers[existing_idx] = WatchdogSteer(
+                                    target=resting_seat,
+                                    message=f"{existing_msg}\n\n{entry.message}",
+                                )
+                        else:
+                            queued_by_target[resting_seat] = len(resolved_queued_steers)
+                            resolved_queued_steers.append(
+                                WatchdogSteer(target=resting_seat, message=entry.message)
+                            )
+                        continue
+                    raise ToolError(
+                        f"`steers` target `{entry.target}` is not a preemptable active member of "
+                        f"the monitored session. Currently running preemptable members: "
+                        f"{allowed_preempt} (all steerable seats: {allowed_queue})."
+                    )
+            else:
+                resolved_steers = [
+                    WatchdogSteer(
+                        target=resolve_queued_member("steers", entry.target),
+                        message=entry.message,
+                    )
+                    for entry in decision.steers
+                ]
+
+            effective_action = decision.action
+            if (
+                decision.action == "preempt_steer"
+                and not resolved_steers
+                and auto_routed_to_queued
+            ):
+                effective_action = "queue_steer"
+            if auto_routed_to_queued:
+                logger.info(
+                    "Auto-routed Watchdog preempt steer(s) to persistent inbox (`queued_steers`) "
+                    "for waiting/sleeping seat(s) {} (effective action=`{}`)",
+                    list(dict.fromkeys(auto_routed_to_queued)),
+                    effective_action,
                 )
 
-            resolve_steers = (
-                resolve_preempt_member
-                if decision.action == "preempt_steer"
-                else resolve_queued_member
-            )
             decision = decision.model_copy(
                 update={
-                    "steers": [
-                        WatchdogSteer(
-                            target=resolve_steers("steers", entry.target),
-                            message=entry.message,
-                        )
-                        for entry in decision.steers
-                    ],
-                    "queued_steers": [
-                        WatchdogSteer(
-                            target=resolve_queued_member("queued_steers", entry.target),
-                            message=entry.message,
-                        )
-                        for entry in decision.queued_steers
-                    ],
+                    "action": effective_action,
+                    "steers": resolved_steers,
+                    "queued_steers": resolved_queued_steers,
                     "kick_target_member": (
                         resolve_queued_member("kick_target_member", decision.kick_target_member)
                         if decision.kick_target_member is not None
@@ -680,7 +717,10 @@ class AuditorAgent(BaseAgent):
         self.turn_recorded_intervention = (
             decision.action != "observe" or bool(decision.queued_steers) or has_policy_update
         )
-        return {"recorded": True, "action": decision.action}
+        result: dict[str, object] = {"recorded": True, "action": decision.action}
+        if auto_routed_to_queued:
+            result["auto_routed_to_queued_steers"] = list(dict.fromkeys(auto_routed_to_queued))
+        return result
 
 
 # ------------------------------------------------------------------

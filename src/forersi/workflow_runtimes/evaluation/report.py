@@ -185,10 +185,11 @@ class WarmStateHygieneReceipt(BaseModel):
         )
     )
     flushed_surfaces: list[SingleLineText] = Field(
-        min_length=1,
+        default_factory=list,
         description=(
             "Concrete resident state surfaces flushed or reset before scoring (for example "
-            "`kv_cache`, `radix_prefix_cache`, `cudagraph_workspace`, or `query_plan_cache`)."
+            "`kv_cache`, `radix_prefix_cache`, `cudagraph_workspace`, or `query_plan_cache`; "
+            "may be empty for stateless resident workers)."
         ),
     )
     cached_hit_residual: FiniteFloat = Field(
@@ -220,10 +221,10 @@ class WarmStateHygieneReceipt(BaseModel):
     max_workload_drift_pct: FiniteFloat = Field(
         default=0.0,
         ge=0,
-        le=5.0,
+        le=20.0,
         description=(
             "Maximum permitted relative drift percentage between `observed_workload_units` and "
-            "`expected_workload_units` (`0.0` for exact counts; up to `5.0` only when stochastic "
+            "`expected_workload_units` (`0.0` for exact counts; up to `20.0` only when stochastic "
             "output length varies within `#0` parity rules)."
         ),
     )
@@ -437,10 +438,11 @@ class ExperimentReportSubmission(BaseModel):
     warm_state_hygiene: WarmStateHygieneReceipt | None = Field(
         default=None,
         description=(
-            "Required structured state-flush and workload-conservation receipt for completed "
-            "non-`#0` `warm_reuse` and `hot_reload` evaluations (`mutable_state_flushed=true`, "
-            "`flushed_surfaces=[...]`, `cached_hit_residual=0.0`, `expected_workload_units`, "
-            "`observed_workload_units`, and local `artifacts/...` `evidence`)."
+            "Optional structured state-flush and workload-conservation receipt for completed "
+            "non-`#0` `warm_reuse` and `hot_reload` evaluations on stateful resident services "
+            "(`mutable_state_flushed=true`, `flushed_surfaces=[...]`, `cached_hit_residual=0.0`, "
+            "`expected_workload_units`, `observed_workload_units`, and local `artifacts/...` "
+            "`evidence`); may be omitted by stateless resident workers."
         ),
     )
     experiment_summary: SingleLineText
@@ -466,7 +468,7 @@ class ExperimentReportSubmission(BaseModel):
             )
         if self.warm_state_hygiene is not None:
             hyg = self.warm_state_hygiene
-            surfaces = ", ".join(f"`{s}`" for s in hyg.flushed_surfaces)
+            surfaces = ", ".join(f"`{s}`" for s in hyg.flushed_surfaces) or "none (stateless)"
             lines.append(
                 f"- Warm-state hygiene: flushed {surfaces} (residual={hyg.cached_hit_residual:g}), "
                 f"workload {hyg.observed_workload_units:g}/{hyg.expected_workload_units:g} "

@@ -639,7 +639,7 @@ async def test_task_default_full_lifecycle_with_attached_checker_and_watchdog(
         # 3. Verify telemetry metrics read `study_rounds`, `network_reachability`, and separated cache counts
         #    directly from `runtime/workflow/checkpoint.json` and `runtime/workflow.json`.
         metrics = collect_session_telemetry_metrics(sess_dir)
-        assert metrics["study_rounds"] == 3
+        assert metrics["study_rounds"] == 2
         assert metrics["network_reachability"] == "open"
         assert metrics["cached_fulltext_papers"] == 2
         assert metrics["cached_external_repos"] == 1
@@ -654,7 +654,7 @@ async def test_task_default_full_lifecycle_with_attached_checker_and_watchdog(
         assert "What changed since our last check-in" in telemetry_hdr
         assert "Codebase footprint on lead checkout" in telemetry_hdr
         assert (
-            "3 study round(s) completed, 2 unpacked full-text paper(s) in `cache/literature/`, "
+            "2 study round(s) completed, 2 unpacked full-text paper(s) in `cache/literature/`, "
             "1 cloned external repo(s)"
         ) in telemetry_hdr
 

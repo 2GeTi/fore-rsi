@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sqlite3
+import time
 from collections import Counter
 from collections.abc import Sequence
 from contextlib import suppress
@@ -93,10 +95,6 @@ from forersi.workflow_runtimes.knowledge.shared_docs import (
     list_cached_literature_stubs,
     probe_network_reachability,
 )
-from forersi.workflow_runtimes.monitoring.activity_pulse import (
-    InFlightPulseMonitor,
-    resolve_live_transcript_path,
-)
 from forersi.workflow_runtimes.monitoring.budget_pacing import (
     ProportionalPacingSnapshot,
     compute_proportional_pacing,
@@ -155,6 +153,7 @@ __all__ = [
 
 ARTIFACTS_DIR_NAME = "artifacts"
 IMPASSE_RESTUDY_STREAK = DEFAULT_IMPASSE_RESTUDY_STREAK
+_SELECT_DIRECTION_STAGGER_SECONDS = 20.0
 _FOUNDATION_STUDY_MODES: frozenset[str] = frozenset(
     {
         "cold_start",
@@ -178,7 +177,9 @@ class ExplorerPoolDriver:
         self._slot_tasks: dict[int, asyncio.Task[None]] = {}
         self._slot_locks: dict[int, asyncio.Lock] = {}
         self._checker_fault_streaks: dict[str, int] = {}
-        self._seat_pulse_monitor = InFlightPulseMonitor()
+        self._unbound_baseline_task: asyncio.Task[None] | None = None
+        self._select_direction_active_slot: int | None = None
+        self._select_direction_released = asyncio.Event()
 
     def _slot_lock(self, slot_index: int) -> asyncio.Lock:
         """Return the per-slot agent lifecycle lock so one waiting slot never blocks peer retirements."""
@@ -501,6 +502,36 @@ class ExplorerPoolDriver:
             spec = EXPLORER_STATE_GRAPH.get(slot.state)
             assert spec.template is not None
             agent.refresh_system_prompt(exploration_id=slot.active_item_id)
+            holding_select_gate = False
+            if (
+                slot.state == ExplorerStep.SELECT_DIRECTION
+                and slot.active_item_id is None
+                and not slot.suggested_direction
+            ):
+                stagger_deadline = time.monotonic() + _SELECT_DIRECTION_STAGGER_SECONDS
+                while (
+                    self._select_direction_active_slot is not None
+                    and self._select_direction_active_slot != slot.slot_index
+                    and not self.workflow.should_stop_execution()
+                ):
+                    remaining_stagger = stagger_deadline - time.monotonic()
+                    if remaining_stagger <= 0.0:
+                        break
+                    gate_event = self._select_direction_released
+                    with suppress(TimeoutError):
+                        await asyncio.wait_for(
+                            self.workflow.wait_for_first_signal(
+                                gate_event.wait(),
+                                self.workflow.stop_requested.wait(),
+                                self.workflow.task.wait_for_stop(),
+                            ),
+                            timeout=remaining_stagger,
+                        )
+                if self.workflow.should_stop_execution():
+                    return
+                if self._select_direction_active_slot is None:
+                    self._select_direction_active_slot = slot.slot_index
+                    holding_select_gate = True
             # Only a runnable slot reaches this point. Claim the next turn before prompt I/O
             # gives the previous turn's idle callback a chance to tear down its daemon.
             try:
@@ -597,16 +628,58 @@ class ExplorerPoolDriver:
                 )
                 was_study = slot.state == ExplorerStep.STUDY_PRIMARY
                 was_adopt_ref = slot.state == ExplorerStep.ADOPT_REFERENCE
+                was_prepare_baseline = slot.state in (
+                    ExplorerStep.PREPARE_BASELINE,
+                    ExplorerStep.ADOPT_REFERENCE,
+                )
                 slot.state = next_state
+                unbound_baseline_now = False
+                if (
+                    was_prepare_baseline
+                    and slot.active_item_id == BASELINE_ID
+                    and next_state == ExplorerStep.AWAIT_EXPERIMENT
+                    and self.workflow.has_team_experimenter()
+                ):
+                    with suppress(FileNotFoundError):
+                        base_item = self.workflow.exploration_pool.get(BASELINE_ID)
+                        can_unbind_baseline = base_item.status in (
+                            "queued_for_experiment",
+                            "experimenting",
+                        ) or (
+                            base_item.status == "exploring"
+                            and bool(base_item.experiment_result)
+                            and any(
+                                m.status == "valid" and m.value is not None
+                                for m in base_item.measurements
+                            )
+                            and not any(m.status == "failed" for m in base_item.measurements)
+                        )
+                        if can_unbind_baseline and await asyncio.to_thread(
+                            self.workflow.is_baseline_workspace_unmodified,
+                            base_item,
+                        ):
+                            slot.active_item_id = None
+                            slot.pending_conclusion = None
+                            slot.prose_fix_used = False
+                            slot.feedback = None
+                            slot.state = ExplorerStep.SELECT_DIRECTION
+                            next_state = ExplorerStep.SELECT_DIRECTION
+                            if self.baseline_claim_owner_slot == slot.slot_index:
+                                self.baseline_claim_owner_slot = None
+                            unbound_baseline_now = True
                 if (
                     slot.active_item_id is not None
                     or slot.no_viable_direction_parked
+                    or unbound_baseline_now
                     or (was_adopt_ref and self.workflow.has_baseline_item())
                 ):
                     slot.mark_prenode_settled(self.workflow.task.elapsed_seconds)
                 if next_state in (ExplorerStep.PREPARE_BASELINE, ExplorerStep.ADOPT_REFERENCE):
                     self.baseline_claim_owner_slot = slot.slot_index
-                if (
+                if unbound_baseline_now:
+                    self.ensure_unbound_baseline_watcher(include_exploring=True)
+                    self.wake_all()
+                elif (
                     was_study
                     and next_state != ExplorerStep.STUDY_PRIMARY
                     and self.primary_study_owner_slot == slot.slot_index
@@ -628,7 +701,6 @@ class ExplorerPoolDriver:
                     continue
                 if next_state != ExplorerStep.BLIND_CHECK:
                     await self._rotate_slot_agent_if_needed(slot, agent)
-
             except AgentKickedTurnError as kick:
                 fault_guard.reset()
                 await self.release_slot_scratch_workspace(slot)
@@ -706,6 +778,11 @@ class ExplorerPoolDriver:
                     continue
                 raise
             finally:
+                if holding_select_gate and self._select_direction_active_slot == slot.slot_index:
+                    self._select_direction_active_slot = None
+                    prior_gate = self._select_direction_released
+                    self._select_direction_released = asyncio.Event()
+                    prior_gate.set()
                 if agent.state == AgentState.QUEUED:
                     await agent.set_state(agent.idle_state)
 
@@ -993,29 +1070,16 @@ class ExplorerPoolDriver:
             )
         return out
 
-    def _inspect_seat_external_research_context(
+    def _inspect_shared_cache_inventory(
         self,
-        agent: ExplorerAgent,
-    ) -> tuple[int, tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
-        """Read this seat's own independent external-fetch count and current `SharedCache` inventory."""
-        own_fetches = 0
-        reported_files = agent.agent_runtime.conversation_files()
-        reported_path = str(reported_files[-1]) if reported_files else None
-        tx_path = resolve_live_transcript_path(
-            self.workflow.session_directory,
-            agent.get_full_name(),
-            reported_path,
-        )
-        if tx_path is not None:
-            cur = self._seat_pulse_monitor.advance_transcript_cursor(tx_path)
-            own_fetches = cur.external_research_calls + cur.external_fetch_commands
+    ) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
+        """Read current `SharedCache` full-text literature, stub, and cloned repository names."""
         lit_entries, repo_entries = list_cached_corpus_entries(
             literature_dir=self.workflow.shared_cache.literature_dir,
             repos_dir=self.workflow.shared_cache.repos_dir,
         )
         lit_stubs = list_cached_literature_stubs(self.workflow.shared_cache.literature_dir)
         return (
-            own_fetches,
             tuple(p.name for p in lit_entries[:8]),
             tuple(p.name for p in lit_stubs[:6]),
             tuple(p.name for p in repo_entries[:8]),
@@ -1029,7 +1093,7 @@ class ExplorerPoolDriver:
         template: str,
         pool_items_all: list[ExplorationItem],
         probe_pacing: ProportionalPacingSnapshot | None = None,
-        seat_research_context: tuple[int, tuple[str, ...], tuple[str, ...], tuple[str, ...]]
+        shared_cache_inventory: tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]
         | None = None,
     ) -> tuple[str, list[str], Path | None, bool]:
         """Render `common/user.j2` + the active small-step `.j2` template body on the event loop."""
@@ -1139,10 +1203,8 @@ class ExplorerPoolDriver:
                 self.workflow.checkpoint.network_reachability or probe_network_reachability()
             )
             self.workflow.checkpoint.network_reachability = reachability
-            own_ext_fetches, lit_names, stub_names, repo_names = (
-                seat_research_context
-                if seat_research_context is not None
-                else (0, (), (), ())
+            lit_names, stub_names, repo_names = (
+                shared_cache_inventory if shared_cache_inventory is not None else ((), (), ())
             )
             ctx.update(
                 {
@@ -1178,7 +1240,6 @@ class ExplorerPoolDriver:
                     "suggested_direction": slot.suggested_direction,
                     "settled_since_primary_advance": stagnant_now,
                     "network_reachability": reachability,
-                    "seat_independent_external_fetches": own_ext_fetches,
                     "cached_literature_names": list(lit_names),
                     "cached_literature_stub_names": list(stub_names),
                     "cached_repo_names": list(repo_names),
@@ -1258,10 +1319,8 @@ class ExplorerPoolDriver:
                 for it in pool_items_all
                 if it.exploration_id not in (None, BASELINE_ID) and it.status == "mature"
             )
-            own_ext_fetches, lit_names, stub_names, repo_names = (
-                seat_research_context
-                if seat_research_context is not None
-                else (0, (), (), ())
+            lit_names, stub_names, repo_names = (
+                shared_cache_inventory if shared_cache_inventory is not None else ((), (), ())
             )
             ctx.update(
                 {
@@ -1292,7 +1351,6 @@ class ExplorerPoolDriver:
                     "total_eval_units_count": len(self.workflow.experiments.resource_units),
                     "mature_non_baseline_count": mature_non_baseline_count,
                     "network_reachability": reachability,
-                    "seat_independent_external_fetches": own_ext_fetches,
                     "cached_literature_names": list(lit_names),
                     "cached_literature_stub_names": list(stub_names),
                     "cached_repo_names": list(repo_names),
@@ -1461,13 +1519,12 @@ class ExplorerPoolDriver:
             )
         pool_items_all = self.workflow.exploration_pool.list()
         await self._ensure_select_direction_scratch_workspace(slot, pool_items_all)
-        seat_research_context: (
-            tuple[int, tuple[str, ...], tuple[str, ...], tuple[str, ...]] | None
+        shared_cache_inventory: (
+            tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]] | None
         ) = None
         if slot.state in (ExplorerStep.SELECT_DIRECTION, ExplorerStep.IMPLEMENT_AND_PROBE):
-            seat_research_context = await asyncio.to_thread(
-                self._inspect_seat_external_research_context,
-                agent,
+            shared_cache_inventory = await asyncio.to_thread(
+                self._inspect_shared_cache_inventory
             )
         probe_pacing: ProportionalPacingSnapshot | None = None
         if slot.state == ExplorerStep.IMPLEMENT_AND_PROBE and slot.active_item_id != BASELINE_ID:
@@ -1497,7 +1554,7 @@ class ExplorerPoolDriver:
             template=template,
             pool_items_all=pool_items_all,
             probe_pacing=probe_pacing,
-            seat_research_context=seat_research_context,
+            shared_cache_inventory=shared_cache_inventory,
         )
         return await asyncio.to_thread(
             append_working_register_reminder,
@@ -1779,6 +1836,12 @@ class ExplorerPoolDriver:
                 self.workflow.exploration_pool.update(eid, status="exploring")
                 item = self.workflow.exploration_pool.get(eid)
             if item.status in ("exploring", "queued_for_experiment", "experimenting"):
+                if (
+                    eid == BASELINE_ID
+                    and item.status in ("queued_for_experiment", "experimenting")
+                    and self.workflow.has_team_experimenter()
+                ):
+                    continue
                 step = (
                     ExplorerStep.AWAIT_EXPERIMENT
                     if item.status in ("queued_for_experiment", "experimenting")
@@ -1878,10 +1941,113 @@ class ExplorerPoolDriver:
                 self._slot_tasks[slot.slot_index] = self.workflow.spawn_pool_worker_task(
                     self.run_slot_loop(slot, workspace_id)
                 )
+        self.ensure_unbound_baseline_watcher()
 
     def clear_slot_tasks(self) -> None:
         """Clear tracked `run_slot_loop` handles when `run_workflow` tears down."""
         self._slot_tasks.clear()
+        self._unbound_baseline_task = None
+        self._select_direction_active_slot = None
+
+    def ensure_unbound_baseline_watcher(self, *, include_exploring: bool = False) -> None:
+        """Start the 0-token background watcher when `#0` is queued/measuring without a bound Explorer slot."""
+        if (
+            self.workflow.should_stop_execution()
+            or not self.workflow.has_team_experimenter()
+            or any(s.active_item_id == BASELINE_ID for s in self.slots)
+        ):
+            return
+        try:
+            base_item = self.workflow.exploration_pool.get(BASELINE_ID)
+        except FileNotFoundError:
+            return
+        allowed_statuses = (
+            ("queued_for_experiment", "experimenting", "exploring")
+            if include_exploring
+            else ("queued_for_experiment", "experimenting")
+        )
+        if base_item.status not in allowed_statuses:
+            return
+        existing = self._unbound_baseline_task
+        if existing is None or existing.done():
+            self._unbound_baseline_task = self.workflow.spawn_pool_worker_task(
+                self._watch_unbound_baseline()
+            )
+
+    async def _watch_unbound_baseline(self) -> None:
+        """Auto-promote an unmodified unbound `#0` once measured, or wake an Explorer if it bounced/failed."""
+        wake_needed = False
+        try:
+            try:
+                await self.workflow.experiments.wait_until_measured(BASELINE_ID)
+            except FileNotFoundError:
+                return
+            if self.workflow.should_stop_execution():
+                return
+            if any(s.active_item_id == BASELINE_ID for s in self.slots):
+                return
+            try:
+                item = self.workflow.exploration_pool.get(BASELINE_ID)
+            except FileNotFoundError:
+                return
+            if item.status in ("mature", "retired"):
+                return
+            has_valid = any(m.status == "valid" and m.value is not None for m in item.measurements)
+            has_failed = any(m.status == "failed" for m in item.measurements)
+            if (
+                item.status != "exploring"
+                or not item.experiment_result
+                or not has_valid
+                or has_failed
+            ):
+                wake_needed = True
+                return
+            unmodified = await asyncio.to_thread(
+                self.workflow.is_baseline_workspace_unmodified,
+                item,
+            )
+            if self.workflow.should_stop_execution():
+                return
+            if any(s.active_item_id == BASELINE_ID for s in self.slots):
+                return
+            try:
+                fresh_item = self.workflow.exploration_pool.get(BASELINE_ID)
+            except FileNotFoundError:
+                return
+            fresh_has_valid = any(
+                m.status == "valid" and m.value is not None for m in fresh_item.measurements
+            )
+            fresh_has_failed = any(m.status == "failed" for m in fresh_item.measurements)
+            if (
+                unmodified
+                and fresh_item.status == "exploring"
+                and fresh_item.experiment_result
+                and fresh_has_valid
+                and not fresh_has_failed
+            ):
+                summary = (
+                    fresh_item.experiment_summary
+                    or "Unmodified baseline `#0` measured cleanly by Experimenter and settled as `mature`."
+                )
+                await self._promote_unmodified_baseline_record(
+                    fresh_item,
+                    analysis_summary=summary,
+                )
+                self.workflow.save_checkpoint()
+                self.workflow.publish_agent_states()
+            wake_needed = True
+        except (OSError, sqlite3.Error, ValueError, RuntimeError) as err:
+            logger.warning(
+                "Unbound `#0` background watcher encountered a recoverable error; "
+                "falling back to Explorer Stage 2b: {}",
+                err,
+            )
+            wake_needed = True
+        finally:
+            if self._unbound_baseline_task is asyncio.current_task():
+                self._unbound_baseline_task = None
+            if wake_needed and not self.workflow.should_stop_execution():
+                self.wake_all()
 
     def wake_all(self, *, reconsider_parked: bool = True) -> None:
         """Wake waiting `ExplorerSlot` coroutines; reopen all parked searches only on new evidence."""
@@ -2067,6 +2233,30 @@ class ExplorerPoolDriver:
                 )
                 return True
             return False
+
+        # Stage 2b: If an unbound `#0` bounced or failed measurement and needs Explorer follow-up,
+        # bind this unbound slot to fix or conclude `#0` (only when the 0-token watcher is inactive).
+        watcher_active = (
+            self._unbound_baseline_task is not None and not self._unbound_baseline_task.done()
+        )
+        if (
+            self.workflow.has_team_experimenter()
+            and not watcher_active
+            and self.primary_study_owner_slot != slot.slot_index
+            and not any(s.active_item_id == BASELINE_ID for s in self.slots)
+        ):
+            with suppress(FileNotFoundError):
+                base_item = self.workflow.exploration_pool.get(BASELINE_ID)
+                if base_item.status == "exploring":
+                    slot.active_item_id = BASELINE_ID
+                    slot.feedback = base_item.experiment_summary
+                    slot.state = (
+                        ExplorerStep.CONCLUDE_EXPLORATION
+                        if base_item.experiment_result
+                        else ExplorerStep.IMPLEMENT_AND_PROBE
+                    )
+                    self.workflow.save_checkpoint()
+                    return True
 
         # Stage 3: Single-writer `#0` baseline calibration without freezing peer CPU
         # exploration slots once `#0` and `target_profile.md` exist.
@@ -2536,15 +2726,14 @@ class ExplorerPoolDriver:
         self.workflow.save_checkpoint()
         raise error
 
-    async def fast_promote_unmodified_baseline(
+    async def _promote_unmodified_baseline_record(
         self,
-        slot: ExplorerSlot,
         item: ExplorationItem,
         *,
         analysis_summary: str,
         reusable_contributions: Sequence[str] | None = None,
-    ) -> ExplorerStep:
-        """Promote an unmodified `#0` baseline measured by `Experimenter` directly to `mature`."""
+    ) -> None:
+        """Commit unmodified `#0` as `mature`, refresh hotspots, and trigger promotion hooks."""
         prior_status = item.status
         mature_updates: dict[str, Any] = {
             "status": "mature",
@@ -2577,6 +2766,21 @@ class ExplorerPoolDriver:
                 coalesce_key="stage_checkpoint",
                 summary=f"Baseline `#0` (`{item.name}`) settled as `mature`: {analysis_summary}",
             )
+
+    async def fast_promote_unmodified_baseline(
+        self,
+        slot: ExplorerSlot,
+        item: ExplorationItem,
+        *,
+        analysis_summary: str,
+        reusable_contributions: Sequence[str] | None = None,
+    ) -> ExplorerStep:
+        """Promote an unmodified `#0` baseline measured by `Experimenter` directly to `mature`."""
+        await self._promote_unmodified_baseline_record(
+            item,
+            analysis_summary=analysis_summary,
+            reusable_contributions=reusable_contributions,
+        )
         slot.active_item_id = None
         slot.pending_conclusion = None
         slot.prose_fix_used = False
@@ -2630,6 +2834,13 @@ class ExplorerPoolDriver:
             retired_updates["reusable_contributions"] = list(reusable_contributions)
         self.workflow.exploration_pool.update(eid, retired_updates)
         _ = outcome
+        settled_retired = self.workflow.exploration_pool.get(eid)
+        if eid != BASELINE_ID and not is_unprobed_draft_retirement(settled_retired):
+            await self._broadcast_falsification_summary_to_peers(
+                source_slot=slot,
+                retired_item=settled_retired,
+                reason=resolved_summary,
+            )
         self.workflow.notify_knowledge_curation_progress()
         slot.active_item_id = None
         slot.continuation_parent_id = eid if continue_as_parent else None
@@ -2645,6 +2856,93 @@ class ExplorerPoolDriver:
             shared_cache=self.workflow.shared_cache,
         )
         self.wake_all()
+
+    async def _broadcast_falsification_summary_to_peers(
+        self,
+        *,
+        source_slot: ExplorerSlot,
+        retired_item: ExplorationItem,
+        reason: str,
+    ) -> None:
+        """Queue a non-interrupting falsification summary to active in-flight peer Explorer seats."""
+        eid = retired_item.exploration_id
+        if not eid:
+            return
+        source_label = (
+            source_slot.agent.get_full_name()
+            if source_slot.agent is not None
+            else f"{EXPLORERS_WORKGROUP_NAME}/{source_slot.saved_agent_name or f'explorer-{source_slot.slot_index + 1}'}"
+        )
+        item_dir = self.workflow.exploration_pool.item_directory(eid, retired_item.name)
+        record_path = item_dir / retired_item.exploration_record_path
+        fam = (retired_item.mechanism_family or "").strip()
+        fam_clause = f" (family `{fam}`)" if fam else ""
+        details = [" ".join(reason.split())[:260]]
+        probe_excerpt = " ".join((retired_item.probe_summary or "").split())[:220]
+        if probe_excerpt and probe_excerpt not in details[0]:
+            details.append(f"Probe: {probe_excerpt}")
+        causal_excerpt = " ".join((retired_item.causal_notes or "").split())[:220]
+        if causal_excerpt and causal_excerpt not in details[0] and causal_excerpt != probe_excerpt:
+            details.append(f"Causal note: {causal_excerpt}")
+        notice = (
+            f"Peer dead-end update: `#{eid}` ({retired_item.name}){fam_clause} was falsified and "
+            f"retired — {' | '.join(details)}. Check `{record_path}` if your active branch touches "
+            "the same premise so you do not repeat this dead probe."
+        )
+        retired_parents = {
+            pid for pid in retired_item.parent_exploration_ids if pid != BASELINE_ID
+        }
+        source_specialty = (
+            (source_slot.agent.specialty or "").strip().lower()
+            if source_slot.agent is not None
+            else ""
+        )
+        desired_slots = self.desired_active_slots()
+        coalesce_key = f"peer_falsification:{fam.lower()}" if fam else "peer_falsification"
+        for peer in self.slots:
+            if peer is source_slot or peer.agent is None:
+                continue
+            peer_agent = peer.agent
+            if peer_agent.agent_runtime.closed or peer_agent.state in (
+                AgentState.RETIRED,
+                AgentState.FAILED,
+                AgentState.SLEEPING,
+            ):
+                continue
+            if peer.active_item_id is None and (
+                peer.slot_index >= desired_slots or peer.no_viable_direction_parked
+            ):
+                continue
+            in_flight_active = peer.state in (
+                ExplorerStep.SELECT_DIRECTION,
+                ExplorerStep.IMPLEMENT_AND_PROBE,
+                ExplorerStep.STUDY_PRIMARY,
+            )
+            same_domain = False
+            if peer.active_item_id:
+                with suppress(FileNotFoundError):
+                    peer_item = self.workflow.exploration_pool.get(peer.active_item_id)
+                    if (
+                        fam
+                        and (peer_item.mechanism_family or "").strip().lower() == fam.lower()
+                    ) or bool(retired_parents & set(peer_item.parent_exploration_ids)):
+                        same_domain = True
+            if (
+                source_specialty
+                and (peer_agent.specialty or "").strip().lower() == source_specialty
+            ):
+                same_domain = True
+            if not (in_flight_active or same_domain):
+                continue
+            with suppress(OSError, ValueError, RuntimeError):
+                await self.workflow.deliver_agent_notice(
+                    peer_agent,
+                    notice,
+                    sender=source_label,
+                    steer=False,
+                    coalesce_key=coalesce_key,
+                    recipient=peer_agent.get_full_name(),
+                )
 
     def should_route_slot_to_impasse_study(
         self,
@@ -3838,6 +4136,15 @@ def _select_starting_anchor_entries(
     baseline_item = next(
         (it for it in ranked_mature if it.exploration_id == BASELINE_ID),
         None,
+    ) or next(
+        (
+            it
+            for it in pool_items
+            if it.exploration_id == BASELINE_ID
+            and not it.cleanup_pending
+            and it.status != "rejected"
+        ),
+        None,
     )
     selected: list[tuple[ExplorationItem, str]] = []
     seen_ids: set[str] = set()
@@ -3943,10 +4250,12 @@ def _select_starting_anchor_entries(
                 unabsorbed_added += 1
 
     if baseline_item is not None:
-        add_anchor(
-            baseline_item,
-            "clean baseline root (for fresh high-ceiling paradigm departures)",
+        base_role = (
+            "clean baseline root (for fresh high-ceiling paradigm departures)"
+            if baseline_item.status == "mature"
+            else "unmodified baseline root (measurement in flight; branch cleanly from #0 now)"
         )
+        add_anchor(baseline_item, base_role)
 
     entries: list[dict[str, str]] = []
     for item, role in selected:
@@ -4011,9 +4320,15 @@ def _collect_peer_slot_activities(
             unique_parents = list(dict.fromkeys(active_it.parent_exploration_ids))
             parents_txt = ", ".join(f"#{pid}" for pid in unique_parents) or "root"
             merge_tag = " [multi-parent merge]" if len(unique_parents) > 1 else ""
+            desc_clean = " ".join((active_it.description or "").split())
+            desc_preview = (
+                f" — {desc_clean[:120]}{'...' if len(desc_clean) > 120 else ''}"
+                if desc_clean
+                else ""
+            )
             activities.append(
                 f"`{label}` on `#{peer.active_item_id}` ({active_it.name}{fam_txt}, "
-                f"parents: {parents_txt}{merge_tag}, step `{peer.state}`{skills_tag})"
+                f"parents: {parents_txt}{merge_tag}, step `{peer.state}`{skills_tag}){desc_preview}"
             )
         elif (
             peer.state == ExplorerStep.SELECT_DIRECTION

@@ -479,6 +479,7 @@ class ExperimentLeaseTable:
                 has_claimable = self.has_claimable_queued_experiment(
                     worker_index=worker_index,
                     llm_only=True,
+                    owner=self._resolve_worker_owner_name(worker_index, agent),
                 )
                 has_inbox = bool(agent is not None and agent.inbox)
                 if agent is not None and self.workflow.agent_scheduler.is_agent_over_quota(agent):
@@ -777,44 +778,72 @@ class ExperimentLeaseTable:
 
             try:
                 if state == ExperimenterStep.RUN_EXPERIMENT:
+                    if self.deterministic.fault_reason is not None or self.study_in_progress:
+                        EXPERIMENTER_STATE_GRAPH.validate_transition(
+                            state, ExperimenterStep.AWAIT_QUEUE
+                        )
+                        state = ExperimenterStep.AWAIT_QUEUE
+                        continue
+                    direct_id: str | None = None
+                    if (
+                        self.fifo_queue
+                        and self.fifo_queue[0] == BASELINE_ID
+                        and self.free_units()
+                        and not self.deterministic.covers_item(BASELINE_ID)
+                    ):
+                        with suppress(ValueError):
+                            self.claim_units(
+                                BASELINE_ID,
+                                owner=agent.agent_name,
+                                resource_ids=None,
+                                experimenter_model=agent.agent_runtime.agent_config.model,
+                            )
+                            direct_id = BASELINE_ID
+                            agent.claimed_in_turn.add(BASELINE_ID)
+                            self.workflow.save_checkpoint()
+
+                    menu_ids = [
+                        qid
+                        for qid in self.ordered_queued_ids(exclude_deferred=True)
+                        if not self.deterministic.covers_item(qid)
+                    ]
+                    if direct_id is None and not menu_ids:
+                        next_idle_step = (
+                            ExperimenterStep.CHECK_EXPERIMENTS
+                            if self.owned_lease_ids_for_worker(
+                                worker_index,
+                                agent,
+                                desired_workers=desired_workers,
+                            )
+                            else ExperimenterStep.AWAIT_QUEUE
+                        )
+                        EXPERIMENTER_STATE_GRAPH.validate_transition(state, next_idle_step)
+                        state = next_idle_step
+                        continue
+
+                    if direct_id is None:
+                        claim_allowance, ready_peers, _ = self.recommended_batch_claim_limit(
+                            owner=agent.agent_name,
+                            target_ids=menu_ids,
+                        )
+                        if claim_allowance <= 0:
+                            next_idle_step = (
+                                ExperimenterStep.CHECK_EXPERIMENTS
+                                if self.owned_lease_ids_for_worker(
+                                    worker_index,
+                                    agent,
+                                    desired_workers=desired_workers,
+                                )
+                                else ExperimenterStep.AWAIT_QUEUE
+                            )
+                            EXPERIMENTER_STATE_GRAPH.validate_transition(state, next_idle_step)
+                            state = next_idle_step
+                            if ready_peers > 0:
+                                self.notify_queue()
+                            continue
+
                     self._workers_in_run_step.add(worker_index)
                     try:
-                        if self.deterministic.fault_reason is not None or self.study_in_progress:
-                            EXPERIMENTER_STATE_GRAPH.validate_transition(
-                                state, ExperimenterStep.AWAIT_QUEUE
-                            )
-                            state = ExperimenterStep.AWAIT_QUEUE
-                            continue
-                        direct_id: str | None = None
-                        if (
-                            self.fifo_queue
-                            and self.fifo_queue[0] == BASELINE_ID
-                            and self.free_units()
-                            and not self.deterministic.covers_item(BASELINE_ID)
-                        ):
-                            with suppress(ValueError):
-                                self.claim_units(
-                                    BASELINE_ID,
-                                    owner=agent.agent_name,
-                                    resource_ids=None,
-                                    experimenter_model=agent.agent_runtime.agent_config.model,
-                                )
-                                direct_id = BASELINE_ID
-                                agent.claimed_in_turn.add(BASELINE_ID)
-                                self.workflow.save_checkpoint()
-
-                        menu_ids = [
-                            qid
-                            for qid in self.ordered_queued_ids(exclude_deferred=True)
-                            if not self.deterministic.covers_item(qid)
-                        ]
-                        if direct_id is None and not menu_ids:
-                            EXPERIMENTER_STATE_GRAPH.validate_transition(
-                                state, ExperimenterStep.AWAIT_QUEUE
-                            )
-                            state = ExperimenterStep.AWAIT_QUEUE
-                            continue
-
                         pool_snapshot = self.workflow.exploration_pool.list()
                         common_ctx = self._common_measurement_prompt_context(
                             agent,
@@ -862,7 +891,10 @@ class ExperimentLeaseTable:
                                 bool(bound_agent.claimed_in_turn)
                                 or bool(bound_agent.tracked_in_turn)
                                 or bool(bound_agent.settled_in_turn)
-                                or not self.has_claimable_queued_experiment(llm_only=True)
+                                or not self.has_claimable_queued_experiment(
+                                    llm_only=True,
+                                    owner=bound_agent.agent_name,
+                                )
                             )
                             return has_progress_or_drained and self._all_lease_ids_handled_in_turn(
                                 bound_agent,
@@ -943,6 +975,7 @@ class ExperimentLeaseTable:
                         if self.has_claimable_queued_experiment(
                             worker_index=worker_index,
                             llm_only=True,
+                            owner=agent.agent_name,
                         ):
                             EXPERIMENTER_STATE_GRAPH.validate_transition(
                                 state, ExperimenterStep.RUN_EXPERIMENT
@@ -964,7 +997,6 @@ class ExperimentLeaseTable:
                         agent,
                         pool_items=pool_snapshot,
                         queued_experiments=self.ordered_queued_ids(),
-                        min_batch_limit=0,
                     )
                     check_prompt = self.render_worker_prompt(
                         agent,
@@ -1073,17 +1105,12 @@ class ExperimentLeaseTable:
                     agent,
                     workflow_stopping=self.workflow.should_stop_execution(),
                 ):
+                    self._release_untracked_turn_claims(agent)
                     self._requeue_unreported_runs_for_owner(agent.agent_name)
-                    if (
-                        state == ExperimenterStep.RUN_EXPERIMENT
-                        and BASELINE_ID in agent.claimed_in_turn
-                        and BASELINE_ID in self.active_leases
-                        and BASELINE_ID not in agent.tracked_in_turn
-                    ):
-                        self.release_item_lease(BASELINE_ID, requeue=True)
                     if self._live_worker_agents.get(worker_index) is agent:
                         self._live_worker_agents.pop(worker_index, None)
                     agent = None
+                    state = ExperimenterStep.AWAIT_QUEUE
                     continue
                 raise
 
@@ -1192,16 +1219,55 @@ class ExperimentLeaseTable:
             claimable += 1
         return claimable
 
+    def _resolve_worker_owner_name(
+        self,
+        worker_index: int | None,
+        agent: ExperimenterAgent | None = None,
+    ) -> str | None:
+        """Resolve the logical Experimenter seat name for `worker_index` or `agent`."""
+        if agent is not None and agent.agent_name.strip():
+            return agent.agent_name.strip()
+        if worker_index is None:
+            return None
+        live = self._live_worker_agents.get(worker_index)
+        if live is not None and live.agent_name.strip():
+            return live.agent_name.strip()
+        if 0 <= worker_index < len(self.saved_agent_names):
+            saved = self.saved_agent_names[worker_index].strip()
+            if saved:
+                return saved
+        return None
+
     def has_claimable_queued_experiment(
         self,
         *,
         worker_index: int | None = None,
         llm_only: bool = False,
+        owner: str | None = None,
     ) -> bool:
-        """Return `True` when disjointly claimable queued items exceed peer workers in `RUN_EXPERIMENT`."""
+        """Return `True` when this worker is eligible to claim queued work without blocking idle peers.
+
+        Unifies wakeup gating with `recommended_batch_claim_limit` so a busy seat whose fair
+        claim allowance is `0` (or whose free units belong to unleased idle peer groups) never
+        wakes into `RUN_EXPERIMENT`, never occupies `_workers_in_run_step`, and never triggers
+        a `deferred_for_idle_peers` livelock.
+        """
         claimable = self.count_claimable_queued_experiments(llm_only=llm_only)
+        if claimable <= 0:
+            return False
+        effective_owner = (owner or "").strip() or self._resolve_worker_owner_name(worker_index)
+        if llm_only and effective_owner:
+            allowance, ready_peers, _ = self.recommended_batch_claim_limit(owner=effective_owner)
+            if allowance <= 0:
+                return False
+            owner_has_active_lease = any(
+                lease.owner == effective_owner and not lease.interrupted
+                for lease in self.active_leases.values()
+            )
+            if owner_has_active_lease and ready_peers > 0 and claimable <= ready_peers:
+                return False
         if worker_index is None:
-            return claimable > 0
+            return True
         other_runners = len(self._workers_in_run_step - {worker_index})
         return claimable > other_runners
 
@@ -3442,7 +3508,11 @@ class ExperimentLeaseTable:
                 or self.workflow.agent_scheduler.is_agent_over_quota(agent)
             ):
                 return
-            if self.has_claimable_queued_experiment(worker_index=worker_index, llm_only=True):
+            if self.has_claimable_queued_experiment(
+                worker_index=worker_index,
+                llm_only=True,
+                owner=self._resolve_worker_owner_name(worker_index, agent),
+            ):
                 return
 
             earliest_due = min(
@@ -3893,7 +3963,6 @@ class ExperimentLeaseTable:
         *,
         pool_items: Sequence[ExplorationItem],
         queued_experiments: Sequence[str],
-        min_batch_limit: int = 1,
     ) -> dict[str, Any]:
         rec_batch, ready_peers, _ = self.recommended_batch_claim_limit(owner=agent.agent_name)
         return {
@@ -3908,7 +3977,7 @@ class ExperimentLeaseTable:
                 if lease.owner and lease.owner != agent.agent_name
             ],
             "queued_experiments": list(queued_experiments),
-            "recommended_batch_limit": max(min_batch_limit, rec_batch),
+            "recommended_batch_limit": rec_batch,
             "ready_peer_experimenter_groups": ready_peers,
             "comparison_catalog": self.workflow.comparison_catalog_summary(),
             "tool": "submit_experiment_report",

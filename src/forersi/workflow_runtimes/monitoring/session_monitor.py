@@ -250,6 +250,7 @@ class SessionMonitor:
         session_ref: str | None,
         *,
         extra_session_refs: Sequence[str] = (),
+        baselines: Mapping[str, SessionSnapshot] | None = None,
         timeout_seconds: float | None = None,
         wake_after_events: int = 1,
         min_routine_interval_seconds: float = 0.0,
@@ -274,16 +275,20 @@ class SessionMonitor:
             if candidate and candidate.strip() and candidate.strip() not in targets:
                 targets.append(candidate.strip())
 
-        baselines: dict[str, SessionSnapshot] = {}
+        active_baselines: dict[str, SessionSnapshot] = {}
         primary_snap: SessionSnapshot | None = None
         overlay_base_count = max(0, int(overlay_settled_baseline or 0))
         last_overlay_checked_settled = -1
         for ref in targets:
-            snap = await self.snapshot_async(ref)
+            snap = (
+                baselines[ref]
+                if (baselines is not None and ref in baselines)
+                else await self.snapshot_async(ref)
+            )
             if snap is not None:
                 if primary_snap is None:
                     primary_snap = snap
-                baselines[ref] = snap
+                active_baselines[ref] = snap
                 if cleaned_overlay and ref == primary_ref:
                     last_overlay_checked_settled = snap.settled_items
                     if overlay_settled_baseline is None and snap.exists:
@@ -329,7 +334,7 @@ class SessionMonitor:
             deadline_reached = deadline is not None and now >= deadline
             allow_routine = now >= routine_ready_at or deadline_reached
             for ref in targets:
-                baseline = baselines.get(ref)
+                baseline = active_baselines.get(ref)
                 current = await self.snapshot_async(ref)
                 if baseline is None or current is None:
                     continue
@@ -356,7 +361,6 @@ class SessionMonitor:
                 )
                 if (
                     cleaned_overlay
-                    and allow_routine
                     and ref == primary_ref
                     and current.exists
                     and current.settled_items != last_overlay_checked_settled
