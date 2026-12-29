@@ -308,7 +308,6 @@ def stage_zero_api_claude_workflow_driver(bin_dir: Path, sess_dir: Path) -> Path
         "                'verdicts': [{\n"
         "                    'exploration_item_id': eid,\n"
         "                    'approved': True,\n"
-        "                    'adopted_conditions': ['c16'] if is_cand1 else [],\n"
         "                    'independent_reconstruction': f'Verified raw code and artifacts for #{eid}.',\n"
         "                    'adversarial_probe_attempted': 'Checked fp16 workload parity against #0.',\n"
         "                    'inspected_primary_paths': [str(SESS_DIR / 'shared' / 'operator_intent.md'), str(eval_json)],\n"
@@ -426,7 +425,6 @@ def stage_zero_api_claude_workflow_driver(bin_dir: Path, sess_dir: Path) -> Path
         "                        'action': 'continue_exploration',\n"
         "                        'analysis_summary': 'Baseline #0 measured at 100.0 tok/s.',\n"
         "                        'causal_notes': 'Calibrated unmodified #0 throughput floor at 100.0 tok/s.',\n"
-        "                        'adopted_conditions': ['c16'],\n"
         "                        'publish': True,\n"
         "                    })\n"
         "                    assert not tool_err(res), res\n"
@@ -442,7 +440,6 @@ def stage_zero_api_claude_workflow_driver(bin_dir: Path, sess_dir: Path) -> Path
         "                        'action': 'finish',\n"
         "                        'analysis_summary': 'TiledKernel reached 168.0 tok/s (+68%) on c16.',\n"
         "                        'causal_notes': 'Measured 168.0 tok/s (+68%) matching 165.0 tok/s target; disproved knowledge/inference/naive-unroll.md above tile=64 due to register spill.',\n"
-        "                        'adopted_conditions': ['c16'],\n"
         "                        'publish': True,\n"
         "                    })\n"
         "                    assert not tool_err(res), res\n"
@@ -552,7 +549,6 @@ async def test_task_default_full_lifecycle_with_attached_checker_and_watchdog(
         win_item = pool.get("1")
         assert base_item.status == "mature"
         assert win_item.status == "mature"
-        assert win_item.adopted_conditions == ["c16"]
         assert win_item.mechanism_family == "tiled-fusion"
         assert win_item.measurements[0].value == 168.0
         assert "c1 edge-batch fp16 regression check" in win_item.probe_summary
@@ -721,7 +717,6 @@ def test_reference_frontier_adoption_and_sidecar_knowledge_curation(
             description="Starting baseline",
             code_workspace_path=str(ws0),
             status="mature",
-            adopted_conditions=["c16"],
             measurements=[base_metric],
         ),
         task_revision_number=1,
@@ -786,7 +781,6 @@ def test_reference_frontier_adoption_and_sidecar_knowledge_curation(
             parent_exploration_ids=["0"],
             code_workspace_path=str(ws3),
             status="mature",
-            adopted_conditions=["c16"],
             measurements=[win_metric],
         ),
         task_revision_number=1,
@@ -855,7 +849,6 @@ def test_reference_frontier_adoption_and_sidecar_knowledge_curation(
     relocated_pool.update(
         leaf_id,
         status="mature",
-        adopted_conditions=["c16"],
         experiment_commands=["python eval_fast.py --condition c16"],
         measurements=[win_metric],
         analysis_summary="Fastpath reached 145.0 tok/s (+45%) on c16.",
@@ -868,7 +861,7 @@ def test_reference_frontier_adoption_and_sidecar_knowledge_curation(
     relocated_rec1_text = relocated_pool.item_file(
         leaf_id, "record.md", name="FrontierWin"
     ).read_text(encoding="utf-8")
-    assert "- Status: `mature` (adopted: `c16`)" in relocated_rec1_text
+    assert "- Status: `mature`" in relocated_rec1_text
     assert str((prior_dir / "workspaces" / "1-frontier").resolve()) in relocated_rec1_text
     assert "orig_host_outputs" not in relocated_rec1_text
     assert "145 tok/s" in relocated_rec1_text

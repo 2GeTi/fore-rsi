@@ -531,13 +531,8 @@ def _format_node_dossier_block(
     item_dir = pool.item_directory(eid, item.name)
     focus_badge = " [NEWLY SETTLED BATCH TARGET]" if is_focus else ""
     parents = ", ".join(f"`#{p}`" for p in item.parent_exploration_ids) or "none"
-    adopted = (
-        ", ".join(f"`{c}`" for c in item.adopted_conditions)
-        if item.adopted_conditions
-        else "none (`adopted_conditions=[]`)"
-    )
     out = [
-        f"#### Node `#{eid}`: `{item.name}` (`{item.status}`, parents: {parents}, adopted: {adopted}){focus_badge}",
+        f"#### Node `#{eid}`: `{item.name}` (`{item.status}`, parents: {parents}){focus_badge}",
     ]
     if item.measurements:
         m_bits = [

@@ -36,6 +36,7 @@ from forersi.workflow_runtimes.exploration_pool import (
     ExplorationPool,
     compute_settled_since_primary_advance,
     count_trailing_zero_hardware_retirements,
+    has_canonical_valid_measurements,
     is_unprobed_draft_retirement,
     is_zero_hardware_local_retirement,
     item_settlement_order_key,
@@ -907,9 +908,12 @@ def detect_inner_frontier_or_gap_stagnation(inner_dir: Path | None) -> str | Non
         landmarks = read_reference_landmarks(inner_dir)
         if len(hardware_settled) >= MIN_OUTER_WAKE_EVENTS:
             trailing = hardware_settled[-MIN_OUTER_WAKE_EVENTS:]
-            if all(item.status != "mature" or not item.adopted_conditions for item in trailing):
+            if all(
+                item.status != "mature" or not has_canonical_valid_measurements(item)
+                for item in trailing
+            ):
                 return (
-                    f"inner_frontier_stagnation(trailing_hardware_settled_unadopted="
+                    f"inner_frontier_stagnation(trailing_hardware_settled_without_valid_promotion="
                     f"{[it.exploration_id for it in trailing]})"
                 )
             stagnant_since_advance = compute_settled_since_primary_advance(

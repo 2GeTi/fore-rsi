@@ -132,13 +132,8 @@ def format_inspected_nodes_lines(
                 f"{owner_tag}{spec_tag}"
                 f"{format_member_mount_clause(ctx, custom_sk, custom_kb, prefix_mounted=True)}"
             )
-        adopted_txt = (
-            f", adopted: {', '.join(f'`{c}`' for c in item.adopted_conditions) if item.adopted_conditions else 'none (stepping-stone / unpromoted)'}"
-            if (show_eval_pool or item.adopted_conditions)
-            else ""
-        )
         out.append(
-            f"- Node `#{eid}` ({item.name}, status `{item.status}`, parents: {parents_txt}{node_sk_txt}{adopted_txt}): "
+            f"- Node `#{eid}` ({item.name}, status `{item.status}`, parents: {parents_txt}{node_sk_txt}): "
             f"{f'{dur_s:.1f}s' if dur_s is not None else '0.0s'} active work{spend_txt}."
         )
         if (
@@ -540,11 +535,13 @@ def _format_folded_settled_nodes_lines(
             f", {format_usd(f_nu.cost_usd)}" if include_spend and f_nu and f_nu.cost_usd > 0 else ""
         )
         if fit.status == "mature":
-            note_tag = (
-                f"adopted {', '.join(f'`{c}`' for c in fit.adopted_conditions[:2])}"
-                if fit.adopted_conditions
-                else "stepping-stone"
-            )
+            valid_conds = pool_mod.canonical_valid_conditions(fit.measurements)
+            if valid_conds:
+                note_tag = f"valid {', '.join(f'`{c}`' for c in valid_conds[:2])}"
+            elif any(m.status == "reference" and m.value is not None for m in fit.measurements):
+                note_tag = "screen-only"
+            else:
+                note_tag = "milestone"
         else:
             raw_stop = " ".join((fit.branch_stop_reason or "retired").split())
             note_tag = raw_stop[:80] + ("…" if len(raw_stop) > 80 else "")

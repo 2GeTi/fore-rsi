@@ -109,7 +109,7 @@ __all__ = [
 _DOMAIN_TOOL_ERRORS = (ValidationError, ValueError, OSError, RuntimeError)
 _SINGLE_ANCHOR_BRANCH_GUIDANCE = (
     "Branch from a single verified anchor (the current score leader, a specialist or leaner "
-    "earlier `mature` node, an unabsorbed `mature` stepping stone, or `#0`) and submit a "
+    "earlier `mature` node, an unabsorbed `mature` branch, or `#0`) and submit a "
     "fresh-mechanism exploration in this same turn instead."
 )
 
@@ -1270,7 +1270,6 @@ class ExplorerAgent(BaseAgent):
         action: NextAction,
         analysis_summary: str,
         *,
-        adopted_conditions: list[str] | None = None,
         publish: bool = False,
         causal_notes: str = "",
         experiment_spec: str | None = None,
@@ -1289,7 +1288,6 @@ class ExplorerAgent(BaseAgent):
         assert slot is not None
         eid = exploration_id.strip()
         item = self.workflow.exploration_pool.get(eid)
-        clean_adopted = [c.strip() for c in (adopted_conditions or []) if c.strip()]
         clean_kb_refs: list[str] | None = None
         if knowledge_refs is not None:
             try:
@@ -1316,7 +1314,6 @@ class ExplorerAgent(BaseAgent):
                 update={
                     "analysis_summary": analysis_summary.strip() or item.analysis_summary,
                     "causal_notes": clean_causal or item.causal_notes,
-                    "adopted_conditions": clean_adopted,
                     **({"knowledge_refs": clean_kb_refs} if clean_kb_refs is not None else {}),
                 }
             )
@@ -1328,7 +1325,6 @@ class ExplorerAgent(BaseAgent):
                 item,
                 action=action,
                 analysis_summary=analysis_summary.strip(),
-                adopted_conditions=clean_adopted,
                 publish=bool(publish or action == "finish"),
                 conclusion_markdown=conclusion_preview,
             )
@@ -1491,7 +1487,6 @@ class ExplorerAgent(BaseAgent):
                 exploration_id=eid,
                 action=action,
                 analysis_summary=analysis_summary.strip(),
-                adopted_conditions=tuple(clean_adopted),
                 publish=True,
                 reusable_contributions=clean_reusable,
             )

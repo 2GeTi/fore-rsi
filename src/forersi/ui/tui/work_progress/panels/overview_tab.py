@@ -786,7 +786,6 @@ def _append_branch_rows(
     app = details.app
     view = app.view
     snap = view.snapshot
-    distinct_conds = {cond for cond, *_ in snap.comparable_groups}
     prev_had_body = False
     for idx, item in enumerate(branch_items):
         eid = item.exploration_id or ""
@@ -805,7 +804,6 @@ def _append_branch_rows(
             item,
             status,
             target_tab=target_tab,
-            distinct_condition_count=len(distinct_conds),
         )
         has_body = summary_line is not None
         if idx > 0 and (prev_had_body or has_body):
@@ -895,20 +893,11 @@ def _format_item_summary(
     status: DisplayStatus,
     *,
     target_tab: str,
-    distinct_condition_count: int,
 ) -> Text | None:
     app = details.app
     eid = item.exploration_id or ""
     muted = status in ("retired", "rejected")
     summary = ProseText()
-    if item.adopted_conditions:
-        if distinct_condition_count > 1 or len(item.adopted_conditions) > 1:
-            adopted_label = app.tr("Adopted {conditions}").format(
-                conditions=", ".join(item.adopted_conditions)
-            )
-        else:
-            adopted_label = "已采纳" if app.language == "zh" else "Adopted"
-        summary.append(adopted_label, style=f"bold {COLOR_GREEN}")
 
     preferred_note = (
         (item.experiment_summary or item.analysis_summary or "")

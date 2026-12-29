@@ -426,7 +426,7 @@ def build_own_sidecar_delivery_bundle(
         _, counts = read_checker_durations(session_directory)
         by_chk: dict[str, int] = defaultdict(int)
         for node in projection.checker_nodes:
-            if node.checker_agent and node.verdict in ("adopted", "stepping_stone", "rejected"):
+            if node.checker_agent and node.verdict in ("approved", "rejected"):
                 by_chk[node.checker_agent] += 1
         for ag, cnt in counts.items():
             by_chk[ag] = max(by_chk[ag], cnt)

@@ -633,7 +633,7 @@
     const hasLease = C.lanes.some(function (l) { return l[1].some(function (s) { return s[3] === "lease"; }); });
     const legendItems = [];
     if (hasSup) legendItems.push(["#4f46e5", "0.88", zh ? "外层调度" : "Supervisor", false]);
-    legendItems.push(["#1d4ed8", "0.92", zh ? "已采纳" : "Adopted", false]);
+    legendItems.push(["#1d4ed8", "0.92", zh ? "已成熟" : "Mature", false]);
     legendItems.push(["#64748b", "0.72", zh ? "未采纳" : "Not adopted", false]);
     if (hasLease) legendItems.push(["#14b8a6", "0.26", zh ? "评测占用" : "Eval window", true]);
     legendItems.push(["#16a34a", "0.88", zh ? "独立审查" : "Review", false]);

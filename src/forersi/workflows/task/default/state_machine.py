@@ -122,7 +122,7 @@ EXPLORER_STATE_GRAPH: StateGraph[ExplorerStep] = StateGraph(
         ),
         StepSpec(
             state=ExplorerStep.SELECT_DIRECTION,
-            purpose="Verify feasibility via a <15s read-only premise/call-chain probe when applicable, then route to study or register one cohesive falsifiable hypothesis, stepping stone, or synthesis node #k.",
+            purpose="Verify feasibility via a <15s read-only premise/call-chain probe when applicable, then route to study or register one cohesive falsifiable hypothesis, foundation, or synthesis node #k.",
             template="explorer/select_direction.j2",
             exit_tools=frozenset(
                 {
@@ -168,7 +168,7 @@ EXPLORER_STATE_GRAPH: StateGraph[ExplorerStep] = StateGraph(
         ),
         StepSpec(
             state=ExplorerStep.CONCLUDE_EXPLORATION,
-            purpose="Reconcile raw artifacts against pre-run targets and advance, promote (including zero-extra-burn adopted_conditions=[] stepping stones and bugfixes), or retire.",
+            purpose="Reconcile raw artifacts against pre-run targets and advance, promote into unified `mature` after blind Checker verification, or retire.",
             template="explorer/conclude_exploration.j2",
             exit_tools=frozenset({"submit_next_action"}),
             allowed_next=frozenset(
@@ -273,7 +273,6 @@ class PendingConclusionSubmission:
     exploration_id: str
     action: NextAction
     analysis_summary: str
-    adopted_conditions: tuple[str, ...]
     publish: bool
     reusable_contributions: tuple[str, ...] | None = None
 

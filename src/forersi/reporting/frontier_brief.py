@@ -21,12 +21,14 @@ from forersi.utils.paths import write_private_text
 from forersi.workflow_runtimes.evaluation.metrics import FRONTIER_BRIEF_FILENAME
 from forersi.workflow_runtimes.exploration_pool import (
     ACTIVE_EXPLORATION_STATUSES,
+    CHECKER_FOLLOWUP_NOTES_HEADER,
     EXPLORATION_RECORD_FILENAME,
     ExplorationItem,
     ExplorationItemStatus,
     ExplorationPool,
     collect_workspace_code_footprint,
-    find_unabsorbed_adoptable_nodes,
+    extract_checker_followup_notes,
+    find_unabsorbed_frontier_nodes,
     format_item_execution_efficiency,
     format_seconds,
     format_synthesis_cadence_summary,
@@ -72,7 +74,6 @@ from .frontier_lineage import (
     FrontierMetricSummary,
     format_mature_brief_metrics,
     is_foundation_milestone,
-    is_stepping_stone_mature,
     rank_mature_frontier_nodes,
     render_frontier_lineage_graph,
     summarize_frontier_metrics,
@@ -350,7 +351,7 @@ def build_brief_budget_profiles() -> tuple[BriefBudgetProfile, ...]:
             MAX_FRONTIER_CATALOG_ITEMS,
             max(MAX_FRONTIER_GRAPH_LINES, 80),
             180,
-            180,
+            320,
             max(MAX_FRONTIER_ACTIVE_ITEMS, 16),
             150,
             180,
@@ -359,7 +360,7 @@ def build_brief_budget_profiles() -> tuple[BriefBudgetProfile, ...]:
             MAX_FRONTIER_KNOWLEDGE_ENTRIES,
             None,
         ),
-        (20, 48, 130, 130, 12, 110, 130, True, True, 8, None),
+        (20, 48, 130, 220, 12, 110, 130, True, True, 8, None),
         (16, 32, 95, 100, 8, 90, 95, True, False, 4, None),
         (12, 20, 70, 80, 6, 70, 70, False, False, 0, 500),
         (8, 12, 55, 65, 4, 55, 55, False, False, 0, 300),
@@ -506,21 +507,14 @@ def render_brief_hot_index_lines(
             hot_rows.append(
                 f"  - `{rel_card}` ({title}){override_note}{probe_note}: {summary}"
             )
-    unabsorbed = find_unabsorbed_adoptable_nodes(resolved_items)
+    unabsorbed = find_unabsorbed_frontier_nodes(resolved_items)
     if unabsorbed.has_any:
         bits: list[str] = []
-        if unabsorbed.stepping_stones:
+        if unabsorbed.unabsorbed_mature:
             tags = ", ".join(
-                f"`#{it.exploration_id}` ({it.name})" for it in unabsorbed.stepping_stones[:4]
+                f"`#{it.exploration_id}` ({it.name})" for it in unabsorbed.unabsorbed_mature[:6]
             )
-            bits.append(
-                f"垫脚石 `adopted=[]`: {tags}" if is_zh else f"stepping stones `adopted=[]`: {tags}"
-            )
-        if unabsorbed.orthogonal_mature:
-            tags = ", ".join(
-                f"`#{it.exploration_id}` ({it.name})" for it in unabsorbed.orthogonal_mature[:4]
-            )
-            bits.append(f"未合流正交分支: {tags}" if is_zh else f"orthogonal mature: {tags}")
+            bits.append(f"未合流成熟分支: {tags}" if is_zh else f"unabsorbed mature: {tags}")
         if unabsorbed.reusable_retired:
             tags = ", ".join(
                 f"`#{it.exploration_id}` ({it.name})" for it in unabsorbed.reusable_retired[:4]
@@ -528,9 +522,9 @@ def render_brief_hot_index_lines(
             bits.append(f"带可复用资产旧节点: {tags}" if is_zh else f"reusable retired: {tags}")
         if bits:
             hot_rows.append(
-                f"- 待合流垫脚石与可复用资产（尚未并入主干 `#{unabsorbed.primary_leader_id}`）：{'; '.join(bits)}"
+                f"- 待合流成熟分支与可复用资产（尚未并入主干 `#{unabsorbed.primary_leader_id}`）：{'; '.join(bits)}"
                 if is_zh
-                else f"- Unabsorbed stepping stones & reusable assets (not yet in `#{unabsorbed.primary_leader_id}`): {'; '.join(bits)}"
+                else f"- Unabsorbed mature branches & reusable assets (not yet in `#{unabsorbed.primary_leader_id}`): {'; '.join(bits)}"
             )
     if (sh_root / CODEBASE_HOTSPOTS_FILENAME).is_file():
         hot_rows.append(
@@ -850,16 +844,15 @@ def format_mature_node_bullet(
     badges: list[str] = []
     if eid in metrics.pareto_ids:
         badges.append("Pareto")
-    if item.adopted_conditions:
-        badges.append(
-            f"已采纳: {', '.join(item.adopted_conditions)}"
-            if is_zh
-            else f"adopted: {', '.join(item.adopted_conditions)}"
+    if is_foundation_milestone(item):
+        has_ref_only = any(
+            m.status == "reference" and m.value is not None for m in item.measurements
         )
-    elif is_foundation_milestone(item):
-        badges.append("里程碑" if is_zh else "milestone")
-    elif is_stepping_stone_mature(item):
-        badges.append("垫脚石: adopted=[]" if is_zh else "stepping-stone: adopted=[]")
+        badges.append(
+            ("仅快筛" if is_zh else "screen-only")
+            if has_ref_only
+            else ("里程碑" if is_zh else "milestone")
+        )
     if eff_tag := format_item_execution_efficiency(item, is_zh=is_zh):
         badges.append(eff_tag)
     badge_str = f" [{' | '.join(badges)}]" if badges else ""
@@ -867,6 +860,11 @@ def format_mature_node_bullet(
     brief_desc = compact_report_cell(
         item.analysis_summary or item.description,
         max_chars=max_desc_chars,
+    )
+    followup_clause = _format_checker_followup_clause(
+        item.causal_notes,
+        max_chars=max_desc_chars,
+        is_zh=is_zh,
     )
     reusable_clause = _format_reusable_clause(
         item.reusable_contributions,
@@ -882,7 +880,8 @@ def format_mature_node_bullet(
     )
     return (
         f"- `#{eid}` {item.name} ({parent_lbl}){badge_str}: "
-        f"{compact_report_cell(metrics_text, max_chars=max_metrics_chars)}; {brief_desc}{reusable_clause} "
+        f"{compact_report_cell(metrics_text, max_chars=max_metrics_chars)}; {brief_desc}"
+        f"{followup_clause}{reusable_clause} "
         f"[record: `{rel_record}`{ws_label}]"
     )
 
@@ -896,6 +895,28 @@ def _format_settled_node_summary(item: ExplorationItem) -> str:
             return f"{causal_note} ({exp_note})"
         return causal_note
     return exp_note or item.description
+
+
+def _format_checker_followup_clause(
+    causal_notes: str | None,
+    *,
+    max_chars: int,
+    is_zh: bool,
+) -> str:
+    """Format ` | checker followup: ...` / ` | 盲审备注: ...` when blind Checker logged caveats."""
+    block = extract_checker_followup_notes(causal_notes)
+    if not block:
+        return ""
+    notes = [
+        line.lstrip("- ").strip()
+        for line in block.splitlines()
+        if line.strip() and line.strip() != CHECKER_FOLLOWUP_NOTES_HEADER
+    ]
+    if not notes:
+        return ""
+    prefix = "盲审备注: " if is_zh else "checker followup: "
+    joined = "; ".join(notes)
+    return f" | {compact_report_cell(f'{prefix}{joined}', max_chars=max(64, max_chars))}"
 
 
 def _format_reusable_clause(
@@ -1070,25 +1091,9 @@ def render_synthesis_reference_lines(
         and item.status != "rejected"
         and len(item.parent_exploration_ids) >= 2
     ]
-    scored_mature = [
-        it
-        for it in mature_items
-        if it.exploration_id not in (None, BASELINE_ID) and it.adopted_conditions
-    ]
-    primary_leader_id = (
-        scored_mature[0].exploration_id
-        if scored_mature and scored_mature[0].exploration_id
-        else (
-            mature_items[0].exploration_id
-            if mature_items and mature_items[0].exploration_id
-            else BASELINE_ID
-        )
-    )
-    unabsorbed = find_unabsorbed_adoptable_nodes(
-        resolved_items,
-        primary_leader_id=primary_leader_id,
-    )
-    unabsorbed_mature_nodes = [*unabsorbed.stepping_stones, *unabsorbed.orthogonal_mature]
+    unabsorbed = find_unabsorbed_frontier_nodes(resolved_items)
+    primary_leader_id = unabsorbed.primary_leader_id
+    unabsorbed_mature_nodes = list(unabsorbed.unabsorbed_mature)
     unabsorbed_reusable_retired = list(unabsorbed.reusable_retired)
     if pool is not None and unabsorbed_reusable_retired:
         from forersi.workflow_runtimes.workspaces.reclamation import resolve_parent_checkout_source
@@ -1115,9 +1120,14 @@ def render_synthesis_reference_lines(
     def leaf_source_tag(leaf: ExplorationItem) -> str:
         parts: list[str] = []
         if is_foundation_milestone(leaf):
-            parts.append("里程碑" if is_zh else "milestone")
-        elif is_stepping_stone_mature(leaf):
-            parts.append("垫脚石" if is_zh else "stepping-stone")
+            has_ref_only = any(
+                m.status == "reference" and m.value is not None for m in leaf.measurements
+            )
+            parts.append(
+                ("仅快筛" if is_zh else "screen-only")
+                if has_ref_only
+                else ("里程碑" if is_zh else "milestone")
+            )
         if is_populated_checkout_directory(leaf.code_workspace_path):
             parts.append("代码可用" if is_zh else "live checkout")
         elif pool is not None and leaf.exploration_id is not None:
@@ -1173,11 +1183,11 @@ def render_synthesis_reference_lines(
         )
         if is_zh:
             out.append(
-                f"- 尚未并入{leader_ref_zh}的成熟垫脚石或正交分支：{unabs_tags}。可直接传入 `parent_exploration_ids` 合流吸纳（将选定的开发起点排在首位），或单独基于它们分叉继续深挖。"
+                f"- 尚未并入{leader_ref_zh}的成熟分支：{unabs_tags}。可直接传入 `parent_exploration_ids` 合流吸纳（将选定的开发起点排在首位），或单独基于它们分叉继续深挖。"
             )
         else:
             out.append(
-                f"- Unabsorbed mature stepping stones and orthogonal branches (not yet merged into {leader_ref_en}): {unabs_tags}. "
+                f"- Unabsorbed mature branches (not yet merged into {leader_ref_en}): {unabs_tags}. "
                 "Pass directly in `parent_exploration_ids` to absorb (placing your chosen starting checkout base first) or branch from them directly."
             )
     elif len(unmerged_leaves) >= 2:

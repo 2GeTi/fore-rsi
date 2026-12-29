@@ -31,6 +31,7 @@ from forersi.workflow_runtimes.exploration_pool import (
     EXPLORATIONS_DIR_NAME,
     ExplorationItem,
     ExplorationPool,
+    clean_checker_followup_notes,
 )
 from forersi.workflow_runtimes.exploration_pool.lead_checker_workflow import LeadCheckerPoolWorkflow
 from forersi.workflow_runtimes.exploration_pool.operator_intent import (
@@ -232,7 +233,13 @@ class SidecarCheckerWorkflow(
         async with self._steering_lock:
             for cid, raw_verdict in list(self.checkpoint.pending_batch_verdicts.items()):
                 with suppress(ValidationError, TypeError, ValueError):
-                    settled_by_id[cid] = PublicationVerdict.model_validate(raw_verdict)
+                    if isinstance(raw_verdict, Mapping):
+                        cleaned_verdict = {
+                            k: v for k, v in raw_verdict.items() if k != "adopted_conditions"
+                        }
+                    else:
+                        cleaned_verdict = raw_verdict
+                    settled_by_id[cid] = PublicationVerdict.model_validate(cleaned_verdict)
         pending_candidates = [
             item
             for item in candidates
@@ -295,7 +302,6 @@ class SidecarCheckerWorkflow(
                                     is_baseline=(item.exploration_id == BASELINE_ID),
                                     publish=True,
                                     is_finish=False,
-                                    requested_adopted_conditions=tuple(item.adopted_conditions),
                                     author_claim_headline=item.description,
                                     verification_workspace=verify_ws,
                                 )
@@ -361,6 +367,9 @@ class SidecarCheckerWorkflow(
                 lines.append(f"## Node `#{v.exploration_item_id}` ({status})")
                 lines.append(f"- Independent reconstruction: {v.independent_reconstruction}")
                 lines.append(f"- Adversarial probe: {v.adversarial_probe_attempted}")
+                cleaned_followups = clean_checker_followup_notes(v.followup_notes)
+                if cleaned_followups:
+                    lines.append(f"- Follow-up notes: {'; '.join(cleaned_followups)}")
                 lines.append(f"- Verdict reason: {v.reason}\n")
             draft = reports.start_review(checker_name, review_num)
             draft.write_text("\n".join(lines), encoding="utf-8")

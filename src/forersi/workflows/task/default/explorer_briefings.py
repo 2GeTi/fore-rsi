@@ -45,8 +45,9 @@ from forersi.workflow_runtimes.exploration_pool import (
     ExplorationItem,
     ExplorationPool,
     compute_settled_since_primary_advance,
-    find_unabsorbed_adoptable_nodes,
+    find_unabsorbed_frontier_nodes,
     format_synthesis_cadence_summary,
+    has_canonical_valid_measurements,
     summarize_evaluation_turnaround_telemetry,
 )
 from forersi.workflow_runtimes.exploration_pool.operator_intent import (
@@ -332,7 +333,7 @@ def build_slot_depoisoned_briefing(
         attribution_categories=("stochastic_worker_drift",),
         clarified_stage_goal=(
             "Scope and register one cohesive, independently falsifiable mechanism hypothesis "
-            "(or orthogonal synthesis / `adopted_conditions=[]` stepping stone) quickly in "
+            "(or orthogonal synthesis / bugfix / reusable foundation) quickly in "
             "`SELECT_DIRECTION` so sibling slots see your active node, then run a `<15s` "
             "lower-bound or call-chain probe as Step 1 inside your isolated checkout in "
             "`IMPLEMENT_AND_PROBE` before heavy coding."
@@ -433,7 +434,7 @@ def select_starting_anchor_entries(
 
     Called by `_render_slot_step_body` (`SELECT_DIRECTION`) and `ExplorerPoolDriver` scratch
     checkout provisioning. Preserves continuation mature anchors, score leader, distinct mechanism
-    families, earlier lean mature anchors, up to 4 unabsorbed stepping stones / orthogonal mature
+    families, earlier lean mature anchors, up to 4 unabsorbed orthogonal mature
     branches / reconstructible reusable retired nodes, and the clean `#0` baseline root.
     """
     ranked_mature = rank_mature_frontier_nodes(pool_items, include_baseline=True)
@@ -468,7 +469,7 @@ def select_starting_anchor_entries(
         add_anchor(continuation_mature, "direct continuation from your previous turn")
 
     non_base_ranked = [it for it in ranked_mature if it.exploration_id != BASELINE_ID]
-    scored_ranked = [it for it in non_base_ranked if it.adopted_conditions]
+    scored_ranked = [it for it in non_base_ranked if has_canonical_valid_measurements(it)]
     primary_leader = (
         scored_ranked[0] if scored_ranked else (non_base_ranked[0] if non_base_ranked else None)
     )
@@ -482,8 +483,8 @@ def select_starting_anchor_entries(
     if primary_leader is not None:
         top_role = (
             "current overall score leader (one option; branch elsewhere for orthogonal or leaner routes)"
-            if primary_leader.adopted_conditions
-            else "verified mature stepping-stone anchor"
+            if has_canonical_valid_measurements(primary_leader)
+            else "verified mature anchor"
         )
         if add_anchor(primary_leader, top_role):
             frontier_count += 1
@@ -494,14 +495,12 @@ def select_starting_anchor_entries(
         if candidate is primary_leader:
             continue
         fam_key = candidate.mechanism_family.lower() if candidate.mechanism_family else ""
-        if fam_key and fam_key not in seen_families:
-            role = (
-                "mature anchor from a distinct mechanism family"
-                if candidate.adopted_conditions
-                else "stepping-stone anchor from a distinct mechanism family"
-            )
-            if add_anchor(candidate, role):
-                frontier_count += 1
+        if (
+            fam_key
+            and fam_key not in seen_families
+            and add_anchor(candidate, "mature anchor from a distinct mechanism family")
+        ):
+            frontier_count += 1
 
     if frontier_count < 3 and len(scored_ranked) >= 2:
         earlier_lean = min(
@@ -518,7 +517,7 @@ def select_starting_anchor_entries(
         ):
             frontier_count += 1
 
-    unabsorbed = find_unabsorbed_adoptable_nodes(
+    unabsorbed = find_unabsorbed_frontier_nodes(
         pool_items,
         primary_leader_id=primary_leader_id,
     )
@@ -526,13 +525,8 @@ def select_starting_anchor_entries(
     leader_tag = f"#{primary_leader_id}"
     unabsorbed_groups: tuple[tuple[Sequence[ExplorationItem], str, bool], ...] = (
         (
-            unabsorbed.stepping_stones,
-            f"unabsorbed mature stepping stone (not yet in {leader_tag} ancestry; pass directly in parent_exploration_ids to absorb or branch)",
-            False,
-        ),
-        (
-            unabsorbed.orthogonal_mature,
-            f"unabsorbed orthogonal mature branch (not yet merged into {leader_tag} ancestry; pass in parent_exploration_ids to synthesize or extend)",
+            unabsorbed.unabsorbed_mature,
+            f"unabsorbed mature branch (not yet merged into {leader_tag} ancestry; pass in parent_exploration_ids to synthesize or branch)",
             False,
         ),
         (

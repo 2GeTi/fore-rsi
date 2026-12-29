@@ -30,7 +30,7 @@ from forersi.workflow_runtimes.knowledge.shared_docs import SHARED_DIR_NAME
 __all__ = [
     "FrontierSummary",
     "best_node_net_gain_vs_strongest_parent",
-    "build_unabsorbed_adoptable_nodes_line",
+    "build_unabsorbed_frontier_nodes_line",
     "extract_dead_end_triples",
     "format_recent_promotions_clause",
     "summarize_frontier_ledger",
@@ -82,27 +82,81 @@ def summarize_frontier_ledger(
     ]
     n_set = len(settled_nb)
     primary_pairs: set[tuple[str, str]] = set()
-    adopted_conds: set[str] = set()
+    mature_valid_conds: set[str] = set()
+    canonical_conds_by_id: dict[str, set[str]] = {}
+    checker_rejected_ids: set[str] = set()
     for it in item_list:
+        if it.exploration_id is not None:
+            canonical_conds_by_id[it.exploration_id] = set(
+                pool_mod.canonical_valid_conditions(it.measurements)
+            )
+            if it.status == "rejected" or (it.status == "retired" and it.checker_name is not None):
+                checker_rejected_ids.add(it.exploration_id)
         if it.status in pool_mod.ACTIVE_EXPLORATION_STATUSES or it.status == "mature":
             for tm in it.target_metrics:
                 primary_pairs.add((tm.condition, tm.metric))
         if it.status == "mature":
-            adopted_conds.update(it.adopted_conditions)
+            mature_valid_conds.update(pool_mod.canonical_valid_conditions(it.measurements))
 
     ranked_rows: list[tuple[tuple[int, int, int], str]] = []
     heads_up: list[str] = []
     baselines: dict[ComparisonKey, MeasuredBaseline] = {}
     has_unmet = False
-    adopted_cond_seen: dict[str, int] = {}
+    mature_cond_seen: dict[str, int] = {}
 
     for idx, (key, observations) in enumerate(groups.items()):
+        base = mc.comparison_baseline(observations, baseline_index)
+        if base is not None:
+            baselines[key] = base
+        is_scoped_only_series = bool(observations) and all(
+            bool(o.measurement.scope) and o.measurement.scope.strip().lower() != "global"
+            for o in observations
+            if o.measurement.value is not None
+        )
         valid_only = [
             o
             for o in observations
-            if o.measurement.status == "valid" and o.measurement.value is not None
+            if o.is_mature
+            and o.measurement.status == "valid"
+            and o.measurement.value is not None
+            and (
+                is_scoped_only_series
+                or (
+                    o.measurement.condition in canonical_conds_by_id.get(o.exploration_id, ())
+                    and (
+                        not o.measurement.scope
+                        or o.measurement.scope.strip().lower() == "global"
+                    )
+                )
+            )
         ]
-        cand_obs = valid_only or [o for o in observations if o.measurement.value is not None]
+        baseline_valid = [
+            o
+            for o in observations
+            if o.exploration_id == BASELINE_ID
+            and o.exploration_id not in checker_rejected_ids
+            and o.measurement.status == "valid"
+            and o.measurement.value is not None
+            and (
+                is_scoped_only_series
+                or (
+                    o.measurement.condition in canonical_conds_by_id.get(o.exploration_id, ())
+                    and (
+                        not o.measurement.scope
+                        or o.measurement.scope.strip().lower() == "global"
+                    )
+                )
+            )
+        ]
+        mature_or_base_ref = [
+            o
+            for o in observations
+            if (o.is_mature or o.exploration_id == BASELINE_ID)
+            and o.exploration_id not in checker_rejected_ids
+            and o.measurement.status == "reference"
+            and o.measurement.value is not None
+        ]
+        cand_obs = valid_only or baseline_valid or mature_or_base_ref
         if not cand_obs:
             g0 = evaluate_landmark_gaps(key, None, landmarks)
             if g0.strongest_floor is not None or any(
@@ -112,13 +166,16 @@ def summarize_frontier_ledger(
             continue
 
         cond, metric, unit, direction = key
-        if (base := mc.comparison_baseline(observations, baseline_index)) is not None:
-            baselines[key] = base
         sign = 1.0 if direction == "higher" else -1.0
         best_obs = max(cand_obs, key=lambda o: sign * float(o.measurement.value or 0.0))
         best_val = float(best_obs.measurement.value or 0.0)
         usuf = f" {unit}" if unit else ""
-        ref_tag = " (reference stage)" if best_obs.measurement.status == "reference" else ""
+        if best_obs.measurement.status == "reference":
+            best_tag = " (reference stage)"
+        elif not best_obs.is_mature and best_obs.exploration_id == BASELINE_ID:
+            best_tag = " (pending confirmation)"
+        else:
+            best_tag = ""
         gain_txt = ""
         base_txt = "not measured on #0" if base_settled else "pending #0"
         if base is not None:
@@ -142,15 +199,15 @@ def summarize_frontier_ledger(
             has_unmet = True
         clauses = [
             f"#0 baseline is {base_txt}",
-            f"current best is {mc.format_landmark_number(best_val)}{usuf} on #{best_obs.exploration_id}{ref_tag}{gain_txt}",
+            f"current best is {mc.format_landmark_number(best_val)}{usuf} on #{best_obs.exploration_id}{best_tag}{gain_txt}",
             *(_format_anchor_delta(d, floor_source=True) for d in gaps.all_deltas),
         ]
         row_text = f"- `{cond}` / `{metric}` ({direction} is better): {'; '.join(clauses)}."
-        is_adopted_lead = False
-        if cond in adopted_conds and adopted_cond_seen.get(cond, 0) < 2:
-            adopted_cond_seen[cond] = adopted_cond_seen.get(cond, 0) + 1
-            is_adopted_lead = True
-        if gaps.matched_landmarks or (cond, metric) in primary_pairs or is_adopted_lead:
+        is_mature_valid_lead = False
+        if cond in mature_valid_conds and mature_cond_seen.get(cond, 0) < 2:
+            mature_cond_seen[cond] = mature_cond_seen.get(cond, 0) + 1
+            is_mature_valid_lead = True
+        if gaps.matched_landmarks or (cond, metric) in primary_pairs or is_mature_valid_lead:
             tier = 0
         elif base is not None:
             tier = 1
@@ -348,29 +405,42 @@ def format_recent_promotions_clause(
 ) -> str:
     """Format the latest mature nodes' net gains relative to each node's strongest parent.
 
-    Called by `build_screen1_hot_index` to show recent trunk progress and stepping-stone banking.
+    Called by `build_screen1_hot_index` to show recent trunk progress across `mature` nodes.
     Pure computation with zero side effects.
     """
     entries: list[str] = []
     for it in mature_candidates[-5:]:
-        ieid, ad = it.exploration_id or "?", set(it.adopted_conditions)
-        if not ad:
-            entries.append(f"#{ieid} stepping-stone")
-            continue
+        ieid = it.exploration_id or "?"
+        valid_conds = set(pool_mod.canonical_valid_conditions(it.measurements))
         prim = next(
             (
                 m
                 for m in it.measurements
-                if m.condition in ad and m.status == "valid" and m.value is not None
+                if m.condition in valid_conds and m.status == "valid" and m.value is not None
             ),
             None,
+        ) or next(
+            (m for m in it.measurements if m.status == "valid" and m.value is not None),
+            None,
         )
+        is_ref = False
+        if prim is None:
+            prim = next(
+                (m for m in it.measurements if m.status == "reference" and m.value is not None),
+                None,
+            )
+            is_ref = prim is not None
         if prim is None or prim.value is None:
             entries.append(f"#{ieid} (unmeasured)")
             continue
         usuf = f" {prim.unit}" if prim.unit else ""
         p_sum = mc.resolve_parent_metric_anchors(
-            it, mc.comparison_key(prim), items_by_id, same_run_controls=prim.parents
+            it,
+            mc.comparison_key(prim),
+            items_by_id,
+            same_run_controls=prim.parents,
+            allow_reference=is_ref,
+            candidate_is_reference=is_ref,
         )
         if (sp := p_sum.strongest_parent) is not None:
             rval = sp.value
@@ -383,11 +453,12 @@ def format_recent_promotions_clause(
             rval, r_lbl = fb.value, f"#{fb.source.exploration_id}"
         else:
             rval, r_lbl = None, f"#{BASELINE_ID}"
-        v_txt = f"{mc.format_landmark_number(prim.value)}{usuf}"
+        ref_suffix = " (screen)" if is_ref else ""
+        v_txt = f"{mc.format_landmark_number(prim.value)}{usuf}{ref_suffix}"
         if rval is None:
             entries.append(f"#{ieid} {v_txt}")
         else:
-            pct = mc.relative_improvement_percent(prim, rval)
+            pct = mc.relative_improvement_percent(prim, rval, allow_reference=is_ref)
             p_txt = f" / {mc.format_improvement_percent(pct)}" if pct is not None else ""
             entries.append(
                 f"#{ieid} {v_txt} ({mc.format_landmark_number(prim.value - rval, signed=True)}"
@@ -404,7 +475,7 @@ def best_node_net_gain_vs_strongest_parent(
     """Return `(best_relative_improvement_pct, parent_label)` for `item` across valid/reference runs.
 
     Called by node velocity and token-ROI analysis in `status_diagnostics.py`.
-    Evaluates adopted conditions first and preserves `allow_reference` parity for screen-only runs.
+    Evaluates canonical global `valid` conditions first and preserves `allow_reference` parity for screen-only runs.
     """
     valid_ms = [m for m in item.measurements if m.status == "valid" and m.value is not None]
     pool_ms = valid_ms or [
@@ -412,8 +483,8 @@ def best_node_net_gain_vs_strongest_parent(
     ]
     best_pct: float | None = None
     best_lbl = ""
-    adopted = set(item.adopted_conditions)
-    for m in sorted(pool_ms, key=lambda x: 0 if x.condition in adopted else 1):
+    canonical_conds = set(pool_mod.canonical_valid_conditions(item.measurements))
+    for m in sorted(pool_ms, key=lambda x: 0 if x.condition in canonical_conds else 1):
         if m.value is None:
             continue
         is_ref = m.status == "reference"
@@ -439,28 +510,21 @@ def best_node_net_gain_vs_strongest_parent(
     return best_pct, best_lbl
 
 
-def build_unabsorbed_adoptable_nodes_line(items: Sequence[ExplorationItem]) -> str:
-    """Format stepping stones, orthogonal mature nodes, and reusable retired assets outside trunk.
+def build_unabsorbed_frontier_nodes_line(items: Sequence[ExplorationItem]) -> str:
+    """Format unabsorbed `mature` branches and reusable `retired` assets outside trunk.
 
     Called by `build_screen1_hot_index` and evaluation pipeline formatters in `status_header.py`.
-    Returns an empty string when every adoptable asset is already absorbed into the primary trunk.
+    Returns an empty string when every unabsorbed asset is already absorbed into the primary trunk.
     """
-    unabsorbed = pool_mod.find_unabsorbed_adoptable_nodes(items)
+    unabsorbed = pool_mod.find_unabsorbed_frontier_nodes(items)
     if not unabsorbed.has_any:
         return ""
     parts: list[str] = []
-    if unabsorbed.stepping_stones:
+    if unabsorbed.unabsorbed_mature:
         parts.append(
-            "stepping stones: "
+            "unabsorbed mature: "
             + ", ".join(
-                f"`#{it.exploration_id}` ({it.name})" for it in unabsorbed.stepping_stones[:5]
-            )
-        )
-    if unabsorbed.orthogonal_mature:
-        parts.append(
-            "orthogonal mature: "
-            + ", ".join(
-                f"`#{it.exploration_id}` ({it.name})" for it in unabsorbed.orthogonal_mature[:5]
+                f"`#{it.exploration_id}` ({it.name})" for it in unabsorbed.unabsorbed_mature[:6]
             )
         )
     if unabsorbed.reusable_retired:
@@ -472,7 +536,7 @@ def build_unabsorbed_adoptable_nodes_line(items: Sequence[ExplorationItem]) -> s
             )
         )
     return (
-        f"- Unabsorbed adoptable nodes outside trunk `#{unabsorbed.primary_leader_id}` "
+        f"- Unabsorbed frontier nodes outside trunk `#{unabsorbed.primary_leader_id}` "
         f"(absorb via `parent_exploration_ids`): {'; '.join(parts)}."
     )
 

@@ -150,9 +150,9 @@ class EvaluationRung(BaseModel):
     is_canonical: bool | None = Field(
         default=None,
         description=(
-            "Whether this rung produces canonical `status='valid'` measurements eligible for "
-            "global condition-adopting `mature` promotion (defaults to `True` when `tier == 100` "
-            "or `rung_id in ('full', 'canonical')` with `scope == 'global'`)."
+            "Whether this rung produces canonical global `status='valid'` measurements "
+            "(defaults to `True` when `tier == 100` or `rung_id in ('full', 'canonical')` "
+            "with `scope == 'global'`)."
         ),
     )
     derives_from_canonical: bool = Field(

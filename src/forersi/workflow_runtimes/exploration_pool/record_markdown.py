@@ -27,21 +27,30 @@ from forersi.workflow_runtimes.exploration_pool.models import (
 from forersi.workflow_runtimes.types import BASELINE_ID
 
 __all__ = [
+    "CHECKER_FOLLOWUP_NOTES_HEADER",
     "MAX_STRUCTURED_RECORD_BYTES",
     "ParsedExplorationRecord",
+    "clean_checker_followup_notes",
     "clip_record_lines_bytes",
+    "extract_checker_followup_notes",
     "format_knowledge_ref_label",
+    "merge_checker_followup_into_causal_notes",
     "parse_exploration_record",
     "progress_markdown",
     "record_markdown",
     "resolve_item_knowledge_refs",
 ]
 
+CHECKER_FOLLOWUP_NOTES_HEADER = "Blind Checker follow-up notes:"
 MAX_STRUCTURED_RECORD_BYTES = 8192
 _RECORD_SUPPLEMENT_SEPARATOR = "\n\n---\n\n"
 _RECORD_PROSE_SCALES: tuple[float, ...] = (1.0, 0.6, 0.38, 0.25)
 _WORKSPACE_META_LINE_RE = re.compile(
     r"^([ \t]*- Workspace:[ \t]+)`[^\n`]+`[ \t]*$",
+    flags=re.MULTILINE,
+)
+_LEGACY_MATURE_STATUS_SUFFIX_RE = re.compile(
+    r"^([ \t]*- Status:[ \t]+`mature`)[ \t]+\((?:adopted:[^\n]+|`adopted_conditions=\[\]` stepping stone|baseline anchor)\)[ \t]*$",
     flags=re.MULTILINE,
 )
 _KNOWLEDGE_REFS_META_LINE_RE = re.compile(
@@ -382,6 +391,52 @@ def resolve_item_knowledge_refs(item: ExplorationItem) -> tuple[tuple[str, bool]
     return tuple((path, disproved_by_path[path]) for path in ordered)
 
 
+def clean_checker_followup_notes(raw_notes: Sequence[object] | None) -> list[str]:
+    """Return deduplicated, whitespace-collapsed non-empty blind Checker follow-up notes."""
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for entry in raw_notes or ():
+        if not isinstance(entry, str):
+            continue
+        text = " ".join(entry.split()).strip()
+        if text and text not in seen:
+            seen.add(text)
+            cleaned.append(text)
+    return cleaned
+
+
+def merge_checker_followup_into_causal_notes(
+    existing_causal: str | None,
+    notes: Sequence[object] | None,
+) -> str:
+    """Merge non-blocking blind Checker follow-up notes into `causal_notes` without duplication."""
+    cleaned = clean_checker_followup_notes(notes)
+    existing = (existing_causal or "").strip()
+    if not cleaned:
+        return existing
+    block = CHECKER_FOLLOWUP_NOTES_HEADER + "\n" + "\n".join(f"- {note}" for note in cleaned)
+    if not existing:
+        return block
+    if block in existing:
+        return existing
+    if len(existing.encode("utf-8")) > 1600:
+        return f"{block}\n\n{existing}"
+    return f"{existing}\n\n{block}"
+
+
+def extract_checker_followup_notes(causal_notes: str | None) -> str:
+    """Extract the persisted `CHECKER_FOLLOWUP_NOTES_HEADER` section from `causal_notes`, if present."""
+    text = (causal_notes or "").strip()
+    if not text:
+        return ""
+    idx = text.find(CHECKER_FOLLOWUP_NOTES_HEADER)
+    if idx < 0:
+        return ""
+    section = text[idx:]
+    end = section.find("\n\n")
+    return (section[:end] if end >= 0 else section).strip()
+
+
 def format_knowledge_ref_label(
     path: str,
     is_disproved: bool,
@@ -558,14 +613,12 @@ def progress_markdown(item: ExplorationItem) -> str:
                     f"{parent.value} ({parent.evidence})\n"
                 )
                 sections.append(indent(comparison, "  "))
-    if item.analysis_summary or item.causal_notes or item.adopted_conditions:
+    if item.analysis_summary or item.causal_notes:
         sections.append("\n## Analysis\n\n")
         if item.analysis_summary:
             sections.append(f"{item.analysis_summary}\n\n")
         if item.causal_notes and item.causal_notes != (item.analysis_summary or ""):
             sections.append(f"{item.causal_notes}\n\n")
-        if item.adopted_conditions:
-            sections.append("Adopted conditions: " + ", ".join(item.adopted_conditions) + "\n")
     return "".join(sections)
 
 
@@ -674,7 +727,12 @@ def clip_record_lines_bytes(text: str, *, max_bytes: int = MAX_STRUCTURED_RECORD
     return "\n".join(kept).rstrip() + "\n"
 
 
-def _render_record_markdown_at_scale(item: ExplorationItem, *, scale: float) -> str:
+def _render_record_markdown_at_scale(
+    item: ExplorationItem,
+    *,
+    scale: float,
+    meas_cap_override: int | None = None,
+) -> str:
     """Render `item`'s structured `record.md` sections at proportional prose budget `scale`."""
     eid_label = f"#{item.exploration_id}" if item.exploration_id is not None else "Draft"
     clean_title = item.name.replace("**", "").strip()
@@ -682,13 +740,9 @@ def _render_record_markdown_at_scale(item: ExplorationItem, *, scale: float) -> 
 
     status = "blocked" if item.cleanup_pending else item.status
     if status == "mature":
-        if item.adopted_conditions:
-            adopted_txt = ", ".join(f"`{c}`" for c in item.adopted_conditions)
-            status_clause = f"`mature` (adopted: {adopted_txt})"
-        elif item.exploration_id == BASELINE_ID:
-            status_clause = "`mature` (baseline anchor)"
-        else:
-            status_clause = "`mature` (`adopted_conditions=[]` stepping stone)"
+        status_clause = (
+            "`mature` (baseline anchor)" if item.exploration_id == BASELINE_ID else "`mature`"
+        )
     else:
         status_clause = f"`{status}`"
 
@@ -810,7 +864,11 @@ def _render_record_markdown_at_scale(item: ExplorationItem, *, scale: float) -> 
     if has_outcome:
         out_parts = ["## Outcome & Causal Notes"]
         if item.measurements:
-            meas_cap = 6 if scale >= 0.5 else 4
+            meas_cap = (
+                meas_cap_override
+                if meas_cap_override is not None
+                else (24 if scale >= 0.9 else (12 if scale >= 0.5 else 6))
+            )
             m_lines: list[str] = []
             for m in item.measurements[:meas_cap]:
                 val_txt = (
@@ -855,7 +913,28 @@ def _render_record_markdown_at_scale(item: ExplorationItem, *, scale: float) -> 
                 if has_card_or_profile_ref
                 else max(900, round(2400 * scale))
             )
-            out_parts.append(_clip_prose_bytes(causal_clean, max_bytes=causal_budget))
+            followup_block = extract_checker_followup_notes(causal_clean)
+            if followup_block:
+                followup_first = causal_clean.startswith(CHECKER_FOLLOWUP_NOTES_HEADER)
+                body_causal = causal_clean.replace(followup_block, "", 1).strip()
+                clipped_followup = _clip_prose_bytes(
+                    followup_block,
+                    max_bytes=max(400, round(1200 * scale)),
+                )
+                body_budget = max(240, causal_budget - len(clipped_followup.encode("utf-8")) - 2)
+                clipped_body = (
+                    _clip_prose_bytes(body_causal, max_bytes=body_budget) if body_causal else ""
+                )
+                if clipped_body:
+                    out_parts.append(
+                        f"{clipped_followup}\n\n{clipped_body}"
+                        if followup_first
+                        else f"{clipped_body}\n\n{clipped_followup}"
+                    )
+                else:
+                    out_parts.append(clipped_followup)
+            else:
+                out_parts.append(_clip_prose_bytes(causal_clean, max_bytes=causal_budget))
         if item.reusable_contributions:
             contrib_txt = _clip_prose_bytes(
                 "; ".join(item.reusable_contributions[:6]),
@@ -882,8 +961,9 @@ def record_markdown(
 
 
 def _canonicalize_structured_record_head(text: str) -> str:
-    """Normalize line endings, volatile `- Workspace:` paths, `- Knowledge references:`, and reconciliation lines."""
+    """Normalize line endings, legacy `mature` suffixes, volatile `- Workspace:` paths, `- Knowledge references:`, and reconciliation lines."""
     normalized = text.lstrip("\ufeff").replace("\r\n", "\n")
+    normalized = _LEGACY_MATURE_STATUS_SUFFIX_RE.sub(r"\1", normalized)
     normalized = _KNOWLEDGE_REFS_META_LINE_RE.sub("", normalized)
     normalized = _EXPECTATION_RECONCILIATION_LINE_RE.sub("", normalized).rstrip("\n")
     return _WORKSPACE_META_LINE_RE.sub(r"\1`<workspace>`", normalized)
@@ -929,10 +1009,19 @@ def parse_exploration_record(
     if not normalized.strip():
         return ParsedExplorationRecord(is_structured=True, supplement="")
 
-    canonical_bases = tuple(
+    base_list = [
         _canonicalize_structured_record_head(_render_record_markdown_at_scale(item, scale=scale))
         for scale in _RECORD_PROSE_SCALES
-    )
+    ]
+    if len(item.measurements) > 4:
+        for scale in _RECORD_PROSE_SCALES:
+            legacy_cap = 6 if scale >= 0.5 else 4
+            legacy_rendered = _canonicalize_structured_record_head(
+                _render_record_markdown_at_scale(item, scale=scale, meas_cap_override=legacy_cap)
+            )
+            if legacy_rendered not in base_list:
+                base_list.append(legacy_rendered)
+    canonical_bases = tuple(base_list)
     if _is_structured_record_head(normalized, canonical_bases):
         return ParsedExplorationRecord(is_structured=True, supplement="")
 

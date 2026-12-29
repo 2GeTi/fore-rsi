@@ -77,7 +77,7 @@ if TYPE_CHECKING:
 
 type RejectionKind = Literal["none", "prose_only", "premise_or_bloat"]
 type KnowledgeReviewMode = Literal["live", "distill", "survey"]
-type ConclusionValidator = Callable[[ExplorationItem, Sequence[str], bool, str], None]
+type ConclusionValidator = Callable[[ExplorationItem, bool, str], None]
 
 __all__ = [
     "CHECKER_SOFT_WRAPUP_RATIO",
@@ -120,7 +120,6 @@ class PublicationCandidateSpec:
     is_baseline: bool
     publish: bool
     is_finish: bool
-    requested_adopted_conditions: tuple[str, ...]
     author_claim_headline: str
     verification_workspace: Path | None = None
 
@@ -161,7 +160,6 @@ class PublicationVerdict(BaseModel):
         ),
     )
     made_progress: bool = False
-    adopted_conditions: list[SingleLineText] = Field(default_factory=list)
     invalidate_measurements: bool = False
     warm_state_hygiene_verified: bool | None = Field(
         default=None,
@@ -678,11 +676,6 @@ class CheckerAgent(BaseAgent):
             if spec.is_finish:
                 mode_bits.append("requesting whole-task finish sign-off")
             mode_txt = ", ".join(mode_bits) if mode_bits else "standard candidate promotion check"
-            req_conds = format_human_list(
-                spec.requested_adopted_conditions,
-                empty="none (stepping-stone / infrastructure / external-floor parity candidate)",
-                code=True,
-            )
             claim_file = write_candidate_author_claim_file(
                 claims_dir,
                 spec=spec,
@@ -717,7 +710,6 @@ class CheckerAgent(BaseAgent):
                     "exploration_id": spec.exploration_id,
                     "name": item.name,
                     "review_scope": mode_txt,
-                    "requested_adopted_conditions": req_conds,
                     "checkout_path": checkout,
                     "is_isolated_checkout": spec.verification_workspace is not None,
                     "parent_coordinates": diff_coords["parent_coordinates"],
@@ -1355,9 +1347,6 @@ class CheckerAgent(BaseAgent):
                     else verdict.rejection_kind
                 )
             )
-            adopted = [c.strip() for c in verdict.adopted_conditions if c.strip()]
-            if not verdict.approved or spec.is_baseline:
-                adopted = []
             cand_item: ExplorationItem | None = None
             if verdict.approved and not spec.is_baseline:
                 cand_item = pool.get(cid)
@@ -1416,21 +1405,10 @@ class CheckerAgent(BaseAgent):
                             "`warm_state_hygiene` receipt in `experiment_report.json` proving "
                             "resident state flush and workload conservation."
                         )
-            if verdict.approved and not spec.is_baseline and adopted:
-                item = cand_item or pool.get(cid)
-                adoptable = set(item.adoptable_conditions)
-                unbacked = [cond for cond in adopted if cond not in adoptable]
-                if unbacked:
-                    raise ToolError(
-                        f"Cannot adopt global condition(s) {unbacked!r} on `#{cid}` without aligned "
-                        f"canonical (`status='valid'`, `scope='global'`) measurements and zero failed rows "
-                        f"(canonical adoptable conditions: {sorted(adoptable)!r}); pass "
-                        "`adopted_conditions=[]` for scoped ladder or stepping-stone wins."
-                    )
             if verdict.approved and active_req.conclusion_validator is not None:
                 item = cand_item or pool.get(cid)
                 try:
-                    active_req.conclusion_validator(item, adopted, spec.publish, verdict.reason)
+                    active_req.conclusion_validator(item, spec.publish, verdict.reason)
                 except ValueError as error:
                     raise ToolError(str(error)) from error
             normalized_verdicts.append(
@@ -1438,7 +1416,6 @@ class CheckerAgent(BaseAgent):
                     update={
                         "exploration_item_id": cid,
                         "rejection_kind": effective_kind,
-                        "adopted_conditions": adopted,
                     }
                 )
             )

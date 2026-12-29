@@ -62,7 +62,7 @@ __all__ = [
     "format_recorded_measurement_comparisons",
     "group_measurements",
     "improvement_percent",
-    "is_stepping_stone_or_bugfix_candidate",
+    "is_infra_or_bugfix_candidate",
     "match_active_landmarks_for_key",
     "match_landmarks_for_key",
     "node_references_token",
@@ -80,7 +80,7 @@ class Observation:
     exploration_id: str
     index: int
     measurement: ExperimentMetricResult
-    adopted: bool
+    is_mature: bool
     parent_ids: list[str]
     ancestor_ids: frozenset[str] = frozenset()
     item_name: str = ""
@@ -635,7 +635,7 @@ def group_measurements(
                     exploration_id,
                     index,
                     result,
-                    result.condition in item.adopted_conditions,
+                    item.status == "mature",
                     item.parent_exploration_ids,
                     ancestors,
                     item.name,
@@ -926,13 +926,10 @@ def resolve_parent_metric_anchors(
     )
 
 
-_STEPPING_STONE_CANDIDATE_MARKERS: tuple[str, ...] = (
+_NON_LEADER_MILESTONE_MARKERS: tuple[str, ...] = (
     "fix bug",
     "bugfix",
     "bug fix",
-    "stepping stone",
-    "stepping-stone",
-    "adopted_conditions=[]",
     "refactor",
     "decoupl",
     "parity fix",
@@ -942,10 +939,10 @@ _STEPPING_STONE_CANDIDATE_MARKERS: tuple[str, ...] = (
 )
 
 
-def is_stepping_stone_or_bugfix_candidate(item: ExplorationItem) -> bool:
-    """Return True when `item` declares a bugfix, diagnostic-infra, or stepping-stone foundation role."""
+def is_infra_or_bugfix_candidate(item: ExplorationItem) -> bool:
+    """Return True when `item` declares a bugfix, diagnostic-infra, or foundation role."""
     text_low = " ".join([item.name, item.mechanism_family, item.description[:360]]).lower()
-    return any(marker in text_low for marker in _STEPPING_STONE_CANDIDATE_MARKERS)
+    return any(marker in text_low for marker in _NON_LEADER_MILESTONE_MARKERS)
 
 
 def format_declared_expected_vs_parents(
@@ -965,8 +962,8 @@ def format_declared_expected_vs_parents(
         return ""
     role_prefix = (
         (
-            "stepping-stone/bugfix/foundation candidate; "
-            if is_stepping_stone_or_bugfix_candidate(item)
+            "infra/bugfix/foundation candidate; "
+            if is_infra_or_bugfix_candidate(item)
             else "score-advancing candidate; "
         )
         if include_role_tag

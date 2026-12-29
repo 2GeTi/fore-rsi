@@ -261,13 +261,13 @@ class KernelTaskWorkflow(TaskDefaultWorkflow):
             raise WorkflowValidationError("请补充简明的实验结果摘要。")
 ```
 
-放在 `PACKAGE_DIR / "prompts"` 下的模板可通过 `{% extends "task-default/explorer/exploration.j2" %}` 按需覆盖指定模板块。在 `task-default` 与 `forersi-maintain` 候选工作树中，ForeRSI 跨语言扫描 Python、Rust、Go、JVM、C#、Swift、JS/TS、C/C++/CUDA、Zig、Ruby、Lua 与 SQL 源码，自动生成小于 4 KB 的 `shared/codebase_hotspots.md` 符号行号地图供各角色直接跳读。首屏简报与热索引还会汇总前沿相对 `#0` 的净增删行数、最大修改模块体量、实验周转耗时比、`TaskConstraints` 节律参数、相对最强父节点的预期净增幅、待合流垫脚石、头号未闭合瓶颈占比以及已证伪死路三元组。
+放在 `PACKAGE_DIR / "prompts"` 下的模板可通过 `{% extends "task-default/explorer/exploration.j2" %}` 按需覆盖指定模板块。在 `task-default` 与 `forersi-maintain` 候选工作树中，ForeRSI 跨语言扫描 Python、Rust、Go、JVM、C#、Swift、JS/TS、C/C++/CUDA、Zig、Ruby、Lua 与 SQL 源码，自动生成小于 4 KB 的 `shared/codebase_hotspots.md` 符号行号地图供各角色直接跳读。首屏简报与热索引还会汇总前沿相对 `#0` 的净增删行数、最大修改模块体量、实验周转耗时比、`TaskConstraints` 节律参数、相对最强父节点的预期净增幅、待合流成熟分支、头号未闭合瓶颈占比以及已证伪死路三元组。
 
 团队按任务的启动与运行耗时结构配置按需可选的 `EvaluationLadder`（`DeterministicEvalContract.ladder`）。完整评测很快时直接跑单层正式评测，免去 `#0` 重复双跑；完整评测昂贵或可拆分子问题时，可配 15 秒内微基准探针、带适用范围（如 `invsqrt`、`dqi`、`prefill`、`fold-0`）的分方向快筛与顶层正式评测。常规评测命令直通零 Token 的 `DeterministicEvalScheduler`，在注册契约时静态校验 17 项 `FRSI_*` 环境变量（并在隔离清理环境中无条件导出），以只读权限和 SHA-256 锁定评测脚本与参考真值，在租约外 0.1 秒内退回语法或构建坏单，按驻留拓扑亲和度重排共租批次并在 5 秒内结算 `experiment_report.json`（按需记录 `WarmStateHygieneReceipt`），让 `Experimenter` 平时保持零空闲 Token 休眠。在无独占常驻服务、评测单元空闲且快筛不超过 300 秒的场景下，探索席位可在进程内完成只读快筛，并将未改码优胜方案当轮直通正式评测。
 
-在旧父节点上验证通过的正交子模块突破、正确性或评测保真度修复、可复用评测工具以及高上限新求解范式的干净首版地基，均可通过空 `adopted_conditions` 晋升为 `mature` 垫脚石节点，不会覆盖正式工况领跑者。全局工况领跑的 `mature` 晋升始终要求对齐的正式评测数据与跨家族盲审通过，`starting_anchors` 与 `explorations/frontier_brief.md` 会单列未并入主干的垫脚石和带可复用资产的已结算节点，直到被新晋主干合流吸纳。
+凡守住跨家族盲审的防作弊防泄漏、防过拟合与真实性克制三大硬底线，且经原始实测证实有真实价值的候选节点（包括刷新全局新高、在旧父节点取得正交子模块或分切分提升、验证通过的正确性或评测保真度修复、可复用工具以及高上限新求解范式的干净首版地基），一律统一晋升为 `mature`。完整全切分实测成绩与盲审 `followup_notes` 直接落盘到 `record.md` 与 `explorations/frontier_brief.md` 供后续子节点自行对照判断；全局榜单新高与推进斜率严格读取 `mature` 节点的正式 `status="valid"` 测量数据（仅跑过快筛 `reference` 的节点不会被误计为正式指标新高），`starting_anchors` 会同步展示多样化的成熟锚点、未合流成熟分支及带可复用资产的已结算节点，直到被新晋主干合流吸纳。
 
-基类的提交校验钩子默认核验父节点锚点、硬件资源释放状态、有效测量对应的非空 `artifacts/` 目录以及采纳工况的有效数据支撑。在 `WorkflowOverlayController` 下，向 `.workflow-switch` 写入候选目录会将其固化为内层独享的不可变快照存入 `<session>/runtime/overlay_versions/`，并把叠加技能与知识隔离在 `.overlay_mounts/`。热切叠加层只在隔离的无状态策略代理（`_overlay_host`）上委托执行 9 个钩子（`compaction_reanchor_paths`、`handoff_sections`、`effective_team_roles`、`extra_role_tools`、`extra_prompt_context` 与四个 `validate_*` 方法）。
+基类的提交校验钩子默认核验父节点锚点、硬件资源释放状态以及有效测量对应的非空 `artifacts/` 目录。在 `WorkflowOverlayController` 下，向 `.workflow-switch` 写入候选目录会将其固化为内层独享的不可变快照存入 `<session>/runtime/overlay_versions/`，并把叠加技能与知识隔离在 `.overlay_mounts/`。热切叠加层只在隔离的无状态策略代理（`_overlay_host`）上委托执行 9 个钩子（`compaction_reanchor_paths`、`handoff_sections`、`effective_team_roles`、`extra_role_tools`、`extra_prompt_context` 与四个 `validate_*` 方法）。
 
 覆盖上述任一钩子时都要调用 `super().<hook>(...)`，既在热切换时受宿主防递归保护，也让独立执行 `--workflow <dir>` 启动时完整保留基类 Jinja 上下文变量和物理护栏。钩子内不要修改 `self.*` 或写磁盘状态，遇到不合规参数抛出 `WorkflowValidationError` 即可让智能体在同一轮内修正重试。即使外层工作区随后被改动，未捕获的运行期异常仍会在 1 ms 内把热切叠加层回滚到上一版已验证快照。若修改超出上述委托面（如 `__init__`、`agent_roles`、`extra_subflow_workers`、`run_workflow`、`on_mature_promoted`），需要通过 `forersi stop` 加 `forersi resume --workflow <dir>` 生效。
 
@@ -279,17 +279,17 @@ class KernelTaskWorkflow(TaskDefaultWorkflow):
 | --- | --- | --- |
 | 领域技能与知识包 | `skills`、`knowledge`、`knowledge_dirs` | 按显式路径、`local/`、项目目录、用户配置与内置包五级顺序解析；Coordinator 可按席位分流切片并跨换班保留，盲审 `Checker` 始终不挂载 |
 | 伴随边车只读工具 | `extra_role_tools(agent)` | 自动向内嵌挂载的 Watchdog、Checker 与 Knowledge 边车暴露只读检查工具，并与跨子工作流 `send_team_message` 互通 |
-| 晋级后全局交付脚本 | `shared/on_mature_promoted.py` 或 `on_mature_promoted(item)` | 节点通过盲审晋升为采纳工况的 `mature` 领跑者后执行（中途后台串行，最终 `finish` 结项前同步等待，暂停中断后随 `forersi resume` 自动幂等补跑），日志写入 `runtime/hooks/on_mature_promoted-<id>.log` |
+| 晋级后全局交付脚本 | `shared/on_mature_promoted.py` 或 `on_mature_promoted(item)` | 节点通过盲审晋升为具备正式 `valid` 测量的 `mature` 节点后执行（中途后台串行，最终 `finish` 结项前同步等待，暂停中断后随 `forersi resume` 自动幂等补跑），日志写入 `runtime/hooks/on_mature_promoted-<id>.log` |
 
 执行 `shared/on_mature_promoted.py` 时，ForeRSI 自动解析任务 Python 环境（依次检查脚本 `#!` 解释器、已观测的 `experiment_commands` 或 `DeterministicEvalContract`、`experiment_runbook.md` 或 `<cache_dir>/envs/` 唯一虚拟环境，否则回退 `sys.executable`），并通过命令行参数与环境变量传入晋升节点信息：
 
 ```text
 命令行参数：--session-dir  --exploration-id  --workspace
 环境变量：  FRSI_SESSION_DIR  FRSI_EXPLORATION_ID  FRSI_WORKSPACE
-            FRSI_ITEM_DIR     FRSI_ARTIFACTS_DIR   FRSI_ADOPTED_CONDITIONS
+            FRSI_ITEM_DIR     FRSI_ARTIFACTS_DIR
 ```
 
-探索池已有工况领跑者时，纯垫脚石节点跳过全局交付导出；脚本非零退出不会回滚 `mature` 记录，而是记录日志并提醒 `Watchdog` 与 `Experimenter`。完整钩子签名见 `src/forersi/workflows/task/default/workflow.py` 中的 `TaskDefaultWorkflow`。
+探索池已有带正式 `valid` 测量的 `mature` 节点时，纯快筛或无正式测量的 `mature` 节点跳过全局交付导出；脚本非零退出不会回滚 `mature` 记录，而是记录日志并提醒 `Watchdog` 与 `Experimenter`。完整钩子签名见 `src/forersi/workflows/task/default/workflow.py` 中的 `TaskDefaultWorkflow`。
 
 ## 调用子工作流
 

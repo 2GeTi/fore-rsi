@@ -861,7 +861,6 @@ class ExplorationPool:
             "verified_workspace_fingerprint": None,
             "analysis_summary": None,
             "causal_notes": "",
-            "adopted_conditions": [],
         }
 
         duration_secs = item.current_experiment_seconds()
@@ -985,8 +984,7 @@ class ExplorationPool:
 
         Write flow (atomic across SQLite and item files):
             BEGIN IMMEDIATE --> rewrite matching `"valid"`/`"reference"` rows to `status="failed", value=None`
-                --> strip invalidated conditions from `adopted_conditions` (retiring non-`#0` nodes when
-                    `retire=True` or when a `mature` node is left without valid metrics/adopted conditions)
+                --> retire non-`#0` nodes when `retire=True` or when a `mature` node loses all active valid metrics
                 --> archive & clear unverified claims when zero `"valid"`/`"reference"` rows remain
                 --> rewrite `experiment_report*.json`, append note to `record.md`, & sync `progress.md`
                 --> COMMIT --> fire `on_update`
@@ -1000,6 +998,7 @@ class ExplorationPool:
 
         with self.write_transaction() as (database, undo):
             item = self.fetch_item(database, exploration_id)
+            had_active_valid = any(m.status == "valid" for m in item.measurements)
             (
                 new_measurements,
                 new_prior_evals,
@@ -1056,12 +1055,6 @@ class ExplorationPool:
             ):
                 return []
 
-            affected_set = set(affected_conditions)
-            remaining_adopted = (
-                []
-                if (all_usable_gone or not has_remaining_active_valid)
-                else [c for c in item.adopted_conditions if c not in affected_set]
-            )
             remaining_verified_fp = (
                 item.verified_workspace_fingerprint if has_remaining_active_usable else None
             )
@@ -1071,14 +1064,15 @@ class ExplorationPool:
                 if retire:
                     new_status = "retired"
                     new_stop_reason = clean_reason
-                elif (
-                    item.status == "mature"
-                    and not remaining_adopted
-                    and not has_remaining_active_valid
+                elif item.status == "mature" and (
+                    (had_active_valid and not has_remaining_active_valid)
+                    or (active_changed and all_usable_gone)
                 ):
                     new_status = "retired"
                     new_stop_reason = (
                         f"Demoted after all valid measurements were invalidated: {clean_reason}"
+                        if had_active_valid
+                        else f"Demoted after all usable measurements were invalidated: {clean_reason}"
                     )
                 elif all_usable_gone and new_status in SETTLED_EXPLORATION_STATUSES:
                     new_stop_reason = clean_reason
@@ -1109,7 +1103,6 @@ class ExplorationPool:
                     "branch_stop_reason": new_stop_reason,
                     "measurements": new_measurements,
                     "prior_stage_evaluations": new_prior_evals,
-                    "adopted_conditions": remaining_adopted,
                     "verified_workspace_fingerprint": remaining_verified_fp,
                     "analysis_summary": new_analysis_summary,
                     "causal_notes": new_causal_notes,

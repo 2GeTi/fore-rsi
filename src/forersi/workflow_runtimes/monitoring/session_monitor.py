@@ -1262,7 +1262,6 @@ def build_monitored_session_context(
                     "parents": list(item.parent_exploration_ids),
                     "reused_from": item.reused_from,
                     "stages": len(item.prior_stage_evaluations) + (1 if item.measurements else 0),
-                    "adopted_conditions": list(item.adopted_conditions),
                     "started_at_seconds": item.started_at_seconds,
                     "measured_at_seconds": item.measured_at_seconds,
                     "node_duration_seconds": item.node_duration_seconds(

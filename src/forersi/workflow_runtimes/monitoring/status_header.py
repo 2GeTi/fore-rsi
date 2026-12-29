@@ -44,7 +44,7 @@ from forersi.workflow_runtimes.monitoring import budget_pacing as spend_mod
 from forersi.workflow_runtimes.monitoring.activity_pulse import MemberInFlightPulse
 from forersi.workflow_runtimes.monitoring.frontier_ledger import (
     FrontierSummary,
-    build_unabsorbed_adoptable_nodes_line,
+    build_unabsorbed_frontier_nodes_line,
     extract_dead_end_triples,
     format_recent_promotions_clause,
     summarize_frontier_ledger,
@@ -551,7 +551,7 @@ def build_screen1_hot_index(
             )
         ) and promo != "none yet":
             lines.append(f"- Latest mature net gains vs own strongest parent: {promo}.")
-        if unabs := build_unabsorbed_adoptable_nodes_line(ctx.items):
+        if unabs := build_unabsorbed_frontier_nodes_line(ctx.items):
             lines.append(unabs)
 
     top_sink = extract_target_profile_top_bottleneck(sh_root, max_chars=240)
@@ -1075,7 +1075,7 @@ def _format_eval_pipeline_lines(
             _format_node_velocity_and_roi_line(ctx, frontier=frontier),
             _format_inflight_expected_ambition_line(ctx, frontier=frontier),
             f"- Expectation vs actual calibration: {longitudinal}." if longitudinal else "",
-            build_unabsorbed_adoptable_nodes_line(ctx.items),
+            build_unabsorbed_frontier_nodes_line(ctx.items),
         )
         if ln
     ]
@@ -1165,7 +1165,7 @@ def _format_node_velocity_and_roi_line(
             f"`#{row.exploration_id}` (`{row.status}`, "
             f"{format_seconds(round(row.duration_seconds))}, "
             f"{f'{format_usd(row.cost_usd)}/{format_token_count(row.total_tokens)} tok' if (row.cost_usd > 0 or row.total_tokens > 0) else '0 tok'} -> "
-            f"{f'{mc.format_improvement_percent(row.gain_pct)} vs {row.parent_label}' if row.gain_pct is not None else ('stepping-stone' if row.is_stepping_stone else 'no gain')})"
+            f"{f'{mc.format_improvement_percent(row.gain_pct)} vs {row.parent_label}' if row.gain_pct is not None else ('mature (unmeasured)' if row.status == 'mature' and not row.has_valid_measurements else 'no gain')})"
             for row in summary.recent_rows
         ]
         clauses.append("recent ROI: " + ", ".join(recent_entries))

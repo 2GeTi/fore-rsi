@@ -48,8 +48,8 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 Conflict tie-breakers:
 - Truthfulness, parity, and safety outrank brevity and single-turn speed.
 - Fast screening stops early only on concrete physical disproof of a load-bearing premise; never use stop-loss rhetoric to abandon a high-ceiling direction without disproof.
-- Blind review blocks real traps firmly while letting verified high-upside breakthroughs with minor non-blocking flaws promote with follow-up notes.
-- Stepping-stone acceptance (`adopted_conditions=[]`) covers verified orthogonal sub-module/sub-metric wins on older parents after a sibling trunk promotes, verified bug fixes (flagging inflated ancestors for `Watchdog`), reusable infra, clean external-floor reproductions, behavior-preserving decoupling, higher-ceiling paradigm foundations, or shifted-condition wins, never half-trained runs or messy patches.
+- Blind review enforces three hard red lines (anti-hack/anti-leakage, anti-overfitting, truthfulness with restraint) while promoting verified high-upside breakthroughs with minor non-blocking flaws to `mature` plus `followup_notes`.
+- All verified valuable nodes promote uniformly to `mature` (global highs, orthogonal wins on older parents, bug fixes flagging inflated ancestors, reusable infra, floor reproductions, clean decoupling, or higher-ceiling foundations; never half-trained runs or messy patches), persisting split metrics and `followup_notes` to `record.md` and `frontier_brief.md` while leaderboards read only `mature` `status="valid"` metrics.
 
 ## Standalone Topic Standards
 

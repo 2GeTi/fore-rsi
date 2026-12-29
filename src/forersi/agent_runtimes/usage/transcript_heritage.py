@@ -156,7 +156,6 @@ HIGH_SIGNAL_SUBMISSION_KEYS = (
     "name",
     "description",
     "parent_exploration_ids",
-    "adopted_conditions",
     "reusable_contributions",
     "mechanism_family",
     "external_refs",

@@ -106,13 +106,13 @@
 
 {% if explorations -%}
 {% if is_zh -%}
-| 节点 | 父节点 | 方案 | 状态 | 耗时 | 实验结果 | 结论 | 采纳工况 |
+| 节点 | 父节点 | 方案 | 状态 | 耗时 | 实验结果 | 结论 |
 {% else -%}
-| Node | Parents | Exploration | Status | Duration | Reported outcome | Conclusion | Adopted conditions |
+| Node | Parents | Exploration | Status | Duration | Reported outcome | Conclusion |
 {% endif -%}
-| --- | --- | --- | --- | ---: | --- | --- | --- |
+| --- | --- | --- | --- | ---: | --- | --- |
 {% for item in explorations -%}
-| {{ report_link('#' ~ item.id, item.progress_url) }} | {{ markdown_cell(item.parents) }} | {{ report_link(item.name, item.record_url) }}{% if item.is_baseline %} ({{ '基线' if is_zh else 'baseline' }}){% endif %} | {{ item.status }}{% if item.reused_from | default(none) %}, {{ ('复用 ' if is_zh else 'reused ') ~ markdown_cell(item.reused_from) }}{% endif %}{% if item.branch_stop_reason %}, {{ '已停止' if is_zh else 'stopped' }}{% endif %} | {{ markdown_cell(item.duration) }} | {{ markdown_cell(item.experiment) }} | {{ markdown_cell(item.analysis or '—') }} | {{ markdown_cell(item.adopted_conditions | join(', ') or '—') }} |
+| {{ report_link('#' ~ item.id, item.progress_url) }} | {{ markdown_cell(item.parents) }} | {{ report_link(item.name, item.record_url) }}{% if item.is_baseline %} ({{ '基线' if is_zh else 'baseline' }}){% endif %} | {{ item.status }}{% if item.reused_from | default(none) %}, {{ ('复用 ' if is_zh else 'reused ') ~ markdown_cell(item.reused_from) }}{% endif %}{% if item.branch_stop_reason %}, {{ '已停止' if is_zh else 'stopped' }}{% endif %} | {{ markdown_cell(item.duration) }} | {{ markdown_cell(item.experiment) }} | {{ markdown_cell(item.analysis or '—') }} |
 {% endfor -%}
 {%- if total_explorations_count is defined and total_explorations_count > (explorations | length) %}
 
@@ -174,7 +174,7 @@
 {% endfor -%}
 {% if cond_table.total_rows is defined and cond_table.total_rows > (cond_table.rows | length) %}
 
-{{ ('以上展示 ' ~ (cond_table.rows | length) ~ ' / ' ~ cond_table.total_rows ~ ' 条对比记录（保留基线、领先、采纳与最近节点）；完整数据见 `explorations/lineage.sqlite3`。') if is_zh else ('Showing ' ~ (cond_table.rows | length) ~ ' of ' ~ cond_table.total_rows ~ ' measured explorations (baseline, leading, adopted, and recent); see `explorations/lineage.sqlite3` for full history.') }}
+{{ ('以上展示 ' ~ (cond_table.rows | length) ~ ' / ' ~ cond_table.total_rows ~ ' 条对比记录（保留基线、领先、成熟与最近节点）；完整数据见 `explorations/lineage.sqlite3`。') if is_zh else ('Showing ' ~ (cond_table.rows | length) ~ ' of ' ~ cond_table.total_rows ~ ' measured explorations (baseline, leading, mature, and recent); see `explorations/lineage.sqlite3` for full history.') }}
 {% endif -%}
 {% endfor -%}
 {% for group in comparisons %}
@@ -187,7 +187,7 @@
 
 {% if group.milestones_svg_url or group.milestones_url %}
 
-![{{ ('采纳里程碑' if is_zh else 'Adopted milestones') ~ ': ' ~ markdown_cell(group.title) }}]({{ group.milestones_svg_url or group.milestones_url }})
+![{{ ('成熟里程碑' if is_zh else 'Mature milestones') ~ ': ' ~ markdown_cell(group.title) }}]({{ group.milestones_svg_url or group.milestones_url }})
 {% endif %}
 {% if group.search_svg_url or group.search_url %}
 
@@ -198,7 +198,7 @@
 <details>
 <summary>{{ '切换横轴视图（里程碑按活跃时间，搜索历史按评测步数）' if is_zh else 'Switch X-axis views (milestones by active runtime, search history by evaluation step)' }}</summary>
 
-![{{ ('采纳里程碑（按活跃时间）' if is_zh else 'Adopted milestones (by active runtime)') ~ ': ' ~ markdown_cell(group.title) }}]({{ group.milestones_time_svg_url or group.milestones_time_url }})
+![{{ ('成熟里程碑（按活跃时间）' if is_zh else 'Mature milestones (by active runtime)') ~ ': ' ~ markdown_cell(group.title) }}]({{ group.milestones_time_svg_url or group.milestones_time_url }})
 
 ![{{ ('搜索历史（按评测步数）' if is_zh else 'Search history (by evaluation step)') ~ ': ' ~ markdown_cell(group.title) }}]({{ group.search_step_svg_url or group.search_step_url }})
 

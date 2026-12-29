@@ -371,7 +371,7 @@ def _build_chart_series_key(
             obs.measurement.unit,
             obs.measurement.direction,
             obs.measurement.status,
-            obs.adopted,
+            obs.is_mature,
             tuple(obs.parent_ids),
             obs.ancestor_ids,
             obs.item_name,

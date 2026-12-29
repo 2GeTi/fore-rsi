@@ -422,7 +422,7 @@ def resolve_node_display_color(
     baselines: Mapping[ComparisonKey, MeasuredBaseline],
     items_by_id: Mapping[str, ExplorationItem],
 ) -> str:
-    """Resolve card/badge color strictly from lifecycle adoption status (`COLOR_GREEN`/`COLOR_LIME` only when adopted)."""
+    """Resolve card/badge color strictly from lifecycle status (`COLOR_GREEN`/`COLOR_LIME` only when `mature`)."""
     if item is None or status is None:
         return "default"
     if item.exploration_id == BASELINE_ID and status in ("mature", "approved"):
@@ -434,12 +434,9 @@ def resolve_node_display_color(
     if not valid_all:
         return COLOR_GREEN
 
-    adopted = set(item.adopted_conditions)
-    scoped = [m for m in valid_all if not adopted or m.condition in adopted]
-    candidates = scoped or valid_all
     tiers = {
         classify_measurement_gain(item, m, baselines=baselines, items_by_id=items_by_id)
-        for m in candidates
+        for m in valid_all
     }
     if "parent" in tiers:
         return COLOR_GREEN
@@ -1168,7 +1165,6 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Details →": "详情 →",
     "{count} nodes": "共 {count} 个",
     "Node": "节点",
-    "Adopted {conditions}": "已采纳：{conditions}",
     "control #{source}": "对照 #{source}",
     "Experiment cleanup unconfirmed": "待确认资源清理",
     "Verify jobs stopped before reusing resources: {nodes}": (
@@ -1274,7 +1270,6 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Review": "审查",
     "Reviewing": "审查中",
     "Running (est. {duration})": "实验中（预计 {duration}）",
-    "Adopted conditions": "采纳工况",
     "Reusable contributions": "可复用产出",
     "Mechanism family": "机制类别",
     "External references": "外部引用",
@@ -1322,8 +1317,6 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Verified T{turn}": "第 {turn} 轮已核验",
     "Checker verified": "盲审已核验",
     "{count} linked": "关联 {count} 篇",
-    "Adopted": "已通过",
-    "Stepping stone": "垫脚石",
     "Not passed": "未通过",
     "Knowledge verified": "知识已核验",
     "Pool repair": "池校准回退",

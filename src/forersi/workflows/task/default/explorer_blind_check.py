@@ -26,7 +26,6 @@ Blind-check settlement flow:
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Sequence
 from contextlib import suppress
 from typing import TYPE_CHECKING, Any
 
@@ -34,7 +33,11 @@ from loguru import logger
 
 from forersi.reporting import BASELINE_ID
 from forersi.workflow_runtimes.base_agent import AgentState
-from forersi.workflow_runtimes.exploration_pool import ExplorationItem
+from forersi.workflow_runtimes.exploration_pool import (
+    ExplorationItem,
+    clean_checker_followup_notes,
+    merge_checker_followup_into_causal_notes,
+)
 from forersi.workflow_runtimes.exploration_pool.task_state import (
     TaskStop,
     record_checker_falsified_landmarks,
@@ -67,66 +70,8 @@ if TYPE_CHECKING:
     from .explorer_seats import ExplorerSeatManager
 
 __all__ = [
-    "CHECKER_FOLLOWUP_NOTES_HEADER",
     "ExplorerBlindCheckRunner",
-    "extract_checker_followup_notes",
-    "merge_checker_followup_into_causal_notes",
 ]
-
-CHECKER_FOLLOWUP_NOTES_HEADER = "Blind Checker follow-up notes:"
-
-
-def _clean_followup_notes(raw_notes: Sequence[object] | None) -> list[str]:
-    """Return deduplicated, stripped non-empty follow-up notes preserving original order."""
-    cleaned: list[str] = []
-    seen: set[str] = set()
-    for entry in raw_notes or ():
-        if not isinstance(entry, str):
-            continue
-        text = " ".join(entry.split()).strip()
-        if text and text not in seen:
-            seen.add(text)
-            cleaned.append(text)
-    return cleaned
-
-
-def _format_followup_notes_block(notes: Sequence[str]) -> str:
-    """Format `notes` under `CHECKER_FOLLOWUP_NOTES_HEADER`, or `''` when empty."""
-    cleaned = _clean_followup_notes(notes)
-    if not cleaned:
-        return ""
-    return CHECKER_FOLLOWUP_NOTES_HEADER + "\n" + "\n".join(f"- {note}" for note in cleaned)
-
-
-def merge_checker_followup_into_causal_notes(
-    existing_causal: str | None,
-    notes: Sequence[str],
-) -> str:
-    """Merge non-blocking Checker follow-up notes into `causal_notes` without duplication or tail clip."""
-    block = _format_followup_notes_block(notes)
-    existing = (existing_causal or "").strip()
-    if not block:
-        return existing
-    if not existing:
-        return block
-    if block in existing:
-        return existing
-    if len(existing.encode("utf-8")) > 1600:
-        return f"{block}\n\n{existing}"
-    return f"{existing}\n\n{block}"
-
-
-def extract_checker_followup_notes(causal_notes: str | None) -> str:
-    """Extract the persisted `CHECKER_FOLLOWUP_NOTES_HEADER` section from `causal_notes`, if present."""
-    text = (causal_notes or "").strip()
-    if not text:
-        return ""
-    idx = text.find(CHECKER_FOLLOWUP_NOTES_HEADER)
-    if idx < 0:
-        return ""
-    section = text[idx:]
-    end = section.find("\n\n")
-    return (section[:end] if end >= 0 else section).strip()
 
 
 class ExplorerBlindCheckRunner:
@@ -192,7 +137,6 @@ class ExplorerBlindCheckRunner:
             is_baseline=is_base,
             publish=pending.publish,
             is_finish=is_finish,
-            requested_adopted_conditions=pending.adopted_conditions,
             author_claim_headline=pending.analysis_summary,
         )
         try:
@@ -294,10 +238,9 @@ class ExplorerBlindCheckRunner:
         wf = driver.workflow
         eid = pending.exploration_id
         prior_status = item.status
-        followup_notes = _clean_followup_notes(getattr(verdict, "followup_notes", None))
+        followup_notes = clean_checker_followup_notes(getattr(verdict, "followup_notes", None))
         mature_updates: dict[str, Any] = {
             "status": "mature",
-            "adopted_conditions": [] if is_base else list(verdict.adopted_conditions),
             "analysis_summary": pending.analysis_summary,
             "checker_name": checker_name,
             "checker_model": checker_model,
@@ -413,8 +356,7 @@ class ExplorerBlindCheckRunner:
                         candidate_id=eid,
                         coalesce_key="stage_checkpoint",
                         summary=(
-                            f"Candidate `#{eid}` (`{item.name}`) promoted to `mature` "
-                            f"(adopted: {list(verdict.adopted_conditions)}): "
+                            f"Candidate `#{eid}` (`{item.name}`) promoted to `mature`: "
                             f"{verdict.reason}{followup_clause}"
                         ),
                     )

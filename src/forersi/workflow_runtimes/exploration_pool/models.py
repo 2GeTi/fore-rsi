@@ -57,12 +57,13 @@ __all__ = [
     "ExplorationNameInput",
     "ExplorationSubmission",
     "SessionProgress",
-    "adoptable_conditions_for_measurements",
+    "canonical_valid_conditions",
     "claim_uncovered_active_work_window",
     "exploration_item_directory",
     "format_item_execution_efficiency",
     "format_minute_duration",
     "format_seconds",
+    "has_canonical_valid_measurements",
     "latest_closed_overlap_end",
     "looks_like_local_file_path_description",
     "merge_closed_active_work_interval",
@@ -640,7 +641,6 @@ class ExplorationItem(ExplorationSubmission):
             "`shared/target_profile.md` claim with primary counter-evidence."
         ),
     )
-    adopted_conditions: list[SingleLineText] = Field(default_factory=list)
     workgroup_name: SingleLineText | None = None
     explorer_name: SingleLineText | None = None
     explorer_model: SingleLineText | None = None
@@ -663,19 +663,6 @@ class ExplorationItem(ExplorationSubmission):
     def strip_causal_notes(cls, value: str) -> str:
         """Strip outer whitespace from post-run causal reconciliation and counter-evidence notes."""
         return value.strip()
-
-    @property
-    def adoptable_conditions(self) -> list[str]:
-        """Return canonical condition names backed by global `valid` metrics with zero failed rows.
-
-        Consumed by `submit_next_action`, `CheckerAgent`, and reporting views so global
-        condition-adopting `mature` promotions require aligned canonical measurements, while
-        pure-`reference` screens or scoped ladder wins (`scope != 'global'`) promote with
-        `adopted_conditions=[]` as orthogonal stepping stones.
-        """
-        if not self.experiment_result:
-            return []
-        return adoptable_conditions_for_measurements(self.measurements)
 
     def drifted_during_measurement(self) -> bool:
         """Return True when settled measurements lack a verified fingerprint after a submitted tree."""
@@ -1144,18 +1131,18 @@ def _is_valid_finite_number(value: object) -> bool:
     )
 
 
-def adoptable_conditions_for_measurements(
+def canonical_valid_conditions(
     measurements: Sequence[ExperimentMetricResult],
-) -> list[str]:
-    """Return canonical conditions backed by global `valid` metrics with zero failed/invalid rows.
+) -> tuple[str, ...]:
+    """Return canonical global conditions backed by finite `status='valid'` metrics with zero failed rows.
 
-    A condition is adoptable when it has at least one global-scoped (`scope` empty or `'global'`)
+    A condition qualifies when it has at least one global-scoped (`scope` empty or `'global'`)
     `status='valid'` measurement with a finite numeric value and zero disqualifying rows
     (`status='failed'`, value-less/non-finite/boolean `'valid'`, non-finite/boolean `'reference'`,
     or any status outside `('valid', 'reference')`) under the same condition. Co-located finite or
     value-less `status='reference'` diagnostic rows (such as `runtime_seconds`) and scoped
-    breakdown rows neither grant global adoptability on their own nor disqualify a condition
-    already backed by global `valid` primary metrics.
+    breakdown rows neither qualify on their own nor disqualify a condition already backed by
+    global `valid` primary metrics.
     """
     has_canonical_valid: dict[str, bool] = {}
     disqualified: set[str] = set()
@@ -1174,11 +1161,16 @@ def adoptable_conditions_for_measurements(
                 disqualified.add(condition)
         else:
             disqualified.add(condition)
-    return [
+    return tuple(
         condition
         for condition, has_valid in has_canonical_valid.items()
         if has_valid and condition not in disqualified
-    ]
+    )
+
+
+def has_canonical_valid_measurements(item: ExplorationItem) -> bool:
+    """Return `True` when `item` records at least one canonical global `status='valid'` condition."""
+    return bool(canonical_valid_conditions(item.measurements))
 
 
 def exploration_item_directory(

@@ -948,7 +948,6 @@ class TaskPoolWorkflow(BaseWorkflow):
                         self.exploration_pool.update(
                             eid,
                             status="retired",
-                            adopted_conditions=[],
                             branch_stop_reason=f"Demoted by Watchdog: {reason}",
                         )
                         demoted.append(eid)

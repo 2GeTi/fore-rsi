@@ -12,7 +12,7 @@ entire control flow in one immutable `StateGraph` table mapping each `StepState`
 
 Keeping each step small, single-purpose, and explicitly branched prevents goal-shortcutting in
 free-form mega-turns while giving agents full autonomy to route into primary literature study,
-stepping-stone decoupling, fast screening probes, or full evaluation as empirical evidence demands.
+subtractive decoupling, fast screening probes, or full evaluation as empirical evidence demands.
 """
 
 from __future__ import annotations

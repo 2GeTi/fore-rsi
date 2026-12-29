@@ -30,7 +30,7 @@ import os
 import re
 import shlex
 import sys
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from contextlib import suppress
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -40,7 +40,10 @@ from loguru import logger
 from forersi.reporting import BASELINE_ID
 from forersi.utils.paths import safe_expanduser, write_private_text
 from forersi.utils.process import BACKGROUND_PROCESS_FLAGS, terminate_process_tree
-from forersi.workflow_runtimes.exploration_pool import item_settlement_order_key
+from forersi.workflow_runtimes.exploration_pool import (
+    canonical_valid_conditions,
+    item_settlement_order_key,
+)
 from forersi.workflow_runtimes.runtime.run_settlement import drain_tasks_uncancelled
 
 from .overlay import OVERLAY_HOOK_RUNTIME_ERRORS
@@ -77,7 +80,6 @@ MATURE_PROMOTION_HOOK_ENV_VARS: tuple[str, ...] = (
     "FRSI_WORKSPACE",
     "FRSI_ITEM_DIR",
     "FRSI_ARTIFACTS_DIR",
-    "FRSI_ADOPTED_CONDITIONS",
 )
 MATURE_PROMOTION_HOOK_TIMEOUT_ENV_VAR = "FRSI_MATURE_HOOK_TIMEOUT_SECONDS"
 # Post-promotion hooks such as `shared/on_mature_promoted.py` may wait up to ~10 min
@@ -108,6 +110,79 @@ def format_mature_promotion_hook_contract() -> str:
     )
     env_spec = ", ".join(MATURE_PROMOTION_HOOK_ENV_VARS)
     return f"CLI `{cli_spec}` (no other required CLI args) + env `{env_spec}`"
+
+
+def _canonical_mature_scores(item: ExplorationItem) -> dict[tuple[str, str, str, str], float]:
+    """Return oriented canonical global `status='valid'` scores for `item`."""
+    valid_conds = set(canonical_valid_conditions(item.measurements))
+    if not valid_conds:
+        return {}
+    scores: dict[tuple[str, str, str, str], float] = {}
+    for measurement in item.measurements:
+        if (
+            measurement.status != "valid"
+            or measurement.value is None
+            or measurement.condition not in valid_conds
+            or (measurement.scope and measurement.scope.strip().lower() != "global")
+        ):
+            continue
+        key = (
+            measurement.condition,
+            measurement.metric,
+            measurement.unit,
+            measurement.direction,
+        )
+        oriented = (
+            float(measurement.value)
+            if measurement.direction == "higher"
+            else -float(measurement.value)
+        )
+        prev = scores.get(key)
+        if prev is None or oriented > prev:
+            scores[key] = oriented
+    return scores
+
+
+def _item_qualifies_for_global_export(
+    item: ExplorationItem,
+    pool_items: Sequence[ExplorationItem],
+) -> bool:
+    """Return True when `item` should trigger global deliverable export without regressing leaders.
+
+    Qualifies when:
+      - the pool has zero canonical `valid` `mature` nodes yet (milestone/non-metric pools), OR
+      - `item` meets or sets the canonical `mature` high on at least one canonical metric, OR
+      - `item` lies on the canonical `mature` Pareto frontier (not strictly dominated by any
+        single peer `mature` node covering all of `item`'s canonical keys).
+    """
+    mature_scores_by_id: dict[str, dict[tuple[str, str, str, str], float]] = {}
+    for other in pool_items:
+        if (
+            other.status == "mature"
+            and other.exploration_id
+            and (sc := _canonical_mature_scores(other))
+        ):
+            mature_scores_by_id[other.exploration_id.strip()] = sc
+    if not mature_scores_by_id:
+        return True
+    item_scores = _canonical_mature_scores(item)
+    if not item_scores:
+        return False
+    eid = (item.exploration_id or "").strip()
+    peer_scores = [sc for mid, sc in mature_scores_by_id.items() if mid != eid]
+    if not peer_scores:
+        return True
+    for key, val in item_scores.items():
+        peer_vals = [sc[key] for sc in peer_scores if key in sc]
+        if not peer_vals or val >= max(peer_vals) - 1e-12:
+            return True
+    dominated = any(
+        peer.keys() >= item_scores.keys()
+        and all(peer[k] >= item_scores[k] - 1e-12 for k in item_scores)
+        and any(peer[k] > item_scores[k] + 1e-12 for k in item_scores)
+        for peer in peer_scores
+    )
+    return not dominated
 
 
 def _is_usable_python_executable(candidate: Path) -> bool:
@@ -394,9 +469,9 @@ class MaturePromotionHookRunner:
         Serializes executions across `self.execution_lock` in exact `BLIND_CHECK` approval order so
         an earlier slow clean-room rebuild never overwrites a newer promoted node's global
         deliverable, while `wait=True` drains queued and active promotion hooks before
-        `Task.record_stop` latches session completion. Pure `adopted_conditions=[]` stepping stones
-        skip global deliverable export whenever the pool already contains a condition-adopting
-        `mature` leader.
+        `Task.record_stop` latches session completion. Screen-only (`reference`), unmeasured, or
+        dominated lower-scoring `mature` nodes skip global deliverable export once the pool already
+        contains a higher-scoring canonical `status="valid"` `mature` leader.
         """
         eid = (item.exploration_id or "").strip()
         eligible = (
@@ -404,7 +479,7 @@ class MaturePromotionHookRunner:
             and prior_status != "mature"
             and item.status == "mature"
             and item.reused_from is None
-            and not self._is_suppressed_stepping_stone(item)
+            and not self._should_suppress_global_export(item)
         )
         if not eligible:
             if wait:
@@ -448,9 +523,6 @@ class MaturePromotionHookRunner:
                 key=lambda entry: item_settlement_order_key(entry[0], entry[1]),
             )
         ]
-        has_condition_adopting_leader = any(
-            it.status == "mature" and bool(it.adopted_conditions) for it in ordered_pool_items
-        )
         # Include `deferred_closeout_id` in the supersession set so older nodes covered by a
         # pending closeout candidate do not replay prematurely, while skipping scheduling it itself.
         mature_leaders: list[ExplorationItem] = []
@@ -458,7 +530,7 @@ class MaturePromotionHookRunner:
             eid = (item.exploration_id or "").strip()
             if not eid or item.status != "mature" or item.reused_from is not None:
                 continue
-            if has_condition_adopting_leader and not item.adopted_conditions:
+            if not _item_qualifies_for_global_export(item, ordered_pool_items):
                 continue
             mature_leaders.append(item)
 
@@ -468,18 +540,23 @@ class MaturePromotionHookRunner:
                 wf.save_checkpoint()
             return ()
 
-        # Stage: filter out older nodes fully superseded by a later settled `mature` node so a
-        # stale failure or pre-script ancestor never overwrites a newer leader's deliverable.
+        # Stage: filter out older nodes superseded by later settled `mature` leaders whose canonical
+        # scores match or beat the older node on every one of its canonical conditions/metrics.
         non_superseded: list[ExplorationItem] = []
+        leader_scores = [_canonical_mature_scores(leader) for leader in mature_leaders]
         for idx, item in enumerate(mature_leaders):
-            later_items = mature_leaders[idx + 1 :]
-            if item.adopted_conditions:
-                later_conditions = {
-                    cond for later in later_items for cond in later.adopted_conditions
-                }
-                if all(cond in later_conditions for cond in item.adopted_conditions):
+            later_score_maps = leader_scores[idx + 1 :]
+            item_scores = leader_scores[idx]
+            if item_scores:
+                if later_score_maps and all(
+                    any(
+                        (later_val := later_map.get(key)) is not None and later_val >= val - 1e-12
+                        for later_map in later_score_maps
+                    )
+                    for key, val in item_scores.items()
+                ):
                     continue
-            elif later_items:
+            elif later_score_maps:
                 continue
             non_superseded.append(item)
 
@@ -536,7 +613,7 @@ class MaturePromotionHookRunner:
             not eid
             or item.status != "mature"
             or item.reused_from is not None
-            or self._is_suppressed_stepping_stone(item)
+            or self._should_suppress_global_export(item)
         ):
             await self.drain()
             return None
@@ -596,14 +673,9 @@ class MaturePromotionHookRunner:
         )
         return (self.workflow.shared_directory / filename).resolve()
 
-    def _is_suppressed_stepping_stone(self, item: ExplorationItem) -> bool:
-        """Return True when `item` adopts zero conditions in a pool that already has a condition-adopting `mature` leader."""
-        if item.adopted_conditions:
-            return False
-        return any(
-            other.status == "mature" and bool(other.adopted_conditions)
-            for other in self.workflow.exploration_pool.list()
-        )
+    def _should_suppress_global_export(self, item: ExplorationItem) -> bool:
+        """Return True when `item` is dominated by or lacks canonical metrics vs current `mature` leaders."""
+        return not _item_qualifies_for_global_export(item, self.workflow.exploration_pool.list())
 
     def _has_custom_override(self, exploration_id: str) -> bool:
         """Return True when a workflow subclass or active node overlay overrides `on_mature_promoted`."""
@@ -785,7 +857,6 @@ async def execute_default_mature_promotion_hook(
         "FRSI_WORKSPACE": workspace_str,
         "FRSI_ITEM_DIR": item_dir_str,
         "FRSI_ARTIFACTS_DIR": artifacts_dir_str,
-        "FRSI_ADOPTED_CONDITIONS": ",".join(item.adopted_conditions),
     }
     hook_env = {
         **os.environ,

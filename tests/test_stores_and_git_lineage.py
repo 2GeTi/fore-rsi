@@ -155,7 +155,6 @@ def test_session_stores_and_git_lineage_lifecycle(
             description="Unmodified starting baseline",
             code_workspace_path=str(ws0),
             status="mature",
-            adopted_conditions=["c16"],
             measurements=[
                 ExperimentMetricResult(
                     condition="c16",
@@ -186,7 +185,6 @@ def test_session_stores_and_git_lineage_lifecycle(
             description="Kernel tiling optimization",
             parent_exploration_ids=[id0],
             status="mature",
-            adopted_conditions=["c16"],
             target_metrics=[
                 MetricTarget(
                     condition="c16",

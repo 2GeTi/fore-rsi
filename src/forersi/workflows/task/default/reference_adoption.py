@@ -5,7 +5,7 @@
 
 When a session starts with `--reference <session> [...]` and an empty `ExplorationPool`,
 `ExplorationSubflow` lets `explorers/explorer-1` propose which settled `mature` nodes, `retired`
-frontier/plateau/stepping-stone nodes, or interrupted in-flight/queued code snapshots (including
+frontier/plateau/orthogonal mature nodes, or interrupted in-flight/queued code snapshots (including
 seeding `#0` directly from the strongest verified prior node without re-benchmarking an older `#0`,
 and reconstructing reclaimed checkouts from Git snapshots or archived `workspace.patch`) should be
 adopted into the new pool, verified by `Checker` before any node is committed. Imported non-`mature`
@@ -54,7 +54,6 @@ from forersi.workflow_runtimes.evaluation.report import (
 from forersi.workflow_runtimes.exploration_pool import (
     ExplorationItem,
     ExplorationPool,
-    adoptable_conditions_for_measurements,
     parse_exploration_record,
 )
 from forersi.workflow_runtimes.exploration_pool.git_lineage import (
@@ -166,7 +165,7 @@ class ReferenceNodeSelection(BaseModel):
         description=(
             "Exploration ID in that reference session (pass the strongest `mature` node alone to "
             "seed `#0` directly, or include `'0'` / a `mature` root ancestor when adopting "
-            "frontier, plateau, stepping-stone, or interrupted partial/pending branches)."
+            "frontier, plateau, orthogonal mature, or interrupted partial/pending branches)."
         )
     )
 
@@ -183,7 +182,7 @@ class ReferenceAdoptionSubmission(BaseModel):
             "session's pool (`nodes` must include at least one `status == 'mature'` node or "
             "baseline `'0'` from the reference session): pass the strongest `mature` prior node "
             "alone to seed `#0` directly, or include `'0'` / a `mature` ancestor alongside "
-            "`retired` plateau/stepping-stone or interrupted partial/queued snapshots; use `[]` "
+            "`retired` plateau/orthogonal or interrupted partial/queued snapshots; use `[]` "
             "when protocols differ."
         ),
     )
@@ -383,7 +382,7 @@ def plan_reference_adoption(
                 f"Reference node #{old_id} ({item.name!r}, status={item.status!r}) cannot replace "
                 "root baseline #0 directly without an intact verified checkout and 'valid' "
                 "measurements or 'mature' status; include '0' (or a verified settled ancestor) as "
-                "the common root to import plateau, stepping-stone, or drifted/partial branches."
+                "the common root to import plateau, orthogonal, or drifted/partial branches."
             )
         if resolved_source is not None:
             resolved_sources[old_id] = resolved_source
@@ -535,7 +534,6 @@ def format_adoption_plan_for_review(plan: ReferenceAdoptionPlan) -> str:
             if node.remapped_parents
             else "none (root baseline)"
         )
-        adopted_str = ", ".join(item.adopted_conditions) if item.adopted_conditions else "none"
         valid_count = (
             sum(1 for m in item.measurements if m.status == "valid") if node.keep_evaluation else 0
         )
@@ -554,7 +552,7 @@ def format_adoption_plan_for_review(plan: ReferenceAdoptionPlan) -> str:
             source_desc = f"checkout: `{node.source_workspace}`{patch_note}"
         lines.append(
             f"- `{ref.name}` `#{node.source_id}` (`{item.status}`) -> `#{node.new_id}` `{item.name}` "
-            f"(projected parents: {parents_str}; adopted_conditions: [{adopted_str}]; "
+            f"(projected parents: {parents_str}; "
             f"measurements: {valid_count} valid, {ref_count} reference; "
             f"record: `{node.source_item_dir / 'record.md'}`; {source_desc})"
         )
@@ -670,25 +668,14 @@ def commit_reference_adoption(
             )
             keep_snapshot_evaluation = node.keep_evaluation
             if node.new_id == BASELINE_ID:
-                if is_settled_baseline_source:
-                    adopted_status = "mature"
-                    adopted_conds = (
-                        list(src_item.adopted_conditions)
-                        if src_item.adopted_conditions
-                        else adoptable_conditions_for_measurements(remapped_measurements)
-                    )
-                else:
-                    adopted_status = "exploring"
-                    adopted_conds = []
+                adopted_status = "mature" if is_settled_baseline_source else "exploring"
             elif src_item.status == "mature" and keep_snapshot_evaluation:
                 adopted_status = "mature"
-                adopted_conds = list(src_item.adopted_conditions)
             else:
-                # Non-`mature` plateau, stepping-stone, and interrupted partial/queued nodes import
-                # as immutable `retired` snapshots: follow-up work always opens a new child node
+                # Non-`mature` plateau and interrupted partial/queued nodes import as immutable
+                # `retired` snapshots: follow-up work always opens a new child node
                 # (`parent_exploration_ids=[node.new_id]`) instead of modifying them in place.
                 adopted_status = "retired"
-                adopted_conds = []
 
             is_unsettled_baseline = node.new_id == BASELINE_ID and adopted_status == "exploring"
             clear_source_evaluation = is_unsettled_baseline or (
@@ -864,7 +851,6 @@ def commit_reference_adoption(
                     "measurements": adopted_measurements,
                     "analysis_summary": adopted_analysis,
                     "causal_notes": adopted_causal_notes,
-                    "adopted_conditions": adopted_conds,
                     "workgroup_name": workgroup_name,
                     "explorer_name": explorer_name,
                     "explorer_model": origin_model,

@@ -127,14 +127,6 @@ def render_proposal_view(details: ProgressDetails, item: ExplorationItem) -> Ren
     if norm_causal and norm_causal not in (norm_analysis, norm_stop):
         callout_blocks.append(details.cached_markdown(item.causal_notes))
     meta_callout = ProseText()
-    if item.adopted_conditions:
-        append_meta_line(
-            meta_callout,
-            app.tr("Adopted conditions"),
-            ", ".join(item.adopted_conditions),
-            label_style="dim",
-            value_style=COLOR_GREEN,
-        )
     if item.reusable_contributions:
         append_meta_line(
             meta_callout,

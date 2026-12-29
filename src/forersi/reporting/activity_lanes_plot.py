@@ -932,8 +932,8 @@ def _build_lane_legend_entries(
             any(s.kind == "working" and s.node_outcome == "mature" for s in fg),
             _COLOR_WORKING_MATURE,
             0.92,
-            "已采纳",
-            "Adopted",
+            "已成熟",
+            "Mature",
         ),
         (
             any(s.kind == "working" and s.node_outcome not in settled_outcomes for s in fg),

@@ -8,7 +8,7 @@ canvas bounds) and routes orthogonal wires onto `DagWireGrid` with zero Textual 
 dependencies:
 - `_layout_knowledge_graph`: category swimlanes + cycle-safe Section-8 `.md` cross-link wires
   routed through conflict-free interval-colored gutters + runnable `<slug>/` script badges.
-- `_layout_checker_graph`: parent-child verification verdict DAG (`Adopted`, `Stepping stone`,
+- `_layout_checker_graph`: parent-child verification verdict DAG (`Approved`,
   `Not passed`, `Reviewing`, and `Knowledge verified`) with model pairings and `review_durations.jsonl`
   durations (plus truthful unlinked cards on narrow `375px` panes).
 - `_layout_watchdog_graph`: chronological supervision waves with real `#review_number`s,
@@ -68,7 +68,6 @@ from forersi.ui.tui.work_progress.i18n import (
     COLOR_BLUE,
     COLOR_GREEN,
     COLOR_LAVENDER,
-    COLOR_LIME,
     COLOR_ROSE,
     COLOR_SKY,
     compact_author_badge,
@@ -639,7 +638,7 @@ def _layout_checker_graph(
     effective_items_by_id: Mapping[str, ExplorationItem],
     inactive_label_for: Callable[[ExplorationItem], str | None],
 ) -> SidecarGraphLayout:
-    """Lay out parent-child verification verdict DAG (`Adopted`, `Stepping stone`, `Not passed`, `Reviewing`)."""
+    """Lay out parent-child verification verdict DAG (`Approved`, `Not passed`, `Reviewing`)."""
     if not nodes:
         return SidecarGraphLayout()
 
@@ -955,15 +954,6 @@ def _checker_node_visual_spec(
             live,
         )
         hdr_left = f"#{eid}" if eid else translate("Review", language)
-    elif node.verdict == "stepping_stone":
-        color, glyph, status_key, muted, working = (
-            COLOR_LIME,
-            "✓",
-            "Stepping stone",
-            False,
-            False,
-        )
-        hdr_left = f"#{eid}" if eid else f"#{node.review_number or 1}"
     elif node.verdict == "rejected":
         color, glyph, status_key, muted, working = (
             COLOR_ROSE,
@@ -976,7 +966,7 @@ def _checker_node_visual_spec(
     else:
         color = "default" if is_baseline else COLOR_GREEN
         glyph = "✓"
-        status_key = "Baseline" if is_baseline else "Adopted"
+        status_key = "Baseline" if is_baseline else "Approved"
         muted = False
         working = False
         hdr_left = f"#{eid}" if eid else f"#{node.review_number or 1}"
@@ -1054,19 +1044,8 @@ def _checker_card_body_rows(
     pair_txt = f"{a_ag} → {c_ag}" if (a_ag and c_ag) else (c_ag or a_ag)
     if node.exploration_id == BASELINE_ID:
         scope_txt = "基准真值锚点" if is_zh else "ground-truth anchor"
-    elif node.verdict == "adopted":
-        n_cond = len(node.adopted_conditions)
-        scope_txt = (
-            (f"采纳 {n_cond} 工况" if n_cond > 0 else "独立盲审通过")
-            if is_zh
-            else (f"{n_cond} cond adopted" if n_cond > 0 else "blind review approved")
-        )
-    elif node.verdict == "stepping_stone":
-        scope_txt = (
-            "正交机制垫脚石"
-            if is_zh
-            else ("stepping stone" if inner_w < 38 else "orthogonal stepping stone")
-        )
+    elif node.verdict == "approved":
+        scope_txt = "独立盲审通过" if is_zh else "blind review approved"
     elif node.verdict == "reviewing":
         scope_txt = "独立盲审中" if is_zh else "blind review active"
     else:

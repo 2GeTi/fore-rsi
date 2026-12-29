@@ -744,15 +744,15 @@ def select_milestone_chain(
         return cand_raw < ref_raw - 1e-9
 
     def is_non_regressing_consolidation(row: Observation, cand_raw: float, ref_raw: float) -> bool:
-        if not row.adopted or len(row.parent_ids) < 2:
+        if not row.is_mature or len(row.parent_ids) < 2:
             return False
         tol = abs(ref_raw) * 0.002
         if scale.direction == "higher":
             return cand_raw >= ref_raw - tol
         return cand_raw <= ref_raw + tol
 
-    has_adopted_gain = any(
-        row.adopted
+    has_mature_gain = any(
+        row.is_mature
         and row.measurement.value is not None
         and (current_best_raw is None or is_better(float(row.measurement.value), current_best_raw))
         for row in valid
@@ -765,15 +765,15 @@ def select_milestone_chain(
         if scale.transform(cand_raw) is None:
             continue
         if current_best_raw is None:
-            accept = not has_adopted_gain or row.adopted
+            accept = not has_mature_gain or row.is_mature
         elif is_better(cand_raw, current_best_raw):
             accept = (
-                row.adopted
-                or not has_adopted_gain
+                row.is_mature
+                or not has_mature_gain
                 or all(
                     not is_better(float(later.measurement.value), cand_raw)
                     and not (
-                        later.adopted and abs(float(later.measurement.value) - cand_raw) <= 1e-6
+                        later.is_mature and abs(float(later.measurement.value) - cand_raw) <= 1e-6
                     )
                     for later in valid[pos + 1 :]
                     if later.measurement.value is not None

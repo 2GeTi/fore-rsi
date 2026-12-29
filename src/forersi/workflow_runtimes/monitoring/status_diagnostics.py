@@ -188,7 +188,7 @@ class RecentNodeRoiRow:
     total_tokens: int
     gain_pct: float | None
     parent_label: str
-    is_stepping_stone: bool
+    has_valid_measurements: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -534,7 +534,7 @@ def analyze_node_velocity_and_roi(
                 total_tokens=int(nu.total_tokens) if nu is not None else 0,
                 gain_pct=pct,
                 parent_label=plbl,
-                is_stepping_stone=(it.status == "mature" and not it.adopted_conditions),
+                has_valid_measurements=pool_mod.has_canonical_valid_measurements(it),
             )
         )
 

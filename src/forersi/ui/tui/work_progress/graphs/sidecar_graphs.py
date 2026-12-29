@@ -675,8 +675,7 @@ class SidecarGraphPollCache:
             return tuple(resolved)
 
         verdict_nodes: list[CheckerVerdictNode] = []
-        adopted_total = 0
-        stepping_total = 0
+        approved_total = 0
         rejected_total = 0
         pending_ids: list[str] = []
 
@@ -698,22 +697,14 @@ class SidecarGraphPollCache:
                 review_num = standalone_v.review_number
                 verdict_reason = standalone_v.reason
                 if standalone_v.approved:
-                    if eid == BASELINE_ID or item.adopted_conditions:
-                        verdict = "adopted"
-                        adopted_total += 1
-                    else:
-                        verdict = "stepping_stone"
-                        stepping_total += 1
+                    verdict = "approved"
+                    approved_total += 1
                 else:
                     verdict = "rejected"
                     rejected_total += 1
             elif item.status == "mature":
-                if eid == BASELINE_ID or item.adopted_conditions:
-                    verdict = "adopted"
-                    adopted_total += 1
-                else:
-                    verdict = "stepping_stone"
-                    stepping_total += 1
+                verdict = "approved"
+                approved_total += 1
             else:
                 verdict = "rejected"
                 rejected_total += 1
@@ -750,7 +741,6 @@ class SidecarGraphPollCache:
                     checker_agent=chk_ag,
                     checker_model=chk_mdl,
                     review_seconds=review_sec,
-                    adopted_conditions=tuple(item.adopted_conditions),
                 )
             )
 
@@ -758,7 +748,7 @@ class SidecarGraphPollCache:
             verdict_nodes.append(
                 CheckerVerdictNode(
                     node_key=f"chk-rep:{r_path.name}",
-                    verdict="adopted",
+                    verdict="approved",
                     parent_keys=(),
                     title=report_title,
                     report_path=r_path,
@@ -793,7 +783,7 @@ class SidecarGraphPollCache:
                 )
             )
 
-        total_settled = adopted_total + stepping_total + rejected_total
+        total_settled = approved_total + rejected_total
         if pending_ids:
             queue_status = (
                 f"在审 {', '.join('#' + pid for pid in pending_ids[:3])}  已裁决 {total_settled}"
@@ -802,10 +792,10 @@ class SidecarGraphPollCache:
             )
         elif total_settled > 0 or is_attached:
             queue_status = (
-                f"已通过 {adopted_total}  垫脚石 {stepping_total}"
+                f"已通过 {approved_total}"
                 + (f"  未通过 {rejected_total}" if rejected_total else "")
                 if is_zh
-                else f"{adopted_total} adopted  {stepping_total} step"
+                else f"{approved_total} approved"
                 + (f"  {rejected_total} rejected" if rejected_total else "")
             )
         else:

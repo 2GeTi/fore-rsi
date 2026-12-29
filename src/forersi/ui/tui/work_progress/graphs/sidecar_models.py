@@ -37,8 +37,7 @@ __all__ = [
 
 type SidecarFamily = Literal["knowledge", "checker", "watchdog"]
 type CheckerVerdictKind = Literal[
-    "adopted",
-    "stepping_stone",
+    "approved",
     "rejected",
     "reviewing",
     "knowledge_verified",
@@ -106,7 +105,6 @@ class CheckerVerdictNode:
     checker_agent: str = ""
     checker_model: str = ""
     review_seconds: float | None = None
-    adopted_conditions: tuple[str, ...] = ()
     knowledge_card_count: int = 0
     knowledge_script_count: int = 0
 
@@ -185,7 +183,6 @@ class SidecarViewProjection:
                     n.checker_agent,
                     n.checker_model,
                     None if n.review_seconds is None else round(n.review_seconds),
-                    n.adopted_conditions,
                     n.knowledge_card_count,
                     n.knowledge_script_count,
                 )

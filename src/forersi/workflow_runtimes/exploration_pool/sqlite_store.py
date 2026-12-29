@@ -111,7 +111,6 @@ EXPLORATION_TABLE_COLUMNS: tuple[tuple[str, str], ...] = (
     ("experiment_summary", "TEXT"),
     ("measurements", "TEXT NOT NULL DEFAULT '[]'"),
     ("analysis_summary", "TEXT"),
-    ("adopted_conditions", "TEXT NOT NULL DEFAULT '[]'"),
     ("workgroup_name", "TEXT"),
     ("explorer_name", "TEXT"),
     ("explorer_model", "TEXT"),
@@ -159,6 +158,7 @@ ADDITIVE_EXPLORATION_COLUMNS: dict[str, str] = {
 
 RETIRED_EXPLORATION_COLUMNS: frozenset[str] = frozenset(
     {
+        "adopted_conditions",
         "prior_stage_durations",
         "prior_stage_unit_durations",
     }
@@ -195,7 +195,6 @@ JSON_SERIALIZED_COLUMNS: tuple[str, ...] = (
     "prior_retry_evaluations",
     "target_metrics",
     "measurements",
-    "adopted_conditions",
     "external_refs",
     "knowledge_refs",
     "reusable_contributions",
@@ -436,7 +435,6 @@ def row_values(item: ExplorationItem) -> dict[str, object]:
             ensure_ascii=False,
         ),
         "analysis_summary": item.analysis_summary,
-        "adopted_conditions": json.dumps(item.adopted_conditions, ensure_ascii=False),
         "workgroup_name": item.workgroup_name,
         "explorer_name": item.explorer_name,
         "explorer_model": item.explorer_model,

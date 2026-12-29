@@ -23,6 +23,7 @@ from typing import TYPE_CHECKING, cast
 from forersi.workflow_runtimes.exploration_pool import (
     ACTIVE_EXPLORATION_STATUSES,
     collect_workspace_code_footprint,
+    infer_primary_mature_leader_id,
 )
 from forersi.workflow_runtimes.knowledge.shared_docs import SHARED_DIR_NAME
 from forersi.workflow_runtimes.types import BASELINE_ID
@@ -683,10 +684,8 @@ def build_screen1_footprint_lines(
         )
 
     if base_item is not None:
-        f_item = next(
-            (c for c in reversed(mature_candidates) if c.adopted_conditions),
-            mature_candidates[-1] if mature_candidates else None,
-        )
+        leader_id = infer_primary_mature_leader_id(items) if mature_candidates else BASELINE_ID
+        f_item = items_by_id.get(leader_id) if leader_id != BASELINE_ID else None
         if f_item is None or not f_item.exploration_id:
             if base_lines is not None:
                 out.append(

@@ -32,6 +32,7 @@ from forersi.workflow_runtimes.exploration_pool import (
     ExplorationItem,
     compute_settled_since_primary_advance,
     count_trailing_closed_door_candidates,
+    extract_checker_followup_notes,
     is_unprobed_draft_retirement,
     is_zero_hardware_local_retirement,
     measure_self_retire_escalation,
@@ -74,7 +75,7 @@ from .checkpoint import (
     PendingConclusionCheckpoint,
 )
 from .explorer_agent import ExplorerAgent
-from .explorer_blind_check import ExplorerBlindCheckRunner, extract_checker_followup_notes
+from .explorer_blind_check import ExplorerBlindCheckRunner
 from .explorer_briefings import build_slot_step_prompt, select_starting_anchor_entries
 from .explorer_seats import ExplorerSeatManager
 from .reference_adoption import is_uncalibrated_shell_target_profile
@@ -919,7 +920,6 @@ class ExplorerPoolDriver:
                             exploration_id=slot.pending_conclusion.exploration_id,
                             action=slot.pending_conclusion.action,
                             analysis_summary=slot.pending_conclusion.analysis_summary,
-                            adopted_conditions=slot.pending_conclusion.adopted_conditions,
                             publish=slot.pending_conclusion.publish,
                             reusable_contributions=slot.pending_conclusion.reusable_contributions,
                         )
@@ -1036,7 +1036,6 @@ class ExplorerPoolDriver:
                                 exploration_id=saved.pending_conclusion.exploration_id,
                                 action=saved.pending_conclusion.action,
                                 analysis_summary=saved.pending_conclusion.analysis_summary,
-                                adopted_conditions=saved.pending_conclusion.adopted_conditions,
                                 publish=saved.pending_conclusion.publish,
                                 reusable_contributions=(
                                     saved.pending_conclusion.reusable_contributions
@@ -2007,7 +2006,6 @@ class ExplorerPoolDriver:
         prior_status = item.status
         mature_updates: dict[str, Any] = {
             "status": "mature",
-            "adopted_conditions": [],
             "analysis_summary": analysis_summary,
             "checker_name": None,
             "checker_model": None,

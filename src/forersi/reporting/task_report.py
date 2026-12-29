@@ -459,7 +459,7 @@ def build_report_exploration_rows(
                 "analysis": (
                     compact_report_cell(raw_conclusion, max_chars=220) if raw_conclusion else None
                 ),
-                "adopted_conditions": item.adopted_conditions,
+                "is_mature": item.status == "mature",
                 "is_baseline": exploration_id == BASELINE_ID,
             }
         )
@@ -1187,7 +1187,7 @@ def select_bounded_report_explorations(
         limit=limit,
         pinned_ids=pinned_ids,
         is_priority_row=lambda row: bool(
-            row.get("adopted_conditions") or status_by_id.get(str(row["id"])) == "mature"
+            row.get("is_mature") or status_by_id.get(str(row["id"])) == "mature"
         ),
     )
 
@@ -1225,7 +1225,7 @@ def build_condition_tables(
                 for row in rows
                 if row.get("is_baseline") or str(row["id"]) in pinned_leaders
             },
-            is_priority_row=lambda row: bool(row.get("adopted_conditions")),
+            is_priority_row=lambda row: bool(row.get("is_mature")),
         )
         chunks = [
             ordered[idx : idx + MAX_REPORT_METRIC_COLUMNS]

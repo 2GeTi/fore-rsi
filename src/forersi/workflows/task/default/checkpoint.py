@@ -88,7 +88,6 @@ class PendingConclusionCheckpoint(BaseModel):
     exploration_id: str
     action: NextAction
     analysis_summary: str
-    adopted_conditions: tuple[str, ...] = ()
     publish: bool = True
     reusable_contributions: tuple[str, ...] | None = None
 

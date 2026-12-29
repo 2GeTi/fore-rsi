@@ -36,6 +36,8 @@ from forersi.workflow_runtimes.evaluation.metrics import (
 from forersi.workflow_runtimes.exploration_pool.models import (
     ACTIVE_EXPLORATION_STATUSES,
     ExplorationItem,
+    canonical_valid_conditions,
+    has_canonical_valid_measurements,
 )
 from forersi.workflow_runtimes.exploration_pool.task_state import (
     DEFAULT_MAX_INFLIGHT_SYNTHESES,
@@ -50,7 +52,7 @@ __all__ = [
     "MAX_INFLIGHT_SYNTHESIS_NODES",
     "MIN_NON_MERGE_NODES_BETWEEN_SYNTHESES",
     "SynthesisCadenceSummary",
-    "UnabsorbedAdoptableNodes",
+    "UnabsorbedFrontierNodes",
     "build_comparison_catalog",
     "canonical_external_reference_key",
     "collect_workspace_code_footprint",
@@ -60,10 +62,11 @@ __all__ = [
     "count_trailing_zero_hardware_retirements",
     "deduplicate_external_references",
     "extract_portable_cache_ref",
-    "find_unabsorbed_adoptable_nodes",
+    "find_unabsorbed_frontier_nodes",
     "format_synthesis_cadence_summary",
     "has_external_primary_grounding",
     "has_local_probe_disproof",
+    "infer_primary_mature_leader_id",
     "is_genuine_external_reference",
     "is_multi_parent_synthesis",
     "is_unprobed_draft_retirement",
@@ -359,6 +362,17 @@ def build_comparison_catalog(
     status_by_id = {
         item.exploration_id: item.status for item in items if item.exploration_id is not None
     }
+    canonical_conds_by_id = {
+        item.exploration_id: set(canonical_valid_conditions(item.measurements))
+        for item in items
+        if item.exploration_id is not None
+    }
+    checker_rejected_ids = {
+        item.exploration_id
+        for item in items
+        if item.exploration_id is not None
+        and (item.status == "rejected" or (item.status == "retired" and item.checker_name is not None))
+    }
     canonical_baseline_signatures = {
         (
             obs.measurement.metric.strip().lower(),
@@ -380,13 +394,22 @@ def build_comparison_catalog(
             obs.measurement.status == "valid" and obs.measurement.value is not None
             for obs in observations
         )
-        has_non_base_obs = any(obs.exploration_id != BASELINE_ID for obs in observations)
-        explicit_scopes = [
-            obs.measurement.scope.strip()
+        has_global_obs = any(
+            obs.measurement.value is not None
+            and (not obs.measurement.scope or obs.measurement.scope.strip().lower() == "global")
             for obs in observations
-            if obs.measurement.scope and obs.measurement.scope.strip().lower() != "global"
-        ]
-        if not explicit_scopes:
+        )
+        has_non_base_obs = any(obs.exploration_id != BASELINE_ID for obs in observations)
+        explicit_scopes = (
+            []
+            if has_global_obs
+            else [
+                obs.measurement.scope.strip()
+                for obs in observations
+                if obs.measurement.scope and obs.measurement.scope.strip().lower() != "global"
+            ]
+        )
+        if not explicit_scopes and not has_global_obs:
             explicit_scopes = [
                 tm.scope.strip()
                 for it in items
@@ -419,19 +442,25 @@ def build_comparison_catalog(
         best_obs: Observation | None = None
         best_oriented: float | None = None
         for obs in observations:
-            if obs.measurement.status != "valid" or obs.measurement.value is None:
+            if (
+                not obs.is_mature
+                or obs.measurement.status != "valid"
+                or obs.measurement.value is None
+            ):
+                continue
+            if is_canonical_series and (
+                obs.measurement.condition not in canonical_conds_by_id.get(obs.exploration_id, ())
+                or (
+                    obs.measurement.scope
+                    and obs.measurement.scope.strip().lower() != "global"
+                )
+            ):
                 continue
             val = obs.measurement.value
             oriented = val if direction == "higher" else -val
             if best_obs is None or best_oriented is None or oriented > best_oriented:
                 best_obs = obs
                 best_oriented = oriented
-            elif (
-                oriented == best_oriented
-                and status_by_id.get(obs.exploration_id) == "mature"
-                and status_by_id.get(best_obs.exploration_id) != "mature"
-            ):
-                best_obs = obs
 
         # Track any final-stage `status == "reference"` observation that strictly exceeds `#0` and
         # the strongest `valid` node (or leads all `"reference"` observations when no `"valid"`
@@ -452,6 +481,7 @@ def build_comparison_catalog(
                 obs.exploration_id == BASELINE_ID
                 or obs.measurement.status != "reference"
                 or obs.measurement.value is None
+                or obs.exploration_id in checker_rejected_ids
                 or status_by_id.get(obs.exploration_id) == "rejected"
             ):
                 continue
@@ -1151,7 +1181,7 @@ def _is_milestone_promotion_pool(
     landmarks: Sequence[ReferenceLandmark] = (),
     workflow_name: str = "",
 ) -> bool:
-    """Return `True` when `items` advances via blind-reviewed `mature` milestones rather than quantitative `adopted_conditions`."""
+    """Return `True` when `items` advances via blind-reviewed `mature` milestones rather than quantitative metrics."""
     clean_wf = workflow_name.strip().lower()
     if clean_wf in ("forersi-maintain", "rsi-default"):
         return True
@@ -1165,7 +1195,7 @@ def _is_milestone_promotion_pool(
     ):
         return True
     return not landmarks and not any(
-        it.measurements or it.prior_stage_evaluations or it.target_metrics or it.adopted_conditions
+        it.measurements or it.prior_stage_evaluations or it.target_metrics
         for it in items
     )
 
@@ -1212,7 +1242,9 @@ def count_trailing_closed_door_candidates(
     ordered = sorted(candidates, key=lambda entry: item_settlement_order_key(entry[0], entry[1]))
     streak = 0
     for _, item in reversed(ordered):
-        promoted = item.status == "mature" and (is_milestone_pool or bool(item.adopted_conditions))
+        promoted = item.status == "mature" and (
+            is_milestone_pool or has_canonical_valid_measurements(item)
+        )
         if has_external_primary_grounding(item) or promoted:
             break
         streak += 1
@@ -1537,14 +1569,16 @@ def compute_settled_since_primary_advance(
 ) -> int:
     """Count settled session candidates since the frontier last crossed an active floor/target milestone (or promoted a milestone).
 
-    On quantitative evaluation pools (`task-*`), excludes `adopted_conditions=[]` stepping-stone
-    nodes, zero-hardware fast probe self-retirements (`has_experiment=False`) or queue dedupes
-    (`disposition="supersede"`), sub-floor micro-gains on any axis where a stronger reproducible
-    external floor (`oss_floor` / `official_reference`) remains unbeaten and unfalsified, and
-    sub-target or unanchored auxiliary micro-promotions while any unfalsified floor or
-    `leaderboard_target` milestone remains unbeaten. On milestone-promotion pools (`forersi-maintain`,
-    outer `rsi-default`, or qualitative zero-metric pools), each blind-reviewed `status == "mature"`
-    promotion resets stagnation to `0` while rejected/retired candidates increment the streak.
+    On quantitative evaluation pools (`task-*`), advances strictly on `mature` nodes carrying
+    canonical global `status="valid"` improvements, excluding screen-only (`reference`) or
+    unmeasured `mature` nodes, zero-hardware fast probe self-retirements (`has_experiment=False`),
+    queue dedupes (`disposition="supersede"`), sub-floor micro-gains on any axis where a stronger
+    reproducible external floor (`oss_floor` / `official_reference`) remains unbeaten and
+    unfalsified, and sub-target or unanchored auxiliary micro-promotions while any unfalsified
+    floor or `leaderboard_target` milestone remains unbeaten. On milestone-promotion pools
+    (`forersi-maintain`, outer `rsi-default`, or qualitative zero-metric pools), each
+    blind-reviewed `status == "mature"` promotion resets stagnation to `0` while rejected/retired
+    candidates increment the streak.
     """
     item_list = list(items)
     settled_session = [
@@ -1637,7 +1671,7 @@ def compute_settled_since_primary_advance(
             continue
         advanced = False
         if has_any_comparable_metrics:
-            adopted_set = set(candidate.adopted_conditions)
+            valid_conds = set(canonical_valid_conditions(candidate.measurements))
             improved_anchored_milestone = False
             improved_unanchored = False
             for measurement in candidate.measurements:
@@ -1671,12 +1705,16 @@ def compute_settled_since_primary_advance(
                             is_meaningful_gain = headroom_closed >= 0.005 or rel_gain >= 0.0025
                         else:
                             is_meaningful_gain = rel_gain >= 0.001
-                    if metric_key in milestones_by_key:
-                        if candidate.status == "mature" and measurement.condition in adopted_set:
-                            running_best[metric_key] = oriented_value
-                    else:
+                    is_canonical_mature_valid = (
+                        candidate.status == "mature"
+                        and measurement.condition in valid_conds
+                        and (
+                            not measurement.scope
+                            or measurement.scope.strip().lower() == "global"
+                        )
+                    )
+                    if is_canonical_mature_valid:
                         running_best[metric_key] = oriented_value
-                    if candidate.status == "mature" and measurement.condition in adopted_set:
                         floor_entry = strongest_floor_by_key.get(metric_key)
                         if floor_entry is not None:
                             floor_landmark, floor_oriented = floor_entry
@@ -1723,7 +1761,7 @@ def compute_settled_since_primary_advance(
                 )
                 if not has_unmet_active_milestone:
                     advanced = True
-        elif candidate.status == "mature" and candidate.adopted_conditions:
+        elif candidate.status == "mature":
             advanced = True
         stagnant = 0 if advanced else stagnant + 1
     return stagnant
@@ -1876,23 +1914,22 @@ def collect_workspace_code_footprint(
 
 
 @dataclass(frozen=True, slots=True)
-class UnabsorbedAdoptableNodes:
-    """Settled stepping-stone, orthogonal `mature`, and reusable `retired` nodes not yet in leading trunk ancestry."""
+class UnabsorbedFrontierNodes:
+    """Settled `mature` branches and reusable `retired` nodes not yet in leading trunk ancestry."""
 
     primary_leader_id: str
     absorbed_ancestor_ids: frozenset[str]
-    stepping_stones: tuple[ExplorationItem, ...] = ()
-    orthogonal_mature: tuple[ExplorationItem, ...] = ()
+    unabsorbed_mature: tuple[ExplorationItem, ...] = ()
     reusable_retired: tuple[ExplorationItem, ...] = ()
 
     @property
     def has_any(self) -> bool:
-        """Return True when at least one unabsorbed adoptable node awaits synthesis or branching."""
-        return bool(self.stepping_stones or self.orthogonal_mature or self.reusable_retired)
+        """Return True when at least one unabsorbed frontier node awaits synthesis or branching."""
+        return bool(self.unabsorbed_mature or self.reusable_retired)
 
 
-def _infer_primary_mature_leader_id(items: Sequence[ExplorationItem]) -> str:
-    """Resolve the leading condition-adopting `mature` trunk ID without importing `forersi.reporting`."""
+def infer_primary_mature_leader_id(items: Sequence[ExplorationItem]) -> str:
+    """Resolve the leading `mature` trunk ID from canonical global `status='valid'` measurements."""
     item_list = list(items)
     scored_mature = [
         (idx, it)
@@ -1900,7 +1937,7 @@ def _infer_primary_mature_leader_id(items: Sequence[ExplorationItem]) -> str:
         if it.status == "mature"
         and it.exploration_id not in (None, BASELINE_ID)
         and not it.cleanup_pending
-        and bool(it.adopted_conditions)
+        and has_canonical_valid_measurements(it)
     ]
     if not scored_mature:
         any_mature = [
@@ -1915,30 +1952,41 @@ def _infer_primary_mature_leader_id(items: Sequence[ExplorationItem]) -> str:
         newest = max(any_mature, key=lambda pair: item_settlement_order_key(pair[0], pair[1]))
         return newest[1].exploration_id or BASELINE_ID
 
+    canonical_conds_by_id = {
+        it.exploration_id: set(canonical_valid_conditions(it.measurements))
+        for _, it in scored_mature
+        if it.exploration_id is not None
+    }
     base_idx, m_groups = group_measurements(item_list)
     comp_groups = comparable_groups(item_list, m_groups)
     baselines = {k: comparison_baseline(obs, base_idx) for k, obs in comp_groups.items()}
     best_wins: dict[str, int] = {}
     for (_, _, _, direction), obs_rows in comp_groups.items():
-        adopted_valid = [
+        mature_valid = [
             obs
             for obs in obs_rows
-            if obs.adopted
+            if obs.is_mature
+            and obs.exploration_id != BASELINE_ID
             and obs.measurement.status == "valid"
             and obs.measurement.value is not None
+            and obs.measurement.condition in canonical_conds_by_id.get(obs.exploration_id, ())
+            and (
+                not obs.measurement.scope
+                or obs.measurement.scope.strip().lower() == "global"
+            )
         ]
-        if not adopted_valid:
+        if not mature_valid:
             continue
         best_val = (
             max(
-                float(o.measurement.value) for o in adopted_valid if o.measurement.value is not None
+                float(o.measurement.value) for o in mature_valid if o.measurement.value is not None
             )
             if direction == "higher"
             else min(
-                float(o.measurement.value) for o in adopted_valid if o.measurement.value is not None
+                float(o.measurement.value) for o in mature_valid if o.measurement.value is not None
             )
         )
-        for obs in adopted_valid:
+        for obs in mature_valid:
             if (
                 obs.measurement.value is not None
                 and abs(float(obs.measurement.value) - best_val) <= 1e-12
@@ -1950,10 +1998,10 @@ def _infer_primary_mature_leader_id(items: Sequence[ExplorationItem]) -> str:
     ) -> tuple[int, int, float, tuple[int, float, int]]:
         idx, cand = pair
         cid = cand.exploration_id or ""
-        adopted_set = set(cand.adopted_conditions)
+        valid_conds = set(canonical_valid_conditions(cand.measurements))
         gains: list[float] = []
         for m in cand.measurements:
-            if m.condition in adopted_set and m.status == "valid" and m.value is not None:
+            if m.condition in valid_conds and m.status == "valid" and m.value is not None:
                 mk = (m.condition, m.metric, m.unit, m.direction)
                 g = improvement_percent(m, baselines.get(mk))
                 if g is not None:
@@ -1961,7 +2009,7 @@ def _infer_primary_mature_leader_id(items: Sequence[ExplorationItem]) -> str:
         mean_gain = (sum(gains) / len(gains)) if gains else float("-inf")
         return (
             best_wins.get(cid, 0),
-            len(adopted_set),
+            len(valid_conds),
             mean_gain,
             item_settlement_order_key(idx, cand),
         )
@@ -1970,23 +2018,23 @@ def _infer_primary_mature_leader_id(items: Sequence[ExplorationItem]) -> str:
     return best_pair[1].exploration_id or BASELINE_ID
 
 
-def find_unabsorbed_adoptable_nodes(
+def find_unabsorbed_frontier_nodes(
     items: Sequence[ExplorationItem],
     *,
     primary_leader_id: str | None = None,
-) -> UnabsorbedAdoptableNodes:
-    """Identify settled stepping stones, orthogonal `mature` branches, and reusable `retired` nodes not yet absorbed into the leading `mature` trunk.
+) -> UnabsorbedFrontierNodes:
+    """Identify settled `mature` branches and reusable `retired` nodes not yet absorbed into the leading `mature` trunk.
 
-    A settled node retires naturally from the unabsorbed adoptable sets once it enters the
-    transitive `parent_exploration_ids` ancestor closure of `primary_leader_id` (or once a newer
-    `mature` descendant already supersedes it on its own branch).
+    A settled node retires naturally from the unabsorbed sets once it enters the transitive
+    `parent_exploration_ids` ancestor closure of `primary_leader_id` (or once a newer `mature`
+    descendant already supersedes it on its own branch).
     """
     item_list = list(items)
     ancestors_by_id = compute_ancestors_map(item_list)
     resolved_leader = (
         primary_leader_id.strip().lstrip("#")
         if primary_leader_id and primary_leader_id.strip()
-        else _infer_primary_mature_leader_id(item_list)
+        else infer_primary_mature_leader_id(item_list)
     )
     leader_closure: frozenset[str] = (
         frozenset({resolved_leader, *ancestors_by_id.get(resolved_leader, frozenset())})
@@ -2005,8 +2053,7 @@ def find_unabsorbed_adoptable_nodes(
         key=lambda pair: item_settlement_order_key(pair[0], pair[1]),
         reverse=True,
     )
-    stepping_stones: list[ExplorationItem] = []
-    orthogonal_mature: list[ExplorationItem] = []
+    unabsorbed_mature: list[ExplorationItem] = []
     reusable_retired: list[ExplorationItem] = []
     falsified_tokens = ("invalidat", "falsif", "disprov", "superseded")
 
@@ -2021,10 +2068,7 @@ def find_unabsorbed_adoptable_nodes(
         ):
             continue
         if cand.status == "mature":
-            if not cand.adopted_conditions:
-                stepping_stones.append(cand)
-            else:
-                orthogonal_mature.append(cand)
+            unabsorbed_mature.append(cand)
             continue
         if cand.status == "retired" and cand.reusable_contributions:
             stop_low = (cand.branch_stop_reason or "").lower()
@@ -2034,11 +2078,10 @@ def find_unabsorbed_adoptable_nodes(
                 continue
             reusable_retired.append(cand)
 
-    return UnabsorbedAdoptableNodes(
+    return UnabsorbedFrontierNodes(
         primary_leader_id=resolved_leader,
         absorbed_ancestor_ids=leader_closure,
-        stepping_stones=tuple(stepping_stones),
-        orthogonal_mature=tuple(orthogonal_mature),
+        unabsorbed_mature=tuple(unabsorbed_mature),
         reusable_retired=tuple(reusable_retired),
     )
 

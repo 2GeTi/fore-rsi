@@ -232,12 +232,11 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         self.checker_sidecar = AttachedCheckerSidecar(
             self,
             parent_prompts_getter=self.active_prompts_dirs,
-            validate_conclusion_fn=lambda item, adopted, publish, summary: (
+            validate_conclusion_fn=lambda item, publish, summary: (
                 self.validate_conclusion_submission(
                     item,
                     action="start_new_round",
                     analysis_summary=summary,
-                    adopted_conditions=adopted,
                     publish=publish,
                 )
             ),
@@ -2190,11 +2189,10 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         *,
         action: NextAction,
         analysis_summary: str,
-        adopted_conditions: Sequence[str],
         publish: bool,
         conclusion_markdown: str | None = None,
     ) -> None:
-        """Validate physical workspace and `'valid'`-measurement backing on conclusion or promotion submissions."""
+        """Validate physical workspace and measurement integrity on conclusion or promotion submissions."""
         if (
             "_overlay_host" in self.__dict__
             and BASE_VALIDATED_HOOK.get() == "validate_conclusion_submission"
@@ -2204,7 +2202,6 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             raise WorkflowValidationError(
                 "Provide a non-empty `analysis_summary` explaining the measured outcome or promotion basis."
             )
-        clean_adopted = [c.strip() for c in adopted_conditions if c and c.strip()]
         if (publish or action == "finish") and item.exploration_id != BASELINE_ID:
             if item.drifted_during_measurement() or (
                 item.verified_workspace_fingerprint
@@ -2267,14 +2264,6 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                             f"(`submitted={item.submitted_workspace_fingerprint}`). Re-submit and "
                             "verify the current checkout first."
                         )
-            if clean_adopted:
-                adoptable = set(item.adoptable_conditions)
-                unbacked = [cond for cond in clean_adopted if cond not in adoptable]
-                if unbacked:
-                    raise WorkflowValidationError(
-                        f"Cannot adopt condition(s) {unbacked!r} on `#{item.exploration_id}` without canonical global `'valid'` measurements (and zero failed rows) "
-                        f"(adoptable conditions: {sorted(adoptable)!r}); pass `adopted_conditions=[]` for stepping-stone promotions or run a valid evaluation first."
-                    )
         overlay = self.overlays.for_node(self, item.exploration_id)
         if overlay is not None:
             self.overlays.invoke_hook(
@@ -2286,7 +2275,6 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                 allow_validation_rejection=True,
                 action=action,
                 analysis_summary=analysis_summary,
-                adopted_conditions=adopted_conditions,
                 publish=publish,
                 conclusion_markdown=conclusion_markdown,
             )
@@ -2297,8 +2285,8 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         Public Custom Workflow SDK hook (`docs/workflows.md`): subclasses may override this async
         method; the default implementation runs `<session>/shared/on_mature_promoted.py` when
         present with `--session-dir`, `--exploration-id`, `--workspace` and `FRSI_SESSION_DIR`,
-        `FRSI_EXPLORATION_ID`, `FRSI_WORKSPACE`, `FRSI_ITEM_DIR`, `FRSI_ARTIFACTS_DIR`, and
-        `FRSI_ADOPTED_CONDITIONS` environment variables, capturing stdout/stderr atomically to
+        `FRSI_EXPLORATION_ID`, `FRSI_WORKSPACE`, `FRSI_ITEM_DIR`, and `FRSI_ARTIFACTS_DIR`
+        environment variables, capturing stdout/stderr atomically to
         `<session>/runtime/hooks/on_mature_promoted-<id>.log` without rolling back promotion on
         non-zero exit.
         """

@@ -846,7 +846,13 @@ def format_human_catalog_summary(value: object) -> str:
             base_clause = "not measured on #0"
         else:
             base_clause = "pending #0"
-        best_clause = f"current best {best_v}{unit_s} on #{best_id}"
+        if entry.get("best_is_reference"):
+            best_suffix = " (reference)"
+        elif entry.get("best_pending_confirmation"):
+            best_suffix = " (pending confirmation)"
+        else:
+            best_suffix = ""
+        best_clause = f"current best {best_v}{unit_s} on #{best_id}{best_suffix}"
         extras: list[str] = []
         floor = entry.get("strongest_floor")
         if isinstance(floor, Mapping):
