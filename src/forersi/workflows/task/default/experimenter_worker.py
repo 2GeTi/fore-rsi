@@ -409,13 +409,7 @@ class ExperimenterWorkerPool:
             has_inbox
             and not has_claimable
             and agent is not None
-            and (
-                has_oversight_inbox
-                or (
-                    not self.table.has_claimable_queued_experiment()
-                    and self.table.deterministic.can_enter_idle_shared_maintenance()
-                )
-            )
+            and (has_oversight_inbox or not self.table.deterministic.is_draining_for_shared_write)
         ):
             agent = await maint.run_inbox_maintenance(
                 worker_index, agent, has_oversight_inbox=has_oversight_inbox
@@ -480,7 +474,7 @@ class ExperimenterWorkerPool:
             and (
                 self.table.seats.worker_has_saved_inbox(worker_index, oversight_only=True)
                 or (
-                    self.table.deterministic.can_enter_idle_shared_maintenance()
+                    not self.table.deterministic.is_draining_for_shared_write
                     and self.table.seats.worker_has_saved_inbox(worker_index)
                 )
             )

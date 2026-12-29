@@ -114,12 +114,10 @@ class ExperimentLeaseTable:
     # ------------------------------------------------------------------
 
     def desired_worker_count(self) -> int:
-        """Return desired concurrent `Experimenter` workers given 0-token contract state and units."""
+        """Return desired concurrent `Experimenter` workers bounded by authorized quota and units."""
         max_exp = self.workflow.authorized_experimenter_slots()
         if max_exp <= 0:
             return 0
-        if self.deterministic.contract is not None and self.deterministic.fault_reason is None:
-            return 1
         return min(max_exp, max(1, len(self.resource_units)))
 
     def owned_lease_ids_for_worker(

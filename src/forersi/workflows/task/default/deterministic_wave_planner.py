@@ -64,26 +64,33 @@ async def run_item_precheck(
     *,
     evaluation_mode: EvaluationMode,
     resident_topology: str | None,
-) -> CandidatePrecheckOutcome:
-    """Run `<0.1s` off-lease workspace pre-check for `item` against `resident_topology`."""
-    workflow = scheduler.workflow
-    eid = item.exploration_id or ""
-    return await run_candidate_wave_precheck(
-        contract=contract,
-        session_directory=workflow.session_directory,
-        shared_directory=workflow.shared_directory,
-        item_directory=workflow.exploration_pool.item_directory(eid, item.name),
-        workspace_path=(
-            Path(item.code_workspace_path).resolve()
-            if item.code_workspace_path and Path(item.code_workspace_path).is_dir()
-            else None
-        ),
-        parent_workspace_path=resolve_primary_parent_workspace(workflow, item),
-        exploration_id=eid,
-        evaluation_mode=evaluation_mode,
-        experiment_spec=item.experiment_spec,
-        resident_topology=resident_topology,
-    )
+) -> CandidatePrecheckOutcome | None:
+    """Run `<0.1s` off-lease workspace pre-check under non-blocking `shared_rw_lock` read guard.
+
+    Returns `None` without blocking `wave_dispatch_lock` when a shared-harness write or drain is
+    already active so callers can yield cleanly without caching or bouncing.
+    """
+    async with scheduler.shared_rw_lock.try_read_lock() as acquired:
+        if not acquired:
+            return None
+        workflow = scheduler.workflow
+        eid = item.exploration_id or ""
+        return await run_candidate_wave_precheck(
+            contract=contract,
+            session_directory=workflow.session_directory,
+            shared_directory=workflow.shared_directory,
+            item_directory=workflow.exploration_pool.item_directory(eid, item.name),
+            workspace_path=(
+                Path(item.code_workspace_path).resolve()
+                if item.code_workspace_path and Path(item.code_workspace_path).is_dir()
+                else None
+            ),
+            parent_workspace_path=resolve_primary_parent_workspace(workflow, item),
+            exploration_id=eid,
+            evaluation_mode=evaluation_mode,
+            experiment_spec=item.experiment_spec,
+            resident_topology=resident_topology,
+        )
 
 
 def _is_unstarted_auto_standby(lease: ActiveExperimentLease) -> bool:
@@ -752,7 +759,7 @@ class WaveAffinityPlanner:
     def _apply_precheck_outcomes(
         self,
         targets: Sequence[tuple[str, ExplorationItem, str, str]],
-        outcomes: Sequence[CandidatePrecheckOutcome],
+        outcomes: Sequence[CandidatePrecheckOutcome | None],
         *,
         fault_prefix: str,
         release_group_on_fault: tuple[str, ...] | None = None,
@@ -762,11 +769,12 @@ class WaveAffinityPlanner:
             scheduler.contract is None
             or scheduler.fault_reason is not None
             or scheduler.is_draining_for_shared_write
+            or any(outcome is None for outcome in outcomes)
         ):
             return False
         bounced_ids: set[str] = set()
         for (eid, _, fp, topo_key), outcome in zip(targets, outcomes, strict=True):
-            if eid in bounced_ids:
+            if outcome is None or eid in bounced_ids:
                 continue
             if outcome.is_infra_fault:
                 if release_group_on_fault is not None:

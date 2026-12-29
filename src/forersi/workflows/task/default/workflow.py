@@ -1646,8 +1646,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                 f"Requested `Explorer={new_explorer} + Experimenter={new_experimenter} = "
                 f"{new_explorer + new_experimenter}` exceeds the operator-authorized worker "
                 f"concurrency envelope of `{worker_cap}` (without `--elastic-slots`). Shift "
-                "capacity within the envelope (for example trimming surplus `Experimenter` seats "
-                "to `1` once the 0-token contract is active) or ask the user to raise concurrency."
+                "capacity across roles within the envelope or ask the user to raise concurrency."
             )
 
         if not operator_override and "Checker" in normalized:

@@ -702,14 +702,21 @@ def evaluate_team_ratio_imbalance(
             f"`explorer_wait_share={snap.explorer_idle_wait_ratio * 100.0:.0f}%`{ratio_txt})"
         )
 
-    # 2. 0-token deterministic contract active with surplus Experimenter seats.
+    # 2. Surplus zero-turn Experimenter seats exceeding physical unit count (never nagging
+    # multi-unit clusters to collapse Experimenter to 1 while 0-token waves run).
     has_llm_leases = any(
         not is_deterministic_lease(lease) for lease in workflow.experiments.active_leases.values()
     )
-    if snap.deterministic_contract_active and snap.experimenter_quota > 1 and not has_llm_leases:
+    if (
+        snap.deterministic_contract_active
+        and snap.experimenter_quota > max(1, snap.total_units)
+        and snap.experimenter_zero_turn_seats > 0
+        and not has_llm_leases
+    ):
         reasons.append(
-            f"0-token `DeterministicEvalContract` is active while `Experimenter quota={snap.experimenter_quota}` "
-            "(only 1 dormant Experimenter seat is needed to maintain the ladder and repair faults)"
+            f"0-token `DeterministicEvalContract` is active with `Experimenter quota={snap.experimenter_quota}` "
+            f"exceeding `total_units={snap.total_units}` "
+            f"(`experimenter_zero_turn_seats={snap.experimenter_zero_turn_seats}`)"
         )
 
     # 3. Explore-bound hardware starvation (idle units, empty queue, headroom or surplus Experimenters).

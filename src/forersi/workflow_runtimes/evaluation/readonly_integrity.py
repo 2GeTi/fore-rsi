@@ -61,6 +61,8 @@ _EXCLUDED_SHARED_STIGMERGY_NAMES = frozenset(
     {
         "operator_intent.md",
         "target_profile.md",
+        "experiment_runbook.md",
+        "findings.json",
         "reference_landmarks.json",
         "upstream_graduation.md",
         "codebase_hotspots.md",
@@ -255,6 +257,8 @@ def verify_readonly_integrity_manifest(
         path = _resolve_manifest_path(
             session_root, entry.path, in_session_shared=entry.in_session_shared
         )
+        if entry.in_session_shared and _is_excluded_shared_entry(path, shared_root):
+            continue
         violation, resolved = _verify_single_file_entry(
             path,
             entry,
@@ -269,6 +273,8 @@ def verify_readonly_integrity_manifest(
 
     for raw_root in manifest.declared_roots:
         root_path = _resolve_manifest_path(session_root, raw_root)
+        if _is_excluded_shared_entry(root_path, shared_root):
+            continue
         if not root_path.exists():
             return f"Protected read-only root is missing on disk: `{root_path}`."
         if root_path.is_symlink():
@@ -662,11 +668,12 @@ def _set_shared_permissions(
                 and fpath.is_file()
                 and fpath.resolve().is_relative_to(session_root)
             ):
+                effective_writable = writable or _is_excluded_shared_entry(fpath, shared_root)
                 with suppress(OSError):
                     os.chmod(
                         fpath,
                         (0o700 if entry.is_executable else 0o600)
-                        if writable
+                        if effective_writable
                         else (0o555 if entry.is_executable else 0o444),
                     )
     if not writable:

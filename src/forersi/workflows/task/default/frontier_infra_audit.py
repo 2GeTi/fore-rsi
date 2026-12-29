@@ -652,28 +652,30 @@ def should_wake_proactive_infra_on_frontier(
 
 
 def has_idle_proactive_infra_window(table: ExperimentLeaseTable) -> bool:
-    """Return `True` when spare `free_units()` can run `proactive_frontier_infra` after queue drain.
+    """Return `True` when an idle Experimenter seat can run `proactive_frontier_infra` or fault repair.
 
     Purpose:
-        Determine whether releasing/draining units should wake an idle worker for deterministic
-        fault repair or frontier infrastructure polishing.
+        Determine whether releasing/claiming units should wake an idle Experimenter seat for
+        deterministic fault repair or concurrent frontier infrastructure/utilization auditing
+        (without requiring all evaluation slots to be empty).
     Callers:
         `ExperimenterWorkerPool._step_run_experiment` (`RUN_EXPERIMENT` exit) and
         `ExperimentLeaseTable.claim_units`.
     Outputs & side effects:
         Pure read-only `bool`; zero mutations.
     Failure & rollback invariants:
-        Returns `False` whenever `maintenance.study_in_progress`, no free units exist, or queued work can claim.
+        Returns `False` whenever `study_in_progress`, `proactive_infra_in_progress`, an exclusive
+        `shared/` write drain is active, or LLM-managed queued work can be claimed.
     """
     if (
         table.maintenance.study_in_progress
-        or not table.free_units()
-        or table.has_claimable_queued_experiment()
+        or table.maintenance.proactive_infra_in_progress
+        or table.deterministic.is_draining_for_shared_write
     ):
         return False
     if table.deterministic.fault_reason is not None:
         return True
-    if not table.deterministic.can_enter_idle_shared_maintenance():
+    if table.has_claimable_queued_experiment(llm_only=True):
         return False
     frontier = resolve_proactive_infra_frontier_item(table.workflow)
     if not table.maintenance.proactive_infra_ready:

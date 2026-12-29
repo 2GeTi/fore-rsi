@@ -33,7 +33,7 @@ Wave orchestration lifecycle:
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncGenerator, Sequence
+from collections.abc import AsyncGenerator, Mapping, Sequence
 from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING
 
@@ -70,6 +70,8 @@ from .experiment_timing import pop_active_lease_and_advance_standby
 from .harness_rw_lock import (
     SharedHarnessRWLock,
     authorized_shared_edit_scope,
+    replace_shared_files,
+    restore_shared_files,
     seal_contract_for_active_writer,
     validate_contract_registration,
 )
@@ -111,6 +113,28 @@ class DeterministicEvalScheduler:
         self.planner: WaveAffinityPlanner = WaveAffinityPlanner(self)
         self.runners: WaveRunnerPool = WaveRunnerPool(self)
         self._consecutive_unknown_crashes: int = 0
+        self.outer_write_sealed: bool = False
+        self.shared_write_epoch: int = 0
+
+    def _check_concurrent_commit_guard(
+        self,
+        *,
+        allow_clear_fault: bool,
+        expected_shared_epoch: int | None,
+    ) -> None:
+        if not allow_clear_fault and (
+            self.fault_reason is not None or self.table.maintenance.study_in_progress
+        ):
+            reason = self.fault_reason or "exclusive `shared/` study or fault repair in progress"
+            raise ValueError(
+                f"Exclusive `shared/` maintenance or fault repair is active (`{reason}`); "
+                "aborting concurrent maintenance commit so dedicated recovery completes cleanly."
+            )
+        if expected_shared_epoch is not None and self.shared_write_epoch != expected_shared_epoch:
+            raise ValueError(
+                "`shared/` or `evaluation_contract` was updated by another exclusive write during "
+                "this concurrent maintenance turn; inspect the latest `shared/` state before committing."
+            )
 
     @property
     def workflow(self) -> TaskDefaultWorkflow:
@@ -151,24 +175,6 @@ class DeterministicEvalScheduler:
     def is_draining_for_shared_write(self) -> bool:
         """Return `True` while an urgent/oversight `shared/` write is active, queued, or pending wakeup."""
         return self.shared_rw_lock.has_writer_or_waiting or self.table.has_pending_oversight_inbox()
-
-    def can_enter_idle_shared_maintenance(self) -> bool:
-        """Return `True` when opportunistic `shared/` maintenance can acquire the lock without blocking evaluations.
-
-        Purpose: keep `proactive_frontier_infra` and routine peer `host_maintenance` out of the
-            `shared/` write lock whenever an urgent/oversight write is draining, 0-token reads are
-            active, deterministic leases are in flight, or deterministic candidates/calibrations
-            are waiting to dispatch.
-        Caller: `ExperimenterWorkerPool`, `ExperimenterMaintenanceController._run_authorized_shared_turn`,
-            `has_idle_proactive_infra_window`.
-        Output and side effects: pure read-only `bool`; zero state mutation.
-        Failure invariants: short-circuits on O(1) lock and active-lease checks while evaluations run.
-        """
-        return (
-            not self.is_draining_for_shared_write
-            and not self.has_active_runs()
-            and not self.has_pending_work()
-        )
 
     def covers_item(
         self,
@@ -394,43 +400,97 @@ class DeterministicEvalScheduler:
         self,
         *,
         owner_id: str | None = None,
-        wait: bool = True,
-    ) -> AsyncGenerator[bool]:
+    ) -> AsyncGenerator[None]:
         """Acquire exclusive `shared/` write access, unlock read-only bits, and re-seal on exit."""
-        async with authorized_shared_edit_scope(self, owner_id=owner_id, wait=wait) as acquired:
-            yield acquired
+        async with authorized_shared_edit_scope(self, owner_id=owner_id):
+            yield
 
     async def register_contract(
         self,
-        contract: DeterministicEvalContract,
+        contract: DeterministicEvalContract | None = None,
         *,
         owner_id: str | None = None,
-    ) -> ReadonlyIntegrityManifest:
-        """Validate contract env refs and remote cleanup rules, seal read-only paths, and arm waves."""
-        validate_contract_registration(contract, self.table.resource_units)
+        shared_file_updates: Mapping[str, str] | None = None,
+        allow_clear_fault: bool = True,
+        expected_shared_epoch: int | None = None,
+    ) -> tuple[ReadonlyIntegrityManifest | None, list[str]]:
+        """Validate contract and/or atomically replace `shared/` files, re-seal, and arm waves."""
+        self._check_concurrent_commit_guard(
+            allow_clear_fault=allow_clear_fault,
+            expected_shared_epoch=expected_shared_epoch,
+        )
+        if contract is not None:
+            validate_contract_registration(contract, self.table.resource_units)
         clean_owner = (owner_id or "").strip() or None
+        shared_root = (self.workflow.session_directory.resolve() / "shared").resolve()
+        promoted: list[str] = []
         async with self.authorized_shared_edit_scope(owner_id=clean_owner):
-            manifest = await seal_contract_for_active_writer(self, contract)
-            self.contract = contract
-            if clean_owner is not None:
-                self.contract_owner = clean_owner
-            self.readonly_manifest = manifest
-            self.fault_reason = None
-            self._consecutive_unknown_crashes = 0
-            self.attempted_baseline_cal_rungs.clear()
-            self.planner.reset_for_queue(tuple(self.table.fifo_queue))
-            self.workflow.save_checkpoint()
-        self.ensure_wave_supervisor()
-        self.workflow.ensure_worker_pool_capacity()
-        self.table.notify_queue()
-        self.workflow.explorers.wake_all()
-        self.workflow.coordinator_wake_event.set()
-        assert self.readonly_manifest is not None
-        return self.readonly_manifest
+            self._check_concurrent_commit_guard(
+                allow_clear_fault=allow_clear_fault,
+                expected_shared_epoch=expected_shared_epoch,
+            )
+            target_contract = contract if contract is not None else self.contract
+            promoted, snapshots = (
+                await asyncio.to_thread(
+                    replace_shared_files,
+                    shared_file_updates,
+                    session_directory=self.workflow.session_directory,
+                    shared_cache_root=self.workflow.shared_cache.root,
+                )
+                if shared_file_updates
+                else ([], {})
+            )
+            try:
+                manifest = (
+                    await seal_contract_for_active_writer(self, target_contract)
+                    if target_contract is not None
+                    else None
+                )
+            except BaseException:
+                if snapshots:
+                    await asyncio.to_thread(
+                        restore_shared_files, snapshots, shared_root=shared_root
+                    )
+                raise
+            if contract is not None:
+                self.contract = contract
+                if clean_owner is not None:
+                    self.contract_owner = clean_owner
+                self.fault_reason = None
+                self._consecutive_unknown_crashes = 0
+                self.attempted_baseline_cal_rungs.clear()
+                self.planner.reset_for_queue(tuple(self.table.fifo_queue))
+            if manifest is not None:
+                self.readonly_manifest = manifest
+                self.workflow.save_checkpoint()
+                if self.shared_rw_lock.active_writers == 1:
+                    self.outer_write_sealed = True
+            self.shared_write_epoch += 1
+        if self.contract is not None:
+            self.ensure_wave_supervisor()
+            self.workflow.ensure_worker_pool_capacity()
+            self.table.notify_queue()
+            self.workflow.explorers.wake_all()
+            self.workflow.coordinator_wake_event.set()
+        return self.readonly_manifest, promoted
 
-    async def clear_contract(self, *, owner_id: str | None = None) -> None:
+    async def clear_contract(
+        self,
+        *,
+        owner_id: str | None = None,
+        allow_clear_fault: bool = True,
+        expected_shared_epoch: int | None = None,
+    ) -> None:
         """Disarm 0-token deterministic execution and restore `Experimenter` LLM measurement turns."""
+        self._check_concurrent_commit_guard(
+            allow_clear_fault=allow_clear_fault,
+            expected_shared_epoch=expected_shared_epoch,
+        )
         async with self.authorized_shared_edit_scope(owner_id=owner_id):
+            self._check_concurrent_commit_guard(
+                allow_clear_fault=allow_clear_fault,
+                expected_shared_epoch=expected_shared_epoch,
+            )
             prior_manifest = self.readonly_manifest
             self.contract = None
             self.contract_owner = None
@@ -452,6 +512,7 @@ class DeterministicEvalScheduler:
                     prior_manifest,
                 )
             self.workflow.save_checkpoint()
+            self.shared_write_epoch += 1
         self.workflow.ensure_worker_pool_capacity()
         self.table.notify_queue()
         self.workflow.explorers.wake_all()
@@ -543,6 +604,10 @@ class DeterministicEvalScheduler:
         cleaned = " ".join(reason.split())
         logger.warning("Deterministic evaluator escalated to Experimenter LLM: {}", cleaned)
         self.fault_reason = cleaned
+        self.shared_write_epoch += 1
+        self.table.maintenance.preempt_concurrent_maintenance(
+            reason=f"Deterministic evaluation fault triggered (`{cleaned}`); dedicated fault repair takes precedence."
+        )
         self.workflow.save_checkpoint()
         self.workflow.ensure_worker_pool_capacity()
         publish_runtime_hook_alert(self.workflow, f"Deterministic evaluator alert: {cleaned}")

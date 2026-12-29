@@ -27,7 +27,7 @@ from forersi.agent_runtimes.tools.tool_mcp import register_agent_tool
 from forersi.config import AgentConfig
 from forersi.reporting import BASELINE_ID
 from forersi.utils.process import is_pid_alive
-from forersi.workflow_runtimes.base_agent import BaseAgent
+from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent
 from forersi.workflow_runtimes.evaluation.ladder import DeterministicEvalContract
 from forersi.workflow_runtimes.evaluation.report import (
     EXPERIMENT_REPORT_FILENAME,
@@ -92,6 +92,7 @@ class ExperimenterAgent(BaseAgent):
         self.tracked_in_turn: set[str] = set()
         self.completed_infra_ready: bool | None = None
         self.run_turn_started_monotonic: float | None = None
+        self.concurrent_maintenance_epoch: int | None = None
 
         tools = [
             register_agent_tool(self.complete_environment_study),
@@ -184,6 +185,7 @@ class ExperimenterAgent(BaseAgent):
         *,
         infra_ready: bool | None = None,
         evaluation_contract: DeterministicEvalContract | None = None,
+        shared_file_updates: dict[str, str] | None = None,
         clear_evaluation_contract: bool = False,
     ) -> dict[str, object]:
         """Complete `STUDY_ENVIRONMENT` after writing `shared/experiment_runbook.md`.
@@ -199,33 +201,31 @@ class ExperimenterAgent(BaseAgent):
         JSON to the file path `$FRSI_REPORT_JSON`, so the runtime's 0-token
         `DeterministicEvalScheduler` and read-only integrity guard execute routine batches without
         waking LLM turns (or pass `clear_evaluation_contract=True` when custom interactive
-        `Experimenter` orchestration is required). When updating `resource_units`, pass
-        `[{"unit_id": ..., "description": ...}]` describing only objective hardware or concurrency
-        topology (never transient node IDs or frontier scores).
+        `Experimenter` orchestration is required). Pass `shared_file_updates` mapping target paths
+        under `shared/` to staged source files (`{"shared/run_eval.py": "runtime/eval_staging/..."}`)
+        to atomically replace sealed `shared/` scripts under the host's short write lock and re-seal
+        immediately. When updating `resource_units`, pass `[{"unit_id": ..., "description": ...}]`
+        describing only objective hardware or concurrency topology.
         """
         self.require_tool_submission("complete_environment_study")
         if not self.workflow.runbook_path.is_file():
             raise ToolError(
                 f"Write `{self.workflow.runbook_path}` on disk before calling `complete_environment_study`."
             )
-        if evaluation_contract is not None and clear_evaluation_contract:
+        if clear_evaluation_contract and (
+            evaluation_contract is not None or bool(shared_file_updates)
+        ):
             raise ToolError(
-                "Pass either `evaluation_contract={...}` or `clear_evaluation_contract=True`, not both."
+                "Pass either `evaluation_contract` / `shared_file_updates` or "
+                "`clear_evaluation_contract=True`, not both."
             )
         if resource_units is not None:
             self._apply_resource_units(resource_units)
-        sealed_files: int | None = None
-        if clear_evaluation_contract:
-            await self.workflow.experiments.deterministic.clear_contract(owner_id=self.agent_name)
-        elif evaluation_contract is not None:
-            try:
-                manifest = await self.workflow.experiments.deterministic.register_contract(
-                    evaluation_contract,
-                    owner_id=self.agent_name,
-                )
-                sealed_files = len(manifest.entries) + len(manifest.workspace_entries)
-            except _DOMAIN_TOOL_ERRORS as error:
-                raise ToolError(str(error)) from error
+        sealed_files, promoted_files = await self._commit_shared_contract_update(
+            evaluation_contract=evaluation_contract,
+            shared_file_updates=shared_file_updates,
+            clear=clear_evaluation_contract,
+        )
         self.completed_infra_ready = None if infra_ready is None else bool(infra_ready)
         self.workflow.experiments.runbook_ready = True
         self.workflow.experiments.deterministic.ensure_wave_supervisor()
@@ -243,16 +243,19 @@ class ExperimenterAgent(BaseAgent):
         }
         if sealed_files is not None:
             payload["readonly_sealed_files"] = sealed_files
+        if promoted_files:
+            payload["promoted_shared_files"] = promoted_files
         return payload
 
     async def register_evaluation_contract(
         self,
         evaluation_contract: DeterministicEvalContract | None = None,
         *,
+        shared_file_updates: dict[str, str] | None = None,
         clear: bool = False,
         reason: str = "",
     ) -> dict[str, object]:
-        """Register, update, or clear the session's 0-token `DeterministicEvalContract` and read-only seal.
+        """Register, update, replace `shared/` files for, or clear the 0-token `DeterministicEvalContract`.
 
         Contract commands receive all 17 `DETERMINISTIC_ENV_VAR_NAMES` (`FRSI_SESSION_DIR`,
         `FRSI_SHARED_DIR`, `FRSI_ITEM_DIR`, `FRSI_ARTIFACTS_DIR`, `FRSI_REPORT_JSON` as the
@@ -261,35 +264,49 @@ class ExperimenterAgent(BaseAgent):
         `FRSI_EXPECTED_EXECUTION_MODE`, `FRSI_TOPOLOGY_KEY`, `FRSI_EXPLORATION_ID`,
         `FRSI_EVALUATION_MODE`, `FRSI_EVALUATION_RUNG`, `FRSI_EVALUATION_SCOPE`,
         `FRSI_LEASED_UNITS`, and `FRSI_UNIT_COUNT`, plus matching `{workspace}` / `{units}` /
-        `{report_json}` placeholders).
+        `{report_json}` placeholders). Pass `shared_file_updates={"shared/...": "<staged_path>"}`
+        (alone or alongside `evaluation_contract`) to atomically swap verified staged files into
+        sealed `shared/` paths and re-seal `ReadonlyIntegrityManifest` under a short write lock.
         """
-        if (evaluation_contract is not None) == bool(clear):
+        has_updates = evaluation_contract is not None or bool(shared_file_updates)
+        if has_updates == bool(clear):
             raise ToolError(
-                "Pass either `evaluation_contract={...}` to arm/update 0-token deterministic "
-                "evaluation or `clear=True` to fall back to `Experimenter` LLM orchestration."
+                "Pass `evaluation_contract={...}` and/or `shared_file_updates={...}` to arm, "
+                "update, or atomically replace sealed `shared/` files, or `clear=True` to fall "
+                "back to `Experimenter` LLM orchestration."
             )
+        sealed_files, promoted_files = await self._commit_shared_contract_update(
+            evaluation_contract=evaluation_contract,
+            shared_file_updates=shared_file_updates,
+            clear=clear,
+        )
         if clear:
-            await self.workflow.experiments.deterministic.clear_contract(owner_id=self.agent_name)
             return {
                 "deterministic_contract_active": False,
                 "reason": reason.strip(),
             }
-        assert evaluation_contract is not None
-        try:
-            manifest = await self.workflow.experiments.deterministic.register_contract(
-                evaluation_contract,
-                owner_id=self.agent_name,
-            )
-        except _DOMAIN_TOOL_ERRORS as error:
-            raise ToolError(str(error)) from error
-        return {
+        if evaluation_contract is None:
+            payload: dict[str, object] = {
+                "deterministic_contract_active": (
+                    self.workflow.experiments.deterministic.contract is not None
+                ),
+                "promoted_shared_files": promoted_files,
+                "reason": reason.strip(),
+            }
+            if sealed_files is not None:
+                payload["readonly_sealed_files"] = sealed_files
+            return payload
+        payload = {
             "deterministic_contract_active": True,
-            "readonly_sealed_files": len(manifest.entries) + len(manifest.workspace_entries),
+            "readonly_sealed_files": sealed_files,
             "exclusive_service": evaluation_contract.exclusive_service,
             "supports_hot_reload": evaluation_contract.supports_hot_reload,
             "supports_warm_reuse": evaluation_contract.supports_warm_reuse,
             "reason": reason.strip(),
         }
+        if promoted_files:
+            payload["promoted_shared_files"] = promoted_files
+        return payload
 
     async def set_experiment_capacity(
         self,
@@ -882,6 +899,59 @@ class ExperimenterAgent(BaseAgent):
     # ------------------------------------------------------------------
     # Private capacity helper
     # ------------------------------------------------------------------
+
+    async def _commit_shared_contract_update(
+        self,
+        *,
+        evaluation_contract: DeterministicEvalContract | None,
+        shared_file_updates: dict[str, str] | None,
+        clear: bool,
+    ) -> tuple[int | None, list[str]]:
+        """Commit contract clear/registration or atomic `shared/` file replacement under short write lock."""
+        if not clear and evaluation_contract is None and not shared_file_updates:
+            return None, []
+        det = self.workflow.experiments.deterministic
+        expected_epoch = self.concurrent_maintenance_epoch
+        allow_clear_fault = expected_epoch is None
+        set_waiting = False
+        if (
+            not det.shared_rw_lock.is_write_owner(self.agent_name)
+            and (det.shared_rw_lock.active_readers > 0 or det.shared_rw_lock.has_writer_or_waiting)
+            and self.state == AgentState.RUNNING
+        ):
+            await self.set_state(AgentState.WAITING)
+            set_waiting = True
+        try:
+            if clear:
+                await det.clear_contract(
+                    owner_id=self.agent_name,
+                    allow_clear_fault=allow_clear_fault,
+                    expected_shared_epoch=expected_epoch,
+                )
+                if expected_epoch is not None:
+                    self.concurrent_maintenance_epoch = det.shared_write_epoch
+                return None, []
+            manifest, promoted_files = await det.register_contract(
+                evaluation_contract,
+                owner_id=self.agent_name,
+                shared_file_updates=shared_file_updates,
+                allow_clear_fault=allow_clear_fault,
+                expected_shared_epoch=expected_epoch,
+            )
+            if expected_epoch is not None:
+                self.concurrent_maintenance_epoch = det.shared_write_epoch
+            sealed = (
+                len(manifest.entries) + len(manifest.workspace_entries)
+                if manifest is not None
+                else None
+            )
+            return sealed, promoted_files
+        except _DOMAIN_TOOL_ERRORS as error:
+            raise ToolError(str(error)) from error
+        finally:
+            if set_waiting and self.state == AgentState.WAITING:
+                with suppress(Exception):
+                    await self.set_state(AgentState.RUNNING)
 
     def _apply_resource_units(self, resource_units: Sequence[ResourceUnitSpec]) -> None:
         """Convert structured `ResourceUnitSpec` entries and persist them onto `workflow.experiments`."""

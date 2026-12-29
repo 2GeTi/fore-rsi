@@ -246,7 +246,8 @@ async def execute_inline_fast_screen(
             resident_topology=None,
         )
         if (
-            scheduler.contract is None
+            precheck is None
+            or scheduler.contract is None
             or scheduler.fault_reason is not None
             or scheduler.is_draining_for_shared_write
         ):

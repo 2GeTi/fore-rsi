@@ -1,39 +1,40 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Cancellation-safe owner-reentrant RW lock and `shared/` edit-scope contract sealing.
+"""Cancellation-safe owner-reentrant RW lock, atomic `shared/` file replacement, and contract sealing.
 
-Owns the synchronization and read-only integrity sealing plane shared between authorized
-`Experimenter` maintenance turns (`STUDY_ENVIRONMENT`, fault repair, contract registration,
-oversight `host_maintenance`, and opportunistic idle maintenance) and concurrent 0-token
-deterministic wave/inline evaluations:
+Owns the synchronization and read-only integrity sealing plane shared between exclusive
+`Experimenter` `shared/` mutations (`STUDY_ENVIRONMENT`, fault repair, contract/file updates, and
+oversight `host_maintenance`) and concurrent 0-token deterministic wave/inline evaluations:
 
-    authorized_shared_edit_scope(scheduler, owner_id=..., wait=True|False)
-        --> [wait=True]  SharedHarnessRWLock.acquire_write(owner_id) [mandatory/oversight gentle drain]
+    authorized_shared_edit_scope(scheduler, owner_id=...)
+        --> SharedHarnessRWLock.acquire_write(owner_id) [writer-preferring gentle drain]
             +-- [cancelled before acquire] --> wake wave supervisor + queue if no writers remain
-        --> [wait=False] SharedHarnessRWLock.try_acquire_write(owner_id) [opportunistic idle, 0-wait]
-            +-- [busy] --> yield False immediately (never increments waiting_writers / never blocks reads)
         --> [outermost entry & manifest present] unlock_shared_readonly_paths(...)
-        --> yield True (caller edits `shared/` or registers/clears contract)
-        --> [finally, outermost writer & contract active] seal_readonly_integrity_manifest(...)
-            +-- [seal error] --> scheduler.trip_eval_fault(...)
+        --> yield (caller edits `shared/`, replaces staged files, or updates contract)
+        --> [finally, outermost writer & contract active & not yet sealed]
+            seal_readonly_integrity_manifest(...)
+            +-- [seal error] --> relock prior paths + scheduler.trip_eval_fault(...)
         --> SharedHarnessRWLock.release_write()
             +-- [outermost 1 -> 0 exit] --> ensure_wave_supervisor() + notify_queue()
 
 Lock-ordering invariant:
     Callers MUST NEVER acquire `SharedHarnessRWLock` write access while holding
-    `scheduler.wave_dispatch_lock`. Wave dispatch only inspects `has_writer_or_waiting`
-    non-blockingly under `wave_dispatch_lock`, and subprocess runs acquire `read_lock()` only
-    after releasing `wave_dispatch_lock`.
+    `scheduler.wave_dispatch_lock`. Wave dispatch only inspects `has_writer_or_waiting` or uses
+    non-blocking `try_read_lock()` under `wave_dispatch_lock`, and subprocess runs acquire
+    `read_lock()` only after releasing `wave_dispatch_lock`.
 """
 
 from __future__ import annotations
 
 import asyncio
 import os
+import secrets
+import shutil
 from collections import deque
 from collections.abc import AsyncGenerator, Mapping
 from contextlib import asynccontextmanager, suppress
+from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING
 
 from forersi.workflow_runtimes.evaluation.ladder import (
@@ -55,6 +56,8 @@ if TYPE_CHECKING:
 __all__ = [
     "SharedHarnessRWLock",
     "authorized_shared_edit_scope",
+    "replace_shared_files",
+    "restore_shared_files",
     "seal_contract_for_active_writer",
     "validate_contract_registration",
 ]
@@ -63,15 +66,13 @@ __all__ = [
 class SharedHarnessRWLock:
     """Cancellation-safe, urgent-writer-preferring, owner-reentrant async RW lock for `shared/`.
 
-    Multiple concurrent 0-token evaluations hold read locks (`acquire_read` / `read_lock`) while
-    mandatory or oversight `shared/` edits (`STUDY_ENVIRONMENT`, fault repair, contract updates,
-    and `Coordinator`/`Watchdog`/`Supervisor` maintenance directives) acquire writer-preferring
+    Multiple concurrent 0-token evaluations hold read locks (`acquire_read` / `read_lock` /
+    `try_read_lock`) while exclusive `shared/` mutations (`STUDY_ENVIRONMENT`, fault repair,
+    contract or staged file updates, and oversight `host_maintenance`) acquire writer-preferring
     exclusive access (`acquire_write`), letting active reads finish naturally while pausing new
-    waves so oversight fixes never starve under continuous queueing. Opportunistic idle maintenance
-    (`proactive_frontier_infra` and routine peer mail) uses non-blocking `try_acquire_write` so it
-    never queues behind long-running reads and never head-of-line blocks free hardware slots.
-    Same-owner nested writes re-enter without deadlocking, and cancelling any waiting reader or
-    writer cleans up its waiter queue entry and wakes eligible peers without leaking lock state.
+    waves. Concurrent host diagnostics, off-lease profiling, and isolated staging run outside this
+    lock and never block evaluation slots. Same-owner nested writes re-enter without deadlocking,
+    and cancelling any waiting reader or writer cleans up its waiter queue entry cleanly.
     """
 
     def __init__(self) -> None:
@@ -102,6 +103,11 @@ class SharedHarnessRWLock:
     def waiting_writers(self) -> int:
         """Return the number of urgent writers currently waiting for readers/writers to drain."""
         return self._waiting_writers
+
+    def is_write_owner(self, owner_id: str | None) -> bool:
+        """Return `True` when `owner_id` currently holds the exclusive write lock."""
+        clean_owner = (owner_id or "").strip()
+        return self._active_writers > 0 and bool(clean_owner) and self._write_owner == clean_owner
 
     def _normalize_owner(self, owner_id: str | None) -> str:
         clean_owner = (owner_id or "").strip()
@@ -137,40 +143,20 @@ class SharedHarnessRWLock:
         finally:
             self.release_read()
 
-    def try_acquire_write(self, owner_id: str | None = None) -> bool | None:
-        """Attempt non-blocking exclusive write access without queueing behind or blocking readers.
-
-        Purpose: let opportunistic idle maintenance (`proactive_frontier_infra`, `host_maintenance`)
-            claim `shared/` only when the lock is genuinely idle, without incrementing
-            `_waiting_writers` or stalling free evaluation slots while long reads are active.
-        Caller: `authorized_shared_edit_scope(..., wait=False)`.
-        Output and side effects: returns `True` on outermost acquisition, `False` on same-owner
-            reentry, or `None` with zero state mutation when any reader, other writer, or queued
-            urgent writer is active.
-        Failure invariants: synchronous and zero-`await`; never mutates waiter queues.
-        """
-        clean_owner = self._normalize_owner(owner_id)
-        if self._active_writers > 0 and self._write_owner == clean_owner:
-            self._active_writers += 1
-            return False
-        if self._active_writers > 0 or self._readers > 0 or self._waiting_writers > 0:
-            return None
-        self._write_owner = clean_owner
-        self._active_writers = 1
-        return True
+    @asynccontextmanager
+    async def try_read_lock(self) -> AsyncGenerator[bool]:
+        """Attempt non-blocking read access without stalling behind active or queued writers."""
+        if self._active_writers > 0 or self._waiting_writers > 0:
+            yield False
+            return
+        self._readers += 1
+        try:
+            yield True
+        finally:
+            self.release_read()
 
     async def acquire_write(self, owner_id: str | None = None) -> bool:
-        """Acquire urgent exclusive write access for `owner_id`; returns `True` on outermost entry.
-
-        Purpose: serialize mandatory `shared/` mutations against 0-token read-locked runs while
-            permitting reentrant calls (for example `register_contract` inside `STUDY_ENVIRONMENT`)
-            by the same `owner_id`.
-        Caller: `authorized_shared_edit_scope(..., wait=True)`.
-        Output and side effects: increments `_active_writers` and binds `_write_owner`; returns
-            `False` on same-owner reentry and `True` on outermost acquisition.
-        Failure invariants: if cancelled while waiting, removes the waiter future, decrements
-            `_waiting_writers`, and wakes the next eligible writer or queued readers.
-        """
+        """Acquire urgent exclusive write access for `owner_id`; returns `True` on outermost entry."""
         clean_owner = self._normalize_owner(owner_id)
         if self._active_writers > 0 and self._write_owner == clean_owner:
             self._active_writers += 1
@@ -226,17 +212,7 @@ def validate_contract_registration(
     contract: DeterministicEvalContract,
     resource_units: Mapping[str, str],
 ) -> None:
-    """Validate contract env references and remote cleanup rules before arming 0-token waves.
-
-    Purpose: enforce upfront that every shell env variable referenced by `contract` is either a
-        runtime-provided `FRSI_*` variable or present in `os.environ`, and that remote or cloud
-        units always carry a non-empty `cleanup_command` so timeouts, kicks, or early stops
-        reclaim remote compute cleanly.
-    Caller: `DeterministicEvalScheduler.register_contract`.
-    Output and side effects: returns `None` when valid; raises a single combined `ValueError`
-        listing all registration errors otherwise, with zero state mutation.
-    Failure invariants: pure validation; leaves scheduler contract and read-only seals untouched.
-    """
+    """Validate contract env references and remote cleanup rules before arming 0-token waves."""
     commands = [cmd for cmd in contract.all_commands() if cmd and cmd != contract.precheck_command]
     remote_units = find_units_requiring_cleanup_command(
         resource_units.keys(),
@@ -262,29 +238,146 @@ def validate_contract_registration(
         )
 
 
+def replace_shared_files(
+    file_updates: Mapping[str, str],
+    *,
+    session_directory: Path,
+    shared_cache_root: Path | None = None,
+) -> tuple[list[str], dict[Path, tuple[bytes, int] | None]]:
+    """Validate and atomically replace `shared/` files under an active `shared_rw_lock` write lock.
+
+    Maps destination path inside `<session>/shared/` to staged source path inside the session or
+    shared cache, writes all sibling temp files before any `os.replace`, and returns canonical
+    session-relative target paths plus prior-state snapshots for rollback on seal failure.
+    """
+    session_root = session_directory.resolve()
+    shared_root = (session_root / "shared").resolve()
+    unres_shared_root = session_directory.expanduser() / "shared"
+    allowed_roots = [session_root] + (
+        [shared_cache_root.resolve()] if shared_cache_root is not None else []
+    )
+    pairs: list[tuple[Path, Path]] = []
+    seen_targets: set[Path] = set()
+
+    for raw_dst, raw_src in file_updates.items():
+        src_cand = Path(raw_src.strip())
+        if not src_cand.is_absolute():
+            src_cand = session_root / raw_src.strip()
+        if src_cand.is_symlink() or not src_cand.is_file():
+            raise ValueError(f"Staged source must be a regular non-symlink file: `{raw_src}`.")
+        src = src_cand.resolve()
+        if not any(src.is_relative_to(root) for root in allowed_roots):
+            raise ValueError(f"Staged source escapes session/shared-cache root: `{raw_src}`.")
+
+        clean_dst = raw_dst.strip().replace("\\", "/")
+        dst_path = Path(clean_dst)
+        rel_dst = ""
+        if dst_path.is_absolute():
+            for prefix in (shared_root, unres_shared_root):
+                with suppress(ValueError):
+                    rel_dst = dst_path.relative_to(prefix).as_posix()
+                    break
+        else:
+            normalized = PurePosixPath(clean_dst).as_posix() if clean_dst else ""
+            trimmed = normalized.lstrip("/").removeprefix("shared/")
+            rel_dst = PurePosixPath(trimmed).as_posix() if trimmed else ""
+        if not rel_dst or rel_dst in (".", "shared") or ".." in PurePosixPath(rel_dst).parts:
+            raise ValueError(f"Target path must stay cleanly inside `shared/`: `{raw_dst}`.")
+
+        dst_cand = shared_root / rel_dst
+        cur = dst_cand
+        while cur != shared_root and cur != cur.parent:
+            if cur.is_symlink():
+                raise ValueError(f"Target path traverses or targets a symlink: `{raw_dst}`.")
+            cur = cur.parent
+        dst = dst_cand.resolve(strict=False)
+        if dst == shared_root or not dst.is_relative_to(shared_root) or dst.is_dir():
+            raise ValueError(f"Invalid target file inside `shared/`: `{raw_dst}`.")
+        if src == dst or dst in seen_targets:
+            raise ValueError(f"Self-replacing or duplicate `shared/` target: `{raw_dst}`.")
+        seen_targets.add(dst)
+        pairs.append((src, dst))
+
+    snapshots: dict[Path, tuple[bytes, int] | None] = {}
+    staged_tmps: list[tuple[Path, Path]] = []
+    try:
+        for src, dst in pairs:
+            dst.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            dst_existed = dst.is_file()
+            orig_mode = (os.lstat(dst).st_mode & 0o777) if dst_existed else None
+            snapshots[dst] = (dst.read_bytes(), orig_mode) if (dst_existed and orig_mode is not None) else None
+            exec_bit = bool((os.lstat(src).st_mode & 0o111) or ((orig_mode or 0) & 0o111))
+            tmp = dst.parent / f".{dst.name}.tmp-{secrets.token_hex(6)}"
+            staged_tmps.append((tmp, dst))
+            shutil.copyfile(src, tmp)
+            os.chmod(tmp, 0o700 if exec_bit else 0o600)
+        for tmp, dst in staged_tmps:
+            os.replace(tmp, dst)
+    except BaseException:
+        for tmp, _ in staged_tmps:
+            with suppress(OSError):
+                tmp.unlink(missing_ok=True)
+        restore_shared_files(snapshots, shared_root=shared_root)
+        raise
+    return [dst.relative_to(session_root).as_posix() for _, dst in pairs], snapshots
+
+
+def restore_shared_files(
+    snapshots: Mapping[Path, tuple[bytes, int] | None],
+    *,
+    shared_root: Path | None = None,
+) -> None:
+    """Restore prior `shared/` file bytes and modes after a failed post-replacement seal."""
+    resolved_shared = shared_root.resolve() if shared_root is not None else None
+    for dst, snap in reversed(list(snapshots.items())):
+        with suppress(OSError):
+            if (
+                resolved_shared is not None
+                and dst.parent.is_dir()
+                and dst.parent.resolve().is_relative_to(resolved_shared)
+                and (os.lstat(dst.parent).st_mode & 0o200) == 0
+            ):
+                os.chmod(dst.parent, 0o700)
+            if snap is None:
+                dst.unlink(missing_ok=True)
+                if resolved_shared is not None:
+                    cur_dir = dst.parent
+                    while cur_dir != resolved_shared and cur_dir.is_relative_to(resolved_shared):
+                        if (
+                            cur_dir.parent != resolved_shared
+                            and cur_dir.parent.is_relative_to(resolved_shared)
+                            and (os.lstat(cur_dir.parent).st_mode & 0o200) == 0
+                        ):
+                            with suppress(OSError):
+                                os.chmod(cur_dir.parent, 0o700)
+                        try:
+                            cur_dir.rmdir()
+                        except OSError:
+                            break
+                        cur_dir = cur_dir.parent
+            else:
+                data, mode = snap
+                tmp = dst.parent / f".{dst.name}.restore-{secrets.token_hex(6)}"
+                try:
+                    tmp.write_bytes(data)
+                    os.chmod(tmp, mode)
+                    os.replace(tmp, dst)
+                except BaseException:
+                    with suppress(OSError):
+                        tmp.unlink(missing_ok=True)
+                    raise
+
+
 async def seal_contract_for_active_writer(
     scheduler: DeterministicEvalScheduler,
     contract: DeterministicEvalContract,
 ) -> ReadonlyIntegrityManifest:
-    """Seal `contract`'s read-only manifest while preserving outer-scope writeability if nested.
-
-    Purpose: compute and verify SHA-256 digests and OS read-only bits for `contract` during
-        `register_contract`. When invoked nested inside an outer `STUDY_ENVIRONMENT` edit turn
-        (`active_writers > 1`), immediately re-unlocks read-only bits so the outer turn can finish
-        cleanly before its outermost exit performs the final re-seal.
-    Caller: `DeterministicEvalScheduler.register_contract` (inside `authorized_shared_edit_scope`).
-    Output and side effects: seals files on disk via `asyncio.to_thread` and returns the validated
-        `ReadonlyIntegrityManifest`.
-    Failure invariants: raises `ValueError` if required files are missing or invalid without
-        mutating `scheduler.contract` or `scheduler.readonly_manifest`.
-    """
+    """Seal `contract`'s read-only manifest while preserving outer-scope writeability if nested."""
     manifest = await asyncio.to_thread(
         seal_readonly_integrity_manifest,
         scheduler.workflow.session_directory,
         contract,
     )
-    # Preserve outer writeability when nested inside an in-progress `STUDY_ENVIRONMENT` turn;
-    # the outermost `authorized_shared_edit_scope` exit re-seals all paths symmetrically.
     if scheduler.shared_rw_lock.active_writers > 1:
         await asyncio.to_thread(
             unlock_shared_readonly_paths,
@@ -299,41 +392,20 @@ async def authorized_shared_edit_scope(
     scheduler: DeterministicEvalScheduler,
     *,
     owner_id: str | None = None,
-    wait: bool = True,
-) -> AsyncGenerator[bool]:
-    """Acquire exclusive `shared/` write access, unlock read-only bits, and re-seal on exit.
-
-    Purpose: serialize authorized `Experimenter` maintenance and contract registration against
-        concurrent 0-token read-locked runs while keeping `shared/` sealed whenever no writer is
-        active. Pass `wait=False` for opportunistic idle maintenance so it yields `False`
-        immediately without queueing behind long-running reads or blocking free evaluation slots.
-    Caller: `DeterministicEvalScheduler.authorized_shared_edit_scope`,
-        `ExperimenterMaintenanceController._run_authorized_shared_turn`, `register_contract`, `clear_contract`.
-    Output and side effects: yields `True` when exclusive access is held (unlocking existing
-        read-only paths on outermost entry, re-sealing and checkpointing `scheduler.readonly_manifest`
-        on outermost exit when a contract is active, and restarting the wave supervisor plus queue
-        waiters on release), or yields `False` with zero state mutation when `wait=False` and the
-        lock is busy.
-    Failure invariants: never called while holding `scheduler.wave_dispatch_lock`; cancelling a
-        blocking writer before acquisition wakes the wave supervisor and queue when no writers
-        remain; `finally` always releases an acquired write lock even on exception or cancellation,
-        tripping `fault_reason` if post-edit re-sealing fails so waves do not run unsealed.
-    """
-    if wait:
-        try:
-            outermost_entry = await scheduler.shared_rw_lock.acquire_write(owner_id)
-        except BaseException:
-            if not scheduler.shared_rw_lock.has_writer_or_waiting:
-                scheduler.ensure_wave_supervisor()
-                scheduler.table.notify_queue()
-            raise
-    else:
-        acquired = scheduler.shared_rw_lock.try_acquire_write(owner_id)
-        if acquired is None:
-            yield False
-            return
-        outermost_entry = acquired
+) -> AsyncGenerator[None]:
+    """Acquire exclusive `shared/` write access, unlock read-only bits, and re-seal on exit."""
+    try:
+        outermost_entry = await scheduler.shared_rw_lock.acquire_write(owner_id)
+    except BaseException:
+        if not scheduler.shared_rw_lock.has_writer_or_waiting:
+            scheduler.ensure_wave_supervisor()
+            scheduler.table.notify_queue()
+        raise
+    entry_epoch = scheduler.shared_write_epoch
+    if outermost_entry:
+        scheduler.outer_write_sealed = False
     unlock_interrupted = False
+    yielded_cleanly = False
     try:
         if outermost_entry and scheduler.readonly_manifest is not None:
             try:
@@ -345,7 +417,8 @@ async def authorized_shared_edit_scope(
             except BaseException:
                 unlock_interrupted = True
                 raise
-        yield True
+        yield
+        yielded_cleanly = True
     finally:
         try:
             if scheduler.shared_rw_lock.active_writers == 1 and scheduler.contract is not None:
@@ -360,7 +433,7 @@ async def authorized_shared_edit_scope(
                         "Interrupted while unlocking read-only evaluation paths before "
                         "shared/ maintenance; verify `shared/` integrity before resuming waves."
                     )
-                else:
+                elif not scheduler.outer_write_sealed:
                     try:
                         manifest = await asyncio.to_thread(
                             seal_readonly_integrity_manifest,
@@ -370,6 +443,12 @@ async def authorized_shared_edit_scope(
                         scheduler.readonly_manifest = manifest
                         scheduler.workflow.save_checkpoint()
                     except (ValueError, OSError) as seal_err:
+                        if scheduler.readonly_manifest is not None:
+                            with suppress(OSError):
+                                relock_shared_readonly_paths(
+                                    scheduler.workflow.session_directory,
+                                    scheduler.readonly_manifest,
+                                )
                         scheduler.trip_eval_fault(
                             f"Failed to re-seal read-only evaluation paths after maintenance: {seal_err}"
                         )
@@ -388,5 +467,8 @@ async def authorized_shared_edit_scope(
         finally:
             is_outermost_exit = scheduler.shared_rw_lock.release_write()
             if is_outermost_exit:
+                if yielded_cleanly and scheduler.shared_write_epoch == entry_epoch:
+                    scheduler.shared_write_epoch += 1
+                scheduler.outer_write_sealed = False
                 scheduler.ensure_wave_supervisor()
                 scheduler.table.notify_queue()
