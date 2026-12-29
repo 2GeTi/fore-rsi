@@ -25,10 +25,9 @@ if TYPE_CHECKING:
         DeterministicEvalContract,
         EvaluationLadder,
         EvaluationRung,
-        PlannedWaveRun,
+    )
+    from forersi.workflow_runtimes.evaluation.readonly_integrity import (
         ReadonlyIntegrityManifest,
-        WaveCandidateDescriptor,
-        order_wave_candidates_by_affinity,
     )
     from forersi.workflow_runtimes.evaluation.report import (
         ExecutionMode,
@@ -37,6 +36,11 @@ if TYPE_CHECKING:
         ExperimentReportSubmission,
         MetricTarget,
         WarmStateHygieneReceipt,
+    )
+    from forersi.workflow_runtimes.evaluation.wave_planning import (
+        PlannedWaveRun,
+        WaveCandidateDescriptor,
+        order_wave_candidates_by_affinity,
     )
     from forersi.workflow_runtimes.exploration_pool import (
         ACTIVE_EXPLORATION_STATUSES,
@@ -201,10 +205,10 @@ LAZY_EXPORTS = {
     "MemberUsage": "forersi.agent_runtimes.usage.summary:MemberUsage",
     "MetricTarget": "forersi.workflow_runtimes.evaluation.report:MetricTarget",
     "ModelPricing": "forersi.agent_runtimes.usage.summary:ModelPricing",
-    "PlannedWaveRun": "forersi.workflow_runtimes.evaluation.ladder:PlannedWaveRun",
+    "PlannedWaveRun": "forersi.workflow_runtimes.evaluation.wave_planning:PlannedWaveRun",
     "PricingTier": "forersi.agent_runtimes.usage.summary:PricingTier",
     "Quota": "forersi.workflow_runtimes.runtime.agent_scheduler:Quota",
-    "ReadonlyIntegrityManifest": "forersi.workflow_runtimes.evaluation.ladder:ReadonlyIntegrityManifest",
+    "ReadonlyIntegrityManifest": "forersi.workflow_runtimes.evaluation.readonly_integrity:ReadonlyIntegrityManifest",
     "ReferenceBenchmark": "forersi.workflow_runtimes.exploration_pool.task:ReferenceBenchmark",
     "ReferenceSession": "forersi.workflow_runtimes.base_workflow:ReferenceSession",
     "ResolvedKnowledge": "forersi.workflow_runtimes.knowledge.resolver:ResolvedKnowledge",
@@ -236,7 +240,7 @@ LAZY_EXPORTS = {
     "WORKING_REGISTER_FILENAME": "forersi.workflow_runtimes.handoffs.register:WORKING_REGISTER_FILENAME",
     "WarmStateHygieneReceipt": "forersi.workflow_runtimes.evaluation.report:WarmStateHygieneReceipt",
     "WatchdogReports": "forersi.workflow_runtimes.monitoring.watchdog_reports:WatchdogReports",
-    "WaveCandidateDescriptor": "forersi.workflow_runtimes.evaluation.ladder:WaveCandidateDescriptor",
+    "WaveCandidateDescriptor": "forersi.workflow_runtimes.evaluation.wave_planning:WaveCandidateDescriptor",
     "WorkflowHygieneReport": "forersi.workflow_runtimes.workflow_check.hygiene:WorkflowHygieneReport",
     "WorkflowRunner": "forersi.workflow_runtimes.runtime.workflow_runner:WorkflowRunner",
     "WorkflowState": "forersi.workflow_runtimes.types:WorkflowState",
@@ -263,7 +267,7 @@ LAZY_EXPORTS = {
     "load_snapshotted_session_knowledge": "forersi.workflow_runtimes.knowledge.resolver:load_snapshotted_session_knowledge",
     "match_sensitive_principle_paths": "forersi.workflow_runtimes.handoffs.register:match_sensitive_principle_paths",
     "mirror_knowledge_tree": "forersi.workflow_runtimes.knowledge.store:mirror_knowledge_tree",
-    "order_wave_candidates_by_affinity": "forersi.workflow_runtimes.evaluation.ladder:order_wave_candidates_by_affinity",
+    "order_wave_candidates_by_affinity": "forersi.workflow_runtimes.evaluation.wave_planning:order_wave_candidates_by_affinity",
     "provision_workspace_checkout": "forersi.workflow_runtimes.workspaces.provisioning:provision_workspace_checkout",
     "prune_git_worktrees": "forersi.workflow_runtimes.workspaces.provisioning:prune_git_worktrees",
     "rebuild_knowledge_index": "forersi.workflow_runtimes.knowledge.store:rebuild_knowledge_index",

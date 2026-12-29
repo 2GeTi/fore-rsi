@@ -1649,7 +1649,9 @@ def rebase_workflow_checkpoint_file(
             payload["pending_cycle_state"] = rebased_cycle
             changed = True
 
-    from forersi.workflow_runtimes.evaluation.ladder import rebase_readonly_manifest_dict
+    from forersi.workflow_runtimes.evaluation.readonly_integrity import (
+        rebase_readonly_manifest_dict,
+    )
 
     raw_det_sched = payload.get("deterministic_scheduler")
     if isinstance(raw_det_sched, dict):

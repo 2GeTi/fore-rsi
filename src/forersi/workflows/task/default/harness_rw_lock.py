@@ -38,11 +38,13 @@ from typing import TYPE_CHECKING
 
 from forersi.workflow_runtimes.evaluation.ladder import (
     DeterministicEvalContract,
+    validate_contract_env_references,
+)
+from forersi.workflow_runtimes.evaluation.readonly_integrity import (
     ReadonlyIntegrityManifest,
     relock_shared_readonly_paths,
     seal_readonly_integrity_manifest,
     unlock_shared_readonly_paths,
-    validate_contract_env_references,
 )
 
 from .lease_teardown import find_units_requiring_cleanup_command

@@ -22,10 +22,8 @@ from forersi.agent_runtimes.usage.store import (
 )
 from forersi.config import WorkflowConfig
 from forersi.utils.paths import write_private_text
-from forersi.workflow_runtimes.evaluation.ladder import (
-    DeterministicEvalContract,
-    ReadonlyIntegrityManifest,
-)
+from forersi.workflow_runtimes.evaluation.ladder import DeterministicEvalContract
+from forersi.workflow_runtimes.evaluation.readonly_integrity import ReadonlyIntegrityManifest
 from forersi.workflow_runtimes.evaluation.report import ExecutionMode
 from forersi.workflow_runtimes.workgroup import InboxNoticeCheckpoint
 

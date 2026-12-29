@@ -39,29 +39,37 @@ from typing import TYPE_CHECKING, Any
 from loguru import logger
 
 from forersi.reporting import BASELINE_ID
-from forersi.workflow_runtimes.evaluation.ladder import (
-    AUTO_EVAL_AGENT_NAME,
-    MAX_AFFINITY_BYPASS_COUNT,
-    CandidatePrecheckOutcome,
-    DeterministicEvalContract,
+from forersi.workflow_runtimes.evaluation.deterministic_runner import (
     DeterministicEvalResult,
-    PlannedWaveRun,
-    ReadonlyIntegrityManifest,
-    WaveCandidateDescriptor,
     cleanup_orphan_eval_tmp_dirs,
     execute_deterministic_evaluation,
-    order_wave_candidates_by_affinity,
-    relock_shared_readonly_paths,
-    render_contract_cleanup_command,
-    run_candidate_wave_precheck,
-    unlock_shared_readonly_paths,
+)
+from forersi.workflow_runtimes.evaluation.ladder import (
+    AUTO_EVAL_AGENT_NAME,
+    DEFAULT_MILESTONES_RELPATH,
+    DeterministicEvalContract,
+    EvalCommandContext,
+    render_deterministic_command,
 )
 from forersi.workflow_runtimes.evaluation.metrics import compute_ancestors_map
+from forersi.workflow_runtimes.evaluation.readonly_integrity import (
+    ReadonlyIntegrityManifest,
+    relock_shared_readonly_paths,
+    unlock_shared_readonly_paths,
+)
 from forersi.workflow_runtimes.evaluation.report import (
     EXPERIMENT_REPORT_FILENAME,
     ExecutionMode,
     ExperimentMetricResult,
     ParentMetricValue,
+)
+from forersi.workflow_runtimes.evaluation.wave_planning import (
+    MAX_AFFINITY_BYPASS_COUNT,
+    CandidatePrecheckOutcome,
+    PlannedWaveRun,
+    WaveCandidateDescriptor,
+    order_wave_candidates_by_affinity,
+    run_candidate_wave_precheck,
 )
 from forersi.workflow_runtimes.exploration_pool import ExplorationItem
 from forersi.workflow_runtimes.monitoring.activity_log import ActivityRecord, append_activity_record
@@ -966,23 +974,25 @@ class DeterministicEvalScheduler:
                     )
                     active_scope = active_contract.scope_for(evaluation_mode)
                     if active_contract.cleanup_command:
-                        lease.cleanup_command = render_contract_cleanup_command(
+                        lease.cleanup_command = render_deterministic_command(
                             active_contract.cleanup_command,
-                            session_directory=self.workflow.session_directory,
-                            shared_directory=self.workflow.shared_directory,
-                            item_directory=item_dir,
-                            workspace_path=ws_path,
-                            parent_workspace_path=parent_ws,
-                            exploration_id=eid,
-                            evaluation_mode=evaluation_mode,
-                            leased_units=lease.units,
-                            resident_topology=resident_topology,
-                            expected_execution_mode=planned_exec,
-                            topology_key=topology_key,
-                            milestone_file=active_contract.milestone_file,
-                            rung_id=active_rung_id,
-                            evaluation_scope=active_scope,
-                        )
+                            EvalCommandContext.for_item(
+                                session_directory=self.workflow.session_directory,
+                                shared_directory=self.workflow.shared_directory,
+                                item_directory=item_dir,
+                                workspace_path=ws_path,
+                                parent_workspace_path=parent_ws,
+                                exploration_id=eid,
+                                evaluation_mode=evaluation_mode,
+                                leased_units=lease.units,
+                                resident_topology=resident_topology,
+                                expected_execution_mode=planned_exec,
+                                topology_key=topology_key,
+                                milestone_file=active_contract.milestone_file,
+                                rung_id=active_rung_id,
+                                evaluation_scope=active_scope,
+                            ),
+                        )[0]
                     else:
                         lease.cleanup_command = ""
                     if cmd_tmpl := (active_contract.command_for(evaluation_mode) or ""):
@@ -2485,31 +2495,38 @@ class DeterministicEvalScheduler:
         resolved_rung = (
             self.contract.resolve_rung(lease.evaluation_mode) if self.contract is not None else None
         )
-        return render_contract_cleanup_command(
-            raw_cleanup,
-            session_directory=self.workflow.session_directory,
-            shared_directory=self.workflow.shared_directory,
-            item_directory=item_dir,
-            workspace_path=ws_path,
-            parent_workspace_path=parent_ws,
-            exploration_id=eid,
-            evaluation_mode=lease.evaluation_mode,
-            leased_units=lease.units,
-            resident_topology=self.resident_topology_by_group.get(group_label),
-            expected_execution_mode=lease.execution_mode or "cold_start",
-            topology_key=lease.topology_key or "default",
-            milestone_file=(
-                self.contract.milestone_file
-                if self.contract is not None
-                else "artifacts/milestones.jsonl"
+        cleaned = raw_cleanup.strip()
+        if not cleaned:
+            return ""
+        return render_deterministic_command(
+            cleaned,
+            EvalCommandContext.for_item(
+                session_directory=self.workflow.session_directory,
+                shared_directory=self.workflow.shared_directory,
+                item_directory=item_dir,
+                workspace_path=ws_path,
+                parent_workspace_path=parent_ws,
+                exploration_id=eid,
+                evaluation_mode=lease.evaluation_mode,
+                leased_units=lease.units,
+                resident_topology=self.resident_topology_by_group.get(group_label),
+                expected_execution_mode=lease.execution_mode or "cold_start",
+                topology_key=lease.topology_key or "default",
+                milestone_file=(
+                    self.contract.milestone_file
+                    if self.contract is not None
+                    else DEFAULT_MILESTONES_RELPATH
+                ),
+                rung_id=(
+                    resolved_rung.rung_id if resolved_rung is not None else lease.evaluation_mode
+                ),
+                evaluation_scope=(
+                    self.contract.scope_for(lease.evaluation_mode)
+                    if self.contract is not None
+                    else "global"
+                ),
             ),
-            rung_id=(resolved_rung.rung_id if resolved_rung is not None else lease.evaluation_mode),
-            evaluation_scope=(
-                self.contract.scope_for(lease.evaluation_mode)
-                if self.contract is not None
-                else "global"
-            ),
-        )
+        )[0]
 
     def _should_abort_run(self, exploration_id: str, *, inline: bool) -> bool:
         if exploration_id in self._aborted_eval_items:

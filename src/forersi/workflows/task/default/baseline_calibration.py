@@ -33,11 +33,11 @@ from forersi.reporting import (
     group_measurements,
 )
 from forersi.utils.paths import write_private_text
+from forersi.workflow_runtimes.evaluation.deterministic_runner import DeterministicEvalResult
 from forersi.workflow_runtimes.evaluation.ladder import (
     AUTO_EVAL_AGENT_NAME,
     DETERMINISTIC_EVAL_LOG_RELPATH,
     DeterministicEvalContract,
-    DeterministicEvalResult,
 )
 from forersi.workflow_runtimes.evaluation.metrics import (
     ComparisonKey,
