@@ -99,7 +99,6 @@ class ProactiveScoutPlan:
 
 
 _MAX_UNAPPROVED_CURATION_ATTEMPTS = 2
-_MAX_CONSECUTIVE_TURN_FAULTS = 3
 _FAULT_BACKOFF_BASE_SECONDS = 15.0
 _FAULT_BACKOFF_MAX_SECONDS = 300.0
 
@@ -242,8 +241,6 @@ class SidecarKnowledgeLiveWorkflow(
         target_dir = self.resolve_target_session_dir()
         db_file = target_dir / EXPLORATIONS_DIR_NAME / EXPLORATION_DB_FILENAME
         last_unapproved_batch: tuple[str, ...] = ()
-        fault_counts: dict[tuple[object, ...], int] = {}
-        exhausted_fault_keys: set[tuple[object, ...]] = set()
         consecutive_faults = 0
         saw_target_stopped = False
         while (
@@ -256,41 +253,16 @@ class SidecarKnowledgeLiveWorkflow(
             target_live = isinstance(rec, dict) and rec.get("state") == WorkflowState.RUNNING.value
 
             # Stage: resume any precheck-validated `staging_state.json` (`status="pending_review"`)
-            # under the same backoff and circuit-breaker guard before scheduling new authoring turns.
+            # under capped exponential backoff before scheduling new authoring turns.
             steering_feedback = (self.checkpoint.pending_feedback or "").strip()
             wake_reasons_key = tuple(self.checkpoint.pending_wake_reasons)
             staged_state = await asyncio.to_thread(self.read_staged_state)
             if staged_state is not None and staged_state.status == "pending_review":
-                review_trigger_key: tuple[object, ...] = (
-                    "pending_review",
-                    staged_state.base_tree_digest,
-                    tuple(staged_state.changed_files),
-                    steering_feedback,
-                    wake_reasons_key,
-                )
-                if review_trigger_key in exhausted_fault_keys:
-                    if not target_live:
-                        return
-                    with suppress(TimeoutError):
-                        await asyncio.wait_for(
-                            self.wait_for_first_signal(
-                                self.operator_interrupt.wait(),
-                                self.stop_requested.wait(),
-                                self.task.wait_for_stop(),
-                            ),
-                            timeout=2.0,
-                        )
-                    continue
                 saw_target_stopped = False
                 try:
                     resumed_outcome = await self.resume_pending_live_review(workspace_id)
                 except (TimeoutError, AgentTurnError) as err:
                     consecutive_faults += 1
-                    attempts = max(
-                        fault_counts.get(review_trigger_key, 0) + 1,
-                        consecutive_faults,
-                    )
-                    fault_counts[review_trigger_key] = attempts
                     if not target_live:
                         logger.warning(
                             "Standalone sidecar-knowledge-live stopping after pending review "
@@ -298,26 +270,16 @@ class SidecarKnowledgeLiveWorkflow(
                             err,
                         )
                         return
-                    if attempts >= _MAX_CONSECUTIVE_TURN_FAULTS:
-                        exhausted_fault_keys.add(review_trigger_key)
-                        logger.warning(
-                            "Standalone sidecar-knowledge-live tripping circuit breaker after "
-                            "{} consecutive pending-review faults; waiting for new events or "
-                            "operator steering: {}",
-                            attempts,
-                            err,
-                        )
-                        continue
                     backoff_s = min(
                         _FAULT_BACKOFF_MAX_SECONDS,
-                        _FAULT_BACKOFF_BASE_SECONDS * (2 ** (consecutive_faults - 1)),
+                        _FAULT_BACKOFF_BASE_SECONDS
+                        * (2 ** min(max(0, consecutive_faults - 1), 10)),
                     )
                     logger.warning(
                         "Standalone sidecar-knowledge-live isolated transient pending-review "
-                        "fault (attempt {}/{}); preserving staged review state and backing "
-                        "off {:.0f}s before retry: {}",
-                        attempts,
-                        _MAX_CONSECUTIVE_TURN_FAULTS,
+                        "fault (consecutive fault #{}); preserving staged review state and "
+                        "scheduling retry in {:.0f}s: {}",
+                        consecutive_faults,
                         backoff_s,
                         err,
                     )
@@ -332,8 +294,6 @@ class SidecarKnowledgeLiveWorkflow(
                         )
                     continue
                 consecutive_faults = 0
-                fault_counts.clear()
-                exhausted_fault_keys.clear()
                 if resumed_outcome is not None:
                     if not resumed_outcome.approved and staged_state.batch_node_ids:
                         last_unapproved_batch = tuple(staged_state.batch_node_ids)
@@ -401,18 +361,8 @@ class SidecarKnowledgeLiveWorkflow(
                 )
             )
             has_primary_trigger = batch_due or scout_plan.should_scout or has_steering
-            trigger_key: tuple[object, ...] = (
-                (
-                    unprocessed_key if batch_due else (),
-                    scout_plan.trigger_signatures,
-                    steering_feedback,
-                    wake_reasons_key,
-                )
-                if has_primary_trigger
-                else ("pending_draft",)
-            )
             work_due = has_primary_trigger or has_pending_draft
-            if work_due and trigger_key not in exhausted_fault_keys:
+            if work_due:
                 saw_target_stopped = False
                 try:
                     outcome = await self.curate_live_turn(
@@ -430,8 +380,6 @@ class SidecarKnowledgeLiveWorkflow(
                     )
                 except (TimeoutError, AgentTurnError) as err:
                     consecutive_faults += 1
-                    attempts = max(fault_counts.get(trigger_key, 0) + 1, consecutive_faults)
-                    fault_counts[trigger_key] = attempts
                     if not target_live:
                         logger.warning(
                             "Standalone sidecar-knowledge-live stopping after curation fault while "
@@ -439,26 +387,16 @@ class SidecarKnowledgeLiveWorkflow(
                             err,
                         )
                         return
-                    if attempts >= _MAX_CONSECUTIVE_TURN_FAULTS:
-                        exhausted_fault_keys.add(trigger_key)
-                        logger.warning(
-                            "Standalone sidecar-knowledge-live tripping circuit breaker after {} "
-                            "consecutive curation faults on the same trigger; waiting for new "
-                            "settled nodes or operator steering: {}",
-                            attempts,
-                            err,
-                        )
-                        continue
                     backoff_s = min(
                         _FAULT_BACKOFF_MAX_SECONDS,
-                        _FAULT_BACKOFF_BASE_SECONDS * (2 ** (consecutive_faults - 1)),
+                        _FAULT_BACKOFF_BASE_SECONDS
+                        * (2 ** min(max(0, consecutive_faults - 1), 10)),
                     )
                     logger.warning(
                         "Standalone sidecar-knowledge-live isolated transient curation/review "
-                        "fault (attempt {}/{}); preserving draft/review state and backing off "
-                        "{:.0f}s before retry: {}",
-                        attempts,
-                        _MAX_CONSECUTIVE_TURN_FAULTS,
+                        "fault (consecutive fault #{}); preserving draft/review state and "
+                        "scheduling retry in {:.0f}s: {}",
+                        consecutive_faults,
                         backoff_s,
                         err,
                     )
@@ -473,8 +411,6 @@ class SidecarKnowledgeLiveWorkflow(
                         )
                     continue
                 consecutive_faults = 0
-                fault_counts.clear()
-                exhausted_fault_keys.clear()
                 last_unapproved_batch = () if outcome.approved else unprocessed_key
                 if outcome.approved or scout_plan.should_scout or not target_live:
                     continue

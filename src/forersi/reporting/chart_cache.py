@@ -102,7 +102,7 @@ def build_chart_pair_keys(
         f"{'svg' if write_svg else 'nosvg'}{'-wide' if wide_layout else ''}{aspect_tag}"
     )
     milestones_key = (
-        f"milestones-{mode_tag}-v28",
+        f"milestones-{mode_tag}-v29",
         milestones_stem if write_svg else "",
         milestones_axis,
         base_sig,
@@ -115,7 +115,7 @@ def build_chart_pair_keys(
         ),
     )
     search_key = (
-        f"search-{mode_tag}-v28",
+        f"search-{mode_tag}-v29",
         search_stem if write_svg else "",
         search_axis,
         base_sig,
@@ -156,7 +156,7 @@ def build_chart_series_digest(
 ) -> str:
     """Return a 128-bit digest over series data and axis availability (immune to idle clock ticks)."""
     series_key = (
-        "series-v28",
+        "series-v29",
         dpi,
         write_svg,
         animate,

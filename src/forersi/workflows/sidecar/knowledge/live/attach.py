@@ -109,7 +109,6 @@ class AttachedKnowledgeLiveSidecar:
         self._pending_scout_focuses: list[str] = []
         self._consecutive_faults: int = 0
         self._fault_backoff_until: float = 0.0
-        self._exhausted_fault_trigger: tuple[object, ...] | None = None
         self.closing = False
         self._closing_event = asyncio.Event()
 
@@ -135,8 +134,8 @@ class AttachedKnowledgeLiveSidecar:
         ) and cleaned not in self._pending_scout_focuses:
             self._pending_scout_focuses.append(cleaned)
         self.flush_event.set()
+        self._consecutive_faults = 0
         self._fault_backoff_until = 0.0
-        self._exhausted_fault_trigger = None
         self.wake_event.set()
 
     def request_scout(self, focus: str) -> None:
@@ -147,14 +146,36 @@ class AttachedKnowledgeLiveSidecar:
             self.wake_event.set()
 
     async def run(self) -> None:
-        """Single background `while` loop comparing settled pool IDs against `processed_node_ids`."""
+        """Single background `while` loop comparing settled pool IDs against `processed_node_ids`.
+
+        Backoff & recovery flow:
+            [idle] wait for wake_event | closing | parent stop
+            [fault backoff active] wait for wake_event | closing | parent stop | sleep(remaining_backoff)
+                --> on timer expiry retry `maybe_curate()` automatically without waiting for new nodes
+                --> on repeated failures escalate capped exponential backoff (15s -> 30s -> ... -> 300s)
+                    and notify `Watchdog` every `_MAX_ATTACHED_CONSECUTIVE_FAULTS` streak milestone
+                    without permanently locking any trigger key
+        """
         self.wake_event.set()
         while not self._is_stopping():
-            await self.parent.wait_for_first_signal(
-                self.wake_event.wait(),
-                self.parent.stop_requested.wait(),
-                self.parent.task.wait_for_stop(),
-            )
+            remaining_backoff = self._fault_backoff_until - monotonic()
+            if remaining_backoff > 0.0 and not self.flush_event.is_set():
+                await self.parent.wait_for_first_signal(
+                    self.wake_event.wait(),
+                    self._closing_event.wait(),
+                    self.parent.stop_requested.wait(),
+                    self.parent.task.wait_for_stop(),
+                    asyncio.sleep(remaining_backoff),
+                )
+            else:
+                await self.parent.wait_for_first_signal(
+                    self.wake_event.wait(),
+                    self._closing_event.wait(),
+                    self.parent.stop_requested.wait(),
+                    self.parent.task.wait_for_stop(),
+                )
+            if self._is_stopping():
+                break
             self.wake_event.clear()
             explicit = self.flush_event.is_set()
             self.flush_event.clear()
@@ -170,17 +191,20 @@ class AttachedKnowledgeLiveSidecar:
                 backoff_s = min(
                     _ATTACHED_FAULT_BACKOFF_MAX_SECONDS,
                     _ATTACHED_FAULT_BACKOFF_BASE_SECONDS
-                    * (2 ** max(0, self._consecutive_faults - 1)),
+                    * (2 ** min(max(0, self._consecutive_faults - 1), 10)),
                 )
                 self._fault_backoff_until = monotonic() + backoff_s
                 logger.opt(exception=True).warning(
                     "Background `sidecar-knowledge-live` curation pass failed on {} "
-                    "(consecutive fault #{}, backing off {:.0f}s)",
+                    "(consecutive fault #{}, scheduling retry in {:.0f}s)",
                     self.parent.session_directory,
                     self._consecutive_faults,
                     backoff_s,
                 )
-                if self._consecutive_faults >= _MAX_ATTACHED_CONSECUTIVE_FAULTS:
+                if (
+                    self._consecutive_faults >= _MAX_ATTACHED_CONSECUTIVE_FAULTS
+                    and self._consecutive_faults % _MAX_ATTACHED_CONSECUTIVE_FAULTS == 0
+                ):
                     notify_fn = getattr(self.parent, "request_watchdog_review", None)
                     if callable(notify_fn):
                         notify_fn(
@@ -188,6 +212,9 @@ class AttachedKnowledgeLiveSidecar:
                             f"error={type(err).__name__}: {str(err)[:160]})",
                             urgent=False,
                         )
+            else:
+                if self._fault_backoff_until > 0.0 and self._fault_backoff_until <= monotonic():
+                    self._fault_backoff_until = 0.0
 
     def _parent_blocked_by_budget_quota_or_stop(self) -> bool:
         """Return `True` when `parent` is stopping on operator pause/stop, quota exhaustion, or budget/deadline caps."""
@@ -453,33 +480,13 @@ class AttachedKnowledgeLiveSidecar:
                     allow_curation_when_zero_interval=allow_zero_interval,
                 )
                 if has_pending_review:
-                    staged_state = await asyncio.to_thread(sub_wf.read_staged_state)
-                    review_trigger_key: tuple[object, ...] = (
-                        "pending_review",
-                        staged_state.base_tree_digest if staged_state is not None else "",
-                        tuple(staged_state.changed_files) if staged_state is not None else (),
-                        (sub_wf.checkpoint.pending_feedback or "").strip(),
-                        tuple(sub_wf.checkpoint.pending_wake_reasons),
+                    if not explicit_flush and self._fault_backoff_until > monotonic():
+                        return False
+                    resumed_outcome = await sub_wf.resume_pending_live_review(
+                        sub_wf.active_workspace_id
                     )
-                    if not explicit_flush:
-                        if (
-                            self._exhausted_fault_trigger is not None
-                            and self._exhausted_fault_trigger == review_trigger_key
-                        ):
-                            return False
-                        if self._fault_backoff_until > monotonic():
-                            return False
-                    try:
-                        resumed_outcome = await sub_wf.resume_pending_live_review(
-                            sub_wf.active_workspace_id
-                        )
-                    except Exception:
-                        if self._consecutive_faults + 1 >= _MAX_ATTACHED_CONSECUTIVE_FAULTS:
-                            self._exhausted_fault_trigger = review_trigger_key
-                        raise
                     self._consecutive_faults = 0
                     self._fault_backoff_until = 0.0
-                    self._exhausted_fault_trigger = None
                     if (
                         resumed_outcome is not None
                         and not explicit_flush
@@ -584,25 +591,8 @@ class AttachedKnowledgeLiveSidecar:
                 ):
                     return False
 
-                has_primary_trigger = batch_due or scout_plan.should_scout or has_steering
-                trigger_key: tuple[object, ...] = (
-                    (
-                        tuple(unprocessed) if batch_due else (),
-                        scout_plan.trigger_signatures,
-                        (sub_wf.checkpoint.pending_feedback or "").strip(),
-                        tuple(sub_wf.checkpoint.pending_wake_reasons),
-                    )
-                    if has_primary_trigger
-                    else ("pending_draft",)
-                )
-                if not explicit_flush:
-                    if (
-                        self._exhausted_fault_trigger is not None
-                        and self._exhausted_fault_trigger == trigger_key
-                    ):
-                        return False
-                    if self._fault_backoff_until > monotonic():
-                        return False
+                if not explicit_flush and self._fault_backoff_until > monotonic():
+                    return False
 
                 batch_for_turn = (
                     unprocessed
@@ -615,21 +605,15 @@ class AttachedKnowledgeLiveSidecar:
                     )
                     else ()
                 )
-                try:
-                    outcome = await sub_wf.curate_live_turn(
-                        sub_wf.active_workspace_id,
-                        batch_node_ids=batch_for_turn,
-                        scout_plan=scout_plan,
-                        network_reachability=net_state,
-                        pacing=pacing,
-                    )
-                except Exception:
-                    if self._consecutive_faults + 1 >= _MAX_ATTACHED_CONSECUTIVE_FAULTS:
-                        self._exhausted_fault_trigger = trigger_key
-                    raise
+                outcome = await sub_wf.curate_live_turn(
+                    sub_wf.active_workspace_id,
+                    batch_node_ids=batch_for_turn,
+                    scout_plan=scout_plan,
+                    network_reachability=net_state,
+                    pacing=pacing,
+                )
                 self._consecutive_faults = 0
                 self._fault_backoff_until = 0.0
-                self._exhausted_fault_trigger = None
                 return outcome.approved
             finally:
                 latest_interval = resolve_exploration_cadence_policy(
