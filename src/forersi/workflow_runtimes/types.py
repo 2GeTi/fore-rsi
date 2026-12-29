@@ -42,6 +42,7 @@ __all__ = [
     "RoleActivityKind",
     "SingleLineText",
     "WorkflowState",
+    "WorkflowValidationError",
 ]
 
 # Built-in and custom workflows register the initial unedited configuration as exploration `#0`.
@@ -127,3 +128,7 @@ class AgentState(StrEnum):
             AgentState.PAUSED,
             AgentState.QUOTA_EXHAUSTED,
         )
+
+
+class WorkflowValidationError(ValueError):
+    """Intentional workflow submission rejection raised by `validate_*` hooks without rolling back overlays."""

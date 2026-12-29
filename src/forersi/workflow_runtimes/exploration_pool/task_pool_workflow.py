@@ -2218,7 +2218,7 @@ class TaskPoolWorkflow(BaseWorkflow):
             )
         self.workgroups.restore_pending_inboxes(checkpoint.pending_agent_inboxes)
 
-    def _apply_watchdog_pool_mutations(
+    def apply_watchdog_pool_mutations(
         self,
         *,
         invalidate_node_ids: Sequence[str],

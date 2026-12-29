@@ -456,7 +456,7 @@ class MaturePromotionHookRunner:
         """Return True when `<session>/shared/on_mature_promoted.py` or a custom subclass/overlay hook exists."""
         from .workflow import TaskDefaultWorkflow
 
-        overlay = self.workflow.dispatch_overlay(self.workflow.overlay_for_node(exploration_id))
+        overlay = self.workflow.overlay_for_node(exploration_id)
         has_custom_override = type(
             self.workflow
         ).on_mature_promoted is not TaskDefaultWorkflow.on_mature_promoted or (
@@ -531,7 +531,7 @@ class MaturePromotionHookRunner:
         from .workflow import TaskDefaultWorkflow
 
         eid = (item.exploration_id or "").strip()
-        target = self.workflow.dispatch_overlay(self.workflow.overlay_for_node(eid))
+        target = self.workflow.overlay_for_node(eid)
         if target is not None:
             candidate_fn = getattr(target.workflow_cls, "on_mature_promoted", None)
             root_fn = getattr(type(self.workflow), "on_mature_promoted", None)

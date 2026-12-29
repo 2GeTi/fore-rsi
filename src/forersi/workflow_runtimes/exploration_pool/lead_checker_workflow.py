@@ -1495,7 +1495,7 @@ class LeadCheckerPoolWorkflow[
     ) -> dict[str, object]:
         """Shared Watchdog pool invalidation, `mature` demotion, and role-quota repair for Lead+Checker workflows."""
         invalidated, demoted = await asyncio.to_thread(
-            self._apply_watchdog_pool_mutations,
+            self.apply_watchdog_pool_mutations,
             invalidate_node_ids=invalidate_node_ids,
             demote_mature_node_ids=demote_mature_node_ids,
             reason=reason,

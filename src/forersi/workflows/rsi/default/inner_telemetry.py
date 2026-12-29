@@ -204,7 +204,7 @@ def recover_first_lap_switch_on_inner_fault(
          the switched overlay) while `active_workflow.json` still points to the suspect overlay:
          marks `active_workflow.json` `rolled_back` with `fallback_dir` and unlinks any stale
          `.workflow-switch` file so inner `resume` restores the stable baseline atomically via
-         `restore_active_workflow_overlay()` without dual-write conflicts.
+         `WorkflowOverlayController.restore_active_overlay()` without dual-write conflicts.
     """
     if inner_dir is None or not inner_dir.is_dir():
         return None
@@ -282,8 +282,9 @@ def recover_first_lap_switch_on_inner_fault(
 
     runtime_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     # Inner is already stopped in `failed` state: persist `rolled_back` in `active_workflow.json`
-    # and clear any stray `.workflow-switch` so `restore_active_workflow_overlay()` restores
-    # `fallback_target` once on resume without `watch_workflow_switches()` overwriting it.
+    # and clear any stray `.workflow-switch` so `WorkflowOverlayController.restore_active_overlay()`
+    # restores `fallback_target` once on resume without `WorkflowOverlayController.watch_switches()`
+    # overwriting it.
     (runtime_dir / WORKFLOW_SWITCH_REQUEST_NAME).unlink(missing_ok=True)
     write_active_workflow_state(
         inner_dir,

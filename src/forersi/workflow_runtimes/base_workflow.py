@@ -383,7 +383,7 @@ class BaseWorkflow(ABC):
             config_skills=self.config.skills,
             workflow_base_dir=self._workflow_skill_base_dir(),
         )
-        self._sync_scheduler_available_skills()
+        self.sync_scheduler_available_skills()
 
     def refresh_session_skills(
         self,
@@ -402,10 +402,10 @@ class BaseWorkflow(ABC):
                 resolved_extra,
                 additive=True,
             )
-            self._sync_scheduler_available_skills()
+            self.sync_scheduler_available_skills()
         return self.session_skills
 
-    def _sync_scheduler_available_skills(self) -> None:
+    def sync_scheduler_available_skills(self) -> None:
         """Publish active session skill slugs and names to `self.agent_scheduler` for allocation checks."""
         self.agent_scheduler.available_session_skill_names = frozenset(
             {
@@ -432,7 +432,7 @@ class BaseWorkflow(ABC):
         self.session_knowledge_root = assembly.snapshots_root
         self.custom_knowledge_dirs = assembly.custom_dirs
         self._unsnapshotted_custom_kb_dirs = assembly.unsnapshotted_custom_dirs
-        self._sync_scheduler_available_knowledge()
+        self.sync_scheduler_available_knowledge()
 
     def effective_knowledge_roots(self) -> tuple[Path, ...]:
         """Return ordered read-only `KnowledgeStore.package_roots` backed by session snapshots and custom overlays."""
@@ -463,14 +463,14 @@ class BaseWorkflow(ABC):
                 additive=True,
             )
             self.session_knowledge_root = session_knowledge_snapshots_root(self.session_directory)
-            self._sync_scheduler_available_knowledge()
+            self.sync_scheduler_available_knowledge()
             self.on_session_knowledge_refreshed()
         return self.session_knowledge
 
     def on_session_knowledge_refreshed(self) -> None:
         """Optional hook invoked after `refresh_session_knowledge` updates session snapshots."""
 
-    def _sync_scheduler_available_knowledge(self) -> None:
+    def sync_scheduler_available_knowledge(self) -> None:
         """Publish active session knowledge package slugs, names, and categories to `self.agent_scheduler`."""
         self.agent_scheduler.available_session_knowledge_names = frozenset(
             {
@@ -616,7 +616,7 @@ class BaseWorkflow(ABC):
         )
         if updated_skills is not None:
             self.session_skills = updated_skills
-            self._sync_scheduler_available_skills()
+            self.sync_scheduler_available_skills()
 
         updated_knowledge = inherit_reference_session_knowledge(
             self.session_directory,
@@ -626,7 +626,7 @@ class BaseWorkflow(ABC):
         if updated_knowledge is not None:
             self.session_knowledge = updated_knowledge
             self.session_knowledge_root = session_knowledge_snapshots_root(self.session_directory)
-            self._sync_scheduler_available_knowledge()
+            self.sync_scheduler_available_knowledge()
             self.on_session_knowledge_refreshed()
 
     def has_progress_charts(self) -> bool:

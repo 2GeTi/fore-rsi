@@ -615,29 +615,15 @@ class AuditorAgent(BaseAgent):
                     "`action='kick_respawn'` requires a concise `summary` stating the primary-evidence reason."
                 )
             parent = self.workflow.attached_parent
-            match_slot_fn = (
-                getattr(parent, "_match_watchdog_explorer_slot", None)
+            block_reason_fn = (
+                getattr(parent, "watchdog_kick_block_reason", None)
                 if parent is not None
                 else None
             )
-            if callable(match_slot_fn):
-                matched_slot = match_slot_fn(decision.kick_target_member)
-                if matched_slot is not None:
-                    slot_step = str(getattr(matched_slot, "state", ""))
-                    slot_item_id = getattr(matched_slot, "active_item_id", None)
-                    if slot_step == "blind_check":
-                        raise ToolError(
-                            f"`kick_target_member` `{decision.kick_target_member}` is currently "
-                            "awaiting `BLIND_CHECK` verification; use `action='queue_steer'` (or "
-                            "`action='repair_pool'` if settled measurements are invalid) instead "
-                            "of kicking mid-blind-check."
-                        )
-                    if slot_step == "await_experiment" and slot_item_id == "0":
-                        raise ToolError(
-                            f"`kick_target_member` `{decision.kick_target_member}` is waiting at "
-                            "0 tokens on `#0` baseline measurement (`AWAIT_EXPERIMENT`); use "
-                            "`action='queue_steer'` to queue step-boundary guidance instead."
-                        )
+            if callable(block_reason_fn) and (
+                block_reason := block_reason_fn(decision.kick_target_member)
+            ):
+                raise ToolError(block_reason)
             is_blind_fn = (
                 getattr(parent, "is_member_in_blind_check", None) if parent is not None else None
             )
