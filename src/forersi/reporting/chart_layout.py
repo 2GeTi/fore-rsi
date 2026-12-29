@@ -6,7 +6,7 @@
 Owns `ChartScale` across physical raw values (`"raw"`), `#0`-normalized percentage gains
 (`"gain_pct"`), and `#0`-normalized improvement multiples (`"multiple"`), plus deterministic series
 reduction (`select_milestone_chain`, `compute_search_frontier`, `resolve_milestone_coordinates`,
-`resolve_search_coordinates`) consumed by `progress_charts.py` and `ProgressChartsView`.
+`resolve_search_coordinates`) consumed by `chart_models.py`, `progress_charts.py`, and `ProgressChartsView`.
 """
 
 from __future__ import annotations
@@ -234,6 +234,9 @@ class ChartPalette:
     grid: str = "#eaecf0"
     curve_blue: str = "#1668dc"
     curve_glow: str = "#38bdf8"
+    peak_ring_cyan: str = "#0ea5e9"
+    baseline_coral: str = "#e05263"
+    positive_green: str = "#16a34a"
     ref_indigo: str = "#6366f1"
     ref_text: str = "#4f46e5"
     rail_bg: str = "#f1f5f9"
@@ -515,7 +518,7 @@ def build_chart_scale(
 ) -> ChartScale:
     """Construct `ChartScale` for `y_mode` with unambiguous directional Y-axis labeling.
 
-    Called by `progress_charts.render_chart_pair` and `ProgressChartsView`. Pure constructor with
+    Called by `progress_charts._render_chart_pair` and `ProgressChartsView`. Pure constructor with
     automatic safe fallback to `'raw'` if `y_mode` is unsupported on `(direction, baseline)`.
     """
     effective_mode = resolve_effective_y_mode(y_mode, direction, baseline, observations)

@@ -5,7 +5,7 @@
 
 Owns deterministic inflection weighting (`select_milestone_callout_indices`,
 `select_search_callout_indices`) and exact pixel-space bounding-box / leader-segment collision
-solving (`place_milestone_callouts`, `place_search_callouts`) consumed by `progress_charts.py`.
+solving (`place_milestone_callouts`, `place_search_callouts`) consumed by `chart_renderer.py`.
 """
 
 from __future__ import annotations
@@ -68,7 +68,7 @@ def select_milestone_callout_indices(
 ) -> set[int]:
     """Select well-spaced milestone stop indices for major markers, discrete ticks, and callouts.
 
-    Called by `progress_charts.render_milestones_chart` and `place_milestone_callouts`. Pure
+    Called by `chart_renderer.render_milestone_figure` and `place_milestone_callouts`. Pure
     geometric selector with no side effects.
     """
     weights = _compute_inflection_weights(
@@ -94,7 +94,7 @@ def select_search_callout_indices(
 ) -> set[int]:
     """Select well-spaced non-baseline frontier jump indices for major markers and callouts.
 
-    Called by `progress_charts.render_search_chart` and `place_search_callouts`. Pure geometric
+    Called by `chart_renderer.render_search_figure` and `place_search_callouts`. Pure geometric
     selector with no side effects.
     """
     all_ys = [
@@ -132,7 +132,7 @@ def place_milestone_callouts(
 ) -> None:
     """Attach sparse, breathable score + node-ID callouts to `stops` in the active `ChartScale`.
 
-    Called by `progress_charts.render_milestones_chart` after axis bounds and reference lines
+    Called by `chart_renderer.render_milestone_figure` after axis bounds and reference lines
     settle. Mutates `axis` by adding collision-free `AnnotationBbox` artists.
     """
     axes_bbox = axis.get_window_extent(renderer)
@@ -255,7 +255,7 @@ def place_search_callouts(
 ) -> None:
     """Attach non-overlapping, non-crossing leader-line callouts to frontier jumps in `*-search.png`.
 
-    Called by `progress_charts.render_search_chart` after plotting the Pareto step envelope and
+    Called by `chart_renderer.render_search_figure` after plotting the Pareto step envelope and
     trial scatter points. Mutates `axis` by adding collision-free `AnnotationBbox` artists.
     """
     non_baseline = [step for step in frontier_steps if not step.is_baseline]

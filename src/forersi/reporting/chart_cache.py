@@ -72,7 +72,7 @@ def build_chart_pair_keys(
 ) -> tuple[ChartSessionMeta, tuple[object, ...], tuple[object, ...]]:
     """Compute `(render_meta, milestones_key, search_key)` shared by rendering and freshness checks.
 
-    Called by `progress_charts.render_chart_pair` and `are_cached_progress_charts_fresh`. Pure
+    Called by `progress_charts._render_chart_pair` and `are_cached_progress_charts_fresh`. Pure
     key builder with no disk side effects.
     """
     base_sig = _build_chart_series_key(
