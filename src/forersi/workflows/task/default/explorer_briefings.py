@@ -80,7 +80,7 @@ from forersi.workflow_runtimes.monitoring.telemetry_snapshot import (
     summarize_full_evaluation_durations,
 )
 from forersi.workflow_runtimes.standards import resolve_principle_paths
-from forersi.workflow_runtimes.workspaces.change_summary import collect_workspace_numstat_lines
+from forersi.workflow_runtimes.workspaces.diff_collector import collect_workspace_numstat_lines
 from forersi.workflow_runtimes.workspaces.provisioning import is_populated_checkout_directory
 from forersi.workflow_runtimes.workspaces.reclamation import resolve_parent_checkout_source
 

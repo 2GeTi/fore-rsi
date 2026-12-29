@@ -36,7 +36,13 @@ from forersi.workflow_runtimes.monitoring.telemetry_snapshot import (
     SessionTelemetryContext,
     inspect_member_read_cursor,
 )
-from forersi.workflow_runtimes.workspaces import change_summary as ledger_mod
+from forersi.workflow_runtimes.workspaces.change_summary import (
+    collect_item_numstat_lines,
+    collect_item_workspace_deltas,
+    resolve_cumulative_baseline_deltas,
+    resolve_parent_exploration_item,
+)
+from forersi.workflow_runtimes.workspaces.diff_format import WORKSPACE_PATCH_FILENAME
 
 __all__ = [
     "format_inspected_nodes_lines",
@@ -433,7 +439,7 @@ def _format_item_workspace_diff_lines(
     has_patch = bool(
         item.exploration_id
         and ctx.pool.item_file(
-            item.exploration_id, ledger_mod.WORKSPACE_PATCH_FILENAME, name=item.name
+            item.exploration_id, WORKSPACE_PATCH_FILENAME, name=item.name
         ).is_file()
     )
     if eff_ws is None and not has_patch:
@@ -441,7 +447,7 @@ def _format_item_workspace_diff_lines(
 
     out = [
         "  " + ln
-        for ln in ledger_mod.collect_item_numstat_lines(
+        for ln in collect_item_numstat_lines(
             ctx.pool,
             ctx.items_by_id,
             item,
@@ -452,7 +458,7 @@ def _format_item_workspace_diff_lines(
     if eid == BASELINE_ID:
         return out
     if not include_spend:
-        basis_lbl, cum_deltas = ledger_mod.resolve_cumulative_baseline_deltas(
+        basis_lbl, cum_deltas = resolve_cumulative_baseline_deltas(
             ctx.pool, ctx.items_by_id, item, workspace_override=ws_ovr
         )
         c_add, c_rem = sum(a for _, a, _ in cum_deltas), sum(r for _, _, r in cum_deltas)
@@ -470,14 +476,14 @@ def _format_item_workspace_diff_lines(
         not incremental_watchdog_turn
         and root_base is not None
         and not (
-            (p_item := ledger_mod.resolve_parent_exploration_item(item, ctx.items_by_id))
+            (p_item := resolve_parent_exploration_item(item, ctx.items_by_id))
             and p_item.exploration_id == BASELINE_ID
         )
         and eff_ws is not None
         and eff_ws.is_dir()
         and not (
             item.status == "retired"
-            and not ledger_mod.collect_item_workspace_deltas(
+            and not collect_item_workspace_deltas(
                 ctx.pool, ctx.items_by_id, item, workspace_override=ws_ovr
             )
         )
@@ -489,7 +495,7 @@ def _format_item_workspace_diff_lines(
     ):
         out.extend(
             "  " + ln
-            for ln in ledger_mod.collect_item_numstat_lines(
+            for ln in collect_item_numstat_lines(
                 ctx.pool,
                 ctx.items_by_id,
                 item,
@@ -522,7 +528,7 @@ def _format_folded_settled_nodes_lines(
         if feid == BASELINE_ID:
             diff_tag = "baseline"
         else:
-            f_deltas = ledger_mod.collect_item_workspace_deltas(ctx.pool, ctx.items_by_id, fit)
+            f_deltas = collect_item_workspace_deltas(ctx.pool, ctx.items_by_id, fit)
             diff_tag = (
                 f"+{sum(a for _, a, _ in f_deltas)}/-{sum(r for _, _, r in f_deltas)}L "
                 f"across {len(f_deltas)}f"

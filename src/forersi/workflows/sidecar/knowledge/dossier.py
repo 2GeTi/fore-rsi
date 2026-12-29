@@ -53,7 +53,7 @@ from forersi.workflow_runtimes.monitoring.budget_pacing import (
 )
 from forersi.workflow_runtimes.monitoring.telemetry_snapshot import resolve_cache_subdirs
 from forersi.workflow_runtimes.monitoring.watchdog_reports import WatchdogReports
-from forersi.workflow_runtimes.workspaces.change_summary import (
+from forersi.workflow_runtimes.workspaces.diff_format import (
     WORKSPACE_PATCH_FILENAME,
     summarize_artifacts_inventory,
 )

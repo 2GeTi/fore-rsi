@@ -78,7 +78,8 @@ from forersi.workflow_runtimes.monitoring.telemetry_snapshot import (
     summarize_full_evaluation_durations,
 )
 from forersi.workflow_runtimes.monitoring.watchdog_reports import WatchdogReports
-from forersi.workflow_runtimes.workspaces import change_summary as ledger_mod
+from forersi.workflow_runtimes.workspaces.change_summary import build_screen1_footprint_lines
+from forersi.workflow_runtimes.workspaces.diff_collector import collect_session_shared_diff_lines
 from forersi.workflow_runtimes.workspaces.reclamation import inspect_workspace_disk_waterline
 
 if TYPE_CHECKING:
@@ -228,7 +229,7 @@ def build_status_header(
         )
 
     lines.extend(
-        ledger_mod.build_screen1_footprint_lines(
+        build_screen1_footprint_lines(
             ctx.session_dir,
             ctx.pool,
             ctx.items,
@@ -313,7 +314,7 @@ def build_status_header(
             verification_workspaces=verification_workspaces,
         )
     )
-    if shared_diffs := ledger_mod.collect_session_shared_diff_lines(ctx.session_dir):
+    if shared_diffs := collect_session_shared_diff_lines(ctx.session_dir):
         lines.extend(["\nShared directory changes since baseline:", *shared_diffs])
 
     if pulses:

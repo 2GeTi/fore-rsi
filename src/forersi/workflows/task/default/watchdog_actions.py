@@ -39,7 +39,7 @@ from forersi.workflow_runtimes.handoffs.turn_errors import (
 )
 from forersi.workflow_runtimes.monitoring.sidebar_panes import sync_workflow_sidebar_panes
 from forersi.workflow_runtimes.types import AgentState
-from forersi.workflow_runtimes.workspaces.change_summary import (
+from forersi.workflow_runtimes.workspaces.diff_collector import (
     collect_workspace_numstat_lines,
     resolve_clean_parent_git_commit,
 )

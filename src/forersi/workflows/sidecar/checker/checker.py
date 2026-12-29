@@ -65,10 +65,8 @@ from forersi.workflow_runtimes.monitoring.transcript_cursor import READ_TOOL_TOK
 from forersi.workflow_runtimes.standards import resolve_principle_paths
 from forersi.workflow_runtimes.types import RequiredText, SingleLineText
 from forersi.workflow_runtimes.workgroup import Workgroup
-from forersi.workflow_runtimes.workspaces.change_summary import (
-    collect_candidate_diff_coordinates,
-    summarize_artifacts_inventory,
-)
+from forersi.workflow_runtimes.workspaces.change_summary import collect_candidate_diff_coordinates
+from forersi.workflow_runtimes.workspaces.diff_format import summarize_artifacts_inventory
 from forersi.workflow_runtimes.workspaces.provisioning import (
     provision_workspace_checkout_readonly,
     remove_provisioned_workspace,

@@ -56,7 +56,7 @@ from forersi.workflow_runtimes.monitoring.watchdog_reports import WatchdogReport
 from forersi.workflow_runtimes.runtime.session_records import read_workflow_session
 from forersi.workflow_runtimes.standards import resolve_principle_paths
 from forersi.workflow_runtimes.types import WorkflowState
-from forersi.workflow_runtimes.workspaces.change_summary import compute_session_tree_review_digest
+from forersi.workflow_runtimes.workspaces.diff_collector import compute_session_tree_review_digest
 
 from .checkpoint import (
     capture_applied_interventions,

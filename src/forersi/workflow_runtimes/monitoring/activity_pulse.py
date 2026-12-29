@@ -48,7 +48,7 @@ from forersi.workflow_runtimes.monitoring.transcript_cursor import (
     TranscriptCursorStore,
     TranscriptIncrementalCursor,
 )
-from forersi.workflow_runtimes.workspaces.change_summary import collect_git_ref_file_deltas
+from forersi.workflow_runtimes.workspaces.diff_collector import collect_git_ref_file_deltas
 
 __all__ = [
     "InFlightPulseMonitor",

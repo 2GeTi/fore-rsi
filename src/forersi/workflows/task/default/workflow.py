@@ -98,7 +98,7 @@ from forersi.workflow_runtimes.runtime.run_settlement import (
     run_teardown_sequence,
 )
 from forersi.workflow_runtimes.types import WorkflowState
-from forersi.workflow_runtimes.workspaces.change_summary import (
+from forersi.workflow_runtimes.workspaces.diff_collector import (
     collect_workspace_file_deltas,
     resolve_clean_parent_git_commit,
 )

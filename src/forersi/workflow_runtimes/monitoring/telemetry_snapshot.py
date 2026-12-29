@@ -82,7 +82,8 @@ from forersi.workflow_runtimes.monitoring.transcript_cursor import (
     TranscriptIncrementalCursor,
 )
 from forersi.workflow_runtimes.runtime import loader
-from forersi.workflow_runtimes.workspaces import change_summary as ledger_mod
+from forersi.workflow_runtimes.workspaces.change_summary import collect_item_workspace_deltas
+from forersi.workflow_runtimes.workspaces.diff_collector import list_non_ephemeral_shared_files
 from forersi.workflow_runtimes.workspaces.reclamation import inspect_workspace_disk_waterline
 
 __all__ = [
@@ -396,7 +397,7 @@ def load_session_telemetry_context(
     kb_store = KnowledgeStore(resolved, package_roots=tuple(k.directory for k in snap_kbs))
     custom_shared = tuple(
         rel
-        for rel in sorted(ledger_mod.list_non_ephemeral_shared_files(resolved / SHARED_DIR_NAME))
+        for rel in sorted(list_non_ephemeral_shared_files(resolved / SHARED_DIR_NAME))
         if rel not in _STANDARD_SHARED_DOC_NAMES and not rel.startswith("workgroups/")
     )
     return SessionTelemetryContext(
@@ -1651,7 +1652,7 @@ def _compute_structural_io_ledger(
         eid = (it.exploration_id or "").strip()
         if not eid or eid == BASELINE_ID or it.status != "retired" or it.reused_from is not None:
             continue
-        if ledger_mod.collect_item_workspace_deltas(ctx.pool, ctx.items_by_id, it):
+        if collect_item_workspace_deltas(ctx.pool, ctx.items_by_id, it):
             continue
         zero_diff_retired_ids.add(eid)
         zero_diff_retired_nodes += 1
