@@ -263,8 +263,7 @@ class WaveRunnerPool:
                     self.release_all_unstarted_auto_leases()
                     scheduler.trip_eval_fault(
                         f"Deterministic wave supervisor failed after {consecutive_transient_errors} "
-                        f"consecutive I/O/SQLite errors ({type(io_err).__name__}: {io_err})",
-                        urgent_watchdog=True,
+                        f"consecutive I/O/SQLite errors ({type(io_err).__name__}: {io_err})"
                     )
                     consecutive_transient_errors = 0
                 else:
@@ -287,8 +286,7 @@ class WaveRunnerPool:
                 consecutive_transient_errors = 0
                 self.release_all_unstarted_auto_leases()
                 scheduler.trip_eval_fault(
-                    f"Deterministic wave supervisor unexpected error ({type(err).__name__}: {err})",
-                    urgent_watchdog=True,
+                    f"Deterministic wave supervisor unexpected error ({type(err).__name__}: {err})"
                 )
             await workflow.wait_for_first_signal(
                 wake_signal.wait(),
@@ -463,8 +461,7 @@ class WaveRunnerPool:
                     )
                     scheduler.trip_eval_fault(
                         f"Deterministic evaluator cleanup failed on `#{eid}` ({result.kind}): "
-                        f"{result.reason}",
-                        urgent_watchdog=(result.kind == "tamper_detected"),
+                        f"{result.reason}"
                     )
                     return
 
@@ -524,8 +521,7 @@ class WaveRunnerPool:
                     workflow.explorers.wake_all()
                 self.release_group_auto_leases(unit_group)
                 scheduler.trip_eval_fault(
-                    f"Deterministic evaluator {result.kind} on `#{eid}`: {result.reason}",
-                    urgent_watchdog=(result.kind == "tamper_detected"),
+                    f"Deterministic evaluator {result.kind} on `#{eid}`: {result.reason}"
                 )
                 return
         except asyncio.CancelledError:
@@ -698,8 +694,7 @@ class WaveRunnerPool:
                 table.release_item_lease(other_eid, requeue=True)
         scheduler.trip_eval_fault(
             f"Deterministic wave runner on unit group `{group_label}` failed unexpectedly "
-            f"({type(wave_err).__name__}: {wave_err})",
-            urgent_watchdog=True,
+            f"({type(wave_err).__name__}: {wave_err})"
         )
 
     async def _run_standalone_baseline_calibration(

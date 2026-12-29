@@ -148,14 +148,16 @@ class _TemplateSnapshotStore:
                 if evicted > 0:
                     self._generation += 1
                 return evicted
-            targets = [Path(p).expanduser().resolve() for p in paths]
+            targets = [Path(p).expanduser().resolve().as_posix().rstrip("/") for p in paths]
             if not targets:
                 return 0
             to_drop = [
                 root
                 for root in self._snapshots
                 if any(
-                    root == target or root.is_relative_to(target) or target.is_relative_to(root)
+                    (root_str := root.as_posix().rstrip("/")) == target
+                    or root_str.startswith(f"{target}/")
+                    or target.startswith(f"{root_str}/")
                     for target in targets
                 )
             ]
@@ -479,6 +481,16 @@ def format_single_wake_reason(raw_reason: str) -> str:
             return (
                 "Explorers ran consecutive non-advancing candidates with zero external primary "
                 f"sources ({detail})"
+            )
+        if head in ("deterministic_eval_fault", "inner_deterministic_eval_fault"):
+            return (
+                "the 0-token deterministic evaluation pipeline degraded into a fault state and "
+                f"needs live host/harness inspection ({detail})"
+            )
+        if head in ("stalled_experiment_queue_zero_execution", "inner_stalled_experiment_queue"):
+            return (
+                "the evaluation queue is non-empty with zero active executions and no seat "
+                f"advancing it ({detail})"
             )
         if head == "idle_units_with_queued_experiments":
             return (

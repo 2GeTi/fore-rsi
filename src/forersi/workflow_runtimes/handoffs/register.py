@@ -364,9 +364,14 @@ def build_and_persist_working_register(
 
     # Stage: hold exclusive file lock strictly around scratchpad preservation and atomic write.
     reg_file = working_register_path(resolved, active_member)
+    branchless_sidecar = _is_branchless_sidecar_member(active_member)
     with exclusive_file_lock(reg_file.with_suffix(f"{reg_file.suffix}.lock")):
         preserved_scratchpad = _extract_preserved_scratchpad_notes(_read_text_quiet(reg_file))
-        rendered = _attach_seat_scratchpad(body_markdown, notes=preserved_scratchpad)
+        rendered = (
+            body_markdown.rstrip() + "\n"
+            if branchless_sidecar and not preserved_scratchpad
+            else _attach_seat_scratchpad(body_markdown, notes=preserved_scratchpad)
+        )
         write_private_text(reg_file, rendered)
     return rendered, reanchor_paths
 
@@ -376,31 +381,48 @@ def archive_and_clear_seat_scratchpad(
     active_member: str | None = None,
     *,
     reason: str = "",
+    archive_prefix: str = "kick",
 ) -> Path | None:
-    """Archive non-empty seat scratchpad notes on `kick_and_respawn` and reset the scratchpad block.
+    """Archive non-empty seat scratchpad notes and reset the scratchpad block cleanly.
 
-    Called by `base_agent`, `briefing`, `sidecar-watchdog`, and `forersi-maintain` during
-    directional resets. Holds `<seat>.md.lock` across read, archive, and reset.
+    Called on directional resets (`archive_prefix="kick"`), stateless sidecar shift rotations
+    (`archive_prefix="shift"`), and periodic Watchdog reflections (`archive_prefix="reflection"`).
+    Holds `<seat>.md.lock` across read, archive, and reset.
     """
     reg_file = working_register_path(session_directory, active_member)
     if not reg_file.is_file():
         return None
+    clean_prefix = _MEMBER_SLUG_SANITIZE_RE.sub("-", archive_prefix.strip()).strip("-") or "kick"
+    branchless_sidecar = _is_branchless_sidecar_member(active_member)
     with exclusive_file_lock(reg_file.with_suffix(f"{reg_file.suffix}.lock")):
         top_half, notes = _split_register_scratchpad(_read_text_quiet(reg_file))
         archive_path: Path | None = None
         if notes:
-            seq = len(list(reg_file.parent.glob(f"{reg_file.stem}.kick-*.archived.md"))) + 1
-            archive_path = reg_file.with_name(f"{reg_file.stem}.kick-{seq}.archived.md")
+            seq = (
+                len(list(reg_file.parent.glob(f"{reg_file.stem}.{clean_prefix}-*.archived.md"))) + 1
+            )
+            archive_path = reg_file.with_name(f"{reg_file.stem}.{clean_prefix}-{seq}.archived.md")
+            title_suffix = (
+                "Before Kick Respawn"
+                if clean_prefix == "kick"
+                else f"At {clean_prefix.capitalize()} Boundary"
+            )
             header = (
-                f"# Archived Seat Scratchpad Before Kick Respawn (`{active_member or reg_file.stem}`)\n"
-                f"- Kick reason: {reason.strip() or 'directional_reset'}\n\n"
+                f"# Archived Seat Scratchpad {title_suffix} (`{active_member or reg_file.stem}`)\n"
+                f"- Reason: {reason.strip() or 'boundary_reset'}\n\n"
             )
             try:
                 write_private_text(archive_path, header + notes + "\n")
             except OSError as error:
                 logger.warning("Failed to archive seat scratchpad to {}: {}", archive_path, error)
+                return None
         try:
-            write_private_text(reg_file, _attach_seat_scratchpad(top_half, notes=""))
+            cleared_text = (
+                top_half.rstrip() + "\n"
+                if branchless_sidecar
+                else _attach_seat_scratchpad(top_half, notes="")
+            )
+            write_private_text(reg_file, cleared_text)
         except OSError as error:
             logger.warning("Failed to clear seat scratchpad in {}: {}", reg_file, error)
     return archive_path
@@ -496,7 +518,9 @@ def append_working_register_reminder(
         else render_compact_working_register_pointer(
             resolved_session,
             register_file=reg_file,
-            scratchpad_heading=SEAT_SCRATCHPAD_HEADING,
+            scratchpad_heading=(
+                "" if _is_branchless_sidecar_member(active_member) else SEAT_SCRATCHPAD_HEADING
+            ),
             target_session_directory=target_session_directory,
             active_step=active_step,
             active_member=active_member,
@@ -660,6 +684,16 @@ def restore_operator_intent_delivery(
 # ------------------------------------------------------------------
 # Internal scratchpad parsing, staleness checks, and JSONL fallback recovery
 # ------------------------------------------------------------------
+
+
+def _is_branchless_sidecar_member(active_member: str | None) -> bool:
+    """Return `True` for disk-backed sidecar seats (`Watchdog`, `Knowledge`) that own no code branches."""
+    if not active_member or not active_member.strip():
+        return False
+    raw = active_member.strip().lower()
+    wg, _, agent = raw.partition("/")
+    short = agent or wg
+    return wg in ("watchdogs", "knowledge") or short.startswith(("watchdog", "knowledge"))
 
 
 def _read_text_quiet(path: Path) -> str:

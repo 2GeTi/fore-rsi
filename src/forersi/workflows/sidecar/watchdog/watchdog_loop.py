@@ -234,6 +234,7 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
                 agent_state_rows=target_state_rows,
                 items=target_items,
                 pending_agent_inboxes=pre_pending_inboxes,
+                current_review_number=rev_num,
             )
             landed_interventions = max(
                 0, len(intervention_followups) - len(still_open_interventions)
@@ -786,6 +787,14 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
                 wake_reasons=wake_reasons,
             )
             workflow.save_checkpoint()
+            if is_owner_reflection_turn:
+                await asyncio.to_thread(
+                    archive_and_clear_seat_scratchpad,
+                    workflow.session_directory,
+                    auditor.get_full_name(),
+                    reason=f"owner_reflection_cycle_{reflection_cycle_number}",
+                    archive_prefix="reflection",
+                )
             await workflow.rotate_lead_if_needed(
                 auditor,
                 allow_active_worktree_relay=True,

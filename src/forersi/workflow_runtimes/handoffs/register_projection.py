@@ -245,9 +245,13 @@ def render_compact_working_register_pointer(
         WorkflowConfig.WORKING_REGISTER_HEADING,
         "- Live focus: " + " | ".join(focus_bits),
         *intent_lines,
-        (
-            f"- Persistent seat scratchpad: edit `{scratchpad_heading}` at the bottom of "
-            f"`{register_file}` to retain suspended branches and deferred leads across steps and shifts."
+        *(
+            [
+                f"- Persistent seat scratchpad: edit `{scratchpad_heading}` at the bottom of "
+                f"`{register_file}` to retain suspended branches and deferred leads across steps and shifts."
+            ]
+            if scratchpad_heading.strip()
+            else []
         ),
     ]
     hotspots_candidate = target_session / SHARED_DIR_NAME / CODEBASE_HOTSPOTS_FILENAME

@@ -204,6 +204,8 @@ class RsiCheckpoint(LeadCheckerCheckpoint):
     last_self_retire_escalation_watermark: int = 0
     last_zero_eval_burn_bucket: int = 0
     last_process_imbalance_bucket: int = 0
+    last_inner_deterministic_fault_reason: str = ""
+    last_inner_stalled_queue_bucket: int = 0
 
     @field_validator("wake_after_inner_events", mode="after")
     @classmethod

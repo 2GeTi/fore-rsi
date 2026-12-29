@@ -46,6 +46,7 @@ from forersi.workflow_runtimes.exploration_pool import (
 )
 from forersi.workflow_runtimes.exploration_pool.task_state import read_reference_landmarks
 from forersi.workflow_runtimes.handoffs.briefing import read_kick_respawn_counts
+from forersi.workflow_runtimes.monitoring.activity_pulse import read_agent_state_rows
 from forersi.workflow_runtimes.monitoring.budget_pacing import (
     ProportionalPacingSnapshot,
     accumulate_role_spend_buckets,
@@ -109,6 +110,8 @@ _IMMEDIATE_OUTER_WAKE_PREFIXES: tuple[str, ...] = (
     "overlay_rejected",
     "inner_session_",
     "inner_experiment_team_blocked",
+    "inner_deterministic_eval_fault",
+    "inner_stalled_experiment_queue",
     "inner_zero_eval_burn",
     "operator_",
     "coordinator_",
@@ -966,22 +969,24 @@ def evaluate_inner_process_imbalance_wakeups(
     spend_telemetry: Mapping[str, object] | None = None,
     last_zero_eval_burn_bucket: int | None = None,
     last_process_imbalance_bucket: int | None = None,
-) -> tuple[list[str], int | None, int | None]:
-    """Read-only check for genuine inner stalls on `inner_dir` without mutating checkpoint state."""
+    last_deterministic_fault_reason: str | None = None,
+    last_stalled_queue_bucket: int | None = None,
+) -> tuple[list[str], int | None, int | None, str | None, int | None]:
+    """Read-only check for genuine inner stalls and pipeline faults on `inner_dir` without mutating state."""
     if inner_dir is None or not inner_dir.is_dir():
-        return [], None, None
+        return [], None, None, None, None
     rec = read_workflow_session(inner_dir)
     if not isinstance(rec, Mapping) or rec.get("state") != WorkflowState.RUNNING.value:
-        return [], None, None
+        return [], None, None, None, None
 
     try:
         metrics = collect_session_telemetry_metrics(inner_dir)
     except Exception:
-        return [], None, None
+        return [], None, None, None, None
 
     uses_eval = bool(int(metrics.get("uses_eval_pool") or 0))
     if not uses_eval:
-        return [], None, None
+        return [], None, None, None, None
 
     elapsed_s = int(metrics.get("elapsed_seconds") or 0)
     formal_evals = int(metrics.get("formal_evaluations") or 0)
@@ -1031,8 +1036,60 @@ def evaluate_inner_process_imbalance_wakeups(
         if last_process_imbalance_bucket is not None
         else workflow.checkpoint.last_process_imbalance_bucket
     )
+    prior_det_fault = (
+        last_deterministic_fault_reason
+        if last_deterministic_fault_reason is not None
+        else workflow.checkpoint.last_inner_deterministic_fault_reason
+    )
+    prior_stalled_bucket = (
+        last_stalled_queue_bucket
+        if last_stalled_queue_bucket is not None
+        else workflow.checkpoint.last_inner_stalled_queue_bucket
+    )
 
     triggers: list[str] = []
+    det_fault = str(metrics.get("deterministic_fault_reason") or "").strip()
+    next_det_fault: str | None = None
+    if not det_fault:
+        if prior_det_fault:
+            next_det_fault = ""
+    elif det_fault != prior_det_fault:
+        next_det_fault = det_fault
+        safe_det = det_fault[:180].replace("(", "[").replace(")", "]")
+        triggers.append(f"inner_deterministic_eval_fault(reason={safe_det})")
+
+    non_def_q = int(metrics.get("non_deferred_queued_nodes") or 0)
+    exp_running = int(metrics.get("experimenting_nodes") or 0)
+    stalled_q_s = int(metrics.get("stalled_queue_seconds") or 0)
+    interrupted_leases = int(metrics.get("interrupted_leases") or 0)
+    next_stalled_bucket: int | None = None
+    if non_def_q > 0 and exp_running == 0:
+        stall_stride = max(180, window_sec // 2)
+        inner_exp_advancing = any(
+            str(row.get("role") or "") == "Experimenter"
+            and str(row.get("state") or "").strip().lower() == "running"
+            and str(row.get("step") or "").strip().lower()
+            in (
+                "run_experiment",
+                "check_experiments",
+                "study_environment",
+                "deterministic_fault_repair",
+            )
+            for row in read_agent_state_rows(inner_dir)
+        )
+        effective_stall_stride = stall_stride * 2 if inner_exp_advancing else stall_stride
+        if stalled_q_s >= effective_stall_stride:
+            stall_bucket = 1 + (stalled_q_s // stall_stride)
+            if stall_bucket > prior_stalled_bucket:
+                next_stalled_bucket = stall_bucket
+                triggers.append(
+                    f"inner_stalled_experiment_queue("
+                    f"queued={non_def_q},running=0,interrupted_leases={interrupted_leases},"
+                    f"stalled_seconds={stalled_q_s})"
+                )
+    elif prior_stalled_bucket != 0:
+        next_stalled_bucket = 0
+
     next_zero_bucket: int | None = None
     if formal_evals == 0:
         spend_bucket = int(spend_ratio // 0.12)
@@ -1086,7 +1143,7 @@ def evaluate_inner_process_imbalance_wakeups(
             f"{hw_label}{zd_label},"
             f"formal_evals={formal_evals},inner_cost=${inner_cost:.2f})"
         )
-    return triggers, next_zero_bucket, next_imbalance_bucket
+    return triggers, next_zero_bucket, next_imbalance_bucket, next_det_fault, next_stalled_bucket
 
 
 def _is_immediate_outer_wake_reason(reason: str) -> bool:

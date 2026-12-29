@@ -68,6 +68,8 @@ _ROLLBACK_WATERMARK_FIELDS: set[str] = {
     "seen_zero_hardware_retire_watermark",
     "seen_closed_door_streak_watermark",
     "seen_idle_queue_gap_watermark",
+    "seen_stalled_queue_watermark",
+    "seen_deterministic_fault_reason",
     "seen_idle_empty_hw_watermark",
     "seen_queue_backlog_watermark",
     "seen_zero_eval_burn_watermark",
@@ -77,6 +79,7 @@ _ROLLBACK_WATERMARK_FIELDS: set[str] = {
     "seen_target_settled_turns",
     "seen_inner_watchdog_stopped_state",
     "seen_inner_experiment_blocker",
+    "seen_inner_deterministic_fault_reason",
     "seen_inner_retired_streak_watermark",
     "seen_inner_reference_lag_watermark",
     "seen_inner_self_retire_streak_watermark",
@@ -350,6 +353,8 @@ class SidecarWatchdogCheckpoint(LeadCheckerCheckpoint):
     seen_zero_hardware_retire_watermark: int = 0
     seen_closed_door_streak_watermark: int = 0
     seen_idle_queue_gap_watermark: int = 0
+    seen_stalled_queue_watermark: int = 0
+    seen_deterministic_fault_reason: str = ""
     seen_idle_empty_hw_watermark: int = 0
     seen_queue_backlog_watermark: int = 0
     seen_zero_eval_burn_watermark: int = 0
@@ -360,6 +365,7 @@ class SidecarWatchdogCheckpoint(LeadCheckerCheckpoint):
     seen_target_settled_turns: int = 0
     seen_inner_watchdog_stopped_state: str = ""
     seen_inner_experiment_blocker: str = ""
+    seen_inner_deterministic_fault_reason: str = ""
     seen_inner_retired_streak_watermark: int = 0
     seen_inner_reference_lag_watermark: int = 0
     seen_inner_self_retire_streak_watermark: int = 0
@@ -1045,6 +1051,7 @@ def reconcile_pending_interventions(
     agent_state_rows: Sequence[Mapping[str, object]],
     items: Sequence[ExplorationItem],
     pending_agent_inboxes: Mapping[str, Sequence[Mapping[str, object]]] | None = None,
+    current_review_number: int | None = None,
 ) -> tuple[list[str], list[WatchdogInterventionRecord]]:
     """Reconcile prior Watchdog interventions against `pending_agent_inboxes`, live steps, and node outcomes."""
     if not records:
@@ -1071,11 +1078,18 @@ def reconcile_pending_interventions(
             )
             if still_unread_in_inbox:
                 kind_lbl = "queued note" if rec.action == "queue_steer" else "steer notice"
+                age_clause = (
+                    f" for {max(1, current_review_number - rec.review_number)} check-in(s)"
+                    if current_review_number is not None and current_review_number > rec.review_number
+                    else ""
+                )
                 followups.append(
                     f"Check-in #{rec.review_number} {kind_lbl} to `{rec.target}` "
-                    f'("{rec.directive_summary}"): still unread in `pending_agent_inboxes` '
-                    f"(`{rec.target}` is currently `{cur_state}` on `{cur_step or 'idle'}`; "
-                    "avoid sending duplicate steers)."
+                    f'("{rec.directive_summary}"): still unread in `pending_agent_inboxes`'
+                    f"{age_clause} (`{rec.target}` is currently `{cur_state}` on "
+                    f"`{cur_step or 'idle'}`; do not pile up duplicate `queue_steer` notes or "
+                    "repeat passive `observe` if blockage persists; inspect live state and "
+                    "escalate causally via `preempt_steer` or `kick_respawn`)."
                 )
                 still_open.append(rec)
                 continue
@@ -1092,11 +1106,17 @@ def reconcile_pending_interventions(
                 )
             )
             if pending_agent_inboxes is None and rec.action == "queue_steer" and same_inflight_turn:
+                age_clause = (
+                    f" across {max(1, current_review_number - rec.review_number)} check-in(s)"
+                    if current_review_number is not None and current_review_number > rec.review_number
+                    else ""
+                )
                 followups.append(
                     f"Check-in #{rec.review_number} queued note to `{rec.target}` "
-                    f'("{rec.directive_summary}"): waiting for next step boundary (`{rec.target}` '
-                    f"is still inside its in-flight `{cur_step or 'active'}` turn and has not read "
-                    "the queued note yet; avoid sending duplicate steers)."
+                    f'("{rec.directive_summary}"): still waiting for next step boundary'
+                    f"{age_clause} (`{rec.target}` is still inside its in-flight "
+                    f"`{cur_step or 'active'}` turn; avoid stacking duplicate `queue_steer` notes "
+                    "and escalate via `preempt_steer` or `kick_respawn` if the seat is stuck)."
                 )
                 still_open.append(rec)
                 continue

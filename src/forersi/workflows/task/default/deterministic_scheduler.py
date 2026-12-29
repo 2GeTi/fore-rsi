@@ -463,6 +463,7 @@ class DeterministicEvalScheduler:
             if manifest is not None:
                 self.readonly_manifest = manifest
                 self.workflow.save_checkpoint()
+                self.workflow.publish_agent_states()
                 if self.shared_rw_lock.active_writers == 1:
                     self.outer_write_sealed = True
             self.shared_write_epoch += 1
@@ -512,6 +513,7 @@ class DeterministicEvalScheduler:
                     prior_manifest,
                 )
             self.workflow.save_checkpoint()
+            self.workflow.publish_agent_states()
             self.shared_write_epoch += 1
         self.workflow.ensure_worker_pool_capacity()
         self.table.notify_queue()
@@ -599,8 +601,8 @@ class DeterministicEvalScheduler:
             )
         self.table.notify_queue()
 
-    def trip_eval_fault(self, reason: str, *, urgent_watchdog: bool = False) -> None:
-        """Latch `fault_reason`, persist checkpoint, alert Watchdog if urgent, and wake Experimenter LLM."""
+    def trip_eval_fault(self, reason: str) -> None:
+        """Latch `fault_reason`, persist checkpoint & states, alert Watchdog/Coordinator, and wake Experimenter."""
         cleaned = " ".join(reason.split())
         logger.warning("Deterministic evaluator escalated to Experimenter LLM: {}", cleaned)
         self.fault_reason = cleaned
@@ -609,11 +611,23 @@ class DeterministicEvalScheduler:
             reason=f"Deterministic evaluation fault triggered (`{cleaned}`); dedicated fault repair takes precedence."
         )
         self.workflow.save_checkpoint()
+        self.workflow.publish_agent_states()
         self.workflow.ensure_worker_pool_capacity()
-        publish_runtime_hook_alert(self.workflow, f"Deterministic evaluator alert: {cleaned}")
-        if urgent_watchdog and self.workflow.watchdog_sidecar_running:
-            self.workflow.request_watchdog_review(
-                f"deterministic_eval_tamper_or_fault: {cleaned}",
-                urgent=True,
+        safe_reason = cleaned[:180].replace("(", "[").replace(")", "]")
+        publish_runtime_hook_alert(
+            self.workflow,
+            f"deterministic_eval_fault(reason={safe_reason})",
+        )
+        if self.workflow.is_resident_coordinator_enabled():
+            self.workflow.emit_coordinator_event(
+                kind=(
+                    "intent_notice"
+                    if self.workflow.watchdog_sidecar_running
+                    else "escalation_request"
+                ),
+                source="deterministic_scheduler",
+                summary=f"Deterministic evaluator fell back to fault state: {cleaned}",
+                coalesce_key="deterministic_eval_fault",
+                relay_to_team=False,
             )
         self.table.notify_queue()

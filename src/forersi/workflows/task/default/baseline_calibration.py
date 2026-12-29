@@ -281,14 +281,12 @@ async def auto_calibrate_baseline_screen_on_leased_units(
                 rendered_cleanup=screen_res.rendered_cleanup_command,
             )
             scheduler.trip_eval_fault(
-                f"Baseline `#0` fast-screen calibration cleanup failed: {screen_res.reason}",
-                urgent_watchdog=(screen_res.kind == "tamper_detected"),
+                f"Baseline `#0` fast-screen calibration cleanup failed: {screen_res.reason}"
             )
             return [], ""
         if screen_res.kind == "tamper_detected":
             scheduler.trip_eval_fault(
-                f"Baseline `#0` fast-screen calibration tamper_detected: {screen_res.reason}",
-                urgent_watchdog=True,
+                f"Baseline `#0` fast-screen calibration tamper_detected: {screen_res.reason}"
             )
             return [], ""
 

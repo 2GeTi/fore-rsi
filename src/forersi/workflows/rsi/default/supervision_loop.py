@@ -628,6 +628,8 @@ async def run_supervision_subflow(
                     imbalance_reasons,
                     next_zero_eval_bucket,
                     next_imbalance_bucket,
+                    next_det_fault_reason,
+                    next_stalled_queue_bucket,
                 ) = await asyncio.to_thread(
                     evaluate_inner_process_imbalance_wakeups,
                     workflow,
@@ -636,6 +638,10 @@ async def run_supervision_subflow(
                     spend_telemetry=spend_snapshot,
                     last_zero_eval_burn_bucket=workflow.checkpoint.last_zero_eval_burn_bucket,
                     last_process_imbalance_bucket=workflow.checkpoint.last_process_imbalance_bucket,
+                    last_deterministic_fault_reason=(
+                        workflow.checkpoint.last_inner_deterministic_fault_reason
+                    ),
+                    last_stalled_queue_bucket=workflow.checkpoint.last_inner_stalled_queue_bucket,
                 )
                 if imbalance_reasons:
                     resolved_raw_reasons = list(
@@ -704,6 +710,28 @@ async def run_supervision_subflow(
                     and any(r.startswith("inner_process_imbalance(") for r in macro_reasons)
                 ):
                     workflow.checkpoint.last_process_imbalance_bucket = next_imbalance_bucket
+                    watermarks_changed = True
+                if (
+                    next_det_fault_reason is not None
+                    and workflow.checkpoint.last_inner_deterministic_fault_reason
+                    != next_det_fault_reason
+                    and (
+                        next_det_fault_reason == ""
+                        or any(r.startswith("inner_deterministic_eval_fault(") for r in macro_reasons)
+                    )
+                ):
+                    workflow.checkpoint.last_inner_deterministic_fault_reason = next_det_fault_reason
+                    watermarks_changed = True
+                if (
+                    next_stalled_queue_bucket is not None
+                    and workflow.checkpoint.last_inner_stalled_queue_bucket
+                    != next_stalled_queue_bucket
+                    and (
+                        next_stalled_queue_bucket == 0
+                        or any(r.startswith("inner_stalled_experiment_queue(") for r in macro_reasons)
+                    )
+                ):
+                    workflow.checkpoint.last_inner_stalled_queue_bucket = next_stalled_queue_bucket
                     watermarks_changed = True
                 if watermarks_changed and not macro_reasons:
                     workflow.save_checkpoint()

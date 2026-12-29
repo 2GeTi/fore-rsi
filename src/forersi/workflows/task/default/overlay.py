@@ -252,6 +252,10 @@ class WorkflowOverlayController:
         self._running_loop: asyncio.AbstractEventLoop | None = None
         self._syncing_team: bool = False
         self._resync_task: asyncio.Task[None] | None = None
+        self._portable_sync_task: asyncio.Task[None] | None = None
+        self._portable_sync_lock: asyncio.Lock = asyncio.Lock()
+        self._applied_knowledge_sig: tuple[object, ...] | None = None
+        self._applied_skills_sig: tuple[object, ...] | None = None
 
     def bind_running_loop(self) -> None:
         """Cache the active workflow event loop so worker-thread rollbacks marshal safely."""
@@ -588,7 +592,9 @@ class WorkflowOverlayController:
                 logical_source = archived
             if archived is not None and (archived / "workflow.py").is_file():
                 load_dir = archived.resolve()
-            elif src_path is not None and src_path.is_dir() and (src_path / "workflow.py").is_file():
+            elif (
+                src_path is not None and src_path.is_dir() and (src_path / "workflow.py").is_file()
+            ):
                 load_dir = src_path.resolve()
             else:
                 continue
@@ -752,7 +758,9 @@ class WorkflowOverlayController:
                 previous_dir=previous_dir,
                 previous_snapshot_dir=previous_snapshot_dir,
                 switched_at_elapsed_seconds=switched_at,
+                snapshot_portable=False,
             )
+            await self._flush_portable_overlay_sync()
         await self.sync_live_team()
         return overlay
 
@@ -931,12 +939,9 @@ class WorkflowOverlayController:
                 fallback_snapshot_dir=fallback_snapshot,
                 error=rollback_reason,
                 switched_at_elapsed_seconds=switched_at,
-                snapshot_portable=(next_overlay is not None),
+                snapshot_portable=False,
             )
-            if next_overlay is None:
-                portable_active_dir = wf.runtime_directory / PORTABLE_ACTIVE_WORKFLOW_DIR_NAME
-                if portable_active_dir.exists():
-                    remove_directory_tree(portable_active_dir, ignore_errors=True)
+            await self._flush_portable_overlay_sync()
 
         await self.sync_live_team()
         for stale in (*revoked_overlays, *replaced_overlays):
@@ -1006,15 +1011,31 @@ class WorkflowOverlayController:
         wf = self._workflow
         overlay = self.active_overlay
         if overlay is None:
-            wf.knowledge_store.package_roots = self.base_knowledge_roots
+            new_roots = self.base_knowledge_roots
             cap = type(wf)._class_explorer_quota_cap()
+            new_kb_sig: tuple[object, ...] = (new_roots, wf.base_session_knowledge, (), ())
+            new_skills_sig: tuple[object, ...] = (wf.base_session_skills, (), ())
         else:
-            wf.knowledge_store.package_roots = tuple(
-                dict.fromkeys((*overlay.knowledge_dirs, *self.base_knowledge_roots))
-            )
+            new_roots = tuple(dict.fromkeys((*overlay.knowledge_dirs, *self.base_knowledge_roots)))
             cap = overlay.workflow_cls._class_explorer_quota_cap()
-        wf.sync_scheduler_available_knowledge()
-        wf.sync_scheduler_available_skills()
+            new_kb_sig = (
+                new_roots,
+                wf.base_session_knowledge,
+                overlay.snapshotted_extra_knowledge,
+                overlay.resolved_extra_knowledge,
+            )
+            new_skills_sig = (
+                wf.base_session_skills,
+                overlay.snapshotted_extra_skills,
+                overlay.resolved_extra_skills,
+            )
+        wf.knowledge_store.package_roots = new_roots
+        if self._applied_knowledge_sig != new_kb_sig:
+            wf.sync_scheduler_available_knowledge()
+            self._applied_knowledge_sig = new_kb_sig
+        if self._applied_skills_sig != new_skills_sig:
+            wf.sync_scheduler_available_skills()
+            self._applied_skills_sig = new_skills_sig
         wf.explorer_quota_cap = cap
         refresh_ids = set(refresh_explorer_item_ids) if refresh_explorer_item_ids else set()
         for member in tuple(wf.agent_scheduler.active_agents):
@@ -1065,6 +1086,46 @@ class WorkflowOverlayController:
         finally:
             self._syncing_team = False
 
+    def _apply_portable_overlay_sync_on_disk(self, *, has_active: bool) -> None:
+        """Mirror or remove `<session>/runtime/portable_active_workflow` on disk safely."""
+        wf = self._workflow
+        if wf.storage_abandoned:
+            return
+        with suppress(OSError):
+            if has_active:
+                snapshot_active_workflow_overlay(wf.session_directory)
+            else:
+                portable_active_dir = wf.runtime_directory / PORTABLE_ACTIVE_WORKFLOW_DIR_NAME
+                if portable_active_dir.exists():
+                    remove_directory_tree(portable_active_dir, ignore_errors=True)
+
+    async def _flush_portable_overlay_sync(self) -> None:
+        """Serialize portable overlay snapshots under one lock, catching up to latest `_generation`."""
+        wf = self._workflow
+        async with self._portable_sync_lock:
+            while not wf.storage_abandoned:
+                target_gen = self._generation
+                has_active = self.active_overlay is not None
+                await asyncio.to_thread(
+                    self._apply_portable_overlay_sync_on_disk,
+                    has_active=has_active,
+                )
+                if self._generation == target_gen:
+                    break
+
+    def _schedule_portable_overlay_sync(
+        self,
+        active_loop: asyncio.AbstractEventLoop | None,
+    ) -> None:
+        """Keep at most one strong-referenced singleflight task syncing `portable_active_workflow`."""
+        if active_loop is not None and not active_loop.is_closed():
+            if self._portable_sync_task is None or self._portable_sync_task.done():
+                self._portable_sync_task = active_loop.create_task(
+                    self._flush_portable_overlay_sync()
+                )
+        else:
+            self._apply_portable_overlay_sync_on_disk(has_active=(self.active_overlay is not None))
+
     def rollback(
         self,
         failed_overlay: WorkflowOverlay,
@@ -1077,7 +1138,16 @@ class WorkflowOverlayController:
         `failed_overlay.workflow_cls` and marshals host mutations, `wake_all()`, and
         `sync_live_team()` scheduling onto the cached event-loop thread.
         """
-        tb = "".join(traceback.format_exception(type(error), error, error.__traceback__))
+        tb_lines: list[str] = []
+        if error.__traceback__ is not None:
+            tb_lines.append("Traceback (most recent call last):")
+            for frame, lineno in traceback.walk_tb(error.__traceback__):
+                code = frame.f_code
+                tb_lines.append(f'  File "{code.co_filename}", line {lineno}, in {code.co_name}')
+        tb_lines.extend(
+            line.rstrip("\n") for line in traceback.format_exception_only(type(error), error)
+        )
+        tb = "\n".join(tb_lines) + "\n"
         self._rolled_back.add(failed_overlay.workflow_cls)
         current_loop: asyncio.AbstractEventLoop | None = None
         with suppress(RuntimeError):
@@ -1124,18 +1194,21 @@ class WorkflowOverlayController:
             self.active_overlay = next_overlay
             self._generation += 1
             self.apply_active_assets(refresh_explorer_item_ids=unpinned_node_ids)
-            if not self._syncing_team and not wf.shutting_down and wf.task.current_task:
-                active_loop: asyncio.AbstractEventLoop | None = None
-                with suppress(RuntimeError):
-                    active_loop = asyncio.get_running_loop()
-                if active_loop is None:
-                    active_loop = self._running_loop
-                if (
-                    active_loop is not None
-                    and not active_loop.is_closed()
-                    and (self._resync_task is None or self._resync_task.done())
-                ):
-                    self._resync_task = active_loop.create_task(self.sync_live_team())
+            active_loop: asyncio.AbstractEventLoop | None = None
+            with suppress(RuntimeError):
+                active_loop = asyncio.get_running_loop()
+            if active_loop is None:
+                active_loop = self._running_loop
+            has_live_loop = active_loop is not None and not active_loop.is_closed()
+            if (
+                not self._syncing_team
+                and not wf.shutting_down
+                and wf.task.current_task
+                and has_live_loop
+                and (self._resync_task is None or self._resync_task.done())
+            ):
+                assert active_loop is not None
+                self._resync_task = active_loop.create_task(self.sync_live_team())
             fallback_target = (
                 self.active_overlay.source_dir
                 if self.active_overlay is not None
@@ -1167,12 +1240,9 @@ class WorkflowOverlayController:
                     fallback_snapshot_dir=fallback_snapshot,
                     error=tb,
                     switched_at_elapsed_seconds=switched_at,
-                    snapshot_portable=(self.active_overlay is not None),
+                    snapshot_portable=False,
                 )
-                if self.active_overlay is None:
-                    portable_active_dir = wf.runtime_directory / PORTABLE_ACTIVE_WORKFLOW_DIR_NAME
-                    if portable_active_dir.exists():
-                        remove_directory_tree(portable_active_dir, ignore_errors=True)
+                self._schedule_portable_overlay_sync(active_loop if has_live_loop else None)
         elif unpinned_node_ids:
             self.apply_active_assets(refresh_explorer_item_ids=unpinned_node_ids)
         failed_overlay.delegate.__dict__.clear()
@@ -1220,10 +1290,13 @@ class WorkflowOverlayController:
         return default_fn(*args, **kwargs)
 
     async def close(self) -> None:
-        """Cancel and drain any in-flight overlay team resync task during workflow teardown."""
+        """Drain any in-flight overlay team resync and portable snapshot tasks during teardown."""
         if self._resync_task is not None and not self._resync_task.done():
             await drain_tasks_uncancelled((self._resync_task,), cancel=True)
         self._resync_task = None
+        if self._portable_sync_task is not None and not self._portable_sync_task.done():
+            await drain_tasks_uncancelled((self._portable_sync_task,), cancel=False)
+        self._portable_sync_task = None
 
 
 def overlay_versions_root(session_directory: Path) -> Path:

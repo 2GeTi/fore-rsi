@@ -612,6 +612,7 @@ async def retire_agent_onto_successor_seat(
     """Archive `agent` as `RETIRED` in its workgroup and arm a 4D Turn-1 handoff onto its `-2/-3/-4` successor seat."""
     from forersi.agent_runtimes.usage.saved_transcript import discover_saved_members
     from forersi.workflow_runtimes.handoffs.history import persist_rotation_seat_heritage
+    from forersi.workflow_runtimes.handoffs.register import archive_and_clear_seat_scratchpad
 
     wg = agent.workgroup
     workflow = agent.base_workflow
@@ -653,6 +654,14 @@ async def retire_agent_onto_successor_seat(
             predecessor_member=prior_full,
             target_agent_name=successor_name,
         )
+        if role_name in ("Watchdog", "Knowledge"):
+            await asyncio.to_thread(
+                archive_and_clear_seat_scratchpad,
+                workflow.session_directory,
+                prior_full,
+                reason=reason,
+                archive_prefix="shift",
+            )
         write_pending_turn1_briefing(
             runtime_dir,
             successor_full,
@@ -698,7 +707,9 @@ def _scan_unspawned_member_history(
     files = (
         tuple(explicit_files)
         if explicit_files is not None
-        else tuple(list_saved_member_transcript_files(session_directory, workgroup_name, agent_name))
+        else tuple(
+            list_saved_member_transcript_files(session_directory, workgroup_name, agent_name)
+        )
     )
     has_history = bool(files) or bool(
         find_saved_member_harnesses(session_directory, workgroup_name, agent_name)
@@ -755,7 +766,9 @@ def schedule_pending_seat_leases_release(
     except RuntimeError:
         release_pending_seat_leases(session_directory, batch)
         return
-    task = loop.create_task(asyncio.to_thread(release_pending_seat_leases, session_directory, batch))
+    task = loop.create_task(
+        asyncio.to_thread(release_pending_seat_leases, session_directory, batch)
+    )
     _PENDING_LEASE_RELEASE_TASKS.add(task)
     task.add_done_callback(_PENDING_LEASE_RELEASE_TASKS.discard)
 
@@ -941,6 +954,7 @@ async def finalize_quota_failover_handoff(
     import asyncio
 
     from forersi.workflow_runtimes.handoffs.history import persist_rotation_seat_heritage
+    from forersi.workflow_runtimes.handoffs.register import archive_and_clear_seat_scratchpad
 
     if not (prior_short and successor_short and successor_short != prior_short):
         return
@@ -953,6 +967,14 @@ async def finalize_quota_failover_handoff(
         predecessor_member=prior_full,
         target_agent_name=successor_short,
     )
+    if agent.role_name in ("Watchdog", "Knowledge"):
+        await asyncio.to_thread(
+            archive_and_clear_seat_scratchpad,
+            workflow.session_directory,
+            prior_full,
+            reason=f"Quota failover from {prior_full}: {error}",
+            archive_prefix="shift",
+        )
     write_pending_turn1_briefing(
         workflow.workflow_runtime_directory,
         f"{workgroup.workgroup_name}/{successor_short}",
@@ -1029,6 +1051,12 @@ def retire_unspawned_member_onto_successor_seat(
         from forersi.workflow_runtimes.handoffs.register import archive_and_clear_seat_scratchpad
 
         archive_and_clear_seat_scratchpad(session_dir, prior_full, reason=reason)
+    elif kind == "boundary" and role_name in ("Watchdog", "Knowledge"):
+        from forersi.workflow_runtimes.handoffs.register import archive_and_clear_seat_scratchpad
+
+        archive_and_clear_seat_scratchpad(
+            session_dir, prior_full, reason=reason, archive_prefix="shift"
+        )
 
     if role_name != "Checker":
         write_pending_turn1_briefing(
@@ -1485,7 +1513,9 @@ def build_default_boundary_briefing(
             session_companions = list_knowledge_companion_directories(session_kb.parent)
             session_comp_files = list_knowledge_companion_files(session_kb.parent)
             kb_store = getattr(base, "knowledge_store", None)
-            live_store = kb_store if isinstance(kb_store, KnowledgeStore) else KnowledgeStore(session_dir)
+            live_store = (
+                kb_store if isinstance(kb_store, KnowledgeStore) else KnowledgeStore(session_dir)
+            )
             highlights = live_store.session_card_highlights(limit=6)
             card_note = ""
             if highlights:
@@ -1512,7 +1542,11 @@ def build_default_boundary_briefing(
                         else ""
                     )
                     card_bits.append(f"`{rel_display}`{ovr_tag}{probe_tag}")
-                card_note = " Published authoritative cards (supersede pruned mounted copies): " + ", ".join(card_bits) + "."
+                card_note = (
+                    " Published authoritative cards (supersede pruned mounted copies): "
+                    + ", ".join(card_bits)
+                    + "."
+                )
             facts.append(
                 VerifiedFact(
                     source=str(session_kb.resolve()),

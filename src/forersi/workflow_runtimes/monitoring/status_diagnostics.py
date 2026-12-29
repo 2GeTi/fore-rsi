@@ -202,12 +202,15 @@ class HighBurnNodeRow:
 
 @dataclass(frozen=True, slots=True)
 class NodeVelocitySummary:
-    """Empirical node settlement p50, recent token-ROI rows, and high-burn unqueued drags."""
+    """Empirical node settlement p50, recent token-ROI rows, advance lag, and high-burn drags."""
 
     empirical_node_count: int
     settled_p50_seconds: float | None
     recent_rows: tuple[RecentNodeRoiRow, ...]
     high_burn_rows: tuple[HighBurnNodeRow, ...]
+    settled_since_primary_advance: int = 0
+    elapsed_since_primary_advance_seconds: float | None = None
+    has_unmet_external_goal: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -492,8 +495,9 @@ def analyze_node_velocity_and_roi(
     ctx: SessionTelemetryContext,
     *,
     frontier: FrontierSummary,
+    workflow_name: str = "",
 ) -> NodeVelocitySummary | None:
-    """Compute settled empirical node p50, recent token-ROI rows, and high-burn unqueued drags.
+    """Compute settled empirical node p50, recent token-ROI rows, advance lag, and high-burn drags.
 
     Called by `status_header.py` evaluation pipeline rendering.
     Returns `None` when no non-baseline empirical settled or active nodes produce any row.
@@ -538,6 +542,31 @@ def analyze_node_velocity_and_roi(
             )
         )
 
+    settled_since_advance = (
+        pool_mod.compute_settled_since_primary_advance(
+            ctx.items,
+            landmarks=ctx.landmarks,
+            workflow_name=workflow_name,
+        )
+        if settled_emp
+        else 0
+    )
+    elapsed_since_advance: float | None = None
+    if settled_since_advance > 0 and settled_emp:
+        anchor_idx = len(settled_emp) - settled_since_advance - 1
+        anchor_it = settled_emp[anchor_idx] if anchor_idx >= 0 else ctx.items_by_id.get(BASELINE_ID)
+        if anchor_it is not None:
+            raw_end = (
+                anchor_it.completed_at_seconds
+                if anchor_it.completed_at_seconds is not None
+                else anchor_it.measured_at_seconds
+            )
+            if raw_end is not None:
+                elapsed_since_advance = round(
+                    max(0.0, max(0.0, ctx.effective_elapsed_seconds) - float(raw_end)),
+                    1,
+                )
+
     drag_floor_s = max(settled_p50 * 1.25, 900.0) if settled_p50 is not None else 1800.0
     high_burn: list[HighBurnNodeRow] = []
     for it in active:
@@ -549,13 +578,16 @@ def analyze_node_velocity_and_roi(
         toks = int(nu.total_tokens) if nu is not None else 0
         if dur_f >= drag_floor_s or toks >= 250_000:
             high_burn.append(HighBurnNodeRow(eid, dur_f, toks))
-    if not durs and not recent_rows and not high_burn:
+    if not durs and not recent_rows and not high_burn and settled_since_advance <= 0:
         return None
     return NodeVelocitySummary(
         empirical_node_count=len(durs),
         settled_p50_seconds=settled_p50,
         recent_rows=tuple(recent_rows),
         high_burn_rows=tuple(high_burn),
+        settled_since_primary_advance=settled_since_advance,
+        elapsed_since_primary_advance_seconds=elapsed_since_advance,
+        has_unmet_external_goal=frontier.has_unmet_milestone,
     )
 
 

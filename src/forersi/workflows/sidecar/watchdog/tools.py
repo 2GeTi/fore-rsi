@@ -85,7 +85,11 @@ class WatchdogSteer(BaseModel):
         description="Target `<workgroup>/<agent>` (or `<agent>`) logical seat."
     )
     message: RequiredText = Field(
-        description="Direct, candid tech-lead guidance for `target`."
+        description=(
+            "Principle-based guidance stating only goal horizon, violated causal principle, and "
+            "objective firsthand facts or defects (never specific paper IDs, algorithm micro-parameters, "
+            "code patch recipes, or shell/probe commands)."
+        )
     )
 
     @field_validator("target", mode="before")
@@ -147,15 +151,17 @@ class WatchdogDecision(BaseModel):
         default_factory=list,
         description=(
             "List of `{target, message}` entries delivering direct, principle-based feedback "
-            "(goal horizon, causal principle, and objective facts or defects; never code patch recipes)."
+            "(goal horizon, causal principle, and objective facts or defects; never specific paper IDs, "
+            "algorithm micro-parameters, code patch recipes, or shell/probe commands)."
         ),
     )
     queued_steers: list[WatchdogSteer] = Field(
         default_factory=list,
         description=(
             "List of `{target, message}` non-interrupting notes queued into each target's inbox "
-            "for the next step boundary (goal, principle, and objective evidence; leave concrete "
-            "code design to the worker)."
+            "for the next step boundary (goal, principle, and objective evidence; leave literature "
+            "selection, parameter design, and implementation to the worker; avoid stacking onto "
+            "already-unread queued notes when a seat is blocked)."
         ),
     )
     kick_target_member: SingleLineText | None = Field(
@@ -200,12 +206,19 @@ class WatchdogDecision(BaseModel):
             "default `5`; pass `0` to disable periodic reflection while keeping incremental check-ins)."
         ),
     )
-    flush_knowledge_curation: bool = Field(default=False)
+    flush_knowledge_curation: bool = Field(
+        default=False,
+        description=(
+            "Trigger an immediate `sidecar-knowledge-live` curation batch. Restrain when combined "
+            "sidecar spend is already elevated while primary goals stall or recent cards remain untested."
+        ),
+    )
     knowledge_scout_focus: str | None = Field(
         default=None,
         description=(
             "Optional bounded technical blind-spot focus for `sidecar-knowledge-live` (`knowledge-1`) "
-            "to scout asynchronously via primary full-text docs/papers/cloned repos and a `<15s` local probe."
+            "to scout asynchronously via primary full-text docs/papers/cloned repos and a `<15s` local probe. "
+            "Restrain duplicate dispatches when sidecar spend is already high relative to execution progress."
         ),
     )
     next_check_after_seconds: int | None = Field(default=None, ge=1)

@@ -58,6 +58,7 @@ from forersi.workflow_runtimes.monitoring.session_monitor import (
 )
 from forersi.workflow_runtimes.monitoring.telemetry_snapshot import (
     collect_watchdog_poll_metrics,
+    resolve_deterministic_fault_reason,
     summarize_idle_eval_units,
 )
 from forersi.workflow_runtimes.runtime.session_records import read_workflow_session
@@ -203,6 +204,7 @@ class _InnerPollSnapshot:
     task_dir_sig: tuple[int, int] | None
     items: tuple[ExplorationItem, ...]
     blocker: str
+    det_fault_reason: str
     pulses: tuple[MemberInFlightPulse, ...]
     idle_units: tuple[int, int]
     usage: SessionUsageSummary | None
@@ -518,6 +520,7 @@ async def wait_for_watchdog_anomaly(
         i_pulses: tuple[MemberInFlightPulse, ...] = ()
         i_idle_units: tuple[int, int] = (0, 0)
         i_usage: SessionUsageSummary | None = None
+        i_det_fault = ""
         need_i_usage = False
         if not has_own_wd:
             need_i_usage = i_read_ok and (
@@ -535,6 +538,22 @@ async def wait_for_watchdog_anomaly(
             else:
                 i_usage = SessionUsageSummary()
             i_states_payload = load_agent_states_payload(inner_root)
+            i_ckpt_data: Mapping[str, object] | None = None
+            if not isinstance(i_states_payload, Mapping) or (
+                "deterministic_fault_reason" not in i_states_payload
+            ):
+                i_ckpt_file = (
+                    i_runtime / WorkflowConfig.WORKFLOW_RUNTIME_DIR_NAME / CHECKPOINT_FILENAME
+                )
+                if i_ckpt_file.is_file():
+                    with suppress(OSError, json.JSONDecodeError, UnicodeDecodeError):
+                        parsed_ckpt = json.loads(i_ckpt_file.read_text(encoding="utf-8"))
+                        if isinstance(parsed_ckpt, Mapping):
+                            i_ckpt_data = parsed_ckpt
+            i_det_fault = resolve_deterministic_fault_reason(
+                states_payload=i_states_payload,
+                checkpoint_data=i_ckpt_data,
+            )
             i_rows = read_agent_state_rows(inner_root)
             i_pulses = pulse_monitor.sample_session(
                 inner_root,
@@ -569,6 +588,7 @@ async def wait_for_watchdog_anomaly(
             task_dir_sig=i_task_dir_sig,
             items=i_items,
             blocker=i_blocker,
+            det_fault_reason=i_det_fault,
             pulses=i_pulses,
             idle_units=i_idle_units,
             usage=i_usage,
@@ -995,6 +1015,16 @@ async def wait_for_watchdog_anomaly(
                 ckpt.seen_inner_watchdog_stopped_state = ""
 
             if not inner_has_own_watchdog:
+                if not inner_snap.det_fault_reason:
+                    ckpt.seen_inner_deterministic_fault_reason = ""
+                elif inner_snap.det_fault_reason != ckpt.seen_inner_deterministic_fault_reason:
+                    ckpt.seen_inner_deterministic_fault_reason = inner_snap.det_fault_reason
+                    safe_inner_df = (
+                        inner_snap.det_fault_reason[:180].replace("(", "[").replace(")", "]")
+                    )
+                    reasons.append(
+                        f"inner_session({inner_dir.name}): deterministic_eval_fault(reason={safe_inner_df})"
+                    )
                 inner_key = str(resolved_inner)
                 if inner_key not in seeded_inner_keys:
                     pulse_monitor.seed_baseline(inner_key, inner_snap.pulses)
@@ -1030,7 +1060,10 @@ async def wait_for_watchdog_anomaly(
                     inner_snap.task_dir_sig,
                     inner_snap.states_sig,
                 )
-                if inner_snap.pool_write_race or inner_streak_key != poll_cache.last_inner_streak_key:
+                if (
+                    inner_snap.pool_write_race
+                    or inner_streak_key != poll_cache.last_inner_streak_key
+                ):
                     inner_zero_hw_mult = 2 if inner_has_own_watchdog else 1
                     inner_streaks = (
                         await asyncio.to_thread(
@@ -1550,16 +1583,35 @@ def _evaluate_queue_circuit_breakers(
     non_def_q = int(q_metrics.get("non_deferred_queued_nodes") or 0)
     tier1_q = int(q_metrics.get("tier1_screen_verified_full_queued_nodes") or 0)
     free_u = int(q_metrics.get("free_experiment_units") or 0)
+    exp_running_nodes = int(q_metrics.get("experimenting_nodes") or 0)
     idle_gap_s = int(q_metrics.get("idle_units_with_queue_seconds") or 0)
+    stalled_q_s = int(q_metrics.get("stalled_queue_seconds") or 0)
+    interrupted_leases = int(q_metrics.get("interrupted_leases") or 0)
+    det_fault = str(q_metrics.get("deterministic_fault_reason") or "").strip()
     idle_empty_q_s = int(q_metrics.get("idle_hardware_empty_queue_seconds") or 0)
     oldest_q_s = int(q_metrics.get("oldest_queued_wait_seconds") or 0)
+    if not det_fault:
+        ckpt.seen_deterministic_fault_reason = ""
+    elif det_fault != ckpt.seen_deterministic_fault_reason:
+        ckpt.seen_deterministic_fault_reason = det_fault
+        ckpt.unsnooze_role_members(pulses, "Experimenter")
+        safe_det = det_fault[:180].replace("(", "[").replace(")", "]")
+        reasons.append(f"deterministic_eval_fault(reason={safe_det})")
+
     exp_launching = any(
         (p.role or "") == "Experimenter"
         and p.state == "running"
-        and (p.step or "") in ("run_experiment", "check_experiments", "study_environment")
+        and (p.step or "").strip().lower()
+        in (
+            "run_experiment",
+            "check_experiments",
+            "study_environment",
+            "deterministic_fault_repair",
+        )
         and not p.idle_leased_units
         for p in pulses
     )
+    idle_queue_alert_fired = False
     if non_def_q > 0 and free_u > 0:
         if (
             idle_gap_s >= _IDLE_QUEUE_LAUNCH_GRACE_SECONDS
@@ -1571,12 +1623,34 @@ def _evaluate_queue_circuit_breakers(
         ):
             ckpt.seen_idle_queue_gap_watermark = idle_gap_s
             ckpt.unsnooze_role_members(pulses, "Experimenter")
+            idle_queue_alert_fired = True
             reasons.append(
                 f"idle_units_with_queued_experiments("
                 f"queued={non_def_q},free_units={free_u},idle_seconds={idle_gap_s})"
             )
     else:
         ckpt.seen_idle_queue_gap_watermark = 0
+
+    if non_def_q > 0 and exp_running_nodes == 0:
+        if idle_queue_alert_fired:
+            ckpt.seen_stalled_queue_watermark = max(ckpt.seen_stalled_queue_watermark, stalled_q_s)
+        elif (
+            stalled_q_s >= _IDLE_QUEUE_LAUNCH_GRACE_SECONDS
+            and (not exp_launching or stalled_q_s >= _IDLE_QUEUE_LAUNCH_GRACE_SECONDS * 3)
+            and (
+                ckpt.seen_stalled_queue_watermark == 0
+                or stalled_q_s >= ckpt.seen_stalled_queue_watermark + 180
+            )
+        ):
+            ckpt.seen_stalled_queue_watermark = max(1, stalled_q_s)
+            ckpt.unsnooze_role_members(pulses, "Experimenter")
+            reasons.append(
+                f"stalled_experiment_queue_zero_execution("
+                f"queued={non_def_q},running=0,free_units={free_u},"
+                f"interrupted_leases={interrupted_leases},stalled_seconds={stalled_q_s})"
+            )
+    else:
+        ckpt.seen_stalled_queue_watermark = 0
 
     exp_seats = max(
         1,

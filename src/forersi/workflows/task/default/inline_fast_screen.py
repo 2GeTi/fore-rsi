@@ -327,8 +327,7 @@ async def execute_inline_fast_screen(
             )
             lease_settled = True
             scheduler.trip_eval_fault(
-                f"Inline fast-screen cleanup failed on `#{eid}` ({result.kind}): {result.reason}",
-                urgent_watchdog=(result.kind == "tamper_detected"),
+                f"Inline fast-screen cleanup failed on `#{eid}` ({result.kind}): {result.reason}"
             )
             return None
 
@@ -340,8 +339,7 @@ async def execute_inline_fast_screen(
             )
             lease_settled = True
             scheduler.trip_eval_fault(
-                f"Inline fast-screen tamper_detected on `#{eid}`: {result.reason}",
-                urgent_watchdog=True,
+                f"Inline fast-screen tamper_detected on `#{eid}`: {result.reason}"
             )
             raise ValueError(
                 f"Read-only evaluation integrity check failed ({result.reason}). "

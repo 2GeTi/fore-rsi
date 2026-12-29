@@ -14,7 +14,7 @@ import json
 import os
 import sqlite3
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field
 from enum import Enum
@@ -97,6 +97,7 @@ __all__ = [
     "inspect_member_read_cursor",
     "load_session_telemetry_context",
     "resolve_cache_subdirs",
+    "resolve_deterministic_fault_reason",
     "resolve_network_reachability",
     "sample_session_pulses",
     "summarize_cache_corpus",
@@ -145,6 +146,8 @@ class _AgentStatesSnapshot:
     last_hardware_busy_elapsed: float | None = None
     auth_required_harnesses: tuple[str, ...] = ()
     quota_notices: tuple[Mapping[str, object], ...] = ()
+    deterministic_fault_reason: str | None = None
+    deterministic_contract_active: bool | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -190,6 +193,8 @@ class EvaluationQueueSnapshot:
     experimenting_ids: tuple[str, ...] = ()
     standby_wave_ids: tuple[str, ...] = ()
     fit_non_deferred_count: int = 0
+    stalled_queue_seconds: int = 0
+    interrupted_lease_count: int = 0
     det_fault_text: str = ""
     has_det_contract: bool = False
 
@@ -244,6 +249,8 @@ class SessionTelemetryContext:
     )
     experiment_blocker: str | None = None
     quota_notices: tuple[Mapping[str, object], ...] = ()
+    deterministic_fault_reason: str | None = None
+    deterministic_contract_active: bool | None = None
     pool_read_error: str | None = None
     execution_efficiency: pool_mod.ExecutionEfficiencySummary = field(
         default_factory=pool_mod.ExecutionEfficiencySummary
@@ -443,6 +450,8 @@ def load_session_telemetry_context(
         ),
         experiment_blocker=exp_blocker,
         quota_notices=states.quota_notices,
+        deterministic_fault_reason=states.deterministic_fault_reason,
+        deterministic_contract_active=states.deterministic_contract_active,
         pool_read_error=pool_read_error,
         execution_efficiency=pool_mod.summarize_execution_efficiency(res_items),
     )
@@ -486,7 +495,31 @@ def compute_session_team_queueing(
         elapsed_seconds=elapsed_seconds,
         uses_eval_pool=ctx.uses_eval_pool,
         cum_hw_util_pct=resolved_cum_hw_pct,
+        deterministic_fault_reason=q_snap.det_fault_text,
+        deterministic_contract_active=q_snap.has_det_contract,
     )
+
+
+def resolve_deterministic_fault_reason(
+    *,
+    states_payload: Mapping[str, object] | None = None,
+    det_fault_from_states: str | None = None,
+    checkpoint_data: Mapping[str, object] | None = None,
+) -> str:
+    """Resolve `deterministic_fault_reason` from one single source (`agent_states.json` -> checkpoint)."""
+    if det_fault_from_states is not None:
+        return det_fault_from_states.strip()
+    if isinstance(states_payload, Mapping) and "deterministic_fault_reason" in states_payload:
+        raw = states_payload.get("deterministic_fault_reason")
+        return raw.strip() if isinstance(raw, str) else ""
+    det_sched = (
+        checkpoint_data.get("deterministic_scheduler")
+        if isinstance(checkpoint_data, Mapping)
+        else None
+    )
+    if isinstance(det_sched, Mapping):
+        return str(det_sched.get("fault_reason") or "").strip()
+    return ""
 
 
 def resolve_network_reachability(
@@ -651,6 +684,9 @@ def collect_session_telemetry_metrics(
         "free_experiment_units": q_snap.free_units,
         "oldest_queued_wait_seconds": q_snap.oldest_wait_seconds,
         "idle_units_with_queue_seconds": q_snap.idle_gap_seconds,
+        "stalled_queue_seconds": q_snap.stalled_queue_seconds,
+        "interrupted_leases": q_snap.interrupted_lease_count,
+        "deterministic_fault_reason": q_snap.det_fault_text,
         "idle_hardware_empty_queue_seconds": q_snap.idle_empty_queue_seconds,
         "estimated_queue_drain_seconds": q_snap.estimated_drain_seconds,
         "settled_nodes": settled_n,
@@ -794,6 +830,11 @@ def collect_watchdog_poll_metrics(
     uses_eval_pool = _infer_uses_experimenter(
         resolved, res_items, exp_flag, sub_map, states.agent_states
     )
+    fallback_ckpt = (
+        spend_mod.read_checkpoint_json(resolved)
+        if states.deterministic_fault_reason is None
+        else None
+    )
     q_snap = _compute_evaluation_queue_snapshot(
         items=res_items,
         hardware_leases=states.hardware_leases,
@@ -806,6 +847,9 @@ def collect_watchdog_poll_metrics(
         own_elapsed_seconds=(
             own_elapsed if own_elapsed > 0.0 else float(res_usage.active_seconds or 0.0)
         ),
+        checkpoint_data=fallback_ckpt,
+        det_fault_from_states=states.deterministic_fault_reason,
+        det_contract_from_states=states.deterministic_contract_active,
     )
     _, hw_idle_pct = _compute_cumulative_hardware_busy_pct(
         hardware_leases=states.hardware_leases,
@@ -852,6 +896,9 @@ def collect_watchdog_poll_metrics(
         "free_experiment_units": q_snap.free_units,
         "oldest_queued_wait_seconds": q_snap.oldest_wait_seconds,
         "idle_units_with_queue_seconds": q_snap.idle_gap_seconds,
+        "stalled_queue_seconds": q_snap.stalled_queue_seconds,
+        "interrupted_leases": q_snap.interrupted_lease_count,
+        "deterministic_fault_reason": q_snap.det_fault_text,
         "idle_hardware_empty_queue_seconds": q_snap.idle_empty_queue_seconds,
         "eval_duration_p50_sec": round(float(median(eval_durs)), 1) if eval_durs else 0.0,
         "node_duration_p50_sec": round(float(median(durs)), 1) if durs else 0.0,
@@ -932,6 +979,8 @@ def summarize_evaluation_queue_backlog(
         last_hardware_busy_elapsed=ctx.last_hardware_busy_elapsed,
         own_elapsed_seconds=own_elapsed,
         checkpoint_data=ctx.checkpoint_data,
+        det_fault_from_states=ctx.deterministic_fault_reason,
+        det_contract_from_states=ctx.deterministic_contract_active,
         now_epoch=now_epoch,
     )
 
@@ -948,6 +997,8 @@ def _compute_evaluation_queue_snapshot(
     last_hardware_busy_elapsed: float | None = None,
     own_elapsed_seconds: float = 0.0,
     checkpoint_data: Mapping[str, object] | None = None,
+    det_fault_from_states: str | None = None,
+    det_contract_from_states: bool | None = None,
     now_epoch: float | None = None,
 ) -> EvaluationQueueSnapshot:
     """Single-owner queue depth, hardware unit occupancy, and idle-gap calculator."""
@@ -957,15 +1008,17 @@ def _compute_evaluation_queue_snapshot(
         for row in hardware_leases
         if bool(row.get("co_lease_standby")) and (iid := str(row.get("item_id") or "").strip())
     }
+    interrupted_lease_ids = {
+        iid
+        for row in hardware_leases
+        if bool(row.get("interrupted")) and (iid := str(row.get("item_id") or "").strip())
+    }
     exploring_n = 0
     experimenting_ids: list[str] = []
     standby_wave_ids: list[str] = []
     queued_by_id: dict[str, ExplorationItem] = {}
     rec_secs: list[int] = []
-    any_measured = False
     for it in items:
-        if it.measurements or it.prior_stage_evaluations:
-            any_measured = True
         if (
             it.reused_from is None
             and it.experiment_duration_seconds
@@ -975,6 +1028,8 @@ def _compute_evaluation_queue_snapshot(
         if it.status == "exploring":
             exploring_n += 1
         elif it.exploration_id and it.status == "experimenting":
+            if it.exploration_id in interrupted_lease_ids:
+                continue
             (
                 standby_wave_ids if it.exploration_id in standby_lease_ids else experimenting_ids
             ).append(it.exploration_id)
@@ -988,6 +1043,16 @@ def _compute_evaluation_queue_snapshot(
         for u in raw_u
         if str(u).strip()
     }
+    active_leased_units = {
+        str(u).strip()
+        for row in hardware_leases
+        if not bool(row.get("interrupted"))
+        and not bool(row.get("co_lease_standby"))
+        and isinstance(raw_u := row.get("units"), list)
+        for u in raw_u
+        if str(u).strip()
+    }
+    interrupted_lease_count = sum(1 for row in hardware_leases if bool(row.get("interrupted")))
     total_units = max(experiment_resource_units, len(leased_units))
     free_units = (
         min(total_units, free_experiment_units)
@@ -1006,12 +1071,19 @@ def _compute_evaluation_queue_snapshot(
         mode = str(row.get("evaluation_mode") or "full").strip() or "full"
         tier = str(row.get("tier") or _infer_queued_item_tier(q_it, mode)).strip()
         req_u = max(1, _coerce_int(row.get("required_units")) or int(q_it.required_units))
+        q_el = row.get("queued_at_elapsed")
         qat = row.get("queued_at_epoch")
-        wait_s = (
-            max(0, round(now - float(qat)))
-            if isinstance(qat, int | float) and not isinstance(qat, bool) and float(qat) > 0.0
-            else None
-        )
+        if (
+            own_elapsed_seconds > 0.0
+            and isinstance(q_el, int | float)
+            and not isinstance(q_el, bool)
+            and float(q_el) >= 0.0
+        ):
+            wait_s: int | None = max(0, round(own_elapsed_seconds - float(q_el)))
+        elif isinstance(qat, int | float) and not isinstance(qat, bool) and float(qat) > 0.0:
+            wait_s = max(0, round(now - float(qat)))
+        else:
+            wait_s = None
         queue_rows.append(
             QueuedExperimentRow(
                 item_id=qid,
@@ -1043,35 +1115,47 @@ def _compute_evaluation_queue_snapshot(
 
     non_def = [r for r in queue_rows if not r.deferred]
     fit_non_def = [r for r in non_def if r.required_units <= free_units] if free_units > 0 else []
-    oldest_wait_s = max((r.wait_seconds for r in non_def if r.wait_seconds is not None), default=0)
-    oldest_fit_s = max(
-        (r.wait_seconds for r in fit_non_def if r.wait_seconds is not None), default=0
+    oldest_wait_s: int | None = max(
+        (r.wait_seconds for r in non_def if r.wait_seconds is not None),
+        default=None,
+    )
+    oldest_fit_s: int | None = max(
+        (r.wait_seconds for r in fit_non_def if r.wait_seconds is not None),
+        default=None,
     )
 
+    since_last_busy_s: int | None = None
+    if last_hardware_busy_elapsed is not None:
+        since_last_busy_s = max(0, round(own_elapsed_seconds - last_hardware_busy_elapsed))
+    elif last_hardware_busy_epoch is not None:
+        since_last_busy_s = max(0, round(now - last_hardware_busy_epoch))
+
     idle_gap_s = 0
+    stalled_queue_s = 0
     idle_empty_q_s = 0
-    if fit_non_def and free_units > 0 and not leased_units and not experimenting_ids:
-        if last_hardware_busy_elapsed is not None:
-            idle_gap_s = max(0, round(own_elapsed_seconds - last_hardware_busy_elapsed))
-            if oldest_fit_s > 0:
-                idle_gap_s = min(idle_gap_s, oldest_fit_s)
-        elif last_hardware_busy_epoch is not None:
-            idle_gap_s = max(0, round(now - last_hardware_busy_epoch))
-            if oldest_fit_s > 0:
-                idle_gap_s = min(idle_gap_s, oldest_fit_s)
-        elif not any_measured:
+    if non_def and not active_leased_units and not experimenting_ids:
+        if since_last_busy_s is not None and oldest_wait_s is not None:
+            stalled_queue_s = min(since_last_busy_s, oldest_wait_s)
+        elif oldest_wait_s is not None:
+            stalled_queue_s = oldest_wait_s
+        elif since_last_busy_s is not None:
+            stalled_queue_s = since_last_busy_s
+    if fit_non_def and free_units > 0 and not active_leased_units and not experimenting_ids:
+        if since_last_busy_s is not None and oldest_fit_s is not None:
+            idle_gap_s = min(since_last_busy_s, oldest_fit_s)
+        elif oldest_fit_s is not None:
             idle_gap_s = oldest_fit_s
+        elif since_last_busy_s is not None:
+            idle_gap_s = since_last_busy_s
     elif (
         not non_def
         and total_units > 0
         and free_units > 0
-        and not leased_units
+        and not active_leased_units
         and not experimenting_ids
     ):
-        if last_hardware_busy_elapsed is not None:
-            idle_empty_q_s = max(0, round(own_elapsed_seconds - last_hardware_busy_elapsed))
-        elif last_hardware_busy_epoch is not None:
-            idle_empty_q_s = max(0, round(now - last_hardware_busy_epoch))
+        if since_last_busy_s is not None:
+            idle_empty_q_s = since_last_busy_s
         else:
             own_measured_ends = [
                 float(it.completed_at_seconds)
@@ -1100,11 +1184,18 @@ def _compute_evaluation_queue_snapshot(
         if isinstance(checkpoint_data, Mapping)
         else None
     )
-    det_fault_txt = (
-        str(det_sched.get("fault_reason") or "").strip() if isinstance(det_sched, Mapping) else ""
+    det_fault_txt = resolve_deterministic_fault_reason(
+        det_fault_from_states=det_fault_from_states,
+        checkpoint_data=checkpoint_data,
     )
     has_det_contract = (
-        isinstance(det_sched.get("contract"), Mapping) if isinstance(det_sched, Mapping) else False
+        det_contract_from_states
+        if det_contract_from_states is not None
+        else (
+            isinstance(det_sched.get("contract"), Mapping)
+            if isinstance(det_sched, Mapping)
+            else False
+        )
     )
     return EvaluationQueueSnapshot(
         exploring_nodes=exploring_n,
@@ -1114,7 +1205,7 @@ def _compute_evaluation_queue_snapshot(
         experimenting_nodes=len(experimenting_ids),
         total_units=total_units,
         free_units=free_units,
-        oldest_wait_seconds=oldest_wait_s,
+        oldest_wait_seconds=oldest_wait_s or 0,
         idle_gap_seconds=idle_gap_s,
         idle_empty_queue_seconds=idle_empty_q_s,
         estimated_drain_seconds=est_drain_s,
@@ -1122,6 +1213,8 @@ def _compute_evaluation_queue_snapshot(
         experimenting_ids=tuple(experimenting_ids),
         standby_wave_ids=tuple(standby_wave_ids),
         fit_non_deferred_count=len(fit_non_def),
+        stalled_queue_seconds=stalled_queue_s,
+        interrupted_lease_count=interrupted_lease_count,
         det_fault_text=det_fault_txt,
         has_det_contract=has_det_contract,
     )
@@ -1589,6 +1682,13 @@ def _parse_agent_states_fields(payload: Mapping[str, object] | None) -> _AgentSt
                     ag := str(entry.get("agent") or "").strip()
                 ):
                     agent_states[f"{wg}/{ag}"] = entry
+    det_fault_val: str | None = None
+    if "deterministic_fault_reason" in payload:
+        raw_df = payload.get("deterministic_fault_reason")
+        det_fault_val = raw_df.strip() if isinstance(raw_df, str) else ""
+    det_contract_val: bool | None = (
+        raw_dc if isinstance(raw_dc := payload.get("deterministic_contract_active"), bool) else None
+    )
     return _AgentStatesSnapshot(
         agent_states=agent_states,
         hardware_leases=hardware_leases,
@@ -1599,6 +1699,8 @@ def _parse_agent_states_fields(payload: Mapping[str, object] | None) -> _AgentSt
         last_hardware_busy_elapsed=last_hw_busy_elapsed,
         auth_required_harnesses=tuple(sorted(auth_slots)),
         quota_notices=quota_notices,
+        deterministic_fault_reason=det_fault_val,
+        deterministic_contract_active=det_contract_val,
     )
 
 
@@ -1628,6 +1730,39 @@ def _count_formal_evaluations(items: Sequence[ExplorationItem]) -> int:
         for it in items
         if it.prior_stage_evaluations or any(m.value is not None for m in it.measurements)
     )
+
+
+def _count_trailing_zero_diff_local_retirements(
+    ctx: SessionTelemetryContext,
+    *,
+    zero_diff_retired_ids: Collection[str] | None = None,
+) -> int:
+    """Count trailing substantive zero-hardware retired nodes with zero workspace code changes (`+0/-0`)."""
+    ordered = [
+        it
+        for _, it in sorted(
+            enumerate(ctx.items),
+            key=lambda e: pool_mod.item_settlement_order_key(e[0], e[1]),
+        )
+        if it.exploration_id not in (None, BASELINE_ID)
+        and it.reused_from is None
+        and it.status in ("mature", "retired")
+    ]
+    streak = 0
+    for it in reversed(ordered):
+        if pool_mod.is_unprobed_draft_retirement(it):
+            continue
+        eid = (it.exploration_id or "").strip()
+        if not eid or it.status != "retired" or not pool_mod.is_zero_hardware_local_retirement(it):
+            break
+        is_zero_diff = (
+            eid in zero_diff_retired_ids
+            if zero_diff_retired_ids is not None
+            else not collect_item_workspace_deltas(ctx.pool, ctx.items_by_id, it)
+        )
+        if is_zero_diff:
+            streak += 1
+    return streak
 
 
 def _compute_structural_io_ledger(
@@ -1746,6 +1881,9 @@ def _compute_structural_io_ledger(
         "in_node_spend_share_pct": in_share_pct,
         "off_node_spend_share_pct": off_share_pct,
         "zero_diff_retired_nodes": zero_diff_retired_nodes,
+        "trailing_zero_diff_local_retire_streak": _count_trailing_zero_diff_local_retirements(
+            ctx, zero_diff_retired_ids=zero_diff_retired_ids
+        ),
         "zero_diff_retired_cost_usd": round(zero_diff_retired_usd, 4),
         "zero_diff_retired_tokens": zero_diff_retired_tok,
         "zero_diff_retired_spend_share_pct": zero_diff_retired_share_pct,

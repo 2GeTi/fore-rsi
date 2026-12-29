@@ -257,6 +257,8 @@ def compute_team_queueing_snapshot(
     elapsed_seconds: float,
     uses_eval_pool: bool,
     cum_hw_util_pct: float | None = None,
+    deterministic_fault_reason: str | None = None,
+    deterministic_contract_active: bool | None = None,
 ) -> TeamQueueingSnapshot:
     """Compute dimensionless physical supply-demand ratios from structured telemetry inputs."""
     live_explorers = [
@@ -291,9 +293,7 @@ def compute_team_queueing_snapshot(
         ),
     )
 
-    explorer_active_seats = sum(
-        1 for e in live_explorers if str(e.get("state") or "") == "running"
-    )
+    explorer_active_seats = sum(1 for e in live_explorers if str(e.get("state") or "") == "running")
     explorer_waiting_seats = sum(
         1
         for e in live_explorers
@@ -307,15 +307,20 @@ def compute_team_queueing_snapshot(
         else None
     )
     det_fault = (
-        str(det_sched.get("fault_reason") or "").strip() or None
-        if isinstance(det_sched, Mapping)
-        else None
+        deterministic_fault_reason.strip() or None
+        if deterministic_fault_reason is not None
+        else (
+            str(det_sched.get("fault_reason") or "").strip() or None
+            if isinstance(det_sched, Mapping)
+            else None
+        )
     )
-    det_active = bool(
-        isinstance(det_sched, Mapping)
-        and isinstance(det_sched.get("contract"), Mapping)
-        and det_fault is None
+    has_det_contract = (
+        bool(deterministic_contract_active)
+        if deterministic_contract_active is not None
+        else (isinstance(det_sched, Mapping) and isinstance(det_sched.get("contract"), Mapping))
     )
+    det_active = bool(has_det_contract and det_fault is None)
 
     activity_records = read_activity_records(session_dir)
     step_durs: dict[str, list[float]] = {}
@@ -578,9 +583,7 @@ def compute_team_queueing_snapshot(
         queued_to_free_units_ratio=queued_to_free,
         queued_to_total_units_ratio=queued_to_total,
         oldest_queued_wait_seconds=max(0, int(q_stats.get("oldest_wait_seconds") or 0)),
-        idle_hardware_empty_queue_seconds=max(
-            0, int(q_stats.get("idle_empty_queue_seconds") or 0)
-        ),
+        idle_hardware_empty_queue_seconds=max(0, int(q_stats.get("idle_empty_queue_seconds") or 0)),
         pending_check_count=pending_check_count,
         deterministic_contract_active=det_active,
         deterministic_fault_reason=det_fault,

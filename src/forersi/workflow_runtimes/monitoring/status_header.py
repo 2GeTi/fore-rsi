@@ -471,7 +471,10 @@ def build_session_overview(
     ) or ctx.quota_notices
     lines.extend(
         _format_action_ownership_lines(
-            ctx, live_auth, live_qnotices, task_state.read_task_stop(sdir)
+            ctx,
+            live_auth,
+            live_qnotices,
+            task_state.read_task_stop(sdir),
         )
     )
 
@@ -770,14 +773,25 @@ def _format_global_structural_io_ledger_line(
             if recent_win_s >= 60
             else ""
         )
+        zhw_streak = int(metrics.get("zero_hardware_retire_streak") or 0)
+        zdiff_streak = int(metrics.get("trailing_zero_diff_local_retire_streak") or 0)
+        free_u_m = int(metrics.get("free_experiment_units") or 0)
+        tot_u_m = int(metrics.get("experiment_resource_units") or 0)
+        zhw_tail = (
+            f", trailing zero-hw local self-retires {zhw_streak} "
+            f"({zdiff_streak} with +0/-0 diff"
+            f"{f', {free_u_m}/{tot_u_m} unit(s) free' if tot_u_m > 0 else ''})"
+            if zhw_streak > 0
+            else ""
+        )
         hw_clause = (
             f"eval hardware busy {float(metrics.get('eval_hardware_busy_pct') or 0.0):.0f}%/"
             f"idle {float(metrics.get('eval_hardware_idle_pct') or 0.0):.0f}% cum{recent_hw_tail} "
             f"({int(metrics.get('experimenting_nodes') or 0)} running, "
             f"{int(metrics.get('queued_for_experiment_nodes') or 0)} queued across "
-            f"{int(metrics.get('experiment_resource_units') or 0)} unit(s), "
+            f"{tot_u_m} unit(s), "
             f"{int(metrics.get('formal_evaluations') or 0)} formal eval(s), "
-            f"{mature_n}/{settled_n} promoted{reuse_tail})"
+            f"{mature_n}/{settled_n} promoted{zhw_tail}{reuse_tail})"
         )
     else:
         hw_clause = f"candidates {mature_n}/{settled_n} promoted"
@@ -1002,11 +1016,23 @@ def _format_evaluation_queue_line(
         extras.append(f"0-token evaluator escalated ({q_snap.det_fault_text})")
     elif q_snap.has_det_contract:
         extras.append("0-token EvaluationLadder contract active")
+    if q_snap.interrupted_lease_count > 0:
+        extras.append(
+            f"{q_snap.interrupted_lease_count} interrupted/quarantined lease(s) holding units"
+        )
     if q_snap.fit_non_deferred_count > 0 and q_snap.free_units > 0:
         gap_lbl = f" for {q_snap.idle_gap_seconds}s" if q_snap.idle_gap_seconds > 0 else ""
         extras.append(
             f"idle window: {q_snap.free_units} free unit(s){gap_lbl} with "
             f"{q_snap.fit_non_deferred_count} runnable item(s) waiting"
+        )
+    elif (
+        q_snap.non_deferred_queued_nodes > 0
+        and q_snap.experimenting_nodes == 0
+        and q_snap.stalled_queue_seconds > 0
+    ):
+        extras.append(
+            f"stalled queue with 0 active executions for {format_seconds(q_snap.stalled_queue_seconds)}"
         )
     if q_snap.estimated_drain_seconds > 0:
         extras.append(f"est. drain ~{q_snap.estimated_drain_seconds}s")
@@ -1151,7 +1177,10 @@ def _format_idle_hardware_explorer_grind_line(
 def _format_node_velocity_and_roi_line(
     ctx: SessionTelemetryContext, *, frontier: FrontierSummary
 ) -> str:
-    summary = analyze_node_velocity_and_roi(ctx, frontier=frontier)
+    wf_name, _ = spend_mod.resolve_session_workflow_and_external_refs(
+        ctx.session_dir, checkpoint_data=ctx.checkpoint_data
+    )
+    summary = analyze_node_velocity_and_roi(ctx, frontier=frontier, workflow_name=wf_name)
     if summary is None:
         return ""
     clauses: list[str] = []
@@ -1159,6 +1188,17 @@ def _format_node_velocity_and_roi_line(
         clauses.append(
             f"p50 `{format_seconds(round(summary.settled_p50_seconds))}` across "
             f"{summary.empirical_node_count} empirical node(s)"
+        )
+    if summary.settled_since_primary_advance > 0:
+        lag_dur = (
+            f" over {format_seconds(round(summary.elapsed_since_primary_advance_seconds))}"
+            if summary.elapsed_since_primary_advance_seconds is not None
+            else ""
+        )
+        goal_lbl = ", external target unmet" if summary.has_unmet_external_goal else ""
+        clauses.append(
+            f"{summary.settled_since_primary_advance} settled since last primary advance"
+            f"{lag_dur}{goal_lbl}"
         )
     if summary.recent_rows:
         recent_entries = [
