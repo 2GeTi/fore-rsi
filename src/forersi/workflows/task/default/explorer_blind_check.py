@@ -26,6 +26,7 @@ Blind-check settlement flow:
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Sequence
 from contextlib import suppress
 from typing import TYPE_CHECKING, Any
 
@@ -66,8 +67,66 @@ if TYPE_CHECKING:
     from .explorer_seats import ExplorerSeatManager
 
 __all__ = [
+    "CHECKER_FOLLOWUP_NOTES_HEADER",
     "ExplorerBlindCheckRunner",
+    "extract_checker_followup_notes",
+    "merge_checker_followup_into_causal_notes",
 ]
+
+CHECKER_FOLLOWUP_NOTES_HEADER = "Blind Checker follow-up notes:"
+
+
+def _clean_followup_notes(raw_notes: Sequence[object] | None) -> list[str]:
+    """Return deduplicated, stripped non-empty follow-up notes preserving original order."""
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for entry in raw_notes or ():
+        if not isinstance(entry, str):
+            continue
+        text = " ".join(entry.split()).strip()
+        if text and text not in seen:
+            seen.add(text)
+            cleaned.append(text)
+    return cleaned
+
+
+def _format_followup_notes_block(notes: Sequence[str]) -> str:
+    """Format `notes` under `CHECKER_FOLLOWUP_NOTES_HEADER`, or `''` when empty."""
+    cleaned = _clean_followup_notes(notes)
+    if not cleaned:
+        return ""
+    return CHECKER_FOLLOWUP_NOTES_HEADER + "\n" + "\n".join(f"- {note}" for note in cleaned)
+
+
+def merge_checker_followup_into_causal_notes(
+    existing_causal: str | None,
+    notes: Sequence[str],
+) -> str:
+    """Merge non-blocking Checker follow-up notes into `causal_notes` without duplication or tail clip."""
+    block = _format_followup_notes_block(notes)
+    existing = (existing_causal or "").strip()
+    if not block:
+        return existing
+    if not existing:
+        return block
+    if block in existing:
+        return existing
+    if len(existing.encode("utf-8")) > 1600:
+        return f"{block}\n\n{existing}"
+    return f"{existing}\n\n{block}"
+
+
+def extract_checker_followup_notes(causal_notes: str | None) -> str:
+    """Extract the persisted `CHECKER_FOLLOWUP_NOTES_HEADER` section from `causal_notes`, if present."""
+    text = (causal_notes or "").strip()
+    if not text:
+        return ""
+    idx = text.find(CHECKER_FOLLOWUP_NOTES_HEADER)
+    if idx < 0:
+        return ""
+    section = text[idx:]
+    end = section.find("\n\n")
+    return (section[:end] if end >= 0 else section).strip()
 
 
 class ExplorerBlindCheckRunner:
@@ -235,6 +294,7 @@ class ExplorerBlindCheckRunner:
         wf = driver.workflow
         eid = pending.exploration_id
         prior_status = item.status
+        followup_notes = _clean_followup_notes(getattr(verdict, "followup_notes", None))
         mature_updates: dict[str, Any] = {
             "status": "mature",
             "adopted_conditions": [] if is_base else list(verdict.adopted_conditions),
@@ -242,6 +302,11 @@ class ExplorerBlindCheckRunner:
             "checker_name": checker_name,
             "checker_model": checker_model,
         }
+        if followup_notes:
+            mature_updates["causal_notes"] = merge_checker_followup_into_causal_notes(
+                item.causal_notes,
+                followup_notes,
+            )
         if pending.reusable_contributions is not None:
             mature_updates["reusable_contributions"] = list(pending.reusable_contributions)
         wf.exploration_pool.update(eid, mature_updates)
@@ -259,6 +324,9 @@ class ExplorerBlindCheckRunner:
             is_closeout_candidate
             and wf.is_resident_coordinator_enabled()
             and wf.coordinator is not None
+        )
+        followup_clause = (
+            f" Follow-up notes: {'; '.join(followup_notes)}" if followup_notes else ""
         )
 
         if use_resident_closeout:
@@ -290,7 +358,7 @@ class ExplorerBlindCheckRunner:
                 coalesce_key="active_closeout",
                 summary=(
                     f"Blind Checker approved candidate `#{eid}` (`{item.name}`) and {cond_clause}: "
-                    f"{stop_ev_txt}"
+                    f"{stop_ev_txt}{followup_clause}"
                 ),
             )
         else:
@@ -335,7 +403,7 @@ class ExplorerBlindCheckRunner:
                             f"Baseline `#0` (`{item.name}`) settled as `mature` with initial "
                             "empirical stage timings. Inspect `Team queueing & supply-demand "
                             "ledger` and tune `Explorer / Experimenter / Checker` ratios via "
-                            f"`rebalance_team_quotas` if warranted: {verdict.reason}"
+                            f"`rebalance_team_quotas` if warranted: {verdict.reason}{followup_clause}"
                         ),
                     )
                 else:
@@ -346,11 +414,52 @@ class ExplorerBlindCheckRunner:
                         coalesce_key="stage_checkpoint",
                         summary=(
                             f"Candidate `#{eid}` (`{item.name}`) promoted to `mature` "
-                            f"(adopted: {list(verdict.adopted_conditions)}): {verdict.reason}"
+                            f"(adopted: {list(verdict.adopted_conditions)}): "
+                            f"{verdict.reason}{followup_clause}"
                         ),
                     )
 
         next_step = driver.complete_slot_settlement_next_step(slot, is_baseline=is_base)
+        if followup_notes and not is_closeout_candidate:
+            followup_notice = (
+                f"Blind Checker approved `#{eid}` ({item.name}) with non-blocking follow-up "
+                "note(s) to clean up in child nodes branching from it: "
+                + "; ".join(followup_notes)
+            )
+            live_agent = slot.agent
+            if (
+                live_agent is not None
+                and not live_agent.agent_runtime.closed
+                and live_agent.state not in (AgentState.RETIRED, AgentState.FAILED)
+            ):
+                with suppress(OSError, ValueError, RuntimeError):
+                    await wf.deliver_agent_notice(
+                        live_agent,
+                        followup_notice,
+                        sender=checker_name,
+                        steer=False,
+                        coalesce_key="checker_followup",
+                        recipient=live_agent.get_full_name(),
+                    )
+            elif not wf.shutting_down and not wf.storage_abandoned:
+                saved_short = driver.resolve_slot_seat_name(
+                    slot.slot_index,
+                    slot.saved_agent_name,
+                )
+                slot.saved_agent_name = saved_short
+                exp_group = wf.workgroups.ensure(EXPLORERS_WORKGROUP_NAME)
+                exp_group.stash_saved_inbox(
+                    saved_short,
+                    [
+                        {
+                            "sender": checker_name,
+                            "message": followup_notice,
+                            "coalesce_key": "checker_followup",
+                            "recipient": f"{EXPLORERS_WORKGROUP_NAME}/{saved_short}",
+                        }
+                    ],
+                )
+                wf.save_checkpoint()
         EXPLORER_STATE_GRAPH.validate_transition(ExplorerStep.BLIND_CHECK, next_step)
         slot.state = next_step
         driver.wake_all()

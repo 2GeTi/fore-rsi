@@ -174,6 +174,7 @@ class BaseAgent:
     MAX_TRANSIENT_BACKOFF_SECONDS: ClassVar[float] = 45.0
     MAX_INBOX_MESSAGES: ClassVar[int] = 16
     MAX_DRAINED_INBOX_BYTES: ClassVar[int] = 8192
+    POST_COMPLETION_SETTLE_GRACE_SECONDS: ClassVar[float] = 60.0
 
     def __init__(
         self,
@@ -1115,11 +1116,12 @@ class BaseAgent:
         timeout_seconds: float,
         soft_wrapup_sent: bool,
     ) -> Path | None:
-        """Persist optional diagnostic context in a worker thread when a turn hits wall-clock timeout.
+        """Persist a per-event diagnostic file in a worker thread when a turn hits wall-clock timeout.
 
-        Must remain thread-safe and avoid touching event-loop primitives directly; return the
-        persisted diagnostic path (if any) so `on_turn_timeout_diagnostic_recorded` can run
-        event-loop notifications safely back on the main loop thread.
+        Must remain thread-safe and avoid updating shared latest pointers or touching event-loop
+        primitives directly; return the persisted diagnostic path (if any) so
+        `on_turn_timeout_diagnostic_recorded` publishes shared pointers and runs event-loop
+        notifications only after confirming the step did not commit at the boundary.
         """
         _ = step, elapsed_seconds, timeout_seconds, soft_wrapup_sent
         return None
@@ -1132,7 +1134,7 @@ class BaseAgent:
         timeout_seconds: float,
         diagnostic_path: Path | None,
     ) -> None:
-        """Event-loop callback invoked immediately after `record_turn_timeout_diagnostic` succeeds."""
+        """Event-loop callback invoked after `record_turn_timeout_diagnostic` confirms a real timeout."""
         _ = step, elapsed_seconds, timeout_seconds, diagnostic_path
 
     async def wait_for_settle(self, *, timeout_seconds: float | None = None) -> None:
@@ -1176,14 +1178,15 @@ class BaseAgent:
         async def send_soft_timeout_wrapup(delay_seconds: float, limit_seconds: float) -> None:
             nonlocal soft_wrapup_sent, sent_wrapup_text
             await asyncio.sleep(delay_seconds)
+            calls = self.active_step_calls
             if (
                 self.base_workflow.shutting_down
                 or self.agent_runtime.closed
                 or self.agent_runtime.step_completed
+                or (calls is not None and calls.is_step_complete())
                 or self.state != AgentState.RUNNING
             ):
                 return
-            calls = self.active_step_calls
             step_label = (
                 calls.expected.step if calls is not None else (self.active_step_name or "unscoped")
             )
@@ -1235,6 +1238,24 @@ class BaseAgent:
                     effective_timeout,
                 )
             )
+        async def extend_deadline_on_step_completion(turn_deadline: asyncio.Timeout) -> None:
+            await self.agent_runtime.step_completed_event.wait()
+            if not self.agent_runtime.step_completed:
+                return
+            with suppress(RuntimeError):
+                current_when = turn_deadline.when()
+                grace_when = (
+                    asyncio.get_running_loop().time() + self.POST_COMPLETION_SETTLE_GRACE_SECONDS
+                )
+                if current_when is not None and grace_when > current_when:
+                    turn_deadline.reschedule(grace_when)
+
+        def is_step_committed() -> bool:
+            calls = self.active_step_calls
+            return self.agent_runtime.step_completed or (
+                calls is not None and calls.is_step_complete()
+            )
+
         settled_cleanly = False
         timed_out = False
         completed_after_deadline = False
@@ -1244,7 +1265,15 @@ class BaseAgent:
             if effective_timeout is not None and effective_timeout > 0:
                 try:
                     async with asyncio.timeout(effective_timeout) as turn_deadline:
-                        await self.agent_runtime.wait_for_settle()
+                        deadline_extender = asyncio.create_task(
+                            extend_deadline_on_step_completion(turn_deadline)
+                        )
+                        try:
+                            await self.agent_runtime.wait_for_settle()
+                        finally:
+                            deadline_extender.cancel()
+                            with suppress(asyncio.CancelledError):
+                                await deadline_extender
                 except TimeoutError as exc:
                     if turn_deadline.expired():
                         calls = self.active_step_calls
@@ -1254,17 +1283,15 @@ class BaseAgent:
                             else (self.active_step_name or "unscoped")
                         )
                         elapsed_on_timeout = time.monotonic() - started
-                        step_already_completed = self.agent_runtime.step_completed or (
-                            calls is not None and calls.is_step_complete()
-                        )
-                        if step_already_completed:
+                        if is_step_committed():
                             # Exit MCP deliverable already committed to workflow state; never
                             # emit a false timeout diagnostic or raise `TurnWallClockTimeoutError`.
                             completed_after_deadline = True
                             deadline_step_label = step_label
                             deadline_elapsed = elapsed_on_timeout
                         else:
-                            timed_out = True
+                            diagnostic_path: Path | None = None
+                            diag_ok = False
                             try:
                                 diagnostic_path = await asyncio.to_thread(
                                     self.record_turn_timeout_diagnostic,
@@ -1273,6 +1300,7 @@ class BaseAgent:
                                     timeout_seconds=effective_timeout,
                                     soft_wrapup_sent=soft_wrapup_sent,
                                 )
+                                diag_ok = True
                             except Exception as diag_error:
                                 logger.warning(
                                     "Failed to persist timeout diagnostic for {} during `{}`: {}",
@@ -1280,26 +1308,37 @@ class BaseAgent:
                                     step_label,
                                     diag_error,
                                 )
+                            if is_step_committed():
+                                # Exit MCP tool finished while persisting diagnostic off-thread:
+                                # drop the spurious timeout file, skip urgent alerts, and settle cleanly.
+                                if diagnostic_path is not None:
+                                    with suppress(OSError):
+                                        diagnostic_path.unlink(missing_ok=True)
+                                completed_after_deadline = True
+                                deadline_step_label = step_label
+                                deadline_elapsed = elapsed_on_timeout
                             else:
-                                try:
-                                    self.on_turn_timeout_diagnostic_recorded(
-                                        step=step_label,
-                                        elapsed_seconds=elapsed_on_timeout,
-                                        timeout_seconds=effective_timeout,
-                                        diagnostic_path=diagnostic_path,
-                                    )
-                                except Exception as notify_error:
-                                    logger.warning(
-                                        "Failed to notify timeout diagnostic for {} during `{}`: {}",
-                                        self.get_full_name(),
-                                        step_label,
-                                        notify_error,
-                                    )
-                            raise TurnWallClockTimeoutError(
-                                f"{self.get_full_name()} exceeded unattended turn wall-clock timeout "
-                                f"({effective_timeout:.0f}s) during `{step_label}`; terminated hung "
-                                "runtime process tree."
-                            ) from exc
+                                timed_out = True
+                                if diag_ok:
+                                    try:
+                                        self.on_turn_timeout_diagnostic_recorded(
+                                            step=step_label,
+                                            elapsed_seconds=elapsed_on_timeout,
+                                            timeout_seconds=effective_timeout,
+                                            diagnostic_path=diagnostic_path,
+                                        )
+                                    except Exception as notify_error:
+                                        logger.warning(
+                                            "Failed to notify timeout diagnostic for {} during `{}`: {}",
+                                            self.get_full_name(),
+                                            step_label,
+                                            notify_error,
+                                        )
+                                raise TurnWallClockTimeoutError(
+                                    f"{self.get_full_name()} exceeded unattended turn wall-clock timeout "
+                                    f"({effective_timeout:.0f}s) during `{step_label}`; terminated hung "
+                                    "runtime process tree."
+                                ) from exc
                     else:
                         raise
             else:
@@ -2614,35 +2653,18 @@ class BaseAgent:
         clean_recipient = (
             recipient.strip() if isinstance(recipient, str) and recipient.strip() else None
         )
-        entry: InboxMessage
+        entry: InboxMessage = {
+            "sender": sender_label,
+            "message": message,
+        }
         if clean_key is not None:
-            self.inbox = [
-                existing for existing in self.inbox if existing.get("coalesce_key") != clean_key
-            ]
-            entry = {
-                "sender": sender_label,
-                "message": message,
-                "coalesce_key": clean_key,
-            }
-        else:
-            self.inbox = [
-                existing
-                for existing in self.inbox
-                if not (
-                    existing.get("sender") == sender_label
-                    and existing.get("message") == message
-                    and not existing.get("coalesce_key")
-                )
-            ]
-            entry = {
-                "sender": sender_label,
-                "message": message,
-            }
+            entry["coalesce_key"] = clean_key
         if clean_recipient is not None:
             entry["recipient"] = clean_recipient
-        self.inbox.append(entry)
-        if len(self.inbox) > self.MAX_INBOX_MESSAGES:
-            del self.inbox[: -self.MAX_INBOX_MESSAGES]
+        self.inbox = coalesce_inbox_messages(
+            [*self.inbox, entry],
+            max_messages=self.MAX_INBOX_MESSAGES,
+        )
         self.on_inbox_message(sender=sender if isinstance(sender, BaseAgent) else None)
 
     def on_inbox_message(self, *, sender: BaseAgent | None) -> None:

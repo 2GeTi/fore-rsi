@@ -74,7 +74,7 @@ from .checkpoint import (
     PendingConclusionCheckpoint,
 )
 from .explorer_agent import ExplorerAgent
-from .explorer_blind_check import ExplorerBlindCheckRunner
+from .explorer_blind_check import ExplorerBlindCheckRunner, extract_checker_followup_notes
 from .explorer_briefings import build_slot_step_prompt, select_starting_anchor_entries
 from .explorer_seats import ExplorerSeatManager
 from .reference_adoption import is_uncalibrated_shell_target_profile
@@ -582,6 +582,7 @@ class ExplorerPoolDriver:
                     next_state,
                     trigger=str(slot.state),
                 )
+                was_select = slot.state == ExplorerStep.SELECT_DIRECTION
                 was_study = slot.state == ExplorerStep.STUDY_PRIMARY
                 was_adopt_ref = slot.state == ExplorerStep.ADOPT_REFERENCE
                 was_prepare_baseline = slot.state in (
@@ -589,6 +590,13 @@ class ExplorerPoolDriver:
                     ExplorerStep.ADOPT_REFERENCE,
                 )
                 slot.state = next_state
+                if (
+                    was_select
+                    and next_state == ExplorerStep.IMPLEMENT_AND_PROBE
+                    and slot.active_item_id is not None
+                    and slot.active_item_id != BASELINE_ID
+                ):
+                    self._forward_parent_checker_followups(slot, agent)
                 unbound_baseline_now = False
                 if (
                     was_prepare_baseline
@@ -2035,6 +2043,44 @@ class ExplorerPoolDriver:
                 ),
             )
 
+    def _forward_parent_checker_followups(
+        self,
+        slot: ExplorerSlot,
+        agent: ExplorerAgent,
+    ) -> None:
+        """Forward persisted Blind Checker follow-up notes from direct parents into a new child turn."""
+        child_id = slot.active_item_id
+        if not child_id:
+            return
+        try:
+            child_item = self.workflow.exploration_pool.get(child_id)
+        except FileNotFoundError:
+            return
+        inherited_blocks: list[str] = []
+        seen_parents: set[str] = set()
+        for raw_pid in child_item.parent_exploration_ids:
+            pid = raw_pid.strip()
+            if not pid or pid in seen_parents:
+                continue
+            seen_parents.add(pid)
+            with suppress(FileNotFoundError):
+                parent_item = self.workflow.exploration_pool.get(pid)
+                note_block = extract_checker_followup_notes(parent_item.causal_notes)
+                if note_block:
+                    inherited_blocks.append(f"From parent `#{pid}` ({parent_item.name}):\n{note_block}")
+        if not inherited_blocks:
+            return
+        agent.add_to_inbox(
+            (
+                f"Inherited Blind Checker follow-up notes for child `#{child_id}` "
+                "(resolve these local cleanups while editing this branch):\n"
+                + "\n".join(inherited_blocks)
+            ),
+            sender="workflow",
+            coalesce_key=f"parent_followup:{child_id}",
+            recipient=agent.get_full_name(),
+        )
+
     async def _broadcast_falsification_summary_to_peers(
         self,
         *,
@@ -2042,7 +2088,7 @@ class ExplorerPoolDriver:
         retired_item: ExplorationItem,
         reason: str,
     ) -> None:
-        """Queue a non-interrupting falsification summary to active in-flight peer Explorer seats."""
+        """Queue one compact coalesced falsification pointer to overlapping peer Explorer seats."""
         eid = retired_item.exploration_id
         if not eid:
             return
@@ -2055,17 +2101,10 @@ class ExplorerPoolDriver:
         record_path = item_dir / retired_item.exploration_record_path
         fam = (retired_item.mechanism_family or "").strip()
         fam_clause = f" (family `{fam}`)" if fam else ""
-        details = [" ".join(reason.split())[:260]]
-        probe_excerpt = " ".join((retired_item.probe_summary or "").split())[:220]
-        if probe_excerpt and probe_excerpt not in details[0]:
-            details.append(f"Probe: {probe_excerpt}")
-        causal_excerpt = " ".join((retired_item.causal_notes or "").split())[:220]
-        if causal_excerpt and causal_excerpt not in details[0] and causal_excerpt != probe_excerpt:
-            details.append(f"Causal note: {causal_excerpt}")
+        brief_reason = " ".join(reason.split())[:160]
         notice = (
-            f"Peer dead-end update: `#{eid}` ({retired_item.name}){fam_clause} was falsified and "
-            f"retired — {' | '.join(details)}. Check `{record_path}` if your active branch touches "
-            "the same premise so you do not repeat this dead probe."
+            f"Peer dead end `#{eid}` ({retired_item.name}){fam_clause}: {brief_reason}. "
+            f"See `{record_path}` before repeating this premise."
         )
         retired_parents = {pid for pid in retired_item.parent_exploration_ids if pid != BASELINE_ID}
         source_specialty = (
@@ -2074,7 +2113,7 @@ class ExplorerPoolDriver:
             else ""
         )
         desired_slots = self.desired_active_slots()
-        coalesce_key = f"peer_falsification:{fam.lower()}" if fam else "peer_falsification"
+        coalesce_key = "peer_falsification"
         for peer in self.slots:
             if peer is source_slot or peer.agent is None:
                 continue
@@ -2089,11 +2128,6 @@ class ExplorerPoolDriver:
                 peer.slot_index >= desired_slots or peer.no_viable_direction_parked
             ):
                 continue
-            in_flight_active = peer.state in (
-                ExplorerStep.SELECT_DIRECTION,
-                ExplorerStep.IMPLEMENT_AND_PROBE,
-                ExplorerStep.STUDY_PRIMARY,
-            )
             same_domain = False
             if peer.active_item_id:
                 with suppress(FileNotFoundError):
@@ -2107,7 +2141,7 @@ class ExplorerPoolDriver:
                 and (peer_agent.specialty or "").strip().lower() == source_specialty
             ):
                 same_domain = True
-            if not (in_flight_active or same_domain):
+            if not same_domain:
                 continue
             with suppress(OSError, ValueError, RuntimeError):
                 await self.workflow.deliver_agent_notice(

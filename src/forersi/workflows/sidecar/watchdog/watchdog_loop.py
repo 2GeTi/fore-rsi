@@ -63,6 +63,7 @@ from .checkpoint import (
     compute_pool_anomaly_streaks,
     format_active_wake_policy_summary,
     format_watchdog_self_utilization_telemetry,
+    merge_pending_interventions,
     read_pending_agent_inboxes,
     reconcile_pending_interventions,
 )
@@ -74,6 +75,7 @@ from .tools import (
 from .wakeup_monitor import (
     WATCHDOG_CAUSAL_RESET_FILENAME,
     cap_watchdog_checkin_horizon,
+    compute_idle_empty_hardware_grace_seconds,
     derive_watchdog_checkin_horizon_seconds,
     wait_for_watchdog_anomaly,
 )
@@ -568,10 +570,10 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
                 agent_state_rows=post_state_rows,
                 review_number=rev_num,
             )
-            workflow.checkpoint.pending_interventions = [
-                *still_open_interventions,
-                *new_interventions,
-            ][-6:]
+            workflow.checkpoint.pending_interventions = merge_pending_interventions(
+                still_open_interventions,
+                new_interventions,
+            )
             decision_applied = True
             if dispatched_feedback and workflow.checkpoint.pending_feedback:
                 current_fb = workflow.checkpoint.pending_feedback.strip()
@@ -600,6 +602,34 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
                 active_seconds=float(metrics_now.get("elapsed_seconds") or 0.0) or None,
                 companion_session_directory=inner_target_dir,
             )
+            idle_empty_q_s = int(metrics_now.get("idle_hardware_empty_queue_seconds") or 0)
+            total_u = int(metrics_now.get("experiment_resource_units") or 0)
+            free_u = int(metrics_now.get("free_experiment_units") or 0)
+            non_def_q = int(metrics_now.get("non_deferred_queued_nodes") or 0)
+            baseline_settled_post = bool(
+                workflow.checkpoint.seen_baseline_settled
+                or any(
+                    it.exploration_id == BASELINE_ID and it.status in ("mature", "retired")
+                    for it in post_items
+                )
+            )
+            hardware_all_idle_empty_queue = (
+                baseline_settled_post and total_u > 0 and free_u >= total_u and non_def_q == 0
+            )
+            if not hardware_all_idle_empty_queue:
+                workflow.checkpoint.seen_idle_empty_hw_watermark = 0
+            else:
+                idle_grace_s, _ = compute_idle_empty_hardware_grace_seconds(
+                    metrics_now,
+                    post_pacing,
+                )
+                prior_wm = workflow.checkpoint.seen_idle_empty_hw_watermark
+                if idle_empty_q_s >= idle_grace_s or (
+                    prior_wm > 0 and idle_empty_q_s >= prior_wm
+                ):
+                    workflow.checkpoint.seen_idle_empty_hw_watermark = idle_empty_q_s
+                else:
+                    workflow.checkpoint.seen_idle_empty_hw_watermark = 0
             if decision.next_check_after_seconds is not None:
                 raw_horizon: int | None = (
                     max(
@@ -1086,7 +1116,7 @@ async def apply_watchdog_decision(
         return reports.publish(
             draft_path,
             draft_path,
-            is_intervention=(decision.action != "observe" or bool(queued_payload)),
+            is_intervention=is_intervention,
         )
 
     published_path = await asyncio.to_thread(publish_report_sync)

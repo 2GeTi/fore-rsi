@@ -341,7 +341,9 @@ def coalesce_inbox_messages(
     *,
     max_messages: int,
 ) -> list[InboxMessage]:
-    """Deduplicate keyed or identical inbox entries keeping the latest copy, capped at `max_messages`."""
+    """Deduplicate keyed or identical inbox entries keeping the latest copy, preserving oversight mail."""
+    if max_messages <= 0:
+        return []
     coalesced: list[InboxMessage] = []
     for entry in entries:
         key = entry.get("coalesce_key")
@@ -358,9 +360,22 @@ def coalesce_inbox_messages(
                 )
             ]
         coalesced.append(entry)
-    if len(coalesced) > max_messages:
-        return coalesced[-max_messages:]
-    return coalesced
+    if len(coalesced) <= max_messages:
+        return coalesced
+    oversight_indices = [
+        idx
+        for idx, item in enumerate(coalesced)
+        if is_direct_oversight_sender(str(item.get("sender") or ""))
+    ]
+    peer_indices = [
+        idx
+        for idx, item in enumerate(coalesced)
+        if not is_direct_oversight_sender(str(item.get("sender") or ""))
+    ]
+    kept_oversight = oversight_indices[-max_messages:]
+    remaining = max_messages - len(kept_oversight)
+    kept_peers = peer_indices[-remaining:] if remaining > 0 else []
+    return [coalesced[idx] for idx in sorted((*kept_oversight, *kept_peers))]
 
 
 _DIRECT_SYSTEM_SENDERS = frozenset({"", "workflow", "operator", "system", "host"})
@@ -473,19 +488,44 @@ def format_bounded_inbox_notes(
     if len(full_text.encode("utf-8")) <= max_bytes:
         return full_text
 
-    kept: list[tuple[str, str]] = []
-    for candidate in reversed(public_entries):
-        trial_omitted = len(public_entries) - (len(kept) + 1)
-        trial_text = render_entries([candidate, *kept], omitted_count=trial_omitted)
+    oversight_indices = [
+        idx
+        for idx, (sender, _) in enumerate(public_entries)
+        if is_direct_oversight_sender(sender)
+    ]
+    peer_indices = [
+        idx
+        for idx, (sender, _) in enumerate(public_entries)
+        if not is_direct_oversight_sender(sender)
+    ]
+    kept_indices: list[int] = []
+    for idx in reversed(oversight_indices):
+        trial_indices = sorted((*kept_indices, idx))
+        trial_items = [public_entries[i] for i in trial_indices]
+        trial_omitted = len(public_entries) - len(trial_indices)
+        trial_text = render_entries(trial_items, omitted_count=trial_omitted)
         if len(trial_text.encode("utf-8")) <= max_bytes:
-            kept.insert(0, candidate)
-        else:
+            kept_indices = trial_indices
+        elif not kept_indices:
             break
 
-    if kept:
+    if not oversight_indices or kept_indices:
+        for idx in reversed(peer_indices):
+            trial_indices = sorted((*kept_indices, idx))
+            trial_items = [public_entries[i] for i in trial_indices]
+            trial_omitted = len(public_entries) - len(trial_indices)
+            trial_text = render_entries(trial_items, omitted_count=trial_omitted)
+            if len(trial_text.encode("utf-8")) <= max_bytes:
+                kept_indices = trial_indices
+            else:
+                break
+
+    if kept_indices:
+        kept = [public_entries[i] for i in kept_indices]
         return render_entries(kept, omitted_count=len(public_entries) - len(kept))
 
-    newest_sender, newest_msg = public_entries[-1]
+    target_idx = oversight_indices[-1] if oversight_indices else len(public_entries) - 1
+    newest_sender, newest_msg = public_entries[target_idx]
     omitted = len(public_entries) - 1
 
     def render_clipped(prefix_len: int, include_omitted: bool) -> str:

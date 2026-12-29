@@ -92,6 +92,7 @@ __all__ = [
     "MAX_WATCHDOG_CHECKIN_SECONDS",
     "WATCHDOG_CAUSAL_RESET_FILENAME",
     "cap_watchdog_checkin_horizon",
+    "compute_idle_empty_hardware_grace_seconds",
     "derive_watchdog_checkin_horizon_seconds",
     "resolve_edit_exempt_target_roles",
     "resolve_target_reset_origin_steps",
@@ -1505,6 +1506,30 @@ def _is_cold_start_baseline(parent: object, target_dir: Path) -> bool:
     return True
 
 
+def compute_idle_empty_hardware_grace_seconds(
+    q_metrics: Mapping[str, int | float | str],
+    pacing: ProportionalPacingSnapshot | None = None,
+) -> tuple[int, bool]:
+    """Return `(grace_s, has_time_to_act)` for idle-empty-queue hardware alerts anchored on `eval_duration_p50_sec`."""
+    raw_eval_p50 = float(q_metrics.get("eval_duration_p50_sec") or 0.0)
+    exogenous_eval_s = raw_eval_p50 if raw_eval_p50 > 0.0 else 180.0
+    exogenous_grace = max(180.0, min(600.0, exogenous_eval_s * 1.5))
+    h_scale = pacing.horizon_scale if pacing is not None else 1.0
+    rem_time = pacing.remaining_time_seconds if pacing is not None else None
+    tb = pacing.time_budget_seconds if pacing is not None else None
+    min_actionable_rem = max(45.0, min(120.0, exogenous_eval_s * 0.45))
+    has_time_to_act = rem_time is None or rem_time >= min_actionable_rem
+    if tb is not None and rem_time is not None:
+        horizon_grace = tb * (0.10 + 0.04 * h_scale)
+        grace_s = max(
+            90,
+            round(min(exogenous_grace, max(90.0, horizon_grace), rem_time * 0.50)),
+        )
+    else:
+        grace_s = max(180, round(exogenous_grace))
+    return grace_s, has_time_to_act
+
+
 def _evaluate_queue_circuit_breakers(
     *,
     ckpt: object,
@@ -1657,22 +1682,11 @@ def _evaluate_queue_circuit_breakers(
             # Anchor hardware-idle grace strictly on exogenous `eval_duration_p50_sec` (never
             # endogenous `node_duration_p50` or `overhead_dilation`) and never reset on unrelated
             # check-ins or transient step-transition gaps while hardware stays completely idle.
-            raw_eval_p50 = float(q_metrics.get("eval_duration_p50_sec") or 0.0)
-            exogenous_eval_s = raw_eval_p50 if raw_eval_p50 > 0.0 else 180.0
-            exogenous_grace = max(180.0, min(600.0, exogenous_eval_s * 1.5))
-            h_scale = pacing.horizon_scale if pacing is not None else 1.0
+            grace_s, has_time_to_act = compute_idle_empty_hardware_grace_seconds(
+                q_metrics,
+                pacing,
+            )
             rem_time = pacing.remaining_time_seconds if pacing is not None else None
-            tb = pacing.time_budget_seconds if pacing is not None else None
-            min_actionable_rem = max(45.0, min(120.0, exogenous_eval_s * 0.45))
-            has_time_to_act = rem_time is None or rem_time >= min_actionable_rem
-            if tb is not None and rem_time is not None:
-                horizon_grace = tb * (0.10 + 0.04 * h_scale)
-                grace_s = max(
-                    90,
-                    round(min(exogenous_grace, max(90.0, horizon_grace), rem_time * 0.50)),
-                )
-            else:
-                grace_s = max(180, round(exogenous_grace))
             raw_own_elapsed = q_metrics.get("own_elapsed_seconds")
             own_elapsed_s = (
                 int(raw_own_elapsed)

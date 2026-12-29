@@ -105,6 +105,7 @@ __all__ = [
     "format_active_wake_policy_summary",
     "format_watchdog_self_utilization_telemetry",
     "member_matches_policy_list",
+    "merge_pending_interventions",
     "normalize_watchdog_member_key",
     "read_pending_agent_inboxes",
     "reconcile_pending_interventions",
@@ -916,6 +917,32 @@ def capture_applied_interventions(
             )
         )
     return out
+
+
+def merge_pending_interventions(
+    still_open: Sequence[WatchdogInterventionRecord],
+    new_records: Sequence[WatchdogInterventionRecord],
+) -> list[WatchdogInterventionRecord]:
+    """Merge unread prior interventions with newly issued ones without slicing away open steers."""
+    merged: list[WatchdogInterventionRecord] = []
+    for rec in (*still_open, *new_records):
+        dedup_key = (
+            rec.action,
+            normalize_watchdog_member_key(rec.target),
+            rec.message_fingerprint or rec.directive_summary,
+        )
+        merged = [
+            existing
+            for existing in merged
+            if (
+                existing.action,
+                normalize_watchdog_member_key(existing.target),
+                existing.message_fingerprint or existing.directive_summary,
+            )
+            != dedup_key
+        ]
+        merged.append(rec)
+    return merged
 
 
 def read_pending_agent_inboxes(

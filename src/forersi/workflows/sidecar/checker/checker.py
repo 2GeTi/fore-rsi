@@ -546,12 +546,10 @@ class CheckerAgent(BaseAgent):
         safe_step = "".join(ch if ch.isalnum() or ch in "-_." else "-" for ch in step) or "review"
         stamp = now_utc.strftime("%Y%m%dT%H%M%SZ")
         diag_path = (diag_dir / f"{stamp}-{safe_agent}-{safe_step}.json").resolve()
-        latest_path = (diag_dir / "latest.json").resolve()
         serialized = json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
         try:
             diag_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
             write_private_text(diag_path, serialized)
-            write_private_text(latest_path, serialized)
         except OSError as error:
             logger.warning(
                 "Failed to persist Checker timeout diagnostic at {}: {}",
@@ -579,10 +577,19 @@ class CheckerAgent(BaseAgent):
         timeout_seconds: float,
         diagnostic_path: Path | None,
     ) -> None:
-        """Wake attached Watchdog on the event-loop thread once the timeout diagnostic is persisted."""
+        """Publish `latest.json` and wake attached Watchdog once a real timeout is confirmed."""
         _ = timeout_seconds
         if diagnostic_path is None:
             return
+        latest_path = (diagnostic_path.parent / "latest.json").resolve()
+        try:
+            write_private_text(latest_path, diagnostic_path.read_text(encoding="utf-8"))
+        except OSError as error:
+            logger.warning(
+                "Failed to update Checker latest timeout diagnostic at {}: {}",
+                latest_path,
+                error,
+            )
         attached_parent = self.workflow.attached_parent
         notify_fn = (
             getattr(attached_parent, "request_watchdog_review", None)

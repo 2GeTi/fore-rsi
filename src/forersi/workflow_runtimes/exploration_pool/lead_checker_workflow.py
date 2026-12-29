@@ -1266,12 +1266,7 @@ class LeadCheckerPoolWorkflow[
             and m.role_name in self.watchdog_preemptable_role_names
         )
         members_by_full = {m.get_full_name(): m for m in live_members}
-        saved_names = self.saved_workgroup_member_names(self.lead_workgroup_name)
-        saved_by_full = {
-            f"{self.lead_workgroup_name}/{short_name}": short_name
-            for short_name in saved_names
-            if f"{self.lead_workgroup_name}/{short_name}" not in members_by_full
-        }
+        lead_preemptable = self.lead_role_cls.role_name in self.watchdog_preemptable_role_names
         root_wf = self.team_root_workflow()
         for raw_target, text in steers.items():
             target = raw_target.strip().strip("\"'`").strip()
@@ -1281,9 +1276,31 @@ class LeadCheckerPoolWorkflow[
                 full_name = member.get_full_name()
                 if preempt:
                     steered_in_turn = await member.preempt_and_steer(text, sender=sender)
-                    delivered.append(full_name)
-                    if not steered_in_turn:
+                    if steered_in_turn:
+                        root_wf.shared_docs.append_message(
+                            sender=sender,
+                            scope="member",
+                            audience=full_name,
+                            message=text,
+                        )
+                        delivered.append(full_name)
+                    elif self.shutting_down:
+                        continue
+                    elif not member.agent_runtime.closed and member.state not in (
+                        AgentState.RETIRED,
+                        AgentState.FAILED,
+                    ):
+                        root_wf.shared_docs.append_message(
+                            sender=sender,
+                            scope="member",
+                            audience=full_name,
+                            message=text,
+                        )
+                        delivered.append(full_name)
                         queued_for_next_turn = True
+                    else:
+                        # Member closed or retired mid-call without queuing; fall through to seat stash.
+                        member = None
                 else:
                     root_wf.shared_docs.append_message(
                         sender=sender,
@@ -1300,23 +1317,36 @@ class LeadCheckerPoolWorkflow[
                     ):
                         delivered.append(full_name)
                         queued_for_next_turn = True
-                continue
-            if not preempt and saved_by_full:
-                resolved_saved = resolve_canonical_member_target(target, tuple(saved_by_full))
-                if resolved_saved is not None:
-                    saved_short = saved_by_full[resolved_saved]
-                    root_wf.shared_docs.append_message(
-                        sender=sender,
-                        scope="member",
-                        audience=resolved_saved,
-                        message=text,
-                    )
-                    group.stash_saved_inbox(
-                        saved_short,
-                        [{"sender": sender, "message": text, "recipient": resolved_saved}],
-                    )
-                    delivered.append(resolved_saved)
-                    queued_for_next_turn = True
+                if member is not None:
+                    continue
+            if not self.shutting_down and lead_preemptable:
+                live_full_now = {
+                    m.get_full_name()
+                    for m in group.members_of_role(cast(type[LeadT], self.lead_role_cls))
+                    if not m.agent_runtime.closed
+                    and m.state not in (AgentState.RETIRED, AgentState.FAILED)
+                }
+                saved_by_full = {
+                    f"{self.lead_workgroup_name}/{short_name}": short_name
+                    for short_name in self.saved_workgroup_member_names(self.lead_workgroup_name)
+                    if f"{self.lead_workgroup_name}/{short_name}" not in live_full_now
+                }
+                if saved_by_full:
+                    resolved_saved = resolve_canonical_member_target(target, tuple(saved_by_full))
+                    if resolved_saved is not None:
+                        saved_short = saved_by_full[resolved_saved]
+                        root_wf.shared_docs.append_message(
+                            sender=sender,
+                            scope="member",
+                            audience=resolved_saved,
+                            message=text,
+                        )
+                        group.stash_saved_inbox(
+                            saved_short,
+                            [{"sender": sender, "message": text, "recipient": resolved_saved}],
+                        )
+                        delivered.append(resolved_saved)
+                        queued_for_next_turn = True
         if queued_for_next_turn:
             if "watchdog_queued_steer" not in self.checkpoint.pending_wake_reasons:
                 self.checkpoint.pending_wake_reasons.append("watchdog_queued_steer")

@@ -191,8 +191,34 @@ async def execute_watchdog_steers(
         if member is not None:
             full_name = member.get_full_name()
             if preempt:
-                await member.preempt_and_steer(text, sender=sender)
-                delivered.append(full_name)
+                steered = await member.preempt_and_steer(text, sender=sender)
+                if steered:
+                    root_wf.shared_docs.append_message(
+                        sender=sender,
+                        scope="member",
+                        audience=full_name,
+                        message=text,
+                    )
+                    delivered.append(full_name)
+                elif workflow.shutting_down:
+                    continue
+                elif not member.agent_runtime.closed and member.state not in (
+                    AgentState.RETIRED,
+                    AgentState.FAILED,
+                ):
+                    # `preempt_and_steer` degraded to `member.add_to_inbox(...)`; persist the
+                    # queued notice in `checkpoint.json` and `shared/messages/` immediately.
+                    root_wf.shared_docs.append_message(
+                        sender=sender,
+                        scope="member",
+                        audience=full_name,
+                        message=text,
+                    )
+                    workflow.save_checkpoint()
+                    delivered.append(full_name)
+                else:
+                    # Member closed or retired mid-call without queuing; fall through to seat stash.
+                    member = None
             else:
                 root_wf.shared_docs.append_message(
                     sender=sender,
@@ -208,11 +234,12 @@ async def execute_watchdog_steers(
                     recipient=full_name,
                 ):
                     delivered.append(full_name)
-            if member.role_name == _EXPLORER_ROLE_NAME:
-                woke_explorer = True
-            elif member.role_name == _EXPERIMENTER_ROLE_NAME:
-                woke_experimenter = True
-            continue
+            if member is not None:
+                if member.role_name == _EXPLORER_ROLE_NAME:
+                    woke_explorer = True
+                elif member.role_name == _EXPERIMENTER_ROLE_NAME:
+                    woke_experimenter = True
+                continue
 
         slot = _match_watchdog_explorer_slot(workflow, target)
         if slot is not None:
