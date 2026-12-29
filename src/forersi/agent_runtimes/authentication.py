@@ -30,6 +30,7 @@ from forersi.agent_runtimes.account_profiles import (
     finalize_staged_account_profile,
     inspect_local_harness_account,
     prepare_staged_login_directory,
+    probe_session_api_key_pool,
     remove_isolated_profile_storage,
 )
 from forersi.agent_runtimes.account_profiles.provisioning import write_active_profile_marker
@@ -44,10 +45,13 @@ __all__ = [
     "HARNESS_SUPPORTED_EFFORTS",
     "STANDBY_HARNESS_MODELS",
     "cached_account_auth_probe",
+    "can_open_session_standby",
+    "check_session_api_keys_ready",
     "default_effort_for_harness_model",
     "default_harness_allocation_model",
     "default_harness_effort",
     "default_harness_model",
+    "ensure_session_or_interactive_auth",
     "has_fast_local_harness_credentials",
     "normalize_and_validate_harness_model_effort",
     "pi_default_model_for_provider",
@@ -56,6 +60,7 @@ __all__ = [
     "run_auth_probe",
     "run_interactive_login",
     "run_isolated_or_default_sign_in",
+    "verify_session_api_keys_or_exit",
 ]
 
 CANCELLED_SIGN_IN = "forersi: Sign-in was not completed; session was not started."
@@ -531,6 +536,109 @@ async def prompt_secret(prompt: str) -> str:
     if not value:
         raise SystemExit(CANCELLED_SIGN_IN)
     return value
+
+
+async def check_session_api_keys_ready(
+    harness_name: str,
+    *,
+    model: str | None = None,
+    session_dir: Path | None = None,
+) -> bool | None:
+    """Return `True`/`False` via 1-token probe when session API keys are active, else `None`.
+
+    Called by `can_open_session_standby` and `antigravity.auth_gate.can_open_agy_standby` to
+    short-circuit non-interactive standby checks when the session uses explicit API keys.
+    """
+    snapshot = describe_session_auth(harness_name, session_dir, default_model=model)
+    if snapshot.mode != "api_key":
+        return None
+    report = await probe_session_api_key_pool(
+        harness_name,
+        session_dir,
+        default_model=model,
+        use_cache=True,
+        persist_quarantine=True,
+    )
+    if report.quarantined_verdicts and report.healthy_entries:
+        logger.warning("{}", report.format_quarantine_notice(is_zh=False))
+    return bool(report.healthy_entries)
+
+
+async def verify_session_api_keys_or_exit(
+    harness_name: str,
+    *,
+    model: str | None = None,
+    session_dir: Path | None = None,
+) -> bool:
+    """Verify active session API keys with 1-token probes; return `False` outside key mode.
+
+    Called by `ensure_session_or_interactive_auth` and `antigravity.auth_gate` before starting
+    a workflow session. Raises `SystemExit` with a formatted failure summary when key mode is
+    active but zero healthy keys remain.
+    """
+    snapshot = describe_session_auth(harness_name, session_dir, default_model=model)
+    if snapshot.mode != "api_key":
+        return False
+    report = await probe_session_api_key_pool(
+        harness_name,
+        session_dir,
+        default_model=model,
+        use_cache=True,
+        persist_quarantine=True,
+    )
+    if not report.healthy_entries:
+        raise SystemExit(f"forersi: {report.format_failure_summary(is_zh=False)}")
+    if report.quarantined_verdicts:
+        logger.warning("{}", report.format_quarantine_notice(is_zh=False))
+    return True
+
+
+async def can_open_session_standby(
+    harness_name: str,
+    executable: Path | None,
+    oauth_probe: Callable[[Path], Awaitable[bool]],
+    *,
+    model: str | None = None,
+    session_dir: Path | None = None,
+    extra_exceptions: tuple[type[BaseException], ...] = (),
+) -> bool:
+    """Shared non-interactive standby check probing session API keys first, then `oauth_probe`."""
+    if executable is None:
+        return False
+    try:
+        if (
+            keys_ok := await check_session_api_keys_ready(
+                harness_name,
+                model=model,
+                session_dir=session_dir,
+            )
+        ) is not None:
+            return keys_ok
+        return await oauth_probe(executable)
+    except (OSError, SystemExit, *extra_exceptions):
+        return False
+
+
+async def ensure_session_or_interactive_auth(
+    harness_name: str,
+    executable: Path,
+    oauth_probe: Callable[[Path], Awaitable[bool]],
+    *,
+    sign_in_fn: Callable[[dict[str, str]], Awaitable[bool]],
+    model: str | None = None,
+    session_dir: Path | None = None,
+) -> None:
+    """Shared session-key -> session-OAuth-pool -> isolated/default interactive sign-in guard."""
+    if await verify_session_api_keys_or_exit(
+        harness_name,
+        model=model,
+        session_dir=session_dir,
+    ):
+        return
+    if await oauth_probe(executable):
+        return
+    if not await run_isolated_or_default_sign_in(harness_name, sign_in_fn):
+        raise SystemExit(CANCELLED_SIGN_IN)
 
 
 def has_fast_local_harness_credentials(harness_key: str) -> tuple[bool, bool]:

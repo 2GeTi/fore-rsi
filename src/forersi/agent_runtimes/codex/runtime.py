@@ -36,6 +36,8 @@ from forersi.agent_runtimes.account_profiles import (
     resolve_profile_config_dir,
 )
 from forersi.agent_runtimes.authentication import (
+    can_open_session_standby,
+    ensure_session_or_interactive_auth,
     prompt_login_choice,
     prompt_secret,
     run_interactive_login,
@@ -236,7 +238,8 @@ class CodexAgentRuntime(AgentRuntime):
         session_dir: Path | None = None,
     ) -> bool:
         """Return non-interactively whether `codex` is installed and authenticated."""
-        return await cls._can_open_session_standby(
+        return await can_open_session_standby(
+            "codex",
             cls.find_executable(),
             lambda exe: cls._has_session_oauth_login(exe, model=model, session_dir=session_dir),
             model=model,
@@ -285,12 +288,15 @@ class CodexAgentRuntime(AgentRuntime):
         session_dir: Path | None = None,
     ) -> None:
         """Probe Codex account/provider readiness and run `codex login` if unauthenticated."""
-        await cls._ensure_session_or_interactive_auth(
+        await ensure_session_or_interactive_auth(
+            "codex",
             executable,
             lambda exe: cls._has_session_oauth_login(exe, model=model, session_dir=session_dir),
-            harness_key="codex",
             model=model,
             session_dir=session_dir,
+            sign_in_fn=lambda env: cls.interactive_sign_in(
+                executable, environment=env, model=model
+            ),
         )
 
     @classmethod
@@ -493,6 +499,14 @@ class CodexAgentRuntime(AgentRuntime):
         self.launched_auto_compact_tokens = None
         self.last_native_config = None
         self.last_codex_home = None
+
+    def profile_config_dir_hint(self) -> Path | None:
+        """Return the active isolated Codex home without touching disk or locks."""
+        if self.app_server is not None and isinstance(
+            codex_home := getattr(self.app_server, "codex_home", None), Path
+        ):
+            return codex_home
+        return self.last_codex_home
 
     def frozen_system_prompt_on_disk(self) -> str | None:
         """Return the frozen `.instructions.md` baseline persisted for an active Codex thread."""

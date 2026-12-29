@@ -35,6 +35,8 @@ from forersi.agent_runtimes.account_profiles import (
 )
 from forersi.agent_runtimes.authentication import (
     cached_account_auth_probe,
+    can_open_session_standby,
+    ensure_session_or_interactive_auth,
     run_auth_probe,
     run_interactive_login,
 )
@@ -231,10 +233,10 @@ class PiAgentRuntime(AgentRuntime):
             )
             return ready
 
-        await cls._ensure_session_or_interactive_auth(
+        await ensure_session_or_interactive_auth(
+            "pi",
             executable,
             _probe,
-            harness_key="pi",
             model=model,
             session_dir=session_dir,
             sign_in_fn=lambda env: cls.interactive_sign_in(
@@ -347,7 +349,8 @@ class PiAgentRuntime(AgentRuntime):
             )
             return ready
 
-        return await cls._can_open_session_standby(
+        return await can_open_session_standby(
+            "pi",
             executable,
             _probe,
             model=model,
@@ -650,6 +653,10 @@ class PiAgentRuntime(AgentRuntime):
         """Clear cached Pi compaction budget and isolated dir hint when dormant credentials change."""
         self.live_auto_compact_tokens = None
         self.last_isolated_pi_dir = None
+
+    def profile_config_dir_hint(self) -> Path | None:
+        """Return the active isolated Pi config directory without touching disk or locks."""
+        return self.last_isolated_pi_dir
 
     def frozen_system_prompt_on_disk(self) -> str | None:
         """Return the frozen `.instructions.md` system prompt on disk for an active conversation."""

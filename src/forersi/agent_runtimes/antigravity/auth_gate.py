@@ -48,11 +48,13 @@ from forersi.agent_runtimes.authentication import (
     AUTH_PROBE_CACHE_FILENAME,
     CANCELLED_SIGN_IN,
     cached_account_auth_probe,
+    check_session_api_keys_ready,
     prompt_login_choice,
     prompt_secret,
     run_auth_probe,
     run_interactive_login,
     run_isolated_or_default_sign_in,
+    verify_session_api_keys_or_exit,
 )
 from forersi.agent_runtimes.installation import find_installed_cli, resolve_cli_executable
 from forersi.config import user_state_dir
@@ -824,18 +826,14 @@ async def can_open_agy_standby(
     try:
         if os.environ.get("AGY_ADC_AUTH", "").lower() == "true":
             return await check_auth_method(executable, os.environ, method_id="agent-platform")
-        snapshot = describe_session_auth("antigravity", session_dir, default_model=model)
-        if snapshot.mode == "api_key":
-            report = await probe_session_api_key_pool(
+        if (
+            keys_ok := await check_session_api_keys_ready(
                 "antigravity",
-                session_dir,
-                default_model=model,
-                use_cache=True,
-                persist_quarantine=True,
+                model=model,
+                session_dir=session_dir,
             )
-            if report.quarantined_verdicts and report.healthy_entries:
-                logger.warning("{}", report.format_quarantine_notice(is_zh=False))
-            return bool(report.healthy_entries)
+        ) is not None:
+            return keys_ok
         return await _has_session_agy_account_login(
             executable, session_dir=session_dir, model=model
         )
@@ -871,24 +869,17 @@ async def ensure_agy_cli_authenticated(
                 raise SystemExit(CANCELLED_SIGN_IN)
         return
 
-    snapshot = describe_session_auth("antigravity", session_dir, default_model=model)
-    if snapshot.mode == "api_key":
-        report = await probe_session_api_key_pool(
-            "antigravity",
-            session_dir,
-            default_model=model,
-            use_cache=True,
-            persist_quarantine=True,
-        )
-        if not report.healthy_entries:
-            raise SystemExit(f"forersi: {report.format_failure_summary(is_zh=False)}")
-        if report.quarantined_verdicts:
-            logger.warning("{}", report.format_quarantine_notice(is_zh=False))
+    if await verify_session_api_keys_or_exit(
+        "antigravity",
+        model=model,
+        session_dir=session_dir,
+    ):
         return
 
     if await _has_session_agy_account_login(executable, session_dir=session_dir, model=model):
         return
 
+    snapshot = describe_session_auth("antigravity", session_dir, default_model=model)
     if configured_agy_model_provider() == "gemini" and snapshot.mode != "oauth":
         entered = await prompt_secret(
             "Antigravity settings.json selects modelProvider='gemini'. Enter GEMINI_API_KEY: "

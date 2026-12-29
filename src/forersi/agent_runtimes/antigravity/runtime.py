@@ -77,10 +77,8 @@ from forersi.utils.paths import (
 from forersi.utils.process import terminate_process_tree
 from forersi.utils.terminal import (
     read_terminal_agent,
-    remove_terminal_pane,
     send_terminal_agent_keys,
     submit_terminal_agent_prompt,
-    wait_terminal_agent,
 )
 
 from .auth_gate import (
@@ -148,6 +146,7 @@ class AntigravityAgentRuntime(AgentRuntime):
 
     harness_name = "agy"
     supports_ephemeral_subagent = True
+    PANE_EXIT_KEYS = ("esc", "ctrl+d", "ctrl+d")
     START_ACK_TIMEOUT_SECONDS = 60.0
     DISPATCH_READY_TIMEOUT_SECONDS = 150.0
     MCP_WARMUP_RETRY_INTERVAL_SECONDS = 20.0
@@ -1219,37 +1218,7 @@ class AntigravityAgentRuntime(AgentRuntime):
             self.failure = None
             self.changed.notify_all()
 
-        agent = await self.get_agent()
-        if agent is None:
-            if self.last_isolated_agy_home is not None:
-                sync_isolated_agy_credentials(self.last_isolated_agy_home)
-            self.sync_owned_conversations()
-            if self.closed and self.server_name:
-                cleanup_agy_mcp_server_caches((self.server_name,))
-            return
-        target = str(agent["terminal_id"])
-        await send_terminal_agent_keys(
-            self.terminal_session_name,
-            target=target,
-            keys=("esc", "ctrl+d", "ctrl+d"),
-        )
-        timeout_ms = 1_500 if fast else 30_000
-        try:
-            await wait_terminal_agent(
-                self.terminal_session_name,
-                target=target,
-                until_stopped=True,
-                timeout_ms=timeout_ms,
-            )
-        except subprocess.CalledProcessError:
-            if not fast:
-                raise
-            with suppress(subprocess.CalledProcessError):
-                await remove_terminal_pane(
-                    self.terminal_session_name,
-                    key=self.pane_key,
-                    terminal_id=target,
-                )
+        await super().stop_agent_runtime(fast=fast)
         if self.last_isolated_agy_home is not None:
             sync_isolated_agy_credentials(self.last_isolated_agy_home)
         self.sync_owned_conversations()

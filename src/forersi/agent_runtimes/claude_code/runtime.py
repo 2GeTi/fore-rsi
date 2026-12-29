@@ -34,6 +34,8 @@ from forersi.agent_runtimes.account_profiles import (
 )
 from forersi.agent_runtimes.authentication import (
     cached_account_auth_probe,
+    can_open_session_standby,
+    ensure_session_or_interactive_auth,
     prompt_login_choice,
     run_auth_probe,
     run_interactive_login,
@@ -319,12 +321,15 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         session_dir: Path | None = None,
     ) -> None:
         """Check `claude auth status --json` (or 1-token session keys) across the session pool and guide interactive login."""
-        await cls._ensure_session_or_interactive_auth(
+        await ensure_session_or_interactive_auth(
+            "claude",
             executable,
             lambda exe: cls._has_session_oauth_login(exe, model=model, session_dir=session_dir),
-            harness_key="claude",
             model=model,
             session_dir=session_dir,
+            sign_in_fn=lambda env: cls.interactive_sign_in(
+                executable, environment=env, model=model
+            ),
         )
 
     @classmethod
@@ -359,7 +364,8 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         session_dir: Path | None = None,
     ) -> bool:
         """Return non-interactively whether `claude` is installed and signed in."""
-        return await cls._can_open_session_standby(
+        return await can_open_session_standby(
+            "claude",
             find_claude_cli(),
             lambda exe: cls._has_session_oauth_login(exe, model=model, session_dir=session_dir),
             model=model,
