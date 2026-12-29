@@ -642,6 +642,7 @@ class AntigravityAgentRuntime(AgentRuntime):
                 resolve_profile_config_dir(
                     "antigravity",
                     self.resolve_member_oauth_profile_id(),
+                    ensure_links=True,
                 )
                 / "conversations"
             )

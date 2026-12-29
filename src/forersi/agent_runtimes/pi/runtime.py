@@ -643,8 +643,9 @@ class PiAgentRuntime(AgentRuntime):
                 await self.finalize_kicked_pane_and_permits()
 
     def on_session_credentials_updated(self) -> None:
-        """Clear cached Pi compaction budget when dormant credentials change."""
+        """Clear cached Pi compaction budget and isolated dir hint when dormant credentials change."""
         self.live_auto_compact_tokens = None
+        self.last_isolated_pi_dir = None
 
     def frozen_system_prompt_on_disk(self) -> str | None:
         """Return the frozen `.instructions.md` system prompt on disk for an active conversation."""
@@ -688,7 +689,7 @@ class PiAgentRuntime(AgentRuntime):
         source_pi_dir = (
             Path(raw_pi_dir).expanduser().resolve()
             if raw_pi_dir
-            else resolve_profile_config_dir("pi", profile_id).resolve()
+            else resolve_profile_config_dir("pi", profile_id, ensure_links=True).resolve()
         )
         isolated_pi_dir = stage_isolated_pi_dir(
             source_pi_dir,
@@ -1595,7 +1596,7 @@ class PiAgentRuntime(AgentRuntime):
         source_pi_dir = (
             Path(raw_pi_dir).expanduser().resolve()
             if raw_pi_dir
-            else resolve_profile_config_dir("pi", effective_profile).resolve()
+            else resolve_profile_config_dir("pi", effective_profile, ensure_links=True).resolve()
         )
         with TemporaryDirectory(prefix="forersi-pi-iso-") as isolated_root:
             isolated_pi_dir = stage_isolated_pi_dir(source_pi_dir, Path(isolated_root))

@@ -556,9 +556,10 @@ class BaseAgent:
             and rt.has_saved_conversation()
         ):
             self.base_workflow.hydrate_member_prompt_trace(self)
+        profile = rt.vendor_cache_profile()
         return evaluate_window_lifecycle(
-            profile=rt.vendor_cache_profile(),
-            samples=rt.cache_gap_samples(),
+            profile=profile,
+            samples=rt.cache_gap_samples(profile=profile),
             latest_prompt_tokens=self.last_observed_prompt_tokens,
             compaction_events=self.observed_compaction_events,
             auto_compact_tokens=rt.effective_auto_compact_tokens(),

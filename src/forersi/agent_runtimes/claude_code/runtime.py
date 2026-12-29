@@ -387,6 +387,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         profile = resolve_profile_config_dir(
             "claude",
             self.resolve_member_oauth_profile_id(),
+            ensure_links=True,
         ).resolve()
         self.profile_environment = {}
         session_arguments, self.conversation_id = prepare_claude_session(
@@ -483,6 +484,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         profile = resolve_profile_config_dir(
             "claude",
             self.resolve_member_oauth_profile_id(),
+            ensure_links=True,
         ).resolve()
         self.profile_environment = {}
         _, self.conversation_id = prepare_claude_session(self.get_agent_file_path(""), profile)
@@ -1596,7 +1598,11 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
             model=model,
             profile_id=profile_id,
         )
-        profile = resolve_profile_config_dir("claude", effective_profile).resolve()
+        profile = resolve_profile_config_dir(
+            "claude",
+            effective_profile,
+            ensure_links=True,
+        ).resolve()
         selected_model, auto_compact_window, context_env = resolve_claude_launch_context(
             profile,
             resolved_cwd,

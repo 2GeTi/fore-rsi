@@ -19,13 +19,13 @@ from typing import ClassVar
 from loguru import logger
 
 from forersi.agent_runtimes.account_profiles import (
+    HARNESS_DIR_ENV_VAR,
     ISOLATED_PROFILE_HARNESSES,
     SessionApiKeyEntry,
     SessionAuthMode,
     active_account_profile_stamp,
     bind_member_session_oauth_lease,
     describe_session_auth,
-    harness_launch_environment_overrides,
     list_session_enabled_profiles,
     probe_session_api_key_pool,
     resolve_member_session_oauth_profile_id,
@@ -1601,42 +1601,49 @@ class AgentRuntime(ABC):
         ) or self.agent_config.model
 
     def _effective_profile_config_dir(self) -> Path | None:
-        """Return the active isolated profile or Codex home directory for this runtime slot."""
+        """Return the active isolated profile or runtime config directory without disk mutations."""
         codex_server = getattr(self, "app_server", None)
         codex_home = getattr(codex_server, "codex_home", None) or getattr(
             self, "last_codex_home", None
         )
         if isinstance(codex_home, Path):
             return codex_home
+        pi_dir = getattr(self, "last_isolated_pi_dir", None)
+        if isinstance(pi_dir, Path):
+            return pi_dir
         with suppress(OSError, ValueError):
             norm_key = normalize_budget_harness_key(self.harness_name)
-            return resolve_profile_config_dir(norm_key, self.resolve_member_oauth_profile_id())
+            return resolve_profile_config_dir(
+                norm_key,
+                self.resolve_member_oauth_profile_id(),
+                ensure_links=False,
+            )
         return None
 
     def vendor_cache_profile(self) -> VendorCacheProfile:
-        """Resolve the polymorphic KV/prefix-cache retention profile for this runtime's backend."""
+        """Resolve the polymorphic KV/prefix-cache retention profile without disk writes or locks."""
         norm_key = normalize_budget_harness_key(self.harness_name)
-        member_profile_id = self.resolve_member_oauth_profile_id()
-        merged_env: dict[str, str] = dict(os.environ)
-        for source_map in (
-            harness_launch_environment_overrides(norm_key, profile_id=member_profile_id),
-            self.member_session_key_overrides(),
-        ):
-            for k, v in source_map.items():
-                if isinstance(k, str):
-                    if isinstance(v, str):
-                        merged_env[k] = v
-                    elif v is None:
-                        merged_env.pop(k, None)
-        with suppress(RuntimeError, OSError):
-            for k, v in self.launch_environment().items():
+        dir_env_var = HARNESS_DIR_ENV_VAR.get(norm_key)
+        profile_dir = self._effective_profile_config_dir() if dir_env_var is not None else None
+        extra_env = self.agent_config.environment_variables
+        merged_env: Mapping[str, str]
+        if extra_env or (profile_dir is not None and dir_env_var is not None):
+            env_copy = dict(os.environ)
+            for k, v in extra_env.items():
                 if isinstance(k, str) and isinstance(v, str):
-                    merged_env[k] = v
+                    env_copy[k] = v
+            if profile_dir is not None and dir_env_var is not None:
+                env_copy[dir_env_var] = str(profile_dir)
+            merged_env = env_copy
+        else:
+            merged_env = os.environ
+        # `resolve_member_api_key_entry()` already inspects `workflow_directory`'s key pool; pass
+        # `session_directory=None` to avoid a redundant `describe_session_auth()` lookup on OAuth.
         return resolve_vendor_cache_profile(
             self.harness_name,
             self.active_model_identifier(),
-            session_directory=self.workflow_directory,
-            profile_dir=self._effective_profile_config_dir(),
+            session_directory=None,
+            profile_dir=profile_dir,
             member_key_entry=self.resolve_member_api_key_entry(),
             env=merged_env,
         )
@@ -1661,12 +1668,16 @@ class AgentRuntime(ABC):
             samples=samples,
         )
 
-    def cache_gap_samples(self) -> tuple[CacheGapSample, ...]:
+    def cache_gap_samples(
+        self,
+        *,
+        profile: VendorCacheProfile | None = None,
+    ) -> tuple[CacheGapSample, ...]:
         """Return empirical `(idle_gap_seconds, cache_read_ratio)` samples shared on this endpoint."""
-        profile = self.vendor_cache_profile()
+        resolved_profile = profile if profile is not None else self.vendor_cache_profile()
         return self._cache_sample_pool.get_samples(
             harness=self.harness_name,
-            vendor_family=profile.vendor_family,
+            vendor_family=resolved_profile.vendor_family,
             model=self.active_model_identifier(),
         )
 

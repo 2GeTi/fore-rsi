@@ -166,7 +166,9 @@ class CodexAppServer:
                 --> RPC `initialize` --> notify `initialized` (or `close()` on any startup failure)
         """
         effective_dir = (
-            Path(codex_home).expanduser() if codex_home else resolve_profile_config_dir("codex")
+            Path(codex_home).expanduser()
+            if codex_home
+            else resolve_profile_config_dir("codex", ensure_links=True)
         )
         child_env = {**os.environ, "CODEX_HOME": str(effective_dir)}
         child_env.pop("OPENAI_API_KEYS", None)

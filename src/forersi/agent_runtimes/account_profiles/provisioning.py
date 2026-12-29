@@ -335,35 +335,54 @@ def write_active_profile_marker(
 
 
 def resolve_profile_config_dir(
-    harness_key: str, profile_id: str | None = None, *, home: Path | None = None
+    harness_key: str,
+    profile_id: str | None = None,
+    *,
+    home: Path | None = None,
+    ensure_links: bool = False,
 ) -> Path:
-    """Return the concrete configuration directory for `profile_id` (or active profile when `None`)."""
+    """Return the concrete configuration directory for `profile_id` (or active profile when `None`).
+
+    Pure read-only by default (`ensure_links=False`) with zero cross-process locks, directory
+    creation, or symlink writes so telemetry, cache-profile, and window-lifecycle queries never
+    contend on provisioning locks. Subprocess launch and provisioning paths pass
+    `ensure_links=True` to materialize `.signed-out`, sync isolated profile links, and ensure
+    default session subdirectories on demand.
+    """
     normalized = normalize_budget_harness_key(harness_key)
     resolved_home = resolve_host_home(home)
     default_dir = default_harness_config_dir(normalized, home=resolved_home)
     if normalized in ISOLATED_PROFILE_HARNESSES:
         effective_id = resolve_effective_profile_id(normalized, profile_id, home)
         if effective_id == SIGNED_OUT_PROFILE_ID:
-            return _ensure_signed_out_directory(normalized, home=home)
+            if ensure_links:
+                return _ensure_signed_out_directory(normalized, home=home)
+            return (harness_profiles_root(normalized, home=home) / ".signed-out").resolve()
         isolated_dir = isolated_profiles_directory(normalized, home=home) / effective_id
         if effective_id != "default" and is_promoted_profile_dir(isolated_dir):
             resolved_isolated = isolated_dir.resolve()
-            sync_isolated_profile_links(normalized, resolved_isolated, default_dir)
+            if ensure_links:
+                sync_isolated_profile_links(normalized, resolved_isolated, default_dir)
             return resolved_isolated
-    if normalized == "antigravity":
-        for conv_subdir in ("conversations", "brain"):
-            target_subdir = default_dir / conv_subdir
-            try:
-                target_subdir.mkdir(mode=0o700, parents=True, exist_ok=True)
-            except OSError as error:
-                logger.warning("Could not create antigravity directory {}: {}", target_subdir, error)
-    elif normalized == "codex":
-        for session_subdir in ("sessions", "archived_sessions"):
-            target_subdir = default_dir / session_subdir
-            try:
-                target_subdir.mkdir(mode=0o700, parents=True, exist_ok=True)
-            except OSError as error:
-                logger.warning("Could not create codex directory {}: {}", target_subdir, error)
+    if ensure_links:
+        if normalized == "antigravity":
+            for conv_subdir in ("conversations", "brain"):
+                target_subdir = default_dir / conv_subdir
+                try:
+                    target_subdir.mkdir(mode=0o700, parents=True, exist_ok=True)
+                except OSError as error:
+                    logger.warning(
+                        "Could not create antigravity directory {}: {}", target_subdir, error
+                    )
+        elif normalized == "codex":
+            for session_subdir in ("sessions", "archived_sessions"):
+                target_subdir = default_dir / session_subdir
+                try:
+                    target_subdir.mkdir(mode=0o700, parents=True, exist_ok=True)
+                except OSError as error:
+                    logger.warning(
+                        "Could not create codex directory {}: {}", target_subdir, error
+                    )
     return default_dir
 
 
@@ -406,7 +425,12 @@ def harness_launch_environment_overrides(
     target_dir = (
         _ensure_signed_out_directory(normalized, home=resolved_home)
         if effective_id == SIGNED_OUT_PROFILE_ID
-        else resolve_profile_config_dir(normalized, effective_id, home=resolved_home)
+        else resolve_profile_config_dir(
+            normalized,
+            effective_id,
+            home=resolved_home,
+            ensure_links=True,
+        )
     )
     unsets = dict.fromkeys(HARNESS_AMBIENT_API_KEYS.get(normalized, ()))
     return {**unsets, env_var: str(target_dir)}
@@ -859,7 +883,6 @@ def _agy_launch_environment_overrides(
     default_dir = default_harness_config_dir("antigravity", home=host_home)
     if staging_dir is not None:
         resolved_staging = staging_dir.resolve()
-        sync_isolated_profile_links("antigravity", resolved_staging, default_dir)
         wrapper_home = ensure_agy_wrapper_home(
             resolved_staging.name, resolved_staging, home=host_home
         )

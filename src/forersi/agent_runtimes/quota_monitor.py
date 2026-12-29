@@ -1746,7 +1746,9 @@ async def query_account_windows(
 
         if (executable := await asyncio.to_thread(CodexAgentRuntime.find_executable)) is None:
             return []
-        codex_home = await asyncio.to_thread(resolve_profile_config_dir, "codex", profile_id)
+        codex_home = await asyncio.to_thread(
+            resolve_profile_config_dir, "codex", profile_id, ensure_links=True
+        )
         server = CodexAppServer()
         try:
             with TemporaryDirectory(prefix="forersi-codex-quota-") as isolated_cwd:
