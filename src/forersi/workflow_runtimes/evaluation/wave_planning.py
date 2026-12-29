@@ -125,7 +125,7 @@ def order_wave_candidates_by_affinity(
     Purpose: schedule `#0`/tier-0 runs first, rescue candidates that reached `max_affinity_bypasses`,
         prefer `hot_reload` then `warm_reuse` matches on the resident topology, and otherwise pick
         the highest-priority topology cluster with the most warm-compatible siblings.
-    Caller: `DeterministicEvalScheduler._replan_unit_group_wave_order` and external SDK workflows.
+    Caller: `WaveAffinityPlanner.replan_unit_group_wave_order` and external SDK workflows.
     Output and side effects: pure ordering returning `list[PlannedWaveRun]` with `bypassed_ids`
         recorded whenever a later-arriving candidate jumps ahead of an earlier queued candidate.
     Failure invariants: never mutates `candidates`; preserves explicit `warm_reuse`/`hot_reload`
@@ -267,7 +267,7 @@ async def run_candidate_wave_precheck(
     Purpose: bounce broken checkouts (merge markers, invalid UTF-8/Python/JSON, or custom precheck
         failures) off-lease in milliseconds and classify `topology_key` plus `hot_reload` /
         `warm_reuse` compatibility before claiming hardware units.
-    Caller: `DeterministicEvalScheduler.run_item_precheck`.
+    Caller: `deterministic_wave_planner.run_item_precheck`.
     Output and side effects: read-only static diff in a worker thread, plus an optional bounded
         subprocess for `contract.precheck_command` receiving all `FRSI_*` env vars (with empty
         `FRSI_LEASED_UNITS`).

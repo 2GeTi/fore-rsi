@@ -207,7 +207,7 @@ async def execute_deterministic_evaluation(
     Purpose: execute one leased rung command at zero LLM tokens, monitor `milestones.jsonl` and
         artifact progress against monotonic wall/stall deadlines, enforce symmetric cancellation and
         cleanup, verify pre/post read-only integrity, and adjudicate the resulting report or log.
-    Caller: `DeterministicEvalScheduler.execute_leased_deterministic_run` (under `shared_rw_lock`
+    Caller: `deterministic_execution.execute_leased_deterministic_run` (under `shared_rw_lock`
         read lock).
     Output and side effects: creates `<item_dir>/artifacts/`, `<runtime>/eval_tmp/eval-<id>/`,
         writes/normalizes `experiment_report.json` when settled or early-stopped, and invokes

@@ -37,11 +37,13 @@ from forersi.workflow_runtimes.evaluation.ladder import (
 )
 from forersi.workflow_runtimes.evaluation.report import EXPERIMENT_REPORT_FILENAME
 
-from .baseline_calibration import (
-    format_settled_item_comparisons,
+from .baseline_calibration import format_settled_item_comparisons
+from .checkpoint import EXPLORERS_WORKGROUP_NAME, EvaluationMode
+from .deterministic_execution import (
+    execute_leased_deterministic_run,
     write_candidate_crash_report,
 )
-from .checkpoint import EXPLORERS_WORKGROUP_NAME, EvaluationMode
+from .deterministic_wave_planner import run_item_precheck
 from .experiment_timing import calibrate_experiment_duration_estimate
 
 if TYPE_CHECKING:
@@ -183,7 +185,7 @@ async def execute_inline_fast_screen(
         pre_item = workflow.exploration_pool.get(eid)
     except FileNotFoundError:
         return None
-    await scheduler.await_ancestor_settlements(pre_item)
+    await scheduler.runners.await_ancestor_settlements(pre_item)
 
     contract = scheduler.contract
     if contract is None or not can_run_inline_fast_screen(
@@ -224,7 +226,7 @@ async def execute_inline_fast_screen(
     lease_settled = False
     try:
         item = workflow.exploration_pool.get(eid)
-        await scheduler.await_ancestor_settlements(item)
+        await scheduler.runners.await_ancestor_settlements(item)
         if (
             scheduler.contract is None
             or scheduler.fault_reason is not None
@@ -236,7 +238,8 @@ async def execute_inline_fast_screen(
 
         # Stage: off-lease pre-check before launching subprocess on claimed units.
         item_dir = workflow.exploration_pool.item_directory(eid, item.name)
-        precheck = await scheduler.run_item_precheck(
+        precheck = await run_item_precheck(
+            scheduler,
             contract,
             item,
             evaluation_mode=evaluation_mode,
@@ -294,7 +297,8 @@ async def execute_inline_fast_screen(
             result,
             ancestors_baselines,
             started_mono,
-        ) = await scheduler.execute_leased_deterministic_run(
+        ) = await execute_leased_deterministic_run(
+            scheduler,
             contract=contract,
             lease=lease,
             item=item,

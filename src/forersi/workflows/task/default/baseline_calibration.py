@@ -1,26 +1,23 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Baseline `#0` reference auto-calibration, ancestor evidence anchors, and crash report helpers.
+"""Baseline `#0` reference auto-calibration and inline settled comparison formatting.
 
-Owns the reference-parity and diagnostic-evidence helpers supporting `DeterministicEvalScheduler`
-and `inline_fast_screen`:
+Owns the `#0` non-canonical ladder reference parity plane supporting `DeterministicEvalScheduler`,
+`WaveRunnerPool`, and `inline_fast_screen`:
   1. Incremental `#0` non-canonical ladder reference detection (`pending_baseline_calibration_rungs`,
      `notify_new_reference_condition_observed`) and leased-unit execution
      (`auto_calibrate_baseline_screen_on_leased_units`) with deduplication against canonical `#0`
      measurements and pause-safe process preservation.
-  2. Read-only ancestor workspace and metric-anchor resolution (`resolve_primary_parent_workspace`,
-     `build_ancestor_baselines_map`, `format_settled_item_comparisons`).
-  3. Structured crash report synthesis (`write_candidate_crash_report`) when a candidate exits
-     without writing `experiment_report.json`.
+  2. Read-only comparison delta formatting (`format_settled_item_comparisons`) for inline
+     fast-screen turn responses.
 """
 
 from __future__ import annotations
 
 import asyncio
 import shutil
-from collections.abc import Mapping, Sequence
-from contextlib import suppress
+from collections.abc import Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -32,33 +29,21 @@ from forersi.reporting import (
     comparison_baseline,
     group_measurements,
 )
-from forersi.utils.paths import write_private_text
-from forersi.workflow_runtimes.evaluation.deterministic_runner import DeterministicEvalResult
 from forersi.workflow_runtimes.evaluation.ladder import (
     AUTO_EVAL_AGENT_NAME,
-    DETERMINISTIC_EVAL_LOG_RELPATH,
     DeterministicEvalContract,
 )
-from forersi.workflow_runtimes.evaluation.metrics import (
-    ComparisonKey,
-    comparison_key,
-    compute_ancestors_map,
-    format_recorded_measurement_comparisons,
-    resolve_parent_metric_anchors,
-    select_item_key_measurement,
-)
+from forersi.workflow_runtimes.evaluation.metrics import format_recorded_measurement_comparisons
 from forersi.workflow_runtimes.evaluation.report import (
     EXPERIMENT_REPORT_FILENAME,
     ExecutionMode,
     ExperimentMetricResult,
     ExperimentReportSubmission,
-    ParentMetricValue,
-    split_evidence_locator,
 )
-from forersi.workflow_runtimes.exploration_pool import ExplorationItem
 from forersi.workflow_runtimes.exploration_pool.task_state import read_reference_landmarks
 
 from .checkpoint import EXPERIMENTERS_WORKGROUP_NAME, EvaluationMode
+from .deterministic_execution import execute_leased_deterministic_run
 from .lease_teardown import is_pid_alive
 from .state_machine import ActiveExperimentLease
 
@@ -68,12 +53,9 @@ if TYPE_CHECKING:
 
 __all__ = [
     "auto_calibrate_baseline_screen_on_leased_units",
-    "build_ancestor_baselines_map",
     "format_settled_item_comparisons",
     "notify_new_reference_condition_observed",
     "pending_baseline_calibration_rungs",
-    "resolve_primary_parent_workspace",
-    "write_candidate_crash_report",
 ]
 
 _ARTIFACTS_DIR_NAME = "artifacts"
@@ -87,7 +69,8 @@ def pending_baseline_calibration_rungs(
     Purpose: identify uncalibrated non-canonical rungs so `#0` produces aligned `"reference"`
         parity rows whenever a contract defines screening rungs or candidates introduce new
         reference conditions.
-    Caller: `DeterministicEvalScheduler._try_claim_pending_baseline_calibration`.
+    Caller: `DeterministicEvalScheduler.has_pending_work`,
+        `WaveAffinityPlanner._try_claim_pending_baseline_calibration`.
     Output and side effects: pure read-only inspection of `scheduler.contract`, `active_leases`,
         `attempted_baseline_cal_rungs`, and `exploration_pool`.
     Failure invariants: returns `()` when `#0` is absent, non-mature, already leased, or lacks
@@ -217,7 +200,8 @@ async def auto_calibrate_baseline_screen_on_leased_units(
     Purpose: execute a screening/proxy rung against baseline `#0` in a temporary staging directory,
         copy its artifacts under `#0/artifacts/baseline_*`, filter out rows already covered by
         canonical `#0` valid metrics, and return normalized `"reference"` rows for persistence.
-    Caller: `DeterministicEvalScheduler._run_unit_group_wave`.
+    Caller: `WaveRunnerPool._handle_settled_wave_result`,
+        `WaveRunnerPool._run_standalone_baseline_calibration`.
     Output and side effects: executes a read-locked 0-token run on `unit_group`, updates
         `resident_topology_by_group`, copies calibration artifacts into `#0`'s item directory,
         and cleans up `<runtime>/eval_tmp/baseline_screen_cal` unless preserved on pause cancel.
@@ -269,7 +253,8 @@ async def auto_calibrate_baseline_screen_on_leased_units(
     preserved_on_cancel = False
     try:
         cal_item = base_item.model_copy(update={"target_metrics": []})
-        screen_res, _, _ = await scheduler.execute_leased_deterministic_run(
+        screen_res, _, _ = await execute_leased_deterministic_run(
+            scheduler,
             contract=contract,
             lease=eff_lease,
             item=cal_item,
@@ -396,176 +381,6 @@ async def auto_calibrate_baseline_screen_on_leased_units(
             await asyncio.to_thread(shutil.rmtree, calib_dir, True)
 
 
-def resolve_primary_parent_workspace(
-    workflow: TaskDefaultWorkflow,
-    item: ExplorationItem,
-) -> Path | None:
-    """Resolve the on-disk checkout directory of `item`'s primary parent, if still present.
-
-    Purpose: provide `{parent_workspace}` / `FRSI_PARENT_WORKSPACE` to off-lease pre-checks,
-        deterministic runners, and cleanup command templates.
-    Caller: `DeterministicEvalScheduler.run_item_precheck`,
-        `DeterministicEvalScheduler.execute_leased_deterministic_run`,
-        `DeterministicEvalScheduler._render_lease_cleanup_for_item`.
-    Output and side effects: pure read-only lookup returning a resolved `Path` or `None`.
-    Failure invariants: swallows missing parent records and returns `None` if reclaimed.
-    """
-    parent_id = item.provisioned_from_parent_id or (
-        item.parent_exploration_ids[0] if item.parent_exploration_ids else None
-    )
-    if not parent_id:
-        return None
-    with suppress(FileNotFoundError):
-        parent_item = workflow.exploration_pool.get(parent_id)
-        if parent_item.code_workspace_path and Path(parent_item.code_workspace_path).is_dir():
-            return Path(parent_item.code_workspace_path).resolve()
-    return None
-
-
-def build_ancestor_baselines_map(
-    workflow: TaskDefaultWorkflow,
-    exploration_id: str,
-) -> dict[tuple[str, str, str], tuple[ParentMetricValue, ...]]:
-    """Build `(condition, metric, unit) -> (ParentMetricValue, ...)` anchors across ancestors.
-
-    Purpose: feed live `#0` and nearest-ancestor baseline values with verified evidence paths into
-        progressive milestone early-stop checks and candidate crash reports.
-    Caller: `DeterministicEvalScheduler.execute_leased_deterministic_run`.
-    Output and side effects: pure read-only query over `workflow.exploration_pool`.
-    Failure invariants: returns `{}` for `#0` or items without recorded ancestors.
-    """
-    pool_items = workflow.exploration_pool.list()
-    items_by_id = {it.exploration_id: it for it in pool_items if it.exploration_id}
-    cand = items_by_id.get(exploration_id)
-    if cand is None or exploration_id == BASELINE_ID:
-        return {}
-    cand_ancestors = compute_ancestors_map(pool_items).get(exploration_id, frozenset())
-    if not cand_ancestors:
-        return {}
-
-    ordered_keys: list[ComparisonKey] = []
-    seen_triples: set[tuple[str, str, str]] = set()
-    for anc_id in cand_ancestors:
-        if (ref_item := items_by_id.get(anc_id)) is None:
-            continue
-        rows = (
-            *ref_item.measurements,
-            *(r for st in reversed(ref_item.prior_stage_evaluations) for r in st.measurements),
-        )
-        for row in rows:
-            if row.value is not None and row.status in ("valid", "reference"):
-                triple = (row.condition, row.metric, row.unit)
-                if triple not in seen_triples:
-                    seen_triples.add(triple)
-                    ordered_keys.append(comparison_key(row))
-
-    mapping: dict[tuple[str, str, str], tuple[ParentMetricValue, ...]] = {}
-    base_item = items_by_id.get(BASELINE_ID) if BASELINE_ID in cand_ancestors else None
-    for ckey in ordered_keys:
-        resolved_rows: list[ParentMetricValue] = []
-        used_ids: set[str] = set()
-        if (
-            base_item is not None
-            and (
-                base_hit := select_item_key_measurement(
-                    base_item,
-                    ckey,
-                    allow_reference=True,
-                )
-            )
-            is not None
-        ):
-            resolved_rows.append(
-                ParentMetricValue(
-                    exploration_id=BASELINE_ID,
-                    value=base_hit[0],
-                    evidence=_resolve_ancestor_evidence_path(
-                        workflow,
-                        BASELINE_ID,
-                        base_item,
-                        base_hit[2],
-                    ),
-                )
-            )
-            used_ids.add(BASELINE_ID)
-
-        summary = resolve_parent_metric_anchors(
-            cand,
-            ckey,
-            items_by_id,
-            allow_reference=True,
-        )
-        for anchor in summary.anchors:
-            if anchor.resolved_id in used_ids:
-                continue
-            anc_item = items_by_id.get(anchor.resolved_id)
-            if anc_item is None:
-                continue
-            used_ids.add(anchor.resolved_id)
-            resolved_rows.append(
-                ParentMetricValue(
-                    exploration_id=anchor.resolved_id,
-                    value=anchor.value,
-                    evidence=_resolve_ancestor_evidence_path(
-                        workflow,
-                        anchor.resolved_id,
-                        anc_item,
-                        anchor.evidence,
-                    ),
-                )
-            )
-        if resolved_rows:
-            mapping[(ckey[0], ckey[1], ckey[2])] = tuple(resolved_rows)
-    return mapping
-
-
-def write_candidate_crash_report(
-    *,
-    item: ExplorationItem,
-    item_dir: Path,
-    result: DeterministicEvalResult,
-    planned_execution_mode: ExecutionMode,
-    ancestor_baselines: Mapping[tuple[str, str, str], tuple[ParentMetricValue, ...]],
-) -> None:
-    """Synthesize a structured `experiment_report.json` when a candidate crashes without one.
-
-    Purpose: ensure crashed candidates still settle cleanly through standard report publication
-        with `status="failed"` rows, ancestor references, and the deterministic log path.
-    Caller: `DeterministicEvalScheduler._run_unit_group_wave`, `execute_inline_fast_screen`
-        (via `asyncio.to_thread`).
-    Output and side effects: atomically writes `<item_dir>/experiment_report.json` with `0o600`
-        permissions.
-    Failure invariants: pure file write; leaves pool state untouched until report publication runs.
-    """
-    failed_rows = [
-        ExperimentMetricResult(
-            condition=t.condition,
-            metric=t.metric,
-            unit=t.unit,
-            direction=t.direction,
-            status="failed",
-            value=None,
-            evidence=DETERMINISTIC_EVAL_LOG_RELPATH,
-            parents=list(ancestor_baselines.get((t.condition, t.metric, t.unit), ())),
-        )
-        for t in item.target_metrics
-    ]
-    submission = ExperimentReportSubmission(
-        exploration_id=item.exploration_id or "",
-        experiment_commands=[result.executed_command] if result.executed_command else [],
-        execution_mode=planned_execution_mode,
-        startup_load_seconds=0.0,
-        active_eval_seconds=round(result.wall_seconds, 2),
-        experiment_summary=" ".join(f"Candidate evaluation failed: {result.reason}".split())[:240],
-        resources_released=True,
-        measurements=failed_rows,
-    )
-    write_private_text(
-        item_dir / EXPERIMENT_REPORT_FILENAME,
-        submission.model_dump_json(indent=2) + "\n",
-    )
-
-
 def format_settled_item_comparisons(
     workflow: TaskDefaultWorkflow,
     exploration_id: str,
@@ -595,26 +410,3 @@ def format_settled_item_comparisons(
         read_reference_landmarks(workflow.session_directory),
     )
     return [*rows, *notes]
-
-
-def _resolve_ancestor_evidence_path(
-    workflow: TaskDefaultWorkflow,
-    anc_id: str,
-    anc_item: ExplorationItem,
-    raw_evidence: str,
-) -> str:
-    ref_dir = workflow.exploration_pool.item_directory(anc_id, anc_item.name)
-    raw_ev = raw_evidence.strip()
-    if raw_ev and not Path(raw_ev).is_absolute():
-        direct_cand = (ref_dir / raw_ev).resolve()
-        if direct_cand.exists():
-            return str(direct_cand)
-    ev_base, ev_frag = split_evidence_locator(raw_ev)
-    if ev_base and not Path(ev_base).is_absolute():
-        cand_ev = (ref_dir / ev_base).resolve()
-        if cand_ev.is_file() if ev_frag else cand_ev.exists():
-            return f"{cand_ev}{ev_frag}"
-        if (ref_dir / EXPERIMENT_REPORT_FILENAME).is_file():
-            return str((ref_dir / EXPERIMENT_REPORT_FILENAME).resolve())
-        return f"exploration #{anc_id} recorded measurement"
-    return raw_ev or f"exploration #{anc_id}"
