@@ -383,6 +383,7 @@ class PiAgentRuntime(AgentRuntime):
         *,
         system_prompt: str | None = None,
         headless: bool = False,
+        effective_env: Mapping[str, str] | None = None,
     ) -> list[str]:
         """Build the replayable `pi` command wiring IPC, terminal state hooks, tools, and prompts.
 
@@ -423,10 +424,14 @@ class PiAgentRuntime(AgentRuntime):
             )
         launch_arguments.extend(["--forersi-ipc-token-file", endpoint["token_file"]])
         member_profile_id = self.resolve_member_oauth_profile_id()
-        effective_env = apply_harness_profile_environment(
-            "pi",
-            profile_id=member_profile_id,
-            extra_overrides=self.launch_environment(),
+        resolved_env = (
+            effective_env
+            if effective_env is not None
+            else apply_harness_profile_environment(
+                "pi",
+                profile_id=member_profile_id,
+                extra_overrides=self.launch_environment(),
+            )
         )
         if headless:
             launch_arguments.extend(["--mode", "rpc"])
@@ -469,7 +474,7 @@ class PiAgentRuntime(AgentRuntime):
                 launch_arguments.extend(["--skill", str(skill_dir)])
         effective_model = adapt_pi_google_model_provider(
             self.agent_config.model,
-            environment=effective_env,
+            environment=resolved_env,
         )
         if effective_model is not None:
             launch_arguments.extend(["--model", effective_model])
@@ -491,18 +496,25 @@ class PiAgentRuntime(AgentRuntime):
             return True
         await self.stop_headless_process()
         executable = await self.ensure_installed()
-        self.prepare_dormant_identity(system_prompt=self.effective_system_prompt())
-        command = self.build_launch_command(
-            executable,
-            system_prompt=self.effective_system_prompt(),
-            headless=True,
-        )
-        environment = apply_harness_profile_environment(
-            "pi",
-            profile_id=self.resolve_member_oauth_profile_id(),
-            extra_overrides=self.launch_environment(),
-        )
-        self.ensure_agent_working_directory()
+
+        def _prepare_headless_launch() -> tuple[list[str], dict[str, str]]:
+            prompt = self.effective_system_prompt()
+            self.prepare_dormant_identity(system_prompt=prompt)
+            environment = apply_harness_profile_environment(
+                "pi",
+                profile_id=self.resolve_member_oauth_profile_id(),
+                extra_overrides=self.launch_environment(),
+            )
+            command = self.build_launch_command(
+                executable,
+                system_prompt=prompt,
+                headless=True,
+                effective_env=environment,
+            )
+            self.ensure_agent_working_directory()
+            return command, environment
+
+        command, environment = await asyncio.to_thread(_prepare_headless_launch)
         self.headless_process, self.headless_job = await spawn_headless_tree(
             command,
             cwd=self.agent_working_directory,
@@ -1609,7 +1621,9 @@ class PiAgentRuntime(AgentRuntime):
             else resolve_profile_config_dir("pi", effective_profile, ensure_links=True).resolve()
         )
         with TemporaryDirectory(prefix="forersi-pi-iso-") as isolated_root:
-            isolated_pi_dir = stage_isolated_pi_dir(source_pi_dir, Path(isolated_root))
+            isolated_pi_dir = await asyncio.to_thread(
+                stage_isolated_pi_dir, source_pi_dir, Path(isolated_root)
+            )
             isolated_env = {**environment, "PI_CODING_AGENT_DIR": str(isolated_pi_dir)}
             try:
                 stdout, stderr, code, timed_out = await run_headless_cli(
@@ -1621,7 +1635,7 @@ class PiAgentRuntime(AgentRuntime):
                     stop_on_stdout_line=accumulator.observe_line,
                 )
             finally:
-                sync_isolated_pi_credentials(isolated_pi_dir)
+                await asyncio.to_thread(sync_isolated_pi_credentials, isolated_pi_dir)
         if accumulator.unpriced_model is not None and max_cost_usd is not None:
             raise unpriced_budget_model_error(repr(accumulator.unpriced_model))
         parsed = accumulator.build_result(stdout)

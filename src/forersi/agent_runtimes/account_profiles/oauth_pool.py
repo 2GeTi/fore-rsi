@@ -18,10 +18,12 @@ import socket
 import threading
 import time
 from collections import OrderedDict
-from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
-from contextlib import suppress
+from collections.abc import Awaitable, Callable, Collection, Generator, Mapping, Sequence
+from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
+
+from loguru import logger
 
 from forersi.agent_runtimes.quota_monitor import is_profile_quota_healthy
 from forersi.config import WorkflowConfig
@@ -1133,6 +1135,7 @@ def persist_seat_lease(
     base_full_seat: str,
     lease: SeatProfileLease,
     *,
+    sync_host: bool = True,
     home: Path | None = None,
     now: float | None = None,
 ) -> None:
@@ -1142,19 +1145,18 @@ def persist_seat_lease(
         session_harness_dir(normalized_harness, target_session) / SESSION_OAUTH_PROFILES_FILENAME
     )
     now_ts = time.time() if now is None else now
-    mirrored_leases: dict[str, SeatProfileLease] | None = None
     with mutate_locked_private_json(pool_file) as payload:
         leases = parse_seat_leases_field(payload.get("seat_leases"))
         if leases.get(base_full_seat) != lease:
             leases[base_full_seat] = lease
             payload["seat_leases"] = serialize_seat_leases(leases)
             payload["updated_at"] = now_ts
-        mirrored_leases = dict(leases)
-    if mirrored_leases is not None:
+    if sync_host:
         sync_session_host_occupancy(
             normalized_harness,
             target_session,
-            mirrored_leases,
+            {base_full_seat: lease},
+            merge_existing_seats=True,
             home=home,
             now=now_ts,
         )
@@ -1251,9 +1253,7 @@ def _resolve_session_host_process_identity(
     """Resolve the authoritative live workflow host `(pid, create_time)` instead of short-lived CLI PIDs."""
     wf_rec = (
         read_json_object(
-            session_directory
-            / WorkflowConfig.RUNTIME_DIR_NAME
-            / WorkflowConfig.SESSION_RECORD_NAME
+            session_directory / WorkflowConfig.RUNTIME_DIR_NAME / WorkflowConfig.SESSION_RECORD_NAME
         )
         or {}
     )
@@ -1270,7 +1270,11 @@ def _resolve_session_host_process_identity(
             return (raw_host_pid, live_ct)
     if existing_entry is not None and _is_host_occupancy_session_live(existing_entry, now=now):
         existing_pid = existing_entry.get("pid")
-        if isinstance(existing_pid, int) and not isinstance(existing_pid, bool) and existing_pid > 0:
+        if (
+            isinstance(existing_pid, int)
+            and not isinstance(existing_pid, bool)
+            and existing_pid > 0
+        ):
             return (existing_pid, parse_optional_float(existing_entry.get("pid_create_time")))
     return _current_process_identity()
 
@@ -1357,12 +1361,9 @@ def release_session_seat_lease(
     occ_path = host_active_occupancy_path(normalized, home=home)
 
     removed_from_pool = False
-    remaining_leases: dict[str, SeatProfileLease] | None = None
     if pool_file.is_file():
         cached_pool = read_cached_private_json(pool_file)
-        cached_leases = (
-            cached_pool.get("seat_leases") if isinstance(cached_pool, Mapping) else None
-        )
+        cached_leases = cached_pool.get("seat_leases") if isinstance(cached_pool, Mapping) else None
         if isinstance(cached_leases, Mapping) and base_full_seat in cached_leases:
             with (
                 suppress(OSError, TimeoutError),
@@ -1373,66 +1374,26 @@ def release_session_seat_lease(
                     write_or_clear_leases(payload, raw_leases)
                     payload["updated_at"] = base_now
                     removed_from_pool = True
-                remaining_leases = dict(raw_leases)
 
     removed_from_host = False
-    if removed_from_pool and remaining_leases is not None:
-        _evict_host_occupancy_write_cache(normalized, session_key, home=home)
-        sync_session_host_occupancy(
-            normalized,
-            target_session,
-            remaining_leases,
-            home=home,
-            now=base_now,
-        )
-        removed_from_host = True
-    elif occ_path.is_file():
+    if occ_path.is_file():
         cached_occ = read_cached_private_json(occ_path)
-        cached_sessions = (
-            cached_occ.get("sessions") if isinstance(cached_occ, Mapping) else None
-        )
         cached_self = (
-            cached_sessions.get(session_key) if isinstance(cached_sessions, Mapping) else None
+            cached_sessions.get(session_key)
+            if isinstance(cached_occ, Mapping)
+            and isinstance(cached_sessions := cached_occ.get("sessions"), Mapping)
+            else None
         )
         cached_seats = cached_self.get("seats") if isinstance(cached_self, Mapping) else None
-        if isinstance(cached_seats, Mapping) and base_full_seat in cached_seats:
-            _evict_host_occupancy_write_cache(normalized, session_key, home=home)
-            with (
-                suppress(OSError, TimeoutError),
-                mutate_locked_private_json(occ_path, timeout_seconds=1.0) as payload,
-            ):
-                raw_sessions = payload.get("sessions")
-                if isinstance(raw_sessions, Mapping):
-                    sessions: dict[str, dict[str, object]] = {}
-                    for raw_key, raw_entry in raw_sessions.items():
-                        if not isinstance(raw_key, str) or not isinstance(raw_entry, Mapping):
-                            continue
-                        if raw_key != session_key:
-                            if _is_host_occupancy_session_live(raw_entry, now=base_now):
-                                sessions[raw_key] = dict(raw_entry)
-                            continue
-                        raw_seats = raw_entry.get("seats")
-                        if not isinstance(raw_seats, Mapping):
-                            continue
-                        kept_seats: dict[str, dict[str, object]] = {}
-                        for raw_sk, raw_sv in raw_seats.items():
-                            if not isinstance(raw_sk, str) or not isinstance(raw_sv, Mapping):
-                                continue
-                            if raw_sk == base_full_seat:
-                                removed_from_host = True
-                                continue
-                            sv_ts = parse_optional_float(raw_sv.get("updated_at"))
-                            if sv_ts is None or (base_now - sv_ts) > HOST_OCCUPANCY_STALE_SECONDS:
-                                continue
-                            kept_seats[raw_sk] = dict(raw_sv)
-                        if kept_seats:
-                            updated_entry = dict(raw_entry)
-                            updated_entry["updated_at"] = round(base_now, 3)
-                            updated_entry["seats"] = kept_seats
-                            sessions[session_key] = updated_entry
-                    if removed_from_host:
-                        payload["version"] = 1
-                        payload["sessions"] = sessions
+        if removed_from_pool or (
+            isinstance(cached_seats, Mapping) and base_full_seat in cached_seats
+        ):
+            with claim_host_occupancy(
+                normalized, target_session, home=home, now=base_now, timeout_seconds=1.5
+            ) as (_, self_seats, locked):
+                removed_from_host = locked and self_seats.pop(base_full_seat, None) is not None
+            if removed_from_pool and not removed_from_host:
+                _evict_host_occupancy_write_cache(normalized, session_key, home=home)
 
     if removed_from_pool or removed_from_host:
         invalidate_seat_resolution_cache()
@@ -1476,9 +1437,12 @@ def touch_session_seat_lease(
         )
         if (existing := cached_leases.get(base_full_seat)) is not None:
             existing_ts = seat_lease_activity_timestamp(existing)
-            if existing_ts > 0.0 and (base_now - existing_ts) < _HOST_OCCUPANCY_HEARTBEAT_INTERVAL_SECONDS:
+            if (
+                existing_ts > 0.0
+                and (base_now - existing_ts) < _HOST_OCCUPANCY_HEARTBEAT_INTERVAL_SECONDS
+            ):
                 return False
-            mirrored_leases: dict[str, SeatProfileLease] | None = None
+            touched_lease: SeatProfileLease | None = None
             with (
                 suppress(OSError, TimeoutError),
                 mutate_locked_private_json(pool_file, timeout_seconds=1.5) as payload,
@@ -1492,7 +1456,7 @@ def touch_session_seat_lease(
                     and (base_now - live_ts) < _HOST_OCCUPANCY_HEARTBEAT_INTERVAL_SECONDS
                 ):
                     return False
-                leases[base_full_seat] = SeatProfileLease(
+                touched_lease = SeatProfileLease(
                     profile_id=live_lease.profile_id,
                     model_key=live_lease.model_key,
                     pinned_at=live_lease.pinned_at or base_now,
@@ -1502,14 +1466,15 @@ def touch_session_seat_lease(
                     post_long_reset_turn_at=live_lease.post_long_reset_turn_at,
                     last_turn_at=base_now,
                 )
+                leases[base_full_seat] = touched_lease
                 payload["seat_leases"] = serialize_seat_leases(leases)
                 payload["updated_at"] = base_now
-                mirrored_leases = dict(leases)
-            if mirrored_leases is not None:
+            if touched_lease is not None:
                 sync_session_host_occupancy(
                     normalized,
                     target_session,
-                    mirrored_leases,
+                    {base_full_seat: touched_lease},
+                    merge_existing_seats=True,
                     home=home,
                     now=base_now,
                 )
@@ -1542,6 +1507,154 @@ def touch_session_seat_lease(
     return False
 
 
+def seat_occupancy_row(
+    seat_key: str, profile_id: str, fingerprint: str, updated_at: float
+) -> dict[str, object]:
+    """Build one serialized `active_occupancy.json` seat row."""
+    row: dict[str, object] = {
+        "profile_id": profile_id,
+        "weight": round(seat_load_weight(seat_key), 4),
+        "updated_at": round(updated_at, 3),
+    }
+    if fingerprint:
+        row["fingerprint"] = fingerprint
+    return row
+
+
+def sum_host_occupancy_seats(
+    sessions: Mapping[str, Mapping[str, object]],
+    enabled_profiles: Sequence[SavedAccountProfile],
+    *,
+    exclude_session_key: str | None = None,
+    exclude_self_seat: tuple[str, str] | None = None,
+    check_session_liveness: bool = False,
+    now: float,
+) -> tuple[dict[str, int], dict[str, float]]:
+    """Sum live non-stale `(counts, loads)` by `profile_id` across `sessions`."""
+    counts: dict[str, int] = {}
+    loads: dict[str, float] = {}
+    by_fp = {p.fingerprint: p.profile_id for p in enabled_profiles if p.fingerprint}
+    by_pid = {p.profile_id for p in enabled_profiles}
+    for raw_key, raw_entry in sessions.items():
+        if (
+            not isinstance(raw_key, str)
+            or raw_key == exclude_session_key
+            or not isinstance(raw_entry, Mapping)
+            or (check_session_liveness and not _is_host_occupancy_session_live(raw_entry, now=now))
+            or not isinstance(raw_seats := raw_entry.get("seats"), Mapping)
+        ):
+            continue
+        for sk, sv in raw_seats.items():
+            if (
+                not isinstance(sk, str)
+                or not isinstance(sv, Mapping)
+                or (exclude_self_seat is not None and (raw_key, sk) == exclude_self_seat)
+                or (ts := parse_optional_float(sv.get("updated_at"))) is None
+                or (now - ts) > HOST_OCCUPANCY_STALE_SECONDS
+            ):
+                continue
+            fp = str(sv.get("fingerprint") or "").strip()
+            pid = (by_fp.get(fp) if fp else None) or (
+                p if (p := str(sv.get("profile_id") or "").strip()) in by_pid else None
+            )
+            if pid is None:
+                continue
+            w = parse_optional_float(sv.get("weight"))
+            counts[pid] = counts.get(pid, 0) + 1
+            loads[pid] = round(
+                loads.get(pid, 0.0) + (w if w and w > 0 else seat_load_weight(sk)), 4
+            )
+    return counts, loads
+
+
+@contextmanager
+def claim_host_occupancy(
+    normalized_harness: str,
+    session_directory: Path,
+    *,
+    seed_self_leases: Mapping[str, SeatProfileLease] | None = None,
+    force_write: bool = False,
+    home: Path | None = None,
+    now: float | None = None,
+    timeout_seconds: float = 5.0,
+) -> Generator[tuple[dict[str, dict[str, object]], dict[str, dict[str, object]], bool]]:
+    """Atomically read, mutate, and commit `active_occupancy.json` seat rows under a single lock."""
+    base_now = time.time() if now is None else now
+    target_session = enclosing_subworkflow_root_dir(session_directory)
+    session_key = str(target_session)
+    occ_path = host_active_occupancy_path(normalized_harness, home=home)
+    with ExitStack() as stack:
+        locked = False
+        try:
+            payload = stack.enter_context(
+                mutate_locked_private_json(occ_path, timeout_seconds=timeout_seconds)
+            )
+            locked = True
+        except (OSError, TimeoutError) as exc:
+            logger.warning(
+                "Unlocked occupancy fallback for {} ({}): {}", normalized_harness, occ_path, exc
+            )
+            cached = read_cached_private_json(occ_path) if occ_path.is_file() else None
+            payload = dict(cached) if isinstance(cached, Mapping) else {}
+        raw_sessions = payload.get("sessions")
+        sessions: dict[str, dict[str, object]] = {}
+        existing_self: Mapping[str, object] | None = None
+        if isinstance(raw_sessions, Mapping):
+            for rk, rv in raw_sessions.items():
+                if not isinstance(rk, str) or not isinstance(rv, Mapping):
+                    continue
+                if rk == session_key:
+                    existing_self = rv
+                elif _is_host_occupancy_session_live(rv, now=base_now):
+                    sessions[rk] = dict(rv)
+        if isinstance(existing_self, Mapping) and isinstance(
+            raw_self_seats := existing_self.get("seats"), Mapping
+        ):
+            self_seats = {
+                sk: dict(sv)
+                for sk, sv in raw_self_seats.items()
+                if isinstance(sk, str)
+                and isinstance(sv, Mapping)
+                and (ts := parse_optional_float(sv.get("updated_at"))) is not None
+                and (base_now - ts) <= HOST_OCCUPANCY_STALE_SECONDS
+            }
+        elif existing_self is None:
+            self_seats = {
+                sk: seat_occupancy_row(sk, lease.profile_id, lease.fingerprint, ts)
+                for sk, lease in (seed_self_leases or {}).items()
+                if (ts := seat_lease_activity_timestamp(lease)) > 0.0
+                and (base_now - ts) <= HOST_OCCUPANCY_STALE_SECONDS
+            }
+        else:
+            self_seats = {}
+        before_self = {k: dict(v) for k, v in self_seats.items()}
+        sessions[session_key] = {"seats": self_seats}
+        yield sessions, self_seats, locked
+        changed = (
+            force_write
+            or self_seats != before_self
+            or (not self_seats and existing_self is not None)
+        )
+        if locked and changed:
+            sessions.pop(session_key, None)
+            if self_seats:
+                pid, ctime = _resolve_session_host_process_identity(
+                    target_session, existing_self, now=base_now
+                )
+                entry: dict[str, object] = {
+                    "pid": pid,
+                    "updated_at": round(base_now, 3),
+                    "seats": self_seats,
+                }
+                if ctime is not None:
+                    entry["pid_create_time"] = ctime
+                sessions[session_key] = entry
+            payload["version"] = 1
+            payload["sessions"] = sessions
+    if locked and changed:
+        _evict_host_occupancy_write_cache(normalized_harness, session_key, home=home)
+
+
 def sync_session_host_occupancy(
     normalized_harness: str,
     session_directory: Path,
@@ -1559,25 +1672,26 @@ def sync_session_host_occupancy(
     session_key = str(target_session)
     occ_path = host_active_occupancy_path(normalized_harness, home=home)
 
-    seats_payload: dict[str, dict[str, object]] = {}
-    sig_rows: list[tuple[str, str, str, float, int]] = []
-    for seat_key in sorted(leases):
-        lease = leases[seat_key]
-        seat_ts = seat_lease_activity_timestamp(lease)
-        if seat_ts <= 0.0 or (base_now - seat_ts) > HOST_OCCUPANCY_STALE_SECONDS:
-            continue
-        weight = round(seat_load_weight(seat_key), 4)
-        row: dict[str, object] = {
-            "profile_id": lease.profile_id,
-            "weight": weight,
-            "updated_at": round(seat_ts, 3),
-        }
-        if lease.fingerprint:
-            row["fingerprint"] = lease.fingerprint
-        seats_payload[seat_key] = row
-        freshness_bucket = int(seat_ts // _HOST_OCCUPANCY_FRESHNESS_BUCKET_SECONDS)
-        sig_rows.append((seat_key, lease.profile_id, lease.fingerprint, weight, freshness_bucket))
-    sig_tuple = tuple(sig_rows)
+    live_leases = [
+        (sk, leases[sk], ts)
+        for sk in sorted(leases)
+        if (ts := seat_lease_activity_timestamp(leases[sk])) > 0.0
+        and (base_now - ts) <= HOST_OCCUPANCY_STALE_SECONDS
+    ]
+    seats_payload = {
+        sk: seat_occupancy_row(sk, lease.profile_id, lease.fingerprint, ts)
+        for sk, lease, ts in live_leases
+    }
+    sig_tuple = tuple(
+        (
+            sk,
+            lease.profile_id,
+            lease.fingerprint,
+            round(seat_load_weight(sk), 4),
+            int(ts // _HOST_OCCUPANCY_FRESHNESS_BUCKET_SECONDS),
+        )
+        for sk, lease, ts in live_leases
+    )
     scope_tag = f"merge:{','.join(sorted(seats_payload))}" if merge_existing_seats else "replace"
     cache_key = (normalized_harness, f"{session_key}|{scope_tag}", home)
     with _HOST_OCCUPANCY_WRITE_LOCK:
@@ -1589,58 +1703,21 @@ def sync_session_host_occupancy(
             and (occ_path.is_file() or not sig_tuple)
         ):
             return
-
-    if not seats_payload and not occ_path.is_file():
-        with _HOST_OCCUPANCY_WRITE_LOCK:
+        if not seats_payload and not occ_path.is_file():
             _HOST_OCCUPANCY_WRITE_CACHE[cache_key] = (base_now, sig_tuple)
-        return
+            return
 
-    wrote = False
-    with (
-        suppress(OSError, TimeoutError),
-        mutate_locked_private_json(occ_path, timeout_seconds=1.0) as payload,
-    ):
-        raw_sessions = payload.get("sessions")
-        sessions: dict[str, dict[str, object]] = {}
-        existing_self_entry: Mapping[str, object] | None = None
-        if isinstance(raw_sessions, Mapping):
-            for raw_key, raw_entry in raw_sessions.items():
-                if not isinstance(raw_key, str) or not isinstance(raw_entry, Mapping):
-                    continue
-                if raw_key == session_key:
-                    existing_self_entry = raw_entry
-                    continue
-                if _is_host_occupancy_session_live(raw_entry, now=base_now):
-                    sessions[raw_key] = dict(raw_entry)
-        merged_seats: dict[str, dict[str, object]] = {}
-        if merge_existing_seats and isinstance(existing_self_entry, Mapping):
-            raw_existing_seats = existing_self_entry.get("seats")
-            if isinstance(raw_existing_seats, Mapping):
-                for raw_sk, raw_sv in raw_existing_seats.items():
-                    if not isinstance(raw_sk, str) or not isinstance(raw_sv, Mapping):
-                        continue
-                    sv_ts = parse_optional_float(raw_sv.get("updated_at"))
-                    if sv_ts is None or (base_now - sv_ts) > HOST_OCCUPANCY_STALE_SECONDS:
-                        continue
-                    merged_seats[raw_sk] = dict(raw_sv)
-        merged_seats.update(seats_payload)
-        if merged_seats:
-            pid, create_time = _resolve_session_host_process_identity(
-                target_session,
-                existing_self_entry,
-                now=base_now,
-            )
-            entry: dict[str, object] = {
-                "pid": pid,
-                "updated_at": round(base_now, 3),
-                "seats": merged_seats,
-            }
-            if create_time is not None:
-                entry["pid_create_time"] = create_time
-            sessions[session_key] = entry
-        payload["version"] = 1
-        payload["sessions"] = sessions
-        wrote = True
+    with claim_host_occupancy(
+        normalized_harness,
+        target_session,
+        force_write=True,
+        home=home,
+        now=base_now,
+        timeout_seconds=1.5,
+    ) as (_, self_seats, wrote):
+        if not merge_existing_seats:
+            self_seats.clear()
+        self_seats.update(seats_payload)
     if wrote:
         with _HOST_OCCUPANCY_WRITE_LOCK:
             _HOST_OCCUPANCY_WRITE_CACHE[cache_key] = (base_now, sig_tuple)
@@ -1664,27 +1741,17 @@ def clear_session_host_occupancy(
         if normalized not in ISOLATED_PROFILE_HARNESSES:
             continue
         _evict_host_occupancy_write_cache(normalized, session_key, home=home)
-        occ_path = host_active_occupancy_path(normalized, home=home)
-        if not occ_path.is_file():
+        if not host_active_occupancy_path(normalized, home=home).is_file():
             continue
-        with (
-            suppress(OSError, TimeoutError),
-            mutate_locked_private_json(occ_path, timeout_seconds=1.0) as payload,
-        ):
-            raw_sessions = payload.get("sessions")
-            if not isinstance(raw_sessions, Mapping):
-                continue
-            sessions = {
-                k: dict(v)
-                for k, v in raw_sessions.items()
-                if isinstance(k, str)
-                and k != session_key
-                and isinstance(v, Mapping)
-                and _is_host_occupancy_session_live(v, now=base_now)
-            }
-            if len(sessions) != len(raw_sessions) or session_key in raw_sessions:
-                payload["version"] = 1
-                payload["sessions"] = sessions
+        with claim_host_occupancy(
+            normalized,
+            target_session,
+            force_write=True,
+            home=home,
+            now=base_now,
+            timeout_seconds=1.5,
+        ) as (_, self_seats, _):
+            self_seats.clear()
     invalidate_seat_resolution_cache()
 
 
@@ -1697,59 +1764,26 @@ def read_host_sibling_seat_occupancy(
     now: float | None = None,
 ) -> tuple[dict[str, int], dict[str, float]]:
     """Read live, non-stale sibling/coupled session occupancy from host `active_occupancy.json`."""
-    counts: dict[str, int] = {}
-    loads: dict[str, float] = {}
-    if normalized_harness not in ISOLATED_PROFILE_HARNESSES or not enabled_profiles:
-        return counts, loads
-    occ_path = host_active_occupancy_path(normalized_harness, home=home)
-    if not occ_path.is_file():
-        return counts, loads
-    payload = read_cached_private_json(occ_path)
-    if not isinstance(payload, Mapping) or not isinstance(
-        raw_sessions := payload.get("sessions"), Mapping
+    if (
+        normalized_harness not in ISOLATED_PROFILE_HARNESSES
+        or not enabled_profiles
+        or not (occ_path := host_active_occupancy_path(normalized_harness, home=home)).is_file()
+        or not isinstance(payload := read_cached_private_json(occ_path), Mapping)
+        or not isinstance(raw_sessions := payload.get("sessions"), Mapping)
     ):
-        return counts, loads
-    base_now = time.time() if now is None else now
+        return {}, {}
     exclude_key = (
         str(enclosing_subworkflow_root_dir(exclude_session_directory))
         if exclude_session_directory is not None
         else None
     )
-    by_fp = {p.fingerprint: p.profile_id for p in enabled_profiles if p.fingerprint}
-    by_pid = {p.profile_id for p in enabled_profiles}
-
-    for raw_key, raw_entry in raw_sessions.items():
-        if not isinstance(raw_key, str) or raw_key == exclude_key:
-            continue
-        if not isinstance(raw_entry, Mapping) or not _is_host_occupancy_session_live(
-            raw_entry, now=base_now
-        ):
-            continue
-        raw_seats = raw_entry.get("seats")
-        if not isinstance(raw_seats, Mapping):
-            continue
-        for seat_key, seat_val in raw_seats.items():
-            if not isinstance(seat_key, str) or not isinstance(seat_val, Mapping):
-                continue
-            seat_ts = parse_optional_float(seat_val.get("updated_at"))
-            if seat_ts is None or (base_now - seat_ts) > HOST_OCCUPANCY_STALE_SECONDS:
-                continue
-            fp = str(seat_val.get("fingerprint") or "").strip()
-            raw_pid = str(seat_val.get("profile_id") or "").strip()
-            matched_pid = by_fp.get(fp) if fp else None
-            if matched_pid is None and raw_pid in by_pid:
-                matched_pid = raw_pid
-            if matched_pid is None:
-                continue
-            raw_weight = parse_optional_float(seat_val.get("weight"))
-            weight = (
-                raw_weight
-                if (raw_weight is not None and raw_weight > 0.0)
-                else seat_load_weight(seat_key)
-            )
-            counts[matched_pid] = counts.get(matched_pid, 0) + 1
-            loads[matched_pid] = round(loads.get(matched_pid, 0.0) + weight, 4)
-    return counts, loads
+    return sum_host_occupancy_seats(
+        raw_sessions,
+        enabled_profiles,
+        exclude_session_key=exclude_key,
+        check_session_liveness=True,
+        now=time.time() if now is None else now,
+    )
 
 
 def parse_optional_float(val: object) -> float | None:

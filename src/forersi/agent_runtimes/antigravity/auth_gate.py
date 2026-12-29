@@ -17,6 +17,7 @@ import json
 import os
 import random
 import re
+import threading
 import time
 from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager, suppress
@@ -108,6 +109,7 @@ AGY_MODELS_TABLE_ROW_RE = re.compile(r"^([A-Za-z0-9][A-Za-z0-9._/-]*)(?:\t|\s{2,
 AGY_MODELS_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 AGY_MODELS_HEADER_TOKENS: frozenset[str] = frozenset({"id", "model", "models", "name", "display"})
 _AGY_AUTH_STATE_CACHE: dict[Path, tuple[int, int, dict[str, object]]] = {}
+_AGY_AUTH_STATE_CACHE_LOCK = threading.Lock()
 
 LOOP_AUTH_LOCKS: WeakKeyDictionary[asyncio.AbstractEventLoop, dict[str, asyncio.Lock]] = (
     WeakKeyDictionary()
@@ -192,7 +194,8 @@ async def ensure_agy_headless_auth(
                 executable, environment
             )
         if probe_status == "ok":
-            write_agy_auth_stamp(
+            await asyncio.to_thread(
+                write_agy_auth_stamp,
                 executable,
                 status="ok",
                 environment=environment,
@@ -208,7 +211,12 @@ async def ensure_agy_headless_auth(
             )
             return
 
-        write_agy_auth_stamp(executable, status="unauthenticated", environment=environment)
+        await asyncio.to_thread(
+            write_agy_auth_stamp,
+            executable,
+            status="unauthenticated",
+            environment=environment,
+        )
         clear_stale_agy_auth_probe_cache()
         notify(False)
         remaining = max(1.0, deadline - time.monotonic())
@@ -225,7 +233,8 @@ async def ensure_agy_headless_auth(
                 cancel_check=cancel_check,
             )
             target_profile = _infer_agy_profile_id_from_environment(environment)
-            refreshed_env = apply_harness_profile_environment(
+            refreshed_env = await asyncio.to_thread(
+                apply_harness_profile_environment,
                 "antigravity",
                 agy_probe_environment(os.environ),
                 profile_id=target_profile,
@@ -240,7 +249,8 @@ async def ensure_agy_headless_auth(
                 executable, refreshed_env
             )
             if poll_status == "ok":
-                write_agy_auth_stamp(
+                await asyncio.to_thread(
+                    write_agy_auth_stamp,
                     executable,
                     status="ok",
                     environment=refreshed_env,
@@ -449,7 +459,8 @@ def write_agy_auth_stamp(
             write_private_text(state_file, json.dumps(state, separators=(",", ":")) + "\n")
             with suppress(OSError):
                 st = state_file.stat()
-                _AGY_AUTH_STATE_CACHE[state_file] = (st.st_mtime_ns, st.st_size, dict(state))
+                with _AGY_AUTH_STATE_CACHE_LOCK:
+                    _AGY_AUTH_STATE_CACHE[state_file] = (st.st_mtime_ns, st.st_size, dict(state))
     if status == "ok":
         profile_id = _infer_agy_profile_id_from_environment(environment)
         if profile_id and profile_id != SIGNED_OUT_PROFILE_ID:
@@ -624,18 +635,21 @@ def read_agy_auth_state(
     try:
         st = state_file.stat()
     except OSError:
-        _AGY_AUTH_STATE_CACHE.pop(state_file, None)
+        with _AGY_AUTH_STATE_CACHE_LOCK:
+            _AGY_AUTH_STATE_CACHE.pop(state_file, None)
         return {}
     if not bypass_cache:
-        cached = _AGY_AUTH_STATE_CACHE.get(state_file)
-        if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
-            return dict(cached[2])
+        with _AGY_AUTH_STATE_CACHE_LOCK:
+            cached = _AGY_AUTH_STATE_CACHE.get(state_file)
+            if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+                return dict(cached[2])
     try:
         parsed = json.loads(state_file.read_text(encoding="utf-8"))
     except (OSError, UnicodeError, json.JSONDecodeError):
         return {}
     result = parsed if isinstance(parsed, dict) else {}
-    _AGY_AUTH_STATE_CACHE[state_file] = (st.st_mtime_ns, st.st_size, result)
+    with _AGY_AUTH_STATE_CACHE_LOCK:
+        _AGY_AUTH_STATE_CACHE[state_file] = (st.st_mtime_ns, st.st_size, result)
     return dict(result)
 
 
@@ -647,17 +661,15 @@ def _resolve_agy_cli_dir_from_environment(environment: Mapping[str, str] | None)
     )
 
     if environment is not None:
-        if (
-            (raw_source := str(environment.get(AGY_SOURCE_CLI_DIR_ENV) or "").strip())
-            and (candidate_src := safe_expanduser(raw_source)) is not None
-        ):
+        if (raw_source := str(environment.get(AGY_SOURCE_CLI_DIR_ENV) or "").strip()) and (
+            candidate_src := safe_expanduser(raw_source)
+        ) is not None:
             with suppress(OSError):
                 return candidate_src.resolve()
             return candidate_src
         if (
-            (raw_home := str(environment.get("HOME") or environment.get("USERPROFILE") or "").strip())
-            and (expanded_home := safe_expanduser(raw_home)) is not None
-        ):
+            raw_home := str(environment.get("HOME") or environment.get("USERPROFILE") or "").strip()
+        ) and (expanded_home := safe_expanduser(raw_home)) is not None:
             candidate = expanded_home / ".gemini" / "antigravity-cli"
             if (pointed := read_isolated_agy_source_cli_dir(candidate)) is not None:
                 return pointed
@@ -781,7 +793,13 @@ async def has_agy_account_login(
             else ()
         )
         if parsed:
-            write_agy_auth_stamp(executable, status="ok", environment=clean_env, models=parsed)
+            await asyncio.to_thread(
+                write_agy_auth_stamp,
+                executable,
+                status="ok",
+                environment=clean_env,
+                models=parsed,
+            )
             return True
         return False
 
@@ -799,7 +817,8 @@ async def _has_session_agy_account_login(
     async def _probe_one(profile_id: str | None) -> bool:
         if profile_id is None:
             return await has_agy_account_login(executable)
-        candidate_env = apply_harness_profile_environment(
+        candidate_env = await asyncio.to_thread(
+            apply_harness_profile_environment,
             "antigravity",
             agy_probe_environment(os.environ),
             profile_id=profile_id,

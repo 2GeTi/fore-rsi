@@ -278,8 +278,10 @@ def build_search_chart_model(
     x_right = plateau_end + (x_span * 0.045 if is_continuous else max(0.50, x_span * 0.05))
     x_left = min_x - (x_span * 0.035 if is_continuous else max(0.38, x_span * 0.03))
 
+    has_candidate_valid = any(row.exploration_id != BASELINE_ID for row in valid_rows)
+    frontier_rows = valid_rows if has_candidate_valid else ref_numeric
     frontier_steps, step_xs, step_ys = compute_search_frontier(
-        valid_rows,
+        frontier_rows,
         baseline,
         scale,
         scale.direction,
@@ -287,14 +289,21 @@ def build_search_chart_model(
         baseline_x=baseline_x,
         end_x=plateau_end,
     )
-    jump_ids = {step.exploration_id for step in frontier_steps if not step.is_baseline}
+    frontier_keys = {
+        (step.exploration_id, step.x) for step in frontier_steps if not step.is_baseline
+    }
     non_frontier_trials = [
         *(
             row
-            for row in valid_rows
-            if row.exploration_id != BASELINE_ID and row.exploration_id not in jump_ids
+            for row in frontier_rows
+            if row.exploration_id != BASELINE_ID
+            and (row.exploration_id, x_by_row[id(row)]) not in frontier_keys
         ),
-        *ref_numeric,
+        *(
+            (row for row in ref_numeric if row.exploration_id != BASELINE_ID)
+            if has_candidate_valid
+            else ()
+        ),
     ]
     trial_points = tuple(
         (x_by_row[id(row)], mapped_y)

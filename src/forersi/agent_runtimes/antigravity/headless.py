@@ -88,8 +88,13 @@ async def run_agy_headless_turn_loop(runtime: AntigravityAgentRuntime) -> None:
 
             executable = runtime.headless_executable or await runtime.ensure_installed()
             runtime.headless_executable = executable
-            runtime.ensure_agent_working_directory()
-            command, env, stdin_payload = build_agy_headless_command(runtime, executable, prompt)
+            await asyncio.to_thread(runtime.ensure_agent_working_directory)
+            command, env, stdin_payload = await asyncio.to_thread(
+                build_agy_headless_command,
+                runtime,
+                executable,
+                prompt,
+            )
             await ensure_agy_headless_auth(
                 executable,
                 env,
@@ -161,6 +166,7 @@ async def run_agy_headless_turn_loop(runtime: AntigravityAgentRuntime) -> None:
                     )
 
             rc = process.returncode or 0
+            auth_stamp_action: str | None = None
             async with runtime.changed:
                 runtime.active_turn = False
                 was_cancelled = runtime.completed_step_cancelled or runtime.headless_steer_preempted
@@ -198,19 +204,32 @@ async def run_agy_headless_turn_loop(runtime: AntigravityAgentRuntime) -> None:
                     uses_non_oauth = is_agy_non_oauth_environment(env)
                     if is_agy_session_auth_error(runtime.failure):
                         if not uses_non_oauth:
-                            invalidate_agy_headless_auth(executable, environment=env)
+                            auth_stamp_action = "invalidate"
                         runtime.notify_auth_required(True)
                     elif (
                         not uses_non_oauth
                         and runtime.failure is None
                         and (rc == 0 or killed_after_clean_result)
                     ):
-                        write_agy_auth_stamp(executable, status="ok", environment=env)
+                        auth_stamp_action = "ok"
                 if runtime.failure is not None or (
                     not runtime.has_ready_steers and not runtime.queue
                 ):
                     runtime.workflow_turn_active = False
                 runtime.changed.notify_all()
+            if auth_stamp_action == "invalidate":
+                await asyncio.to_thread(
+                    invalidate_agy_headless_auth,
+                    executable,
+                    environment=env,
+                )
+            elif auth_stamp_action == "ok":
+                await asyncio.to_thread(
+                    write_agy_auth_stamp,
+                    executable,
+                    status="ok",
+                    environment=env,
+                )
             if runtime.on_model_selection_changed is not None:
                 runtime.on_model_selection_changed()
     except Exception as error:

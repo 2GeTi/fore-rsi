@@ -334,11 +334,16 @@ class MemberPaneSession:
     ) -> PaneLocation:
         """Create/reuse the keyed pane, spawn `command`, bind IDs, and tag workspace entry."""
         pane_metadata = self.build_pane_metadata(host, initial_state)
-        pane_environment: dict[str, str | None] = {
-            CONTEXT_SCOPE_ROOT_ENV: str(host.context_scope_root),
-            **host.launch_environment(),
-        }
-        host.ensure_agent_working_directory()
+
+        def _prepare_pane_launch() -> dict[str, str | None]:
+            env: dict[str, str | None] = {
+                CONTEXT_SCOPE_ROOT_ENV: str(host.context_scope_root),
+                **host.launch_environment(),
+            }
+            host.ensure_agent_working_directory()
+            return env
+
+        pane_environment = await asyncio.to_thread(_prepare_pane_launch)
         pane = await ensure_terminal_pane(
             host.terminal_session_name,
             key=host.pane_key,

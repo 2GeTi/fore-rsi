@@ -3,6 +3,7 @@
 
 """Headless `agy --print` ephemeral subagent execution and native conversation cleanup."""
 
+import asyncio
 import json
 import os
 import sqlite3
@@ -184,7 +185,11 @@ async def run_agy_ephemeral_subagent(
         source_home_raw = env.get("HOME") or env.get("USERPROFILE")
         source_home = (safe_expanduser(source_home_raw) if source_home_raw else None) or host_home
         try:
-            isolated_home = stage_isolated_agy_home(source_home, home_tmp_dir)
+            isolated_home = await asyncio.to_thread(
+                stage_isolated_agy_home,
+                source_home,
+                home_tmp_dir,
+            )
             source_cli_dir = (source_home / ".gemini" / "antigravity-cli").resolve()
             env["FORERSI_HOST_HOME"] = str(host_home)
             env[AGY_SOURCE_CLI_DIR_ENV] = str(source_cli_dir)
@@ -270,20 +275,20 @@ async def run_agy_ephemeral_subagent(
         finally:
             # Stage: Remove transient `agy` `.db`, `brain/`, summary rows, and isolated home links.
             session_ids.update(read_hook_conversation_id(cid_file))
-            delete_agy_conversations(session_ids)
+            await asyncio.to_thread(delete_agy_conversations, session_ids)
             if isolated_home is not None:
-                remove_isolated_agy_home(isolated_home)
+                await asyncio.to_thread(remove_isolated_agy_home, isolated_home)
 
     if timed_out:
         return replace(parsed, timed_out=True)
     if error_detail is not None:
         if is_agy_session_auth_error(error_detail):
-            invalidate_agy_headless_auth(executable, environment=env)
+            await asyncio.to_thread(invalidate_agy_headless_auth, executable, environment=env)
         raise ToolError(f"Ephemeral `agy -p` returned an error: {error_detail}")
     if code != 0 and not parsed.output:
         detail = (stderr or stdout).strip()[-1200:] or f"exit status {code}"
         if is_agy_session_auth_error(detail):
-            invalidate_agy_headless_auth(executable, environment=env)
+            await asyncio.to_thread(invalidate_agy_headless_auth, executable, environment=env)
         raise ToolError(f"Ephemeral `agy -p` failed: {detail}")
     return parsed
 

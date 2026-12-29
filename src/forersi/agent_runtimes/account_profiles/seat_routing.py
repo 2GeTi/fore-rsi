@@ -22,6 +22,7 @@ from __future__ import annotations
 import re
 import time
 from collections.abc import Collection, Iterable, Mapping, Sequence
+from contextlib import nullcontext
 from dataclasses import replace
 from pathlib import Path
 
@@ -50,9 +51,11 @@ from .oauth_pool import (
     SeatProfileLease,
     SessionOAuthPoolSnapshot,
     build_seat_resolution_signature,
+    claim_host_occupancy,
     describe_session_oauth_pool,
     enclosing_subworkflow_root_dir,
     get_cached_seat_resolution,
+    host_active_occupancy_path,
     invalidate_seat_resolution_cache,
     is_seat_lease_stale,
     match_saved_profile,
@@ -65,9 +68,11 @@ from .oauth_pool import (
     resolve_pool_or_fallback_id,
     seat_lease_activity_timestamp,
     seat_load_weight,
+    seat_occupancy_row,
     serialize_seat_leases,
     set_session_profile_enabled,
     store_cached_seat_resolution,
+    sum_host_occupancy_seats,
     sync_session_host_occupancy,
     write_or_clear_leases,
 )
@@ -142,9 +147,11 @@ def resolve_member_session_oauth_profile_id(
         if now is None
         else ()
     )
-    if now is None and (
-        cached_id := get_cached_seat_resolution(cache_key, signature=signature, now=base_now)
-    ) is not None:
+    if (
+        now is None
+        and (cached_id := get_cached_seat_resolution(cache_key, signature=signature, now=base_now))
+        is not None
+    ):
         return cached_id
 
     pool, fallback_id = resolve_pool_or_fallback_id(
@@ -426,54 +433,71 @@ def bind_member_session_oauth_lease(
         if existing_lease is not None
         else None
     )
-    assessed, assessed_fallback = _evaluate_desired_seat_profile(
-        normalized,
-        pool=pool,
-        workflow_directory=workflow_directory,
-        workgroup_name=workgroup_name,
-        agent_name=agent_name,
-        model=default_model,
-        allow_idle_ignition=allow_idle_ignition,
-        home=home,
-        now=base_now,
+    single_profile = _uses_single_profile_ephemeral_occupancy(pool)
+    needs_host_claim = not single_profile and (
+        allow_idle_ignition
+        or existing_lease is None
+        or existing_matched is None
+        or is_seat_lease_stale(existing_lease, now=base_now)
+        or not is_profile_quota_healthy(
+            normalized, existing_matched, model=default_model, home=home, now=base_now
+        )
     )
+    claim_ctx = (
+        claim_host_occupancy(
+            normalized,
+            enclosing_subworkflow_root_dir(workflow_directory),
+            seed_self_leases=pool.seat_leases,
+            home=home,
+            now=base_now,
+        )
+        if needs_host_claim
+        else nullcontext((None, None, False))
+    )
+    claimed_in_host = False
+    with claim_ctx as (host_sessions, self_seats, locked):
+        assessed, assessed_fallback = _evaluate_desired_seat_profile(
+            normalized,
+            pool=pool,
+            workflow_directory=workflow_directory,
+            workgroup_name=workgroup_name,
+            agent_name=agent_name,
+            model=default_model,
+            allow_idle_ignition=allow_idle_ignition,
+            allow_desktop_subprocess=not locked,
+            host_sessions=host_sessions,
+            home=home,
+            now=base_now,
+        )
+        if assessed is not None and self_seats is not None:
+            p = assessed.profile
+            self_seats[base_full_seat] = seat_occupancy_row(
+                base_full_seat, p.profile_id, p.fingerprint, base_now
+            )
+            claimed_in_host = locked
+
     if assessed is None:
         return assessed_fallback
 
     chosen_profile = assessed.profile
     chosen_id = chosen_profile.profile_id
-    if _uses_single_profile_ephemeral_occupancy(pool):
-        sync_session_host_occupancy(
-            normalized,
-            workflow_directory,
-            {base_full_seat: _build_new_seat_lease(assessed, model=default_model, now=base_now)},
-            merge_existing_seats=True,
-            home=home,
-            now=base_now,
+    if single_profile:
+        host_lease: SeatProfileLease | None = _build_new_seat_lease(
+            assessed, model=default_model, now=base_now
         )
-        return chosen_id
-
-    if (
+        lease_to_write: SeatProfileLease | None = None
+    elif (
         existing_lease is None
         or existing_matched is None
         or existing_matched.profile_id != chosen_id
     ):
-        persist_seat_lease(
-            normalized,
-            workflow_directory,
-            base_full_seat,
-            _build_new_seat_lease(assessed, model=default_model, now=base_now),
-            home=home,
-            now=base_now,
-        )
+        lease_to_write = _build_new_seat_lease(assessed, model=default_model, now=base_now)
+        host_lease = None
     else:
-        prior_activity_ts = seat_lease_activity_timestamp(existing_lease)
+        prior_ts = seat_lease_activity_timestamp(existing_lease)
         refreshed_turn_at = (
             base_now
-            if (
-                prior_activity_ts <= 0.0
-                or (base_now - prior_activity_ts) >= _SEAT_BIND_HEARTBEAT_REFRESH_SECONDS
-            )
+            if (prior_ts <= 0.0 or (base_now - prior_ts) >= _SEAT_BIND_HEARTBEAT_REFRESH_SECONDS)
             else existing_lease.last_turn_at
         )
         updated_existing = replace(
@@ -485,23 +509,28 @@ def bind_member_session_oauth_lease(
             anchor_short_reset_at=assessed.short_resets_at or existing_lease.anchor_short_reset_at,
             last_turn_at=refreshed_turn_at,
         )
-        if updated_existing != existing_lease:
-            persist_seat_lease(
-                normalized,
-                workflow_directory,
-                base_full_seat,
-                updated_existing,
-                home=home,
-                now=base_now,
-            )
-        else:
-            sync_session_host_occupancy(
-                normalized,
-                workflow_directory,
-                pool.seat_leases,
-                home=home,
-                now=base_now,
-            )
+        lease_to_write = updated_existing if updated_existing != existing_lease else None
+        host_lease = None if (lease_to_write is not None or claimed_in_host) else existing_lease
+
+    if lease_to_write is not None:
+        persist_seat_lease(
+            normalized,
+            workflow_directory,
+            base_full_seat,
+            lease_to_write,
+            sync_host=not claimed_in_host,
+            home=home,
+            now=base_now,
+        )
+    elif host_lease is not None:
+        sync_session_host_occupancy(
+            normalized,
+            workflow_directory,
+            {base_full_seat: host_lease},
+            merge_existing_seats=True,
+            home=home,
+            now=base_now,
+        )
     return chosen_id
 
 
@@ -653,37 +682,46 @@ def reconcile_seat_oauth_lease_after_turn(
         home=home,
         now=base_now,
     )
+    yield_target: ProfileRunwayAssessment | None = None
+    claimed_yield = False
     if current_assessed is not None:
-        yield_target = _find_tighter_yield_candidate(
+        with claim_host_occupancy(
             normalized,
-            pool=pool,
-            workflow_directory=workflow_directory,
-            current_assessed=current_assessed,
-            base_full_seat=base_full_seat,
-            model=model,
+            enclosing_subworkflow_root_dir(workflow_directory),
+            seed_self_leases=pool.seat_leases,
             home=home,
             now=base_now,
-        )
-        if yield_target is not None:
-            persist_seat_lease(
+        ) as (host_sessions, self_seats, locked):
+            yield_target = _find_tighter_yield_candidate(
                 normalized,
-                workflow_directory,
-                base_full_seat,
-                _build_new_seat_lease(yield_target, model=model, now=base_now),
+                pool=pool,
+                workflow_directory=workflow_directory,
+                current_assessed=current_assessed,
+                base_full_seat=base_full_seat,
+                model=model,
+                allow_desktop_subprocess=not locked,
+                host_sessions=host_sessions,
                 home=home,
                 now=base_now,
             )
-            return yield_target.profile.profile_id
-
+            if yield_target is not None:
+                p = yield_target.profile
+                self_seats[base_full_seat] = seat_occupancy_row(
+                    base_full_seat, p.profile_id, p.fingerprint, base_now
+                )
+                claimed_yield = locked
     persist_seat_lease(
         normalized,
         workflow_directory,
         base_full_seat,
-        updated_current_lease,
+        _build_new_seat_lease(yield_target, model=model, now=base_now)
+        if yield_target is not None
+        else updated_current_lease,
+        sync_host=not claimed_yield,
         home=home,
         now=base_now,
     )
-    return None
+    return yield_target.profile.profile_id if yield_target is not None else None
 
 
 def failover_member_oauth_profile(
@@ -722,84 +760,128 @@ def failover_member_oauth_profile(
     clean_group, _, base_agent, base_full_seat = normalize_member_base_seat(
         workgroup_name, agent_name
     )
-    primary_chosen = _select_best_profile_for_seat(
-        normalized,
-        pool=pool,
-        workflow_directory=workflow_directory,
-        clean_group=clean_group,
-        base_agent=base_agent,
-        base_full_seat=base_full_seat,
-        model=model,
-        exclude_profile_ids={exhausted_profile_id},
-        allow_idle_ignition=True,
-        home=home,
-        now=base_now,
-    )
-    if primary_chosen is None:
-        return None
-
     target_session = enclosing_subworkflow_root_dir(workflow_directory)
-    pool_file = session_harness_dir(normalized, target_session) / SESSION_OAUTH_PROFILES_FILENAME
-    mirrored_leases: dict[str, SeatProfileLease] = {}
-    with mutate_locked_private_json(pool_file) as payload:
-        raw_leases = parse_seat_leases_field(payload.get("seat_leases"))
-        raw_leases[base_full_seat] = _build_new_seat_lease(
-            primary_chosen, model=model, now=base_now
+    claimed_leases: dict[str, SeatProfileLease] = {}
+    primary_profile: SavedAccountProfile | None = None
+    claimed_locked = False
+
+    def _is_exhausted(pid: str, fp: str) -> bool:
+        return pid == exhausted_profile_id or bool(exhausted_fp and fp == exhausted_fp)
+
+    def _row_profile(row: object) -> SavedAccountProfile | None:
+        if not isinstance(row, Mapping):
+            return None
+        fp, pid = (
+            str(row.get("fingerprint") or "").strip(),
+            str(row.get("profile_id") or "").strip(),
         )
-        refreshed_pool = replace(pool, seat_leases=dict(raw_leases), updated_at=base_now)
-        for sibling_seat, sibling_lease in list(raw_leases.items()):
-            if sibling_seat == base_full_seat:
-                continue
-            if is_seat_lease_stale(sibling_lease, now=base_now):
-                continue
-            if sibling_lease.profile_id != exhausted_profile_id and not (
-                exhausted_fp and sibling_lease.fingerprint == exhausted_fp
-            ):
-                continue
-            sibling_model = None if sibling_lease.model_key == "*" else sibling_lease.model_key
-            if exhausted_obj is not None and is_profile_quota_healthy(
+        return next(
+            (
+                p
+                for p in pool.enabled_profiles
+                if (fp and p.fingerprint == fp) or p.profile_id == pid
+            ),
+            None,
+        )
+
+    with claim_host_occupancy(
+        normalized, target_session, seed_self_leases=pool.seat_leases, home=home, now=base_now
+    ) as (host_sessions, self_seats, locked):
+        claimed_locked = locked
+
+        def _claim_seat(
+            seat: str, wg: str, ag: str, seat_model: str | None
+        ) -> SavedAccountProfile | None:
+            chosen = _select_best_profile_for_seat(
                 normalized,
-                exhausted_obj,
-                model=sibling_model,
-                home=home,
-                now=base_now,
-            ):
-                continue
-            sib_wg, _, sib_ag = sibling_seat.partition("/")
-            if not sib_ag:
-                sib_wg, sib_ag = "", sibling_seat
-            sib_chosen = _select_best_profile_for_seat(
-                normalized,
-                pool=refreshed_pool,
+                pool=pool,
                 workflow_directory=workflow_directory,
-                clean_group=sib_wg,
-                base_agent=sib_ag,
-                base_full_seat=sibling_seat,
-                model=sibling_model,
+                clean_group=wg,
+                base_agent=ag,
+                base_full_seat=seat,
+                model=seat_model,
                 exclude_profile_ids={exhausted_profile_id},
                 allow_idle_ignition=True,
+                allow_desktop_subprocess=not locked,
+                host_sessions=host_sessions,
                 home=home,
                 now=base_now,
             )
-            if sib_chosen is not None:
-                raw_leases[sibling_seat] = _build_new_seat_lease(
-                    sib_chosen,
-                    model=sibling_model,
-                    now=base_now,
+            if chosen is None:
+                return None
+            claimed_leases[seat] = _build_new_seat_lease(chosen, model=seat_model, now=base_now)
+            p = chosen.profile
+            self_seats[seat] = seat_occupancy_row(seat, p.profile_id, p.fingerprint, base_now)
+            return p
+
+        cur_primary = _row_profile(self_seats.get(base_full_seat))
+        if (
+            cur_primary is not None
+            and not _is_exhausted(cur_primary.profile_id, cur_primary.fingerprint)
+            and is_profile_quota_healthy(
+                normalized, cur_primary, model=model, home=home, now=base_now
+            )
+        ):
+            primary_profile = cur_primary
+        elif (
+            primary_profile := _claim_seat(base_full_seat, clean_group, base_agent, model)
+        ) is None:
+            return None
+
+        for sibling_seat, sibling_lease in pool.seat_leases.items():
+            sib_model = None if sibling_lease.model_key == "*" else sibling_lease.model_key
+            if (
+                sibling_seat == base_full_seat
+                or sibling_seat not in self_seats
+                or is_seat_lease_stale(sibling_lease, now=base_now)
+                or not _is_exhausted(sibling_lease.profile_id, sibling_lease.fingerprint)
+                or (
+                    (cur_sib := _row_profile(self_seats[sibling_seat])) is not None
+                    and not _is_exhausted(cur_sib.profile_id, cur_sib.fingerprint)
                 )
-                refreshed_pool = replace(refreshed_pool, seat_leases=dict(raw_leases))
-        payload["seat_leases"] = serialize_seat_leases(raw_leases)
-        payload["updated_at"] = base_now
-        mirrored_leases = dict(raw_leases)
-    sync_session_host_occupancy(
-        normalized,
-        target_session,
-        mirrored_leases,
-        home=home,
-        now=base_now,
-    )
+                or (
+                    exhausted_obj is not None
+                    and is_profile_quota_healthy(
+                        normalized, exhausted_obj, model=sib_model, home=home, now=base_now
+                    )
+                )
+            ):
+                continue
+            sib_wg, _, sib_ag = sibling_seat.partition("/")
+            _claim_seat(sibling_seat, sib_wg if sib_ag else "", sib_ag or sibling_seat, sib_model)
+
+    pool_file = session_harness_dir(normalized, target_session) / SESSION_OAUTH_PROFILES_FILENAME
+    with mutate_locked_private_json(pool_file) as payload:
+        raw_leases = parse_seat_leases_field(payload.get("seat_leases"))
+        updates = {
+            sk: nl for sk, nl in claimed_leases.items() if sk == base_full_seat or sk in raw_leases
+        }
+        if (
+            base_full_seat not in claimed_leases
+            and (cur := raw_leases.get(base_full_seat)) is not None
+            and _is_exhausted(cur.profile_id, cur.fingerprint)
+        ):
+            updates[base_full_seat] = SeatProfileLease(
+                profile_id=primary_profile.profile_id,
+                model_key=normalize_quota_model_key(model),
+                pinned_at=base_now,
+                fingerprint=primary_profile.fingerprint,
+            )
+        if updates:
+            raw_leases.update(updates)
+            payload["seat_leases"] = serialize_seat_leases(raw_leases)
+            payload["updated_at"] = base_now
+    if claimed_leases and not claimed_locked:
+        sync_session_host_occupancy(
+            normalized,
+            target_session,
+            claimed_leases,
+            merge_existing_seats=True,
+            home=home,
+            now=base_now,
+        )
     invalidate_seat_resolution_cache()
-    return primary_chosen.profile
+    return primary_profile
 
 
 def set_session_seat_assignment(
@@ -949,13 +1031,20 @@ def set_session_seat_assignment(
         payload["updated_at"] = base_now
         mirrored_leases = dict(raw_leases)
 
-    sync_session_host_occupancy(
-        normalized,
-        target_session,
-        mirrored_leases,
-        home=home,
-        now=base_now,
-    )
+    if (assigned_lease := mirrored_leases.get(base_full_seat)) is not None:
+        sync_session_host_occupancy(
+            normalized,
+            target_session,
+            {base_full_seat: assigned_lease},
+            merge_existing_seats=True,
+            home=home,
+            now=base_now,
+        )
+    elif host_active_occupancy_path(normalized, home=home).is_file():
+        with claim_host_occupancy(
+            normalized, target_session, home=home, now=base_now, timeout_seconds=1.5
+        ) as (_, self_seats, _):
+            self_seats.pop(base_full_seat, None)
 
     outer_dir = read_parent_outer_session_dir(target_session)
     if outer_dir is not None and outer_dir != target_session:
@@ -1026,9 +1115,7 @@ def rebind_seat_lease_auto(
 def _effective_deadline_seconds(item: ProfileRunwayAssessment) -> float:
     """Return effective cutoff `min(long_resets_at, subscription_expires_at)` or `+inf`."""
     candidates = [
-        float(ts)
-        for ts in (item.long_resets_at, item.subscription_expires_at)
-        if ts is not None
+        float(ts) for ts in (item.long_resets_at, item.subscription_expires_at) if ts is not None
     ]
     return min(candidates) if candidates else float("inf")
 
@@ -1201,6 +1288,7 @@ def _find_tighter_yield_candidate(
     current_assessed: ProfileRunwayAssessment,
     base_full_seat: str,
     model: str | None,
+    host_sessions: Mapping[str, Mapping[str, object]] | None = None,
     home: Path | None,
     now: float,
     allow_desktop_subprocess: bool = True,
@@ -1214,6 +1302,7 @@ def _find_tighter_yield_candidate(
         exclude_seat=base_full_seat,
         normalized_harness=normalized,
         workflow_directory=workflow_directory,
+        host_sessions=host_sessions,
         home=home,
         now=now,
     )
@@ -1268,6 +1357,7 @@ def _evaluate_desired_seat_profile(
     agent_name: str,
     model: str | None,
     allow_idle_ignition: bool,
+    host_sessions: Mapping[str, Mapping[str, object]] | None = None,
     home: Path | None,
     now: float,
     allow_desktop_subprocess: bool = True,
@@ -1345,6 +1435,7 @@ def _evaluate_desired_seat_profile(
                 exclude_seat=base_full_seat,
                 normalized_harness=normalized,
                 workflow_directory=workflow_directory,
+                host_sessions=host_sessions,
                 home=home,
                 now=now,
             )
@@ -1356,6 +1447,7 @@ def _evaluate_desired_seat_profile(
                     current_assessed=assessed_existing,
                     base_full_seat=base_full_seat,
                     model=model,
+                    host_sessions=host_sessions,
                     home=home,
                     now=now,
                     allow_desktop_subprocess=allow_desktop_subprocess,
@@ -1409,6 +1501,7 @@ def _evaluate_desired_seat_profile(
         model=model,
         allow_idle_ignition=allow_idle_ignition,
         allow_desktop_subprocess=allow_desktop_subprocess,
+        host_sessions=host_sessions,
         home=home,
         now=now,
     )
@@ -1471,9 +1564,7 @@ def _select_waterfall_profile(
 
     if allow_idle_ignition and not lead_is_urgent:
         unmanned_long = [
-            item
-            for item in ordered
-            if item.needs_long_ignition and item.active_seat_count == 0
+            item for item in ordered if item.needs_long_ignition and item.active_seat_count == 0
         ]
         if unmanned_long:
             return unmanned_long[0]
@@ -1497,13 +1588,10 @@ def _select_waterfall_profile(
         return under_cap_low[0]
 
     healthy_wave_pool = [
-        item
-        for item in ordered
-        if not _needs_desktop_interactive_headroom(item, desktop_identity)
+        item for item in ordered if not _needs_desktop_interactive_headroom(item, desktop_identity)
     ] or ordered
     min_wave = min(
-        int((item.active_seat_load + _SEAT_CAP_EPSILON) // soft_cap)
-        for item in healthy_wave_pool
+        int((item.active_seat_load + _SEAT_CAP_EPSILON) // soft_cap) for item in healthy_wave_pool
     )
     wave_cap = (min_wave + 1) * soft_cap
     for item in healthy_wave_pool:
@@ -1524,6 +1612,7 @@ def _select_best_profile_for_seat(
     exclude_profile_ids: Collection[str] = (),
     allow_idle_ignition: bool = True,
     allow_desktop_subprocess: bool = True,
+    host_sessions: Mapping[str, Mapping[str, object]] | None = None,
     home: Path | None = None,
     now: float | None = None,
 ) -> ProfileRunwayAssessment | None:
@@ -1553,6 +1642,7 @@ def _select_best_profile_for_seat(
         exclude_seat=base_full_seat,
         normalized_harness=normalized_harness,
         workflow_directory=workflow_directory,
+        host_sessions=host_sessions,
         home=home,
         now=base_now,
     )
@@ -1609,13 +1699,33 @@ def _measure_leased_seats_by_profile(
     exclude_seat: str = "",
     normalized_harness: str | None = None,
     workflow_directory: Path | None = None,
+    host_sessions: Mapping[str, Mapping[str, object]] | None = None,
     home: Path | None = None,
     now: float | None = None,
 ) -> tuple[dict[str, int], dict[str, float]]:
     """Return `(integer_headcount_by_profile, weighted_load_by_profile)` across live local and host sessions."""
     base_now = time.time() if now is None else now
-    counts: dict[str, int] = {}
-    loads: dict[str, float] = {}
+    if host_sessions is not None and workflow_directory is not None:
+        return sum_host_occupancy_seats(
+            host_sessions,
+            enabled_profiles,
+            exclude_self_seat=(
+                str(enclosing_subworkflow_root_dir(workflow_directory)),
+                exclude_seat,
+            ),
+            now=base_now,
+        )
+    counts, loads = (
+        read_host_sibling_seat_occupancy(
+            normalized_harness,
+            exclude_session_directory=workflow_directory,
+            enabled_profiles=enabled_profiles,
+            home=home,
+            now=base_now,
+        )
+        if normalized_harness is not None
+        else ({}, {})
+    )
     for seat_key, lease in seat_leases.items():
         if (
             seat_key != exclude_seat
@@ -1625,18 +1735,6 @@ def _measure_leased_seats_by_profile(
             pid = matched.profile_id
             counts[pid] = counts.get(pid, 0) + 1
             loads[pid] = round(loads.get(pid, 0.0) + seat_load_weight(seat_key), 4)
-    if normalized_harness is not None:
-        sibling_counts, sibling_loads = read_host_sibling_seat_occupancy(
-            normalized_harness,
-            exclude_session_directory=workflow_directory,
-            enabled_profiles=enabled_profiles,
-            home=home,
-            now=base_now,
-        )
-        for pid, cnt in sibling_counts.items():
-            counts[pid] = counts.get(pid, 0) + cnt
-        for pid, load in sibling_loads.items():
-            loads[pid] = round(loads.get(pid, 0.0) + load, 4)
     return counts, loads
 
 

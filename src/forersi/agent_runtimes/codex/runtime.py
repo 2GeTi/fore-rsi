@@ -375,7 +375,49 @@ class CodexAgentRuntime(AgentRuntime):
         """Launch this member's `CodexAppServer` with its MCP bridge."""
         if self.app_server is not None:
             raise RuntimeError("This runtime already owns a Codex app-server.")
-        self.ensure_agent_working_directory()
+
+        def _prepare_app_server_home() -> tuple[Path, Path, dict[str, str | None]]:
+            self.ensure_agent_working_directory()
+            key_entry = self.resolve_member_api_key_entry()
+            member_profile_id = self.resolve_member_oauth_profile_id()
+            profile_home = (
+                materialize_session_key_home("codex", self.workflow_directory, key_entry)
+                if key_entry is not None
+                else resolve_profile_config_dir("codex", member_profile_id, ensure_links=True)
+            )
+            member_home_root = (
+                self.harness_dir(self.workflow_directory)
+                / "homes"
+                / self.get_agent_file_path("").name
+            )
+            isolated_home = stage_merged_codex_home(
+                profile_home,
+                member_home_root,
+                self.skill_directories,
+                isolate_skills=True,
+                cwd=self.agent_working_directory,
+            )
+            resolved_profile_home = profile_home.resolve()
+            self._prepare_cross_workspace_resume_if_needed(
+                profile_home=resolved_profile_home,
+                isolated_home=isolated_home,
+            )
+            if (
+                "CODEX_SQLITE_HOME" not in os.environ
+                and isolated_home.resolve() != resolved_profile_home
+            ):
+                resolved_profile_home.mkdir(mode=0o700, parents=True, exist_ok=True)
+            env_overrides: dict[str, str | None] = {
+                **self.agent_config.environment_variables,
+                **harness_launch_environment_overrides("codex", profile_id=member_profile_id),
+                **self.member_session_key_overrides(),
+                "CODEX_HOME": str(isolated_home),
+            }
+            return resolved_profile_home, isolated_home, env_overrides
+
+        resolved_profile_home, isolated_home, env_overrides = await asyncio.to_thread(
+            _prepare_app_server_home
+        )
         writable_roots = [str(directory) for directory in self.accessible_directories()]
         server = self.app_server = CodexAppServer(
             on_activity=lambda assistant: self.record_stream_activity(assistant_output=assistant),
@@ -385,29 +427,7 @@ class CodexAgentRuntime(AgentRuntime):
             on_subagent_thread=self.record_subagent_thread,
             writable_roots=writable_roots,
         )
-        key_entry = self.resolve_member_api_key_entry()
-        member_profile_id = self.resolve_member_oauth_profile_id()
-        profile_home = (
-            materialize_session_key_home("codex", self.workflow_directory, key_entry)
-            if key_entry is not None
-            else resolve_profile_config_dir("codex", member_profile_id, ensure_links=True)
-        )
-        member_home_root = (
-            self.harness_dir(self.workflow_directory) / "homes" / self.get_agent_file_path("").name
-        )
-        isolated_home = stage_merged_codex_home(
-            profile_home,
-            member_home_root,
-            self.skill_directories,
-            isolate_skills=True,
-            cwd=self.agent_working_directory,
-        )
-        resolved_profile_home = profile_home.resolve()
         self.last_profile_home = resolved_profile_home
-        self._prepare_cross_workspace_resume_if_needed(
-            profile_home=resolved_profile_home,
-            isolated_home=isolated_home,
-        )
         settings = [
             *self.NON_INTERACTIVE_SETTINGS,
             "-c",
@@ -420,7 +440,6 @@ class CodexAgentRuntime(AgentRuntime):
             "CODEX_SQLITE_HOME" not in os.environ
             and isolated_home.resolve() != resolved_profile_home
         ):
-            resolved_profile_home.mkdir(mode=0o700, parents=True, exist_ok=True)
             settings.extend(["-c", f"sqlite_home={json.dumps(str(resolved_profile_home))}"])
         self.launched_max_subagents = self.agent_config.max_subagents
         self.launched_context_settings = self.agent_config.auto_compact_tokens
@@ -437,12 +456,7 @@ class CodexAgentRuntime(AgentRuntime):
             codex_home=str(isolated_home),
             cwd=self.agent_working_directory,
             skill_roots=self.skill_directories,
-            env_overrides={
-                **self.agent_config.environment_variables,
-                **harness_launch_environment_overrides("codex", profile_id=member_profile_id),
-                **self.member_session_key_overrides(),
-                "CODEX_HOME": str(isolated_home),
-            },
+            env_overrides=env_overrides,
         )
         return server
 
@@ -1290,7 +1304,8 @@ class CodexAgentRuntime(AgentRuntime):
             tmp_path = Path(tmp)
             last_msg_file = tmp_path / "last_message.txt"
             env_overrides: dict[str, str | None] = dict(key_overrides)
-            merged_home = stage_merged_codex_home(
+            merged_home = await asyncio.to_thread(
+                stage_merged_codex_home,
                 codex_home,
                 tmp_path,
                 effective_skills,
@@ -1340,7 +1355,7 @@ class CodexAgentRuntime(AgentRuntime):
                     timeout_seconds=timeout_seconds,
                 )
             finally:
-                sync_isolated_codex_credentials(merged_home)
+                await asyncio.to_thread(sync_isolated_codex_credentials, merged_home)
             last_msg = (
                 last_msg_file.read_text(encoding="utf-8", errors="replace").strip()
                 if last_msg_file.is_file()

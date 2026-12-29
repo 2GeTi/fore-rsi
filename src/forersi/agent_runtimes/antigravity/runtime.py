@@ -1220,10 +1220,10 @@ class AntigravityAgentRuntime(AgentRuntime):
 
         await super().stop_agent_runtime(fast=fast)
         if self.last_isolated_agy_home is not None:
-            sync_isolated_agy_credentials(self.last_isolated_agy_home)
-        self.sync_owned_conversations()
+            await asyncio.to_thread(sync_isolated_agy_credentials, self.last_isolated_agy_home)
+        await asyncio.to_thread(self.sync_owned_conversations)
         if self.closed and self.server_name:
-            cleanup_agy_mcp_server_caches((self.server_name,))
+            await asyncio.to_thread(cleanup_agy_mcp_server_caches, (self.server_name,))
 
     @classmethod
     def has_saved_member(
