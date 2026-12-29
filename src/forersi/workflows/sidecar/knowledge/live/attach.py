@@ -534,7 +534,6 @@ class AttachedKnowledgeLiveSidecar:
                         target_session_dir=self.parent.session_directory,
                         items=items,
                         interval=interval,
-                        impasse_streak=cadence.impasse_restudy_streak,
                         network_reachability=net_state,
                         scouted_signatures=sub_wf.checkpoint.scouted_trigger_signatures,
                         pending_focuses=sub_wf.checkpoint.pending_scout_focuses,

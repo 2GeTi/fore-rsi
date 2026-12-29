@@ -513,6 +513,8 @@ class ExplorerPoolDriver:
                         self.heal_orphan_bound_slot(slot)
                     continue
 
+                await self.workflow.apply_explorer_probe_environment(agent)
+
                 usage_nodes = (
                     (slot.active_item_id,)
                     if (slot.active_item_id and slot.active_item_id != BASELINE_ID)

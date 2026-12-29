@@ -1224,7 +1224,7 @@ def collect_role_dimension4_anchors(
 
     add_mandatory(target_session_dir / "knowledge" / "index.md")
     session_kb_store = KnowledgeStore(target_session_dir)
-    session_kb_entries = session_kb_store.list_session()
+    session_kb_entries = session_kb_store.list_session_recent()
     shadowed_relpaths = set(session_kb_store.shadowed_package_map())
     active_mounted_slices: list[tuple[Path, str | None]] = []
     for kb, sub, _ in agent.mounted_knowledge_slices():
@@ -1272,7 +1272,7 @@ def collect_role_dimension4_anchors(
         "shared/experiment_runbook.md",
     ):
         add_ecosystem(target_session_dir / rel_doc)
-    for entry in reversed(session_kb_entries[-4:]):
+    for entry in session_kb_entries[:4]:
         add_ecosystem(entry.path)
     if (session_kb_dir := (target_session_dir / "knowledge").resolve()).is_dir():
         for comp_file in list_knowledge_companion_files(session_kb_dir)[:4]:

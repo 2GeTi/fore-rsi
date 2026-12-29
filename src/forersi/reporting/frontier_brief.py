@@ -93,6 +93,7 @@ MAX_FRONTIER_UNMERGED_LEAVES = 16
 MAX_FRONTIER_REFERENCE_LEADERS = 12
 MAX_FRONTIER_SYNTHESIS_ATTEMPTS = 16
 MAX_FRONTIER_KNOWLEDGE_ENTRIES = 16
+MAX_FRONTIER_COMPACT_KNOWLEDGE_ENTRIES = 64
 
 
 @dataclass(frozen=True, slots=True)
@@ -342,9 +343,16 @@ def write_frontier_brief(
             break
 
     if len(rendered_text.encode("utf-8")) > MAX_FRONTIER_BRIEF_BYTES:
+        compact_kb_lines = render_knowledge_index_lines(
+            resolved_kb,
+            session_directory=directory,
+            is_zh=is_zh,
+            max_entries=0,
+        )
         rendered_text = trim_brief_to_byte_budget(
             rendered_text,
             is_zh=is_zh,
+            reserved_tail_lines=compact_kb_lines,
         )
 
     write_private_text(brief_path, rendered_text)
@@ -387,19 +395,29 @@ def trim_brief_to_byte_budget(
     rendered_text: str,
     *,
     is_zh: bool,
+    reserved_tail_lines: Sequence[str] = (),
 ) -> str:
-    """Trim an oversized brief cleanly on line boundaries without leaving open ```text fences."""
+    """Trim an oversized brief cleanly on line boundaries while always retaining `reserved_tail_lines`."""
     footer = (
         "\n（完整记录详见 `report.md` 与 `explorations/lineage.sqlite3`。）\n"
         if is_zh
         else "\n(See `report.md` and `explorations/lineage.sqlite3` for full history.)\n"
     )
+    reserved_tail = "\n".join(reserved_tail_lines).strip()
+    tail_block = f"\n\n{reserved_tail}{footer}" if reserved_tail else footer
+    tail_bytes = len(tail_block.encode("utf-8"))
+    if tail_bytes > MAX_FRONTIER_BRIEF_BYTES - 512:
+        tail_block = footer
+        tail_bytes = len(tail_block.encode("utf-8"))
+        reserved_tail = ""
 
-    footer_bytes = len(footer.encode("utf-8"))
-    max_body_bytes = max(256, MAX_FRONTIER_BRIEF_BYTES - footer_bytes)
+    max_body_bytes = max(256, MAX_FRONTIER_BRIEF_BYTES - tail_bytes)
     trimmed_lines: list[str] = []
     used_bytes = 0
+    kb_heading = "## 知识索引" if is_zh else "## Knowledge Index"
     for line in rendered_text.splitlines():
+        if reserved_tail and line.strip() == kb_heading:
+            break
         line_bytes = len((line + "\n").encode("utf-8"))
         if used_bytes + line_bytes > max_body_bytes:
             break
@@ -410,11 +428,12 @@ def trim_brief_to_byte_budget(
             trimmed_lines.pop()
         if trimmed_lines and trimmed_lines[-1] == "```text":
             trimmed_lines.pop()
-    result = "\n".join(trimmed_lines).rstrip() + footer
+    result = "\n".join(trimmed_lines).rstrip() + tail_block
     if len(result.encode("utf-8")) > MAX_FRONTIER_BRIEF_BYTES:
-        head_budget = max(0, MAX_FRONTIER_BRIEF_BYTES - footer_bytes)
+        head_budget = max(0, MAX_FRONTIER_BRIEF_BYTES - tail_bytes)
         result = (
-            result.encode("utf-8")[:head_budget].decode("utf-8", errors="ignore").rstrip() + footer
+            result.encode("utf-8")[:head_budget].decode("utf-8", errors="ignore").rstrip()
+            + tail_block
         )
     return result
 
@@ -1486,54 +1505,66 @@ def render_knowledge_index_lines(
     is_zh: bool,
     max_entries: int = MAX_FRONTIER_KNOWLEDGE_ENTRIES,
 ) -> list[str]:
-    """Render a compact path-and-title index of published session `knowledge/` and unshadowed mounted entries."""
-    session_entries = knowledge_store.list_session()
+    """Render a path-and-title index of published session `knowledge/` and unshadowed mounted entries.
+
+    Orders published session cards by newest file modification time descending (never alphabetical
+    tail truncation) and guarantees a compact one-line-per-card session directory index even under
+    tight budget profiles (`max_entries <= 0`) so published knowledge is never collapsed away.
+    """
+    session_entries = knowledge_store.list_session_recent()
     mounted_entries = knowledge_store.list_packages(include_shadowed=False)
     shadowed_map = knowledge_store.shadowed_package_map()
     if not (session_entries or mounted_entries):
         return []
-    if max_entries <= 0:
-        total_entries = len(session_entries) + len(mounted_entries)
-        return [
-            (
-                f"（知识索引共 {total_entries} 条记录已折叠，详见 `knowledge/`。）"
-                if is_zh
-                else f"(Knowledge index of {total_entries} entries omitted to stay compact; inspect `knowledge/` directly.)"
-            ),
-            "",
-        ]
 
     out: list[str] = [
         "## 知识索引" if is_zh else "## Knowledge Index",
         "",
     ]
     if session_entries:
-        shown = session_entries[-max_entries:]
+        detailed_count = max(0, max_entries)
+        compact_cap = max(detailed_count, MAX_FRONTIER_COMPACT_KNOWLEDGE_ENTRIES)
+        shown = session_entries[:compact_cap]
         tag = "本场知识" if is_zh else "session"
-        for entry in shown:
+        for idx, entry in enumerate(shown):
             rel_entry = relative_posix_path(entry.path, session_directory)
             probe_asset = next(
                 (asset for asset in entry.companion_assets if asset.path.name == "verify_probe.py"),
                 None,
             )
-            meta_bits: list[str] = []
-            if overridden_pkgs := shadowed_map.get(entry.relative_path):
-                meta_bits.append(
-                    f"覆盖挂载旧卡：{', '.join(overridden_pkgs)}"
-                    if is_zh
-                    else f"overrides mounted: {', '.join(overridden_pkgs)}"
+            if idx < detailed_count:
+                meta_bits: list[str] = []
+                if overridden_pkgs := shadowed_map.get(entry.relative_path):
+                    meta_bits.append(
+                        f"覆盖挂载旧卡：{', '.join(overridden_pkgs)}"
+                        if is_zh
+                        else f"overrides mounted: {', '.join(overridden_pkgs)}"
+                    )
+                if probe_asset is not None:
+                    rel_probe = relative_posix_path(probe_asset.path, session_directory)
+                    meta_bits.append(f"探针：`{rel_probe}`" if is_zh else f"probe: `{rel_probe}`")
+                if entry.companion_assets:
+                    rel_assets = relative_posix_path(entry.assets_directory, session_directory)
+                    meta_bits.append(
+                        f"配套代码：`{rel_assets}/`" if is_zh else f"code: `{rel_assets}/`"
+                    )
+                sep = "；" if is_zh else "; "
+                meta_suffix = f"{sep}{sep.join(meta_bits)}" if meta_bits else ""
+                summary_snippet = compact_report_cell(entry.summary, max_chars=130)
+                detail = f": {summary_snippet}" if summary_snippet else ""
+                out.append(f"- [{tag}] `{rel_entry}` ({entry.title}{meta_suffix}){detail}")
+            else:
+                compact_title = compact_report_cell(entry.title, max_chars=96)
+                probe_suffix = (
+                    f" [探针: `{relative_posix_path(probe_asset.path, session_directory)}`]"
+                    if is_zh and probe_asset is not None
+                    else (
+                        f" [probe: `{relative_posix_path(probe_asset.path, session_directory)}`]"
+                        if probe_asset is not None
+                        else ""
+                    )
                 )
-            if probe_asset is not None:
-                rel_probe = relative_posix_path(probe_asset.path, session_directory)
-                meta_bits.append(f"探针：`{rel_probe}`" if is_zh else f"probe: `{rel_probe}`")
-            if entry.companion_assets:
-                rel_assets = relative_posix_path(entry.assets_directory, session_directory)
-                meta_bits.append(f"配套代码：`{rel_assets}/`" if is_zh else f"code: `{rel_assets}/`")
-            sep = "；" if is_zh else "; "
-            meta_suffix = f"{sep}{sep.join(meta_bits)}" if meta_bits else ""
-            summary_snippet = compact_report_cell(entry.summary, max_chars=130)
-            detail = f": {summary_snippet}" if summary_snippet else ""
-            out.append(f"- [{tag}] `{rel_entry}` ({entry.title}{meta_suffix}){detail}")
+                out.append(f"- [{tag}] `{rel_entry}` ({compact_title}){probe_suffix}")
         if len(session_entries) > len(shown):
             omitted = len(session_entries) - len(shown)
             idx_rel = relative_posix_path(
@@ -1541,9 +1572,9 @@ def render_knowledge_index_lines(
                 session_directory,
             )
             out.append(
-                f"- （其余 {omitted} 条已折叠，详见 `{idx_rel}`）"
+                f"- （其余 {omitted} 条详见 `{idx_rel}`）"
                 if is_zh
-                else f"- ({omitted} earlier entries omitted; see `{idx_rel}`)"
+                else f"- ({omitted} more entries in `{idx_rel}`)"
             )
 
     if mounted_entries:

@@ -454,8 +454,9 @@ class ExplorationSubmission(BaseModel):
         default_factory=list,
         description=(
             "Optional session or mounted `knowledge/<category>/<slug>.md` (or companion "
-            "`<category>/<slug>/...`) paths grounded, narrowed, or disproved by this node "
-            "(append ` (disproved)` when disproving or narrowing a card)."
+            "`<category>/<slug>/...`) paths you actually opened, read on disk, and verified, "
+            "adopted, narrowed, or disproved (append ` (disproved)` when disproving or narrowing "
+            "a card; leave empty otherwise rather than citing unread paths)."
         ),
     )
     probe_command: str = Field(

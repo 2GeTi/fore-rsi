@@ -110,6 +110,11 @@ from forersi.workflow_runtimes.workspaces.provisioning import (
 from forersi.workflow_runtimes.workspaces.reclamation import reclaim_retired_workspaces
 from forersi.workflows.sidecar.checker.attach import AttachedCheckerSidecar
 from forersi.workflows.sidecar.knowledge.live.attach import AttachedKnowledgeLiveSidecar
+from forersi.workflows.sidecar.knowledge.probe_env import (
+    ResolvedProbeEnvironment,
+    apply_probe_shell_environment,
+    resolve_target_probe_environment,
+)
 from forersi.workflows.sidecar.watchdog.attach import run_attached_watchdog_sidecar
 
 from . import KNOWLEDGE_DIR, PROMPTS_DIR
@@ -877,6 +882,31 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             self.checkpoint.target_profile_baseline_calibrated = True
             return True
         return False
+
+    async def apply_explorer_probe_environment(
+        self,
+        agent: BaseAgent,
+    ) -> ResolvedProbeEnvironment:
+        """Symmetrically inject stable task-level probe env (`FORERSI_PROBE_PYTHON`, `PYTHONPATH`, `LD_LIBRARY_PATH`) into an `Explorer` shell."""
+        live_rev = self.task.current_task
+        live_env = (
+            live_rev.task_submission.environment_variables
+            if live_rev is not None and live_rev.task_submission.environment_variables
+            else None
+        )
+        fallback_wd = (
+            self.working_directory
+            if self.working_directory.is_dir()
+            else self.agent_working_directory
+        )
+        resolved = await asyncio.to_thread(
+            resolve_target_probe_environment,
+            self.session_directory,
+            live_env_vars=live_env,
+            fallback_working_dir=fallback_wd,
+            include_workspace_roots=False,
+        )
+        return apply_probe_shell_environment(agent, resolved)
 
     def has_team_experimenter(self) -> bool:
         """Return `True` when `Experimenter` holds active quota in the current `TaskRevision`."""

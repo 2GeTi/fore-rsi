@@ -23,14 +23,10 @@ from forersi.workflow_runtimes.exploration_pool import (
     EXPLORATIONS_DIR_NAME,
     ExplorationItem,
     ExplorationPool,
-    compute_settled_since_primary_advance,
-    count_trailing_closed_door_candidates,
     resolve_item_knowledge_refs,
 )
 from forersi.workflow_runtimes.exploration_pool.task_state import (
-    read_authorized_public_ref_roots,
     read_no_external_benchmarks_confirmed,
-    read_reference_landmarks,
     resolve_exploration_cadence_policy,
 )
 from forersi.workflow_runtimes.handoffs.turn_errors import AgentTurnError
@@ -108,7 +104,7 @@ class SidecarKnowledgeLiveWorkflow(
     """Curate `<session>/knowledge/` from empirical settlements and bounded non-blocking scouting.
 
     Dual-duty background flow (100% asynchronous, zero hardware lease claims, zero Explorer lock wait):
-        event wake (opening profile/source readiness | node settlement | impasse | explicit scout focus)
+        event wake (opening profile/source readiness | settled batch or disproof | explicit scout focus)
             --> inspect unprocessed settled nodes (`processed_node_ids`) & `evaluate_proactive_scout_plan`
             --> [neither empirical batch nor deduplicated scout due] --> rest at 0 tokens (`SLEEPING`)
             +-> [batch and/or scout due] --> `curate_live_turn` (unified single turn)
@@ -343,7 +339,6 @@ class SidecarKnowledgeLiveWorkflow(
                 target_session_dir=target_dir,
                 items=items,
                 interval=interval,
-                impasse_streak=cadence.impasse_restudy_streak,
                 network_reachability=net_state,
                 scouted_signatures=self.checkpoint.scouted_trigger_signatures,
                 pending_focuses=self.checkpoint.pending_scout_focuses,
@@ -605,7 +600,6 @@ def evaluate_proactive_scout_plan(
     target_session_dir: Path,
     items: Sequence[ExplorationItem],
     interval: int,
-    impasse_streak: int,
     network_reachability: str,
     scouted_signatures: Sequence[str],
     pending_focuses: Sequence[str] = (),
@@ -624,30 +618,26 @@ def evaluate_proactive_scout_plan(
         1. Explicit `pending_focuses` (`Watchdog` or `Coordinator` `knowledge_scout_focus`) fire
            at most once per unique normalized focus signature (`focus:<sha1>`). On live Task-layer
            sessions (`allow_automatic_triggers=True` and not `forersi-maintain` / `rsi-default`),
-           they wait for `#0` baseline settlement (`has_settled_baseline`) so early streaming
-           slices never trigger premature card authoring before `#0` lands.
-        2. Automatic external triggers fire strictly when `allow_automatic_triggers` is `True`,
-           `interval > 0` (`constraints.knowledge_curation_interval` is the single state owner;
-           setting it to `0` skips automatic opening and stagnation scouting cleanly),
+           they wait for `#0` baseline settlement (or pre-baseline foundation readiness) so early
+           streaming slices never trigger premature card authoring before `#0` lands.
+        2. Automatic opening scouting (`opening_profile`) fires strictly when
+           `allow_automatic_triggers` is `True`, `interval > 0` (`constraints.knowledge_curation_interval`
+           is the single state owner; setting it to `0` skips automatic opening scouting cleanly),
            `network_reachability == "open"`, `not read_no_external_benchmarks_confirmed(...)`, and
            continuous budget proportionality (`pacing.proactive_knowledge_scout_allowed`) confirms
-           sufficient remaining exploration cycles and overhead headroom:
-           - Trigger S1 (`opening_profile`): fires at most once per Task-layer session AFTER `#0`
-             baseline settles (`has_settled_baseline`) and upstream foundation profiling settles
-             (`shared/target_profile.md` exists, `STUDY_PRIMARY` is not mid-round, cold-start
-             `shared/reference_landmarks.json` has settled, and any `--reference` adoption commit
-             has finished) while this session has zero prior curation turns, zero processed nodes,
-             and zero own non-baseline `mature` nodes (local `retired` probe nodes never suppress
-             opening blind-spot scouting).
-           - Trigger S2 (`impasse:...` / `closed_door:...`): fires at most once per layer-aligned
-             stagnation or closed-door streak bucket relative to the active mature anchor count.
+           sufficient remaining exploration cycles and overhead headroom: fires at most once per
+           Task-layer session AFTER `#0` baseline settles (or pre-baseline foundation settles on
+           long-eval runs) while this session has zero prior curation turns, zero processed nodes,
+           and zero own non-baseline `mature` nodes. Subsequent blind-spot scouting is dispatched
+           explicitly by `Watchdog` / `Coordinator` via `knowledge_scout_focus`, never by automatic
+           stagnation/closed-door counters bypassing `knowledge_curation_interval`.
     """
     seen_sigs = set(scouted_signatures)
     signatures: list[str] = []
     descriptions: list[str] = []
     explicit_focuses: list[str] = []
     resolved_session = target_session_dir.expanduser().resolve()
-    resolved_wf, session_ext_refs = resolve_session_workflow_and_external_refs(
+    resolved_wf, _ = resolve_session_workflow_and_external_refs(
         resolved_session,
         workflow_name=workflow_name,
     )
@@ -789,43 +779,6 @@ def evaluate_proactive_scout_plan(
                 "opening pre-baseline knowledge scout (target_profile=ready, #0_source_ready_eval_in_flight; "
                 "ground in #0 deterministic source, corpus, and real-import probes)"
             )
-
-    if items:
-        eff_impasse = max(1, int(impasse_streak))
-        stagnation_step = max(eff_impasse, int(interval))
-        mature_count = sum(
-            1 for it in items if it.exploration_id != BASELINE_ID and it.status == "mature"
-        )
-        closed_streak = count_trailing_closed_door_candidates(
-            items,
-            session_external_refs=session_ext_refs,
-            no_external_benchmarks=False,
-            workflow_name=resolved_wf,
-            authorized_roots=read_authorized_public_ref_roots(resolved_session),
-        )
-        if closed_streak >= eff_impasse:
-            closed_bucket = closed_streak // eff_impasse
-            closed_sig = f"closed_door:m{mature_count}:b{closed_bucket}"
-            if closed_sig not in seen_sigs and closed_sig not in signatures:
-                signatures.append(closed_sig)
-                descriptions.append(
-                    f"closed-door zero-external-source streak (`{closed_streak}` trailing candidates, `{closed_sig}`)"
-                )
-
-        landmarks = read_reference_landmarks(resolved_session)
-        stagnant_streak = compute_settled_since_primary_advance(
-            items,
-            landmarks=landmarks,
-            workflow_name=resolved_wf,
-        )
-        if stagnant_streak >= stagnation_step:
-            stagnant_bucket = stagnant_streak // stagnation_step
-            stagnant_sig = f"impasse:m{mature_count}:b{stagnant_bucket}"
-            if stagnant_sig not in seen_sigs and stagnant_sig not in signatures:
-                signatures.append(stagnant_sig)
-                descriptions.append(
-                    f"frontier stagnation streak (`{stagnant_streak}` settled candidates without primary advance, `{stagnant_sig}`)"
-                )
 
     return ProactiveScoutPlan(
         trigger_signatures=tuple(signatures),

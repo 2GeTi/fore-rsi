@@ -61,6 +61,7 @@ from forersi.workflow_runtimes.knowledge.store import (
 
 __all__ = [
     "KnowledgeTurnDiff",
+    "card_key_for_knowledge_rel",
     "cleanup_knowledge_bytecode_artifacts",
     "compute_knowledge_tree_digest",
     "copy_knowledge_tree",
@@ -481,6 +482,19 @@ def validate_knowledge_tree(
         raise ValueError(format_validation_errors(errors, scope_label=str(resolved_root)))
 
     return entries
+
+
+def card_key_for_knowledge_rel(rel_posix: str) -> str | None:
+    """Map a knowledge file or companion/overlay relative path to its `<category>/<slug>.md` card key."""
+    clean = rel_posix.strip().removeprefix(LOCAL_OVERLAY_SNAPSHOT_PREFIX).lstrip("./")
+    if not clean or clean == INDEX_FILENAME:
+        return None
+    parts = clean.split("/")
+    if len(parts) == 2 and parts[1].endswith(".md"):
+        return clean
+    if len(parts) >= 3:
+        return f"{parts[0]}/{parts[1]}.md"
+    return None
 
 
 def snapshot_knowledge_files(

@@ -256,7 +256,7 @@ def render_compact_working_register_pointer(
     session_kb_index = target_session / "knowledge" / "index.md"
     if session_kb_index.is_file():
         session_kb_store = KnowledgeStore(target_session)
-        session_kb_entries = session_kb_store.list_session()
+        session_kb_entries = session_kb_store.list_session_recent()
         if session_kb_entries:
             shadowed_map = session_kb_store.shadowed_package_map()
             preview = ", ".join(
@@ -265,7 +265,7 @@ def render_compact_working_register_pointer(
                     if (overridden := shadowed_map.get(entry.relative_path))
                     else f"`{entry.relative_path}`"
                 )
-                for entry in session_kb_entries[-6:]
+                for entry in session_kb_entries[:6]
             )
             more = f" (+{len(session_kb_entries) - 6} more)" if len(session_kb_entries) > 6 else ""
             lines.append(

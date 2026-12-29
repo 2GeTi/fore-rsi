@@ -261,6 +261,20 @@ class KnowledgeStore:
         """Return published session `KnowledgeEntry` items from `<session>/knowledge/index.md`."""
         return read_indexed_entries(self.directory, source="session")
 
+    def list_session_recent(self) -> list[KnowledgeEntry]:
+        """Return published session cards ordered by newest file `mtime_ns` descending.
+
+        Breaks equal-timestamp ties by ascending `relative_path` so newly published or updated
+        cards always surface first without tail-truncating front-alphabetical core topic cards.
+        """
+        entries = self.list_session()
+        if len(entries) <= 1:
+            return entries
+        return sorted(
+            entries,
+            key=lambda entry: (-_entry_mtime_ns(entry), entry.relative_path),
+        )
+
     def list_packages(self, *, include_shadowed: bool = False) -> list[KnowledgeEntry]:
         """Return mounted package entries deduplicated by logical `<category>/<slug>.md` key.
 
@@ -293,14 +307,14 @@ class KnowledgeStore:
         return [*session_entries, *mounted_entries]
 
     def session_card_highlights(self, *, limit: int = 8) -> list[dict[str, object]]:
-        """Return concise metadata for recent published `<session>/knowledge/` cards and probes."""
-        session_entries = self.list_session()
+        """Return concise metadata for the most recently published/modified `<session>/knowledge/` cards."""
+        session_entries = self.list_session_recent()
         if not session_entries:
             return []
         shadowed_map = self._shadowed_package_map_for(
             {entry.relative_path for entry in session_entries}
         )
-        shown = session_entries[-limit:] if limit > 0 else session_entries
+        shown = session_entries[:limit] if limit > 0 else session_entries
         highlights: list[dict[str, object]] = []
         for entry in shown:
             probe_asset = next(
@@ -907,6 +921,17 @@ def read_indexed_entries(
             )
         )
     return entries
+
+
+def _entry_mtime_ns(entry: KnowledgeEntry) -> int:
+    """Return newest modification timestamp in nanoseconds across an article and its companions."""
+    best = 0
+    with suppress(OSError):
+        best = entry.path.stat().st_mtime_ns
+    for asset in entry.companion_assets:
+        if asset.mtime_ns > best:
+            best = asset.mtime_ns
+    return best
 
 
 def _tree_signature(directory: Path, *, prefix: str) -> tuple[tuple[str, int, int], ...]:

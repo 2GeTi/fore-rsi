@@ -492,6 +492,8 @@ class KnowledgeAgent(BaseAgent):
                     "verified_executed_probes": (
                         list(executed_probes) if post_diff.has_changes else []
                     ),
+                    "pending_verdict": None,
+                    "pending_verdict_digest": "",
                     "last_precheck_error": "",
                 }
             )

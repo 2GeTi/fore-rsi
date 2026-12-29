@@ -45,10 +45,12 @@ from forersi.workflow_runtimes.handoffs.turn_errors import AgentStepSubmissionEr
 from forersi.workflow_runtimes.knowledge.probes import (
     build_probe_shell_environment,
     resolve_knowledge_probe_python,
+    verified_approved_card_subset_tree,
     verify_knowledge_turn_precheck,
 )
 from forersi.workflow_runtimes.knowledge.publication import (
     KnowledgeTurnDiff,
+    card_key_for_knowledge_rel,
     cleanup_knowledge_bytecode_artifacts,
     compute_knowledge_tree_digest,
     snapshot_knowledge_files,
@@ -136,12 +138,14 @@ class KnowledgeReviewSpec:
     dossier_path: Path | None = None
     overlay_knowledge_dir: Path | None = None
     published_target_knowledge_dir: Path | None = None
+    published_overlay_knowledge_dir: Path | None = None
     visibility: Literal["auto", "public", "private", "session"] = "auto"
     verified_tree_digest: str = ""
     verified_executed_probes: tuple[str, ...] = ()
     task_env: Mapping[str, str] | None = None
     working_directory: Path | None = None
     target_session_dir: Path | None = None
+    on_verdict_submitted: Callable[[KnowledgeCheckVerdict], None] | None = None
 
 
 class PublicationVerdict(BaseModel):
@@ -1204,8 +1208,8 @@ class CheckerAgent(BaseAgent):
             update={"approved_cards": norm_approved, "rejected_cards": norm_rejected}
         )
 
-        if verdict.approved:
-            if active_req.probe_precheck_error:
+        if verdict.approved or verdict.approved_cards:
+            if verdict.approved and active_req.probe_precheck_error:
                 raise ToolError(
                     "Cannot approve knowledge turn while deterministic `<15s` probe or tree "
                     f"verification failed: {active_req.probe_precheck_error}"
@@ -1235,37 +1239,108 @@ class CheckerAgent(BaseAgent):
                     changed_rel_paths=changed_rels,
                     probe_python=probe_py,
                 )
-                if not (
-                    active_req.verified_tree_digest
+                whole_tree_verified = bool(
+                    not active_req.probe_precheck_error
+                    and active_req.verified_tree_digest
                     and active_req.verified_tree_digest == current_digest
-                ):
-                    try:
-                        await asyncio.to_thread(
-                            verify_knowledge_turn_precheck,
-                            spec.target_knowledge_dir,
-                            overlay_root=active_overlay_dir,
-                            visibility=active_req.effective_visibility,
-                            changed_rel_paths=changed_rels,
-                            probe_python=probe_py,
-                            task_env=spec.task_env,
-                            working_directory=spec.working_directory,
+                )
+                if not whole_tree_verified:
+                    if verdict.approved:
+                        try:
+                            await asyncio.to_thread(
+                                verify_knowledge_turn_precheck,
+                                spec.target_knowledge_dir,
+                                overlay_root=active_overlay_dir,
+                                visibility=active_req.effective_visibility,
+                                changed_rel_paths=changed_rels,
+                                probe_python=probe_py,
+                                task_env=spec.task_env,
+                                working_directory=spec.working_directory,
+                            )
+                            post_files = await asyncio.to_thread(
+                                snapshot_knowledge_files,
+                                spec.target_knowledge_dir,
+                                overlay_root=active_overlay_dir,
+                            )
+                            active_req.verified_tree_digest = compute_knowledge_tree_digest(
+                                post_files,
+                                changed_rel_paths=changed_rels,
+                                probe_python=probe_py,
+                            )
+                        except ValueError as precheck_err:
+                            raise ToolError(
+                                "Cannot approve knowledge turn: `<15s` companion probe or tree "
+                                f"check failed ({precheck_err})."
+                            ) from precheck_err
+                    else:
+                        resolved_staging = spec.target_knowledge_dir.expanduser().resolve()
+                        resolved_published = (
+                            spec.published_target_knowledge_dir.expanduser().resolve()
+                            if spec.published_target_knowledge_dir is not None
+                            else None
                         )
-                        post_files = await asyncio.to_thread(
-                            snapshot_knowledge_files,
-                            spec.target_knowledge_dir,
-                            overlay_root=active_overlay_dir,
+                        resolved_pub_overlay = (
+                            spec.published_overlay_knowledge_dir.expanduser().resolve()
+                            if (
+                                spec.published_overlay_knowledge_dir is not None
+                                and spec.published_overlay_knowledge_dir.is_dir()
+                            )
+                            else None
                         )
-                        active_req.verified_tree_digest = compute_knowledge_tree_digest(
-                            post_files,
-                            changed_rel_paths=changed_rels,
-                            probe_python=probe_py,
-                        )
-                    except ValueError as precheck_err:
-                        raise ToolError(
-                            "Cannot approve knowledge turn: `<15s` companion probe or tree check "
-                            f"failed ({precheck_err})."
-                        ) from precheck_err
+                        if (
+                            resolved_published is not None
+                            and resolved_published != resolved_staging
+                            and resolved_published.is_dir()
+                        ):
+                            subset_before_files = await asyncio.to_thread(
+                                snapshot_knowledge_files,
+                                resolved_published,
+                                overlay_root=resolved_pub_overlay,
+                            )
+                        else:
+                            subset_before_files = {
+                                rel: payload
+                                for rel, payload in current_files.items()
+                                if rel != INDEX_FILENAME
+                                and card_key_for_knowledge_rel(rel) not in touched_set
+                            }
+                        work_parent = self.workflow.session_directory / "runtime"
+
+                        def _run_subset_precheck(
+                            before_snap: Mapping[str, bytes] = subset_before_files,
+                            after_snap: Mapping[str, bytes] = current_files,
+                            approved_list: Sequence[str] = verdict.approved_cards,
+                            parent_dir: Path = work_parent,
+                            eff_vis: Literal[
+                                "public", "private", "session"
+                            ] = active_req.effective_visibility,
+                            py_bin: str = probe_py,
+                            env_map: Mapping[str, str] | None = spec.task_env,
+                            work_dir: Path | None = spec.working_directory,
+                        ) -> None:
+                            with verified_approved_card_subset_tree(
+                                before_files=before_snap,
+                                after_files=after_snap,
+                                approved_cards=approved_list,
+                                work_parent_dir=parent_dir,
+                                visibility=eff_vis,
+                                probe_python=py_bin,
+                                task_env=env_map,
+                                working_directory=work_dir,
+                                dir_prefix=".partial-precheck-",
+                            ):
+                                pass
+
+                        try:
+                            await asyncio.to_thread(_run_subset_precheck)
+                        except ValueError as precheck_err:
+                            raise ToolError(
+                                f"Cannot approve `approved_cards` {verdict.approved_cards!r}: "
+                                f"`<15s` companion probe or tree check failed ({precheck_err})."
+                            ) from precheck_err
         active_req.verdict = verdict
+        if spec.on_verdict_submitted is not None:
+            await asyncio.to_thread(spec.on_verdict_submitted, verdict)
         return {
             "recorded": True,
             "approved": verdict.approved,
@@ -1616,14 +1691,8 @@ def _extract_touched_card_paths(turn_diff: KnowledgeTurnDiff) -> tuple[str, ...]
     """Return sorted `<category>/<slug>.md` card paths owning every added, modified, or removed file."""
     cards: set[str] = set()
     for raw_rel in (*turn_diff.added, *turn_diff.modified, *turn_diff.removed):
-        clean = raw_rel.strip().removeprefix(LOCAL_OVERLAY_SNAPSHOT_PREFIX).lstrip("./")
-        if not clean or clean == INDEX_FILENAME:
-            continue
-        parts = clean.split("/")
-        if len(parts) == 2 and parts[1].endswith(".md"):
-            cards.add(clean)
-        elif len(parts) >= 3:
-            cards.add(f"{parts[0]}/{parts[1]}.md")
+        if card_key := card_key_for_knowledge_rel(raw_rel):
+            cards.add(card_key)
     return tuple(sorted(cards))
 
 

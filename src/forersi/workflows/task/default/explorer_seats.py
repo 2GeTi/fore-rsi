@@ -474,6 +474,7 @@ class ExplorerSeatManager:
                             explorer_model=active_model,
                         )
                         wf.request_report_refresh()
+            await wf.apply_explorer_probe_environment(created)
             wf.save_checkpoint()
             wf.publish_agent_states()
             if slot.slot_index >= wf.authorized_explorer_slots():
