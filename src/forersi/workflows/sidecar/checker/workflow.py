@@ -11,8 +11,10 @@ import re
 import subprocess
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, ClassVar
+from time import monotonic
+from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
 from loguru import logger
 from mcp.server.mcpserver.exceptions import ToolError
@@ -73,10 +75,12 @@ if TYPE_CHECKING:
 __all__ = [
     "CHECKERS_WORKGROUP_NAME",
     "CHECKPOINT_FILENAME",
+    "REVIEW_DURATIONS_FILENAME",
     "SidecarCheckerCheckpoint",
     "SidecarCheckerWorkflow",
 ]
 
+REVIEW_DURATIONS_FILENAME = "review_durations.jsonl"
 _EXPLICIT_CANDIDATE_ID_RE = re.compile(r"(?<![A-Za-z0-9_/&])#([A-Za-z0-9][A-Za-z0-9._-]*)")
 _PATH_TOKEN_RE = re.compile(r"(?:~|/|\.\.?/)[A-Za-z0-9._/@:-]+|[A-Za-z0-9][A-Za-z0-9._-]{2,}")
 _STANDALONE_VERIFICATION_BATCH_SIZE = 4
@@ -120,11 +124,75 @@ class SidecarCheckerWorkflow(
         self._busy_checkers: set[CheckerAgent] = set()
         self._spawning_checkers: int = 0
         self._preempted_in_turn: dict[str, list[str]] = {}
+        self._active_review_count: int = 0
+        self._resident_started_monotonic: float = monotonic()
+
+    def resident_seconds(self) -> float:
+        """Return wall-clock seconds since this sidecar instance started (distinct from active review time)."""
+        return round(max(0.0, monotonic() - self._resident_started_monotonic), 3)
+
+    def begin_active_review(self) -> None:
+        """Start accumulating active review `task.elapsed_seconds` when an attached Checker starts work."""
+        self._active_review_count += 1
+        if self.attached_parent is not None and self._active_review_count == 1:
+            self.task.start_clock()
+
+    def end_active_review(self) -> None:
+        """Pause `task.elapsed_seconds` once all concurrent attached blind reviews finish."""
+        self._active_review_count = max(0, self._active_review_count - 1)
+        if self.attached_parent is not None and self._active_review_count == 0:
+            self.task.auto_start_clock = False
+            self.task.pause_clock()
+
+    def append_review_duration_record(
+        self,
+        *,
+        review_kind: Literal["publication", "reference", "knowledge"],
+        checker: CheckerAgent,
+        active_seconds: float,
+        approved: bool,
+        candidates: Sequence[str] = (),
+        queue_wait_seconds: float = 0.0,
+        extra_fields: Mapping[str, object] | None = None,
+    ) -> None:
+        """Append one structured telemetry row for `publication`, `reference`, or `knowledge` reviews."""
+        clean_active = round(max(0.0, float(active_seconds)), 3)
+        row: dict[str, object] = {
+            "timestamp": datetime.now(UTC).isoformat(),
+            "review_kind": review_kind,
+            "checker": checker.get_full_name(),
+            "model": checker.agent_runtime.agent_config.model,
+            "candidates": list(candidates),
+            "active_seconds": clean_active,
+            "elapsed_seconds": clean_active,
+            "sidecar_resident_seconds": self.resident_seconds(),
+            "queue_wait_seconds": round(max(0.0, float(queue_wait_seconds)), 3),
+            "all_approved": bool(approved),
+        }
+        if extra_fields:
+            row.update(extra_fields)
+        log_path = self.workflow_runtime_directory / REVIEW_DURATIONS_FILENAME
+        try:
+            log_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            with log_path.open("a", encoding="utf-8") as handle:
+                handle.write(json.dumps(row, ensure_ascii=False) + "\n")
+        except OSError as error:
+            logger.warning(
+                "Failed to append Checker review duration to {}: {}",
+                log_path,
+                error,
+            )
 
     async def run_lead_subflow(self, workspace_id: str) -> None:
         """Serve resident attached parent reviews, or run standalone `--reference` blind verification."""
         self.active_workspace_id = workspace_id
         if self.attached_parent is not None:
+            # Pause the sidecar's active task clock while idle between reviews so `active_seconds`
+            # tracks true blind-review work rather than parent-session wall-clock residency, and
+            # disable `auto_start_clock` so parent `Task.submit()` syncs do not restart it while idle.
+            if self._active_review_count == 0:
+                self.task.auto_start_clock = False
+                self.task.pause_clock()
             self.attached_ready.set()
             await self.wait_for_first_signal(
                 self.attached_close_event.wait(),
@@ -231,6 +299,7 @@ class SidecarCheckerWorkflow(
                                     verification_workspace=verify_ws,
                                 )
                             )
+                        batch_t0 = monotonic()
                         checker, result = await self.run_resilient_checker_turn(
                             workspace_id,
                             lambda c, batch_specs=specs: c.verify_publication_batch(batch_specs),
@@ -241,6 +310,14 @@ class SidecarCheckerWorkflow(
                                 allow_quota_failover=True,
                             ),
                             release_checker=self.release_checker_seat,
+                        )
+                        batch_active_s = round(max(0.0, monotonic() - batch_t0), 3)
+                        self.append_review_duration_record(
+                            review_kind="publication",
+                            checker=checker,
+                            active_seconds=batch_active_s,
+                            approved=all(v.approved for v in result.verdicts),
+                            candidates=[s.exploration_id for s in specs],
                         )
                         async with self._steering_lock:
                             last_checker_holder.append(checker)

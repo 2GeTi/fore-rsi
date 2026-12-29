@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import ast
 import difflib
+import hashlib
 import json
 import os
 import re
@@ -54,6 +55,7 @@ __all__ = [
     "IGNORED_KNOWLEDGE_ASSET_NAMES",
     "INDEX_FILENAME",
     "KNOWLEDGE_DIR_NAME",
+    "KNOWLEDGE_PROBE_PYTHON_ENV_VAR",
     "KNOWLEDGE_SECTIONS_EN",
     "KNOWLEDGE_SECTIONS_ZH",
     "LOCAL_OVERLAY_SNAPSHOT_PREFIX",
@@ -62,6 +64,7 @@ __all__ = [
     "KnowledgeStore",
     "KnowledgeTurnDiff",
     "cleanup_knowledge_bytecode_artifacts",
+    "compute_knowledge_tree_digest",
     "copy_knowledge_tree",
     "diff_knowledge_snapshots",
     "discover_effective_session_knowledge_roots",
@@ -77,6 +80,7 @@ __all__ = [
     "parse_knowledge_markdown",
     "read_snapshot_package_provenance",
     "rebuild_knowledge_index",
+    "resolve_knowledge_probe_python",
     "resolve_session_knowledge_directory",
     "resolve_sibling_local_overlay_dir",
     "resolve_sibling_local_overlay_path",
@@ -91,6 +95,7 @@ __all__ = [
 KNOWLEDGE_DIR_NAME = "knowledge"
 INDEX_FILENAME = "index.md"
 LOCAL_OVERLAY_SNAPSHOT_PREFIX = "@local/"
+KNOWLEDGE_PROBE_PYTHON_ENV_VAR = "FORERSI_PROBE_PYTHON"
 DEFAULT_KNOWLEDGE_PROBE_TIMEOUT_SECONDS = 15.0
 _TEMPLATES_DIR = (Path(__file__).resolve().parent / "templates").resolve()
 
@@ -122,9 +127,6 @@ IGNORED_KNOWLEDGE_ASSET_NAMES: frozenset[str] = frozenset(
 )
 
 _SLUG_SEGMENT_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
-_LOG_STYLE_SLUG_RE = re.compile(
-    r"^(?:item|exp|experiment|exploration|review|watchdog|round|note|step|attempt|run|node)-\d+$"
-)
 _INDEX_TOP_HEADING_RE = re.compile(r"^#\s+(.+?)\s*$")
 _INDEX_CATEGORY_HEADING_RE = re.compile(r"^##\s+(.+?)\s*$")
 _INDEX_BULLET_RE = re.compile(
@@ -138,15 +140,17 @@ _YAML_FRONTMATTER_RE = re.compile(r"^---[ \t]*\r?\n")
 _DISPLAY_MATH_RE = re.compile(r"\$\$.*?\$\$", re.DOTALL)
 _INLINE_MATH_RE = re.compile(r"(?<!\\)\$[^$\n]+?(?<!\\)\$")
 _INLINE_CODE_RE = re.compile(r"`[^`\n]+`")
-_SENTENCE_SPLIT_RE = re.compile(r"(?:(?<=[.!?])(?:\s+|$)|[。！？；]+|;\s+)")
 _MARKDOWN_LINK_RE = re.compile(r"!?\[[^\[\]\n]*\]\(([^()\s]+)(?:\s+[\"'][^\"']*[\"'])?\)")
 _INLINE_REL_LINK_RE = re.compile(
     r"`((?:\.\./[a-z0-9][a-z0-9-]*/[a-z0-9][a-z0-9_.-]*(?:/[A-Za-z0-9_.-]+)*)"
     r"|(?:\./[a-z0-9][a-z0-9-]*/[A-Za-z0-9_./-]+))`"
 )
-_PLACEHOLDER_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(r"^\s*<[^>\n]+>\s*$"),
-    re.compile(r"\b(?:TODO|TBD|FIXME)\b"),
+_ANGLE_PLACEHOLDER_LINE_RE = re.compile(r"^\s*<[^>\n]+>\s*$")
+_UNFILLED_MARKER_LINE_RE = re.compile(
+    r"^\s*(?:[-*]\s+)?(?:"
+    r"[\[(<]?(?:TODO|TBD|FIXME)[\])>]?[.:：!]*\s*$"
+    r"|(?:TODO|TBD|FIXME)\s*[:：]\s*\S*"
+    r")"
 )
 _PUBLIC_LOCAL_PATH_LEAK_RE = re.compile(
     r"(?:"
@@ -157,11 +161,7 @@ _PUBLIC_LOCAL_PATH_LEAK_RE = re.compile(
     r")"
 )
 
-_MIN_LEAD_CHARS_ZH = 15
-_MIN_LEAD_CHARS_EN = 30
-_MIN_SUMMARY_CHARS = 10
 _MAX_SUMMARY_CHARS = 360
-_MAX_CAPSULES_PER_SENTENCE = 2
 _MAX_ASSET_FILE_BYTES = 2 * 1024 * 1024
 _MAX_ENTRY_ASSETS_BYTES = 16 * 1024 * 1024
 
@@ -454,30 +454,25 @@ def extract_lead_summary(lead_paragraph: str) -> str:
     return f"{clipped}…"
 
 
-def validate_knowledge_markdown(
+def _collect_markdown_validation_errors(
     markdown_text: str,
     *,
     source_label: str = "<markdown>",
-) -> tuple[str, str]:
-    """Validate `markdown_text` against the 9-section contract and return `(title, summary)`.
+) -> tuple[str | None, str, list[str]]:
+    """Validate structural 9-section invariants and return `(title, lead_summary, errors)`."""
+    try:
+        title, lead, sections = parse_knowledge_markdown(markdown_text, source_label=source_label)
+    except ValueError as err:
+        return None, "", [str(err)]
 
-    Enforces in `<0.5ms`:
-        1. Zero YAML frontmatter, single `# <Propositional Title>`, and substantive 1-2 sentence
-           plain-language opening summary before the first `## ` heading.
-        2. Exact 9 ordered `## ` sections (uniformly English or Simplified Chinese), all non-empty.
-        3. Zero `**` Markdown bold walls in body prose and headings outside code/math spans.
-        4. At most 2 inline backtick landmarks (`<= 2`) in any single prose sentence.
-    """
-    title, lead, sections = parse_knowledge_markdown(markdown_text, source_label=source_label)
+    errors: list[str] = []
     if _has_unfilled_placeholder(title):
-        raise ValueError(f"{source_label}: replace placeholder in `# <Title>` with a real title.")
+        errors.append(f"{source_label}: replace placeholder in `# <Title>` with a real title.")
 
     lead_summary = extract_lead_summary(lead)
-    lead_chars = _compact_char_count(lead_summary)
-    min_lead = _MIN_LEAD_CHARS_ZH if contains_cjk(lead_summary) else _MIN_LEAD_CHARS_EN
-    if lead_chars < min_lead or _has_unfilled_placeholder(lead):
-        raise ValueError(
-            f"{source_label}: write a 1-2 sentence plain-language summary right below `# <Title>` "
+    if not lead_summary or _has_unfilled_placeholder(lead):
+        errors.append(
+            f"{source_label}: write a non-empty plain-language summary right below `# <Title>` "
             "(before the first `## ` section) stating the core mechanism and applicability."
         )
 
@@ -486,31 +481,73 @@ def validate_knowledge_markdown(
         en_expected = " -> ".join(f"`## {h}`" for h in KNOWLEDGE_SECTIONS_EN)
         zh_expected = " -> ".join(f"`## {h}`" for h in KNOWLEDGE_SECTIONS_ZH)
         got = " -> ".join(f"`## {h}`" for h in actual_headings) if actual_headings else "none"
-        raise ValueError(
+        errors.append(
             f"{source_label}: invalid `## ` section sequence (got {got}). "
             f"Include all 9 sections in exact order: {en_expected} (or Chinese: {zh_expected})."
         )
 
     for heading, body in sections:
         if not body.strip() or _has_unfilled_placeholder(body):
-            raise ValueError(
+            errors.append(
                 f"{source_label}: section `## {heading}` must contain substantive content."
             )
 
-    ref_heading, ref_body = sections[-1]
-    ref_count = _validate_references_section(
-        ref_body,
-        heading=ref_heading,
-        source_label=source_label,
-    )
-    _validate_inline_citation_bounds(
+    if sections and actual_headings in (KNOWLEDGE_SECTIONS_EN, KNOWLEDGE_SECTIONS_ZH):
+        ref_heading, ref_body = sections[-1]
+        ref_count, ref_errors = _collect_references_section_errors(
+            ref_body,
+            heading=ref_heading,
+            source_label=source_label,
+        )
+        errors.extend(ref_errors)
+        if ref_count > 0:
+            errors.extend(
+                _collect_inline_citation_bound_errors(
+                    markdown_text,
+                    ref_heading=ref_heading,
+                    ref_count=ref_count,
+                    source_label=source_label,
+                )
+            )
+
+    return " ".join(title.split()), lead_summary, errors
+
+
+def _format_aggregated_validation_errors(
+    errors: Sequence[str],
+    *,
+    scope_label: str,
+) -> str:
+    """Format one or more collected structural validation errors into a single clear message."""
+    unique_errors = list(dict.fromkeys(e.strip() for e in errors if e and e.strip()))
+    if len(unique_errors) == 1:
+        return unique_errors[0]
+    bullet_lines = "\n".join(f"- {msg}" for msg in unique_errors)
+    return f"{len(unique_errors)} validation error(s) in {scope_label}:\n{bullet_lines}"
+
+
+def validate_knowledge_markdown(
+    markdown_text: str,
+    *,
+    source_label: str = "<markdown>",
+) -> tuple[str, str]:
+    """Validate `markdown_text` against the 9-section structural contract and return `(title, summary)`.
+
+    Enforces structural invariants in `<0.5ms` (leaving prose readability to positive guidance
+    and blind `Checker` review):
+        1. Zero YAML frontmatter, single `# <Propositional Title>`, and a non-empty opening summary
+           before the first `## ` heading.
+        2. Exact 9 ordered `## ` sections (uniformly English or Simplified Chinese), all non-empty
+           with no unfilled template stubs outside code blocks or technical context.
+        3. Numbered `- [1] ...` Section-9 references and in-range inline `[k]` prose citations.
+    """
+    title, lead_summary, errors = _collect_markdown_validation_errors(
         markdown_text,
-        ref_heading=ref_heading,
-        ref_count=ref_count,
         source_label=source_label,
     )
-    _validate_prose_craft(markdown_text, source_label=source_label)
-    return " ".join(title.split()), lead_summary
+    if errors or title is None:
+        raise ValueError(_format_aggregated_validation_errors(errors, scope_label=source_label))
+    return title, lead_summary
 
 
 def rebuild_knowledge_index(
@@ -551,6 +588,7 @@ def rebuild_knowledge_index(
 
     entries_by_cat: dict[str, list[tuple[str, str, str]]] = {}
     all_cjk = False
+    errors: list[str] = []
     for cat_dir in sorted(resolved_root.iterdir(), key=lambda p: p.name):
         if (
             not cat_dir.is_dir()
@@ -560,29 +598,44 @@ def rebuild_knowledge_index(
         ):
             continue
         if (cat_dir / INDEX_FILENAME).exists():
-            raise ValueError(
+            errors.append(
                 f"Nested `{cat_dir.name}/index.md` is not supported under {resolved_root}; "
                 "place `<category>/<slug>.md` directly under the root directory."
             )
+            continue
         for md_file in sorted(cat_dir.glob("*.md"), key=lambda p: p.name):
             if md_file.is_symlink() or md_file.name == INDEX_FILENAME:
                 continue
             slug = md_file.stem
-            _validate_category_and_slug(cat_dir.name, slug, root=resolved_root)
-            raw_md = md_file.read_text(encoding="utf-8")
-            art_title, art_summary = validate_knowledge_markdown(
+            try:
+                _validate_category_and_slug(cat_dir.name, slug, root=resolved_root)
+            except ValueError as err:
+                errors.append(str(err))
+                continue
+            try:
+                raw_md = md_file.read_text(encoding="utf-8")
+            except (OSError, UnicodeError) as err:
+                errors.append(f"{md_file}: unreadable UTF-8 article ({err}).")
+                continue
+            art_title, art_summary, md_errors = _collect_markdown_validation_errors(
                 raw_md,
                 source_label=str(md_file),
             )
+            if md_errors or art_title is None:
+                errors.extend(md_errors)
+                continue
             if contains_cjk(art_title) or contains_cjk(art_summary):
                 all_cjk = True
             entries_by_cat.setdefault(cat_dir.name, []).append(
                 (f"{cat_dir.name}/{slug}.md", art_title, art_summary)
             )
-        if cat_dir.name not in entries_by_cat:
+        if cat_dir.name not in entries_by_cat and not errors:
             with suppress(OSError):
                 if not any(cat_dir.iterdir()):
                     cat_dir.rmdir()
+
+    if errors:
+        raise ValueError(_format_aggregated_validation_errors(errors, scope_label=str(resolved_root)))
 
     top_heading = (
         title.strip()
@@ -809,14 +862,14 @@ def validate_knowledge_tree(
     source: Literal["session", "builtin"] = "builtin",
     visibility: _KnowledgeTreeVisibility = "auto",
 ) -> list[KnowledgeEntry]:
-    """Deterministically validate a flat 9-section knowledge tree in `<3ms`.
+    """Deterministically validate a flat 9-section knowledge tree in `<3ms`, aggregating all errors.
 
-    Verifies:
+    Verifies structural and security invariants (delegating prose style to positive guidance and
+    blind `Checker` review):
         - `root` is a non-symlink directory with `<root>/index.md` and zero nested `<subdir>/index.md`
           subtrees.
         - Every indexed `<category>/<slug>.md` passes `validate_knowledge_markdown()` (9 non-empty
-          sections, zero YAML frontmatter, zero `**` bold walls, `<= 2` backtick landmarks/sentence)
-          and matches its `# <Title>` in `index.md`.
+          sections, zero YAML frontmatter, valid Section-9 citations) and matches `# <Title>` in `index.md`.
         - 100% of `../<category>/<slug>.md` and `./<slug>/...` relative links across ALL articles
           in the tree resolve to real files on disk inside `root`.
         - Public packages (`knowledge/<pkg>/`) contain zero machine-local paths (`/Users/...`,
@@ -831,20 +884,22 @@ def validate_knowledge_tree(
     if not resolved_root.is_dir():
         raise ValueError(f"Knowledge root {resolved_root} is not a directory.")
 
+    errors: list[str] = []
     for child_dir in sorted(resolved_root.iterdir(), key=lambda p: p.name):
         if (
             child_dir.is_dir()
             and not child_dir.is_symlink()
             and (child_dir / INDEX_FILENAME).exists()
         ):
-            raise ValueError(
+            errors.append(
                 f"Nested `{child_dir.name}/index.md` found under {resolved_root}; "
                 "use flat `<root>/index.md` + `<root>/<category>/<slug>.md`."
             )
 
     index_path = resolved_root / INDEX_FILENAME
     if index_path.is_symlink() or not index_path.is_file():
-        raise ValueError(f"Missing required knowledge index {index_path}.")
+        errors.append(f"Missing required knowledge index {index_path}.")
+        raise ValueError(_format_aggregated_validation_errors(errors, scope_label=str(resolved_root)))
 
     manifest_name, manifest_origin, manifest_overlays = (
         read_snapshot_package_provenance(resolved_root)
@@ -880,57 +935,69 @@ def validate_knowledge_tree(
         if top_heading is None:
             m_top = _INDEX_TOP_HEADING_RE.match(raw_line)
             if m_top is None or raw_line.startswith("## "):
-                raise ValueError(
+                errors.append(
                     f"{index_path}:{line_no}: start index.md with a top-level `# <Title>` heading."
                 )
+                continue
             top_heading = m_top.group(1).strip()
             continue
         if m_cat := _INDEX_CATEGORY_HEADING_RE.match(raw_line):
             if raw_line.startswith("### "):
-                raise ValueError(
+                errors.append(
                     f"{index_path}:{line_no}: use `## <Category>` headings in index.md."
                 )
+                continue
             current_category_title = m_cat.group(1).strip()
             continue
         m_bul = _INDEX_BULLET_RE.match(raw_line)
         if m_bul is None:
-            raise ValueError(
+            errors.append(
                 f"{index_path}:{line_no}: invalid index line {raw_line!r}; expected "
                 "`## <Category>` or `- [Title](<category>/<slug>.md): <summary>`."
             )
+            continue
         if not current_category_title:
-            raise ValueError(
+            errors.append(
                 f"{index_path}:{line_no}: place bullet `{raw_line}` under a `## <Category>` heading."
             )
+            continue
         indexed_title, rel_posix, raw_summary = m_bul.groups()
         if rel_posix in seen_relpaths:
-            raise ValueError(f"{index_path}:{line_no}: duplicate index entry {rel_posix!r}.")
+            errors.append(f"{index_path}:{line_no}: duplicate index entry {rel_posix!r}.")
+            continue
         category, filename = rel_posix.split("/", 1)
         slug = filename.removesuffix(".md")
-        _validate_category_and_slug(category, slug, root=resolved_root)
+        try:
+            _validate_category_and_slug(category, slug, root=resolved_root)
+        except ValueError as err:
+            errors.append(str(err))
         target_path = resolved_root / category / filename
         if target_path.is_symlink() or not target_path.is_file():
-            raise ValueError(
+            errors.append(
                 f"{index_path}:{line_no}: indexed article `{rel_posix}` does not exist as a regular file."
             )
-        raw_article = target_path.read_text(encoding="utf-8")
-        actual_title, extracted_summary = validate_knowledge_markdown(
+            continue
+        seen_relpaths.add(rel_posix)
+        try:
+            raw_article = target_path.read_text(encoding="utf-8")
+        except (OSError, UnicodeError) as err:
+            errors.append(f"{target_path}: unreadable UTF-8 article ({err}).")
+            continue
+        article_texts.append((target_path, raw_article))
+        actual_title, extracted_summary, md_errors = _collect_markdown_validation_errors(
             raw_article,
             source_label=str(target_path),
         )
+        errors.extend(md_errors)
         norm_indexed = " ".join(indexed_title.split())
-        if norm_indexed != actual_title:
-            raise ValueError(
+        if actual_title is not None and norm_indexed != actual_title:
+            errors.append(
                 f"{index_path}:{line_no}: indexed title {norm_indexed!r} does not match "
                 f"`# {actual_title}` in {target_path}."
             )
         clean_summary = " ".join(raw_summary.split()) or extracted_summary
-        if len(clean_summary) < _MIN_SUMMARY_CHARS:
-            raise ValueError(
-                f"{index_path}:{line_no}: summary for `{rel_posix}` is too short ({clean_summary!r})."
-            )
-        seen_relpaths.add(rel_posix)
-        article_texts.append((target_path, raw_article))
+        if not clean_summary:
+            errors.append(f"{index_path}:{line_no}: summary for `{rel_posix}` must not be empty.")
         resolved_article_path = target_path.resolve(strict=True)
         card_prefix = f"{category}/{slug}/"
         card_overlay_rels = frozenset(
@@ -941,7 +1008,7 @@ def validate_knowledge_tree(
                 category=category,
                 category_title=current_category_title,
                 slug=slug,
-                title=actual_title,
+                title=actual_title or norm_indexed,
                 summary=clean_summary,
                 path=resolved_article_path,
                 source=source,
@@ -957,14 +1024,20 @@ def validate_knowledge_tree(
             )
         )
 
-    if top_heading is None:
-        raise ValueError(f"{index_path} is empty; include a top-level `# <Title>` heading.")
+    if top_heading is None and not errors:
+        errors.append(f"{index_path} is empty; include a top-level `# <Title>` heading.")
 
     valid_asset_dirs: set[Path] = set()
     public_companion_files: list[Path] = []
     for entry in entries:
         assets_dir = entry.assets_directory
-        validated_assets = _validate_entry_assets_directory(assets_dir)
+        try:
+            validated_assets = _validate_entry_assets_directory(assets_dir)
+        except ValueError as err:
+            errors.append(str(err))
+            if assets_dir.is_dir() and not assets_dir.is_symlink():
+                valid_asset_dirs.add(assets_dir.resolve(strict=True))
+            continue
         if assets_dir.is_dir():
             valid_asset_dirs.add(assets_dir.resolve(strict=True))
             if effective_visibility == "public":
@@ -975,14 +1048,17 @@ def validate_knowledge_tree(
                 )
 
     valid_category_dirs = {
-        (resolved_root / entry.category).resolve(strict=True) for entry in entries
+        (resolved_root / entry.category).resolve(strict=True)
+        for entry in entries
+        if (resolved_root / entry.category).is_dir()
     }
     for path in _iter_tree_paths(resolved_root):
         rel_parts = path.relative_to(resolved_root).parts
         if _is_ignored_asset_parts(rel_parts):
             continue
         if path.is_symlink():
-            raise ValueError(f"Symlink {path} is not permitted inside {resolved_root}.")
+            errors.append(f"Symlink {path} is not permitted inside {resolved_root}.")
+            continue
         resolved_candidate = path.resolve(strict=True)
         if any(
             resolved_candidate == asset_root or resolved_candidate.is_relative_to(asset_root)
@@ -993,28 +1069,198 @@ def validate_knowledge_tree(
             continue
         if path.is_dir():
             if resolved_candidate not in valid_category_dirs:
-                raise ValueError(
+                errors.append(
                     f"Orphan directory {path} under {resolved_root}; companion directories must "
                     "match an indexed `<category>/<slug>.md` article."
                 )
             continue
         rel_posix = path.relative_to(resolved_root).as_posix()
         if rel_posix not in seen_relpaths:
-            raise ValueError(
+            errors.append(
                 f"Unindexed file {path} under {resolved_root}; rebuild `{INDEX_FILENAME}` or place "
                 "companion files inside `<category>/<slug>/`."
             )
 
     for article_path, raw_article in article_texts:
-        _validate_article_relative_links(article_path, raw_article, resolved_root=resolved_root)
+        errors.extend(
+            _collect_article_relative_link_errors(
+                article_path,
+                raw_article,
+                resolved_root=resolved_root,
+            )
+        )
         if effective_visibility == "public":
-            _validate_public_no_local_path_leaks(article_path, raw_article)
+            errors.extend(_collect_public_local_path_leak_errors(article_path, raw_article))
 
     if effective_visibility == "public":
         for asset_path in public_companion_files:
-            _validate_public_companion_file_no_leaks(asset_path)
+            errors.extend(_collect_public_companion_file_leak_errors(asset_path))
+
+    if errors:
+        raise ValueError(_format_aggregated_validation_errors(errors, scope_label=str(resolved_root)))
 
     return entries
+
+
+def _normalize_executable_path(path: Path) -> Path:
+    """Canonicalize parent directory while preserving the final executable symlink name (PEP 405)."""
+    expanded = Path(os.path.abspath(path.expanduser()))
+    with suppress(OSError):
+        return expanded.parent.resolve() / expanded.name
+    return expanded
+
+
+def _venv_python_executable(env_root: Path) -> Path | None:
+    """Return the executable Python binary inside a virtual or conda environment root, if present."""
+    expanded = env_root.expanduser()
+    candidates = (
+        (
+            expanded / "Scripts" / "python.exe",
+            expanded / "python.exe",
+            expanded / "bin" / "python3",
+            expanded / "bin" / "python",
+        )
+        if os.name == "nt"
+        else (
+            expanded / "bin" / "python3",
+            expanded / "bin" / "python",
+            expanded / "Scripts" / "python.exe",
+        )
+    )
+    for cand in candidates:
+        with suppress(OSError):
+            if cand.is_file() and os.access(cand, os.X_OK):
+                return _normalize_executable_path(cand)
+    return None
+
+
+def _resolve_python_spec(raw_spec: str, *, search_path: str | None = None) -> str | None:
+    """Resolve an explicit Python path or command name without dereferencing PEP 405 venv symlinks."""
+    cleaned = raw_spec.strip()
+    if not cleaned:
+        return None
+    if os.sep in cleaned or (os.altsep and os.altsep in cleaned) or cleaned.startswith("~"):
+        cand = Path(cleaned).expanduser()
+        with suppress(OSError):
+            if cand.is_file() and os.access(cand, os.X_OK):
+                return str(_normalize_executable_path(cand))
+        return None
+    found = shutil.which(cleaned, path=search_path)
+    if found:
+        return str(_normalize_executable_path(Path(found)))
+    return None
+
+
+def resolve_knowledge_probe_python(
+    *,
+    probe_python: str | Path | None = None,
+    task_env: Mapping[str, str] | None = None,
+    working_directory: Path | None = None,
+) -> str:
+    """Resolve the Python interpreter for `<category>/<slug>/verify_probe.py` execution.
+
+    Priority order strictly prefers task-scoped environments over ambient host shell settings and
+    ForeRSI's own isolated tool venv so probes inherit the task's domain libraries (`scipy`,
+    `qiskit`, `torch`, etc.):
+        1. Explicit `probe_python` argument.
+        2. `FORERSI_PROBE_PYTHON` in `task_env` then `os.environ`.
+        3. Task-scoped `VIRTUAL_ENV` / `CONDA_PREFIX` in `task_env`.
+        4. Project-local `<working_directory>/.venv` or `<working_directory>/venv`.
+        5. `python3` / `python` found on `task_env["PATH"]` (when explicitly provided).
+        6. Ambient host `VIRTUAL_ENV` / `CONDA_PREFIX` in `os.environ`.
+        7. When `sys.executable` lives inside an isolated tool venv (`uv/tools/` or `pipx/venvs/`),
+           prefer `python3` / `python` on `os.environ["PATH"]` before falling back to `sys.executable`.
+    """
+    env_map = task_env or {}
+    task_path = (env_map.get("PATH") or "").strip() or None
+    process_path = os.environ.get("PATH") or None
+    merged_path = (
+        f"{task_path}{os.pathsep}{process_path}"
+        if (task_path and process_path)
+        else (task_path or process_path)
+    )
+
+    if probe_python is not None and (
+        resolved := _resolve_python_spec(str(probe_python), search_path=merged_path)
+    ):
+        return resolved
+
+    for raw_override in (
+        env_map.get(KNOWLEDGE_PROBE_PYTHON_ENV_VAR, ""),
+        os.environ.get(KNOWLEDGE_PROBE_PYTHON_ENV_VAR, ""),
+    ):
+        if raw_override and (
+            resolved := _resolve_python_spec(raw_override, search_path=merged_path)
+        ):
+            return resolved
+
+    for env_dir_str in (
+        env_map.get("VIRTUAL_ENV", ""),
+        env_map.get("CONDA_PREFIX", ""),
+    ):
+        if (clean_env_dir := env_dir_str.strip()) and (
+            venv_py := _venv_python_executable(Path(clean_env_dir))
+        ):
+            return str(venv_py)
+
+    if working_directory is not None:
+        resolved_wd = working_directory.expanduser().resolve()
+        for venv_name in (".venv", "venv"):
+            if venv_py := _venv_python_executable(resolved_wd / venv_name):
+                return str(venv_py)
+
+    py_names = ("python", "python3") if os.name == "nt" else ("python3", "python")
+    if task_path:
+        for py_name in py_names:
+            if resolved := _resolve_python_spec(py_name, search_path=task_path):
+                return resolved
+
+    for env_dir_str in (
+        os.environ.get("VIRTUAL_ENV", ""),
+        os.environ.get("CONDA_PREFIX", ""),
+    ):
+        if (clean_env_dir := env_dir_str.strip()) and (
+            venv_py := _venv_python_executable(Path(clean_env_dir))
+        ):
+            return str(venv_py)
+
+    sys_exe_posix = _normalize_executable_path(Path(sys.executable)).as_posix().lower()
+    if any(
+        marker in sys_exe_posix
+        for marker in ("/uv/tools/", "/pipx/venvs/", "/.local/share/uv/tools/")
+    ):
+        for py_name in py_names:
+            if (
+                resolved := _resolve_python_spec(py_name, search_path=process_path)
+            ) and Path(resolved).as_posix().lower() != sys_exe_posix:
+                return resolved
+
+    return sys.executable
+
+
+def compute_knowledge_tree_digest(
+    files: Mapping[str, bytes],
+    *,
+    changed_rel_paths: Sequence[str] | None = None,
+    probe_python: str | None = None,
+) -> str:
+    """Compute a deterministic SHA-256 fingerprint across knowledge files and optional probe context."""
+    digest = hashlib.sha256()
+    for rel_posix, payload in sorted(files.items()):
+        digest.update(rel_posix.encode("utf-8"))
+        digest.update(b"\0")
+        digest.update(hashlib.sha256(payload).digest())
+        digest.update(b"\n")
+    if changed_rel_paths is not None:
+        digest.update(b"__changed__\0")
+        for rel in sorted({r.strip() for r in changed_rel_paths if r and r.strip()}):
+            digest.update(rel.encode("utf-8"))
+            digest.update(b"\n")
+    if probe_python:
+        digest.update(b"__python__\0")
+        digest.update(probe_python.encode("utf-8"))
+        digest.update(b"\n")
+    return digest.hexdigest()
 
 
 def verify_knowledge_turn_precheck(
@@ -1024,64 +1270,70 @@ def verify_knowledge_turn_precheck(
     source: Literal["session", "builtin"] = "builtin",
     changed_rel_paths: Sequence[str] | None = None,
     probe_timeout_seconds: float = DEFAULT_KNOWLEDGE_PROBE_TIMEOUT_SECONDS,
+    probe_python: str | Path | None = None,
+    task_env: Mapping[str, str] | None = None,
+    working_directory: Path | None = None,
 ) -> tuple[list[KnowledgeEntry], tuple[str, ...]]:
-    """Run deterministic 0-false-positive prechecks before committing a `Knowledge` turn.
+    """Run deterministic structural and `<15s` probe prechecks before committing a `Knowledge` turn.
 
     Called symmetrically across `sidecar-knowledge-{live,distill,survey}` inside
-    `KnowledgeAgent.submit_knowledge_turn` so mechanical issues raise `ToolError` for in-turn
-    self-repair before invoking `sidecar-checker` blind substantive review.
-
-    Precheck pipeline:
-        verify zero `__pycache__` / `.pyc` / `.pyo` residue in `root` (and `overlay_root`)
-            --> `rebuild_knowledge_index(root)`
-            --> `validate_knowledge_tree(root)` (9 sections, links, `[k]` bounds `1..N`, public path leaks)
-            --> `validate_companion_overlay_tree(overlay_root, base_package_root=root)` when present
-            --> parse AST of touched companion `<category>/<slug>/**/*.py` files
-            --> execute explicit zero-arg `<category>/<slug>/verify_probe.py` probes (`python -B`, `<15s`)
-            --> re-verify zero `__pycache__` / `.pyc` / `.pyo` residue
+    `KnowledgeAgent.submit_knowledge_turn` and (when content digest changes) inside
+    `CheckerAgent.verify_knowledge_turn`. Automatically cleans `__pycache__` / `.pyc` / `.pyo`
+    artifacts before and after execution and aggregates all structural and probe failures in one
+    pass instead of stopping on the first error.
     """
     resolved_root = root.expanduser().resolve()
     resolved_overlay = (
         Path(os.path.abspath(overlay_root.expanduser())) if overlay_root is not None else None
     )
-    _assert_zero_bytecode_residue(resolved_root)
-    if resolved_overlay is not None and resolved_overlay.is_dir():
-        _assert_zero_bytecode_residue(resolved_overlay)
 
-    rebuild_knowledge_index(resolved_root)
-    entries = validate_knowledge_tree(resolved_root, source=source)
-    if resolved_overlay is not None and (
-        resolved_overlay.exists() or resolved_overlay.is_symlink()
-    ):
-        validate_companion_overlay_tree(
-            resolved_overlay,
-            base_package_root=resolved_root,
-        )
-    _assert_zero_bytecode_residue(resolved_root)
-    if resolved_overlay is not None and resolved_overlay.is_dir():
-        _assert_zero_bytecode_residue(resolved_overlay)
+    def _clean_bytecode() -> None:
+        cleanup_knowledge_bytecode_artifacts(resolved_root)
+        if resolved_overlay is not None and resolved_overlay.is_dir():
+            cleanup_knowledge_bytecode_artifacts(resolved_overlay)
 
-    entries_by_rel = {entry.relative_path: entry for entry in entries}
-    target_entries = _select_touched_entries(entries_by_rel, changed_rel_paths)
-    bounded_timeout = max(
-        1.0,
-        min(DEFAULT_KNOWLEDGE_PROBE_TIMEOUT_SECONDS, float(probe_timeout_seconds)),
-    )
-    executed_probes: list[str] = []
-    for entry in target_entries:
-        for probe_rel in _verify_entry_companion_probes(
-            entry,
-            resolved_root=resolved_root,
-            overlay_root=resolved_overlay,
-            timeout_seconds=bounded_timeout,
+    _clean_bytecode()
+    try:
+        rebuild_knowledge_index(resolved_root)
+        entries = validate_knowledge_tree(resolved_root, source=source)
+        if resolved_overlay is not None and (
+            resolved_overlay.exists() or resolved_overlay.is_symlink()
         ):
-            if probe_rel not in executed_probes:
-                executed_probes.append(probe_rel)
+            validate_companion_overlay_tree(
+                resolved_overlay,
+                base_package_root=resolved_root,
+            )
 
-    _assert_zero_bytecode_residue(resolved_root)
-    if resolved_overlay is not None and resolved_overlay.is_dir():
-        _assert_zero_bytecode_residue(resolved_overlay)
-    return entries, tuple(executed_probes)
+        entries_by_rel = {entry.relative_path: entry for entry in entries}
+        target_entries = _select_touched_entries(entries_by_rel, changed_rel_paths)
+        bounded_timeout = max(1.0, float(probe_timeout_seconds))
+        resolved_python = resolve_knowledge_probe_python(
+            probe_python=probe_python,
+            task_env=task_env,
+            working_directory=working_directory,
+        )
+        executed_probes: list[str] = []
+        probe_errors: list[str] = []
+        for entry in target_entries:
+            entry_probes, entry_errors = _verify_entry_companion_probes(
+                entry,
+                resolved_root=resolved_root,
+                overlay_root=resolved_overlay,
+                timeout_seconds=bounded_timeout,
+                probe_python=resolved_python,
+                task_env=task_env,
+            )
+            for probe_rel in entry_probes:
+                if probe_rel not in executed_probes:
+                    executed_probes.append(probe_rel)
+            probe_errors.extend(entry_errors)
+        if probe_errors:
+            raise ValueError(
+                _format_aggregated_validation_errors(probe_errors, scope_label=str(resolved_root))
+            )
+        return entries, tuple(executed_probes)
+    finally:
+        _clean_bytecode()
 
 
 def snapshot_knowledge_files(
@@ -1535,10 +1787,6 @@ def _validate_category_and_slug(category: str, slug: str, *, root: Path) -> None
             "Use lowercase kebab-case ASCII directory and file names (`<category>/<slug>.md`, "
             f"letters/digits/hyphens only); got `{category}/{slug}.md` under {root}."
         )
-    if _LOG_STYLE_SLUG_RE.match(slug):
-        raise ValueError(
-            f"Name `{category}/{slug}.md` after its core mechanism rather than a numbered run log."
-        )
 
 
 _HIDDEN_LINK_DEF_RE = re.compile(r"^\s*\[[^\]]+\]:(?:\s|$)")
@@ -1549,19 +1797,34 @@ _BARE_ARXIV_RE = re.compile(r"\barXiv\s*:\s*\d{4}\.\d{4,5}(?:v\d+)?\b", re.IGNOR
 _EPHEMERAL_CACHE_REF_RE = re.compile(r"(?:^|[\s`(/])cache/(?:repos|literature)(?:/|[\s`.,;)]|$)")
 _MARKDOWN_LINK_SPAN_RE = re.compile(r"!?\[[^\[\]\n]*\]\([^()\n]*\)")
 _INLINE_CITATION_GROUP_RE = re.compile(r"(?<![!A-Za-z0-9_`])\[(\d+(?:\s*,\s*\d+)*)\](?!\s*[\(:])")
-_MATH_INTERVAL_PREFIX_RE = re.compile(r"(?:\binterval|\brange|∈|区间)\s*$", re.IGNORECASE)
+_TECHNICAL_INDEX_PREFIX_RE = re.compile(
+    r"(?:"
+    r"[=:∈→⇒×]"
+    r"|->|=>"
+    r"|\b(?:in|of|at|on|qubit|qubits|wire|wires|axis|axes|dim|dims|shape|shapes|"
+    r"index|indices|idx|slot|slots|rank|ranks|node|nodes|state|states|basis|"
+    r"register|registers|tensor|tensors|array|arrays|vector|vectors|matrix|matrices|"
+    r"list|lists|tuple|tuples|interval|intervals|range|ranges|slice|slices|batch|"
+    r"size|sizes|level|levels|pair|pairs|subset|subsets|group|groups|set|sets|"
+    r"channel|channels|mode|modes|layer|layers|head|heads|block|blocks|tile|tiles|"
+    r"bucket|buckets|bin|bins|step|steps|stage|stages|core|cores|gpu|gpus|gate|gates)\b"
+    r"|(?:下标|索引|形状|维度|区间|比特|量子比特|数组|张量|向量|矩阵|列表|集合|通道)"
+    r")\s*$",
+    re.IGNORECASE,
+)
 
 
-def _validate_references_section(
+def _collect_references_section_errors(
     body: str,
     *,
     heading: str,
     source_label: str,
-) -> int:
+) -> tuple[int, list[str]]:
     """Verify `## References` / `## 参考资料` uses `- [1] ...` items and clickable `https://` links."""
     without_comments = _HTML_COMMENT_RE.sub("", body)
     active_fence: str | None = None
     numbered_indices: list[int] = []
+    errors: list[str] = []
     for raw_line in without_comments.splitlines():
         stripped = raw_line.strip()
         fence_match = _FENCE_RE.match(stripped)
@@ -1576,59 +1839,67 @@ def _validate_references_section(
             continue
 
         if _HIDDEN_LINK_DEF_RE.match(raw_line):
-            raise ValueError(
+            errors.append(
                 f"{source_label}: section `## {heading}` uses `[n]: ...` link-reference definition "
                 f"syntax (`{stripped[:90]}`), which CommonMark hides from rendered output; "
                 "write explicit hyphenated bullets `- [1] ...` instead."
             )
+            continue
 
         if m_ref := _NUMBERED_REF_BULLET_RE.match(stripped):
             numbered_indices.append(int(m_ref.group(1)))
         elif stripped.startswith(("- ", "* ")) and not raw_line.startswith(("  ", "\t")):
-            raise ValueError(
+            errors.append(
                 f"{source_label}: section `## {heading}` bullet `{stripped[:90]}` must start with "
                 "an explicit numbered citation prefix `- [1] ...`, `- [2] ...`."
             )
 
         without_clickable_links = _CLICKABLE_HTTP_LINK_RE.sub(" ", raw_line)
         if m_bare := _RAW_HTTP_URL_RE.search(without_clickable_links):
-            raise ValueError(
+            errors.append(
                 f"{source_label}: section `## {heading}` contains a non-clickable URL "
                 f"`{m_bare.group(0)[:80]}`; format external URLs as clickable Markdown links "
                 "`[label](https://...)`."
             )
         if m_arxiv := _BARE_ARXIV_RE.search(without_clickable_links):
-            raise ValueError(
+            errors.append(
                 f"{source_label}: section `## {heading}` leaves bare unlinked `{m_arxiv.group(0)}`; "
                 "format as `[arXiv:...](https://arxiv.org/abs/...)`."
             )
         if _EPHEMERAL_CACHE_REF_RE.search(without_clickable_links):
-            raise ValueError(
+            errors.append(
                 f"{source_label}: section `## {heading}` cites an ephemeral local `cache/` path "
                 f"(`{stripped[:95]}`); cite permanent upstream URLs/commits or session node artifacts."
             )
 
     if not numbered_indices:
-        raise ValueError(
+        errors.append(
             f"{source_label}: section `## {heading}` must list numbered `- [1] ...` reference items."
         )
-    expected_indices = list(range(1, len(numbered_indices) + 1))
-    if numbered_indices != expected_indices:
-        raise ValueError(
-            f"{source_label}: section `## {heading}` reference numbers must run sequentially "
-            f"`1..{len(numbered_indices)}` (`- [1] ...`, `- [2] ...`); got `{numbered_indices}`."
-        )
-    return len(numbered_indices)
+    else:
+        expected_indices = list(range(1, len(numbered_indices) + 1))
+        if numbered_indices != expected_indices:
+            errors.append(
+                f"{source_label}: section `## {heading}` reference numbers must run sequentially "
+                f"`1..{len(numbered_indices)}` (`- [1] ...`, `- [2] ...`); got `{numbered_indices}`."
+            )
+    return len(numbered_indices), errors
 
 
-def _validate_inline_citation_bounds(
+def _collect_inline_citation_bound_errors(
     markdown_text: str,
     *,
     ref_heading: str,
     ref_count: int,
     source_label: str,
-) -> None:
-    """Verify body prose cites at least one valid `[k]` reference and every inline `[k]` falls within `1..ref_count`."""
+) -> list[str]:
+    """Verify body prose cites Section 9 cleanly without false-firing on array/tensor/qubit indices.
+
+    Multi-element integer lists such as `[1, 2]`, `[1, 5, 7, 11]`, `[2, 4, 8]`, or `[16, 32]` and
+    0-based or technically-prefixed brackets (`qubit [5]`, `shape [2]`, `= [1]`) are never rejected
+    as out-of-bounds citations; only genuine standalone prose `[k]` references outside `1..ref_count`
+    are flagged.
+    """
     body_before_refs = markdown_text.rsplit(f"## {ref_heading}", 1)[0]
     without_comments = _HTML_COMMENT_RE.sub(
         lambda m: "\n" * m.group(0).count("\n"),
@@ -1639,6 +1910,7 @@ def _validate_inline_citation_bounds(
         without_comments,
     )
     valid_inline_citations = 0
+    errors: list[str] = []
     active_fence: str | None = None
     for line_no, raw_line in enumerate(without_display_math.splitlines(), start=1):
         stripped = raw_line.strip()
@@ -1652,8 +1924,7 @@ def _validate_inline_citation_bounds(
             continue
         if active_fence is not None or not stripped:
             continue
-        if stripped.startswith("|") and stripped.endswith("|"):
-            continue
+        is_table_row = stripped.startswith("|") and stripped.endswith("|")
         unmasked = _MARKDOWN_LINK_SPAN_RE.sub(
             " ",
             _INLINE_CODE_RE.sub(" ", _INLINE_MATH_RE.sub(" ", raw_line)),
@@ -1663,33 +1934,32 @@ def _validate_inline_citation_bounds(
             if not raw_tokens or not all(tok.isdigit() for tok in raw_tokens):
                 continue
             nums = [int(tok) for tok in raw_tokens]
-            prefix = unmasked[max(0, m_cite.start() - 24) : m_cite.start()]
-            if len(nums) == 2 and (nums[0] == 0 or _MATH_INTERVAL_PREFIX_RE.search(prefix)):
+            prefix = unmasked[max(0, m_cite.start() - 32) : m_cite.start()]
+            if _TECHNICAL_INDEX_PREFIX_RE.search(prefix):
                 continue
-            for idx in nums:
-                if idx < 1 or idx > ref_count:
-                    raise ValueError(
-                        f"{source_label}:{line_no}: inline citation `[{m_cite.group(1)}]` references "
-                        f"`[{idx}]`, outside Section 9 range `1..{ref_count}` (`{stripped[:95]}`)."
-                    )
+            # Comma-separated numeric brackets (`[1, 2]`, `[1, 5, 7, 11]`, `[2, 4, 8]`) are
+            # ubiquitous array, tensor, interval, and qubit-index literals in technical prose;
+            # count them if every entry lies in `1..ref_count`, never false-reject out-of-range lists.
+            if len(nums) >= 2:
+                if all(1 <= idx <= ref_count for idx in nums):
+                    valid_inline_citations += len(nums)
+                continue
+            idx = nums[0]
+            if idx == 0:
+                continue
+            if 1 <= idx <= ref_count:
                 valid_inline_citations += 1
+            elif not is_table_row:
+                errors.append(
+                    f"{source_label}:{line_no}: inline citation `[{m_cite.group(1)}]` references "
+                    f"`[{idx}]`, outside Section 9 range `1..{ref_count}` (`{stripped[:95]}`)."
+                )
     if ref_count > 0 and valid_inline_citations == 0:
-        raise ValueError(
+        errors.append(
             f"{source_label}: body prose before `## {ref_heading}` must contain at least one "
             f"inline `[k]` citation referencing Section 9 (`1..{ref_count}`)."
         )
-
-
-def _assert_zero_bytecode_residue(root: Path) -> None:
-    """Reject any `__pycache__` directory or `.pyc` / `.pyo` file inside `root`."""
-    if not root.is_dir():
-        return
-    for candidate in _iter_tree_paths(root):
-        if candidate.name == "__pycache__" or candidate.suffix in (".pyc", ".pyo"):
-            raise ValueError(
-                f"Bytecode artifact `{candidate}` found inside `{root}`; run Python probes with "
-                "`PYTHONDONTWRITEBYTECODE=1` (`python3 -B`) and remove `__pycache__` / `.pyc` files."
-            )
+    return errors
 
 
 def _select_touched_entries(
@@ -1736,8 +2006,10 @@ def _verify_entry_companion_probes(
     resolved_root: Path,
     overlay_root: Path | None = None,
     timeout_seconds: float,
-) -> tuple[str, ...]:
-    """Syntax-check companion `.py` files and run explicit zero-arg `verify_probe.py` under `python -B`."""
+    probe_python: str,
+    task_env: Mapping[str, str] | None = None,
+) -> tuple[tuple[str, ...], list[str]]:
+    """Syntax-check companion `.py` files and run explicit zero-arg `verify_probe.py` under `probe_python -B`."""
     base_assets_dir = (
         entry.assets_directory.resolve(strict=True)
         if not entry.assets_directory.is_symlink() and entry.assets_directory.is_dir()
@@ -1778,43 +2050,36 @@ def _verify_entry_companion_probes(
         ],
     ]
     if not scoped_py_files:
-        return ()
+        return (), []
 
     probe_targets: list[tuple[Path, Path, str]] = []
+    errors: list[str] = []
     for py_file, owning_assets_dir, rel_label in scoped_py_files:
-        source_text = py_file.read_text(encoding="utf-8")
         try:
-            tree = ast.parse(source_text, filename=str(py_file))
+            source_text = py_file.read_text(encoding="utf-8")
+        except (OSError, UnicodeError) as err:
+            errors.append(f"{py_file}: unreadable Python file ({err}).")
+            continue
+        try:
+            ast.parse(source_text, filename=str(py_file))
         except SyntaxError as error:
-            raise ValueError(
-                f"{py_file}:{error.lineno}: Python syntax error: {error.msg}"
-            ) from error
-        if py_file.name == "verify_probe.py" or "probe" in py_file.stem.lower():
-            has_falsification = any(
-                isinstance(node, ast.Assert | ast.Raise)
-                and not (
-                    isinstance(node, ast.Assert)
-                    and isinstance(node.test, ast.Constant)
-                    and node.test.value is True
-                )
-                for node in ast.walk(tree)
-            )
-            if not has_falsification:
-                raise ValueError(
-                    f"{py_file}: companion verification probe `{py_file.name}` must contain at "
-                    "least one non-trivial `assert` or `raise` falsification check (not a bare exit-0 stub)."
-                )
+            errors.append(f"{py_file}:{error.lineno}: Python syntax error: {error.msg}")
+            continue
+        if py_file.name == "verify_probe.py":
             probe_targets.append((py_file, owning_assets_dir, rel_label))
 
     if not probe_targets:
-        return ()
+        return (), errors
 
+    merged_env = dict(os.environ)
+    if task_env:
+        merged_env.update(task_env)
     py_path_entries = [str(d) for d in (overlay_assets_dir, base_assets_dir) if d is not None]
-    existing_py_path = os.environ.get("PYTHONPATH", "").strip()
+    existing_py_path = merged_env.get("PYTHONPATH", "").strip()
     if existing_py_path:
         py_path_entries.append(existing_py_path)
     probe_env = {
-        **os.environ,
+        **merged_env,
         "PYTHONDONTWRITEBYTECODE": "1",
         "PYTHONPATH": os.pathsep.join(py_path_entries),
     }
@@ -1823,7 +2088,7 @@ def _verify_entry_companion_probes(
     for target_py, owning_assets_dir, rel_label in probe_targets:
         try:
             completed = subprocess.run(
-                [sys.executable, "-B", str(target_py)],
+                [probe_python, "-B", str(target_py)],
                 cwd=str(owning_assets_dir),
                 env=probe_env,
                 stdin=subprocess.DEVNULL,
@@ -1834,87 +2099,43 @@ def _verify_entry_companion_probes(
                 timeout=timeout_seconds,
                 check=False,
             )
-        except subprocess.TimeoutExpired as error:
-            raise ValueError(
-                f"Companion probe `{rel_label}` exceeded `{timeout_seconds:.1f}s` budget; "
-                "keep `verify_probe.py` probes under `< 15s`."
-            ) from error
+        except subprocess.TimeoutExpired:
+            errors.append(
+                f"Companion probe `{rel_label}` exceeded `{timeout_seconds:.1f}s` budget "
+                f"(python: `{probe_python}`)."
+            )
+            continue
+        except OSError as error:
+            errors.append(
+                f"Companion probe `{rel_label}` could not launch `{probe_python}`: {error}"
+            )
+            continue
         if completed.returncode != 0:
             tail = (completed.stderr or completed.stdout or "").strip()[-400:]
-            raise ValueError(
-                f"Companion probe `{rel_label}` exited with code `{completed.returncode}`: "
-                f"{tail or 'no output'}"
+            errors.append(
+                f"Companion probe `{rel_label}` exited with code `{completed.returncode}` "
+                f"(python: `{probe_python}`): {tail or 'no output'}"
             )
+            continue
         executed.append(rel_label)
 
-    if base_assets_dir is not None:
-        _assert_zero_bytecode_residue(base_assets_dir)
-    if overlay_assets_dir is not None:
-        _assert_zero_bytecode_residue(overlay_assets_dir)
-    return tuple(executed)
+    return tuple(executed), errors
 
 
-def _validate_prose_craft(markdown_text: str, *, source_label: str) -> None:
-    """Verify zero `**` Markdown bold walls and `<= 2` inline backtick landmarks per prose sentence."""
-    without_comments = _HTML_COMMENT_RE.sub(
-        lambda m: "\n" * m.group(0).count("\n"),
-        markdown_text.lstrip("\ufeff"),
-    )
-    without_display_math = _DISPLAY_MATH_RE.sub(
-        lambda m: "\n" * m.group(0).count("\n"),
-        without_comments,
-    )
-    active_fence: str | None = None
-    for line_no, raw_line in enumerate(without_display_math.splitlines(), start=1):
-        stripped = raw_line.strip()
-        fence_match = _FENCE_RE.match(stripped)
-        if fence_match is not None:
-            marker = fence_match.group(1)
-            if active_fence is None:
-                active_fence = marker[0] * len(marker)
-            elif stripped.startswith(active_fence[0]) and len(marker) >= len(active_fence):
-                active_fence = None
-            continue
-        if active_fence is not None or not stripped:
-            continue
-
-        prose_no_math = _INLINE_MATH_RE.sub(" ", raw_line)
-        prose_no_code = _INLINE_CODE_RE.sub(" ", prose_no_math)
-        if "**" in prose_no_code:
-            raise ValueError(
-                f"{source_label}:{line_no}: remove `**` bold emphasis in prose (`{stripped[:100]}`); "
-                "write plain natural sentences without bold walls."
-            )
-
-        # Skip Markdown table rows when counting single-sentence inline-code capsule density.
-        if stripped.startswith("|") and stripped.endswith("|"):
-            continue
-        for sentence in _SENTENCE_SPLIT_RE.split(prose_no_math):
-            clean_sentence = sentence.strip()
-            if not clean_sentence:
-                continue
-            capsules = _INLINE_CODE_RE.findall(clean_sentence)
-            if len(capsules) > _MAX_CAPSULES_PER_SENTENCE:
-                raise ValueError(
-                    f"{source_label}:{line_no}: single prose sentence stacks {len(capsules)} "
-                    f"backtick capsules (max {_MAX_CAPSULES_PER_SENTENCE}); rewrite in plain prose "
-                    f"or move enumerations to a table/code block (`{clean_sentence[:110]}`)."
-                )
-
-
-def _validate_article_relative_links(
+def _collect_article_relative_link_errors(
     article_path: Path,
     markdown_text: str,
     *,
     resolved_root: Path,
-) -> None:
-    """Verify every `../<category>/<slug>.md` and `./<slug>/...` link in `article_path` exists."""
+) -> list[str]:
+    """Return errors for any broken or escaping `../<category>/<slug>.md` or `./<slug>/...` link."""
     without_comments = _HTML_COMMENT_RE.sub(
         lambda m: "\n" * m.group(0).count("\n"),
         markdown_text.lstrip("\ufeff"),
     )
     active_fence: str | None = None
     article_dir = article_path.parent.resolve(strict=True)
+    errors: list[str] = []
 
     for line_no, raw_line in enumerate(without_comments.splitlines(), start=1):
         stripped = raw_line.strip()
@@ -1946,19 +2167,21 @@ def _validate_article_relative_links(
                 continue
             resolved_target = (article_dir / path_part).resolve(strict=False)
             if not resolved_target.is_relative_to(resolved_root):
-                raise ValueError(
+                errors.append(
                     f"{article_path}:{line_no}: relative link `{raw_target}` escapes knowledge root "
                     f"`{resolved_root}`."
                 )
+                continue
             if path_part.endswith("/"):
                 exists = resolved_target.is_dir() and not resolved_target.is_symlink()
             else:
                 exists = resolved_target.is_file() and not resolved_target.is_symlink()
             if not exists:
-                raise ValueError(
+                errors.append(
                     f"{article_path}:{line_no}: broken relative knowledge link `{raw_target}` "
                     f"(missing `{resolved_target.relative_to(resolved_root).as_posix()}`)."
                 )
+    return errors
 
 
 def _validate_entry_assets_directory(assets_directory: Path) -> list[Path]:
@@ -2002,32 +2225,34 @@ def _validate_entry_assets_directory(assets_directory: Path) -> list[Path]:
     return files
 
 
-def _validate_public_no_local_path_leaks(file_path: Path, text: str) -> None:
-    """Reject machine-local absolute paths and private tier paths inside public `knowledge/<pkg>/`."""
+def _collect_public_local_path_leak_errors(file_path: Path, text: str) -> list[str]:
+    """Return errors for machine-local absolute paths and private tier paths inside public `knowledge/<pkg>/`."""
+    errors: list[str] = []
     for line_no, raw_line in enumerate(text.splitlines(), start=1):
         if match := _PUBLIC_LOCAL_PATH_LEAK_RE.search(raw_line):
             leaked = match.group(0)
-            raise ValueError(
+            errors.append(
                 f"{file_path}:{line_no}: public knowledge package contains machine-local or private "
                 f"path `{leaked}`; use pinned public `https://...` commit links / repository-relative "
                 "paths, or place local private files under Git-ignored "
                 "`local/knowledge/<pkg>/<category>/<slug>/`."
             )
+    return errors
 
 
-def _validate_public_companion_file_no_leaks(asset_path: Path) -> None:
+def _collect_public_companion_file_leak_errors(asset_path: Path) -> list[str]:
     """Scan UTF-8 text companion files in public `knowledge/<pkg>/` for machine-local path leaks."""
     try:
         raw_bytes = asset_path.read_bytes()
     except OSError:
-        return
+        return []
     if b"\x00" in raw_bytes[:8192]:
-        return
+        return []
     try:
         decoded = raw_bytes.decode("utf-8")
     except UnicodeDecodeError:
-        return
-    _validate_public_no_local_path_leaks(asset_path, decoded)
+        return []
+    return _collect_public_local_path_leak_errors(asset_path, decoded)
 
 
 def read_snapshot_package_provenance(
@@ -2347,9 +2572,25 @@ def _is_ignored_asset_parts(parts: Sequence[str]) -> bool:
     )
 
 
-def _compact_char_count(text: str) -> int:
-    return len("".join(text.split()))
-
-
 def _has_unfilled_placeholder(text: str) -> bool:
-    return any(pattern.search(text) is not None for pattern in _PLACEHOLDER_PATTERNS)
+    """Detect genuine unfilled template stubs while skipping fenced code, inline code, and blockquotes."""
+    without_comments = _HTML_COMMENT_RE.sub("", text)
+    active_fence: str | None = None
+    for raw_line in without_comments.splitlines():
+        stripped = raw_line.strip()
+        fence_match = _FENCE_RE.match(stripped)
+        if fence_match is not None:
+            marker = fence_match.group(1)
+            if active_fence is None:
+                active_fence = marker[0] * len(marker)
+            elif stripped.startswith(active_fence[0]) and len(marker) >= len(active_fence):
+                active_fence = None
+            continue
+        if active_fence is not None or not stripped or stripped.startswith(">"):
+            continue
+        if _ANGLE_PLACEHOLDER_LINE_RE.match(raw_line):
+            return True
+        line_without_code = _INLINE_CODE_RE.sub(" ", raw_line)
+        if _UNFILLED_MARKER_LINE_RE.match(line_without_code):
+            return True
+    return False

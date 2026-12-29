@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -47,6 +47,9 @@ from forersi.workflow_runtimes.knowledge.store import (
     LOCAL_OVERLAY_SNAPSHOT_PREFIX,
     KnowledgeTurnDiff,
     cleanup_knowledge_bytecode_artifacts,
+    compute_knowledge_tree_digest,
+    resolve_knowledge_probe_python,
+    snapshot_knowledge_files,
     verify_knowledge_turn_precheck,
 )
 from forersi.workflow_runtimes.monitoring.activity_pulse import (
@@ -130,6 +133,10 @@ class KnowledgeReviewSpec:
     evidence_paths: tuple[Path, ...] = ()
     dossier_path: Path | None = None
     overlay_knowledge_dir: Path | None = None
+    verified_tree_digest: str = ""
+    verified_executed_probes: tuple[str, ...] = ()
+    task_env: Mapping[str, str] | None = None
+    working_directory: Path | None = None
 
 
 class PublicationVerdict(BaseModel):
@@ -249,6 +256,8 @@ class _KnowledgeReviewRequest:
     verdict: KnowledgeCheckVerdict | None = None
     probe_precheck_error: str = ""
     executed_companion_probes: tuple[str, ...] = ()
+    verified_tree_digest: str = ""
+    resolved_probe_python: str = ""
 
 
 class CoordinatorAgent(BaseCoordinatorAgent):
@@ -751,6 +760,7 @@ class CheckerAgent(BaseAgent):
             self.temporary_bound_node_ids = tuple(
                 s.exploration_id for s in specs if s.exploration_id != BASELINE_ID
             )
+            self.workflow.begin_active_review()
             try:
                 verification_ws_map = {
                     s.exploration_id: s.verification_workspace
@@ -790,6 +800,7 @@ class CheckerAgent(BaseAgent):
                 )
                 return request.verdict
             finally:
+                self.workflow.end_active_review()
                 self.temporary_bound_node_ids = prior_bound
                 if self._active_publication_request is request:
                     self._active_publication_request = None
@@ -807,6 +818,7 @@ class CheckerAgent(BaseAgent):
             self.sync_accessible_directories()
             request = _ReferenceReviewRequest()
             self._active_reference_request = request
+            self.workflow.begin_active_review()
             try:
                 claims_dir = self.workflow.workflow_runtime_directory / "author_claims"
                 claims_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -863,6 +875,7 @@ class CheckerAgent(BaseAgent):
                 )
                 return request.decision
             finally:
+                self.workflow.end_active_review()
                 if self._active_reference_request is request:
                     self._active_reference_request = None
 
@@ -879,6 +892,7 @@ class CheckerAgent(BaseAgent):
             self._active_knowledge_request = request
             self.refresh_system_prompt()
             self.sync_accessible_directories()
+            self.workflow.begin_active_review()
             try:
                 claims_dir = self.workflow.workflow_runtime_directory / "author_claims"
                 claims_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -919,20 +933,55 @@ class CheckerAgent(BaseAgent):
                     else None
                 )
                 changed_rels = (*spec.turn_diff.added, *spec.turn_diff.modified)
+                resolved_probe_py = resolve_knowledge_probe_python(
+                    task_env=spec.task_env,
+                    working_directory=spec.working_directory,
+                )
+                request.resolved_probe_python = resolved_probe_py
                 executed_probes: tuple[str, ...] = ()
                 probe_precheck_error = ""
-                if spec.target_knowledge_dir.is_dir() and changed_rels:
-                    try:
-                        _, executed_probes = await asyncio.to_thread(
-                            verify_knowledge_turn_precheck,
-                            spec.target_knowledge_dir,
-                            overlay_root=active_overlay_dir,
-                            changed_rel_paths=changed_rels,
-                        )
-                    except ValueError as precheck_err:
-                        probe_precheck_error = str(precheck_err)
+                verified_digest = ""
+                has_tree_mutations = bool(changed_rels or spec.turn_diff.removed)
+                if spec.target_knowledge_dir.is_dir() and has_tree_mutations:
+                    current_files = await asyncio.to_thread(
+                        snapshot_knowledge_files,
+                        spec.target_knowledge_dir,
+                        overlay_root=active_overlay_dir,
+                    )
+                    live_digest = compute_knowledge_tree_digest(
+                        current_files,
+                        changed_rel_paths=changed_rels,
+                        probe_python=resolved_probe_py,
+                    )
+                    if spec.verified_tree_digest and spec.verified_tree_digest == live_digest:
+                        executed_probes = spec.verified_executed_probes
+                        verified_digest = live_digest
+                    else:
+                        try:
+                            _, executed_probes = await asyncio.to_thread(
+                                verify_knowledge_turn_precheck,
+                                spec.target_knowledge_dir,
+                                overlay_root=active_overlay_dir,
+                                changed_rel_paths=changed_rels,
+                                probe_python=resolved_probe_py,
+                                task_env=spec.task_env,
+                                working_directory=spec.working_directory,
+                            )
+                            post_files = await asyncio.to_thread(
+                                snapshot_knowledge_files,
+                                spec.target_knowledge_dir,
+                                overlay_root=active_overlay_dir,
+                            )
+                            verified_digest = compute_knowledge_tree_digest(
+                                post_files,
+                                changed_rel_paths=changed_rels,
+                                probe_python=resolved_probe_py,
+                            )
+                        except ValueError as precheck_err:
+                            probe_precheck_error = str(precheck_err)
                 request.probe_precheck_error = probe_precheck_error
                 request.executed_companion_probes = executed_probes
+                request.verified_tree_digest = verified_digest
                 prompt = self.workflow.render_role_prompt(
                     "checker/verify_knowledge.j2",
                     {
@@ -977,6 +1026,7 @@ class CheckerAgent(BaseAgent):
                 )
                 return request.verdict
             finally:
+                self.workflow.end_active_review()
                 if self._active_knowledge_request is request:
                     self._active_knowledge_request = None
                 await asyncio.to_thread(
@@ -1042,7 +1092,8 @@ class CheckerAgent(BaseAgent):
                 )
             spec = active_req.spec
             changed_rels = (*spec.turn_diff.added, *spec.turn_diff.modified)
-            if spec.target_knowledge_dir.is_dir() and changed_rels:
+            has_tree_mutations = bool(changed_rels or spec.turn_diff.removed)
+            if spec.target_knowledge_dir.is_dir() and has_tree_mutations:
                 active_overlay_dir = (
                     spec.overlay_knowledge_dir.resolve()
                     if (
@@ -1051,18 +1102,49 @@ class CheckerAgent(BaseAgent):
                     )
                     else None
                 )
-                try:
-                    await asyncio.to_thread(
-                        verify_knowledge_turn_precheck,
-                        spec.target_knowledge_dir,
-                        overlay_root=active_overlay_dir,
-                        changed_rel_paths=changed_rels,
-                    )
-                except ValueError as precheck_err:
-                    raise ToolError(
-                        "Cannot approve knowledge turn: `<15s` companion probe or tree check "
-                        f"failed ({precheck_err})."
-                    ) from precheck_err
+                probe_py = active_req.resolved_probe_python or resolve_knowledge_probe_python(
+                    task_env=spec.task_env,
+                    working_directory=spec.working_directory,
+                )
+                current_files = await asyncio.to_thread(
+                    snapshot_knowledge_files,
+                    spec.target_knowledge_dir,
+                    overlay_root=active_overlay_dir,
+                )
+                current_digest = compute_knowledge_tree_digest(
+                    current_files,
+                    changed_rel_paths=changed_rels,
+                    probe_python=probe_py,
+                )
+                if not (
+                    active_req.verified_tree_digest
+                    and active_req.verified_tree_digest == current_digest
+                ):
+                    try:
+                        await asyncio.to_thread(
+                            verify_knowledge_turn_precheck,
+                            spec.target_knowledge_dir,
+                            overlay_root=active_overlay_dir,
+                            changed_rel_paths=changed_rels,
+                            probe_python=probe_py,
+                            task_env=spec.task_env,
+                            working_directory=spec.working_directory,
+                        )
+                        post_files = await asyncio.to_thread(
+                            snapshot_knowledge_files,
+                            spec.target_knowledge_dir,
+                            overlay_root=active_overlay_dir,
+                        )
+                        active_req.verified_tree_digest = compute_knowledge_tree_digest(
+                            post_files,
+                            changed_rel_paths=changed_rels,
+                            probe_python=probe_py,
+                        )
+                    except ValueError as precheck_err:
+                        raise ToolError(
+                            "Cannot approve knowledge turn: `<15s` companion probe or tree check "
+                            f"failed ({precheck_err})."
+                        ) from precheck_err
         active_req.verdict = verdict
         return {"recorded": True, "approved": verdict.approved}
 

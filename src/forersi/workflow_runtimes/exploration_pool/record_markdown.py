@@ -17,6 +17,7 @@ from textwrap import indent
 
 from forersi.workflow_runtimes.exploration_pool.models import (
     EXPLORATION_RECORD_FILENAME,
+    NON_KNOWLEDGE_BARE_PREFIXES,
     ExplorationItem,
     format_item_execution_efficiency,
     format_minute_duration,
@@ -54,16 +55,103 @@ _PROSE_KNOWLEDGE_PATH_RE = re.compile(
     r"(?:[A-Za-z0-9_./:-]*/)?(?:(?:runtime|local)/)?knowledge/"
     r"[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*)+"
 )
+_PROSE_RELATIVE_CARD_PATH_RE = re.compile(
+    r"(?<![A-Za-z0-9_./:-])\.\./[a-z0-9][a-z0-9_-]*/[a-z0-9][a-z0-9_-]*\.md\b"
+)
+_PROSE_BARE_CARD_PATH_RE = re.compile(
+    r"(?<![A-Za-z0-9_./:-])(?:[a-z0-9][a-z0-9_-]*/){1,3}[a-z0-9][a-z0-9_-]*\.md\b"
+)
+_BUILTIN_KNOWLEDGE_PACKAGE_PREFIXES: frozenset[str] = frozenset(
+    {"general", "inference", "quantum", "workflows"}
+)
+_NON_KNOWLEDGE_WORKFLOW_LAYER_DIRS: frozenset[str] = frozenset(
+    {"task", "rsi", "maintain", "sidecar"}
+)
+_BARE_CARD_CONTEXT_PREFIX_RE = re.compile(
+    r"(?:\b(?:knowledge|mounted|prior|cited|existing|reference|domain)?\s*cards?\b|"
+    r"知识卡|挂载卡|卡片|先验卡)\s*[:：`'\"(\[]*\s*$",
+    re.IGNORECASE,
+)
 _KNOWLEDGE_DISPROOF_CUE_RE = re.compile(
-    r"(?:disprov|falsif|invalidat|contradict|outdated|supersed|counter-?evidence|"
-    r"refut(?:e[ds]?|ing)\s+(?:the\s+)?(?:card|claim|prior|assumption|premise|knowledge/|it\b|this\b)|"
-    r"(?:card|claim|prior|assumption|premise)\s+(?:is|was|were)\s+refuted|"
+    r"(?:disprov\w*|falsif\w*|invalidat\w*|contradict\w*|outdated|supersed\w*|"
+    r"counter-?evidence|counter-?example\w*|inapplicable|non-?firing|untriggered|"
+    r"refut(?:e[ds]?|ing)\b|"
+    r"(?:cannot|can't|could\s+not|couldn't|does\s+not|doesn't|did\s+not|didn't|"
+    r"will\s+not|won't|never|fail(?:s|ed)?\s+to)\s+"
+    r"(?:fire|trigger|match|apply|hold|activate|reduce|improve|help|work)\b|"
+    r"(?:not|no\s+longer)\s+(?:applicable|valid|true|supported|effective|firing|triggered|holding)\b|"
+    r"\b(?:zero|0)\s+(?:matches|hits|triggers|firings|applications|gain|reduction|speedup|improvement)\b|"
+    r"(?:premise|assumption|precondition|hypothesis|condition)\s+"
+    r"(?:fails?|failed|broken|violated|falsified|does\s+not\s+hold|doesn't\s+hold|is\s+false|was\s+false|not\s+met)\b|"
+    r"breaks?\s+down\b|broke\s+down\b|"
     r"narrow(?:s|ed|ing)?\s+(?:the\s+)?(?:card|claim|scope|applicability|premise|assumption|boundary|knowledge/)|"
     r"(?:card|claim|scope|applicability|premise|assumption)\s+(?:is|was|were|must\s+be|should\s+be)\s+narrowed|"
-    r"证伪|推翻|反证|不成立|失效|过时|"
+    r"证伪|推翻|反证|反例|不成立|失效|过时|不适用|无法触发|未触发|触发不了|不能触发|无法命中|零命中|零收益|"
+    r"前提不成立|假设不成立|"
     r"收窄(?:了|该|此|原|旧)?\s*(?:卡|卡片|结论|前提|适用|范围|边界|knowledge/))",
     re.IGNORECASE,
 )
+_ANAPHORIC_CARD_REF_RE = re.compile(
+    r"(?:\b(?:the|this|mounted|prior|cited|existing)\s+"
+    r"(?:card|knowledge(?:\s+card)?|prior|rule|pass|technique)\b|"
+    r"该卡|此卡|原卡|挂载卡|知识卡)",
+    re.IGNORECASE,
+)
+
+
+def _canonical_knowledge_tail(normalized_path: str) -> str:
+    """Strip leading `runtime/knowledge/`, `local/knowledge/`, or `knowledge/` for dedup matching."""
+    low = normalized_path.lower()
+    for prefix in ("runtime/knowledge/", "local/knowledge/", "knowledge/"):
+        if low.startswith(prefix):
+            return low[len(prefix) :]
+    return low
+
+
+def _split_clauses_preserving_parens(text: str) -> list[str]:
+    """Split prose into clauses on newlines, `。`, or top-level `;`/`；`/`. ` without breaking parentheticals."""
+    clauses: list[str] = []
+    buf: list[str] = []
+    depth = 0
+    length = len(text)
+    idx = 0
+    while idx < length:
+        ch = text[idx]
+        if ch == "\n":
+            if buf:
+                clauses.append("".join(buf))
+                buf.clear()
+            depth = 0
+            idx += 1
+            continue
+        if ch in ("(", "（", "[", "【"):
+            depth += 1
+            buf.append(ch)
+            idx += 1
+            continue
+        if ch in (")", "）", "]", "】"):
+            depth = max(0, depth - 1)
+            buf.append(ch)
+            idx += 1
+            continue
+        if depth == 0:
+            if ch in (";", "；", "。"):
+                if buf:
+                    clauses.append("".join(buf))
+                    buf.clear()
+                idx += 1
+                continue
+            if ch == "." and idx + 1 < length and text[idx + 1].isspace():
+                buf.append(ch)
+                clauses.append("".join(buf))
+                buf.clear()
+                idx += 2
+                continue
+        buf.append(ch)
+        idx += 1
+    if buf:
+        clauses.append("".join(buf))
+    return clauses
 
 
 @dataclass(frozen=True, slots=True)
@@ -86,28 +174,63 @@ def resolve_item_knowledge_refs(item: ExplorationItem) -> tuple[tuple[str, bool]
 
     Single source of truth consumed by `record_markdown`, `progress_markdown`, `dossier`,
     `sidecar-knowledge-live` instant disproof wakes, and TUI node views so both explicit
-    `knowledge_refs` submissions and `knowledge/<category>/<slug>.md` paths cited or disproved in
-    `causal_notes`, `branch_stop_reason`, `analysis_summary`, `probe_summary`, or `description`
-    surface uniformly without modifying SQLite rows on read.
+    `knowledge_refs` submissions and cited/disproved card paths (with or without a leading
+    `knowledge/` prefix, such as `quantum/<category>/<slug>.md`) in `causal_notes`,
+    `branch_stop_reason`, `analysis_summary`, `probe_summary`, or `description` surface uniformly
+    without modifying SQLite rows on read.
     """
     ordered: list[str] = []
     disproved_by_path: dict[str, bool] = {}
+    canonical_by_tail: dict[str, str] = {}
 
-    def record_ref(path: str, is_disproved: bool) -> None:
+    def record_ref(path: str, is_disproved: bool) -> str:
         if not path:
-            return
-        if path not in disproved_by_path:
-            ordered.append(path)
-            disproved_by_path[path] = is_disproved
+            return ""
+        tail = _canonical_knowledge_tail(path)
+        canonical = canonical_by_tail.get(tail)
+        if canonical is None:
+            canonical = path
+            canonical_by_tail[tail] = canonical
+            ordered.append(canonical)
+            disproved_by_path[canonical] = is_disproved
         elif is_disproved:
-            disproved_by_path[path] = True
+            disproved_by_path[canonical] = True
+        return canonical
 
+    explicit_paths: list[str] = []
     for raw_ref in item.knowledge_refs:
         norm_path, explicit_disproved = normalize_knowledge_ref_entry(
             raw_ref,
             allow_bare_category=True,
         )
-        record_ref(norm_path, explicit_disproved)
+        if (canonical := record_ref(norm_path, explicit_disproved)) and (
+            canonical not in explicit_paths
+        ):
+            explicit_paths.append(canonical)
+
+    # Build unambiguous suffix and slug maps from explicit `knowledge_refs` so bare prose
+    # mentions like `<cat>/<slug>.md`, `<slug>.md`, or `<slug>` attach onto the declared card
+    # instead of spawning duplicate `knowledge/<cat>/<slug>.md` entries or hijacking repo files.
+    suffix_to_paths: dict[str, set[str]] = {}
+    token_to_paths: dict[str, set[str]] = {}
+    for canonical in explicit_paths:
+        tail = _canonical_knowledge_tail(canonical)
+        tail_parts = [p for p in tail.split("/") if p]
+        for start_idx in range(len(tail_parts) - 1):
+            suffix = "/".join(tail_parts[start_idx:])
+            suffix_to_paths.setdefault(suffix, set()).add(canonical)
+        filename = tail_parts[-1] if tail_parts else ""
+        if filename.endswith(".md") and len(filename) > 3:
+            token_to_paths.setdefault(filename, set()).add(canonical)
+            stem = filename[:-3]
+            if len(stem) >= 6:
+                token_to_paths.setdefault(stem, set()).add(canonical)
+    unique_ref_suffixes = {
+        suf: next(iter(paths)) for suf, paths in suffix_to_paths.items() if len(paths) == 1
+    }
+    unique_ref_tokens = {
+        tok: next(iter(paths)) for tok, paths in token_to_paths.items() if len(paths) == 1
+    }
 
     for text_block, allow_prose_disproof in (
         (item.causal_notes, True),
@@ -116,21 +239,93 @@ def resolve_item_knowledge_refs(item: ExplorationItem) -> tuple[tuple[str, bool]
         (item.probe_summary, True),
         (item.description, False),
     ):
-        if not text_block or "knowledge/" not in text_block.replace("\\", "/").lower():
+        if not text_block:
             continue
         norm_block = text_block.replace("\\", "/")
-        for clause in re.split(r"[\n;；。]+|\.\s+", norm_block):
-            if "knowledge/" not in clause.lower():
+        for clause in _split_clauses_preserving_parens(norm_block):
+            if not clause.strip():
                 continue
             clause_disproved = allow_prose_disproof and bool(
                 _KNOWLEDGE_DISPROOF_CUE_RE.search(clause)
             )
+            matched_in_clause: set[str] = set()
+            occupied_spans: list[tuple[int, int]] = []
             for match in _PROSE_KNOWLEDGE_PATH_RE.finditer(clause):
+                occupied_spans.append(match.span())
                 norm_path, explicit_disproved = normalize_knowledge_ref_entry(
                     match.group(0),
                     allow_bare_category=False,
                 )
-                record_ref(norm_path, explicit_disproved or clause_disproved)
+                norm_tail = _canonical_knowledge_tail(norm_path)
+                if norm_tail not in canonical_by_tail and (
+                    linked := unique_ref_suffixes.get(norm_tail)
+                ):
+                    record_ref(linked, explicit_disproved or clause_disproved)
+                    matched_in_clause.add(linked)
+                    continue
+                if canonical := record_ref(norm_path, explicit_disproved or clause_disproved):
+                    matched_in_clause.add(canonical)
+            for match in _PROSE_RELATIVE_CARD_PATH_RE.finditer(clause):
+                start, end = match.span()
+                if any(s <= start and end <= e for s, e in occupied_spans):
+                    continue
+                occupied_spans.append((start, end))
+                rel_body = match.group(0).removeprefix("../").lower()
+                if linked := unique_ref_suffixes.get(rel_body):
+                    record_ref(linked, clause_disproved)
+                    matched_in_clause.add(linked)
+                    continue
+                norm_path, explicit_disproved = normalize_knowledge_ref_entry(
+                    match.group(0),
+                    allow_bare_category=True,
+                )
+                if canonical := record_ref(norm_path, explicit_disproved or clause_disproved):
+                    matched_in_clause.add(canonical)
+            for match in _PROSE_BARE_CARD_PATH_RE.finditer(clause):
+                start, end = match.span()
+                if any(s <= start and end <= e for s, e in occupied_spans):
+                    continue
+                raw_bare = match.group(0)
+                bare_low = raw_bare.lower()
+                if linked := unique_ref_suffixes.get(bare_low):
+                    record_ref(linked, clause_disproved)
+                    matched_in_clause.add(linked)
+                    continue
+                bare_parts = bare_low.split("/")
+                is_builtin_pkg_card = (
+                    len(bare_parts) == 3
+                    and bare_parts[0] in _BUILTIN_KNOWLEDGE_PACKAGE_PREFIXES
+                    and bare_parts[1] not in NON_KNOWLEDGE_BARE_PREFIXES
+                    and not (
+                        bare_parts[0] == "workflows"
+                        and bare_parts[1] in _NON_KNOWLEDGE_WORKFLOW_LAYER_DIRS
+                    )
+                )
+                prefix_window = clause[max(0, start - 36) : start]
+                has_card_context = bool(_BARE_CARD_CONTEXT_PREFIX_RE.search(prefix_window))
+                if not (is_builtin_pkg_card or has_card_context):
+                    continue
+                norm_path, explicit_disproved = normalize_knowledge_ref_entry(
+                    raw_bare,
+                    allow_bare_category=True,
+                )
+                if canonical := record_ref(norm_path, explicit_disproved or clause_disproved):
+                    matched_in_clause.add(canonical)
+            if clause_disproved and unique_ref_tokens:
+                clause_low = clause.lower()
+                for token, canonical in unique_ref_tokens.items():
+                    if canonical in matched_in_clause:
+                        continue
+                    if re.search(rf"(?<![a-z0-9_-]){re.escape(token)}(?![a-z0-9_-])", clause_low):
+                        record_ref(canonical, True)
+                        matched_in_clause.add(canonical)
+            if (
+                clause_disproved
+                and not matched_in_clause
+                and len(explicit_paths) == 1
+                and _ANAPHORIC_CARD_REF_RE.search(clause)
+            ):
+                record_ref(explicit_paths[0], True)
 
     return tuple((path, disproved_by_path[path]) for path in ordered)
 

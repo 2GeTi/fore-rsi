@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import math
 from pathlib import Path
+from time import monotonic
 from typing import TYPE_CHECKING
 
 from loguru import logger
@@ -47,6 +48,7 @@ from forersi.workflows.sidecar.checker.attach import (
 )
 
 from ..agents import (
+    PENDING_DRAFT_DIR_NAME,
     PENDING_REVIEW_DIR_NAME,
     PENDING_REVIEW_MANIFEST_FILENAME,
     KnowledgeAgent,
@@ -74,6 +76,9 @@ __all__ = [
 
 ATTACHED_KNOWLEDGE_LIVE_SIDECAR_NAME = "sidecar-knowledge-live"
 CLOSEOUT_KNOWLEDGE_FLUSH_TIMEOUT_SECONDS = 600.0
+_MAX_ATTACHED_CONSECUTIVE_FAULTS = 3
+_ATTACHED_FAULT_BACKOFF_BASE_SECONDS = 15.0
+_ATTACHED_FAULT_BACKOFF_MAX_SECONDS = 300.0
 
 
 class AttachedKnowledgeLiveSidecar:
@@ -101,6 +106,9 @@ class AttachedKnowledgeLiveSidecar:
         ] = ((), ())
         self._synced_prompts_dirs: tuple[Path, ...] = ()
         self._pending_scout_focuses: list[str] = []
+        self._consecutive_faults: int = 0
+        self._fault_backoff_until: float = 0.0
+        self._exhausted_fault_trigger: tuple[object, ...] | None = None
         self.closing = False
         self._closing_event = asyncio.Event()
 
@@ -126,6 +134,8 @@ class AttachedKnowledgeLiveSidecar:
         ) and cleaned not in self._pending_scout_focuses:
             self._pending_scout_focuses.append(cleaned)
         self.flush_event.set()
+        self._fault_backoff_until = 0.0
+        self._exhausted_fault_trigger = None
         self.wake_event.set()
 
     def request_scout(self, focus: str) -> None:
@@ -154,11 +164,29 @@ class AttachedKnowledgeLiveSidecar:
                 if current is not None and current.cancelling() == 0 and self._is_stopping():
                     return
                 raise
-            except Exception:
-                logger.opt(exception=True).warning(
-                    "Background `sidecar-knowledge-live` curation pass failed on {}",
-                    self.parent.session_directory,
+            except Exception as err:
+                self._consecutive_faults += 1
+                backoff_s = min(
+                    _ATTACHED_FAULT_BACKOFF_MAX_SECONDS,
+                    _ATTACHED_FAULT_BACKOFF_BASE_SECONDS
+                    * (2 ** max(0, self._consecutive_faults - 1)),
                 )
+                self._fault_backoff_until = monotonic() + backoff_s
+                logger.opt(exception=True).warning(
+                    "Background `sidecar-knowledge-live` curation pass failed on {} "
+                    "(consecutive fault #{}, backing off {:.0f}s)",
+                    self.parent.session_directory,
+                    self._consecutive_faults,
+                    backoff_s,
+                )
+                if self._consecutive_faults >= _MAX_ATTACHED_CONSECUTIVE_FAULTS:
+                    notify_fn = getattr(self.parent, "request_watchdog_review", None)
+                    if callable(notify_fn):
+                        notify_fn(
+                            f"sidecar_knowledge_live_fault_streak(count={self._consecutive_faults},"
+                            f"error={type(err).__name__}: {str(err)[:160]})",
+                            urgent=False,
+                        )
 
     def _parent_blocked_by_budget_quota_or_stop(self) -> bool:
         """Return `True` when `parent` is stopping on operator pause/stop, quota exhaustion, or budget/deadline caps."""
@@ -330,17 +358,26 @@ class AttachedKnowledgeLiveSidecar:
                     or "team_message_received" in self.subworkflow.checkpoint.pending_wake_reasons
                 )
             )
-            pending_review_manifest = (
+            sidecar_wf_runtime = (
                 subworkflows_directory(self.parent.session_directory)
                 / ATTACHED_KNOWLEDGE_LIVE_SIDECAR_NAME
                 / WorkflowConfig.RUNTIME_DIR_NAME
                 / WorkflowConfig.WORKFLOW_RUNTIME_DIR_NAME
-                / PENDING_REVIEW_DIR_NAME
-                / PENDING_REVIEW_MANIFEST_FILENAME
+            )
+            pending_review_manifest = (
+                sidecar_wf_runtime / PENDING_REVIEW_DIR_NAME / PENDING_REVIEW_MANIFEST_FILENAME
+            )
+            pending_draft_manifest = (
+                sidecar_wf_runtime / PENDING_DRAFT_DIR_NAME / PENDING_REVIEW_MANIFEST_FILENAME
             )
             has_pending_review = pending_review_manifest.is_file()
+            has_pending_draft = pending_draft_manifest.is_file()
             has_explicit_request = (
-                explicit_flush or has_pending_scouts or pending_sub_steering or has_pending_review
+                explicit_flush
+                or has_pending_scouts
+                or pending_sub_steering
+                or has_pending_review
+                or has_pending_draft
             )
             disproof_urgent_wake = False
             if interval <= 0 and not has_explicit_request:
@@ -388,6 +425,7 @@ class AttachedKnowledgeLiveSidecar:
                 or disproof_urgent_wake
                 or pending_sub_steering
                 or has_pending_review
+                or has_pending_draft
                 or (allow_proactive_scouting and bool(sub_wf.checkpoint.pending_scout_focuses))
             )
             try:
@@ -396,7 +434,31 @@ class AttachedKnowledgeLiveSidecar:
                     allow_curation_when_zero_interval=allow_zero_interval,
                 )
                 if has_pending_review:
-                    resumed_outcome = await sub_wf.resume_pending_live_review()
+                    review_manifest = await asyncio.to_thread(sub_wf.read_pending_review)
+                    review_trigger_key: tuple[object, ...] = (
+                        "pending_review",
+                        review_manifest.before_tree_digest if review_manifest is not None else "",
+                        tuple(review_manifest.changed_files) if review_manifest is not None else (),
+                        (sub_wf.checkpoint.pending_feedback or "").strip(),
+                        tuple(sub_wf.checkpoint.pending_wake_reasons),
+                    )
+                    if not explicit_flush:
+                        if (
+                            self._exhausted_fault_trigger is not None
+                            and self._exhausted_fault_trigger == review_trigger_key
+                        ):
+                            return False
+                        if self._fault_backoff_until > monotonic():
+                            return False
+                    try:
+                        resumed_outcome = await sub_wf.resume_pending_live_review()
+                    except Exception:
+                        if self._consecutive_faults + 1 >= _MAX_ATTACHED_CONSECUTIVE_FAULTS:
+                            self._exhausted_fault_trigger = review_trigger_key
+                        raise
+                    self._consecutive_faults = 0
+                    self._fault_backoff_until = 0.0
+                    self._exhausted_fault_trigger = None
                     if (
                         resumed_outcome is not None
                         and not explicit_flush
@@ -493,24 +555,60 @@ class AttachedKnowledgeLiveSidecar:
                     or has_disproved_knowledge_ref
                     or (effective_interval > 0 and len(unprocessed) >= effective_interval)
                 )
-                if not batch_due and not scout_plan.should_scout and not has_steering:
+                if (
+                    not batch_due
+                    and not scout_plan.should_scout
+                    and not has_steering
+                    and not has_pending_draft
+                ):
                     return False
+
+                has_primary_trigger = batch_due or scout_plan.should_scout or has_steering
+                trigger_key: tuple[object, ...] = (
+                    (
+                        tuple(unprocessed) if batch_due else (),
+                        scout_plan.trigger_signatures,
+                        (sub_wf.checkpoint.pending_feedback or "").strip(),
+                        tuple(sub_wf.checkpoint.pending_wake_reasons),
+                    )
+                    if has_primary_trigger
+                    else ("pending_draft",)
+                )
+                if not explicit_flush:
+                    if (
+                        self._exhausted_fault_trigger is not None
+                        and self._exhausted_fault_trigger == trigger_key
+                    ):
+                        return False
+                    if self._fault_backoff_until > monotonic():
+                        return False
 
                 batch_for_turn = (
                     unprocessed
                     if (
                         batch_due
-                        or ((scout_plan.should_scout or has_steering) and bool(unprocessed))
+                        or (
+                            (scout_plan.should_scout or has_steering or has_pending_draft)
+                            and bool(unprocessed)
+                        )
                     )
                     else ()
                 )
-                outcome = await sub_wf.curate_live_turn(
-                    sub_wf.active_workspace_id,
-                    batch_node_ids=batch_for_turn,
-                    scout_plan=scout_plan,
-                    network_reachability=net_state,
-                    pacing=pacing,
-                )
+                try:
+                    outcome = await sub_wf.curate_live_turn(
+                        sub_wf.active_workspace_id,
+                        batch_node_ids=batch_for_turn,
+                        scout_plan=scout_plan,
+                        network_reachability=net_state,
+                        pacing=pacing,
+                    )
+                except Exception:
+                    if self._consecutive_faults + 1 >= _MAX_ATTACHED_CONSECUTIVE_FAULTS:
+                        self._exhausted_fault_trigger = trigger_key
+                    raise
+                self._consecutive_faults = 0
+                self._fault_backoff_until = 0.0
+                self._exhausted_fault_trigger = None
                 return outcome.approved
             finally:
                 latest_interval = resolve_exploration_cadence_policy(

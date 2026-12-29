@@ -48,6 +48,7 @@ from forersi.workflow_runtimes.runtime.workflow_runner import WorkflowRunner
 from forersi.workflow_runtimes.types import WorkflowState
 
 from ..agents import (
+    PENDING_REVIEW_MANIFEST_FILENAME,
     KnowledgeAgent,
     KnowledgeCheckpointBase,
     KnowledgeTurnOutcome,
@@ -94,6 +95,9 @@ class ProactiveScoutPlan:
 
 
 _MAX_UNAPPROVED_CURATION_ATTEMPTS = 2
+_MAX_CONSECUTIVE_TURN_FAULTS = 3
+_FAULT_BACKOFF_BASE_SECONDS = 15.0
+_FAULT_BACKOFF_MAX_SECONDS = 300.0
 
 
 class SidecarKnowledgeLiveWorkflow(
@@ -225,17 +229,12 @@ class SidecarKnowledgeLiveWorkflow(
             )
             return
 
-        try:
-            await self.resume_pending_live_review()
-        except (TimeoutError, AgentTurnError) as err:
-            logger.warning(
-                "Standalone sidecar-knowledge-live isolated transient review fault on startup "
-                "resume; preserving pending review state for the main loop: {}",
-                err,
-            )
         target_dir = self.resolve_target_session_dir()
         db_file = target_dir / EXPLORATIONS_DIR_NAME / EXPLORATION_DB_FILENAME
         last_unapproved_batch: tuple[str, ...] = ()
+        fault_counts: dict[tuple[object, ...], int] = {}
+        exhausted_fault_keys: set[tuple[object, ...]] = set()
+        consecutive_faults = 0
         saw_target_stopped = False
         while (
             not self.shutting_down
@@ -245,6 +244,100 @@ class SidecarKnowledgeLiveWorkflow(
             self.operator_interrupt.clear()
             rec = WorkflowRunner.read_workflow_session(target_dir)
             target_live = isinstance(rec, dict) and rec.get("state") == WorkflowState.RUNNING.value
+
+            # Stage: resume any precheck-validated `pending_review/` bundle under the same
+            # backoff and circuit-breaker guard before scheduling new authoring turns.
+            steering_feedback = (self.checkpoint.pending_feedback or "").strip()
+            wake_reasons_key = tuple(self.checkpoint.pending_wake_reasons)
+            pending_review_manifest_path = (
+                self.pending_review_directory() / PENDING_REVIEW_MANIFEST_FILENAME
+            )
+            if pending_review_manifest_path.is_file():
+                review_manifest = await asyncio.to_thread(self.read_pending_review)
+                review_trigger_key: tuple[object, ...] = (
+                    "pending_review",
+                    review_manifest.before_tree_digest if review_manifest is not None else "",
+                    tuple(review_manifest.changed_files) if review_manifest is not None else (),
+                    steering_feedback,
+                    wake_reasons_key,
+                )
+                if review_trigger_key in exhausted_fault_keys:
+                    if not target_live:
+                        return
+                    with suppress(TimeoutError):
+                        await asyncio.wait_for(
+                            self.wait_for_first_signal(
+                                self.operator_interrupt.wait(),
+                                self.stop_requested.wait(),
+                                self.task.wait_for_stop(),
+                            ),
+                            timeout=2.0,
+                        )
+                    continue
+                saw_target_stopped = False
+                try:
+                    resumed_outcome = await self.resume_pending_live_review()
+                except (TimeoutError, AgentTurnError) as err:
+                    consecutive_faults += 1
+                    attempts = max(
+                        fault_counts.get(review_trigger_key, 0) + 1,
+                        consecutive_faults,
+                    )
+                    fault_counts[review_trigger_key] = attempts
+                    if not target_live:
+                        logger.warning(
+                            "Standalone sidecar-knowledge-live stopping after pending review "
+                            "fault while target session is not live: {}",
+                            err,
+                        )
+                        return
+                    if attempts >= _MAX_CONSECUTIVE_TURN_FAULTS:
+                        exhausted_fault_keys.add(review_trigger_key)
+                        logger.warning(
+                            "Standalone sidecar-knowledge-live tripping circuit breaker after "
+                            "{} consecutive pending-review faults; waiting for new events or "
+                            "operator steering: {}",
+                            attempts,
+                            err,
+                        )
+                        continue
+                    backoff_s = min(
+                        _FAULT_BACKOFF_MAX_SECONDS,
+                        _FAULT_BACKOFF_BASE_SECONDS * (2 ** (consecutive_faults - 1)),
+                    )
+                    logger.warning(
+                        "Standalone sidecar-knowledge-live isolated transient pending-review "
+                        "fault (attempt {}/{}); preserving pending review state and backing "
+                        "off {:.0f}s before retry: {}",
+                        attempts,
+                        _MAX_CONSECUTIVE_TURN_FAULTS,
+                        backoff_s,
+                        err,
+                    )
+                    with suppress(TimeoutError):
+                        await asyncio.wait_for(
+                            self.wait_for_first_signal(
+                                self.operator_interrupt.wait(),
+                                self.stop_requested.wait(),
+                                self.task.wait_for_stop(),
+                            ),
+                            timeout=backoff_s,
+                        )
+                    continue
+                consecutive_faults = 0
+                fault_counts.clear()
+                exhausted_fault_keys.clear()
+                if resumed_outcome is not None:
+                    if (
+                        not resumed_outcome.approved
+                        and review_manifest is not None
+                        and review_manifest.batch_node_ids
+                    ):
+                        last_unapproved_batch = tuple(review_manifest.batch_node_ids)
+                    elif resumed_outcome.approved:
+                        last_unapproved_batch = ()
+                    continue
+
             items: list[ExplorationItem] = []
             if db_file.is_file():
                 items = await asyncio.to_thread(
@@ -267,9 +360,11 @@ class SidecarKnowledgeLiveWorkflow(
             )
             interval = cadence.knowledge_curation_interval
             has_steering = bool(
-                (self.checkpoint.pending_feedback or "").strip()
-                or "team_message_received" in self.checkpoint.pending_wake_reasons
+                steering_feedback or "team_message_received" in wake_reasons_key
             )
+            has_pending_draft = (
+                self.pending_draft_directory() / PENDING_REVIEW_MANIFEST_FILENAME
+            ).is_file()
             net_state = await asyncio.to_thread(probe_network_reachability)
             scout_plan = await asyncio.to_thread(
                 evaluate_proactive_scout_plan,
@@ -302,7 +397,19 @@ class SidecarKnowledgeLiveWorkflow(
                     or (interval > 0 and (len(unprocessed) >= interval or not target_live))
                 )
             )
-            if batch_due or scout_plan.should_scout or has_steering:
+            has_primary_trigger = batch_due or scout_plan.should_scout or has_steering
+            trigger_key: tuple[object, ...] = (
+                (
+                    unprocessed_key if batch_due else (),
+                    scout_plan.trigger_signatures,
+                    steering_feedback,
+                    wake_reasons_key,
+                )
+                if has_primary_trigger
+                else ("pending_draft",)
+            )
+            work_due = has_primary_trigger or has_pending_draft
+            if work_due and trigger_key not in exhausted_fault_keys:
                 saw_target_stopped = False
                 try:
                     outcome = await self.curate_live_turn(
@@ -319,15 +426,39 @@ class SidecarKnowledgeLiveWorkflow(
                         network_reachability=net_state,
                     )
                 except (TimeoutError, AgentTurnError) as err:
+                    consecutive_faults += 1
+                    attempts = max(fault_counts.get(trigger_key, 0) + 1, consecutive_faults)
+                    fault_counts[trigger_key] = attempts
+                    if not target_live:
+                        logger.warning(
+                            "Standalone sidecar-knowledge-live stopping after curation fault while "
+                            "target session is not live: {}",
+                            err,
+                        )
+                        return
+                    if attempts >= _MAX_CONSECUTIVE_TURN_FAULTS:
+                        exhausted_fault_keys.add(trigger_key)
+                        logger.warning(
+                            "Standalone sidecar-knowledge-live tripping circuit breaker after {} "
+                            "consecutive curation faults on the same trigger; waiting for new "
+                            "settled nodes or operator steering: {}",
+                            attempts,
+                            err,
+                        )
+                        continue
+                    backoff_s = min(
+                        _FAULT_BACKOFF_MAX_SECONDS,
+                        _FAULT_BACKOFF_BASE_SECONDS * (2 ** (consecutive_faults - 1)),
+                    )
                     logger.warning(
                         "Standalone sidecar-knowledge-live isolated transient curation/review "
-                        "fault; preserving pending review state and backing off before retry: {}",
+                        "fault (attempt {}/{}); preserving draft/review state and backing off "
+                        "{:.0f}s before retry: {}",
+                        attempts,
+                        _MAX_CONSECUTIVE_TURN_FAULTS,
+                        backoff_s,
                         err,
                     )
-                    if unprocessed_key:
-                        last_unapproved_batch = unprocessed_key
-                    if not target_live:
-                        return
                     with suppress(TimeoutError):
                         await asyncio.wait_for(
                             self.wait_for_first_signal(
@@ -335,9 +466,12 @@ class SidecarKnowledgeLiveWorkflow(
                                 self.stop_requested.wait(),
                                 self.task.wait_for_stop(),
                             ),
-                            timeout=15.0,
+                            timeout=backoff_s,
                         )
                     continue
+                consecutive_faults = 0
+                fault_counts.clear()
+                exhausted_fault_keys.clear()
                 last_unapproved_batch = () if outcome.approved else unprocessed_key
                 if outcome.approved or scout_plan.should_scout or not target_live:
                     continue
@@ -527,8 +661,9 @@ def evaluate_proactive_scout_plan(
              baseline settles (`has_settled_baseline`) and upstream foundation profiling settles
              (`shared/target_profile.md` exists, `STUDY_PRIMARY` is not mid-round, cold-start
              `shared/reference_landmarks.json` has settled, and any `--reference` adoption commit
-             has finished) while this session has zero prior curation turns and zero own settled
-             non-baseline empirical nodes.
+             has finished) while this session has zero prior curation turns, zero processed nodes,
+             and zero own non-baseline `mature` nodes (local `retired` probe nodes never suppress
+             opening blind-spot scouting).
            - Trigger S2 (`impasse:...` / `closed_door:...`): fires at most once per layer-aligned
              stagnation or closed-door streak bucket relative to the active mature anchor count.
     """
@@ -594,10 +729,16 @@ def evaluate_proactive_scout_plan(
         (it.exploration_id or "").strip() == BASELINE_ID and it.status in ("mature", "retired")
         for it in items
     )
+    has_mature_non_baseline = any(
+        (it.exploration_id or "").strip() not in ("", BASELINE_ID)
+        and it.reused_from is None
+        and it.status == "mature"
+        for it in items
+    )
     has_prior_progress = (
         int(curation_turn_number) > 0
         or any(str(nid).strip() for nid in processed_node_ids)
-        or bool(collect_settled_empirical_node_ids(items))
+        or has_mature_non_baseline
     )
     configured_refs = (
         bool(read_persisted_session_references(resolved_session))

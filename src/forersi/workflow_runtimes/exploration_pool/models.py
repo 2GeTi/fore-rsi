@@ -47,6 +47,7 @@ __all__ = [
     "EXPLORATION_NAME_FIELD_DESCRIPTION",
     "EXPLORATION_RECORD_FILENAME",
     "NODE_PREFIX_PATH_RE",
+    "NON_KNOWLEDGE_BARE_PREFIXES",
     "PROGRESS_FILENAME",
     "SETTLED_EXPLORATION_STATUSES",
     "ExecutionEfficiencySummary",
@@ -74,9 +75,9 @@ EXPLORATION_DB_FILENAME = "lineage.sqlite3"
 EXPLORATION_RECORD_FILENAME = "record.md"
 PROGRESS_FILENAME = "progress.md"
 _BARE_KNOWLEDGE_REL_RE = re.compile(
-    r"^(?:\.\./)?([A-Za-z0-9][A-Za-z0-9_-]*/[A-Za-z0-9][A-Za-z0-9_-]*(?:/[A-Za-z0-9][A-Za-z0-9_.-]*|\.[A-Za-z0-9_-]+))$"
+    r"^(?:\.\./)?([A-Za-z0-9][A-Za-z0-9_-]*(?:/[A-Za-z0-9][A-Za-z0-9_-]*){1,3}\.[A-Za-z0-9_-]+)$"
 )
-_NON_KNOWLEDGE_BARE_PREFIXES: frozenset[str] = frozenset(
+NON_KNOWLEDGE_BARE_PREFIXES: frozenset[str] = frozenset(
     {
         "cache",
         "shared",
@@ -86,14 +87,50 @@ _NON_KNOWLEDGE_BARE_PREFIXES: frozenset[str] = frozenset(
         "artifacts",
         "report_assets",
         "subworkflows",
+        "runtime",
+        "outputs",
+        "tmp",
         "src",
         "docs",
         "tests",
         "scripts",
+        "configs",
+        "benchmarks",
+        "benchmark",
+        "tasks",
+        "skills",
+        "notes",
+        "examples",
+        "reports",
+        "report",
     }
 )
+_NON_KNOWLEDGE_BARE_FILENAMES: frozenset[str] = frozenset(
+    {
+        "index.md",
+        "readme.md",
+        "readme_zh.md",
+        "record.md",
+        "progress.md",
+        "report.md",
+        "target_profile.md",
+        "frontier_brief.md",
+        "experiment_runbook.md",
+        "operator_intent.md",
+        "codebase_hotspots.md",
+        "code_refs.md",
+        "local_code_refs.md",
+        "agents.md",
+        "claude.md",
+    }
+)
+_EXPLICIT_DISPROVED_PREFIX_RE = re.compile(
+    r"^(?:\[\s*)?(?:disproved|falsified|refuted|outdated|narrowed|inapplicable|已证伪|证伪)(?:\s*\])?\s*[:：]\s*",
+    re.IGNORECASE,
+)
 _EXPLICIT_DISPROVED_SUFFIX_RE = re.compile(
-    r"\s*\((?:disproved|falsified|outdated|narrowed|已证伪|证伪)\)\s*$",
+    r"\s*(?:\(|\[)\s*(?:disproved|falsified|refuted|outdated|superseded|narrowed|inapplicable|"
+    r"cannot\s+fire|does\s+not\s+apply|已证伪|证伪|不适用|失效)(?:[^)\]]*)\s*(?:\)|\])\s*$",
     re.IGNORECASE,
 )
 EXPLORATION_NAME_FIELD_DESCRIPTION = (
@@ -1159,8 +1196,12 @@ def normalize_knowledge_ref_entry(
     text = " ".join(str(raw_entry).strip().split()).strip("`'\"")
     if not text:
         return "", False
-    explicit_disproved = bool(_EXPLICIT_DISPROVED_SUFFIX_RE.search(text))
-    if explicit_disproved:
+    explicit_disproved = False
+    if _EXPLICIT_DISPROVED_PREFIX_RE.search(text):
+        explicit_disproved = True
+        text = _EXPLICIT_DISPROVED_PREFIX_RE.sub("", text).strip().strip("`'\"")
+    if _EXPLICIT_DISPROVED_SUFFIX_RE.search(text):
+        explicit_disproved = True
         text = _EXPLICIT_DISPROVED_SUFFIX_RE.sub("", text).strip().strip("`'\"")
     normalized = text.replace("\\", "/").strip()
     while normalized.startswith("./"):
@@ -1180,11 +1221,17 @@ def normalize_knowledge_ref_entry(
             rel_knowledge = normalized[pos + 1 :]
             break
     if not rel_knowledge and allow_bare_category:
-        match = _BARE_KNOWLEDGE_REL_RE.match(normalized)
+        trimmed = normalized.rstrip(".,;:!?)]}'\"`")
+        match = _BARE_KNOWLEDGE_REL_RE.match(trimmed)
         if match is not None:
             rel_body = match.group(1)
-            head = rel_body.split("/", 1)[0].lower()
-            if head not in _NON_KNOWLEDGE_BARE_PREFIXES:
+            parts = rel_body.split("/")
+            head = parts[0].lower()
+            tail_name = parts[-1].lower()
+            if (
+                head not in NON_KNOWLEDGE_BARE_PREFIXES
+                and tail_name not in _NON_KNOWLEDGE_BARE_FILENAMES
+            ):
                 rel_knowledge = f"knowledge/{rel_body}"
     rel_knowledge = rel_knowledge.rstrip(".,;:!?)]}'\"`")
     if not rel_knowledge or rel_knowledge.lower().endswith("/index.md"):

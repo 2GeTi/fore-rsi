@@ -6,12 +6,10 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import subprocess
 from collections.abc import Callable, Sequence
 from contextlib import suppress
 from dataclasses import replace
-from datetime import UTC, datetime
 from pathlib import Path
 from time import monotonic
 from typing import TYPE_CHECKING, Any
@@ -49,7 +47,7 @@ from .checker import (
     PublicationCheck,
     provision_verification_workspace,
 )
-from .workflow import SidecarCheckerWorkflow
+from .workflow import REVIEW_DURATIONS_FILENAME, SidecarCheckerWorkflow
 
 if TYPE_CHECKING:
     from forersi.workflow_runtimes.base_workflow import BaseWorkflow
@@ -58,12 +56,12 @@ if TYPE_CHECKING:
 
 __all__ = [
     "ATTACHED_SIDECAR_NAME",
+    "REVIEW_DURATIONS_FILENAME",
     "AttachedCheckerSidecar",
     "build_checker_sidecar_submission",
 ]
 
 ATTACHED_SIDECAR_NAME = "sidecar-checker"
-REVIEW_DURATIONS_FILENAME = "review_durations.jsonl"
 FAST_APPROVAL_SECONDS_THRESHOLD = 45.0
 FAST_APPROVAL_DRIFT_STREAK = 3
 
@@ -178,11 +176,21 @@ class AttachedCheckerSidecar:
         plan_summary: str,
     ) -> tuple[bool, str, str, str | None]:
         """Run a fresh blind `Checker` verification on a `--reference` frontier adoption plan."""
-        await self.ensure_started()
+        queue_started_clock = self.parent.sample_active_work_clock()
+        sub_wf = await self.ensure_started()
         await self.sync_with_parent(self.parent.task.current_task)
-        checker, decision = await self.execute_with_failover(
+        checker, decision, active_review_s, queue_wait_s = await self.execute_with_failover_timed(
             author=explorer,
+            queue_started_clock=queue_started_clock,
+            candidate_ids=(),
             run_fn=lambda c: c.verify_reference_adoption(plan_summary),
+        )
+        sub_wf.append_review_duration_record(
+            review_kind="reference",
+            checker=checker,
+            active_seconds=active_review_s,
+            approved=decision.approved,
+            queue_wait_seconds=queue_wait_s,
         )
         return (
             decision.approved,
@@ -198,12 +206,31 @@ class AttachedCheckerSidecar:
         author: BaseAgent | None = None,
     ) -> tuple[KnowledgeCheckVerdict, str, str | None]:
         """Run a fresh cross-family blind `Checker` verification on a `knowledge-1` turn diff."""
-        await self.ensure_started(allow_natural_completion=True)
+        queue_started_clock = self.parent.sample_active_work_clock()
+        sub_wf = await self.ensure_started(allow_natural_completion=True)
         await self.sync_with_parent(self.parent.task.current_task)
-        checker, verdict = await self.execute_with_failover(
+        checker, verdict, active_review_s, queue_wait_s = await self.execute_with_failover_timed(
             author=author,
+            queue_started_clock=queue_started_clock,
+            candidate_ids=(),
             run_fn=lambda c: c.verify_knowledge_turn(spec),
             allow_natural_completion=True,
+        )
+        sub_wf.append_review_duration_record(
+            review_kind="knowledge",
+            checker=checker,
+            active_seconds=active_review_s,
+            approved=verdict.approved,
+            queue_wait_seconds=queue_wait_s,
+            extra_fields={
+                "mode": spec.mode,
+                "target_knowledge_dir": str(spec.target_knowledge_dir),
+                "changed_files": list(
+                    dict.fromkeys(
+                        (*spec.turn_diff.added, *spec.turn_diff.modified, *spec.turn_diff.removed)
+                    )
+                ),
+            },
         )
         return verdict, checker.get_full_name(), checker.agent_runtime.agent_config.model
 
@@ -537,26 +564,14 @@ class AttachedCheckerSidecar:
             return
         non_base = [v for v in check.verdicts if v.exploration_item_id != BASELINE_ID]
         if non_base:
-            log_path = sub_wf.workflow_runtime_directory / REVIEW_DURATIONS_FILENAME
-            row = {
-                "timestamp": datetime.now(UTC).isoformat(),
-                "checker": checker.get_full_name(),
-                "model": checker.agent_runtime.agent_config.model,
-                "candidates": [s.exploration_id for s in specs],
-                "elapsed_seconds": elapsed_seconds,
-                "queue_wait_seconds": round(max(0.0, queue_wait_seconds), 3),
-                "all_approved": all(v.approved for v in non_base),
-            }
-            try:
-                log_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-                with log_path.open("a", encoding="utf-8") as handle:
-                    handle.write(json.dumps(row) + "\n")
-            except OSError as error:
-                logger.warning(
-                    "Failed to append Checker review duration to {}: {}",
-                    log_path,
-                    error,
-                )
+            sub_wf.append_review_duration_record(
+                review_kind="publication",
+                checker=checker,
+                active_seconds=elapsed_seconds,
+                approved=all(v.approved for v in non_base),
+                candidates=[s.exploration_id for s in specs],
+                queue_wait_seconds=queue_wait_seconds,
+            )
             if (
                 all(v.approved for v in non_base)
                 and elapsed_seconds < FAST_APPROVAL_SECONDS_THRESHOLD
