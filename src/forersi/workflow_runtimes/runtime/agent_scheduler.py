@@ -2205,6 +2205,35 @@ class AgentScheduler:
             return True
         return occupied[slot] > slot_cap
 
+    def is_agent_model_removed_or_exhausted(self, agent: BaseAgent) -> bool:
+        """Return `True` only when `agent`'s bound `(harness, model, effort)` was removed or exhausted.
+
+        Used by graceful-draining pool drivers (`ExplorerPoolDriver`, `ExperimentLeaseTable`) to
+        distinguish a downward headcount shrink on the same healthy model (where bound in-flight
+        nodes and active leases must finish with intact KV context) from an actual backend/model
+        swap or quota depletion that requires rotation onto a replacement model.
+        """
+        if agent.state == AgentState.PAUSED or agent.state.is_terminal:
+            return False
+        slot = self.active_agents.get(agent) or self.dormant_agents.get(agent)
+        if slot is None:
+            return True
+        role, settings = slot
+        if role in self.entry_roles:
+            return False
+        limit = self.quotas.get(role, {}).get(settings, 0)
+        if self.is_pair_exhausted(settings[0], settings[1]):
+            return limit == 0 or self.has_healthy_role_quota(role)
+        if agent.state == AgentState.QUOTA_EXHAUSTED:
+            return False
+        slot_cap = self.max_role_slots(role, limit, settings=settings)
+        if slot_cap is None:
+            return False
+        occupied = Counter(self.active_agents.values())
+        if limit == 0 and self._is_valid_borrowed_checker_slot(role, settings, occupied=occupied):
+            return False
+        return slot_cap <= 0
+
     def select_workgroup_to_retire(
         self,
         idle_groups: Sequence["Workgroup"],

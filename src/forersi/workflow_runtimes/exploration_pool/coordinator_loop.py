@@ -664,7 +664,11 @@ async def run_resident_coordinator_loop(
                         lock_err,
                     )
 
-        # 1. Drain zero-token `intent_notice` events immediately without interrupting the operator.
+        # 1. Evaluate zero-token workflow hysteresis triggers (e.g., sustained team-ratio imbalance).
+        with suppress(Exception):
+            await workflow.maybe_emit_periodic_coordinator_events()
+
+        # 2. Drain zero-token `intent_notice` events immediately without interrupting the operator.
         try:
             intent_events = await asyncio.to_thread(
                 pop_coordinator_events,

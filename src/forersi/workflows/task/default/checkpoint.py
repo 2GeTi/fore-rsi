@@ -194,6 +194,11 @@ class TaskDefaultWorkflowCheckpoint(BaseModel):
     pending_closeout_is_finish: bool = False
     coordinator_decision_log: list[str] = Field(default_factory=list)
     coordinator_open_watchpoints: list[str] = Field(default_factory=list)
+    authorized_worker_concurrency_cap: int | None = None
+    authorized_worker_concurrency_cap_revision: int = 0
+    post_baseline_ratio_reviewed: bool = False
+    last_team_ratio_rebalance_elapsed: float | None = None
+    last_team_ratio_review_elapsed: float | None = None
 
     @field_validator("queued_experiments", mode="before")
     @classmethod

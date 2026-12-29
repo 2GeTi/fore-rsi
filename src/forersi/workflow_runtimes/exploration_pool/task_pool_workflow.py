@@ -780,13 +780,21 @@ class TaskPoolWorkflow(BaseWorkflow):
             updated[last_active] = target.model_copy(update={"quota": total})
         roles[role] = updated
 
-    async def apply_watchdog_role_quotas(
+    async def rebalance_team_quotas(
         self,
         role_quotas: Mapping[str, int | Literal["unlimited"]],
         *,
         required_role_names: Collection[str] = (),
+        persist_revision: bool = True,
     ) -> dict[str, int | Literal["unlimited"]]:
-        """Apply Watchdog role quota overrides across multi-model allocations on the active revision."""
+        """Atomically update role quotas on the active revision (single-owner Coordinator path).
+
+        When `persist_revision=True` (default for Coordinator rebalancing), publishes a
+        scheduling-only `TaskRevision` (`agent_team.roles` only, so `same_task_requirements`
+        stays `True` with zero worker inbox interruption and full pause/resume persistence).
+        When `persist_revision=False` (Watchdog same-revision pool repair), updates the
+        in-memory revision override table and refreshes `AgentScheduler` live.
+        """
         rev = self.task.current_task
         if not role_quotas or rev is None:
             return {}
@@ -809,6 +817,32 @@ class TaskPoolWorkflow(BaseWorkflow):
             updated_quotas[role_name] = norm_quota
         if not updated_quotas:
             return {}
+
+        if persist_revision:
+            def _apply_role_quotas(
+                latest_rev: TaskRevision,
+            ) -> dict[str, list[AgentAllocation]]:
+                roles_map = self.effective_revision_team_roles(latest_rev)
+                for role_name, target_quota in updated_quotas.items():
+                    self._repair_role_quota(roles_map, role_name, target_quota)
+                return roles_map
+
+            new_rev = self.task.update_team_roles_atomic(_apply_role_quotas)
+            if new_rev is None:
+                return {}
+            updated_team = new_rev.task_submission.agent_team
+            effective = await self.with_standby_harness_allocations(
+                updated_team.roles,
+                constraints=new_rev.task_submission.constraints,
+            )
+            async with self.agent_scheduler.role_quota_update(
+                effective,
+                auto_compact_tokens=updated_team.effective_auto_compact_tokens,
+                elastic_slots=updated_team.elastic_slots,
+            ):
+                self._watchdog_quota_overrides = (0, {})
+            return updated_quotas
+
         self._watchdog_quota_overrides = (rev.revision_number, merged_overrides)
         roles_map = self.effective_revision_team_roles(rev)
         team = rev.task_submission.agent_team
@@ -823,6 +857,19 @@ class TaskPoolWorkflow(BaseWorkflow):
         ):
             pass
         return updated_quotas
+
+    async def apply_watchdog_role_quotas(
+        self,
+        role_quotas: Mapping[str, int | Literal["unlimited"]],
+        *,
+        required_role_names: Collection[str] = (),
+    ) -> dict[str, int | Literal["unlimited"]]:
+        """Apply Watchdog role quota overrides across multi-model allocations on the active revision."""
+        return await self.rebalance_team_quotas(
+            role_quotas,
+            required_role_names=required_role_names,
+            persist_revision=False,
+        )
 
     async def apply_saved_task_quotas(self, revision: TaskRevision) -> None:
         """Restore `AgentScheduler` role quotas and context thresholds from `revision`."""
@@ -901,6 +948,9 @@ class TaskPoolWorkflow(BaseWorkflow):
         )
         self.coordinator_wake_event.set()
         return path
+
+    async def maybe_emit_periodic_coordinator_events(self) -> None:
+        """Zero-token hook polled during `RESIDENT_WATCH` to emit hysteresis-gated Coordinator events."""
 
     def has_pending_closeout_request(self) -> bool:
         """Return `True` when a candidate closeout audit is persisted and awaiting Coordinator sign-off."""

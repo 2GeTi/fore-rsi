@@ -195,6 +195,21 @@ class ExperimentLeaseTable:
         self._completed_unreported_runs: dict[str, CompletedUnreportedRun] = {}
         self._workers_in_run_step: set[int] = set()
 
+    def desired_worker_count(self) -> int:
+        """Return desired concurrent `Experimenter` workers given 0-token contract state and hardware units.
+
+        Once a healthy 0-token `DeterministicEvalContract` drives parallel unit waves directly,
+        steady-state execution only needs 1 dormant `Experimenter` seat to maintain the ladder
+        and repair faults; pure LLM interactive evaluation scales up to
+        `min(authorized_experimenter_slots, len(resource_units))`.
+        """
+        max_exp = self.workflow.authorized_experimenter_slots()
+        if max_exp <= 0:
+            return 0
+        if self.deterministic.contract is not None and self.deterministic.fault_reason is None:
+            return 1
+        return min(max_exp, max(1, len(self.resource_units)))
+
     def _worker_lock(self, worker_index: int) -> asyncio.Lock:
         """Return the per-worker agent lifecycle lock so one waiting worker never blocks peer retirements."""
         return self._worker_locks.setdefault(worker_index, asyncio.Lock())
@@ -235,8 +250,7 @@ class ExperimentLeaseTable:
                 if self._live_worker_agents.get(worker_index) is agent:
                     self._live_worker_agents.pop(worker_index, None)
                 agent = None
-            max_exp = self.workflow.authorized_experimenter_slots()
-            desired_workers = min(max_exp, max(1, len(self.resource_units)))
+            desired_workers = self.desired_worker_count()
             my_leases = self.owned_lease_ids_for_worker(
                 worker_index,
                 agent,
@@ -477,6 +491,7 @@ class ExperimentLeaseTable:
                             else:
                                 self.deterministic.fault_reason = None
                                 self.workflow.save_checkpoint()
+                                self.workflow.ensure_worker_pool_capacity()
                         EXPERIMENTER_STATE_GRAPH.validate_transition(
                             ExperimenterStep.STUDY_ENVIRONMENT,
                             ExperimenterStep.AWAIT_QUEUE,
@@ -518,9 +533,14 @@ class ExperimentLeaseTable:
                             has_inbox = False
                             continue
                     else:
-                        await self._retire_worker_agent_if_over_quota(worker_index, agent)
-                        agent = None
-                        has_inbox = False
+                        async with self._worker_lock(worker_index):
+                            retired = await self._retire_worker_agent_if_over_quota(
+                                worker_index,
+                                agent,
+                            )
+                        if retired:
+                            agent = None
+                            has_inbox = False
                 if (
                     not has_claimable
                     and not has_inbox
@@ -771,6 +791,29 @@ class ExperimentLeaseTable:
 
                 EXPERIMENTER_STATE_GRAPH.validate_transition(state, ExperimenterStep.RUN_EXPERIMENT)
                 state = ExperimenterStep.RUN_EXPERIMENT
+                continue
+
+            if worker_index >= desired_workers and (
+                agent is None
+                or self.workflow.agent_scheduler.is_agent_model_removed_or_exhausted(agent)
+            ):
+                if agent is not None:
+                    async with self._worker_lock(worker_index):
+                        await self._retire_worker_agent_if_over_quota(
+                            worker_index,
+                            agent,
+                            preserve_seat=False,
+                        )
+                    agent = None
+                else:
+                    for eid in my_leases:
+                        lease = self.active_leases.get(eid)
+                        if lease is not None:
+                            lease.owner = ""
+                self.workflow.save_checkpoint()
+                self.workflow.publish_agent_states()
+                self.notify_queue()
+                state = ExperimenterStep.AWAIT_QUEUE
                 continue
 
             try:
@@ -1299,9 +1342,7 @@ class ExperimentLeaseTable:
         fair parallel share `min(5, ceil((owner_active + claimable_queue_len) / (1 + ready_peer_groups)))`
         so multi-unit hardware saturates concurrently before surplus candidates co-lease onto one group.
         """
-        max_exp = self.workflow.authorized_experimenter_slots()
-        total_units = max(1, len(self.resource_units))
-        desired_workers = min(max(1, max_exp), total_units)
+        desired_workers = max(1, self.desired_worker_count())
         requirements = self._queued_unit_requirements(llm_only=True)
         claimable_q = len(requirements)
         # A peer may have claimed the leading target since the menu was rendered.
@@ -1491,8 +1532,7 @@ class ExperimentLeaseTable:
         )
         if not has_experimenter and not has_llm_leases:
             return []
-        max_exp = self.workflow.authorized_experimenter_slots() if has_experimenter else 0
-        desired_workers = min(max_exp, max(1, len(self.resource_units))) if max_exp > 0 else 0
+        desired_workers = self.desired_worker_count() if has_experimenter else 0
         ckpt_names = list(self.workflow.checkpoint.experimenter_pool_agents)
         slot_bound = max(
             desired_workers,
@@ -2484,8 +2524,7 @@ class ExperimentLeaseTable:
             self.workflow.task.current_task is not None
             and not self.workflow.subworkflow_reparse_task
         ):
-            max_exp = self.workflow.authorized_experimenter_slots()
-            desired_workers = min(max_exp, max(1, len(self.resource_units))) if max_exp > 0 else 0
+            desired_workers = self.desired_worker_count()
             if self._trim_unspawned_over_quota_saved_names(desired_workers):
                 self.workflow.checkpoint.experimenter_pool_agents = list(self.saved_agent_names)
 
@@ -2512,9 +2551,7 @@ class ExperimentLeaseTable:
             and bool(self.free_units())
         ):
             return True
-        max_exp = self.workflow.authorized_experimenter_slots()
-        total_units = max(1, len(self.resource_units))
-        desired_workers = min(max(0, max_exp), total_units)
+        desired_workers = self.desired_worker_count()
         leased_peer_owners = {
             lease.owner
             for lease in self.active_leases.values()
@@ -3616,7 +3653,22 @@ class ExperimentLeaseTable:
             return False
         prior_full = agent.get_full_name()
         prior_short = agent.agent_name
-        has_owned = any(lease.owner == prior_short for lease in self.active_leases.values())
+        has_owned = any(
+            lease.owner == prior_short for lease in self.active_leases.values()
+        ) or bool(
+            self.owned_lease_ids_for_worker(
+                worker_index,
+                agent,
+                desired_workers=self.desired_worker_count(),
+            )
+        )
+        # Graceful draining: never retire a leased Experimenter on a healthy same-model shrink;
+        # keep its KV context intact until active leases settle, retiring only on model removal/exhaustion.
+        if (
+            has_owned
+            and not self.workflow.agent_scheduler.is_agent_model_removed_or_exhausted(agent)
+        ):
+            return False
         if preserve_seat:
             briefing = (
                 self._build_lease_handoff_briefing(agent)
@@ -3742,8 +3794,7 @@ class ExperimentLeaseTable:
             elif active is not None and self._live_worker_agents.get(worker_index) is active:
                 self._live_worker_agents.pop(worker_index, None)
             saved_name = self._expected_worker_seat_name(worker_index)
-            max_exp = self.workflow.authorized_experimenter_slots()
-            desired_workers = min(max_exp, max(1, len(self.resource_units))) if max_exp > 0 else 1
+            desired_workers = max(1, self.desired_worker_count())
             has_pending_wait = bool(
                 self.owned_lease_ids_for_worker(
                     worker_index,
@@ -3810,13 +3861,14 @@ class ExperimentLeaseTable:
         highest-index eligible workers so downward quota cuts release scheduler slots without
         needlessly cycling kept workers or blocking before excess workers retire.
         """
-        max_exp = self.workflow.authorized_experimenter_slots()
-        desired_workers = min(max_exp, max(1, len(self.resource_units))) if max_exp > 0 else 0
+        desired_workers = self.desired_worker_count()
         workspace_id = self.workflow.active_pool_workspace_id
         workers_to_replace: list[int] = []
         retired_any = False
 
         # Pass 1: retire excess workers first, then highest-index eligible over-quota workers.
+        # Active workers holding hardware leases on a still-healthy model drain gracefully
+        # until their leases settle so in-flight evaluations and KV context stay intact.
         ordered_workers = sorted(
             tuple(self._live_worker_agents.items()),
             key=lambda pair: (pair[0] < desired_workers, -pair[0]),
@@ -3833,6 +3885,20 @@ class ExperimentLeaseTable:
             if (
                 current_agent.foreground_turn_lock.locked()
                 or current_agent.agent_runtime.turn_active
+            ):
+                continue
+            has_active_leases = bool(
+                self.owned_lease_ids_for_worker(
+                    w_idx,
+                    current_agent,
+                    desired_workers=desired_workers,
+                )
+            )
+            if (
+                has_active_leases
+                and not self.workflow.agent_scheduler.is_agent_model_removed_or_exhausted(
+                    current_agent
+                )
             ):
                 continue
             async with self._worker_lock(w_idx):
@@ -4222,7 +4288,8 @@ class ExperimentLeaseTable:
         retry_prompt: str | None = None,
         is_step_complete: Any = None,
         on_local_fault_settle_frontier_id: str | None = None,
-        idle_maintenance_mode: Literal["proactive_frontier_infra", "host_maintenance"] | None = None,
+        idle_maintenance_mode: Literal["proactive_frontier_infra", "host_maintenance"]
+        | None = None,
         idle_preempted_out: list[bool] | None = None,
     ) -> tuple[bool | None, ExperimenterAgent | None]:
         """Run one `STUDY_ENVIRONMENT` or maintenance turn under `authorized_shared_edit_scope`."""

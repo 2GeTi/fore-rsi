@@ -633,9 +633,9 @@ def archive_unspawned_member_retirement(
     from forersi.agent_runtimes.usage.saved_transcript import list_saved_member_transcript_files
 
     wg_name = (
-        workgroup_or_name.workgroup_name
-        if isinstance(workgroup_or_name, Workgroup)
-        else workgroup_or_name.strip()
+        workgroup_or_name.strip()
+        if isinstance(workgroup_or_name, str)
+        else workgroup_or_name.workgroup_name
     )
     clean_agent = agent_name.strip()
     if not wg_name or not clean_agent:
@@ -650,9 +650,9 @@ def archive_unspawned_member_retirement(
         find_saved_member_harnesses(session_dir, wg_name, clean_agent)
     )
     group = (
-        workgroup_or_name
-        if isinstance(workgroup_or_name, Workgroup)
-        else workflow.workgroups.workgroups_by_name.get(wg_name)
+        workflow.workgroups.workgroups_by_name.get(wg_name)
+        if isinstance(workgroup_or_name, str)
+        else workgroup_or_name
     )
     if has_history:
         target_group = group or workflow.workgroups.ensure(wg_name)

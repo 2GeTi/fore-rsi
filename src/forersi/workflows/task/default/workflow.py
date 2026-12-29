@@ -20,9 +20,11 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import math
 import os
 import sqlite3
 import sys
+import time
 import traceback
 import weakref
 from collections.abc import Callable, Coroutine, Mapping, Sequence
@@ -72,7 +74,9 @@ from forersi.workflow_runtimes.exploration_pool import (
     record_markdown as render_exploration_record_markdown,
 )
 from forersi.workflow_runtimes.exploration_pool.coordinator_loop import (
+    CoordinatorStep,
     run_resident_coordinator_loop,
+    write_coordinator_register,
 )
 from forersi.workflow_runtimes.exploration_pool.task import TaskRevision, TaskStop
 from forersi.workflow_runtimes.exploration_pool.task_pool_workflow import (
@@ -93,6 +97,7 @@ from forersi.workflow_runtimes.handoffs.briefing import (
     VerifiedFact,
     retire_unspawned_member_onto_successor_seat,
 )
+from forersi.workflow_runtimes.handoffs.roster import MAX_ON_DEMAND_PARALLEL_CHECKERS
 from forersi.workflow_runtimes.handoffs.turn_errors import (
     archive_and_reset_git_workspace,
     snapshot_git_workspace_patch,
@@ -110,6 +115,10 @@ from forersi.workflow_runtimes.monitoring.budget_pacing import (
 )
 from forersi.workflow_runtimes.monitoring.member_snapshot import build_saved_member_state_entry
 from forersi.workflow_runtimes.monitoring.sidebar_panes import sync_workflow_sidebar_panes
+from forersi.workflow_runtimes.monitoring.team_queueing import (
+    TeamQueueingSnapshot,
+    collect_team_queueing_snapshot,
+)
 from forersi.workflow_runtimes.runtime.agent_scheduler import AgentAllocation
 from forersi.workflow_runtimes.runtime.loader import (
     append_workflow_transition_history,
@@ -150,6 +159,7 @@ from .checkpoint import (
     load_checkpoint,
     save_checkpoint,
 )
+from .deterministic_scheduler import is_deterministic_lease
 from .experimenter_driver import ExperimentLeaseTable
 from .explorer_driver import ExplorerPoolDriver
 from .lease_teardown import (
@@ -305,6 +315,8 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         self._active_pool_workspace_id: str | None = None
         self._pool_tasks: set[asyncio.Task[Any]] = set()
         self._pool_tasks_changed = asyncio.Event()
+        self._last_ratio_monitor_monotonic: float = 0.0
+        self._last_checker_burst_wake_monotonic: float = 0.0
 
     # ------------------------------------------------------------------
     # Primary lifecycle entry points and offline session recovery
@@ -410,6 +422,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             await self.apply_saved_task_quotas(revision)
         self.experiments.sync_units_from_revision()
         self.sync_exploration_policy_from_revision()
+        self._sync_authorized_worker_concurrency_cap(revision, is_operator_revision=False)
         self._reconcile_unspawned_pool_quotas()
         if self.reference_sessions:
             await asyncio.to_thread(import_reference_session_knowledge, self)
@@ -715,7 +728,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
     def ensure_worker_pool_capacity(self) -> None:
         """Align `ExplorerSlot` and `Experimenter` worker coroutines with current authorized capacities."""
         self.explorers.ensure_slot_capacity(self.authorized_explorer_slots())
-        self.experiments.ensure_worker_capacity(self.authorized_experimenter_slots())
+        self.experiments.ensure_worker_capacity(self.experiments.desired_worker_count())
 
     def should_stop_execution(self) -> bool:
         """Return `True` when shutdown, operator pause, or a terminal `TaskStop` has latched."""
@@ -853,7 +866,9 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         ckpt_data = self.checkpoint.model_dump(mode="json")
         policy = resolve_exploration_cadence_policy(
             self.session_directory,
-            revision_payload=rev.task_submission.model_dump(mode="json") if rev is not None else None,
+            revision_payload=rev.task_submission.model_dump(mode="json")
+            if rev is not None
+            else None,
             revision_number=rev.revision_number if rev is not None else 0,
             checkpoint_data=ckpt_data,
         )
@@ -997,7 +1012,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             exp_names = self.experiments.active_slot_agent_names() or list(
                 self.checkpoint.experimenter_pool_agents
             )
-            desired_exp = max(1, self.authorized_experimenter_slots())
+            desired_exp = max(1, self.experiments.desired_worker_count())
             for idx, exp_name in enumerate(exp_names):
                 if not exp_name:
                     continue
@@ -1872,6 +1887,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         """Sync units and role pools; notify idle loops quietly only when non-scheduling requirements changed."""
         self.experiments.sync_units_from_revision(previous=previous, current=current)
         self.sync_exploration_policy_from_revision(previous=previous, current=current)
+        self._sync_authorized_worker_concurrency_cap(current, is_operator_revision=True)
         self.ensure_worker_pool_capacity()
         await self.checker_sidecar.ensure_ready_if_enabled(current)
         await self.knowledge_live_sidecar.sync_with_parent(current)
@@ -1890,16 +1906,396 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         self.experiments.mark_proactive_infra_dirty()
         self.save_checkpoint()
 
+    def _sync_authorized_worker_concurrency_cap(
+        self,
+        revision: TaskRevision | None,
+        *,
+        is_operator_revision: bool,
+    ) -> int | None:
+        """Maintain the operator-authorized `Explorer + Experimenter` concurrency envelope."""
+        if revision is None:
+            return self.checkpoint.authorized_worker_concurrency_cap
+        has_unseen_revision = (
+            revision.revision_number > self.checkpoint.authorized_worker_concurrency_cap_revision
+        )
+        should_sync = (
+            is_operator_revision
+            or has_unseen_revision
+            or self.checkpoint.authorized_worker_concurrency_cap is None
+        )
+        if not should_sync:
+            return self.checkpoint.authorized_worker_concurrency_cap
+        eff_roles = self.effective_team_roles(revision.task_submission.agent_team.roles)
+        worker_total: int | None = 0
+        for role_name in (ExplorerAgent.role_name, ExperimenterAgent.role_name):
+            for alloc in eff_roles.get(role_name, ()):
+                if alloc.quota == "unlimited":
+                    worker_total = None
+                    break
+                if isinstance(alloc.quota, int) and alloc.quota > 0:
+                    assert worker_total is not None
+                    worker_total += alloc.quota
+            if worker_total is None:
+                break
+        self.checkpoint.authorized_worker_concurrency_cap_revision = max(
+            self.checkpoint.authorized_worker_concurrency_cap_revision,
+            revision.revision_number,
+        )
+        if worker_total is None:
+            self.checkpoint.authorized_worker_concurrency_cap = None
+            return None
+        self.checkpoint.authorized_worker_concurrency_cap = max(1, worker_total)
+        return self.checkpoint.authorized_worker_concurrency_cap
+
+    def evaluate_team_ratio_imbalance(
+        self,
+        *,
+        snapshot: TeamQueueingSnapshot | None = None,
+    ) -> tuple[str, TeamQueueingSnapshot] | None:
+        """Evaluate sustained physical supply-demand imbalance under physical-cycle hysteresis.
+
+        Returns `(reason_summary, snapshot)` only when an actionable team-ratio imbalance holds
+        outside cooldown (or an active blind-review burst needs parallel `Checker` seats), else `None`.
+        """
+        if (
+            self.task.current_task is None
+            or self.should_stop_execution()
+            or self.has_pending_closeout_request()
+        ):
+            return None
+        snap = snapshot or collect_team_queueing_snapshot(
+            self.session_directory,
+            items=self.exploration_pool.list(),
+            usage=self.cached_usage_summary,
+            active_seconds=self.task.elapsed_seconds,
+        )
+        # Immediate exemption: active blind-review burst exceeding current Checker capacity.
+        if (
+            snap.pending_check_count > max(1, snap.checker_quota)
+            and snap.checker_quota < MAX_ON_DEMAND_PARALLEL_CHECKERS
+        ):
+            return (
+                f"Blind-review backlog (`pending_check_count={snap.pending_check_count}` > "
+                f"`Checker quota={snap.checker_quota}`); consider scaling `Checker` up to clear "
+                "queued reviews in parallel (idle Checker seats return to 0-token sleep automatically).",
+                snap,
+            )
+
+        elapsed_now = float(self.task.elapsed_seconds)
+        last_anchor = max(
+            float(self.checkpoint.last_team_ratio_rebalance_elapsed or 0.0),
+            float(self.checkpoint.last_team_ratio_review_elapsed or 0.0),
+        )
+        if last_anchor > 0.0 and (elapsed_now - last_anchor) < snap.physical_cycle_seconds:
+            return None
+
+        reasons: list[str] = []
+        # 1. Eval-bound queue saturation + Explorer starvation.
+        if (
+            snap.explorer_quota > 1
+            and snap.total_units > 0
+            and (
+                snap.queued_for_experiment >= max(2, math.ceil(1.5 * snap.total_units))
+                or (snap.free_units == 0 and snap.queued_for_experiment >= snap.total_units)
+            )
+            and snap.explorer_idle_wait_ratio >= 0.5
+        ):
+            ratio_txt = (
+                f", t_explore/t_eval={snap.explore_to_eval_ratio:.2f}"
+                if snap.explore_to_eval_ratio is not None
+                else ""
+            )
+            reasons.append(
+                f"eval-bound queue saturation (`queued={snap.queued_for_experiment}`, "
+                f"`free_units={snap.free_units}/{snap.total_units}`, "
+                f"`explorer_wait_share={snap.explorer_idle_wait_ratio * 100.0:.0f}%`{ratio_txt})"
+            )
+
+        # 2. 0-token deterministic contract active with surplus Experimenter seats.
+        has_llm_leases = any(
+            not is_deterministic_lease(lease) for lease in self.experiments.active_leases.values()
+        )
+        if (
+            snap.deterministic_contract_active
+            and snap.experimenter_quota > 1
+            and not has_llm_leases
+        ):
+            reasons.append(
+                f"0-token `DeterministicEvalContract` is active while `Experimenter quota={snap.experimenter_quota}` "
+                "(only 1 dormant Experimenter seat is needed to maintain the ladder and repair faults)"
+            )
+
+        # 3. Explore-bound hardware starvation (idle units, empty queue, headroom or surplus Experimenters).
+        worker_cap = self.checkpoint.authorized_worker_concurrency_cap
+        can_grow_explorers = snap.experimenter_quota > 1 or (
+            worker_cap is not None and (snap.explorer_quota + snap.experimenter_quota) < worker_cap
+        )
+        if (
+            self.checkpoint.baseline_settled
+            and snap.total_units > 0
+            and snap.free_units == snap.total_units
+            and snap.queued_for_experiment == 0
+            and snap.idle_hardware_empty_queue_seconds >= max(snap.t_explore_seconds or 0.0, 120.0)
+            and can_grow_explorers
+        ):
+            reasons.append(
+                f"explore-bound hardware idleness (`{snap.free_units}/{snap.total_units}` units free "
+                f"for `{snap.idle_hardware_empty_queue_seconds}s` with 0 queued runs)"
+            )
+
+        if not reasons:
+            return None
+        return (
+            "Sustained team supply-demand imbalance detected ("
+            + "; ".join(reasons)
+            + "). Inspect `Team queueing & supply-demand ledger` and call `rebalance_team_quotas` "
+            "if adjusting `Explorer / Experimenter / Checker` quotas improves throughput or cost efficiency.",
+            snap,
+        )
+
+    async def maybe_emit_periodic_coordinator_events(self) -> None:
+        """Emit hysteresis-gated `checkpoint_review` to resident `Coordinator` at 0 LLM tokens."""
+        if (
+            not self.is_resident_coordinator_enabled()
+            or self.task.current_task is None
+            or self.should_stop_execution()
+        ):
+            return
+        now_mono = time.monotonic()
+        if (now_mono - self._last_ratio_monitor_monotonic) < 10.0:
+            return
+        self._last_ratio_monitor_monotonic = now_mono
+        snap = await asyncio.to_thread(
+            collect_team_queueing_snapshot,
+            self.session_directory,
+            items=self.exploration_pool.list(),
+            usage=self.cached_usage_summary,
+            active_seconds=self.task.elapsed_seconds,
+        )
+        result = self.evaluate_team_ratio_imbalance(snapshot=snap)
+        if result is None:
+            return
+        summary, snap = result
+        is_checker_burst = snap.pending_check_count > max(1, snap.checker_quota)
+        if is_checker_burst:
+            if (now_mono - self._last_checker_burst_wake_monotonic) < 30.0:
+                return
+            self._last_checker_burst_wake_monotonic = now_mono
+        else:
+            self.checkpoint.last_team_ratio_review_elapsed = round(
+                float(self.task.elapsed_seconds), 3
+            )
+            self.save_checkpoint()
+        self.emit_coordinator_event(
+            kind="checkpoint_review",
+            source="team-ratio-monitor",
+            coalesce_key="team_ratio_rebalance",
+            summary=summary,
+        )
+
+    async def apply_coordinator_team_ratio_rebalance(
+        self,
+        role_quotas: Mapping[str, int],
+        *,
+        reason: str,
+        operator_override: bool = False,
+    ) -> dict[str, object]:
+        """Adapt `Explorer / Experimenter / Checker` quotas under Coordinator ownership with hysteresis and graceful draining.
+
+        Enforces:
+          1. Physical-cycle hysteresis cooldown (`max(t_explore, t_eval, 60s)`) between automated
+             adjustments (exempting pure upward `Checker` bursts when `pending_check_count > Checker`
+             or explicit `operator_override=True`).
+          2. Operator-authorized `Explorer + Experimenter` total concurrency envelope when
+             `elastic_slots` is disabled and `operator_override=False` (free cross-role reallocation
+             within the envelope, while `Checker` scales up on demand and sleeps at 0 tokens when idle).
+          3. Graceful draining on shrink: bound in-flight `Explorer` nodes and leased `Experimenter`
+             workers finish uninterrupted with intact KV context before retiring.
+        """
+        self.task.reload_external_revisions()
+        rev = self.task.current_task
+        if rev is None:
+            raise ToolError("No active task revision exists yet; call `submit_task` first.")
+        cleaned_reason = " ".join(reason.split()).strip()
+        if not cleaned_reason:
+            raise ToolError(
+                "`reason` must explain the physical queueing cause for this ratio change."
+            )
+        if not role_quotas:
+            raise ToolError("`role_quotas` must include at least one role quota target.")
+
+        allowed_roles = {*self.agent_roles, *self.companion_role_names} - {
+            CoordinatorAgent.role_name
+        }
+        unknown_roles = sorted(set(role_quotas) - allowed_roles)
+        if unknown_roles:
+            raise ToolError(
+                f"Unknown role(s) {unknown_roles}; allowed roles: {sorted(allowed_roles)}."
+            )
+
+        snap = await asyncio.to_thread(
+            collect_team_queueing_snapshot,
+            self.session_directory,
+            items=self.exploration_pool.list(),
+            usage=self.cached_usage_summary,
+            active_seconds=self.task.elapsed_seconds,
+        )
+        normalized: dict[str, int] = {}
+        for role_name, raw_q in role_quotas.items():
+            min_q = 1 if role_name in self.required_team_role_names else 0
+            target_q = int(raw_q)
+            if target_q < min_q:
+                raise ToolError(f"Role `{role_name}` is required and must keep `quota >= {min_q}`.")
+            normalized[role_name] = target_q
+
+        is_pure_checker_burst_up = (
+            set(normalized) == {"Checker"}
+            and normalized["Checker"] > snap.checker_quota
+            and snap.pending_check_count > max(1, snap.checker_quota)
+        )
+        elapsed_now = float(self.task.elapsed_seconds)
+        physical_cycle_s = snap.physical_cycle_seconds
+        if (
+            not operator_override
+            and not is_pure_checker_burst_up
+            and self.checkpoint.last_team_ratio_rebalance_elapsed is not None
+        ):
+            elapsed_since = max(
+                0.0, elapsed_now - float(self.checkpoint.last_team_ratio_rebalance_elapsed)
+            )
+            if elapsed_since < physical_cycle_s:
+                remaining_s = round(physical_cycle_s - elapsed_since, 1)
+                return {
+                    "applied": False,
+                    "cooldown_active": True,
+                    "remaining_cooldown_seconds": remaining_s,
+                    "physical_cycle_seconds": round(physical_cycle_s, 1),
+                    "current_quotas": {
+                        "Explorer": snap.explorer_quota,
+                        "Experimenter": snap.experimenter_quota,
+                        "Checker": snap.checker_quota,
+                    },
+                    "message": (
+                        f"Hysteresis cooldown active ({remaining_s}s remaining of "
+                        f"{round(physical_cycle_s, 1)}s physical cycle); wait before adjusting "
+                        "Explorer/Experimenter quotas again."
+                    ),
+                }
+
+        new_explorer = normalized.get(ExplorerAgent.role_name, snap.explorer_quota)
+        new_experimenter = normalized.get(ExperimenterAgent.role_name, snap.experimenter_quota)
+        team_elastic = bool(
+            self.config.elastic_slots or rev.task_submission.agent_team.elastic_slots is True
+        )
+        worker_cap = self._sync_authorized_worker_concurrency_cap(rev, is_operator_revision=False)
+        if (
+            not operator_override
+            and not team_elastic
+            and worker_cap is not None
+            and (new_explorer + new_experimenter) > worker_cap
+        ):
+            raise ToolError(
+                f"Requested `Explorer={new_explorer} + Experimenter={new_experimenter} = "
+                f"{new_explorer + new_experimenter}` exceeds the operator-authorized worker "
+                f"concurrency envelope of `{worker_cap}` (without `--elastic-slots`). Shift "
+                "capacity within the envelope (for example trimming surplus `Experimenter` seats "
+                "to `1` once the 0-token contract is active) or ask the user to raise concurrency."
+            )
+
+        if not operator_override and "Checker" in normalized:
+            checker_ceiling = max(
+                snap.checker_quota,
+                MAX_ON_DEMAND_PARALLEL_CHECKERS,
+                new_explorer,
+            )
+            if normalized["Checker"] > checker_ceiling:
+                normalized["Checker"] = checker_ceiling
+
+        try:
+            updated = await self.rebalance_team_quotas(
+                normalized,
+                required_role_names=self.required_team_role_names,
+                persist_revision=True,
+            )
+        except ValueError as err:
+            raise ToolError(str(err)) from err
+        if not updated:
+            return {"applied": False, "updated_role_quotas": {}}
+
+        active_rev = self.task.current_task
+        if operator_override and (
+            ExplorerAgent.role_name in updated or ExperimenterAgent.role_name in updated
+        ):
+            self._sync_authorized_worker_concurrency_cap(
+                active_rev,
+                is_operator_revision=True,
+            )
+        elif active_rev is not None:
+            self.checkpoint.authorized_worker_concurrency_cap_revision = max(
+                self.checkpoint.authorized_worker_concurrency_cap_revision,
+                active_rev.revision_number,
+            )
+
+        if not is_pure_checker_burst_up:
+            self.checkpoint.last_team_ratio_rebalance_elapsed = round(elapsed_now, 3)
+        self.checkpoint.last_team_ratio_review_elapsed = round(elapsed_now, 3)
+
+        self.ensure_worker_pool_capacity()
+        if active_rev is not None:
+            await self.checker_sidecar.ensure_ready_if_enabled(active_rev)
+            await self.knowledge_live_sidecar.sync_with_parent(active_rev)
+        self.notify_knowledge_curation_progress()
+        await self.explorers.rotate_over_quota_idle_agents()
+        await self.experiments.rotate_over_quota_idle_agents()
+        self.explorers.wake_all(reconsider_parked=False)
+        self.experiments.notify_queue()
+        self.request_report_refresh()
+
+        auth_exp = self.authorized_explorer_slots()
+        draining_explorers = [
+            f"#{s.active_item_id}"
+            for s in self.explorers.slots
+            if s.slot_index >= auth_exp and s.active_item_id is not None
+        ]
+        desired_v = self.experiments.desired_worker_count()
+        draining_experimenters = [
+            ag.agent_name
+            for w_idx, ag in self.experiments._live_worker_agents.items()
+            if w_idx >= desired_v
+            and bool(
+                self.experiments.owned_lease_ids_for_worker(w_idx, ag, desired_workers=desired_v)
+            )
+        ]
+
+        self.coordinator_decision_log.append(
+            f"REBALANCE_TEAM_QUOTAS {dict(updated)}: {cleaned_reason}"
+        )
+        if self.is_resident_coordinator_enabled():
+            write_coordinator_register(
+                self,
+                active_state=CoordinatorStep.RESIDENT_WATCH,
+                recent_decisions=tuple(self.coordinator_decision_log),
+                open_watchpoints=tuple(self.coordinator_open_watchpoints),
+            )
+        self.save_checkpoint()
+        self.publish_agent_states()
+        return {
+            "applied": True,
+            "updated_role_quotas": dict(updated),
+            "physical_cycle_seconds": round(physical_cycle_s, 1),
+            "next_rebalance_eligible_at_elapsed": round(elapsed_now + physical_cycle_s, 1),
+            "draining_in_flight_explorers": draining_explorers,
+            "draining_in_flight_experimenters": draining_experimenters,
+            "reason": cleaned_reason,
+        }
+
     def _reconcile_unspawned_pool_quotas(self) -> None:
         """Align unspawned `Explorer` and `Experimenter` saved slots with current role quotas."""
         if self.task.current_task is None or self.subworkflow_reparse_task:
             return
         self.explorers._trim_idle_slots(self.authorized_explorer_slots())
         self.checkpoint.explorer_pool_slots = self.explorers.snapshot_slot_checkpoints()
-        max_exp = self.authorized_experimenter_slots()
-        desired_workers = (
-            min(max_exp, max(1, len(self.experiments.resource_units))) if max_exp > 0 else 0
-        )
+        desired_workers = self.experiments.desired_worker_count()
         if self.experiments._trim_unspawned_over_quota_saved_names(desired_workers):
             self.checkpoint.experimenter_pool_agents = list(self.experiments.saved_agent_names)
 
@@ -1911,7 +2307,9 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         await self.apply_saved_task_quotas(revision)
         self.experiments.sync_units_from_revision(previous=prior_revision, current=revision)
         self.sync_exploration_policy_from_revision(previous=prior_revision, current=revision)
+        self._sync_authorized_worker_concurrency_cap(revision, is_operator_revision=True)
         self._reconcile_unspawned_pool_quotas()
+        self.save_checkpoint()
         self.publish_agent_states(paused_all=self.standby)
         await sync_workflow_sidebar_panes(self)
 
@@ -1923,6 +2321,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         await super().on_external_task_revision(revision)
         self.experiments.sync_units_from_revision(previous=prior_revision, current=revision)
         self.sync_exploration_policy_from_revision(previous=prior_revision, current=revision)
+        self._sync_authorized_worker_concurrency_cap(revision, is_operator_revision=True)
         self.ensure_worker_pool_capacity()
         await self.checker_sidecar.ensure_ready_if_enabled(revision)
         await self.knowledge_live_sidecar.sync_with_parent(revision)
@@ -3197,8 +3596,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             )
         eff_exec_mode = report.execution_mode or item.execution_mode
         has_comparable_rows = any(
-            m.status in ("valid", "reference") and m.value is not None
-            for m in report.measurements
+            m.status in ("valid", "reference") and m.value is not None for m in report.measurements
         )
         has_failed_rows = any(m.status == "failed" for m in report.measurements)
         if (

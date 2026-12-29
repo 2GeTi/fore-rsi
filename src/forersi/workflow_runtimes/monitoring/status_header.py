@@ -87,6 +87,11 @@ from forersi.workflow_runtimes.monitoring.activity_pulse import (
     load_agent_states_payload,
     resolve_live_transcript_path,
 )
+from forersi.workflow_runtimes.monitoring.team_queueing import (
+    TeamQueueingSnapshot,
+    collect_team_queueing_snapshot,
+    compute_team_queueing_snapshot,
+)
 from forersi.workflow_runtimes.monitoring.watchdog_reports import WatchdogReports
 from forersi.workflow_runtimes.runtime import loader
 from forersi.workflow_runtimes.workspaces import change_summary as ledger_mod
@@ -101,11 +106,13 @@ _OWNER_READ_MONITOR = InFlightPulseMonitor()
 
 __all__ = [
     "WORKFLOW_TELEMETRY_SUMMARY_FILENAME",
+    "TeamQueueingSnapshot",
     "build_checker_header",
     "build_screen1_hot_index",
     "build_session_overview",
     "build_status_header",
     "collect_session_telemetry_metrics",
+    "collect_team_queueing_snapshot",
     "extract_dead_end_triples",
     "resolve_cache_subdirs",
     "summarize_evaluation_turnaround_telemetry",
@@ -742,6 +749,23 @@ def collect_session_telemetry_metrics(
     io_ledger = _compute_structural_io_ledger(
         ctx, q_stats=q_stats, pulses=pulses, cand_total=cand_total, ext_grounded=ext_grounded
     )
+    queueing = compute_team_queueing_snapshot(
+        session_dir=ctx.session_dir,
+        items=ctx.items,
+        usage=ctx.usage,
+        agent_states=ctx.agent_states,
+        task_submission=ctx.task_submission,
+        checkpoint_data=ctx.checkpoint_data,
+        hardware_leases=ctx.hardware_leases,
+        q_stats=q_stats,
+        elapsed_seconds=(
+            ctx.own_elapsed_seconds
+            if ctx.own_elapsed_seconds > 0.0
+            else float(ctx.eff_budget.effective_elapsed_seconds or ctx.usage.active_seconds or 0.0)
+        ),
+        uses_eval_pool=ctx.uses_eval_pool,
+        cum_hw_util_pct=float(io_ledger.get("eval_hardware_busy_pct") or 0.0),
+    )
     disk_status = inspect_workspace_disk_waterline(ctx.session_dir)
     return {
         "elapsed_seconds": elapsed,
@@ -812,6 +836,35 @@ def collect_session_telemetry_metrics(
         "knowledge_cost_usd": round(sp.knowledge_usage.cost_usd, 4),
         "knowledge_share_pct": round(sp.knowledge_share_pct, 2),
         "non_execution_share_pct": round(sp.non_execution_share_pct, 2),
+        "explorer_quota": queueing.explorer_quota,
+        "experimenter_quota": queueing.experimenter_quota,
+        "checker_quota": queueing.checker_quota,
+        "explorer_idle_wait_ratio": queueing.explorer_idle_wait_ratio,
+        "experimenter_zero_turn_seats": queueing.experimenter_zero_turn_seats,
+        "queued_to_free_units_ratio": queueing.queued_to_free_units_ratio,
+        "queued_to_total_units_ratio": queueing.queued_to_total_units_ratio,
+        "pending_check_count": queueing.pending_check_count,
+        "checker_pressure": queueing.checker_pressure,
+        "deterministic_contract_active": 1 if queueing.deterministic_contract_active else 0,
+        "t_explore_seconds": round(queueing.t_explore_seconds, 1)
+        if queueing.t_explore_seconds is not None
+        else 0.0,
+        "t_eval_seconds": round(queueing.t_eval_seconds, 1)
+        if queueing.t_eval_seconds is not None
+        else 0.0,
+        "t_check_seconds": round(queueing.t_check_seconds, 1)
+        if queueing.t_check_seconds is not None
+        else 0.0,
+        "explore_to_eval_ratio": queueing.explore_to_eval_ratio
+        if queueing.explore_to_eval_ratio is not None
+        else -1.0,
+        "queue_admit_rate": queueing.queue_admit_rate
+        if queueing.queue_admit_rate is not None
+        else -1.0,
+        "explorer_to_hardware_pressure": queueing.explorer_to_hardware_pressure
+        if queueing.explorer_to_hardware_pressure is not None
+        else -1.0,
+        "physical_cycle_seconds": round(queueing.physical_cycle_seconds, 1),
         **io_ledger,
     }
 
@@ -1893,6 +1946,22 @@ def _build_eval_pipeline_lines(
     pulses: Sequence[MemberInFlightPulse] = (),
 ) -> list[str]:
     q_stats, q_line = _summarize_evaluation_queue_backlog(ctx)
+    queueing_line = compute_team_queueing_snapshot(
+        session_dir=ctx.session_dir,
+        items=ctx.items,
+        usage=ctx.usage,
+        agent_states=ctx.agent_states,
+        task_submission=ctx.task_submission,
+        checkpoint_data=ctx.checkpoint_data,
+        hardware_leases=ctx.hardware_leases,
+        q_stats=q_stats,
+        elapsed_seconds=(
+            ctx.own_elapsed_seconds
+            if ctx.own_elapsed_seconds > 0.0
+            else float(ctx.eff_budget.effective_elapsed_seconds or ctx.usage.active_seconds or 0.0)
+        ),
+        uses_eval_pool=ctx.uses_eval_pool,
+    ).format_ledger_line()
     idle_grind_line = _build_idle_hardware_explorer_grind_line(
         ctx,
         q_stats=q_stats,
@@ -1915,6 +1984,7 @@ def _build_eval_pipeline_lines(
         ln
         for ln in (
             q_line,
+            queueing_line,
             idle_grind_line,
             f"- Evaluation turnaround economics: {turnaround}." if turnaround else "",
             _build_node_velocity_and_token_roi_line(ctx, frontier=frontier),

@@ -12,7 +12,7 @@ budget cap, or Checker-confirmed stop condition via `wait_for_stop()`.
 
 import asyncio
 import json
-from collections.abc import Collection, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from subprocess import CalledProcessError
@@ -667,7 +667,69 @@ class Task:
             )
             if explicit_cadence:
                 self._record_explicit_cadence_revisions(revision.revision_number, explicit_cadence)
+        self.notify_observers()
+        return revision
+
+    def update_team_roles_atomic(
+        self,
+        transform_roles: Callable[[TaskRevision], dict[str, list[AgentAllocation]] | None],
+    ) -> TaskRevision | None:
+        """Atomically read-modify-write `agent_team.roles` under `.task-revision.lock`.
+
+        Reloads any external revisions inside the exclusive file lock before invoking
+        `transform_roles` so concurrent TUI or outer-workflow edits are never overwritten.
+        Enforces active budget and stop guards consistently with `publish_task`.
+        """
+        if self.submissions_closed:
+            raise ValueError("This workflow is no longer accepting task submissions.")
+        if (reason := self.stop_reason) is not None:
+            raise ValueError(reason)
+        self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with exclusive_file_lock(self.directory / ".task-revision.lock"):
+            self.reload_external_revisions()
+            current = self.current_task
+            if current is None:
+                return None
+            constraints = current.task_submission.constraints
+            elapsed = self.elapsed_seconds
+            if constraints.time_budget is not None and elapsed >= constraints.time_budget:
+                raise ValueError(
+                    f"Active runtime has already reached {elapsed:.1f}s; increase "
+                    f"constraints.time_budget above {elapsed:.1f} or set it to null to continue."
+                )
+            if (
+                constraints.token_budget is not None
+                and self.used_tokens >= constraints.token_budget
+            ):
+                raise ValueError(
+                    f"Session token usage has already reached {self.used_tokens:,} tokens; "
+                    f"increase constraints.token_budget above {self.used_tokens} or set it to "
+                    "null to continue."
+                )
+            if (
+                constraints.cost_budget is not None
+                and self.used_cost_usd >= constraints.cost_budget
+            ):
+                bound = format_usd_bound(self.used_cost_usd)
+                raise ValueError(
+                    f"Session estimated cost has already reached ${bound}; increase "
+                    f"constraints.cost_budget above {bound} or set it to null to continue."
+                )
+            updated_roles = transform_roles(current)
+            if (
+                updated_roles is None
+                or updated_roles == current.task_submission.agent_team.roles
+            ):
+                return current
+            updated_team = current.task_submission.agent_team.model_copy(
+                update={"roles": updated_roles}
+            )
+            updated_sub = current.task_submission.model_copy(
+                update={"agent_team": updated_team}
+            )
+            revision = self.write_task_revision(len(self.task_revisions) + 1, updated_sub)
             self.task_revisions.append(revision)
+        self.flush_elapsed()
         self.notify_observers()
         return revision
 

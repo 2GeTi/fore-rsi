@@ -462,19 +462,41 @@ async def stage_managed_inner_session_files(
             inner_roles["Explorer"] = [alloc.model_copy() for alloc in fallback_alloc]
         if "Checker" not in inner_roles:
             outer_checkers = outer_roles.get("Checker")
-            inner_roles["Checker"] = [
-                alloc.model_copy(
-                    update={"quota": 1, "specialty": "", "skills": (), "knowledge": ()}
-                )
-                for alloc in (outer_checkers[:1] if outer_checkers else fallback_alloc[:1])
-            ]
+            if outer_checkers:
+                has_active_outer = any(a.quota != 0 for a in outer_checkers)
+                inner_roles["Checker"] = [
+                    alloc.model_copy(
+                        update={
+                            "quota": (
+                                alloc.quota
+                                if (has_active_outer or idx > 0)
+                                else 1
+                            ),
+                            "specialty": "",
+                            "skills": (),
+                            "knowledge": (),
+                        }
+                    )
+                    for idx, alloc in enumerate(outer_checkers)
+                ]
+            else:
+                inner_roles["Checker"] = [
+                    alloc.model_copy(
+                        update={
+                            "quota": 1,
+                            "specialty": "",
+                            "skills": (),
+                            "knowledge": (),
+                        }
+                    )
+                    for alloc in fallback_alloc[:1]
+                ]
         if (
             "Experimenter" not in inner_roles
             and outer_sub.constraints.resources.experiment_resources.units
         ):
-            unit_n = max(1, len(outer_sub.constraints.resources.experiment_resources.units))
             inner_roles["Experimenter"] = [
-                alloc.model_copy(update={"quota": unit_n}) for alloc in fallback_alloc[:1]
+                alloc.model_copy(update={"quota": 1}) for alloc in fallback_alloc[:1]
             ]
         if "Watchdog" not in inner_roles:
             inner_roles["Watchdog"] = [

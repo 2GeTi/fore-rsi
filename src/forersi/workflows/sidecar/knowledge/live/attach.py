@@ -983,7 +983,6 @@ def build_knowledge_live_sidecar_submission(
     checker_allocs = [
         alloc.model_copy(
             update={
-                "quota": 1 if alloc.quota != 0 else 0,
                 "specialty": "",
                 "skills": (),
                 "knowledge": (),
@@ -1024,8 +1023,25 @@ def build_knowledge_live_sidecar_submission(
             None,
         )
         if cross_checker is not None:
+            preserved_checker_quota: int | str = (
+                "unlimited"
+                if any(a.quota == "unlimited" for a in checker_allocs)
+                else max(
+                    1,
+                    sum(
+                        int(a.quota)
+                        for a in checker_allocs
+                        if isinstance(a.quota, int) and a.quota > 0
+                    ),
+                )
+            )
             promoted = cross_checker.model_copy(
-                update={"quota": 1, "specialty": "", "skills": (), "knowledge": ()}
+                update={
+                    "quota": preserved_checker_quota,
+                    "specialty": "",
+                    "skills": (),
+                    "knowledge": (),
+                }
             )
             promoted_key = (
                 canonical_harness_name(promoted.harness)

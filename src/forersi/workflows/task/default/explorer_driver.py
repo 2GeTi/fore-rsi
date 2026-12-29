@@ -360,7 +360,9 @@ class ExplorerPoolDriver:
                     if (
                         family_removed
                         or self._should_yield_seat_to_bound_overflow(slot)
-                        or self.workflow.agent_scheduler.is_agent_over_quota(slot.agent)
+                        or self.workflow.agent_scheduler.is_agent_model_removed_or_exhausted(
+                            slot.agent
+                        )
                     ):
                         async with self._slot_lock(slot.slot_index):
                             if slot.agent is not None and family_removed:
@@ -2426,22 +2428,35 @@ class ExplorerPoolDriver:
                                 evidence=verdict.reason,
                             )
                         )
-                elif (
-                    self.workflow.is_resident_coordinator_enabled()
-                    and not self.workflow.watchdog_sidecar_running
+                elif self.workflow.is_resident_coordinator_enabled() and (
+                    (is_base and not self.workflow.checkpoint.post_baseline_ratio_reviewed)
+                    or not self.workflow.watchdog_sidecar_running
                 ):
-                    milestone_kind = (
-                        f"Baseline `#0` (`{item.name}`) settled as `mature`"
-                        if is_base
-                        else f"Candidate `#{eid}` (`{item.name}`) promoted to `mature` (adopted: {list(verdict.adopted_conditions)})"
-                    )
-                    self.workflow.emit_coordinator_event(
-                        kind="checkpoint_review",
-                        source="blind-checker",
-                        candidate_id=eid,
-                        coalesce_key="stage_checkpoint",
-                        summary=f"{milestone_kind}: {verdict.reason}",
-                    )
+                    if is_base:
+                        self.workflow.checkpoint.post_baseline_ratio_reviewed = True
+                        self.workflow.emit_coordinator_event(
+                            kind="checkpoint_review",
+                            source="blind-checker",
+                            candidate_id=eid,
+                            coalesce_key="post_baseline_ratio_review",
+                            summary=(
+                                f"Baseline `#0` (`{item.name}`) settled as `mature` with initial "
+                                "empirical stage timings. Inspect `Team queueing & supply-demand "
+                                "ledger` and tune `Explorer / Experimenter / Checker` ratios via "
+                                f"`rebalance_team_quotas` if warranted: {verdict.reason}"
+                            ),
+                        )
+                    else:
+                        self.workflow.emit_coordinator_event(
+                            kind="checkpoint_review",
+                            source="blind-checker",
+                            candidate_id=eid,
+                            coalesce_key="stage_checkpoint",
+                            summary=(
+                                f"Candidate `#{eid}` (`{item.name}`) promoted to `mature` "
+                                f"(adopted: {list(verdict.adopted_conditions)}): {verdict.reason}"
+                            ),
+                        )
 
             slot.active_item_id = None
             slot.pending_conclusion = None
@@ -2760,16 +2775,22 @@ class ExplorerPoolDriver:
             prior_status=prior_status,
             wait=False,
         )
-        if (
-            self.workflow.is_resident_coordinator_enabled()
-            and not self.workflow.watchdog_sidecar_running
+        if self.workflow.is_resident_coordinator_enabled() and (
+            not self.workflow.checkpoint.post_baseline_ratio_reviewed
+            or not self.workflow.watchdog_sidecar_running
         ):
+            self.workflow.checkpoint.post_baseline_ratio_reviewed = True
             self.workflow.emit_coordinator_event(
                 kind="checkpoint_review",
                 source="baseline-fast-track",
                 candidate_id=BASELINE_ID,
-                coalesce_key="stage_checkpoint",
-                summary=f"Baseline `#0` (`{item.name}`) settled as `mature`: {analysis_summary}",
+                coalesce_key="post_baseline_ratio_review",
+                summary=(
+                    f"Baseline `#0` (`{item.name}`) settled as `mature` with initial empirical "
+                    "stage timings. Inspect `Team queueing & supply-demand ledger` and tune "
+                    "`Explorer / Experimenter / Checker` ratios via `rebalance_team_quotas` "
+                    f"if warranted: {analysis_summary}"
+                ),
             )
 
     async def fast_promote_unmodified_baseline(
@@ -3757,6 +3778,13 @@ class ExplorerPoolDriver:
         agent = slot.agent
         if agent is None or not agent.can_retire_if_over_quota():
             return False
+        # Graceful draining: never retire a bound in-flight Explorer on a healthy same-model shrink;
+        # let the node finish with intact KV context, retiring only on model removal or exhaustion.
+        if (
+            slot.active_item_id is not None
+            and not self.workflow.agent_scheduler.is_agent_model_removed_or_exhausted(agent)
+        ):
+            return False
         locked_family = self._locked_slot_model_family(slot)
         family_still_configured = locked_family is None or (
             self.workflow.agent_scheduler.has_configured_role_family(ExplorerAgent, locked_family)
@@ -4016,6 +4044,11 @@ class ExplorerPoolDriver:
                     slot.agent = None
                 continue
             if not self.workflow.agent_scheduler.is_agent_over_quota(agent):
+                continue
+            if (
+                slot.active_item_id is not None
+                and not self.workflow.agent_scheduler.is_agent_model_removed_or_exhausted(agent)
+            ):
                 continue
             if agent.foreground_turn_lock.locked() or agent.agent_runtime.turn_active:
                 continue

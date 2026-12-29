@@ -239,9 +239,13 @@ def derive_checker_sidecar_allocations(
                     min(max_parallel_checkers, len(checker_allocs)),
                 )
 
+    allow_auto_expand_checker = (not had_nonzero_source_checker) or any(
+        a.elastic_slots is True for a in checker_allocs
+    )
     if (
         explorer_allocs
         and checker_allocs
+        and allow_auto_expand_checker
         and not all(a.elastic_slots is False for a in checker_allocs)
         and not any(a.quota == "unlimited" for a in checker_allocs)
     ):
@@ -980,7 +984,12 @@ def _derive_companion_caps_from_parent(
                 for a in effective_roles.get(donor_role, ())
             )
             kb_cap = 1 if has_donor else 0
-        ck_cap = 0 if kb_cap == 0 else sum(1 for a in checker_allocs if a.quota != 0)
+        if kb_cap == 0:
+            ck_cap: int | None = 0
+        elif any(a.quota == "unlimited" for a in checker_allocs):
+            ck_cap = None
+        else:
+            ck_cap = sum(max(0, int(a.quota)) for a in checker_allocs if isinstance(a.quota, int))
         return {"knowledge": kb_cap, "checker": ck_cap}
 
     return {}

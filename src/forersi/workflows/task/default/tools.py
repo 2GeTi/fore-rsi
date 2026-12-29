@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
 from mcp.server.mcpserver.exceptions import ToolError
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, NonNegativeInt, ValidationError
 
 from forersi.agent_runtimes.tools.tool_mcp import register_agent_tool
 from forersi.config import AgentConfig
@@ -121,6 +121,7 @@ __all__ = [
     "ParentExplorationNote",
     "ReferenceLandmarkKind",
     "ResourceUnitSpec",
+    "RoleQuotaTarget",
     "persist_discovered_reference_landmarks",
 ]
 
@@ -131,7 +132,9 @@ class ParentExplorationNote(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     parent_id: SingleLineText = Field(description="Parent exploration ID (e.g. `'0'` or `'#2'`).")
-    note: RequiredText = Field(description="Concrete contribution or delta relative to `parent_id`.")
+    note: RequiredText = Field(
+        description="Concrete contribution or delta relative to `parent_id`."
+    )
 
 
 class ResourceUnitSpec(BaseModel):
@@ -139,10 +142,13 @@ class ResourceUnitSpec(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    unit_id: RequiredText = Field(description="Resource unit identifier (e.g. `'gpu0'`, `'cpu_slot_0'`).")
+    unit_id: RequiredText = Field(
+        description="Resource unit identifier (e.g. `'gpu0'`, `'cpu_slot_0'`)."
+    )
     description: RequiredText = Field(
         description="Objective hardware or concurrency topology description (never transient node IDs or scores)."
     )
+
 
 DOMAIN_TOOL_ERRORS = (ValidationError, ValueError, OSError, RuntimeError)
 _SINGLE_ANCHOR_BRANCH_GUIDANCE = (
@@ -236,6 +242,7 @@ def _clean_supersede_ids(
         )
     )
 
+
 type MetricDirection = Literal["higher", "lower"]
 type ReferenceLandmarkKind = Literal[
     "oss_floor",
@@ -252,6 +259,21 @@ class DiscoveredReferenceLandmark(ReferenceBenchmark):
     condition: str = Field(
         default="default",
         description="Evaluation condition matching `#0` (`ExperimentMetricResult.condition`).",
+    )
+
+
+class RoleQuotaTarget(BaseModel):
+    """Target concurrency quota for one team role adjusted via `CoordinatorAgent.rebalance_team_quotas`."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    role: Literal["Explorer", "Experimenter", "Checker", "Watchdog", "Knowledge"] = Field(
+        description="Team role whose concurrency quota should be adjusted."
+    )
+    quota: NonNegativeInt = Field(
+        description=(
+            "Target concurrency quota (`>= 1` for required roles `Explorer` and `Checker`)."
+        )
     )
 
 
@@ -273,6 +295,7 @@ class CoordinatorAgent(BaseCoordinatorAgent):
             workflow=workflow,
             coordinator_tools=(
                 self.submit_task,
+                self.rebalance_team_quotas,
                 self.request_exploration_direction,
                 self.relay_experiment_result,
             ),
@@ -328,6 +351,31 @@ class CoordinatorAgent(BaseCoordinatorAgent):
                 knowledge_scout_focus=knowledge_scout_focus,
             ),
         }
+
+    async def rebalance_team_quotas(
+        self,
+        role_quotas: list[RoleQuotaTarget],
+        reason: str,
+        *,
+        operator_override: bool = False,
+        workflow: TaskDefaultWorkflow,
+    ) -> dict[str, object]:
+        """Rebalance `Explorer`, `Experimenter`, or `Checker` concurrency quotas without interrupting active turns.
+
+        Guided by live physical supply-demand ratios in `Team queueing & supply-demand ledger`
+        (`t_explore / t_eval`, hardware utilization, `queued / free_units`, `pending_check_count`,
+        0-token contract state, and Explorer wait share). Enforces physical-cycle hysteresis
+        cooldown (`max(t_explore, t_eval, 60s)`) and graceful draining on shrink so in-flight
+        exploration nodes and active hardware leases finish with intact KV context. Pass
+        `operator_override=True` only when the human operator explicitly requested an immediate
+        concurrency change in chat.
+        """
+        quota_map: dict[str, int] = {str(entry.role): int(entry.quota) for entry in role_quotas}
+        return await workflow.apply_coordinator_team_ratio_rebalance(
+            quota_map,
+            reason=reason,
+            operator_override=operator_override,
+        )
 
     async def request_exploration_direction(
         self,
@@ -856,9 +904,7 @@ class ExplorerAgent(BaseAgent):
                 is_baseline=is_baseline,
                 literature_dir=self.workflow.shared_cache.literature_dir,
             )
-            clean_kb_refs = [
-                " ".join(r.split()) for r in (knowledge_refs or []) if str(r).strip()
-            ]
+            clean_kb_refs = [" ".join(r.split()) for r in (knowledge_refs or []) if str(r).strip()]
             normalized_units = self._validate_requested_experiment_units(
                 required_units,
                 is_baseline=is_baseline,
@@ -1587,7 +1633,10 @@ class ExplorerAgent(BaseAgent):
         direct_full_queue = bool(
             continuing
             and action == "advance_experiment"
-            and (queue_full_directly or bool(target_evaluation_mode and target_evaluation_mode.strip()))
+            and (
+                queue_full_directly
+                or bool(target_evaluation_mode and target_evaluation_mode.strip())
+            )
             and eid != BASELINE_ID
             and self.workflow.has_team_experimenter()
         )
@@ -1767,8 +1816,16 @@ class ExplorerAgent(BaseAgent):
         )
         parent_set = set(candidate_parents)
         is_merge = is_multi_parent_synthesis(candidate_parents, items_by_id)
-        anc_map = ancestors_by_id if ancestors_by_id is not None else compute_ancestors_map(tuple(items_by_id.values()))
-        cand_closure = transitive_non_baseline_ancestors(candidate_parents, anc_map) if is_merge else frozenset()
+        anc_map = (
+            ancestors_by_id
+            if ancestors_by_id is not None
+            else compute_ancestors_map(tuple(items_by_id.values()))
+        )
+        cand_closure = (
+            transitive_non_baseline_ancestors(candidate_parents, anc_map)
+            if is_merge
+            else frozenset()
+        )
         for sup_id in cleaned_ids:
             if sup_id == BASELINE_ID:
                 raise ToolError("Baseline `#0` cannot be superseded via `supersede_queued_ids`.")
@@ -1817,7 +1874,9 @@ class ExplorerAgent(BaseAgent):
         already_superseded: Sequence[str] = (),
     ) -> tuple[str, ...]:
         """Auto-select unstarted `queued_for_experiment` subset merges strictly covered by this superset."""
-        anc_map = ancestors_by_id if ancestors_by_id is not None else compute_ancestors_map(pool_items)
+        anc_map = (
+            ancestors_by_id if ancestors_by_id is not None else compute_ancestors_map(pool_items)
+        )
         cand_closure = transitive_non_baseline_ancestors(parents, anc_map)
         if not cand_closure:
             return ()
@@ -1859,7 +1918,9 @@ class ExplorerAgent(BaseAgent):
         check_cadence_limits: bool = True,
     ) -> None:
         """Enforce transitive multi-parent subset-coverage, `<=2` concurrent merge, and `>2` non-merge spacing invariants."""
-        anc_map = ancestors_by_id if ancestors_by_id is not None else compute_ancestors_map(pool_items)
+        anc_map = (
+            ancestors_by_id if ancestors_by_id is not None else compute_ancestors_map(pool_items)
+        )
         clean_parents = tuple(
             dict.fromkeys(p.strip().lstrip("#") for p in parents if p and p.strip().lstrip("#"))
         )

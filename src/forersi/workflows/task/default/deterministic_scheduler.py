@@ -616,8 +616,10 @@ class DeterministicEvalScheduler:
                 self._ensure_wave_entry(qid)
             self.workflow.save_checkpoint()
         self.ensure_wave_supervisor()
+        self.workflow.ensure_worker_pool_capacity()
         self.table.notify_queue()
         self.workflow.explorers.wake_all()
+        self.workflow.coordinator_wake_event.set()
         assert self.readonly_manifest is not None
         return self.readonly_manifest
 
@@ -637,6 +639,7 @@ class DeterministicEvalScheduler:
                     prior_manifest,
                 )
             self.workflow.save_checkpoint()
+        self.workflow.ensure_worker_pool_capacity()
         self.table.notify_queue()
         self.workflow.explorers.wake_all()
 
@@ -1176,9 +1179,7 @@ class DeterministicEvalScheduler:
                     with suppress(FileNotFoundError):
                         s_item_now = self.workflow.exploration_pool.get(s_eid)
                         s_fp = s_item_now.submitted_workspace_fingerprint or ""
-                        is_mature_base_cal = (
-                            s_eid == BASELINE_ID and s_item_now.status == "mature"
-                        )
+                        is_mature_base_cal = s_eid == BASELINE_ID and s_item_now.status == "mature"
                     stolen_mode = live_lease.evaluation_mode
                     new_grp = tuple(available_free[:needed])
                     del available_free[:needed]
@@ -2589,6 +2590,7 @@ class DeterministicEvalScheduler:
         logger.warning("Deterministic evaluator escalated to Experimenter LLM: {}", cleaned)
         self.fault_reason = cleaned
         self.workflow.save_checkpoint()
+        self.workflow.ensure_worker_pool_capacity()
         publish_runtime_hook_alert(self.workflow, f"Deterministic evaluator alert: {cleaned}")
         if urgent_watchdog and self.workflow.watchdog_sidecar_running:
             self.workflow.request_watchdog_review(
