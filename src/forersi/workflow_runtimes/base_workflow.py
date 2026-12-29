@@ -27,6 +27,7 @@ from loguru import logger
 from forersi.agent_runtimes import canonical_harness_name
 from forersi.agent_runtimes.account_profiles import (
     ISOLATED_PROFILE_HARNESSES,
+    resolve_member_session_oauth_profile_id,
     resolve_profile_config_dir,
     select_member_session_api_key,
 )
@@ -39,7 +40,6 @@ from forersi.agent_runtimes.lifecycle.cache_lifecycle import (
     EndpointCacheSamplePool,
     resolve_vendor_cache_profile,
 )
-from forersi.agent_runtimes.session_profiles import resolve_member_session_oauth_profile_id
 from forersi.agent_runtimes.usage.store import (
     parse_member_seat_and_generation,
     resolve_canonical_member_target,

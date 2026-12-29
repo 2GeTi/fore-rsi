@@ -107,7 +107,7 @@ forersi stop --ssh gpu-box --session sglang-opt
 | `--reference SESSION [...]` | 无 | 启动 / 预检 | 以只读方式挂载一个或多个历史会话名或目录，支持空格、逗号或重复传参（详见[用户指南](guide_zh.md#延续历史会话与跨机迁移)） |
 | `--skill TARGET [...]` | 无 | 启动 / 恢复 / 预检 | 按显式路径、短名或分类相对路径挂载可选 Agent Skill，按优先级依次检索显式路径、`local/skills/`、项目 `skills/`、`<user_config_dir>/skills/` 与随包内置 `skills/`。支持展开父级目录、快照至 `<session>/runtime/skills/`（`resume` 时增量追加），在四后端隔离宿主机无关个人技能，且跳过盲审 `Checker` 与 `check` 走查（仅在 `--task` 提名字不会加载） |
 | `--knowledge TARGET [...]` | 无 | 启动 / 恢复 / 预检 | 按显式路径、包名或 `<pkg>/<category>` 切片挂载只读知识包，按优先级依次检索显式路径、`local/knowledge/`、项目 `knowledge/`、`<user_config_dir>/knowledge/` 与随包内置 `knowledge/`。校验九小节 `index.md` 目录树，合并 `local/knowledge/` 配套叠加文件至 `<session>/runtime/knowledge/`（`resume` 时增量追加），且跳过盲审 `Checker` 与 `check` 走查（见[知识库说明](../knowledge/README_zh.md)） |
-| `--account-profile SPEC [...]` | 全部已保存账号 | 启动 / 恢复 | 按邮箱标签或目录 ID（`default`、`acct-*`）限定当前会话启用的 OAuth 账号子集或绑定 `<seat>=<profile>`（`<seat>=all` 解除单席位绑定），支持 `agy:`、`codex:`、`claude:`、`pi:` 前缀 |
+| `--account-profile SPEC [...]` | 全部已保存账号 | 启动 / 恢复 | 按邮箱标签或目录 ID（`default`、`acct-*`）限定当前会话启用的 OAuth 账号子集、绑定 `<seat>=<profile>`（`<seat>=all` 解除单席位绑定），或通过 `<profile>@expires=<YYYY-MM-DD\|ISO\|none>` 声明/清除账号会员永久到期日，支持 `agy:`、`codex:`、`claude:`、`pi:` 前缀 |
 | `--harness {pi,codex,claude,agy}` | `pi` | 启动 / 预检 | 未按角色单独指定后端时的默认 CLI 后端（同时兼容 `antigravity` 全称） |
 | `--model STR` | 后端默认 | 启动 / 恢复 / 预检 | 入口角色（或 `check` 只读认知走查）使用的模型标识（`agy` OAuth/ADC 默认 `gemini-4-neon`） |
 | `--effort LEVEL` | 后端默认 | 启动 / 恢复 / 预检 | 入口角色或 `check` 只读走查的推理强度：`agy` 支持 `low` 至 `xhigh`（默认 `high`），`claude` 支持 `low` 至 `max`（默认 `medium`），`codex` 支持 `minimal` 至 `xhigh`（默认 `medium`），`pi` 支持 `off` 至 `max`（默认 `medium`）；不支持的组合以退出码 `2` 拦截 |
@@ -116,11 +116,12 @@ forersi stop --ssh gpu-box --session sglang-opt
 | `--auto-resume-on-quota-reset` | `False` | 启动 / 恢复 | 在服务商滚动额度重置到期后自动从断点续跑，并在宿主进程意外终止时自动拉起 |
 | `--pause-after-cost USD` | 无 | 启动 / 恢复 | 从本次启动或恢复起再累计花满 `USD` 美元后自动无损暂停复盘。在 `rsi-default` 上按内外层合并花费判定，对所有智能体不可见且不改总预算，配额自动续跑沿用原水位，触发或普通 `forersi resume` 后清零 |
 
-每条 `--account-profile` 参数以 `0600` 权限写入 `<session>/runtime/harnesses/<harness>/oauth_profiles.json`，不改写宿主机全局 `active.json`。你可以传入启用账号列表（如 `codex:default,acct-99a1b2c3`），或单传 `<seat>=<profile>` 固定指定席位及其 `-2`、`-3` 换班后代（其余席位继续共享其他已保存账号）。在 `resume` 时传 `<seat>=all` 可解除单席位固定，传 `agy:all` 则重新启用全部已保存账号并清空旧绑定：
+每条 `--account-profile` 参数以 `0600` 权限写入 `<session>/runtime/harnesses/<harness>/oauth_profiles.json`，不改写宿主机全局 `active.json`。你可以传入启用账号列表（如 `codex:default,acct-99a1b2c3`），或单传 `<seat>=<profile>` 固定指定席位及其 `-2`、`-3` 换班后代（其余席位继续共享其他已保存账号），或传 `<profile>@expires=<YYYY-MM-DD|ISO|none>` 在账号持久化元数据中写入/清除会员永久断续日（按真实物理截止 `min(周刷时间, 会员到期日)` 与余量排序，永久断续在同一紧迫小时内决胜）；在 `resume` 时传 `<seat>=all` 可解除单席位固定，传 `agy:all` 则重新启用全部已保存账号并清空旧绑定：
 
 ```bash
 forersi --session multi-acct --harness agy \
   --account-profile agy:explorers/explorer-1=alice@example.com \
+  --account-profile agy:bob@example.com@expires=2026-12-31 \
   --account-profile codex:default,acct-99a1b2c3
 ```
 

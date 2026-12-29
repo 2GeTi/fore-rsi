@@ -2086,7 +2086,7 @@ def handle_remote_control_command(
                     [
                         remote_python,
                         "-m",
-                        "forersi.agent_runtimes.session_profiles",
+                        "forersi.agent_runtimes.account_profiles.pool_snapshot",
                         "--apply-account-control",
                         str(target_workflow_dir),
                         payload_b64,
@@ -2105,7 +2105,7 @@ def refresh_remote_account_pools_snapshot(
     background: bool = False,
     child_tracker: _RemoteChildProcessTracker,
 ) -> None:
-    """Invoke `forersi.agent_runtimes.session_profiles --snapshot-remote-accounts` on the remote host."""
+    """Invoke `forersi.agent_runtimes.account_profiles.pool_snapshot --snapshot-remote-accounts` on the remote host."""
     record_file = session_directory / "runtime" / "workflow.json"
     raw_record = _read_json(record_file)
     remote_python = resolve_workflow_record_python(
@@ -2115,7 +2115,7 @@ def refresh_remote_account_pools_snapshot(
     argv = [
         remote_python,
         "-m",
-        "forersi.agent_runtimes.session_profiles",
+        "forersi.agent_runtimes.account_profiles.pool_snapshot",
         "--snapshot-remote-accounts",
         str(session_directory),
     ]

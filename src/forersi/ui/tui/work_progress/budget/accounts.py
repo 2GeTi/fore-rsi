@@ -7,15 +7,18 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import math
 import os
 import random
 import subprocess
 import sys
 import tempfile
+import time
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Literal
 
@@ -31,32 +34,32 @@ from forersi.agent_runtimes.account_profiles import (
     ISOLATED_PROFILE_HARNESSES,
     DesktopAgyAccountStatus,
     SavedAccountProfile,
+    SeatAccountBinding,
     active_account_profile_stamp,
+    apply_account_pool_action,
     clear_session_auth_override,
     configure_session_oauth_mode,
     delete_account_profile,
     describe_session_auth,
+    describe_session_oauth_pool,
+    format_seat_model_family,
     harness_model_matches_quota_key,
     has_explicit_env_credentials,
     import_desktop_agy_account,
     inspect_desktop_agy_account,
     list_account_profiles,
+    load_account_pool_snapshot,
     parse_member_seat_and_generation,
     profile_exhausted_models,
+    summarize_matched_model_bucket_quota,
 )
 from forersi.agent_runtimes.authentication import run_isolated_or_default_sign_in
 from forersi.agent_runtimes.quota_monitor import (
+    SUBSCRIPTION_EXPIRY_DRAIN_HORIZON_SECONDS,
+    SUBSCRIPTION_EXPIRY_STALE_GRACE_SECONDS,
     AccountQuota,
     has_depleted_model_bucket,
     refresh_account,
-)
-from forersi.agent_runtimes.session_profiles import (
-    SeatAccountBinding,
-    apply_account_pool_action,
-    describe_session_oauth_pool,
-    format_seat_model_family,
-    load_account_pool_snapshot,
-    summarize_matched_model_bucket_quota,
 )
 from forersi.agent_runtimes.usage.summary import TokenUsage, format_token_count, format_usd
 from forersi.ui.tui.tui_runner import active_terminal_session_name
@@ -710,6 +713,16 @@ class SavedProfileRow(Vertical):
             line.append(badge, style=f"bold {COLOR_SKY}")
         if not in_pool:
             line.append(" [未入池]" if self.is_zh else " [standby]", style="dim")
+        if (exp_ts := profile.subscription_expires_at) is not None and math.isfinite(exp_ts):
+            now_ts = time.time()
+            if exp_ts + SUBSCRIPTION_EXPIRY_STALE_GRACE_SECONDS > now_ts:
+                exp_md = ""
+                with suppress(OSError, OverflowError, ValueError):
+                    exp_md = datetime.fromtimestamp(exp_ts).strftime("%m-%d")
+                if exp_md:
+                    imminent = (exp_ts - now_ts) <= SUBSCRIPTION_EXPIRY_DRAIN_HORIZON_SECONDS
+                    exp_badge = f" [会员 {exp_md} 到期]" if self.is_zh else f" [sub ends {exp_md}]"
+                    line.append(exp_badge, style=f"bold {COLOR_AMBER}" if imminent else "dim")
         bound = self.seats_by_profile.get(profile.profile_id, ())
         if bound:
             shown = ", ".join(bound)

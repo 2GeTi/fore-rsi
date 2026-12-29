@@ -133,7 +133,7 @@ async def run_new_workflow(config: Config, terminal: TuiRunner, arguments: Seque
         session_dir = WorkflowRunner.session_directory(config.output_dir, name)
         try:
             if config.workflow.account_profiles:
-                from forersi.agent_runtimes.session_profiles import (
+                from forersi.agent_runtimes.account_profiles import (
                     apply_cli_session_account_profiles,
                 )
 
@@ -244,7 +244,7 @@ async def resume_existing_workflow(
             and "--account-profile" in supplied_options
             and config.workflow.account_profiles
         ):
-            from forersi.agent_runtimes.session_profiles import apply_cli_session_account_profiles
+            from forersi.agent_runtimes.account_profiles import apply_cli_session_account_profiles
 
             apply_cli_session_account_profiles(
                 session_dir,

@@ -436,7 +436,7 @@ def validate_session_launch_state(
                     f"{config.workflow.entry_effort!r} (supported: {supported_list})."
                 )
         if config.workflow.account_profiles:
-            from forersi.agent_runtimes.session_profiles import validate_cli_account_profile_specs
+            from forersi.agent_runtimes.account_profiles import validate_cli_account_profile_specs
 
             try:
                 validate_cli_account_profile_specs(

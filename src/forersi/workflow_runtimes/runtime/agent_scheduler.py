@@ -23,25 +23,24 @@ from forersi.agent_runtimes.account_profiles import (
     clear_profile_quota_exhaustion,
     extract_quota_reset_hint,
     extract_quota_reset_timestamp,
+    failover_member_oauth_profile,
     harness_model_matches_quota_key,
+    has_healthy_session_oauth_profile,
     inspect_local_harness_account,
     is_profile_model_exhausted,
+    list_session_enabled_profiles,
+    needs_post_ignition_quota_refresh,
     profile_exhausted_models,
+    reconcile_seat_oauth_lease_after_turn,
     record_profile_quota_exhausted,
     resolve_effective_harness_model,
     resolve_quota_exhaustion_key,
 )
 from forersi.agent_runtimes.authentication import default_effort_for_harness_model
 from forersi.agent_runtimes.quota_monitor import (
+    needs_active_quota_refresh,
     query_depleted_profile_reset_at,
     schedule_session_pool_quota_probe,
-)
-from forersi.agent_runtimes.session_profiles import (
-    failover_member_oauth_profile,
-    has_healthy_session_oauth_profile,
-    list_session_enabled_profiles,
-    needs_post_ignition_quota_refresh,
-    reconcile_seat_oauth_lease_after_turn,
 )
 from forersi.agent_runtimes.usage.saved_transcript import discover_saved_members
 from forersi.agent_runtimes.usage.store import parse_member_seat_and_generation
@@ -1131,7 +1130,27 @@ class AgentScheduler:
                         enabled,
                         model=healthy_model,
                         only_profile_ids=(resolved_profile,),
+                        active_profile_ids=(resolved_profile,),
                         min_checked_at=completed_at,
+                    )
+                elif await asyncio.to_thread(
+                    needs_active_quota_refresh,
+                    harness,
+                    resolved_profile,
+                    now=completed_at,
+                ):
+                    enabled = await asyncio.to_thread(
+                        list_session_enabled_profiles,
+                        harness,
+                        runtime.workflow_directory,
+                    )
+                    schedule_session_pool_quota_probe(
+                        runtime.workflow_directory,
+                        harness,
+                        enabled,
+                        model=healthy_model,
+                        only_profile_ids=(resolved_profile,),
+                        active_profile_ids=(resolved_profile,),
                     )
                 allow_switch = not runtime.has_saved_conversation()
                 yielded_to = await asyncio.to_thread(

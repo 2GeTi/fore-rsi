@@ -32,6 +32,7 @@ from typing import Literal, Protocol
 
 from loguru import logger
 
+from forersi.agent_runtimes.account_profiles import REMOTE_ACCOUNT_CONTROL_FILENAME
 from forersi.agent_runtimes.base_runtime import (
     AGENT_SEAT_TOOL_CALLS_METADATA_KEY,
     AGENT_STATE_METADATA_KEY,
@@ -39,7 +40,6 @@ from forersi.agent_runtimes.base_runtime import (
     member_pane_key,
     parse_member_pane_key,
 )
-from forersi.agent_runtimes.session_profiles import REMOTE_ACCOUNT_CONTROL_FILENAME
 from forersi.agent_runtimes.usage.saved_transcript import (
     discover_saved_members,
     member_transcript_signature,

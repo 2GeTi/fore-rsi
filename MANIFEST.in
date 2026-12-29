@@ -11,7 +11,7 @@ recursive-include tasks *.md
 recursive-include tasks *.csv.gz *.txt
 graft skills
 graft knowledge
-include src/forersi/py.typed src/forersi/ui/web/README.md
+include src/forersi/py.typed
 graft src/forersi/workflows
 recursive-include src/forersi/reporting/templates *.j2
 recursive-include src/forersi/ui/tui/assets *.png

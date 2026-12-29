@@ -37,7 +37,7 @@ For prebuilt wheels or virtual-environment `pip install -e .` instructions, see 
 | `knowledge/`, `skills/` | Packaged read-only domain knowledge packages (`general`, `inference`, `quantum`, `workflows`) with runnable `verify_probe.py` scripts and optional Agent Skills, paired with Git-ignored `local/knowledge/` and `local/skills/` for private assets. |
 | `src/forersi/agent_runtimes/` | Native CLI adapters (`pi/`, `codex/`, `claude_code/`, `antigravity/` with `telemetry/`), `account_profiles/`, `lifecycle/` (2-compaction 55% window lifecycle and context sizing), `usage/` (pricing, ledgers, transcripts, heritage), and `tools/` (loopback MCP and stdio bridge). |
 | `src/forersi/reporting/` | Live `report.md` and `explorations/frontier_brief.md` generation, comparison tables, and Matplotlib progress charts. |
-| `src/forersi/ui/tui/`, `src/forersi/ui/web/` | Terminal workspace management, the read-only Textual `Work progress` viewer (`work_progress/{graphs,panels,budget,session}/`), and the sibling read-only Web frontend package. |
+| `src/forersi/ui/tui/` | Terminal workspace management and the read-only Textual `Work progress` viewer (`work_progress/{graphs,panels,budget,session}/`). |
 | `src/forersi/utils/` | Layered Jinja2 prompt rendering (`prompt_renderer.py`), atomic file writes, and cross-platform process utilities. |
 | `terminal/` | Built-in Rust terminal multiplexer and workspace server (`terminal/vendor/` holds upstream crates without ForeRSI business logic). |
 | `tests/` | Isolated sandbox real end-to-end lifecycle verification suite (`pytest`, zero mocks and zero isolated internal-function unit tests). |

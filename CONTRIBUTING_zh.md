@@ -37,7 +37,7 @@ uv tool install --python 3.13 --reinstall -e .
 | `knowledge/`、`skills/` | 随包发行的只读领域知识包（`general`、`inference`、`quantum`、`workflows`，配套可运行 `verify_probe.py` 探针）与可选 Agent Skill，并与 Git 忽略的私有目录 `local/knowledge/` 和 `local/skills/` 对称配合。 |
 | `src/forersi/agent_runtimes/` | 原生 Agent CLI 适配层（`pi/`、`codex/`、`claude_code/`、`antigravity/` 及 `telemetry/`）、`account_profiles/`、`lifecycle/`（满 2 次压缩 55% 水位生命周期与上下文预算）、`usage/`（计费、账本、轨迹与跨棒记忆）与 `tools/`（回环 MCP 与 stdio 桥接）。 |
 | `src/forersi/reporting/` | 实时 `report.md` 与 `explorations/frontier_brief.md` 生成、对比表与 Matplotlib 进展曲线。 |
-| `src/forersi/ui/tui/`、`src/forersi/ui/web/` | 终端工作区管理、只读的 Textual `Work progress` 进展查看界面（`work_progress/{graphs,panels,budget,session}/`）及同级只读 Web 前端包。 |
+| `src/forersi/ui/tui/` | 终端工作区管理与只读的 Textual `Work progress` 进展查看界面（`work_progress/{graphs,panels,budget,session}/`）。 |
 | `src/forersi/utils/` | 分层 Jinja2 提示词渲染（`prompt_renderer.py`）、原子文件写入与跨平台进程工具。 |
 | `terminal/` | 内置 Rust 终端复用器与工作区服务端（`terminal/vendor/` 存放上游 crate，不放业务逻辑）。 |
 | `tests/` | 隔离沙盒真实端到端生命周期验证套件（`pytest`，零 Mock、零孤立内部函数单测）。 |

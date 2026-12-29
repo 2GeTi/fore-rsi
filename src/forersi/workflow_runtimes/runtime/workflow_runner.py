@@ -1113,8 +1113,10 @@ class WorkflowRunner:
                 if not set(requested_kb_slugs).issubset(set(saved_kb_slugs)):
                     conflicts.append("--knowledge")
         if "--account-profile" in supplied_options:
-            from forersi.agent_runtimes.session_profiles import (
+            from forersi.agent_runtimes.account_profiles import (
                 describe_session_oauth_pool,
+                list_account_profiles,
+                parse_subscription_expiry_timestamp,
                 validate_cli_account_profile_specs,
             )
 
@@ -1129,7 +1131,9 @@ class WorkflowRunner:
             except ValueError:
                 conflicts.append("--account-profile")
             else:
-                for harness_name, (req_ids, req_assign) in requested_pools.items():
+                for harness_name, req_spec in requested_pools.items():
+                    req_ids = list(req_spec.enabled_profile_ids)
+                    req_assign = req_spec.assignments
                     saved_pool = describe_session_oauth_pool(harness_name, session_root)
                     saved_ids = [p.profile_id for p in saved_pool.enabled_profiles]
                     ids_conflict = bool(req_ids) and (
@@ -1151,7 +1155,30 @@ class WorkflowRunner:
                         else (saved_pool.assignments.get(k) != v)
                         for k, v in req_assign.items()
                     )
-                    if ids_conflict or assign_conflict:
+                    expiry_conflict = False
+                    if req_spec.subscription_expiries:
+                        saved_by_id = {
+                            p.profile_id: p for p in list_account_profiles(harness_name)
+                        }
+                        for pid, raw_exp in req_spec.subscription_expiries.items():
+                            expected_ts = (
+                                parse_subscription_expiry_timestamp(raw_exp, strict=False)
+                                if raw_exp is not None
+                                else None
+                            )
+                            current_ts = (
+                                saved_by_id[pid].subscription_expires_at
+                                if pid in saved_by_id
+                                else None
+                            )
+                            if (expected_ts is None) != (current_ts is None) or (
+                                expected_ts is not None
+                                and current_ts is not None
+                                and abs(expected_ts - current_ts) > 1.0
+                            ):
+                                expiry_conflict = True
+                                break
+                    if ids_conflict or assign_conflict or expiry_conflict:
                         conflicts.append("--account-profile")
                         break
         return conflicts

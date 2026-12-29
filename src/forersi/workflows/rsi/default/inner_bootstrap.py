@@ -33,13 +33,13 @@ from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import ValidationError
 
 from forersi.agent_runtimes import canonical_harness_name, get_agent_runtime_class
+from forersi.agent_runtimes.account_profiles import (
+    export_session_account_profile_specs,
+    seed_child_session_oauth_profiles,
+)
 from forersi.agent_runtimes.authentication import (
     default_effort_for_harness_model,
     default_harness_allocation_model,
-)
-from forersi.agent_runtimes.session_profiles import (
-    export_session_account_profile_specs,
-    seed_child_session_oauth_profiles,
 )
 from forersi.config import ReasoningEffort, WorkflowConfig, user_pricing_path
 from forersi.reporting import BASELINE_ID

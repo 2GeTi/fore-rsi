@@ -16,7 +16,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 保持 `src/forersi/` 与 `terminal/` 层次清晰，每一份可变状态只归属唯一自然宿主：
 
 - 顶层入口收敛：`src/forersi/` 根目录只保留程序入口、共享配置、日志初始化、按需延迟加载的公开 SDK（`__init__.py`）与 PEP 561 类型标记（`py.typed`），子系统实现全部放入对应子包（目录表见[贡献指南](../CONTRIBUTING_zh.md)）。
-- 跨工作流中立边界：`workflow_runtimes/` 保持跨工作流中立，绝不混入特定工作流或特定仓库的业务策略；`agent_runtimes/` 保持为四大原生 CLI 的薄适配层；`ui/tui/` 与 `ui/web/` 视图只读读取会话存储，绝不反向改写运行时文件；不在 `terminal/vendor/` 上游源码内编写 ForeRSI 业务逻辑。
+- 跨工作流中立边界：`workflow_runtimes/` 保持跨工作流中立，绝不混入特定工作流或特定仓库的业务策略；`agent_runtimes/` 保持为四大原生 CLI 的薄适配层；`ui/tui/` 视图只读读取会话存储，绝不反向改写运行时文件；不在 `terminal/vendor/` 上游源码内编写 ForeRSI 业务逻辑。
 - 内置工作流内聚：`src/forersi/workflows/` 下的每个内置工作流包各自声明 `workflow_name` 并维护同级 `README.md`；包内集中管理入口源码、声明式状态机与驱动模块、工具定义与 `prompts/`，并通过 `BaseWorkflow.knowledge` 按包名或子专题切片挂载顶层 `knowledge/` 下的只读知识包。
 - 回环 MCP 职责：本地回环 MCP 工具只用于事务性工作流状态流转、跨工作组唤醒和共享存储写入；角色原生 CLI 自带的命令执行与文件读写不再重复包装。
 

@@ -908,7 +908,7 @@ def mutate_locked_private_json(
     """Atomically read-modify-write `target_file` (`0o600`) under per-file thread + OS file lock.
 
     Called off the `asyncio` event loop (`asyncio.to_thread` or synchronous CLI startup) by
-    `session_profiles` (`oauth_profiles.json`) and session auth writers. Yields a mutable JSON
+    `oauth_pool` (`oauth_profiles.json`) and session auth writers. Yields a mutable JSON
     dictionary copy, persists `0o600` UTF-8 JSON only when modified or absent, and updates
     `_PRIVATE_JSON_CACHE` under `<1us` `_PRIVATE_JSON_LOCK` without holding `_PRIVATE_JSON_LOCK`
     across lock spin-waits, disk I/O, or caller computations.

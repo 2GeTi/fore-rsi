@@ -137,7 +137,7 @@ def default_harness_allocation_model(
     if norm == "antigravity":
         return "gemini-2.5-pro" if _is_agy_api_key_mode(session_directory) else "gemini-4-neon"
     if norm == "pi":
-        from forersi.agent_runtimes.session_profiles import (
+        from forersi.agent_runtimes.account_profiles import (
             healthy_family_canonical_slugs,
             summarize_session_model_family_readiness,
         )

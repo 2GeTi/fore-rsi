@@ -98,7 +98,7 @@ class WorkflowConfig:
         tuple[str, ...],
         arg(name="knowledge", prefix_name=False, help_behavior_hint=""),
     ] = ()
-    # Optional isolated OAuth account profile ID(s), `[<harness>:]<profile_id>[,...]` subset, or `[<harness>:]<seat>=<profile_id>` bindings enabled for this session.
+    # Optional isolated OAuth account profile subset `[<harness>:]<profile_id>[,...]`, seat pin `<seat>=<profile_id>`, or subscription expiry `<profile_id>@expires=<YYYY-MM-DD|none>`.
     account_profiles: Annotated[
         tuple[str, ...],
         arg(name="account-profile", prefix_name=False, help_behavior_hint=""),

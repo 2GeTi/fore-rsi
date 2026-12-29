@@ -22,7 +22,10 @@ from forersi.agent_runtimes import AgentTool, canonical_harness_name, create_age
 from forersi.agent_runtimes.account_profiles import (
     ISOLATED_PROFILE_HARNESSES,
     SIGNED_OUT_PROFILE_ID,
+    bind_member_session_oauth_lease,
     clear_profile_quota_exhaustion,
+    failover_member_oauth_profile,
+    has_pending_seat_assignment_switch,
     record_profile_quota_exhausted,
 )
 from forersi.agent_runtimes.base_runtime import (
@@ -33,11 +36,6 @@ from forersi.agent_runtimes.base_runtime import (
 from forersi.agent_runtimes.lifecycle.cache_lifecycle import (
     WindowLifecycleDecision,
     evaluate_window_lifecycle,
-)
-from forersi.agent_runtimes.session_profiles import (
-    bind_member_session_oauth_lease,
-    failover_member_oauth_profile,
-    has_pending_seat_assignment_switch,
 )
 from forersi.agent_runtimes.tools.tool_mcp import register_agent_tool
 from forersi.agent_runtimes.tools.tool_output_folding import fold_oversized_mcp_result

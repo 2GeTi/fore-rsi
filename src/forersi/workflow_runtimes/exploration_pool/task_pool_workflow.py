@@ -3062,7 +3062,7 @@ def _build_startup_intake_context(
     1-2 tool calls without exploratory `read_file` / `ls` / `nproc` shell probes or guessing
     signed-in OAuth model-family health when `--model` is omitted.
     """
-    from forersi.agent_runtimes.session_profiles import (
+    from forersi.agent_runtimes.account_profiles import (
         format_session_model_family_readiness_line,
     )
 

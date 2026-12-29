@@ -3583,7 +3583,7 @@ class ExperimentLeaseTable:
             self._set_worker_saved_agent_name(worker_index, successor_name)
             self._transfer_owned_leases(prior_short, successor_name)
             if pending_acct_switch:
-                from forersi.agent_runtimes.session_profiles import bind_member_session_oauth_lease
+                from forersi.agent_runtimes.account_profiles import bind_member_session_oauth_lease
 
                 await asyncio.to_thread(
                     bind_member_session_oauth_lease,

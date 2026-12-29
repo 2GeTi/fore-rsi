@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Contract tests for `reporting/` outputs, charts, headless `WorkProgressApp` TUI, and `ui/web`."""
+"""Contract tests for `reporting/` outputs, charts, and headless `WorkProgressApp` TUI."""
 
 from __future__ import annotations
 

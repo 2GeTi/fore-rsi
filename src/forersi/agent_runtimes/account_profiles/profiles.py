@@ -6,17 +6,25 @@
 from __future__ import annotations
 
 import json
+import math
 import os
+import re
 import threading
 import time
 from collections import OrderedDict
-from collections.abc import Collection, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, replace
+from datetime import UTC, date, datetime
 from hashlib import sha256
 from pathlib import Path
 
-from forersi.utils.paths import read_json_object, write_private_bytes, write_private_text
+from forersi.utils.paths import (
+    exclusive_file_lock,
+    read_json_object,
+    write_private_bytes,
+    write_private_text,
+)
 from forersi.workflow_runtimes.exploration_pool.task_state import normalize_budget_harness_key
 
 from .inspection import (
@@ -44,6 +52,7 @@ from .inspection import (
 from .provisioning import (
     PROFILE_METADATA_FILENAME,
     active_account_profile_id,
+    harness_profiles_root,
     is_promoted_profile_dir,
     isolated_profiles_directory,
     prepare_staged_login_directory,
@@ -61,6 +70,7 @@ from .quota_state import (
 )
 
 __all__ = [
+    "DEFAULT_PROFILE_METADATA_FILENAME",
     "DesktopAgyAccountStatus",
     "SavedAccountProfile",
     "account_key",
@@ -72,9 +82,27 @@ __all__ = [
     "inspect_desktop_agy_account",
     "inspect_local_harness_account",
     "list_account_profiles",
+    "parse_subscription_expiry_timestamp",
     "pi_profile_model_tier",
+    "set_account_profile_subscription_expiry",
     "sign_out_active_profile",
 ]
+
+DEFAULT_PROFILE_METADATA_FILENAME = "default_profile.json"
+AGY_MEMBERSHIP_LEDGER_ENV_VAR = "FORERSI_AGY_MEMBERSHIP_LEDGER"
+_SUBSCRIPTION_EXPIRY_CLEAR_TOKENS: frozenset[str] = frozenset({"", "none", "null", "clear", "-"})
+_SUBSCRIPTION_EXPIRY_METADATA_KEYS: tuple[str, ...] = (
+    "subscription_expires_at",
+    "membership_expires_at",
+    "expires_at",
+    "expires_date",
+)
+_AUTO_RENEW_ACTIVE_TOKENS: frozenset[str] = frozenset({"true", "1", "yes", "on", "active", "enabled"})
+_LEDGER_EXPIRING_AUTO_RENEW_TOKENS: frozenset[str] = frozenset(
+    {"canceled", "cancelled", "unconfirmed"}
+)
+_ISO_CALENDAR_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_MAX_SUBSCRIPTION_EXPIRY_EPOCH: float = datetime(2200, 1, 1, tzinfo=UTC).timestamp()
 
 
 _MAX_PROFILE_LIST_CACHE_ENTRIES = 32
@@ -82,6 +110,10 @@ _PROFILE_LIST_CACHE_LOCK = threading.Lock()
 _PROFILE_LIST_CACHE: OrderedDict[
     tuple[str, str],
     tuple[tuple[object, ...], float, float | None, tuple[SavedAccountProfile, ...]],
+] = OrderedDict()
+_MEMBERSHIP_LEDGER_CACHE: OrderedDict[
+    Path,
+    tuple[tuple[int, int], dict[str, float]],
 ] = OrderedDict()
 
 
@@ -98,6 +130,376 @@ class SavedAccountProfile:
     exhausted_models: tuple[tuple[str, float | None], ...] = ()
     fingerprint: str = ""
     quota_account_key: str = ""
+    subscription_expires_at: float | None = None
+
+
+def _validate_subscription_expiry_epoch(
+    epoch: float,
+    *,
+    raw_label: object,
+    strict: bool,
+) -> float | None:
+    """Validate that `epoch` is a representable Unix-seconds timestamp within `(0, 2200-01-01]`."""
+    if not math.isfinite(epoch) or epoch <= 0.0 or epoch > _MAX_SUBSCRIPTION_EXPIRY_EPOCH:
+        if strict:
+            raise ValueError(
+                f"Subscription expiry {raw_label!r} is out of valid range "
+                "(expected YYYY-MM-DD, ISO-8601 timestamp, or Unix seconds)."
+            )
+        return None
+    try:
+        datetime.fromtimestamp(epoch)
+    except (OSError, OverflowError, ValueError) as err:
+        if strict:
+            raise ValueError(
+                f"Subscription expiry {raw_label!r} is not a representable timestamp."
+            ) from err
+        return None
+    return epoch
+
+
+def parse_subscription_expiry_timestamp(
+    raw_value: object,
+    *,
+    strict: bool = False,
+) -> float | None:
+    """Parse a permanent subscription expiry date/timestamp into a Unix epoch, or `None` when absent.
+
+    Accepts calendar dates (`YYYY-MM-DD`, interpreted as `23:59:59` local time so same-day
+    subscriptions stay drainable through the final day), ISO-8601 timestamps (with `Z` or offset),
+    or positive Unix-second numbers. Rejects millisecond/overflow timestamps and malformed inputs
+    when `strict=True`.
+    """
+    if raw_value is None:
+        return None
+    if isinstance(raw_value, bool):
+        if strict:
+            raise ValueError(f"Invalid subscription expiry value: {raw_value!r}.")
+        return None
+    if isinstance(raw_value, int | float):
+        return _validate_subscription_expiry_epoch(
+            float(raw_value),
+            raw_label=raw_value,
+            strict=strict,
+        )
+    if not isinstance(raw_value, str):
+        if strict:
+            raise ValueError(f"Invalid subscription expiry value: {raw_value!r}.")
+        return None
+    cleaned = raw_value.strip()
+    if cleaned.lower() in _SUBSCRIPTION_EXPIRY_CLEAR_TOKENS:
+        return None
+    if _ISO_CALENDAR_DATE_RE.match(cleaned):
+        try:
+            parsed_date = date.fromisoformat(cleaned)
+        except ValueError as err:
+            if strict:
+                raise ValueError(
+                    f"Invalid subscription expiry date {cleaned!r} (expected YYYY-MM-DD)."
+                ) from err
+            return None
+        local_tz = datetime.now().astimezone().tzinfo
+        epoch = datetime(
+            parsed_date.year,
+            parsed_date.month,
+            parsed_date.day,
+            23,
+            59,
+            59,
+            tzinfo=local_tz,
+        ).timestamp()
+        return _validate_subscription_expiry_epoch(epoch, raw_label=cleaned, strict=strict)
+    iso_candidate = f"{cleaned[:-1]}+00:00" if cleaned.endswith(("Z", "z")) else cleaned
+    try:
+        parsed_dt = datetime.fromisoformat(iso_candidate)
+    except ValueError as err:
+        numeric_value: float | None = None
+        with suppress(ValueError):
+            numeric_value = float(cleaned)
+        if numeric_value is not None:
+            return _validate_subscription_expiry_epoch(
+                numeric_value,
+                raw_label=cleaned,
+                strict=strict,
+            )
+        if strict:
+            raise ValueError(
+                f"Invalid subscription expiry {cleaned!r} "
+                "(expected YYYY-MM-DD, ISO-8601 timestamp, or 'none')."
+            ) from err
+        return None
+    if parsed_dt.tzinfo is None:
+        parsed_dt = parsed_dt.astimezone()
+    return _validate_subscription_expiry_epoch(
+        parsed_dt.timestamp(),
+        raw_label=cleaned,
+        strict=strict,
+    )
+
+
+def _is_metadata_auto_renew(metadata: Mapping[str, object] | None) -> bool:
+    """Return `True` when profile metadata explicitly declares active auto-renewal."""
+    if not isinstance(metadata, Mapping):
+        return False
+    raw_auto_renew = metadata.get("auto_renew")
+    return raw_auto_renew is True or (
+        isinstance(raw_auto_renew, str)
+        and raw_auto_renew.strip().lower() in _AUTO_RENEW_ACTIVE_TOKENS
+    )
+
+
+def _read_profile_subscription_expiry(metadata: Mapping[str, object] | None) -> float | None:
+    """Return permanent subscription cutoff epoch from profile metadata, or `None` if auto-renewing/unset."""
+    if not isinstance(metadata, Mapping) or _is_metadata_auto_renew(metadata):
+        return None
+    for key in _SUBSCRIPTION_EXPIRY_METADATA_KEYS:
+        if (
+            (raw_val := metadata.get(key)) is not None
+            and (parsed := parse_subscription_expiry_timestamp(raw_val, strict=False)) is not None
+        ):
+            return parsed
+    return None
+
+
+def resolve_agy_membership_ledger_path(*, home: Path | None = None) -> Path:
+    """Return optional local `agy_membership_ledger.json` path (overridable via env var)."""
+    if override := os.environ.get(AGY_MEMBERSHIP_LEDGER_ENV_VAR, "").strip():
+        return Path(override).expanduser()
+    return resolve_host_home(home) / ".gemini" / "antigravity" / "agy_membership_ledger.json"
+
+
+def _read_agy_membership_ledger_expiries(*, home: Path | None = None) -> dict[str, float]:
+    """Read `{email_lower: expiry_epoch}` fallback entries from local `agy_membership_ledger.json`."""
+    ledger_path = resolve_agy_membership_ledger_path(home=home)
+    sig = _stat_pair(ledger_path)
+    if sig == (0, 0):
+        with _PROFILE_LIST_CACHE_LOCK:
+            _MEMBERSHIP_LEDGER_CACHE.pop(ledger_path, None)
+        return {}
+    with _PROFILE_LIST_CACHE_LOCK:
+        cached = _MEMBERSHIP_LEDGER_CACHE.get(ledger_path)
+        if cached is not None and cached[0] == sig:
+            _MEMBERSHIP_LEDGER_CACHE.move_to_end(ledger_path)
+            return cached[1]
+    raw_payload = read_json_object(ledger_path)
+    parsed: dict[str, float] = {}
+    if isinstance(raw_payload, Mapping) and isinstance(
+        raw_accounts := raw_payload.get("accounts"), Mapping
+    ):
+        for raw_email, raw_entry in raw_accounts.items():
+            if not isinstance(raw_email, str) or not isinstance(raw_entry, Mapping):
+                continue
+            email_key = raw_email.strip().lower()
+            if "@" not in email_key:
+                continue
+            raw_renew = str(raw_entry.get("autoRenew") or "").strip().lower()
+            if raw_renew not in _LEDGER_EXPIRING_AUTO_RENEW_TOKENS:
+                continue
+            raw_exp = (
+                raw_entry.get("expiresDate")
+                or raw_entry.get("subscription_expires_at")
+                or raw_entry.get("expires_at")
+            )
+            if raw_exp is None:
+                continue
+            if (epoch := parse_subscription_expiry_timestamp(raw_exp, strict=False)) is not None:
+                parsed[email_key] = epoch
+    with _PROFILE_LIST_CACHE_LOCK:
+        _MEMBERSHIP_LEDGER_CACHE[ledger_path] = (sig, parsed)
+        _MEMBERSHIP_LEDGER_CACHE.move_to_end(ledger_path)
+        while len(_MEMBERSHIP_LEDGER_CACHE) > _MAX_PROFILE_LIST_CACHE_ENTRIES:
+            _MEMBERSHIP_LEDGER_CACHE.popitem(last=False)
+    return parsed
+
+
+def _has_explicit_expiry_clear(metadata: Mapping[str, object] | None) -> bool:
+    """Return `True` when profile metadata explicitly cleared expiry (`subscription_expires_at: null`)."""
+    return (
+        isinstance(metadata, Mapping)
+        and "subscription_expires_at" in metadata
+        and metadata.get("subscription_expires_at") is None
+    )
+
+
+def _lookup_ledger_expiry(
+    emails: Sequence[str],
+    ledger_expiries: Mapping[str, float],
+) -> float | None:
+    """Return earliest matching ledger expiry across candidate email strings."""
+    if not ledger_expiries:
+        return None
+    matches = [
+        ledger_expiries[cleaned]
+        for raw in emails
+        if isinstance(raw, str) and "@" in raw and (cleaned := raw.strip().lower()) in ledger_expiries
+    ]
+    return min(matches) if matches else None
+
+
+def _resolve_profile_subscription_expiry(
+    metadata: Mapping[str, object] | None,
+    *,
+    emails: Sequence[str] = (),
+    ledger_expiries: Mapping[str, float] | None = None,
+) -> float | None:
+    """Resolve expiry with explicit metadata override (`auto_renew`, value, or explicit `null`) above ledger fallback."""
+    if _is_metadata_auto_renew(metadata) or _has_explicit_expiry_clear(metadata):
+        return None
+    if (explicit := _read_profile_subscription_expiry(metadata)) is not None:
+        return explicit
+    return _lookup_ledger_expiry(emails, ledger_expiries) if ledger_expiries else None
+
+
+def _write_profile_expiry_metadata(
+    meta_path: Path,
+    stored_value: str | float | None,
+    *,
+    unlink_when_empty: bool,
+    preserve_explicit_clear: bool = False,
+) -> None:
+    """Atomically write or clear `subscription_expires_at` keys in one profile metadata file."""
+    existing = dict(read_json_object(meta_path) or {})
+    for alias in _SUBSCRIPTION_EXPIRY_METADATA_KEYS:
+        existing.pop(alias, None)
+    if stored_value is not None:
+        existing["subscription_expires_at"] = stored_value
+        existing.pop("auto_renew", None)
+        write_private_text(meta_path, json.dumps(existing, indent=2, ensure_ascii=False) + "\n")
+    elif preserve_explicit_clear:
+        existing["subscription_expires_at"] = None
+        write_private_text(meta_path, json.dumps(existing, indent=2, ensure_ascii=False) + "\n")
+    elif existing or not unlink_when_empty:
+        write_private_text(meta_path, json.dumps(existing, indent=2, ensure_ascii=False) + "\n")
+    else:
+        with suppress(OSError):
+            meta_path.unlink(missing_ok=True)
+
+
+def _default_profile_metadata_path(normalized_harness: str, *, home: Path | None = None) -> Path:
+    """Return `<state_root>/account_profiles/<harness>/default_profile.json` without touching host dirs."""
+    return harness_profiles_root(normalized_harness, home=home) / DEFAULT_PROFILE_METADATA_FILENAME
+
+
+def _merge_subscription_expiry(*values: float | None) -> float | None:
+    """Return the earliest non-`None` permanent subscription expiry across deduplicated profiles."""
+    present = [v for v in values if v is not None]
+    return min(present) if present else None
+
+
+def set_account_profile_subscription_expiry(
+    harness_key: str,
+    profile_id: str,
+    expires_at: str | float | int | None,
+    *,
+    home: Path | None = None,
+) -> float | None:
+    """Persist or clear permanent `subscription_expires_at` metadata for one saved account profile.
+
+    Writes `<profile_dir>/.forersi-profile.json` for isolated profiles or
+    `<state_root>/account_profiles/<harness>/default_profile.json` for `default` under the harness
+    provisioning lock, leaving host native CLI config directories untouched. Also synchronizes any
+    same-fingerprint twin (`default` <-> isolated `acct-*`) so clearing or extending an expiry date
+    never revives a stale date from the hidden twin file.
+    """
+    normalized = normalize_budget_harness_key(harness_key)
+    if normalized not in ISOLATED_PROFILE_HARNESSES:
+        raise ValueError(f"Harness {harness_key!r} does not support account profile metadata.")
+    clean_id = profile_id.strip()
+    if not clean_id or clean_id == SIGNED_OUT_PROFILE_ID:
+        raise ValueError(f"Invalid account profile identifier {profile_id!r}.")
+
+    parsed_epoch = (
+        parse_subscription_expiry_timestamp(expires_at, strict=True)
+        if expires_at is not None
+        else None
+    )
+    stored_value: str | float | None = None
+    if parsed_epoch is not None:
+        if isinstance(expires_at, str) and expires_at.strip():
+            stored_value = expires_at.strip()
+        else:
+            stored_value = round(parsed_epoch, 3)
+
+    resolved_home = resolve_host_home(home)
+    profiles_root = harness_profiles_root(normalized, home=resolved_home)
+    lock_path = profiles_root / ".provisioning.lock"
+    preserve_clear = stored_value is None and normalized == "antigravity"
+    with exclusive_file_lock(lock_path):
+        default_dir = default_harness_config_dir(normalized, home=resolved_home)
+        default_meta_path = _default_profile_metadata_path(normalized, home=resolved_home)
+        profiles_dir = isolated_profiles_directory(normalized, home=resolved_home)
+        target_fingerprint = ""
+        updated_isolated_dirs: set[Path] = set()
+
+        if clean_id == "default":
+            target_fingerprint = inspect_profile_directory(
+                normalized, default_dir, is_default=True, home=resolved_home
+            ).fingerprint
+            _write_profile_expiry_metadata(
+                default_meta_path,
+                stored_value,
+                unlink_when_empty=True,
+                preserve_explicit_clear=preserve_clear,
+            )
+        else:
+            profile_dir = profiles_dir / clean_id
+            if not is_promoted_profile_dir(profile_dir):
+                raise ValueError(
+                    f"Account profile {clean_id!r} was not found among isolated {normalized} profiles."
+                )
+            resolved_profile_dir = profile_dir.resolve()
+            target_fingerprint = inspect_profile_directory(
+                normalized, resolved_profile_dir, is_default=False, home=resolved_home
+            ).fingerprint
+            _write_profile_expiry_metadata(
+                resolved_profile_dir / PROFILE_METADATA_FILENAME,
+                stored_value,
+                unlink_when_empty=False,
+                preserve_explicit_clear=preserve_clear,
+            )
+            updated_isolated_dirs.add(resolved_profile_dir)
+            if (
+                target_fingerprint
+                and inspect_profile_directory(
+                    normalized, default_dir, is_default=True, home=resolved_home
+                ).fingerprint
+                == target_fingerprint
+            ):
+                _write_profile_expiry_metadata(
+                    default_meta_path,
+                    stored_value,
+                    unlink_when_empty=True,
+                    preserve_explicit_clear=preserve_clear,
+                )
+
+        if target_fingerprint and profiles_dir.is_dir():
+            for entry_dir in sorted(profiles_dir.iterdir()):
+                if (
+                    not entry_dir.is_dir()
+                    or entry_dir.name.startswith(".")
+                    or not is_promoted_profile_dir(entry_dir)
+                ):
+                    continue
+                resolved_entry = entry_dir.resolve()
+                if resolved_entry in updated_isolated_dirs:
+                    continue
+                if (
+                    inspect_profile_directory(
+                        normalized, resolved_entry, is_default=False, home=resolved_home
+                    ).fingerprint
+                    == target_fingerprint
+                ):
+                    _write_profile_expiry_metadata(
+                        resolved_entry / PROFILE_METADATA_FILENAME,
+                        stored_value,
+                        unlink_when_empty=False,
+                        preserve_explicit_clear=preserve_clear,
+                    )
+
+    cache_key = (normalized, str(resolved_home))
+    with _PROFILE_LIST_CACHE_LOCK:
+        _PROFILE_LIST_CACHE.pop(cache_key, None)
+    return parsed_epoch
 
 
 @dataclass(frozen=True, slots=True)
@@ -227,7 +629,12 @@ def _build_profile_list_signature(
 
     env_keys: tuple[str, ...]
     if normalized == "antigravity":
-        env_keys = ("AGY_ADC_AUTH", "GEMINI_API_KEY", "GEMINI_API_KEYS")
+        env_keys = (
+            "AGY_ADC_AUTH",
+            "GEMINI_API_KEY",
+            "GEMINI_API_KEYS",
+            AGY_MEMBERSHIP_LEDGER_ENV_VAR,
+        )
     elif normalized == "codex":
         env_keys = ("CODEX_HOME", "OPENAI_API_KEY")
     elif normalized == "claude":
@@ -242,11 +649,13 @@ def _build_profile_list_signature(
         tuple((k, os.environ.get(k, "")) for k in env_keys),
         _stat_pair(acct_root / "active.json"),
         _stat_pair(acct_root / "quota_state.json"),
+        _stat_pair(acct_root / DEFAULT_PROFILE_METADATA_FILENAME),
         _stat_pair(profiles_dir),
     ]
     if normalized == "antigravity":
         sig_parts.append(_stat_pair(state_root / "agy_headless_auth.json"))
         sig_parts.append(_stat_pair(state_root / AUTH_PROBE_CACHE_FILENAME))
+        sig_parts.append(_stat_pair(resolve_agy_membership_ledger_path(home=home)))
     for watched in _profile_dir_watched_files(
         normalized, default_dir, resolved_home=resolved_home, is_default=True
     ):
@@ -297,6 +706,9 @@ def list_account_profiles(
     active_id = active_account_profile_id(normalized, home=home)
     default_dir = default_harness_config_dir(normalized, home=home)
     default_info = inspect_profile_directory(normalized, default_dir, is_default=True, home=home)
+    ledger_expiries = (
+        _read_agy_membership_ledger_expiries(home=home) if normalized == "antigravity" else {}
+    )
 
     isolated: list[tuple[SavedAccountProfile, str]] = []
     if (profiles_dir := isolated_profiles_directory(normalized, home=home)).is_dir():
@@ -334,6 +746,11 @@ def list_account_profiles(
                 exhausted,
                 info.fingerprint,
                 _quota_key_from_seed(normalized, info.quota_account_seed),
+                _resolve_profile_subscription_expiry(
+                    metadata,
+                    emails=(label, info.identity),
+                    ledger_expiries=ledger_expiries,
+                ),
             )
             isolated.append((profile, info.fingerprint))
 
@@ -360,6 +777,38 @@ def list_account_profiles(
         *(profile.exhausted_models for profile in matching_profiles),
     )
     duplicate_profile = matching_profiles[0] if matching_profiles else None
+    default_metadata = read_json_object(
+        _default_profile_metadata_path(normalized, home=home)
+    )
+    matching_metas = [
+        read_json_object(profile.config_directory / PROFILE_METADATA_FILENAME)
+        for profile in matching_profiles
+        if profile.config_directory is not None
+    ]
+    twin_suppressed = (
+        _is_metadata_auto_renew(default_metadata)
+        or _has_explicit_expiry_clear(default_metadata)
+        or any(
+            _is_metadata_auto_renew(meta) or _has_explicit_expiry_clear(meta)
+            for meta in matching_metas
+        )
+    )
+    default_emails = (
+        default_info.identity,
+        *(profile.label for profile in matching_profiles),
+    )
+    default_expiry = (
+        None
+        if twin_suppressed
+        else _merge_subscription_expiry(
+            _resolve_profile_subscription_expiry(
+                default_metadata,
+                emails=default_emails,
+                ledger_expiries=ledger_expiries,
+            ),
+            *(profile.subscription_expires_at for profile in matching_profiles),
+        )
+    )
     default_quota_key = _quota_key_from_seed(normalized, default_info.quota_account_seed) or (
         duplicate_profile.quota_account_key if duplicate_profile is not None else ""
     )
@@ -385,6 +834,7 @@ def list_account_profiles(
                 shared_exhaustion,
                 default_info.fingerprint,
                 default_quota_key,
+                default_expiry,
             )
         )
     for profile, fingerprint in isolated:
@@ -395,6 +845,7 @@ def list_account_profiles(
                     profile,
                     exhausted_models=shared_exhaustion,
                     quota_account_key=profile.quota_account_key or default_quota_key,
+                    subscription_expires_at=default_expiry,
                 )
                 if same_as_default
                 else profile
@@ -704,13 +1155,19 @@ def finalize_staged_account_profile(
             None,
         )
 
-    prior_label = (
-        str(
-            (read_json_object(matched_dir / PROFILE_METADATA_FILENAME) or {}).get("label") or ""
-        ).strip()
-        if matched_dir
-        else ""
+    prior_metadata = (
+        read_json_object(matched_dir / PROFILE_METADATA_FILENAME) or {} if matched_dir else {}
     )
+    prior_label = str(prior_metadata.get("label") or "").strip()
+    prior_expiry_raw = next(
+        (
+            prior_metadata[key]
+            for key in _SUBSCRIPTION_EXPIRY_METADATA_KEYS
+            if prior_metadata.get(key) is not None
+        ),
+        None,
+    )
+    prior_auto_renew = prior_metadata.get("auto_renew")
     was_matched_active = (
         matched_dir is not None
         and active_account_profile_id(normalized, home=home) == matched_dir.name
@@ -744,7 +1201,11 @@ def finalize_staged_account_profile(
             label = f"{label}-{suffix}"
     profile_id = final_dir.name
 
-    metadata = {"profile_id": profile_id, "label": label, "saved_at": now}
+    metadata: dict[str, object] = {"profile_id": profile_id, "label": label, "saved_at": now}
+    if prior_expiry_raw is not None:
+        metadata["subscription_expires_at"] = prior_expiry_raw
+    if prior_auto_renew is not None:
+        metadata["auto_renew"] = prior_auto_renew
     write_private_text(
         final_dir / PROFILE_METADATA_FILENAME,
         json.dumps(metadata, indent=2, ensure_ascii=False) + "\n",
@@ -764,6 +1225,7 @@ def finalize_staged_account_profile(
         (),
         staged_info.fingerprint,
         _quota_key_from_seed(normalized, staged_info.quota_account_seed),
+        _read_profile_subscription_expiry(metadata),
     )
 
 

@@ -34,6 +34,7 @@ from forersi.agent_runtimes.account_profiles import (
     describe_session_auth,
     probe_and_configure_session_api_keys,
     probe_session_api_key_pool,
+    probe_session_oauth_pool_login,
     resolve_host_home,
     resolve_profile_config_dir,
     state_root_for_home,
@@ -49,7 +50,6 @@ from forersi.agent_runtimes.authentication import (
     run_isolated_or_default_sign_in,
 )
 from forersi.agent_runtimes.installation import find_installed_cli, resolve_cli_executable
-from forersi.agent_runtimes.session_profiles import probe_session_oauth_pool_login
 from forersi.config import user_state_dir
 from forersi.utils.paths import (
     exclusive_file_lock,

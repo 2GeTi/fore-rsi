@@ -27,6 +27,7 @@ from forersi.agent_runtimes.account_profiles import (
     describe_session_auth,
     find_claude_cli,
     harness_launch_environment_overrides,
+    probe_session_oauth_pool_login,
     resolve_profile_config_dir,
     session_key_launch_overrides,
 )
@@ -77,7 +78,6 @@ from forersi.agent_runtimes.installation import (
     get_or_install_cli,
     resolve_cli_executable,
 )
-from forersi.agent_runtimes.session_profiles import probe_session_oauth_pool_login
 from forersi.agent_runtimes.tools.tool_mcp import (
     AgentTool,
     ToolMcpHost,

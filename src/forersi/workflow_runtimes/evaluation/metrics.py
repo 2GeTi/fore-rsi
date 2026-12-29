@@ -6,8 +6,8 @@
 Owns the `(condition, metric, unit, direction)` comparison primitives, external landmark gap
 evaluation (`AnchorGapSummary`, `evaluate_landmark_gaps`), and `<session>/explorations/` artifact
 filename constants shared between `workflow_runtimes` (`ExplorationPool`, `SessionMonitor`,
-`TaskPoolWorkflow`, `telemetry_header`) and read-only presentation layers (`reporting`, `ui/tui`,
-`ui/web`), so `workflow_runtimes` never imports backward from `forersi.reporting`.
+`TaskPoolWorkflow`, `telemetry_header`) and read-only presentation layers (`reporting`, `ui/tui`),
+so `workflow_runtimes` never imports backward from `forersi.reporting`.
 """
 
 from __future__ import annotations
