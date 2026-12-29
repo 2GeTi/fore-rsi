@@ -116,7 +116,7 @@ forersi stop --ssh gpu-box --session sglang-opt
 | `--auto-resume-on-quota-reset` | `False` | 启动 / 恢复 | 在服务商滚动额度重置到期后自动从断点续跑，并在宿主进程意外终止时自动拉起 |
 | `--pause-after-cost USD` | 无 | 启动 / 恢复 | 从本次启动或恢复起再累计花满 `USD` 美元后自动无损暂停复盘。在 `rsi-default` 上按内外层合并花费判定，对所有智能体不可见且不改总预算，配额自动续跑沿用原水位，触发或普通 `forersi resume` 后清零 |
 
-每条 `--account-profile` 参数以 `0600` 权限写入 `<session>/runtime/harnesses/<harness>/oauth_profiles.json`，不改写宿主机全局 `active.json`。你可以传入启用账号列表（如 `codex:default,acct-99a1b2c3`），或单传 `<seat>=<profile>` 固定指定席位及其 `-2`、`-3` 换班后代（其余席位继续共享其他已保存账号），或传 `<profile>@expires=<YYYY-MM-DD|ISO|none>` 在账号持久化元数据中写入/清除会员永久断续日（按真实物理截止 `min(周刷时间, 会员到期日)` 与余量排序，永久断续在同一紧迫小时内决胜）；在 `resume` 时传 `<seat>=all` 可解除单席位固定，传 `agy:all` 则重新启用全部已保存账号并清空旧绑定：
+每条 `--account-profile` 参数以 `0600` 权限写入 `<session>/runtime/harnesses/<harness>/oauth_profiles.json`，不改写宿主机全局 `active.json`。你可以传入启用账号列表（如 `codex:default,acct-99a1b2c3`），或单传 `<seat>=<profile>` 固定指定席位及其 `-2`、`-3` 换班后代，让其余席位继续共享其他已保存账号。传入 `<profile>@expires=<YYYY-MM-DD|ISO|none>` 可在账号持久化元数据中写入或清除会员永久断续日，调度器按真实物理截止 `min(周刷时间, 会员到期日)` 与余量排序，永久断续在同一紧迫小时内决胜。在 `resume` 时传 `<seat>=all` 可解除单席位固定，传 `agy:all` 则重新启用全部已保存账号并清空旧绑定：
 
 ```bash
 forersi --session multi-acct --harness agy \
@@ -144,7 +144,7 @@ forersi --session multi-acct --harness agy \
 | `PI_CODING_AGENT_DIR` | 覆盖 Pi 配置目录（默认 `~/.pi/agent`） |
 | `CODEX_HOME` | 覆盖 Codex 配置目录 |
 | `CLAUDE_CONFIG_DIR` | 覆盖 Claude Code 配置目录 |
-| `OPENAI_API_KEY`、`ANTHROPIC_API_KEY`、`CLAUDE_CODE_OAUTH_TOKEN`、`GEMINI_API_KEY`、`GOOGLE_API_KEY` | 在显式 API 密钥模式或未登录 OAuth 账号时读取的无头后端认证密钥；默认 OAuth 模式下，各后端会剥离各自对应的环境 API 密钥（`codex` 为 `OPENAI_API_KEY`、`claude` 为 `ANTHROPIC_API_KEY`、`agy` 为 `GEMINI_API_KEY`、`pi` 为 `GOOGLE_API_KEY` 等供应商密钥），防止订阅会话静默落入按量计费。在账号与预算面板切换凭据模式、写入 `<session>/runtime/harnesses/<harness>/api_key`（`0600`）或携带新密钥执行 `forersi resume` 均可原地热更新，无需重启 `forersi-terminal` |
+| `OPENAI_API_KEY`、`ANTHROPIC_API_KEY`、`CLAUDE_CODE_OAUTH_TOKEN`、`GEMINI_API_KEY`、`GOOGLE_API_KEY` | 在显式 API 密钥模式或未登录 OAuth 账号时读取的无头后端认证密钥。默认 OAuth 模式下，四个后端会剥离各自对应的环境 API 密钥（`codex` 为 `OPENAI_API_KEY`、`claude` 为 `ANTHROPIC_API_KEY`、`agy` 为 `GEMINI_API_KEY` 与 `GOOGLE_API_KEY`、`pi` 为各供应商密钥）及自定义 `*_BASE_URL` 网关变量（`OPENAI_BASE_URL`、`ANTHROPIC_BASE_URL`、`GOOGLE_GEMINI_BASE_URL`、`GEMINI_API_BASE_URL`），防止订阅会话静默落入按量计费或误连外部网关；显式 API 密钥模式保留自定义网关。在账号与预算面板切换凭据模式、写入 `<session>/runtime/harnesses/<harness>/api_key`（`0600`）或携带新密钥执行 `forersi resume` 均可原地热更新，无需重启 `forersi-terminal` |
 | `GEMINI_API_KEYS`、`OPENAI_API_KEYS`、`ANTHROPIC_API_KEYS`、`PI_API_KEYS` | 以逗号或空白分隔的显式 API 密钥池，在 `agy`、`codex`、`claude` 与 `pi` 上按成员槽位确定性分流绑定（`PI_API_KEYS` 支持 `deepseek:sk-...` 这类 `provider:key` 前缀）；经 1 个 Token 最小生成请求验活，支持在账号与预算面板或 `<session>/runtime/harnesses/<harness>/api_keys.json`（`0600`）按会话在线切换并在回合边界热生效 |
 | `DEEPSEEK_API_KEY`、`OPENROUTER_API_KEY`、`MOONSHOT_API_KEY` | 供 Pi 调用模型及在账号与预算面板中查询可用余额的密钥 |
 | `AGY_ADC_AUTH` | 设为 `true` 时使用 Google Cloud ADC（`gcloud auth application-default login`）认证 Antigravity |

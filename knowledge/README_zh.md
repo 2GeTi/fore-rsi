@@ -7,7 +7,9 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 [English](README.md) | 简体中文
 
-ForeRSI 在顶层 `knowledge/` 与 Git 忽略的 `local/knowledge/` 下按领域存放可复用的只读知识包。传入 `--knowledge` 会将指定知识包或 `<pkg>/<category>` 子专题切片快照至 `<session>/runtime/knowledge/`。单场任务运行期间，`sidecar-knowledge-live` 在边车私有暂存区 `staging_knowledge/` 内起草经实验确认的实证发现与有界主动拓荒卡片（尚未经全量评测或长评测预基线卡片会在第 5、6 节显式标注），盲审通过后调用 `mirror_knowledge_tree()` 原子发布至 `<output-dir>/<session>/knowledge/`，同逻辑键 `<category>/<slug>.md` 的本场已审卡会自动遮蔽旧挂载卡，同时把跨场输入与单场产出清晰隔开；需要跨会话长期复用时再运行 `sidecar-knowledge-distill` 合入目标持久知识包。无论在 `live`、`distill` 还是 `survey` 模式下，任务环境 Python、`PYTHONPATH` 与 `LD_LIBRARY_PATH` 都会单源透传至 `knowledge-1` 与 `checker-1` 交互 shell；`submit_knowledge_turn` 在同回合完成九小节结构、相对链接、第 9 节引用编号范围、字节码清理与 15 秒内 `verify_probe.py` 探针预检并直接锁存 `staging_state.json`，随后进入统一的 `sidecar-checker` 零上下文盲审（支持整批与单卡粒度批复及 1 轮返工），全程对活跃知识目录实现零毫秒脏读。
+ForeRSI 在顶层 `knowledge/` 与 Git 忽略的 `local/knowledge/` 下按领域存放可复用的只读知识包。传入 `--knowledge` 会将指定知识包或 `<pkg>/<category>` 子专题切片快照至 `<session>/runtime/knowledge/`。单场任务运行期间，`sidecar-knowledge-live` 在边车私有暂存区 `staging_knowledge/` 内起草经实验确认的实证发现与有界主动拓荒卡片，并在第 5、6 节显式标注尚未经全量评测或长评测预基线卡片。盲审通过后，系统调用 `mirror_knowledge_tree()` 原子发布至 `<output-dir>/<session>/knowledge/`，同时从 `<session>/runtime/knowledge/<pkg>/` 物理清理同名 `<category>/<slug>.md` 旧副本、配套目录与索引条目（并在 `manifest.json` 的 `shadowed_cards` 中保留记录），把跨场输入与单场产出清晰隔开；需要跨会话长期复用时再运行 `sidecar-knowledge-distill` 合入目标持久知识包。
+
+无论在 `live`、`distill` 还是 `survey` 模式下，系统都会将单源解析出的任务 Python（`FORERSI_PROBE_PYTHON`）、`PYTHONPATH` 与 `LD_LIBRARY_PATH` 透传至 `knowledge-1` 与 `checker-1` 交互 shell。调用 `submit_knowledge_turn` 在同回合完成九小节结构、相对链接、第 9 节引用编号范围、字节码清理与 15 秒内 `verify_probe.py` 探针预检并直接锁存 `staging_state.json`，随后进入统一的 `sidecar-checker` 零上下文盲审（支持整批与单卡粒度批复及 1 轮返工，部分批复时自动剥离指向未发布卡片的跨卡链接），全程避免在跑角色读到未审草稿。
 
 每篇知识卡片都将第 5 节的受限实验出处（如实记录测出数据的具体硬件型号、软件版本与负载分布）同标题及第 3、4 节的参数化核心机理、第 2 与第 6 节的三层适用边界（跨平台与跨框架通用不变量层、换平台或换规模时需重标定的参数层、特定厂商驱动或版本专属约束层）清晰分开。一线角色将一切知识条目当作绑定前提的可证伪先验假设：即使第 5 节数据测自其他厂商硬件，只要第一层通用不变量命中当前主瓶颈，就会代入本机参数在当前源码上跑 15 秒内本地探针验证；遇到前人记录的负面死路时，只要当初导致失败的物理前提已经改变，就会重新用秒级探针检验突破，并在实验推翻旧结论时记录一手反证，交由 `Knowledge`（`knowledge-1`）原地修订或删除过时卡片。
 

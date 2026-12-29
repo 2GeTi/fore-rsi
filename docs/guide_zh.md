@@ -194,7 +194,7 @@ forersi resume --session serving-opt --skill ./new-trace-skill --detach
 
 ## 挂载自定义与私有知识包
 
-启动时在命令行传入 `--knowledge`，ForeRSI 会将对应只读知识包或 `<pkg>/<category>` 子专题切片快照至 `<session>/runtime/knowledge/`。跨场输入与单场运行期间经盲审后发布到 `<output-dir>/<session>/knowledge/` 的九小节知识卡片清晰隔开，维护卡片的 `sidecar-knowledge-live` 则把自己的运行状态、对话轨迹与草稿暂存目录留在 `subworkflows/sidecar-knowledge-live/`。本场发布的知识卡片会覆盖同名 `<category>/<slug>.md` 的已挂载旧卡，并在 `explorations/frontier_brief.md` 中标出覆盖标记与可运行探针入口。
+启动时在命令行传入 `--knowledge`，ForeRSI 会将对应只读知识包或 `<pkg>/<category>` 子专题切片快照至 `<session>/runtime/knowledge/`。跨场输入与单场运行期间经盲审后发布到 `<output-dir>/<session>/knowledge/` 的九小节知识卡片清晰隔开，维护卡片的 `sidecar-knowledge-live` 则把自己的运行状态、对话轨迹与草稿暂存目录留在 `subworkflows/sidecar-knowledge-live/`。本场发布的知识卡片会在 `KnowledgeStore` 中覆盖同名 `<category>/<slug>.md` 旧卡，同时从 `<session>/runtime/knowledge/<pkg>/` 物理清理被覆盖的旧副本、配套目录与索引条目（并在 `manifest.json` 的 `shadowed_cards` 中留存来源归属），并在 `explorations/frontier_brief.md` 中标出覆盖标记与可运行探针入口。
 
 Coordinator 在解析任务书时也会自动发现 `local/knowledge/` 与 `knowledge/` 下尚未挂载的可选知识包按需快照，`--reference` 接力会话则自动继承前序快照。内置工作流通过 `BaseWorkflow.knowledge` 默认挂载配套知识包：`task-default` 挂载 `general`，`task-inference` 挂载 `general` 与 `inference`，`rsi-default` 与 `forersi-maintain` 挂载 `workflows`，`sidecar-knowledge-*` 默认挂载 `general/research-and-learning` 元知识切片并继承宿主会话已挂载的领域知识包。
 
@@ -315,7 +315,7 @@ ForeRSI 将单场会话的账单消耗与账号剩余额度分开记录，支持
 
 ### 多账号管理与查看账号额度
 
-在本地或 `--ssh` 远端连接的运行中及可恢复会话里，切到 `Work progress` 按 `b` 或 `a` 可打开账号与预算面板（`--ssh` 远端模式实时同步远端非敏感多账号并发池、配额缓存与按席位绑号状态，并支持直接在面板上开关远端并发池账号、切换远端主号与调整按席位账号分配，不会将远端 OAuth 令牌拉回本机；已结束的根会话与跨机拷回目录直接展示落盘快照，不读取查看端本机凭据）：
+在本地或 `--ssh` 远端连接的运行中及可恢复会话里，切到 `Work progress` 按 `b` 或 `a` 可打开账号与预算面板。在 `--ssh` 远端模式下，面板实时同步远端非敏感多账号并发池、配额缓存与按席位绑号状态，并直接把并发池开关、主号切换与席位分配下发到远端宿主机，不会把远端 OAuth 令牌拉回本机。已结束的根会话与跨机拷回目录则直接展示落盘快照，不读取查看端本机凭据：
 
 - 目录隔离多账号与桌面一键收录：在 Antigravity、Codex、Claude Code 与 Pi 下点击 `[+ 账号]`，会在独立配置目录中调用原生 CLI 登录，不覆盖宿主机默认凭据。其中 Antigravity 采用文件存储 CLI 令牌，与桌面端 `Antigravity.app` 的系统钥匙串相互独立，同时继续共享本机 SSH 配置与点文件，并将工作流席位与宿主机全局/个人技能隔离，方便你在桌面客户端保持常用账号在线的同时让 ForeRSI 独立运行其他已保存账号。当桌面端登录了尚未加入当前并发池的账号时，面板直接提供 `[+ 收录并入并发池]` 与 `[⇄ 收录并设为主号]` 按钮，省去重复打开浏览器授权。四个后端的隔离账号共享本地会话存储，同模型换号时可在原席位名与原会话 ID 上直接原地续跑，保留完整多轮对话历史。
 - 并发池平权额度与到期跑道：面板将默认主号与所有已保存账号并列展示，统一列出 `[✓ 并发池]` 开关、各窗口剩余比例、距过期时长与具体重置时刻（7 天周窗口排在 5 小时短窗口之前，方便对比临期余量）以及当前承载的逻辑席位名单，并在 Pi 后端展示 DeepSeek、OpenRouter、Moonshot 可用余额或已配置订阅通道状态。
@@ -323,7 +323,7 @@ ForeRSI 将单场会话的账单消耗与账号剩余额度分开记录，支持
 
 四个后端行右侧均提供 `[API Key]` 入口，用于按当前会话配置按量付费密钥池（以 `0600` 权限保存在 `<session>/runtime/harnesses/<agy|codex|claude|pi>/api_keys.json`）：
 
-- 显式人工授权：OAuth 订阅额度耗尽时，ForeRSI 不会自动滑落到付费 API 密钥池。默认 OAuth 模式下，各后端还会剥离各自对应的环境 API 密钥变量（如 `codex` 剥离 `OPENAI_API_KEY`、`claude` 剥离 `ANTHROPIC_API_KEY`、`agy` 剥离 `GEMINI_API_KEY`、`pi` 剥离 `GOOGLE_API_KEY` 等供应商密钥），避免订阅会话静默走按量计费。只有当你在当前会话显式填入并启用密钥（或在命令行传入 `GEMINI_API_KEYS`、`OPENAI_API_KEYS`、`ANTHROPIC_API_KEYS`、`PI_API_KEYS`）时才会走按量密钥；点击 `[用本机账号]` 可在下一轮直接切回订阅或本地账号。
+- 显式人工授权：OAuth 订阅额度耗尽时，ForeRSI 不会自动滑落到付费 API 密钥池。默认 OAuth 模式下，四个后端会剥离各自对应的环境 API 密钥变量（`codex` 剥离 `OPENAI_API_KEY`、`claude` 剥离 `ANTHROPIC_API_KEY`、`agy` 剥离 `GEMINI_API_KEY` 与 `GOOGLE_API_KEY`、`pi` 剥离各供应商密钥）及自定义 `*_BASE_URL` 网关变量（`OPENAI_BASE_URL`、`ANTHROPIC_BASE_URL`、`GOOGLE_GEMINI_BASE_URL`、`GEMINI_API_BASE_URL`），避免订阅会话静默走按量计费或误连外部网关。付费密钥与自定义网关只在当前会话显式填入并启用（或在命令行传入 `GEMINI_API_KEYS`、`OPENAI_API_KEYS`、`ANTHROPIC_API_KEYS`、`PI_API_KEYS`）时生效；点击 `[用本机账号]` 可在下一轮直接切回订阅或本地账号。
 - 按成员槽位固定分流：填入多把以逗号或空格分隔的密钥时（`pi` 后端可写成 `deepseek:sk-...` 这类带供应商前缀的形式），每个成员槽位跨轮次固定绑定同一把密钥，既保留各成员的提示词缓存，又成倍放大单把密钥的每分钟请求与消费速率上限。
 - 1-Token 真实生成验活与限流隔离：保存密钥或启动预检时，系统会并发向每把密钥发送 1 个 Token 的最小生成请求，替代免配额的模型列表检查。遇到 `401`（密钥无效）或 `403`（未开启计费或无权限）会按序号与尾号掩码提示具体原因并拦截保存；若多把密钥中有部分触发 `429` 月度消费封顶而其余密钥正常，系统会自动将触顶密钥记入 `disabled_keys` 隔离并启用剩余可用密钥分流，防止探索槽位分到失效密钥。
 
@@ -429,7 +429,7 @@ forersi resume --session /data/runs/sglang-round1
 已启用的伴随子工作流（`sidecar-checker`、`sidecar-watchdog` 与 `sidecar-knowledge-live`）在任务发布时即以零 Token 预挂载到 `<session>/subworkflows/<sidecar>/`，在各自子目录下保存运行状态、对话轨迹与工作区，并将核验通过的九小节知识卡片写入外层 `<session>/knowledge/`。
 
 - Watchdog 增量熔断与周期反思：内置 Watchdog 在运行平稳时保持零 Token 休眠，常规唤醒只核对代码差异、退出码、待测队列积压、算力空置下的长回合空转与碎读，以及各席位预期对比测量轨迹；方向健康时保持 `normal` 免打扰姿态，跑偏或空转时即时纠偏或以干净交接书重开。每满 `watchdog_reflection_interval` 周期（默认 5 轮，设为 0 关闭，可随时动态调整并同步至 `rsi-default` 托管内层），Watchdog 会对照头号瓶颈、单节点净进展幅度、波次迭代提速趋势、单节点费用效率、搜索树多样性与监督花费占比做一次全局战略反思。
-- 实时知识提炼与主动拓荒：`sidecar-knowledge-live` 在未指定 `knowledge_curation_interval` 时，按任务时长与活跃 `Explorer` 槽位数平滑缩放已结算节点批次步长（从 2 个节点过渡至 `max(6, explorer_slots)`）。在 `#0`、`target_profile.md` 与 `reference_landmarks.json` 就绪后（长评测任务在 `#0` 工作区与运行手册或语料就绪时即可提前触发），它会按剩余周期触发一次受控首轮拓荒，并在前沿停滞、本地探针连续证伪或收到 Coordinator 与 Watchdog 补盲请求时异步拉取一手资料并跑通 15 秒内探针（无外部基准的自包含任务或极短探针保持休眠）。所有草稿都会留在私有暂存区，直到通过结构校验、15 秒探针验证以及 `sidecar-checker` 整批或逐卡盲审（含 1 轮返工机会）后，才会原子发布至 `<session>/knowledge/` 并立即刷新 `explorations/frontier_brief.md`（暂存与探针环境细节见 [sidecar-knowledge-live](../src/forersi/workflows/sidecar/knowledge/live/README.md)）。
+- 实时知识提炼与主动拓荒：`sidecar-knowledge-live` 在未指定 `knowledge_curation_interval` 时，按任务时长与活跃 `Explorer` 槽位数平滑缩放已结算节点批次步长（从 2 个节点过渡至 `max(6, explorer_slots)`）。在 `#0`、`target_profile.md` 与 `reference_landmarks.json` 就绪后（长评测任务在 `#0` 工作区与运行手册或语料就绪时即可提前触发），它会按剩余周期触发一次受控首轮拓荒，并在前沿停滞、本地探针连续证伪或收到 Coordinator 与 Watchdog 补盲请求时异步拉取一手资料并跑通 15 秒内探针，无外部基准的自包含任务或极短任务保持休眠。所有草稿都会留在私有暂存区，直到通过结构校验、15 秒探针验证以及 `sidecar-checker` 整批或逐卡盲审（含 1 轮返工机会，部分批复时自动剥离指向未发布卡片的跨卡链接）后，才会原子发布至 `<session>/knowledge/`、从 `runtime/knowledge/<pkg>/` 物理清理被覆盖旧卡并立即刷新 `explorations/frontier_brief.md`；遇到瞬时故障时按封顶指数退避定时自愈，不会永久锁死（暂存与探针环境细节见 [sidecar-knowledge-live](../src/forersi/workflows/sidecar/knowledge/live/README.md)）。
 - 外部独立运行：你也可以用 `sidecar-watchdog` 搭配 `--reference` 在外部体检任意会话，用 `sidecar-knowledge-distill` 从已完成会话提炼持久知识包，或运行 `sidecar-knowledge-survey` 交叉调研外部源码与论文构建领域知识包。
 
 <details>

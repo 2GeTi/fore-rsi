@@ -216,7 +216,7 @@ super().__init__(
 
 如果任务符合多路并行探索、实验评测与盲审晋级模式，直接继承 `TaskDefaultWorkflow` 就能复用整套工作池。子类默认具备四项核心能力，用少量代码就能叠加领域提示词、知识包与提交校验：
 
-- 双源可证伪调研：结合 `SharedCache` 中的外部源码、全文论文与已挂载 `knowledge/` 九小节正文及配套探针。所有角色先在当前代码上跑 15 秒内本地探针检验前提；一旦新结算节点证伪了已引用的知识卡片，`sidecar-knowledge-live` 会立即异步唤醒原地修订或删除错卡。`<session>/knowledge/` 中已发布的会话卡片会在 `KnowledgeStore` 里按 `<category>/<slug>.md` 逻辑遮蔽同名已挂载旧卡，并在 `explorations/frontier_brief.md` 标出覆盖标记与可运行的 `verify_probe.py` 入口。
+- 双源可证伪调研：结合 `SharedCache` 中的外部源码、全文论文与已挂载 `knowledge/` 九小节正文及配套探针。所有角色先在当前代码上跑 15 秒内本地探针检验前提；一旦新结算节点证伪了已引用的知识卡片，`sidecar-knowledge-live` 会立即异步唤醒原地修订或删除错卡。`<session>/knowledge/` 中已发布的会话卡片会在 `KnowledgeStore` 里覆盖同名 `<category>/<slug>.md` 旧卡，同时从 `<session>/runtime/knowledge/<pkg>/` 物理清理被覆盖副本与配套目录（在 `manifest.json` 的 `shadowed_cards` 中保留记录），并在 `explorations/frontier_brief.md` 标出覆盖标记与可运行的 `verify_probe.py` 入口。
 - 探针先行、前沿原子 CAS 与 CoW 隔离工作区：非合流分支在 `SELECT_DIRECTION` 快速核算理论上限并认领预分配的独立 CoW 工作区，进入 `IMPLEMENT_AND_PROBE` 第一步先跑 15 秒内下界探针，节点退役导出 `workspace.patch` 后自动回收大体积目录。`submit_exploration_item` 与跨方向 `submit_exploration_update` 在修改池状态或磁盘前执行前沿原子 CAS 核对，草拟期间若前沿已推进则干净退回一次重锚；`external_refs` 按规范论文或仓库标识去重。当 `reference_landmarks.json` 中的外部地标大幅领先当前主干或下界探针暴露局部上限时，探索席位直接转向替换主导表征或算法家族。
 - 结构化记录与本地证伪计账：`ExplorationPool` 根据提交字段直接生成 8 KB 以内的 `record.md`，在头部列出外部引用与关联或被证伪的知识卡片路径，并完整保留 `causal_notes`。`impasse_restudy_streak` 基于硬件评测结算节点计数（排除零硬件本地退役，连续单边自退另由 `measure_self_retire_escalation` 单独升级）；经真实本地探针证伪而免跑共享硬件的退役节点仍正常计入 Watchdog 停滞巡检与 `sidecar-knowledge-live` 批次，仅忽略零探针瞬间取消的空草稿。
 - 可选多层评测阶梯与异步共租：自带分作用域 `EvaluationLadder`、同主多单异步共租、秒级 JSON 评测交单与 `shared/` 探针约定。
@@ -267,11 +267,13 @@ class KernelTaskWorkflow(TaskDefaultWorkflow):
 
 在旧父节点上验证通过的正交子模块突破、正确性或评测保真度修复、可复用评测工具以及高上限新求解范式的干净首版地基，均可通过空 `adopted_conditions` 晋升为 `mature` 垫脚石节点，不会覆盖正式工况领跑者。全局工况领跑的 `mature` 晋升始终要求对齐的正式评测数据与跨家族盲审通过，`starting_anchors` 与 `explorations/frontier_brief.md` 会单列未并入主干的垫脚石和带可复用资产的已结算节点，直到被新晋主干合流吸纳。
 
-基类的提交校验钩子默认核验父节点锚点、硬件资源释放状态、有效测量对应的非空 `artifacts/` 目录以及采纳工况的有效数据支撑。在 `WorkflowOverlayController` 下，在线触发 `.workflow-switch` 会把候选包固化为内层独享的不可变快照存入 `<session>/runtime/overlay_versions/`（叠加技能与知识隔离在 `.overlay_mounts/`），并仅在隔离的无状态策略代理（`_overlay_host`）上委托执行 9 个钩子（`compaction_reanchor_paths`、`handoff_sections`、`effective_team_roles`、`extra_role_tools`、`extra_prompt_context` 与四个 `validate_*` 方法）。覆盖上述任一钩子时都必须调用 `super().<hook>(...)`，这样热切换时由宿主防递归保护，独立执行 `--workflow <dir>` 启动时也能完整保留基类 Jinja 上下文变量和物理护栏；钩子内不要修改 `self.*` 或写磁盘状态，遇到不合规参数抛出 `WorkflowValidationError` 即可让智能体在同一轮内修正重试，即使外层工作区随后被改动，未捕获的运行期异常仍会在 1 ms 内安全回滚到上一版已验证快照。若修改超出上述委托面（如 `__init__`、`agent_roles`、`extra_subflow_workers`、`run_workflow`、`on_mature_promoted`），需要通过 `forersi stop` 加 `forersi resume --workflow <dir>` 生效。
+基类的提交校验钩子默认核验父节点锚点、硬件资源释放状态、有效测量对应的非空 `artifacts/` 目录以及采纳工况的有效数据支撑。在 `WorkflowOverlayController` 下，向 `.workflow-switch` 写入候选目录会将其固化为内层独享的不可变快照存入 `<session>/runtime/overlay_versions/`，并把叠加技能与知识隔离在 `.overlay_mounts/`。热切叠加层只在隔离的无状态策略代理（`_overlay_host`）上委托执行 9 个钩子（`compaction_reanchor_paths`、`handoff_sections`、`effective_team_roles`、`extra_role_tools`、`extra_prompt_context` 与四个 `validate_*` 方法）。
+
+覆盖上述任一钩子时都要调用 `super().<hook>(...)`，既在热切换时受宿主防递归保护，也让独立执行 `--workflow <dir>` 启动时完整保留基类 Jinja 上下文变量和物理护栏。钩子内不要修改 `self.*` 或写磁盘状态，遇到不合规参数抛出 `WorkflowValidationError` 即可让智能体在同一轮内修正重试。即使外层工作区随后被改动，未捕获的运行期异常仍会在 1 ms 内把热切叠加层回滚到上一版已验证快照。若修改超出上述委托面（如 `__init__`、`agent_roles`、`extra_subflow_workers`、`run_workflow`、`on_mature_promoted`），需要通过 `forersi stop` 加 `forersi resume --workflow <dir>` 生效。
 
 ### 绑定技能、知识包与晋级发布钩子
 
-你可以在任意 `BaseWorkflow` 子类上声明默认技能与只读知识包，或在命令行传入 `--skill` 与 `--knowledge`。位于 `knowledge/` 与 `local/knowledge/` 下的知识包由 `index.md` 与九小节认知文章 `<category>/<slug>.md` 组成，代码坐标（`code_refs.md`）、多文件实现、15 秒探针与本地私有叠加文件均放在同名 `<category>/<slug>/` 目录下（见[知识库说明](../knowledge/README_zh.md)）。在运行期整理、跨场提纯与外部调研三种模式下，`sidecar-knowledge-*` 默认挂载 `general/research-and-learning` 元知识切片，在私有 `staging_knowledge/` 目录连同预注入的任务探针环境完成编写，并在整批或逐卡盲审通过后原子发布，避免在跑角色读到未审草稿（机制细节见 [sidecar/knowledge/README.md](../src/forersi/workflows/sidecar/knowledge/README.md)）。ForeRSI 将已挂载知识包连同本地叠加文件快照至 `<session>/runtime/knowledge/`，与运行期 `<session>/knowledge/`（逻辑遮蔽同名 `<category>/<slug>.md` 已挂载旧卡）分开存放：
+你可以在任意 `BaseWorkflow` 子类上声明默认技能与只读知识包，或在命令行传入 `--skill` 与 `--knowledge`。位于 `knowledge/` 与 `local/knowledge/` 下的知识包由 `index.md` 与九小节认知文章 `<category>/<slug>.md` 组成，代码坐标（`code_refs.md`）、多文件实现、15 秒探针与本地私有叠加文件均放在同名 `<category>/<slug>/` 目录下（见[知识库说明](../knowledge/README_zh.md)）。在运行期整理、跨场提纯与外部调研三种模式下，`sidecar-knowledge-*` 默认挂载 `general/research-and-learning` 元知识切片，在私有 `staging_knowledge/` 目录连同预注入的任务探针环境完成编写，并在整批或逐卡盲审通过后原子发布（部分批复时自动剥离指向未发布卡片的跨卡链接），避免在跑角色读到未审草稿（机制细节见 [sidecar/knowledge/README.md](../src/forersi/workflows/sidecar/knowledge/README.md)）。ForeRSI 将已挂载知识包连同本地叠加文件快照至 `<session>/runtime/knowledge/`，与运行期 `<session>/knowledge/` 分开存放，并在本场覆盖卡发布时物理清理 `runtime/knowledge/<pkg>/` 中被覆盖的同名旧副本：
 
 | 扩展能力 | 类属性或可覆盖钩子 | 运行期行为 |
 | --- | --- | --- |
