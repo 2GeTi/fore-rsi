@@ -404,7 +404,7 @@ def resolve_effective_harness_model(
     - `codex`: `<CODEX_HOME>/config.toml` `model` when configured, else `codex-main`
     - `claude`: `<CLAUDE_CONFIG_DIR>/settings.json` `model` / `ANTHROPIC_MODEL`, else `claude-sonnet`
     - `pi`: `<PI_CODING_AGENT_DIR>/settings.json` `defaultProvider`/`defaultModel` adapted to the
-      profile's configured credentials, else `google-ai-ultra/*` (or single configured provider)
+      profile's configured credentials, single configured provider, or neutral `pi-default/*`
     """
     normalized = normalize_budget_harness_key(harness_key)
     cleaned = normalize_quota_model_key(model)
@@ -439,7 +439,7 @@ def resolve_effective_harness_model(
         if normalized == "claude":
             return CLAUDE_DEFAULT_SONNET_KEY
         if normalized == "pi":
-            return GOOGLE_AI_ULTRA_POOL_KEY
+            return PI_DEFAULT_POOL_KEY
         return normalized
 
     default_cfg_dir = default_harness_config_dir(normalized, home=home)
@@ -540,13 +540,11 @@ def resolve_effective_harness_model(
                 resolved_key = GOOGLE_AI_ULTRA_POOL_KEY
             else:
                 resolved_key = f"{def_prov}/*"
-        elif "google-ai-ultra" in providers or not providers:
-            resolved_key = GOOGLE_AI_ULTRA_POOL_KEY
         elif len(providers) == 1:
             only_prov = next(iter(providers))
             resolved_key = f"{only_prov}/*"
         else:
-            resolved_key = GOOGLE_AI_ULTRA_POOL_KEY
+            resolved_key = PI_DEFAULT_POOL_KEY
     else:
         resolved_key = normalized
 
@@ -728,9 +726,9 @@ def classify_harness_model_quota_family(
             return "Claude Sonnet"
 
     if normalized == "pi":
-        if effective in (GOOGLE_AI_ULTRA_POOL_KEY, PI_DEFAULT_POOL_KEY) or effective.startswith(
-            "google-ai-ultra/"
-        ):
+        if effective == PI_DEFAULT_POOL_KEY:
+            return "Default"
+        if effective == GOOGLE_AI_ULTRA_POOL_KEY or effective.startswith("google-ai-ultra/"):
             return "Google Ultra"
         if effective.startswith("google/"):
             return "Google Flash" if bool(model_tokens & GEMINI_FLASH_TIER_TOKENS) else "Google Pro"
@@ -748,7 +746,7 @@ def classify_harness_model_quota_family(
         if mapped := _PI_PROVIDER_FAMILY_LABELS.get(effective):
             return mapped
         if "gemini" in model_tokens:
-            return "Google Ultra"
+            return "Google Flash" if bool(model_tokens & GEMINI_FLASH_TIER_TOKENS) else "Google Pro"
 
     if normalized == "antigravity" and _is_agy_3p_model_key(effective):
         return "Claude"

@@ -25,6 +25,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from hashlib import sha256
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from time import time
 from typing import Any, BinaryIO, Literal, Protocol, cast
 
@@ -116,7 +117,7 @@ _GENERIC_POOL_TOKENS: frozenset[str] = frozenset(
     {"weekly", "5h", "daily", "session", "all", "claude", "code", "codex", "3p", "gemini"}
 )
 _POOL_GOVERNED_BUCKET_PROBES: dict[str, tuple[str, ...]] = {
-    "antigravity": ("gemini-pro", "gemini-4-hydrogen", "claude-opus-4-6", "gpt-oss-120b"),
+    "antigravity": ("gemini-pro", "gemini-2.5-flash", "claude-opus-4-6", "gpt-oss-120b"),
     "codex": ("gpt-5.4", "gpt-5.3-codex-spark"),
     "claude": ("claude-sonnet-4-6", "claude-opus-4-6", "claude-haiku-4-5"),
 }
@@ -1186,7 +1187,7 @@ async def ensure_session_pool_quotas_fresh(
         or is_offline_verification_sandbox()
     ):
         return
-    if len(profiles) < 2 and not only_profile_ids:
+    if not profiles and not only_profile_ids:
         return
     target_filter = set(only_profile_ids) if only_profile_ids is not None else None
     active_ids = (
@@ -1293,7 +1294,7 @@ def schedule_session_pool_quota_probe(
         session_directory is None
         or normalized not in ("antigravity", "codex", "claude")
         or is_offline_verification_sandbox()
-        or (len(profiles) < 2 and not only_profile_ids)
+        or (not profiles and not only_profile_ids)
     ):
         return None
     try:
@@ -1748,11 +1749,17 @@ async def query_account_windows(
         codex_home = await asyncio.to_thread(resolve_profile_config_dir, "codex", profile_id)
         server = CodexAppServer()
         try:
-            async with asyncio.timeout(QUERY_TIMEOUT):
-                await server.start(executable, [], codex_home=str(codex_home))
-                return parse_account_windows(
-                    harness, await server.request("account/rateLimits/read", {})
-                )
+            with TemporaryDirectory(prefix="forersi-codex-quota-") as isolated_cwd:
+                async with asyncio.timeout(QUERY_TIMEOUT):
+                    await server.start(
+                        executable,
+                        [],
+                        codex_home=str(codex_home),
+                        cwd=Path(isolated_cwd),
+                    )
+                    return parse_account_windows(
+                        harness, await server.request("account/rateLimits/read", {})
+                    )
         finally:
             await server.close()
     if harness == "antigravity":

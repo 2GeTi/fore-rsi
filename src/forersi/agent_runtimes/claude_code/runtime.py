@@ -86,15 +86,90 @@ from forersi.agent_runtimes.tools.tool_mcp import (
     ToolMcpHost,
 )
 from forersi.agent_runtimes.usage.pricing import float_field, int_field
-from forersi.config import AgentConfig, ReasoningEffort
+from forersi.config import AgentConfig, ReasoningEffort, WorkspacePermission
 from forersi.utils.paths import append_unique_lines, stage_runtime_asset, write_private_text
 from forersi.workflow_runtimes.handoffs.turn_errors import CLAUDE_THINKING_SIGNATURE_RE
 
 __all__ = [
+    "CLAUDE_READ_ONLY_TOOLS",
+    "CLAUDE_WORKSPACE_EDIT_TOOLS",
+    "CLAUDE_WORKSPACE_SHELL_TOOLS",
     "ClaudeCodeAgentRuntime",
+    "resolve_claude_tool_permissions",
 ]
 
 READ_ONLY_WEB_TOOLS = ("WebSearch", "WebFetch")
+CLAUDE_READ_ONLY_TOOLS = ("Read", "Glob", "Grep", "LS")
+CLAUDE_WORKSPACE_EDIT_TOOLS = ("Edit", "Write", "MultiEdit", "NotebookEdit")
+CLAUDE_WORKSPACE_SHELL_TOOLS = ("Bash",)
+_CLAUDE_READONLY_BASH_TOOLS = (
+    "Bash(git status:*)",
+    "Bash(git log:*)",
+    "Bash(git diff:*)",
+    "Bash(git show:*)",
+    "Bash(git rev-parse:*)",
+    "Bash(ls:*)",
+    "Bash(head:*)",
+    "Bash(tail:*)",
+    "Bash(wc:*)",
+    "Bash(cat:*)",
+)
+_CLAUDE_READ_EXEC_DISALLOWED_BASH_TOOLS = (
+    "Bash(git commit:*)",
+    "Bash(git push:*)",
+    "Bash(git reset:*)",
+    "Bash(git checkout:*)",
+    "Bash(git clean:*)",
+    "Bash(rm -rf:*)",
+)
+_CLAUDE_INTERACTIVE_DISALLOWED_TOOLS = ("EnterPlanMode", "ExitPlanMode", "AskUserQuestion")
+_CLAUDE_SUBAGENT_TOOLS = ("Task", "Agent")
+
+
+def resolve_claude_tool_permissions(
+    workspace_permission: WorkspacePermission,
+    *,
+    mcp_tool_names: Sequence[str] = (),
+    allow_web_tools: bool = True,
+    max_subagents: int | None = None,
+    has_skills: bool = False,
+    allow_readonly_bash: bool = False,
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Derive `(allowed_tools, disallowed_tools)` for Claude Code `--permission-mode dontAsk`.
+
+    Single source of truth shared by normal member sessions, headless turns, and ephemeral
+    subagents so zero-config external users have working workspace tools without editing
+    `~/.claude/settings.json`, while read-only seats (`Watchdog`/`Auditor`) get read-only
+    inspection plus read-only git/file inspection commands without unrestricted shell writes,
+    `Checker` (`read_exec`) gets verification execution while blocking edits and destructive
+    git/rm commands, mounted skills unlock `Skill`, and `max_subagents != 0` unlocks `Task`/`Agent`.
+    """
+    allowed: list[str] = [*(f"mcp__forersi__{name}" for name in mcp_tool_names)]
+    disallowed: list[str] = list(_CLAUDE_INTERACTIVE_DISALLOWED_TOOLS)
+    if max_subagents == 0:
+        disallowed.extend(_CLAUDE_SUBAGENT_TOOLS)
+    else:
+        allowed.extend(_CLAUDE_SUBAGENT_TOOLS)
+    if has_skills:
+        allowed.append("Skill")
+    if allow_web_tools:
+        allowed.extend(READ_ONLY_WEB_TOOLS)
+    else:
+        disallowed.extend(READ_ONLY_WEB_TOOLS)
+
+    allowed.extend(CLAUDE_READ_ONLY_TOOLS)
+    if workspace_permission == "read_only":
+        disallowed.extend(CLAUDE_WORKSPACE_EDIT_TOOLS)
+        if allow_readonly_bash:
+            allowed.extend(_CLAUDE_READONLY_BASH_TOOLS)
+        else:
+            disallowed.extend(CLAUDE_WORKSPACE_SHELL_TOOLS)
+    elif workspace_permission == "read_exec":
+        allowed.extend(CLAUDE_WORKSPACE_SHELL_TOOLS)
+        disallowed.extend((*CLAUDE_WORKSPACE_EDIT_TOOLS, *_CLAUDE_READ_EXEC_DISALLOWED_BASH_TOOLS))
+    else:
+        allowed.extend((*CLAUDE_WORKSPACE_EDIT_TOOLS, *CLAUDE_WORKSPACE_SHELL_TOOLS))
+    return tuple(dict.fromkeys(allowed)), tuple(dict.fromkeys(disallowed))
 
 
 class ClaudeCodeAgentRuntime(AgentRuntime):
@@ -326,9 +401,14 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
             session_env_overrides=self.member_session_key_overrides(),
         )
         self.profile_environment.update(context_env)
-        disallowed_tools = ["EnterPlanMode", "ExitPlanMode", "AskUserQuestion"]
-        if self.agent_config.max_subagents == 0:
-            disallowed_tools.extend(["Task", "Agent"])
+        _, disallowed_tools = resolve_claude_tool_permissions(
+            self.agent_config.workspace_permission,
+            mcp_tool_names=tuple(tool.__name__ for tool in self.tools),
+            allow_web_tools=True,
+            max_subagents=self.agent_config.max_subagents,
+            has_skills=bool(self.skill_directories),
+            allow_readonly_bash=True,
+        )
         self.launched_max_subagents = self.agent_config.max_subagents
         self.launched_context_settings = self.agent_config.auto_compact_tokens
         self.launched_tool_names = tuple(tool.__name__ for tool in self.tools)
@@ -341,6 +421,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
             "dontAsk",
             "--setting-sources",
             "",
+            "--strict-mcp-config",
             *self.claude_add_dir_args(),
             f"--disallowedTools={','.join(disallowed_tools)}",
             "--name",
@@ -1407,15 +1488,20 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
             self.on_model_selection_changed()
 
     def tool_mcp_args(self) -> list[str]:
-        """Build `--mcp-config` and `--allowedTools` for ForeRSI role tools and read-only web search.
+        """Build `--mcp-config` and role-derived `--allowedTools` for Claude Code `dontAsk` mode.
 
-        Passes `mcp__forersi__*` plus `WebSearch,WebFetch`; Claude Code evaluates `deny` and `ask`
-        rules (including managed enterprise settings) ahead of `--allowedTools`.
+        Derives allowed tools from `self.agent_config.workspace_permission` plus `mcp__forersi__*`
+        and read-only web search; Claude Code evaluates explicit `permissions.deny` rules ahead of
+        `--allowedTools`, and `--strict-mcp-config` blocks implicit host/project MCP servers.
         """
-        allowed_entries = [
-            *(f"mcp__forersi__{tool.__name__}" for tool in self.tools),
-            *READ_ONLY_WEB_TOOLS,
-        ]
+        allowed_entries, _ = resolve_claude_tool_permissions(
+            self.agent_config.workspace_permission,
+            mcp_tool_names=tuple(tool.__name__ for tool in self.tools),
+            allow_web_tools=True,
+            max_subagents=self.agent_config.max_subagents,
+            has_skills=bool(self.skill_directories),
+            allow_readonly_bash=True,
+        )
         args: list[str] = []
         if self.tools:
             config = {
@@ -1519,9 +1605,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
             auto_compact_tokens=auto_compact_tokens,
             session_env_overrides=key_overrides,
         )
-        disallowed = ["EnterPlanMode", "ExitPlanMode", "AskUserQuestion", "Task", "Agent"]
-        if read_only:
-            disallowed.extend(["Bash", "Write", "Edit", "MultiEdit", "NotebookEdit"])
+        permission: WorkspacePermission = "read_only" if read_only else "read_write"
         skill_plugin_dir: Path | None = None
         if skill_directories:
             from forersi.workflow_runtimes.knowledge.skills import ensure_claude_skill_plugin_dir
@@ -1542,20 +1626,19 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
             add_dir_args.extend(["--plugin-dir", str(skill_plugin_dir)])
         if read_only and not resolved_extra_dirs:
             tool_args = ["--tools", "", "--disable-slash-commands"]
-        elif read_only:
-            disallowed.extend(READ_ONLY_WEB_TOOLS)
-            tool_args = [
-                *add_dir_args,
-                *([] if skill_plugin_dir is not None else ["--disable-slash-commands"]),
-                "--allowedTools=Read,Glob,Grep,LS",
-                f"--disallowedTools={','.join(disallowed)}",
-            ]
         else:
+            allowed_tools, disallowed_tools = resolve_claude_tool_permissions(
+                permission,
+                allow_web_tools=not read_only,
+                max_subagents=0,
+                has_skills=skill_plugin_dir is not None,
+                allow_readonly_bash=False,
+            )
             tool_args = [
                 *add_dir_args,
                 *([] if skill_plugin_dir is not None else ["--disable-slash-commands"]),
-                f"--allowedTools={','.join(READ_ONLY_WEB_TOOLS)}",
-                f"--disallowedTools={','.join(disallowed)}",
+                f"--allowedTools={','.join(allowed_tools)}",
+                f"--disallowedTools={','.join(disallowed_tools)}",
             ]
         cmd = [
             str(executable),
@@ -1567,6 +1650,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
             "dontAsk",
             "--setting-sources",
             "",
+            "--strict-mcp-config",
             *tool_args,
         ]
         settings_payload = build_claude_isolated_settings_payload(profile, scope_root)

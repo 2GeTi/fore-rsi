@@ -155,28 +155,27 @@ def load_claude_context_settings(
     *,
     session_env_overrides: Mapping[str, str | None] | None = None,
 ) -> tuple[dict[str, Any], dict[str, str], dict[str, Any]]:
-    """Read merged Claude `settings.json` keys, effective `env` map, and `oauthAccount` metadata."""
+    """Read isolated Claude profile `settings.json` keys, effective `env` map, and `oauthAccount`.
+
+    Reads strictly from `profile / "settings.json"` (never target repository `.claude/settings*.json`)
+    so `--setting-sources ""` isolation cannot be overridden by project-local settings.
+    """
+    _ = working_directory
     merged_settings: dict[str, Any] = {}
     effective_env: dict[str, str] = {}
-    for settings_file in (
-        profile / "settings.json",
-        working_directory / ".claude" / "settings.json",
-        working_directory / ".claude" / "settings.local.json",
-    ):
-        if not settings_file.is_file():
-            continue
+    settings_file = profile / "settings.json"
+    if settings_file.is_file():
         try:
             data = json.loads(settings_file.read_bytes())
         except (OSError, json.JSONDecodeError):
-            continue
-        if not isinstance(data, dict):
-            continue
-        env_block = data.get("env")
-        if isinstance(env_block, dict):
-            for key, value in env_block.items():
-                if isinstance(key, str) and value is not None:
-                    effective_env[key] = str(value)
-        merged_settings.update(data)
+            data = None
+        if isinstance(data, dict):
+            env_block = data.get("env")
+            if isinstance(env_block, dict):
+                for key, value in env_block.items():
+                    if isinstance(key, str) and value is not None:
+                        effective_env[key] = str(value)
+            merged_settings.update(data)
     is_default = profile.expanduser().resolve() == default_harness_config_dir("claude").resolve()
     for key, value in os.environ.items():
         if is_default or key not in CLAUDE_SECRET_ENV_KEYS:
@@ -439,16 +438,21 @@ def configured_autocompact_window(
     return parse_positive_int(settings.get("autoCompactWindow"))
 
 
-_CLAUDE_ISOLATED_SETTINGS_STRIP_KEYS = frozenset(
+_CLAUDE_ISOLATED_SETTINGS_ALLOW_KEYS = frozenset(
     {
-        "hooks",
-        "enabledPlugins",
-        "extraKnownMarketplaces",
-        "statusLine",
-        "enableAllProjectMcpServers",
-        "enabledMcpjsonServers",
-        "outputStyle",
-        "strictKnownMarketplaces",
+        "env",
+        "apiKeyHelper",
+        "awsAuthRefresh",
+        "awsCredentialExport",
+        "gcpAuthRefresh",
+        "model",
+        "modelSettings",
+        "autoCompactWindow",
+        "forceLoginMethod",
+        "forceLoginOrgUUID",
+        "otelHeadersHelper",
+        "caCerts",
+        "proxy",
     }
 )
 
@@ -457,14 +461,12 @@ def build_claude_isolated_settings_payload(
     profile: Path,
     context_scope_root: Path,
 ) -> dict[str, object]:
-    """Merge user runtime settings from `profile/settings.json` with `claudeMdExcludes` for `--setting-sources ""`.
+    """Project a minimal whitelist of auth/proxy/endpoint/model and explicit `permissions.deny` settings.
 
-    Preserves user API/proxy/auth/model settings (`env`, `apiKeyHelper`, `awsAuthRefresh`,
-    `model`, `modelSettings`, `permissions`, etc.) while stripping host customization and
-    auto-enabled MCP keys (`hooks`, `enabledPlugins`, `extraKnownMarketplaces`, `statusLine`,
-    `enableAllProjectMcpServers`, `enabledMcpjsonServers`, `outputStyle`,
-    `strictKnownMarketplaces`) so `--setting-sources ""` blocks host `~/.claude/skills` and repo
-    `.claude/skills` without breaking user credentials.
+    Projects strictly whitelisted runtime/credential keys from `profile/settings.json` plus any
+    explicit user `permissions.deny` rules (never host `permissions.allow`, hooks, plugins,
+    marketplaces, statusLine, or auto-enabled MCP servers), paired with `claudeMdExcludes`
+    blocking both ancestor repos and global `~/.claude/CLAUDE.md` / `~/.claude/rules/**`.
     """
     payload: dict[str, object] = {}
     settings_path = profile.expanduser() / "settings.json"
@@ -475,18 +477,23 @@ def build_claude_isolated_settings_payload(
             raw = None
         if isinstance(raw, dict):
             for key, value in raw.items():
-                if isinstance(key, str) and key not in _CLAUDE_ISOLATED_SETTINGS_STRIP_KEYS:
+                if isinstance(key, str) and key in _CLAUDE_ISOLATED_SETTINGS_ALLOW_KEYS:
                     payload[key] = value
+            raw_permissions = raw.get("permissions")
+            if isinstance(raw_permissions, dict):
+                raw_deny = raw_permissions.get("deny")
+                if isinstance(raw_deny, list):
+                    deny_rules = [
+                        item.strip()
+                        for item in raw_deny
+                        if isinstance(item, str) and item.strip()
+                    ]
+                    if deny_rules:
+                        payload["permissions"] = {"deny": deny_rules}
 
     excludes = build_claude_ancestor_exclude_patterns(context_scope_root, profile=profile)
     if excludes:
-        existing_raw = payload.get("claudeMdExcludes")
-        existing = (
-            [str(item) for item in existing_raw if isinstance(item, str)]
-            if isinstance(existing_raw, list)
-            else []
-        )
-        payload["claudeMdExcludes"] = list(dict.fromkeys((*existing, *excludes)))
+        payload["claudeMdExcludes"] = excludes
     return payload
 
 
@@ -495,20 +502,21 @@ def build_claude_ancestor_exclude_patterns(
     *,
     profile: Path | None = None,
 ) -> list[str]:
-    """Build `claudeMdExcludes` patterns blocking ancestor project files above `context_scope_root`."""
+    """Build `claudeMdExcludes` patterns blocking ancestor files above `context_scope_root` and global `~/.claude/`."""
     resolved_scope = context_scope_root.expanduser().resolve()
-    protected_user_dirs = {
-        default_harness_config_dir("claude").expanduser().resolve(),
-    }
-    if profile is not None:
-        protected_user_dirs.add(profile.expanduser().resolve())
     patterns: list[str] = []
     for ancestor in resolved_scope.parents:
         patterns.append((ancestor / "CLAUDE.md").as_posix())
         patterns.append((ancestor / "CLAUDE.local.md").as_posix())
         patterns.append((ancestor / "AGENTS.md").as_posix())
-        dot_claude = (ancestor / ".claude").resolve()
-        if dot_claude not in protected_user_dirs:
-            patterns.append((ancestor / ".claude" / "CLAUDE.md").as_posix())
-            patterns.append((ancestor / ".claude" / "rules" / "**").as_posix())
+        patterns.append((ancestor / ".claude" / "CLAUDE.md").as_posix())
+        patterns.append((ancestor / ".claude" / "rules" / "**").as_posix())
+
+    global_dirs = [default_harness_config_dir("claude").expanduser().resolve()]
+    if profile is not None:
+        global_dirs.append(profile.expanduser().resolve())
+    for user_claude_dir in dict.fromkeys(global_dirs):
+        patterns.append((user_claude_dir / "CLAUDE.md").as_posix())
+        patterns.append((user_claude_dir / "CLAUDE.local.md").as_posix())
+        patterns.append((user_claude_dir / "rules" / "**").as_posix())
     return list(dict.fromkeys(patterns))

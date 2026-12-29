@@ -575,9 +575,10 @@ class BaseWorkflow(ABC):
         entry_effort = (
             self.config.entry_effort
             if self.config.entry_effort is not None
-            else default_effort_for_harness_model(
+            else _default_entry_agent_effort(
                 self.config.harness_or_default,
                 entry_model,
+                role_name=agent_class.role_name,
                 session_directory=self.session_directory,
             )
         )
@@ -890,10 +891,15 @@ class BaseWorkflow(ABC):
     ) -> str:
         """Render `template` from `prompts_dirs` with `context`."""
         _ = exploration_id
+        merged_context = dict(context) if context is not None else {}
+        if self.config.cost_budget is not None:
+            merged_context.setdefault("cli_cost_budget", self.config.cost_budget)
+        if self.config.time_budget is not None:
+            merged_context.setdefault("cli_time_budget", self.config.time_budget)
         return render_prompt_from_dirs(
             template,
             self.prompts_dirs,
-            dict(context) if context is not None else {},
+            merged_context,
         )
 
     @classmethod
@@ -2410,3 +2416,33 @@ class BaseWorkflow(ABC):
             resume=resume,
             configure_workflow=configure_workflow,
         )
+
+
+def _default_entry_agent_effort(
+    harness: str,
+    model: str | None,
+    *,
+    role_name: str,
+    session_directory: Path | None = None,
+) -> ReasoningEffort | None:
+    """Use lean `low` effort for Coordinator cold-start intake when supported, else harness default."""
+    base_default = default_effort_for_harness_model(
+        harness,
+        model,
+        session_directory=session_directory,
+    )
+    if base_default is None or role_name.strip().lower() != "coordinator":
+        return base_default
+    from forersi.agent_runtimes import canonical_harness_name
+    from forersi.agent_runtimes.authentication import HARNESS_SUPPORTED_EFFORTS
+
+    canonical = canonical_harness_name(harness)
+    if "low" not in HARNESS_SUPPORTED_EFFORTS.get(canonical, frozenset()):
+        return base_default
+    if canonical == "antigravity" and model:
+        from forersi.agent_runtimes.antigravity.customizations import agy_model_supported_efforts
+
+        supported = agy_model_supported_efforts(model)
+        if supported is not None and "low" not in supported:
+            return base_default
+    return "low"

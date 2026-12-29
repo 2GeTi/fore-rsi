@@ -93,8 +93,8 @@ forersi stop --ssh gpu-box --session sglang-opt
 | `--detach` | `False` | 新建会话或 `resume` 已有会话时转入后台运行；在 `forersi check` 中跳过交互界面直接向标准输出打印报告 |
 | `--static-only` | `False` | 仅在 `forersi check` 中有效：执行零 Token 跨语言静态契约核验后立即退出 |
 | `--allow-risk` | `False` | 仅在 `forersi check` 中有效：当第 2 层无 `BLOCKED` 阻断但存在 `RISK` 条件性风险时，按退出码 `0` 放行而非默认退出码 `3` |
-| `--timeout SECONDS` | `900` | 仅在 `forersi check` 中有效：第 2 层只读源码挂载走查的总挂钟秒数上限 |
-| `--budget USD` | 无 | 仅在 `forersi check` 搭配 `pi` 后端时有效：预估花费超出 `USD` 美元上限即停止第 2 层预检（任务会话的时长、美元与 Token 预算在 `--task` 任务书或面板 `b` / `a` 账号与预算中设置） |
+| `--timeout SECONDS` | 无（`check` 默认 `900`） | 挂钟时长上限（秒）：在 `forersi run` 上强制生效为会话 `time_budget`，在 `forersi check` 上限制第 2 层只读源码走查超时 |
+| `--budget USD` | 无 | 最大预估模型花费（美元）：在 `forersi run` 上强制生效为会话 `cost_budget`，在 `forersi check` 搭配 `pi` 时超限即停止（`resume` 续跑请改用 `--pause-after-cost` 或在面板按 `b` 调整） |
 
 ## 工作流与 Agent 参数
 
@@ -109,8 +109,8 @@ forersi stop --ssh gpu-box --session sglang-opt
 | `--knowledge TARGET [...]` | 无 | 启动 / 恢复 / 预检 | 按显式路径、包名或 `<pkg>/<category>` 切片挂载只读知识包，按优先级依次检索显式路径、`local/knowledge/`、项目 `knowledge/`、`<user_config_dir>/knowledge/` 与随包内置 `knowledge/`。校验九小节 `index.md` 目录树，合并 `local/knowledge/` 配套叠加文件至 `<session>/runtime/knowledge/`（`resume` 时增量追加），且跳过盲审 `Checker` 与 `check` 走查（见[知识库说明](../knowledge/README_zh.md)） |
 | `--account-profile SPEC [...]` | 全部已保存账号 | 启动 / 恢复 | 按邮箱标签或目录 ID（`default`、`acct-*`）限定当前会话启用的 OAuth 账号子集、绑定 `<seat>=<profile>`（`<seat>=all` 解除单席位绑定），或通过 `<profile>@expires=<YYYY-MM-DD\|ISO\|none>` 声明/清除账号会员永久到期日，支持 `agy:`、`codex:`、`claude:`、`pi:` 前缀 |
 | `--harness {pi,codex,claude,agy}` | `pi` | 启动 / 预检 | 未按角色单独指定后端时的默认 CLI 后端（同时兼容 `antigravity` 全称） |
-| `--model STR` | 后端默认 | 启动 / 恢复 / 预检 | 入口角色（或 `check` 只读认知走查）使用的模型标识（`agy` OAuth/ADC 默认 `gemini-4-neon`） |
-| `--effort LEVEL` | 后端默认 | 启动 / 恢复 / 预检 | 入口角色或 `check` 只读走查的推理强度：`agy` 支持 `low` 至 `xhigh`（默认 `high`），`claude` 支持 `low` 至 `max`（默认 `medium`），`codex` 支持 `minimal` 至 `xhigh`（默认 `medium`），`pi` 支持 `off` 至 `max`（默认 `medium`）；不支持的组合以退出码 `2` 拦截 |
+| `--model STR` | 后端默认 | 启动 / 恢复 / 预检 | 入口角色（或 `check` 只读认知走查）使用的模型标识（省略时沿用各 CLI 账号原生默认模型） |
+| `--effort LEVEL` | 后端默认 | 启动 / 恢复 / 预检 | 入口角色或 `check` 只读走查的推理强度：`agy` 支持 `low` 至 `xhigh`（支持推理强度的工作模型默认 `high`，standalone 模型省略），`claude` 支持 `low` 至 `max`（默认 `medium`），`codex` 支持 `minimal` 至 `xhigh`（默认 `medium`），`pi` 支持 `off` 至 `max`（默认 `medium`）；未传时入口 `Coordinator` 在模型支持的前提下默认用 `low` 档加速冷启动；不支持的组合以退出码 `2` 拦截 |
 | `--max-attempts INT` | `3` | 启动 / 恢复 | 必选工具调用、方向提案、代码审查或结束核验的最大重试次数（至少为 `1`） |
 | `--elastic-slots` | `False` | 启动 / 恢复 | 允许角色在前序成员等待下游实验或审查时，按需弹性扩展至最高 2 倍并发槽位 |
 | `--auto-resume-on-quota-reset` | `False` | 启动 / 恢复 | 在服务商滚动额度重置到期后自动从断点续跑，并在宿主进程意外终止时自动拉起 |

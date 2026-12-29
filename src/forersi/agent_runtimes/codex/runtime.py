@@ -30,6 +30,7 @@ from forersi.agent_runtimes.account_profiles import (
     inspect_profile_directory,
     materialize_session_key_home,
     probe_session_oauth_pool_login,
+    resolve_host_home,
     resolve_profile_config_dir,
 )
 from forersi.agent_runtimes.authentication import (
@@ -79,7 +80,10 @@ from forersi.agent_runtimes.tools.tool_mcp import AgentTool, ToolMcpHost
 from forersi.agent_runtimes.usage.pricing import int_field
 from forersi.config import AgentConfig, ReasoningEffort
 from forersi.utils.paths import read_unique_lines, write_private_text
-from forersi.workflow_runtimes.knowledge.skills import stage_merged_codex_home
+from forersi.workflow_runtimes.knowledge.skills import (
+    stage_merged_codex_home,
+    sync_isolated_codex_credentials,
+)
 
 __all__ = [
     "CodexAgentRuntime",
@@ -199,8 +203,8 @@ class CodexAgentRuntime(AgentRuntime):
         model: str | None,
         session_dir: Path | None,
     ) -> bool:
-        explicit_oauth = (
-            describe_session_auth("codex", session_dir, default_model=model).mode == "oauth"
+        ignore_ambient_api_key = (
+            describe_session_auth("codex", session_dir, default_model=model).mode != "api_key"
         )
 
         async def _probe_one(profile_id: str | None) -> bool:
@@ -210,7 +214,7 @@ class CodexAgentRuntime(AgentRuntime):
             return await cls.is_authenticated(
                 executable,
                 codex_home=candidate_home,
-                ignore_ambient_api_key=explicit_oauth,
+                ignore_ambient_api_key=ignore_ambient_api_key,
             )
 
         return await probe_session_oauth_pool_login(
@@ -237,19 +241,19 @@ class CodexAgentRuntime(AgentRuntime):
         )
 
     @classmethod
-    def default_bin_directory(cls) -> Path:
+    def default_bin_directory(cls, *, home: Path | None = None) -> Path:
         """Return the default user installation directory for the `codex` executable."""
-        if "CODEX_INSTALL_DIR" in os.environ:
+        if home is None and "CODEX_INSTALL_DIR" in os.environ:
             return Path(os.environ["CODEX_INSTALL_DIR"])
+        resolved_home = resolve_host_home(home)
         if os.name == "nt":
-            return (
-                Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData" / "Local"))
-                / "Programs"
-                / "OpenAI"
-                / "Codex"
-                / "bin"
+            local_appdata = (
+                resolved_home / "AppData" / "Local"
+                if home is not None
+                else Path(os.environ.get("LOCALAPPDATA", resolved_home / "AppData" / "Local"))
             )
-        return Path.home() / ".local" / "bin"
+            return local_appdata / "Programs" / "OpenAI" / "Codex" / "bin"
+        return resolved_home / ".local" / "bin"
 
     @classmethod
     def find_executable(cls) -> Path | None:
@@ -410,6 +414,7 @@ class CodexAgentRuntime(AgentRuntime):
         )
         self.launched_directories = self.accessible_directories()
         self.launched_skill_directories = self.skill_directories
+        self.last_codex_home = isolated_home
         self.acknowledge_profile_reload()
         await server.start(
             await self.ensure_installed(),
@@ -837,6 +842,8 @@ class CodexAgentRuntime(AgentRuntime):
         server, self.app_server = self.app_server, None
         if server is not None:
             await server.close()
+        if self.last_codex_home is not None:
+            sync_isolated_codex_credentials(self.last_codex_home)
 
     @classmethod
     def has_saved_member(
@@ -1126,28 +1133,33 @@ class CodexAgentRuntime(AgentRuntime):
             return local_status
         server = CodexAppServer()
         try:
-            await server.start(
-                executable,
-                [],
-                codex_home=str(profile_home),
-                env_overrides={"OPENAI_API_KEY": None} if ignore_ambient_api_key else None,
-            )
-            config = (await server.request("config/read", {"cwd": str(Path.cwd())}))["config"]
-            provider_name = config.get("model_provider")
-            if isinstance(provider_name, str):
-                providers = config.get("model_providers") or {}
-                env_key = (
-                    (providers.get(provider_name) or {}).get("env_key")
-                    if isinstance(providers, dict)
-                    else None
+            with TemporaryDirectory(prefix="forersi-codex-auth-") as isolated_cwd:
+                isolated_path = Path(isolated_cwd)
+                await server.start(
+                    executable,
+                    [],
+                    codex_home=str(profile_home),
+                    cwd=isolated_path,
+                    env_overrides={"OPENAI_API_KEY": None} if ignore_ambient_api_key else None,
                 )
-                if isinstance(env_key, str) and env_key and not os.environ.get(env_key):
-                    raise SystemExit(
-                        f"forersi: Codex model provider {provider_name!r} "
-                        f"requires environment variable {env_key}."
+                config = (await server.request("config/read", {"cwd": str(isolated_path)}))[
+                    "config"
+                ]
+                provider_name = config.get("model_provider")
+                if isinstance(provider_name, str):
+                    providers = config.get("model_providers") or {}
+                    env_key = (
+                        (providers.get(provider_name) or {}).get("env_key")
+                        if isinstance(providers, dict)
+                        else None
                     )
-            account = await server.request("account/read", {"refreshToken": False})
-            return not account.get("requiresOpenaiAuth") or account.get("account") is not None
+                    if isinstance(env_key, str) and env_key and not os.environ.get(env_key):
+                        raise SystemExit(
+                            f"forersi: Codex model provider {provider_name!r} "
+                            f"requires environment variable {env_key}."
+                        )
+                account = await server.request("account/read", {"refreshToken": False})
+                return not account.get("requiresOpenaiAuth") or account.get("account") is not None
         finally:
             await server.close()
 
@@ -1269,17 +1281,20 @@ class CodexAgentRuntime(AgentRuntime):
             if effort is not None:
                 cmd.extend(["-c", f"model_reasoning_effort={json.dumps(effort)}"])
             cmd.append("-")
-            stdout, stderr, code, timed_out = await run_headless_cli(
-                cmd,
-                cwd=cwd,
-                stdin_text=prompt,
-                env=apply_harness_profile_environment(
-                    "codex",
-                    profile_id=effective_profile,
-                    extra_overrides=env_overrides,
-                ),
-                timeout_seconds=timeout_seconds,
-            )
+            try:
+                stdout, stderr, code, timed_out = await run_headless_cli(
+                    cmd,
+                    cwd=cwd,
+                    stdin_text=prompt,
+                    env=apply_harness_profile_environment(
+                        "codex",
+                        profile_id=effective_profile,
+                        extra_overrides=env_overrides,
+                    ),
+                    timeout_seconds=timeout_seconds,
+                )
+            finally:
+                sync_isolated_codex_credentials(merged_home)
             last_msg = (
                 last_msg_file.read_text(encoding="utf-8", errors="replace").strip()
                 if last_msg_file.is_file()
@@ -1420,8 +1435,6 @@ def check_local_codex_auth(
 ) -> bool | None:
     """Inspect `$CODEX_HOME/{config.toml,auth.json}` directly when unambiguous; return `None` to fall back."""
     resolved_home = codex_home if codex_home is not None else resolve_profile_config_dir("codex")
-    if (Path.cwd() / ".codex" / "config.toml").is_file():
-        return None
     config: dict[str, object] = {}
     config_file = resolved_home / "config.toml"
     if config_file.is_file():

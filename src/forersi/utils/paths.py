@@ -45,17 +45,22 @@ WINDOWS_TRANSIENT_REPLACE_WINERRORS = frozenset({5, 32})
 WINDOWS_REPLACE_RETRY_DELAYS_SECONDS = (0.01, 0.02, 0.04, 0.08, 0.1, 0.15, 0.2, 0.25, 0.3)
 
 
-def resolve_project_path(path: Path) -> Path:
-    """Resolve relative `path` against the enclosing `.git` root, or `Path.cwd()` outside Git.
+def resolve_project_path(path: Path, *, anchor_to_cwd: bool = False) -> Path:
+    """Resolve relative `path` against `Path.cwd()` (when anchored) or enclosing `.git` root.
 
-    Called by `forersi.main`, `sessions.host`, and `workflow_runtimes.runtime.loader` when normalizing `--cache-dir`
-    and local workflow module paths so commands invoked from repository subdirectories address the
-    same project root. Absolute paths (after `~` expansion) are returned unchanged.
+    Called by `forersi.main`, `sessions.host`, and `workflow_runtimes.runtime.loader` when
+    normalizing `--output-dir`, `--cache-dir`, and local workflow module paths so commands invoked
+    from repository subdirectories address the same project root, while standalone built-in starter
+    tasks (`anchor_to_cwd=True`) stay anchored to the caller's current directory instead of
+    climbing to an unrelated ancestor `.git`. Absolute paths (after `~` expansion) are returned
+    unchanged.
     """
     path = path.expanduser()
     if path.is_absolute():
         return path
     startup_dir = Path.cwd()
+    if anchor_to_cwd:
+        return (startup_dir / path).resolve()
     project_root = next(
         (
             directory

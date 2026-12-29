@@ -30,9 +30,9 @@ forersi --session house-prices --task house-prices-cpu
 forersi --session my-task --harness claude
 ```
 
-ForeRSI installs missing agent CLIs, guides terminal sign-in when needed, and opens the agent panes beside `Work progress`. Sessions default to the `pi` backend; pass `--harness` and `--model` to choose `claude`, `codex`, or `agy` instead. Antigravity (`agy`) defaults to `gemini-4-neon` at high effort, while the other backends default to medium effort.
+ForeRSI installs missing agent CLIs, guides terminal sign-in when needed, and opens the agent panes beside `Work progress`. Sessions default to the `pi` backend; pass `--harness` and `--model` to choose `claude`, `codex`, or `agy` instead. When `--model` is omitted, each CLI uses its own account default; when `--effort` is omitted, the entry `Coordinator` starts at `low` effort for fast intake while workers default to `high` on effort-capable `agy` models and `medium` elsewhere.
 
-Sessions default to an $80 USD budget cap covering both outer and inner layers under `rsi-default`. To run a smaller trial such as $5 or 10 minutes, state that limit in your task file or Coordinator chat, or press `b` once the workspace opens to lower caps live. CLI `--budget` applies only to `forersi check`.
+Sessions default to an $80 USD budget cap covering both outer and inner layers under `rsi-default`. To run a smaller trial such as $5 or 10 minutes, pass `--budget 5 --timeout 600` on `forersi run`, state that limit in your task file or Coordinator chat, or press `b` once the workspace opens to lower caps live.
 
 <details>
 <summary>More install options (pip, editable source build, update, HTTP proxy)</summary>

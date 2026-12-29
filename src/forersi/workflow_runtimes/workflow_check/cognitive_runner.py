@@ -182,10 +182,7 @@ async def resolve_check_harness(
                 _append(token.lower())
 
     if clean_model:
-        low_model = clean_model.lower()
-        if low_model.startswith(
-            ("google-ai-ultra/", "google-gemini-cli/", "openai-codex/", "github-copilot/")
-        ):
+        if "/" in clean_model:
             _append("pi")
         family = infer_model_family("", clean_model)
         if family == "google":

@@ -4,6 +4,7 @@
 """Native Pi CLI runtime adapter driving turns over a private authenticated IPC extension."""
 
 import asyncio
+import hashlib
 import json
 import os
 import secrets
@@ -34,6 +35,7 @@ from forersi.agent_runtimes.account_profiles import (
     session_key_launch_overrides,
 )
 from forersi.agent_runtimes.authentication import (
+    cached_account_auth_probe,
     run_auth_probe,
     run_interactive_login,
 )
@@ -59,6 +61,10 @@ from forersi.config import AgentConfig, ReasoningEffort
 from forersi.sessions.location import CONTEXT_SCOPE_ROOT_ENV
 from forersi.utils.paths import replace_path, stage_runtime_asset, write_private_text
 from forersi.utils.terminal import terminal_executable
+from forersi.workflow_runtimes.knowledge.skills import (
+    stage_isolated_pi_dir,
+    sync_isolated_pi_credentials,
+)
 
 __all__ = [
     "PI_AMBIENT_KEY_ENV_VARS",
@@ -143,6 +149,7 @@ class PiAgentRuntime(AgentRuntime):
         self.remote_idle = True
         self.remote_active_tools = 0
         self.last_editor_change_unix_ms: int | None = None
+        self.last_isolated_pi_dir: Path | None = None
         self.tool_mcp.custom_route("/model", methods=["POST"])(self.on_model_event)
         self.tool_mcp.custom_route("/fold", methods=["POST"])(self.on_fold_tool_output)
         self.session_directory = self.get_agent_file_path("").resolve()
@@ -416,28 +423,34 @@ class PiAgentRuntime(AgentRuntime):
         if headless:
             launch_arguments.extend(["--mode", "rpc"])
         else:
-            # Pi deduplicates extensions by path; reuse the user's installed terminal hook if present.
+            # Pi deduplicates extensions by path; check the real profile/default dir for the
+            # terminal state hook before falling back to the bundled binary sibling.
             hook = (
-                Path(
-                    effective_env.get("PI_CODING_AGENT_DIR")
-                    or resolve_profile_config_dir("pi", member_profile_id)
-                ).resolve()
+                resolve_profile_config_dir("pi", member_profile_id).resolve()
                 / "extensions"
                 / "herdr-agent-state.ts"
             )
+            if not hook.is_file():
+                hook = (
+                    default_harness_config_dir("pi").resolve()
+                    / "extensions"
+                    / "herdr-agent-state.ts"
+                )
             if not hook.is_file():
                 hook = terminal_executable().with_name(hook.name)
             launch_arguments.extend(["--extension", str(hook)])
 
         # Pi's native session picker scans `--session-dir`; isolate each member's directory
-        # and block user-global extensions, prompt templates, and skills (explicit `--extension`
-        # and `--skill` flags still load ForeRSI's IPC/MCP bridges and mounted session skills).
+        # and block user-global extensions, prompt templates, skills, and untrusted repo MCP
+        # configs (`--no-approve`, plus `--no-mcp` whenever no ForeRSI tools are attached).
         launch_arguments.extend(
             [
                 "--session-dir",
                 str(self.session_directory),
                 "--session",
                 str(self.record_file),
+                "--no-approve",
+                *(["--no-mcp"] if not self.tools else []),
                 "--no-extensions",
                 "--no-prompt-templates",
                 "--no-skills",
@@ -534,6 +547,8 @@ class PiAgentRuntime(AgentRuntime):
         await terminate_ephemeral_tree(process, job)
         with suppress(BaseException):
             await process.wait()
+        if self.last_isolated_pi_dir is not None:
+            sync_isolated_pi_credentials(self.last_isolated_pi_dir)
 
     def prepare_dormant_identity(self, *, system_prompt: str | None) -> None:
         """Persist `.instructions.md` and member session directory before mounting a dormant pane."""
@@ -662,14 +677,27 @@ class PiAgentRuntime(AgentRuntime):
             self.config_restart_pending = True
 
     def launch_environment(self) -> dict[str, str | None]:
-        """Expose `PI_CODING_AGENT_DIR`, session key overrides, context scope, and entry flag."""
-        return {
+        """Expose a whitelist-projected `PI_CODING_AGENT_DIR`, key overrides, and context scope."""
+        profile_id = self.resolve_member_oauth_profile_id()
+        base_overrides = {
             **self.agent_config.environment_variables,
-            **harness_launch_environment_overrides(
-                "pi",
-                profile_id=self.resolve_member_oauth_profile_id(),
-            ),
+            **harness_launch_environment_overrides("pi", profile_id=profile_id),
             **self.member_session_key_overrides(),
+        }
+        raw_pi_dir = base_overrides.get("PI_CODING_AGENT_DIR")
+        source_pi_dir = (
+            Path(raw_pi_dir).expanduser().resolve()
+            if raw_pi_dir
+            else resolve_profile_config_dir("pi", profile_id).resolve()
+        )
+        isolated_pi_dir = stage_isolated_pi_dir(
+            source_pi_dir,
+            self.get_agent_file_path(".isolated-pi"),
+        )
+        self.last_isolated_pi_dir = isolated_pi_dir
+        return {
+            **base_overrides,
+            "PI_CODING_AGENT_DIR": str(isolated_pi_dir),
             CONTEXT_SCOPE_ROOT_ENV: str(self.context_scope_root),
             "FORERSI_PI_INTERACTIVE_ENTRY": "1" if self.is_entry_pane else "0",
         }
@@ -914,6 +942,8 @@ class PiAgentRuntime(AgentRuntime):
             await self.stop_headless_process()
             await super().stop_agent_runtime(fast=fast)
         finally:
+            if self.last_isolated_pi_dir is not None:
+                sync_isolated_pi_credentials(self.last_isolated_pi_dir)
             self.cleanup_ipc_endpoint()
 
     @classmethod
@@ -1219,8 +1249,56 @@ class PiAgentRuntime(AgentRuntime):
         model: str | None,
         environment: dict[str, str],
     ) -> tuple[bool, str | None]:
-        """Probe offline whether Pi has valid credentials, returning `(ready, required_provider)`."""
+        """Probe offline whether Pi has valid credentials, caching positive checks on disk."""
         model = adapt_pi_google_model_provider(model, environment=environment)
+        raw_pi_dir = (environment.get("PI_CODING_AGENT_DIR") or "").strip()
+        pi_dir = (
+            Path(raw_pi_dir).expanduser().resolve()
+            if raw_pi_dir
+            else default_harness_config_dir("pi").resolve()
+        )
+        env_key_digest = hashlib.sha256(
+            "\0".join(
+                f"{name}={hashlib.sha256(val.encode('utf-8')).hexdigest()[:12]}"
+                for name in sorted(PI_AMBIENT_KEY_ENV_VARS)
+                if (val := (environment.get(name) or "").strip())
+            ).encode("utf-8")
+        ).hexdigest()[:12]
+        cache_namespace = f"pi:{pi_dir}:{model or '*'}:{env_key_digest}"
+        watched_paths = (
+            pi_dir / "auth.json",
+            pi_dir / "settings.json",
+            pi_dir / "models.json",
+            pi_dir / "models-store.json",
+        )
+        probe_provider: list[str | None] = [None]
+
+        async def _run_uncached_probe() -> bool:
+            ready, required_provider = await cls._probe_credentials_uncached(
+                executable,
+                model=model,
+                environment=environment,
+            )
+            probe_provider[0] = required_provider
+            return ready
+
+        ready = await cached_account_auth_probe(
+            cache_namespace,
+            executable,
+            watched_paths,
+            _run_uncached_probe,
+        )
+        return ready, (None if ready else probe_provider[0])
+
+    @classmethod
+    async def _probe_credentials_uncached(
+        cls,
+        executable: Path,
+        *,
+        model: str | None,
+        environment: dict[str, str],
+    ) -> tuple[bool, str | None]:
+        """Run Pi's offline Node credential probe without reading `auth_probe_cache.json`."""
         if model is not None:
             _, stdout, stderr = await run_auth_probe(
                 [str(executable), "auth", "check", "--model", model, "--no-refresh", "--json"],
@@ -1513,14 +1591,26 @@ class PiAgentRuntime(AgentRuntime):
             max_cost_usd=max_cost_usd,
             pricing_overrides=load_pricing_overrides(),
         )
-        stdout, stderr, code, timed_out = await run_headless_cli(
-            cmd,
-            cwd=cwd,
-            stdin_text=prompt,
-            env=environment,
-            timeout_seconds=timeout_seconds,
-            stop_on_stdout_line=accumulator.observe_line,
+        raw_pi_dir = (environment.get("PI_CODING_AGENT_DIR") or "").strip()
+        source_pi_dir = (
+            Path(raw_pi_dir).expanduser().resolve()
+            if raw_pi_dir
+            else resolve_profile_config_dir("pi", effective_profile).resolve()
         )
+        with TemporaryDirectory(prefix="forersi-pi-iso-") as isolated_root:
+            isolated_pi_dir = stage_isolated_pi_dir(source_pi_dir, Path(isolated_root))
+            isolated_env = {**environment, "PI_CODING_AGENT_DIR": str(isolated_pi_dir)}
+            try:
+                stdout, stderr, code, timed_out = await run_headless_cli(
+                    cmd,
+                    cwd=cwd,
+                    stdin_text=prompt,
+                    env=isolated_env,
+                    timeout_seconds=timeout_seconds,
+                    stop_on_stdout_line=accumulator.observe_line,
+                )
+            finally:
+                sync_isolated_pi_credentials(isolated_pi_dir)
         if accumulator.unpriced_model is not None and max_cost_usd is not None:
             raise unpriced_budget_model_error(repr(accumulator.unpriced_model))
         parsed = accumulator.build_result(stdout)

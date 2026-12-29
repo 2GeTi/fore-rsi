@@ -1181,6 +1181,40 @@ class WorkflowRunner:
                     if ids_conflict or assign_conflict or expiry_conflict:
                         conflicts.append("--account-profile")
                         break
+        if "--budget" in supplied_options or "--timeout" in supplied_options:
+            from forersi.workflow_runtimes.exploration_pool.task_state import read_task_budgets
+
+            saved_caps = (
+                read_json_object(
+                    session_root / WorkflowConfig.RUNTIME_DIR_NAME / "task" / "cli_budget_caps.json"
+                )
+                or {}
+            )
+            saved_budgets = read_task_budgets(session_root)
+            if "--budget" in supplied_options:
+                raw_saved_cost = saved_caps.get("cost_budget")
+                saved_cost = (
+                    float(raw_saved_cost)
+                    if isinstance(raw_saved_cost, int | float)
+                    and not isinstance(raw_saved_cost, bool)
+                    else saved_budgets.cost_budget
+                )
+                if requested.cost_budget is not None and (
+                    saved_cost is None or abs(saved_cost - requested.cost_budget) > 1e-6
+                ):
+                    conflicts.append("--budget")
+            if "--timeout" in supplied_options:
+                raw_saved_time = saved_caps.get("time_budget")
+                saved_time = (
+                    float(raw_saved_time)
+                    if isinstance(raw_saved_time, int | float)
+                    and not isinstance(raw_saved_time, bool)
+                    else saved_budgets.time_budget
+                )
+                if requested.time_budget is not None and (
+                    saved_time is None or abs(saved_time - requested.time_budget) > 1e-6
+                ):
+                    conflicts.append("--timeout")
         return conflicts
 
     @staticmethod

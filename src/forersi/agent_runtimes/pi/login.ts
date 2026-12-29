@@ -9,7 +9,7 @@ import {
   type ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
 
-const PREFERRED_PROVIDERS = ["radius", "openrouter"];
+const PREFERRED_PROVIDERS = ["openrouter"];
 
 type ProviderChoice = {
   id: string;
@@ -91,7 +91,6 @@ export default function selectPiLogin(pi: ExtensionAPI): void {
 
 function collectLoginProviders(context: ExtensionContext, requestedProvider?: string): ProviderChoice[] {
   const ids = new Set<string>(context.modelRegistry.getAll().map(model => model.provider));
-  ids.add("radius");
   const options: ProviderChoice[] = [];
   for (const id of ids) {
     if (requestedProvider && id !== requestedProvider) continue;

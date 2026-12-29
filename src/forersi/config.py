@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, ClassVar, Literal
 
 if TYPE_CHECKING:
-    from tyro.conf import Positional, arg
+    from tyro.conf import Positional, Suppress, arg
 
 __all__ = [
     "AgentConfig",
@@ -23,6 +23,7 @@ __all__ = [
     "ReasoningEffort",
     "UiLanguage",
     "WorkflowConfig",
+    "WorkspacePermission",
     "read_ui_language",
     "session_index_path",
     "ui_language_path",
@@ -35,6 +36,7 @@ type AgentHarness = Literal["pi", "codex", "claude", "agy", "antigravity"]
 type CanonicalHarness = Literal["pi", "codex", "claude", "antigravity"]
 type ReasoningEffort = Literal["off", "minimal", "low", "medium", "high", "xhigh", "max"]
 type UiLanguage = Literal["en", "zh"]
+type WorkspacePermission = Literal["read_only", "read_exec", "read_write"]
 
 
 @dataclass
@@ -49,6 +51,7 @@ class AgentConfig:
     effort: ReasoningEffort | None = None
     max_subagents: int | None = DEFAULT_MAX_SUBAGENTS
     auto_compact_tokens: int = AUTO_COMPACT_TOKENS
+    workspace_permission: WorkspacePermission = "read_write"
     specialty: str = ""
     skills: tuple[str, ...] = ()
     knowledge: tuple[str, ...] = ()
@@ -128,6 +131,10 @@ class WorkflowConfig:
         float | None,
         arg(name="pause-after-cost", metavar="USD", prefix_name=False, help_behavior_hint=""),
     ] = None
+    # Internal carrier for top-level run `--budget` USD cap (applied to TaskConstraints.cost_budget).
+    cost_budget: Suppress[float | None] = None
+    # Internal carrier for top-level run `--timeout` wall-clock seconds (applied to TaskConstraints.time_budget).
+    time_budget: Suppress[float | None] = None
 
     def __post_init__(self) -> None:
         """Validate positive retry threshold and normalize comma-separated `--reference` names."""
@@ -234,12 +241,12 @@ class Config:
     static_only: Annotated[bool, arg(name="static-only", prefix_name=False)] = False
     # Exit with status 0 instead of 3 when Layer-2 walkthrough reports RISK without BLOCKED (`forersi check` only).
     allow_risk: Annotated[bool, arg(name="allow-risk", prefix_name=False)] = False
-    # Wall-clock timeout in seconds for the Layer-2 cognitive walkthrough (`forersi check` only).
+    # Wall-clock time limit in seconds (session time_budget on `run`, or Layer-2 walkthrough timeout on `forersi check`).
     timeout: Annotated[
         float | None,
         arg(name="timeout", metavar="SECONDS", prefix_name=False, help_behavior_hint=""),
     ] = None
-    # Maximum estimated model spend in USD for the Layer-2 cognitive walkthrough (`forersi check` on `pi` only).
+    # Maximum estimated model spend in USD (session cost_budget on `run`, or Layer-2 cap on `forersi check` with `pi`).
     budget: Annotated[
         float | None,
         arg(name="budget", metavar="USD", prefix_name=False, help_behavior_hint=""),

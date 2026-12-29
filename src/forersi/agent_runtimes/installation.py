@@ -8,6 +8,8 @@ import os
 import shutil
 import subprocess
 import sys
+import urllib.parse
+import urllib.request
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from pathlib import Path
@@ -19,6 +21,32 @@ from loguru import logger
 __all__ = ["find_installed_cli", "get_or_install_cli", "resolve_cli_executable"]
 
 WINDOWS_LAUNCHABLE_SUFFIXES = (".com", ".exe", ".bat", ".cmd")
+_INSTALLER_DOWNLOAD_TIMEOUT_SECONDS = 60.0
+_INSTALLER_USER_AGENT = "forersi-cli-installer/1.0"
+
+
+def _download_installer_script(installer_url: str, destination: Path) -> None:
+    """Download `installer_url` (`https://` only) to `destination` via Python stdlib `urllib.request`."""
+    parsed = urllib.parse.urlparse(installer_url)
+    if parsed.scheme.lower() != "https" or not parsed.netloc:
+        raise ValueError(
+            f"Refusing to download installer from non-HTTPS URL: {installer_url!r}"
+        )
+    request = urllib.request.Request(
+        installer_url,
+        headers={"User-Agent": _INSTALLER_USER_AGENT},
+    )
+    with urllib.request.urlopen(request, timeout=_INSTALLER_DOWNLOAD_TIMEOUT_SECONDS) as response:
+        final_url = response.geturl()
+        final_parsed = urllib.parse.urlparse(final_url)
+        if final_parsed.scheme.lower() != "https" or not final_parsed.netloc:
+            raise ValueError(
+                f"Refusing installer redirect to non-HTTPS URL: {final_url!r}"
+            )
+        payload = response.read()
+    if not payload.strip():
+        raise RuntimeError(f"Installer download from {installer_url} returned empty content.")
+    destination.write_bytes(payload)
 
 
 async def get_or_install_cli(
@@ -54,19 +82,7 @@ async def get_or_install_cli(
     # never feed truncated script text into the shell interpreter.
     with TemporaryDirectory(prefix=f"forersi-{command_name}-install-") as directory:
         installer = Path(directory) / ("install.ps1" if os.name == "nt" else "install.sh")
-        await run_installation_command(
-            [
-                "curl.exe" if os.name == "nt" else "curl",
-                "--fail",
-                "--silent",
-                "--show-error",
-                "--location",
-                "--output",
-                str(installer),
-                installer_url,
-            ],
-            installer_environment,
-        )
+        await asyncio.to_thread(_download_installer_script, installer_url, installer)
         interpreter = (
             ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File"]
             if os.name == "nt"

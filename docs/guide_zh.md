@@ -109,13 +109,13 @@ python eval.py --output-dir "$ARTIFACTS_DIR"
 ## 团队分工
 - Explorer（共 4 槽位，开启弹性并发槽位）：
     - 1 名通用槽位 codex (gpt-5.4, medium)：挂载会话全部技能
-    - 1 名第一性原理槽位 agy (gemini-4-neon, high)：仅挂载
+    - 1 名第一性原理槽位 agy (gemini-2.5-pro)：仅挂载
       `profile-stage-bottlenecks` 与 `replay-layer-in-seconds`
     - 2 名专项槽位 codex (gpt-5.4, medium)：分别聚焦 `kernel-and-attention`
       与 `scheduler-and-ipc`，挂载对应子系统技能
 - Experimenter：1 名 codex (gpt-5.4-mini, medium)，仅挂载
   `cache-compile-and-warm-load`、`hot-reload-live-server` 与 `cluster-eval`
-- Checker：1 名 agy (gemini-4-neon, high)
+- Checker：1 名 agy (gemini-2.5-pro)
 - Watchdog：1 名 codex (gpt-5.4-mini, low)
 
 ## 评测命令
@@ -257,7 +257,7 @@ ForeRSI 原生调度 Pi、OpenAI Codex、Claude Code 与 Google Antigravity 四�
 | `claude` | Claude 订阅账号或 Console OAuth | `ANTHROPIC_API_KEY`、`ANTHROPIC_API_KEYS` 或 `CLAUDE_CODE_OAUTH_TOKEN` | `CLAUDE_CONFIG_DIR` |
 | `agy` | Antigravity 登录（`agy login`）或 Gemini Key | `GEMINI_API_KEY`、`GEMINI_API_KEYS`，或设 `AGY_ADC_AUTH=true` 使用 `gcloud` ADC | 面板多账号隔离目录（文件令牌） |
 
-在 `pi` 后端下，若订阅计划与按量 API 同时提供同名模型，建议写成 `google-ai-ultra/gemini-4-neon` 或 `openai-codex/gpt-5.4` 这类带供应商前缀的标识。启动前核验凭据时会直接定位到对应订阅通道，避免多供应商同名模型产生歧义。
+在 `pi` 后端下，若订阅计划与按量 API 同时提供同名模型，建议写成 `google/gemini-2.5-pro` 或 `openai-codex/gpt-5.4` 这类带供应商前缀的标识。启动前核验凭据时会直接定位到对应供应商通道，避免多供应商同名模型产生歧义。
 
 以 Codex 作为入口默认后端启动混合团队任务，各角色混用 Claude 或 Pi 的明细写在任务文件或首条消息里：
 
@@ -286,7 +286,7 @@ forersi --session work --harness claude
 }
 ```
 
-默认配置下，`agy` 后端选用 `gemini-4-neon` 与 `high` 推理强度，`codex`、`claude` 与 `pi` 默认使用 `medium` 推理强度。四个后端的团队成员统一在上下文满 512K Token 时触发自动压缩（物理窗口不足 512K 的模型在接近自身物理上限处触发），第 1 次压缩后留在原窗口走轻量同窗重锚以继续复用热 KV 缓存，仅在满 2 次压缩且上下文回涨达到 55% 水位时，才于干净边界带着四维无损首轮简报轮换至 `-2`、`-3` 继任席位。你可以在任务文件中说明，或在运行中向 Coordinator 发送消息调整自动压缩的 Token 阈值。
+默认配置下，省略 `--model` 时各后端直接沿用当前账号的原生默认模型；未传 `--effort` 时入口 `Coordinator` 在模型支持的前提下默认使用 `low` 档加速冷启动建档，工作角色在支持推理强度的 `agy` 模型上默认使用 `high`（standalone 模型不附带推理强度）、在 `codex`、`claude` 与 `pi` 上默认使用 `medium`。四个后端的团队成员统一在上下文满 512K Token 时触发自动压缩（物理窗口不足 512K 的模型在接近自身物理上限处触发），第 1 次压缩后留在原窗口走轻量同窗重锚以继续复用热 KV 缓存，仅在满 2 次压缩且上下文回涨达到 55% 水位时，才于干净边界带着四维无损首轮简报轮换至 `-2`、`-3` 继任席位。你可以在任务文件中说明，或在运行中向 Coordinator 发送消息调整自动压缩的 Token 阈值。
 
 如果会话使用了自建网关模型或内置价目表未收录的模型，并启用了美元费用预算，可在 `~/.config/forersi/pricing.toml` 补充每百万 Token 的美元单价：
 
@@ -381,7 +381,7 @@ forersi --session nightly-run
 
 点击 `[|| 暂停]` 或因触达预算、API 额度上限进入暂停时，系统只停止发起新的模型回合，不会触发 `cleanup_command` 强杀正在健康运行的后台压测；恢复运行后，`Experimenter` 会直接检查原进程与已落盘的 `artifacts/` 结果，避免多卡长实验因暂停或换号作废。显式执行 `forersi stop`、`forersi delete`、连按两次 `Ctrl+C` 或点击 `[■ 终止]` 时，则会立即终止本地与远端实验进程以释放加速卡。
 
-当会话因触达活跃时长、美元（默认 `$80`）或 Token 预算上限而暂停时，运行 `forersi --session nightly-run` 打开面板点击顶部提示栏的一键追加恢复按钮（或按 `b` 在账号与预算面板输入新上限并恢复）；也可以运行 `forersi resume --session nightly-run` 后在聊天窗让 Coordinator 上调预算（命令行的 `--budget` 参数仅用于 `forersi check` 预检）。
+当会话因触达活跃时长、美元（默认 `$80`）或 Token 预算上限而暂停时，运行 `forersi --session nightly-run` 打开面板点击顶部提示栏的一键追加恢复按钮（或按 `b` 在账号与预算面板输入新上限并恢复）；也可以运行 `forersi resume --session nightly-run` 搭配 `--pause-after-cost` 或在聊天窗让 Coordinator 上调预算。
 
 如果希望在保持大预算探索的同时分段复盘，可在本地启动或 `forersi resume` 时传入 `--pause-after-cost USD`，或在按 `b` 打开的账号与预算面板里填写再花自动暂停金额（本地与 `--ssh` 远端会话均支持）。宿主按当前累计花费加上该金额记下一次性暂停水位（`rsi-default` 上按内外层合并花费计算），且该水位对场内所有角色完全不可见。花满后会触发无损暂停并保留全部在途对话、工作树、排队评测与检查点，同时自动清零本次水位；之后执行不带参数的 `forersi resume` 不会自动再装一段，而中途因配额耗尽触发 `--auto-resume-on-quota-reset` 自动续跑时会继续沿用未走完的原水位。
 

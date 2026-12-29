@@ -532,11 +532,7 @@ def inspect_local_harness_account(
     info = inspect_profile_directory(
         normalized, config_dir, is_default=(effective_id == "default"), home=home
     )
-    signed_in = (
-        (cli_installed and info.signed_in)
-        if normalized in ("antigravity", "pi")
-        else info.signed_in
-    )
+    signed_in = cli_installed and info.signed_in
     explicit_label = str(
         (read_json_object(config_dir / PROFILE_METADATA_FILENAME) or {}).get("label") or ""
     ).strip()
@@ -759,16 +755,7 @@ def list_account_profiles(
             isolated.append((profile, info.fingerprint))
 
     if normalized == "pi":
-        isolated.sort(
-            key=lambda pair: (
-                0
-                if pair[0].config_directory is not None
-                and "google-ai-ultra"
-                in configured_pi_providers(pair[0].config_directory, include_ambient=False)
-                else 1,
-                pair[0].profile_id,
-            )
-        )
+        isolated.sort(key=lambda pair: pair[0].profile_id)
 
     results: list[SavedAccountProfile] = []
     matching_profiles = [
@@ -883,11 +870,12 @@ def list_account_profiles(
 
 
 def pi_profile_model_tier(profile: SavedAccountProfile, target_model: str | None) -> int | None:
-    """Rank Pi profile compatibility strictly isolating OAuth subscriptions from pay-as-you-go API keys.
+    """Rank Pi profile compatibility using the profile's actually configured providers.
 
-    Returns `0` when the profile supports the requested provider (`google-ai-ultra` OAuth for
-    subscription Gemini slugs, or exact explicit provider match) and `None` otherwise. Never falls
-    back from `google-ai-ultra` subscription models to a pay-as-you-go `google` API key profile.
+    Returns `0` when the profile supports the requested provider (`provider/model` prefix,
+    `settings.json` `defaultProvider`, or any configured Google provider for bare `gemini*`
+    slugs) and `None` otherwise. Never silently downgrades an explicit `google-ai-ultra/...`
+    subscription slug onto a pay-as-you-go `google` API key profile.
     """
     if profile.config_directory is None:
         return 0
@@ -903,10 +891,10 @@ def pi_profile_model_tier(profile: SavedAccountProfile, target_model: str | None
     if "/" in raw:
         requested_provider = raw.split("/", 1)[0].strip().lower()
     elif raw.lower().startswith("gemini"):
-        requested_provider = "google-ai-ultra"
         is_bare_gemini = True
         settings = read_json_object(profile.config_directory / "settings.json") or {}
         settings_default_provider = str(settings.get("defaultProvider") or "").strip().lower()
+        requested_provider = settings_default_provider
     elif not raw:
         settings = read_json_object(profile.config_directory / "settings.json") or {}
         requested_provider = str(settings.get("defaultProvider") or "").strip().lower()
@@ -928,7 +916,10 @@ def pi_profile_model_tier(profile: SavedAccountProfile, target_model: str | None
         return 0 if "google" in providers else None
     if requested_provider:
         return 0 if requested_provider in providers else None
-    return 0 if "google-ai-ultra" in providers else (0 if profile.profile_id == "default" else 1)
+    if is_bare_gemini:
+        google_providers = ("google-ai-ultra", "google-gemini-cli", "google")
+        return 0 if any(prov in providers for prov in google_providers) else None
+    return 0 if profile.profile_id == "default" else 1
 
 
 def earliest_profile_quota_reset(

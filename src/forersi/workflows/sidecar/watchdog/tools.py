@@ -302,6 +302,7 @@ class AuditorAgent(BaseAgent):
 
     role_name = "Watchdog"
     activity_kind = "oversight"
+    workspace_permission = "read_only"
     audit_tools = ExpectedToolCalls(
         step="watchdog_review",
         tools=frozenset({"submit_watchdog_audit"}),

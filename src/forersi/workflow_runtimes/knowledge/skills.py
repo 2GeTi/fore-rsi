@@ -42,6 +42,7 @@ from loguru import logger
 from forersi.config import WorkflowConfig, user_config_dir
 from forersi.sessions.location import resolve_enclosing_git_root
 from forersi.utils.paths import (
+    exclusive_file_lock,
     is_link_or_junction,
     link_directory,
     link_or_copy_shared_file,
@@ -49,10 +50,12 @@ from forersi.utils.paths import (
     read_unique_lines,
     remove_directory_tree,
     unlink_link_or_junction,
+    write_private_bytes,
     write_private_text,
 )
 
 __all__ = [
+    "AGY_SOURCE_CLI_DIR_ENV",
     "CLAUDE_PLUGIN_DIR_NAME",
     "SESSION_SKILLS_DIR_NAME",
     "SKILLS_MANIFEST_FILENAME",
@@ -70,14 +73,25 @@ __all__ = [
     "initialize_session_skills",
     "load_snapshotted_session_skills",
     "parse_skill_frontmatter",
+    "read_isolated_agy_source_cli_dir",
     "remove_isolated_agy_home",
     "remove_isolated_agy_workflow_homes",
     "resolve_skill_specs",
     "session_skills_root",
     "snapshot_session_skills",
     "stage_isolated_agy_home",
+    "stage_isolated_pi_dir",
     "stage_merged_codex_home",
+    "sync_isolated_agy_credentials",
+    "sync_isolated_codex_credentials",
+    "sync_isolated_credential_file_back",
+    "sync_isolated_pi_credentials",
 ]
+
+AGY_SOURCE_CLI_DIR_ENV = "FORERSI_AGY_SOURCE_CLI_DIR"
+_AGY_SOURCE_CLI_DIR_FILENAME = ".forersi-source-cli-dir"
+_PI_SOURCE_DIR_FILENAME = ".forersi-source-pi-dir"
+_CODEX_SOURCE_HOME_FILENAME = ".forersi-source-codex-home"
 
 SKILL_FILENAME = "SKILL.md"
 SESSION_SKILLS_DIR_NAME = "skills"
@@ -596,6 +610,57 @@ def build_antigravity_skills_manifest(
     return {"entries": entries}
 
 
+_CODEX_ISOLATED_ALLOW_FILES = frozenset(
+    {
+        "auth.json",
+        "models_cache.json",
+        "version.json",
+    }
+)
+_CODEX_CONFIG_ALLOW_KEYS = frozenset(
+    {
+        "model",
+        "model_provider",
+        "model_providers",
+        "model_reasoning_effort",
+        "model_reasoning_summary",
+        "model_verbosity",
+        "model_context_window",
+        "model_auto_compact_token_limit",
+        "prompt_cache_retention",
+        "chatgpt_base_url",
+        "cli_auth_credentials_store",
+        "forced_chatgpt_workspace_id",
+        "forced_login_method",
+        "profile",
+        "profiles",
+        "proxy",
+        "http_proxy",
+        "https_proxy",
+        "no_proxy",
+        "ca_bundle",
+        "web_search",
+        "projects",
+        "features",
+    }
+)
+_CODEX_PROFILE_ALLOW_KEYS = frozenset(
+    {
+        "model",
+        "model_provider",
+        "model_reasoning_effort",
+        "model_reasoning_summary",
+        "model_verbosity",
+        "model_context_window",
+        "model_auto_compact_token_limit",
+        "prompt_cache_retention",
+        "chatgpt_base_url",
+        "web_search",
+    }
+)
+_CODEX_DISABLED_FEATURES = frozenset({"codex_hooks", "plugins", "mcp"})
+
+
 def stage_merged_codex_home(
     real_codex_home: Path,
     temp_root: Path,
@@ -605,12 +670,14 @@ def stage_merged_codex_home(
     cwd: Path | None = None,
     host_home: Path | None = None,
 ) -> Path:
-    """Create or refresh a `<3ms` `CODEX_HOME` binding user auth/config with exact seat `skill_directories`.
+    """Create or refresh a `<3ms` whitelist-projected `CODEX_HOME` with exact seat `skill_directories`.
 
-    When `isolate_skills=True`, restricts `$CODEX_HOME/skills` strictly to `skill_directories`
-    and writes an isolated copy of `config.toml` inside `merged_home` disabling any extraneous
-    `$HOME/.agents/skills` or workspace `.agents/skills` entries via `[[skills.config]]` without
-    modifying the user's real `~/.codex/config.toml`.
+    Projects only minimal auth/endpoint state (`auth.json`, `models_cache.json`, `version.json`,
+    shared `sessions/` & `archived_sessions/`, and a whitelist-sanitized `config.toml` stripped of
+    personal `[mcp_servers]`, `hooks`, `plugins`, and instruction overrides) while never mirroring
+    host `AGENTS.md`, `hooks.json`, `rules/`, `plugins/`, or `memories/`. When `isolate_skills=True`,
+    also writes `[[skills.config]]` disables for extraneous `$HOME/.agents/skills` and workspace
+    `.agents/skills` entries without modifying the user's real `~/.codex/config.toml`.
     """
     resolved_dirs = tuple(
         dict.fromkeys(
@@ -637,7 +704,9 @@ def stage_merged_codex_home(
             "skills",
             "sessions",
             "archived_sessions",
+            "config.toml",
             ".forersi-mirrored",
+            _CODEX_SOURCE_HOME_FILENAME,
             "sqlite",
             "ipc",
             "app-server-control",
@@ -648,17 +717,14 @@ def stage_merged_codex_home(
             ".tmp",
         }
     )
+    if source_home.is_dir():
+        sync_isolated_credential_file_back(merged_home / "auth.json", source_home / "auth.json")
     source_entries: dict[str, Path] = {}
     if source_home.is_dir():
-        with suppress(OSError):
-            for entry in source_home.iterdir():
-                if (
-                    entry.name in reserved_names
-                    or entry.name.startswith(("..", ".sqlite", ".codex-global-state"))
-                    or entry.name.endswith((".lock", ".sqlite", ".sqlite-wal", ".sqlite-shm"))
-                ):
-                    continue
-                source_entries[entry.name] = entry
+        for allow_name in sorted(_CODEX_ISOLATED_ALLOW_FILES):
+            candidate = source_home / allow_name
+            if candidate.is_file() or candidate.is_symlink():
+                source_entries[allow_name] = candidate
 
     prior_mirrored = set(read_unique_lines(manifest_path)) | {
         "auth.json",
@@ -666,12 +732,15 @@ def stage_merged_codex_home(
         "AGENTS.md",
         "hooks.json",
         "herdr-agent-state.sh",
+        "rules",
+        "plugins",
+        "packages",
+        "memories",
+        "memories_v2",
     }
     with os.scandir(merged_home) as entries:
         for member in entries:
             if member.name in reserved_names or member.name in source_entries:
-                continue
-            if member.name == "config.toml" and disabled_skill_files:
                 continue
             member_path = Path(member.path)
             if is_link_or_junction(member_path):
@@ -693,10 +762,9 @@ def stage_merged_codex_home(
             )
 
     for entry_name, entry in source_entries.items():
-        if entry_name == "config.toml":
-            continue
         with suppress(OSError):
             _link_or_copy_isolated_entry(entry, merged_home / entry_name)
+    _write_source_dir_pointer(merged_home / _CODEX_SOURCE_HOME_FILENAME, source_home)
     _sync_isolated_codex_config_toml(
         source_home / "config.toml",
         merged_home / "config.toml",
@@ -755,16 +823,6 @@ def stage_merged_codex_home(
     return merged_home
 
 
-_AGY_ISOLATED_CONFIG_SKIP_NAMES = frozenset(
-    {
-        "skills",
-        "skills.json",
-        "plugins",
-        "plugins.json",
-        "rules",
-        "rules.json",
-    }
-)
 _AGY_COPIED_MANIFEST_FILENAME = ".forersi-copied-files"
 _AGY_ISOLATED_HOME_SKIP_DOT_NAMES = frozenset(
     {
@@ -774,6 +832,84 @@ _AGY_ISOLATED_HOME_SKIP_DOT_NAMES = frozenset(
         ".claude",
         ".pi",
         _AGY_COPIED_MANIFEST_FILENAME,
+    }
+)
+_AGY_ISOLATED_SHARED_DIRS = (
+    "conversations",
+    "brain",
+    "cache",
+    "mcp",
+    "log",
+    "implicit",
+    "media_cas",
+    "presence",
+    "crashes",
+)
+_AGY_ISOLATED_OPTIONAL_DIRS = ("bin", "builtin")
+_AGY_ISOLATED_CREDENTIAL_FILES = frozenset(
+    {
+        "antigravity-oauth-token",
+        "antigravity-oauth-token-unified",
+        "antigravity-oauth-token-unified-session",
+        "oauth_creds.json",
+    }
+)
+_AGY_ISOLATED_ALLOW_FILES = _AGY_ISOLATED_CREDENTIAL_FILES | frozenset(
+    {
+        "google_accounts.json",
+        "installation_id",
+        "jetski_state.pbtxt",
+        "antigravity_state.pbtxt",
+    }
+)
+_AGY_ISOLATED_SETTINGS_ALLOW_KEYS = frozenset(
+    {
+        "modelProvider",
+        "proxy",
+        "httpProxy",
+        "httpsProxy",
+        "noProxy",
+        "apiEndpoint",
+        "baseUrl",
+        "customModels",
+        "custom_models",
+        "models",
+        "caCerts",
+        "caBundle",
+    }
+)
+_AGY_ISOLATED_TRANSIENT_FILES = frozenset(
+    {
+        "settings.json",
+        _AGY_SOURCE_CLI_DIR_FILENAME,
+        "conversation_summaries.db",
+        "conversation_summaries.db-wal",
+        "conversation_summaries.db-shm",
+        "cli.log",
+        "last_check.timestamp",
+    }
+)
+_PI_ISOLATED_ALLOW_FILES = frozenset(
+    {
+        "auth.json",
+        "models.json",
+        "models-store.json",
+    }
+)
+_PI_ISOLATED_SETTINGS_ALLOW_KEYS = frozenset(
+    {
+        "defaultProvider",
+        "defaultModel",
+        "enabledModels",
+        "defaultThinkingLevel",
+        "compaction",
+        "proxy",
+        "httpProxy",
+        "httpsProxy",
+        "noProxy",
+        "caCerts",
+        "retry",
+        "transport",
     }
 )
 
@@ -801,15 +937,18 @@ def stage_isolated_agy_home(
     source_home: Path,
     temp_root: Path,
 ) -> Path:
-    """Create or refresh a `<2ms` Antigravity `$HOME` blocking host personal skills and plugins.
+    """Create or refresh a `<2ms` whitelist-projected Antigravity `$HOME`.
 
     Staged outside project trees (under `account_profiles/antigravity/isolated_homes/`) so
     `~/Desktop`, `~/projects`, and `resolve_host_home()` unwrapping via `FORERSI_HOST_HOME` stay
-    intact. Pre-creates `source_home/.gemini/antigravity-cli` (`0700`) before linking so OAuth
-    credentials and conversations always land in the real profile directory, isolates `.agents/`
-    as an empty directory, omits `skills`/`plugins`/`rules` from `.gemini/config/`, and on
-    Windows without symlink privileges (`winerror=1314`) avoids copying arbitrary non-dot files
-    from `%USERPROFILE%` while tracking dotfile fallback copies in a cleanup manifest.
+    intact while strictly isolating agent configuration:
+    - `.agents/` and `.gemini/config/` are materialized as empty `0700` directories (blocking host
+      `AGENTS.md`, `mcp_config.json`, `skills`, `plugins`, and `rules`).
+    - `.gemini/` contains only `antigravity-cli/` and empty `config/` (blocking host `GEMINI.md`,
+      `settings.json`, `mcp_config.json`, and legacy stores).
+    - `.gemini/antigravity-cli/` is a real `0700` directory projecting only whitelisted auth
+      tokens, storage subdirectories (`conversations`, `brain`, `cache`, `mcp`, etc.), and a
+      whitelist-sanitized `settings.json` (proxy/endpoint/customModels only).
     """
     isolated_home = (temp_root / "agy_home").resolve()
     isolated_home.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -854,6 +993,11 @@ def stage_isolated_agy_home(
     elif isolated_agents.is_file():
         isolated_agents.unlink(missing_ok=True)
     isolated_agents.mkdir(mode=0o700, parents=True, exist_ok=True)
+    _prune_isolated_dir_entries(
+        isolated_agents,
+        expected_names={_AGY_COPIED_MANIFEST_FILENAME},
+        copied_manifest_names=(),
+    )
 
     isolated_gemini = isolated_home / ".gemini"
     if is_link_or_junction(isolated_gemini):
@@ -861,38 +1005,10 @@ def stage_isolated_agy_home(
     elif isolated_gemini.is_file():
         isolated_gemini.unlink(missing_ok=True)
     isolated_gemini.mkdir(mode=0o700, parents=True, exist_ok=True)
-
-    source_gemini = resolved_source / ".gemini"
-    source_cli_dir = source_gemini / "antigravity-cli"
-    source_cli_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-    link_directory(
-        isolated_gemini / "antigravity-cli", source_cli_dir.resolve(), replace_stale=True
-    )
-
-    expected_gemini: set[str] = {"config", "antigravity-cli", _AGY_COPIED_MANIFEST_FILENAME}
-    copied_gemini: list[str] = []
-    if source_gemini.is_dir():
-        try:
-            gemini_entries = sorted(source_gemini.iterdir(), key=lambda p: p.name)
-        except OSError as error:
-            logger.warning("Failed to list {} for isolated agy home: {}", source_gemini, error)
-            gemini_entries = []
-        for entry in gemini_entries:
-            if entry.name in expected_gemini:
-                continue
-            expected_gemini.add(entry.name)
-            dest = isolated_gemini / entry.name
-            try:
-                copied = _link_or_copy_agy_home_entry(entry, dest, allow_windows_copy=True)
-            except OSError as error:
-                logger.warning("Failed to link .gemini entry {} -> {}: {}", entry, dest, error)
-                continue
-            if copied:
-                copied_gemini.append(entry.name)
     _prune_isolated_dir_entries(
         isolated_gemini,
-        expected_names=expected_gemini,
-        copied_manifest_names=copied_gemini,
+        expected_names={"config", "antigravity-cli", _AGY_COPIED_MANIFEST_FILENAME},
+        copied_manifest_names=(),
     )
 
     isolated_config = isolated_gemini / "config"
@@ -901,51 +1017,237 @@ def stage_isolated_agy_home(
     elif isolated_config.is_file():
         isolated_config.unlink(missing_ok=True)
     isolated_config.mkdir(mode=0o700, parents=True, exist_ok=True)
-
-    source_config = source_gemini / "config"
-    expected_config: set[str] = {_AGY_COPIED_MANIFEST_FILENAME}
-    copied_config: list[str] = []
-    if source_config.is_dir():
-        try:
-            config_entries = sorted(source_config.iterdir(), key=lambda p: p.name)
-        except OSError as error:
-            logger.warning("Failed to list {} for isolated agy config: {}", source_config, error)
-            config_entries = []
-        for entry in config_entries:
-            if (
-                entry.name in _AGY_ISOLATED_CONFIG_SKIP_NAMES
-                or entry.name == _AGY_COPIED_MANIFEST_FILENAME
-            ):
-                continue
-            expected_config.add(entry.name)
-            dest = isolated_config / entry.name
-            try:
-                copied = _link_or_copy_agy_home_entry(entry, dest, allow_windows_copy=True)
-            except OSError as error:
-                logger.warning(
-                    "Failed to link .gemini/config entry {} -> {}: {}", entry, dest, error
-                )
-                continue
-            if copied:
-                copied_config.append(entry.name)
     _prune_isolated_dir_entries(
         isolated_config,
-        expected_names=expected_config,
-        copied_manifest_names=copied_config,
+        expected_names={_AGY_COPIED_MANIFEST_FILENAME},
+        copied_manifest_names=(),
+    )
+
+    source_cli_dir = (resolved_source / ".gemini" / "antigravity-cli").resolve()
+    source_cli_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    isolated_cli = isolated_gemini / "antigravity-cli"
+    if is_link_or_junction(isolated_cli):
+        unlink_link_or_junction(isolated_cli)
+    elif isolated_cli.is_file():
+        isolated_cli.unlink(missing_ok=True)
+    isolated_cli.mkdir(mode=0o700, parents=True, exist_ok=True)
+
+    expected_cli: set[str] = {
+        _AGY_COPIED_MANIFEST_FILENAME,
+        *_AGY_ISOLATED_TRANSIENT_FILES,
+    }
+    copied_cli: list[str] = []
+
+    for cred_name in sorted(_AGY_ISOLATED_CREDENTIAL_FILES):
+        sync_isolated_credential_file_back(isolated_cli / cred_name, source_cli_dir / cred_name)
+
+    for subdir in _AGY_ISOLATED_SHARED_DIRS:
+        source_subdir = source_cli_dir / subdir
+        with suppress(OSError):
+            source_subdir.mkdir(mode=0o700, parents=True, exist_ok=True)
+            expected_cli.add(subdir)
+            link_directory(isolated_cli / subdir, source_subdir.resolve(), replace_stale=True)
+
+    for opt_subdir in _AGY_ISOLATED_OPTIONAL_DIRS:
+        source_subdir = source_cli_dir / opt_subdir
+        if source_subdir.is_dir():
+            with suppress(OSError):
+                expected_cli.add(opt_subdir)
+                link_directory(isolated_cli / opt_subdir, source_subdir.resolve(), replace_stale=True)
+
+    for allow_file in sorted(_AGY_ISOLATED_ALLOW_FILES):
+        source_file = source_cli_dir / allow_file
+        if not (source_file.is_file() or source_file.is_symlink()):
+            continue
+        expected_cli.add(allow_file)
+        dest_file = isolated_cli / allow_file
+        try:
+            copied = _link_or_copy_agy_home_entry(
+                source_file,
+                dest_file,
+                allow_windows_copy=True,
+            )
+        except OSError as error:
+            logger.warning(
+                "Failed to project agy auth entry {} -> {}: {}", source_file, dest_file, error
+            )
+            continue
+        if copied:
+            copied_cli.append(allow_file)
+
+    _write_source_dir_pointer(isolated_cli / _AGY_SOURCE_CLI_DIR_FILENAME, source_cli_dir)
+    _sync_isolated_json_settings(
+        source_cli_dir / "settings.json",
+        isolated_cli / "settings.json",
+        allow_keys=_AGY_ISOLATED_SETTINGS_ALLOW_KEYS,
+    )
+    _prune_isolated_dir_entries(
+        isolated_cli,
+        expected_names=expected_cli,
+        copied_manifest_names=copied_cli,
     )
 
     return isolated_home
 
 
+def stage_isolated_pi_dir(
+    source_pi_dir: Path,
+    temp_root: Path,
+) -> Path:
+    """Create or refresh a `<2ms` whitelist-projected `PI_CODING_AGENT_DIR`.
+
+    Projects only `auth.json`, `models.json`, `models-store.json`, and a whitelist-sanitized
+    `settings.json` (model defaults, compaction, proxy/transport settings) while excluding host
+    `mcp.json`, `trust.json`, `AGENTS.md`, `CLAUDE.md`, `extensions/`, `skills/`, and `prompts/`.
+    """
+    isolated_pi = (temp_root / "pi_agent").resolve()
+    isolated_pi.mkdir(mode=0o700, parents=True, exist_ok=True)
+    resolved_source = source_pi_dir.expanduser().resolve()
+
+    expected_names: set[str] = {
+        "settings.json",
+        _PI_SOURCE_DIR_FILENAME,
+        _AGY_COPIED_MANIFEST_FILENAME,
+    }
+    copied_names: list[str] = []
+    if resolved_source.is_dir() and resolved_source != isolated_pi:
+        sync_isolated_credential_file_back(isolated_pi / "auth.json", resolved_source / "auth.json")
+        for allow_file in sorted(_PI_ISOLATED_ALLOW_FILES):
+            source_file = resolved_source / allow_file
+            if not (source_file.is_file() or source_file.is_symlink()):
+                continue
+            expected_names.add(allow_file)
+            dest_file = isolated_pi / allow_file
+            try:
+                copied = _link_or_copy_agy_home_entry(
+                    source_file,
+                    dest_file,
+                    allow_windows_copy=True,
+                )
+            except OSError as error:
+                logger.warning(
+                    "Failed to project pi credential file {} -> {}: {}",
+                    source_file,
+                    dest_file,
+                    error,
+                )
+                continue
+            if copied:
+                copied_names.append(allow_file)
+        _write_source_dir_pointer(isolated_pi / _PI_SOURCE_DIR_FILENAME, resolved_source)
+        _sync_isolated_json_settings(
+            resolved_source / "settings.json",
+            isolated_pi / "settings.json",
+            allow_keys=_PI_ISOLATED_SETTINGS_ALLOW_KEYS,
+        )
+    else:
+        settings_dest = isolated_pi / "settings.json"
+        if is_link_or_junction(settings_dest):
+            unlink_link_or_junction(settings_dest)
+        else:
+            settings_dest.unlink(missing_ok=True)
+
+    _prune_isolated_dir_entries(
+        isolated_pi,
+        expected_names=expected_names,
+        copied_manifest_names=copied_names,
+    )
+    return isolated_pi
+
+
+def sync_isolated_credential_file_back(isolated_file: Path, source_file: Path) -> bool:
+    """Atomically write back an OAuth credential file replaced via CLI `tmp + rename` (or Windows copy).
+
+    When a native CLI refreshes OAuth tokens inside an isolated whitelist directory, atomic
+    `write(tmp) + rename` breaks any file-level symlink (and Windows 1314 fallbacks mutate a copy).
+    Syncing any newer valid regular file back to `source_file` under an exclusive lock preserves
+    refreshed OAuth tokens before re-linking or tearing down the isolated directory.
+    """
+    if is_link_or_junction(isolated_file) or not isolated_file.is_file():
+        return False
+    try:
+        iso_stat = isolated_file.stat()
+        new_bytes = isolated_file.read_bytes()
+    except OSError:
+        return False
+    if not new_bytes.strip():
+        return False
+    if isolated_file.suffix == ".json" or "oauth-token" in isolated_file.name:
+        try:
+            parsed = json.loads(new_bytes.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            return False
+        if not isinstance(parsed, dict) or not parsed:
+            return False
+
+    source_parent = source_file.parent
+    source_parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    lock_path = source_parent / ".forersi-cred-sync.lock"
+    with suppress(OSError), exclusive_file_lock(lock_path):
+        if source_file.is_file() and not is_link_or_junction(source_file):
+            try:
+                src_stat = source_file.stat()
+                src_bytes = source_file.read_bytes()
+            except OSError:
+                return False
+            if new_bytes == src_bytes or iso_stat.st_mtime_ns <= src_stat.st_mtime_ns:
+                return False
+        write_private_bytes(source_file, new_bytes)
+        return True
+    return False
+
+
+def read_isolated_agy_source_cli_dir(cli_dir: Path) -> Path | None:
+    """Return the canonical real `antigravity-cli` source directory recorded inside `cli_dir`, if any."""
+    return _read_source_dir_pointer(cli_dir / _AGY_SOURCE_CLI_DIR_FILENAME)
+
+
+def sync_isolated_agy_credentials(isolated_home: Path) -> None:
+    """Write back any refreshed Antigravity OAuth token files from `isolated_home` to its source profile."""
+    isolated_cli = isolated_home / ".gemini" / "antigravity-cli"
+    source_cli = read_isolated_agy_source_cli_dir(isolated_cli)
+    if source_cli is None or source_cli == isolated_cli.resolve():
+        return
+    for cred_name in sorted(_AGY_ISOLATED_CREDENTIAL_FILES):
+        sync_isolated_credential_file_back(isolated_cli / cred_name, source_cli / cred_name)
+
+
+def sync_isolated_pi_credentials(isolated_pi_dir: Path) -> None:
+    """Write back any refreshed Pi `auth.json` from `isolated_pi_dir` to its source profile."""
+    source_pi = _read_source_dir_pointer(isolated_pi_dir / _PI_SOURCE_DIR_FILENAME)
+    if source_pi is None or source_pi == isolated_pi_dir.resolve():
+        return
+    sync_isolated_credential_file_back(isolated_pi_dir / "auth.json", source_pi / "auth.json")
+
+
+def sync_isolated_codex_credentials(isolated_codex_home: Path) -> None:
+    """Write back any refreshed Codex `auth.json` from `isolated_codex_home` to its source profile."""
+    source_codex = _read_source_dir_pointer(isolated_codex_home / _CODEX_SOURCE_HOME_FILENAME)
+    if source_codex is None or source_codex == isolated_codex_home.resolve():
+        return
+    sync_isolated_credential_file_back(
+        isolated_codex_home / "auth.json",
+        source_codex / "auth.json",
+    )
+
+
 def remove_isolated_agy_home(isolated_home: Path) -> None:
-    """Safely tear down `isolated_home` by unlinking direct symlinks/junctions before removing dirs."""
+    """Sync refreshed OAuth credentials back, then safely unlink and remove `isolated_home`."""
     if not isolated_home.exists() and not is_link_or_junction(isolated_home):
         return
+    sync_isolated_agy_credentials(isolated_home)
     gem_dir = isolated_home / ".gemini"
+    cli_dir = gem_dir / "antigravity-cli"
     cfg_dir = gem_dir / "config"
-    for subdir in (cfg_dir, gem_dir, isolated_home / ".agents", isolated_home):
+    if cli_dir.is_dir() and not is_link_or_junction(cli_dir):
+        for transient_name in _AGY_ISOLATED_TRANSIENT_FILES:
+            transient_path = cli_dir / transient_name
+            if not is_link_or_junction(transient_path) and transient_path.is_file():
+                with suppress(OSError):
+                    transient_path.unlink(missing_ok=True)
+    for subdir in (cli_dir, cfg_dir, gem_dir, isolated_home / ".agents", isolated_home):
         _unlink_direct_links_and_manifest_copies(subdir)
-    for subdir in (cfg_dir, gem_dir, isolated_home / ".agents", isolated_home):
+    for subdir in (cli_dir, cfg_dir, gem_dir, isolated_home / ".agents", isolated_home):
         if subdir.is_dir() and not is_link_or_junction(subdir):
             with suppress(OSError):
                 subdir.rmdir()
@@ -1665,65 +1967,58 @@ def _dump_toml_document(data: Mapping[str, object]) -> str:
     return "\n".join(lines).rstrip() + "\n"
 
 
-def _merge_codex_disabled_skills_toml(
+def _sanitize_codex_config_mapping(parsed_source: Mapping[str, object]) -> dict[str, object]:
+    """Project only whitelisted auth/endpoint/model keys from a host Codex `config.toml`."""
+    sanitized: dict[str, object] = {}
+    for key, value in parsed_source.items():
+        if key not in _CODEX_CONFIG_ALLOW_KEYS:
+            continue
+        if key == "profiles" and isinstance(value, Mapping):
+            clean_profiles: dict[str, object] = {}
+            for profile_name, profile_cfg in value.items():
+                if not isinstance(profile_cfg, Mapping):
+                    continue
+                filtered_profile = {
+                    str(k): v for k, v in profile_cfg.items() if str(k) in _CODEX_PROFILE_ALLOW_KEYS
+                }
+                if filtered_profile:
+                    clean_profiles[str(profile_name)] = filtered_profile
+            if clean_profiles:
+                sanitized["profiles"] = clean_profiles
+            continue
+        if key == "features" and isinstance(value, Mapping):
+            filtered_features = {
+                str(k): v
+                for k, v in value.items()
+                if str(k) not in _CODEX_DISABLED_FEATURES
+            }
+            if filtered_features:
+                sanitized["features"] = filtered_features
+            continue
+        sanitized[key] = value
+    return sanitized
+
+
+def _build_isolated_codex_config_toml(
     base_text: str,
     disabled_skill_files: Sequence[Path],
 ) -> str:
-    """Merge `disabled_skill_files` into Codex `config.toml` and validate with `tomllib.loads()`."""
-    disabled_strs = [str(skill_file) for skill_file in disabled_skill_files]
-    disabled_set = set(disabled_strs)
-    parsed_source: dict[str, object] = tomllib.loads(base_text) if base_text.strip() else {}
-
-    existing_skills = parsed_source.get("skills")
-    existing_cfg = existing_skills.get("config") if isinstance(existing_skills, dict) else None
-    has_conflicting_entry = isinstance(existing_cfg, list) and any(
-        isinstance(entry, dict) and str(entry.get("path") or "") in disabled_set
-        for entry in existing_cfg
-    )
-
-    if not has_conflicting_entry:
-        blocks = [
-            f"\n[[skills.config]]\npath = {_format_toml_string(path_str)}\nenabled = false\n"
-            for path_str in disabled_strs
-        ]
-        candidate = (base_text.rstrip() + "\n" if base_text.strip() else "") + "".join(blocks)
-        try:
-            validated = tomllib.loads(candidate)
-        except tomllib.TOMLDecodeError:
-            validated = None
-        if isinstance(validated, dict):
-            skills_tbl = validated.get("skills")
-            cfg_list = skills_tbl.get("config") if isinstance(skills_tbl, dict) else None
-            if isinstance(cfg_list, list):
-                disabled_seen = {
-                    str(entry.get("path") or "")
-                    for entry in cfg_list
-                    if isinstance(entry, dict) and entry.get("enabled") is False
-                }
-                if disabled_set.issubset(disabled_seen):
-                    return candidate
-
-    merged_doc: dict[str, object] = dict(parsed_source)
-    raw_skills = merged_doc.get("skills")
-    skills_section: dict[str, object] = dict(raw_skills) if isinstance(raw_skills, dict) else {}
-    raw_cfg = skills_section.get("config")
-    new_cfg: list[dict[str, object]] = []
-    seen_paths: set[str] = set()
-    if isinstance(raw_cfg, list):
-        for item in raw_cfg:
-            if not isinstance(item, dict):
-                continue
-            updated = dict(item)
-            item_path = str(updated.get("path") or "")
-            if item_path in disabled_set:
-                updated["enabled"] = False
-                seen_paths.add(item_path)
-            new_cfg.append(updated)
-    for path_str in disabled_strs:
-        if path_str not in seen_paths:
-            new_cfg.append({"path": path_str, "enabled": False})
-    skills_section["config"] = new_cfg
-    merged_doc["skills"] = skills_section
+    """Build a whitelist-sanitized Codex `config.toml` merged with `disabled_skill_files`."""
+    parsed_source: dict[str, object] = {}
+    if base_text.strip():
+        with suppress(tomllib.TOMLDecodeError):
+            parsed = tomllib.loads(base_text)
+            if isinstance(parsed, dict):
+                parsed_source = parsed
+    merged_doc = _sanitize_codex_config_mapping(parsed_source)
+    if disabled_skill_files:
+        merged_doc["skills"] = {
+            "config": [
+                {"path": str(skill_file), "enabled": False} for skill_file in disabled_skill_files
+            ]
+        }
+    if not merged_doc:
+        return ""
     rendered = _dump_toml_document(merged_doc)
     tomllib.loads(rendered)
     return rendered
@@ -1735,21 +2030,17 @@ def _sync_isolated_codex_config_toml(
     *,
     disabled_skill_files: Sequence[Path],
 ) -> None:
-    """Own `merged_home/config.toml` exclusively, validating TOML and never suppressing write errors."""
-    if not disabled_skill_files:
-        if source_config.is_file() or source_config.is_symlink():
-            _link_or_copy_isolated_entry(source_config, dest_config)
-        elif dest_config.exists() or is_link_or_junction(dest_config):
-            if is_link_or_junction(dest_config):
-                unlink_link_or_junction(dest_config)
-            else:
-                dest_config.unlink(missing_ok=True)
-        return
-
+    """Write a whitelist-sanitized `merged_home/config.toml` stripped of personal MCP/hooks/rules."""
     base_text = ""
     if source_config.is_file():
         base_text = source_config.read_text(encoding="utf-8-sig", errors="replace")
-    merged_text = _merge_codex_disabled_skills_toml(base_text, disabled_skill_files)
+    merged_text = _build_isolated_codex_config_toml(base_text, disabled_skill_files)
+    if not merged_text:
+        if is_link_or_junction(dest_config):
+            unlink_link_or_junction(dest_config)
+        else:
+            dest_config.unlink(missing_ok=True)
+        return
     if is_link_or_junction(dest_config):
         unlink_link_or_junction(dest_config)
     if (
@@ -1757,6 +2048,60 @@ def _sync_isolated_codex_config_toml(
         or dest_config.read_text(encoding="utf-8", errors="replace") != merged_text
     ):
         write_private_text(dest_config, merged_text)
+
+
+def _write_source_dir_pointer(pointer_path: Path, source_dir: Path) -> None:
+    """Persist the canonical `source_dir` path inside an isolated directory for auth & sync back."""
+    expected = str(source_dir.expanduser().resolve()) + "\n"
+    with suppress(OSError):
+        if (
+            not pointer_path.is_file()
+            or pointer_path.is_symlink()
+            or pointer_path.read_text(encoding="utf-8", errors="replace") != expected
+        ):
+            write_private_text(pointer_path, expected)
+
+
+def _read_source_dir_pointer(pointer_path: Path) -> Path | None:
+    """Read the canonical source directory from `pointer_path`, returning `None` if absent."""
+    if not pointer_path.is_file() or is_link_or_junction(pointer_path):
+        return None
+    with suppress(OSError, UnicodeError):
+        raw = pointer_path.read_text(encoding="utf-8", errors="replace").strip()
+        if raw:
+            return Path(raw).expanduser().resolve()
+    return None
+
+
+def _sync_isolated_json_settings(
+    source_settings: Path,
+    dest_settings: Path,
+    *,
+    allow_keys: frozenset[str],
+) -> None:
+    """Write a whitelist-filtered JSON settings projection (removing stale output when empty)."""
+    sanitized: dict[str, object] = {}
+    if source_settings.is_file():
+        with suppress(OSError, UnicodeError, json.JSONDecodeError):
+            parsed = json.loads(source_settings.read_text(encoding="utf-8-sig"))
+            if isinstance(parsed, dict):
+                sanitized = {
+                    str(key): value for key, value in parsed.items() if str(key) in allow_keys
+                }
+    if not sanitized:
+        if is_link_or_junction(dest_settings):
+            unlink_link_or_junction(dest_settings)
+        else:
+            dest_settings.unlink(missing_ok=True)
+        return
+    formatted = json.dumps(sanitized, indent=2, ensure_ascii=False) + "\n"
+    if is_link_or_junction(dest_settings):
+        unlink_link_or_junction(dest_settings)
+    if (
+        not dest_settings.is_file()
+        or dest_settings.read_text(encoding="utf-8", errors="replace") != formatted
+    ):
+        write_private_text(dest_settings, formatted)
 
 
 def _link_or_copy_isolated_entry(source: Path, destination: Path) -> None:

@@ -34,6 +34,7 @@ from forersi.agent_runtimes.usage.pricing import float_field, int_field
 from forersi.sessions.location import is_isolated_session_cwd
 from forersi.sessions.manager import immediate_sqlite_transaction
 from forersi.workflow_runtimes.knowledge.skills import (
+    AGY_SOURCE_CLI_DIR_ENV,
     agy_isolated_homes_root,
     remove_isolated_agy_home,
     stage_isolated_agy_home,
@@ -183,7 +184,9 @@ async def run_agy_ephemeral_subagent(
         source_home = Path(source_home_raw).expanduser() if source_home_raw else host_home
         try:
             isolated_home = stage_isolated_agy_home(source_home, home_tmp_dir)
+            source_cli_dir = (source_home / ".gemini" / "antigravity-cli").resolve()
             env["FORERSI_HOST_HOME"] = str(host_home)
+            env[AGY_SOURCE_CLI_DIR_ENV] = str(source_cli_dir)
             env["HOME"] = str(isolated_home)
             if os.name == "nt":
                 env["USERPROFILE"] = str(isolated_home)

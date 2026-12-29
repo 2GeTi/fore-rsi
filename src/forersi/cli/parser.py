@@ -47,6 +47,7 @@ def parse_args(args: Sequence[str] | None = None) -> Config:
     import forersi.config as config_module
 
     config_module.Positional = tyro.conf.Positional  # type: ignore[attr-defined]
+    config_module.Suppress = tyro.conf.Suppress  # type: ignore[attr-defined]
     config_module.arg = tyro.conf.arg  # type: ignore[attr-defined]
 
     @dataclass

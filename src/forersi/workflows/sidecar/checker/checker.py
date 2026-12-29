@@ -357,6 +357,7 @@ class CheckerAgent(BaseAgent):
     mounts_session_skills = False
     mounts_session_knowledge = False
     allows_team_messaging = False
+    workspace_permission = "read_exec"
     turn_timeout_seconds = UNATTENDED_CHECKER_TURN_TIMEOUT_SECONDS
     turn_timeout_retry_limit = 0
     turn_soft_wrapup_ratio = CHECKER_SOFT_WRAPUP_RATIO

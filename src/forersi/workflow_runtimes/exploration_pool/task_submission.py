@@ -349,6 +349,10 @@ async def commit_coordinator_task_submission(
         unpriced_tokens=usage_summary.total.unpriced_tokens,
     )
     parent_outer_dir = read_parent_outer_session_dir(workflow.session_directory)
+    if workflow.task.current_task is None and parent_outer_dir is None:
+        from forersi.workflow_runtimes.exploration_pool.task import apply_cli_budget_caps
+
+        task_submission = apply_cli_budget_caps(workflow.session_directory, task_submission)
     requires_priced_models = task_submission.constraints.cost_budget is not None or (
         parent_outer_dir is not None and read_task_budgets(parent_outer_dir).cost_budget is not None
     )

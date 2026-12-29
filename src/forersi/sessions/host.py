@@ -85,10 +85,19 @@ async def run_new_workflow(config: Config, terminal: TuiRunner, arguments: Seque
     with ExitStack() as startup:
         # Stage 1: serialize startup for `name` and reject existing workflow or terminal records.
         startup.enter_context(session_startup(name))
+        anchor_cwd = False
+        if config.workflow.task is not None:
+            from forersi.workflow_runtimes.exploration_pool.starter_tasks import (
+                builtin_task_name_for_path,
+            )
+
+            anchor_cwd = builtin_task_name_for_path(config.workflow.task) is not None
         config.output_dir = resolve_session_storage(name, config.output_dir)
-        config.cache_dir = resolve_project_path(config.cache_dir)
+        config.cache_dir = resolve_project_path(config.cache_dir, anchor_to_cwd=anchor_cwd)
         if config.logging.file is not None:
-            config.logging.file = resolve_project_path(config.logging.file)
+            config.logging.file = resolve_project_path(
+                config.logging.file, anchor_to_cwd=anchor_cwd
+            )
         record = WorkflowRunner.session_record_path(config.output_dir, name)
         if record.exists():
             raise ValueError(
@@ -716,11 +725,18 @@ async def run_interactive_host(
     config = deserialize_host_config(serialized_config)
     if config.session is None:
         config.session = Config.DEFAULT_SESSION_NAME
+    anchor_cwd = False
+    if config.workflow.task is not None:
+        from forersi.workflow_runtimes.exploration_pool.starter_tasks import (
+            builtin_task_name_for_path,
+        )
+
+        anchor_cwd = builtin_task_name_for_path(config.workflow.task) is not None
     config.output_dir = resolve_session_storage(
         config.session,
-        resolve_project_path(config.output_dir),
+        resolve_project_path(config.output_dir, anchor_to_cwd=anchor_cwd),
     )
-    config.cache_dir = resolve_project_path(config.cache_dir)
+    config.cache_dir = resolve_project_path(config.cache_dir, anchor_to_cwd=anchor_cwd)
     session_dir = WorkflowRunner.session_directory(config.output_dir, config.session)
     record = WorkflowRunner.session_record_path(config.output_dir, config.session)
     with suppress(OSError), open(os.devnull, "wb") as null_stream:
@@ -763,6 +779,17 @@ async def run_interactive_host(
             config.workflow.workflow_name = resolve_local_workflow_spec_for_host(
                 config.workflow.workflow_name
             )
+    if not resume and (
+        config.workflow.cost_budget is not None or config.workflow.time_budget is not None
+    ):
+        caps_payload = {
+            "cost_budget": config.workflow.cost_budget,
+            "time_budget": config.workflow.time_budget,
+        }
+        write_private_text(
+            session_dir / WorkflowConfig.RUNTIME_DIR_NAME / "task" / "cli_budget_caps.json",
+            json.dumps(caps_payload, indent=2) + "\n",
+        )
     current_resume = resume
     current_standby = mode == "standby"
     try:
@@ -942,6 +969,16 @@ def deserialize_host_config(payload: str) -> Config:
         output_dir=Path(raw["output_dir"]),
         cache_dir=Path(raw["cache_dir"]),
         detach=bool(raw.get("detach", False)),
+        timeout=(
+            float(raw_timeout)
+            if (raw_timeout := raw.get("timeout")) is not None
+            else None
+        ),
+        budget=(
+            float(raw_budget)
+            if (raw_budget := raw.get("budget")) is not None
+            else None
+        ),
         workflow=WorkflowConfig(
             workflow_name=workflow_payload["workflow_name"],
             task=(
@@ -963,6 +1000,24 @@ def deserialize_host_config(payload: str) -> Config:
                 float(raw_pause_after)
                 if (raw_pause_after := workflow_payload.get("pause_after_cost")) is not None
                 else None
+            ),
+            cost_budget=(
+                float(raw_cost_budget)
+                if (raw_cost_budget := workflow_payload.get("cost_budget")) is not None
+                else (
+                    float(raw_budget_fb)
+                    if (raw_budget_fb := raw.get("budget")) is not None
+                    else None
+                )
+            ),
+            time_budget=(
+                float(raw_time_budget)
+                if (raw_time_budget := workflow_payload.get("time_budget")) is not None
+                else (
+                    float(raw_timeout_fb)
+                    if (raw_timeout_fb := raw.get("timeout")) is not None
+                    else None
+                )
             ),
         ),
         logging=LoggingConfig(

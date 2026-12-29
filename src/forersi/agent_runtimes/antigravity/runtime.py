@@ -75,8 +75,10 @@ from forersi.utils.terminal import (
     wait_terminal_agent,
 )
 from forersi.workflow_runtimes.knowledge.skills import (
+    AGY_SOURCE_CLI_DIR_ENV,
     agy_isolated_workflow_homes_root,
     stage_isolated_agy_home,
+    sync_isolated_agy_credentials,
 )
 
 from .auth_gate import (
@@ -230,6 +232,7 @@ class AntigravityAgentRuntime(AgentRuntime):
         self.tui_preempt_steer_pending = False
         self.tui_preempt_cancelled = False
         self.active_process_started_wall: float = 0.0
+        self.last_isolated_agy_home: Path | None = None
 
     # -------------------------------------------------------------------------
     # Pre-session CLI installation, authentication, and workspace trust
@@ -420,8 +423,11 @@ class AntigravityAgentRuntime(AgentRuntime):
             / self.get_agent_file_path("").name
         )
         isolated_home = stage_isolated_agy_home(source_home, member_home_root)
+        self.last_isolated_agy_home = isolated_home
+        source_cli_dir = (source_home / ".gemini" / "antigravity-cli").resolve()
         isolated_home_overrides: dict[str, str | None] = {
             "FORERSI_HOST_HOME": str(host_home),
+            AGY_SOURCE_CLI_DIR_ENV: str(source_cli_dir),
             "HOME": str(isolated_home),
         }
         if os.name == "nt":
@@ -1203,6 +1209,8 @@ class AntigravityAgentRuntime(AgentRuntime):
 
         agent = await self.get_agent()
         if agent is None:
+            if self.last_isolated_agy_home is not None:
+                sync_isolated_agy_credentials(self.last_isolated_agy_home)
             self.sync_owned_conversations()
             if self.closed and self.server_name:
                 cleanup_agy_mcp_server_caches((self.server_name,))
@@ -1230,6 +1238,8 @@ class AntigravityAgentRuntime(AgentRuntime):
                     key=self.pane_key,
                     terminal_id=target,
                 )
+        if self.last_isolated_agy_home is not None:
+            sync_isolated_agy_credentials(self.last_isolated_agy_home)
         self.sync_owned_conversations()
         if self.closed and self.server_name:
             cleanup_agy_mcp_server_caches((self.server_name,))

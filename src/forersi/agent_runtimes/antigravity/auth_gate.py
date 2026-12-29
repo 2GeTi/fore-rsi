@@ -78,6 +78,7 @@ __all__ = [
     "has_unauthenticated_agy_auth_stamp",
     "invalidate_agy_headless_auth",
     "is_agy_models_table_output",
+    "is_agy_non_oauth_environment",
     "is_agy_session_auth_error",
     "parse_agy_models_table",
     "read_cached_agy_models",
@@ -114,6 +115,15 @@ _AGY_AUTH_STATE_CACHE: dict[Path, tuple[int, int, dict[str, object]]] = {}
 LOOP_AUTH_LOCKS: WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = WeakKeyDictionary()
 
 
+def is_agy_non_oauth_environment(environment: Mapping[str, str] | None) -> bool:
+    """Return whether `environment` authenticates `agy` via `GEMINI_API_KEY` or `AGY_ADC_AUTH`."""
+    if environment is None:
+        return False
+    return environment.get("AGY_ADC_AUTH", "").strip().lower() == "true" or bool(
+        environment.get("GEMINI_API_KEY", "").strip()
+    )
+
+
 async def ensure_agy_headless_auth(
     executable: Path,
     environment: Mapping[str, str],
@@ -138,7 +148,7 @@ async def ensure_agy_headless_auth(
             notified_state = authenticated
             on_auth_state_change(authenticated)
 
-    if environment.get("AGY_ADC_AUTH", "").lower() == "true" or environment.get("GEMINI_API_KEY"):
+    if is_agy_non_oauth_environment(environment):
         notify(True)
         return
     if has_fresh_agy_auth_stamp(executable, environment=environment):
@@ -237,6 +247,8 @@ def invalidate_agy_headless_auth(
     environment: Mapping[str, str] | None = None,
 ) -> None:
     """Mark `executable`'s active profile stamp unauthenticated after a mid-turn auth failure."""
+    if is_agy_non_oauth_environment(environment):
+        return
     write_agy_auth_stamp(executable, status="unauthenticated", environment=environment)
     clear_stale_agy_auth_probe_cache()
 
@@ -390,6 +402,8 @@ def write_agy_auth_stamp(
     models: Sequence[tuple[str, str]] | None = None,
 ) -> None:
     """Persist jittered `status` (`'ok'` or `'unauthenticated'`), credential mtime, and model table."""
+    if is_agy_non_oauth_environment(environment):
+        return
     state_file = user_state_dir() / AGY_HEADLESS_AUTH_STATE_FILENAME
     lock_file = state_file.with_suffix(".state.lock")
     key = agy_auth_key(executable, environment)
@@ -559,14 +573,25 @@ def read_agy_auth_state(
 
 
 def _resolve_agy_cli_dir_from_environment(environment: Mapping[str, str] | None) -> Path:
-    """Resolve the concrete `antigravity-cli` directory targeted by `environment`."""
-    if environment is not None and (
-        raw_home := str(environment.get("HOME") or environment.get("USERPROFILE") or "").strip()
-    ):
-        candidate = Path(raw_home).expanduser() / ".gemini" / "antigravity-cli"
-        with suppress(OSError):
-            return candidate.resolve()
-        return candidate
+    """Resolve the real source `antigravity-cli` profile directory targeted by `environment`."""
+    from forersi.workflow_runtimes.knowledge.skills import (
+        AGY_SOURCE_CLI_DIR_ENV,
+        read_isolated_agy_source_cli_dir,
+    )
+
+    if environment is not None:
+        if raw_source := str(environment.get(AGY_SOURCE_CLI_DIR_ENV) or "").strip():
+            candidate_src = Path(raw_source).expanduser()
+            with suppress(OSError):
+                return candidate_src.resolve()
+            return candidate_src
+        if raw_home := str(environment.get("HOME") or environment.get("USERPROFILE") or "").strip():
+            candidate = Path(raw_home).expanduser() / ".gemini" / "antigravity-cli"
+            if (pointed := read_isolated_agy_source_cli_dir(candidate)) is not None:
+                return pointed
+            with suppress(OSError):
+                return candidate.resolve()
+            return candidate
     resolved = resolve_profile_config_dir("antigravity")
     with suppress(OSError):
         return resolved.resolve()
@@ -617,11 +642,16 @@ def clear_stale_agy_auth_probe_cache() -> None:
         (user_state_dir() / AUTH_PROBE_CACHE_FILENAME).unlink(missing_ok=True)
 
 
-def default_agy_installed_path() -> Path:
+def default_agy_installed_path(*, home: Path | None = None) -> Path:
     """Return the default user installation path for the `agy` launcher."""
-    host_home = resolve_host_home()
+    host_home = resolve_host_home(home)
     if os.name == "nt":
-        return Path(os.environ.get("LOCALAPPDATA", host_home / "AppData/Local")) / "agy/bin/agy.exe"
+        local_appdata = (
+            host_home / "AppData/Local"
+            if home is not None
+            else Path(os.environ.get("LOCALAPPDATA", host_home / "AppData/Local"))
+        )
+        return local_appdata / "agy/bin/agy.exe"
     return host_home / ".local/bin/agy"
 
 

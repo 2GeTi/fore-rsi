@@ -27,6 +27,7 @@ import sqlite3
 import time
 from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager, contextmanager, suppress
+from dataclasses import replace
 from functools import wraps
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, overload
@@ -58,7 +59,7 @@ from forersi.agent_runtimes.usage.turn_attribution import (
     init_turn_senders_ledger,
     record_dispatched_turn_sender,
 )
-from forersi.config import AgentConfig
+from forersi.config import AgentConfig, WorkspacePermission
 from forersi.workflow_runtimes.exploration_pool.task_state import normalize_budget_harness_key
 from forersi.workflow_runtimes.handoffs.briefing import (
     TURN1_DISK_VERIFICATION_CONTRACT,
@@ -149,6 +150,7 @@ class BaseAgent:
 
     role_name: ClassVar[str]
     activity_kind: ClassVar[RoleActivityKind] = "working"
+    workspace_permission: ClassVar[WorkspacePermission] = "read_write"
     operator_chat_owned: ClassVar[bool] = False
     mounts_session_skills: ClassVar[bool] = True
     mounts_session_knowledge: ClassVar[bool] = True
@@ -263,9 +265,13 @@ class BaseAgent:
         self.extra_tool_names: frozenset[str] = frozenset()
         self.extra_tool_fingerprints: tuple[tuple[str, str, str], ...] = ()
         self.pending_tool_refresh = False
-
+        effective_agent_config = (
+            replace(agent_config, workspace_permission=self.workspace_permission)
+            if agent_config.workspace_permission != self.workspace_permission
+            else agent_config
+        )
         self.agent_runtime = create_agent_runtime(
-            agent_config,
+            effective_agent_config,
             workflow_directory=workflow.session_directory,
             workgroup_name=workgroup.workgroup_name,
             agent_name=agent_name,

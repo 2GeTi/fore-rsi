@@ -314,47 +314,48 @@ def agy_healthy_family_model_slugs(
     is_api_key: bool = False,
     home: Path | None = None,
 ) -> tuple[str, ...]:
-    """Return canonical non-Opus `agy` model slugs matching the exact physical quota `family`."""
+    """Return canonical non-Opus `agy` model slugs discovered for this account's quota `family`."""
     clean_family = family.strip().lower()
     if is_api_key:
         if "gemini" in clean_family:
             return _AGY_API_KEY_DEFAULT_SLUGS
         return ()
 
-    families, _, _ = _effective_agy_catalog(home=home)
-    ordered_families = list(dict.fromkeys((*AGY_SUFFIXED_EFFORT_FAMILIES.keys(), *families.keys())))
-    if "claude" in clean_family or "3p" in clean_family:
-        return tuple(
-            slug for slug in ordered_families if slug.startswith("claude-") and "opus" not in slug
-        )
+    cached_rows = read_cached_agy_models(home=home)
+    if cached_rows:
+        probed_slugs: list[str] = []
+        for raw_id, _ in cached_rows:
+            clean_id = raw_id.strip().lower()
+            if not clean_id:
+                continue
+            suffix_match = _AGY_SUFFIXED_SLUG_RE.match(clean_id)
+            base_slug = suffix_match.group(1) if suffix_match else clean_id
+            if base_slug not in probed_slugs:
+                probed_slugs.append(base_slug)
+        if "claude" in clean_family or "3p" in clean_family:
+            return tuple(
+                slug for slug in probed_slugs if slug.startswith("claude-") and "opus" not in slug
+            )
+        if "flash" in clean_family:
+            return tuple(
+                slug
+                for slug in probed_slugs
+                if slug.startswith("gemini-") and _is_agy_flash_slug(slug)
+            )
+        if "gemini" in clean_family:
+            return tuple(
+                slug
+                for slug in probed_slugs
+                if slug.startswith("gemini-")
+                and not _is_agy_flash_slug(slug)
+                and "orchestrator" not in slug
+            )
+        return ()
+
     if "flash" in clean_family:
-        preferred_flash = ("gemini-helium", "gemini-4-hydrogen")
-        return tuple(
-            dict.fromkeys(
-                [
-                    *(slug for slug in preferred_flash if slug in families),
-                    *(
-                        slug
-                        for slug in ordered_families
-                        if slug.startswith("gemini-") and _is_agy_flash_slug(slug)
-                    ),
-                ]
-            )
-        )
+        return ("gemini-2.5-flash",)
     if "gemini" in clean_family:
-        preferred_pro = ("gemini-4-neon", "gemini-4-carbon")
-        return tuple(
-            dict.fromkeys(
-                [
-                    *(slug for slug in preferred_pro if slug in families),
-                    *(
-                        slug
-                        for slug in ordered_families
-                        if slug.startswith("gemini-") and not _is_agy_flash_slug(slug)
-                    ),
-                ]
-            )
-        )
+        return ("gemini-2.5-pro",)
     return ()
 
 
@@ -467,7 +468,7 @@ def normalize_and_validate_agy_model_effort(
                 else agy_healthy_family_model_slugs("Claude 3P", is_api_key=False, home=home)
             ),
         ]
-        slug_hint = ", ".join(f"`{slug}`" for slug in valid_slugs) or "`gemini-4-neon`"
+        slug_hint = ", ".join(f"`{slug}`" for slug in valid_slugs) or "`gemini-2.5-pro`"
         raise ValueError(
             f"Model {cleaned_raw!r} looks like a display label rather than an executable "
             f"Antigravity (`agy`) slug. Use a canonical slug (for example: {slug_hint})."
@@ -508,7 +509,7 @@ def normalize_and_validate_agy_model_effort(
         *agy_healthy_family_model_slugs("Gemini Flash", is_api_key=False, home=home),
         *agy_healthy_family_model_slugs("Claude 3P", is_api_key=False, home=home),
     ]
-    slug_hint = ", ".join(f"`{slug}`" for slug in valid_slugs) or "`gemini-4-neon`"
+    slug_hint = ", ".join(f"`{slug}`" for slug in valid_slugs) or "`gemini-2.5-pro`"
     raise ValueError(
         f"Model {cleaned_raw!r} is not a recognized Antigravity (`agy`) model slug. "
         f"Use a canonical `agy` slug from a healthy family (for example: {slug_hint})."

@@ -557,6 +557,10 @@ def summarize_session_model_family_readiness(
             continue
         short_harness = "agy" if harness_key == "antigravity" else harness_key
         if harness_key == "antigravity":
+            from forersi.agent_runtimes.antigravity.customizations import (
+                agy_healthy_family_model_slugs,
+            )
+
             entry_agy_model = (
                 entry_model if (norm_default == "antigravity" and entry_model) else None
             )
@@ -565,20 +569,27 @@ def summarize_session_model_family_readiness(
                 if entry_agy_model
                 else "Gemini"
             )
+            probed_gemini = agy_healthy_family_model_slugs("Gemini", is_api_key=False, home=home)
+            probed_flash = agy_healthy_family_model_slugs(
+                "Gemini Flash", is_api_key=False, home=home
+            )
+            probed_claude = agy_healthy_family_model_slugs(
+                "Claude 3P", is_api_key=False, home=home
+            )
             gemini_probe = (
                 entry_agy_model
                 if entry_agy_model and entry_agy_family == "Gemini"
-                else "gemini-4-neon-high"
+                else (probed_gemini[0] if probed_gemini else "gemini-pro")
             )
             gemini_flash_probe = (
                 entry_agy_model
                 if entry_agy_model and entry_agy_family == "Gemini Flash"
-                else "gemini-4-hydrogen-high"
+                else (probed_flash[0] if probed_flash else "gemini-2.5-flash")
             )
             claude_probe = (
                 entry_agy_model
                 if entry_agy_model and entry_agy_family == "Claude"
-                else "claude-sonnet-5-5-high"
+                else (probed_claude[0] if probed_claude else "claude-3p")
             )
             probe_models: tuple[str | None, ...] = (
                 gemini_probe,
@@ -651,6 +662,7 @@ def healthy_family_canonical_slugs(
     family: str,
     *,
     is_api_key: bool,
+    session_directory: Path | None = None,
     default_harness: str | None = None,
     entry_model: str | None = None,
     home: Path | None = None,
@@ -711,6 +723,10 @@ def healthy_family_canonical_slugs(
         return tuple(dict.fromkeys(slugs))
 
     if short_harness == "pi":
+        from forersi.agent_runtimes.account_profiles.provisioning import resolve_profile_config_dir
+        from forersi.agent_runtimes.authentication import pi_default_model_for_provider
+
+        pi_dir = resolve_profile_config_dir("pi", home=home)
         configured = resolve_effective_harness_model("pi", None, home=home)
         slugs = []
         if norm_default == "pi" and clean_entry and "opus" not in clean_entry.lower():
@@ -724,8 +740,14 @@ def healthy_family_canonical_slugs(
             == clean_family
         ):
             slugs.append(configured)
-        if "google ultra" in clean_family:
-            slugs.extend(("google-ai-ultra/gemini-4-neon", "google-ai-ultra/gemini-4-hydrogen"))
+        if is_api_key or clean_family == "api":
+            auth_snap = describe_session_auth("pi", session_directory)
+            for entry in auth_snap.healthy_keys:
+                if mapped := pi_default_model_for_provider(entry.provider, config_dir=pi_dir):
+                    slugs.append(mapped)
+        elif "google ultra" in clean_family:
+            if mapped := pi_default_model_for_provider("google-ai-ultra", config_dir=pi_dir):
+                slugs.append(mapped)
         elif "google flash" in clean_family:
             slugs.append("google/gemini-2.5-flash")
         elif "google pro" in clean_family:
@@ -742,6 +764,8 @@ def healthy_family_canonical_slugs(
             slugs.append("openai/gpt-5.4")
         elif "deepseek" in clean_family:
             slugs.append("deepseek/deepseek-reasoner")
+        elif mapped := pi_default_model_for_provider(clean_family, config_dir=pi_dir):
+            slugs.append(mapped)
         return tuple(dict.fromkeys(slugs))
 
     return ()
@@ -778,6 +802,7 @@ def format_session_model_family_readiness_line(
                 short_harness,
                 family,
                 is_api_key=is_api_key,
+                session_directory=session_directory,
                 default_harness=default_harness,
                 entry_model=entry_model,
                 home=home,

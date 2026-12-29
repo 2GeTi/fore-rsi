@@ -50,8 +50,15 @@ async def main(args: Sequence[str] | None = None) -> None:
             raise SystemExit(f"forersi: {error}") from None
         return
 
-    config.output_dir = resolve_project_path(config.output_dir)
-    config.cache_dir = resolve_project_path(config.cache_dir)
+    anchor_cwd = False
+    if config.workflow.task is not None:
+        from forersi.workflow_runtimes.exploration_pool.starter_tasks import (
+            builtin_task_name_for_path,
+        )
+
+        anchor_cwd = builtin_task_name_for_path(config.workflow.task) is not None
+    config.output_dir = resolve_project_path(config.output_dir, anchor_to_cwd=anchor_cwd)
+    config.cache_dir = resolve_project_path(config.cache_dir, anchor_to_cwd=anchor_cwd)
     supplied_options = supplied_option_names(arguments)
     explicit_output_dir = "--output-dir" in supplied_options
     explicit_cache_dir = config.cache_dir if "--cache-dir" in supplied_options else None

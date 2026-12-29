@@ -30,9 +30,9 @@ forersi --session house-prices --task house-prices-cpu_zh
 forersi --session my-task --harness claude
 ```
 
-若本机尚未安装对应 Agent CLI，启动时会自动下载并引导终端登录，随后打开成员窗格与 `Work progress` 界面。默认后端为 `pi`，传入 `--harness` 与 `--model` 可切换为 `claude`、`codex` 或 `agy`。Antigravity（`agy`）默认选用 `gemini-4-neon` 与高档推理强度，其余后端默认中等强度。
+若本机尚未安装对应 Agent CLI，启动时会自动下载并引导终端登录，随后打开成员窗格与 `Work progress` 界面。默认后端为 `pi`，传入 `--harness` 与 `--model` 可切换为 `claude`、`codex` 或 `agy`。未显式传 `--model` 时各后端直接沿用当前账号默认模型；未传 `--effort` 时入口 `Coordinator` 以轻快 `low` 档启动加速建档，其余工作角色在支持推理强度的 `agy` 模型上默认 `high`、其他后端默认 `medium`。
 
-会话默认设置 $80 美元预算上限，在双层 `rsi-default` 下合并覆盖内外层开销。想先小成本试跑（例如限制 $5 或 10 分钟），可在任务文件或 Coordinator 对话里直接说明预算，或在面板打开后按 `b` 实时调低。命令行 `--budget` 参数仅适用于 `forersi check`。
+会话默认设置 $80 美元预算上限，在双层 `rsi-default` 下合并覆盖内外层开销。想先小成本试跑（例如限制 $5 或 10 分钟），可在 `forersi run` 直接传 `--budget 5 --timeout 600`、在任务文件或 Coordinator 对话里说明预算，或在面板打开后按 `b` 实时调低。
 
 <details>
 <summary>更多安装方式（pip、源码可编辑安装、更新卸载与 HTTP 代理）</summary>

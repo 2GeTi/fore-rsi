@@ -81,20 +81,33 @@ def validate_config(config: Config, arguments: Sequence[str]) -> None:
         raise SystemExit(2)
     if (
         "--timeout" in supplied_options or config.timeout is not None
-    ) and config.session_action != "check":
-        print("forersi: --timeout is only valid with 'forersi check'.", file=sys.stderr)
+    ) and config.session_action not in (None, "run", "check"):
+        print(
+            "forersi: --timeout is valid with 'forersi run' and 'forersi check' "
+            "(on 'resume', adjust the time budget in the TUI or Coordinator chat).",
+            file=sys.stderr,
+        )
         raise SystemExit(2)
     if config.timeout is not None and (not math.isfinite(config.timeout) or config.timeout <= 0):
         print("forersi: --timeout must be a positive number of seconds.", file=sys.stderr)
         raise SystemExit(2)
     if (
         "--budget" in supplied_options or config.budget is not None
-    ) and config.session_action != "check":
-        print("forersi: --budget is only valid with 'forersi check'.", file=sys.stderr)
+    ) and config.session_action not in (None, "run", "check"):
+        print(
+            "forersi: --budget is valid with 'forersi run' and 'forersi check' "
+            "(on 'resume', use --pause-after-cost <USD> or press 'b' in the TUI).",
+            file=sys.stderr,
+        )
         raise SystemExit(2)
     if config.budget is not None and (not math.isfinite(config.budget) or config.budget <= 0):
         print("forersi: --budget must be a positive USD amount.", file=sys.stderr)
         raise SystemExit(2)
+    if config.session_action in (None, "run"):
+        if config.budget is not None:
+            config.workflow.cost_budget = config.budget
+        if config.timeout is not None:
+            config.workflow.time_budget = config.timeout
     if config.workflow.pause_after_cost is not None and (
         not math.isfinite(config.workflow.pause_after_cost) or config.workflow.pause_after_cost <= 0
     ):
@@ -145,8 +158,13 @@ def validate_config(config: Config, arguments: Sequence[str]) -> None:
                 file=sys.stderr,
             )
             raise SystemExit(2)
-        if run_options:
-            options_list = ", ".join(sorted(run_options))
+        ssh_rejected = set(run_options)
+        if "--budget" in supplied_options or config.budget is not None:
+            ssh_rejected.add("--budget")
+        if "--timeout" in supplied_options or config.timeout is not None:
+            ssh_rejected.add("--timeout")
+        if ssh_rejected:
+            options_list = ", ".join(sorted(ssh_rejected))
             print(f"forersi: --ssh does not accept {options_list}.", file=sys.stderr)
             raise SystemExit(2)
         if config.detach and config.session_action != "resume":
@@ -220,10 +238,17 @@ def validate_config(config: Config, arguments: Sequence[str]) -> None:
         from forersi.sessions.manager import read_session_bindings
         from forersi.sessions.portability import inspect_cli_session_target
         from forersi.utils.paths import resolve_project_path
+        from forersi.workflow_runtimes.exploration_pool.starter_tasks import (
+            builtin_task_name_for_path,
+        )
 
         bindings = read_session_bindings()
         explicit_output_dir = "--output-dir" in supplied_options
-        resolved_output_dir = resolve_project_path(config.output_dir)
+        anchor_cwd = (
+            config.workflow.task is not None
+            and builtin_task_name_for_path(config.workflow.task) is not None
+        )
+        resolved_output_dir = resolve_project_path(config.output_dir, anchor_to_cwd=anchor_cwd)
         target_inspected = None
         if config.session_action != "check":
             try:

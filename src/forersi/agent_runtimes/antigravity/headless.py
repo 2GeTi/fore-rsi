@@ -22,10 +22,12 @@ from forersi.agent_runtimes.ephemeral import (
     terminate_ephemeral_tree,
     wait_for_leader_exit,
 )
+from forersi.workflow_runtimes.knowledge.skills import sync_isolated_agy_credentials
 
 from .auth_gate import (
     ensure_agy_headless_auth,
     invalidate_agy_headless_auth,
+    is_agy_non_oauth_environment,
     is_agy_session_auth_error,
     write_agy_auth_stamp,
 )
@@ -157,6 +159,8 @@ async def run_agy_headless_turn_loop(runtime: AntigravityAgentRuntime) -> None:
                             process.wait(),
                             timeout=HEADLESS_STDERR_DRAIN_TIMEOUT_SECONDS,
                         )
+                    if runtime.last_isolated_agy_home is not None:
+                        sync_isolated_agy_credentials(runtime.last_isolated_agy_home)
                 finally:
                     if not stderr_task.done():
                         stderr_task.cancel()
@@ -214,10 +218,16 @@ async def run_agy_headless_turn_loop(runtime: AntigravityAgentRuntime) -> None:
                         )
                     elif runtime.pending_delivery is not None:
                         runtime.failure = "Antigravity exited before starting the turn."
+                    uses_non_oauth = is_agy_non_oauth_environment(env)
                     if is_agy_session_auth_error(runtime.failure):
-                        invalidate_agy_headless_auth(executable, environment=env)
+                        if not uses_non_oauth:
+                            invalidate_agy_headless_auth(executable, environment=env)
                         runtime.notify_auth_required(True)
-                    elif runtime.failure is None and (rc == 0 or killed_after_clean_result):
+                    elif (
+                        not uses_non_oauth
+                        and runtime.failure is None
+                        and (rc == 0 or killed_after_clean_result)
+                    ):
                         write_agy_auth_stamp(executable, status="ok", environment=env)
                 if runtime.failure is not None or (
                     not runtime.has_ready_steers and not runtime.queue

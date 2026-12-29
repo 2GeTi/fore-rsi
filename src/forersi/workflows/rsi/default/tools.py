@@ -937,6 +937,7 @@ class CheckerAgent(BaseAgent):
     mounts_session_skills = False
     mounts_session_knowledge = False
     allows_team_messaging = False
+    workspace_permission = "read_exec"
     activity_kind = "reviewing"
     pass1_tools = ExpectedToolCalls(
         step="rsi_checker_pass1",

@@ -17,6 +17,7 @@ Flow:
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import os
 import shlex
 import sqlite3
@@ -44,6 +45,7 @@ from forersi.agent_runtimes.authentication import (
 from forersi.config import ReasoningEffort, WorkflowConfig, user_pricing_path
 from forersi.reporting import BASELINE_ID
 from forersi.sessions.host import HOST_STARTUP_TIMEOUT_SECONDS
+from forersi.sessions.location import is_valid_terminal_session_name
 from forersi.sessions.manager import (
     find_terminal_session,
     read_session_bindings,
@@ -202,6 +204,7 @@ def build_inner_launch_defaults(workflow: RsiDefaultWorkflow) -> dict[str, objec
         "entry_effort": entry_effort,
         "elastic_slots": elastic_slots,
         "auto_resume_on_quota_reset": auto_resume,
+        "cli_argv": list(cli_tokens),
         "cli_flags": " ".join(shlex.quote(token) for token in cli_tokens),
     }
     if skill_paths:
@@ -674,17 +677,41 @@ def _should_auto_bootstrap_managed_inner(workflow: RsiDefaultWorkflow) -> bool:
     return not bool(workflow.reference_sessions)
 
 
+_MAX_INNER_SESSION_NAME_LENGTH = 64
+
+
+def _format_bounded_inner_session_name(outer_name: str, suffix_num: int | None = None) -> str:
+    """Format an inner session name strictly within the 64-char ASCII terminal name contract."""
+    tail = "-inner" if suffix_num is None else f"-inner-{suffix_num}"
+    sanitized_outer = "".join(
+        ch if (ch.isascii() and (ch.isalnum() or ch in "._-")) else "-" for ch in outer_name
+    ).strip(".-") or "session"
+    direct = f"{sanitized_outer}{tail}"
+    if len(direct.encode("utf-8")) <= _MAX_INNER_SESSION_NAME_LENGTH and is_valid_terminal_session_name(
+        direct
+    ):
+        return direct
+    digest = hashlib.sha256(outer_name.encode("utf-8")).hexdigest()[:8]
+    hash_tail = f"-{digest}{tail}"
+    max_stem_len = max(1, _MAX_INNER_SESSION_NAME_LENGTH - len(hash_tail))
+    trimmed_stem = sanitized_outer[:max_stem_len].rstrip(".-") or "s"
+    candidate = f"{trimmed_stem}{hash_tail}"
+    if is_valid_terminal_session_name(candidate):
+        return candidate
+    return f"s-{digest}{tail}"[:_MAX_INNER_SESSION_NAME_LENGTH]
+
+
 def _allocate_unused_inner_session_name(workflow: RsiDefaultWorkflow) -> str:
-    """Choose an unused `<outer_session>-inner` session name under `output_root` and `sessions.sqlite3`."""
+    """Choose an unused `<=64`-char `<outer_session>-inner` name under `output_root` and `sessions.sqlite3`."""
     output_root = workflow.session_directory.parent.resolve()
-    base_name = f"{workflow.session_directory.name}-inner"
+    outer_name = workflow.session_directory.name
     bound_names: set[str] = set()
     with suppress(OSError, sqlite3.Error):
         bound_names = set(read_session_bindings())
-    candidate = base_name
+    candidate = _format_bounded_inner_session_name(outer_name)
     suffix = 2
     while (output_root / candidate).exists() or candidate in bound_names:
-        candidate = f"{base_name}-{suffix}"
+        candidate = _format_bounded_inner_session_name(outer_name, suffix)
         suffix += 1
     return candidate
 
@@ -707,10 +734,12 @@ def _inspect_inner_bootstrap_record_state(inner_dir: Path) -> Literal["pending",
     return "pending"
 
 
-async def _reap_bootstrap_subprocess(proc: asyncio.subprocess.Process | None) -> None:
-    """Terminate and wait for an unfinished detached launcher child without leaking zombies or pipes."""
+async def _reap_bootstrap_subprocess(
+    proc: asyncio.subprocess.Process | None,
+) -> tuple[str, str]:
+    """Terminate/wait an unfinished detached launcher child and return `(stdout_tail, stderr_tail)`."""
     if proc is None:
-        return
+        return ("", "")
     if proc.returncode is None:
         with suppress(ProcessLookupError, OSError):
             proc.terminate()
@@ -721,10 +750,16 @@ async def _reap_bootstrap_subprocess(proc: asyncio.subprocess.Process | None) ->
                 proc.kill()
             with suppress(ProcessLookupError, OSError):
                 await proc.wait()
+    captured: list[str] = []
     for stream in (proc.stdout, proc.stderr):
+        text = ""
         if stream is not None:
             with suppress(Exception):
-                await asyncio.wait_for(stream.read(), timeout=0.2)
+                raw = await asyncio.wait_for(stream.read(), timeout=0.5)
+                if raw:
+                    text = raw.decode("utf-8", errors="replace").strip()[-1200:]
+        captured.append(text)
+    return (captured[0], captured[1])
 
 
 async def _rollback_failed_inner_bootstrap(
@@ -940,7 +975,15 @@ async def _bootstrap_managed_inner_session_zero_token_locked(
         )
     finally:
         if not launch_ok:
-            await _reap_bootstrap_subprocess(proc)
+            out_tail, err_tail = await _reap_bootstrap_subprocess(proc)
+            if err_tail or out_tail or (proc is not None and proc.returncode not in (None, 0)):
+                detail = err_tail or out_tail or f"exit status {proc.returncode if proc else '?'}"
+                logger.warning(
+                    "Zero-token detached inner session {!r} failed to become live (rc={}): {}",
+                    inner_name,
+                    proc.returncode if proc is not None else None,
+                    detail,
+                )
 
     if not launch_ok:
         await _rollback_failed_inner_bootstrap(

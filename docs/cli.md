@@ -93,8 +93,8 @@ Inside an attached workspace, click the detach button in the sidebar footer or p
 | `--detach` | `False` | Start a new session or `resume` a saved one in the background; on `forersi check`, print reports directly to standard output without opening the TUI |
 | `--static-only` | `False` | Valid with `forersi check` only: run zero-token static contract and compiler checks and exit immediately |
 | `--allow-risk` | `False` | Valid with `forersi check` only: exit `0` instead of `3` when Layer 2 reports `RISK` findings with zero `BLOCKED` pillars |
-| `--timeout SECONDS` | `900` | Valid with `forersi check` only: wall-clock timeout in seconds for the Layer 2 read-only source walkthrough |
-| `--budget USD` | None | Valid with `forersi check` on `pi` only: stop Layer 2 once estimated spend exceeds `USD` (task session runtime, USD, and token budgets live in `--task` or the `b` / `a` Accounts & Budgets panel) |
+| `--timeout SECONDS` | None (`900` on `check`) | Wall-clock time limit in seconds: enforces session `time_budget` on `forersi run`, or caps the Layer 2 read-only source walkthrough on `forersi check` |
+| `--budget USD` | None | Maximum estimated model spend in USD: enforces session `cost_budget` on `forersi run`, or stops `forersi check` on `pi` once estimated spend exceeds `USD` (on `resume`, use `--pause-after-cost` or press `b` in the TUI) |
 
 ## Workflow and agent options
 
@@ -109,8 +109,8 @@ The Scope column below shows whether each option applies on initial launch, `res
 | `--knowledge TARGET [...]` | None | Run / Resume / Check | Mount read-only knowledge packages or `<pkg>/<category>` slices by explicit path or name in precedence order: explicit path, `local/knowledge/`, project `knowledge/`, `<user_config_dir>/knowledge/`, and packaged `knowledge/`. Validates nine-section `index.md` trees, merges `local/knowledge/` companion overlays into `<session>/runtime/knowledge/` (additive on `resume`), and skips blind `Checker` and `check` runs (see [Knowledge Guide](../knowledge/README.md)) |
 | `--account-profile SPEC [...]` | All saved profiles | Run / Resume | Select this session's enabled OAuth profile subset, pin `<seat>=<profile>` (`<seat>=all` to unpin), or declare permanent subscription expiry `<profile>@expires=<YYYY-MM-DD\|ISO\|none>` by email label or profile ID (`default`, `acct-*`), with optional `agy:`, `codex:`, `claude:`, or `pi:` prefixes |
 | `--harness {pi,codex,claude,agy}` | `pi` | Run / Check | Default CLI backend for roles without a per-role assignment (`antigravity` accepted as alias) |
-| `--model STR` | Backend default | Run / Resume / Check | Model identifier for the entry role (or read-only walkthrough reviewer on `check`; `agy` OAuth/ADC defaults to `gemini-4-neon`) |
-| `--effort LEVEL` | Backend default | Run / Resume / Check | Reasoning effort for the entry role or read-only walkthrough reviewer: `agy` supports `low` to `xhigh` (default `high`), `claude` supports `low` to `max` (default `medium`), `codex` supports `minimal` to `xhigh` (default `medium`), and `pi` supports `off` to `max` (default `medium`); unsupported combinations exit `2` |
+| `--model STR` | Backend default | Run / Resume / Check | Model identifier for the entry role (or read-only walkthrough reviewer on `check`; omits `--model` to use each CLI's own account default) |
+| `--effort LEVEL` | Backend default | Run / Resume / Check | Reasoning effort for the entry role or read-only walkthrough reviewer: `agy` supports `low` to `xhigh` (`high` default on effort-capable worker models, omitted on standalone models), `claude` supports `low` to `max` (`medium`), `codex` supports `minimal` to `xhigh` (`medium`), and `pi` supports `off` to `max` (`medium`); when omitted, entry `Coordinator` starts at `low` effort when supported; unsupported combinations exit `2` |
 | `--max-attempts INT` | `3` | Run / Resume | Maximum retry rounds per required tool call, proposal, review, or completion check (at least `1`) |
 | `--elastic-slots` | `False` | Run / Resume | Allow roles to open up to 2x concurrent slots while earlier members await downstream evaluations |
 | `--auto-resume-on-quota-reset` | `False` | Run / Resume | Resume automatically from checkpoint after rolling quota resets and unexpected host process kills |

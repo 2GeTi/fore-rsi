@@ -273,13 +273,10 @@ def find_pi_cli(home: Path | None = None) -> Path | None:
 def resolve_harness_cli_installed(harness_key: str, *, home: Path | None = None) -> bool:
     """Return whether the native CLI executable for `harness_key` is installed locally."""
     normalized = normalize_budget_harness_key(harness_key)
-    resolved_home = resolve_host_home(home)
     if normalized == "antigravity":
         from forersi.agent_runtimes.antigravity.auth_gate import default_agy_installed_path
 
-        fallback = resolved_home / ".local/bin" / ("agy.cmd" if os.name == "nt" else "agy")
-        target = default_agy_installed_path() if home is None else fallback
-        return find_installed_cli("agy", target) is not None
+        return find_installed_cli("agy", default_agy_installed_path(home=home)) is not None
     if normalized == "codex":
         from forersi.agent_runtimes.codex.runtime import CodexAgentRuntime
 
@@ -288,7 +285,8 @@ def resolve_harness_cli_installed(harness_key: str, *, home: Path | None = None)
         return (
             find_installed_cli(
                 "codex",
-                resolved_home / ".local/bin" / ("codex.exe" if os.name == "nt" else "codex"),
+                CodexAgentRuntime.default_bin_directory(home=home)
+                / ("codex.exe" if os.name == "nt" else "codex"),
             )
             is not None
         )

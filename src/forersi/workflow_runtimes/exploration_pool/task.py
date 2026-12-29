@@ -35,7 +35,7 @@ from forersi.agent_runtimes.usage.summary import (
     read_saved_session_usage,
 )
 from forersi.config import AgentConfig, WorkflowConfig
-from forersi.utils.paths import exclusive_file_lock, write_private_text
+from forersi.utils.paths import exclusive_file_lock, read_json_object, write_private_text
 from forersi.workflow_runtimes.exploration_pool.task_state import (
     CADENCE_CONSTRAINT_FIELDS,
     DEFAULT_IMPASSE_RESTUDY_STREAK,
@@ -101,6 +101,7 @@ __all__ = [
     "TaskRevision",
     "TaskStop",
     "TaskSubmission",
+    "apply_cli_budget_caps",
     "check_team_backends_ready",
     "find_unpriced_budget_models",
     "parse_task_budgets",
@@ -421,6 +422,47 @@ class TaskRevision:
     task_submission: TaskSubmission
 
 
+def apply_cli_budget_caps(
+    session_directory: Path,
+    task_submission: TaskSubmission,
+) -> TaskSubmission:
+    """Apply persisted CLI `--budget` / `--timeout` hard caps onto an initial `TaskSubmission`."""
+    runtime_dir = session_directory / WorkflowConfig.RUNTIME_DIR_NAME
+    if (runtime_dir / "parent_outer_session.json").is_file():
+        return task_submission
+    raw_caps = read_json_object(runtime_dir / TASK_DIR_NAME / "cli_budget_caps.json")
+    if not raw_caps:
+        return task_submission
+    updates: dict[str, object] = {}
+    raw_cost = raw_caps.get("cost_budget")
+    if (
+        isinstance(raw_cost, int | float)
+        and not isinstance(raw_cost, bool)
+        and float(raw_cost) > 0
+    ):
+        cli_cost = float(raw_cost)
+        submitted_cost = task_submission.constraints.cost_budget
+        updates["cost_budget"] = (
+            min(submitted_cost, cli_cost) if submitted_cost is not None else cli_cost
+        )
+    raw_time = raw_caps.get("time_budget")
+    if (
+        isinstance(raw_time, int | float)
+        and not isinstance(raw_time, bool)
+        and float(raw_time) > 0
+    ):
+        cli_time = float(raw_time)
+        submitted_time = task_submission.constraints.time_budget
+        updates["time_budget"] = (
+            min(submitted_time, cli_time) if submitted_time is not None else cli_time
+        )
+    if not updates:
+        return task_submission
+    return task_submission.model_copy(
+        update={"constraints": task_submission.constraints.model_copy(update=updates)}
+    )
+
+
 class Task:
     """Own task revision history, monotonic time/token/cost budgets, and stop latching for one session.
 
@@ -486,6 +528,8 @@ class Task:
         had_stop = self.recorded_stop is not None
         if not allow_clear_stop and (reason := self.stop_reason) is not None:
             raise ValueError(reason)
+        if self.current_task is None:
+            task_submission = apply_cli_budget_caps(self.session_directory, task_submission)
         budget = task_submission.constraints.time_budget
         elapsed = self.elapsed_seconds
         if budget is not None and elapsed >= budget:
@@ -513,6 +557,8 @@ class Task:
         with exclusive_file_lock(self.directory / ".task-revision.lock"):
             self.reload_external_revisions()
             current = self.current_task
+            if current is None:
+                task_submission = apply_cli_budget_caps(self.session_directory, task_submission)
             overrides_active_on_explicit = False
             if current is not None and cadence_fields:
                 active_pol = resolve_exploration_cadence_policy(

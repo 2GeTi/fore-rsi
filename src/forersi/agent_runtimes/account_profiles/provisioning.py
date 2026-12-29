@@ -391,10 +391,18 @@ def harness_launch_environment_overrides(
     effective_id = resolve_effective_profile_id(normalized, profile_id, home)
     if effective_id == "default":
         default_dir = default_harness_config_dir(normalized, home=resolved_home)
+        default_unsets: dict[str, str | None] = (
+            dict.fromkeys(HARNESS_AMBIENT_API_KEYS.get(normalized, ()))
+            if inspect_profile_directory(normalized, default_dir, is_default=True).has_oauth
+            else {}
+        )
         ambient = os.environ.get(env_var, "").strip()
         if ambient and default_dir == Path(ambient).expanduser():
-            return {env_var: ambient}
-        return {env_var: None} if normalized == "claude" else {env_var: str(default_dir)}
+            return {**default_unsets, env_var: ambient}
+        return {
+            **default_unsets,
+            env_var: None if normalized == "claude" else str(default_dir),
+        }
     target_dir = (
         _ensure_signed_out_directory(normalized, home=resolved_home)
         if effective_id == SIGNED_OUT_PROFILE_ID
@@ -596,29 +604,9 @@ def ensure_agy_wrapper_home(
         if is_link_or_junction(gem_wrap):
             unlink_link_or_junction(gem_wrap)
         gem_wrap.mkdir(mode=0o700, parents=True, exist_ok=True)
-
-        real_gem = real_home / ".gemini"
-        if not is_signed_out and real_gem.is_dir():
-            try:
-                gem_entries = list(real_gem.iterdir())
-            except OSError as error:
-                logger.warning("Failed to list {} for agy wrapper: {}", real_gem, error)
-                gem_entries = []
-            for entry in gem_entries:
-                if (
-                    entry.name
-                    in ("antigravity-cli", "antigravity", "antigravity-unified-session")
-                    or "oauth-token" in entry.name
-                ):
-                    continue
-                target = gem_wrap / entry.name
-                try:
-                    if entry.is_dir():
-                        link_directory(target, entry, replace_stale=True)
-                    elif entry.is_file() or entry.is_symlink():
-                        link_or_copy_shared_file(target, entry)
-                except OSError as error:
-                    logger.warning("Failed to link .gemini entry {} -> {}: {}", entry, target, error)
+        for existing_gem in list(gem_wrap.iterdir()):
+            if existing_gem.name != "antigravity-cli" and is_link_or_junction(existing_gem):
+                unlink_link_or_junction(existing_gem)
 
         profile_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         if not is_signed_out:
@@ -709,26 +697,25 @@ def sync_isolated_profile_links(harness_key: str, profile_dir: Path, default_dir
         elif normalized == "codex":
             for session_subdir in ("sessions", "archived_sessions"):
                 _sync_shared_session_subdir(session_subdir)
-            shared_dirs = ("skills", "rules", "memories", "memories_v2", "plugins", "packages")
-            shared_files = ("AGENTS.md", "hooks.json", "herdr-agent-state.sh")
+            shared_files = ("herdr-agent-state.sh",)
             if not alternate_home_caller or (
                 not (profile_dir / "config.toml").is_file()
                 and (default_dir / "config.toml").is_file()
             ):
                 _sync_codex_config_toml(profile_dir / "config.toml", default_dir / "config.toml")
         elif normalized == "pi":
-            shared_dirs = ("bin", "skills", "extensions", "prompts")
-            shared_files = ("settings.json", "models.json", "models-store.json", "trust.json")
-        elif normalized == "claude":
-            shared_dirs = ("skills", "hooks", "plugins", "agents", "commands")
-            shared_files = ("CLAUDE.md",)
-            if not alternate_home_caller or (
+            shared_dirs = ("bin",)
+            shared_files = ("settings.json", "models.json", "models-store.json")
+        elif normalized == "claude" and (
+            not alternate_home_caller
+            or (
                 not (profile_dir / "settings.json").is_file()
                 and (default_dir / "settings.json").is_file()
-            ):
-                _sync_sanitized_claude_settings(
-                    profile_dir / "settings.json", default_dir / "settings.json"
-                )
+            )
+        ):
+            _sync_sanitized_claude_settings(
+                profile_dir / "settings.json", default_dir / "settings.json"
+            )
         for name in shared_dirs:
             target_link = profile_dir / name
             if alternate_home_caller and target_link.exists():
@@ -891,7 +878,11 @@ def _agy_launch_environment_overrides(
     if effective_id == "default":
         seed_default_agy_file_token(default_dir, home=host_home)
         ensure_agy_onboarding_complete(default_dir)
-        overrides: dict[str, str | None] = {AGY_FORCE_FILE_TOKEN_ENV: "true"}
+        overrides: dict[str, str | None] = {}
+        if (default_dir / AGY_FILE_TOKEN_FILENAME).is_file():
+            overrides[AGY_FORCE_FILE_TOKEN_ENV] = "true"
+        if inspect_profile_directory("antigravity", default_dir, is_default=True).has_oauth:
+            overrides.update(dict.fromkeys(HARNESS_AMBIENT_API_KEYS["antigravity"]))
         with suppress(OSError):
             if Path.home().expanduser().resolve() != host_home:
                 overrides["HOME"] = str(host_home)
