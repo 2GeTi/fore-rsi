@@ -42,6 +42,7 @@ from forersi.agent_runtimes.authentication import (
     default_effort_for_harness_model,
     default_harness_allocation_model,
 )
+from forersi.agent_runtimes.ephemeral import wait_for_leader_exit
 from forersi.config import ReasoningEffort, WorkflowConfig, user_pricing_path
 from forersi.reporting import BASELINE_ID
 from forersi.sessions.host import HOST_STARTUP_TIMEOUT_SECONDS
@@ -53,7 +54,11 @@ from forersi.sessions.manager import (
     unbind_session_storage,
 )
 from forersi.utils.paths import remove_directory_tree, safe_expanduser, write_private_text
-from forersi.utils.process import BACKGROUND_PROCESS_FLAGS
+from forersi.utils.process import (
+    BACKGROUND_PROCESS_FLAGS,
+    close_asyncio_subprocess_transport,
+    terminate_process_tree,
+)
 from forersi.utils.terminal import run_terminal
 from forersi.workflow_runtimes.exploration_pool import EXPLORATIONS_DIR_NAME
 from forersi.workflow_runtimes.exploration_pool.operator_intent import (
@@ -740,32 +745,56 @@ def _inspect_inner_bootstrap_record_state(inner_dir: Path) -> Literal["pending",
     return "pending"
 
 
+_DETACHED_LAUNCHER_REAPERS: set[asyncio.Task[None]] = set()
+
+
+async def _close_exited_bootstrap_launcher(proc: asyncio.subprocess.Process) -> None:
+    """Close `proc`'s asyncio pipe transport and finish reaping once `proc` has actually exited."""
+    with suppress(TimeoutError, OSError, ProcessLookupError):
+        await asyncio.wait_for(proc.wait(), timeout=0.5)
+    close_asyncio_subprocess_transport(proc)
+    if proc.returncode is None:
+        with suppress(TimeoutError, OSError, ProcessLookupError):
+            await asyncio.wait_for(proc.wait(), timeout=0.5)
+
+
+def _schedule_exited_launcher_reaper(proc: asyncio.subprocess.Process) -> None:
+    """Reap a still-running `launch_ok` launcher CLI in the background without sending `SIGKILL`."""
+
+    async def _wait_and_close() -> None:
+        if await wait_for_leader_exit(proc, timeout=60.0):
+            await _close_exited_bootstrap_launcher(proc)
+
+    task = asyncio.create_task(_wait_and_close())
+    _DETACHED_LAUNCHER_REAPERS.add(task)
+    task.add_done_callback(_DETACHED_LAUNCHER_REAPERS.discard)
+
+
 async def _reap_bootstrap_subprocess(
     proc: asyncio.subprocess.Process | None,
 ) -> tuple[str, str]:
     """Terminate/wait an unfinished detached launcher child and return `(stdout_tail, stderr_tail)`."""
     if proc is None:
         return ("", "")
-    if proc.returncode is None:
-        with suppress(ProcessLookupError, OSError):
-            proc.terminate()
-        try:
-            await asyncio.wait_for(proc.wait(), timeout=3.0)
-        except TimeoutError:
-            with suppress(ProcessLookupError, OSError):
-                proc.kill()
-            with suppress(ProcessLookupError, OSError):
-                await proc.wait()
-    captured: list[str] = []
-    for stream in (proc.stdout, proc.stderr):
-        text = ""
-        if stream is not None:
-            with suppress(Exception):
-                raw = await asyncio.wait_for(stream.read(), timeout=0.5)
-                if raw:
-                    text = raw.decode("utf-8", errors="replace").strip()[-1200:]
-        captured.append(text)
-    return (captured[0], captured[1])
+    try:
+        await terminate_process_tree(
+            proc,
+            timeout=1.5,
+            assume_pgrp_leader=(os.name != "nt"),
+            close_transport=False,
+        )
+        captured: list[str] = []
+        for stream in (proc.stdout, proc.stderr):
+            text = ""
+            if stream is not None:
+                with suppress(Exception):
+                    raw = await asyncio.wait_for(stream.read(), timeout=0.5)
+                    if raw:
+                        text = raw.decode("utf-8", errors="replace").strip()[-1200:]
+            captured.append(text)
+        return (captured[0], captured[1])
+    finally:
+        close_asyncio_subprocess_transport(proc)
 
 
 async def _rollback_failed_inner_bootstrap(
@@ -970,9 +999,14 @@ async def _bootstrap_managed_inner_session_zero_token_locked(
                 pass
         if not launch_ok and _inspect_inner_bootstrap_record_state(inner_dir) == "live":
             launch_ok = True
-        if launch_ok and proc is not None and proc.returncode is None:
-            with suppress(TimeoutError):
-                await asyncio.wait_for(proc.wait(), timeout=2.0)
+        if launch_ok and proc is not None:
+            # Confirm the launcher CLI itself exited before closing its asyncio transport:
+            # calling `transport.close()` on a live child triggers `SIGKILL`, while skipping it
+            # after leader exit leaks pipe FDs if the detached host inherited stdout/stderr.
+            if await wait_for_leader_exit(proc, timeout=2.0):
+                await _close_exited_bootstrap_launcher(proc)
+            else:
+                _schedule_exited_launcher_reaper(proc)
     except Exception as error:
         logger.warning(
             "Zero-token detached inner session launch failed on {} ({}); falling back to Supervisor bootstrap.",

@@ -502,7 +502,13 @@ class CodexAppServer:
         """
         thread_id = self.thread_id
         pending = self.pending_inputs.copy()
-        if thread_id is None or self.connection is None or not pending or self.in_flight_items:
+        if (
+            thread_id is None
+            or self.connection is None
+            or not pending
+            or self.in_flight_items
+            or self.active_subagents_count() > 0
+        ):
             return
         reconcile = None in pending.values()
         for turn_id in set(pending.values()):
@@ -511,7 +517,11 @@ class CodexAppServer:
             if turn_id in self.completed_step_turns:
                 reconcile = True
                 continue
-            if self.pending_inputs != pending or self.in_flight_items:
+            if (
+                self.pending_inputs != pending
+                or self.in_flight_items
+                or self.active_subagents_count() > 0
+            ):
                 return
             self.completed_step_turns.add(turn_id)
             try:
@@ -765,9 +775,7 @@ class CodexAppServer:
                 self.clear_turn_items(parameters["turnId"])
             if self.on_activity is not None:
                 self.on_activity(item_type == "agentMessage")
-            if item_type not in (None, "userMessage", "agentMessage", "reasoning") and item.get(
-                "id"
-            ):
+            if item_type not in (None, "userMessage", "agentMessage") and item.get("id"):
                 self.in_flight_items[str(item["id"])] = parameters["turnId"]
             client_id = item.get("clientId")
             if item_type == "userMessage" and client_id in self.pending_inputs:

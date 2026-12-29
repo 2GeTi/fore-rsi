@@ -74,6 +74,7 @@ from forersi.utils.paths import (
     safe_expanduser,
     write_private_text,
 )
+from forersi.utils.process import terminate_process_tree
 from forersi.utils.terminal import (
     read_terminal_agent,
     remove_terminal_pane,
@@ -349,7 +350,7 @@ class AntigravityAgentRuntime(AgentRuntime):
             self.background_wait_deadline = None
             self.background_wait_started_wall = 0.0
             self.background_wait_started_mono = 0.0
-            self.subagents.pending_step_spawns = 0
+            self.subagents.clear_pending_spawns()
             self.completed_step_cancelled = False
             self.failure = None
             self.changed.notify_all()
@@ -1104,8 +1105,9 @@ class AntigravityAgentRuntime(AgentRuntime):
                     with suppress(TimeoutError):
                         await asyncio.wait_for(self.changed.wait(), timeout=timeout)
         finally:
-            with suppress(OSError):
-                await asyncio.to_thread(self.snapshot_active_conversation)
+            if not self.headless_active:
+                with suppress(OSError):
+                    await asyncio.to_thread(self.snapshot_active_conversation)
 
     async def refresh_foreground_work_state(self) -> None:
         """Refresh headless subagent activity off the event loop before polling step completion."""
@@ -1154,7 +1156,13 @@ class AntigravityAgentRuntime(AgentRuntime):
                     with suppress(OSError):
                         if not process.stdin.is_closing():
                             process.stdin.close()
-                await terminate_ephemeral_tree(process, job)
+                self.headless_stop_event.set()
+                await terminate_process_tree(
+                    process,
+                    timeout=1.5,
+                    job=job,
+                    assume_pgrp_leader=(os.name != "nt"),
+                )
             return
 
         sync_agy_status_from_disk(self)
@@ -1205,7 +1213,7 @@ class AntigravityAgentRuntime(AgentRuntime):
             self.background_wait_deadline = None
             self.background_wait_started_wall = 0.0
             self.background_wait_started_mono = 0.0
-            self.subagents.pending_step_spawns = 0
+            self.subagents.clear_pending_spawns()
             self.active_turn = False
             self.workflow_turn_active = False
             self.failure = None
@@ -1289,28 +1297,34 @@ class AntigravityAgentRuntime(AgentRuntime):
             return False
         return self.status_ready and self.mcp_ready and await super().is_healthy()
 
+    def _read_conversation_id_readonly(self) -> str | None:
+        """Read `conversation_id` from memory or `.id` without mutating `self.conversation_id`."""
+        if self.conversation_id is not None:
+            return self.conversation_id
+        if self.id_file.is_file():
+            with suppress(OSError, ValueError):
+                return str(UUID(self.id_file.read_text(encoding="utf-8").strip()))
+        return None
+
     def native_session_id(self) -> str | None:
         """Return this member's Antigravity `conversation_id` UUID (live or persisted in `.id`)."""
-        if self.conversation_id is None and self.id_file.is_file():
-            with suppress(OSError, ValueError):
-                self.conversation_id = str(UUID(self.id_file.read_text(encoding="utf-8").strip()))
+        if self.conversation_id is None:
+            resolved = self._read_conversation_id_readonly()
+            if resolved is not None:
+                self.conversation_id = resolved
         return self.conversation_id
 
     def native_active_subagents(self) -> int:
         """Return the number of active native `agy` subagents tracked in `transcript.jsonl`."""
         if self.closed or self.dormant:
             return 0
-        _, active_on_disk, _ = self.subagents.inspect(
-            self.conversation_files(),
-            id_file=self.id_file,
-            include_child_mtime=False,
-        )
-        return active_on_disk + self.subagents.pending_step_spawns
+        return self.subagents.active_count(self.conversation_files(), id_file=self.id_file)
 
     def sync_owned_conversations(
         self,
         *extra_ids: str | None,
         in_flight: bool = False,
+        active_only: bool = False,
     ) -> None:
         """Bind native `brain/<uuid>` trees into `<session>/runtime/harnesses/agy/conversations/`."""
         bind_agy_member_conversations(
@@ -1318,6 +1332,7 @@ class AntigravityAgentRuntime(AgentRuntime):
             self.conversation_id,
             *extra_ids,
             in_flight=in_flight,
+            active_only=active_only,
         )
 
     def snapshot_active_conversation(self) -> None:
@@ -1338,7 +1353,10 @@ class AntigravityAgentRuntime(AgentRuntime):
             self.transcript_published = False
             write_private_text(self.id_file, normalized + "\n")
         if changed or not self.transcript_published:
-            self.sync_owned_conversations(in_flight=self.workflow_turn_active or self.active_turn)
+            self.sync_owned_conversations(
+                in_flight=self.workflow_turn_active or self.active_turn,
+                active_only=True,
+            )
             has_owned_transcript = any(
                 transcript_path.is_relative_to(self.workflow_directory)
                 for transcript_path in self.conversation_files()
@@ -1351,7 +1369,7 @@ class AntigravityAgentRuntime(AgentRuntime):
 
     def conversation_files(self) -> tuple[Path, ...]:
         """Return workflow-owned (or first-turn native) `transcript.jsonl` for `conversation_id`."""
-        conversation_id = self.native_session_id()
+        conversation_id = self._read_conversation_id_readonly()
         if conversation_id is None:
             return ()
         transcript_path = find_agy_transcript(

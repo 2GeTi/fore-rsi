@@ -60,16 +60,14 @@ from forersi.agent_runtimes.claude_code.record_file import (
 )
 from forersi.agent_runtimes.ephemeral import (
     DEFAULT_EPHEMERAL_TIMEOUT_SECONDS,
-    HEADLESS_LEADER_EXIT_GRACE_SECONDS,
-    HEADLESS_STDERR_DRAIN_TIMEOUT_SECONDS,
     EphemeralSubagentResult,
+    finish_headless_turn_process,
     iter_ndjson_objects,
     resolve_ephemeral_subagent_auth,
     run_headless_cli,
     spawn_headless_tree,
     stop_headless_runner,
     terminate_ephemeral_tree,
-    wait_for_leader_exit,
     write_headless_stdin,
 )
 from forersi.agent_runtimes.installation import (
@@ -93,6 +91,7 @@ from forersi.utils.paths import (
     stage_runtime_asset,
     write_private_text,
 )
+from forersi.utils.process import terminate_process_tree
 from forersi.workflow_runtimes.handoffs.turn_errors import CLAUDE_THINKING_SIGNATURE_RE
 
 __all__ = [
@@ -529,7 +528,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         Headless turn loop:
             select `queue` or `steers` --> `build_headless_command` --> `spawn_headless_tree`
                 --> feed prompt via stdin --> stream NDJSON events (`model`, `tool_use`, `result`)
-                --> wait_for_leader_exit --> `sync_headless_transcript` (`bind_session_transcript`)
+                --> `finish_headless_turn_process` --> `sync_headless_transcript` (`bind_session_transcript`)
                 --> notify `self.changed` until queues empty or failure latched
         """
         try:
@@ -576,55 +575,32 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                 stderr_task = asyncio.create_task(process.stderr.read())
                 result_error: str | None = None
                 err_bytes = b""
+                clean_result_received = False
+                leader_timed_out = False
                 try:
                     await write_headless_stdin(process, prompt, append_newline=True)
                     async for event in iter_ndjson_objects(process.stdout):
                         if stream_error := await self.apply_headless_stream_event(event):
                             result_error = stream_error
+                        if event.get("type") == "result":
+                            clean_result_received = result_error is None
+                            break
                 except BaseException:
                     await terminate_ephemeral_tree(process, job)
                     raise
                 finally:
                     try:
                         # Reap child tree and bind `<uuid>.jsonl` into workflow storage after FD close.
-                        try:
-                            if not await wait_for_leader_exit(
-                                process,
-                                timeout=HEADLESS_LEADER_EXIT_GRACE_SECONDS,
-                            ):
-                                logger.warning(
-                                    "Claude Code headless leader PID {} did not exit within {:.1f}s after stream EOF; "
-                                    "terminating process tree.",
-                                    process.pid,
-                                    HEADLESS_LEADER_EXIT_GRACE_SECONDS,
-                                )
-                        finally:
-                            await terminate_ephemeral_tree(process, job)
-                        try:
-                            err_bytes = await asyncio.wait_for(
-                                stderr_task,
-                                timeout=HEADLESS_STDERR_DRAIN_TIMEOUT_SECONDS,
-                            )
-                        except TimeoutError:
-                            stderr_task.cancel()
-                            await asyncio.gather(stderr_task, return_exceptions=True)
-                            err_bytes = b""
-                        with suppress(BaseException):
-                            await asyncio.wait_for(
-                                process.wait(),
-                                timeout=HEADLESS_STDERR_DRAIN_TIMEOUT_SECONDS,
-                            )
+                        err_bytes, leader_timed_out = await finish_headless_turn_process(
+                            process,
+                            job,
+                            stderr_task=stderr_task,
+                            harness_label="Claude Code",
+                            clean_result_received=clean_result_received,
+                            cancelled=self.headless_preempt_requested,
+                            post_stop_settled=self.complete_step_requested,
+                        )
                     finally:
-                        if not stderr_task.done():
-                            stderr_task.cancel()
-                            with suppress(BaseException):
-                                await asyncio.wait_for(
-                                    asyncio.gather(stderr_task, return_exceptions=True),
-                                    timeout=HEADLESS_STDERR_DRAIN_TIMEOUT_SECONDS,
-                                )
-                        if job is not None:
-                            with suppress(OSError):
-                                job.close()
                         self.headless_process = None
                         self.headless_job = None
                         self.headless_in_flight_tool_ids.clear()
@@ -637,7 +613,10 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                         if (
                             self.headless_preempt_requested
                             or result_error is not None
-                            or (process.returncode or 0) != 0
+                            or (
+                                (process.returncode or 0) != 0
+                                and not (clean_result_received and leader_timed_out)
+                            )
                         ) and self.conversation_id is not None:
                             owned_path = (
                                 session_directory(self.get_agent_file_path(""))
@@ -679,9 +658,10 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                         else:
                             self.pending_delivery = None
                     if not was_completed_step and not was_preempted and not self.closed:
+                        killed_after_clean_result = clean_result_received and leader_timed_out
                         if result_error:
                             self.failure = result_error
-                        elif rc != 0:
+                        elif rc != 0 and not killed_after_clean_result:
                             err_tail = err_bytes.decode("utf-8", errors="replace").strip()[-800:]
                             self.failure = (
                                 f"Claude Code headless turn failed: {err_tail}"
@@ -734,29 +714,33 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                     self.record_model_selection(effective_model, self.agent_config.effort)
                 content = msg.get("content")
                 saw_tool = False
+                saw_text = False
                 sub_before = len(self.headless_subagent_tool_ids)
                 if isinstance(content, list):
                     for idx, block in enumerate(content):
-                        if isinstance(block, dict) and block.get("type") in (
-                            "tool_use",
-                            "server_tool_use",
-                        ):
+                        if not isinstance(block, dict):
+                            if isinstance(block, str) and block.strip():
+                                saw_text = True
+                            continue
+                        block_type = block.get("type")
+                        if block_type in ("tool_use", "server_tool_use"):
                             saw_tool = True
                             tool_id = str(block.get("id") or f"anon-{time.monotonic_ns()}-{idx}")
                             self.headless_in_flight_tool_ids.add(tool_id)
                             if block.get("name") in ("Task", "Agent"):
                                 self.headless_subagent_tool_ids.add(tool_id)
+                        elif block_type == "text" and str(block.get("text") or "").strip():
+                            saw_text = True
+                elif isinstance(content, str) and content.strip():
+                    saw_text = True
                 if (
                     self.on_model_selection_changed is not None
                     and len(self.headless_subagent_tool_ids) != sub_before
                 ):
                     self.on_model_selection_changed()
-                if saw_tool:
-                    self.record_stream_activity(assistant_output=False)
-                else:
-                    self.record_stream_activity(assistant_output=True)
+                self.record_stream_activity(assistant_output=(not saw_tool and saw_text))
             else:
-                self.record_stream_activity(assistant_output=True)
+                self.record_stream_activity(assistant_output=False)
         elif kind == "user":
             msg = event.get("message")
             content = msg.get("content") if isinstance(msg, dict) else None
@@ -876,8 +860,6 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
 
     async def purge_unsettled_conversation_files(self) -> bool:
         """Delete a zero-progress Turn-1 `.session` binding without recording `.history-sessions`."""
-        from loguru import logger
-
         from forersi.sessions.location import owns_native_harness_storage
 
         session_file = self.get_agent_file_path(".session")
@@ -976,7 +958,12 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                     self.headless_runner_task = asyncio.create_task(self.run_headless_turn_loop())
                 self.changed.notify_all()
             if process is not None:
-                await terminate_ephemeral_tree(process, job)
+                await terminate_process_tree(
+                    process,
+                    timeout=0.5,
+                    job=job,
+                    assume_pgrp_leader=(os.name != "nt"),
+                )
             return True
 
     async def kick_and_archive_conversation(self) -> bool:
@@ -1199,8 +1186,10 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                 await self.changed.wait()
 
     def has_active_foreground_work(self) -> bool:
-        """Return whether a foreground tool invocation is active inside headless Claude Code."""
-        return self.headless_active and bool(self.headless_in_flight_tool_ids)
+        """Return whether foreground tools or native subagents are active inside Claude Code."""
+        if self.headless_active:
+            return bool(self.headless_in_flight_tool_ids) or bool(self.headless_subagent_tool_ids)
+        return bool(self.interactive_subagent_turns)
 
     async def interrupt_completed_turn(self) -> None:
         """Abort the idle post-submission workflow turn in place once step deliverables commit."""
@@ -1212,16 +1201,27 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                     self.workflow_turn is not None
                     and not self.pending_delivery
                     and not self.headless_in_flight_tool_ids
+                    and not self.headless_subagent_tool_ids
                 ):
                     self.complete_step_requested = True
                     process = self.headless_process
                     job = self.headless_job
                     self.changed.notify_all()
             if process is not None:
-                await terminate_ephemeral_tree(process, job)
+                await terminate_process_tree(
+                    process,
+                    timeout=1.5,
+                    job=job,
+                    assume_pgrp_leader=(os.name != "nt"),
+                )
             return
         async with self.changed:
-            if self.connected and self.workflow_turn is not None and not self.pending_delivery:
+            if (
+                self.connected
+                and self.workflow_turn is not None
+                and not self.pending_delivery
+                and not self.interactive_subagent_turns
+            ):
                 self.complete_step_requested = True
                 self.changed.notify_all()
 
@@ -1283,18 +1283,27 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
             session_env_overrides=self.member_session_key_overrides(),
         )
 
+    def _read_conversation_id_readonly(self) -> str | None:
+        """Read `conversation_id` from memory or `.session` without mutating `self.conversation_id`."""
+        if self.conversation_id is not None:
+            return self.conversation_id
+        record = self.get_agent_file_path(".session")
+        if record.is_file():
+            try:
+                parsed = json.loads(record.read_bytes())
+                raw = parsed.get("id") if isinstance(parsed, dict) else None
+                if isinstance(raw, str) and raw.strip():
+                    return str(UUID(raw.strip()))
+            except (OSError, ValueError, TypeError):
+                pass
+        return None
+
     def native_session_id(self) -> str | None:
         """Return this member's Claude Code session UUID (live or persisted in `.session`)."""
         if self.conversation_id is None:
-            record = self.get_agent_file_path(".session")
-            if record.is_file():
-                try:
-                    parsed = json.loads(record.read_bytes())
-                    raw = parsed.get("id") if isinstance(parsed, dict) else None
-                    if isinstance(raw, str) and raw.strip():
-                        self.conversation_id = str(UUID(raw.strip()))
-                except (OSError, ValueError, TypeError):
-                    pass
+            resolved = self._read_conversation_id_readonly()
+            if resolved is not None:
+                self.conversation_id = resolved
         return self.conversation_id
 
     def native_active_subagents(self) -> int:
@@ -1307,7 +1316,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
 
     def conversation_files(self) -> tuple[Path, ...]:
         """Return this member's workflow-owned `<conversation_id>.jsonl` transcript if present."""
-        conv_id = self.native_session_id()
+        conv_id = self._read_conversation_id_readonly()
         if conv_id is None:
             return ()
         path = session_directory(self.get_agent_file_path("")) / f"{conv_id}.jsonl"

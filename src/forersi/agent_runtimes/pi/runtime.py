@@ -9,7 +9,6 @@ import json
 import os
 import secrets
 import shutil
-import signal
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from dataclasses import replace
@@ -69,6 +68,7 @@ from forersi.utils.paths import (
     stage_runtime_asset,
     write_private_text,
 )
+from forersi.utils.process import terminate_process_tree
 from forersi.utils.terminal import terminal_executable
 
 __all__ = [
@@ -543,18 +543,16 @@ class PiAgentRuntime(AgentRuntime):
             return
         if process.stdin is not None:
             with suppress(OSError):
-                process.stdin.close()
-        if process.returncode is None and os.name != "nt":
-            with suppress(ProcessLookupError, PermissionError, OSError):
-                os.killpg(process.pid, signal.SIGTERM)
-            with suppress(TimeoutError, OSError):
-                async with asyncio.timeout(0.5):
-                    await process.wait()
-        await terminate_ephemeral_tree(process, job)
-        with suppress(BaseException):
-            await process.wait()
+                if not process.stdin.is_closing():
+                    process.stdin.close()
+        await terminate_process_tree(
+            process,
+            timeout=0.5,
+            job=job,
+            assume_pgrp_leader=(os.name != "nt"),
+        )
         if self.last_isolated_pi_dir is not None:
-            sync_isolated_pi_credentials(self.last_isolated_pi_dir)
+            await asyncio.to_thread(sync_isolated_pi_credentials, self.last_isolated_pi_dir)
 
     def prepare_dormant_identity(self, *, system_prompt: str | None) -> None:
         """Persist `.instructions.md` and member session directory before mounting a dormant pane."""
@@ -732,12 +730,8 @@ class PiAgentRuntime(AgentRuntime):
         return self.remote_compacting or self.remote_active_tools > 0
 
     async def refresh_foreground_work_state(self) -> None:
-        """Re-poll `GET /state` while compaction or foreground tools keep `/complete-step` deferred."""
-        if (
-            not (self.remote_compacting or self.remote_active_tools > 0)
-            or self.ipc_endpoint is None
-            or self.closed
-        ):
+        """Re-poll `GET /state` so post-submission compaction or tool starts defer `/complete-step`."""
+        if self.ipc_endpoint is None or self.closed or self.pending_settled_seq is None:
             return
         with suppress(OSError, TimeoutError, httpx2.HTTPError, ValueError):
             async with asyncio.timeout(2.0), self.ipc_client() as client:
@@ -950,9 +944,9 @@ class PiAgentRuntime(AgentRuntime):
             await self.stop_headless_process()
             await super().stop_agent_runtime(fast=fast)
         finally:
-            if self.last_isolated_pi_dir is not None:
-                sync_isolated_pi_credentials(self.last_isolated_pi_dir)
             self.cleanup_ipc_endpoint()
+            if self.last_isolated_pi_dir is not None:
+                await asyncio.to_thread(sync_isolated_pi_credentials, self.last_isolated_pi_dir)
 
     @classmethod
     def has_saved_member(

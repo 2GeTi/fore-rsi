@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import threading
 import time
 from collections import OrderedDict
 from collections.abc import Iterable, Mapping, Sequence
@@ -73,7 +74,7 @@ _AGY_BINDING_TEXT_CACHE: OrderedDict[Path, tuple[tuple[int, int, int] | None, st
 
 @dataclass
 class AgySubagentCursor:
-    """Incremental byte-offset tracker for live `agy` subagent spawns and child mtimes."""
+    """Thread-safe incremental byte-offset tracker for live `agy` subagent spawns and child mtimes."""
 
     cursor_path: Path | None = None
     cursor_ino: int = 0
@@ -86,33 +87,79 @@ class AgySubagentCursor:
     pending_step_anchor: int = -1
     last_child_mtime_check_mono: float = 0.0
     cached_child_mtime: float = 0.0
+    _lock: threading.RLock = field(default_factory=threading.RLock, init=False, repr=False, compare=False)
+
+    def clear_pending_spawns(self) -> None:
+        """Reset uncommitted `PreToolUse` subagent spawn reservations atomically."""
+        with self._lock:
+            self.pending_step_spawns = 0
+
+    def active_count(
+        self,
+        conversation_files: Sequence[Path],
+        *,
+        id_file: Path,
+    ) -> int:
+        """Return total active on-disk plus pending-step native `agy` subagents atomically."""
+        with self._lock:
+            _, active_on_disk, _ = self.inspect(
+                conversation_files,
+                id_file=id_file,
+                include_child_mtime=False,
+            )
+            return active_on_disk + self.pending_step_spawns
+
+    def try_reserve_subagent_spawn(
+        self,
+        conversation_files: Sequence[Path],
+        *,
+        id_file: Path,
+        max_subagents: int,
+        ephemeral_active: int,
+    ) -> tuple[bool, int]:
+        """Atomically inspect on-disk spawns, enforce `max_subagents`, and reserve one slot if under cap."""
+        with self._lock:
+            _, active_on_disk, _ = self.inspect(
+                conversation_files,
+                id_file=id_file,
+                include_child_mtime=False,
+            )
+            if self.latest_planner_step_index != self.pending_step_anchor:
+                self.pending_step_spawns = 0
+                self.pending_step_anchor = self.latest_planner_step_index
+            active_total = active_on_disk + self.pending_step_spawns + ephemeral_active
+            if active_total >= max_subagents:
+                return False, active_total
+            self.pending_step_spawns += 1
+            return True, active_total + 1
 
     def reset_watermark(self, conversation_files: Sequence[Path]) -> None:
         """Advance the live subagent cursor past pre-restart transcript history on launch/resume."""
-        self.session_spawned = 0
-        self.known_ids.clear()
-        self.running_ids.clear()
-        self.latest_planner_step_index = -1
-        self.pending_step_spawns = 0
-        self.pending_step_anchor = -1
-        self.last_child_mtime_check_mono = 0.0
-        self.cached_child_mtime = 0.0
-        if not conversation_files:
-            self.cursor_path = None
-            self.cursor_ino = 0
-            self.cursor_offset = 0
-            return
-        primary = conversation_files[0]
-        try:
-            st = primary.stat()
-        except OSError:
-            self.cursor_path = None
-            self.cursor_ino = 0
-            self.cursor_offset = 0
-            return
-        self.cursor_path = primary
-        self.cursor_ino = st.st_ino
-        self.cursor_offset = st.st_size
+        with self._lock:
+            self.session_spawned = 0
+            self.known_ids.clear()
+            self.running_ids.clear()
+            self.latest_planner_step_index = -1
+            self.pending_step_spawns = 0
+            self.pending_step_anchor = -1
+            self.last_child_mtime_check_mono = 0.0
+            self.cached_child_mtime = 0.0
+            if not conversation_files:
+                self.cursor_path = None
+                self.cursor_ino = 0
+                self.cursor_offset = 0
+                return
+            primary = conversation_files[0]
+            try:
+                st = primary.stat()
+            except OSError:
+                self.cursor_path = None
+                self.cursor_ino = 0
+                self.cursor_offset = 0
+                return
+            self.cursor_path = primary
+            self.cursor_ino = st.st_ino
+            self.cursor_offset = st.st_size
 
     def inspect(
         self,
@@ -122,126 +169,135 @@ class AgySubagentCursor:
         include_child_mtime: bool = False,
     ) -> tuple[int, int, float]:
         """Incrementally scan newly appended `transcript.jsonl` bytes for active subagent state."""
-        if conversation_files:
-            primary = conversation_files[0]
-            try:
-                st = primary.stat()
-            except OSError:
-                st = None
-            if st is not None:
-                same_migrated_transcript = (
-                    self.cursor_path is not None
-                    and len(self.cursor_path.parents) > 2
-                    and len(primary.parents) > 2
-                    and self.cursor_path.parents[2].name == primary.parents[2].name
-                    and st.st_size >= self.cursor_offset
-                )
-                if same_migrated_transcript:
-                    self.cursor_path = primary
-                    self.cursor_ino = st.st_ino
-                elif (
-                    self.cursor_path != primary
-                    or self.cursor_ino != st.st_ino
-                    or st.st_size < self.cursor_offset
-                ):
-                    self.cursor_path = primary
-                    self.cursor_ino = st.st_ino
-                    self.cursor_offset = 0
-                    self.session_spawned = 0
-                    self.known_ids.clear()
-                    self.running_ids.clear()
-                    self.latest_planner_step_index = -1
-                    self.pending_step_spawns = 0
-                    self.pending_step_anchor = -1
-                if st.st_size > self.cursor_offset:
-                    try:
-                        with primary.open("rb") as stream:
-                            stream.seek(self.cursor_offset)
-                            chunk = stream.read()
-                    except OSError:
-                        chunk = b""
-                    last_nl = chunk.rfind(b"\n")
-                    if last_nl != -1:
-                        complete = chunk[: last_nl + 1]
-                        self.cursor_offset += len(complete)
-                        for entry in iter_jsonl_dicts(complete.decode("utf-8", errors="replace")):
-                            self.apply_entry(entry)
+        with self._lock:
+            if conversation_files:
+                primary = conversation_files[0]
+                try:
+                    st = primary.stat()
+                except OSError:
+                    st = None
+                if st is not None:
+                    same_migrated_transcript = (
+                        self.cursor_path is not None
+                        and len(self.cursor_path.parents) > 2
+                        and len(primary.parents) > 2
+                        and self.cursor_path.parents[2].name == primary.parents[2].name
+                        and st.st_size >= self.cursor_offset
+                    )
+                    if same_migrated_transcript:
+                        self.cursor_path = primary
+                        self.cursor_ino = st.st_ino
+                    elif (
+                        self.cursor_path != primary
+                        or self.cursor_ino != st.st_ino
+                        or st.st_size < self.cursor_offset
+                    ):
+                        self.cursor_path = primary
+                        self.cursor_ino = st.st_ino
+                        self.cursor_offset = 0
+                        self.session_spawned = 0
+                        self.known_ids.clear()
+                        self.running_ids.clear()
+                        self.latest_planner_step_index = -1
+                        self.pending_step_spawns = 0
+                        self.pending_step_anchor = -1
+                    if st.st_size > self.cursor_offset:
+                        try:
+                            with primary.open("rb") as stream:
+                                stream.seek(self.cursor_offset)
+                                chunk = stream.read()
+                        except OSError:
+                            chunk = b""
+                        last_nl = chunk.rfind(b"\n")
+                        if last_nl != -1:
+                            complete = chunk[: last_nl + 1]
+                            self.cursor_offset += len(complete)
+                            for entry in iter_jsonl_dicts(
+                                complete.decode("utf-8", errors="replace")
+                            ):
+                                self.apply_entry(entry)
 
-        if not include_child_mtime or not self.known_ids:
-            return (self.session_spawned, len(self.running_ids), 0.0)
+            if not include_child_mtime or not self.known_ids:
+                return (self.session_spawned, len(self.running_ids), 0.0)
 
-        now_mono = time.monotonic()
-        if (now_mono - self.last_child_mtime_check_mono) >= 2.0:
-            self.last_child_mtime_check_mono = now_mono
-            latest_mtime = 0.0
-            agy_dir = id_file.parent
-            all_children = dict.fromkeys(
-                (
-                    *self.known_ids,
-                    *discover_agy_descendant_ids(
-                        self.known_ids,
-                        agy_dir=agy_dir,
-                        member_stem=id_file.stem,
-                    ),
+            now_mono = time.monotonic()
+            if (now_mono - self.last_child_mtime_check_mono) >= 2.0:
+                self.last_child_mtime_check_mono = now_mono
+                latest_mtime = 0.0
+                agy_dir = id_file.parent
+                known_snapshot = tuple(self.known_ids)
+                all_children = dict.fromkeys(
+                    (
+                        *known_snapshot,
+                        *discover_agy_descendant_ids(
+                            known_snapshot,
+                            agy_dir=agy_dir,
+                            member_stem=id_file.stem,
+                        ),
+                    )
                 )
-            )
-            for cid in all_children:
-                if (
-                    child_tp := find_agy_transcript(cid, agy_dir=agy_dir, member_stem=id_file.stem)
-                ) is not None:
-                    with suppress(OSError):
-                        latest_mtime = max(latest_mtime, child_tp.stat().st_mtime)
-            self.cached_child_mtime = latest_mtime
-        return (self.session_spawned, len(self.running_ids), self.cached_child_mtime)
+                for cid in all_children:
+                    if (
+                        child_tp := find_agy_transcript(
+                            cid, agy_dir=agy_dir, member_stem=id_file.stem
+                        )
+                    ) is not None:
+                        with suppress(OSError):
+                            latest_mtime = max(latest_mtime, child_tp.stat().st_mtime)
+                self.cached_child_mtime = latest_mtime
+            return (self.session_spawned, len(self.running_ids), self.cached_child_mtime)
 
     def apply_entry(self, entry: dict[str, object]) -> None:
         """Update live subagent tracking counters from one newly appended `transcript.jsonl` row."""
-        entry_type = entry.get("type")
-        content = entry.get("content")
-        if entry_type == "GENERIC" and isinstance(content, str):
-            if "Created the following subagent:" in content:
-                for raw_cid in AGY_SUBAGENT_CREATED_RE.findall(content):
-                    cid = raw_cid.lower()
-                    self.session_spawned += 1
-                    self.known_ids.add(cid)
-                    self.running_ids.add(cid)
-                    self.pending_step_spawns = max(0, self.pending_step_spawns - 1)
-            elif 'Message sent to "' in content:
-                for raw_cid in AGY_MESSAGE_SENT_RE.findall(content):
-                    cid = raw_cid.lower()
-                    if cid in self.known_ids:
+        with self._lock:
+            entry_type = entry.get("type")
+            content = entry.get("content")
+            if entry_type == "GENERIC" and isinstance(content, str):
+                if "Created the following subagent:" in content:
+                    for raw_cid in AGY_SUBAGENT_CREATED_RE.findall(content):
+                        cid = raw_cid.lower()
+                        self.session_spawned += 1
+                        self.known_ids.add(cid)
                         self.running_ids.add(cid)
-        elif entry_type == "SYSTEM_MESSAGE" and isinstance(content, str):
-            for raw_cid in AGY_SYSTEM_SENDER_RE.findall(content):
-                self.running_ids.discard(raw_cid.lower())
-        elif entry_type == "PLANNER_RESPONSE":
-            raw_step = entry.get("step_index")
-            if isinstance(raw_step, int):
-                self.latest_planner_step_index = raw_step
-            tool_calls = entry.get("tool_calls")
-            if not isinstance(tool_calls, list):
-                return
-            for call in tool_calls:
-                if not isinstance(call, dict) or call.get("name") != "manage_subagents":
-                    continue
-                args = call.get("args")
-                if not isinstance(args, dict):
-                    continue
-                action_raw = args.get("Action")
-                action = decode_transcript_arg(action_raw) if isinstance(action_raw, str) else ""
-                if action == "kill_all":
-                    self.running_ids.clear()
-                elif action == "kill":
-                    ids_raw = args.get("ConversationIds")
-                    if isinstance(ids_raw, str):
-                        try:
-                            ids_raw = json.loads(ids_raw)
-                        except json.JSONDecodeError:
-                            ids_raw = []
-                    if isinstance(ids_raw, list):
-                        for killed in ids_raw:
-                            if isinstance(killed, str):
-                                self.running_ids.discard(decode_transcript_arg(killed).lower())
+                        self.pending_step_spawns = max(0, self.pending_step_spawns - 1)
+                elif 'Message sent to "' in content:
+                    for raw_cid in AGY_MESSAGE_SENT_RE.findall(content):
+                        cid = raw_cid.lower()
+                        if cid in self.known_ids:
+                            self.running_ids.add(cid)
+            elif entry_type == "SYSTEM_MESSAGE" and isinstance(content, str):
+                for raw_cid in AGY_SYSTEM_SENDER_RE.findall(content):
+                    self.running_ids.discard(raw_cid.lower())
+            elif entry_type == "PLANNER_RESPONSE":
+                raw_step = entry.get("step_index")
+                if isinstance(raw_step, int):
+                    self.latest_planner_step_index = raw_step
+                tool_calls = entry.get("tool_calls")
+                if not isinstance(tool_calls, list):
+                    return
+                for call in tool_calls:
+                    if not isinstance(call, dict) or call.get("name") != "manage_subagents":
+                        continue
+                    args = call.get("args")
+                    if not isinstance(args, dict):
+                        continue
+                    action_raw = args.get("Action")
+                    action = (
+                        decode_transcript_arg(action_raw) if isinstance(action_raw, str) else ""
+                    )
+                    if action == "kill_all":
+                        self.running_ids.clear()
+                    elif action == "kill":
+                        ids_raw = args.get("ConversationIds")
+                        if isinstance(ids_raw, str):
+                            try:
+                                ids_raw = json.loads(ids_raw)
+                            except json.JSONDecodeError:
+                                ids_raw = []
+                        if isinstance(ids_raw, list):
+                            for killed in ids_raw:
+                                if isinstance(killed, str):
+                                    self.running_ids.discard(decode_transcript_arg(killed).lower())
 
 
 def collect_agy_members(

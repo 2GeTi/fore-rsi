@@ -5,6 +5,7 @@
 
 import asyncio
 import json
+import os
 import re
 from collections.abc import Mapping
 from contextlib import suppress
@@ -12,7 +13,7 @@ from importlib.metadata import version
 from pathlib import Path
 from typing import cast
 
-from forersi.utils.process import BACKGROUND_PROCESS_FLAGS
+from forersi.utils.process import BACKGROUND_PROCESS_FLAGS, terminate_process_tree
 
 __all__ = [
     "check_auth_method",
@@ -72,6 +73,7 @@ async def check_auth_method(
             stderr=asyncio.subprocess.DEVNULL,
             env=clean_env,
             cwd=str(Path.cwd()),
+            start_new_session=(os.name != "nt"),
             creationflags=BACKGROUND_PROCESS_FLAGS,
         )
     except OSError:
@@ -104,15 +106,11 @@ async def check_auth_method(
         with suppress(OSError, TimeoutError, RuntimeError):
             process.stdin.close()
             await asyncio.wait_for(process.stdin.wait_closed(), timeout=2.0)
-        if process.returncode is None:
-            with suppress(OSError, ProcessLookupError):
-                process.terminate()
-            try:
-                await asyncio.wait_for(process.wait(), timeout=2.0)
-            except TimeoutError:
-                with suppress(OSError, ProcessLookupError):
-                    process.kill()
-                await process.wait()
+        await terminate_process_tree(
+            process,
+            timeout=1.5,
+            assume_pgrp_leader=(os.name != "nt"),
+        )
 
 
 def extract_user_request(content: str) -> str:

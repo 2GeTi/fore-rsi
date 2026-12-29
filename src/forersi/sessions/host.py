@@ -14,7 +14,6 @@ from collections.abc import Sequence
 from contextlib import ExitStack, suppress
 from dataclasses import asdict, replace
 from pathlib import Path
-from threading import Thread
 from time import monotonic
 from typing import TYPE_CHECKING, cast
 
@@ -40,7 +39,11 @@ from forersi.sessions.manager import (
 )
 from forersi.sessions.portability import rebase_relocated_session_directory
 from forersi.utils.paths import resolve_project_path, safe_expanduser, write_private_text
-from forersi.utils.process import process_create_time, terminate_local_pid_tree
+from forersi.utils.process import (
+    process_create_time,
+    reap_detached_popen_in_background,
+    terminate_local_pid_tree,
+)
 from forersi.utils.terminal import run_terminal, terminal_attached_clients
 from forersi.workflow_runtimes.runtime.operator_pause import arm_operator_pause_from_delta
 from forersi.workflow_runtimes.runtime.session_config import (
@@ -691,7 +694,7 @@ async def start_interactive_host(
     with suppress(OSError):
         boot_log_path.unlink(missing_ok=True)
     # Reap the child process if it finishes while the launcher process is still attached.
-    Thread(target=host.wait, daemon=True).start()
+    reap_detached_popen_in_background(host)
 
 
 async def reset_stopped_terminal_session(name: str) -> None:

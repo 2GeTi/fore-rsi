@@ -65,7 +65,11 @@ from forersi.sessions.location import (
     read_session_workflow_record,
 )
 from forersi.utils.paths import read_json_object, write_private_text
-from forersi.utils.process import BACKGROUND_PROCESS_FLAGS, process_create_time
+from forersi.utils.process import (
+    BACKGROUND_PROCESS_FLAGS,
+    process_create_time,
+    reap_detached_popen_in_background,
+)
 from forersi.workflow_runtimes.exploration_pool.task_state import (
     normalize_budget_harness_key,
     read_latest_task_revision,
@@ -225,6 +229,7 @@ def spawn_detached_quota_resume_watcher(session_name: str, session_directory: Pa
             json.dumps(build_helper_lock_payload(process.pid, wf_sig=list(workflow_signature)))
             + "\n",
         )
+        reap_detached_popen_in_background(process)
         return True
     except OSError as error:
         logger.warning(
@@ -311,6 +316,7 @@ def spawn_detached_host_guardian(session_name: str, session_directory: Path) -> 
             lock_path,
             json.dumps(build_helper_lock_payload(process.pid, host_identity=host_identity)) + "\n",
         )
+        reap_detached_popen_in_background(process)
         return True
     except OSError as error:
         logger.warning(
@@ -334,7 +340,7 @@ def spawn_detached_session_resume(
         return False
     extra_env = {PRESERVE_PAUSE_AT_COST_ENV_VAR: "1"} if preserve_pause_at_cost else None
     try:
-        subprocess.Popen(
+        process = subprocess.Popen(
             [
                 sys.executable,
                 "-m",
@@ -354,6 +360,7 @@ def spawn_detached_session_resume(
             start_new_session=(os.name != "nt"),
             creationflags=BACKGROUND_PROCESS_FLAGS,
         )
+        reap_detached_popen_in_background(process)
         return True
     except OSError as error:
         logger.warning(

@@ -251,13 +251,16 @@ def bind_agy_member_conversations(
     member_id_file: Path,
     *conversation_ids: str | None,
     in_flight: bool = False,
+    active_only: bool = False,
 ) -> None:
     """Move native `~/.gemini/*/brain/<uuid>` trees into `<session>/runtime/harnesses/agy/conversations/`."""
     session_root = member_id_file.parent.resolve().parent.parent.parent
     if not owns_native_harness_storage(session_root):
         return
     agy_dir, all_ids, active_set = _collect_owned_agy_conversation_ids(
-        member_id_file, *conversation_ids
+        member_id_file,
+        *conversation_ids,
+        active_only=active_only,
     )
     if not all_ids:
         return

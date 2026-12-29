@@ -800,6 +800,7 @@ class BaseAgent:
                 turn_profile: str | None = None
                 while status == "not_submitted":
                     await self.raise_if_turn_kicked(active_generation)
+                    self.active_step_name = step_label
                     attempt_started = time.monotonic()
                     had_saved_conversation = self.agent_runtime.has_saved_conversation()
                     try:
@@ -1236,6 +1237,9 @@ class BaseAgent:
             )
         settled_cleanly = False
         timed_out = False
+        completed_after_deadline = False
+        deadline_step_label = ""
+        deadline_elapsed = 0.0
         try:
             if effective_timeout is not None and effective_timeout > 0:
                 try:
@@ -1243,7 +1247,6 @@ class BaseAgent:
                         await self.agent_runtime.wait_for_settle()
                 except TimeoutError as exc:
                     if turn_deadline.expired():
-                        timed_out = True
                         calls = self.active_step_calls
                         step_label = (
                             calls.expected.step
@@ -1251,42 +1254,54 @@ class BaseAgent:
                             else (self.active_step_name or "unscoped")
                         )
                         elapsed_on_timeout = time.monotonic() - started
-                        try:
-                            diagnostic_path = await asyncio.to_thread(
-                                self.record_turn_timeout_diagnostic,
-                                step=step_label,
-                                elapsed_seconds=elapsed_on_timeout,
-                                timeout_seconds=effective_timeout,
-                                soft_wrapup_sent=soft_wrapup_sent,
-                            )
-                        except Exception as diag_error:
-                            logger.warning(
-                                "Failed to persist timeout diagnostic for {} during `{}`: {}",
-                                self.get_full_name(),
-                                step_label,
-                                diag_error,
-                            )
+                        step_already_completed = self.agent_runtime.step_completed or (
+                            calls is not None and calls.is_step_complete()
+                        )
+                        if step_already_completed:
+                            # Exit MCP deliverable already committed to workflow state; never
+                            # emit a false timeout diagnostic or raise `TurnWallClockTimeoutError`.
+                            completed_after_deadline = True
+                            deadline_step_label = step_label
+                            deadline_elapsed = elapsed_on_timeout
                         else:
+                            timed_out = True
                             try:
-                                self.on_turn_timeout_diagnostic_recorded(
+                                diagnostic_path = await asyncio.to_thread(
+                                    self.record_turn_timeout_diagnostic,
                                     step=step_label,
                                     elapsed_seconds=elapsed_on_timeout,
                                     timeout_seconds=effective_timeout,
-                                    diagnostic_path=diagnostic_path,
+                                    soft_wrapup_sent=soft_wrapup_sent,
                                 )
-                            except Exception as notify_error:
+                            except Exception as diag_error:
                                 logger.warning(
-                                    "Failed to notify timeout diagnostic for {} during `{}`: {}",
+                                    "Failed to persist timeout diagnostic for {} during `{}`: {}",
                                     self.get_full_name(),
                                     step_label,
-                                    notify_error,
+                                    diag_error,
                                 )
-                        raise TurnWallClockTimeoutError(
-                            f"{self.get_full_name()} exceeded unattended turn wall-clock timeout "
-                            f"({effective_timeout:.0f}s) during `{step_label}`; terminated hung "
-                            "runtime process tree."
-                        ) from exc
-                    raise
+                            else:
+                                try:
+                                    self.on_turn_timeout_diagnostic_recorded(
+                                        step=step_label,
+                                        elapsed_seconds=elapsed_on_timeout,
+                                        timeout_seconds=effective_timeout,
+                                        diagnostic_path=diagnostic_path,
+                                    )
+                                except Exception as notify_error:
+                                    logger.warning(
+                                        "Failed to notify timeout diagnostic for {} during `{}`: {}",
+                                        self.get_full_name(),
+                                        step_label,
+                                        notify_error,
+                                    )
+                            raise TurnWallClockTimeoutError(
+                                f"{self.get_full_name()} exceeded unattended turn wall-clock timeout "
+                                f"({effective_timeout:.0f}s) during `{step_label}`; terminated hung "
+                                "runtime process tree."
+                            ) from exc
+                    else:
+                        raise
             else:
                 await self.agent_runtime.wait_for_settle()
             settled_cleanly = self.pending_kick is None
@@ -1298,7 +1313,13 @@ class BaseAgent:
                 helper.cancel()
                 with suppress(asyncio.CancelledError):
                     await helper
-            if timed_out:
+            if completed_after_deadline:
+                await self._settle_completed_turn_after_deadline(
+                    step=deadline_step_label,
+                    elapsed_seconds=deadline_elapsed,
+                    timeout_seconds=effective_timeout or 0.0,
+                )
+            elif timed_out:
                 await self._abort_timed_out_turn(timeout_seconds=effective_timeout or 0.0)
             if sent_wrapup_text is not None and self.agent_runtime.steers:
                 remaining_steers = [
@@ -2950,6 +2971,50 @@ class BaseAgent:
         ):
             self.step_tool_calls = None
 
+    async def _settle_completed_turn_after_deadline(
+        self,
+        *,
+        step: str,
+        elapsed_seconds: float,
+        timeout_seconds: float,
+    ) -> None:
+        """Settle a lingering native CLI after its exit MCP tool already committed before timeout."""
+        logger.warning(
+            "{} already committed required submission(s) for `{}` before the {:.0f}s turn "
+            "deadline ({:.1f}s elapsed); settling lingering native CLI without timeout failure",
+            self.get_full_name(),
+            step,
+            timeout_seconds,
+            elapsed_seconds,
+        )
+        if not self.agent_runtime.closed:
+            settled_in_place = False
+            try:
+                await self.agent_runtime.interrupt_completed_turn()
+                async with asyncio.timeout(5.0):
+                    await self.agent_runtime.wait_for_settle()
+                settled_in_place = True
+            except TimeoutError:
+                settled_in_place = False
+            except TURN_RUNTIME_EXCEPTIONS:
+                # `interrupt_completed_turn()` already caused the lingering native turn to exit.
+                settled_in_place = await self.agent_runtime.is_healthy()
+            if not settled_in_place:
+                async with self.preempt_lock:
+                    try:
+                        with suppress(*TURN_RUNTIME_EXCEPTIONS):
+                            await self.agent_runtime.kick_and_archive_conversation()
+                    finally:
+                        with suppress(OSError, ValueError, sqlite3.Error):
+                            await self.base_workflow.record_member_turn_usage_async(
+                                self,
+                                node_ids=self.active_usage_node_ids()
+                                or self.temporary_bound_node_ids,
+                                uncancelled=True,
+                            )
+                    self.agent_runtime.failure = None
+                    self.clear_prompt_observation_state()
+
     async def _abort_timed_out_turn(self, *, timeout_seconds: float) -> None:
         """Terminate a hung runtime process tree out-of-band, archive usage, and restore idle state."""
         logger.warning(
@@ -2971,9 +3036,12 @@ class BaseAgent:
                         )
                 self.agent_runtime.failure = None
                 self.clear_prompt_observation_state()
+        self.active_step_name = None
         if self.state == AgentState.RUNNING:
             with suppress(*TURN_RUNTIME_EXCEPTIONS):
                 await self.set_state(self.idle_state)
+        else:
+            self.base_workflow.publish_agent_states()
 
     async def refresh_turn_usage_and_tool_counts(self) -> int | None:
         """Record settled turn usage and refresh live sidebar tool-call counters off-loop."""

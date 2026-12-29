@@ -84,6 +84,11 @@ from forersi.workflow_runtimes.exploration_pool.task_state import normalize_budg
 
 _MIN_HEADLESS_DAEMON_KEEPALIVE_SECONDS = 15.0
 _MAX_HEADLESS_DAEMON_KEEPALIVE_SECONDS = 1_800.0
+_POST_REPLY_QUIESCENT_SECONDS = 4.0
+_NO_REPLY_WEDGED_SECONDS = 30.0
+_TRANSCRIPT_FALLBACK_DELAY_SECONDS = 4.0
+_LINGERING_SETTLE_POLL_SECONDS = 0.5
+_LINGERING_SETTLE_RETRY_SECONDS = 3.0
 _WAIT_TARGET_PANE_STATES: frozenset[str] = frozenset({"waiting", "queued", "sleeping"})
 _STANDBY_ENTRY_PANE_STATES: frozenset[str] = frozenset(
     {*PAUSED_PANE_STATES, *PRESERVED_PAUSE_MEMBER_STATES}
@@ -1044,21 +1049,15 @@ class AgentRuntime(ABC):
     async def refresh_foreground_work_state(self) -> None:
         """Refresh cached foreground tool or compaction flags when polling a completed step."""
 
-    def latest_stream_activity(
-        self, *, started_wall: float, started_mono: float
+    def _read_transcript_stream_activity(
+        self,
+        *,
+        started_wall: float,
+        started_mono: float,
+        latest_any: float,
+        latest_output: float,
     ) -> tuple[float, float]:
-        """Return `(latest_any_activity, latest_transcript_or_assistant_activity)` monotonic timestamps."""
-        latest_any = self.last_stream_activity_at
-        latest_output = self.last_assistant_activity_at
-        completed_at = self.step_completed_at
-        need_transcript_fallback = latest_any <= 0.0 or (
-            self.step_completed
-            and completed_at is not None
-            and latest_output <= completed_at + 0.25
-            and (time.monotonic() - max(completed_at, latest_any)) >= 4.0
-        )
-        if not need_transcript_fallback:
-            return latest_any, latest_output
+        """Inspect on-disk transcripts for recent activity or a closing tool-free assistant reply."""
         with suppress(OSError, RuntimeError, ValueError):
             for path in self.conversation_files():
                 mtime = path.stat().st_mtime
@@ -1069,6 +1068,22 @@ class AgentRuntime(ABC):
                         latest_output = max(latest_output, mapped)
         return latest_any, latest_output
 
+    def _needs_transcript_activity_fallback(
+        self,
+        *,
+        latest_any: float,
+        latest_output: float,
+    ) -> bool:
+        """Return whether post-submission silence merits checking on-disk transcripts for a closing reply."""
+        completed_at = self.step_completed_at
+        return latest_any <= 0.0 or (
+            self.step_completed
+            and completed_at is not None
+            and latest_output <= completed_at + 0.25
+            and (time.monotonic() - max(completed_at, latest_any))
+            >= _TRANSCRIPT_FALLBACK_DELAY_SECONDS
+        )
+
     async def interrupt_completed_turn(self) -> None:
         """Settle a lingering native turn in place once its workflow step is complete and idle."""
 
@@ -1076,29 +1091,57 @@ class AgentRuntime(ABC):
         """Interrupt an orphaned native turn in place once post-submission output goes quiescent.
 
         Normal turns finish naturally on their own (`wait_for_settle` wins first and cancels this
-        task). When a backgrounded non-daemon child task keeps a native CLI turn open after the
-        required MCP deliverable succeeded, all foreground tool calls finished, and the model's
-        closing reply stopped streaming, calls `interrupt_completed_turn()` so the session settles
-        cleanly in place without restarting the CLI process.
+        task). Once the required MCP deliverable succeeded and all foreground tool calls, active
+        subagents, reasoning, and compaction finished, settles a truly lingering turn after
+        post-reply quiescence (`_POST_REPLY_QUIESCENT_SECONDS`) or silent no-reply fallback
+        (`_NO_REPLY_WEDGED_SECONDS`), checking transcript fallback off the event loop and
+        re-validating live runtime state after every suspension point.
         """
         started_wall = time.time()
         started_mono = time.monotonic()
         await self.step_completed_event.wait()
         while not self.closed:
-            await asyncio.sleep(0.5)
+            await asyncio.sleep(_LINGERING_SETTLE_POLL_SECONDS)
             completed_at = self.step_completed_at
             if not self.step_completed or completed_at is None:
                 await self.step_completed_event.wait()
                 continue
             await self.refresh_foreground_work_state()
-            if self.has_active_foreground_work():
+            if (
+                self.closed
+                or not self.step_completed
+                or self.step_completed_at != completed_at
+                or self.has_active_foreground_work()
+            ):
                 continue
+            latest_any = self.last_stream_activity_at
+            latest_output = self.last_assistant_activity_at
+            if self._needs_transcript_activity_fallback(
+                latest_any=latest_any,
+                latest_output=latest_output,
+            ):
+                disk_any, disk_output = await asyncio.to_thread(
+                    self._read_transcript_stream_activity,
+                    started_wall=started_wall,
+                    started_mono=started_mono,
+                    latest_any=latest_any,
+                    latest_output=latest_output,
+                )
+                if (
+                    self.closed
+                    or not self.step_completed
+                    or self.step_completed_at != completed_at
+                    or self.has_active_foreground_work()
+                ):
+                    continue
+                latest_any = max(disk_any, self.last_stream_activity_at)
+                latest_output = max(disk_output, self.last_assistant_activity_at)
             now = time.monotonic()
-            latest_any, latest_output = self.latest_stream_activity(
-                started_wall=started_wall, started_mono=started_mono
+            post_reply_quiescent = (
+                latest_output > completed_at + 0.25
+                and (now - latest_any) >= _POST_REPLY_QUIESCENT_SECONDS
             )
-            post_reply_quiescent = latest_output > completed_at + 0.25 and (now - latest_any) >= 4.0
-            no_reply_wedged = (now - max(completed_at, latest_any)) >= 30.0
+            no_reply_wedged = (now - max(completed_at, latest_any)) >= _NO_REPLY_WEDGED_SECONDS
             if post_reply_quiescent or no_reply_wedged:
                 logger.info(
                     "{} settling lingering native turn in place after completed step",
@@ -1106,7 +1149,9 @@ class AgentRuntime(ABC):
                 )
                 with suppress(OSError, subprocess.CalledProcessError, RuntimeError, ValueError):
                     await self.interrupt_completed_turn()
-                await asyncio.sleep(5.0)
+                if self.closed or not self.step_completed or self.step_completed_at != completed_at:
+                    continue
+                await asyncio.sleep(_LINGERING_SETTLE_RETRY_SECONDS)
 
     async def close(
         self,
