@@ -91,24 +91,14 @@ from forersi.workflow_runtimes.monitoring.budget_pacing import read_parent_outer
 from forersi.workflow_runtimes.runtime.subworkflows import resolve_root_owning_session_dir
 
 __all__ = [
-    "DesktopAgyActionButton",
+    "AccountActionButton",
+    "AccountActionOutcome",
     "DesktopAgySyncRow",
     "HarnessAccountStatus",
-    "SavedProfileButton",
-    "SavedProfileDeleteButton",
-    "SavedProfilePoolToggleButton",
     "SavedProfileRow",
-    "SeatAssignmentAutoButton",
-    "SeatAssignmentCycleButton",
-    "SeatAssignmentResetAllButton",
     "apikey_toggle_action_label",
     "bracket_button_label",
-    "execute_clear_all_seat_assignments",
-    "execute_desktop_agy_import",
-    "execute_saved_profile_delete",
-    "execute_saved_profile_pool_toggle",
-    "execute_saved_profile_switch",
-    "execute_seat_account_assignment",
+    "execute_account_action_button",
     "format_session_api_keys_placeholder",
     "logout_action_label",
     "oauth_mode_action_label",
@@ -149,16 +139,32 @@ class HarnessAccountStatus:
     signed_in: bool
 
 
-class SavedProfileButton(Button):
+@dataclass(frozen=True, slots=True)
+class AccountActionOutcome:
+    """Result returned by `execute_account_action_button`."""
+
+    ok: bool
+    notice_text: str = ""
+    refresh_harness: str | None = None
+    clear_quota: bool = False
+    force_quota: bool = False
+
+
+class AccountActionButton(Button):
+    """Base button for profile, Desktop import, pool toggle, and seat assignment mutations."""
+
+
+class SavedProfileButton(AccountActionButton):
     """One-click profile switch action keeping `SavedAccountProfile` separate from widget IDs."""
 
     def __init__(self, profile: SavedAccountProfile, *, is_zh: bool = False) -> None:
-        label = bracket_button_label("⇄ 切换" if is_zh else "⇄ Switch")
-        super().__init__(label, classes="quick-btn")
+        super().__init__(
+            bracket_button_label("⇄ 切换" if is_zh else "⇄ Switch"), classes="quick-btn"
+        )
         self.profile = profile
 
 
-class SavedProfileDeleteButton(Button):
+class SavedProfileDeleteButton(AccountActionButton):
     """Compact `[×]` delete button for removing an isolated non-default profile directory."""
 
     def __init__(self, profile: SavedAccountProfile) -> None:
@@ -166,7 +172,7 @@ class SavedProfileDeleteButton(Button):
         self.profile = profile
 
 
-class SavedProfilePoolToggleButton(Button):
+class SavedProfilePoolToggleButton(AccountActionButton):
     """Toggle whether `profile` participates in this session's concurrent OAuth sharding pool."""
 
     def __init__(
@@ -186,7 +192,7 @@ class SavedProfilePoolToggleButton(Button):
         self.in_pool = in_pool
 
 
-class DesktopAgyActionButton(Button):
+class DesktopAgyActionButton(AccountActionButton):
     """One-click Desktop `Antigravity.app` account import, pool enroll, or primary switch button."""
 
     def __init__(
@@ -211,7 +217,7 @@ class DesktopAgyActionButton(Button):
         self.add_to_pool = add_to_pool
 
 
-class SeatAssignmentCycleButton(Button):
+class SeatAssignmentCycleButton(AccountActionButton):
     """Cycle one logical team seat across `Auto` optimal routing and saved OAuth profiles."""
 
     def __init__(
@@ -222,14 +228,15 @@ class SeatAssignmentCycleButton(Button):
         is_zh: bool,
         per_node_scope: bool = False,
     ) -> None:
-        raw = "⇄ 换号" if is_zh else "⇄ Account"
-        super().__init__(bracket_button_label(raw), classes="quick-btn")
+        super().__init__(
+            bracket_button_label("⇄ 换号" if is_zh else "⇄ Account"), classes="quick-btn"
+        )
         self.seat = seat
         self.next_profile_id = _next_cycled_seat_profile_id(seat, profiles)
         self.per_node_scope = per_node_scope
 
 
-class SeatAssignmentAutoButton(Button):
+class SeatAssignmentAutoButton(AccountActionButton):
     """One-click return of an explicitly pinned seat back to `Auto` optimal quota routing."""
 
     def __init__(
@@ -239,13 +246,12 @@ class SeatAssignmentAutoButton(Button):
         is_zh: bool,
         per_node_scope: bool = False,
     ) -> None:
-        raw = "自动" if is_zh else "Auto"
-        super().__init__(bracket_button_label(raw), classes="quick-btn")
+        super().__init__(bracket_button_label("自动" if is_zh else "Auto"), classes="quick-btn")
         self.seat = seat
         self.per_node_scope = per_node_scope
 
 
-class SeatAssignmentResetAllButton(Button):
+class SeatAssignmentResetAllButton(AccountActionButton):
     """One-click reset returning all seats on `harness` to automatic quota-window routing."""
 
     def __init__(self, harness: str, *, is_zh: bool, has_pins: bool) -> None:
@@ -253,6 +259,111 @@ class SeatAssignmentResetAllButton(Button):
         super().__init__(bracket_button_label(raw), classes="quick-btn")
         self.harness = harness
         self.disabled = not has_pins
+
+
+async def execute_account_action_button(
+    button: AccountActionButton,
+    *,
+    session_directory: Path,
+    is_zh: bool,
+    owns_local_storage: bool,
+    remote_ssh: bool,
+) -> AccountActionOutcome | None:
+    """Execute one account, profile, Desktop import, or seat routing button action off-thread.
+
+    Called by `HarnessAccountsPanel._handle_button_pressed`. Returns `AccountActionOutcome`
+    describing toast text and targeted quota refresh flags, or `None` when the action is not
+    applicable in the current storage mode or had no effect.
+    """
+    if isinstance(button, DesktopAgyActionButton):
+        if not owns_local_storage:
+            return None
+        return await _execute_desktop_agy_import(
+            activate=button.activate,
+            already_saved=button.already_saved,
+            add_to_pool=button.add_to_pool,
+            session_directory=session_directory,
+            is_zh=is_zh,
+        )
+    if isinstance(button, SavedProfileDeleteButton):
+        if not owns_local_storage:
+            return None
+        if not await asyncio.to_thread(
+            delete_account_profile, button.profile.harness, button.profile.profile_id
+        ):
+            return None
+        notice = (
+            f"已移除备选账号 {button.profile.label}"
+            if is_zh
+            else f"Removed saved account {button.profile.label}"
+        )
+        return AccountActionOutcome(
+            ok=True,
+            notice_text=notice,
+            refresh_harness=button.profile.harness,
+        )
+    if not (owns_local_storage or remote_ssh):
+        return None
+    if isinstance(button, (SeatAssignmentCycleButton, SeatAssignmentAutoButton)):
+        target_id = (
+            button.next_profile_id if isinstance(button, SeatAssignmentCycleButton) else None
+        )
+        return await _execute_seat_account_assignment(
+            button.seat,
+            target_profile_id=target_id,
+            is_zh=is_zh,
+            remote_ssh=remote_ssh,
+            session_directory=session_directory,
+            per_node_scope=button.per_node_scope,
+        )
+    if isinstance(button, SeatAssignmentResetAllButton):
+        badge = display_harness_badge(button.harness)
+        _, ok, _, _, err = await _run_pool_action(
+            session_directory,
+            {"action": "clear_seat_assignments", "harness": button.harness},
+            remote_ssh=remote_ssh,
+        )
+        if not ok:
+            return AccountActionOutcome(ok=False, notice_text=err)
+        notice = (
+            f"已将 {badge} 全部席位恢复为自动最优分流"
+            if is_zh
+            else f"Restored all {badge} seats to automatic quota routing"
+        )
+        return AccountActionOutcome(ok=True, notice_text=notice)
+    if isinstance(button, SavedProfilePoolToggleButton):
+        return await _execute_saved_profile_pool_toggle(
+            button.profile,
+            session_directory=session_directory,
+            enable=not button.in_pool,
+            is_zh=is_zh,
+            remote_ssh=remote_ssh,
+        )
+    if isinstance(button, SavedProfileButton):
+        badge = display_harness_badge(button.profile.harness)
+        _, ok, _, _, err = await _run_pool_action(
+            session_directory,
+            {
+                "action": "activate_profile",
+                "harness": button.profile.harness,
+                "profile_id": button.profile.profile_id,
+            },
+            remote_ssh=remote_ssh,
+        )
+        if not ok:
+            return AccountActionOutcome(ok=False, notice_text=err)
+        notice = (
+            f"已切换 {badge} 主号 ({button.profile.label})"
+            if is_zh
+            else f"Switched {badge} primary account to {button.profile.label}"
+        )
+        return AccountActionOutcome(
+            ok=True,
+            notice_text=notice,
+            refresh_harness=button.profile.harness,
+            clear_quota=True,
+        )
+    return None
 
 
 def _next_cycled_seat_profile_id(
@@ -888,7 +999,11 @@ class SavedProfileRow(Vertical):
                 bucket_style = (
                     f"bold {COLOR_AMBER}"
                     if live_bucket.startswith("0%")
-                    else (COLOR_GREEN if "%" in live_bucket or "$" in live_bucket or "¥" in live_bucket else "dim")
+                    else (
+                        COLOR_GREEN
+                        if "%" in live_bucket or "$" in live_bucket or "¥" in live_bucket
+                        else "dim"
+                    )
                 )
                 line.append(f" {live_bucket}" if family_lbl else live_bucket, style=bucket_style)
         return line
@@ -1222,22 +1337,24 @@ async def _run_pool_action(
     return (owning_dir, ok, deferred, count, "")
 
 
-async def execute_desktop_agy_import(
+async def _execute_desktop_agy_import(
     *,
     activate: bool,
     already_saved: bool,
     session_directory: Path,
     is_zh: bool,
     add_to_pool: bool = True,
-) -> tuple[SavedAccountProfile | None, str]:
+) -> AccountActionOutcome:
     """Import or switch to Desktop `Antigravity.app`'s current account off-thread in `<50ms`."""
     imported = await asyncio.to_thread(import_desktop_agy_account, activate=activate)
     if imported is None:
-        return (
-            None,
-            "未检测到有效的桌面 Antigravity 登录凭据。"
-            if is_zh
-            else "No valid Desktop Antigravity OAuth sign-in found.",
+        return AccountActionOutcome(
+            ok=False,
+            notice_text=(
+                "未检测到有效的桌面 Antigravity 登录凭据。"
+                if is_zh
+                else "No valid Desktop Antigravity OAuth sign-in found."
+            ),
         )
     pool_count = 0
     if activate:
@@ -1267,23 +1384,30 @@ async def execute_desktop_agy_import(
             else ("已收录桌面账号", "Imported & switched agy primary to Desktop")
         )
         zh_tail = "" if already_saved else " 并设为 agy 主号"
-        return (imported, f"{zh_verb} ({lbl}){zh_tail}" if is_zh else f"{en_verb} ({lbl})")
-    zh_verb, en_verb = (
-        ("已将桌面账号", "Added Desktop account")
-        if already_saved
-        else ("已收录桌面账号", "Imported Desktop account")
-    )
-    zh_join = "加入" if already_saved else "并加入"
-    en_prep = "to" if already_saved else "into"
-    return (
-        imported,
-        f"{zh_verb} ({lbl}) {zh_join} agy 会话并发池（共 {pool_count} 号并发）"
-        if is_zh
-        else f"{en_verb} ({lbl}) {en_prep} agy session pool ({pool_count} active)",
+        notice = f"{zh_verb} ({lbl}){zh_tail}" if is_zh else f"{en_verb} ({lbl})"
+    else:
+        zh_verb, en_verb = (
+            ("已将桌面账号", "Added Desktop account")
+            if already_saved
+            else ("已收录桌面账号", "Imported Desktop account")
+        )
+        zh_join = "加入" if already_saved else "并加入"
+        en_prep = "to" if already_saved else "into"
+        notice = (
+            f"{zh_verb} ({lbl}) {zh_join} agy 会话并发池（共 {pool_count} 号并发）"
+            if is_zh
+            else f"{en_verb} ({lbl}) {en_prep} agy session pool ({pool_count} active)"
+        )
+    return AccountActionOutcome(
+        ok=True,
+        notice_text=notice,
+        refresh_harness="antigravity",
+        clear_quota=activate,
+        force_quota=True,
     )
 
 
-async def execute_seat_account_assignment(
+async def _execute_seat_account_assignment(
     seat: SeatAccountBinding,
     *,
     target_profile_id: str | None,
@@ -1291,11 +1415,11 @@ async def execute_seat_account_assignment(
     remote_ssh: bool = False,
     session_directory: Path | None = None,
     per_node_scope: bool = False,
-) -> tuple[bool, str]:
+) -> AccountActionOutcome:
     """Assign `seat` to `target_profile_id` (or `None` for Auto) via unified `apply_account_pool_action`."""
     owning_dir = _owning_budget_session_dir(session_directory or seat.session_directory)
     if owning_dir is None:
-        return (False, "Missing session directory.")
+        return AccountActionOutcome(ok=False, notice_text="Missing session directory.")
     badge = display_harness_badge(seat.harness)
     base_title = (
         f"{seat.session_scope_label}/{seat.base_agent}"
@@ -1323,7 +1447,7 @@ async def execute_seat_account_assignment(
         remote_ssh=remote_ssh,
     )
     if not ok:
-        return (False, err)
+        return AccountActionOutcome(ok=False, notice_text=err)
 
     acct_lbl = target_profile_id or ""
     if target_profile_id:
@@ -1355,66 +1479,22 @@ async def execute_seat_account_assignment(
             else f"Pinned {seat_title} to {acct_lbl} (applies in place at next clean boundary)"
         )
     else:
-        msg = f"已将 {seat_title} 切换至 {acct_lbl}" if is_zh else f"Assigned {seat_title} to {acct_lbl}"
-    return (True, msg)
+        msg = (
+            f"已将 {seat_title} 切换至 {acct_lbl}"
+            if is_zh
+            else f"Assigned {seat_title} to {acct_lbl}"
+        )
+    return AccountActionOutcome(ok=True, notice_text=msg)
 
 
-async def execute_clear_all_seat_assignments(
-    harness_key: str,
-    *,
-    session_directory: Path,
-    is_zh: bool,
-    remote_ssh: bool = False,
-) -> tuple[bool, str]:
-    """Reset all explicit seat pins on `harness_key` back to automatic quota-window routing."""
-    badge = display_harness_badge(harness_key)
-    _, ok, _, _, err = await _run_pool_action(
-        session_directory,
-        {"action": "clear_seat_assignments", "harness": harness_key},
-        remote_ssh=remote_ssh,
-    )
-    if not ok:
-        return (False, err)
-    return (
-        True,
-        f"已将 {badge} 全部席位恢复为自动最优分流"
-        if is_zh
-        else f"Restored all {badge} seats to automatic quota routing",
-    )
-
-
-async def execute_saved_profile_switch(
-    profile: SavedAccountProfile,
-    *,
-    session_directory: Path,
-    is_zh: bool,
-    remote_ssh: bool = False,
-) -> tuple[bool, str]:
-    """Activate `profile` off-thread via unified `apply_account_pool_action`."""
-    badge = display_harness_badge(profile.harness)
-    _, ok, _, _, err = await _run_pool_action(
-        session_directory,
-        {"action": "activate_profile", "harness": profile.harness, "profile_id": profile.profile_id},
-        remote_ssh=remote_ssh,
-    )
-    if not ok:
-        return (False, err)
-    return (
-        True,
-        f"已切换 {badge} 主号 ({profile.label})"
-        if is_zh
-        else f"Switched {badge} primary account to {profile.label}",
-    )
-
-
-async def execute_saved_profile_pool_toggle(
+async def _execute_saved_profile_pool_toggle(
     profile: SavedAccountProfile,
     *,
     session_directory: Path,
     enable: bool,
     is_zh: bool,
     remote_ssh: bool = False,
-) -> tuple[bool, str]:
+) -> AccountActionOutcome:
     """Toggle `profile` in or out of `session_directory`'s concurrent OAuth sharding pool."""
     badge = display_harness_badge(profile.harness)
     _, ok, _, count, err = await _run_pool_action(
@@ -1429,7 +1509,7 @@ async def execute_saved_profile_pool_toggle(
         zh_value_error="会话并发池至少需保留 1 个启用账号。" if is_zh else None,
     )
     if not ok:
-        return (False, err)
+        return AccountActionOutcome(ok=False, notice_text=err)
     count_clause = (
         (f"（共启用 {count} 个账号）" if is_zh else f" ({count} active)") if count > 0 else ""
     )
@@ -1446,21 +1526,7 @@ async def execute_saved_profile_pool_toggle(
             else f"Removed {profile.label} from {badge} session pool (seats migrate next turn)"
         )
     )
-    return (True, msg)
-
-
-async def execute_saved_profile_delete(
-    profile: SavedAccountProfile,
-    *,
-    is_zh: bool,
-) -> tuple[bool, str]:
-    """Delete an inactive non-default `profile` directory off-thread."""
-    if not await asyncio.to_thread(delete_account_profile, profile.harness, profile.profile_id):
-        return False, ""
-    notice = (
-        f"已移除备选账号 {profile.label}" if is_zh else f"Removed saved account {profile.label}"
-    )
-    return True, notice
+    return AccountActionOutcome(ok=True, notice_text=msg)
 
 
 def resolve_paused_quota_harnesses(
@@ -1606,11 +1672,17 @@ def probe_harness_account_status(
             and quota_notice.active_fallbacks
             and not effective_paused
         ):
-            badge = f"远端接力运行中{pool_suffix}" if is_zh else f"Remote failover active{pool_suffix}"
-            return HarnessAccountStatus(normalized, provider_title, badge, COLOR_GREEN, False, False)
+            badge = (
+                f"远端接力运行中{pool_suffix}" if is_zh else f"Remote failover active{pool_suffix}"
+            )
+            return HarnessAccountStatus(
+                normalized, provider_title, badge, COLOR_GREEN, False, False
+            )
         if quota_notice is not None or effective_paused:
             badge = f"远端额度用尽{pool_suffix}" if is_zh else f"Remote quota out{pool_suffix}"
-            return HarnessAccountStatus(normalized, provider_title, badge, COLOR_AMBER, False, False)
+            return HarnessAccountStatus(
+                normalized, provider_title, badge, COLOR_AMBER, False, False
+            )
         badge = f"远端主机管理{pool_suffix}" if is_zh else f"Managed on remote host{pool_suffix}"
         return HarnessAccountStatus(normalized, provider_title, badge, "#64748b", False, False)
 
@@ -1641,7 +1713,9 @@ def probe_harness_account_status(
             if is_zh
             else ("○ Not signed in on remote" if is_remote_view else "○ Not signed in")
         )
-        return HarnessAccountStatus(normalized, provider_title, lbl, COLOR_AMBER, view.cli_installed, False)
+        return HarnessAccountStatus(
+            normalized, provider_title, lbl, COLOR_AMBER, view.cli_installed, False
+        )
 
     effective_notice = quota_notice
     if effective_notice is not None and not has_session_keys and not is_remote_view:
@@ -1659,7 +1733,9 @@ def probe_harness_account_status(
             active_profile = None
             has_rotated = profile_generation > 0
             active_exhausted = profile_exhausted_models(normalized, "default")
-        if (active_profile is not None or normalized not in ISOLATED_PROFILE_HARNESSES) and has_rotated:
+        if (
+            active_profile is not None or normalized not in ISOLATED_PROFILE_HARNESSES
+        ) and has_rotated:
             notice_models = effective_notice.models or (None,)
             if not any(
                 any(harness_model_matches_quota_key(normalized, m, k) for k, _ in active_exhausted)
@@ -1685,7 +1761,9 @@ def probe_harness_account_status(
         )
         email_suffix = ""
     else:
-        api_only = not explicit_oauth and normalized != "pi" and view.has_api_key and not view.has_oauth
+        api_only = (
+            not explicit_oauth and normalized != "pi" and view.has_api_key and not view.has_oauth
+        )
         if is_remote_view:
             base = f"✓ 远端 {view.node_label}" if is_zh else f"✓ Remote {view.node_label}"
         else:
@@ -1694,7 +1772,9 @@ def probe_harness_account_status(
                 if is_zh
                 else ("✓ API key" if api_only else "✓ Signed in")
             )
-        pool_count = len(view.enabled_profile_ids) if normalized in ISOLATED_PROFILE_HARNESSES else 0
+        pool_count = (
+            len(view.enabled_profile_ids) if normalized in ISOLATED_PROFILE_HARNESSES else 0
+        )
         if is_remote_view and pool_count == 0:
             pool_count = recorded_pool_count
         display_identity = view.identity

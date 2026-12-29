@@ -435,22 +435,14 @@ def apply_cli_budget_caps(
         return task_submission
     updates: dict[str, object] = {}
     raw_cost = raw_caps.get("cost_budget")
-    if (
-        isinstance(raw_cost, int | float)
-        and not isinstance(raw_cost, bool)
-        and float(raw_cost) > 0
-    ):
+    if isinstance(raw_cost, int | float) and not isinstance(raw_cost, bool) and float(raw_cost) > 0:
         cli_cost = float(raw_cost)
         submitted_cost = task_submission.constraints.cost_budget
         updates["cost_budget"] = (
             min(submitted_cost, cli_cost) if submitted_cost is not None else cli_cost
         )
     raw_time = raw_caps.get("time_budget")
-    if (
-        isinstance(raw_time, int | float)
-        and not isinstance(raw_time, bool)
-        and float(raw_time) > 0
-    ):
+    if isinstance(raw_time, int | float) and not isinstance(raw_time, bool) and float(raw_time) > 0:
         cli_time = float(raw_time)
         submitted_time = task_submission.constraints.time_budget
         updates["time_budget"] = (
@@ -500,36 +492,8 @@ class Task:
     # Core lifecycle operations: publication, observation, and stop latch
     # ------------------------------------------------------------------
 
-    def publish_task(
-        self,
-        task_submission: TaskSubmission,
-        *,
-        allow_clear_stop: bool = False,
-        explicit_cadence_fields: Collection[str] = (),
-        force_new_revision: bool = False,
-    ) -> TaskRevision:
-        """Validate intake state, persist a new revision if changed, and wake revision observers.
-
-        Called by the Coordinator's `submit_task` MCP tool inside `role_quota_update`.
-
-        Publication flow:
-            [intake closed]                              --> raise ValueError
-            [time/token/cost budget already exhausted]   --> raise ValueError with accumulated usage
-            [task stopped & !allow_clear]                --> raise ValueError
-            [identical to current & live & no override]  --> return `current_task` (idempotent replay)
-            [first, modified, or unstopped]              --> clear `runtime/task/stop.json` if needed
-                                                         --> write `runtime/task/revision_<N>.json`
-                                                         --> stamp `runtime/task/cadence_revisions.json`
-                                                         --> start active clock (when `auto_start_clock`)
-                                                         --> append revision & wake observers
-        """
-        if self.submissions_closed:
-            raise ValueError("This workflow is no longer accepting task submissions.")
-        had_stop = self.recorded_stop is not None
-        if not allow_clear_stop and (reason := self.stop_reason) is not None:
-            raise ValueError(reason)
-        if self.current_task is None:
-            task_submission = apply_cli_budget_caps(self.session_directory, task_submission)
+    def _validate_submission_budgets(self, task_submission: TaskSubmission) -> None:
+        """Ensure declared time, token, and cost budgets exceed already-accumulated session usage."""
         budget = task_submission.constraints.time_budget
         elapsed = self.elapsed_seconds
         if budget is not None and elapsed >= budget:
@@ -550,6 +514,41 @@ class Task:
                 f"Session estimated cost has already reached ${bound}; increase "
                 f"constraints.cost_budget above {bound} or set it to null to continue."
             )
+
+    def publish_task(
+        self,
+        task_submission: TaskSubmission,
+        *,
+        allow_clear_stop: bool = False,
+        explicit_cadence_fields: Collection[str] = (),
+        force_new_revision: bool = False,
+        expected_revision_number: int | None = None,
+        merge_on_concurrent: Callable[[TaskRevision], TaskSubmission] | None = None,
+    ) -> TaskRevision:
+        """Validate intake state, persist a new revision if changed, and wake revision observers.
+
+        Called by the Coordinator's `submit_task` MCP tool inside `role_quota_update` and by
+        `persist_budget_modal_revision` (passing `expected_revision_number` + `merge_on_concurrent`
+        so concurrent Coordinator revisions are merged atomically under `.task-revision.lock`).
+
+        Publication flow:
+            [intake closed]                              --> raise ValueError
+            [time/token/cost budget already exhausted]   --> raise ValueError with accumulated usage
+            [task stopped & !allow_clear]                --> raise ValueError
+            [acquire .task-revision.lock & reload]
+                +-- concurrent revision advanced         --> merge_on_concurrent(current) & revalidate budgets
+                +-- identical to current & live          --> return `current_task` (idempotent replay)
+                +-> clear stop if needed --> write revision_<N>.json --> stamp cadence --> wake observers
+        """
+        if self.submissions_closed:
+            raise ValueError("This workflow is no longer accepting task submissions.")
+        had_stop = self.recorded_stop is not None
+        if not allow_clear_stop and (reason := self.stop_reason) is not None:
+            raise ValueError(reason)
+        if self.current_task is None:
+            task_submission = apply_cli_budget_caps(self.session_directory, task_submission)
+        if merge_on_concurrent is None:
+            self._validate_submission_budgets(task_submission)
         cadence_fields = frozenset(
             f for f in explicit_cadence_fields if f in CADENCE_CONSTRAINT_FIELDS
         )
@@ -559,6 +558,17 @@ class Task:
             current = self.current_task
             if current is None:
                 task_submission = apply_cli_budget_caps(self.session_directory, task_submission)
+            elif (
+                expected_revision_number is not None
+                and current.revision_number != expected_revision_number
+            ):
+                if merge_on_concurrent is None:
+                    raise ValueError(
+                        f"Task revision advanced from r{expected_revision_number} to "
+                        f"r{current.revision_number}; reopen the modal to load the latest revision."
+                    )
+                task_submission = merge_on_concurrent(current)
+            self._validate_submission_budgets(task_submission)
             overrides_active_on_explicit = False
             if current is not None and cadence_fields:
                 active_pol = resolve_exploration_cadence_policy(
@@ -762,17 +772,12 @@ class Task:
                     f"constraints.cost_budget above {bound} or set it to null to continue."
                 )
             updated_roles = transform_roles(current)
-            if (
-                updated_roles is None
-                or updated_roles == current.task_submission.agent_team.roles
-            ):
+            if updated_roles is None or updated_roles == current.task_submission.agent_team.roles:
                 return current
             updated_team = current.task_submission.agent_team.model_copy(
                 update={"roles": updated_roles}
             )
-            updated_sub = current.task_submission.model_copy(
-                update={"agent_team": updated_team}
-            )
+            updated_sub = current.task_submission.model_copy(update={"agent_team": updated_team})
             revision = self.write_task_revision(len(self.task_revisions) + 1, updated_sub)
             self.task_revisions.append(revision)
         self.flush_elapsed()

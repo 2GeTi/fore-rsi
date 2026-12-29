@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import math
 import re
 import time
 from collections.abc import Mapping, Sequence
@@ -24,6 +25,7 @@ from forersi.agent_runtimes.account_profiles import (
 from forersi.agent_runtimes.authentication import (
     default_effort_for_harness_model,
     default_harness_allocation_model,
+    normalize_and_validate_harness_model_effort,
 )
 from forersi.agent_runtimes.quota_monitor import AccountQuota, QuotaReading
 from forersi.config import AgentHarness, ReasoningEffort
@@ -43,11 +45,12 @@ __all__ = [
     "ALL_HARNESS_KEYS",
     "DEFAULT_HARNESS_MODELS",
     "LEAD_REVIEW_ROLES",
+    "BudgetLimitKind",
     "adjust_allocations_concurrency",
     "append_standby_harness_spec",
+    "apply_budget_limit_delta",
     "build_agy_hybrid_role_spec",
     "build_backend_preset_role_spec",
-    "bump_budget_limit_value",
     "count_active_role_slots",
     "format_account_quota",
     "format_allocation_spec",
@@ -62,6 +65,8 @@ __all__ = [
     "prune_zero_quota_allocations",
     "resolve_migrated_entry_harness_updates",
 ]
+
+type BudgetLimitKind = Literal["time", "cost", "token", "pause_cost"]
 
 ALL_HARNESS_KEYS: tuple[str, ...] = ("antigravity", "codex", "claude", "pi")
 DEFAULT_HARNESS_MODELS: dict[str, str] = {
@@ -232,6 +237,8 @@ def parse_role_allocations_spec(
     *,
     default_harness: str,
     prior_allocations: list[AgentAllocation],
+    session_directory: Path | None = None,
+    allow_all_zero: bool = False,
 ) -> list[AgentAllocation]:
     """Parse `harness/model@effort x quota, ...` back into validated `AgentAllocation` entries."""
     chunks = [chunk.strip() for chunk in re.split(r"[,;]+", raw) if chunk.strip()]
@@ -261,7 +268,11 @@ def parse_role_allocations_spec(
             "agy" if canonical_harness == "antigravity" else canonical_harness
         )
         model_name = raw_model.strip()
-        model_default_effort = default_effort_for_harness_model(canonical_harness, model_name)
+        model_default_effort = default_effort_for_harness_model(
+            canonical_harness,
+            model_name,
+            session_directory=session_directory,
+        )
         matching_prior_effort = next(
             (
                 prior.effort
@@ -271,28 +282,32 @@ def parse_role_allocations_spec(
             ),
             None,
         )
-        effort_text: str
-        effort_value: ReasoningEffort | None
+        explicit_effort: ReasoningEffort | None = None
         if raw_effort is not None:
-            effort_text = raw_effort.strip().lower()
-            if effort_text not in VALID_EFFORTS:
+            effort_lower = raw_effort.strip().lower()
+            if effort_lower not in VALID_EFFORTS:
                 raise ValueError(
-                    f"Unknown effort {effort_text!r} in {chunk!r} (valid: {', '.join(sorted(VALID_EFFORTS))})"
+                    f"Unknown effort {effort_lower!r} in {chunk!r} (valid: {', '.join(sorted(VALID_EFFORTS))})"
                 )
-            effort_value = cast("ReasoningEffort", effort_text)
-        elif model_default_effort is None:
-            effort_text = ""
-            effort_value = None
-        else:
-            effort_text = (matching_prior_effort or model_default_effort).strip().lower()
-            effort_value = cast("ReasoningEffort", effort_text)
+            explicit_effort = cast("ReasoningEffort", effort_lower)
+        inherited_default_effort = (
+            matching_prior_effort if matching_prior_effort is not None else model_default_effort
+        )
+        norm_model, effort_value = normalize_and_validate_harness_model_effort(
+            canonical_harness,
+            model_name,
+            explicit_effort,
+            default_effort=inherited_default_effort,
+            session_directory=session_directory,
+        )
+        effort_text = (effort_value or "").strip().lower()
         quota_value: int | Literal["unlimited"] = (
             1
             if raw_quota is None
             else ("unlimited" if raw_quota.lower() in ("unlimited", "∞") else int(raw_quota))
         )
         parsed_chunks.append(
-            (harness_value, model_name, effort_value, quota_value, (badge, model_name, effort_text))
+            (harness_value, norm_model, effort_value, quota_value, (badge, norm_model, effort_text))
         )
 
     available_priors = list(prior_allocations)
@@ -345,6 +360,8 @@ def parse_role_allocations_spec(
     for chunk_allocs in resolved_by_chunk:
         if chunk_allocs:
             parsed_allocations.extend(chunk_allocs)
+    if not allow_all_zero and all(allocation.quota == 0 for allocation in parsed_allocations):
+        raise ValueError("Each role requires at least one active slot (quota > 0 or unlimited).")
     return parsed_allocations
 
 
@@ -496,7 +513,9 @@ def build_backend_preset_role_spec(
     chosen_effort = (
         explicit_effort
         if explicit_effort
-        else (None if model_default_effort is None else (prior_same_harness or model_default_effort))
+        else (
+            None if model_default_effort is None else (prior_same_harness or model_default_effort)
+        )
     )
     effort_suffix = f"@{chosen_effort}" if chosen_effort else ""
     return f"{badge}/{chosen_model}{effort_suffix} x {quota_label}", quota_label
@@ -576,51 +595,40 @@ def infer_active_harness_model(
     return None
 
 
-def bump_budget_limit_value(
-    action_id: str,
+def apply_budget_limit_delta(
+    limit_kind: BudgetLimitKind,
+    delta: float | None,
     raw_value: str,
     *,
     elapsed_seconds: float,
     spent_usd: float,
     used_tokens: int,
-) -> tuple[Literal["time", "cost", "token", "pause_cost"], str] | None:
-    """Compute the next input text for quick budget bump and clear actions, or `None` if unmatched."""
-    clear_kinds: dict[str, Literal["time", "cost", "token", "pause_cost"]] = {
-        "clear-time": "time",
-        "clear-cost": "cost",
-        "clear-token": "token",
-        "clear-pause-cost": "pause_cost",
-    }
-    if clear_kind := clear_kinds.get(action_id):
-        return clear_kind, ""
-    if action_id in ("bump-pause-cost-50", "bump-pause-cost-100"):
-        delta_usd = 50.0 if action_id == "bump-pause-cost-50" else 100.0
+) -> str:
+    """Compute the next input text for a typed budget limit bump (`delta > 0`) or clear (`delta=None`)."""
+    if delta is None:
+        return ""
+    if limit_kind == "pause_cost":
         parsed_pause_usd: float | None = None
         with suppress(ValueError):
             parsed_pause_usd = parse_usd_input(raw_value)
-        return "pause_cost", f"{round((parsed_pause_usd or 0.0) + delta_usd, 2):g}"
-    if action_id in ("bump-time-2h", "bump-time-6h"):
-        delta_hours = 2.0 if action_id == "bump-time-2h" else 6.0
+        return f"{round((parsed_pause_usd or 0.0) + delta, 2):g}"
+    if limit_kind == "time":
         parsed_seconds: float | None = None
         with suppress(ValueError):
             parsed_seconds = parse_duration_input(raw_value)
         base_seconds = max(parsed_seconds or 0.0, elapsed_seconds)
-        return "time", format_duration_input(base_seconds + delta_hours * 3600.0)
-    if action_id in ("bump-cost-200", "bump-cost-500"):
-        delta_usd = 200.0 if action_id == "bump-cost-200" else 500.0
+        return format_duration_input(base_seconds + delta)
+    if limit_kind == "cost":
         parsed_usd: float | None = None
         with suppress(ValueError):
             parsed_usd = parse_usd_input(raw_value)
         base_usd = max(parsed_usd or 0.0, spent_usd)
-        return "cost", f"{round(base_usd + delta_usd, 2):g}"
-    if action_id in ("bump-token-500m", "bump-token-2b"):
-        delta_tokens = 500_000_000 if action_id == "bump-token-500m" else 2_000_000_000
-        parsed_tokens: int | None = None
-        with suppress(ValueError):
-            parsed_tokens = parse_token_input(raw_value)
-        base_tokens = max(parsed_tokens or 0, used_tokens)
-        return "token", format_token_input(base_tokens + delta_tokens)
-    return None
+        return f"{round(base_usd + delta, 2):g}"
+    parsed_tokens: int | None = None
+    with suppress(ValueError):
+        parsed_tokens = parse_token_input(raw_value)
+    base_tokens = max(parsed_tokens or 0, used_tokens)
+    return format_token_input(base_tokens + round(delta))
 
 
 def parse_duration_input(raw: str) -> float | None:
@@ -630,8 +638,8 @@ def parse_duration_input(raw: str) -> float | None:
         return None
     if re.fullmatch(r"\d+(?:\.\d+)?", cleaned):
         numeric_value = float(cleaned)
-        if numeric_value <= 0:
-            raise ValueError("Time budget must be positive or blank.")
+        if not math.isfinite(numeric_value) or numeric_value <= 0:
+            raise ValueError("Time budget must be a finite positive duration or blank.")
         return numeric_value
     total_seconds = 0.0
     position = 0
@@ -643,7 +651,7 @@ def parse_duration_input(raw: str) -> float | None:
         total_seconds += (
             float(match.group(1)) * {"d": 86400.0, "h": 3600.0, "m": 60.0, "s": 1.0}[unit]
         )
-    if cleaned[position:].strip() or total_seconds <= 0:
+    if cleaned[position:].strip() or not math.isfinite(total_seconds) or total_seconds <= 0:
         raise ValueError(f"Invalid duration format: {raw!r} (examples: 6h, 90m, 1h30m)")
     return round(total_seconds, 1)
 
@@ -657,7 +665,7 @@ def parse_usd_input(raw: str) -> float | None:
         numeric_value = float(cleaned)
     except ValueError as exc:
         raise ValueError(f"Invalid USD budget: {raw!r}") from exc
-    if numeric_value <= 0:
+    if not math.isfinite(numeric_value) or numeric_value <= 0:
         raise ValueError("USD budget must be greater than 0 or blank.")
     return round(numeric_value, 4)
 
@@ -671,7 +679,10 @@ def parse_token_input(raw: str) -> int | None:
     if match is None:
         raise ValueError(f"Invalid token budget: {raw!r} (examples: 500M, 2B)")
     multiplier = {"": 1, "k": 1_000, "m": 1_000_000, "b": 1_000_000_000}[match.group(2)]
-    total_tokens = round(float(match.group(1)) * multiplier)
+    scaled_tokens = float(match.group(1)) * multiplier
+    if not math.isfinite(scaled_tokens) or scaled_tokens <= 0:
+        raise ValueError("Token budget must be greater than 0 or blank.")
+    total_tokens = round(scaled_tokens)
     if total_tokens <= 0:
         raise ValueError("Token budget must be greater than 0 or blank.")
     return total_tokens
@@ -917,7 +928,7 @@ def _render_wide_backup_readings(
         if has_family
         else 0
     )
-    col0_Formatted: list[tuple[str, str, str]] = []
+    col0_formatted: list[tuple[str, str, str]] = []
     for _, items in grouped:
         if len(items) > 1:
             r0 = items[0]
@@ -925,10 +936,10 @@ def _render_wide_backup_readings(
             a0 = _format_reading_amount(r0)
             b0 = f"剩余 {a0}" if is_zh else f"{a0} left"
             rst0 = _format_reset_runway_clause(r0.resets_at, is_zh=is_zh, narrow=False, now=now)
-            col0_Formatted.append((d0, b0, rst0))
-    dur0_width = max((display_cell_len(d) + 1 for d, _, _ in col0_Formatted if d), default=5)
-    bal0_width = max((display_cell_len(b) + 1 for _, b, _ in col0_Formatted), default=11)
-    rst0_width = max((display_cell_len(r) for _, _, r in col0_Formatted), default=19)
+            col0_formatted.append((d0, b0, rst0))
+    dur0_width = max((display_cell_len(d) + 1 for d, _, _ in col0_formatted if d), default=5)
+    bal0_width = max((display_cell_len(b) + 1 for _, b, _ in col0_formatted), default=11)
+    rst0_width = max((display_cell_len(r) for _, _, r in col0_formatted), default=19)
 
     out = Text()
     for row_idx, (family, items) in enumerate(grouped):
