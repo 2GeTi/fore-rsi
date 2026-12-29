@@ -206,9 +206,7 @@ pub(in crate::client::shell) fn has_active_workflow_agents(snapshot: &ClientShel
 }
 
 /// Return the workflow lifecycle status token advertised by `Work progress`, if any.
-pub(in crate::client::shell) fn workflow_status_token(
-    snapshot: &ClientShellSnapshot,
-) -> Option<&str> {
+pub(super) fn workflow_status_token(snapshot: &ClientShellSnapshot) -> Option<&str> {
     let pane = progress_pane(snapshot)?;
     token(&pane.tokens, WORKFLOW_STATUS_TOKEN).filter(|value| !value.is_empty())
 }
@@ -614,7 +612,7 @@ pub(in crate::client::shell) fn request_fore_rsi_view_switch(
     Ok(())
 }
 
-pub(in crate::client::shell) fn is_inner_session_expanded(
+pub(super) fn is_inner_session_expanded(
     collapsed_groups: &HashSet<String>,
     name: &str,
     default_open: bool,
