@@ -957,8 +957,9 @@ class CodexAgentRuntime(AgentRuntime):
 
     def conversation_files(self) -> tuple[Path, ...]:
         """Return rollout files belonging exclusively to this member's Codex thread(s)."""
-        if self.thread is not None:
-            return self.thread.record_files()
+        thread = self.thread
+        if thread is not None:
+            return thread.record_files()
         try:
             return member_record_files(self.workflow_directory, self.get_agent_file_path(".id"))
         except (OSError, sqlite3.Error, ValueError):

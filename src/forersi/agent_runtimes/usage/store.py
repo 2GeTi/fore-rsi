@@ -48,6 +48,7 @@ __all__ = [
     "AGENT_NUMBER_SUFFIX_RE",
     "COMPACTION_DROP_RATIO",
     "COMPACTION_PEAK_FLOOR_TOKENS",
+    "EXPLICIT_COMPACTION_HARNESSES",
     "JSONL_CACHE_LOCK",
     "MEMBER_USAGE_CACHE",
     "ROLE_LABELS_ZH",
@@ -62,6 +63,7 @@ __all__ = [
     "can_use_claude_transcript_link",
     "decode_member_entry",
     "encode_member_stem",
+    "harness_has_explicit_compaction_events",
     "infer_role_name",
     "localize_role_noun",
     "lookup_cached_member",
@@ -85,8 +87,12 @@ __all__ = [
 
 MEMBER_ENTRY_RE = re.compile(r"^member-([0-9a-f]+)-([0-9a-f]+)(?:\.(.+))?$")
 AGENT_NUMBER_SUFFIX_RE = re.compile(r"-(\d+)(?:-(\d+))?$")
-COMPACTION_PEAK_FLOOR_TOKENS = 60_000
-COMPACTION_DROP_RATIO = 0.65
+EXPLICIT_COMPACTION_HARNESSES: frozenset[str] = frozenset(
+    {"agy", "antigravity", "claude", "claude_code", "codex", "pi"}
+)
+COMPACTION_PEAK_FLOOR_TOKENS = 250_000
+COMPACTION_DROP_RATIO = 0.50
+_CACHE_SAMPLE_DROP_RATIO = 0.65
 MIRROR_PREFIX_CHECK_BYTES = 4096
 MIRROR_CHUNK_BYTES = 262_144
 BUILTIN_ROLE_NAMES: dict[str, str] = {
@@ -143,6 +149,17 @@ MEMBER_USAGE_CACHE: OrderedDict[tuple[object, ...], MemberUsage | None] = Ordere
 
 
 MAX_CACHE_GAP_SAMPLES = 64
+
+
+def harness_has_explicit_compaction_events(harness: str) -> bool:
+    """Return `True` when `harness` records explicit compaction markers in its native transcript."""
+    cleaned = harness.strip().lower()
+    if not cleaned:
+        return False
+    return (
+        cleaned in EXPLICIT_COMPACTION_HARNESSES
+        or normalize_budget_harness_key(cleaned) in EXPLICIT_COMPACTION_HARNESSES
+    )
 
 
 def parse_usage_timestamp_seconds(raw: object) -> float | None:
@@ -461,7 +478,9 @@ class IncrementalFileLedger:
         self.by_model: dict[str, TokenUsage] = {}
         self.model_order: list[str] = []
         self.calls_by_key: dict[object, tuple[str, TokenUsage]] = {}
-        self.prompt_tracker = PromptTracker()
+        self.prompt_tracker = PromptTracker(
+            allow_ratio_fallback=not harness_has_explicit_compaction_events(harness)
+        )
         self.subagent_ids: list[str] = []
         self.subagent_id_set: set[str] = set()
         self.current_model: str | None = initial_model
@@ -626,8 +645,9 @@ class IncrementalFileLedger:
 class PromptTracker:
     """Track single-call prompt-token watermarks and `(idle_gap -> cache_read_ratio)` samples."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, allow_ratio_fallback: bool = True) -> None:
         """Initialize an empty prompt-token compaction and empirical cache-hit state machine."""
+        self.allow_ratio_fallback: bool = allow_ratio_fallback
         self.call_count: int = 0
         self.committed_peak: int = 0
         self.committed_compactions: int = 0
@@ -715,7 +735,7 @@ class PromptTracker:
             or cur_ts < prev_ts
             or prev_in < 2048
             or total_in < 2048
-            or total_in < int(prev_in * COMPACTION_DROP_RATIO)
+            or total_in < int(prev_in * _CACHE_SAMPLE_DROP_RATIO)
         ):
             return None
         gap = cur_ts - prev_ts
@@ -751,8 +771,10 @@ class PromptTracker:
             )
         if self.active_total_input_tokens > 0:
             self.last_committed_total_input_tokens = self.active_total_input_tokens
-        if self.committed_peak >= COMPACTION_PEAK_FLOOR_TOKENS and prompt < int(
-            self.committed_peak * COMPACTION_DROP_RATIO
+        if (
+            self.allow_ratio_fallback
+            and self.committed_peak >= COMPACTION_PEAK_FLOOR_TOKENS
+            and prompt < int(self.committed_peak * COMPACTION_DROP_RATIO)
         ):
             self.committed_compactions += 1
             self.committed_peak = prompt
@@ -770,8 +792,10 @@ class PromptTracker:
         latest_ts = self.last_committed_timestamp_seconds
         latest_ratio: float | None = None
         if active_prompt > 0:
-            if peak >= COMPACTION_PEAK_FLOOR_TOKENS and active_prompt < int(
-                peak * COMPACTION_DROP_RATIO
+            if (
+                self.allow_ratio_fallback
+                and peak >= COMPACTION_PEAK_FLOOR_TOKENS
+                and active_prompt < int(peak * COMPACTION_DROP_RATIO)
             ):
                 compactions += 1
                 peak = active_prompt
@@ -797,7 +821,7 @@ class PromptTracker:
                     min(prev_in, self.active_total_input_tokens)
                     if (
                         prev_in >= 2048
-                        and self.active_total_input_tokens >= int(prev_in * COMPACTION_DROP_RATIO)
+                        and self.active_total_input_tokens >= int(prev_in * _CACHE_SAMPLE_DROP_RATIO)
                     )
                     else self.active_total_input_tokens
                 )
@@ -825,7 +849,7 @@ class PromptTracker:
 
     def clone(self) -> PromptTracker:
         """Return a shallow copy used only when folding an incomplete non-newline-terminated EOF line."""
-        copied = PromptTracker()
+        copied = PromptTracker(allow_ratio_fallback=self.allow_ratio_fallback)
         copied.call_count = self.call_count
         copied.committed_peak = self.committed_peak
         copied.committed_compactions = self.committed_compactions

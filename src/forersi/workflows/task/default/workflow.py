@@ -78,7 +78,7 @@ from forersi.workflow_runtimes.knowledge.shared_docs import (
 )
 from forersi.workflow_runtimes.knowledge.skills import SnapshottedSkill
 from forersi.workflow_runtimes.monitoring.budget_pacing import redact_worker_budget_figures
-from forersi.workflow_runtimes.monitoring.member_snapshot import build_saved_member_state_entry
+from forersi.workflow_runtimes.monitoring.member_snapshot import SavedMemberSpec
 from forersi.workflow_runtimes.monitoring.sidebar_panes import sync_workflow_sidebar_panes
 from forersi.workflow_runtimes.monitoring.team_queueing import collect_team_queueing_snapshot
 from forersi.workflow_runtimes.runtime.agent_scheduler import AgentAllocation
@@ -1004,15 +1004,11 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             states[wg_name, ag_name] = live_state
         return states
 
-    def uninstantiated_member_state_entries(
-        self,
-        *,
-        paused_all: bool = False,
-    ) -> Sequence[dict[str, object]]:
-        """Return `agent_states.json` member entries for active slots whose agents have not spawned yet."""
+    def uninstantiated_member_state_specs(self) -> Sequence[SavedMemberSpec]:
+        """Return pure in-memory specs for active slots whose agents have not spawned yet."""
         if self.prior_state == WorkflowState.COMPLETED and not self.active_event.is_set():
             return ()
-        entries: list[dict[str, object]] = []
+        specs: list[SavedMemberSpec] = []
         for (
             wg_name,
             ag_name,
@@ -1024,19 +1020,17 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             group = self.workgroups.workgroups_by_name.get(wg_name)
             if group is not None and ag_name in group.agents:
                 continue
-            entries.append(
-                build_saved_member_state_entry(
-                    self,
+            specs.append(
+                SavedMemberSpec(
                     workgroup=wg_name,
                     agent_name=ag_name,
                     role_name=role_name,
                     state=live_state,
                     step=step,
                     item_ids=item_ids,
-                    paused_all=paused_all,
                 )
             )
-        return entries
+        return specs
 
     def owns_workgroup_member_names_externally(self, workgroup_name: str) -> bool:
         """Manage `explorers` and `experimenters` seat identities exclusively in per-slot state."""
@@ -1182,9 +1176,8 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         """Atomically persist `<session>/runtime/workflow/checkpoint.json`."""
         if self.standby or self.storage_abandoned:
             return
-        self.task.flush_elapsed()
         retired_records = self._collect_checkpoint_retired_records(self.checkpoint.retired_records)
-        self.checkpoint = self.checkpoint.model_copy(
+        snapshot = self.checkpoint.model_copy(
             update={
                 "agent_name_counters": dict(self.agent_scheduler.agent_name_counters),
                 "coordinator_name": self.workgroups.global_workgroup.saved_agent_names.get(
@@ -1216,7 +1209,19 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                 "coordinator_open_watchpoints": list(self.coordinator_open_watchpoints),
             }
         )
-        save_checkpoint(self.session_directory, self.checkpoint)
+        self.checkpoint = snapshot
+        checkpoint_json = snapshot.model_dump_json(indent=2, exclude_none=True) + "\n"
+        elapsed_snapshot = self.task.snapshot_elapsed_json()
+
+        def _flush() -> None:
+            if self.standby or self.storage_abandoned:
+                return
+            if elapsed_snapshot is not None:
+                elapsed_seq, elapsed_json = elapsed_snapshot
+                self.task.write_elapsed_json(elapsed_json, seq=elapsed_seq)
+            save_checkpoint(self.session_directory, serialized_json=checkpoint_json)
+
+        self.schedule_checkpoint_flush(_flush)
 
     def has_pending_closeout_request(self) -> bool:
         """Return `True` when a promoted candidate is awaiting `VERIFY_CLOSEOUT` sign-off."""

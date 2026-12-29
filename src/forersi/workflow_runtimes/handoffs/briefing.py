@@ -37,7 +37,11 @@ from typing import TYPE_CHECKING, Literal
 from loguru import logger
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from forersi.agent_runtimes.usage.store import COMPACTION_DROP_RATIO, COMPACTION_PEAK_FLOOR_TOKENS
+from forersi.agent_runtimes.usage.store import (
+    COMPACTION_DROP_RATIO,
+    COMPACTION_PEAK_FLOOR_TOKENS,
+    harness_has_explicit_compaction_events,
+)
 from forersi.utils.paths import exclusive_file_lock, replace_path, write_private_text
 from forersi.workflow_runtimes.knowledge.store import (
     KnowledgeStore,
@@ -540,12 +544,22 @@ def observe_agent_prompt_tokens(
     by_event = (
         compaction_events is not None and compaction_events > agent.observed_compaction_events
     )
-    by_ratio = (
+    runtime = getattr(agent, "agent_runtime", None)
+    harness_name = str(getattr(runtime, "harness_name", "") or "")
+    by_ratio = False
+    if (
         compaction_events is None
         and clamped_tokens > 0
-        and prior >= COMPACTION_PEAK_FLOOR_TOKENS
-        and clamped_tokens < int(prior * COMPACTION_DROP_RATIO)
-    )
+        and not harness_has_explicit_compaction_events(harness_name)
+    ):
+        auto_compact_fn = getattr(runtime, "effective_auto_compact_tokens", None)
+        raw_auto_compact = auto_compact_fn() if callable(auto_compact_fn) else None
+        peak_floor = (
+            max(COMPACTION_PEAK_FLOOR_TOKENS, int(raw_auto_compact * 0.70))
+            if isinstance(raw_auto_compact, int) and raw_auto_compact > 0
+            else COMPACTION_PEAK_FLOOR_TOKENS
+        )
+        by_ratio = prior >= peak_floor and clamped_tokens < int(prior * COMPACTION_DROP_RATIO)
     agent.last_observed_prompt_tokens = clamped_tokens
     if compaction_events is not None:
         agent.observed_compaction_events = max(agent.observed_compaction_events, compaction_events)

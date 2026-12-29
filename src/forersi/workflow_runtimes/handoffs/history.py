@@ -762,18 +762,19 @@ def _render_active_live_heritage_markdown(
         u_spine, full_qa = extract_human_dialogue_heritage(active_files)
         if not (u_spine or full_qa):
             return ""
+        deduped_qa = _deduplicate_live_heritage_entries(full_qa, is_human_chat_role=True)
         if u_spine:
             blocks.append(
                 "\n\n".join(
                     ["## 3. Active Shift Chronological User Input Spine (Verbatim)", *u_spine]
                 )
             )
-        if full_qa:
+        if deduped_qa:
             blocks.append(
                 "\n\n".join(
                     [
                         "## 4. Active Shift Pre-Compaction Visible Dialogue & Actions (100% Uncapped)",
-                        *full_qa,
+                        *deduped_qa,
                     ]
                 )
             )
@@ -782,15 +783,157 @@ def _render_active_live_heritage_markdown(
     full_steps = extract_settled_step_heritage(active_files)
     if not full_steps:
         return ""
+    deduped_steps = _deduplicate_live_heritage_entries(full_steps, is_human_chat_role=False)
     blocks.append(
         "\n\n".join(
             [
                 "## 3. Active Shift Pre-Compaction Settled Steps, Submissions & Notices (100% Uncapped)",
-                *full_steps,
+                *deduped_steps,
             ]
         )
     )
     return "\n\n".join(blocks).rstrip() + "\n"
+
+
+_MIN_DEDUP_PARAGRAPH_BYTES = 120
+
+
+def _fence_run(stripped: str) -> tuple[str, int, str] | None:
+    """Return `(fence_char, run_length, trailing_text)` when `stripped` starts with `>=3` `` ` `` or `~`."""
+    if not stripped or stripped[0] not in ("`", "~"):
+        return None
+    ch = stripped[0]
+    run = len(stripped) - len(stripped.lstrip(ch))
+    return (ch, run, stripped[run:]) if run >= 3 else None
+
+
+def _is_atx_heading(block: str) -> bool:
+    """Return `True` only for single-line ATX Markdown headings (`1..6` `#` + space/tab/EOL)."""
+    if "\n" in block:
+        return False
+    stripped = block.lstrip()
+    hashes = len(stripped) - len(stripped.lstrip("#"))
+    return 1 <= hashes <= 6 and (hashes == len(stripped) or stripped[hashes] in (" ", "\t"))
+
+
+def _split_prose_blocks(prose: str) -> list[tuple[str, bool]]:
+    """Split `prose` into `(block, is_fenced)` paragraphs while keeping fenced code blocks intact."""
+    blocks: list[tuple[str, bool]] = []
+    buf: list[str] = []
+    fence_char = ""
+    fence_len = 0
+    has_fence = False
+    for line in prose.splitlines():
+        stripped = line.lstrip()
+        fence = _fence_run(stripped)
+        if not fence_char and fence is not None and (fence[0] == "~" or "`" not in fence[2]):
+            fence_char, fence_len, has_fence = fence[0], fence[1], True
+            buf.append(line)
+        elif (
+            fence_char
+            and fence is not None
+            and fence[0] == fence_char
+            and fence[1] >= fence_len
+            and not fence[2].strip()
+        ):
+            fence_char, fence_len = "", 0
+            buf.append(line)
+        elif not fence_char and not line.strip():
+            if buf:
+                blocks.append(("\n".join(buf).strip(), has_fence))
+                buf.clear()
+                has_fence = False
+        else:
+            buf.append(line)
+    if buf:
+        blocks.append(("\n".join(buf).strip(), has_fence))
+    return blocks
+
+
+def _split_assistant_prose(entry: str, *, is_human_chat_role: bool) -> tuple[str, str, str]:
+    """Split a heritage entry into `(preserved_prefix, marker, assistant_prose)` without regexes."""
+    if not is_human_chat_role:
+        lines = entry.splitlines()
+        if not lines or not lines[0].startswith("Settled step "):
+            return entry, "", ""
+        for idx in range(1, len(lines)):
+            line = lines[idx]
+            if line.startswith("- Final conclusion:"):
+                prefix = "\n".join(lines[:idx]).rstrip()
+                head = line[len("- Final conclusion:") :].lstrip()
+                tail = "\n".join(lines[idx + 1 :])
+                body = f"{head}\n{tail}".strip() if head and tail else (head or tail).strip()
+                return prefix, "- Final conclusion:", body
+            if not line.startswith(("- Incoming notice:", "- Submitted:")):
+                break
+        return entry, "", ""
+
+    first_line = entry.partition("\n")[0]
+    if not first_line.startswith("Turn ") or not first_line.endswith(
+        ("(User):", "(Autonomous Coordinator):")
+    ):
+        return entry, "", ""
+    turn_no = first_line.split(" ", 2)[1]
+    marker = f"Turn {turn_no} (Assistant):"
+    needle = f"\n{marker}\n"
+    pos = entry.rfind(needle)
+    if pos < 0:
+        return entry, "", ""
+    return entry[:pos].rstrip(), marker, entry[pos + len(needle) :].strip()
+
+
+def _deduplicate_live_heritage_entries(
+    entries: Sequence[str],
+    *,
+    is_human_chat_role: bool,
+) -> tuple[str, ...]:
+    """Fold exact cross-turn duplicate long paragraphs across assistant prose, keeping the latest copy."""
+    if len(entries) <= 1:
+        return tuple(entries)
+    seen_across_turns: set[str] = set()
+    kept_reversed: list[str] = []
+
+    for entry in reversed(entries):
+        prefix, marker, body = _split_assistant_prose(entry, is_human_chat_role=is_human_chat_role)
+        if not marker or not body:
+            kept_reversed.append(entry)
+            continue
+        turn_seen: set[str] = set()
+        kept_blocks: list[tuple[str, bool, bool]] = []
+        for block, is_fenced in _split_prose_blocks(body):
+            is_heading = _is_atx_heading(block)
+            norm = " ".join(block.split())
+            dedup_eligible = (
+                not is_fenced
+                and not is_heading
+                and len(norm.encode("utf-8")) >= _MIN_DEDUP_PARAGRAPH_BYTES
+            )
+            if dedup_eligible and norm in seen_across_turns:
+                if kept_blocks and kept_blocks[-1][1]:
+                    kept_blocks[-1] = (kept_blocks[-1][0], True, True)
+                continue
+            kept_blocks.append((block, is_heading, False))
+            if dedup_eligible:
+                turn_seen.add(norm)
+        seen_across_turns.update(turn_seen)
+        pruned_blocks = [
+            block
+            for idx, (block, is_heading, had_drop) in enumerate(kept_blocks)
+            if not (
+                is_heading
+                and had_drop
+                and (idx + 1 >= len(kept_blocks) or kept_blocks[idx + 1][1])
+            )
+        ]
+        rebuilt_body = "\n\n".join(pruned_blocks).strip()
+        if not rebuilt_body:
+            kept_reversed.append(entry)
+            continue
+        sep = "\n" if is_human_chat_role else " "
+        rebuilt = f"{prefix}\n{marker}{sep}{rebuilt_body}" if prefix else f"{marker}{sep}{rebuilt_body}"
+        kept_reversed.append(rebuilt)
+
+    return tuple(reversed(kept_reversed))
 
 
 def _summarize_shift_all_turns(shift_path: Path, *, char_budget: int) -> tuple[int, int, str]:

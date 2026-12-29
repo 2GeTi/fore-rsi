@@ -80,7 +80,6 @@ from forersi.workflow_runtimes.workspaces.reclamation import (
     WorkspaceReplacement,
     promote_provisioned_workspace,
     provision_workspace_from_parent,
-    reclaim_retired_workspaces,
     resolve_parent_checkout_source,
 )
 
@@ -1893,13 +1892,7 @@ class ExplorerAgent(BaseAgent):
                     )
                     retired_any = True
         if retired_any:
-            await asyncio.to_thread(
-                reclaim_retired_workspaces,
-                self.workflow.exploration_pool,
-                self.workflow.workspaces_directory,
-                protected_parent_ids=self.workflow.live_protected_workspace_ids(),
-                shared_cache=self.workflow.shared_cache,
-            )
+            self.workflow.request_workspace_reclamation()
 
 
 # ------------------------------------------------------------------

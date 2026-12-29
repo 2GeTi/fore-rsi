@@ -64,7 +64,6 @@ from forersi.workflow_runtimes.workspaces.provisioning import (
 from forersi.workflow_runtimes.workspaces.reclamation import (
     archive_pool_item_workspace,
     provision_workspace_from_parent,
-    reclaim_retired_workspaces,
     register_active_switch_temp_path,
     unregister_active_switch_temp_path,
 )
@@ -1631,13 +1630,7 @@ class ExplorerPoolDriver:
         slot.prose_fix_used = False
         slot.feedback = None
         slot.mark_prenode_settled(self.workflow.task.elapsed_seconds)
-        await asyncio.to_thread(
-            reclaim_retired_workspaces,
-            self.workflow.exploration_pool,
-            self.workflow.workspaces_directory,
-            protected_parent_ids=self.workflow.live_protected_workspace_ids(),
-            shared_cache=self.workflow.shared_cache,
-        )
+        self.workflow.request_workspace_reclamation()
         self.wake_all()
 
     def should_route_slot_to_impasse_study(

@@ -328,9 +328,7 @@ class SidecarCheckerWorkflow(
                                 self.checkpoint.pending_batch_verdicts[
                                     verdict.exploration_item_id
                                 ] = verdict.model_dump(mode="json")
-                            snapshot = self.snapshot_checkpoint_for_save()
-                            if snapshot is not None:
-                                await asyncio.to_thread(self.flush_checkpoint_snapshot, snapshot)
+                            await self.save_checkpoint_now()
                     finally:
                         for verify_dir in provisioned_dirs:
                             with suppress(OSError, subprocess.SubprocessError):
@@ -377,9 +375,7 @@ class SidecarCheckerWorkflow(
                 published_review_number,
             )
             self.checkpoint.pending_batch_verdicts.clear()
-            snapshot = self.snapshot_checkpoint_for_save()
-            if snapshot is not None:
-                await asyncio.to_thread(self.flush_checkpoint_snapshot, snapshot)
+            await self.save_checkpoint_now()
 
     # ------------------------------------------------------------------
     # Read-only target pool, directory access, and prompt context queries
@@ -953,9 +949,7 @@ class SidecarCheckerWorkflow(
                         )
             if wake_reason not in self.checkpoint.pending_wake_reasons:
                 self.checkpoint.pending_wake_reasons.append(wake_reason)
-            snapshot = self.snapshot_checkpoint_for_save()
-            if snapshot is not None:
-                await asyncio.to_thread(self.flush_checkpoint_snapshot, snapshot)
+            await self.save_checkpoint_now()
         self.notify_operator_interrupt()
 
     async def deliver_lead_steering(
@@ -996,9 +990,7 @@ class SidecarCheckerWorkflow(
     async def record_active_checker_seats(self) -> None:
         """Persist all active and reserved `checkers` workgroup seats atomically under `_steering_lock`."""
         async with self._steering_lock:
-            snapshot = self.snapshot_checkpoint_for_save()
-            if snapshot is not None:
-                await asyncio.to_thread(self.flush_checkpoint_snapshot, snapshot)
+            await self.save_checkpoint_now()
         self.publish_agent_states()
 
     async def acquire_steering_context(
@@ -1041,9 +1033,7 @@ class SidecarCheckerWorkflow(
                 self.checkpoint.pending_feedback = transient_feedback
                 needs_save = True
             if needs_save:
-                snapshot = self.snapshot_checkpoint_for_save()
-                if snapshot is not None:
-                    await asyncio.to_thread(self.flush_checkpoint_snapshot, snapshot)
+                await self.save_checkpoint_now()
             combined_parts = [*durable_directives, *feedback_parts]
             merged_feedback = "\n\n".join(combined_parts) if combined_parts else None
 
@@ -1084,9 +1074,7 @@ class SidecarCheckerWorkflow(
             if next_feedback == self.checkpoint.pending_feedback:
                 return
             self.checkpoint.pending_feedback = next_feedback
-            snapshot = self.snapshot_checkpoint_for_save()
-            if snapshot is not None:
-                await asyncio.to_thread(self.flush_checkpoint_snapshot, snapshot)
+            await self.save_checkpoint_now()
 
     async def _collect_standalone_directive_texts(self, target_dir: Path) -> tuple[str, ...]:
         """Gather standalone `--task`, local `operator_intent.md`, and `pending_feedback` texts."""

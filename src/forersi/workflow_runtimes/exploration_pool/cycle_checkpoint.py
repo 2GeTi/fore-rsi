@@ -20,11 +20,7 @@ from loguru import logger
 from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from forersi.agent_runtimes import find_saved_member_harnesses
-from forersi.agent_runtimes.usage.saved_transcript import (
-    discover_saved_members,
-    list_saved_member_transcript_files,
-)
+from forersi.agent_runtimes.usage.saved_transcript import discover_saved_members
 from forersi.agent_runtimes.usage.store import parse_member_seat_and_generation
 from forersi.config import WorkflowConfig
 from forersi.sessions.location import rebase_session_internal_path
@@ -38,7 +34,7 @@ from forersi.workflow_runtimes.handoffs.briefing import (
     utf8_clip,
 )
 from forersi.workflow_runtimes.handoffs.roster import reconcile_checkpoint_seat_rosters
-from forersi.workflow_runtimes.monitoring.member_snapshot import build_saved_member_state_entry
+from forersi.workflow_runtimes.monitoring.member_snapshot import SavedMemberSpec
 from forersi.workflow_runtimes.monitoring.telemetry_snapshot import write_workflow_telemetry_summary
 from forersi.workflow_runtimes.monitoring.watchdog_reports import WatchdogReports
 from forersi.workflow_runtimes.state_graph import StepModelValidator
@@ -64,7 +60,7 @@ __all__ = [
     "build_paused_checkpoint_members",
     "build_saved_live_member_states",
     "build_saved_workgroup_member_names",
-    "build_uninstantiated_member_state_entries",
+    "build_uninstantiated_member_state_specs",
     "calibrate_scheduler_seat_counters",
     "configured_role_quota_cap",
     "flush_checkpoint_snapshot",
@@ -374,18 +370,28 @@ def load_pool_checkpoint[CheckpointT: LeadCheckerCheckpoint](
     return checkpoint_cls.model_validate(raw)
 
 
-def save_pool_checkpoint(session_directory: Path, checkpoint: BaseModel) -> None:
+def save_pool_checkpoint(
+    session_directory: Path,
+    checkpoint: BaseModel | None = None,
+    *,
+    serialized_json: str | None = None,
+) -> None:
     """Atomically write `checkpoint` to `<session>/runtime/workflow/checkpoint.json`.
 
     Called by `flush_checkpoint_snapshot` and `reset_paused_stop_checkpoint`. Uses private temp-file
     replacement via `write_private_text` so interrupted writes never tear `checkpoint.json`.
     """
+    if serialized_json is None:
+        if checkpoint is None:
+            raise ValueError(
+                "save_pool_checkpoint requires either `checkpoint` or `serialized_json`."
+            )
+        serialized_json = (
+            json.dumps(checkpoint.model_dump(mode="json"), ensure_ascii=False, indent=2) + "\n"
+        )
     path = _pool_checkpoint_path(session_directory)
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    write_private_text(
-        path,
-        json.dumps(checkpoint.model_dump(mode="json"), ensure_ascii=False, indent=2) + "\n",
-    )
+    write_private_text(path, serialized_json)
 
 
 def reset_paused_stop_checkpoint(
@@ -478,27 +484,43 @@ def build_checkpoint_snapshot[CheckpointT: LeadCheckerCheckpoint](
         "coordinator_open_watchpoints": list(workflow.coordinator_open_watchpoints),
     }
     workflow.checkpoint = workflow.checkpoint.model_copy(update=checkpoint_updates)
-    return workflow.checkpoint
+    return workflow.checkpoint.model_copy(deep=True)
 
 
 def flush_checkpoint_snapshot(
     workflow: LeadCheckerPoolWorkflow[Any],
-    snapshot: LeadCheckerCheckpoint,
+    snapshot: LeadCheckerCheckpoint | None = None,
+    *,
+    checkpoint_json: str | None = None,
+    elapsed_snapshot: tuple[int, str] | None = None,
+    telemetry_lines: Sequence[str] | None = None,
 ) -> None:
-    """Write an immutable `snapshot` and active elapsed time atomically to disk.
+    """Write an immutable checkpoint snapshot and active elapsed time atomically to disk.
 
-    Safe to call via `asyncio.to_thread` after `build_checkpoint_snapshot` ran on the event loop.
-    Preserves the invariant that `standby` and `storage_abandoned` sessions never overwrite disk
-    checkpoints or telemetry summaries.
+    Safe to call via `asyncio.to_thread` after event-loop capture. Preserves the invariant that
+    `standby` and `storage_abandoned` sessions never overwrite disk checkpoints or telemetry summaries.
     """
     if workflow.standby or workflow.storage_abandoned:
         return
-    workflow.task.flush_elapsed()
-    save_pool_checkpoint(workflow.session_directory, snapshot)
+    if elapsed_snapshot is not None:
+        elapsed_seq, elapsed_json = elapsed_snapshot
+        workflow.task.write_elapsed_json(elapsed_json, seq=elapsed_seq)
+    elif checkpoint_json is None:
+        workflow.task.flush_elapsed()
+    save_pool_checkpoint(
+        workflow.session_directory,
+        snapshot,
+        serialized_json=checkpoint_json,
+    )
     if workflow.has_owned_exploration_pool():
+        lines = (
+            telemetry_lines
+            if telemetry_lines is not None
+            else workflow.telemetry_progress_lines()
+        )
         write_workflow_telemetry_summary(
             workflow.session_directory,
-            workflow.telemetry_progress_lines(),
+            lines,
             uses_experimenter="Experimenter" in workflow.agent_roles,
         )
 
@@ -742,15 +764,13 @@ def build_saved_workgroup_member_names(
     return tuple(dict.fromkeys(name for name in names if name))
 
 
-def build_uninstantiated_member_state_entries(
+def build_uninstantiated_member_state_specs(
     workflow: LeadCheckerPoolWorkflow[Any],
-    *,
-    paused_all: bool = False,
-) -> list[dict[str, object]]:
-    """Return `agent_states.json` member entries for saved lead/checker members not yet spawned."""
+) -> list[SavedMemberSpec]:
+    """Return pure in-memory active and retired-candidate specs for saved lead/checker seats."""
     if workflow.prior_state == WorkflowState.COMPLETED and not workflow.active_event.is_set():
         return []
-    entries: list[dict[str, object]] = []
+    specs: list[SavedMemberSpec] = []
     seen_pairs: set[tuple[str, str]] = set()
     obs_cid = getattr(workflow.checkpoint, "observing_candidate_id", None)
     lead_item_ids = (str(obs_cid),) if isinstance(obs_cid, str) and obs_cid else ()
@@ -783,15 +803,13 @@ def build_uninstantiated_member_state_entries(
             if group is not None and member_name in group.agents:
                 continue
             seen_pairs.add((wg_name, member_name))
-            entries.append(
-                build_saved_member_state_entry(
-                    workflow,
+            specs.append(
+                SavedMemberSpec(
                     workgroup=wg_name,
                     agent_name=member_name,
                     role_name=role_cls.role_name,
                     state=idle_state,
                     item_ids=item_ids,
-                    paused_all=paused_all,
                 )
             )
         for saved_member in _saved_role_member_names(workflow, wg_name, role_cls):
@@ -799,21 +817,18 @@ def build_uninstantiated_member_state_entries(
                 continue
             if group is not None and saved_member in group.agents:
                 continue
-            if not _is_retired_member_name(
-                workflow, wg_name, saved_member
-            ) and _has_saved_member_history(workflow, wg_name, saved_member):
+            if not _is_retired_member_name(workflow, wg_name, saved_member):
                 seen_pairs.add((wg_name, saved_member))
-                entries.append(
-                    build_saved_member_state_entry(
-                        workflow,
+                specs.append(
+                    SavedMemberSpec(
                         workgroup=wg_name,
                         agent_name=saved_member,
                         role_name=role_cls.role_name,
                         state="retired",
-                        paused_all=paused_all,
+                        require_saved_history=True,
                     )
                 )
-    return entries
+    return specs
 
 
 def build_paused_checkpoint_members(
@@ -949,21 +964,6 @@ def _is_retired_member_name(
         return True
     group = workflow.workgroups.workgroups_by_name.get(workgroup_name)
     return group is not None and group.is_member_retired(agent_name)
-
-
-def _has_saved_member_history(
-    workflow: LeadCheckerPoolWorkflow[Any],
-    workgroup_name: str,
-    agent_name: str,
-) -> bool:
-    return bool(
-        find_saved_member_harnesses(workflow.session_directory, workgroup_name, agent_name)
-        or list_saved_member_transcript_files(
-            workflow.session_directory,
-            workgroup_name,
-            agent_name,
-        )
-    )
 
 
 def _saved_role_member_names(

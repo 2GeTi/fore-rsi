@@ -361,6 +361,7 @@ async def execute_workflow_run(workflow: BaseWorkflow, workspace_id: str) -> Wor
     try:
         async with workflow.subflow_tasks:
             try:
+                workflow.async_persistence_enabled = not workflow.standby
                 raw_outcome = await workflow.run_workflow(workspace_id)
             except BaseException as exc:
                 settlement_ctl.latch_exception(workflow, exc)
@@ -381,6 +382,7 @@ async def execute_workflow_run(workflow: BaseWorkflow, workspace_id: str) -> Wor
                     settlement_ctl.latch_outcome(workflow, completed=not is_paused)
             finally:
                 workflow.shutting_down = True
+                workflow.async_persistence_enabled = False
                 workflow.pausing_on_shutdown = settlement_ctl.is_pausing(
                     workflow,
                     raw_outcome=raw_outcome,
@@ -388,7 +390,10 @@ async def execute_workflow_run(workflow: BaseWorkflow, workspace_id: str) -> Wor
                 if workflow.pausing_on_shutdown:
                     workflow.mark_session_stopping_mode("pause")
                     workflow.publish_agent_states(paused_all=True)
-                await run_teardown_sequence(workflow.close_workflow)
+                await run_teardown_sequence(
+                    workflow.drain_background_persistence,
+                    workflow.close_workflow,
+                )
     except BaseException as exc:
         settlement_ctl.latch_exception(workflow, exc)
         if not settlement_ctl.is_latched and isinstance(exc, asyncio.CancelledError):
@@ -397,8 +402,10 @@ async def execute_workflow_run(workflow: BaseWorkflow, workspace_id: str) -> Wor
                 raw_outcome = WorkflowState.STOPPED
     finally:
         workflow.shutting_down = True
+        workflow.async_persistence_enabled = False
 
         async def _complete_run_teardown() -> None:
+            await workflow.drain_background_persistence()
             settled_state = settlement_ctl.apply_before_persistence(
                 workflow,
                 fallback_outcome=raw_outcome,

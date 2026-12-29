@@ -298,12 +298,18 @@ def load_checkpoint(session_directory: Path) -> TaskDefaultWorkflowCheckpoint:
     return checkpoint
 
 
-def save_checkpoint(session_directory: Path, checkpoint: TaskDefaultWorkflowCheckpoint) -> None:
-    """Atomically write `<session>/runtime/workflow/checkpoint.json`."""
-    write_private_text(
-        checkpoint_file_path(session_directory),
-        checkpoint.model_dump_json(indent=2, exclude_none=True) + "\n",
-    )
+def save_checkpoint(
+    session_directory: Path,
+    checkpoint: TaskDefaultWorkflowCheckpoint | None = None,
+    *,
+    serialized_json: str | None = None,
+) -> None:
+    """Atomically write `<session>/runtime/workflow/checkpoint.json` from a model or pre-serialized JSON."""
+    if serialized_json is None:
+        if checkpoint is None:
+            raise ValueError("save_checkpoint requires either `checkpoint` or `serialized_json`.")
+        serialized_json = checkpoint.model_dump_json(indent=2, exclude_none=True) + "\n"
+    write_private_text(checkpoint_file_path(session_directory), serialized_json)
 
 
 def scan_harness_members(harness_directory: Path) -> set[tuple[str, str]]:

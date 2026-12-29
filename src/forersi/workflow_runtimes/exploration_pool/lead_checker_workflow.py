@@ -16,6 +16,7 @@ Workflows built around one continuous warm lead role paired with an independent 
 from __future__ import annotations
 
 import asyncio
+import json
 from abc import abstractmethod
 from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from contextlib import suppress
@@ -49,7 +50,7 @@ from forersi.workflow_runtimes.exploration_pool.cycle_checkpoint import (
     build_paused_checkpoint_members,
     build_saved_live_member_states,
     build_saved_workgroup_member_names,
-    build_uninstantiated_member_state_entries,
+    build_uninstantiated_member_state_specs,
     calibrate_scheduler_seat_counters,
     flush_checkpoint_snapshot,
     load_pool_checkpoint,
@@ -80,6 +81,7 @@ from forersi.workflow_runtimes.handoffs.briefing import (
 from forersi.workflow_runtimes.handoffs.turn_errors import AgentQuotaExhaustedError
 from forersi.workflow_runtimes.knowledge.shared_docs import SharedDocs
 from forersi.workflow_runtimes.monitoring.budget_pacing import redact_worker_budget_figures
+from forersi.workflow_runtimes.monitoring.member_snapshot import SavedMemberSpec
 from forersi.workflow_runtimes.monitoring.sidebar_panes import sync_workflow_sidebar_panes
 from forersi.workflow_runtimes.runtime.agent_scheduler import (
     AgentAllocation,
@@ -559,13 +561,9 @@ class LeadCheckerPoolWorkflow[
             )
         )
 
-    def uninstantiated_member_state_entries(
-        self,
-        *,
-        paused_all: bool = False,
-    ) -> Sequence[dict[str, object]]:
-        """Return `agent_states.json` member entries for saved lead/checker members not yet spawned."""
-        return build_uninstantiated_member_state_entries(self, paused_all=paused_all)
+    def uninstantiated_member_state_specs(self) -> Sequence[SavedMemberSpec]:
+        """Return pure in-memory specs for saved lead/checker members not yet spawned."""
+        return build_uninstantiated_member_state_specs(self)
 
     def paused_checkpoint_members(self) -> set[tuple[str, str]]:
         """Return `(workgroup_name, agent_name)` pairs active at pause when not `COMPLETED`."""
@@ -1203,15 +1201,33 @@ class LeadCheckerPoolWorkflow[
         retired_records = self._collect_checkpoint_retired_records(self.checkpoint.retired_records)
         return build_checkpoint_snapshot(self, retired_records=retired_records)
 
-    def flush_checkpoint_snapshot(self, snapshot: CheckpointT) -> None:
-        """Write an immutable `snapshot` of `self.checkpoint` and active elapsed time atomically to disk."""
-        flush_checkpoint_snapshot(self, snapshot)
+    def _build_checkpoint_flush(self, snapshot: CheckpointT) -> Callable[[], None]:
+        """Serialize `snapshot`, elapsed clock, and optional telemetry lines purely on the event loop."""
+        checkpoint_json = (
+            json.dumps(snapshot.model_dump(mode="json"), ensure_ascii=False, indent=2) + "\n"
+        )
+        elapsed_snapshot = self.task.snapshot_elapsed_json()
+        telemetry_lines: tuple[str, ...] | None = (
+            tuple(self.telemetry_progress_lines()) if self.has_owned_exploration_pool() else None
+        )
+        return lambda: flush_checkpoint_snapshot(
+            self,
+            checkpoint_json=checkpoint_json,
+            elapsed_snapshot=elapsed_snapshot,
+            telemetry_lines=telemetry_lines,
+        )
 
     def save_checkpoint(self) -> None:
         """Persist `self.checkpoint` and active elapsed runtime atomically to `checkpoint.json`."""
         snapshot = self.snapshot_checkpoint_for_save()
         if snapshot is not None:
-            self.flush_checkpoint_snapshot(snapshot)
+            self.schedule_checkpoint_flush(self._build_checkpoint_flush(snapshot))
+
+    async def save_checkpoint_now(self) -> None:
+        """Snapshot on the event loop and await a guarded off-loop flush to `checkpoint.json`."""
+        snapshot = self.snapshot_checkpoint_for_save()
+        if snapshot is not None:
+            await self.flush_checkpoint_now(self._build_checkpoint_flush(snapshot))
 
     # ------------------------------------------------------------------
     # Watchdog intervention execution and attached-sidecar prompt rendering
@@ -1506,9 +1522,7 @@ class LeadCheckerPoolWorkflow[
             required_role_names=(self.lead_role_cls.role_name, self.checker_role_cls.role_name),
         )
         if invalidated or demoted or updated_quotas:
-            snapshot = self.snapshot_checkpoint_for_save()
-            if snapshot is not None:
-                await asyncio.to_thread(self.flush_checkpoint_snapshot, snapshot)
+            await self.save_checkpoint_now()
             if demoted and on_demoted is not None:
                 await on_demoted()
             if demoted or updated_quotas:

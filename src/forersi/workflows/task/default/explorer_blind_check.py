@@ -48,10 +48,7 @@ from forersi.workflow_runtimes.handoffs.turn_errors import (
     is_conversation_local_turn_fault,
     is_wall_clock_turn_timeout,
 )
-from forersi.workflow_runtimes.workspaces.reclamation import (
-    archive_pool_item_workspace,
-    reclaim_retired_workspaces,
-)
+from forersi.workflow_runtimes.workspaces.reclamation import archive_pool_item_workspace
 from forersi.workflows.sidecar.checker.checker import PublicationCandidateSpec
 
 from .checkpoint import EXPLORERS_WORKGROUP_NAME
@@ -452,13 +449,7 @@ class ExplorerBlindCheckRunner:
         slot.prose_fix_used = False
         slot.feedback = None
         slot.mark_prenode_settled(wf.task.elapsed_seconds)
-        await asyncio.to_thread(
-            reclaim_retired_workspaces,
-            wf.exploration_pool,
-            wf.workspaces_directory,
-            protected_parent_ids=wf.live_protected_workspace_ids(),
-            shared_cache=wf.shared_cache,
-        )
+        wf.request_workspace_reclamation()
         next_step = (
             ExplorerStep.STUDY_PRIMARY
             if driver.should_route_slot_to_impasse_study(slot)

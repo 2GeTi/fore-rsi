@@ -12,6 +12,7 @@ budget cap, or Checker-confirmed stop condition via `wait_for_stop()`.
 
 import asyncio
 import json
+import threading
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -486,6 +487,9 @@ class Task:
         self.active_since: float | None = None
         self.auto_start_clock = auto_start_clock
         self.recorded_stop: TaskStop | None = None
+        self._elapsed_lock = threading.Lock()
+        self._elapsed_latest_seq = 0
+        self._elapsed_written_seq = 0
         self.load_persisted_state()
 
     # ------------------------------------------------------------------
@@ -1014,10 +1018,10 @@ class Task:
             self.active_window_wall_start = None
         self.flush_elapsed()
 
-    def flush_elapsed(self) -> None:
-        """Persist total accumulated active seconds and `active_windows` to `elapsed.json`."""
-        if not self.task_revisions or not self.directory.is_dir():
-            return
+    def snapshot_elapsed_json(self) -> tuple[int, str] | None:
+        """Serialize total accumulated active seconds and `active_windows` with a monotonic sequence."""
+        if not self.task_revisions:
+            return None
         now_elapsed = round(self.elapsed_seconds, 3)
         windows_out = list(self.active_windows)
         if (
@@ -1037,10 +1041,31 @@ class Task:
         payload: dict[str, object] = {"elapsed_seconds": now_elapsed}
         if windows_out:
             payload["active_windows"] = [asdict(w) for w in windows_out]
-        write_private_text(
-            self.directory / TASK_ELAPSED_FILENAME,
-            json.dumps(payload, indent=2) + "\n",
-        )
+        payload_json = json.dumps(payload, indent=2) + "\n"
+        with self._elapsed_lock:
+            self._elapsed_latest_seq += 1
+            return (self._elapsed_latest_seq, payload_json)
+
+    def write_elapsed_json(self, payload_json: str, *, seq: int | None = None) -> None:
+        """Atomically persist `payload_json` under `_elapsed_lock`, skipping older sequence snapshots."""
+        if not self.directory.is_dir():
+            return
+        with self._elapsed_lock:
+            if seq is not None and seq < self._elapsed_written_seq:
+                return
+            write_private_text(self.directory / TASK_ELAPSED_FILENAME, payload_json)
+            if seq is not None:
+                self._elapsed_written_seq = max(self._elapsed_written_seq, seq)
+            else:
+                self._elapsed_latest_seq += 1
+                self._elapsed_written_seq = self._elapsed_latest_seq
+
+    def flush_elapsed(self) -> None:
+        """Persist total accumulated active seconds and `active_windows` to `elapsed.json`."""
+        snapshot = self.snapshot_elapsed_json()
+        if snapshot is not None:
+            seq, payload_json = snapshot
+            self.write_elapsed_json(payload_json, seq=seq)
 
     def clear_stop(self) -> None:
         """Clear a latched `TaskStop` and remove `runtime/task/stop.json` when resuming with an updated task."""
