@@ -48,6 +48,7 @@ if TYPE_CHECKING:
         ExplorationSubmission,
         validate_and_select_parent_anchors,
     )
+    from forersi.workflow_runtimes.exploration_pool.coordinator import BaseCoordinatorAgent
     from forersi.workflow_runtimes.exploration_pool.cycle_checkpoint import LeadCheckerCheckpoint
     from forersi.workflow_runtimes.exploration_pool.lead_checker_workflow import (
         LeadCheckerPoolWorkflow,
@@ -60,10 +61,7 @@ if TYPE_CHECKING:
         TaskStop,
         TaskSubmission,
     )
-    from forersi.workflow_runtimes.exploration_pool.task_pool_workflow import (
-        BaseCoordinatorAgent,
-        TaskPoolWorkflow,
-    )
+    from forersi.workflow_runtimes.exploration_pool.task_pool_workflow import TaskPoolWorkflow
     from forersi.workflow_runtimes.handoffs.briefing import (
         MAX_TURN1_BRIEFING_BYTES,
         AttributionCategory,
@@ -176,7 +174,7 @@ LAZY_EXPORTS = {
     "AgentState": "forersi.workflow_runtimes.base_agent:AgentState",
     "AttributionCategory": "forersi.workflow_runtimes.handoffs.briefing:AttributionCategory",
     "BaseAgent": "forersi.workflow_runtimes.base_agent:BaseAgent",
-    "BaseCoordinatorAgent": "forersi.workflow_runtimes.exploration_pool.task_pool_workflow:BaseCoordinatorAgent",
+    "BaseCoordinatorAgent": "forersi.workflow_runtimes.exploration_pool.coordinator:BaseCoordinatorAgent",
     "BaseWorkflow": "forersi.workflow_runtimes.base_workflow:BaseWorkflow",
     "BriefingKind": "forersi.workflow_runtimes.handoffs.briefing:BriefingKind",
     "CompanionAsset": "forersi.workflow_runtimes.knowledge.store:CompanionAsset",

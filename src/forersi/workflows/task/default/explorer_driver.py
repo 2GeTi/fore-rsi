@@ -49,7 +49,7 @@ from forersi.workflow_runtimes.exploration_pool import (
     measure_self_retire_escalation,
     summarize_evaluation_turnaround_telemetry,
 )
-from forersi.workflow_runtimes.exploration_pool.task_pool_workflow import (
+from forersi.workflow_runtimes.exploration_pool.operator_intent import (
     operator_intent_digest,
     operator_intent_file_path,
 )

@@ -22,7 +22,7 @@ from forersi.workflow_runtimes.exploration_pool import (
     is_unprobed_draft_retirement,
 )
 from forersi.workflow_runtimes.exploration_pool.cycle_checkpoint import has_active_role_quota
-from forersi.workflow_runtimes.exploration_pool.task_pool_workflow import operator_intent_file_path
+from forersi.workflow_runtimes.exploration_pool.operator_intent import operator_intent_file_path
 from forersi.workflow_runtimes.handoffs.briefing import (
     DeadEndAutopsy,
     Turn1Briefing,

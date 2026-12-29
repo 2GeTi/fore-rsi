@@ -37,6 +37,7 @@ from forersi.workflow_runtimes.exploration_pool import (
     ExplorationItem,
     ExplorationPool,
 )
+from forersi.workflow_runtimes.exploration_pool.coordinator import BaseCoordinatorAgent
 from forersi.workflow_runtimes.exploration_pool.coordinator_loop import (
     run_resident_coordinator_loop,
 )
@@ -66,13 +67,12 @@ from forersi.workflow_runtimes.exploration_pool.lead_failover import (
     rotate_lead_if_needed,
     run_resilient_checker_turn,
 )
-from forersi.workflow_runtimes.exploration_pool.task import TaskRevision, TaskStop
-from forersi.workflow_runtimes.exploration_pool.task_pool_workflow import (
-    BaseCoordinatorAgent,
-    TaskPoolWorkflow,
+from forersi.workflow_runtimes.exploration_pool.operator_intent import (
     format_operator_steering_directive,
     record_operator_intent,
 )
+from forersi.workflow_runtimes.exploration_pool.task import TaskRevision, TaskStop
+from forersi.workflow_runtimes.exploration_pool.task_pool_workflow import TaskPoolWorkflow
 from forersi.workflow_runtimes.handoffs.briefing import (
     HandoffSection,
     Turn1Briefing,
@@ -1506,7 +1506,9 @@ class LeadCheckerPoolWorkflow[
             required_role_names=(self.lead_role_cls.role_name, self.checker_role_cls.role_name),
         )
         if invalidated or demoted or updated_quotas:
-            await asyncio.to_thread(self.save_checkpoint)
+            snapshot = self.snapshot_checkpoint_for_save()
+            if snapshot is not None:
+                await asyncio.to_thread(self.flush_checkpoint_snapshot, snapshot)
             if demoted and on_demoted is not None:
                 await on_demoted()
             if demoted or updated_quotas:

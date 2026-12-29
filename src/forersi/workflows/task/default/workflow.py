@@ -78,12 +78,14 @@ from forersi.workflow_runtimes.exploration_pool.coordinator_loop import (
     run_resident_coordinator_loop,
     write_coordinator_register,
 )
+from forersi.workflow_runtimes.exploration_pool.operator_intent import (
+    operator_intent_file_path,
+    record_operator_intent,
+)
 from forersi.workflow_runtimes.exploration_pool.task import TaskRevision, TaskStop
 from forersi.workflow_runtimes.exploration_pool.task_pool_workflow import (
     SESSION_RECOVERY_COALESCE_KEY,
     TaskPoolWorkflow,
-    operator_intent_file_path,
-    record_operator_intent,
 )
 from forersi.workflow_runtimes.exploration_pool.task_state import (
     ExplorationCadencePolicy,

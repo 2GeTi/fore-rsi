@@ -31,15 +31,15 @@ from forersi.workflow_runtimes.evaluation.report import (
     validate_local_evidence,
 )
 from forersi.workflow_runtimes.exploration_pool import ExplorationItem, ExplorationPool
+from forersi.workflow_runtimes.exploration_pool.coordinator import BaseCoordinatorAgent
 from forersi.workflow_runtimes.exploration_pool.lead_tools import (
     steer_lead_member_tool,
     submit_lead_checker_task,
 )
-from forersi.workflow_runtimes.exploration_pool.task_pool_workflow import (
-    BaseCoordinatorAgent,
+from forersi.workflow_runtimes.exploration_pool.operator_intent import operator_intent_file_path
+from forersi.workflow_runtimes.exploration_pool.task_submission import (
     SubmissionFileInput,
     TaskSubmissionInput,
-    operator_intent_file_path,
 )
 from forersi.workflow_runtimes.handoffs.turn_errors import AgentStepSubmissionError
 from forersi.workflow_runtimes.knowledge.store import (

@@ -54,6 +54,9 @@ from forersi.utils.paths import remove_directory_tree, write_private_text
 from forersi.utils.process import BACKGROUND_PROCESS_FLAGS
 from forersi.utils.terminal import run_terminal
 from forersi.workflow_runtimes.exploration_pool import EXPLORATIONS_DIR_NAME
+from forersi.workflow_runtimes.exploration_pool.operator_intent import (
+    record_task_submission_intent,
+)
 from forersi.workflow_runtimes.exploration_pool.task import (
     AgentTeam,
     Task,
@@ -62,16 +65,15 @@ from forersi.workflow_runtimes.exploration_pool.task import (
     find_unpriced_budget_models,
     write_discovered_landmarks,
 )
-from forersi.workflow_runtimes.exploration_pool.task_pool_workflow import (
+from forersi.workflow_runtimes.exploration_pool.task_state import (
+    CADENCE_CONSTRAINT_FIELDS,
+)
+from forersi.workflow_runtimes.exploration_pool.task_submission import (
     SubmissionFileInput,
     TaskSubmissionInput,
     normalize_and_validate_team_allocations,
-    record_task_submission_intent,
     resolve_coordinator_task_submission,
     scrub_unauthorized_quota_switches,
-)
-from forersi.workflow_runtimes.exploration_pool.task_state import (
-    CADENCE_CONSTRAINT_FIELDS,
 )
 from forersi.workflow_runtimes.handoffs.quota_recovery import (
     detached_recovery_process_env,

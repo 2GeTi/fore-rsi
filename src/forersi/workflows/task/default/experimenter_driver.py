@@ -50,7 +50,7 @@ from forersi.workflow_runtimes.exploration_pool import (
     summarize_evaluation_turnaround_telemetry,
     summarize_execution_efficiency,
 )
-from forersi.workflow_runtimes.exploration_pool.task_pool_workflow import operator_intent_file_path
+from forersi.workflow_runtimes.exploration_pool.operator_intent import operator_intent_file_path
 from forersi.workflow_runtimes.exploration_pool.task_state import resolve_effective_time_budget
 from forersi.workflow_runtimes.handoffs.briefing import (
     Turn1Briefing,

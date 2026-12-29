@@ -37,8 +37,8 @@ from forersi.workflow_runtimes.exploration_pool.cycle_checkpoint import load_poo
 from forersi.workflow_runtimes.exploration_pool.lead_checker_workflow import (
     LeadCheckerPoolWorkflow,
 )
+from forersi.workflow_runtimes.exploration_pool.operator_intent import operator_intent_file_path
 from forersi.workflow_runtimes.exploration_pool.task import Task, TaskRevision
-from forersi.workflow_runtimes.exploration_pool.task_pool_workflow import operator_intent_file_path
 from forersi.workflow_runtimes.exploration_pool.task_state import (
     ExplorationCadencePolicy,
     enqueue_knowledge_curation_request,

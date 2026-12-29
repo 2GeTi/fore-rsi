@@ -32,6 +32,7 @@ from forersi.utils.paths import (
 from forersi.utils.prompt_renderer import merge_prompts
 from forersi.workflow_runtimes.base_agent import BaseAgent, ExpectedToolCalls
 from forersi.workflow_runtimes.base_workflow import ReferenceSession
+from forersi.workflow_runtimes.exploration_pool.coordinator import BaseCoordinatorAgent
 from forersi.workflow_runtimes.exploration_pool.cycle_checkpoint import LeadCheckerCheckpoint
 from forersi.workflow_runtimes.exploration_pool.lead_checker_workflow import (
     LeadCheckerPoolWorkflow,
@@ -40,16 +41,15 @@ from forersi.workflow_runtimes.exploration_pool.lead_tools import (
     steer_lead_member_tool,
     submit_lead_checker_task,
 )
-from forersi.workflow_runtimes.exploration_pool.sqlite_store import read_only_sqlite_uri
-from forersi.workflow_runtimes.exploration_pool.task import TaskSubmission
-from forersi.workflow_runtimes.exploration_pool.task_pool_workflow import (
-    BaseCoordinatorAgent,
-    SubmissionFileInput,
+from forersi.workflow_runtimes.exploration_pool.operator_intent import (
     format_operator_steering_directive,
     operator_intent_file_path,
     record_operator_intent,
 )
+from forersi.workflow_runtimes.exploration_pool.sqlite_store import read_only_sqlite_uri
+from forersi.workflow_runtimes.exploration_pool.task import TaskSubmission
 from forersi.workflow_runtimes.exploration_pool.task_state import read_latest_task_revision
+from forersi.workflow_runtimes.exploration_pool.task_submission import SubmissionFileInput
 from forersi.workflow_runtimes.handoffs.register import append_working_register_reminder
 from forersi.workflow_runtimes.handoffs.turn_errors import AgentStepSubmissionError
 from forersi.workflow_runtimes.knowledge.resolver import (

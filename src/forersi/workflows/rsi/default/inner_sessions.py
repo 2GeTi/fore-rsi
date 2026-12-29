@@ -38,17 +38,17 @@ from forersi.sessions.manager import (
 )
 from forersi.utils.paths import write_private_text
 from forersi.workflow_runtimes.base_workflow import BaseWorkflow
+from forersi.workflow_runtimes.exploration_pool.coordinator_loop import enqueue_coordinator_event
 from forersi.workflow_runtimes.exploration_pool.cycle_checkpoint import load_pool_checkpoint
+from forersi.workflow_runtimes.exploration_pool.operator_intent import (
+    bump_operator_intent_revision,
+    is_task_charter_intent_source,
+    operator_intent_file_path,
+)
 from forersi.workflow_runtimes.exploration_pool.task import (
     Task,
     TaskRevision,
     TaskSubmission,
-)
-from forersi.workflow_runtimes.exploration_pool.task_pool_workflow import (
-    bump_operator_intent_revision,
-    enqueue_coordinator_event,
-    is_task_charter_intent_source,
-    operator_intent_file_path,
 )
 from forersi.workflow_runtimes.exploration_pool.task_state import (
     DEFAULT_IMPASSE_RESTUDY_STREAK,

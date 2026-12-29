@@ -1381,9 +1381,11 @@ async def check_team_backends_ready(
 
         if is_opus_model(model) and not is_opus_model(entry_model):
             if operator_text is None:
+                from forersi.workflow_runtimes.exploration_pool.operator_intent import (
+                    extract_operator_raw_texts,
+                )
                 from forersi.workflow_runtimes.exploration_pool.task_pool_workflow import (
                     TaskPoolWorkflow,
-                    extract_operator_raw_texts,
                 )
 
                 operator_text = (

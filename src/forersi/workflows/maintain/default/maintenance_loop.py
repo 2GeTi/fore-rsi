@@ -19,11 +19,11 @@ from loguru import logger
 
 from forersi.utils.paths import write_private_text
 from forersi.workflow_runtimes.base_agent import AgentState
-from forersi.workflow_runtimes.exploration_pool.task import TaskRevision
-from forersi.workflow_runtimes.exploration_pool.task_pool_workflow import (
+from forersi.workflow_runtimes.exploration_pool.operator_intent import (
     coordinator_transcript_paths,
     operator_intent_digest,
 )
+from forersi.workflow_runtimes.exploration_pool.task import TaskRevision
 from forersi.workflow_runtimes.handoffs.briefing import (
     check_boundary_rotation_due,
     retire_agent_onto_successor_seat,

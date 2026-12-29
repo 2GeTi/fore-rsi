@@ -31,14 +31,12 @@ if TYPE_CHECKING:
         BaseAgent,
     )
     from forersi.workflow_runtimes.base_workflow import BaseWorkflow, SharedCache
+    from forersi.workflow_runtimes.exploration_pool.coordinator import BaseCoordinatorAgent
     from forersi.workflow_runtimes.exploration_pool.cycle_checkpoint import LeadCheckerCheckpoint
     from forersi.workflow_runtimes.exploration_pool.lead_checker_workflow import (
         LeadCheckerPoolWorkflow,
     )
-    from forersi.workflow_runtimes.exploration_pool.task_pool_workflow import (
-        BaseCoordinatorAgent,
-        TaskPoolWorkflow,
-    )
+    from forersi.workflow_runtimes.exploration_pool.task_pool_workflow import TaskPoolWorkflow
     from forersi.workflow_runtimes.handoffs.briefing import (
         AttributionCategory,
         DeadEndAutopsy,
@@ -116,7 +114,7 @@ LAZY_EXPORTS = {
     "AgentTool": "forersi.agent_runtimes.tools.tool_mcp:AgentTool",
     "AttributionCategory": "forersi.workflow_runtimes.handoffs.briefing:AttributionCategory",
     "BaseAgent": "forersi.workflow_runtimes.base_agent:BaseAgent",
-    "BaseCoordinatorAgent": "forersi.workflow_runtimes.exploration_pool.task_pool_workflow:BaseCoordinatorAgent",
+    "BaseCoordinatorAgent": "forersi.workflow_runtimes.exploration_pool.coordinator:BaseCoordinatorAgent",
     "BaseWorkflow": "forersi.workflow_runtimes.base_workflow:BaseWorkflow",
     "CompanionAsset": "forersi.workflow_runtimes.knowledge.store:CompanionAsset",
     "DeadEndAutopsy": "forersi.workflow_runtimes.handoffs.briefing:DeadEndAutopsy",

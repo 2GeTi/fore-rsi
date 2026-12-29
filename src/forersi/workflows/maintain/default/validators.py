@@ -20,7 +20,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import BaseModel, ConfigDict, Field
 
 from forersi.reporting import BASELINE_ID
-from forersi.workflow_runtimes.exploration_pool.task_pool_workflow import operator_intent_file_path
+from forersi.workflow_runtimes.exploration_pool.operator_intent import operator_intent_file_path
 from forersi.workflow_runtimes.handoffs.briefing import check_boundary_rotation_due
 from forersi.workflow_runtimes.monitoring.budget_pacing import find_managed_inner_directories
 from forersi.workflow_runtimes.monitoring.session_monitor import filter_non_report_primary_paths

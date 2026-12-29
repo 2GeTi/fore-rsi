@@ -17,12 +17,12 @@ from forersi.workflow_runtimes.evaluation.report import (
     EXPERIMENT_REPORT_MARKDOWN_FILENAME,
     ExperimentReportSubmission,
 )
-from forersi.workflow_runtimes.exploration_pool.task_pool_workflow import (
-    BaseCoordinatorAgent,
+from forersi.workflow_runtimes.exploration_pool.coordinator import BaseCoordinatorAgent
+from forersi.workflow_runtimes.exploration_pool.operator_intent import record_operator_intent
+from forersi.workflow_runtimes.exploration_pool.task_submission import (
     SubmissionFileInput,
     TaskSubmissionInput,
     commit_coordinator_task_submission,
-    record_operator_intent,
     resolve_coordinator_task_submission,
 )
 from forersi.workflow_runtimes.workgroup import Workgroup

@@ -28,12 +28,12 @@ from forersi.workflow_runtimes.exploration_pool import (
     ExplorationSubmission,
     validate_and_select_parent_anchors,
 )
+from forersi.workflow_runtimes.exploration_pool.coordinator import BaseCoordinatorAgent
 from forersi.workflow_runtimes.exploration_pool.lead_tools import (
     steer_lead_member_tool,
     submit_lead_checker_task,
 )
-from forersi.workflow_runtimes.exploration_pool.task_pool_workflow import (
-    BaseCoordinatorAgent,
+from forersi.workflow_runtimes.exploration_pool.task_submission import (
     SubmissionFileInput,
     TaskSubmissionInput,
     resolve_coordinator_task_submission,

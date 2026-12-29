@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Any
 from mcp.server.mcpserver.exceptions import ToolError
 
 from forersi.workflow_runtimes.exploration_pool.task import TaskSubmission
-from forersi.workflow_runtimes.exploration_pool.task_pool_workflow import (
+from forersi.workflow_runtimes.exploration_pool.task_submission import (
     commit_coordinator_task_submission,
     resolve_coordinator_task_submission,
 )

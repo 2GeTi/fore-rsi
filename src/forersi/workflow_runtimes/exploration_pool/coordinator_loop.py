@@ -62,10 +62,8 @@ from forersi.workflow_runtimes.standards import resolve_principle_paths
 from forersi.workflow_runtimes.state_graph import ExpectedToolCalls, StateGraph, StepSpec
 
 if TYPE_CHECKING:
-    from forersi.workflow_runtimes.exploration_pool.task_pool_workflow import (
-        BaseCoordinatorAgent,
-        TaskPoolWorkflow,
-    )
+    from forersi.workflow_runtimes.exploration_pool.coordinator import BaseCoordinatorAgent
+    from forersi.workflow_runtimes.exploration_pool.task_pool_workflow import TaskPoolWorkflow
 
 _COORDINATOR_EVENTS_FILENAME = "coordinator_events.jsonl"
 _COORDINATOR_REGISTER_FILENAME = "coordinator_register.md"
