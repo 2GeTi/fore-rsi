@@ -22,7 +22,7 @@ from textual.app import ComposeResult
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.widgets import ContentSwitcher, Tab, Tabs
 
-from forersi.ui.tui.work_progress.graphs.sidecar_graphs import (
+from forersi.ui.tui.work_progress.graphs.sidecar_models import (
     CheckerVerdictNode,
     KnowledgeCardNode,
     WatchdogAuditNode,

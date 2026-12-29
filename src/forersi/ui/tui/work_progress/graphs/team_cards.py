@@ -65,7 +65,7 @@ from forersi.ui.tui.work_progress.session.team_snapshot import (
 from forersi.workflow_runtimes.evaluation.ladder import AUTO_EVAL_AGENT_NAME
 
 if TYPE_CHECKING:
-    from forersi.ui.tui.work_progress.graphs.sidecar_graphs import TeamContextCard
+    from forersi.ui.tui.work_progress.graphs.sidecar_models import TeamContextCard
     from forersi.ui.tui.work_progress.session.resource_status import ResourceTelemetrySnapshot
     from forersi.workflow_runtimes.exploration_pool import ExplorationItem
 

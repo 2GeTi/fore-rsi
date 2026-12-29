@@ -61,7 +61,7 @@ from forersi.ui.tui.work_progress.graphs.dag_layout import (
     select_card_measurements,
 )
 from forersi.ui.tui.work_progress.graphs.dag_wire_grid import DagWireGrid
-from forersi.ui.tui.work_progress.graphs.sidecar_graphs import extract_watchdog_review_number
+from forersi.ui.tui.work_progress.graphs.sidecar_models import extract_watchdog_review_number
 from forersi.ui.tui.work_progress.i18n import (
     ACTIVE_STATUSES,
     COLOR_AMBER,

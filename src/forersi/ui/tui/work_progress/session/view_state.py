@@ -23,7 +23,7 @@ from forersi.agent_runtimes.usage.summary import SessionUsageSummary
 from forersi.config import UiLanguage
 from forersi.reporting import ComparisonKey, MeasuredBaseline
 from forersi.ui.tui.work_progress.graphs.dag_layout import GraphNode, nodes_equal
-from forersi.ui.tui.work_progress.graphs.sidecar_graphs import (
+from forersi.ui.tui.work_progress.graphs.sidecar_models import (
     CheckerVerdictNode,
     WatchdogAuditNode,
 )

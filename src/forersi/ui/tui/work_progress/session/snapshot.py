@@ -49,10 +49,12 @@ from forersi.reporting import (
 from forersi.sessions.location import owns_native_harness_storage
 from forersi.sessions.manager import resolve_session_storage
 from forersi.sessions.remote_mirror import format_ssh_sync_warning_entry
-from forersi.ui.tui.work_progress.graphs.sidecar_graphs import (
+from forersi.ui.tui.work_progress.graphs.sidecar_graphs import SidecarGraphPollCache
+from forersi.ui.tui.work_progress.graphs.sidecar_models import (
     CompanionSidecarBundle,
-    SidecarGraphPollCache,
     SidecarViewProjection,
+)
+from forersi.ui.tui.work_progress.graphs.sidecar_parsers import (
     build_own_sidecar_delivery_bundle,
     companion_sidecar_stat_signature,
     read_companion_sidecar_bundle,

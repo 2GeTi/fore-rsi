@@ -35,7 +35,7 @@ from forersi.workflow_runtimes.exploration_pool import ExplorationItem
 from forersi.workflow_runtimes.handoffs.roster import reconcile_checkpoint_seat_rosters
 
 if TYPE_CHECKING:
-    from forersi.ui.tui.work_progress.graphs.sidecar_graphs import (
+    from forersi.ui.tui.work_progress.graphs.sidecar_models import (
         CompanionSidecarBundle,
         TeamContextCard,
     )

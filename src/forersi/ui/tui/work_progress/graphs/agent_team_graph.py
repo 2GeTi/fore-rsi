@@ -42,7 +42,7 @@ from forersi.ui.tui.work_progress.session.team_snapshot import (
 )
 
 if TYPE_CHECKING:
-    from forersi.ui.tui.work_progress.graphs.sidecar_graphs import TeamContextCard
+    from forersi.ui.tui.work_progress.graphs.sidecar_models import TeamContextCard
 
 __all__ = [
     "AgentTeamGraph",

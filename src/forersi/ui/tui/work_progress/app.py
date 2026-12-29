@@ -58,7 +58,7 @@ from forersi.ui.tui.work_progress.graphs.charts_view import (
 )
 from forersi.ui.tui.work_progress.graphs.dag_layout import GraphNode, nodes_equal
 from forersi.ui.tui.work_progress.graphs.exploration_graph import ExplorationGraph
-from forersi.ui.tui.work_progress.graphs.sidecar_graphs import (
+from forersi.ui.tui.work_progress.graphs.sidecar_models import (
     CheckerVerdictNode,
     KnowledgeCardNode,
 )

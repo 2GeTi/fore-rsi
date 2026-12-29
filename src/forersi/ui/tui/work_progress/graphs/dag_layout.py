@@ -27,7 +27,7 @@ from forersi.reporting import (
     improvement_percent,
 )
 from forersi.ui.tui.work_progress.graphs.canvas_geometry import node_midpoint
-from forersi.ui.tui.work_progress.graphs.sidecar_graphs import (
+from forersi.ui.tui.work_progress.graphs.sidecar_models import (
     CheckerVerdictNode,
     KnowledgeCardNode,
     WatchdogAuditNode,

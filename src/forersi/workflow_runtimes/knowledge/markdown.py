@@ -167,7 +167,7 @@ def parse_knowledge_markdown(
 ) -> tuple[str, str, list[tuple[str, str]]]:
     """Parse `(title, lead_paragraph, [(h2_heading, body), ...])` while rejecting YAML frontmatter.
 
-    Called by `collect_markdown_validation_errors` and `ui.tui.work_progress.graphs.sidecar_graphs`.
+    Called by `collect_markdown_validation_errors` and `ui.tui.work_progress.graphs.sidecar_parsers`.
     Preserves original line numbers in diagnostics even when a leading HTML SPDX comment is present.
     Raises `ValueError` on empty text, YAML frontmatter, multiple `#` headings, or unclosed fences.
     """

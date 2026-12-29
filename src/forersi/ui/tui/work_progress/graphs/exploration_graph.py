@@ -63,9 +63,9 @@ from forersi.ui.tui.work_progress.graphs.exploration_card_projection import (
     format_zoom_card_body_rows,
 )
 from forersi.ui.tui.work_progress.graphs.sidecar_graph_layout import (
-    render_sidecar_exploration_graph,
+    build_sidecar_graph_layout,
 )
-from forersi.ui.tui.work_progress.graphs.sidecar_graphs import (
+from forersi.ui.tui.work_progress.graphs.sidecar_models import (
     CheckerVerdictNode,
     SidecarViewProjection,
 )
@@ -218,8 +218,8 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
         Called by `WorkProgressApp.render_active_upper_graph` whenever the graph signature changes.
 
         Rendering pipeline:
-            sidecar projection? --yes--> reset buffers --> render_sidecar_exploration_graph
-                                         --> build `canvas_rows` --> `flush_canvas`
+            sidecar projection? --yes--> reset buffers --> build_sidecar_graph_layout
+                                         --> mount banners/cards --> `canvas_rows` --> `flush_canvas`
                                 --no---> resolve per-node headers, metrics & elastic column widths
                                          --> `layout(items)` + `wires.draw_routed_dag_wires`
                                          --> mount DAG, provisional frontier, and Watchdog cards
@@ -229,18 +229,37 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
         self._last_sidecar_projection = sidecar_projection
         self._last_sidecar_width = self.scrollable_content_region.width or self.size.width
         self.selected = selected
+        zoom = ZoomMetrics.for_zoom(self.zoom_percent)
 
         if sidecar_projection is not None:
             self._reset_canvas_buffers()
-            self.canvas_width, self.canvas_height = render_sidecar_exploration_graph(
-                self,
-                sidecar_projection,
-                selected=selected,
+            view = self.app.view
+            viewport_width = (
+                self.scrollable_content_region.width
+                or self.size.width
+                or getattr(self.app.size, "width", 0)
             )
+            sidecar_layout = build_sidecar_graph_layout(
+                sidecar_projection,
+                wires=self.wires,
+                selected=selected,
+                zoom=zoom,
+                viewport_width=viewport_width,
+                language=self.app.language,
+                live=view.show_live_progress,
+                effective_baselines=view.effective_baselines,
+                effective_items_by_id=self._effective_items_by_id(),
+                inactive_label_for=lambda it: view.node_visual(it).inactive_label,
+            )
+            for bx, by, bw, banner in sidecar_layout.banners:
+                self.node_boxes[bx, by] = (bw, banner)
+            for card in sidecar_layout.cards:
+                self._mount_card(card)
+            self.canvas_width = sidecar_layout.canvas_width
+            self.canvas_height = sidecar_layout.canvas_height
             self._finalize_canvas_redraw(old_size=old_size)
             return
 
-        zoom = ZoomMetrics.for_zoom(self.zoom_percent)
         if len(self._body_rows_cache) > _MAX_BODY_ROWS_CACHE_ENTRIES:
             self._body_rows_cache.clear()
         if len(self._baked_card_cache) > _MAX_BAKED_CARD_CACHE_ENTRIES:

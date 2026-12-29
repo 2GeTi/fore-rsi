@@ -1,43 +1,28 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Read-only domain projections and incremental mtime caches for `sidecar-*` graphs and companion pools.
+"""Incremental off-thread `SidecarGraphPollCache` projecting `sidecar-*` sessions onto graph models.
 
-Projects the three general-purpose sidecar families (`sidecar-knowledge-{live,distill,survey}`,
-`sidecar-checker`, and `sidecar-watchdog`) onto the shared `ExplorationGraph` and `AgentTeamGraph`
-canvases without introducing parallel canvas widgets or UI-thread disk I/O:
-- `KnowledgeCardNode`: 9-section knowledge articles grouped by `<category>` with Section 8 internal
-  `.md` cross-link edges, runnable `<slug>/` script counts, and empirical vs prior provenance.
-- `CheckerVerdictNode`: verified/in-review parent-child exploration verdict DAG (`adopted`,
-  `stepping_stone`, `rejected`, `reviewing`) paired with `review_durations.jsonl` timings,
-  standalone `--reference` verification reports, and verified knowledge batches.
-- `WatchdogAuditNode`: real `#review_number` supervision timeline distinguishing circuit-breaker
-  actions (`preempt_steer`, `queue_steer`, `kick_respawn`, `repair_pool`, `observe`) from periodic
-  full-owner strategic reflection milestones.
-- `TeamContextCard` & `CompanionSidecarBundle`: upstream/downstream collaboration cards for sidecar
-  `AgentTeamGraph` views and live companion seat projection into parent session `AgentTeamSnapshot`s.
+Owns per-session `mtime_ns` and SQLite WAL caches producing immutable `SidecarViewProjection`
+snapshots off the UI thread with zero Textual dependencies:
+- `sidecar-knowledge-{live,distill,survey}`: 9-section knowledge cards, Section 8 cross-links,
+  runnable `<slug>/` script counts, and 3-stage curation context cards.
+- `sidecar-checker`: attached or standalone `--reference` parent-child verdict DAG with
+  `review_durations.jsonl` timings and verified session knowledge nodes.
+- `sidecar-watchdog`: real `#review_number` supervision timeline, strategic reflection cycles,
+  and live target-session pulse context cards.
 """
 
 from __future__ import annotations
 
-import json
-import re
 import sqlite3
-from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
-from dataclasses import dataclass, field
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Literal
 
-from forersi.agent_runtimes.pane_state import (
-    COMPLETED_WORKFLOW_TOKENS,
-    PAUSED_PANE_STATES,
-    TERMINAL_PANE_STATES,
-)
-from forersi.agent_runtimes.usage.saved_transcript import discover_saved_members
 from forersi.agent_runtimes.usage.store import (
-    infer_role_name,
     parse_member_seat_and_generation,
     split_member_reference,
 )
@@ -49,7 +34,29 @@ from forersi.reporting import (
     comparison_baseline,
     group_measurements,
 )
-from forersi.sessions.location import read_session_workflow_record
+from forersi.ui.tui.work_progress.graphs.sidecar_models import (
+    CheckerVerdictKind,
+    CheckerVerdictNode,
+    KnowledgeCardNode,
+    SidecarViewProjection,
+    TeamContextCard,
+    WatchdogAuditNode,
+    classify_sidecar_workflow,
+    extract_watchdog_review_number,
+)
+from forersi.ui.tui.work_progress.graphs.sidecar_parsers import (
+    StandaloneNodeVerdict,
+    extract_reference_names,
+    parse_card_links_and_nodes,
+    parse_standalone_checker_report,
+    parse_watchdog_report_node,
+    read_checker_durations,
+    read_watchdog_index_names,
+    resolve_companion_knowledge_agent,
+    resolve_sidecar_reference_dirs,
+    resolve_sidecar_target_session_dir,
+    resolve_watchdog_reflection_interval,
+)
 from forersi.ui.tui.work_progress.i18n import (
     COLOR_AMBER,
     COLOR_BLUE,
@@ -63,18 +70,10 @@ from forersi.ui.tui.work_progress.i18n import (
 from forersi.ui.tui.work_progress.session.subworkflows import (
     file_stat_signature,
     read_json_object,
-    resolve_session_ref_dir,
 )
 from forersi.workflow_runtimes.exploration_pool import ExplorationItem, ExplorationPool
-from forersi.workflow_runtimes.exploration_pool.task_state import TASK_DIR_NAME, read_task_stop
-from forersi.workflow_runtimes.handoffs.roster import (
-    read_saved_role_quota_caps,
-    reconcile_checkpoint_seat_rosters,
-)
-from forersi.workflow_runtimes.knowledge.markdown import parse_knowledge_markdown
 from forersi.workflow_runtimes.knowledge.shared_docs import count_cached_corpus_entries
 from forersi.workflow_runtimes.knowledge.store import (
-    INDEX_FILENAME,
     KNOWLEDGE_DIR_NAME,
     KnowledgeEntry,
     KnowledgeStore,
@@ -84,516 +83,21 @@ from forersi.workflow_runtimes.monitoring.telemetry_snapshot import resolve_cach
 from forersi.workflow_runtimes.runtime.subworkflows import resolve_enclosing_parent_session_dir
 
 __all__ = [
-    "CheckerVerdictNode",
-    "CompanionSidecarBundle",
-    "KnowledgeCardNode",
     "SidecarGraphPollCache",
-    "SidecarViewProjection",
-    "TeamContextCard",
-    "WatchdogAuditNode",
-    "build_own_sidecar_delivery_bundle",
-    "companion_sidecar_stat_signature",
-    "extract_watchdog_review_number",
-    "read_companion_sidecar_bundle",
-    "resolve_viewer_knowledge_directory",
 ]
-
-type _SidecarFamily = Literal["knowledge", "checker", "watchdog"]
-type _CheckerVerdictKind = Literal[
-    "adopted",
-    "stepping_stone",
-    "rejected",
-    "reviewing",
-    "knowledge_verified",
-]
-
-_REPORT_NUMBER_RE = re.compile(r"^(?:(.+)-)?review-(\d+)\.md$")
-_WATCHDOG_H1_RE = re.compile(
-    r"^#\s+Watchdog\s+Review\s+#(\d+)(?:\s*\(`?([A-Za-z0-9_/-]+)`?\))?",
-    flags=re.IGNORECASE,
-)
-_WATCHDOG_REFLECTION_TEXT_RE = re.compile(
-    r"(?:strategic\s+reflection|wave-over-wave|supervision\s+spend\s+share"
-    r"|战略反思|全局战略反思|波次迭代|监督花费占比|单节点净突破)",
-    flags=re.IGNORECASE,
-)
-_WATCHDOG_ROUTINE_TEXT_RE = re.compile(
-    r"(?:incremental\s+circuit-breaker|routine\s+wakeup|增量熔断|常规增量)",
-    flags=re.IGNORECASE,
-)
-_CHECKER_NODE_VERDICT_H2_RE = re.compile(
-    r"^##\s+Node\s+`?#([A-Za-z0-9][A-Za-z0-9._-]*)`?\s+\((APPROVED|REJECTED[^)]*)\)",
-    flags=re.IGNORECASE,
-)
-_MARKDOWN_REL_MD_LINK_RE = re.compile(
-    r"\[[^\[\]\n]+\]\(((?:\.\./|\./)?[a-z0-9][a-z0-9-]*/[a-z0-9][a-z0-9-]*\.md|"
-    r"(?:\.\./)?[a-z0-9][a-z0-9-]*\.md)\)"
-)
-_INLINE_REL_MD_RE = re.compile(r"`((?:\.\./|\./)?[a-z0-9][a-z0-9-]*/[a-z0-9][a-z0-9-]*\.md)`")
-_NODE_ID_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_/.-])#(\d{1,4})(?![A-Za-z0-9_.-])")
-_SEAT_TOKEN_RE = re.compile(
-    r"(?:[a-z][a-z0-9_-]*/)?((?:explorer|experimenter|checker|watchdog|knowledge|coordinator|supervisor|maintainer)"
-    r"(?:-\d+){0,2})\b"
-)
-_BOILERPLATE_PAREN_RE = re.compile(r"[（(]内部团队已接手[^）)]*[）)][:：]?")
-_LEADING_MD_DECORATION_RE = re.compile(r"^(?:#{1,6}\s+|[-*]\s+|\d+[.)]\s+)+")
-_RELATED_WORK_HEADINGS: frozenset[str] = frozenset({"Related Work", "相关工作与知识关联"})
-_EMPIRICAL_HEADINGS: frozenset[str] = frozenset(
-    {
-        "Experimental Setup",
-        "Results and Boundaries",
-        "Related Work",
-        "实验环境与任务设定",
-        "效果与边界",
-        "相关工作与知识关联",
-    }
-)
-
-
-@dataclass(frozen=True, slots=True)
-class TeamContextCard:
-    """Read-only upstream or downstream context card displayed inside sidecar `AgentTeamGraph`s."""
-
-    column: Literal["upstream", "downstream"]
-    group_title: str
-    title: str
-    header_left: str = ""
-    header_right: str = ""
-    status_glyph: str = "●"
-    status_text: str = ""
-    color: str = "default"
-    working: bool = False
-    muted: bool = False
-    item_ids: tuple[str, ...] = ()
-    click_action: str = ""
-
-
-@dataclass(frozen=True, slots=True)
-class KnowledgeCardNode:
-    """Graph node representing one 9-section `<category>/<slug>.md` card in `sidecar-knowledge-*`."""
-
-    entry: KnowledgeEntry
-    script_names: tuple[str, ...] = ()
-    related_rel_paths: tuple[str, ...] = ()
-    empirical_node_ids: tuple[str, ...] = ()
-    origin_kind: Literal["live", "distill", "survey"] = "live"
-    curation_turn: int = 0
-    verified_by_checker: bool = True
-
-    @property
-    def node_key(self) -> str:
-        """Return unique graph key for layout, selection, and wire-highlighting."""
-        return f"kb:{self.entry.relative_path}"
-
-    @property
-    def script_count(self) -> int:
-        """Return number of runnable/companion files inside `<category>/<slug>/`."""
-        return len(self.script_names)
-
-
-@dataclass(frozen=True, slots=True)
-class CheckerVerdictNode:
-    """Graph node representing a reviewed/in-review `#ID` candidate or verified knowledge batch."""
-
-    node_key: str
-    verdict: _CheckerVerdictKind
-    parent_keys: tuple[str, ...]
-    title: str
-    item: ExplorationItem | None = None
-    knowledge_entry: KnowledgeEntry | None = None
-    report_path: Path | None = None
-    review_number: int | None = None
-    verdict_reason: str = ""
-    author_agent: str = ""
-    author_model: str = ""
-    checker_agent: str = ""
-    checker_model: str = ""
-    review_seconds: float | None = None
-    adopted_conditions: tuple[str, ...] = ()
-    knowledge_card_count: int = 0
-    knowledge_script_count: int = 0
-
-    @property
-    def exploration_id(self) -> str | None:
-        """Return underlying exploration `#ID` when backed by an `ExplorationItem`."""
-        return self.item.exploration_id if self.item is not None else None
-
-
-@dataclass(frozen=True, slots=True)
-class WatchdogAuditNode:
-    """Graph node representing one published Watchdog check-in or strategic reflection milestone."""
-
-    report_path: Path
-    review_number: int
-    auditor_agent: str
-    action: str
-    is_intervention: bool
-    is_reflection: bool
-    reflection_cycle: int | None
-    headline: str
-    target_nodes: tuple[str, ...] = ()
-    target_seats: tuple[str, ...] = ()
-
-    @property
-    def node_key(self) -> str:
-        """Return unique graph key for selection and wire routing."""
-        return f"wd:{self.report_path.name}"
-
-
-@dataclass(frozen=True, slots=True)
-class CompanionSidecarBundle:
-    """Live companion sidecar member records and pulse notes folded into a parent session's team view."""
-
-    raw_members: tuple[tuple[str, Mapping[str, Any]], ...] = ()
-    workgroup_notes: tuple[tuple[str, str], ...] = ()
-    workgroup_deliveries: tuple[tuple[str, int], ...] = ()
-    checker_reviews_by_agent: tuple[tuple[str, int], ...] = ()
-    active_checker_items_by_agent: tuple[tuple[str, tuple[str, ...]], ...] = ()
-
-
-@dataclass(frozen=True, slots=True)
-class _StandaloneNodeVerdict:
-    """Parsed per-node blind verification outcome from a standalone `sidecar-checker` report."""
-
-    exploration_id: str
-    approved: bool
-    reason: str
-    checker_agent: str
-    review_number: int
-    report_path: Path
-
-
-@dataclass(frozen=True, slots=True)
-class SidecarViewProjection:
-    """Immutable graph & lower-detail context polled off-thread when viewing a `sidecar-*` session."""
-
-    family: _SidecarFamily
-    mode: str
-    target_session_directory: Path | None = None
-    target_session_name: str = ""
-    knowledge_nodes: tuple[KnowledgeCardNode, ...] = ()
-    checker_nodes: tuple[CheckerVerdictNode, ...] = ()
-    watchdog_nodes: tuple[WatchdogAuditNode, ...] = ()
-    team_context_cards: tuple[TeamContextCard, ...] = ()
-    target_items_by_id: Mapping[str, ExplorationItem] = field(default_factory=dict)
-    target_baselines: Mapping[ComparisonKey, MeasuredBaseline] = field(default_factory=dict)
-    target_record_paths: Mapping[str, tuple[Path, Path]] = field(default_factory=dict)
-
-    def graph_signature(self) -> tuple[object, ...]:
-        """Return structural equality key gating `ExplorationGraph` and `SessionViewSnapshot` redraws."""
-        return (
-            self.family,
-            self.mode,
-            self.target_session_name,
-            self.knowledge_nodes,
-            tuple(
-                (
-                    n.node_key,
-                    n.verdict,
-                    n.parent_keys,
-                    n.title,
-                    n.report_path,
-                    n.review_number,
-                    n.verdict_reason,
-                    n.author_agent,
-                    n.author_model,
-                    n.checker_agent,
-                    n.checker_model,
-                    None if n.review_seconds is None else round(n.review_seconds),
-                    n.adopted_conditions,
-                    n.knowledge_card_count,
-                    n.knowledge_script_count,
-                )
-                for n in self.checker_nodes
-            ),
-            self.watchdog_nodes,
-            self.team_context_cards,
-        )
-
-
-def _classify_sidecar_workflow(
-    workflow_name: str,
-    session_directory: Path,
-) -> tuple[_SidecarFamily, str] | None:
-    """Classify `(workflow_name, session_directory)` into `(family, mode)` or `None`."""
-    candidates = (workflow_name.strip().lower(), session_directory.name.strip().lower())
-    for token in candidates:
-        if token.startswith("sidecar-knowledge-distill"):
-            return ("knowledge", "distill")
-        if token.startswith("sidecar-knowledge-survey"):
-            return ("knowledge", "survey")
-        if token.startswith("sidecar-knowledge"):
-            return ("knowledge", "live")
-        if token.startswith("sidecar-checker"):
-            return ("checker", "checker")
-        if token.startswith("sidecar-watchdog"):
-            return ("watchdog", "watchdog")
-    return None
-
-
-def resolve_viewer_knowledge_directory(
-    session_directory: Path,
-    raw_checkpoint: Mapping[str, object] | None = None,
-    *,
-    root_session_directory: Path | None = None,
-) -> Path:
-    """Resolve `knowledge/` for `ProgressDetails`, borrowing target knowledge only on `sidecar-checker`."""
-    own_or_curated = resolve_session_knowledge_directory(session_directory, raw_checkpoint)
-    if (own_or_curated / INDEX_FILENAME).is_file():
-        return own_or_curated
-    classified = _classify_sidecar_workflow("", session_directory)
-    if classified is not None and classified[0] == "checker":
-        target_dir = _resolve_sidecar_target_session_dir(
-            session_directory,
-            root_session_directory=root_session_directory or session_directory,
-            raw_ckpt=raw_checkpoint,
-        )
-        if target_dir is not None:
-            borrowed = (target_dir / KNOWLEDGE_DIR_NAME).resolve()
-            if (borrowed / INDEX_FILENAME).is_file():
-                return borrowed
-    return own_or_curated
-
-
-def extract_watchdog_review_number(report_path: Path, *, fallback: int = 1) -> int:
-    """Extract the real published `#review_number` from `<agent>-review-<N>.md` in O(1)."""
-    if match := _REPORT_NUMBER_RE.match(report_path.name):
-        return int(match.group(2))
-    return fallback
-
-
-def _is_session_completed(target_dir: Path) -> bool:
-    """Return `True` when `target_dir` recorded a completed workflow state or natural stop."""
-    rec = read_session_workflow_record(target_dir)
-    raw_state = (rec.get("state") or rec.get("status") or "") if isinstance(rec, Mapping) else ""
-    state_token = str(raw_state).strip().lower()
-    if state_token in COMPLETED_WORKFLOW_TOKENS:
-        return True
-    with suppress(OSError, ValueError):
-        stop = read_task_stop(target_dir)
-        if stop is not None and stop.is_natural_completion:
-            return True
-    return False
-
-
-def read_companion_sidecar_bundle(
-    session_directory: Path,
-    *,
-    items: Sequence[ExplorationItem],
-    language: UiLanguage,
-) -> CompanionSidecarBundle:
-    """Read attached `subworkflows/sidecar-*` states for projection into a parent `AgentTeamSnapshot`."""
-    resolved_parent = session_directory.resolve()
-    sub_root = resolved_parent / WorkflowConfig.SUBWORKFLOWS_DIR_NAME
-    if not sub_root.is_dir():
-        return CompanionSidecarBundle()
-    parent_completed = _is_session_completed(resolved_parent)
-
-    is_zh = language == "zh"
-    raw_members: list[tuple[str, Mapping[str, Any]]] = []
-    notes: dict[str, str] = {}
-    deliveries: dict[str, int] = {}
-    checker_reviews_by_agent: dict[str, int] = defaultdict(int)
-    active_checker_items: dict[str, tuple[str, ...]] = {}
-
-    for item in items:
-        if item.checker_name and item.status in ("mature", "rejected", "retired"):
-            _, bare_chk = split_member_reference(item.checker_name)
-            if bare_chk:
-                checker_reviews_by_agent[bare_chk] += 1
-
-    sub_dirs: list[Path] = []
-    with suppress(OSError):
-        sub_dirs = sorted(p for p in sub_root.iterdir() if p.is_dir() and not p.is_symlink())
-    for sub_dir in sub_dirs:
-        classified = _classify_sidecar_workflow("", sub_dir)
-        if classified is None:
-            continue
-        family, _ = classified
-        sub_name = sub_dir.name
-        ckpt = read_json_object(
-            sub_dir / WorkflowConfig.RUNTIME_DIR_NAME / "workflow" / "checkpoint.json"
-        )
-        states = read_json_object(
-            sub_dir / WorkflowConfig.RUNTIME_DIR_NAME / "agent_states.json"
-        )
-        raw_mem_entries: list[Mapping[str, Any]] = [
-            raw_m
-            for raw_m in (
-                states.get("members", ())
-                if isinstance(states, Mapping) and isinstance(states.get("members"), list)
-                else ()
-            )
-            if isinstance(raw_m, Mapping)
-        ]
-        sub_recorded_pairs = {
-            (str(m.get("workgroup") or "").strip(), str(m.get("agent") or "").strip())
-            for m in raw_mem_entries
-            if str(m.get("workgroup") or "").strip() and str(m.get("agent") or "").strip()
-        }
-        sub_discovered = discover_saved_members(sub_dir)
-        sub_active_ckpt, sub_retired_ckpt = (
-            reconcile_checkpoint_seat_rosters(
-                ckpt,
-                discovered_pairs=sub_discovered,
-                recorded_state_pairs=sub_recorded_pairs,
-                role_quota_caps=read_saved_role_quota_caps(sub_dir),
-            )
-            if isinstance(ckpt, Mapping)
-            else (set(), set())
-        )
-        parent_states = read_json_object(
-            resolved_parent / WorkflowConfig.RUNTIME_DIR_NAME / "agent_states.json"
-        )
-        parent_any_live = any(
-            isinstance(pm, Mapping)
-            and str(pm.get("state") or "ready") not in (PAUSED_PANE_STATES | TERMINAL_PANE_STATES)
-            for pm in (
-                parent_states.get("members", ())
-                if isinstance(parent_states, Mapping)
-                and isinstance(parent_states.get("members"), list)
-                else ()
-            )
-        )
-        sub_any_live = parent_any_live or any(
-            str(m.get("state") or "ready") not in (PAUSED_PANE_STATES | TERMINAL_PANE_STATES)
-            for m in raw_mem_entries
-            if m.get("workgroup") and m.get("agent")
-        )
-        sub_completed = parent_completed or _is_session_completed(sub_dir)
-        seen_sub_pairs: set[tuple[str, str]] = set()
-        for raw_m in raw_mem_entries:
-            wg = str(raw_m.get("workgroup") or "").strip()
-            ag = str(raw_m.get("agent") or "").strip()
-            if wg == "global" or not wg or not ag or (wg, ag) in seen_sub_pairs:
-                continue
-            seen_sub_pairs.add((wg, ag))
-            entry_to_add: Mapping[str, Any] = raw_m
-            if (
-                str(raw_m.get("state") or "") == "retired"
-                and not sub_completed
-                and (wg, ag) in sub_active_ckpt
-                and (wg, ag) not in sub_retired_ckpt
-            ):
-                entry_to_add = {
-                    **raw_m,
-                    "state": "sleeping" if sub_any_live else "paused",
-                }
-            elif (
-                not sub_any_live
-                and not sub_completed
-                and (wg, ag) in sub_retired_ckpt
-                and str(raw_m.get("state") or "") != "failed"
-            ):
-                entry_to_add = {**raw_m, "state": "retired"}
-            raw_members.append((sub_name, entry_to_add))
-            if (
-                wg == "checkers"
-                and str(entry_to_add.get("state") or "") in ("running", "queued")
-                and str(entry_to_add.get("step") or "")
-                not in ("check_knowledge", "check_reference_adoption")
-            ):
-                raw_ids = entry_to_add.get("item_ids")
-                if isinstance(raw_ids, list):
-                    clean_ids = tuple(str(x) for x in raw_ids if x is not None and str(x))
-                    if clean_ids:
-                        active_checker_items[ag] = clean_ids
-        extra_sub_pairs = sorted(
-            (
-                sub_discovered
-                | ((sub_active_ckpt - sub_retired_ckpt) if not sub_completed else set())
-            )
-            - seen_sub_pairs
-        )
-        for wg, ag in extra_sub_pairs:
-            if wg == "global" or not wg or not ag:
-                continue
-            is_active_seat = (
-                not sub_completed
-                and (wg, ag) in sub_active_ckpt
-                and (wg, ag) not in sub_retired_ckpt
-            )
-            synth_state = (
-                ("sleeping" if sub_any_live else "paused") if is_active_seat else "retired"
-            )
-            raw_members.append(
-                (
-                    sub_name,
-                    {
-                        "workgroup": wg,
-                        "agent": ag,
-                        "role": infer_role_name(f"{wg}/{ag}", {}),
-                        "state": synth_state,
-                    },
-                )
-            )
-        if family == "watchdog":
-            pub_list = _read_published_report_names(session_directory)
-            latest_rev = int(ckpt.get("review_number") or 0) if isinstance(ckpt, Mapping) else 0
-            if pub_list:
-                last_num = extract_watchdog_review_number(
-                    Path(pub_list[-1]), fallback=len(pub_list)
-                )
-                latest_rev = max(latest_rev, last_num)
-            interval = _resolve_watchdog_reflection_interval(session_directory, sub_dir, ckpt)
-            deliveries["watchdogs"] = len(pub_list)
-            if latest_rev > 0:
-                if interval > 0:
-                    notes["watchdogs"] = (
-                        f"#{latest_rev}  每{interval}轮反思"
-                        if is_zh
-                        else f"#{latest_rev}  reflect/{interval}"
-                    )
-                else:
-                    notes["watchdogs"] = f"#{latest_rev}"
-        elif family == "knowledge":
-            kb_entries = KnowledgeStore(session_directory).list_session()
-            card_count = len(kb_entries)
-            processed_ids: list[object] = (
-                raw_proc
-                if isinstance(ckpt, Mapping)
-                and isinstance(raw_proc := ckpt.get("processed_node_ids"), list)
-                else []
-            )
-            settled_candidates = sum(
-                1
-                for it in items
-                if it.exploration_id
-                and it.exploration_id != BASELINE_ID
-                and it.status in ("mature", "retired", "rejected")
-            )
-            deliveries["knowledge"] = card_count
-            if settled_candidates > 0:
-                done_n = min(settled_candidates, len(processed_ids))
-                notes["knowledge"] = (
-                    f"已归档 {done_n}/{settled_candidates}"
-                    if is_zh
-                    else f"{done_n}/{settled_candidates} archived"
-                )
-            elif card_count > 0:
-                notes["knowledge"] = f"已成卡 {card_count} 篇" if is_zh else f"{card_count} cards"
-        elif family == "checker":
-            durations = _read_checker_durations(sub_dir)
-            for chk_ag, count in durations[1].items():
-                checker_reviews_by_agent[chk_ag] = max(checker_reviews_by_agent[chk_ag], count)
-            total_reviewed = sum(checker_reviews_by_agent.values())
-            if total_reviewed > 0:
-                deliveries["checkers"] = total_reviewed
-
-    return CompanionSidecarBundle(
-        raw_members=tuple(raw_members),
-        workgroup_notes=tuple(notes.items()),
-        workgroup_deliveries=tuple(deliveries.items()),
-        checker_reviews_by_agent=tuple(checker_reviews_by_agent.items()),
-        active_checker_items_by_agent=tuple(active_checker_items.items()),
-    )
 
 
 class SidecarGraphPollCache:
-    """Per-session incremental cache computing `SidecarViewProjection` off the UI thread."""
+    """Per-session incremental cache computing `SidecarViewProjection` off the UI thread.
+
+    Polling pipeline:
+        classify workflow --> resolve target session & mtime-cached SQLite pool
+                          --> dispatch to knowledge / checker / watchdog projection builder
+                          --> return immutable `SidecarViewProjection` (or `None` for non-sidecars)
+    """
 
     def __init__(self) -> None:
-        """Initialize file-signature caches for sidecar articles, pools, and review/Watchdog `.md`s."""
+        """Initialize `mtime_ns` caches for sidecar articles, target pools, and review/Watchdog `.md`s."""
         self._kb_card_cache: dict[
             Path, tuple[tuple[int, int], tuple[str, ...], tuple[str, ...]]
         ] = {}
@@ -603,7 +107,7 @@ class SidecarGraphPollCache:
         ] = {}
         self._chk_report_cache: dict[
             Path,
-            tuple[tuple[int, int], str, int, tuple[_StandaloneNodeVerdict, ...], str],
+            tuple[tuple[int, int], str, int, tuple[StandaloneNodeVerdict, ...], str],
         ] = {}
         self._pool_cache_by_dir: dict[
             Path,
@@ -632,11 +136,11 @@ class SidecarGraphPollCache:
         language: UiLanguage,
     ) -> SidecarViewProjection | None:
         """Build an immutable `SidecarViewProjection` when viewing a `sidecar-*` session, else `None`."""
-        classified = _classify_sidecar_workflow(workflow_name, session_directory)
+        classified = classify_sidecar_workflow(workflow_name, session_directory)
         if classified is None:
             return None
         family, mode = classified
-        target_dir = _resolve_sidecar_target_session_dir(
+        target_dir = resolve_sidecar_target_session_dir(
             session_directory,
             root_session_directory=root_session_directory,
             raw_ckpt=raw_ckpt,
@@ -693,6 +197,10 @@ class SidecarGraphPollCache:
             language=language,
         )
 
+    # ------------------------------------------------------------------
+    # Incremental mtime_ns / SQLite WAL caches
+    # ------------------------------------------------------------------
+
     def _read_target_pool(
         self,
         target_dir: Path | None,
@@ -745,6 +253,83 @@ class SidecarGraphPollCache:
         )
         return (loaded_items, by_id, baselines, record_paths)
 
+    def _cached_card_links_and_nodes(
+        self,
+        entry: KnowledgeEntry,
+        known_rel_paths: set[str],
+    ) -> tuple[tuple[str, ...], tuple[str, ...]]:
+        """Cache raw Section 8 `.md` links and `#ID` refs by `mtime_ns` and filter live targets."""
+        sig = file_stat_signature(entry.path)
+        if (
+            sig is not None
+            and (cached := self._kb_card_cache.get(entry.path)) is not None
+            and cached[0] == sig
+        ):
+            raw_related, capped_ids = cached[1], cached[2]
+        else:
+            raw_related, capped_ids = parse_card_links_and_nodes(entry)
+            if sig is not None:
+                self._kb_card_cache[entry.path] = (sig, raw_related, capped_ids)
+        filtered = tuple(
+            rel for rel in raw_related if rel in known_rel_paths and rel != entry.relative_path
+        )
+        return (filtered, capped_ids)
+
+    def _cached_standalone_checker_report(
+        self,
+        report_path: Path,
+        *,
+        fallback_number: int,
+    ) -> tuple[str, int, tuple[StandaloneNodeVerdict, ...], str]:
+        """Cache standalone `sidecar-checker` Markdown verdict parsing by `mtime_ns`."""
+        sig = file_stat_signature(report_path)
+        if (
+            sig is not None
+            and (cached := self._chk_report_cache.get(report_path)) is not None
+            and cached[0] == sig
+        ):
+            return (cached[1], cached[2], cached[3], cached[4])
+        parsed = parse_standalone_checker_report(report_path, fallback_number=fallback_number)
+        if sig is not None:
+            self._chk_report_cache[report_path] = (sig, *parsed)
+        return parsed
+
+    def _cached_watchdog_report_node(
+        self,
+        report_path: Path,
+        *,
+        fallback_number: int,
+        is_intervention: bool,
+        reflection_interval: int,
+        history_flag: bool | None,
+        language: UiLanguage,
+    ) -> WatchdogAuditNode:
+        """Cache Watchdog audit/reflection Markdown node parsing by `mtime_ns`."""
+        sig = file_stat_signature(report_path)
+        interval_key = -1 if history_flag is not None else reflection_interval
+        cache_key = (report_path, is_intervention, history_flag, interval_key, language)
+        if (
+            sig is not None
+            and (cached := self._wd_node_cache.get(cache_key)) is not None
+            and cached[0] == sig
+        ):
+            return cached[1]
+        node = parse_watchdog_report_node(
+            report_path,
+            fallback_number=fallback_number,
+            is_intervention=is_intervention,
+            reflection_interval=reflection_interval,
+            history_flag=history_flag,
+            language=language,
+        )
+        if sig is not None:
+            self._wd_node_cache[cache_key] = (sig, node)
+        return node
+
+    # ------------------------------------------------------------------
+    # Family projection builders
+    # ------------------------------------------------------------------
+
     def _build_knowledge_projection(
         self,
         *,
@@ -778,7 +363,7 @@ class SidecarGraphPollCache:
         for entry in active_cards:
             scripts = tuple(Path(asset.relative_path).name for asset in entry.companion_assets)
             total_scripts += len(scripts)
-            related, empirical_ids = self._parse_card_links_and_nodes(entry, known_rel_paths)
+            related, empirical_ids = self._cached_card_links_and_nodes(entry, known_rel_paths)
             card_nodes.append(
                 KnowledgeCardNode(
                     entry=entry,
@@ -824,8 +409,8 @@ class SidecarGraphPollCache:
             )
             src_action = target_click_action
         elif origin_literal == "distill":
-            ref_dirs = _resolve_sidecar_reference_dirs(session_directory, raw_ckpt)
-            ref_names = _extract_reference_names(session_directory, raw_ckpt) or tuple(
+            ref_dirs = resolve_sidecar_reference_dirs(session_directory, raw_ckpt)
+            ref_names = extract_reference_names(session_directory, raw_ckpt) or tuple(
                 d.name for d in ref_dirs
             )
             agg_nodes = 0
@@ -992,14 +577,14 @@ class SidecarGraphPollCache:
         """Project attached or standalone `--reference` blind reviews for `sidecar-checker`."""
         is_zh = language == "zh"
         is_attached = resolve_enclosing_parent_session_dir(session_directory.resolve()) is not None
-        durations_by_item, _ = _read_checker_durations(session_directory)
+        durations_by_item, _ = read_checker_durations(session_directory)
         states = read_json_object(
             session_directory / WorkflowConfig.RUNTIME_DIR_NAME / "agent_states.json"
         )
         live_reviewing_by_item: dict[str, tuple[str, str]] = {}
         checker_models_by_agent: dict[str, str] = {}
         latest_checker_agent = ""
-        latest_checker_gen = (-1, -1)
+        latest_checker_rank = (-1, -1, -(10**9))
         if isinstance(states, Mapping) and isinstance(mem_list := states.get("members"), list):
             for raw_m in mem_list:
                 if not isinstance(raw_m, Mapping):
@@ -1011,12 +596,9 @@ class SidecarGraphPollCache:
                     checker_models_by_agent[ag] = mdl
                 if wg == "checkers" and ag:
                     _, seat_n, gen_n = parse_member_seat_and_generation(ag)
-                    if (int(raw_m.get("state") != "retired"), gen_n, -seat_n) > (
-                        latest_checker_gen[0],
-                        latest_checker_gen[1],
-                        0,
-                    ):
-                        latest_checker_gen = (int(raw_m.get("state") != "retired"), gen_n)
+                    rank = (int(raw_m.get("state") != "retired"), gen_n, -seat_n)
+                    if rank > latest_checker_rank:
+                        latest_checker_rank = rank
                         latest_checker_agent = ag
                 if str(raw_m.get("state") or "") not in ("running", "queued"):
                     continue
@@ -1031,12 +613,12 @@ class SidecarGraphPollCache:
                 _, bare_ck = split_member_reference(raw_ck)
                 latest_checker_agent = bare_ck or raw_ck
 
-        standalone_by_id: dict[str, _StandaloneNodeVerdict] = {}
+        standalone_by_id: dict[str, StandaloneNodeVerdict] = {}
         unmatched_reports: list[tuple[Path, str, int, str]] = []
         if not is_attached:
             for idx, r_path in enumerate(report_paths):
                 chk_ag, rev_num, parsed_verdicts, report_title = (
-                    self._parse_standalone_checker_report(
+                    self._cached_standalone_checker_report(
                         r_path,
                         fallback_number=idx + 1,
                     )
@@ -1109,7 +691,7 @@ class SidecarGraphPollCache:
             verdict_reason = ""
 
             if live_chk is not None or (is_attached and item.status == "pending_confirmation"):
-                verdict: _CheckerVerdictKind = "reviewing"
+                verdict: CheckerVerdictKind = "reviewing"
                 pending_ids.append(eid)
             elif not is_attached and standalone_v is not None:
                 report_path = standalone_v.report_path
@@ -1172,7 +754,6 @@ class SidecarGraphPollCache:
                 )
             )
 
-        # Preserve any standalone summary verification report that did not enumerate `#ID` headings.
         for r_path, chk_ag, rev_num, report_title in unmatched_reports:
             verdict_nodes.append(
                 CheckerVerdictNode(
@@ -1193,7 +774,7 @@ class SidecarGraphPollCache:
         if session_kb and is_attached:
             kb_scripts = sum(len(e.companion_assets) for e in session_kb)
             anchor_parent = ("chk:0",) if "0" in included_ids else ()
-            kb_author = _resolve_companion_knowledge_agent(target_dir)
+            kb_author = resolve_companion_knowledge_agent(target_dir)
             verdict_nodes.append(
                 CheckerVerdictNode(
                     node_key="chk-kb:session",
@@ -1334,8 +915,8 @@ class SidecarGraphPollCache:
             )
             else session_directory
         )
-        interventions_set = set(_read_intervention_report_names(wd_owner_dir))
-        refl_interval = _resolve_watchdog_reflection_interval(
+        interventions_set = set(read_watchdog_index_names(wd_owner_dir, interventions=True))
+        refl_interval = resolve_watchdog_reflection_interval(
             target_dir or session_directory,
             session_directory,
             raw_ckpt,
@@ -1350,39 +931,23 @@ class SidecarGraphPollCache:
                         entry.get("is_reflection")
                     )
 
-        raw_nodes: list[WatchdogAuditNode] = []
+        audit_nodes: list[WatchdogAuditNode] = []
+        refl_counter = 0
         for idx, path in enumerate(report_paths):
             is_interv = path.name in interventions_set
             expected_num = extract_watchdog_review_number(path, fallback=idx + 1)
-            raw_nodes.append(
-                self._parse_watchdog_report_node(
-                    path,
-                    fallback_number=expected_num,
-                    is_intervention=is_interv,
-                    reflection_interval=refl_interval,
-                    history_flag=history_reflections.get(expected_num),
-                    language=language,
-                )
+            node = self._cached_watchdog_report_node(
+                path,
+                fallback_number=expected_num,
+                is_intervention=is_interv,
+                reflection_interval=refl_interval,
+                history_flag=history_reflections.get(expected_num),
+                language=language,
             )
-
-        audit_nodes: list[WatchdogAuditNode] = []
-        refl_counter = 0
-        for node in raw_nodes:
             if node.is_reflection:
                 refl_counter += 1
                 if node.reflection_cycle != refl_counter:
-                    node = WatchdogAuditNode(
-                        report_path=node.report_path,
-                        review_number=node.review_number,
-                        auditor_agent=node.auditor_agent,
-                        action=node.action,
-                        is_intervention=node.is_intervention,
-                        is_reflection=True,
-                        reflection_cycle=refl_counter,
-                        headline=node.headline,
-                        target_nodes=node.target_nodes,
-                        target_seats=node.target_seats,
-                    )
+                    node = replace(node, reflection_cycle=refl_counter)
             audit_nodes.append(node)
 
         mature_n = sum(1 for it in target_items if it.status == "mature")
@@ -1541,542 +1106,3 @@ class SidecarGraphPollCache:
             watchdog_nodes=tuple(audit_nodes),
             team_context_cards=team_cards,
         )
-
-    def _parse_standalone_checker_report(
-        self,
-        report_path: Path,
-        *,
-        fallback_number: int,
-    ) -> tuple[str, int, tuple[_StandaloneNodeVerdict, ...], str]:
-        """Parse `## Node #<id> (APPROVED | REJECTED (...))` verdicts from a standalone Checker `.md`."""
-        sig = file_stat_signature(report_path)
-        if (
-            sig is not None
-            and (cached := self._chk_report_cache.get(report_path)) is not None
-            and cached[0] == sig
-        ):
-            return (cached[1], cached[2], cached[3], cached[4])
-
-        stem_match = _REPORT_NUMBER_RE.match(report_path.name)
-        checker_agent = (stem_match.group(1) or "checker-1") if stem_match else "checker-1"
-        review_number = int(stem_match.group(2)) if stem_match else fallback_number
-        report_title = f"Verification #{review_number}"
-        verdicts: list[_StandaloneNodeVerdict] = []
-
-        with suppress(OSError, UnicodeError):
-            lines = report_path.read_text(encoding="utf-8", errors="replace").splitlines()
-            current_id: str | None = None
-            current_approved = False
-            current_reason = ""
-
-            def _flush_current() -> None:
-                nonlocal current_id, current_reason
-                if current_id is not None:
-                    verdicts.append(
-                        _StandaloneNodeVerdict(
-                            exploration_id=current_id,
-                            approved=current_approved,
-                            reason=current_reason,
-                            checker_agent=checker_agent,
-                            review_number=review_number,
-                            report_path=report_path,
-                        )
-                    )
-                    current_id = None
-                    current_reason = ""
-
-            for raw_line in lines:
-                stripped = raw_line.strip()
-                if stripped.startswith("# ") and not stripped.startswith("## "):
-                    report_title = stripped[2:].strip().replace("`", "")
-                    continue
-                if h2_m := _CHECKER_NODE_VERDICT_H2_RE.match(stripped):
-                    _flush_current()
-                    current_id = h2_m.group(1).strip()
-                    current_approved = h2_m.group(2).strip().upper().startswith("APPROVED")
-                    continue
-                if current_id is not None and stripped.startswith("- Verdict reason:"):
-                    current_reason = stripped.removeprefix("- Verdict reason:").strip()
-            _flush_current()
-
-        packed = tuple(verdicts)
-        if sig is not None:
-            self._chk_report_cache[report_path] = (
-                sig,
-                checker_agent,
-                review_number,
-                packed,
-                report_title,
-            )
-        return (checker_agent, review_number, packed, report_title)
-
-    def _parse_card_links_and_nodes(
-        self,
-        entry: KnowledgeEntry,
-        known_rel_paths: set[str],
-    ) -> tuple[tuple[str, ...], tuple[str, ...]]:
-        """Extract Section 8 internal `.md` cross-links and `#ID` references cached by `mtime_ns`."""
-        sig = file_stat_signature(entry.path)
-        if (
-            sig is not None
-            and (cached := self._kb_card_cache.get(entry.path)) is not None
-            and cached[0] == sig
-        ):
-            filtered = tuple(
-                rel for rel in cached[1] if rel in known_rel_paths and rel != entry.relative_path
-            )
-            return (filtered, cached[2])
-
-        related_all: list[str] = []
-        empirical_ids: list[str] = []
-        kb_root = entry.path.parent.parent.resolve()
-        with suppress(OSError, UnicodeError, ValueError):
-            raw_text = entry.path.read_text(encoding="utf-8")
-            _, lead, sections = parse_knowledge_markdown(raw_text, source_label=str(entry.path))
-            for heading, body in sections:
-                if heading in _RELATED_WORK_HEADINGS:
-                    for raw_target in (
-                        *(m.group(1) for m in _MARKDOWN_REL_MD_LINK_RE.finditer(body)),
-                        *(m.group(1) for m in _INLINE_REL_MD_RE.finditer(body)),
-                    ):
-                        clean_target = raw_target.split("#", 1)[0].strip()
-                        if not clean_target.endswith(".md"):
-                            continue
-                        candidate = (entry.path.parent / clean_target).resolve()
-                        if candidate.is_relative_to(kb_root):
-                            rel_posix = candidate.relative_to(kb_root).as_posix()
-                            if rel_posix != INDEX_FILENAME and rel_posix not in related_all:
-                                related_all.append(rel_posix)
-                if heading in _EMPIRICAL_HEADINGS:
-                    for m_id in _NODE_ID_TOKEN_RE.finditer(body):
-                        nid = m_id.group(1)
-                        if nid not in empirical_ids:
-                            empirical_ids.append(nid)
-            for m_lead in _NODE_ID_TOKEN_RE.finditer(lead):
-                nid = m_lead.group(1)
-                if nid not in empirical_ids:
-                    empirical_ids.append(nid)
-
-        raw_related = tuple(related_all)
-        capped_ids = tuple(empirical_ids[:4])
-        if sig is not None:
-            self._kb_card_cache[entry.path] = (sig, raw_related, capped_ids)
-        filtered = tuple(
-            rel for rel in raw_related if rel in known_rel_paths and rel != entry.relative_path
-        )
-        return (filtered, capped_ids)
-
-    def _parse_watchdog_report_node(
-        self,
-        report_path: Path,
-        *,
-        fallback_number: int,
-        is_intervention: bool,
-        reflection_interval: int,
-        history_flag: bool | None,
-        language: UiLanguage,
-    ) -> WatchdogAuditNode:
-        """Parse action, strategic reflection milestone, target `#ID`/seats, and headline from `.md`."""
-        sig = file_stat_signature(report_path)
-        interval_key = -1 if history_flag is not None else reflection_interval
-        cache_key = (report_path, is_intervention, history_flag, interval_key, language)
-        if (
-            sig is not None
-            and (cached := self._wd_node_cache.get(cache_key)) is not None
-            and cached[0] == sig
-        ):
-            return cached[1]
-
-        stem_match = _REPORT_NUMBER_RE.match(report_path.name)
-        auditor_agent = (stem_match.group(1) or "watchdog-1") if stem_match else "watchdog-1"
-        review_number = int(stem_match.group(2)) if stem_match else fallback_number
-        action = "queue_steer" if is_intervention else "observe"
-        headline = ""
-        action_lines: list[str] = []
-        principle_lines: list[str] = []
-        raw_text_sample = ""
-
-        with suppress(OSError, UnicodeError):
-            raw_full = report_path.read_text(encoding="utf-8", errors="replace")
-            raw_text_sample = raw_full[:4096]
-            lines = raw_full.splitlines()
-            if lines and (h1_match := _WATCHDOG_H1_RE.match(lines[0].strip())):
-                review_number = int(h1_match.group(1))
-                if h1_match.group(2):
-                    action = h1_match.group(2).strip().lower()
-            in_principles = False
-            for raw_line in lines[1:36]:
-                stripped = raw_line.strip()
-                if not stripped or stripped.startswith("- Inspected primary files:"):
-                    if stripped.startswith("- "):
-                        in_principles = False
-                    continue
-                if stripped.startswith("- Applied principles:"):
-                    in_principles = True
-                    continue
-                if stripped.startswith("- Diagnosis:"):
-                    in_principles = False
-                    diag_body = stripped.removeprefix("- Diagnosis:").strip()
-                    diag_clean = _clean_watchdog_headline(diag_body, language=language)
-                    if diag_clean and not headline:
-                        headline = diag_clean
-                    action_lines.append(diag_body)
-                    continue
-                if stripped.startswith("- "):
-                    in_principles = False
-                    if not stripped.startswith("- Self & peer check:"):
-                        action_lines.append(stripped[2:].strip())
-                    continue
-                if in_principles and raw_line.startswith(("  -", "  *")):
-                    principle_lines.append(stripped.lstrip("-* ").strip())
-                elif not headline and not stripped.startswith(("#", "```", "|", "<!--")):
-                    action_lines.append(stripped)
-
-        if not headline:
-            for cand in (*action_lines, *principle_lines):
-                cleaned = _clean_watchdog_headline(cand, language=language)
-                if cleaned:
-                    headline = cleaned
-                    break
-        if not headline:
-            headline = f"Watchdog #{review_number}"
-
-        scan_corpus = "\n".join((*action_lines[:4], headline))
-        target_nodes: list[str] = []
-        for m_node in _NODE_ID_TOKEN_RE.finditer(scan_corpus):
-            nid = m_node.group(1)
-            if nid not in target_nodes:
-                target_nodes.append(nid)
-        target_seats: list[str] = []
-        for m_seat in _SEAT_TOKEN_RE.finditer(scan_corpus):
-            seat_tok = m_seat.group(1)
-            if seat_tok != auditor_agent and seat_tok not in target_seats:
-                target_seats.append(seat_tok)
-
-        if history_flag is not None:
-            is_refl = history_flag
-        elif _WATCHDOG_REFLECTION_TEXT_RE.search(raw_text_sample):
-            is_refl = True
-        elif _WATCHDOG_ROUTINE_TEXT_RE.search(raw_text_sample):
-            is_refl = False
-        else:
-            is_refl = reflection_interval > 0 and (review_number % reflection_interval == 0)
-
-        refl_cycle = (
-            max(1, review_number // reflection_interval)
-            if (is_refl and reflection_interval > 0)
-            else (1 if is_refl else None)
-        )
-
-        node = WatchdogAuditNode(
-            report_path=report_path,
-            review_number=review_number,
-            auditor_agent=auditor_agent,
-            action=action,
-            is_intervention=is_intervention or action != "observe",
-            is_reflection=is_refl,
-            reflection_cycle=refl_cycle,
-            headline=headline,
-            target_nodes=tuple(target_nodes[:3]),
-            target_seats=tuple(target_seats[:2]),
-        )
-        if sig is not None:
-            self._wd_node_cache[cache_key] = (sig, node)
-        return node
-
-
-# ----------------------------------------------------------------------
-# Internal target resolution and lightweight metadata parsers
-# ----------------------------------------------------------------------
-
-
-def _resolve_companion_knowledge_agent(target_dir: Path | None) -> str:
-    """Resolve the active or most recent `knowledge-*` seat name from an attached knowledge sidecar."""
-    if target_dir is None:
-        return "knowledge-1"
-    kb_sub = target_dir / WorkflowConfig.SUBWORKFLOWS_DIR_NAME / "sidecar-knowledge-live"
-    ckpt = read_json_object(
-        kb_sub / WorkflowConfig.RUNTIME_DIR_NAME / "workflow" / "checkpoint.json"
-    )
-    if isinstance(ckpt, Mapping):
-        raw_kn = str(ckpt.get("knowledge_name") or "").strip()
-        if raw_kn:
-            _, bare_kn = split_member_reference(raw_kn)
-            return bare_kn or raw_kn
-    states = read_json_object(kb_sub / WorkflowConfig.RUNTIME_DIR_NAME / "agent_states.json")
-    if isinstance(states, Mapping) and isinstance(m_list := states.get("members"), list):
-        best_ag = ""
-        best_rank = (-1, -1)
-        for raw_m in m_list:
-            if isinstance(raw_m, Mapping) and str(raw_m.get("workgroup") or "") == "knowledge":
-                ag = str(raw_m.get("agent") or "").strip()
-                if ag:
-                    _, _, gen = parse_member_seat_and_generation(ag)
-                    rank = (int(raw_m.get("state") != "retired"), gen)
-                    if rank > best_rank:
-                        best_rank = rank
-                        best_ag = ag
-        if best_ag:
-            return best_ag
-    return "knowledge-1"
-
-
-def _resolve_sidecar_reference_dirs(
-    session_directory: Path,
-    raw_ckpt: Mapping[str, Any] | None,
-) -> tuple[Path, ...]:
-    """Resolve all distinct `--reference` target directories configured on `session_directory`."""
-    resolved = session_directory.resolve()
-    output_root = resolved.parent
-    found: list[Path] = []
-    if isinstance(raw_ckpt, Mapping):
-        for key in ("target_session", "reference_session"):
-            raw_val = raw_ckpt.get(key)
-            if isinstance(raw_val, str) and raw_val.strip():
-                cand = resolve_session_ref_dir(
-                    raw_val,
-                    session_root=resolved,
-                    output_root=output_root,
-                )
-                if cand is not None and cand.is_dir():
-                    r_cand = cand.resolve()
-                    if r_cand not in found:
-                        found.append(r_cand)
-
-    raw_wf = read_session_workflow_record(resolved)
-    if isinstance(raw_wf, Mapping):
-        for key in ("references", "reference_sessions"):
-            refs = raw_wf.get(key)
-            if isinstance(refs, list):
-                for entry in refs:
-                    raw_ref = (
-                        str(entry.get("directory") or entry.get("name") or "")
-                        if isinstance(entry, Mapping)
-                        else (entry if isinstance(entry, str) else "")
-                    )
-                    cand = resolve_session_ref_dir(
-                        raw_ref,
-                        session_root=resolved,
-                        output_root=output_root,
-                    )
-                    if cand is not None and cand.is_dir():
-                        r_cand = cand.resolve()
-                        if r_cand not in found:
-                            found.append(r_cand)
-    return tuple(found)
-
-
-def _resolve_sidecar_target_session_dir(
-    session_directory: Path,
-    *,
-    root_session_directory: Path,
-    raw_ckpt: Mapping[str, object] | None,
-) -> Path | None:
-    """Resolve the primary target session monitored, verified, or curated by `session_directory`."""
-    resolved = session_directory.resolve()
-    if (enclosing := resolve_enclosing_parent_session_dir(resolved)) is not None:
-        return enclosing.resolve()
-    if (
-        resolved != root_session_directory.resolve()
-        and (root_session_directory / "explorations" / "lineage.sqlite3").is_file()
-    ):
-        return root_session_directory.resolve()
-    ref_dirs = _resolve_sidecar_reference_dirs(resolved, raw_ckpt)
-    return ref_dirs[0] if ref_dirs else None
-
-
-def _extract_reference_names(
-    session_directory: Path,
-    raw_ckpt: Mapping[str, Any] | None,
-) -> tuple[str, ...]:
-    """Collect distinct `--reference` session names configured on a standalone sidecar run."""
-    names: list[str] = []
-    if isinstance(raw_ckpt, Mapping):
-        raw_t = raw_ckpt.get("target_session")
-        if isinstance(raw_t, str) and raw_t.strip():
-            names.append(Path(raw_t.strip()).name)
-    raw_wf = read_session_workflow_record(session_directory)
-    if isinstance(raw_wf, Mapping):
-        for key in ("references", "reference_sessions"):
-            refs = raw_wf.get(key)
-            if isinstance(refs, list):
-                for entry in refs:
-                    nm = (
-                        str(entry.get("name") or Path(str(entry.get("directory") or "")).name)
-                        if isinstance(entry, Mapping)
-                        else (Path(entry.strip()).name if isinstance(entry, str) else "")
-                    )
-                    if nm and nm not in names:
-                        names.append(nm)
-    return tuple(names)
-
-
-def _read_published_report_names(owner_dir: Path) -> list[str]:
-    """Read `watchdog/published.json` entries without creating directories."""
-    idx_path = owner_dir / "watchdog" / "published.json"
-    if not idx_path.is_file():
-        return []
-    with suppress(OSError, UnicodeError, ValueError):
-        parsed = json.loads(idx_path.read_text(encoding="utf-8"))
-        if isinstance(parsed, list):
-            return [str(x) for x in parsed if isinstance(x, str) and x.endswith(".md")]
-    return []
-
-
-def _read_intervention_report_names(owner_dir: Path) -> list[str]:
-    """Read `watchdog/interventions.json` entries without creating directories."""
-    idx_path = owner_dir / "watchdog" / "interventions.json"
-    if not idx_path.is_file():
-        return []
-    with suppress(OSError, UnicodeError, ValueError):
-        parsed = json.loads(idx_path.read_text(encoding="utf-8"))
-        if isinstance(parsed, list):
-            return [str(x) for x in parsed if isinstance(x, str) and x.endswith(".md")]
-    return []
-
-
-def _read_checker_durations(
-    checker_dir: Path,
-) -> tuple[dict[str, tuple[str, str, float]], dict[str, int]]:
-    """Read `review_durations.jsonl` -> `({item_id: (checker, model, seconds)}, {checker: count})`."""
-    path = checker_dir / WorkflowConfig.RUNTIME_DIR_NAME / "workflow" / "review_durations.jsonl"
-    by_item: dict[str, tuple[str, str, float]] = {}
-    counts: dict[str, int] = defaultdict(int)
-    if not path.is_file():
-        return (by_item, counts)
-    with suppress(OSError, UnicodeError):
-        for raw_line in path.read_text(encoding="utf-8").splitlines():
-            stripped = raw_line.strip()
-            if not stripped:
-                continue
-            with suppress(ValueError, TypeError):
-                row = json.loads(stripped)
-                if not isinstance(row, Mapping):
-                    continue
-                _, bare_chk = split_member_reference(str(row.get("checker") or ""))
-                chk_name = bare_chk or str(row.get("checker") or "").strip()
-                mdl = clean_model_label(str(row.get("model") or ""))
-                elapsed = float(row.get("elapsed_seconds") or 0.0)
-                cands = row.get("candidates")
-                if chk_name:
-                    counts[chk_name] += max(1, len(cands) if isinstance(cands, list) else 1)
-                if isinstance(cands, list) and cands:
-                    per_item_sec = elapsed / len(cands)
-                    for cid in cands:
-                        if cid is not None and str(cid):
-                            by_item[str(cid)] = (chk_name, mdl, per_item_sec)
-    return (by_item, counts)
-
-
-def _resolve_watchdog_reflection_interval(
-    policy_session_dir: Path,
-    watchdog_session_dir: Path,
-    watchdog_ckpt: Mapping[str, Any] | None,
-) -> int:
-    """Resolve active `watchdog_reflection_interval` (`5` default, `0` when disabled)."""
-    if isinstance(watchdog_ckpt, Mapping):
-        override = watchdog_ckpt.get("watchdog_reflection_interval_override")
-        if isinstance(override, int):
-            return max(0, override)
-    for owner in (policy_session_dir, watchdog_session_dir):
-        parent_ckpt = read_json_object(
-            owner / WorkflowConfig.RUNTIME_DIR_NAME / "workflow" / "checkpoint.json"
-        )
-        if isinstance(parent_ckpt, Mapping) and isinstance(
-            p_override := parent_ckpt.get("watchdog_reflection_interval_override"), int
-        ):
-            return max(0, p_override)
-        task_dir = owner / WorkflowConfig.RUNTIME_DIR_NAME / TASK_DIR_NAME
-        rev_num = 1
-        latest_rev: Path | None = None
-        while (cand := task_dir / f"revision_{rev_num}.json").is_file():
-            latest_rev = cand
-            rev_num += 1
-        if latest_rev is not None:
-            payload = read_json_object(latest_rev)
-            if isinstance(payload, Mapping) and isinstance(
-                constraints := payload.get("constraints"), Mapping
-            ):
-                raw_int = constraints.get("watchdog_reflection_interval")
-                if isinstance(raw_int, int):
-                    return max(0, raw_int)
-    return 5
-
-
-def _clean_watchdog_headline(raw_line: str, *, language: UiLanguage) -> str:
-    """Strip Markdown bold/headings, path noise, and boilerplate prefixes from a Watchdog headline."""
-    text = _LEADING_MD_DECORATION_RE.sub("", raw_line.strip())
-    text = _BOILERPLATE_PAREN_RE.sub("", text)
-    text = text.replace("**", "").replace("`", "")
-    text = re.sub(r"^[A-Za-z0-9_.-]+\.md:\s*", "", text)
-    prefix_map = (
-        (
-            ("Preempt-steered ", "即时纠偏 "),
-            ("Queued step-boundary note for ", "步界指引 "),
-            ("Exploration cadence policy updated:", "动态调整合流与探索节律"),
-        )
-        if language == "zh"
-        else (
-            ("Queued step-boundary note for ", "Step steer "),
-            ("Exploration cadence policy updated:", "Cadence updated"),
-        )
-    )
-    for prefix, replacement in prefix_map:
-        if text.startswith(prefix):
-            text = replacement + text.removeprefix(prefix)
-            break
-    text = re.sub(r"(?:/Users|/home|/export|/tmp|[A-Za-z]:\\)[^\s,，；;）)]+", "", text)
-    text = " ".join(text.split()).strip(" :：;；,-")
-    if len(text) < 4 or text.startswith("{"):
-        return ""
-    return text
-
-
-def companion_sidecar_stat_signature(session_directory: Path) -> tuple[object, ...]:
-    """Return an `mtime_ns` signature across attached `subworkflows/sidecar-*` state files."""
-    sub_root = session_directory.resolve() / WorkflowConfig.SUBWORKFLOWS_DIR_NAME
-    if not sub_root.is_dir():
-        return ()
-    sigs: list[object] = [
-        file_stat_signature(session_directory / KNOWLEDGE_DIR_NAME / INDEX_FILENAME),
-        file_stat_signature(session_directory / "watchdog" / "published.json"),
-    ]
-    with suppress(OSError):
-        for sub_dir in sorted(p for p in sub_root.iterdir() if p.is_dir() and not p.is_symlink()):
-            if _classify_sidecar_workflow("", sub_dir) is None:
-                continue
-            rt = sub_dir / WorkflowConfig.RUNTIME_DIR_NAME
-            sigs.append(
-                (
-                    sub_dir.name,
-                    file_stat_signature(rt / "agent_states.json"),
-                    file_stat_signature(rt / "workflow" / "checkpoint.json"),
-                    file_stat_signature(rt / "workflow" / "review_durations.jsonl"),
-                )
-            )
-    return tuple(sigs)
-
-
-def build_own_sidecar_delivery_bundle(
-    session_directory: Path,
-    projection: SidecarViewProjection,
-) -> CompanionSidecarBundle:
-    """Build seat delivery/review counts when viewing a `sidecar-*` session directly."""
-    if projection.family == "knowledge":
-        return CompanionSidecarBundle(
-            workgroup_deliveries=(("knowledge", len(projection.knowledge_nodes)),),
-        )
-    if projection.family == "checker":
-        _, counts = _read_checker_durations(session_directory)
-        by_chk: dict[str, int] = defaultdict(int)
-        for node in projection.checker_nodes:
-            if node.checker_agent and node.verdict in ("adopted", "stepping_stone", "rejected"):
-                by_chk[node.checker_agent] += 1
-        for ag, cnt in counts.items():
-            by_chk[ag] = max(by_chk[ag], cnt)
-        return CompanionSidecarBundle(
-            checker_reviews_by_agent=tuple(by_chk.items()),
-        )
-    return CompanionSidecarBundle(
-        workgroup_deliveries=(("watchdogs", len(projection.watchdog_nodes)),),
-    )
