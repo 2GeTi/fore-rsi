@@ -2297,7 +2297,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         """Align unspawned `Explorer` and `Experimenter` saved slots with current role quotas."""
         if self.task.current_task is None or self.subworkflow_reparse_task:
             return
-        self.explorers._trim_idle_slots(self.authorized_explorer_slots())
+        self.explorers.trim_idle_slots(self.authorized_explorer_slots())
         self.checkpoint.explorer_pool_slots = self.explorers.snapshot_slot_checkpoints()
         desired_workers = self.experiments.desired_worker_count()
         if self.experiments._trim_unspawned_over_quota_saved_names(desired_workers):

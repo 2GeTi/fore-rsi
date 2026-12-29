@@ -115,7 +115,7 @@ class AttachedCheckerSidecar:
     ) -> tuple[PublicationCheck, str, str | None]:
         """Run fresh blind `Checker` verification with isolated checkouts for `#1+` candidates.
 
-        Called by `ExplorerPoolDriver.execute_blind_check_step`. Always removes temporary read-only
+        Called by `ExplorerBlindCheckRunner.execute_step`. Always removes temporary read-only
         verification workspaces on exit and wakes `Watchdog` if repeated `<45s` approvals suggest
         rubber-stamp drift:
 
