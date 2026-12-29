@@ -15,6 +15,7 @@ Owns the per-seat MCP submission surface for `EXPLORER_STATE_GRAPH`:
 from __future__ import annotations
 
 import asyncio
+import re
 from collections.abc import Collection, Mapping, Sequence
 from contextlib import suppress
 from pathlib import Path
@@ -2092,6 +2093,25 @@ def _normalize_and_validate_external_refs(
     return cleaned
 
 
+_INDEX_DISPROVED_PREFIX_RE = re.compile(
+    r"^(?:disproved|falsified|narrowed|invalidated|overridden|superseded)\s*:\s*",
+    re.IGNORECASE,
+)
+
+
+def _is_knowledge_index_ref(raw_ref: str) -> bool:
+    """Return `True` when `raw_ref` points to a knowledge `index.md` directory listing."""
+    text = raw_ref.strip().strip("`'\"")
+    if not text:
+        return False
+    text = _INDEX_DISPROVED_PREFIX_RE.sub("", text).strip().strip("`'\"")
+    text = text.split(" (", 1)[0].strip().strip("`'\"")
+    normalized = text.replace("\\", "/").strip().rstrip(".,;:!?)]}'\"`").rstrip("/")
+    if not normalized or "://" in normalized:
+        return False
+    return normalized.rsplit("/", 1)[-1].lower() == "index.md"
+
+
 def _validate_knowledge_refs_exist(
     knowledge_refs: Sequence[str] | None,
     *,
@@ -2112,11 +2132,15 @@ def _validate_knowledge_refs_exist(
         if manifest_name:
             mounted_pkg_tokens.add(manifest_name.lower())
     staging_refs: list[str] = []
+    index_refs: list[str] = []
     superseded_refs: list[tuple[str, str]] = []
     missing: list[str] = []
     for raw_ref in cleaned:
         if find_unpublished_knowledge_staging_leaks(raw_ref):
             staging_refs.append(raw_ref)
+            continue
+        if _is_knowledge_index_ref(raw_ref):
+            index_refs.append(raw_ref)
             continue
         norm_path, _ = normalize_knowledge_ref_entry(raw_ref, allow_bare_category=True)
         if not norm_path or ".." in Path(norm_path).parts:
@@ -2173,6 +2197,12 @@ def _validate_knowledge_refs_exist(
             "staging (`staging_knowledge/`). Never cite unpublished staging drafts; cite only "
             "blind-verified published cards under `<session>/knowledge/` or active mounted "
             "`runtime/knowledge/*` packages (or pass `knowledge_refs=[]`)."
+        )
+    if index_refs:
+        raise ValueError(
+            f"`knowledge_refs` entries {index_refs} point to `index.md`, which is only a "
+            "directory listing. Cite only `<category>/<slug>.md` cards whose full body you "
+            "actually opened and verified on disk (or pass `knowledge_refs=[]`)."
         )
     if superseded_refs:
         redirects = "; ".join(f"`{old}` -> `{new}`" for old, new in superseded_refs)

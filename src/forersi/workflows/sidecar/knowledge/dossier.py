@@ -143,9 +143,11 @@ def write_empirical_dossier(
         f"`{len(existing_cards)}` validated card(s))",
         "- Verification rule: treat every `record.md` narrative, `target_profile.md` note, external "
         "paper/README claim, and existing knowledge card as a conditioned hypothesis. Cross-check "
-        "all numbers and mechanisms against complete owning workspace source modules, raw "
-        "`artifacts/`, `experiment_report.json`, unpacked primary sources in `cache/{repos,literature}/`, "
-        "and executed `< 15 s` local probes before writing or revising any 9-section card.",
+        "all numbers, domain rules, and negative conclusions against complete owning workspace "
+        "source modules, raw `artifacts/`, `experiment_report.json`, unpacked primary sources in "
+        "`cache/{repos,literature}/`, and executed `< 15 s` local probes before writing or revising "
+        "any 9-section card, keeping failures under specific implementations, tables, or heuristic "
+        "budgets conditional rather than declaring universal permanent dead walls.",
     ]
     if focus_set:
         ordered_focus = ", ".join(f"`#{nid}`" for nid in focus_node_ids if nid.strip())

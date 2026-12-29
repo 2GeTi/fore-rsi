@@ -28,6 +28,8 @@ import os
 import posixpath
 import shlex
 import shutil
+import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -49,6 +51,7 @@ VERIFY_LOCK_TIMEOUT_SECONDS = 3600.0
 DEFAULT_LOCAL_CARGO_JOBS = "2"
 DEFAULT_REMOTE_CARGO_JOBS = "24"
 DEFAULT_REMOTE_PYTEST_MAX_WORKERS = 16
+MAX_POSIX_STATE_TMP_PARENT_BYTES = 36
 MAX_AGENTS_MD_BYTES = 23_500
 SPDX_MARKER = "SPDX-License-Identifier: Apache-2.0"
 
@@ -235,7 +238,7 @@ def run_full_local_verification(
           +-- remote configured & SSH reachable --> run_remote_verification (parallel /dev/shm + shared cache)
           +-- explicit --remote unreachable     --> fail immediately (exit code 1)
           +-> local or offline fallback         --> ensure_worktree_dependencies_installed
-                                                    --> acquire_global_verify_lock (<repo>/tmp/forersi-verify-local.lock)
+                                                    --> acquire_global_verify_lock (per-worktree lock -> per-host lock)
                                                     --> pre-commit + clean-room wheel + twine + pytest tests/
                                                     --> cleanup_temporary_build_dirs + clean-tree check
     """
@@ -286,11 +289,11 @@ def run_full_local_verification(
                 f"skipping {scope_label} 3-OS cargo clippy (pass --full-terminal to force).\n"
             )
             sys.stdout.flush()
-        state_tmp_parent = resolve_local_verify_tmp_root(resolved_root)
+        state_tmp_parent = resolve_short_verify_state_parent(resolved_root)
         state_tmp_parent.mkdir(parents=True, exist_ok=True)
         try:
             with tempfile.TemporaryDirectory(
-                prefix="verify-state-", dir=state_tmp_parent
+                prefix="fv-st-", dir=state_tmp_parent
             ) as verify_state_dir:
                 isolated_verify_env = {
                     **verify_env,
@@ -765,6 +768,7 @@ def build_remote_verification_script(
     """Build a compact remote bash runner executing `verify_local.py --local` under per-slug `flock`."""
     cache_home = f"{normalized_root}/.cache_home"
     build_cache = f"{cache_home}/forersi/worktree-build/{slug}"
+    short_slug = hashlib.sha256(slug.encode("utf-8")).hexdigest()[:8]
     flags = ["--local"]
     if skip_wheel_e2e:
         flags.append("--skip-wheel-e2e")
@@ -786,8 +790,8 @@ export UV_TOOL_DIR={shlex.quote(cache_home + '/uv-tools')}
 export UV_PYTHON_INSTALL_DIR={shlex.quote(cache_home + '/uv-python')}
 export MPLCONFIGDIR={shlex.quote(cache_home + '/matplotlib')}
 export XDG_DATA_HOME={shlex.quote(cache_home + '/xdg-data')}
-export TMPDIR="/dev/shm/forersi-verify-{slug}-$$"
-export XDG_STATE_HOME="$TMPDIR/xdg-state"
+export TMPDIR="/dev/shm/fv-{short_slug}-$$"
+export XDG_STATE_HOME="$TMPDIR/st"
 mkdir -p "$TMPDIR" "$XDG_STATE_HOME" "$CARGO_TARGET_DIR" "$ZIG_LOCAL_CACHE_DIR"
 trap 'rm -rf "$TMPDIR"' EXIT
 exec 9>{shlex.quote(remote_workspace + '.lock')}
@@ -1104,44 +1108,33 @@ def resolve_local_build_cache_root() -> Path | None:
     return cache_base / "forersi" / "worktree-build"
 
 
-def resolve_local_verify_tmp_root(
-    repository_root: Path,
-    *,
-    shared_across_worktrees: bool = False,
-) -> Path:
+def resolve_local_verify_tmp_root(repository_root: Path) -> Path:
     """Return `<repo_root>/tmp` for local repo/worktree runs, or `$TMPDIR` on remote/CI runs."""
     resolved = repository_root.expanduser().resolve()
     if is_ci_environment() or os.environ.get(VERIFY_REMOTE_ACTIVE_ENV_VAR) == "1":
         return Path(tempfile.gettempdir())
-    if shared_across_worktrees and shutil.which("git") is not None and (resolved / ".git").exists():
-        common_probe = subprocess.run(
-            ["git", "rev-parse", "--path-format=absolute", "--git-common-dir"],
-            cwd=str(resolved),
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            check=False,
-            creationflags=subprocess_background_flags(),
-        )
-        if common_probe.returncode == 0 and common_probe.stdout.strip():
-            common_dir = Path(common_probe.stdout.strip().splitlines()[0]).resolve()
-            if common_dir.name == ".git" and (common_dir.parent / "pyproject.toml").is_file():
-                return common_dir.parent / "tmp"
-            wt_probe = subprocess.run(
-                ["git", "-C", str(common_dir), "config", "--get", "core.worktree"],
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                check=False,
-                creationflags=subprocess_background_flags(),
-            )
-            if wt_probe.returncode == 0 and wt_probe.stdout.strip():
-                primary_root = (common_dir / wt_probe.stdout.strip().splitlines()[0]).resolve()
-                if (primary_root / "pyproject.toml").is_file():
-                    return primary_root / "tmp"
     if (resolved / "pyproject.toml").is_file() or (resolved / ".git").exists():
         return resolved / "tmp"
     return Path(tempfile.gettempdir())
+
+
+def resolve_short_verify_state_parent(repository_root: Path) -> Path:
+    """Return a short temp parent for `XDG_STATE_HOME` so POSIX `herdr.sock` stays under `sun_path`."""
+    candidate = resolve_local_verify_tmp_root(repository_root)
+    if os.name == "nt":
+        return candidate
+    resolved_candidate = candidate.resolve()
+    if len(os.fsencode(str(resolved_candidate))) <= MAX_POSIX_STATE_TMP_PARENT_BYTES:
+        return resolved_candidate
+    default_tmp = Path(tempfile.gettempdir())
+    if default_tmp.is_dir():
+        resolved_default = default_tmp.resolve()
+        if len(os.fsencode(str(resolved_default))) <= MAX_POSIX_STATE_TMP_PARENT_BYTES:
+            return resolved_default
+    system_tmp = Path("/tmp")
+    if system_tmp.is_dir():
+        return system_tmp.resolve()
+    return default_tmp.resolve()
 
 
 def prune_empty_local_tmp_root(tmp_root: Path, repository_root: Path) -> None:
@@ -1154,29 +1147,95 @@ def prune_empty_local_tmp_root(tmp_root: Path, repository_root: Path) -> None:
             repo_tmp.rmdir()
 
 
-def resolve_local_verify_lock_path(repository_root: Path = REPO_ROOT) -> Path:
-    """Return a `TMPDIR`-invariant local lockfile path under `<primary_repo>/tmp/`."""
-    local_tmp = resolve_local_verify_tmp_root(repository_root, shared_across_worktrees=True)
-    if local_tmp != Path(tempfile.gettempdir()):
-        return local_tmp / "forersi-verify-local.lock"
+def resolve_local_host_slug() -> str:
+    """Build a short collision-free identifier for the current physical host."""
+    raw_host = socket.gethostname().strip().lower() or "local"
+    digest = hashlib.sha256(raw_host.encode("utf-8")).hexdigest()[:8]
+    safe = "".join(ch if (ch.isalnum() or ch in ("-", "_")) else "-" for ch in raw_host).strip("-")
+    prefix = (safe or "host")[:24]
+    return f"{prefix}-{digest}"
+
+
+def resolve_worktree_verify_lock_path(repository_root: Path = REPO_ROOT) -> Path:
+    """Return the per-worktree lockfile path protecting `repository_root` build dirs across hosts."""
+    resolved = repository_root.expanduser().resolve()
+    if (resolved / "pyproject.toml").is_file() or (resolved / ".git").exists():
+        return resolved / "tmp" / "forersi-verify-worktree.lock"
+    slug = compute_worktree_slug(resolved)
+    return resolve_host_verify_lock_path(resolved).with_name(f"forersi-verify-wt-{slug}.lock")
+
+
+def resolve_host_verify_lock_path(repository_root: Path = REPO_ROOT) -> Path:
+    """Return a host-local, `TMPDIR`- and `$HOME`-invariant lockfile path isolating one physical host."""
+    host_slug = resolve_local_host_slug()
     if os.name == "nt":
         cache_base = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local"))
-        return cache_base / "forersi" / "Cache" / "forersi-verify-local.lock"
-    return local_tmp / "forersi-verify-local.lock"
+        return cache_base / "forersi" / "Cache" / f"forersi-verify-host-{host_slug}.lock"
+    uid = os.getuid()
+    lock_name = f"forersi-verify-host-{host_slug}.lock"
+    system_tmp = Path("/tmp")
+    if system_tmp.is_dir():
+        return system_tmp / f"forersi-verify-locks-{uid}" / lock_name
+    cache_root = resolve_local_build_cache_root()
+    if cache_root is not None:
+        return cache_root / lock_name
+    return resolve_local_verify_tmp_root(repository_root) / lock_name
+
+
+def _ensure_private_posix_lock_dir(directory: Path) -> None:
+    """Create and verify a `0o700`, non-symlink, current-UID lock directory on POSIX."""
+    if os.name == "nt":
+        return
+    uid = os.getuid()
+    with suppress(FileExistsError):
+        os.mkdir(directory, 0o700)
+    st = os.lstat(directory)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode) or st.st_uid != uid:
+        raise PermissionError(f"Refusing unsafe lock directory `{directory}`.")
+    if stat.S_IMODE(st.st_mode) & 0o077:
+        os.chmod(directory, 0o700)
+        st = os.lstat(directory)
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode) or st.st_uid != uid:
+            raise PermissionError(f"Refusing unsafe lock directory `{directory}`.")
+
+
+def _open_verified_posix_lock_fd(path: Path, *, require_private_parent: bool = False) -> int:
+    """Open a regular, current-UID `0o600` POSIX lockfile with `O_NOFOLLOW | O_NONBLOCK`."""
+    if os.name == "nt":
+        raise RuntimeError("_open_verified_posix_lock_fd is POSIX-only.")
+    uid = os.getuid()
+    if require_private_parent:
+        _ensure_private_posix_lock_dir(path.parent)
+    else:
+        path.parent.mkdir(parents=True, exist_ok=True)
+    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    fd = os.open(str(path), flags, 0o600)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != uid:
+            raise PermissionError(f"Refusing unsafe lockfile `{path}`.")
+        if stat.S_IMODE(st.st_mode) & 0o077:
+            with suppress(OSError):
+                os.fchmod(fd, 0o600)
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
 
 
 @contextmanager
-def acquire_global_verify_lock(repository_root: Path = REPO_ROOT) -> Generator[None]:
-    """Serialize heavy `verify_local.py` runs across local worktrees to prevent RAM/swap exhaustion."""
-    if is_ci_environment() or os.environ.get(VERIFY_LOCK_HELD_ENV_VAR) == "1":
-        yield
-        return
-
-    lock_path = resolve_local_verify_lock_path(repository_root)
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
+def _acquire_file_lock(
+    lock_path: Path,
+    *,
+    wait_label: str,
+    fallback_lock_path: Path | None = None,
+    require_private_parent: bool = False,
+) -> Generator[None]:
+    """Acquire one cross-platform exclusive file lock with bounded wait and optional fallback path."""
     if os.name == "nt":
         import msvcrt
 
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
         fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
         locked = False
         try:
@@ -1195,7 +1254,7 @@ def acquire_global_verify_lock(repository_root: Path = REPO_ROOT) -> Generator[N
                         ) from None
                     if not announced_wait:
                         sys.stdout.write(
-                            f"==> [verify-lock] Waiting for active verify_local.py lock ({lock_path})...\n"
+                            f"==> [verify-lock] Waiting for {wait_label} ({lock_path})...\n"
                         )
                         sys.stdout.flush()
                         announced_wait = True
@@ -1211,27 +1270,37 @@ def acquire_global_verify_lock(repository_root: Path = REPO_ROOT) -> Generator[N
 
     import fcntl
 
+    active_path = lock_path
     try:
-        handle = lock_path.open("a+", encoding="utf-8")
-    except PermissionError:
-        lock_path = lock_path.with_name(f"forersi-verify-local-{os.getuid()}.lock")
-        handle = lock_path.open("a+", encoding="utf-8")
+        fd = _open_verified_posix_lock_fd(
+            active_path,
+            require_private_parent=require_private_parent,
+        )
+    except OSError:
+        if fallback_lock_path is not None and fallback_lock_path != active_path:
+            active_path = fallback_lock_path
+            fd = _open_verified_posix_lock_fd(active_path, require_private_parent=False)
+        else:
+            uid_suffix = f"-{os.getuid()}"
+            if not active_path.stem.endswith(uid_suffix):
+                active_path = active_path.with_name(f"{active_path.stem}{uid_suffix}.lock")
+            fd = _open_verified_posix_lock_fd(active_path, require_private_parent=False)
 
-    with handle:
+    try:
         deadline = time.monotonic() + VERIFY_LOCK_TIMEOUT_SECONDS
         announced_wait = False
         while True:
             try:
-                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 break
             except BlockingIOError:
                 if time.monotonic() >= deadline:
                     raise TimeoutError(
-                        f"Timed out waiting {VERIFY_LOCK_TIMEOUT_SECONDS:.0f}s for {lock_path}"
+                        f"Timed out waiting {VERIFY_LOCK_TIMEOUT_SECONDS:.0f}s for {active_path}"
                     ) from None
                 if not announced_wait:
                     sys.stdout.write(
-                        f"==> [verify-lock] Waiting for active verify_local.py run in another worktree ({lock_path})...\n"
+                        f"==> [verify-lock] Waiting for {wait_label} ({active_path})...\n"
                     )
                     sys.stdout.flush()
                     announced_wait = True
@@ -1240,7 +1309,47 @@ def acquire_global_verify_lock(repository_root: Path = REPO_ROOT) -> Generator[N
             yield
         finally:
             with suppress(OSError):
-                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+                fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
+@contextmanager
+def acquire_global_verify_lock(repository_root: Path = REPO_ROOT) -> Generator[None]:
+    """Serialize verification per worktree across hosts and per physical host across worktrees.
+
+    Lock hierarchy (strict 2-level DAG, deadlock-free):
+        worktree lock (<worktree>/tmp/forersi-verify-worktree.lock)
+          --> host lock (/tmp/forersi-verify-locks-<uid>/forersi-verify-host-<host>.lock,
+                         falling back to user-level cache root; skipped under --remote offload)
+    """
+    if is_ci_environment() or os.environ.get(VERIFY_LOCK_HELD_ENV_VAR) == "1":
+        yield
+        return
+
+    resolved = repository_root.expanduser().resolve()
+    worktree_lock = resolve_worktree_verify_lock_path(resolved)
+    with _acquire_file_lock(
+        worktree_lock,
+        wait_label="active verify_local.py run in this worktree",
+    ):
+        if os.environ.get(VERIFY_REMOTE_ACTIVE_ENV_VAR) == "1":
+            yield
+            return
+        host_lock = resolve_host_verify_lock_path(resolved)
+        cache_root = resolve_local_build_cache_root()
+        host_fallback = (
+            cache_root / f"forersi-verify-host-{resolve_local_host_slug()}.lock"
+            if cache_root is not None
+            else None
+        )
+        with _acquire_file_lock(
+            host_lock,
+            wait_label="active verify_local.py run on this host",
+            fallback_lock_path=host_fallback,
+            require_private_parent=(os.name != "nt" and host_lock.parent.parent == Path("/tmp")),
+        ):
+            yield
 
 
 def run_wheel_and_e2e_steps(

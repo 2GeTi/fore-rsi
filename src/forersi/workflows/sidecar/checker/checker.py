@@ -247,9 +247,11 @@ class KnowledgeCheckVerdict(BaseModel):
     inspected_primary_paths: list[RequiredText] = Field(min_length=1)
     independent_reconstruction: RequiredText = Field(
         description=(
-            "Concise summary of the primary artifacts/sources verified on disk, whether Sections 4-6 "
-            "and prose craft met `code_quality.md` and `ui_and_copy.md`, and whether any disproved "
-            "existing cards were revised or deleted accurately."
+            "Concise summary of the primary artifacts, task/evaluator source, or evaluation logs "
+            "spot-checked on disk (especially behind core negative or domain-rule claims), whether "
+            "negative bounds stayed properly conditional without universal-impossibility overreach, "
+            "whether Sections 4-6 and prose craft met `code_quality.md` and `ui_and_copy.md`, and "
+            "whether any disproved existing cards were revised or deleted accurately."
         )
     )
     reason: RequiredText
