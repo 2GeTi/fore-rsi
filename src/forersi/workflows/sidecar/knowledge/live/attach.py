@@ -394,10 +394,7 @@ class AttachedKnowledgeLiveSidecar:
             )
             pending_sub_steering = bool(
                 self.subworkflow is not None
-                and (
-                    (self.subworkflow.checkpoint.pending_feedback or "").strip()
-                    or "team_message_received" in self.subworkflow.checkpoint.pending_wake_reasons
-                )
+                and self.subworkflow.has_pending_steering_or_mail()
             )
             sidecar_wf_runtime = (
                 subworkflows_directory(self.parent.session_directory)
@@ -488,6 +485,7 @@ class AttachedKnowledgeLiveSidecar:
                         resumed_outcome is not None
                         and not explicit_flush
                         and not has_pending_scouts
+                        and not sub_wf.has_pending_steering_or_mail()
                     ):
                         return resumed_outcome.approved
                 if not sub_wf.agent_scheduler.has_healthy_role_quota(KnowledgeAgent):
@@ -496,10 +494,7 @@ class AttachedKnowledgeLiveSidecar:
                 settled_ids = collect_settled_empirical_node_ids(items)
                 done_set = set(sub_wf.checkpoint.processed_node_ids)
                 unprocessed = [nid for nid in settled_ids if nid not in done_set]
-                has_steering = bool(
-                    (sub_wf.checkpoint.pending_feedback or "").strip()
-                    or "team_message_received" in sub_wf.checkpoint.pending_wake_reasons
-                )
+                has_steering = sub_wf.has_pending_steering_or_mail()
 
                 full_node_p50, _ = summarize_full_evaluation_durations(
                     items,

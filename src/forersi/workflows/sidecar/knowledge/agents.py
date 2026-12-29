@@ -95,6 +95,7 @@ class KnowledgeCheckpointBase(LeadCheckerCheckpoint):
     target_session: str | None = None
     output_target_dir: str | None = None
     curation_turn_number: int = 0
+    last_context_reset_turn: int = 0
 
 
 class SurveyScreeningSubmission(BaseModel):

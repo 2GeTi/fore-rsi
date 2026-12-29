@@ -82,6 +82,11 @@ from .staging import (
 
 __all__ = ["KnowledgeWorkflowBase"]
 
+_CONTEXT_RESET_PROMPT_RATIO = 0.30
+_UNREAD_MAIL_WAKE_REASONS: frozenset[str] = frozenset(
+    {"team_message_received", "watchdog_queued_steer"}
+)
+
 
 class KnowledgeWorkflowBase[
     CheckpointT: KnowledgeCheckpointBase,
@@ -716,3 +721,150 @@ class KnowledgeWorkflowBase[
                 turn_num,
             )
             self.consume_pending_feedback_blocks(consumed_feedback)
+
+    def has_unread_lead_mail(self, agent: BaseAgent | None = None) -> bool:
+        """Return whether unread teammate mail or queued Watchdog steers await the lead seat."""
+        if agent is not None and agent.pending_inbox():
+            return True
+        lead_group = self.workgroups.workgroups_by_name.get(self.lead_workgroup_name)
+        if lead_group is None:
+            return False
+        if any(bool(msgs) for msgs in lead_group.saved_inboxes.values()):
+            return True
+        return any(
+            bool(member.pending_inbox())
+            for member in lead_group.members_of_role(self.lead_role_cls)
+        )
+
+    def has_pending_steering_or_mail(self, agent: BaseAgent | None = None) -> bool:
+        """Return whether unconsumed steering feedback, unread lead mail, or mail/steer wakes remain."""
+        return (
+            bool((self.checkpoint.pending_feedback or "").strip())
+            or any(
+                reason in _UNREAD_MAIL_WAKE_REASONS
+                for reason in self.checkpoint.pending_wake_reasons
+            )
+            or self.has_unread_lead_mail(agent)
+        )
+
+    def reconcile_settled_wake_reasons(self) -> None:
+        """Clear served wake reasons while preserving unconsumed steering and unread mail wakes."""
+        retained: list[str] = []
+        if (self.checkpoint.pending_feedback or "").strip() and (
+            "operator_steering" in self.checkpoint.pending_wake_reasons
+        ):
+            retained.append("operator_steering")
+        if self.has_unread_lead_mail():
+            for reason in self.checkpoint.pending_wake_reasons:
+                if reason in _UNREAD_MAIL_WAKE_REASONS and reason not in retained:
+                    retained.append(reason)
+            if not any(reason in _UNREAD_MAIL_WAKE_REASONS for reason in retained):
+                retained.append("team_message_received")
+        self.checkpoint.pending_wake_reasons = retained
+
+    def _context_reset_reason(
+        self,
+        agent: BaseAgent,
+        *,
+        max_turns: int | None,
+    ) -> str | None:
+        """Return the periodic reset reason for a disk-authoritative knowledge seat, or `None`."""
+        if agent.observed_compaction_events >= 1:
+            return f"compaction_observed(compactions={agent.observed_compaction_events})"
+        auto_compact = agent.agent_runtime.effective_auto_compact_tokens()
+        prompt_tokens = max(0, int(agent.last_observed_prompt_tokens))
+        if auto_compact > 0 and prompt_tokens >= max(
+            1, int(auto_compact * _CONTEXT_RESET_PROMPT_RATIO)
+        ):
+            return f"prompt_watermark(prompt_tokens={prompt_tokens}/{auto_compact})"
+        if max_turns is not None and max_turns > 0:
+            turns_since_reset = max(
+                0,
+                self.checkpoint.curation_turn_number - self.checkpoint.last_context_reset_turn,
+            )
+            if turns_since_reset >= max_turns:
+                return f"turn_cadence(turns_since_reset={turns_since_reset},stride={max_turns})"
+        return None
+
+    async def reset_lead_context_if_due(
+        self,
+        agent: LeadT | None,
+        *,
+        max_turns: int | None = None,
+    ) -> bool:
+        """Reset `agent` in place via `reset_conversation(preserve_heritage=False)` at a clean settled boundary.
+
+        Called by `SidecarKnowledgeLiveWorkflow` (before/after settled turns and resumed pending
+        reviews) and `SidecarKnowledgeSurveyWorkflow` (between `SURVEY_AND_SCREEN` and
+        `AUTHOR_KNOWLEDGE`). Keeps warm KV caches across short bursts while preventing unbounded
+        multi-turn growth on disk-authoritative knowledge seats.
+
+        Output and side effects:
+            Archives the active native conversation losslessly, resets prompt observation and
+            system-prompt delta state, updates `checkpoint.last_context_reset_turn`, and returns
+            `True` when a reset occurred (otherwise `False`).
+        Failure invariants:
+            Never resets while `staging_state.json` is active (`drafting` / `pending_review` /
+            rework), while `pending_feedback`, unread lead mail (`pending_inbox()` /
+            `saved_inboxes`), or `team_message_received` / `watchdog_queued_steer` is pending, or
+            while the workflow is stopping; transient runtime errors defer reset to the next clean
+            boundary without failing an already-settled publication turn.
+        """
+        if (
+            agent is None
+            or self.shutting_down
+            or self.stop_requested.is_set()
+            or self.task.should_stop
+            or agent.state in (AgentState.RETIRED, AgentState.FAILED)
+            or agent.agent_runtime.closed
+            or agent.foreground_turn_lock.locked()
+            or agent.agent_runtime.turn_active
+        ):
+            return False
+
+        rt = agent.agent_runtime
+        if not rt.has_saved_conversation():
+            await agent.apply_pending_seat_account_switch()
+            if self.checkpoint.last_context_reset_turn < self.checkpoint.curation_turn_number:
+                async with self.mutate_checkpoint():
+                    self.checkpoint.last_context_reset_turn = self.checkpoint.curation_turn_number
+            return False
+
+        if self.has_pending_steering_or_mail(agent) or bool(self.checkpoint.pending_cycle_state):
+            return False
+        if await asyncio.to_thread(self.staging.read_state) is not None:
+            return False
+
+        if (
+            agent.last_observed_prompt_tokens == 0
+            and agent.observed_compaction_events == 0
+            and agent.observed_call_count == 0
+        ):
+            self.hydrate_member_prompt_trace(agent)
+
+        reason = self._context_reset_reason(agent, max_turns=max_turns)
+        if reason is None:
+            return False
+
+        try:
+            reset_ok = await agent.reset_conversation(preserve_heritage=False)
+        except TURN_RUNTIME_EXCEPTIONS as error:
+            logger.warning(
+                "Deferred clean-boundary context reset for {} ({}): {}",
+                agent.get_full_name(),
+                reason,
+                error,
+            )
+            return False
+        if not reset_ok and rt.has_saved_conversation():
+            return False
+
+        async with self.mutate_checkpoint():
+            self.checkpoint.last_context_reset_turn = self.checkpoint.curation_turn_number
+        logger.info(
+            "Reset {} conversation at clean disk-backed boundary ({}); next turn starts fresh "
+            "from knowledge/index.md and the latest dossier.",
+            agent.get_full_name(),
+            reason,
+        )
+        return True

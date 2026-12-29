@@ -96,6 +96,7 @@ class ProactiveScoutPlan:
 
 
 _MAX_UNAPPROVED_CURATION_ATTEMPTS = 2
+_LIVE_CONTEXT_RESET_TURN_STRIDE = 3
 _FAULT_BACKOFF_BASE_SECONDS = 15.0
 _FAULT_BACKOFF_MAX_SECONDS = 300.0
 
@@ -115,6 +116,7 @@ class SidecarKnowledgeLiveWorkflow(
                                             --> zero-context `sidecar-checker` blind review (whole-batch or per-card)
                                             --> `mirror_knowledge_tree()` atomic publish -> latch watermarks
                                             --> refresh `<session>/knowledge/index.md` & `frontier_brief.md`
+                                            --> periodic clean-boundary `reset_conversation(preserve_heritage=False)`
     """
 
     workflow_name = "sidecar-knowledge-live"
@@ -165,7 +167,7 @@ class SidecarKnowledgeLiveWorkflow(
     ) -> None:
         """Persist `processed_node_ids`, `scouted_trigger_signatures`, and consumed focuses."""
         async with self.mutate_checkpoint():
-            self.checkpoint.pending_wake_reasons.clear()
+            self.reconcile_settled_wake_reasons()
             seen_nodes = set(self.checkpoint.processed_node_ids)
             if approved:
                 for nid in batch_node_ids:
@@ -203,6 +205,16 @@ class SidecarKnowledgeLiveWorkflow(
                     if normalize_scout_focus(foc) not in consumed
                 ]
 
+    def _active_lead_member(self) -> KnowledgeAgent | None:
+        """Return the currently instantiated `Knowledge` lead without starting a new runtime."""
+        lead_group = self.workgroups.workgroups_by_name.get(self.lead_workgroup_name)
+        if lead_group is None:
+            return None
+        for member in lead_group.members_of_role(self.lead_role_cls):
+            if isinstance(member, KnowledgeAgent):
+                return member
+        return None
+
     async def resume_pending_live_review(
         self,
         workspace_id: str | None = None,
@@ -219,6 +231,10 @@ class SidecarKnowledgeLiveWorkflow(
             scout_trigger_signatures=staged_state.scout_trigger_signatures,
             scout_explicit_focuses=staged_state.scout_explicit_focuses,
             approved=outcome.approved,
+        )
+        await self.reset_lead_context_if_due(
+            self._active_lead_member(),
+            max_turns=_LIVE_CONTEXT_RESET_TURN_STRIDE,
         )
         return outcome
 
@@ -250,8 +266,6 @@ class SidecarKnowledgeLiveWorkflow(
 
             # Stage: resume any precheck-validated `staging_state.json` (`status="pending_review"`)
             # under capped exponential backoff before scheduling new authoring turns.
-            steering_feedback = (self.checkpoint.pending_feedback or "").strip()
-            wake_reasons_key = tuple(self.checkpoint.pending_wake_reasons)
             staged_state = await asyncio.to_thread(self.staging.read_state)
             if staged_state is not None and staged_state.status == "pending_review":
                 saw_target_stopped = False
@@ -318,9 +332,7 @@ class SidecarKnowledgeLiveWorkflow(
                 target_dir if target_dir.is_dir() else self.session_directory
             )
             interval = cadence.knowledge_curation_interval
-            has_steering = bool(
-                steering_feedback or "team_message_received" in wake_reasons_key
-            )
+            has_steering = self.has_pending_steering_or_mail()
             has_pending_draft = bool(
                 staged_state is not None and staged_state.status == "drafting"
             )
@@ -408,7 +420,12 @@ class SidecarKnowledgeLiveWorkflow(
                     continue
                 consecutive_faults = 0
                 last_unapproved_batch = () if outcome.approved else unprocessed_key
-                if outcome.approved or scout_plan.should_scout or not target_live:
+                if (
+                    outcome.approved
+                    or scout_plan.should_scout
+                    or not target_live
+                    or self.has_pending_steering_or_mail()
+                ):
                     continue
             if not target_live:
                 if saw_target_stopped:
@@ -504,8 +521,10 @@ class SidecarKnowledgeLiveWorkflow(
         )
 
         agent = await self.ensure_lead_member(workspace_id)
-        if await self.rotate_lead_if_needed(agent):
-            agent = await self.ensure_lead_member(workspace_id)
+        await self.reset_lead_context_if_due(
+            agent,
+            max_turns=_LIVE_CONTEXT_RESET_TURN_STRIDE,
+        )
         effective_pacing = (
             pacing
             if pacing is not None
@@ -554,7 +573,10 @@ class SidecarKnowledgeLiveWorkflow(
             scout_explicit_focuses=active_scout.explicit_focuses,
             approved=outcome.approved,
         )
-        await self.rotate_lead_if_needed(agent)
+        await self.reset_lead_context_if_due(
+            agent,
+            max_turns=_LIVE_CONTEXT_RESET_TURN_STRIDE,
+        )
         return outcome
 
 

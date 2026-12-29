@@ -106,8 +106,7 @@ class SidecarKnowledgeSurveyWorkflow(
 
         if not self.checkpoint.screening_completed:
             await self._execute_screening_step(agent, target_kb_dir)
-        if await self.rotate_lead_if_needed(agent):
-            agent = await self.ensure_lead_member(workspace_id)
+        await self.reset_lead_context_if_due(agent)
 
         evidence_paths: list[Path] = []
         for raw in (*self.checkpoint.cached_repos, *self.checkpoint.cached_literature):
@@ -199,4 +198,3 @@ class SidecarKnowledgeSurveyWorkflow(
             self.checkpoint.cached_repos = list(sc.cached_repos)
             self.checkpoint.cached_literature = list(sc.cached_literature)
             self.checkpoint.credibility_and_probe_plan = sc.credibility_and_probe_plan
-        await self.rotate_lead_if_needed(agent, allow_active_worktree_relay=True)

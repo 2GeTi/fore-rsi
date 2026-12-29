@@ -16,6 +16,7 @@ Event wake (opening source/profile readiness | settled batch | impasse/disproof 
   --> curate_live_turn (seed private staging_knowledge/ -> knowledge-1 + <15 s real-import probes -> latch pending_review)
   --> unified blind Checker review (whole-batch or per-card approved_cards + 1 rework round)
   --> mirror_knowledge_tree() atomic publish -> advance processed_node_ids & refresh frontier_brief.md
+  --> clean-boundary reset_conversation(preserve_heritage=False) every 3 turns or at >=30% context watermark
 ```
 
 ### Empirical curation and write-time belief revision
@@ -35,6 +36,8 @@ Setting `knowledge_curation_interval` to 0 disables automatic batch curation and
 `knowledge-1` edits strictly inside private `staging_knowledge/` with single-source task Python (`FORERSI_PROBE_PYTHON`, prioritizing non-baseline `mature` checkouts ahead of `#0`), `PYTHONPATH`, and `LD_LIBRARY_PATH` pre-injected into both `knowledge-1` and `checker-1` shells. Calling `submit_knowledge_turn` cleans `__pycache__` or `.pyc` residue, rebuilds staged `index.md` in under 1 ms, runs deterministic pre-checks (nine-section structure, relative links, Section-9 citation bounds, full-tree error aggregation, and touched `verify_probe.py` scripts under `"$FORERSI_PROBE_PYTHON" -B` in under 15 seconds), and immediately latches `staging_state.json` (`pending_review`).
 
 Single-owner `sidecar-checker` blind verification supports whole-batch or per-card `approved_cards` approval with one unified rework round across normal and resumed runs, stripping cross-links to deferred cards on partial publish. Approved cards publish atomically via `mirror_knowledge_tree()` and physically prune superseded copies from `runtime/knowledge/<pkg>/` (recording `shadowed_cards` in `manifest.json`) so live readers never see unreviewed staging drafts or stale overridden cards. Rejected drafts clear from staging while latching trigger signatures so failed scouts never loop, and transient runtime faults recover automatically via timed capped exponential backoff (15 s to 300 s) with periodic Watchdog notices rather than permanently locking staging state.
+
+Because `processed_node_ids`, `scouted_trigger_signatures`, `pending_scout_focuses`, `knowledge/index.md`, and each turn's incremental dossier already capture authoritative state on disk, `sidecar-knowledge-live` does not drag one long conversation to 512K compaction. At clean post-settlement boundaries (strictly when `staging_state.json` is clear and no operator steering or team message is pending), it calls `reset_conversation(preserve_heritage=False)` every 3 completed curation turns or once active prompt tokens reach 30% of the compaction ceiling (or after any observed compaction). Prior transcripts archive losslessly for billing and TUI replay while the next turn starts cleanly from disk truth with a fresh prompt prefix.
 
 ## Standalone launch
 
