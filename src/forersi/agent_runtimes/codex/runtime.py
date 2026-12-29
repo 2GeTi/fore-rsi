@@ -1042,14 +1042,18 @@ class CodexAgentRuntime(AgentRuntime):
         )
 
     @classmethod
-    def snapshot_portable_storage(cls, workflow_directory: Path) -> None:
+    def snapshot_portable_storage(cls, workflow_directory: Path) -> bool:
         """Snapshot external Codex rollout JSONL files and thread history into `workflow_directory`."""
-        snapshot_codex_portable_storage(workflow_directory, cls.harness_dir(workflow_directory))
+        return snapshot_codex_portable_storage(
+            workflow_directory, cls.harness_dir(workflow_directory)
+        )
 
     @classmethod
-    def reconcile_relocated_storage(cls, workflow_directory: Path) -> None:
+    def reconcile_relocated_storage(cls, workflow_directory: Path) -> bool:
         """Reconcile relocated `member-*.id` files against `codex_threads` and local rollout files."""
-        reconcile_codex_relocated_storage(workflow_directory, cls.harness_dir(workflow_directory))
+        return reconcile_codex_relocated_storage(
+            workflow_directory, cls.harness_dir(workflow_directory)
+        )
 
     @classmethod
     async def is_authenticated(

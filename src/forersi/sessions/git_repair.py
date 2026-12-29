@@ -25,7 +25,7 @@ from forersi.sessions.location import (
     PORTABLE_BASELINE_WORKSPACE_NAME,
     is_inside,
 )
-from forersi.utils.paths import write_private_bytes, write_private_text
+from forersi.utils.paths import remove_directory_tree, write_private_bytes, write_private_text
 from forersi.workflow_runtimes.exploration_pool.git_lineage import (
     hydrate_relocated_git_lineage_refs,
     iter_lineage_ancestor_ids,
@@ -52,12 +52,15 @@ def repair_relocated_git_workspaces(
     *,
     cache_dir: Path,
     isolate_external_worktrees: bool = False,
-) -> None:
+) -> bool:
     """Re-link or materialize `.git` metadata for relocated `workspaces/*` checkouts.
 
     Preserves parent-child Git ancestry when converting dangling or isolated worktrees: `#0` and
     `mature` parents commit their baseline snapshot first, while active/child checkouts anchor their
     `HEAD` onto their parent's commit so `git diff HEAD` and `workspace.patch` retain child edits.
+    Returns `True` only when every re-link, materialization, patch-head remap, and SQLite
+    fingerprint refresh completed without error so callers never stamp `.host-location.json` over
+    partially repaired workspaces.
 
     Repair pipeline:
         read `lineage.sqlite3` parent topology --> scan `workspaces/*/.git` file pointers
@@ -66,28 +69,50 @@ def repair_relocated_git_workspaces(
             +-- matches `<cache_dir>/repos/<repo>/.git/worktrees/<wt>`          --> re-link cache
             +-- dangling or isolated external worktree                          --> queue materialize
         sort dangling checkouts top-down by `(ancestor_depth, mature_tier, name)`
-            --> `materialize_standalone_git_workspace` (fetch parent `HEAD`, commit parents/mature)
+            --> `materialize_standalone_git_workspace` (backup pointer, fetch parent `HEAD`, commit)
             --> `remap_relocated_workspace_patch_heads` (align `# base-git-head:` headers)
             --> `rebase_materialized_workspace_fingerprints` (refresh SQLite `git:` hashes)
     """
     workspaces_root = session_root / WorkflowConfig.WORKSPACES_DIR_NAME
     if not workspaces_root.is_dir():
         if isolate_external_worktrees:
-            rotate_isolated_session_lineage_namespace(session_root)
-        return
+            try:
+                rotate_isolated_session_lineage_namespace(session_root)
+            except (OSError, subprocess.SubprocessError, ValueError) as error:
+                logger.warning(
+                    "Failed to rotate isolated Git lineage namespace for {}: {}",
+                    session_root,
+                    error,
+                )
+                return False
+        return True
     lineage_rows = read_sqlite_exploration_lineage(session_root)
+    if lineage_rows is None:
+        return False
     topology = build_workspace_topology(lineage_rows)
     dangling_workspaces: list[Path] = []
+    failed_workspaces: set[Path] = set()
+    all_ok = True
 
-    for workspace_dir in sorted(workspaces_root.iterdir()):
+    try:
+        workspace_entries = sorted(workspaces_root.iterdir())
+    except OSError as error:
+        logger.warning("Failed to list workspaces under {}: {}", workspaces_root, error)
+        return False
+
+    for workspace_dir in workspace_entries:
         if not workspace_dir.is_dir() or workspace_dir.is_symlink():
             continue
         dot_git = workspace_dir / ".git"
         if not dot_git.is_file():
             continue
+        resolved_workspace = workspace_dir.resolve()
         try:
             raw_pointer = dot_git.read_text(encoding="utf-8", errors="replace").strip()
-        except OSError:
+        except OSError as error:
+            logger.warning("Failed to read Git pointer {}: {}", dot_git, error)
+            failed_workspaces.add(resolved_workspace)
+            all_ok = False
             continue
         if not raw_pointer.startswith("gitdir:"):
             continue
@@ -105,9 +130,18 @@ def repair_relocated_git_workspaces(
                 workspaces_root / base_workspace_name / ".git" / "worktrees" / worktree_name
             ).resolve()
             if local_worktree.is_dir():
-                with suppress(OSError):
+                try:
                     write_private_text(dot_git, f"gitdir: {local_worktree}\n")
                     write_private_text(local_worktree / "gitdir", f"{resolved_dot_git}\n")
+                except OSError as error:
+                    logger.warning(
+                        "Failed to re-link local worktree pointer {} -> {}: {}",
+                        dot_git,
+                        local_worktree,
+                        error,
+                    )
+                    failed_workspaces.add(resolved_workspace)
+                    all_ok = False
                 continue
 
         target_path = (
@@ -122,8 +156,16 @@ def repair_relocated_git_workspaces(
         ):
             back_pointer = target_path / "gitdir"
             if back_pointer.is_file():
-                with suppress(OSError):
+                try:
                     write_private_text(back_pointer, f"{resolved_dot_git}\n")
+                except OSError as error:
+                    logger.warning(
+                        "Failed to update worktree back-pointer {}: {}",
+                        back_pointer,
+                        error,
+                    )
+                    failed_workspaces.add(resolved_workspace)
+                    all_ok = False
             continue
 
         worktree_match = REPOS_WORKTREE_RE.search(normalized_target)
@@ -135,12 +177,21 @@ def repair_relocated_git_workspaces(
             if local_worktree.is_dir() and not worktree_admin_owned_elsewhere(
                 local_worktree, resolved_dot_git
             ):
-                with suppress(OSError):
+                try:
                     write_private_text(dot_git, f"gitdir: {local_worktree}\n")
                     write_private_text(local_worktree / "gitdir", f"{resolved_dot_git}\n")
+                except OSError as error:
+                    logger.warning(
+                        "Failed to re-link cache worktree pointer {} -> {}: {}",
+                        dot_git,
+                        local_worktree,
+                        error,
+                    )
+                    failed_workspaces.add(resolved_workspace)
+                    all_ok = False
                 continue
 
-        dangling_workspaces.append(workspace_dir.resolve())
+        dangling_workspaces.append(resolved_workspace)
 
     referenced_parents = {
         parent_dir for _, parent_dir in topology.values() if parent_dir is not None
@@ -164,10 +215,37 @@ def repair_relocated_git_workspaces(
         tier = 0 if (parent_dir is None or status_value == "mature") else 1
         return (depth, tier, candidate.name)
 
+    pending_dangling: set[Path] = set(dangling_workspaces)
     materialized_dirs: list[Path] = []
+
+    def has_blocked_ancestor(candidate: Path) -> bool:
+        seen: set[Path] = {candidate}
+        current = candidate
+        while True:
+            _, ancestor = topology.get(current, ("", None))
+            if ancestor is None or ancestor in seen:
+                return False
+            if (
+                ancestor in failed_workspaces
+                or ancestor in pending_dangling
+                or ((ancestor / ".git").is_file() and resolve_git_head(ancestor) is None)
+            ):
+                return True
+            seen.add(ancestor)
+            current = ancestor
+
     for workspace_dir in sorted(dangling_workspaces, key=workspace_priority):
         status_value, parent_dir = topology.get(workspace_dir, ("", None))
-        materialize_standalone_git_workspace(
+        if has_blocked_ancestor(workspace_dir):
+            logger.warning(
+                "Deferring standalone Git materialization for {} because an ancestor workspace "
+                "was not materialized yet; preserving its .git pointer for retry.",
+                workspace_dir,
+            )
+            failed_workspaces.add(workspace_dir)
+            all_ok = False
+            continue
+        materialized_ok = materialize_standalone_git_workspace(
             workspace_dir,
             parent_workspace=parent_dir,
             commit_snapshot=(
@@ -176,22 +254,51 @@ def repair_relocated_git_workspaces(
                 or workspace_dir in referenced_parents
             ),
         )
-        materialized_dirs.append(workspace_dir)
+        if materialized_ok:
+            pending_dangling.discard(workspace_dir)
+            materialized_dirs.append(workspace_dir)
+        else:
+            failed_workspaces.add(workspace_dir)
+            all_ok = False
 
-    primary_standalone_common = select_primary_standalone_common_dir(session_root, workspaces_root)
-    if primary_standalone_common is not None:
-        hydrate_relocated_git_lineage_refs(session_root, (primary_standalone_common,))
-    if isolate_external_worktrees:
-        rotate_isolated_session_lineage_namespace(
-            session_root,
-            local_common_dirs=(
-                (primary_standalone_common,) if primary_standalone_common is not None else ()
-            ),
+    if not failed_workspaces:
+        primary_standalone_common = select_primary_standalone_common_dir(
+            session_root, workspaces_root
         )
+        if primary_standalone_common is not None:
+            try:
+                hydrate_relocated_git_lineage_refs(session_root, (primary_standalone_common,))
+            except (OSError, subprocess.SubprocessError, ValueError) as error:
+                logger.warning(
+                    "Failed to hydrate relocated Git lineage refs for {}: {}",
+                    session_root,
+                    error,
+                )
+                all_ok = False
+        if isolate_external_worktrees:
+            try:
+                rotate_isolated_session_lineage_namespace(
+                    session_root,
+                    local_common_dirs=(
+                        (primary_standalone_common,)
+                        if primary_standalone_common is not None
+                        else ()
+                    ),
+                )
+            except (OSError, subprocess.SubprocessError, ValueError) as error:
+                logger.warning(
+                    "Failed to rotate isolated Git lineage namespace for {}: {}",
+                    session_root,
+                    error,
+                )
+                all_ok = False
 
     if materialized_dirs:
-        remap_relocated_workspace_patch_heads(session_root, materialized_dirs, lineage_rows)
-        rebase_materialized_workspace_fingerprints(session_root, set(materialized_dirs))
+        if not remap_relocated_workspace_patch_heads(session_root, materialized_dirs, lineage_rows):
+            all_ok = False
+        if not rebase_materialized_workspace_fingerprints(session_root, set(materialized_dirs)):
+            all_ok = False
+    return all_ok
 
 
 # ------------------------------------------------------------------
@@ -201,8 +308,12 @@ def repair_relocated_git_workspaces(
 
 def read_sqlite_exploration_lineage(
     session_root: Path,
-) -> dict[str, tuple[str, list[str], Path | None]]:
-    """Read `{exploration_id: (status, ordered_parent_ids, existing_workspace_dir)}` from SQLite."""
+) -> dict[str, tuple[str, list[str], Path | None]] | None:
+    """Read `{exploration_id: (status, ordered_parent_ids, existing_workspace_dir)}` from SQLite.
+
+    Returns `{}` when `lineage.sqlite3` does not exist yet, and `None` when the existing database
+    cannot be read so callers fail closed instead of flattening parent ancestry.
+    """
     database_path = session_root / "explorations" / "lineage.sqlite3"
     if not database_path.is_file():
         return {}
@@ -237,8 +348,13 @@ def read_sqlite_exploration_lineage(
                 if candidate.is_dir():
                     workspace_dir = candidate.resolve()
             by_id[str(raw_id)] = (str(raw_status or ""), parent_ids, workspace_dir)
-    except sqlite3.Error:
-        return {}
+    except sqlite3.Error as error:
+        logger.warning(
+            "Failed to read exploration lineage from {} during Git workspace repair: {}",
+            database_path,
+            error,
+        )
+        return None
     return by_id
 
 
@@ -327,39 +443,81 @@ def materialize_standalone_git_workspace(
     *,
     parent_workspace: Path | None,
     commit_snapshot: bool,
-) -> None:
+) -> bool:
     """Initialize `workspace_dir` as a standalone Git repo anchored on `parent_workspace` if available.
 
+    Restores the original `.git` pointer file and cleans up any partial `.git/` directory if any
+    Git step fails or leaves the repository without a valid `HEAD`, returning `False` so callers
+    never stamp relocation complete over a broken checkout.
+
     Materialization flow:
-        unlink dangling `.git` file --> `git init -q`
+        backup dangling `.git` file --> unlink `.git` --> `git init -q`
             +-- standalone parent `.git/` exists --> `git fetch parent HEAD` -> `git reset --mixed FETCH_HEAD`
             +-- `commit_snapshot` or unanchored
                 --> stage tracked updates (`git add -u`) + non-ignored untracked files
                 --> `git commit -qm "Materialize portable workspace snapshot" --allow-empty`
-            +-- active child anchored on parent --> leave child edits unstaged over parent `HEAD`
+            +-- verify `resolve_git_head(workspace_dir)` is non-None --> return `True`
+        [any OSError / SubprocessError / missing HEAD]
+            --> remove partial `.git/` & restore backed-up `.git` file --> log warning & return `False`
     """
     dot_git = workspace_dir / ".git"
-    with suppress(OSError, subprocess.SubprocessError):
+    original_pointer: str | None = None
+    if dot_git.is_file():
+        try:
+            original_pointer = dot_git.read_text(encoding="utf-8", errors="replace")
+        except OSError as error:
+            logger.warning(
+                "Failed to back up original .git pointer before materializing {}: {}",
+                workspace_dir,
+                error,
+            )
+            return False
+
+    try:
+        parent_has_git = (
+            parent_workspace is not None
+            and parent_workspace != workspace_dir
+            and (parent_workspace / ".git").exists()
+        )
+        parent_head = (
+            resolve_git_head(parent_workspace)
+            if parent_has_git and parent_workspace is not None
+            else None
+        )
+        if (
+            parent_has_git
+            and parent_workspace is not None
+            and parent_head is None
+            and ((parent_workspace / ".git").is_file() or not commit_snapshot)
+        ):
+            raise RuntimeError(
+                f"Parent workspace {parent_workspace} has unmaterialized or HEAD-less .git metadata"
+            )
         dot_git.unlink(missing_ok=True)
         run_git(workspace_dir, ["init", "-q"], timeout=15, check=True)
         anchored_on_parent = False
-        if (
-            parent_workspace is not None
-            and parent_workspace != workspace_dir
-            and (parent_workspace / ".git").is_dir()
-        ):
+        if parent_workspace is not None and parent_head is not None:
             fetch_result = run_git(
                 workspace_dir,
                 ["fetch", "-q", str(parent_workspace), "HEAD"],
                 timeout=30,
             )
-            if fetch_result.returncode == 0:
-                reset_result = run_git(
-                    workspace_dir,
-                    ["reset", "--mixed", "-q", "FETCH_HEAD"],
-                    timeout=15,
+            if fetch_result.returncode != 0:
+                raise RuntimeError(
+                    f"git fetch from parent workspace {parent_workspace} failed "
+                    f"(exit {fetch_result.returncode})"
                 )
-                anchored_on_parent = reset_result.returncode == 0
+            reset_result = run_git(
+                workspace_dir,
+                ["reset", "--mixed", "-q", "FETCH_HEAD"],
+                timeout=15,
+            )
+            if reset_result.returncode != 0:
+                raise RuntimeError(
+                    f"git reset --mixed FETCH_HEAD against {parent_workspace} failed "
+                    f"(exit {reset_result.returncode})"
+                )
+            anchored_on_parent = True
         if commit_snapshot or not anchored_on_parent:
             if anchored_on_parent:
                 run_git(workspace_dir, ["add", "-u"], timeout=30, check=True)
@@ -399,16 +557,37 @@ def materialize_standalone_git_workspace(
                 timeout=30,
                 check=True,
             )
+        if resolve_git_head(workspace_dir) is None:
+            raise RuntimeError("Materialized standalone repository has no valid HEAD commit")
+        return True
+    except (OSError, subprocess.SubprocessError, RuntimeError) as error:
+        if dot_git.is_dir() and not dot_git.is_symlink():
+            remove_directory_tree(dot_git, ignore_errors=True)
+        if original_pointer is not None and not dot_git.exists():
+            try:
+                write_private_text(dot_git, original_pointer)
+            except OSError as restore_error:
+                logger.error(
+                    "Failed to restore original .git pointer for {} after materialization error: {}",
+                    workspace_dir,
+                    restore_error,
+                )
+        logger.warning(
+            "Failed to materialize standalone Git workspace {}: {}",
+            workspace_dir,
+            error,
+        )
+        return False
 
 
 def rebase_materialized_workspace_fingerprints(
     session_root: Path,
     materialized_workspaces: set[Path],
-) -> None:
+) -> bool:
     """Refresh stored `git:` fingerprints after materializing dangling relocated Git worktrees."""
     database_path = session_root / "explorations" / "lineage.sqlite3"
     if not database_path.is_file():
-        return
+        return True
     try:
         with closing(sqlite3.connect(database_path, timeout=5.0)) as connection:
             columns = {
@@ -419,7 +598,7 @@ def rebase_materialized_workspace_fingerprints(
                 "submitted_workspace_fingerprint" not in columns
                 or "verified_workspace_fingerprint" not in columns
             ):
-                return
+                return True
             rows = connection.execute(
                 "SELECT exploration_id, code_workspace_path, "
                 "submitted_workspace_fingerprint, verified_workspace_fingerprint "
@@ -465,15 +644,17 @@ def rebase_materialized_workspace_fingerprints(
                     updates,
                 )
                 connection.commit()
+        return True
     except sqlite3.Error as error:
-        logger.debug("Skipping SQLite fingerprint rebase for {}: {}", database_path, error)
+        logger.warning("Failed to rebase SQLite fingerprints for {}: {}", database_path, error)
+        return False
 
 
 def remap_relocated_workspace_patch_heads(
     session_root: Path,
     materialized_dirs: list[Path],
     lineage_rows: dict[str, tuple[str, list[str], Path | None]],
-) -> None:
+) -> bool:
     """Update `# base-git-head:` in `explorations/*/workspace.patch` after materializing parent Git snapshots.
 
     Remapping flow:
@@ -485,7 +666,7 @@ def remap_relocated_workspace_patch_heads(
     """
     explorations_root = session_root / "explorations"
     if not lineage_rows or not explorations_root.is_dir():
-        return
+        return True
     materialized_set = {path.resolve() for path in materialized_dirs}
     new_heads_by_id: dict[str, tuple[Path, str]] = {}
     parents_by_id: dict[str, list[str]] = {}
@@ -500,12 +681,13 @@ def remap_relocated_workspace_patch_heads(
         if (head_sha := resolve_git_head(workspace_path)) is not None:
             new_heads_by_id[item_id] = (workspace_path, head_sha)
     if not new_heads_by_id:
-        return
+        return True
 
+    all_ok = True
     for patch_file in sorted(explorations_root.glob("*/workspace.patch")):
         if patch_file.is_symlink():
             continue
-        with suppress(OSError):
+        try:
             raw_patch = patch_file.read_bytes()
             lines = raw_patch.splitlines(keepends=True)
             hinted_parent_id: str | None = None
@@ -557,6 +739,10 @@ def remap_relocated_workspace_patch_heads(
             if chosen_head is not None and lines[head_line_index].strip() != expected_head_line:
                 lines[head_line_index] = expected_head_line + b"\n"
                 write_private_bytes(patch_file, b"".join(lines))
+        except OSError as error:
+            logger.warning("Failed to remap workspace patch head for {}: {}", patch_file, error)
+            all_ok = False
+    return all_ok
 
 
 def patch_applies_on_git_ancestor(

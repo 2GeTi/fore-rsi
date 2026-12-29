@@ -2116,14 +2116,16 @@ class AgentRuntime(ABC):
         return cls.harness_dir(workflow_directory) / f"member-{group}-{member}{suffix}"
 
     @classmethod
-    def snapshot_portable_storage(cls, workflow_directory: Path) -> None:
+    def snapshot_portable_storage(cls, workflow_directory: Path) -> bool:
         """Snapshot external CLI conversation transcripts into `workflow_directory` for portability."""
         _ = workflow_directory
+        return True
 
     @classmethod
-    def reconcile_relocated_storage(cls, workflow_directory: Path) -> None:
+    def reconcile_relocated_storage(cls, workflow_directory: Path) -> bool:
         """Reconcile or archive host-local native CLI bindings after `workflow_directory` moves."""
         _ = workflow_directory
+        return True
 
     def get_agent_file_path(self, suffix: str) -> Path:
         """Return a collision-free path under `self.harness_directory` for `(workgroup, agent)`.

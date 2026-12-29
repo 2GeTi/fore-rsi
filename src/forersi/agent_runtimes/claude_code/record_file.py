@@ -12,6 +12,8 @@ from contextlib import suppress
 from pathlib import Path
 from uuid import UUID, uuid4
 
+from loguru import logger
+
 from forersi.agent_runtimes.account_profiles import (
     is_known_local_claude_profile,
     resolve_profile_config_dir,
@@ -103,7 +105,10 @@ def prepare_claude_session(member: Path, profile: Path) -> tuple[list[str], str]
                     break
         if "transcript_link" in binding:
             old_link = Path(str(binding["transcript_link"]))
-            rel = old_link.parent.resolve().relative_to((old_profile / "projects").resolve()) / old_link.name
+            rel = (
+                old_link.parent.resolve().relative_to((old_profile / "projects").resolve())
+                / old_link.name
+            )
             new_native = resolved_profile / "projects" / rel
             raw_prev = binding.get("previous_transcript_links")
             prev_links = [
@@ -156,7 +161,8 @@ def bind_session_transcript(member: Path, native: Path) -> None:
     if (
         native.name != owned.name
         or not native.is_absolute()
-        or native.parent.resolve().parent != (Path(binding["native_profile"]) / "projects").resolve()
+        or native.parent.resolve().parent
+        != (Path(binding["native_profile"]) / "projects").resolve()
     ):
         raise ValueError(f"Unexpected Claude transcript location for session {conversation}.")
     if "transcript_link" not in binding:
@@ -197,7 +203,9 @@ def is_bound_claude_transcript(link_path: Path, owned_path: Path) -> bool:
     try:
         if link_path.is_symlink():
             return link_path.resolve() == owned_path.resolve()
-        return link_path.is_file() and owned_path.is_file() and os.path.samefile(link_path, owned_path)
+        return (
+            link_path.is_file() and owned_path.is_file() and os.path.samefile(link_path, owned_path)
+        )
     except OSError:
         return False
 
@@ -232,7 +240,12 @@ def heal_dangling_claude_tool_uses(transcript_path: Path) -> int:
             had_truncated_tail = True
             continue
         valid_lines.append(stripped)
-        if not isinstance(row, dict) or row.get("isSidechain") or row.get("parent_tool_use_id") or row.get("parentToolUseID"):
+        if (
+            not isinstance(row, dict)
+            or row.get("isSidechain")
+            or row.get("parent_tool_use_id")
+            or row.get("parentToolUseID")
+        ):
             continue
         if isinstance(row_uuid := row.get("uuid"), str) and row_uuid.strip():
             last_uuid = row_uuid.strip()
@@ -423,7 +436,9 @@ def snapshot_claude_member_transcript(
         if not conversation_id:
             return
         binding = {"id": conversation_id}
-    default_profile = profile.expanduser() if profile is not None else resolve_profile_config_dir("claude")
+    default_profile = (
+        profile.expanduser() if profile is not None else resolve_profile_config_dir("claude")
+    )
     mirror_claude_binding(
         claude_directory,
         resolved_workflow,
@@ -434,34 +449,83 @@ def snapshot_claude_member_transcript(
     )
 
 
-def snapshot_claude_portable_storage(workflow_directory: Path, claude_directory: Path) -> None:
+def snapshot_claude_portable_storage(workflow_directory: Path, claude_directory: Path) -> bool:
     """Mirror unbound Turn-1 headless transcripts and native subagent JSONLs into `claude_directory`."""
     resolved_workflow = workflow_directory.resolve()
     if not owns_native_harness_storage(resolved_workflow) or not claude_directory.is_dir():
-        return
+        return True
     default_profile = resolve_profile_config_dir("claude")
-    for member_stem, _, binding, is_history in _iter_claude_session_bindings(claude_directory):
-        mirror_claude_binding(
+    all_ok = True
+    try:
+        record_files = sorted(claude_directory.glob("member-*.session"))
+        history_files = sorted(claude_directory.glob("member-*.history-sessions"))
+    except OSError as error:
+        logger.warning("Failed to list Claude session bindings in {}: {}", claude_directory, error)
+        return False
+
+    bindings: list[tuple[str, dict[str, object], bool]] = []
+    for record_file in record_files:
+        stem, _ = _canonical_anchor_session_record(claude_directory, record_file)
+        try:
+            parsed = json.loads(record_file.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, ValueError) as error:
+            logger.warning("Failed to read Claude session binding {}: {}", record_file, error)
+            all_ok = False
+            continue
+        if not isinstance(parsed, dict):
+            logger.warning("Invalid Claude session binding {} (expected JSON object).", record_file)
+            all_ok = False
+            continue
+        bindings.append((stem, parsed, False))
+    for history_file in history_files:
+        stem = history_file.name.removesuffix(".history-sessions")
+        seen_lines: set[str] = set()
+        try:
+            rows = read_jsonl_objects(history_file)
+        except OSError as error:
+            logger.warning("Failed to read Claude history file {}: {}", history_file, error)
+            all_ok = False
+            continue
+        for row in rows:
+            sig = json.dumps(row, sort_keys=True, ensure_ascii=False)
+            if sig not in seen_lines:
+                seen_lines.add(sig)
+                bindings.append((stem, row, True))
+
+    for member_stem, binding, is_history in bindings:
+        if not mirror_claude_binding(
             claude_directory,
             resolved_workflow,
             member_stem,
             binding,
             default_profile=default_profile,
             is_history=is_history,
-        )
+        ):
+            all_ok = False
+    return all_ok
 
 
-def reconcile_claude_relocated_storage(workflow_directory: Path, claude_directory: Path) -> None:
+def reconcile_claude_relocated_storage(workflow_directory: Path, claude_directory: Path) -> bool:
     """Archive relocated `member-*.session` bindings whose native profile or transcript differs."""
     if not claude_directory.is_dir():
-        return
+        return True
     local_profile = str(resolve_profile_config_dir("claude").resolve())
     resolved_workflow = workflow_directory.resolve()
-    for history_file in sorted(claude_directory.glob("member-*.history-sessions")):
+    all_ok = True
+    try:
+        history_files = sorted(claude_directory.glob("member-*.history-sessions"))
+        record_files = sorted(claude_directory.glob("member-*.session"))
+    except OSError as error:
+        logger.warning("Failed to list Claude session bindings in {}: {}", claude_directory, error)
+        return False
+
+    for history_file in history_files:
         member_stem = history_file.name.removesuffix(".history-sessions")
         try:
             raw_history_lines = history_file.read_text(encoding="utf-8").splitlines()
-        except OSError:
+        except OSError as error:
+            logger.warning("Failed to read Claude history file {}: {}", history_file, error)
+            all_ok = False
             continue
         cleaned_lines: list[str] = []
         mutated = False
@@ -478,7 +542,9 @@ def reconcile_claude_relocated_storage(workflow_directory: Path, claude_director
                 hist_id = str(entry.get("id") or "").strip()
                 keep = False
                 if raw_link and (cand := Path(raw_link)).is_absolute():
-                    owned = claude_directory / "projects" / "agents" / member_stem / f"{hist_id}.jsonl"
+                    owned = (
+                        claude_directory / "projects" / "agents" / member_stem / f"{hist_id}.jsonl"
+                    )
                     with suppress(OSError):
                         keep = (
                             cand.resolve().is_relative_to(resolved_workflow)
@@ -493,13 +559,24 @@ def reconcile_claude_relocated_storage(workflow_directory: Path, claude_director
                     continue
             cleaned_lines.append(stripped)
         if mutated:
-            with suppress(OSError):
+            try:
                 write_private_text(history_file, "\n".join(cleaned_lines) + "\n")
+            except OSError as error:
+                logger.warning("Failed to update Claude history file {}: {}", history_file, error)
+                all_ok = False
 
-    for record_file in sorted(claude_directory.glob("member-*.session")):
-        binding = read_json_object(record_file)
-        if binding is None:
+    for record_file in record_files:
+        try:
+            parsed_binding = json.loads(record_file.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, ValueError) as error:
+            logger.warning("Failed to read Claude session binding {}: {}", record_file, error)
+            all_ok = False
             continue
+        if not isinstance(parsed_binding, dict):
+            logger.warning("Invalid Claude session binding {} (expected JSON object).", record_file)
+            all_ok = False
+            continue
+        binding = parsed_binding
         conv_id = str(binding.get("id") or "").strip()
         saved_prof = str(binding.get("native_profile") or "").strip()
         raw_link = str(binding.get("transcript_link") or "").strip()
@@ -515,18 +592,31 @@ def reconcile_claude_relocated_storage(workflow_directory: Path, claude_director
             continue
         history_file = claude_directory / f"{member_stem}.history-sessions"
         if conv_id:
-            existing_ids = {
-                str(row["id"])
-                for row in read_jsonl_objects(history_file)
-                if isinstance(row.get("id"), str)
-            }
-            if conv_id not in existing_ids:
-                with suppress(OSError):
+            try:
+                existing_ids = {
+                    str(row["id"])
+                    for row in read_jsonl_objects(history_file)
+                    if isinstance(row.get("id"), str)
+                }
+                if conv_id not in existing_ids:
                     append_unique_lines(
                         history_file, (json.dumps({"id": conv_id}, ensure_ascii=False),)
                     )
-        with suppress(OSError):
+            except OSError as error:
+                logger.warning(
+                    "Failed to archive relocated Claude session {} into {}: {}",
+                    record_file,
+                    history_file,
+                    error,
+                )
+                all_ok = False
+                continue
+        try:
             record_file.unlink(missing_ok=True)
+        except OSError as error:
+            logger.warning("Failed to remove relocated Claude session {}: {}", record_file, error)
+            all_ok = False
+    return all_ok
 
 
 def mirror_claude_binding(
@@ -537,18 +627,22 @@ def mirror_claude_binding(
     *,
     default_profile: Path,
     is_history: bool,
-) -> None:
+) -> bool:
     """Mirror one Claude session transcript and its native subagents into `claude_directory`."""
     conversation_id = str(binding.get("id") or "").strip()
     if not conversation_id:
-        return
+        return True
     raw_link = str(binding.get("transcript_link") or "").strip()
     if is_history and not raw_link:
-        return
+        return True
     owned_dir = claude_directory / "projects" / "agents" / member_stem
     owned_transcript = owned_dir / f"{conversation_id}.jsonl"
-    if raw_link and owned_transcript.is_file() and not is_bound_claude_transcript(Path(raw_link), owned_transcript):
-        return
+    if (
+        raw_link
+        and owned_transcript.is_file()
+        and not is_bound_claude_transcript(Path(raw_link), owned_transcript)
+    ):
+        return True
     raw_profile = str(binding.get("native_profile") or "").strip()
     profile_dir = Path(raw_profile).expanduser() if raw_profile else default_profile
     native_candidates: list[Path] = []
@@ -580,6 +674,7 @@ def mirror_claude_binding(
                 if syn not in native_candidates:
                     native_candidates.append(syn)
 
+    all_ok = True
     for native_tp in native_candidates:
         foreign = False
         with suppress(OSError):
@@ -594,22 +689,44 @@ def mirror_claude_binding(
                 foreign = True
         if foreign:
             continue
-        with suppress(OSError):
-            if native_tp.is_file() and not native_tp.is_symlink() and not is_bound_claude_transcript(native_tp, owned_transcript):
+        try:
+            if (
+                native_tp.is_file()
+                and not native_tp.is_symlink()
+                and not is_bound_claude_transcript(native_tp, owned_transcript)
+            ):
                 owned_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
                 mirror_transcript_file(native_tp, owned_transcript)
+        except OSError as error:
+            logger.warning(
+                "Failed to mirror Claude transcript {} -> {}: {}",
+                native_tp,
+                owned_transcript,
+                error,
+            )
+            all_ok = False
         native_subs = native_tp.parent / conversation_id / "subagents"
         if not native_subs.is_dir():
             continue
         owned_subs = owned_dir / conversation_id / "subagents"
-        with suppress(OSError):
+        try:
             for sub_file in sorted(native_subs.glob("*.jsonl")):
                 if not sub_file.is_file() or sub_file.is_symlink():
                     continue
                 target_sub = owned_subs / sub_file.name
                 if target_sub.is_file() and (
-                    target_sub.resolve() == sub_file.resolve() or os.path.samefile(target_sub, sub_file)
+                    target_sub.resolve() == sub_file.resolve()
+                    or os.path.samefile(target_sub, sub_file)
                 ):
                     continue
                 owned_subs.mkdir(mode=0o700, parents=True, exist_ok=True)
                 mirror_transcript_file(sub_file, target_sub)
+        except OSError as error:
+            logger.warning(
+                "Failed to mirror Claude subagent transcripts {} -> {}: {}",
+                native_subs,
+                owned_subs,
+                error,
+            )
+            all_ok = False
+    return all_ok

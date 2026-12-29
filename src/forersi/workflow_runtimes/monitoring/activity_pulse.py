@@ -4,10 +4,10 @@
 """Zero-LLM incremental in-flight transcript pulse and `mtime`-gated workspace diff telemetry.
 
 Reuses `usage_store.stat_sig` and incremental JSONL `seek()` offsets so supervising workflows
-(`sidecar-watchdog`, `rsi-default`) observe live mid-turn tool velocity, narrow slice reads
-(including shell `sed -n`), silent `0`-prose tool streaks, genuine `cache/` & `shared/` &
-mounted `SKILL.md` reads/executions, error streaks, intra-turn compactions, token/USD spend,
-and `git diff --numstat` changes without waiting for turn settlement.
+(`sidecar-watchdog`, `rsi-default`) observe live mid-turn tool velocity, narrow structured file
+slice reads, silent `0`-prose tool streaks, genuine `cache/` & `shared/` & mounted `SKILL.md`
+reads/executions, error streaks, intra-turn compactions, token/USD spend, and `git diff --numstat`
+changes without waiting for turn settlement.
 """
 
 from __future__ import annotations
@@ -105,38 +105,18 @@ PRINCIPLE_REANCHOR_TOKENS = (
     "blind_review.md",
 )
 EXIT_CODE_RE = re.compile(r"(?:exit[ _-]?code|returncode)\s*[:=]\s*(-?\d+)", re.IGNORECASE)
-_SHELL_SED_SLICE_RE = re.compile(
-    r"(?:^|[;&]\s*)sed\s+-n\s+['\"]?(\d+)\s*,\s*(\d+)p(?:;\s*\d+q)?['\"]?\s+"
-    r"['\"]?([^\s;&|><'\"-]+[^\s;&|><'\"]*)['\"]?",
+_VISUAL_GENERATION_TOKENS = (
+    "savefig",
+    "write_image",
+    "matplotlib",
+    "render",
+    "screenshot",
+    "capture",
+    "cairosvg",
+    "playwright",
+    "gnuplot",
+    "ffmpeg",
 )
-_SHELL_PIPE_SED_SLICE_RE = re.compile(
-    r"(?:^|[;&]\s*)(?:cat|nl(?:\s+-[^\s;&|]+)*)\s+"
-    r"['\"]?([^\s;&|><'\"-]+[^\s;&|><'\"]*)['\"]?\s*\|\s*"
-    r"sed\s+-n\s+['\"]?(\d+)\s*,\s*(\d+)p(?:;\s*\d+q)?['\"]?",
-)
-_SHELL_HEAD_SLICE_RE = re.compile(
-    r"(?:^|[;&|]\s*)head\s+(?:-n\s*|-?)(\d+)\s+"
-    r"['\"]?([^\s;&|><'\"-]+[^\s;&|><'\"]*)['\"]?",
-)
-_SHELL_PIPE_HEAD_SLICE_RE = re.compile(
-    r"(?:^|[;&]\s*)(?:cat|nl(?:\s+-[^\s;&|]+)*)\s+"
-    r"['\"]?([^\s;&|><'\"-]+[^\s;&|><'\"]*)['\"]?\s*\|\s*"
-    r"head\s+(?:-n\s*|-?)(\d+)\b",
-)
-_SHELL_TAIL_HEAD_SLICE_RE = re.compile(
-    r"(?:^|[;&]\s*)tail\s+-n\s*\+?(\d+)\s+"
-    r"['\"]?([^\s;&|><'\"-]+[^\s;&|><'\"]*)['\"]?\s*\|\s*"
-    r"head\s+(?:-n\s*|-?)(\d+)\b",
-)
-_SHELL_AWK_RANGE_SLICE_RE = re.compile(
-    r"(?:^|[;&]\s*)awk\b[^;|]*NR\s*>=?\s*(\d+)[^;|]*NR\s*<=?\s*(\d+)[^;|]*['\"]\s+"
-    r"['\"]?([^\s;&|><'\"-]+[^\s;&|><'\"]*)['\"]?",
-)
-_SHELL_PYTHON_SLICE_RE = re.compile(
-    r"\bpython3?\s+-c\b[^\n]*(?:open\s*\(|read_text\s*\(|Path\s*\()[^\n]*"
-    r"(?:readlines\(\)|splitlines\(\))\s*\[\s*(\d*)\s*:\s*(\d+)\s*\]",
-)
-_LOG_STREAM_SUFFIXES = (".log", ".out", ".err", ".jsonl")
 _CACHE_PATH_RE = re.compile(
     r"(?:^|[/\\'\s\"=])cache/(literature|repos)/([A-Za-z0-9_.-]+)(?:/([^\s'\"`;&|><)]+))?",
 )
@@ -285,7 +265,6 @@ class InFlightWakeCriteria:
     min_error_streak: int = 8
     min_repeated_error_signature_streak: int = 6
     min_unprobed_writes: int = 6
-    min_unprobed_added_lines: int = 240
     step_churn_tool_calls: int = 64
     max_turn_micro_slice_reads: int = 16
     min_idle_lease_turn_calls: int = 14
@@ -350,7 +329,6 @@ class MemberWakeWatermark:
     alerted_compaction_count: int = 0
     error_streak_watermark: int = 0
     unprobed_writes_watermark: int = 0
-    unprobed_lines_watermark: int = 0
     turn_anchor: tuple[str, tuple[str, ...], float | None] = ("", (), None)
     last_turn_tool_calls: int = 0
     turn_churn_watermark: int = 0
@@ -591,9 +569,6 @@ class InFlightPulseMonitor:
                         pulse.repeated_error_signature_streak,
                     ),
                     unprobed_writes_watermark=pulse.writes_since_last_exec,
-                    unprobed_lines_watermark=(
-                        pulse.workspace_added_lines if pulse.writes_since_last_exec > 0 else 0
-                    ),
                     turn_anchor=anchor,
                     last_turn_tool_calls=pulse.turn_tool_calls,
                 )
@@ -651,7 +626,8 @@ class InFlightPulseMonitor:
                 )
 
                 clean_full_block_turn = (
-                    pulse.turn_micro_slice_reads == 0
+                    pulse.turn_read_calls > 0
+                    and pulse.turn_micro_slice_reads == 0
                     and streak == 0
                     and (
                         crit.min_unprobed_writes <= 0
@@ -676,18 +652,13 @@ class InFlightPulseMonitor:
                 else:
                     effective_churn_stride = crit.step_churn_tool_calls
 
-                if crit.max_turn_micro_slice_reads <= 0:
-                    effective_slice_stride = 0
-                elif all_eval_units_idle and is_explorer_active_step:
-                    effective_slice_stride = max(1, crit.max_turn_micro_slice_reads // 2)
-                else:
-                    effective_slice_stride = crit.max_turn_micro_slice_reads
+                effective_slice_stride = max(0, crit.max_turn_micro_slice_reads)
 
                 if (
                     not suppressed
                     and not is_coord
                     and pulse.compaction_events > wm.alerted_compaction_count
-                    and pulse.compaction_events >= 3
+                    and pulse.compaction_events >= 2
                     and (
                         pulse.writes_since_last_exec >= (crit.min_unprobed_writes or 6)
                         or pulse.turn_tool_calls >= (effective_churn_stride or 64)
@@ -724,17 +695,14 @@ class InFlightPulseMonitor:
                         )
 
                 if pulse.writes_since_last_exec == 0 or is_exempt or is_readonly or is_coord:
-                    wm.unprobed_writes_watermark = wm.unprobed_lines_watermark = 0
+                    wm.unprobed_writes_watermark = 0
                 elif (
                     not suppressed
                     and crit.min_unprobed_writes > 0
                     and pulse.writes_since_last_exec
                     >= max(crit.min_unprobed_writes, wm.unprobed_writes_watermark * 2)
-                    and pulse.workspace_added_lines
-                    >= max(crit.min_unprobed_added_lines, wm.unprobed_lines_watermark * 2)
                 ):
                     wm.unprobed_writes_watermark = pulse.writes_since_last_exec
-                    wm.unprobed_lines_watermark = pulse.workspace_added_lines
                     signals.append(
                         f"inflight_unprobed_edits({pulse.member},"
                         f"writes={pulse.writes_since_last_exec},"
@@ -803,14 +771,10 @@ class InFlightPulseMonitor:
                         wm.idle_lease_slices_watermark,
                         crit.min_idle_lease_micro_slice_reads,
                     )
-                    new_cl = (
-                        _advance_stride_watermark(
-                            pulse.turn_tool_calls,
-                            wm.idle_lease_calls_watermark,
-                            crit.min_idle_lease_turn_calls,
-                        )
-                        if pulse.turn_read_calls > pulse.turn_exec_calls
-                        else None
+                    new_cl = _advance_stride_watermark(
+                        pulse.turn_tool_calls,
+                        wm.idle_lease_calls_watermark,
+                        crit.min_idle_lease_turn_calls,
                     )
                     if new_sl is not None or new_cl is not None:
                         if new_sl is not None:
@@ -845,7 +809,13 @@ class InFlightPulseMonitor:
 
         try:
             quick_stat = os.stat(resolved)
+        except FileNotFoundError:
+            return TranscriptIncrementalCursor()
         except OSError:
+            with self.lock:
+                cached_err = self.transcript_cursors.get(resolved)
+                if cached_err is not None:
+                    return cached_err
             return TranscriptIncrementalCursor()
         with self.lock:
             cached_fast = self.transcript_cursors.get(resolved)
@@ -888,7 +858,13 @@ class InFlightPulseMonitor:
                     stream.seek(cursor.offset)
                 chunk = stream.read()
                 end_stat = os.fstat(stream.fileno())
+        except FileNotFoundError:
+            return TranscriptIncrementalCursor()
         except OSError:
+            with self.lock:
+                cached_err = self.transcript_cursors.get(resolved)
+                if cached_err is not None:
+                    return cached_err
             return TranscriptIncrementalCursor()
 
         if chunk and (last_nl := chunk.rfind(b"\n")) >= 0:
@@ -1467,48 +1443,9 @@ def record_tool_invocation(
                 cursor.diagnostic_commands_run = _append_bounded_evidence(
                     cursor.diagnostic_commands_run, f"skills/{sk_slug}/{sk_sub}"
                 )
-        matched_tail_head = False
-        for th_m in _SHELL_TAIL_HEAD_SLICE_RE.finditer(cmd):
-            t_path = th_m.group(2) or ""
-            span = int(th_m.group(3))
-            if span > 0 and not t_path.lower().endswith(_LOG_STREAM_SUFFIXES):
-                _bump_slice_counters(cursor, span)
-                matched_tail_head = True
-        for sed_m in _SHELL_SED_SLICE_RE.finditer(cmd):
-            s_start, s_end = int(sed_m.group(1)), int(sed_m.group(2))
-            if s_end >= s_start and not sed_m.group(3).lower().endswith(_LOG_STREAM_SUFFIXES):
-                _bump_slice_counters(cursor, s_end - s_start + 1)
-        for psed_m in _SHELL_PIPE_SED_SLICE_RE.finditer(cmd):
-            s_start, s_end = int(psed_m.group(2)), int(psed_m.group(3))
-            if s_end >= s_start and not psed_m.group(1).lower().endswith(_LOG_STREAM_SUFFIXES):
-                _bump_slice_counters(cursor, s_end - s_start + 1)
-        if not matched_tail_head:
-            for head_m in _SHELL_HEAD_SLICE_RE.finditer(cmd):
-                span = int(head_m.group(1))
-                h_path = head_m.group(2)
-                if span > 0 and not h_path.lower().endswith(_LOG_STREAM_SUFFIXES):
-                    _bump_slice_counters(cursor, span)
-            for phead_m in _SHELL_PIPE_HEAD_SLICE_RE.finditer(cmd):
-                h_path = phead_m.group(1)
-                span = int(phead_m.group(2))
-                if span > 0 and not h_path.lower().endswith(_LOG_STREAM_SUFFIXES):
-                    _bump_slice_counters(cursor, span)
-        for awk_m in _SHELL_AWK_RANGE_SLICE_RE.finditer(cmd):
-            a_start, a_end = int(awk_m.group(1)), int(awk_m.group(2))
-            if a_end >= a_start and not (awk_m.group(3) or "").lower().endswith(
-                _LOG_STREAM_SUFFIXES
-            ):
-                _bump_slice_counters(cursor, a_end - a_start + 1)
-        for py_m in _SHELL_PYTHON_SLICE_RE.finditer(cmd):
-            p_start = int(py_m.group(1)) if py_m.group(1) else 0
-            p_end = int(py_m.group(2))
-            if p_end > p_start and not any(
-                suf in cmd.lower() for suf in _LOG_STREAM_SUFFIXES
-            ):
-                _bump_slice_counters(cursor, p_end - p_start)
+        lower_cmd = cmd.lower()
         if VISUAL_ASSET_RE.search(cmd) and any(
-            tok in cmd.lower()
-            for tok in ("savefig", "write_image", "matplotlib", "render", ".png", ".pdf", ".svg")
+            tok in lower_cmd for tok in _VISUAL_GENERATION_TOKENS
         ):
             cursor.visual_assets_generated += 1
     elif inner_leaf in WRITE_TOOL_TOKENS:

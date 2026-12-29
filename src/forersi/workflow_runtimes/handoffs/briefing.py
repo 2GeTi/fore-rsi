@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Unified Turn-1 briefing models, anti-patch-recipe validation, and clean conversation rotation.
+"""Unified Turn-1 briefing models, structured handoff validation, and clean conversation rotation.
 
 Replaces legacy `<= 3.5 KB` truncation cards with a single typed Turn-1 briefing owner across both
 routine context-degradation rotations (`kind="boundary" | "overflow"`, `falsified_dead_ends=()`)
@@ -36,7 +36,7 @@ from loguru import logger
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from forersi.agent_runtimes.usage.store import COMPACTION_DROP_RATIO, COMPACTION_PEAK_FLOOR_TOKENS
-from forersi.utils.paths import replace_path, write_private_text
+from forersi.utils.paths import exclusive_file_lock, replace_path, write_private_text
 from forersi.workflow_runtimes.knowledge.store import (
     list_knowledge_companion_directories,
     list_knowledge_companion_files,
@@ -53,7 +53,6 @@ BRIEFINGS_DIR_NAME = "briefings"
 MAX_TURN1_BRIEFING_BYTES = 12_288
 MAX_KICK_TURN1_BRIEFING_BYTES = 24_576
 SAFE_BRIEFING_TOKEN_RE = re.compile(r"[^A-Za-z0-9._-]+")
-FENCED_CODE_BLOCK_RE = re.compile(r"```")
 TURN1_DISK_VERIFICATION_CONTRACT = (
     "Turn-1 disk reality check: verify `shared/operator_intent.md`, your seat working register, "
     "full target modules (with callers/consumers), and raw `artifacts/` on disk before editing; "
@@ -139,8 +138,8 @@ class DeadEndAutopsy(BaseModel):
     @field_validator("attempted_route")
     @classmethod
     def validate_route(cls, value: str) -> str:
-        """Require non-empty route summary free of fenced patch snippets."""
-        cleaned = reject_inline_code_fence(value, field_label="attempted_route")
+        """Require a non-empty attempted-route summary."""
+        cleaned = value.strip()
         if not cleaned:
             raise ValueError("`attempted_route` must be non-empty.")
         return cleaned
@@ -148,8 +147,8 @@ class DeadEndAutopsy(BaseModel):
     @field_validator("physical_falsification")
     @classmethod
     def validate_falsification(cls, value: str) -> str:
-        """Require non-empty physical falsification reason free of fenced patch snippets."""
-        cleaned = reject_inline_code_fence(value, field_label="physical_falsification")
+        """Require a non-empty physical falsification summary."""
+        cleaned = value.strip()
         if not cleaned:
             raise ValueError("`physical_falsification` must be non-empty.")
         return cleaned
@@ -172,30 +171,20 @@ class Turn1Briefing(BaseModel):
     @field_validator("clarified_stage_goal")
     @classmethod
     def validate_goal(cls, value: str) -> str:
-        """Reject code patch blocks inside `clarified_stage_goal`."""
-        return reject_inline_code_fence(value, field_label="clarified_stage_goal")
+        """Normalize outer whitespace on `clarified_stage_goal`."""
+        return value.strip()
 
     @field_validator("applicable_principles")
     @classmethod
     def validate_principles(cls, items: tuple[str, ...]) -> tuple[str, ...]:
-        """Reject empty bullets and triple-backtick code recipes in `applicable_principles`."""
-        cleaned: list[str] = []
-        for entry in items:
-            item = reject_inline_code_fence(entry, field_label="applicable_principles")
-            if item:
-                cleaned.append(item)
-        return tuple(cleaned)
+        """Normalize non-empty principle bullets."""
+        return tuple(cleaned for entry in items if (cleaned := entry.strip()))
 
     @field_validator("observed_defect_phenomena")
     @classmethod
     def validate_phenomena(cls, items: tuple[str, ...]) -> tuple[str, ...]:
-        """Reject empty bullets and triple-backtick code recipes in `observed_defect_phenomena`."""
-        cleaned: list[str] = []
-        for entry in items:
-            item = reject_inline_code_fence(entry, field_label="observed_defect_phenomena")
-            if item:
-                cleaned.append(item)
-        return tuple(cleaned)
+        """Normalize non-empty observed defect phenomenon bullets."""
+        return tuple(cleaned for entry in items if (cleaned := entry.strip()))
 
     @field_validator("invariants_and_acceptance")
     @classmethod
@@ -857,7 +846,6 @@ def append_rotation_record(
     briefings_dir = runtime_dir / BRIEFINGS_DIR_NAME
     briefings_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     ledger = briefings_dir / "rotations.jsonl"
-    prior = ledger.read_text(encoding="utf-8") if ledger.is_file() else ""
     recorded_member = member.strip().strip("/")
     clean_target = (target_member or "").strip().strip("/")
     row: dict[str, object] = {
@@ -868,7 +856,9 @@ def append_rotation_record(
     }
     if clean_target and clean_target != recorded_member:
         row["target_member"] = clean_target
-    write_private_text(ledger, f"{prior}{json.dumps(row, ensure_ascii=False)}\n")
+    with exclusive_file_lock(briefings_dir / ".rotations.lock"):
+        prior = ledger.read_text(encoding="utf-8") if ledger.is_file() else ""
+        write_private_text(ledger, f"{prior}{json.dumps(row, ensure_ascii=False)}\n")
 
 
 def write_pending_turn1_briefing(
@@ -1025,7 +1015,7 @@ def consume_pending_turn1_briefing(
     reason = ""
     predecessor_member = ""
     parsed_briefing: Turn1Briefing | None = None
-    with suppress(OSError, json.JSONDecodeError, TypeError, ValueError):
+    try:
         if isinstance(payload := json.loads(marker.read_text(encoding="utf-8")), dict):
             raw_kind = str(payload.get("kind") or "boundary")
             if raw_kind in ("boundary", "overflow", "kick"):
@@ -1034,6 +1024,8 @@ def consume_pending_turn1_briefing(
             predecessor_member = str(payload.get("predecessor_member") or "").strip().strip("/")
             if isinstance(raw_briefing := payload.get("briefing"), dict):
                 parsed_briefing = Turn1Briefing.model_validate(raw_briefing)
+    except (OSError, json.JSONDecodeError, TypeError, ValueError) as error:
+        logger.warning("Failed to parse pending Turn-1 briefing {}: {}", marker, error)
 
     if kind == "overflow":
         headline = (
@@ -1075,8 +1067,11 @@ def consume_pending_turn1_briefing(
 def clear_pending_turn1_briefing(runtime_dir: Path, member: str) -> None:
     """Delete `<stem>.pending.json` only after Turn 1 of the fresh conversation settles cleanly."""
     stem = SAFE_BRIEFING_TOKEN_RE.sub("--", member.strip().strip("/")) or "member"
-    with suppress(OSError):
-        (runtime_dir / BRIEFINGS_DIR_NAME / f"{stem}.pending.json").unlink(missing_ok=True)
+    marker = runtime_dir / BRIEFINGS_DIR_NAME / f"{stem}.pending.json"
+    try:
+        marker.unlink(missing_ok=True)
+    except OSError as error:
+        logger.warning("Failed to clear pending Turn-1 briefing {}: {}", marker, error)
 
 
 def read_planned_rotation_counts(runtime_dir: Path) -> dict[str, int]:
@@ -1091,17 +1086,6 @@ def read_planned_rotation_counts(runtime_dir: Path) -> dict[str, int]:
 def read_kick_respawn_counts(runtime_dir: Path) -> dict[str, int]:
     """Return directional `kick_and_respawn` counts keyed by `<workgroup>/<agent>` from disk."""
     return read_ledger_counts_by_kind(runtime_dir, include_kinds={"kick"})
-
-
-def reject_inline_code_fence(value: str, *, field_label: str) -> str:
-    """Reject fenced code blocks (` ``` `) so supervisors pass principles rather than patch recipes."""
-    cleaned = value.strip()
-    if FENCED_CODE_BLOCK_RE.search(cleaned):
-        raise ValueError(
-            f"`{field_label}` must state general principles or objective falsification facts "
-            "without triple-backtick code patch prescriptions."
-        )
-    return cleaned
 
 
 def _interleave_companion_dirs(
@@ -1566,7 +1550,7 @@ def _normalize_candidate_title(title: str) -> str:
 
 
 def _sanitize_autopsy_field(text: str, *, max_chars: int | None = None) -> str:
-    cleaned = " ".join(text.replace("```", "`").split())
+    cleaned = " ".join(text.split())
     return cleaned[:max_chars] if (max_chars is not None and len(cleaned) > max_chars) else cleaned
 
 

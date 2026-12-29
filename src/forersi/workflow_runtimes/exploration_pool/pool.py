@@ -626,7 +626,6 @@ class ExplorationPool:
                     "exploration_id": exploration_id,
                 },
                 context={
-                    "allow_legacy_name": "name" not in merged_changes,
                     "allow_legacy_description": "description" not in merged_changes,
                 },
             )

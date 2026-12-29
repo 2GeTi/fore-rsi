@@ -619,6 +619,8 @@ def detect_unmarked_session_relocation(
         return True
     if detect_unmarked_lineage_relocation(session_root):
         return True
+    if detect_unmarked_git_worktree_relocation(session_root):
+        return True
     if detect_unmarked_harness_relocation(runtime_dir, session_root):
         return True
 
@@ -850,6 +852,51 @@ def detect_unmarked_lineage_relocation(session_root: Path) -> bool:
                 return True
         elif str(exploration_id) == "0" and not Path(workspace_path_text).expanduser().exists():
             return True
+    return False
+
+
+def detect_unmarked_git_worktree_relocation(session_root: Path) -> bool:
+    """Return `True` when any `workspaces/*/.git` pointer is dangling or owned by another checkout."""
+    workspaces_root = session_root / WorkflowConfig.WORKSPACES_DIR_NAME
+    if not workspaces_root.is_dir():
+        return False
+    with suppress(OSError):
+        for workspace_dir in workspaces_root.iterdir():
+            if not workspace_dir.is_dir() or workspace_dir.is_symlink():
+                continue
+            dot_git = workspace_dir / ".git"
+            if not dot_git.is_file():
+                continue
+            try:
+                raw_pointer = dot_git.read_text(encoding="utf-8", errors="replace").strip()
+            except OSError:
+                continue
+            if not raw_pointer.startswith("gitdir:"):
+                continue
+            raw_target = raw_pointer.removeprefix("gitdir:").strip()
+            if not raw_target or is_foreign_os_path(raw_target):
+                return True
+            target_path = (
+                (workspace_dir / raw_target).resolve()
+                if not Path(raw_target).is_absolute()
+                else Path(raw_target)
+            )
+            if not target_path.is_dir():
+                return True
+            back_pointer = target_path / "gitdir"
+            if back_pointer.is_file():
+                try:
+                    raw_owner = back_pointer.read_text(encoding="utf-8", errors="replace").strip()
+                    if raw_owner:
+                        owner_path = (
+                            (target_path / raw_owner).resolve()
+                            if not Path(raw_owner).is_absolute()
+                            else Path(raw_owner).resolve()
+                        )
+                        if owner_path != dot_git.resolve():
+                            return True
+                except OSError:
+                    continue
     return False
 
 

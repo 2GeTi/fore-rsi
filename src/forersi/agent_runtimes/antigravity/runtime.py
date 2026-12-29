@@ -1331,14 +1331,16 @@ class AntigravityAgentRuntime(AgentRuntime):
         remove_agy_workflow_storage(workflow_directory, cls.harness_dir(workflow_directory))
 
     @classmethod
-    def snapshot_portable_storage(cls, workflow_directory: Path) -> None:
+    def snapshot_portable_storage(cls, workflow_directory: Path) -> bool:
         """Mirror unlinked `~/.gemini/*/brain/<uuid>` root and subagent logs into `<session>/runtime/harnesses/agy/`."""
-        snapshot_agy_portable_storage(cls.harness_dir(workflow_directory))
+        return snapshot_agy_portable_storage(cls.harness_dir(workflow_directory))
 
     @classmethod
-    def reconcile_relocated_storage(cls, workflow_directory: Path) -> None:
+    def reconcile_relocated_storage(cls, workflow_directory: Path) -> bool:
         """Link relocated `conversations/<member>/<uuid>` trees and archive missing or foreign IDs."""
-        reconcile_agy_relocated_storage(workflow_directory, cls.harness_dir(workflow_directory))
+        return reconcile_agy_relocated_storage(
+            workflow_directory, cls.harness_dir(workflow_directory)
+        )
 
     # -------------------------------------------------------------------------
     # Private prompt dispatcher, `/status` & `/turn` routes, and config helpers

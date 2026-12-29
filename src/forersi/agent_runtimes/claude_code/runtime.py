@@ -1155,14 +1155,18 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         )
 
     @classmethod
-    def snapshot_portable_storage(cls, workflow_directory: Path) -> None:
+    def snapshot_portable_storage(cls, workflow_directory: Path) -> bool:
         """Mirror unbound turn-1 headless transcripts and native subagent JSONLs into `workflow_directory`."""
-        snapshot_claude_portable_storage(workflow_directory, cls.harness_dir(workflow_directory))
+        return snapshot_claude_portable_storage(
+            workflow_directory, cls.harness_dir(workflow_directory)
+        )
 
     @classmethod
-    def reconcile_relocated_storage(cls, workflow_directory: Path) -> None:
+    def reconcile_relocated_storage(cls, workflow_directory: Path) -> bool:
         """Archive relocated `member-*.session` bindings whose native profile or transcript differs."""
-        reconcile_claude_relocated_storage(workflow_directory, cls.harness_dir(workflow_directory))
+        return reconcile_claude_relocated_storage(
+            workflow_directory, cls.harness_dir(workflow_directory)
+        )
 
     # -------------------------------------------------------------------------
     # Custom HTTP routes (`/inputs`, `/turn`) and MCP / auth helpers
@@ -1296,8 +1300,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
             and CLAUDE_THINKING_SIGNATURE_RE.search(self.failure)
         ):
             owned_path = (
-                session_directory(self.get_agent_file_path(""))
-                / f"{self.conversation_id}.jsonl"
+                session_directory(self.get_agent_file_path("")) / f"{self.conversation_id}.jsonl"
             )
             with suppress(OSError):
                 await asyncio.to_thread(

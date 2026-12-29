@@ -24,6 +24,7 @@ from collections.abc import Mapping, Sequence
 from contextlib import closing, suppress
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
 
 from loguru import logger
 
@@ -51,7 +52,7 @@ from forersi.sessions.location import (
     resolve_session_workspace_subpath,
     split_workflow_spec_class_suffix,
 )
-from forersi.utils.paths import read_json_object, write_private_text
+from forersi.utils.paths import write_private_text
 from forersi.workflow_runtimes.exploration_pool import sync_rebased_exploration_files
 from forersi.workflow_runtimes.runtime.subworkflows import resolve_enclosing_parent_session_dir
 from forersi.workflow_runtimes.types import WorkflowState
@@ -213,48 +214,113 @@ def rebase_relocated_session_directory(
 ) -> bool:
     """Rebase persisted paths, SQLite workspaces, worktree `.git` links, and harness IDs if relocated.
 
+    Stamps `<session>/runtime/.host-location.json` strictly after every relocation step succeeds
+    so transient I/O, SQLite, or Git repair failures never lock in a half-migrated session.
+
     Rebasing flow:
         check `<session>/runtime/.host-location.json` against `(hostname, session_root)`
             +-- matches & `!force` --> return `False` in `<1 ms`
             +-- missing / mismatch / `force`:
-                --> rewrite `runtime/workflow.json` (`session_name`, foreign PIDs, `task`, `cache_dir`, `workflow_spec`)
+                --> compute rebased `runtime/workflow.json` fields in memory (`session_name`, PIDs, `task`, `cache_dir`, `workflow_spec`)
                 --> clean foreign-host transient markers/locks (`clean_relocated_transient_markers`)
-                --> rebase `active_workflow.json`, `subworkflows.json`, and `lineage.sqlite3` workspace paths
+                --> rebase `active_workflow.json`, `subworkflows.json`, `checkpoint.json`, and `lineage.sqlite3`
                 --> repair `workspaces/*/.git` worktree links (preserving parent-child Git ancestry)
                 --> invoke `AgentRuntime.reconcile_relocated_storage` across all installed adapters
-                --> stamp `<session>/runtime/.host-location.json`
+                +-- all steps succeeded --> persist `runtime/workflow.json`, stamp `.host-location.json` & return `True`
+                +-- any step failed     --> preserve pending relocation signal, skip stamp (next open retries), return `False`
     """
+    return (
+        _rebase_relocated_session_directory(
+            session_directory,
+            output_dir=output_dir,
+            cache_dir=cache_dir,
+            force=force,
+        )
+        == "rebased"
+    )
+
+
+def _read_optional_json_dict(
+    path: Path,
+    *,
+    label: str,
+) -> tuple[dict[str, object] | None, bool]:
+    """Read an optional JSON object from `path`, returning `(None, True)` only when absent.
+
+    Logs a warning and returns `(None, False)` on I/O errors (`PermissionError`, `EIO`), corrupt
+    UTF-8/JSON, or non-object payloads so relocation retries fail closed instead of crashing or
+    silently skipping broken files.
+    """
+    try:
+        raw_text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return None, True
+    except (OSError, UnicodeError) as error:
+        logger.warning("Failed to read {} ({}): {}", label, path, error)
+        return None, False
+    try:
+        parsed = json.loads(raw_text)
+    except ValueError as error:
+        logger.warning("Failed to parse {} ({}): {}", label, path, error)
+        return None, False
+    if not isinstance(parsed, dict):
+        logger.warning("Expected JSON object in {} ({}); skipping relocation stamp.", label, path)
+        return None, False
+    return parsed, True
+
+
+def _rebase_relocated_session_directory(
+    session_directory: Path,
+    *,
+    output_dir: Path | None = None,
+    cache_dir: Path | None = None,
+    force: bool = False,
+) -> Literal["rebased", "up_to_date", "failed"]:
+    """Execute relocation rebase steps and report whether the session was rebased, already current, or failed."""
     if not session_directory.is_dir():
-        return False
+        return "up_to_date"
     session_root = session_directory.resolve()
     runtime_directory = session_root / WorkflowConfig.RUNTIME_DIR_NAME
     record_file = runtime_directory / WorkflowConfig.SESSION_RECORD_NAME
     if not record_file.is_file():
-        return False
+        return "up_to_date"
 
     marker_file = runtime_directory / HOST_LOCATION_MARKER_NAME
     host_identifier = f"{current_host_name()}:{session_root}"
     prior_marker_location: str | None = None
-    parsed_marker = read_json_object(marker_file)
-    if parsed_marker is not None and isinstance(parsed_marker.get("host_location"), str):
-        prior_marker_location = parsed_marker["host_location"]
+    parsed_marker, marker_read_ok = _read_optional_json_dict(
+        marker_file, label="host location marker"
+    )
+    if not marker_read_ok:
+        return "failed"
+    if parsed_marker is not None and isinstance(
+        raw_marker_location := parsed_marker.get("host_location"), str
+    ):
+        prior_marker_location = raw_marker_location
         if not force and prior_marker_location == host_identifier:
-            return False
+            return "up_to_date"
 
+    rebase_ok = True
     enclosing_parent = resolve_enclosing_parent_session_dir(session_root)
     enclosing_parent_copied = False
     if enclosing_parent is not None:
-        parent_record = read_json_object(
+        parent_record_path = (
             enclosing_parent / WorkflowConfig.RUNTIME_DIR_NAME / WorkflowConfig.SESSION_RECORD_NAME
         )
-        if parent_record is not None:
+        parent_record, parent_read_ok = _read_optional_json_dict(
+            parent_record_path, label="enclosing parent workflow record"
+        )
+        if not parent_read_ok:
+            rebase_ok = False
+        elif parent_record is not None:
             prior_parent_name = str(parent_record.get("session_name") or "").strip()
             if prior_parent_name and prior_parent_name != enclosing_parent.name:
-                retarget_copied_parent_subworkflow_reference(
+                if not retarget_copied_parent_subworkflow_reference(
                     session_root,
                     prior_parent_name=prior_parent_name,
                     new_parent_root=enclosing_parent,
-                )
+                ):
+                    rebase_ok = False
                 enclosing_parent_copied = True
     if enclosing_parent is not None and (
         output_dir is None or output_dir.resolve() == session_root.parent
@@ -276,10 +342,14 @@ def rebase_relocated_session_directory(
     try:
         original_stat = record_file.stat()
         record = json.loads(record_file.read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, json.JSONDecodeError):
-        return False
+    except (OSError, UnicodeError, json.JSONDecodeError) as error:
+        logger.warning("Failed to read {} during session relocation: {}", record_file, error)
+        return "failed"
     if not isinstance(record, dict):
-        return False
+        logger.warning(
+            "Session record {} is not a JSON object; skipping relocation stamp.", record_file
+        )
+        return "failed"
 
     prior_session_name = str(record.get("session_name") or "").strip() or None
     name_changed = prior_session_name != session_root.name
@@ -307,24 +377,24 @@ def rebase_relocated_session_directory(
         )
     )
 
-    if record_changed:
-        with suppress(OSError):
-            write_private_text(record_file, json.dumps(record, indent=2, ensure_ascii=False) + "\n")
-            os.utime(record_file, ns=(original_stat.st_atime_ns, original_stat.st_mtime_ns))
-
-    if relocated_copy and not is_ssh_mirror:
-        clean_relocated_transient_markers(runtime_directory)
+    if (
+        relocated_copy
+        and not is_ssh_mirror
+        and not clean_relocated_transient_markers(runtime_directory)
+    ):
+        rebase_ok = False
 
     if not is_ssh_mirror:
-        rebase_workflow_archive_history(
+        if not rebase_workflow_archive_history(
             session_root,
             output_root=output_root,
             workflow_source_map=workflow_source_map,
             relocated_copy=relocated_copy,
             name_changed=name_changed,
             prior_session_name=prior_session_name,
-        )
-        rebase_active_workflow_record(
+        ):
+            rebase_ok = False
+        if not rebase_active_workflow_record(
             session_root,
             output_root=output_root,
             fallback_workflow_name=workflow_name,
@@ -332,54 +402,104 @@ def rebase_relocated_session_directory(
             name_changed=name_changed,
             workflow_source_map=workflow_source_map,
             prior_session_name=prior_session_name,
-        )
+        ):
+            rebase_ok = False
     rebased_references = (
         record.get("references") if isinstance(record.get("references"), list) else None
     )
-    _rebase_parent_outer_session_pointer(session_root, output_root=output_root)
-    rebase_workflow_checkpoint_file(
+    if not _rebase_parent_outer_session_pointer(session_root, output_root=output_root):
+        rebase_ok = False
+    if not rebase_workflow_checkpoint_file(
         session_root,
         output_root=output_root,
         relocated_copy=relocated_copy,
         rebased_references=rebased_references,
         enclosing_parent=enclosing_parent,
-    )
+    ):
+        rebase_ok = False
     has_portable_baseline = (
         session_root / WorkflowConfig.WORKSPACES_DIR_NAME / PORTABLE_BASELINE_WORKSPACE_NAME
     ).is_dir()
-    rebase_subworkflow_records(
+    if not rebase_subworkflow_records(
         session_root,
         output_root=output_root,
         cache_dir=effective_cache,
         force=force or relocated_copy,
         prior_parent_name=prior_session_name if name_changed else None,
-    )
-    rebase_lineage_workspaces(
+    ):
+        rebase_ok = False
+    if not rebase_lineage_workspaces(
         session_root,
         prefer_portable_baseline=relocated_copy,
         workflow_source_map=workflow_source_map,
         output_root=output_root,
         prior_session_name=prior_session_name,
-    )
+    ):
+        rebase_ok = False
     if not is_ssh_mirror:
-        repair_relocated_git_workspaces(
+        if not repair_relocated_git_workspaces(
             session_root,
             cache_dir=effective_cache,
             isolate_external_worktrees=(
                 force or name_changed or (relocated_copy and has_portable_baseline)
             ),
-        )
-        reconcile_relocated_harness_storage(session_root)
+        ):
+            rebase_ok = False
+        if not reconcile_relocated_harness_storage(session_root):
+            rebase_ok = False
 
-    with suppress(OSError):
+    def _preserve_pending_relocation_marker() -> None:
+        if not relocated_copy:
+            return
+        if prior_marker_location is None or prior_marker_location == host_identifier:
+            try:
+                write_private_text(
+                    marker_file,
+                    json.dumps({"host_location": ""}, ensure_ascii=False) + "\n",
+                )
+            except OSError:
+                if prior_marker_location == host_identifier:
+                    with suppress(OSError):
+                        marker_file.unlink(missing_ok=True)
+
+    if not rebase_ok:
+        _preserve_pending_relocation_marker()
+        logger.warning(
+            "Skipping {} and {} commit for {} because one or more relocation rebase steps failed; "
+            "next open will retry with original relocation indicators intact.",
+            WorkflowConfig.SESSION_RECORD_NAME,
+            HOST_LOCATION_MARKER_NAME,
+            session_root,
+        )
+        return "failed"
+
+    # Commit the rebased workflow record only after every downstream relocation step succeeded so
+    # failed attempts preserve original `session_name` and relocation indicators for idempotent retry.
+    if record_changed:
+        try:
+            write_private_text(record_file, json.dumps(record, indent=2, ensure_ascii=False) + "\n")
+        except OSError as error:
+            logger.warning("Failed to persist rebased workflow record {}: {}", record_file, error)
+            _preserve_pending_relocation_marker()
+            return "failed"
+        else:
+            try:
+                os.utime(record_file, ns=(original_stat.st_atime_ns, original_stat.st_mtime_ns))
+            except OSError as error:
+                logger.debug("Could not preserve mtime on rebased {}: {}", record_file, error)
+
+    try:
         write_private_text(
             marker_file,
             json.dumps({"host_location": host_identifier}, ensure_ascii=False) + "\n",
         )
-    return True
+    except OSError as error:
+        logger.warning("Failed to stamp {} for {}: {}", marker_file, session_root, error)
+        return "failed"
+    return "rebased"
 
 
-def _rebase_parent_outer_session_pointer(session_root: Path, *, output_root: Path) -> None:
+def _rebase_parent_outer_session_pointer(session_root: Path, *, output_root: Path) -> bool:
     """Rebase `<session>/runtime/parent_outer_session.json` alongside sibling sessions in `output_root`."""
     from forersi.workflow_runtimes.monitoring.budget_pacing import (
         parent_outer_session_path,
@@ -389,11 +509,19 @@ def _rebase_parent_outer_session_pointer(session_root: Path, *, output_root: Pat
 
     pointer_file = parent_outer_session_path(session_root)
     if not pointer_file.is_file():
-        return
+        return True
     resolved_outer = read_parent_outer_session_dir(session_root, output_dir=output_root)
     if resolved_outer is not None:
-        with suppress(OSError, ValueError):
+        try:
             write_parent_outer_session_pointer(session_root, resolved_outer)
+        except (OSError, ValueError) as error:
+            logger.warning(
+                "Failed to rebase parent outer session pointer {}: {}",
+                pointer_file,
+                error,
+            )
+            return False
+    return True
 
 
 def inspect_explicit_session_directory(
@@ -808,22 +936,35 @@ def rebase_workflow_record_references(
     return references_changed
 
 
-def clean_relocated_transient_markers(runtime_directory: Path) -> None:
+def clean_relocated_transient_markers(runtime_directory: Path) -> bool:
     """Remove foreign-host transient request, guardian, watcher, and lock files from `runtime_directory`."""
     if not runtime_directory.is_dir():
-        return
-    with suppress(OSError):
-        for entry in runtime_directory.iterdir():
-            if entry.is_dir():
-                continue
-            entry_name = entry.name
-            if (
-                entry_name in TRANSIENT_RELOCATED_RUNTIME_NAMES
-                or entry_name.startswith(".stop-")
-                or entry_name.endswith(".lock")
-            ):
-                with suppress(OSError):
-                    entry.unlink(missing_ok=True)
+        return True
+    try:
+        entries = list(runtime_directory.iterdir())
+    except OSError as error:
+        logger.warning(
+            "Failed to list runtime directory {} while cleaning transient markers: {}",
+            runtime_directory,
+            error,
+        )
+        return False
+    all_ok = True
+    for entry in entries:
+        if entry.is_dir():
+            continue
+        entry_name = entry.name
+        if (
+            entry_name in TRANSIENT_RELOCATED_RUNTIME_NAMES
+            or entry_name.startswith(".stop-")
+            or entry_name.endswith(".lock")
+        ):
+            try:
+                entry.unlink(missing_ok=True)
+            except OSError as error:
+                logger.warning("Failed to remove relocated transient marker {}: {}", entry, error)
+                all_ok = False
+    return all_ok
 
 
 def lookup_mapped_workflow_dir(
@@ -1013,18 +1154,19 @@ def rebase_active_workflow_record(
     name_changed: bool = False,
     workflow_source_map: dict[str, str] | None = None,
     prior_session_name: str | None = None,
-) -> None:
+) -> bool:
     """Rebase or retire broken cross-machine paths in `<session>/runtime/active_workflow.json`."""
     runtime_dir = session_root / WorkflowConfig.RUNTIME_DIR_NAME
     active_path = runtime_dir / "active_workflow.json"
     if not active_path.is_file():
-        return
+        return True
     try:
         payload = json.loads(active_path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, json.JSONDecodeError):
-        return
+    except (OSError, UnicodeError, json.JSONDecodeError) as error:
+        logger.warning("Failed to read {} during relocation rebase: {}", active_path, error)
+        return False
     if not isinstance(payload, dict):
-        return
+        return True
     changed = False
     is_active_status = payload.get("status") == "active"
     portable_active = runtime_dir / PORTABLE_ACTIVE_WORKFLOW_DIR_NAME
@@ -1053,9 +1195,16 @@ def rebase_active_workflow_record(
                 payload["workflow_dir"] = str(resolved_dir)
                 changed = True
         elif is_active_status:
-            with suppress(OSError):
+            try:
                 active_path.unlink(missing_ok=True)
-            return
+            except OSError as error:
+                logger.warning(
+                    "Failed to remove unresolvable active overlay record {}: {}",
+                    active_path,
+                    error,
+                )
+                return False
+            return True
         else:
             rebased_missing = rebase_co_relocated_workspace_path_string(
                 workflow_dir,
@@ -1125,10 +1274,14 @@ def rebase_active_workflow_record(
             payload["host_workflow_spec"] = rebased_host
             changed = True
     if changed:
-        with suppress(OSError):
+        try:
             write_private_text(
                 active_path, json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
             )
+        except OSError as error:
+            logger.warning("Failed to write rebased {}: {}", active_path, error)
+            return False
+    return True
 
 
 def register_workflow_source_alias(
@@ -1158,17 +1311,18 @@ def rebase_workflow_archive_history(
     relocated_copy: bool = False,
     name_changed: bool = False,
     prior_session_name: str | None = None,
-) -> None:
+) -> bool:
     """Rebase `runtime/workflow_archive/history.jsonl` and index archived workflow directory aliases."""
     history_path = (
         session_root / WorkflowConfig.RUNTIME_DIR_NAME / "workflow_archive" / "history.jsonl"
     )
     if not history_path.is_file():
-        return
+        return True
     try:
         raw_lines = history_path.read_text(encoding="utf-8").splitlines()
-    except (OSError, UnicodeError):
-        return
+    except (OSError, UnicodeError) as error:
+        logger.warning("Failed to read {} during relocation rebase: {}", history_path, error)
+        return False
     effective_output_root = (output_root or session_root.parent).resolve()
     updated_lines: list[str] = []
     changed = False
@@ -1240,12 +1394,16 @@ def rebase_workflow_archive_history(
                 changed = True
         updated_lines.append(json.dumps(entry, ensure_ascii=False))
     if changed:
-        with suppress(OSError):
+        try:
             write_private_text(
                 history_path,
                 "\n".join(updated_lines) + "\n",
                 newline="\n",
             )
+        except OSError as error:
+            logger.warning("Failed to write rebased {}: {}", history_path, error)
+            return False
+    return True
 
 
 def rebase_workflow_checkpoint_file(
@@ -1255,7 +1413,7 @@ def rebase_workflow_checkpoint_file(
     relocated_copy: bool,
     rebased_references: Sequence[object] | None = None,
     enclosing_parent: Path | None = None,
-) -> None:
+) -> bool:
     """Rebase session-internal and co-relocated session paths inside `runtime/workflow/checkpoint.json`."""
     checkpoint_path = (
         session_root
@@ -1264,13 +1422,14 @@ def rebase_workflow_checkpoint_file(
         / "checkpoint.json"
     )
     if not checkpoint_path.is_file():
-        return
+        return True
     try:
         payload = json.loads(checkpoint_path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, json.JSONDecodeError):
-        return
+    except (OSError, UnicodeError, json.JSONDecodeError) as error:
+        logger.warning("Failed to read {} during relocation rebase: {}", checkpoint_path, error)
+        return False
     if not isinstance(payload, dict):
-        return
+        return True
     changed = False
 
     def rebase_external_session_reference(raw_reference: str) -> str:
@@ -1437,11 +1596,15 @@ def rebase_workflow_checkpoint_file(
                         changed = True
 
     if changed:
-        with suppress(OSError):
+        try:
             write_private_text(
                 checkpoint_path,
                 json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
             )
+        except OSError as error:
+            logger.warning("Failed to write rebased checkpoint {}: {}", checkpoint_path, error)
+            return False
+    return True
 
 
 def resolve_relocated_active_overlay_dir(
@@ -1486,18 +1649,25 @@ def rebase_subworkflow_records(
     cache_dir: Path,
     force: bool = False,
     prior_parent_name: str | None = None,
-) -> None:
+) -> bool:
     """Rebase `<session>/runtime/subworkflows.json` and nested `<session>/subworkflows/*` directories."""
     effective_output_root = (output_root or session_root.parent).resolve()
     subworkflows_root = session_root / WorkflowConfig.SUBWORKFLOWS_DIR_NAME
     subworkflows_record = (
         session_root / WorkflowConfig.RUNTIME_DIR_NAME / WorkflowConfig.SUBWORKFLOWS_RECORD_NAME
     )
+    all_ok = True
     if subworkflows_record.is_file():
         try:
             payload = json.loads(subworkflows_record.read_text(encoding="utf-8"))
-        except (OSError, UnicodeError, json.JSONDecodeError):
+        except (OSError, UnicodeError, json.JSONDecodeError) as error:
+            logger.warning(
+                "Failed to read {} during relocation rebase: {}",
+                subworkflows_record,
+                error,
+            )
             payload = None
+            all_ok = False
         if isinstance(payload, dict) and isinstance(payload.get("subworkflows"), list):
             changed = False
             for entry in payload["subworkflows"]:
@@ -1522,26 +1692,47 @@ def rebase_subworkflow_records(
                     entry["directory"] = str(local_subworkflow)
                     changed = True
             if changed:
-                with suppress(OSError):
+                try:
                     write_private_text(
                         subworkflows_record,
                         json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
                     )
+                except OSError as error:
+                    logger.warning(
+                        "Failed to write rebased subworkflows record {}: {}",
+                        subworkflows_record,
+                        error,
+                    )
+                    all_ok = False
     if subworkflows_root.is_dir():
-        for child_directory in sorted(subworkflows_root.iterdir()):
+        try:
+            child_directories = sorted(subworkflows_root.iterdir())
+        except OSError as error:
+            logger.warning("Failed to list subworkflows under {}: {}", subworkflows_root, error)
+            return False
+        for child_directory in child_directories:
             if child_directory.is_dir():
-                if prior_parent_name and prior_parent_name != session_root.name:
-                    retarget_copied_parent_subworkflow_reference(
+                if (
+                    prior_parent_name
+                    and prior_parent_name != session_root.name
+                    and not retarget_copied_parent_subworkflow_reference(
                         child_directory,
                         prior_parent_name=prior_parent_name,
                         new_parent_root=session_root,
                     )
-                rebase_relocated_session_directory(
-                    child_directory,
-                    output_dir=effective_output_root,
-                    cache_dir=cache_dir,
-                    force=force,
-                )
+                ):
+                    all_ok = False
+                if (
+                    _rebase_relocated_session_directory(
+                        child_directory,
+                        output_dir=effective_output_root,
+                        cache_dir=cache_dir,
+                        force=force,
+                    )
+                    == "failed"
+                ):
+                    all_ok = False
+    return all_ok
 
 
 def retarget_copied_parent_subworkflow_reference(
@@ -1549,12 +1740,17 @@ def retarget_copied_parent_subworkflow_reference(
     *,
     prior_parent_name: str,
     new_parent_root: Path,
-) -> None:
+) -> bool:
     """Rebind self-parent `references` and `target_session` when an enclosing parent session is copied under a new name."""
+    all_ok = True
     record_file = (
         child_directory / WorkflowConfig.RUNTIME_DIR_NAME / WorkflowConfig.SESSION_RECORD_NAME
     )
-    record = read_json_object(record_file)
+    record, record_read_ok = _read_optional_json_dict(
+        record_file, label="subworkflow workflow record"
+    )
+    if not record_read_ok:
+        all_ok = False
     raw_refs = record.get("references") if record is not None else None
     if record is not None and isinstance(raw_refs, list):
         ref_changed = False
@@ -1576,13 +1772,18 @@ def retarget_copied_parent_subworkflow_reference(
                 )
             except OSError as error:
                 logger.warning("Failed to retarget parent reference in {}: {}", record_file, error)
+                all_ok = False
     checkpoint_file = (
         child_directory
         / WorkflowConfig.RUNTIME_DIR_NAME
         / WorkflowConfig.WORKFLOW_RUNTIME_DIR_NAME
         / "checkpoint.json"
     )
-    checkpoint = read_json_object(checkpoint_file)
+    checkpoint, checkpoint_read_ok = _read_optional_json_dict(
+        checkpoint_file, label="subworkflow checkpoint"
+    )
+    if not checkpoint_read_ok:
+        all_ok = False
     if checkpoint is not None:
         raw_target = str(checkpoint.get("target_session") or "").strip()
         target_leaf = raw_target.replace("\\", "/").rstrip("/").rsplit("/", 1)[-1]
@@ -1594,7 +1795,13 @@ def retarget_copied_parent_subworkflow_reference(
                     json.dumps(checkpoint, indent=2, ensure_ascii=False) + "\n",
                 )
             except OSError as error:
-                logger.warning("Failed to retarget checkpoint target_session in {}: {}", checkpoint_file, error)
+                logger.warning(
+                    "Failed to retarget checkpoint target_session in {}: {}",
+                    checkpoint_file,
+                    error,
+                )
+                all_ok = False
+    return all_ok
 
 
 def rebase_lineage_workspaces(
@@ -1604,11 +1811,11 @@ def rebase_lineage_workspaces(
     workflow_source_map: Mapping[str, str] | None = None,
     output_root: Path | None = None,
     prior_session_name: str | None = None,
-) -> None:
+) -> bool:
     """Rewrite relocated `code_workspace_path` and `workflow_source` entries inside `lineage.sqlite3`."""
     database_path = session_root / "explorations" / "lineage.sqlite3"
     if not database_path.is_file():
-        return
+        return True
     try:
         with closing(sqlite3.connect(database_path, timeout=5.0)) as connection:
             columns = {
@@ -1661,8 +1868,12 @@ def rebase_lineage_workspaces(
                     *(eid for _, eid in source_updates),
                 ]
                 sync_rebased_exploration_files(session_root, connection, updated_ids)
-    except sqlite3.Error as error:
-        logger.debug("Skipping SQLite workspace rebase for {}: {}", database_path, error)
+        return True
+    except (sqlite3.Error, OSError) as error:
+        logger.warning(
+            "Failed to rebase SQLite lineage workspaces for {}: {}", database_path, error
+        )
+        return False
 
 
 def rebase_node_workflow_source(
@@ -1726,13 +1937,28 @@ def rebase_node_workflow_source(
     return raw_source
 
 
-def reconcile_relocated_harness_storage(session_root: Path) -> None:
+def reconcile_relocated_harness_storage(session_root: Path) -> bool:
     """Delegate relocated conversation/thread reconciliation to each installed `AgentRuntime`."""
     harnesses_root = (
         session_root / WorkflowConfig.RUNTIME_DIR_NAME / WorkflowConfig.HARNESSES_DIR_NAME
     )
     if not harnesses_root.is_dir():
-        return
+        return True
+    all_ok = True
     for harness_key, storage_subdir in HARNESS_STORAGE_DIRS.items():
         if (harnesses_root / storage_subdir).is_dir():
-            get_agent_runtime_class(harness_key).reconcile_relocated_storage(session_root)
+            try:
+                if (
+                    get_agent_runtime_class(harness_key).reconcile_relocated_storage(session_root)
+                    is False
+                ):
+                    all_ok = False
+            except (OSError, ValueError, RuntimeError, sqlite3.Error) as error:
+                logger.warning(
+                    "Failed to reconcile relocated {} storage for {}: {}",
+                    harness_key,
+                    session_root,
+                    error,
+                )
+                all_ok = False
+    return all_ok

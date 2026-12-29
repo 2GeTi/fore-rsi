@@ -20,14 +20,18 @@ teardown, Watchdog kick/invalidation lease reclamation, and `Experimenter.releas
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import os
 import re
+import shlex
 import socket
 import sys
 from collections.abc import Iterable, Mapping
 from contextlib import suppress
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
+
+from loguru import logger
 
 from forersi.config import WorkflowConfig
 from forersi.reporting import BASELINE_ID
@@ -74,41 +78,111 @@ __all__ = [
 # without allowing a hung network endpoint to stall Watchdog kick_and_respawn or pool repair.
 _LEASE_CLEANUP_TIMEOUT_SECONDS = 20.0
 
-CLOUD_POOL_UNIT_RE = re.compile(
-    r"(?:^|[^a-z0-9])(?:colab|colab_pool|colab-pool|runpod|vastai|modal|sagemaker|vertex)(?:[^a-z0-9]|$)|云端",
+_EXPLICIT_LOCALITY_RE = re.compile(
+    r"(?:^|[\s,;(])locality\s*[:=]\s*(local|remote)(?=$|[\s,;)\]}])",
     re.IGNORECASE,
 )
-REMOTE_TRANSPORT_UNIT_RE = re.compile(
-    r"(?:^|[^a-z0-9])(?:ssh|jumphost|proxyjump|remote|slurm|sbatch|srun|kubectl|cloud|cluster|server_eval_slot)(?:[^a-z0-9]|$)"
-    r"|(?:^|(?<=[\s(\[{'\",;:=]))[a-z_][a-z0-9._-]{0,31}@"
-    r"(?!(?:v?\d+(?:[.-]|$)|(?:latest|next|canary|beta|alpha|rc|stable|nightly|experimental|dev|main|master|head|sha256)\b))"
-    r"(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)*[a-z0-9-]*[a-z][a-z0-9-]*(?=$|[\s)\]}'\",;:/])"
-    r"|远端|远程|集群",
+_NEGATED_REMOTE_CLAUSE_RE = re.compile(
+    r"\b(?:no|without|not|non-?)\s+(?:external\s+|off-?box\s+)?"
+    r"(?:remote|cloud|cluster|ssh|slurm|sbatch|srun|kubectl|k8s|colab|colab_pool|colab-pool|"
+    r"runpod|vastai|modal|sagemaker|vertex|skypilot|jumphost|proxyjump)"
+    r"(?:\s+(?:cluster|cloud|server|node|host|access|gpu|machine|transport|pool|execution|runner|slot))*\b"
+    r"|(?:无|非)(?:远端|远程|云端|集群)+",
     re.IGNORECASE,
 )
-NAMED_REMOTE_HOST_RE = re.compile(
-    r"(?:^|[^a-z0-9])(zxcpu\d+|dsftrain\d*|dgx\d+)(?:[^a-z0-9]|$)",
+_CLOUD_PROVIDER_UNIT_RE = re.compile(
+    r"(?:^|[^a-z0-9])(?:colab|colab_pool|colab-pool|runpod|vastai|modal|sagemaker|vertex|skypilot)(?:[^a-z0-9]|$)|云端",
     re.IGNORECASE,
 )
-OFF_BOX_COMMAND_RE = re.compile(
-    r"""(?:^|[;&|()\s`'"])(?:[^\s;&|()`'"]*/)?(?:ssh|colab-pool|colab|sbatch|srun|kubectl)(?:['"])?(?:\s|$)""",
-)
-IPV4_CANDIDATE_RE = re.compile(
-    r"(?<![.\w-])(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})(?![.\w-])",
-)
-SOFTWARE_VERSION_PREFIX_RE = re.compile(
-    r"(?:linux|kernel|darwin|macos|windows|ubuntu|debian|centos|rhel|rocky"
-    r"|cuda|cudnn|tensorrt|nccl|rocm|driver|pytorch|torch|tensorflow|jax|triton"
-    r"|onnx(?:runtime(?:-[a-z0-9]+)?)?|python|node(?:\.js)?|npm|pnpm|yarn|bun|deno"
-    r"|rust|cargo|golang|gcc|g\+\+|clang|llvm|cmake|glibc|openmpi|mpich"
-    r"|version|ver|release|build)"
-    r"\s*(?:v|=|:|@)?\s*$",
+_REMOTE_TRANSPORT_UNIT_RE = re.compile(
+    r"(?:^|[^a-z0-9])(?:ssh|jumphost|proxyjump|remote|slurm|sbatch|srun|kubectl|k8s|cloud|cluster|server_eval_slot)(?:[^a-z0-9]|$)|远端|远程|集群",
     re.IGNORECASE,
 )
-SCOPED_PACKAGE_AT_PREFIX_RE = re.compile(
-    r"@[a-z0-9._-]+/[a-z0-9._-]+@$",
+_EXPLICIT_HOST_KV_RE = re.compile(
+    r"(?:^|[\s,;(])(?:host|hostname)\s*[:=]\s*(\[[0-9a-f:]+\]|[a-z0-9][a-z0-9._-]*)(?=$|[\s,;:/)\]}])",
     re.IGNORECASE,
 )
+_REMOTE_URI_HOST_RE = re.compile(
+    r"\b(?:ssh|slurm|k8s|kubectl|docker\+ssh)://(?:[^@\s/]+@)?(\[[0-9a-f:]+\]|[a-z0-9][a-z0-9._-]*)",
+    re.IGNORECASE,
+)
+_USER_AT_HOST_RE = re.compile(
+    r"(?:^|(?<=[\s(\[{'\",;:=]))([a-z_][a-z0-9._-]{0,31})@(\[[0-9a-f:]+\]|[a-z0-9][a-z0-9.-]*)(?=$|[\s)\]}'\",;:/])",
+    re.IGNORECASE,
+)
+_IPV4_CANDIDATE_RE = re.compile(
+    r"(?<![.\w-])(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})(?![.\w-])",
+)
+_VERSION_PREFIX_RE = re.compile(
+    r"(?:version|ver|release|build|==|>=|<=|~=)\s*v?\s*$|\bv$",
+    re.IGNORECASE,
+)
+_IPV4_ADDRESS_CONTEXT_PREFIX_RE = re.compile(
+    r"(?:^\s*|[\(\[{'\",;:=@/]\s*|"
+    r"\b(?:on|at|via|from|to|host|hostname|ip|addr|address|node|server|machine|endpoint)\s+)$",
+    re.IGNORECASE,
+)
+_NON_HOST_AT_TAGS = frozenset(
+    {
+        "latest",
+        "next",
+        "canary",
+        "beta",
+        "alpha",
+        "rc",
+        "stable",
+        "nightly",
+        "experimental",
+        "dev",
+        "main",
+        "master",
+        "head",
+        "sha256",
+    }
+)
+_OFF_BOX_EXECUTABLES = frozenset(
+    {
+        "ssh",
+        "sbatch",
+        "srun",
+        "kubectl",
+        "colab",
+        "colab-pool",
+        "runpodctl",
+        "vastai",
+        "modal",
+        "sky",
+        "skypilot",
+    }
+)
+_SHELL_SEGMENT_OPERATORS = frozenset({";", "&&", "||", "|", "&", "(", ")", "\n"})
+_SSH_FLAGS_WITH_VALUE = frozenset(
+    {
+        "-B",
+        "-b",
+        "-c",
+        "-D",
+        "-E",
+        "-e",
+        "-F",
+        "-I",
+        "-i",
+        "-J",
+        "-L",
+        "-l",
+        "-m",
+        "-O",
+        "-o",
+        "-P",
+        "-p",
+        "-Q",
+        "-R",
+        "-S",
+        "-W",
+        "-w",
+    }
+)
+_ENV_ASSIGNMENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 
 
 # ------------------------------------------------------------------
@@ -312,7 +386,12 @@ async def teardown_saved_checkpoint_leases(
         return []
     try:
         ckpt = load_checkpoint(session_directory)
-    except (OSError, ValueError, TypeError, KeyError):
+    except (OSError, ValueError, TypeError, KeyError) as error:
+        logger.warning(
+            "Failed to load checkpoint {} during saved lease teardown: {}",
+            ckpt_file,
+            error,
+        )
         return []
     if not ckpt.interrupted_runs:
         return []
@@ -354,7 +433,7 @@ async def teardown_saved_checkpoint_leases(
         if ok:
             ckpt.interrupted_runs.pop(eid, None)
             if pool is not None:
-                with suppress(FileNotFoundError, OSError, ValueError):
+                try:
                     if pool.get(eid).status == "experimenting":
                         pool.update(
                             eid,
@@ -362,6 +441,14 @@ async def teardown_saved_checkpoint_leases(
                             estimated_seconds=None,
                         )
                         requeued_front.append((eid, saved.evaluation_mode or "full"))
+                except FileNotFoundError:
+                    pass
+                except (OSError, ValueError) as error:
+                    logger.warning(
+                        "Failed to requeue exploration #{} after lease teardown: {}",
+                        eid,
+                        error,
+                    )
         else:
             saved.interrupted = True
             saved.last_cleanup_status = summary
@@ -371,8 +458,14 @@ async def teardown_saved_checkpoint_leases(
             *requeued_front,
             *(pair for pair in ckpt.queued_experiments if pair[0] not in requeued_ids),
         ]
-    with suppress(OSError, ValueError):
+    try:
         save_checkpoint(session_directory, ckpt)
+    except (OSError, ValueError) as error:
+        logger.warning(
+            "Failed to persist checkpoint {} after saved lease teardown: {}",
+            ckpt_file,
+            error,
+        )
     return results
 
 
@@ -382,15 +475,17 @@ def find_units_requiring_cleanup_command(
     *,
     experiment_commands: Iterable[str] = (),
 ) -> list[str]:
-    """Require cleanup for remote hosts and restored leases whose hosts are unknown."""
+    """Require `cleanup_command` for unidentified units, off-box/cloud unit metadata, or remote launcher commands."""
     normalized_units = [u.strip() for u in unit_ids if u and u.strip()]
     if not normalized_units:
         return []
-    local_host = ""
-    with suppress(OSError):
-        local_host = socket.gethostname().split(".", 1)[0].strip().lower()
+    local_hosts = _local_host_identifiers()
+    commands_cross_host = any(
+        _command_invokes_off_box_executable(cmd, local_hosts=local_hosts)
+        for cmd in experiment_commands
+        if cmd and cmd.strip()
+    )
 
-    commands_cross_host = any(OFF_BOX_COMMAND_RE.search(cmd) for cmd in experiment_commands if cmd)
     flagged: list[str] = []
     for uid in normalized_units:
         # Checkpoints retain the cleanup command but not withdrawn host descriptions.
@@ -399,15 +494,12 @@ def find_units_requiring_cleanup_command(
             continue
         desc = resource_units[uid]
         combined = f"{uid} {desc}"
-        if (
-            CLOUD_POOL_UNIT_RE.search(combined)
-            or REMOTE_TRANSPORT_UNIT_RE.search(combined)
-            or contains_remote_ipv4_address(combined)
-        ):
-            flagged.append(uid)
+        locality_match = _EXPLICIT_LOCALITY_RE.search(combined)
+        if locality_match is not None:
+            if locality_match.group(1).lower() == "remote" or commands_cross_host:
+                flagged.append(uid)
             continue
-        named_hosts = {m.group(1).lower() for m in NAMED_REMOTE_HOST_RE.finditer(combined)}
-        if named_hosts and any(host != local_host for host in named_hosts):
+        if _unit_metadata_targets_remote_host(combined, local_hosts=local_hosts):
             flagged.append(uid)
             continue
         if commands_cross_host:
@@ -685,16 +777,241 @@ async def run_lease_cleanup_command(
     return False, f"cleanup_exit_{exit_code} (log: {log_path})", log_path
 
 
-def contains_remote_ipv4_address(text: str) -> bool:
+def _local_host_identifiers() -> frozenset[str]:
+    """Return normalized local hostnames (short name and FQDN) plus standard loopback tokens."""
+    names = {"localhost", "localhost.localdomain", "local"}
+    with suppress(OSError):
+        raw = socket.gethostname().strip().lower()
+        if raw:
+            names.add(raw)
+            names.add(raw.split(".", 1)[0])
+    return frozenset(names)
+
+
+def _is_remote_host_target(raw_host: str, *, local_hosts: frozenset[str]) -> bool:
+    """Return `True` when `raw_host` identifies a non-loopback host different from this machine."""
+    cleaned = raw_host.strip().strip("[]").lower().rstrip(".")
+    if not cleaned or cleaned in local_hosts:
+        return False
+    try:
+        addr = ipaddress.ip_address(cleaned)
+    except ValueError:
+        pass
+    else:
+        return not (addr.is_loopback or addr.is_unspecified or addr.is_link_local)
+    short_name = cleaned.split(".", 1)[0]
+    return short_name not in local_hosts
+
+
+def _contains_remote_ipv4_address(text: str) -> bool:
     """Return `True` when `text` contains a non-loopback IPv4 address outside software version strings."""
-    for match in IPV4_CANDIDATE_RE.finditer(text):
-        octets = tuple(int(group) for group in match.groups())
-        if any(octet > 255 for octet in octets):
+    for match in _IPV4_CANDIDATE_RE.finditer(text):
+        raw_ip = match.group(1)
+        try:
+            addr = ipaddress.IPv4Address(raw_ip)
+        except ValueError:
             continue
-        if octets[0] in (0, 127) or octets == (255, 255, 255, 255) or octets[:2] == (169, 254):
+        if (
+            addr.is_loopback
+            or addr.is_unspecified
+            or addr.is_link_local
+            or raw_ip == "255.255.255.255"
+        ):
             continue
         prefix = text[: match.start()]
-        if SOFTWARE_VERSION_PREFIX_RE.search(prefix) or SCOPED_PACKAGE_AT_PREFIX_RE.search(prefix):
+        if _VERSION_PREFIX_RE.search(prefix):
             continue
+        tail = text[match.end() :]
+        has_port = tail.startswith(":") and len(tail) > 1 and tail[1].isdigit()
+        is_rfc1918_or_cgnat = addr.is_private and not addr.is_reserved
+        if has_port or is_rfc1918_or_cgnat or _IPV4_ADDRESS_CONTEXT_PREFIX_RE.search(prefix):
+            return True
+    return False
+
+
+def _unit_metadata_targets_remote_host(text: str, *, local_hosts: frozenset[str]) -> bool:
+    """Detect off-box hosts, cloud/cluster transports, or non-loopback IPv4 targets against `local_hosts`."""
+    positive_keywords = _NEGATED_REMOTE_CLAUSE_RE.sub(" ", text)
+    if _CLOUD_PROVIDER_UNIT_RE.search(positive_keywords) or _REMOTE_TRANSPORT_UNIT_RE.search(
+        positive_keywords
+    ):
         return True
+    for match in _REMOTE_URI_HOST_RE.finditer(text):
+        if _is_remote_host_target(match.group(1), local_hosts=local_hosts):
+            return True
+    for match in _EXPLICIT_HOST_KV_RE.finditer(text):
+        if _is_remote_host_target(match.group(1), local_hosts=local_hosts):
+            return True
+    for match in _USER_AT_HOST_RE.finditer(text):
+        raw_host = match.group(2)
+        lower_host = raw_host.lower()
+        if lower_host in _NON_HOST_AT_TAGS:
+            continue
+        # Skip version tags such as `pkg@v1.2.3` or `pkg@2.0` while keeping valid IP addresses.
+        if re.fullmatch(r"v?\d+(?:\.\d+)*", lower_host):
+            try:
+                ipaddress.ip_address(lower_host)
+            except ValueError:
+                continue
+        if _is_remote_host_target(raw_host, local_hosts=local_hosts):
+            return True
+    return _contains_remote_ipv4_address(text)
+
+
+def _split_shell_command_segments(command: str) -> list[list[str]]:
+    """Split a shell command into pipeline/compound command token lists using POSIX `shlex`."""
+    try:
+        lexer = shlex.shlex(command, posix=True, punctuation_chars=True)
+        lexer.whitespace_split = True
+        tokens = list(lexer)
+    except ValueError:
+        tokens = command.split()
+
+    segments: list[list[str]] = []
+    current: list[str] = []
+    for tok in tokens:
+        if tok in _SHELL_SEGMENT_OPERATORS:
+            if current:
+                segments.append(current)
+                current = []
+        else:
+            current.append(tok)
+    if current:
+        segments.append(current)
+    return segments
+
+
+def _extract_segment_executable(segment: list[str]) -> tuple[str, list[str]] | None:
+    """Return `(executable_basename, remaining_args)` after stripping env assignments and wrappers."""
+    idx = 0
+    total = len(segment)
+    while idx < total:
+        tok = segment[idx]
+        if _ENV_ASSIGNMENT_RE.match(tok):
+            idx += 1
+            continue
+        base = Path(tok).name.lower()
+        if base == "env":
+            idx += 1
+            while idx < total:
+                cur = segment[idx]
+                if cur in ("-u", "-C", "-S", "--unset", "--chdir"):
+                    idx += 2
+                elif cur.startswith("-") or _ENV_ASSIGNMENT_RE.match(cur):
+                    idx += 1
+                else:
+                    break
+            continue
+        if base in ("nohup", "setsid", "time"):
+            idx += 1
+            while idx < total and segment[idx].startswith("-"):
+                idx += 1
+            continue
+        if base == "timeout":
+            idx += 1
+            while idx < total and segment[idx].startswith("-"):
+                cur = segment[idx]
+                idx += 2 if cur in ("-k", "-s", "--kill-after", "--signal") else 1
+            if idx < total:
+                idx += 1  # duration positional argument
+            continue
+        if base in ("nice", "ionice", "stdbuf", "sudo"):
+            idx += 1
+            while idx < total and segment[idx].startswith("-"):
+                cur = segment[idx]
+                takes_val = (
+                    (base == "nice" and cur in ("-n", "--adjustment"))
+                    or (base == "ionice" and cur in ("-c", "-n", "-p", "-P", "-u"))
+                    or (base == "stdbuf" and cur in ("-i", "-o", "-e"))
+                    or (
+                        base == "sudo"
+                        and cur in ("-u", "-g", "-C", "-h", "-p", "-r", "-t", "-T", "-U")
+                    )
+                )
+                idx += 2 if takes_val else 1
+            continue
+        return base, segment[idx + 1 :]
+    return None
+
+
+def _ssh_args_target_remote_host(args: list[str], *, local_hosts: frozenset[str]) -> bool:
+    """Return `True` unless an `ssh` invocation explicitly targets localhost or the current host."""
+    idx = 0
+    while idx < len(args):
+        tok = args[idx]
+        if tok == "--":
+            idx += 1
+            break
+        if tok == "-J" or tok.startswith("-J"):
+            return True
+        if tok == "-o" and idx + 1 < len(args):
+            opt_val = args[idx + 1].strip().lower()
+            if opt_val.startswith(("proxyjump=", "proxyjump ", "proxycommand=", "proxycommand ")):
+                return True
+            idx += 2
+            continue
+        if tok.startswith("-o") and len(tok) > 2:
+            opt_val = tok[2:].strip().lower()
+            if opt_val.startswith(("proxyjump=", "proxyjump ", "proxycommand=", "proxycommand ")):
+                return True
+            idx += 1
+            continue
+        if tok in _SSH_FLAGS_WITH_VALUE:
+            idx += 2
+            continue
+        if tok.startswith("-"):
+            idx += 1
+            continue
+        break
+    if idx < len(args):
+        raw_dest = args[idx]
+        if raw_dest.lower().startswith("ssh://"):
+            match = _REMOTE_URI_HOST_RE.match(raw_dest)
+            dest = match.group(1) if match is not None else raw_dest
+        else:
+            dest = raw_dest.rsplit("@", 1)[-1]
+        return _is_remote_host_target(dest, local_hosts=local_hosts)
+    return True
+
+
+def _extract_shell_c_payload(args: list[str]) -> str | None:
+    """Return the command string passed to `sh/bash/zsh -c <cmd>` (including combined flags like `-lc`)."""
+    idx = 0
+    while idx < len(args):
+        tok = args[idx]
+        if tok == "--":
+            return None
+        if tok.startswith("-") and not tok.startswith("--") and "c" in tok[1:]:
+            return args[idx + 1] if idx + 1 < len(args) else None
+        if not tok.startswith("-"):
+            return None
+        idx += 1
+    return None
+
+
+def _command_invokes_off_box_executable(
+    command: str,
+    *,
+    local_hosts: frozenset[str],
+    _depth: int = 0,
+) -> bool:
+    """Return `True` when any shell segment launches a remote transport or cluster/cloud CLI."""
+    if _depth > 3:
+        return False
+    for segment in _split_shell_command_segments(command):
+        extracted = _extract_segment_executable(segment)
+        if extracted is None:
+            continue
+        exe_name, args = extracted
+        if exe_name == "ssh":
+            if _ssh_args_target_remote_host(args, local_hosts=local_hosts):
+                return True
+        elif exe_name in _OFF_BOX_EXECUTABLES:
+            return True
+        elif exe_name in ("sh", "bash", "zsh", "dash"):
+            nested = _extract_shell_c_payload(args)
+            if nested and _command_invokes_off_box_executable(
+                nested, local_hosts=local_hosts, _depth=_depth + 1
+            ):
+                return True
     return False
