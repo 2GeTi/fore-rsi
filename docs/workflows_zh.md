@@ -305,11 +305,11 @@ result = await self.run_subworkflow(
 
 ## 预检工作流契约
 
-正式启动长时会话前，先用 `forersi check` 核验工作流包、任务文件与 `--reference` 历史会话。第 1 层在一秒左右完成零 Token 静态核验，检查包目录结构、`StateGraph` 可达性、伴随边车契约、FastMCP 工具参数一致性、Jinja2 变量绑定、多轮提示词体积增长、检查点标志闭合、并发槽位容量函数以及异步函数内的同步阻塞调用；传入 `--reference` 时还会校验 `shared/*.py` 语法，并在临时沙盒副本上只读检查探索数据库，不改动原参考目录的任何字节或时间戳。
+正式启动长时会话前，先用 `forersi check` 核验工作流包、任务文件与 `--reference` 历史会话。第 1 层在一秒左右完成零 Token 静态核验，检查包目录与卫生契约、`StateGraph` 可达性与出口工具对齐、伴随边车契约、FastMCP 工具签名、Jinja2 语法与模板继承、展开后的提示词截面以及提示词字节概况（`prompt_growth.md`）；传入 `--reference` 时还会校验 `shared/*.py` 语法，并在临时沙盒副本上只读检查探索数据库，不改动原参考目录的任何字节或时间戳。
 
-第 2 层将工作流 Python 与 Jinja2 源码、继承基类、运行时辅助模块、展开后的提示词截面、`prompt_growth.md` 与 `--reference` 上下文连同 `INDEX.md` 索引挂载进只读沙盒，在校验 `rsi-default` 时自动联动内层任务工作流，由只读审查模型直接按行核对真实实现。
+第 2 层将工作流 Python 与 Jinja2 源码、继承基类、运行时辅助模块、展开后的提示词截面、`prompt_growth.md` 与 `--reference` 上下文连同 `INDEX.md` 索引挂载进只读沙盒，在校验 `rsi-default` 时自动联动内层任务工作流，由只读审查模型直接按行核对真实实现，排查行为、并发、状态门闩与长程效率缺陷。
 
-在交互终端运行 `forersi check` 会立即打开可视化页面，方便一边翻看状态图、静态检查表、MCP 工具签名、`INDEX.md` 与各阶段展开后的提示词全文，一边等待后台预检出报告：
+在交互终端运行 `forersi check` 会立即打开可视化页面，方便一边翻看状态图、MCP 工具签名、`INDEX.md` 与各阶段展开后的提示词全文，一边等待后台预检出报告：
 
 ```bash
 forersi check --workflow ./my_workflow --task task.md
@@ -323,7 +323,7 @@ forersi check --workflow ./my_workflow --task task.md --detach --timeout 600 --b
 forersi check --workflow ./my_workflow --task task.md --detach --allow-risk
 ```
 
-第 2 层报告开头给出三支柱裁决表，自动核对只读沙盒中每一处 `path.py:line` 源码行号引用，并将完整报告保存在 ForeRSI 状态目录下的 `check-reports/` 中，不改动 `--output-dir` 与 `--reference`：
+第 2 层报告开头给出三支柱裁决表，自动核对只读沙盒中每一处 `path:line` 源码行号引用，并将完整报告保存在 ForeRSI 状态目录下的 `check-reports/` 中，不改动 `--output-dir` 与 `--reference`：
 
 | 预检裁决结果 | 退出码 | 含义 |
 | --- | --- | --- |

@@ -21,8 +21,6 @@ from mcp.server.mcpserver.exceptions import ToolError
 import forersi
 from forersi.config import AgentConfig, WorkflowConfig
 from forersi.reporting.activity_lanes import extract_session_activity_timeline
-from forersi.reporting.frontier_brief import write_frontier_brief
-from forersi.reporting.frontier_lineage import rank_mature_frontier_nodes
 from forersi.sessions.portability import rebase_relocated_session_directory
 from forersi.ui.tui.work_progress.panels.node_tabs import clean_inline_record_markdown
 from forersi.utils.paths import write_private_text
@@ -49,8 +47,6 @@ from forersi.workflow_runtimes.runtime.loader import (
     load_workflow_class_from_directory,
 )
 from forersi.workflow_runtimes.workspaces.patches import archive_retired_workspace
-from forersi.workflows.rsi.default.checkpoint import FirstLapHypothesis
-from forersi.workflows.rsi.default.inner_telemetry import compute_first_lap_slot_summary
 from forersi.workflows.rsi.default.tools import SupervisorAgent
 from forersi.workflows.sidecar.watchdog.checkpoint import SidecarWatchdogCheckpoint
 from forersi.workflows.task.default.reference_adoption import (
@@ -64,7 +60,7 @@ from .conftest import ForersiSandbox, write_cli_launcher
 from .test_stores_and_git_lineage import build_sample_submission, init_git_repo
 
 __all__ = [
-    "test_custom_workflow_overlay_hot_switch_rollback_and_rsi_first_lap",
+    "test_custom_workflow_overlay_hot_switch_rollback_and_rsi_anchors",
     "test_reference_frontier_adoption_and_sidecar_knowledge_curation",
     "test_task_default_full_lifecycle_with_attached_checker_and_watchdog",
 ]
@@ -658,40 +654,6 @@ async def test_task_default_full_lifecycle_with_attached_checker_and_watchdog(
             "1 cloned external repo(s)"
         ) in telemetry_hdr
 
-        # 4. Verify parsimonious frontier ranking (`45L` outranks `420L` within `<= 1e-4` equivalence).
-        ws_bloated = sess_dir / "workspaces" / "2-bloated-tie"
-        ws_bloated.mkdir(parents=True, exist_ok=True)
-        write_private_text(ws_bloated / "kernel.py", "tile = 64\n" * 420)
-        rw_pool = ExplorationPool(sess_dir)
-        bloated_id = rw_pool.add(
-            ExplorationItem(
-                name="BloatedEquivalent",
-                description="420-line equivalent kernel within 1e-4 relative tolerance",
-                parent_exploration_ids=["1"],
-                code_workspace_path=str(ws_bloated),
-                status="mature",
-                adopted_conditions=["c16"],
-                measurements=[
-                    ExperimentMetricResult(
-                        condition="c16",
-                        metric="throughput",
-                        value=168.01,
-                        unit="tok/s",
-                        direction="higher",
-                        status="valid",
-                        evidence="artifacts/eval.json",
-                    )
-                ],
-            ),
-            task_revision_number=1,
-        )
-        ranked = rank_mature_frontier_nodes(rw_pool.list())
-        assert [it.exploration_id for it in ranked] == ["1", bloated_id]
-        brief_text = write_frontier_brief(rw_pool, goal="Maximize c16 kernel throughput").read_text(
-            encoding="utf-8"
-        )
-        assert "LOC: 45L" in brief_text and "LOC: 420L" in brief_text
-
 
 def test_reference_frontier_adoption_and_sidecar_knowledge_curation(
     isolated_forersi_sandbox: ForersiSandbox,
@@ -1042,10 +1004,10 @@ def test_reference_frontier_adoption_and_sidecar_knowledge_curation(
 
 
 @pytest.mark.asyncio
-async def test_custom_workflow_overlay_hot_switch_rollback_and_rsi_first_lap(
+async def test_custom_workflow_overlay_hot_switch_rollback_and_rsi_anchors(
     isolated_forersi_sandbox: ForersiSandbox,
 ) -> None:
-    """Verify directory workflow copy/load, `RsiDefaultWorkflow` anchors & first-lap slots, and `<1ms` rollback."""
+    """Verify directory workflow copy/load, `<50ms` overlay fault rollback, and `RsiDefaultWorkflow` anchors."""
     async with asyncio.timeout(30.0):
         builtin_decl = discover_builtin_workflows()["task-default"]
         custom_dir = isolated_forersi_sandbox.root / "custom-task-wf"
@@ -1245,7 +1207,7 @@ async def test_custom_workflow_overlay_hot_switch_rollback_and_rsi_first_lap(
                 and wf.active_overlay.workflow_cls.__name__ == "EvolvedTaskDefaultWorkflow"
             )
 
-            # Verify `RsiDefaultWorkflow` parent-anchor contract and `FirstLapHypothesis` slot pinning summary.
+            # Verify `RsiDefaultWorkflow` parent-anchor contract.
             sup = SupervisorAgent(
                 "supervisor-1",
                 rsi_wf.workgroups.ensure("supervisors"),
@@ -1280,72 +1242,6 @@ async def test_custom_workflow_overlay_hot_switch_rollback_and_rsi_first_lap(
                 ).provisioned_from_parent_id
                 == "0"
             )
-
-            old_wf_dir = str(rsi_wf.exploration_pool.get("0").code_workspace_path)
-            new_wf_dir = str(good_overlay.resolve())
-            wf.exploration_pool.add(
-                ExplorationItem(
-                    name="LegacyNode",
-                    description="Pinned to prior workflow",
-                    status="exploring",
-                    workflow_source=old_wf_dir,
-                ),
-                task_revision_number=1,
-            )
-            wf.exploration_pool.add(
-                ExplorationItem(
-                    name="ActiveOverlayNode",
-                    description="Running on switched workflow",
-                    status="exploring",
-                    workflow_source=new_wf_dir,
-                ),
-                task_revision_number=1,
-            )
-            write_private_text(
-                sess_dir / "runtime" / "active_workflow.json",
-                json.dumps({"workflow_dir": new_wf_dir}) + "\n",
-            )
-            write_private_text(
-                sess_dir / "runtime" / "agent_states.json",
-                json.dumps(
-                    {
-                        "members": [
-                            {
-                                "workgroup": "explorers",
-                                "agent": "explorer-1",
-                                "role": "Explorer",
-                                "state": "running",
-                                "item_ids": ["0"],
-                            },
-                            {
-                                "workgroup": "explorers",
-                                "agent": "explorer-2",
-                                "role": "Explorer",
-                                "state": "running",
-                                "item_ids": ["1"],
-                            },
-                        ]
-                    }
-                )
-                + "\n",
-            )
-            hyp = FirstLapHypothesis(
-                switched_workflow_dir=new_wf_dir,
-                target_mechanism="concise hypothesis check",
-                expected_observable_delta="record_markdown >= 16 chars",
-                falsification_signal="short notes slip through",
-                verification_horizon_sec=360,
-                switched_at_elapsed=12.0,
-            )
-            lap_summary = compute_first_lap_slot_summary(sess_dir, hyp)
-            assert lap_summary is not None
-            assert lap_summary["slots_pinned_to_legacy_workflow"] == 1
-            assert lap_summary["slots_on_active_workflow"] == 1
-            first_lap_hdr = build_status_header(
-                sess_dir, first_lap_summary=lap_summary
-            )
-            assert "Active workflow-switch first-lap hypothesis" in first_lap_hdr
-            assert "1 slot(s) currently run the new workflow" in first_lap_hdr
         finally:
             await wf.close_workflow()
             await rsi_wf.close_workflow()

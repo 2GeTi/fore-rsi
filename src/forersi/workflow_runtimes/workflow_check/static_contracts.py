@@ -49,7 +49,6 @@ from .models import (
 )
 
 __all__ = [
-    "WorkflowIntrospectionUnit",
     "clear_static_contract_caches",
     "cluster_lifecycle_entrypoints",
     "collect_first_party_import_closure",
@@ -65,24 +64,11 @@ __all__ = [
     "verify_workflow_templates_ast",
 ]
 
-_NESTED_MUSTACHE_RE = re.compile(r"\{[{%][^}%]*\{\{")
 _HTML_COMMENT_JINJA_RE = re.compile(r"<!--[\s\S]*?\{[{%][\s\S]*?-->")
 
 _PROMPT_ENV_CACHE: dict[tuple[Path, ...], Environment] = {}
 _PARSED_MODULE_CACHE: dict[tuple[Path, int], _ParsedPythonModule] = {}
 _WORKFLOW_RUNTIMES_ROOT = Path(__file__).resolve().parents[1]
-
-
-@dataclass(frozen=True, slots=True)
-class WorkflowIntrospectionUnit:
-    """Live sandbox workflow instance paired with its instantiated role agents."""
-
-    scope_name: str
-    workflow_obj: BaseWorkflow
-    package_dir: Path | None
-    role_instances: Mapping[str, BaseAgent]
-    role_schemas: Mapping[str, Mapping[str, Mapping[str, Any]]]
-    is_companion: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -519,24 +505,15 @@ def collect_template_chain_asts(
 def verify_workflow_templates_ast(
     workflow_name: str,
     prompts_dirs: Sequence[Path],
-    role_tool_map: Mapping[str, Mapping[str, Mapping[str, Any]]] | None = None,
     *,
     include_prefixes: frozenset[str] | None = None,
-    extra_search_dirs: Sequence[Path] = (),
-    uses_resident_coordinator: bool = True,
-) -> tuple[int, int, list[str], list[str]]:
+) -> tuple[int, int, list[str]]:
     """Parse every `.j2` template into Jinja2 AST and verify syntax, includes, filters, and blocks."""
-    del role_tool_map, uses_resident_coordinator
     resolved_dirs = tuple(Path(p).resolve() for p in prompts_dirs if Path(p).is_dir())
     if not resolved_dirs:
-        return 0, 0, [], []
+        return 0, 0, []
 
-    search_dirs = tuple(
-        dict.fromkeys(
-            (*resolved_dirs, *(Path(p).resolve() for p in extra_search_dirs if Path(p).is_dir()))
-        )
-    )
-    env = get_cached_prompt_environment(search_dirs)
+    env = get_cached_prompt_environment(resolved_dirs)
     seen: set[str] = set()
     branch_count = 0
     violations: list[str] = []
@@ -552,10 +529,6 @@ def verify_workflow_templates_ast(
             seen.add(rel_name)
             raw_text = j2_path.read_text(encoding="utf-8")
 
-            if _NESTED_MUSTACHE_RE.search(raw_text):
-                violations.append(
-                    f"[{workflow_name}::{rel_name}] Nested `{{{{` inside Jinja directive."
-                )
             if _HTML_COMMENT_JINJA_RE.search(raw_text):
                 violations.append(
                     f"[{workflow_name}::{rel_name}] HTML comment wraps active Jinja directive (use `{{# ... #}}`)."
@@ -611,7 +584,7 @@ def verify_workflow_templates_ast(
                                     f"{sorted(dead_blocks)} missing in `{target.value}`."
                                 )
 
-    return len(seen), branch_count, list(dict.fromkeys(violations)), []
+    return len(seen), branch_count, list(dict.fromkeys(violations))
 
 
 # ---------------------------------------------------------------------------

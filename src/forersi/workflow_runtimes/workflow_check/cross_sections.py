@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""100% unfolded call-site prompt cross-sections, Turn 1..4 byte growth, and `--reference` snapshots."""
+"""100% unfolded prompt cross-sections, rendered byte profiles, and `--reference` snapshots."""
 
 from __future__ import annotations
 
@@ -46,13 +46,6 @@ __all__ = [
 _MAX_SINGLE_DOCUMENT_BYTES = 64 * 1024
 _EXCLUDED_SHARED_DIRS: frozenset[str] = frozenset(
     {".git", "__pycache__", ".pytest_cache", ".ruff_cache", ".venv", "venv", "node_modules"}
-)
-_PLATFORM_RUNTIME_TOOLS: frozenset[str] = frozenset(
-    [
-        "delegate_subagent",
-        "send_team_message",
-        "rotate_coordinator_session",
-    ]
 )
 _STANDARD_RENDER_METHOD_OWNERS: frozenset[str] = frozenset(
     ["TaskPoolWorkflow", "TaskDefaultWorkflow", "SidecarCheckerWorkflow", "SidecarWatchdogWorkflow"]
@@ -183,11 +176,10 @@ def render_call_site_cross_sections(
     state_graphs: Sequence[StateGraphSummary],
     companion_specs: Sequence[CompanionSidecarSpec] = (),
     uses_resident_coordinator: bool = True,
-) -> tuple[tuple[PromptCrossSection, ...], list[str], list[str]]:
+) -> tuple[tuple[PromptCrossSection, ...], list[str]]:
     """Render 100% unfolded prompt cross-sections for `workflow_obj` and companion sidecars."""
     sections: list[PromptCrossSection] = []
     violations: list[str] = []
-    advisories: list[str] = []
 
     step_meta: dict[str, tuple[str, tuple[str, ...]]] = {}
     for g in state_graphs:
@@ -235,7 +227,7 @@ def render_call_site_cross_sections(
         }
         primary_include_prefixes = frozenset(discovered_primary_prefixes - companion_only_prefixes)
 
-    sec, v_w, a_w = _render_template_roots(
+    sec, v_w = _render_template_roots(
         workflow_obj=workflow_obj,
         scope_name=workflow_name,
         task_path=task_path,
@@ -249,7 +241,6 @@ def render_call_site_cross_sections(
     )
     sections.extend(sec)
     violations.extend(v_w)
-    advisories.extend(a_w)
 
     for comp in companion_specs:
         c_schemas = {comp.role_name: role_schemas.get(comp.role_name, {})}
@@ -259,7 +250,7 @@ def render_call_site_cross_sections(
             for st in comp.graph_summary.steps:
                 if st.template and not st.template.endswith("/system.j2"):
                     c_steps[st.template] = (st.state, st.exit_tools)
-        c_sec, c_v, c_a = _render_template_roots(
+        c_sec, c_v = _render_template_roots(
             workflow_obj=comp.sidecar_obj,
             scope_name=f"{workflow_name}[{comp.sidecar_name}]",
             task_path=task_path,
@@ -274,12 +265,10 @@ def render_call_site_cross_sections(
         )
         sections.extend(c_sec)
         violations.extend(c_v)
-        advisories.extend(c_a)
 
     return (
         tuple(sections),
         list(dict.fromkeys(violations)),
-        list(dict.fromkeys(advisories)),
     )
 
 
@@ -296,10 +285,10 @@ def _render_template_roots(
     include_prefixes: frozenset[str] | None,
     skip_templates: Sequence[str],
     all_role_schemas: Mapping[str, Mapping[str, Mapping[str, Any]]] | None = None,
-) -> tuple[list[PromptCrossSection], list[str], list[str]]:
+) -> tuple[list[PromptCrossSection], list[str]]:
     resolved_roots = tuple(Path(p).resolve() for p in roots if Path(p).is_dir())
     if not resolved_roots:
-        return [], [], []
+        return [], []
     env = get_cached_prompt_environment(search_dirs)
     prefix_to_role: dict[str, str] = {}
     for r_name, pfxs in role_prefixes.items():
@@ -405,7 +394,7 @@ def _render_template_roots(
                         rendered_text=rendered,
                     )
                 )
-    return sections, violations, []
+    return sections, violations
 
 
 def _render_bound_template(
@@ -418,7 +407,7 @@ def _render_bound_template(
     preferred_tools: tuple[str, ...],
     overrides: Mapping[str, Any],
 ) -> str:
-    """Render `template_rel` combining live `workflow_obj` runtime context, AST shapes, & call-site overrides."""
+    """Render `template_rel` combining live `workflow_obj` runtime context, AST shapes, & branch overrides."""
     shape = _get_ast_shape_profile(env, template_rel)
     sorted_tools = sorted(role_schemas)
     primary_pref = next(
@@ -907,11 +896,10 @@ def build_prompt_growth_markdown(
 def snapshot_reference_reality_in_sandbox(
     reference_dir: Path,
     sandbox_tmp_dir: Path,
-) -> tuple[ReferenceRealitySnapshot, list[str], list[str]]:
+) -> tuple[ReferenceRealitySnapshot, list[str]]:
     """Inspect `--reference` by snapshotting SQLite into `sandbox_tmp_dir` via read-only online backup."""
     resolved_ref = reference_dir.expanduser().resolve()
     violations: list[str] = []
-    advisories: list[str] = []
 
     recorded_wf: str | None = None
     for meta_rel in ("runtime/workflow.json", "runtime/session.json", "session.json"):
@@ -1079,7 +1067,7 @@ def snapshot_reference_reality_in_sandbox(
         knowledge_entries_count=kb_count,
         active_workflow_switch_target=switch_target,
     )
-    return snapshot, violations, advisories
+    return snapshot, violations
 
 
 def collect_check_context_documents(

@@ -305,11 +305,11 @@ Token usage and cost roll up into the parent session automatically, and the chil
 
 ## Check workflow contracts
 
-Before starting a multi-hour session, verify your workflow package, task file, and any `--reference` sessions with `forersi check`. Layer 1 finishes in about a second at zero LLM tokens, checking package layout, `StateGraph` reachability, companion sidecars, FastMCP tool parity, Jinja2 variable bindings, multi-turn prompt growth, checkpoint closure, slot capacity, and blocking calls inside async functions. When `--reference` is passed, Layer 1 checks `shared/*.py` syntax and inspects sandbox copies of exploration databases without touching a single byte or timestamp in the referenced directories.
+Before starting a multi-hour session, verify your workflow package, task file, and any `--reference` sessions with `forersi check`. Layer 1 finishes in about a second at zero LLM tokens, checking package hygiene and layout, `StateGraph` reachability and exit-tool parity, companion sidecars, live FastMCP tool schemas, Jinja2 AST syntax and template inheritance, unfolded prompt cross-sections, and rendered prompt byte profiles (`prompt_growth.md`). When `--reference` is passed, Layer 1 checks `shared/*.py` syntax and inspects sandbox copies of exploration databases without touching a single byte or timestamp in the referenced directories.
 
-Layer 2 mounts a read-only snapshot of workflow Python and Jinja2 files, base classes, runtime helpers, unfolded prompt cross-sections, `prompt_growth.md`, and `--reference` context alongside `INDEX.md`, pairing `rsi-default` automatically with its inner task workflow so a read-only reviewer can inspect exact implementation lines.
+Layer 2 mounts a read-only snapshot of workflow Python and Jinja2 files, base classes, runtime helpers, unfolded prompt cross-sections, `prompt_growth.md`, and `--reference` context alongside `INDEX.md`, pairing `rsi-default` automatically with its inner task workflow so a read-only reviewer can inspect exact implementation lines for behavioral, concurrency, state-latch, and efficiency bugs.
 
-Open the interactive TUI inspector to browse the gate report, `StateGraph` steps, static check tables, MCP signatures, `INDEX.md`, and full unfolded prompts while Layer 2 runs in the background:
+Open the interactive TUI inspector to browse the gate report, `StateGraph` steps, MCP signatures, `INDEX.md`, and full unfolded prompts while Layer 2 runs in the background:
 
 ```bash
 forersi check --workflow ./my_workflow --task task.md
@@ -323,7 +323,7 @@ forersi check --workflow ./my_workflow --task task.md --detach --timeout 600 --b
 forersi check --workflow ./my_workflow --task task.md --detach --allow-risk
 ```
 
-The Layer 2 report opens with a three-pillar gate table rating each pillar against exact `path.py:line` citations in the read-only mount, and saves every full report under `check-reports/` in the ForeRSI state directory without modifying `--output-dir` or `--reference`:
+The Layer 2 report opens with a three-pillar gate table rating each pillar against exact `path:line` citations in the read-only mount, and saves every full report under `check-reports/` in the ForeRSI state directory without modifying `--output-dir` or `--reference`:
 
 | Gate outcome | Exit code | Meaning |
 | --- | --- | --- |

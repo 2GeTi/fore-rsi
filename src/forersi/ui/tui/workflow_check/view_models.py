@@ -131,9 +131,9 @@ def build_inspector_entries(bundle: WorkflowCheckBundle) -> tuple[CheckInspector
         entries.append(
             CheckInspectorEntry(
                 kind="prompt",
-                title="Prompt Growth :: Turn 1..4 Byte Profile",
-                catalog_label="prompt_growth.md (Turn 1..4)",
-                subtitle=f"Uncompacted 4-turn byte profile ({bundle.workflow_name})",
+                title="Prompt Profile :: Rendered Prompt Bytes",
+                catalog_label="prompt_growth.md (Prompt Bytes)",
+                subtitle=f"Rendered prompt byte profile ({bundle.workflow_name})",
                 content=growth_md,
                 lexer="markdown",
                 line_count=len(growth_md.splitlines()) or 1,
