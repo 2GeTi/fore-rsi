@@ -795,7 +795,7 @@ def _mount_companion_sidecars(
         sidecar_name = loader.companion_sidecar_workflow_name(role_name)
         if sidecar_name is None or sidecar_name in mounted_sidecar_names:
             continue
-        with suppress(Exception):
+        try:
             sidecar_cls = loader.load_workflow_class(sidecar_name)
             sidecar_pkg_dir = _resolve_workflow_package_dir(sidecar_cls, sidecar_name)
             sidecar_dir = (sandbox_root / "subworkflows" / sidecar_name).resolve()
@@ -931,6 +931,11 @@ def _mount_companion_sidecars(
                         package_dir=sidecar_pkg_dir,
                     )
                 )
+        except Exception as exc:
+            violations.append(
+                f"[{workflow_name}[{sidecar_name}]::{role_name}] Failed to mount or verify "
+                f"companion sidecar ({type(exc).__name__}: {exc})"
+            )
     return tuple(mounted), violations, advisories
 
 

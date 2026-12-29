@@ -24,6 +24,7 @@ Courtesy yield invariant:
 from __future__ import annotations
 
 import asyncio
+import random
 import time
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
@@ -39,7 +40,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from forersi.agent_runtimes.usage.summary import format_token_count, format_usd
 from forersi.config import WorkflowConfig
 from forersi.reporting import BASELINE_ID
-from forersi.utils.paths import replace_path, write_private_text
+from forersi.utils.paths import exclusive_file_lock, write_private_text
 from forersi.utils.prompt_renderer import merge_prompts
 from forersi.workflow_runtimes.exploration_pool import (
     EXPLORATION_DB_FILENAME,
@@ -71,6 +72,9 @@ _COORDINATOR_REGISTER_FILENAME = "coordinator_register.md"
 _COURTESY_INPUT_QUIET_SECONDS = 25.0
 _AUTO_ROTATE_IDLE_SECONDS = 60.0
 _EVENT_POLL_INTERVAL_SECONDS = 2.0
+_MAX_EVENT_REENQUEUE_ATTEMPTS = 3
+_EVENT_REENQUEUE_BACKOFF_BASE_SECONDS = 5.0
+_EVENT_REENQUEUE_BACKOFF_MAX_SECONDS = 60.0
 
 type CoordinatorEventKind = Literal[
     "intent_notice",
@@ -103,6 +107,8 @@ class CoordinatorEvent(BaseModel):
     coalesce_key: str = ""
     relay_to_team: bool = True
     metadata: dict[str, Any] = Field(default_factory=dict)
+    retry_count: int = 0
+    not_before_epoch: float = 0.0
     created_at_utc: str = Field(
         default_factory=lambda: datetime.now(UTC).isoformat(),
     )
@@ -231,38 +237,71 @@ def _coordinator_register_path(session_directory: Path) -> Path:
     )
 
 
+def _coordinator_events_lock_path(session_directory: Path) -> Path:
+    """Return the exclusive lock file guarding concurrent RMW on `coordinator_events.jsonl`."""
+    queue_file = coordinator_events_path(session_directory)
+    return queue_file.with_name(f".{_COORDINATOR_EVENTS_FILENAME}.lock")
+
+
+def _read_coordinator_events_file(
+    queue_file: Path,
+    *,
+    strict_io: bool,
+) -> list[CoordinatorEvent]:
+    """Read `CoordinatorEvent` rows from `queue_file`, tolerating corrupt bytes and lines.
+
+    When `strict_io=True` (used inside locked RMW mutations), any `OSError` reading an existing
+    queue file propagates so callers fail closed instead of overwriting queued events with an
+    empty list. Invalid UTF-8 bytes are replaced per-line so a single corrupted byte never crashes
+    the resident Coordinator loop.
+    """
+    try:
+        raw_bytes = queue_file.read_bytes()
+    except FileNotFoundError:
+        return []
+    except OSError as error:
+        if strict_io:
+            raise
+        logger.warning("Failed to read coordinator events file {}: {}", queue_file, error)
+        return []
+    raw_text = raw_bytes.decode("utf-8", errors="replace")
+    events: list[CoordinatorEvent] = []
+    for line_no, raw_line in enumerate(raw_text.splitlines(), start=1):
+        stripped = raw_line.strip()
+        if not stripped:
+            continue
+        try:
+            events.append(CoordinatorEvent.model_validate_json(stripped))
+        except ValueError as error:
+            logger.warning(
+                "Skipping malformed coordinator event at {}:{} ({})",
+                queue_file,
+                line_no,
+                error,
+            )
+    return events
+
+
 def _read_pending_coordinator_events(session_directory: Path) -> list[CoordinatorEvent]:
     """Read pending `CoordinatorEvent` rows from `coordinator_events.jsonl` in FIFO order."""
-    queue_file = coordinator_events_path(session_directory)
-    if not queue_file.is_file():
-        return []
-    events: list[CoordinatorEvent] = []
-    with suppress(OSError):
-        raw_text = queue_file.read_text(encoding="utf-8")
-        for raw_line in raw_text.splitlines():
-            stripped = raw_line.strip()
-            if not stripped:
-                continue
-            with suppress(ValueError):
-                events.append(CoordinatorEvent.model_validate_json(stripped))
-    return events
+    return _read_coordinator_events_file(
+        coordinator_events_path(session_directory),
+        strict_io=False,
+    )
 
 
 def _write_coordinator_events_atomic(
     session_directory: Path,
     events: Sequence[CoordinatorEvent],
 ) -> Path | None:
-    """Atomically rewrite or unlink `coordinator_events.jsonl`."""
+    """Atomically rewrite or unlink `coordinator_events.jsonl` using a unique temp file."""
     queue_file = coordinator_events_path(session_directory)
     if not events:
         with suppress(OSError):
             queue_file.unlink(missing_ok=True)
         return None
-    queue_file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    staging_file = queue_file.with_name(f".{_COORDINATOR_EVENTS_FILENAME}.tmp")
     serialized = "".join(event.model_dump_json() + "\n" for event in events)
-    write_private_text(staging_file, serialized)
-    replace_path(staging_file, queue_file)
+    write_private_text(queue_file, serialized)
     return queue_file
 
 
@@ -276,17 +315,14 @@ def enqueue_coordinator_event(
     coalesce_key: str = "",
     relay_to_team: bool = True,
     metadata: Mapping[str, Any] | None = None,
+    retry_count: int = 0,
+    not_before_epoch: float = 0.0,
 ) -> Path | None:
     """Append or coalesce one durable `CoordinatorEvent` into `coordinator_events.jsonl`."""
     cleaned_summary = summary.strip()
     if not cleaned_summary:
         return None
-    existing = _read_pending_coordinator_events(session_directory)
     effective_key = coalesce_key.strip()
-    if effective_key:
-        existing = [
-            ev for ev in existing if not (ev.kind == kind and ev.coalesce_key == effective_key)
-        ]
     new_event = CoordinatorEvent(
         kind=kind,
         source=source.strip() or "workflow",
@@ -295,9 +331,27 @@ def enqueue_coordinator_event(
         coalesce_key=effective_key,
         relay_to_team=relay_to_team,
         metadata=dict(metadata) if metadata else {},
+        retry_count=max(0, int(retry_count)),
+        not_before_epoch=max(0.0, float(not_before_epoch)),
     )
-    existing.append(new_event)
-    return _write_coordinator_events_atomic(session_directory, existing)
+    queue_file = coordinator_events_path(session_directory)
+    with exclusive_file_lock(_coordinator_events_lock_path(session_directory)):
+        try:
+            existing = _read_coordinator_events_file(queue_file, strict_io=True)
+        except OSError as error:
+            logger.warning(
+                "Aborting enqueue of coordinator event `{}` because {} could not be read: {}",
+                kind,
+                queue_file,
+                error,
+            )
+            return None
+        if effective_key:
+            existing = [
+                ev for ev in existing if not (ev.kind == kind and ev.coalesce_key == effective_key)
+            ]
+        existing.append(new_event)
+        return _write_coordinator_events_atomic(session_directory, existing)
 
 
 def pop_coordinator_events(
@@ -305,21 +359,93 @@ def pop_coordinator_events(
     *,
     kind: CoordinatorEventKind,
     coalesce_all_of_kind: bool = False,
+    only_ready: bool = False,
+    now_epoch: float | None = None,
 ) -> list[CoordinatorEvent]:
     """Atomically pop one (or all matching) `CoordinatorEvent` rows of `kind` from disk."""
-    existing = _read_pending_coordinator_events(session_directory)
-    if not existing:
-        return []
-    popped: list[CoordinatorEvent] = []
-    remaining: list[CoordinatorEvent] = []
-    for ev in existing:
-        if ev.kind == kind and (coalesce_all_of_kind or not popped):
-            popped.append(ev)
-        else:
-            remaining.append(ev)
-    if popped:
-        _write_coordinator_events_atomic(session_directory, remaining)
-    return popped
+    cutoff = time.time() if now_epoch is None else now_epoch
+    queue_file = coordinator_events_path(session_directory)
+    with exclusive_file_lock(_coordinator_events_lock_path(session_directory)):
+        try:
+            existing = _read_coordinator_events_file(queue_file, strict_io=True)
+        except OSError as error:
+            logger.warning(
+                "Aborting pop of coordinator events `{}` because {} could not be read: {}",
+                kind,
+                queue_file,
+                error,
+            )
+            return []
+        if not existing:
+            return []
+        popped: list[CoordinatorEvent] = []
+        remaining: list[CoordinatorEvent] = []
+        for ev in existing:
+            ready = (not only_ready) or (ev.not_before_epoch <= cutoff)
+            if ev.kind == kind and ready and (coalesce_all_of_kind or not popped):
+                popped.append(ev)
+            else:
+                remaining.append(ev)
+        if popped:
+            _write_coordinator_events_atomic(session_directory, remaining)
+        return popped
+
+
+def _requeue_failed_coordinator_batch(
+    session_directory: Path,
+    batch: Sequence[CoordinatorEvent],
+    *,
+    reason: str,
+) -> bool:
+    """Re-enqueue `batch` with exponential backoff up to `_MAX_EVENT_REENQUEUE_ATTEMPTS`.
+
+    Returns `True` when at least one event remained within retry budget and was re-queued, or
+    `False` when every event in `batch` exhausted `_MAX_EVENT_REENQUEUE_ATTEMPTS`.
+    """
+    now = time.time()
+    requeued_any = False
+    for ev in batch:
+        next_retry = ev.retry_count + 1
+        if next_retry > _MAX_EVENT_REENQUEUE_ATTEMPTS:
+            logger.warning(
+                "Dropping resident Coordinator event {} (`{}`) after {} failed attempts ({}).",
+                ev.event_id,
+                ev.kind,
+                _MAX_EVENT_REENQUEUE_ATTEMPTS,
+                reason,
+            )
+            continue
+        delay = min(
+            _EVENT_REENQUEUE_BACKOFF_MAX_SECONDS,
+            _EVENT_REENQUEUE_BACKOFF_BASE_SECONDS * (2 ** (next_retry - 1)),
+        ) * random.uniform(0.80, 1.25)
+        logger.warning(
+            "Re-enqueueing resident Coordinator event {} (`{}`) after {} "
+            "(retry {}/{}, backoff {:.1f}s).",
+            ev.event_id,
+            ev.kind,
+            reason,
+            next_retry,
+            _MAX_EVENT_REENQUEUE_ATTEMPTS,
+            delay,
+        )
+        if (
+            enqueue_coordinator_event(
+                session_directory,
+                kind=ev.kind,
+                source=ev.source,
+                summary=ev.summary,
+                candidate_id=ev.candidate_id,
+                coalesce_key=ev.coalesce_key,
+                relay_to_team=ev.relay_to_team,
+                metadata=ev.metadata,
+                retry_count=next_retry,
+                not_before_epoch=now + delay,
+            )
+            is not None
+        ):
+            requeued_any = True
+    return requeued_any
 
 
 def write_coordinator_register(
@@ -518,23 +644,40 @@ async def run_resident_coordinator_loop(
     ):
         # Re-hydrate any crash/pause-interrupted closeout verification directly from checkpoint.
         if workflow.has_pending_closeout_request():
-            pending_events = _read_pending_coordinator_events(workflow.session_directory)
+            pending_events = await asyncio.to_thread(
+                _read_pending_coordinator_events, workflow.session_directory
+            )
             if not any(ev.kind == "closeout_request" for ev in pending_events):
-                enqueue_coordinator_event(
-                    workflow.session_directory,
-                    kind="closeout_request",
-                    source="resume_recovery",
-                    candidate_id=workflow.pending_closeout_candidate_id(),
-                    coalesce_key="active_closeout",
-                    summary=workflow.describe_pending_closeout_request(),
-                )
+                try:
+                    await asyncio.to_thread(
+                        enqueue_coordinator_event,
+                        workflow.session_directory,
+                        kind="closeout_request",
+                        source="resume_recovery",
+                        candidate_id=workflow.pending_closeout_candidate_id(),
+                        coalesce_key="active_closeout",
+                        summary=workflow.describe_pending_closeout_request(),
+                    )
+                except (OSError, TimeoutError) as lock_err:
+                    logger.warning(
+                        "Failed to re-hydrate closeout coordinator event due to queue lock/IO error: {}",
+                        lock_err,
+                    )
 
         # 1. Drain zero-token `intent_notice` events immediately without interrupting the operator.
-        intent_events = pop_coordinator_events(
-            workflow.session_directory,
-            kind="intent_notice",
-            coalesce_all_of_kind=True,
-        )
+        try:
+            intent_events = await asyncio.to_thread(
+                pop_coordinator_events,
+                workflow.session_directory,
+                kind="intent_notice",
+                coalesce_all_of_kind=True,
+            )
+        except (OSError, TimeoutError) as lock_err:
+            logger.warning(
+                "Skipping intent_notice drain tick due to coordinator queue lock/IO error: {}",
+                lock_err,
+            )
+            intent_events = []
         for ev in intent_events:
             coordinator.deliver_inbox_message(
                 ev.summary,
@@ -547,14 +690,18 @@ async def run_resident_coordinator_loop(
                     sender=ev.source,
                 )
 
-        pending_events = _read_pending_coordinator_events(workflow.session_directory)
+        now_epoch = time.time()
+        pending_events = await asyncio.to_thread(
+            _read_pending_coordinator_events, workflow.session_directory
+        )
+        ready_events = [ev for ev in pending_events if ev.not_before_epoch <= now_epoch]
         next_kind: CoordinatorEventKind | None = None
         for priority_kind in (
             "closeout_request",
             "escalation_request",
             "checkpoint_review",
         ):
-            if any(ev.kind == priority_kind for ev in pending_events):
+            if any(ev.kind == priority_kind for ev in ready_events):
                 next_kind = priority_kind  # type: ignore[assignment]
                 break
 
@@ -567,11 +714,23 @@ async def run_resident_coordinator_loop(
                 continue
 
             coalesce_batch = next_kind in ("checkpoint_review", "closeout_request")
-            batch = pop_coordinator_events(
-                workflow.session_directory,
-                kind=next_kind,
-                coalesce_all_of_kind=coalesce_batch,
-            )
+            try:
+                batch = await asyncio.to_thread(
+                    pop_coordinator_events,
+                    workflow.session_directory,
+                    kind=next_kind,
+                    coalesce_all_of_kind=coalesce_batch,
+                    only_ready=True,
+                    now_epoch=now_epoch,
+                )
+            except (OSError, TimeoutError) as lock_err:
+                logger.warning(
+                    "Deferring `{}` dispatch due to coordinator queue lock/IO error: {}",
+                    next_kind,
+                    lock_err,
+                )
+                await asyncio.sleep(1.0)
+                continue
             if not batch:
                 continue
 
@@ -603,43 +762,50 @@ async def run_resident_coordinator_loop(
                     step=state,
                     events=batch,
                 )
-            except AgentKickedTurnError:
-                for ev in batch:
-                    enqueue_coordinator_event(
+            except AgentKickedTurnError as kicked_err:
+                try:
+                    requeued = await asyncio.to_thread(
+                        _requeue_failed_coordinator_batch,
                         workflow.session_directory,
-                        kind=ev.kind,
-                        source=ev.source,
-                        summary=ev.summary,
-                        candidate_id=ev.candidate_id,
-                        coalesce_key=ev.coalesce_key,
-                        relay_to_team=ev.relay_to_team,
-                        metadata=ev.metadata,
+                        batch,
+                        reason=f"kicked turn ({kicked_err})",
                     )
+                except (OSError, TimeoutError) as lock_err:
+                    logger.warning("Failed to re-enqueue kicked coordinator events: {}", lock_err)
+                    requeued = False
+                if not requeued and target_state == CoordinatorStep.VERIFY_CLOSEOUT:
+                    raise
             except AgentQuotaExhaustedError as quota_err:
                 if await coordinator.try_recover_coordinator_quota(quota_err):
-                    for ev in batch:
-                        enqueue_coordinator_event(
+                    try:
+                        requeued = await asyncio.to_thread(
+                            _requeue_failed_coordinator_batch,
                             workflow.session_directory,
-                            kind=ev.kind,
-                            source=ev.source,
-                            summary=ev.summary,
-                            candidate_id=ev.candidate_id,
-                            coalesce_key=ev.coalesce_key,
-                            relay_to_team=ev.relay_to_team,
-                            metadata=ev.metadata,
+                            batch,
+                            reason="quota recovery failover",
                         )
+                    except (OSError, TimeoutError) as lock_err:
+                        logger.warning(
+                            "Failed to re-enqueue coordinator events after quota recovery: {}",
+                            lock_err,
+                        )
+                        requeued = False
+                    if not requeued and target_state == CoordinatorStep.VERIFY_CLOSEOUT:
+                        raise
                 elif target_state == CoordinatorStep.VERIFY_CLOSEOUT:
                     for ev in batch:
-                        enqueue_coordinator_event(
-                            workflow.session_directory,
-                            kind=ev.kind,
-                            source=ev.source,
-                            summary=ev.summary,
-                            candidate_id=ev.candidate_id,
-                            coalesce_key=ev.coalesce_key,
-                            relay_to_team=ev.relay_to_team,
-                            metadata=ev.metadata,
-                        )
+                        with suppress(OSError, TimeoutError):
+                            await asyncio.to_thread(
+                                enqueue_coordinator_event,
+                                workflow.session_directory,
+                                kind=ev.kind,
+                                source=ev.source,
+                                summary=ev.summary,
+                                candidate_id=ev.candidate_id,
+                                coalesce_key=ev.coalesce_key,
+                                relay_to_team=ev.relay_to_team,
+                                metadata=ev.metadata,
+                            )
                     raise
                 else:
                     logger.warning(
@@ -650,16 +816,18 @@ async def run_resident_coordinator_loop(
             except TURN_RUNTIME_EXCEPTIONS as turn_err:
                 if target_state == CoordinatorStep.VERIFY_CLOSEOUT:
                     for ev in batch:
-                        enqueue_coordinator_event(
-                            workflow.session_directory,
-                            kind=ev.kind,
-                            source=ev.source,
-                            summary=ev.summary,
-                            candidate_id=ev.candidate_id,
-                            coalesce_key=ev.coalesce_key,
-                            relay_to_team=ev.relay_to_team,
-                            metadata=ev.metadata,
-                        )
+                        with suppress(OSError, TimeoutError):
+                            await asyncio.to_thread(
+                                enqueue_coordinator_event,
+                                workflow.session_directory,
+                                kind=ev.kind,
+                                source=ev.source,
+                                summary=ev.summary,
+                                candidate_id=ev.candidate_id,
+                                coalesce_key=ev.coalesce_key,
+                                relay_to_team=ev.relay_to_team,
+                                metadata=ev.metadata,
+                            )
                     raise
                 logger.warning(
                     "Resident Coordinator background turn `{}` failed; returning to RESIDENT_WATCH: {}",
@@ -685,14 +853,25 @@ async def run_resident_coordinator_loop(
 
         # 3. Zero-token sleep until in-process wake, stop signal, or cross-process file poll.
         workflow.coordinator_wake_event.clear()
-        if _read_pending_coordinator_events(workflow.session_directory):
+        sleep_now = time.time()
+        queued_now = await asyncio.to_thread(
+            _read_pending_coordinator_events, workflow.session_directory
+        )
+        if any(ev.not_before_epoch <= sleep_now for ev in queued_now):
             continue
+        sleep_timeout = _EVENT_POLL_INTERVAL_SECONDS
+        if queued_now:
+            earliest_ready = min(ev.not_before_epoch for ev in queued_now)
+            sleep_timeout = min(
+                _EVENT_POLL_INTERVAL_SECONDS,
+                max(0.2, earliest_ready - sleep_now),
+            )
         wake_task = asyncio.create_task(workflow.coordinator_wake_event.wait())
         stop_task = asyncio.create_task(workflow.stop_requested.wait())
         task_stop_task = asyncio.create_task(workflow.task.wait_for_stop())
         _, pending = await asyncio.wait(
             {wake_task, stop_task, task_stop_task},
-            timeout=_EVENT_POLL_INTERVAL_SECONDS,
+            timeout=sleep_timeout,
             return_when=asyncio.FIRST_COMPLETED,
         )
         for pending_task in pending:

@@ -1041,11 +1041,19 @@ class TaskPoolWorkflow(BaseWorkflow):
             return 0
         if not self.active_event.is_set():
             return 0
-        events = pop_coordinator_events(
-            self.session_directory,
-            kind="intent_notice",
-            coalesce_all_of_kind=True,
-        )
+        try:
+            events = await asyncio.to_thread(
+                pop_coordinator_events,
+                self.session_directory,
+                kind="intent_notice",
+                coalesce_all_of_kind=True,
+            )
+        except (OSError, TimeoutError) as lock_err:
+            logger.warning(
+                "Skipping non-resident coordinator event drain due to queue lock/IO error: {}",
+                lock_err,
+            )
+            return 0
         for ev in events:
             self.coordinator.deliver_inbox_message(
                 ev.summary,

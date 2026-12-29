@@ -102,7 +102,10 @@ TURN_RUNTIME_EXCEPTIONS = (
 )
 
 UPSTREAM_TRANSIENT_RE = re.compile(
-    r"(?<![.\w/:-])(?:408|429|500|502|503|504|529)(?![.\w/-])"
+    r"(?:\b(?:http(?:/\d(?:\.\d)?)?|status(?:[\s_-]?code)?|error(?:[\s_-]?code)?|code|returned|response)\s*[:=(]?\s*)"
+    r"(?:408|429|500|502|503|504|529)(?![.\w/-])"
+    r"|(?<![.\w/:-])(?:408|429|500|502|503|504|529)\s+"
+    r"(?:request timeout|too many requests|internal server error|bad gateway|service unavailable|gateway timeout|overloaded|resource[_ ]exhausted|status)\b"
     r"|rate[_ ]limit"
     r"|too many requests"
     r"|\b(?:overloaded|resource[_ ]exhausted|service unavailable|bad gateway|gateway timeout|deadline[_ ]exceeded)\b"
@@ -143,8 +146,10 @@ CONTEXT_OVERFLOW_RE = re.compile(
     r"|request too large"
     r"|input(?: is)? too long"
     r"|context window[^\n]{0,60}(?:exceeded|full|limit)"
-    r"|turn ended: (?:MAX_TOKENS|MAX_TOKEN_BUDGET_EXCEEDED)\b"
-    r"|\b400\b[^\n]{0,40}invalid input received",
+    r"|exceeds the maximum number of tokens"
+    r"|input token count exceeds"
+    r"|token limit exceeded"
+    r"|turn ended: (?:MAX_TOKENS|MAX_TOKEN_BUDGET_EXCEEDED)\b",
     re.IGNORECASE,
 )
 
@@ -306,9 +311,11 @@ def classify_turn_error(
     Error taxonomy:
       1. `AgentQuotaExhaustedError` (`0.0s`): billing/credits/plan capacity (`402`) or static
          invalid API key, excluding per-minute/per-second burst rate limits.
-      2. `AgentContextOverflowError` (`0.0s`): prompt/context window overflow (`context_length_exceeded`,
-         `prompt is too long`, `turn ended: MAX_TOKENS`) or poisoned-transcript `400 Invalid input
-         received` rejections eligible for bounded automatic conversation rotation.
+      2. `AgentContextOverflowError` (`0.0s`): genuine prompt/context window overflow
+         (`context_length_exceeded`, `prompt is too long`, `context window exceeded`, `turn ended:
+         MAX_TOKENS`) eligible for bounded automatic conversation rotation. Ordinary HTTP `400
+         invalid input` rejections are NOT treated as context overflow so parameter or schema bugs
+         do not wipe conversation history.
       3. `AgentNonRetryableTurnError` (`0.0s`): operator cancellation, interactive prompt block,
          safety/recitation stop, unsupported region/location `400` blocks, missing
          conversation/thread ID, or explicit invalid/unknown model error before `model_verified`

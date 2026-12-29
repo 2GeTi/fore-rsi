@@ -115,6 +115,10 @@ HOST_CRASH_RECOVERY_RECORD_NAME = ".host-crash-recovery.json"
 HOST_GUARDIAN_POLL_SECONDS = 15.0
 WATCHER_POLL_JITTER_RANGE: tuple[float, float] = (0.80, 1.25)
 MAX_ZERO_PROGRESS_HOST_RECOVERIES = 3
+HOST_CRASH_RECOVERY_BACKOFF_BASE_SECONDS = 5.0
+HOST_CRASH_RECOVERY_BACKOFF_MAX_SECONDS = 60.0
+MAX_DETACHED_RESUME_SPAWN_ATTEMPTS = 3
+DETACHED_RESUME_SPAWN_BACKOFF_BASE_SECONDS = 2.0
 
 
 def quota_auto_resume_grace_seconds(
@@ -222,7 +226,13 @@ def spawn_detached_quota_resume_watcher(session_name: str, session_directory: Pa
             + "\n",
         )
         return True
-    except OSError:
+    except OSError as error:
+        logger.warning(
+            "Failed to spawn detached quota resume watcher for {} in {}: {}",
+            session_name,
+            session_directory,
+            error,
+        )
         return False
 
 
@@ -299,7 +309,13 @@ def spawn_detached_host_guardian(session_name: str, session_directory: Path) -> 
             json.dumps(build_helper_lock_payload(process.pid, host_identity=host_identity)) + "\n",
         )
         return True
-    except OSError:
+    except OSError as error:
+        logger.warning(
+            "Failed to spawn detached host guardian for {} in {}: {}",
+            session_name,
+            resolved_directory,
+            error,
+        )
         return False
 
 
@@ -336,8 +352,44 @@ def spawn_detached_session_resume(
             creationflags=BACKGROUND_PROCESS_FLAGS,
         )
         return True
-    except OSError:
+    except OSError as error:
+        logger.warning(
+            "Failed to spawn detached session resume for {} in {}: {}",
+            session_name,
+            resolved_output,
+            error,
+        )
         return False
+
+
+def _spawn_detached_session_resume_with_backoff(
+    session_name: str,
+    output_dir: Path,
+    *,
+    preserve_pause_at_cost: bool = False,
+) -> bool:
+    """Retry `spawn_detached_session_resume` with bounded exponential backoff on transient OS errors."""
+    for attempt in range(MAX_DETACHED_RESUME_SPAWN_ATTEMPTS):
+        if spawn_detached_session_resume(
+            session_name,
+            output_dir,
+            preserve_pause_at_cost=preserve_pause_at_cost,
+        ):
+            return True
+        if attempt + 1 < MAX_DETACHED_RESUME_SPAWN_ATTEMPTS:
+            delay = (
+                DETACHED_RESUME_SPAWN_BACKOFF_BASE_SECONDS
+                * (2**attempt)
+                * random.uniform(*WATCHER_POLL_JITTER_RANGE)
+            )
+            time.sleep(delay)
+    logger.error(
+        "Exhausted {} attempts to spawn detached session resume for {} in {}; stopping helper.",
+        MAX_DETACHED_RESUME_SPAWN_ATTEMPTS,
+        session_name,
+        output_dir,
+    )
+    return False
 
 
 def stop_detached_recovery_helpers(session_directory: Path) -> None:
@@ -543,28 +595,31 @@ def should_recover_unexpected_host_death(
     # Break import cycle with workflow_runtimes.runtime.workflow_runner.
     from forersi.workflow_runtimes.runtime.workflow_runner import WorkflowRunner
 
-    if not effective_quota_auto_resume_enabled(session_directory):
-        return False
-    if WorkflowRunner.stop_request_path(session_directory).is_file():
-        return False
-    if (session_directory / WorkflowConfig.RUNTIME_DIR_NAME / f".stop-{expected_pid}").is_file():
-        return False
-    if read_task_stop(session_directory) is not None:
-        return False
-    raw_record = read_session_workflow_record(session_directory)
-    if raw_record is None or raw_record.get("remote_ssh_target"):
-        return False
-    if str(raw_record.get("state") or "") != WorkflowState.RUNNING.value:
-        return False
-    if raw_record.get("pid") != expected_pid:
-        return False
-    saved_created = raw_record.get("process_created_at")
-    if (
-        not isinstance(saved_created, int | float)
-        or abs(float(saved_created) - expected_created_at) > 1.0
-    ):
-        return False
-    if WorkflowRunner.matching_workflow_process(expected_pid, expected_created_at) is not None:
+    def _host_death_recovery_still_eligible() -> bool:
+        if not effective_quota_auto_resume_enabled(session_directory):
+            return False
+        if WorkflowRunner.stop_request_path(session_directory).is_file():
+            return False
+        if (session_directory / WorkflowConfig.RUNTIME_DIR_NAME / f".stop-{expected_pid}").is_file():
+            return False
+        if read_task_stop(session_directory) is not None:
+            return False
+        raw_record = read_session_workflow_record(session_directory)
+        if raw_record is None or raw_record.get("remote_ssh_target"):
+            return False
+        if str(raw_record.get("state") or "") != WorkflowState.RUNNING.value:
+            return False
+        if raw_record.get("pid") != expected_pid:
+            return False
+        saved_created = raw_record.get("process_created_at")
+        if (
+            not isinstance(saved_created, int | float)
+            or abs(float(saved_created) - expected_created_at) > 1.0
+        ):
+            return False
+        return WorkflowRunner.matching_workflow_process(expected_pid, expected_created_at) is None
+
+    if not _host_death_recovery_still_eligible():
         return False
 
     progress_signature = session_crash_progress_signature(session_directory)
@@ -572,16 +627,59 @@ def should_recover_unexpected_host_death(
         session_directory / WorkflowConfig.RUNTIME_DIR_NAME / HOST_CRASH_RECOVERY_RECORD_NAME
     )
     consecutive_stalled_crashes = 0
-    parsed = read_json_object(crash_record_path)
-    if (
-        parsed is not None
-        and parsed.get("progress_signature") == progress_signature
-        and isinstance(parsed.get("consecutive_crashes"), int)
-        and not isinstance(parsed.get("consecutive_crashes"), bool)
-    ):
-        consecutive_stalled_crashes = max(0, int(parsed["consecutive_crashes"]))
+    last_recovery_epoch: float | None = None
+    if crash_record_path.is_file():
+        try:
+            parsed = read_json_object(crash_record_path)
+        except OSError as error:
+            logger.warning(
+                "Aborting host crash recovery because {} could not be read: {}",
+                crash_record_path,
+                error,
+            )
+            return False
+        if parsed is None:
+            logger.warning(
+                "Aborting host crash recovery because existing {} is malformed or unreadable.",
+                crash_record_path,
+            )
+            return False
+        if (
+            parsed.get("progress_signature") == progress_signature
+            and isinstance(parsed.get("consecutive_crashes"), int)
+            and not isinstance(parsed.get("consecutive_crashes"), bool)
+        ):
+            consecutive_stalled_crashes = max(0, int(parsed["consecutive_crashes"]))
+            raw_last_epoch = parsed.get("last_recovery_epoch")
+            if (
+                isinstance(raw_last_epoch, int | float)
+                and not isinstance(raw_last_epoch, bool)
+                and math.isfinite(float(raw_last_epoch))
+            ):
+                last_recovery_epoch = float(raw_last_epoch)
     if consecutive_stalled_crashes >= MAX_ZERO_PROGRESS_HOST_RECOVERIES:
+        logger.warning(
+            "Tripping host crash recovery circuit breaker for {} after {} consecutive zero-progress crashes.",
+            session_directory.name,
+            consecutive_stalled_crashes,
+        )
         return False
+
+    now_epoch = time.time()
+    if consecutive_stalled_crashes > 0 and last_recovery_epoch is not None:
+        required_backoff = min(
+            HOST_CRASH_RECOVERY_BACKOFF_MAX_SECONDS,
+            HOST_CRASH_RECOVERY_BACKOFF_BASE_SECONDS * (2 ** (consecutive_stalled_crashes - 1)),
+        )
+        remaining_backoff = required_backoff - max(0.0, now_epoch - last_recovery_epoch)
+        if remaining_backoff > 0.0:
+            time.sleep(remaining_backoff)
+            # Re-verify stop/live-host guards after sleeping so manual stop or resume during the
+            # backoff window is never raced by a stale guardian recovery.
+            if not _host_death_recovery_still_eligible():
+                return False
+            now_epoch = time.time()
+
     try:
         write_private_text(
             crash_record_path,
@@ -589,14 +687,18 @@ def should_recover_unexpected_host_death(
                 {
                     "progress_signature": progress_signature,
                     "consecutive_crashes": consecutive_stalled_crashes + 1,
+                    "last_recovery_epoch": now_epoch,
                 }
             )
             + "\n",
         )
     except OSError as error:
         logger.warning(
-            "Failed to persist crash recovery counter at {}: {}", crash_record_path, error
+            "Failed to persist crash recovery counter at {} (tripping circuit breaker): {}",
+            crash_record_path,
+            error,
         )
+        return False
     return True
 
 
@@ -1262,7 +1364,7 @@ def run_host_guardian_loop(
                 expected_pid=expected_pid,
                 expected_created_at=expected_created_at,
             ):
-                spawn_detached_session_resume(
+                _spawn_detached_session_resume_with_backoff(
                     session_name,
                     session_directory.parent,
                     preserve_pause_at_cost=True,
@@ -1344,7 +1446,7 @@ def run_quota_resume_watcher_cli(argv: list[str]) -> int:
             if current_signature != expected_signature:
                 return 0
             if remaining_seconds <= 0.0:
-                spawn_detached_session_resume(
+                _spawn_detached_session_resume_with_backoff(
                     session_name,
                     session_directory.parent,
                     preserve_pause_at_cost=True,

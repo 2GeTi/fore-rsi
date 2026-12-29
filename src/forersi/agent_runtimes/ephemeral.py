@@ -29,6 +29,8 @@ if TYPE_CHECKING:
 
 __all__ = [
     "DEFAULT_EPHEMERAL_TIMEOUT_SECONDS",
+    "HEADLESS_LEADER_EXIT_GRACE_SECONDS",
+    "HEADLESS_STDERR_DRAIN_TIMEOUT_SECONDS",
     "EphemeralSubagentError",
     "EphemeralSubagentResult",
     "iter_jsonl_dicts",
@@ -44,6 +46,8 @@ __all__ = [
 ]
 
 DEFAULT_EPHEMERAL_TIMEOUT_SECONDS = 900
+HEADLESS_LEADER_EXIT_GRACE_SECONDS = 5.0
+HEADLESS_STDERR_DRAIN_TIMEOUT_SECONDS = 2.0
 
 
 @dataclass(frozen=True)
@@ -187,16 +191,38 @@ async def run_headless_cli(
                 if not stopped_early:
                     timed_out = True
             await terminate_ephemeral_tree(process, job)
-            out_bytes, err_bytes = await asyncio.gather(out_task, err_task)
-            await process.wait()
+            try:
+                async with asyncio.timeout(HEADLESS_STDERR_DRAIN_TIMEOUT_SECONDS):
+                    out_bytes, err_bytes = await asyncio.gather(out_task, err_task)
+            except TimeoutError:
+                for reader in (out_task, err_task):
+                    if not reader.done():
+                        reader.cancel()
+                gathered = await asyncio.gather(out_task, err_task, return_exceptions=True)
+                out_bytes = gathered[0] if isinstance(gathered[0], bytes) else b""
+                err_bytes = gathered[1] if isinstance(gathered[1], bytes) else b""
+            with suppress(TimeoutError, OSError):
+                await asyncio.wait_for(
+                    process.wait(),
+                    timeout=HEADLESS_STDERR_DRAIN_TIMEOUT_SECONDS,
+                )
         except BaseException:
-            await terminate_ephemeral_tree(process, job)
-            for reader in (out_task, err_task):
-                if not reader.done():
-                    reader.cancel()
-            await asyncio.gather(out_task, err_task, return_exceptions=True)
-            with suppress(BaseException):
-                await process.wait()
+            try:
+                await terminate_ephemeral_tree(process, job)
+            finally:
+                for reader in (out_task, err_task):
+                    if not reader.done():
+                        reader.cancel()
+                with suppress(BaseException):
+                    await asyncio.wait_for(
+                        asyncio.gather(out_task, err_task, return_exceptions=True),
+                        timeout=HEADLESS_STDERR_DRAIN_TIMEOUT_SECONDS,
+                    )
+                with suppress(BaseException):
+                    await asyncio.wait_for(
+                        process.wait(),
+                        timeout=HEADLESS_STDERR_DRAIN_TIMEOUT_SECONDS,
+                    )
             raise
     return (
         out_bytes.decode("utf-8", errors="replace"),
@@ -317,22 +343,43 @@ async def stop_headless_runner(
         await asyncio.gather(runner_task, return_exceptions=True)
 
 
-async def wait_for_leader_exit(process: asyncio.subprocess.Process) -> None:
-    """Return once the top-level CLI PID exits even if an orphaned child holds pipe FDs open."""
-    while process.returncode is None:
-        try:
-            proc = psutil.Process(process.pid)
-            if not proc.is_running() or proc.status() in (
-                psutil.STATUS_ZOMBIE,
-                psutil.STATUS_DEAD,
-            ):
+async def wait_for_leader_exit(
+    process: asyncio.subprocess.Process,
+    *,
+    timeout: float | None = None,
+) -> bool:
+    """Wait until the top-level CLI PID exits even if an orphaned child holds pipe FDs open.
+
+    Returns `True` when the leader exited cleanly (or is already zombie/dead) before `timeout`, or
+    `False` when a finite `timeout` elapsed while the leader was still alive so callers can
+    immediately escalate to `terminate_ephemeral_tree`.
+    """
+
+    async def _poll_until_exit() -> None:
+        while process.returncode is None:
+            try:
+                proc = psutil.Process(process.pid)
+                if not proc.is_running() or proc.status() in (
+                    psutil.STATUS_ZOMBIE,
+                    psutil.STATUS_DEAD,
+                ):
+                    return
+            except psutil.NoSuchProcess:
                 return
-        except psutil.NoSuchProcess:
-            return
-        except psutil.Error:
-            await process.wait()
-            return
-        await asyncio.sleep(0.05)
+            except psutil.Error:
+                await process.wait()
+                return
+            await asyncio.sleep(0.05)
+
+    if timeout is None:
+        await _poll_until_exit()
+        return True
+    try:
+        async with asyncio.timeout(max(0.0, float(timeout))):
+            await _poll_until_exit()
+        return True
+    except TimeoutError:
+        return False
 
 
 async def terminate_ephemeral_tree(

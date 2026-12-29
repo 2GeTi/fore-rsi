@@ -25,6 +25,8 @@ from pathlib import Path
 from time import monotonic
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
+from loguru import logger
+
 from forersi.agent_runtimes import canonical_harness_name, get_agent_runtime_class
 from forersi.agent_runtimes.account_profiles import classify_profile_quota_or_auth_fault
 from forersi.agent_runtimes.authentication import (
@@ -355,7 +357,11 @@ def _remove_subworkflow_binding(session_directory: Path, name: str) -> None:
 
 
 def _subworkflow_has_recorded_history(subworkflow_directory: Path) -> bool:
-    """Return `True` when `subworkflow_directory` owns saved transcripts, spend, or published outputs."""
+    """Return `True` when `subworkflow_directory` owns saved transcripts, spend, or published outputs.
+
+    Fails closed (returns `True`) on transient SQLite lock or filesystem read errors against
+    existing artifacts so `reclaim_disabled_subworkflow_if_empty` never deletes real history.
+    """
     from forersi.agent_runtimes.usage.saved_transcript import discover_saved_members
     from forersi.agent_runtimes.usage.summary import read_saved_session_usage
     from forersi.workflow_runtimes.exploration_pool import ExplorationPool
@@ -363,11 +369,56 @@ def _subworkflow_has_recorded_history(subworkflow_directory: Path) -> bool:
     from forersi.workflow_runtimes.monitoring.watchdog_reports import WatchdogReports
 
     resolved = subworkflow_directory.resolve()
-    if not resolved.is_dir():
-        return False
-    if discover_saved_members(resolved):
+    try:
+        if not resolved.is_dir():
+            return False
+    except OSError as error:
+        logger.warning(
+            "Treating subworkflow {} as having history because directory status could not be checked: {}",
+            resolved,
+            error,
+        )
         return True
-    saved_usage = read_saved_session_usage(resolved)
+    # Directly probe `<subworkflow>/runtime/harnesses/` first because `discover_saved_members`
+    # catches `OSError` internally and returns `set()`; fail closed if any existing harness
+    # directory cannot be listed.
+    harnesses_root = (
+        resolved / WorkflowConfig.RUNTIME_DIR_NAME / WorkflowConfig.HARNESSES_DIR_NAME
+    )
+    try:
+        if harnesses_root.exists():
+            if not harnesses_root.is_dir():
+                return True
+            for subdir in list(harnesses_root.iterdir()):
+                if not subdir.is_dir():
+                    continue
+                for scan_dir in (
+                    subdir,
+                    subdir / "conversations",
+                    subdir / "projects",
+                    subdir / "projects" / "agents",
+                ):
+                    if scan_dir.exists() and scan_dir.is_dir():
+                        _ = list(scan_dir.iterdir())
+        if discover_saved_members(resolved):
+            return True
+    except (OSError, ValueError) as error:
+        logger.warning(
+            "Treating subworkflow {} as having history because saved members could not be inspected: {}",
+            resolved,
+            error,
+        )
+        return True
+    usage_file = resolved / WorkflowConfig.RUNTIME_DIR_NAME / "usage.json"
+    try:
+        saved_usage = read_saved_session_usage(resolved)
+    except (OSError, ValueError, UnicodeError) as error:
+        logger.warning(
+            "Treating subworkflow {} as having history because usage.json could not be read: {}",
+            resolved,
+            error,
+        )
+        return True
     if saved_usage is not None and (
         saved_usage.total.total_tokens > 0
         or saved_usage.total.turns > 0
@@ -376,46 +427,123 @@ def _subworkflow_has_recorded_history(subworkflow_directory: Path) -> bool:
         or saved_usage.experiment_seconds > 0
     ):
         return True
-    with suppress(OSError, ValueError):
+    if saved_usage is None:
+        try:
+            usage_exists = usage_file.is_file()
+        except OSError as error:
+            logger.warning(
+                "Treating subworkflow {} as having history because {} could not be inspected: {}",
+                resolved,
+                usage_file.name,
+                error,
+            )
+            return True
+        if usage_exists:
+            logger.warning(
+                "Treating subworkflow {} as having history because existing {} could not be parsed.",
+                resolved,
+                usage_file.name,
+            )
+            return True
+    try:
         if WatchdogReports(resolved).list():
             return True
+    except (OSError, ValueError) as error:
+        logger.warning(
+            "Treating subworkflow {} as having history because Watchdog reports could not be read: {}",
+            resolved,
+            error,
+        )
+        return True
     durations_file = (
         resolved
         / WorkflowConfig.RUNTIME_DIR_NAME
         / WorkflowConfig.WORKFLOW_RUNTIME_DIR_NAME
         / "review_durations.jsonl"
     )
-    with suppress(OSError):
+    try:
         if durations_file.is_file() and durations_file.stat().st_size > 0:
             return True
+    except OSError as error:
+        logger.warning(
+            "Treating subworkflow {} as having history because {} could not be inspected: {}",
+            resolved,
+            durations_file.name,
+            error,
+        )
+        return True
     ckpt_file = (
         resolved
         / WorkflowConfig.RUNTIME_DIR_NAME
         / WorkflowConfig.WORKFLOW_RUNTIME_DIR_NAME
         / "checkpoint.json"
     )
-    if ckpt_file.is_file():
-        with suppress(OSError, UnicodeError, json.JSONDecodeError):
+    try:
+        has_ckpt = ckpt_file.is_file()
+    except OSError as error:
+        logger.warning(
+            "Treating subworkflow {} as having history because checkpoint.json could not be inspected: {}",
+            resolved,
+            error,
+        )
+        return True
+    if has_ckpt:
+        try:
             ckpt = json.loads(ckpt_file.read_text(encoding="utf-8"))
-            if isinstance(ckpt, Mapping):
-                for counter_key in ("review_number", "verification_number", "curation_turn_number"):
-                    val = ckpt.get(counter_key)
-                    if isinstance(val, int) and not isinstance(val, bool) and val > 0:
-                        return True
-                for list_key in ("processed_node_ids", "retired_records"):
-                    raw_col = ckpt.get(list_key)
-                    if raw_col:
-                        return True
+        except (OSError, UnicodeError, json.JSONDecodeError) as error:
+            logger.warning(
+                "Treating subworkflow {} as having history because checkpoint.json could not be read: {}",
+                resolved,
+                error,
+            )
+            return True
+        if not isinstance(ckpt, Mapping):
+            logger.warning(
+                "Treating subworkflow {} as having history because checkpoint.json is not a JSON object.",
+                resolved,
+            )
+            return True
+        for counter_key in ("review_number", "verification_number", "curation_turn_number"):
+            val = ckpt.get(counter_key)
+            if isinstance(val, int) and not isinstance(val, bool) and val > 0:
+                return True
+        for list_key in ("processed_node_ids", "retired_records"):
+            raw_col = ckpt.get(list_key)
+            if raw_col:
+                return True
     kb_root = resolved / "knowledge"
-    if kb_root.is_dir():
-        with suppress(OSError, UnicodeError, ValueError):
+    try:
+        if kb_root.exists():
+            if not kb_root.is_dir():
+                return True
+            _ = list(kb_root.iterdir())
+            # `KnowledgeStore.list_session()` swallows `(OSError, UnicodeError)` inside
+            # `_read_indexed_entries`; verify `index.md` readability directly to fail closed.
+            kb_index = kb_root / "index.md"
+            if kb_index.exists():
+                if not kb_index.is_file():
+                    return True
+                _ = kb_index.read_text(encoding="utf-8")
             if KnowledgeStore(resolved, package_roots=()).list_session():
                 return True
+    except (OSError, UnicodeError, ValueError) as error:
+        logger.warning(
+            "Treating subworkflow {} as having history because knowledge store could not be read: {}",
+            resolved,
+            error,
+        )
+        return True
     db_file = resolved / "explorations" / "lineage.sqlite3"
-    if db_file.is_file():
-        with suppress(OSError, sqlite3.Error, ValueError):
-            if not ExplorationPool(resolved, read_only=True).is_empty():
-                return True
+    try:
+        if db_file.is_file() and not ExplorationPool(resolved, read_only=True).is_empty():
+            return True
+    except (OSError, sqlite3.Error, ValueError) as error:
+        logger.warning(
+            "Treating subworkflow {} as having history because exploration database could not be read: {}",
+            resolved,
+            error,
+        )
+        return True
     return False
 
 
@@ -866,11 +994,18 @@ def build_subworkflow_result(
 
     mature_items: tuple[ExplorationItem, ...] = ()
     if (subworkflow_directory / "explorations" / "lineage.sqlite3").is_file():
-        with suppress(OSError, sqlite3.Error, ValueError):
+        try:
             mature_items = tuple(
                 it
                 for it in ExplorationPool(subworkflow_directory, read_only=True).list()
                 if it.status == "mature"
+            )
+        except (OSError, sqlite3.Error, ValueError) as error:
+            logger.warning(
+                "Failed to read mature items for subworkflow {} at {}: {}",
+                name,
+                subworkflow_directory,
+                error,
             )
     report_file = subworkflow_directory / "report.md"
     kb_dir = subworkflow_directory / "knowledge"

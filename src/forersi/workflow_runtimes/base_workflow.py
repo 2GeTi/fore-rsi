@@ -1141,8 +1141,15 @@ class BaseWorkflow(ABC):
                     if item.status in ("mature", "retired", "rejected")
                     and matches_workflow_source(item.workflow_source, targets)
                 )
-            except Exception:
-                settled_on_overlay = 0
+            except (sqlite3.Error, OSError, ValueError) as pool_error:
+                logger.warning(
+                    "Skipping first-lap `.workflow-switch` overlay rollback for {} after {} "
+                    "because exploration pool could not be read: {}",
+                    overlay_dir,
+                    hook_name,
+                    pool_error,
+                )
+                return False
             if settled_on_overlay > 0:
                 return False
 

@@ -471,12 +471,21 @@ class MaturePromotionHookRunner:
         return has_custom_override or self.script_path().is_file()
 
     def log_path(self, exploration_id: str) -> Path:
-        """Return `<session>/runtime/hooks/on_mature_promoted-<id>.log`."""
+        """Return `<session>/runtime/hooks/on_mature_promoted-<id>.log` (written only on clean completion)."""
         return (
             self.workflow.runtime_directory
             / HOOKS_DIR_NAME
             / f"on_mature_promoted-{exploration_id.strip()}.log"
         ).resolve()
+
+    def next_failed_attempt_log_path(self, exploration_id: str) -> Path:
+        """Return the next unused `<session>/runtime/hooks/on_mature_promoted-<id>.attempt-<N>.log` path."""
+        hooks_dir = (self.workflow.runtime_directory / HOOKS_DIR_NAME).resolve()
+        clean_id = exploration_id.strip()
+        attempt = 1
+        while (candidate := hooks_dir / f"on_mature_promoted-{clean_id}.attempt-{attempt}.log").exists():
+            attempt += 1
+        return candidate
 
     def timeout_seconds(self, item: ExplorationItem) -> float:
         """Return the causal hard timeout (in seconds) for `on_mature_promoted` on `item`.
@@ -548,11 +557,44 @@ class MaturePromotionHookRunner:
             return None
 
 
+def _is_completed_promotion_hook_log(log_path: Path) -> bool:
+    """Return `True` only when `log_path` records a clean `exit_code: 0` non-cancelled completion."""
+    if not log_path.is_file():
+        return False
+    try:
+        raw_text = log_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    header_fields: dict[str, str] = {}
+    for line in raw_text.splitlines():
+        if line.strip() == "--- output ---":
+            break
+        if ":" in line:
+            key, _, val = line.partition(":")
+            header_fields[key.strip().lower()] = val.strip()
+    if header_fields.get("cancelled", "").lower() == "true":
+        return False
+    if header_fields.get("timed_out", "").lower() == "true":
+        return False
+    if header_fields.get("launch_error", ""):
+        return False
+    if header_fields.get("status", "").lower() in ("failed", "cancelled", "timed_out"):
+        return False
+    return header_fields.get("exit_code") == "0"
+
+
 async def execute_default_mature_promotion_hook(
     workflow: TaskDefaultWorkflow,
     item: ExplorationItem,
 ) -> Path | None:
-    """Execute `<session>/shared/on_mature_promoted.py` idempotently with bounded timeout and process-tree cleanup."""
+    """Execute `<session>/shared/on_mature_promoted.py` idempotently with bounded timeout and process-tree cleanup.
+
+    Completion invariant:
+        Only writes the canonical `<session>/runtime/hooks/on_mature_promoted-<id>.log` atomically
+        after `exit_code == 0` with no timeout, cancellation, or launch error. Interrupted or failed
+        attempts persist diagnostics under `on_mature_promoted-<id>.attempt-<N>.log` so `forersi
+        resume` and `VERIFY_CLOSEOUT` always retry unfinished deliverable publication.
+    """
     eid = (item.exploration_id or "").strip()
     if not eid:
         return None
@@ -561,7 +603,7 @@ async def execute_default_mature_promotion_hook(
     if not script_path.is_file():
         return None
     log_path = runner.log_path(eid)
-    if log_path.is_file():
+    if _is_completed_promotion_hook_log(log_path):
         return log_path
 
     session_dir_str = str(workflow.session_directory.resolve())
@@ -630,7 +672,9 @@ async def execute_default_mature_promotion_hook(
         if proc is not None:
             await terminate_process_tree(proc, timeout=1.0)
             exit_code = proc.returncode
+        attempt_log_path = runner.next_failed_attempt_log_path(eid)
         cancel_lines = [
+            "status: cancelled",
             f"exploration_id: {eid}",
             f"script_path: {script_path}",
             f"python_executable: {python_executable}",
@@ -644,12 +688,15 @@ async def execute_default_mature_promotion_hook(
             "--- output ---",
             output_text.rstrip(),
         ]
-        write_private_text(log_path, "\n".join(cancel_lines).rstrip() + "\n")
+        write_private_text(attempt_log_path, "\n".join(cancel_lines).rstrip() + "\n")
         raise
     except OSError as error:
         launch_error = str(error)
 
+    succeeded = not launch_error and not timed_out and exit_code == 0
+    target_log_path = log_path if succeeded else runner.next_failed_attempt_log_path(eid)
     log_lines = [
+        f"status: {'completed' if succeeded else ('timed_out' if timed_out else 'failed')}",
         f"exploration_id: {eid}",
         f"script_path: {script_path}",
         f"python_executable: {python_executable}",
@@ -665,9 +712,9 @@ async def execute_default_mature_promotion_hook(
         log_lines.append(f"launch_error: {launch_error}")
     log_lines.append("--- output ---")
     log_lines.append(output_text.rstrip())
-    write_private_text(log_path, "\n".join(log_lines).rstrip() + "\n")
+    write_private_text(target_log_path, "\n".join(log_lines).rstrip() + "\n")
 
-    if launch_error or timed_out or exit_code != 0:
+    if not succeeded:
         failure_reason = (
             f"launch_error={launch_error}"
             if launch_error
@@ -677,11 +724,11 @@ async def execute_default_mature_promotion_hook(
         )
         alert = (
             f"Post-promotion hook `{script_path.name}` failed on mature node #{eid} "
-            f"({failure_reason}; log: `{log_path}`; expected {format_mature_promotion_hook_contract()})."
+            f"({failure_reason}; log: `{target_log_path}`; expected {format_mature_promotion_hook_contract()})."
         )
         logger.warning("{}", alert)
         publish_runtime_hook_alert(workflow, alert)
-    return log_path
+    return target_log_path
 
 
 def publish_runtime_hook_alert(workflow: TaskDefaultWorkflow, message: str) -> None:
