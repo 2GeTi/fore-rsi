@@ -614,6 +614,7 @@ def collect_session_telemetry_metrics(
         session_external_refs=session_ext_refs,
         no_external_benchmarks=task_state.read_no_external_benchmarks_confirmed(ctx.session_dir),
         workflow_name=wf_name,
+        authorized_roots=task_state.read_authorized_public_ref_roots(ctx.session_dir),
     )
     q_snap = queue_backlog or summarize_evaluation_queue_backlog(ctx)
     precomputed_cum_busy = (

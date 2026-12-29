@@ -28,6 +28,7 @@ from forersi.workflow_runtimes.exploration_pool.cycle_checkpoint import (
     LeadCheckerCheckpoint,
 )
 from forersi.workflow_runtimes.exploration_pool.task_state import (
+    read_authorized_public_ref_roots,
     read_no_external_benchmarks_confirmed,
     read_reference_landmarks,
 )
@@ -161,6 +162,7 @@ def compute_pool_anomaly_streaks(
         session_external_refs=session_ext_refs,
         no_external_benchmarks=no_benchmarks,
         workflow_name=wf_name,
+        authorized_roots=read_authorized_public_ref_roots(session_dir),
     )
     return PoolAnomalyStreaks(
         slots=slots,

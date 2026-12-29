@@ -514,8 +514,14 @@ def _extract_compact_task_fields(
         if isinstance(constraints := submission.get("constraints"), Mapping):
             if clean_stops := _clean_string_list(constraints.get("stop_conditions")):
                 stop_raw = format_human_list(clean_stops)
+            invariant_parts: list[str] = []
+            if clean_public_refs := _clean_string_list(constraints.get("readonly_public_refs")):
+                invariant_parts.append(
+                    f"readonly_public_refs: {format_human_list(clean_public_refs)}"
+                )
             if isinstance(common := constraints.get("common_constraints"), Mapping) and common:
-                invariant_raw = format_human_kv(common)
+                invariant_parts.append(format_human_kv(common))
+            invariant_raw = "; ".join(invariant_parts)
         if clean_comments := _clean_string_list(submission.get("task_comments")):
             comments_raw = "; ".join(clean_comments)
 
@@ -644,6 +650,16 @@ def _build_task_revision_delta_lines(
             delta_lines.append(f"- Added stop condition(s): {format_human_list(added_stops)}")
         if removed_stops := [item for item in prev_stops if item not in set(cur_stops)]:
             delta_lines.append(f"- Removed stop condition(s): {format_human_list(removed_stops)}")
+
+    prev_public_refs = _clean_string_list(prev_cons.get("readonly_public_refs"))
+    cur_public_refs = _clean_string_list(cur_cons.get("readonly_public_refs"))
+    if cur_public_refs != prev_public_refs:
+        if added_refs := [item for item in cur_public_refs if item not in set(prev_public_refs)]:
+            delta_lines.append(f"- Added read-only public ref(s): {format_human_list(added_refs)}")
+        if removed_refs := [item for item in prev_public_refs if item not in set(cur_public_refs)]:
+            delta_lines.append(
+                f"- Removed read-only public ref(s): {format_human_list(removed_refs)}"
+            )
 
     prev_cc = dict(m) if isinstance(m := prev_cons.get("common_constraints"), Mapping) else {}
     cur_cc = dict(m) if isinstance(m := cur_cons.get("common_constraints"), Mapping) else {}

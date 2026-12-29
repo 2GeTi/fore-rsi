@@ -28,6 +28,7 @@ from forersi.workflow_runtimes.exploration_pool import (
     resolve_item_knowledge_refs,
 )
 from forersi.workflow_runtimes.exploration_pool.task_state import (
+    read_authorized_public_ref_roots,
     read_no_external_benchmarks_confirmed,
     read_reference_landmarks,
     resolve_exploration_cadence_policy,
@@ -800,6 +801,7 @@ def evaluate_proactive_scout_plan(
             session_external_refs=session_ext_refs,
             no_external_benchmarks=False,
             workflow_name=resolved_wf,
+            authorized_roots=read_authorized_public_ref_roots(resolved_session),
         )
         if closed_streak >= eff_impasse:
             closed_bucket = closed_streak // eff_impasse

@@ -36,6 +36,7 @@ from forersi.workflow_runtimes.exploration_pool import (
     summarize_research_grounding,
 )
 from forersi.workflow_runtimes.exploration_pool.task_state import (
+    read_authorized_public_ref_roots,
     read_no_external_benchmarks_confirmed,
     read_reference_landmarks,
 )
@@ -244,6 +245,7 @@ def write_empirical_dossier(
                 session_external_refs=session_ext_refs,
                 no_external_benchmarks=no_benchmarks,
                 workflow_name=wf_name,
+                authorized_roots=read_authorized_public_ref_roots(session_dir),
             )
             landmarks = read_reference_landmarks(session_dir)
             stagnant_streak = compute_settled_since_primary_advance(

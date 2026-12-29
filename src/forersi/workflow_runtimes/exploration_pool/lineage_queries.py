@@ -890,13 +890,45 @@ def _unwrap_external_ref_core(ref: str) -> str:
     return _strip_trailing_parenthetical_notes(stripped_outer).strip().strip("`'\"").strip()
 
 
+def _match_authorized_public_ref(
+    core: str,
+    *,
+    authorized_roots: _PathRoots = None,
+) -> str | None:
+    """Return canonical POSIX path when `core` targets an authorized read-only public reference root."""
+    roots = _nonempty_roots(authorized_roots)
+    if not roots or "://" in core or is_foreign_os_path(core):
+        return None
+    slashed = core.replace("\\", "/")
+    if not (slashed.startswith(("/", "~")) or _WIN_DRIVE_RE.match(slashed)):
+        return None
+    cand_path = safe_expanduser(core)
+    if cand_path is None or not cand_path.is_absolute():
+        return None
+    with suppress(OSError, ValueError):
+        cand_resolved = cand_path.resolve()
+        for raw_root in roots:
+            if is_foreign_os_path(str(raw_root)):
+                continue
+            root_path = safe_expanduser(str(raw_root))
+            if root_path is None or not root_path.is_absolute():
+                continue
+            root_resolved = root_path.resolve()
+            if cand_resolved == root_resolved or (
+                root_resolved.is_dir() and cand_resolved.is_relative_to(root_resolved)
+            ):
+                return cand_resolved.as_posix()
+    return None
+
+
 def normalize_external_reference(
     ref: str,
     *,
     literature_dir: _PathRoots = None,
     repos_dir: _PathRoots = None,
+    authorized_roots: _PathRoots = None,
 ) -> str | None:
-    """Extract and validate a canonical external URL, paper/repo ID, or portable `cache/{repos,literature}/<asset>`."""
+    """Extract and validate an external URL, paper/repo ID, portable `cache/` path, or authorized public ref."""
     core = _unwrap_external_ref_core(ref)
     if not core:
         return None
@@ -906,8 +938,10 @@ def normalize_external_reference(
         return f"cache/{cache_pair[0]}/{cache_pair[1]}"
     if _EXPLICIT_EXTERNAL_ID_RE.match(core):
         return core
+    if authorized_ref := _match_authorized_public_ref(core, authorized_roots=authorized_roots):
+        return authorized_ref
     normalized_slashes = core.replace("\\", "/")
-    if normalized_slashes.startswith(("/", "./", "../", "~/")) or _WIN_DRIVE_RE.match(
+    if normalized_slashes.startswith(("/", "./", "../", "~")) or _WIN_DRIVE_RE.match(
         normalized_slashes
     ):
         return None
@@ -938,7 +972,7 @@ def relativize_session_external_refs(
             continue
         core = _unwrap_external_ref_core(cleaned)
         slashed = core.replace("\\", "/")
-        is_abs = slashed.startswith(("/", "~/")) or bool(_WIN_DRIVE_RE.match(slashed))
+        is_abs = slashed.startswith(("/", "~")) or bool(_WIN_DRIVE_RE.match(slashed))
         item: str | None = None
         if has_explicit_roots and core and (
             cache_pair := extract_portable_cache_ref(
@@ -1033,6 +1067,7 @@ def canonical_external_reference_key(
     *,
     literature_dir: Path | None = None,
     repos_dir: Path | None = None,
+    authorized_roots: _PathRoots = None,
 ) -> str:
     """Return a canonical paper/repo identity key so paired URL + `cache/` refs deduplicate cleanly.
 
@@ -1042,7 +1077,12 @@ def canonical_external_reference_key(
     paths into one deterministic key.
     """
     normalized = (
-        normalize_external_reference(ref, literature_dir=literature_dir, repos_dir=repos_dir)
+        normalize_external_reference(
+            ref,
+            literature_dir=literature_dir,
+            repos_dir=repos_dir,
+            authorized_roots=authorized_roots,
+        )
         or " ".join(str(ref).split()).strip()
     )
     if not normalized:
@@ -1127,6 +1167,7 @@ def deduplicate_external_references(
     *,
     literature_dir: Path | None = None,
     repos_dir: Path | None = None,
+    authorized_roots: _PathRoots = None,
 ) -> list[str]:
     """Deduplicate normalized external references by canonical paper/repo ID preserving first-seen order."""
     deduped: list[str] = []
@@ -1137,6 +1178,7 @@ def deduplicate_external_references(
             raw_ref,
             literature_dir=literature_dir,
             repos_dir=repos_dir,
+            authorized_roots=authorized_roots,
         )
         if canonical is None:
             continue
@@ -1144,6 +1186,7 @@ def deduplicate_external_references(
             canonical,
             literature_dir=literature_dir,
             repos_dir=repos_dir,
+            authorized_roots=authorized_roots,
         )
         if not key or key in seen_keys:
             continue
@@ -1160,14 +1203,25 @@ def deduplicate_external_references(
     return deduped
 
 
-def is_genuine_external_reference(ref: str) -> bool:
-    """Return `True` strictly for external URLs, paper/repo IDs, or `cache/{repos,literature}/<asset>`."""
-    return normalize_external_reference(ref) is not None
+def is_genuine_external_reference(
+    ref: str,
+    *,
+    authorized_roots: _PathRoots = None,
+) -> bool:
+    """Return `True` for external URLs, paper/repo IDs, `cache/` assets, or authorized read-only public refs."""
+    return normalize_external_reference(ref, authorized_roots=authorized_roots) is not None
 
 
-def has_external_primary_grounding(item: ExplorationItem) -> bool:
-    """Return `True` when `item` records genuine `external_refs` or cites cached primary repos/papers."""
-    if any(is_genuine_external_reference(ref) for ref in item.external_refs):
+def has_external_primary_grounding(
+    item: ExplorationItem,
+    *,
+    authorized_roots: _PathRoots = None,
+) -> bool:
+    """Return `True` when `item` records genuine `external_refs` (or authorized public refs) or cites cached repos/papers."""
+    if any(
+        is_genuine_external_reference(ref, authorized_roots=authorized_roots)
+        for ref in item.external_refs
+    ):
         return True
     blob = "\n".join(
         part for part in (item.description, item.analysis_summary or "") if part and part.strip()
@@ -1206,12 +1260,14 @@ def count_trailing_closed_door_candidates(
     session_external_refs: Sequence[str] = (),
     no_external_benchmarks: bool = False,
     workflow_name: str = "",
+    authorized_roots: _PathRoots = None,
 ) -> int:
     """Count trailing settled session-native candidates lacking external primary grounding and failing to promote.
 
     Respects `no_external_benchmarks=True` on self-contained tasks, session-level external primary
-    references (such as `forersi-maintain`'s `checkpoint.external_primary_references`), outer
-    `rsi-default` workflow overlay candidates, and non-quantitative milestone `mature` promotions.
+    references (such as `forersi-maintain`'s `checkpoint.external_primary_references`), authorized
+    task-declared read-only public reference roots, outer `rsi-default` workflow overlay candidates,
+    and non-quantitative milestone `mature` promotions.
     """
     if no_external_benchmarks:
         return 0
@@ -1225,7 +1281,8 @@ def count_trailing_closed_door_candidates(
         return 0
     is_milestone_pool = _is_milestone_promotion_pool(items, workflow_name=clean_wf)
     has_session_ext_grounding = any(
-        is_genuine_external_reference(ref) for ref in session_external_refs
+        is_genuine_external_reference(ref, authorized_roots=authorized_roots)
+        for ref in session_external_refs
     )
     if is_milestone_pool and has_session_ext_grounding:
         return 0
@@ -1245,7 +1302,7 @@ def count_trailing_closed_door_candidates(
         promoted = item.status == "mature" and (
             is_milestone_pool or has_canonical_valid_measurements(item)
         )
-        if has_external_primary_grounding(item) or promoted:
+        if has_external_primary_grounding(item, authorized_roots=authorized_roots) or promoted:
             break
         streak += 1
     return streak
@@ -1257,6 +1314,7 @@ def summarize_research_grounding(
     session_external_refs: Sequence[str] = (),
     no_external_benchmarks: bool = False,
     workflow_name: str = "",
+    authorized_roots: _PathRoots = None,
 ) -> tuple[int, int, int]:
     """Return `(non_baseline_candidates, externally_grounded_count, trailing_closed_door_streak)`."""
     non_base = [
@@ -1270,11 +1328,18 @@ def summarize_research_grounding(
     session_grounded = _is_milestone_promotion_pool(
         items,
         workflow_name=workflow_name,
-    ) and any(is_genuine_external_reference(ref) for ref in session_external_refs)
+    ) and any(
+        is_genuine_external_reference(ref, authorized_roots=authorized_roots)
+        for ref in session_external_refs
+    )
     grounded = (
         len(non_base)
         if session_grounded
-        else sum(1 for item in non_base if has_external_primary_grounding(item))
+        else sum(
+            1
+            for item in non_base
+            if has_external_primary_grounding(item, authorized_roots=authorized_roots)
+        )
     )
     return (
         len(non_base),
@@ -1284,6 +1349,7 @@ def summarize_research_grounding(
             session_external_refs=session_external_refs,
             no_external_benchmarks=no_external_benchmarks,
             workflow_name=workflow_name,
+            authorized_roots=authorized_roots,
         ),
     )
 
@@ -1388,7 +1454,7 @@ def summarize_synthesis_cadence(
         if (
             item.reused_from is not None
             or item.status == "rejected"
-            or _is_superseded_zero_hw_draft(item)
+            or is_zero_hardware_local_retirement(item)
         ):
             continue
         counted_session_nodes.append((eid, is_merge))

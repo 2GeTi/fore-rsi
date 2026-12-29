@@ -55,6 +55,8 @@ from forersi.workflow_runtimes.exploration_pool.models import (
 from forersi.workflow_runtimes.exploration_pool.task import ReferenceBenchmark
 from forersi.workflow_runtimes.exploration_pool.task_state import (
     ReferenceLandmark,
+    is_readonly_filesystem_path,
+    read_authorized_public_ref_roots,
     read_no_external_benchmarks_confirmed,
     read_reference_landmarks,
     write_discovered_landmarks,
@@ -89,6 +91,7 @@ from .checkpoint import (
     TargetProfileStudyMode,
     is_canonical_evaluation_mode,
 )
+from .frontier_cas import find_conflicting_frontier_peers, normalize_mechanism_family_key
 from .reference_adoption import (
     ReferenceAdoptionSubmission,
     ReferenceNodeSelection,
@@ -240,21 +243,23 @@ class ExplorerAgent(BaseAgent):
         self,
         pool_items_now: Sequence[ExplorationItem],
         *,
+        parent_exploration_ids: Sequence[str] = (),
+        target_metrics: Sequence[MetricTarget] = (),
+        mechanism_family: str = "",
         exclude_exploration_id: str | None = None,
     ) -> None:
-        """Bounce once with concise new-peer summary when siblings registered after this turn's snapshot."""
+        """Bounce once when a newly registered peer conflicts in target scope and mechanism family or parent branch."""
         if self._turn_frontier_seen_ids is None or self._turn_frontier_cas_bounced:
             return
-        new_peers = [
-            it
-            for it in pool_items_now
-            if (peer_id := (it.exploration_id or "").strip())
-            and peer_id != BASELINE_ID
-            and peer_id != exclude_exploration_id
-            and peer_id not in self._turn_frontier_seen_ids
-            and it.explorer_name != self.agent_name
-            and it.status not in ("rejected", "retired")
-        ]
+        new_peers = find_conflicting_frontier_peers(
+            pool_items_now,
+            seen_ids=self._turn_frontier_seen_ids,
+            self_explorer_name=self.agent_name,
+            candidate_parents=parent_exploration_ids,
+            candidate_target_metrics=target_metrics,
+            candidate_mechanism_family=mechanism_family,
+            exclude_exploration_id=exclude_exploration_id,
+        )
         if not new_peers:
             return
         self._turn_frontier_seen_ids = {
@@ -275,13 +280,14 @@ class ExplorerAgent(BaseAgent):
             )
         extra_note = f"\n- ... and {len(new_peers) - 6} more" if len(new_peers) > 6 else ""
         raise ToolError(
-            f"Frontier changed after your turn snapshot: {len(new_peers)} new peer node(s) "
-            "registered while you were scoping:\n"
+            f"Frontier changed in your scope after your turn snapshot: {len(new_peers)} "
+            "overlapping peer node(s) registered while you were scoping:\n"
             + "\n".join(peer_lines)
             + extra_note
-            + "\nReview these new peers before committing: if your direction overlaps, pivot to "
-            "an orthogonal mechanism or parent branch; if it is genuinely distinct, re-submit in "
-            "this same turn (your frontier snapshot has been refreshed)."
+            + "\nReview these overlapping peers before committing: if your direction duplicates "
+            "them, pivot to an orthogonal mechanism, sub-benchmark, or parent branch; if it is "
+            "genuinely distinct, re-submit in this same turn (your frontier snapshot has been "
+            "refreshed)."
         )
 
     async def complete_primary_study(
@@ -651,6 +657,14 @@ class ExplorerAgent(BaseAgent):
                 session_directory=self.workflow.session_directory,
                 literature_dir=self.workflow.shared_cache.literature_dir,
                 repos_dir=self.workflow.shared_cache.repos_dir,
+                authorized_public_roots=(
+                    ()
+                    if is_baseline
+                    else read_authorized_public_ref_roots(
+                        self.workflow.session_directory,
+                        launch_cwd=self.agent_runtime.effective_working_directory(),
+                    )
+                ),
             )
             clean_kb_refs = _validate_knowledge_refs_exist(
                 knowledge_refs,
@@ -775,8 +789,13 @@ class ExplorerAgent(BaseAgent):
             )
             is not None
         )
-        # Atomic CAS check immediately before `exploration_pool.add` (no `await` in between).
-        self._check_frontier_cas_collision(self.workflow.exploration_pool.list())
+        # Atomic scoped CAS check immediately before `exploration_pool.add` (no `await` in between).
+        self._check_frontier_cas_collision(
+            self.workflow.exploration_pool.list(),
+            parent_exploration_ids=parents,
+            target_metrics=sub.target_metrics,
+            mechanism_family=sub.mechanism_family,
+        )
         eid = self.workflow.exploration_pool.add(
             ExplorationItem(
                 name=sub.name,
@@ -981,6 +1000,14 @@ class ExplorerAgent(BaseAgent):
                     session_directory=self.workflow.session_directory,
                     literature_dir=self.workflow.shared_cache.literature_dir,
                     repos_dir=self.workflow.shared_cache.repos_dir,
+                    authorized_public_roots=(
+                        ()
+                        if eid == BASELINE_ID
+                        else read_authorized_public_ref_roots(
+                            self.workflow.session_directory,
+                            launch_cwd=self.agent_runtime.effective_working_directory(),
+                        )
+                    ),
                 )
             except ValueError as error:
                 raise ToolError(str(error)) from error
@@ -1100,20 +1127,27 @@ class ExplorerAgent(BaseAgent):
             raise ToolError(str(error)) from error
 
         if eid != BASELINE_ID:
-            prior_family_low = (item.mechanism_family or "").strip().lower()
+            prior_family_low = normalize_mechanism_family_key(item.mechanism_family or "")
             next_family_low = (
-                str(updates["mechanism_family"]).strip().lower()
+                normalize_mechanism_family_key(str(updates["mechanism_family"]))
                 if "mechanism_family" in updates
                 else ""
             )
-            is_cross_direction_change = (
+            added_new_parent = bool(
                 parent_exploration_ids is not None
-                and list(effective_parents) != list(item.parent_exploration_ids)
-            ) or bool(prior_family_low and next_family_low and next_family_low != prior_family_low)
+                and set(_clean_exploration_ids(effective_parents))
+                - set(_clean_exploration_ids(item.parent_exploration_ids))
+            )
+            is_cross_direction_change = added_new_parent or bool(
+                prior_family_low and next_family_low and next_family_low != prior_family_low
+            )
             if is_cross_direction_change:
-                # Enforce Frontier CAS before any irreversible pool/disk mutation or retirement.
+                # Enforce scoped Frontier CAS before any irreversible pool/disk mutation or retirement.
                 self._check_frontier_cas_collision(
                     self.workflow.exploration_pool.list(),
+                    parent_exploration_ids=effective_parents,
+                    target_metrics=item_for_validation.target_metrics,
+                    mechanism_family=item_for_validation.mechanism_family,
                     exclude_exploration_id=eid,
                 )
 
@@ -1820,10 +1854,12 @@ class ExplorerAgent(BaseAgent):
         ):
             active_clause = f"; active merges: {active_tags}" if active_tags else ""
             raise ToolError(
-                f"Search-tree synthesis spacing requires at least {min_spacing} non-merge "
-                f"exploration node(s) between consecutive multi-parent merges, but only "
-                f"{cadence.non_merge_nodes_since_last_merge} non-merge node(s) have opened since "
-                f"merge `#{cadence.last_merge_id}`{active_clause}. {_SINGLE_ANCHOR_BRANCH_GUIDANCE}"
+                f"Search-tree synthesis spacing requires at least {min_spacing} hardware-evaluated "
+                f"or active non-merge exploration node(s) (excluding zero-hardware local retirements) "
+                f"between consecutive multi-parent merges, but only "
+                f"{cadence.non_merge_nodes_since_last_merge} qualifying non-merge node(s) have "
+                f"opened since merge `#{cadence.last_merge_id}`{active_clause}. "
+                f"{_SINGLE_ANCHOR_BRANCH_GUIDANCE}"
             )
 
     def _validate_requested_experiment_units(
@@ -1944,6 +1980,7 @@ def _normalize_and_validate_external_refs(
     session_directory: Path | None = None,
     literature_dir: Path | None = None,
     repos_dir: Path | None = None,
+    authorized_public_roots: Sequence[Path] = (),
 ) -> list[str]:
     """Normalize to portable `cache/` paths, verify on-disk assets, and deduplicate `external_refs`."""
     cleaned = _normalize_text_entries(external_refs)
@@ -1955,24 +1992,32 @@ def _normalize_and_validate_external_refs(
                 raw_ref,
                 literature_dir=literature_dir,
                 repos_dir=repos_dir,
+                authorized_roots=authorized_public_roots,
             )
             if canonical is None:
                 invalid.append(raw_ref)
             elif canonical not in normalized:
                 normalized.append(canonical)
         if invalid:
+            auth_clause = (
+                ", or authorized `constraints.readonly_public_refs` paths declared by the task"
+                if authorized_public_roots
+                else ""
+            )
             raise ValueError(
                 f"`external_refs` entries {invalid} are not valid external primary references "
                 "(local workspace/session/container paths and bare `cache/` relative paths are "
                 "rejected). Pass external URLs (`https://...`), paper IDs (`arxiv:...`, "
                 "`doi:...`, `openreview:...`), external repositories (`<org>/<repo>`, "
-                "`github.com/...`), or specific `SharedCache` assets under `cache/repos/<name>` "
-                "and `cache/literature/<file>` (brief trailing parenthetical notes are stripped "
-                "automatically; pass `knowledge/<category>/<slug>.md` in `knowledge_refs=[...]` "
-                "instead, or leave `external_refs=[]` when no external source applies)."
+                "`github.com/...`), specific `SharedCache` assets under `cache/repos/<name>` "
+                f"and `cache/literature/<file>`{auth_clause} (brief trailing parenthetical notes "
+                "are stripped automatically; pass `knowledge/<category>/<slug>.md` in "
+                "`knowledge_refs=[...]` instead, or leave `external_refs=[]` when no external "
+                "source applies)."
             )
         missing_cache: list[str] = []
         empty_cache: list[str] = []
+        writable_auth: list[str] = []
         abstract_stubs: list[str] = []
         for ref in normalized:
             cache_kind, resolved_path = _resolve_cached_external_ref_path(
@@ -1980,10 +2025,22 @@ def _normalize_and_validate_external_refs(
                 literature_dir=literature_dir,
                 repos_dir=repos_dir,
             )
+            is_authorized_public_path = False
             if cache_kind is None:
-                continue
+                if (
+                    authorized_public_roots
+                    and (auth_path := safe_expanduser(ref)) is not None
+                    and auth_path.is_absolute()
+                ):
+                    resolved_path = auth_path
+                    is_authorized_public_path = True
+                else:
+                    continue
             if resolved_path is None or not resolved_path.exists():
                 missing_cache.append(ref)
+                continue
+            if is_authorized_public_path and not is_readonly_filesystem_path(resolved_path):
+                writable_auth.append(ref)
                 continue
             if resolved_path.is_file():
                 with suppress(OSError):
@@ -1995,14 +2052,21 @@ def _normalize_and_validate_external_refs(
         if missing_cache:
             raise ValueError(
                 f"`external_refs` entries {missing_cache} point to non-existent `SharedCache` "
-                "paths on disk. Download or clone the source atomically into `SharedCache` and "
-                "read it first, or pass the real existing path / canonical external paper or repo ID."
+                "or authorized reference paths on disk. Download or clone the source atomically "
+                "into `SharedCache` and read it first, or pass a real existing path / canonical "
+                "external paper or repo ID."
+            )
+        if writable_auth:
+            raise ValueError(
+                f"`external_refs` entries {writable_auth} are writable on disk and cannot be "
+                "cited as read-only public references. Cite only genuinely read-only files under "
+                "`constraints.readonly_public_refs`, `SharedCache` assets, or external URLs/IDs."
             )
         if empty_cache:
             raise ValueError(
-                f"`external_refs` entries {empty_cache} point to 0-byte empty files in "
-                "`SharedCache`. Re-download the full source atomically (`mktemp` + `mv`) and "
-                "verify its contents before citing it."
+                f"`external_refs` entries {empty_cache} point to 0-byte empty files on disk. "
+                "Re-download the full source atomically (`mktemp` + `mv`) and verify its contents "
+                "before citing it."
             )
         if abstract_stubs:
             raise ValueError(
@@ -2016,6 +2080,7 @@ def _normalize_and_validate_external_refs(
             normalized,
             literature_dir=literature_dir,
             repos_dir=repos_dir,
+            authorized_roots=authorized_public_roots,
         )
     if is_baseline and cleaned:
         return relativize_session_external_refs(

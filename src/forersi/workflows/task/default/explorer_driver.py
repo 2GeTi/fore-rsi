@@ -38,6 +38,7 @@ from forersi.workflow_runtimes.exploration_pool import (
     measure_self_retire_escalation,
 )
 from forersi.workflow_runtimes.exploration_pool.task_state import (
+    read_authorized_public_ref_roots,
     read_no_external_benchmarks_confirmed,
     read_reference_landmarks,
 )
@@ -1681,6 +1682,7 @@ class ExplorerPoolDriver:
                 items,
                 no_external_benchmarks=no_benchmarks,
                 workflow_name=self.workflow.workflow_name,
+                authorized_roots=read_authorized_public_ref_roots(self.workflow.session_directory),
             )
             if net_state != "offline"
             else 0

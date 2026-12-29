@@ -32,6 +32,7 @@ from forersi.workflow_runtimes.exploration_pool import (
     format_item_execution_efficiency,
     format_seconds,
     format_synthesis_cadence_summary,
+    has_canonical_valid_measurements,
     summarize_execution_efficiency,
 )
 from forersi.workflow_runtimes.exploration_pool.task_state import (
@@ -174,17 +175,29 @@ def write_frontier_brief(
         for item in mature_items
         if item.exploration_id is not None
     }
-    selected_mature = [
-        *baseline_nodes,
-        *rank_mature_frontier_nodes(
-            resolved_items,
-            metrics=metrics,
-            include_baseline=False,
-            footprint_cache=mature_footprints,
-        ),
-    ]
+    ranked_non_base = rank_mature_frontier_nodes(
+        resolved_items,
+        metrics=metrics,
+        include_baseline=False,
+        footprint_cache=mature_footprints,
+    )
+    selected_mature = [*baseline_nodes, *ranked_non_base]
     ranked_mature_ids = tuple(
         item.exploration_id for item in selected_mature if item.exploration_id is not None
+    )
+    scored_mature = [
+        item
+        for item in ranked_non_base
+        if item.exploration_id is not None and has_canonical_valid_measurements(item)
+    ]
+    primary_leader_id = (
+        scored_mature[0].exploration_id
+        if scored_mature and scored_mature[0].exploration_id
+        else (
+            ranked_non_base[0].exploration_id
+            if ranked_non_base and ranked_non_base[0].exploration_id
+            else BASELINE_ID
+        )
     )
 
     active_items = [item for item in resolved_items if item.status in ACTIVE_EXPLORATION_STATUSES]
@@ -211,7 +224,8 @@ def write_frontier_brief(
     resolved_kb = knowledge_store if knowledge_store is not None else KnowledgeStore(directory)
     synthesis_lines = render_synthesis_reference_lines(
         resolved_items,
-        mature_items=mature_items,
+        mature_items=selected_mature,
+        primary_leader_id=primary_leader_id,
         leader_ids=valid_leader_ids,
         reference_leader_ids=reference_leader_ids,
         ancestors_by_id=ancestors_by_id,
@@ -244,6 +258,7 @@ def write_frontier_brief(
                 resolved_items,
                 items_by_id=items_by_id,
                 session_directory=directory,
+                primary_leader_id=primary_leader_id,
                 knowledge_store=resolved_kb,
                 is_zh=is_zh,
             )
@@ -460,6 +475,7 @@ def render_brief_hot_index_lines(
     *,
     items_by_id: dict[str, ExplorationItem],
     session_directory: Path,
+    primary_leader_id: str | None = None,
     knowledge_store: KnowledgeStore | None = None,
     is_zh: bool,
 ) -> list[str]:
@@ -507,7 +523,10 @@ def render_brief_hot_index_lines(
             hot_rows.append(
                 f"  - `{rel_card}` ({title}){override_note}{probe_note}: {summary}"
             )
-    unabsorbed = find_unabsorbed_frontier_nodes(resolved_items)
+    unabsorbed = find_unabsorbed_frontier_nodes(
+        resolved_items,
+        primary_leader_id=primary_leader_id,
+    )
     if unabsorbed.has_any:
         bits: list[str] = []
         if unabsorbed.unabsorbed_mature:
@@ -1049,6 +1068,7 @@ def render_synthesis_reference_lines(
     resolved_items: Sequence[ExplorationItem],
     *,
     mature_items: Sequence[ExplorationItem],
+    primary_leader_id: str | None = None,
     leader_ids: AbstractSet[str] = frozenset(),
     reference_leader_ids: AbstractSet[str] = frozenset(),
     ancestors_by_id: dict[str, frozenset[str]],
@@ -1091,8 +1111,26 @@ def render_synthesis_reference_lines(
         and item.status != "rejected"
         and len(item.parent_exploration_ids) >= 2
     ]
-    unabsorbed = find_unabsorbed_frontier_nodes(resolved_items)
-    primary_leader_id = unabsorbed.primary_leader_id
+    resolved_leader_id = primary_leader_id
+    if not resolved_leader_id:
+        non_base_mature = [
+            it for it in mature_items if it.exploration_id not in (None, BASELINE_ID)
+        ]
+        scored_mature = [it for it in non_base_mature if has_canonical_valid_measurements(it)]
+        resolved_leader_id = (
+            scored_mature[0].exploration_id
+            if scored_mature and scored_mature[0].exploration_id
+            else (
+                non_base_mature[0].exploration_id
+                if non_base_mature and non_base_mature[0].exploration_id
+                else BASELINE_ID
+            )
+        )
+    primary_leader_id = resolved_leader_id
+    unabsorbed = find_unabsorbed_frontier_nodes(
+        resolved_items,
+        primary_leader_id=primary_leader_id,
+    )
     unabsorbed_mature_nodes = list(unabsorbed.unabsorbed_mature)
     unabsorbed_reusable_retired = list(unabsorbed.reusable_retired)
     if pool is not None and unabsorbed_reusable_retired:

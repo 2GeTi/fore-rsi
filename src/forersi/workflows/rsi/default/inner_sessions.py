@@ -1111,6 +1111,8 @@ def _same_task_charter_submission(left: TaskSubmission, right: TaskSubmission) -
         " ".join(left.goal.split()) == " ".join(right.goal.split())
         and left_comments == right_comments
         and list(left.constraints.stop_conditions) == list(right.constraints.stop_conditions)
+        and list(left.constraints.readonly_public_refs)
+        == list(right.constraints.readonly_public_refs)
         and dict(left.constraints.common_constraints) == dict(right.constraints.common_constraints)
     )
 

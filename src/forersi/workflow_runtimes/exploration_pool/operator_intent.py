@@ -230,6 +230,8 @@ def record_task_submission_intent(
             and current_comment_items == prev_comment_items
             and list(submission.constraints.stop_conditions)
             == list(prev_sub.constraints.stop_conditions)
+            and list(submission.constraints.readonly_public_refs)
+            == list(prev_sub.constraints.readonly_public_refs)
             and dict(submission.constraints.common_constraints)
             == dict(prev_sub.constraints.common_constraints)
         ):
@@ -291,6 +293,12 @@ def record_task_submission_intent(
         )
         if joined_stops:
             interpreted_parts.append(f"Stop conditions: {joined_stops}")
+    if submission.constraints.readonly_public_refs:
+        joined_public_refs = "; ".join(
+            str(ref).strip() for ref in submission.constraints.readonly_public_refs if str(ref).strip()
+        )
+        if joined_public_refs:
+            interpreted_parts.append(f"Read-only public refs: {joined_public_refs}")
     if submission.constraints.common_constraints:
         joined_common = "; ".join(
             f"{k}={v}"

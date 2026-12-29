@@ -59,7 +59,9 @@ from forersi.workflow_runtimes.exploration_pool.task_state import (
     compute_cost_budget_remaining,
     merge_harness_budget_spec,
     normalize_budget_harness_key,
+    parse_authorized_public_ref_roots,
     parse_task_budgets,
+    read_authorized_public_ref_roots,
     read_reference_landmarks,
     read_task_budgets,
     read_task_cadence_revisions,
@@ -68,7 +70,7 @@ from forersi.workflow_runtimes.exploration_pool.task_state import (
     write_discovered_landmarks,
 )
 from forersi.workflow_runtimes.runtime.agent_scheduler import AgentAllocation
-from forersi.workflow_runtimes.types import RequiredText
+from forersi.workflow_runtimes.types import RequiredText, SingleLineText
 
 if TYPE_CHECKING:
     from forersi.workflow_runtimes.base_workflow import BaseWorkflow
@@ -105,8 +107,10 @@ __all__ = [
     "apply_cli_budget_caps",
     "check_team_backends_ready",
     "find_unpriced_budget_models",
+    "parse_authorized_public_ref_roots",
     "parse_task_budgets",
     "project_wall_epoch_to_active_clock",
+    "read_authorized_public_ref_roots",
     "read_reference_landmarks",
     "read_task_active_windows",
     "read_task_budgets",
@@ -175,6 +179,15 @@ class TaskConstraints(BaseModel):
             "User-declared conditions that end the whole task once confirmed with evidence. "
             "Do not include branch-local finish criteria or time, token, or cost budgets."
         )
+    )
+    readonly_public_refs: list[SingleLineText] = Field(
+        default_factory=list,
+        description=(
+            "Optional absolute paths to host read-only public reference directories or files "
+            "explicitly authorized by the task charter (outside the session, sibling sessions, "
+            "and launch working directory) that Explorers may cite in `external_refs` alongside "
+            "URLs and `SharedCache` assets."
+        ),
     )
     time_budget: Annotated[FiniteFloat, Field(strict=True, gt=0)] | None = Field(
         default=None,
