@@ -51,7 +51,6 @@ from forersi.agent_runtimes.usage.summary import (
 )
 from forersi.sessions.snapshots import (
     snapshot_external_baseline_workspace,
-    snapshot_portable_harness_storage,
 )
 from forersi.workflow_runtimes.runtime.run_settlement import drain_tasks_uncancelled
 from forersi.workflow_runtimes.workspaces.reclamation import reclaim_retired_workspaces
@@ -270,9 +269,8 @@ class TaskReportPublisher:
                 and wf.frontier_brief_path.is_file()
             ):
                 return True
-            report_inputs = wf.usage_ledger.prepare_report_usage_inputs(
-                has_final_outcome=effective_outcome is not None,
-            )
+            await wf.usage_ledger.ensure_node_usage_loaded_async()
+            report_inputs = wf.usage_ledger.prepare_report_usage_inputs()
             active_secs = wf.task.elapsed_seconds
             role_names = tuple(wf.agent_roles.keys())
             host_stopping = wf.is_operator_host_stopping()
@@ -282,10 +280,7 @@ class TaskReportPublisher:
                 None if wf.shutting_down else self._background_chart_abort_event
             )
 
-            def render_snapshot() -> tuple[SessionUsageSummary, bool]:
-                snapshotted_harnesses = False
-                if report_inputs.should_snapshot_harnesses:
-                    snapshotted_harnesses = snapshot_portable_harness_storage(wf.session_directory)
+            def render_snapshot() -> SessionUsageSummary:
                 items = wf.exploration_pool.list()
                 usage = collect_session_usage(
                     wf.session_directory,
@@ -316,13 +311,13 @@ class TaskReportPublisher:
                 )
                 if not skip_baseline_copy:
                     snapshot_external_baseline_workspace(wf.session_directory)
-                return usage, snapshotted_harnesses
+                return usage
 
             captured_seq = max(1, self._dirty_seq)
             publication = asyncio.create_task(asyncio.to_thread(render_snapshot))
             # Invariant: Wait uncancelled for any in-flight staged replacement before propagating cancellation.
             try:
-                usage_snapshot, snapshotted_harnesses = await asyncio.shield(publication)
+                usage_snapshot = await asyncio.shield(publication)
             except asyncio.CancelledError:
                 await drain_tasks_uncancelled((publication,), cancel=False)
                 raise
@@ -333,9 +328,10 @@ class TaskReportPublisher:
                 merged_summary = wf.usage_ledger.merge_report_usage_snapshot(
                     usage_snapshot,
                     active_seconds=int(wf.task.elapsed_seconds),
-                    snapshotted_harnesses=snapshotted_harnesses,
                     post_close_shutdown=report_inputs.post_close_shutdown,
                 )
+                if effective_outcome is not None and not wf.shutting_down:
+                    wf.usage_ledger.schedule_portable_harness_snapshot()
                 await self.refresh_frontier_brief(outcome=effective_outcome)
                 self._flushed_seq = max(self._flushed_seq, captured_seq)
                 self._last_published_kb_sig = wf.knowledge_store.combined_signature()

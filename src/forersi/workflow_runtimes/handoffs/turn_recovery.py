@@ -1161,7 +1161,7 @@ async def _reset_or_purge_conversation_for_recovery(
     bound_nodes = agent.active_usage_node_ids() or agent.temporary_bound_node_ids
     if had_substantive_work:
         try:
-            agent.base_workflow.record_member_turn_usage(agent, node_ids=bound_nodes)
+            await agent.base_workflow.record_member_turn_usage_async(agent, node_ids=bound_nodes)
         except (OSError, ValueError, sqlite3.Error) as exc:
             logger.debug(
                 "Failed to record member turn usage before {} for {}: {}",
@@ -1189,7 +1189,7 @@ async def _reset_or_purge_conversation_for_recovery(
         )
     if had_substantive_work:
         try:
-            agent.base_workflow.record_member_turn_usage(agent, node_ids=bound_nodes)
+            await agent.base_workflow.record_member_turn_usage_async(agent, node_ids=bound_nodes)
         except (OSError, ValueError, sqlite3.Error) as exc:
             logger.debug(
                 "Failed to record member turn usage after {} for {}: {}",

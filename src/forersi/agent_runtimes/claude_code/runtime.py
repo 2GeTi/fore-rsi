@@ -9,7 +9,7 @@ import os
 import subprocess
 import sys
 import time
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Collection, Sequence
 from contextlib import suppress
 from dataclasses import replace
 from pathlib import Path
@@ -1329,10 +1329,17 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         )
 
     @classmethod
-    def snapshot_portable_storage(cls, workflow_directory: Path) -> bool:
+    def snapshot_portable_storage(
+        cls,
+        workflow_directory: Path,
+        *,
+        member_stems: Collection[str] | None = None,
+    ) -> bool:
         """Mirror unbound turn-1 headless transcripts and native subagent JSONLs into `workflow_directory`."""
         return snapshot_claude_portable_storage(
-            workflow_directory, cls.harness_dir(workflow_directory)
+            workflow_directory,
+            cls.harness_dir(workflow_directory),
+            member_stems=member_stems,
         )
 
     @classmethod

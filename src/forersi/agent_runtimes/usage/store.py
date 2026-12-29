@@ -865,24 +865,46 @@ def update_incremental_jsonl_ledger(
             --> fold any non-newline-terminated EOF JSON line onto a transient clone
     """
     try:
+        file_stat = path.stat()
+    except OSError:
+        if strict_io:
+            raise
+        return FileUsageSnapshot()
+
+    fast_key = (path, state_key)
+    with JSONL_CACHE_LOCK:
+        fast_cached = INCREMENTAL_FILE_STATE_CACHE.get(fast_key)
+        if (
+            fast_cached is not None
+            and fast_cached[0] == file_stat.st_ino
+            and fast_cached[1] == file_stat.st_mtime_ns
+            and fast_cached[2] == file_stat.st_size
+        ):
+            INCREMENTAL_FILE_STATE_CACHE.move_to_end(fast_key)
+            return fast_cached[4]
+
+    try:
         resolved = path.resolve()
-        file_stat = resolved.stat()
+        if resolved != path:
+            file_stat = resolved.stat()
     except OSError:
         if strict_io:
             raise
         return FileUsageSnapshot()
 
     cache_key = (resolved, state_key)
-    with JSONL_CACHE_LOCK:
-        cached = INCREMENTAL_FILE_STATE_CACHE.get(cache_key)
-        if (
-            cached is not None
-            and cached[0] == file_stat.st_ino
-            and cached[1] == file_stat.st_mtime_ns
-            and cached[2] == file_stat.st_size
-        ):
-            INCREMENTAL_FILE_STATE_CACHE.move_to_end(cache_key)
-            return cached[4]
+    if cache_key != fast_key:
+        with JSONL_CACHE_LOCK:
+            cached = INCREMENTAL_FILE_STATE_CACHE.get(cache_key)
+            if (
+                cached is not None
+                and cached[0] == file_stat.st_ino
+                and cached[1] == file_stat.st_mtime_ns
+                and cached[2] == file_stat.st_size
+            ):
+                INCREMENTAL_FILE_STATE_CACHE.move_to_end(cache_key)
+                INCREMENTAL_FILE_STATE_CACHE[fast_key] = cached
+                return cached[4]
 
     file_lock = FILE_STATE_LOCKS[hash(cache_key) % len(FILE_STATE_LOCKS)]
     with file_lock:
@@ -940,14 +962,17 @@ def update_incremental_jsonl_ledger(
         if not chunk:
             snapshot = ledger.snapshot()
             with JSONL_CACHE_LOCK:
-                INCREMENTAL_FILE_STATE_CACHE[cache_key] = (
+                entry_tuple = (
                     end_stat.st_ino,
                     end_stat.st_mtime_ns,
                     start_offset,
                     ledger,
                     snapshot,
                 )
+                INCREMENTAL_FILE_STATE_CACHE[cache_key] = entry_tuple
                 INCREMENTAL_FILE_STATE_CACHE.move_to_end(cache_key)
+                if fast_key != cache_key:
+                    INCREMENTAL_FILE_STATE_CACHE[fast_key] = entry_tuple
                 while len(INCREMENTAL_FILE_STATE_CACHE) > MAX_CACHED_TRANSCRIPTS:
                     INCREMENTAL_FILE_STATE_CACHE.popitem(last=False)
             return snapshot
@@ -969,14 +994,17 @@ def update_incremental_jsonl_ledger(
                     apply_record(ledger, parsed)
             committed_snapshot = ledger.snapshot()
             with JSONL_CACHE_LOCK:
-                INCREMENTAL_FILE_STATE_CACHE[cache_key] = (
+                entry_tuple = (
                     end_stat.st_ino,
                     end_stat.st_mtime_ns,
                     new_offset,
                     ledger,
                     committed_snapshot,
                 )
+                INCREMENTAL_FILE_STATE_CACHE[cache_key] = entry_tuple
                 INCREMENTAL_FILE_STATE_CACHE.move_to_end(cache_key)
+                if fast_key != cache_key:
+                    INCREMENTAL_FILE_STATE_CACHE[fast_key] = entry_tuple
                 while len(INCREMENTAL_FILE_STATE_CACHE) > MAX_CACHED_TRANSCRIPTS:
                     INCREMENTAL_FILE_STATE_CACHE.popitem(last=False)
             tail = chunk[last_newline + 1 :].strip()

@@ -122,7 +122,11 @@ from .inner_sessions import (
     sync_outer_inner_roles_to_managed_inners,
     sync_outer_operator_intent_to_inner,
 )
-from .inner_telemetry import collect_managed_inner_usages, combined_spend_telemetry
+from .inner_telemetry import (
+    collect_managed_inner_usages,
+    collect_managed_inner_usages_from_refs,
+    combined_spend_telemetry,
+)
 from .supervision_loop import run_supervision_subflow
 from .tools import CheckerAgent, CoordinatorAgent, SupervisorAgent
 
@@ -175,6 +179,7 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
         self.lead_subflow_concluded = False
         self.last_combined_budget_refresh_at = 0.0
         self._budget_refresh_in_progress = False
+        self._cached_inner_usage: tuple[TokenUsage, dict[str, TokenUsage]] | None = None
         self.auto_resumed_inner_quota_signatures: set[tuple[str, tuple[int, int]]] = set()
         self._cadence_synced_inners: set[Path] = set()
         self._pending_inner_roles_sync: dict[str, list[Any]] | None = None
@@ -883,6 +888,7 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
             return
         canonical, inner_dir = resolved
         self.checkpoint.active_inner_session = canonical
+        self._coupled_budget_dirty = True
         if inner_dir is not None:
             write_parent_outer_session_pointer(inner_dir, self.session_directory)
             sync_outer_operator_intent_to_inner(self, inner_dir)
@@ -900,6 +906,7 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
             self.checkpoint.managed_inner_sessions.append(canonical)
         if make_active:
             self.checkpoint.active_inner_session = canonical
+        self._coupled_budget_dirty = True
         if inner_dir is not None:
             from forersi.agent_runtimes.account_profiles import seed_child_session_oauth_profiles
 
@@ -1134,6 +1141,60 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
         """Publish `<session>/shared/upstream_graduation.md` for Infrastructure-layer graduation."""
         return write_upstream_graduation_handoff(self)
 
+    def _apply_coupled_session_budget_snapshot(
+        self,
+        eff: EffectiveSessionBudgetSnapshot | None,
+    ) -> EffectiveSessionBudgetSnapshot | None:
+        """Apply off-loop outer+inner spend snapshots across all stages, including active supervision."""
+        raw_inner_total: TokenUsage | None = None
+        raw_inner_by_harness: dict[str, TokenUsage] = {}
+        if eff is not None and eff.is_coupled:
+            # Extract inner spend from the unprojected snapshot before `super()` projects live outer
+            # deltas into `combined_usage.total.input_tokens` (leaving `cache_read` and `by_harness` unshifted).
+            raw_inner_total = eff.combined_usage.total.subtract(eff.own_usage.total)
+            raw_own_by_harness = normalize_harness_usage_map(eff.own_usage.by_harness)
+            raw_combined_by_harness = normalize_harness_usage_map(eff.combined_usage.by_harness)
+            raw_inner_by_harness = {
+                hk: delta
+                for hk, hu in raw_combined_by_harness.items()
+                if (delta := hu.subtract(raw_own_by_harness.get(hk, TokenUsage()))).total_tokens > 0
+                or delta.cost_usd > 0.0
+            }
+        applied = super()._apply_coupled_session_budget_snapshot(eff)
+        if (
+            applied is not None
+            and applied.is_coupled
+            and raw_inner_total is not None
+            and not self.shutting_down
+        ):
+            self._cached_inner_usage = (raw_inner_total, raw_inner_by_harness)
+            merged_total = applied.own_usage.total.add(raw_inner_total)
+            merged_by_harness = normalize_harness_usage_map(applied.own_usage.by_harness)
+            for hk, hu in raw_inner_by_harness.items():
+                merged_by_harness[hk] = merged_by_harness.get(hk, TokenUsage()).add(hu)
+            self.task.record_usage(
+                total_tokens=max(
+                    merged_total.total_tokens, applied.combined_usage.total.total_tokens
+                ),
+                cost_usd=max(merged_total.cost_usd, applied.combined_usage.total.cost_usd),
+                by_harness=merged_by_harness,
+                priced_tokens=max(
+                    merged_total.priced_tokens, applied.combined_usage.total.priced_tokens
+                ),
+                unpriced_tokens=max(
+                    merged_total.unpriced_tokens, applied.combined_usage.total.unpriced_tokens
+                ),
+            )
+            if self.task.should_stop:
+                self.operator_interrupt.set()
+            else:
+                for hk, reason in self.task.exhausted_harness_budgets().items():
+                    if hk not in self.agent_scheduler.exhausted_harnesses:
+                        self.subflow_tasks.create_task(
+                            self.handle_harness_budget_exhausted(hk, reason)
+                        )
+        return applied
+
     def on_usage_updated(
         self,
         summary: SessionUsageSummary,
@@ -1143,24 +1204,59 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
         """Enforce outer `token_budget` / `cost_budget` against outer plus managed inner spend."""
         if self.shutting_down:
             return
-        inner_total, inner_by_harness = (
-            precomputed_inner
-            if precomputed_inner is not None
-            else collect_managed_inner_usages(self)[:2]
-        )
+        if precomputed_inner is not None:
+            self._cached_inner_usage = precomputed_inner
+            inner_total, inner_by_harness = precomputed_inner
+        elif not self.checkpoint.managed_inner_sessions:
+            inner_total, inner_by_harness = TokenUsage(), {}
+        elif self._coupled_budget_watcher_active and self.active_event.is_set():
+            self._coupled_budget_dirty = True
+            inner_total, inner_by_harness = (
+                self._cached_inner_usage
+                if self._cached_inner_usage is not None
+                else (TokenUsage(), {})
+            )
+        else:
+            inner_total, inner_by_harness = collect_managed_inner_usages(self)[:2]
+            self._cached_inner_usage = (inner_total, inner_by_harness)
         merged_by_harness = normalize_harness_usage_map(summary.by_harness)
         for hk, hu in inner_by_harness.items():
             merged_by_harness[hk] = merged_by_harness.get(hk, TokenUsage()).add(hu)
+        combined_tokens = summary.total.total_tokens + inner_total.total_tokens
         combined_cost = summary.total.cost_usd + inner_total.cost_usd
+        combined_priced = summary.total.priced_tokens + inner_total.priced_tokens
+        combined_unpriced = summary.total.unpriced_tokens + inner_total.unpriced_tokens
+        coupled_eff: EffectiveSessionBudgetSnapshot | None = None
+        if (
+            self.checkpoint.managed_inner_sessions
+            and self._latest_coupled_budget_snapshot is not None
+            and self._latest_coupled_budget_snapshot.is_coupled
+        ):
+            coupled_eff = self._merge_coupled_budget_snapshot_monotonically(
+                self._latest_coupled_budget_snapshot,
+                own_override=summary,
+            )
+            combined_tokens = max(combined_tokens, coupled_eff.combined_usage.total.total_tokens)
+            combined_cost = max(combined_cost, coupled_eff.combined_usage.total.cost_usd)
+            combined_priced = max(combined_priced, coupled_eff.combined_usage.total.priced_tokens)
+            combined_unpriced = max(
+                combined_unpriced, coupled_eff.combined_usage.total.unpriced_tokens
+            )
+            for hk, hu in normalize_harness_usage_map(
+                coupled_eff.combined_usage.by_harness
+            ).items():
+                prev_h = merged_by_harness.get(hk)
+                merged_by_harness[hk] = hu if prev_h is None else prev_h.merge_max(hu)
         self.task.record_usage(
-            total_tokens=summary.total.total_tokens + inner_total.total_tokens,
+            total_tokens=combined_tokens,
             cost_usd=combined_cost,
             by_harness=merged_by_harness,
-            priced_tokens=summary.total.priced_tokens + inner_total.priced_tokens,
-            unpriced_tokens=summary.total.unpriced_tokens + inner_total.unpriced_tokens,
+            priced_tokens=combined_priced,
+            unpriced_tokens=combined_unpriced,
         )
         if self.task.should_stop or self._check_pause_at_cost_limit(
-            max(self.task.used_cost_usd, combined_cost)
+            max(self.task.used_cost_usd, combined_cost),
+            coupled_snapshot=coupled_eff,
         ):
             return
         for hk, reason in self.task.exhausted_harness_budgets().items():
@@ -1175,62 +1271,127 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
         """Poll merged outer+inner spend against `pause_at_cost_usd` during active supervision."""
         if self.pause_at_cost_usd is None or self.shutting_down:
             return
+        own_cost = (
+            self.cached_usage_summary.total.cost_usd
+            if self.cached_usage_summary is not None
+            else 0.0
+        )
+        inner_cost = (
+            self._cached_inner_usage[0].cost_usd if self._cached_inner_usage is not None else 0.0
+        )
+        fallback_cost = max(self.task.used_cost_usd, own_cost + inner_cost)
         if coupled_snapshot is not None and coupled_snapshot.is_coupled:
-            effective_cost = max(
-                self.task.used_cost_usd, coupled_snapshot.combined_usage.total.cost_usd
+            projected = self._merge_coupled_budget_snapshot_monotonically(
+                coupled_snapshot,
+                own_override=self.cached_usage_summary,
             )
-            if self._check_pause_at_cost_limit(effective_cost, coupled_snapshot=coupled_snapshot):
+            effective_cost = max(fallback_cost, projected.combined_usage.total.cost_usd)
+            if self._check_pause_at_cost_limit(effective_cost, coupled_snapshot=projected):
                 self.operator_interrupt.set()
             return
         if self.checkpoint.managed_inner_sessions:
+            if self._coupled_budget_watcher_active and self.active_event.is_set():
+                cached_eff = self._latest_coupled_budget_snapshot
+                if cached_eff is not None and cached_eff.is_coupled:
+                    projected = self._merge_coupled_budget_snapshot_monotonically(
+                        cached_eff,
+                        own_override=self.cached_usage_summary,
+                    )
+                    effective_cost = max(fallback_cost, projected.combined_usage.total.cost_usd)
+                    if self._check_pause_at_cost_limit(
+                        effective_cost, coupled_snapshot=projected
+                    ):
+                        self.operator_interrupt.set()
+                    return
+                self._coupled_budget_dirty = True
+                if self._check_pause_at_cost_limit(fallback_cost):
+                    self.operator_interrupt.set()
+                return
             self.refresh_combined_budget_usage()
         else:
             super()._poll_pause_at_cost_limit(coupled_snapshot=coupled_snapshot)
 
-    def _collect_combined_budget_poll_snapshot_sync(
+    @staticmethod
+    def _collect_combined_budget_poll_snapshot_readonly(
+        session_directory: Path,
+        *,
+        active_inner_ref: str,
+        managed_inner_refs: tuple[str, ...],
+        extra_reference_dirs: tuple[Path, ...],
+        cadence_synced_inners: frozenset[Path],
+        cached_outer_usage: SessionUsageSummary | None,
+    ) -> tuple[SessionUsageSummary, TokenUsage, dict[str, TokenUsage], tuple[Path, ...]]:
+        """Perform pure read-only outer+inner usage collection and unsynced-inner discovery off-loop."""
+        readonly_refs = extract_reference_session_directories(
+            session_directory,
+            extra_refs=extra_reference_dirs,
+        )
+        writable_inners = resolve_existing_inner_directories(
+            session_directory,
+            (active_inner_ref, *managed_inner_refs),
+            readonly_refs=readonly_refs,
+        )
+        unsynced_inners = tuple(
+            inner_dir for inner_dir in writable_inners if inner_dir not in cadence_synced_inners
+        )
+        inner_total, inner_by_harness, _ = collect_managed_inner_usages_from_refs(
+            session_directory,
+            managed_inner_refs,
+        )
+        disk_outer = collect_richer_session_usage(session_directory)
+        summary = select_richer_session_usage(disk_outer, cached_outer_usage)
+        return summary, inner_total, inner_by_harness, unsynced_inners
+
+    @staticmethod
+    def _find_due_inner_quota_resume_readonly(
+        session_directory: Path,
+        *,
+        inner_monitor: SessionMonitor,
+        config_auto_resume: bool,
+        managed_inner_refs: tuple[str, ...],
+        active_inner_ref: str | None,
+        auto_resumed_signatures: frozenset[tuple[str, tuple[int, int]]],
+    ) -> tuple[str, tuple[int, int], Path] | None:
+        """Inspect managed inner sessions read-only and return a due quota-resume target, if any."""
+        outer_auto_resume = bool(
+            config_auto_resume or effective_quota_auto_resume_enabled(session_directory)
+        )
+        for ref in managed_inner_refs:
+            with suppress(OSError, ValueError, RuntimeError):
+                snap = inner_monitor.snapshot(ref)
+                if snap is not None and snap.exists and snap.state == WorkflowState.RUNNING.value:
+                    return None
+        if not active_inner_ref:
+            return None
+        with suppress(OSError, ValueError, RuntimeError):
+            snap = inner_monitor.snapshot(active_inner_ref)
+            if snap is None or not snap.exists or snap.state != WorkflowState.STOPPED.value:
+                return None
+            inner_dir = Path(snap.session_directory).resolve()
+            due_sig = quota_auto_resume_due_signature(inner_dir, fallback_enabled=outer_auto_resume)
+            if due_sig is not None and (snap.session_name, due_sig) not in auto_resumed_signatures:
+                return snap.session_name, due_sig, inner_dir.parent
+        return None
+
+    def _apply_combined_budget_poll_on_loop(
         self,
-    ) -> tuple[SessionUsageSummary, TokenUsage, dict[str, TokenUsage]]:
-        """Sync managed inner cadence and read combined usage summaries off the event loop."""
-        for inner_dir in self.list_existing_managed_inner_directories():
+        summary: SessionUsageSummary,
+        inner_total: TokenUsage,
+        inner_by_harness: dict[str, TokenUsage],
+        unsynced_inners: Sequence[Path],
+    ) -> bool:
+        """Apply cadence syncs and merged usage on the event loop; return `True` if polling may continue."""
+        if self.shutting_down:
+            return False
+        for inner_dir in unsynced_inners:
             if inner_dir not in self._cadence_synced_inners:
                 sync_outer_cadence_to_managed_inner(self, inner_dir)
-        inner_total, inner_by_harness, _ = collect_managed_inner_usages(self)
-        disk_outer = collect_richer_session_usage(self.session_directory)
-        summary = select_richer_session_usage(disk_outer, self.cached_usage_summary)
-        return summary, inner_total, inner_by_harness
-
-    def _auto_resume_stopped_inner_if_quota_due_sync(self) -> None:
-        """Check whether the active paused managed inner session is due for quota auto-resume."""
-        outer_auto_resume = bool(
-            self.config.auto_resume_on_quota_reset
-            or effective_quota_auto_resume_enabled(self.session_directory)
-        )
-        for ref in tuple(self.checkpoint.managed_inner_sessions):
-            with suppress(OSError, ValueError, RuntimeError):
-                snap = self.inner_monitor.snapshot(ref)
-                if snap is not None and snap.exists and snap.state == WorkflowState.RUNNING.value:
-                    return
-        for ref in (
-            (self.checkpoint.active_inner_session,) if self.checkpoint.active_inner_session else ()
-        ):
-            with suppress(OSError, ValueError, RuntimeError):
-                snap = self.inner_monitor.snapshot(ref)
-                if snap is None or not snap.exists or snap.state != WorkflowState.STOPPED.value:
-                    continue
-                inner_dir = Path(snap.session_directory).resolve()
-                due_sig = quota_auto_resume_due_signature(
-                    inner_dir, fallback_enabled=outer_auto_resume
-                )
-                if (
-                    due_sig is not None
-                    and (snap.session_name, due_sig) not in self.auto_resumed_inner_quota_signatures
-                ):
-                    self.auto_resumed_inner_quota_signatures.add((snap.session_name, due_sig))
-                    spawn_detached_session_resume(
-                        snap.session_name,
-                        inner_dir.parent,
-                        preserve_pause_at_cost=True,
-                    )
+        richest_outer = select_richer_session_usage(summary, self.cached_usage_summary)
+        self.on_usage_updated(richest_outer, precomputed_inner=(inner_total, inner_by_harness))
+        if self.task.should_stop or self.shutting_down or self.stop_requested.is_set():
+            self.operator_interrupt.set()
+            return False
+        return True
 
     def refresh_combined_budget_usage(self, *, force: bool = False) -> None:
         """Poll managed inner `usage.json` synchronously for non-async callers."""
@@ -1240,15 +1401,45 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
         if not force and (now - self.last_combined_budget_refresh_at) < 2.5:
             return
         self.last_combined_budget_refresh_at = now
-        summary, inner_total, inner_by_harness = self._collect_combined_budget_poll_snapshot_sync()
-        self.on_usage_updated(summary, precomputed_inner=(inner_total, inner_by_harness))
-        if self.task.should_stop or self.shutting_down or self.stop_requested.is_set():
-            self.operator_interrupt.set()
+        summary, inner_total, inner_by_harness, unsynced_inners = (
+            self._collect_combined_budget_poll_snapshot_readonly(
+                self.session_directory,
+                active_inner_ref=self.checkpoint.active_inner_session or "",
+                managed_inner_refs=tuple(self.checkpoint.managed_inner_sessions),
+                extra_reference_dirs=tuple(ref.directory for ref in self.reference_sessions),
+                cadence_synced_inners=frozenset(self._cadence_synced_inners),
+                cached_outer_usage=self.cached_usage_summary,
+            )
+        )
+        if not self._apply_combined_budget_poll_on_loop(
+            summary, inner_total, inner_by_harness, unsynced_inners
+        ):
             return
-        self._auto_resume_stopped_inner_if_quota_due_sync()
+        due_resume = self._find_due_inner_quota_resume_readonly(
+            self.session_directory,
+            inner_monitor=self.inner_monitor,
+            config_auto_resume=bool(self.config.auto_resume_on_quota_reset),
+            managed_inner_refs=tuple(self.checkpoint.managed_inner_sessions),
+            active_inner_ref=self.checkpoint.active_inner_session,
+            auto_resumed_signatures=frozenset(self.auto_resumed_inner_quota_signatures),
+        )
+        if due_resume is None:
+            return
+        session_name, due_sig, output_parent = due_resume
+        resume_key = (session_name, due_sig)
+        if resume_key not in self.auto_resumed_inner_quota_signatures:
+            self.auto_resumed_inner_quota_signatures.add(resume_key)
+            try:
+                spawn_detached_session_resume(
+                    session_name,
+                    output_parent,
+                    preserve_pause_at_cost=True,
+                )
+            except (OSError, ValueError, RuntimeError):
+                self.auto_resumed_inner_quota_signatures.discard(resume_key)
 
     async def refresh_combined_budget_usage_async(self, *, force: bool = False) -> None:
-        """Poll managed inner `usage.json` and quota auto-resume off the asyncio event loop."""
+        """Poll managed inner `usage.json` and quota auto-resume off-loop with event-loop-only mutations."""
         if (
             self.shutting_down
             or not self.checkpoint.managed_inner_sessions
@@ -1261,16 +1452,55 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
         self.last_combined_budget_refresh_at = now
         self._budget_refresh_in_progress = True
         try:
-            summary, inner_total, inner_by_harness = await asyncio.to_thread(
-                self._collect_combined_budget_poll_snapshot_sync
+            active_ref = self.checkpoint.active_inner_session or ""
+            managed_refs = tuple(self.checkpoint.managed_inner_sessions)
+            extra_ref_dirs = tuple(ref.directory for ref in self.reference_sessions)
+            synced_inners = frozenset(self._cadence_synced_inners)
+            cached_outer = self.cached_usage_summary
+
+            summary, inner_total, inner_by_harness, unsynced_inners = await asyncio.to_thread(
+                self._collect_combined_budget_poll_snapshot_readonly,
+                self.session_directory,
+                active_inner_ref=active_ref,
+                managed_inner_refs=managed_refs,
+                extra_reference_dirs=extra_ref_dirs,
+                cadence_synced_inners=synced_inners,
+                cached_outer_usage=cached_outer,
             )
-            if self.shutting_down:
+            if not self._apply_combined_budget_poll_on_loop(
+                summary, inner_total, inner_by_harness, unsynced_inners
+            ):
                 return
-            self.on_usage_updated(summary, precomputed_inner=(inner_total, inner_by_harness))
-            if self.task.should_stop or self.shutting_down or self.stop_requested.is_set():
-                self.operator_interrupt.set()
+
+            due_resume = await asyncio.to_thread(
+                self._find_due_inner_quota_resume_readonly,
+                self.session_directory,
+                inner_monitor=self.inner_monitor,
+                config_auto_resume=bool(self.config.auto_resume_on_quota_reset),
+                managed_inner_refs=tuple(self.checkpoint.managed_inner_sessions),
+                active_inner_ref=self.checkpoint.active_inner_session,
+                auto_resumed_signatures=frozenset(self.auto_resumed_inner_quota_signatures),
+            )
+            if (
+                due_resume is None
+                or self.shutting_down
+                or self.task.should_stop
+                or self.stop_requested.is_set()
+            ):
                 return
-            await asyncio.to_thread(self._auto_resume_stopped_inner_if_quota_due_sync)
+            session_name, due_sig, output_parent = due_resume
+            resume_key = (session_name, due_sig)
+            if resume_key not in self.auto_resumed_inner_quota_signatures:
+                self.auto_resumed_inner_quota_signatures.add(resume_key)
+                try:
+                    await asyncio.to_thread(
+                        spawn_detached_session_resume,
+                        session_name,
+                        output_parent,
+                        preserve_pause_at_cost=True,
+                    )
+                except (OSError, ValueError, RuntimeError):
+                    self.auto_resumed_inner_quota_signatures.discard(resume_key)
         finally:
             self._budget_refresh_in_progress = False
 

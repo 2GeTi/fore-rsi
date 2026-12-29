@@ -75,12 +75,14 @@ from forersi.workflows.task.default.overlay import (
 )
 
 from .checkpoint import MIN_OUTER_WAKE_EVENTS, FirstLapHypothesis
+from .inner_sessions import resolve_existing_inner_directories
 
 if TYPE_CHECKING:
     from .workflow import RsiDefaultWorkflow
 
 __all__ = [
     "collect_managed_inner_usages",
+    "collect_managed_inner_usages_from_refs",
     "combined_spend_telemetry",
     "compute_first_lap_slot_summary",
     "derive_inner_verification_horizon_seconds",
@@ -618,21 +620,22 @@ def _resolve_stable_fallback_workflow_dir(
 # ------------------------------------------------------------------
 
 
-def collect_managed_inner_usages(
-    workflow: RsiDefaultWorkflow,
+def collect_managed_inner_usages_from_refs(
+    session_directory: Path,
+    managed_inner_refs: Sequence[str],
 ) -> tuple[TokenUsage, dict[str, TokenUsage], dict[Path, SessionUsageSummary]]:
-    """Collect `TokenUsage` totals across detached managed inner sessions."""
-    if not workflow.checkpoint.managed_inner_sessions:
+    """Collect `TokenUsage` totals across managed inner session refs using immutable read-only inputs."""
+    if not managed_inner_refs:
         return TokenUsage(), {}, {}
     subworkflow_dirs = {
-        b.directory.resolve() for b in discover_session_subworkflows(workflow.session_directory)
+        b.directory.resolve() for b in discover_session_subworkflows(session_directory)
     }
     usage_by_dir: dict[Path, SessionUsageSummary] = {}
     extra_total = TokenUsage()
     extra_by_harness: dict[str, TokenUsage] = {}
-    for resolved in workflow.list_existing_managed_inner_directories(
-        exclude_references=False,
-        include_active=False,
+    for resolved in resolve_existing_inner_directories(
+        session_directory,
+        managed_inner_refs,
     ):
         if resolved in subworkflow_dirs:
             continue
@@ -642,6 +645,16 @@ def collect_managed_inner_usages(
         for hk, hu in normalize_harness_usage_map(chosen.by_harness).items():
             extra_by_harness[hk] = extra_by_harness.get(hk, TokenUsage()).add(hu)
     return extra_total, extra_by_harness, usage_by_dir
+
+
+def collect_managed_inner_usages(
+    workflow: RsiDefaultWorkflow,
+) -> tuple[TokenUsage, dict[str, TokenUsage], dict[Path, SessionUsageSummary]]:
+    """Collect `TokenUsage` totals across detached managed inner sessions."""
+    return collect_managed_inner_usages_from_refs(
+        workflow.session_directory,
+        tuple(workflow.checkpoint.managed_inner_sessions),
+    )
 
 
 def combined_spend_telemetry(workflow: RsiDefaultWorkflow) -> dict[str, object]:

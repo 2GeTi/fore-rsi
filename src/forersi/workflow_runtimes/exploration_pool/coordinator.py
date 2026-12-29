@@ -419,7 +419,7 @@ class BaseCoordinatorAgent(BaseAgent):
         self.operator_rotation_requested = False
         try:
             with suppress(OSError, ValueError, sqlite3.Error):
-                self.workflow.record_member_turn_usage(self)
+                await self.workflow.record_member_turn_usage_async(self)
             briefing = self.build_coordinator_handoff_briefing()
             reset_ok = await self.reset_conversation(allow_operator_chat_reset=True)
             if not reset_ok:

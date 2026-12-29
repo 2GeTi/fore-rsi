@@ -240,7 +240,7 @@ class TaskPoolWorkflow(BaseWorkflow):
             )
             await self.report_publisher.publish_task_report(outcome=outcome_text)
         else:
-            self.flush_usage(
+            await self.flush_usage_async(
                 active_seconds=self.task.elapsed_seconds,
                 items=(self.exploration_pool.list() if self.has_owned_exploration_pool() else ()),
                 force=True,
@@ -1160,6 +1160,8 @@ class TaskPoolWorkflow(BaseWorkflow):
         if self.standby:
             self.standby = False
             self.resume = True
+        if not self.storage_abandoned:
+            await self.usage_ledger.ensure_node_usage_loaded_async()
         if self.on_resumed is not None:
             self.on_resumed()
         if self.coordinator is not None and self.coordinator.state in (

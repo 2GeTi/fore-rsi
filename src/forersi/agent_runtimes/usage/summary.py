@@ -374,7 +374,7 @@ def collect_single_member_usage(
 ) -> MemberUsage | None:
     """Collect cumulative token usage and USD cost for one `(workgroup, agent, harness)` in O(1).
 
-    Called by `BaseWorkflow.record_member_turn_usage` at the end of each agent turn so large
+    Called by `BaseWorkflow.record_member_turn_usage_async` at the end of each agent turn so large
     sessions avoid scanning sibling transcripts on every settled turn while summing active and
     archived transcripts across `reset_conversation()` rotations.
     """

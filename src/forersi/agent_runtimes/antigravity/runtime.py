@@ -13,7 +13,7 @@ import shutil
 import subprocess
 import sys
 import time
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from contextlib import suppress
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -1367,9 +1367,17 @@ class AntigravityAgentRuntime(AgentRuntime):
         remove_agy_workflow_storage(workflow_directory, cls.harness_dir(workflow_directory))
 
     @classmethod
-    def snapshot_portable_storage(cls, workflow_directory: Path) -> bool:
+    def snapshot_portable_storage(
+        cls,
+        workflow_directory: Path,
+        *,
+        member_stems: Collection[str] | None = None,
+    ) -> bool:
         """Mirror unlinked `~/.gemini/*/brain/<uuid>` root and subagent logs into `<session>/runtime/harnesses/agy/`."""
-        return snapshot_agy_portable_storage(cls.harness_dir(workflow_directory))
+        return snapshot_agy_portable_storage(
+            cls.harness_dir(workflow_directory),
+            member_stems=member_stems,
+        )
 
     @classmethod
     def reconcile_relocated_storage(cls, workflow_directory: Path) -> bool:

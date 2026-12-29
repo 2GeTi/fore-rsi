@@ -618,7 +618,7 @@ class SidecarCheckerWorkflow(
     async def retire_faulted_checker_seat(self, checker: CheckerAgent) -> None:
         """Archive `checker`'s usage/transcript and rotate its seat name onto a fresh successor."""
         with suppress(OSError, ValueError):
-            self.record_member_turn_usage(checker)
+            await self.record_member_turn_usage_async(checker)
         prior_name = checker.agent_name
         checker_group = checker.workgroup
         next_name = checker_group.allocate_successor_member_name(prior_name)

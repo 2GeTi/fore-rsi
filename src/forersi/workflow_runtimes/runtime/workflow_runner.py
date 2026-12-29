@@ -518,15 +518,28 @@ class WorkflowRunner:
                 self.write_session_record(final_state, record_proc)
             return final_state
         finally:
+            caught_flush_cancel = False
             if (
                 not self.workflow.standby
                 and not self.workflow.storage_abandoned
                 and self.record_path.is_file()
             ):
-                with suppress(OSError, ValueError):
-                    self.workflow.flush_usage(force=True)
+
+                # Break import cycle with quota_monitor -> subworkflows -> run_settlement.
+                from forersi.workflow_runtimes.runtime.run_settlement import (
+                    drain_tasks_uncancelled,
+                )
+
+                async def _flush_final_usage() -> None:
+                    with suppress(OSError, ValueError):
+                        await self.workflow.flush_usage_async(force=True)
+
+                flush_task = asyncio.create_task(_flush_final_usage())
+                caught_flush_cancel = await drain_tasks_uncancelled((flush_task,), cancel=False)
             self.host_process = None
             stop_request.unlink(missing_ok=True)
+            if caught_flush_cancel:
+                raise asyncio.CancelledError()
 
     # ------------------------------------------------------------------
     # Canonical session directory, process identity, and read-only queries

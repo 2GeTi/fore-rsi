@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+from collections.abc import Collection
 from contextlib import suppress
 from pathlib import Path
 from uuid import UUID, uuid4
@@ -453,10 +454,22 @@ def snapshot_claude_member_transcript(
     )
 
 
-def snapshot_claude_portable_storage(workflow_directory: Path, claude_directory: Path) -> bool:
+def snapshot_claude_portable_storage(
+    workflow_directory: Path,
+    claude_directory: Path,
+    *,
+    member_stems: Collection[str] | None = None,
+) -> bool:
     """Mirror unbound Turn-1 headless transcripts and native subagent JSONLs into `claude_directory`."""
     resolved_workflow = workflow_directory.resolve()
     if not owns_native_harness_storage(resolved_workflow) or not claude_directory.is_dir():
+        return True
+    stem_filter = (
+        frozenset(s.strip() for s in member_stems if s and s.strip())
+        if member_stems is not None
+        else None
+    )
+    if stem_filter is not None and not stem_filter:
         return True
     default_profile = resolve_profile_config_dir("claude")
     all_ok = True
@@ -470,6 +483,8 @@ def snapshot_claude_portable_storage(workflow_directory: Path, claude_directory:
     bindings: list[tuple[str, dict[str, object], bool]] = []
     for record_file in record_files:
         stem, _ = _canonical_anchor_session_record(claude_directory, record_file)
+        if stem_filter is not None and stem not in stem_filter:
+            continue
         try:
             parsed = json.loads(record_file.read_text(encoding="utf-8"))
         except (OSError, UnicodeError, ValueError) as error:
@@ -483,6 +498,8 @@ def snapshot_claude_portable_storage(workflow_directory: Path, claude_directory:
         bindings.append((stem, parsed, False))
     for history_file in history_files:
         stem = history_file.name.removesuffix(".history-sessions")
+        if stem_filter is not None and stem not in stem_filter:
+            continue
         seen_lines: set[str] = set()
         try:
             rows = read_jsonl_objects(history_file)

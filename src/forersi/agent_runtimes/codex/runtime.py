@@ -11,7 +11,7 @@ import re
 import sqlite3
 import subprocess
 import tomllib
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from contextlib import suppress
 from dataclasses import replace
 from pathlib import Path
@@ -1105,10 +1105,17 @@ class CodexAgentRuntime(AgentRuntime):
         )
 
     @classmethod
-    def snapshot_portable_storage(cls, workflow_directory: Path) -> bool:
+    def snapshot_portable_storage(
+        cls,
+        workflow_directory: Path,
+        *,
+        member_stems: Collection[str] | None = None,
+    ) -> bool:
         """Snapshot external Codex rollout JSONL files and thread history into `workflow_directory`."""
         return snapshot_codex_portable_storage(
-            workflow_directory, cls.harness_dir(workflow_directory)
+            workflow_directory,
+            cls.harness_dir(workflow_directory),
+            member_stems=member_stems,
         )
 
     @classmethod

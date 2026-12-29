@@ -350,8 +350,8 @@ async def execute_workflow_run(workflow: BaseWorkflow, workspace_id: str) -> Wor
                 workflow.cache_directory,
                 exc,
             )
-    if workflow.resume:
-        workflow.usage_ledger.ensure_node_usage_loaded()
+    if not workflow.standby and not workflow.storage_abandoned:
+        await workflow.usage_ledger.ensure_node_usage_loaded_async()
     if workflow.resume or workflow.standby:
         try:
             await workflow.refresh_member_tool_calls(include_saved=True)
@@ -403,7 +403,7 @@ async def execute_workflow_run(workflow: BaseWorkflow, workspace_id: str) -> Wor
                 workflow,
                 fallback_outcome=raw_outcome,
             )
-            workflow.usage_ledger.flush_pending_usage()
+            await workflow.usage_ledger.drain_pending_usage_writes()
             final_paused = settlement_ctl.is_pausing(workflow, raw_outcome=settled_state)
             workflow.pausing_on_shutdown = final_paused
             if final_paused:

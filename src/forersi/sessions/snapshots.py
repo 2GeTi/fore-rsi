@@ -15,6 +15,7 @@ import json
 import shutil
 import sqlite3
 import tempfile
+from collections.abc import Collection, Mapping
 from contextlib import closing, suppress
 from pathlib import Path
 
@@ -341,41 +342,96 @@ def _snapshot_external_baseline_workspace_checked(
     return copied, meta_ok
 
 
-def snapshot_portable_harness_storage(session_directory: Path) -> bool:
-    """Snapshot external native CLI transcripts into `session_directory` and any child `subworkflows/*`."""
-    return _snapshot_portable_harness_storage_checked(session_directory, stamp_marker=True)
+def snapshot_portable_harness_storage(
+    session_directory: Path,
+    *,
+    dirty_members: Mapping[str, Collection[str]] | None = None,
+    dirty_subworkflows: Collection[str] | None = None,
+) -> bool:
+    """Snapshot external native CLI transcripts into `session_directory` and child `subworkflows/*`.
+
+    When `dirty_members` / `dirty_subworkflows` are provided (periodic background snapshots),
+    mirrors only the mutated `(harness, member_stem)` pairs on `session_directory` and the
+    mutated child subworkflow directories. When omitted (startup and shutdown full drains),
+    performs a complete pass across every harness and subworkflow. Returns `True` only when every
+    attempted harness snapshot and marker write succeeded.
+    """
+    return _snapshot_portable_harness_storage_checked(
+        session_directory,
+        stamp_marker=(dirty_members is None and dirty_subworkflows is None),
+        dirty_members=dirty_members,
+        dirty_subworkflows=dirty_subworkflows,
+    )
 
 
 def _snapshot_portable_harness_storage_checked(
     session_directory: Path,
     *,
     stamp_marker: bool,
+    dirty_members: Mapping[str, Collection[str]] | None = None,
+    dirty_subworkflows: Collection[str] | None = None,
 ) -> bool:
     """Snapshot native CLI transcripts and optionally stamp `.host-location.json` only on full success."""
     session_root = session_directory.resolve()
     root_runtime = session_root / WorkflowConfig.RUNTIME_DIR_NAME
     root_marker = root_runtime / HOST_LOCATION_MARKER_NAME
-    workflow_targets = [session_root]
+
+    normalized_dirty_members: dict[str, frozenset[str]] | None = None
+    if dirty_members is not None:
+        staged: dict[str, set[str]] = {}
+        for raw_key, stems in dirty_members.items():
+            clean_stems = {str(s).strip() for s in stems if isinstance(s, str) and s.strip()}
+            if not clean_stems:
+                continue
+            norm_key = raw_key.strip().lower()
+            if norm_key == "antigravity":
+                norm_key = "agy"
+            elif norm_key == "claude_code":
+                norm_key = "claude"
+            staged.setdefault(norm_key, set()).update(clean_stems)
+        normalized_dirty_members = {k: frozenset(v) for k, v in staged.items()}
+
+    dirty_sub_set: frozenset[str] | None = (
+        frozenset(s.strip() for s in dirty_subworkflows if s and s.strip())
+        if dirty_subworkflows is not None
+        else None
+    )
+
+    workflow_targets: list[tuple[Path, dict[str, frozenset[str]] | None]] = []
+    if normalized_dirty_members is None or normalized_dirty_members:
+        workflow_targets.append((session_root, normalized_dirty_members))
     subworkflows_root = session_root / WorkflowConfig.SUBWORKFLOWS_DIR_NAME
     all_ok = True
-    if subworkflows_root.is_dir():
+    if subworkflows_root.is_dir() and (dirty_sub_set is None or dirty_sub_set):
         try:
             for child_dir in sorted(subworkflows_root.iterdir()):
-                if child_dir.is_dir():
-                    workflow_targets.append(child_dir.resolve())
+                if not child_dir.is_dir():
+                    continue
+                if dirty_sub_set is not None and child_dir.name not in dirty_sub_set:
+                    continue
+                workflow_targets.append((child_dir.resolve(), None))
         except OSError as error:
             logger.warning("Failed to list subworkflows under {}: {}", subworkflows_root, error)
             all_ok = False
 
-    for target_dir in workflow_targets:
+    for target_dir, member_filter in workflow_targets:
         harnesses_root = (
             target_dir / WorkflowConfig.RUNTIME_DIR_NAME / WorkflowConfig.HARNESSES_DIR_NAME
         )
         for harness_key, storage_subdir in HARNESS_STORAGE_DIRS.items():
+            if member_filter is not None:
+                stems_for_harness = member_filter.get(storage_subdir)
+                if not stems_for_harness:
+                    continue
+            else:
+                stems_for_harness = None
             if harness_key == "codex" or (harnesses_root / storage_subdir).is_dir():
                 try:
                     if (
-                        get_agent_runtime_class(harness_key).snapshot_portable_storage(target_dir)
+                        get_agent_runtime_class(harness_key).snapshot_portable_storage(
+                            target_dir,
+                            member_stems=stems_for_harness,
+                        )
                         is False
                     ):
                         all_ok = False

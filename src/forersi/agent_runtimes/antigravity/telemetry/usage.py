@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import time
 from collections import OrderedDict
@@ -21,6 +22,7 @@ from forersi.agent_runtimes.antigravity.telemetry.record_file import (
     can_use_native_agy_brain,
     is_link_or_junction,
     iter_unlinked_agy_profile_brain_dirs,
+    read_agy_foreign_host_ids,
 )
 from forersi.agent_runtimes.ephemeral import iter_jsonl_dicts
 from forersi.agent_runtimes.usage.pricing import ModelPricing, int_field
@@ -61,8 +63,10 @@ AGY_SUBAGENT_CREATED_RE = re.compile(
 )
 AGY_MESSAGE_SENT_RE = re.compile(r'Message sent to "([0-9a-fA-F-]{36})"')
 AGY_SYSTEM_SENDER_RE = re.compile(r"\bsender=([0-9a-fA-F-]{36})\b")
-AGY_SESSION_USAGE_CACHE: OrderedDict[tuple[object, ...], tuple[MemberUsage, ...]] = OrderedDict()
 _AGY_TRANSCRIPT_PATH_CACHE: OrderedDict[tuple[Path | None, str | None, str], tuple[float, Path]] = (
+    OrderedDict()
+)
+_AGY_BINDING_TEXT_CACHE: OrderedDict[Path, tuple[tuple[int, int, int] | None, str | None]] = (
     OrderedDict()
 )
 
@@ -174,7 +178,11 @@ class AgySubagentCursor:
             all_children = dict.fromkeys(
                 (
                     *self.known_ids,
-                    *discover_agy_descendant_ids(self.known_ids, agy_dir=agy_dir),
+                    *discover_agy_descendant_ids(
+                        self.known_ids,
+                        agy_dir=agy_dir,
+                        member_stem=id_file.stem,
+                    ),
                 )
             )
             for cid in all_children:
@@ -244,60 +252,50 @@ def collect_agy_members(
     role_sig: tuple[tuple[str, str], ...] = (),
     pricing_sig: tuple[tuple[str, ModelPricing], ...] = (),
 ) -> list[MemberUsage]:
-    """Scan Antigravity `PLANNER_RESPONSE` entries across archived and active member conversations."""
+    """Scan Antigravity `PLANNER_RESPONSE` entries across archived and active member conversations.
+
+    Relies directly on per-member `MEMBER_USAGE_CACHE` + stat-cached binding reads so mutating
+    1 active seat only re-parses that 1 seat instead of doing a double full-directory scan.
+    """
+    _ = role_sig
     agy_dir = harnesses_root / "agy"
     if not agy_dir.is_dir():
         return []
-
-    agy_sig = build_agy_dir_signature(
-        agy_dir,
-        pricing_overrides=pricing_overrides,
-        pricing_sig=pricing_sig,
-    )
-    agy_cache_key = (agy_dir, agy_sig, role_sig, pricing_sig) if agy_sig is not None else None
-    if agy_cache_key is not None:
-        with JSONL_CACHE_LOCK:
-            if (cached_agy := AGY_SESSION_USAGE_CACHE.get(agy_cache_key)) is not None:
-                AGY_SESSION_USAGE_CACHE.move_to_end(agy_cache_key)
-                return list(cached_agy)
+    resolved_agy_dir = agy_dir.resolve()
 
     discovered: dict[tuple[str, str], str] = {}
-    had_lock_deferral = agy_sig is None
+    scope_files_by_stem: dict[str, list[Path]] = {}
     try:
-        entries = list(agy_dir.iterdir())
+        entries = list(resolved_agy_dir.iterdir())
     except OSError:
         return []
     for entry in entries:
         parsed = decode_member_entry(entry.name)
         if parsed is None or parsed[2] is None:
             continue
-        if parsed[2] not in ("id", "history-ids") and not parsed[2].endswith(".id"):
+        ext = parsed[2]
+        if ext not in ("id", "history-ids") and not ext.endswith(".id"):
             continue
         workgroup, agent, _ = parsed
-        discovered.setdefault((workgroup, agent), encode_member_stem(workgroup, agent))
+        stem = encode_member_stem(workgroup, agent)
+        discovered.setdefault((workgroup, agent), stem)
+        if ext.startswith("scope-") and ext.endswith(".id"):
+            scope_files_by_stem.setdefault(stem, []).append(entry)
 
     results: list[MemberUsage] = []
     for (workgroup, agent), stem in sorted(discovered.items()):
-        built, deferred = _collect_agy_member_with_status(
-            agy_dir,
+        built, _ = _collect_agy_member_with_status(
+            resolved_agy_dir,
             stem,
             workgroup,
             agent,
             role_lookup,
             pricing_overrides,
             pricing_sig=pricing_sig,
+            known_scope_files=tuple(sorted(scope_files_by_stem.get(stem, ()))),
         )
-        if deferred:
-            had_lock_deferral = True
         if built is not None:
             results.append(built)
-
-    if agy_cache_key is not None and not had_lock_deferral:
-        with JSONL_CACHE_LOCK:
-            AGY_SESSION_USAGE_CACHE[agy_cache_key] = tuple(results)
-            AGY_SESSION_USAGE_CACHE.move_to_end(agy_cache_key)
-            while len(AGY_SESSION_USAGE_CACHE) > 256:
-                AGY_SESSION_USAGE_CACHE.popitem(last=False)
     return results
 
 
@@ -312,8 +310,10 @@ def collect_single_agy_member(
     pricing_sig: tuple[tuple[str, ModelPricing], ...] = (),
 ) -> MemberUsage | None:
     """Scan archived and active transcripts for one Antigravity member in O(1) fleet time."""
+    if not agy_dir.is_dir():
+        return None
     built, _ = _collect_agy_member_with_status(
-        agy_dir,
+        agy_dir.resolve(),
         member_stem,
         workgroup,
         agent,
@@ -322,6 +322,38 @@ def collect_single_agy_member(
         pricing_sig=pricing_sig,
     )
     return built
+
+
+def _read_binding_text_cached_strict(
+    path: Path,
+) -> tuple[str | None, tuple[int, int, int] | None]:
+    """Read optional binding text using an `(ino, mtime_ns, size)` cache, preserving strict lock semantics."""
+    try:
+        file_stat = path.stat()
+    except FileNotFoundError:
+        return None, None
+    sig = (file_stat.st_ino, file_stat.st_mtime_ns, file_stat.st_size)
+    with JSONL_CACHE_LOCK:
+        cached = _AGY_BINDING_TEXT_CACHE.get(path)
+        if cached is not None and cached[0] == sig:
+            _AGY_BINDING_TEXT_CACHE.move_to_end(path)
+            return cached[1], sig
+    try:
+        with path.open("rb") as handle:
+            open_stat = os.fstat(handle.fileno())
+            raw = handle.read()
+    except FileNotFoundError:
+        if stat_sig(path) is not None:
+            raise
+        return None, None
+    text = raw.decode("utf-8", errors="replace")
+    actual_sig = (open_stat.st_ino, open_stat.st_mtime_ns, open_stat.st_size)
+    with JSONL_CACHE_LOCK:
+        _AGY_BINDING_TEXT_CACHE[path] = (actual_sig, text)
+        _AGY_BINDING_TEXT_CACHE.move_to_end(path)
+        while len(_AGY_BINDING_TEXT_CACHE) > 4096:
+            _AGY_BINDING_TEXT_CACHE.popitem(last=False)
+    return text, actual_sig
 
 
 def _collect_agy_member_with_status(
@@ -333,6 +365,7 @@ def _collect_agy_member_with_status(
     pricing_overrides: Mapping[str, ModelPricing],
     *,
     pricing_sig: tuple[tuple[str, ModelPricing], ...] = (),
+    known_scope_files: tuple[Path, ...] | None = None,
 ) -> tuple[MemberUsage | None, bool]:
     """Return `(member_usage, deferred_on_io_lock)` for one Antigravity member."""
     if not agy_dir.is_dir():
@@ -342,9 +375,30 @@ def _collect_agy_member_with_status(
     cost_file = entry.with_suffix(".cost.json")
 
     try:
-        active_conversation_id, history_conversation_ids = read_agy_member_ids(entry, strict=True)
-        acp_cost_usd = read_acp_usd_cost(cost_file, strict=True)
-        scope_files = tuple(sorted(agy_dir.glob(f"{member_stem}.scope-*.id")))
+        scope_files = (
+            known_scope_files
+            if known_scope_files is not None
+            else tuple(sorted(agy_dir.glob(f"{member_stem}.scope-*.id")))
+        )
+        raw_conv, entry_sig = _read_binding_text_cached_strict(entry)
+        active_conversation_id = raw_conv.strip() if raw_conv else ""
+        raw_history, history_sig = _read_binding_text_cached_strict(history_file)
+        history_conversation_ids = (
+            [line.strip() for line in raw_history.splitlines() if line.strip()]
+            if raw_history
+            else []
+        )
+        scope_sigs: list[tuple[Path, tuple[int, int, int] | None]] = []
+        for scope_file in scope_files:
+            raw_scope, scope_sig = _read_binding_text_cached_strict(scope_file)
+            if raw_scope is None:
+                raise FileNotFoundError(scope_file)
+            scope_sigs.append((scope_file, scope_sig))
+            stashed_cid = raw_scope.strip()
+            if stashed_cid and stashed_cid not in history_conversation_ids:
+                history_conversation_ids.append(stashed_cid)
+        raw_cost, cost_sig = _read_binding_text_cached_strict(cost_file)
+        acp_cost_usd = _parse_acp_usd_cost(raw_cost)
     except OSError:
         return None, True
     if not active_conversation_id and not history_conversation_ids and acp_cost_usd is None:
@@ -371,6 +425,7 @@ def _collect_agy_member_with_status(
             for subagent_id in discover_agy_descendant_ids(
                 root_conversation_ids,
                 agy_dir=agy_dir,
+                member_stem=member_stem,
                 pricing_overrides=pricing_overrides,
                 pricing_sig=pricing_sig,
                 strict_io=True,
@@ -391,10 +446,10 @@ def _collect_agy_member_with_status(
     cache_key = (
         "agy",
         entry,
-        stat_sig(entry),
-        stat_sig(history_file),
-        tuple((scope_file, stat_sig(scope_file)) for scope_file in scope_files),
-        stat_sig(cost_file),
+        entry_sig,
+        history_sig,
+        tuple(scope_sigs),
+        cost_sig,
         tuple(
             (conversation_id, stat_sig(transcript_path))
             for conversation_id, transcript_path in root_sources
@@ -465,22 +520,47 @@ def find_agy_transcript(
     member_stem: str | None = None,
 ) -> Path | None:
     """Locate Antigravity's `transcript.jsonl` in workflow-owned `conversations/` or `~/.gemini`."""
+    raw_cache_key = (agy_dir, member_stem, conversation_id)
+    now_mono = time.monotonic()
+    cached_path: Path | None = None
+    with JSONL_CACHE_LOCK:
+        cached = _AGY_TRANSCRIPT_PATH_CACHE.get(raw_cache_key)
+        if cached is not None and (now_mono - cached[0]) < 10.0:
+            _AGY_TRANSCRIPT_PATH_CACHE.move_to_end(raw_cache_key)
+            cached_path = cached[1]
+    if cached_path is not None:
+        if cached_path.is_file():
+            return cached_path
+        with JSONL_CACHE_LOCK:
+            if (
+                (cur := _AGY_TRANSCRIPT_PATH_CACHE.get(raw_cache_key)) is not None
+                and cur[1] == cached_path
+            ):
+                _AGY_TRANSCRIPT_PATH_CACHE.pop(raw_cache_key, None)
+
     resolved_agy = agy_dir.resolve() if agy_dir is not None else None
     cache_key = (resolved_agy, member_stem, conversation_id)
-    now_mono = time.monotonic()
-    with JSONL_CACHE_LOCK:
-        cached = _AGY_TRANSCRIPT_PATH_CACHE.get(cache_key)
-        if cached is not None and (now_mono - cached[0]) < 10.0 and cached[1].is_file():
-            _AGY_TRANSCRIPT_PATH_CACHE.move_to_end(cache_key)
-            return cached[1]
-        if member_stem is None and resolved_agy is not None:
-            stem_less = _AGY_TRANSCRIPT_PATH_CACHE.get((resolved_agy, None, conversation_id))
-            if (
-                stem_less is not None
-                and (now_mono - stem_less[0]) < 10.0
-                and stem_less[1].is_file()
-            ):
-                return stem_less[1]
+    if cache_key != raw_cache_key:
+        cached_resolved: Path | None = None
+        cached_entry: tuple[float, Path] | None = None
+        with JSONL_CACHE_LOCK:
+            cached = _AGY_TRANSCRIPT_PATH_CACHE.get(cache_key)
+            if cached is not None and (now_mono - cached[0]) < 10.0:
+                _AGY_TRANSCRIPT_PATH_CACHE.move_to_end(cache_key)
+                cached_resolved = cached[1]
+                cached_entry = cached
+        if cached_resolved is not None:
+            if cached_resolved.is_file():
+                if cached_entry is not None:
+                    with JSONL_CACHE_LOCK:
+                        _AGY_TRANSCRIPT_PATH_CACHE[raw_cache_key] = cached_entry
+                return cached_resolved
+            with JSONL_CACHE_LOCK:
+                if (
+                    (cur := _AGY_TRANSCRIPT_PATH_CACHE.get(cache_key)) is not None
+                    and cur[1] == cached_resolved
+                ):
+                    _AGY_TRANSCRIPT_PATH_CACHE.pop(cache_key, None)
 
     rel_log = Path(".system_generated") / "logs" / "transcript.jsonl"
     owned_match: Path | None = None
@@ -499,28 +579,53 @@ def find_agy_transcript(
                     break
     chosen = owned_match
     native_root = resolve_host_home() / ".gemini"
+    foreign_ids = read_agy_foreign_host_ids(resolved_agy) if resolved_agy is not None else None
     candidate_brains = [
         *(native_root / store / "brain" / conversation_id for store in AGY_BRAIN_STORES),
         *(brain_root / conversation_id for brain_root in iter_unlinked_agy_profile_brain_dirs()),
     ]
+    has_unlinked_native = False
     for native_brain in candidate_brains:
-        if not can_use_native_agy_brain(conversation_id, native_brain, agy_dir=resolved_agy):
-            continue
-        if owned_match is not None and is_link_or_junction(native_brain):
+        is_linked = is_link_or_junction(native_brain)
+        if owned_match is not None and is_linked:
             continue
         candidate = native_brain / rel_log
-        if candidate.is_file():
-            if owned_match is None:
+        native_dir_exists = not is_linked and native_brain.is_dir()
+        candidate_exists = candidate.is_file()
+        if not native_dir_exists and not candidate_exists:
+            continue
+        if not can_use_native_agy_brain(
+            conversation_id,
+            native_brain,
+            agy_dir=resolved_agy,
+            foreign_ids=foreign_ids,
+        ):
+            continue
+        if native_dir_exists:
+            has_unlinked_native = True
+        if not candidate_exists:
+            continue
+        if owned_match is None:
+            chosen = candidate.resolve()
+            break
+        with suppress(OSError):
+            if candidate.stat().st_size >= owned_match.stat().st_size:
                 chosen = candidate.resolve()
                 break
-            with suppress(OSError):
-                if candidate.stat().st_size > owned_match.stat().st_size:
-                    chosen = candidate.resolve()
-                    break
-    if chosen is not None:
+    # Skip 10s path caching when an unlinked native brain coexists with a mirrored copy so
+    # newly appended native turns are never masked by a stale mirror path.
+    if has_unlinked_native:
+        with JSONL_CACHE_LOCK:
+            _AGY_TRANSCRIPT_PATH_CACHE.pop(cache_key, None)
+            _AGY_TRANSCRIPT_PATH_CACHE.pop(raw_cache_key, None)
+            if member_stem is not None and resolved_agy is not None:
+                _AGY_TRANSCRIPT_PATH_CACHE.pop((resolved_agy, None, conversation_id), None)
+    elif chosen is not None:
         with JSONL_CACHE_LOCK:
             _AGY_TRANSCRIPT_PATH_CACHE[cache_key] = (now_mono, chosen)
             _AGY_TRANSCRIPT_PATH_CACHE.move_to_end(cache_key)
+            if raw_cache_key != cache_key:
+                _AGY_TRANSCRIPT_PATH_CACHE[raw_cache_key] = (now_mono, chosen)
             if member_stem is not None and resolved_agy is not None:
                 _AGY_TRANSCRIPT_PATH_CACHE[(resolved_agy, None, conversation_id)] = (
                     now_mono,
@@ -535,6 +640,7 @@ def discover_agy_descendant_ids(
     root_ids: Iterable[str],
     *,
     agy_dir: Path | None = None,
+    member_stem: str | None = None,
     pricing_overrides: Mapping[str, ModelPricing] | None = None,
     pricing_sig: tuple[tuple[str, ModelPricing], ...] = (),
     strict_io: bool = False,
@@ -547,7 +653,7 @@ def discover_agy_descendant_ids(
     frontier = [cid for cid in root_ids if cid]
     while frontier:
         current = frontier.pop(0)
-        tp = find_agy_transcript(current, agy_dir=agy_dir)
+        tp = find_agy_transcript(current, agy_dir=agy_dir, member_stem=member_stem)
         if tp is None:
             continue
         snap = update_incremental_jsonl_ledger(
@@ -794,23 +900,14 @@ def read_agy_member_ids(entry: Path, *, strict: bool = False) -> tuple[str, list
     return (conv_id, history_cids)
 
 
-def read_acp_usd_cost(cost_file: Path, *, strict: bool = False) -> float | None:
-    """Read a positive USD cost amount from an Antigravity `.cost.json` file if present."""
-    if strict:
-        raw_cost, _ = read_binding_text_strict(cost_file)
-        if not raw_cost:
-            return None
-        try:
-            cost_data = json.loads(raw_cost)
-        except ValueError:
-            return None
-    else:
-        if not cost_file.is_file():
-            return None
-        try:
-            cost_data = json.loads(cost_file.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return None
+def _parse_acp_usd_cost(raw_cost: str | None) -> float | None:
+    """Parse a positive USD amount from an Antigravity `.cost.json` string payload."""
+    if not raw_cost:
+        return None
+    try:
+        cost_data = json.loads(raw_cost)
+    except ValueError:
+        return None
     if (
         isinstance(cost_data, dict)
         and str(cost_data.get("currency") or "").upper() == "USD"
@@ -819,74 +916,3 @@ def read_acp_usd_cost(cost_file: Path, *, strict: bool = False) -> float | None:
     ):
         return float(cost_data["amount"])
     return None
-
-
-def build_agy_dir_signature(
-    agy_dir: Path,
-    *,
-    pricing_overrides: Mapping[str, ModelPricing] | None = None,
-    pricing_sig: tuple[tuple[str, ModelPricing], ...] = (),
-) -> tuple[object, ...] | None:
-    """Build a `(path, mtime_ns, size)` signature across `agy` bindings and brain transcripts.
-
-    Returns `None` when any binding file or transcript hits a transient lock or rotation `OSError`
-    so `collect_agy_members` skips `AGY_SESSION_USAGE_CACHE` rather than caching a partial snapshot.
-    """
-    entries: list[tuple[str, tuple[int, int] | None, tuple[object, ...] | None]] = []
-    root_cids: list[str] = []
-    try:
-        children = sorted(agy_dir.iterdir())
-        for child in children:
-            suffix = child.suffix
-            if suffix not in (".id", ".history-ids", ".json"):
-                continue
-            if not child.is_file():
-                continue
-            child_sig = stat_sig(child)
-            if child_sig is None:
-                return None
-            tp_sig: tuple[object, ...] | None = None
-            parsed_member = decode_member_entry(child.name)
-            canonical_stem = (
-                encode_member_stem(parsed_member[0], parsed_member[1])
-                if parsed_member is not None
-                else child.stem
-            )
-            if suffix == ".id":
-                raw_cid, child_sig = read_binding_text_strict(child)
-                if raw_cid is None:
-                    return None
-                cid = raw_cid.strip()
-                if cid:
-                    root_cids.append(cid)
-                    if (
-                        tp := find_agy_transcript(cid, agy_dir=agy_dir, member_stem=canonical_stem)
-                    ) is not None:
-                        tp_sig = stat_sig(tp)
-            elif suffix == ".history-ids":
-                raw_hist, child_sig = read_binding_text_strict(child)
-                if raw_hist is None:
-                    return None
-                hist_sigs: list[tuple[str, tuple[int, int] | None]] = []
-                for raw_cid in raw_hist.splitlines():
-                    cid = raw_cid.strip()
-                    if cid:
-                        root_cids.append(cid)
-                        tp = find_agy_transcript(cid, agy_dir=agy_dir, member_stem=canonical_stem)
-                        hist_sigs.append((cid, stat_sig(tp) if tp is not None else None))
-                tp_sig = tuple(hist_sigs)
-            entries.append((child.name, child_sig, tp_sig))
-        for sub_id in discover_agy_descendant_ids(
-            root_cids,
-            agy_dir=agy_dir,
-            pricing_overrides=pricing_overrides,
-            pricing_sig=pricing_sig,
-            strict_io=True,
-        ):
-            sub_tp = find_agy_transcript(sub_id, agy_dir=agy_dir)
-            entries.append(
-                (f"subagent:{sub_id}", None, stat_sig(sub_tp) if sub_tp is not None else None)
-            )
-    except OSError:
-        return None
-    return tuple(entries)

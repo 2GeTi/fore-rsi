@@ -804,7 +804,7 @@ async def apply_interactive_tool_result_anchors(
     if not agent.agent_runtime.operator_chat_owned or tool_name == "rotate_coordinator_session":
         return folded_result
     with suppress(OSError, ValueError, sqlite3.Error):
-        agent.base_workflow.record_member_turn_usage(agent)
+        await agent.base_workflow.record_member_turn_usage_async(agent)
 
     was_compacted = agent.compaction_detected_since_last_step
     agent.compaction_detected_since_last_step = False

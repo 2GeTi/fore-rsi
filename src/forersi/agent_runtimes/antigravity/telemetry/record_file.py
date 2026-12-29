@@ -7,6 +7,9 @@ from __future__ import annotations
 
 import os
 import shutil
+import stat
+import threading
+from collections import OrderedDict
 from collections.abc import Collection, Iterable
 from contextlib import suppress
 from pathlib import Path
@@ -51,6 +54,14 @@ __all__ = [
 
 AGY_BRAIN_STORES: tuple[str, ...] = ("antigravity-cli", "antigravity")
 
+_AGY_PROFILE_STORE_CACHE_LOCK = threading.Lock()
+_AGY_PROFILE_STORE_CACHE: tuple[Path, Path, tuple[object, ...], tuple[Path, ...]] | None = None
+
+_AGY_FOREIGN_IDS_CACHE_LOCK = threading.Lock()
+_AGY_FOREIGN_IDS_CACHE: OrderedDict[Path, tuple[tuple[int, int, int] | None, frozenset[str]]] = (
+    OrderedDict()
+)
+
 
 def _normalize_uuid(raw: str | None) -> str | None:
     if not raw or not isinstance(raw, str) or not raw.strip():
@@ -73,17 +84,63 @@ def _normalize_owned_uuids(
     return ordered
 
 
+def _profile_store_tree_sig(profiles_root: Path) -> tuple[object, ...] | None:
+    """Build a structural signature across `profiles_root` and its `acct-*/{brain,conversations}` entries."""
+    try:
+        root_st = profiles_root.stat()
+        entries = sorted(profiles_root.iterdir(), key=lambda p: p.name)
+    except OSError:
+        return None
+    child_sigs: list[tuple[object, ...]] = []
+    for entry in entries:
+        try:
+            est = entry.lstat()
+        except OSError:
+            continue
+        if not stat.S_ISDIR(est.st_mode) or is_link_or_junction(entry):
+            continue
+        sub_sigs: list[tuple[str, int, int, int, str | None]] = []
+        for sub_name in ("brain", "conversations"):
+            sub_path = entry / sub_name
+            try:
+                sst = sub_path.lstat()
+            except OSError:
+                continue
+            link_target: str | None = None
+            if stat.S_ISLNK(sst.st_mode) or is_link_or_junction(sub_path):
+                with suppress(OSError):
+                    link_target = os.readlink(sub_path)
+            sub_sigs.append((sub_name, sst.st_ino, sst.st_mtime_ns, sst.st_mode, link_target))
+        child_sigs.append((entry.name, est.st_ino, est.st_mtime_ns, tuple(sub_sigs)))
+    return (root_st.st_ino, root_st.st_mtime_ns, root_st.st_size, tuple(child_sigs))
+
+
 def iter_agy_profile_store_roots() -> tuple[Path, ...]:
     """Return deduplicated isolated profile store roots distinct from the active `$HOME/.gemini/*` stores.
 
     Includes both legacy unlinked profile directories and resolved targets of symlinked
     `profiles/acct-*/{brain,conversations}` (so alternate-`$HOME` processes sharing a host's
     `XDG_STATE_HOME` still discover, bind, snapshot, and clean their own conversations).
+    Cached by `(profiles_root, native_root, tree_sig)` covering child `acct-*` directories and
+    their `brain`/`conversations` symlink targets so mutations invalidate immediately.
     """
+    global _AGY_PROFILE_STORE_CACHE
     profiles_root = isolated_profiles_directory("antigravity")
-    if not profiles_root.is_dir():
-        return ()
     native_root = resolve_host_home() / ".gemini"
+    tree_sig = _profile_store_tree_sig(profiles_root)
+    if tree_sig is None:
+        return ()
+
+    with _AGY_PROFILE_STORE_CACHE_LOCK:
+        cached = _AGY_PROFILE_STORE_CACHE
+        if (
+            cached is not None
+            and cached[0] == profiles_root
+            and cached[1] == native_root
+            and cached[2] == tree_sig
+        ):
+            return cached[3]
+
     seen: set[Path] = set()
     for store_name in AGY_BRAIN_STORES:
         with suppress(OSError):
@@ -106,7 +163,10 @@ def iter_agy_profile_store_roots() -> tuple[Path, ...]:
                     if store_root not in seen:
                         seen.add(store_root)
                         roots.append(store_root)
-    return tuple(roots)
+    result = tuple(roots)
+    with _AGY_PROFILE_STORE_CACHE_LOCK:
+        _AGY_PROFILE_STORE_CACHE = (profiles_root, native_root, tree_sig, result)
+    return result
 
 
 def iter_unlinked_agy_profile_brain_dirs() -> tuple[Path, ...]:
@@ -125,6 +185,8 @@ def _collect_owned_agy_conversation_ids(
     active_only: bool = False,
     include_scopes: bool = False,
     strict: bool = False,
+    resolved_agy_dir: Path | None = None,
+    foreign_ids: Collection[str] | None = None,
 ) -> tuple[Path, list[str], set[str]]:
     """Resolve `(agy_dir, root_and_descendant_uuids, active_uuid_set)` excluding foreign host IDs."""
     from forersi.agent_runtimes.antigravity.telemetry.usage import (
@@ -132,8 +194,12 @@ def _collect_owned_agy_conversation_ids(
         read_agy_member_ids,
     )
 
-    agy_dir = member_id_file.parent.resolve()
-    foreign_ids = set(_normalize_owned_uuids(read_agy_foreign_host_ids(agy_dir)))
+    agy_dir = resolved_agy_dir if resolved_agy_dir is not None else member_id_file.parent.resolve()
+    resolved_foreign = (
+        set(_normalize_owned_uuids(foreign_ids))
+        if foreign_ids is not None
+        else set(_normalize_owned_uuids(read_agy_foreign_host_ids(agy_dir)))
+    )
     if active_only:
         raw_active = next(
             (c.strip() for c in conversation_ids if isinstance(c, str) and c.strip()),
@@ -147,7 +213,7 @@ def _collect_owned_agy_conversation_ids(
                     raw_active = member_id_file.read_text(
                         encoding="utf-8", errors="replace"
                     ).strip()
-        roots = _normalize_owned_uuids((raw_active,), foreign_ids=foreign_ids)
+        roots = _normalize_owned_uuids((raw_active,), foreign_ids=resolved_foreign)
         active_set = set(roots)
     else:
         active_id, history_ids = read_agy_member_ids(member_id_file, strict=strict)
@@ -162,16 +228,20 @@ def _collect_owned_agy_conversation_ids(
                         raw_s := sf.read_text(encoding="utf-8", errors="replace").strip()
                     ):
                         scope_ids.append(raw_s)
-        active_set = set(_normalize_owned_uuids(explicit, foreign_ids=foreign_ids))
+        active_set = set(_normalize_owned_uuids(explicit, foreign_ids=resolved_foreign))
         roots = _normalize_owned_uuids(
-            (*explicit, *history_ids, *scope_ids), foreign_ids=foreign_ids
+            (*explicit, *history_ids, *scope_ids), foreign_ids=resolved_foreign
         )
 
     if not roots:
         return agy_dir, [], active_set
     descendants = _normalize_owned_uuids(
-        discover_agy_descendant_ids(roots, agy_dir=agy_dir),
-        foreign_ids=foreign_ids,
+        discover_agy_descendant_ids(
+            roots,
+            agy_dir=agy_dir,
+            member_stem=member_id_file.stem,
+        ),
+        foreign_ids=resolved_foreign,
     )
     all_ids = list(dict.fromkeys((*roots, *descendants)))
     return agy_dir, all_ids, active_set
@@ -283,6 +353,11 @@ def snapshot_agy_active_conversation(
 def snapshot_agy_member_conversations(
     member_id_file: Path,
     *conversation_ids: str | None,
+    resolved_agy_dir: Path | None = None,
+    native_root: Path | None = None,
+    extra_brains: tuple[Path, ...] | None = None,
+    foreign_ids: Collection[str] | None = None,
+    owns_native: bool | None = None,
 ) -> bool:
     """Mirror unlinked native `brain/<uuid>` root and subagent logs into `<session>/runtime/harnesses/agy/`."""
     try:
@@ -291,6 +366,8 @@ def snapshot_agy_member_conversations(
             *conversation_ids,
             include_scopes=True,
             strict=True,
+            resolved_agy_dir=resolved_agy_dir,
+            foreign_ids=foreign_ids,
         )
     except OSError as error:
         logger.warning(
@@ -300,13 +377,38 @@ def snapshot_agy_member_conversations(
         )
         return False
     if all_ids:
-        return mirror_agy_conversation_ids(member_id_file, agy_dir, all_ids)
+        return mirror_agy_conversation_ids(
+            member_id_file,
+            agy_dir,
+            all_ids,
+            native_root=native_root,
+            extra_brains=extra_brains,
+            foreign_ids=foreign_ids,
+            owns_native=owns_native,
+        )
     return True
 
 
 def read_agy_foreign_host_ids(agy_directory: Path) -> set[str]:
     """Read host-owned `conversation_id`s recorded during same-machine session relocation."""
-    return set(read_unique_lines(agy_directory / ".foreign-host-ids"))
+    marker = agy_directory / ".foreign-host-ids"
+    try:
+        st = marker.stat()
+        sig: tuple[int, int, int] | None = (st.st_ino, st.st_mtime_ns, st.st_size)
+    except OSError:
+        sig = None
+    with _AGY_FOREIGN_IDS_CACHE_LOCK:
+        cached = _AGY_FOREIGN_IDS_CACHE.get(marker)
+        if cached is not None and cached[0] == sig:
+            _AGY_FOREIGN_IDS_CACHE.move_to_end(marker)
+            return set(cached[1])
+    loaded = frozenset(read_unique_lines(marker)) if sig is not None else frozenset()
+    with _AGY_FOREIGN_IDS_CACHE_LOCK:
+        _AGY_FOREIGN_IDS_CACHE[marker] = (sig, loaded)
+        _AGY_FOREIGN_IDS_CACHE.move_to_end(marker)
+        while len(_AGY_FOREIGN_IDS_CACHE) > 256:
+            _AGY_FOREIGN_IDS_CACHE.popitem(last=False)
+    return set(loaded)
 
 
 def can_use_native_agy_brain(
@@ -314,18 +416,25 @@ def can_use_native_agy_brain(
     native_brain: Path,
     *,
     agy_dir: Path | None,
+    foreign_ids: Collection[str] | None = None,
+    owns_native: bool | None = None,
 ) -> bool:
     """Return whether `native_brain` belongs to `agy_dir` rather than another session on this host."""
     if agy_dir is None:
         return True
-    resolved_agy_dir = agy_dir.resolve()
-    if conversation_id in read_agy_foreign_host_ids(resolved_agy_dir):
+    resolved_agy_dir = agy_dir if (foreign_ids is not None and owns_native is not None) else agy_dir.resolve()
+    effective_foreign = (
+        foreign_ids if foreign_ids is not None else read_agy_foreign_host_ids(resolved_agy_dir)
+    )
+    if conversation_id in effective_foreign:
         return False
     if is_link_or_junction(native_brain):
         try:
             return native_brain.resolve(strict=True).is_relative_to(resolved_agy_dir)
         except OSError:
             return False
+    if owns_native is not None:
+        return owns_native
     return owns_native_harness_storage(resolved_agy_dir.parent.parent.parent)
 
 
@@ -404,28 +513,63 @@ def remove_agy_workflow_storage(workflow_directory: Path, agy_directory: Path) -
     remove_isolated_agy_workflow_homes(resolved_workflow)
 
 
-def snapshot_agy_portable_storage(agy_directory: Path) -> bool:
-    """Mirror unlinked `~/.gemini/*/brain/<uuid>` root and subagent logs into `agy_directory`."""
+def snapshot_agy_portable_storage(
+    agy_directory: Path,
+    *,
+    member_stems: Collection[str] | None = None,
+) -> bool:
+    """Mirror unlinked `~/.gemini/*/brain/<uuid>` root and subagent logs into `agy_directory`.
+
+    When `member_stems` is supplied, only mirrors the specified dirty member stems instead of
+    walking every seat in `agy_directory`. Pre-computes host-level brain roots, foreign host IDs,
+    and ownership once per pass so multi-seat scans avoid O(seats * profiles) stat storms.
+    """
     from forersi.agent_runtimes.usage.store import decode_member_entry, encode_member_stem
 
     if not agy_directory.is_dir():
         return True
-    member_stems: set[str] = set()
-    try:
-        for entry in agy_directory.iterdir():
-            if (
-                entry.is_file()
-                and (parsed := decode_member_entry(entry.name)) is not None
-                and parsed[2]
-                and (parsed[2] in ("id", "history-ids") or parsed[2].endswith(".id"))
-            ):
-                member_stems.add(encode_member_stem(parsed[0], parsed[1]))
-    except OSError as error:
-        logger.warning("Failed to list agy storage directory {}: {}", agy_directory, error)
-        return False
+    resolved_agy_dir = agy_directory.resolve()
+    owns_native = owns_native_harness_storage(resolved_agy_dir.parent.parent.parent)
+    if not owns_native:
+        return True
+
+    target_stems: list[str]
+    if member_stems is not None:
+        target_stems = sorted({s.strip() for s in member_stems if s and s.strip()})
+        if not target_stems:
+            return True
+    else:
+        discovered_stems: set[str] = set()
+        try:
+            for entry in resolved_agy_dir.iterdir():
+                if (
+                    entry.is_file()
+                    and (parsed := decode_member_entry(entry.name)) is not None
+                    and parsed[2]
+                    and (parsed[2] in ("id", "history-ids") or parsed[2].endswith(".id"))
+                ):
+                    discovered_stems.add(encode_member_stem(parsed[0], parsed[1]))
+        except OSError as error:
+            logger.warning("Failed to list agy storage directory {}: {}", resolved_agy_dir, error)
+            return False
+        target_stems = sorted(discovered_stems)
+        if not target_stems:
+            return True
+
+    native_root = resolve_host_home() / ".gemini"
+    extra_brains = iter_unlinked_agy_profile_brain_dirs()
+    foreign_ids = frozenset(_normalize_owned_uuids(read_agy_foreign_host_ids(resolved_agy_dir)))
+
     all_ok = True
-    for stem in sorted(member_stems):
-        if not snapshot_agy_member_conversations(agy_directory / f"{stem}.id"):
+    for stem in target_stems:
+        if not snapshot_agy_member_conversations(
+            resolved_agy_dir / f"{stem}.id",
+            resolved_agy_dir=resolved_agy_dir,
+            native_root=native_root,
+            extra_brains=extra_brains,
+            foreign_ids=foreign_ids,
+            owns_native=owns_native,
+        ):
             all_ok = False
     return all_ok
 
@@ -658,22 +802,53 @@ def mirror_agy_conversation_ids(
     member_id_file: Path,
     agy_dir: Path,
     conversation_ids: list[str],
+    *,
+    native_root: Path | None = None,
+    extra_brains: tuple[Path, ...] | None = None,
+    foreign_ids: Collection[str] | None = None,
+    owns_native: bool | None = None,
 ) -> bool:
     """Mirror unlinked native `brain/<uuid>` logs for `conversation_ids` into workflow storage."""
     member_conv_root = agy_member_conversations_dir(member_id_file)
-    native_root = resolve_host_home() / ".gemini"
-    extra_brains = iter_unlinked_agy_profile_brain_dirs()
+    resolved_native_root = native_root if native_root is not None else (resolve_host_home() / ".gemini")
+    resolved_extra_brains = (
+        extra_brains if extra_brains is not None else iter_unlinked_agy_profile_brain_dirs()
+    )
+    resolved_foreign = (
+        foreign_ids if foreign_ids is not None else read_agy_foreign_host_ids(agy_dir)
+    )
+    resolved_owns = (
+        owns_native
+        if owns_native is not None
+        else owns_native_harness_storage(agy_dir.parent.parent.parent)
+    )
+    if not resolved_owns:
+        return True
+    brain_roots = (
+        *(resolved_native_root / store / "brain" for store in AGY_BRAIN_STORES),
+        *resolved_extra_brains,
+    )
+    existing_brain_roots = tuple(root for root in brain_roots if root.is_dir())
+    if not existing_brain_roots:
+        return True
+
     all_ok = True
     for cid in conversation_ids:
+        if cid in resolved_foreign:
+            continue
         owned = member_conv_root / cid
-        for native in (
-            *(native_root / store / "brain" / cid for store in AGY_BRAIN_STORES),
-            *(brain_root / cid for brain_root in extra_brains),
-        ):
+        for brain_root in existing_brain_roots:
+            native = brain_root / cid
             if (
                 not is_link_or_junction(native)
                 and native.is_dir()
-                and can_use_native_agy_brain(cid, native, agy_dir=agy_dir)
+                and can_use_native_agy_brain(
+                    cid,
+                    native,
+                    agy_dir=agy_dir,
+                    foreign_ids=resolved_foreign,
+                    owns_native=resolved_owns,
+                )
                 and not mirror_agy_brain_logs(native, owned)
             ):
                 all_ok = False

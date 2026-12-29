@@ -24,7 +24,7 @@ from forersi.agent_runtimes.account_profiles import (
     default_harness_config_dir,
     resolve_profile_config_dir,
 )
-from forersi.agent_runtimes.usage.store import mirror_transcript_file
+from forersi.agent_runtimes.usage.store import mirror_transcript_file, stat_sig
 from forersi.sessions.location import owns_native_harness_storage
 from forersi.sessions.manager import (
     immediate_sqlite_transaction,
@@ -879,11 +879,64 @@ def snapshot_codex_member_thread(
         )
 
 
-def snapshot_codex_portable_storage(workflow_directory: Path, codex_directory: Path) -> bool:
+_CODEX_EMPTY_SNAPSHOT_CACHE_LOCK = threading.Lock()
+_CODEX_EMPTY_SNAPSHOT_CACHE: OrderedDict[
+    tuple[Path, Path],
+    tuple[tuple[int, int] | None, tuple[int, int] | None, tuple[int, int] | None],
+] = OrderedDict()
+
+
+def _codex_index_stat_sig() -> tuple[
+    Path,
+    tuple[
+        tuple[int, int] | None,
+        tuple[int, int] | None,
+        tuple[int, int] | None,
+    ],
+]:
+    index_path = session_index_path()
+    return (
+        index_path,
+        (
+            stat_sig(index_path),
+            stat_sig(Path(f"{index_path}-wal")),
+            stat_sig(Path(f"{index_path}-shm")),
+        ),
+    )
+
+
+def snapshot_codex_portable_storage(
+    workflow_directory: Path,
+    codex_directory: Path,
+    *,
+    member_stems: Collection[str] | None = None,
+) -> bool:
     """Snapshot external Codex rollout JSONL files and thread history into `codex_directory`."""
     resolved_workflow = workflow_directory.resolve()
     if not owns_native_harness_storage(resolved_workflow):
         return True
+    stem_filter = (
+        frozenset(s.strip() for s in member_stems if s and s.strip())
+        if member_stems is not None
+        else None
+    )
+    if stem_filter is not None and not stem_filter:
+        return True
+
+    has_codex_dir = codex_directory.is_dir()
+    index_path_and_sig = _codex_index_stat_sig() if not has_codex_dir else None
+    if not has_codex_dir and index_path_and_sig is not None:
+        index_path, index_sig = index_path_and_sig
+        if index_sig == (None, None, None):
+            return True
+        empty_cache_key = (resolved_workflow, index_path)
+        with _CODEX_EMPTY_SNAPSHOT_CACHE_LOCK:
+            if _CODEX_EMPTY_SNAPSHOT_CACHE.get(empty_cache_key) == index_sig:
+                _CODEX_EMPTY_SNAPSHOT_CACHE.move_to_end(empty_cache_key)
+                return True
+    else:
+        index_path, index_sig = None, None
+
     active_home = resolve_profile_config_dir("codex")
     codex_home = (
         active_home if (active_home / "sessions").is_dir() else default_harness_config_dir("codex")
@@ -920,6 +973,8 @@ def snapshot_codex_portable_storage(workflow_directory: Path, codex_directory: P
                             continue
                         clean_thread_id = str(thread_id)
                         stem = str(member_name).split(".", 1)[0]
+                        if stem_filter is not None and stem not in stem_filter:
+                            continue
                         home_path = (
                             resolve_recorded_codex_home(
                                 str(home_raw), str(sqlite_raw) if sqlite_raw else None
@@ -943,8 +998,11 @@ def snapshot_codex_portable_storage(workflow_directory: Path, codex_directory: P
         all_ok = False
 
     unindexed_candidate_ids: set[str] = set()
-    if codex_directory.is_dir():
+    if has_codex_dir:
         for id_file in sorted(codex_directory.glob("*.id")):
+            stem = id_file.name.split(".", 1)[0]
+            if stem_filter is not None and stem not in stem_filter:
+                continue
             try:
                 saved_id = id_file.read_text(encoding="utf-8", errors="replace").strip()
             except OSError as error:
@@ -953,7 +1011,6 @@ def snapshot_codex_portable_storage(workflow_directory: Path, codex_directory: P
                 continue
             if not saved_id:
                 continue
-            stem = id_file.name.split(".", 1)[0]
             active_id_file_ids.add(saved_id)
             if saved_id not in owned_indexed_ids:
                 unindexed_candidate_ids.add(saved_id)
@@ -964,6 +1021,8 @@ def snapshot_codex_portable_storage(workflow_directory: Path, codex_directory: P
         ):
             for history_file in sorted(codex_directory.glob(pattern)):
                 stem = history_file.name.split(".", 1)[0]
+                if stem_filter is not None and stem not in stem_filter:
+                    continue
                 try:
                     history_ids = read_unique_lines(history_file)
                 except OSError as error:
@@ -976,6 +1035,19 @@ def snapshot_codex_portable_storage(workflow_directory: Path, codex_directory: P
                     target.setdefault(stem, []).append((clean_id, codex_directory))
 
     if not member_threads and not subagent_threads:
+        if (
+            not has_codex_dir
+            and all_ok
+            and stem_filter is None
+            and index_path is not None
+            and index_sig is not None
+        ):
+            empty_cache_key = (resolved_workflow, index_path)
+            with _CODEX_EMPTY_SNAPSHOT_CACHE_LOCK:
+                _CODEX_EMPTY_SNAPSHOT_CACHE[empty_cache_key] = index_sig
+                _CODEX_EMPTY_SNAPSHOT_CACHE.move_to_end(empty_cache_key)
+                while len(_CODEX_EMPTY_SNAPSHOT_CACHE) > 256:
+                    _CODEX_EMPTY_SNAPSHOT_CACHE.popitem(last=False)
         return all_ok
 
     foreign_thread_ids: set[str] = set()

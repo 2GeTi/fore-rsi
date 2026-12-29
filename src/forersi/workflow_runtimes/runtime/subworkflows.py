@@ -206,6 +206,7 @@ async def execute_subworkflow(
         raise asyncio.CancelledError("Aborted subworkflow launch because parent host is stopping.")
 
     from forersi.workflow_runtimes.exploration_pool.task import Task, TaskSubmission
+    from forersi.workflow_runtimes.runtime.run_settlement import drain_tasks_uncancelled
     from forersi.workflow_runtimes.runtime.workflow_runner import WorkflowRunner
 
     workflow_cls, workflow_spec = resolve_subworkflow_target(workflow)
@@ -302,7 +303,15 @@ async def execute_subworkflow(
     if configure_workflow is not None:
         configure_workflow(runner.workflow)
     await _abort_if_parent_stopping()
-    runner.workflow.parent_usage_listener = parent.usage_ledger.refresh_from_subworkflow_usage
+    runner.workflow.parent_usage_listener = (
+        lambda sub_summary, _sub_name=sub_name, _node_id=clean_node_id: (
+            parent.usage_ledger.fold_subworkflow_usage(
+                _sub_name,
+                sub_summary,
+                node_id=_node_id,
+            )
+        )
+    )
     runner.workflow.parent_auth_listener = parent.set_harness_auth_required
     if not parent.storage_abandoned:
         upsert_subworkflow_binding(
@@ -369,22 +378,51 @@ async def execute_subworkflow(
             sub_dir,
             fallback_reason=runner.workflow.stop_reason or "",
         )
-        if not runner.workflow.standby and not runner.workflow.storage_abandoned:
-            with suppress(OSError, ValueError):
-                runner.workflow.flush_usage(force=True)
-        if not parent.storage_abandoned:
-            upsert_subworkflow_binding(
-                parent.session_directory,
-                SubworkflowBinding(
-                    name=sub_name,
-                    workflow_name=workflow_cls.workflow_name,
-                    directory=sub_dir,
-                    node_id=clean_node_id,
-                    state=final_state.value,
-                    summary=summary,
-                ),
-            )
-            parent.usage_ledger.refresh_from_subworkflow_usage()
+        final_sub_usage = runner.workflow.cached_usage_summary
+
+        async def _finalize_subworkflow_usage_and_binding() -> SessionUsageSummary | None:
+            resolved_usage = runner.workflow.cached_usage_summary
+            if not runner.workflow.standby and not runner.workflow.storage_abandoned:
+                with suppress(OSError, ValueError):
+                    resolved_usage = await runner.workflow.flush_usage_async(force=True)
+            if resolved_usage is None and not runner.workflow.storage_abandoned:
+                with suppress(OSError, ValueError):
+                    resolved_usage = await asyncio.to_thread(runner.workflow.collect_usage)
+            if not parent.storage_abandoned:
+                upsert_subworkflow_binding(
+                    parent.session_directory,
+                    SubworkflowBinding(
+                        name=sub_name,
+                        workflow_name=workflow_cls.workflow_name,
+                        directory=sub_dir,
+                        node_id=clean_node_id,
+                        state=final_state.value,
+                        summary=summary,
+                    ),
+                )
+                if resolved_usage is not None:
+                    parent.usage_ledger.fold_subworkflow_usage(
+                        sub_name,
+                        resolved_usage,
+                        node_id=clean_node_id,
+                    )
+            return resolved_usage
+
+        finalize_task = asyncio.create_task(_finalize_subworkflow_usage_and_binding())
+        caught_finalize_cancel = await drain_tasks_uncancelled((finalize_task,), cancel=False)
+        if finalize_task.done() and not finalize_task.cancelled():
+            finalize_exc = finalize_task.exception()
+            if finalize_exc is not None:
+                if not isinstance(finalize_exc, asyncio.CancelledError):
+                    logger.warning(
+                        "Failed to finalize subworkflow `{}` usage/binding: {}",
+                        sub_name,
+                        finalize_exc,
+                    )
+            else:
+                final_sub_usage = finalize_task.result()
+        if caught_finalize_cancel:
+            raise asyncio.CancelledError()
 
     return build_subworkflow_result(
         name=sub_name,
@@ -393,7 +431,11 @@ async def execute_subworkflow(
         subworkflow_directory=sub_dir,
         node_id=clean_node_id,
         summary=summary,
-        usage=runner.workflow.collect_usage(),
+        usage=(
+            final_sub_usage
+            if final_sub_usage is not None
+            else await asyncio.to_thread(runner.workflow.collect_usage)
+        ),
     )
 
 

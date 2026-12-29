@@ -672,7 +672,7 @@ class ExplorerPoolDriver:
                     await asyncio.sleep(1.0)
                     continue
                 try:
-                    self.workflow.record_member_turn_usage(
+                    await self.workflow.record_member_turn_usage_async(
                         agent,
                         node_ids=agent.active_usage_node_ids() or agent.temporary_bound_node_ids,
                     )

@@ -11,7 +11,7 @@ import sys
 import time
 from abc import ABC, abstractmethod
 from collections import deque
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from contextlib import AsyncExitStack, suppress
 from pathlib import Path
 from typing import ClassVar
@@ -1935,9 +1935,14 @@ class AgentRuntime(ABC):
         return cls.harness_dir(workflow_directory) / f"member-{group}-{member}{suffix}"
 
     @classmethod
-    def snapshot_portable_storage(cls, workflow_directory: Path) -> bool:
+    def snapshot_portable_storage(
+        cls,
+        workflow_directory: Path,
+        *,
+        member_stems: Collection[str] | None = None,
+    ) -> bool:
         """Snapshot external CLI conversation transcripts into `workflow_directory` for portability."""
-        _ = workflow_directory
+        _ = workflow_directory, member_stems
         return True
 
     @classmethod
