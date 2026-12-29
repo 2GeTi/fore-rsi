@@ -61,6 +61,10 @@ from forersi.ui.tui.work_progress.runtime import (
     installed_ui_package_mtime_ns,
     progress_runtime_stamp_path,
 )
+from forersi.ui.tui.work_progress.session.node_projection import (
+    NodeStatusProjection,
+    build_node_status_projection,
+)
 from forersi.ui.tui.work_progress.session.node_timing import (
     PhaseTimingPollCache,
     SessionPhaseTimingContext,
@@ -87,9 +91,7 @@ from forersi.ui.tui.work_progress.session.subworkflows import (
 )
 from forersi.ui.tui.work_progress.session.team_snapshot import (
     AgentTeamSnapshot,
-    NodeStatusProjection,
     build_agent_team_snapshot,
-    build_node_status_projection,
 )
 from forersi.workflow_runtimes.exploration_pool import (
     ExplorationItem,

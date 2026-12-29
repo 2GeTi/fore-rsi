@@ -22,7 +22,6 @@ from textual.app import ComposeResult
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.widgets import ContentSwitcher, Tab, Tabs
 
-from forersi.ui.tui.work_progress.graphs.dag_layout import ProvisionalNode
 from forersi.ui.tui.work_progress.graphs.sidecar_graphs import (
     CheckerVerdictNode,
     KnowledgeCardNode,
@@ -68,6 +67,7 @@ from forersi.ui.tui.work_progress.panels.overview_tab import (
     active_prenode_activities,
     render_overview_view,
 )
+from forersi.ui.tui.work_progress.session.node_projection import ProvisionalNode
 from forersi.ui.tui.work_progress.session.node_timing import provisional_timing_signature
 from forersi.workflow_runtimes.exploration_pool import ExplorationItem
 from forersi.workflow_runtimes.knowledge.store import HTML_COMMENT_RE

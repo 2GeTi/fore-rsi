@@ -30,7 +30,6 @@ from forersi.reporting import (
     resolve_parent_metric_anchors,
 )
 from forersi.reporting.chart_layout import localize_metric_identifier
-from forersi.ui.tui.work_progress.graphs.dag_layout import ProvisionalNode
 from forersi.ui.tui.work_progress.i18n import (
     COLOR_AMBER,
     COLOR_BLUE,
@@ -71,9 +70,12 @@ from forersi.ui.tui.work_progress.panels.overview_tab import (
     build_measurement_color_legend,
     format_subworkflow_progress_text,
 )
+from forersi.ui.tui.work_progress.session.node_projection import (
+    ProvisionalNode,
+    resolve_provisional_visual,
+)
 from forersi.ui.tui.work_progress.session.node_timing import ActiveNodePhase, NodePhaseTimings
 from forersi.ui.tui.work_progress.session.subworkflows import NodeInnerSession
-from forersi.ui.tui.work_progress.session.team_snapshot import resolve_provisional_visual
 from forersi.workflow_runtimes.evaluation.ladder import AUTO_EVAL_AGENT_NAME
 from forersi.workflow_runtimes.evaluation.report import ExperimentMetricResult
 from forersi.workflow_runtimes.exploration_pool import (

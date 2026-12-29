@@ -55,7 +55,6 @@ from forersi.ui.tui.work_progress.graphs.dag_layout import (
     WATCHDOG_GUTTER_WIDTH,
     CardMetricRow,
     GraphNode,
-    ProvisionalNode,
     RenderedCard,
     abbreviate_metric_name,
     bake_node_card,
@@ -100,16 +99,17 @@ from forersi.ui.tui.work_progress.i18n import (
     gain_tier_styles,
     measurement_parent_gains,
 )
+from forersi.ui.tui.work_progress.session.node_projection import (
+    NodeVisualState,
+    ProvisionalNode,
+    resolve_provisional_visual,
+)
 from forersi.ui.tui.work_progress.session.node_timing import (
     NodePhaseTimings,
     format_card_phase_breakdown_row,
     format_card_total_status_parts,
     provisional_timing_signature,
     reserved_card_status_template,
-)
-from forersi.ui.tui.work_progress.session.team_snapshot import (
-    NodeVisualState,
-    resolve_provisional_visual,
 )
 from forersi.workflow_runtimes.evaluation.report import ExperimentMetricResult
 from forersi.workflow_runtimes.exploration_pool import ExplorationItem, format_minute_duration

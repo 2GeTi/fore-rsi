@@ -3,8 +3,9 @@
 
 """Workflow-agnostic Agent Team topology canvas and Coordinator refresh confirmation modal.
 
-`AgentTeamGraph` renders pre-computed `AgentTeamSnapshot` domain snapshots (from `team_snapshot.py`
-and `sidecar_graphs.py`) onto `VirtualizedCardCanvas` with O(1) pre-baked comet animations:
+`AgentTeamGraph` renders pre-computed `AgentTeamSnapshot` domain snapshots (from `team_snapshot.py`,
+`team_layout.py`, and `sidecar_graphs.py`) onto `VirtualizedCardCanvas` with O(1) pre-baked comet
+animations:
 - Consolidates rotated shift lineages (`explorer-1..explorer-1-7`) into one incumbent logical seat
   card with a restrained shift badge (`第7棒` / `G7`) and accumulated delivery/review counts.
 - Orders stage pools vertically by cross-pool `#ID` collaboration affinity and routes labeled `#ID`
@@ -53,6 +54,12 @@ from forersi.ui.tui.work_progress.graphs.canvas_view import (
     node_midpoint,
     padded_card_line,
 )
+from forersi.ui.tui.work_progress.graphs.team_layout import (
+    layout_pool_columns,
+    order_stage_columns_by_affinity,
+    partition_team_workgroups,
+    route_bus_wire,
+)
 from forersi.ui.tui.work_progress.i18n import (
     COLOR_AMBER,
     COLOR_BLUE,
@@ -64,17 +71,13 @@ from forersi.ui.tui.work_progress.i18n import (
     format_compact_account_handle,
     format_model_effort_badge,
 )
+from forersi.ui.tui.work_progress.session.node_projection import has_current_round_evaluation
 from forersi.ui.tui.work_progress.session.team_snapshot import (
     AgentMemberSnapshot,
     AgentTeamSnapshot,
     count_working_members,
     effective_member_state,
-    has_current_round_evaluation,
     humanize_custom_step,
-    layout_pool_columns,
-    order_stage_columns_by_affinity,
-    partition_team_workgroups,
-    route_bus_wire,
 )
 from forersi.workflow_runtimes.evaluation.ladder import AUTO_EVAL_AGENT_NAME
 

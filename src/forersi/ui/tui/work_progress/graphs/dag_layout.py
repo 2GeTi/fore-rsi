@@ -44,6 +44,7 @@ from forersi.ui.tui.work_progress.i18n import (
     DisplayStatus,
     compact_metric_unit,
 )
+from forersi.ui.tui.work_progress.session.node_projection import ProvisionalNode
 from forersi.ui.tui.work_progress.session.node_timing import ActiveNodePhase
 from forersi.ui.tui.work_progress.session.subworkflows import NodeInnerSession
 from forersi.workflow_runtimes.evaluation.report import ExperimentMetricResult
@@ -59,13 +60,11 @@ __all__ = [
     "MAX_CARD_METRIC_ROWS",
     "MAX_ELASTIC_BOX_WIDTH",
     "ROW_GAP",
-    "STATUS_GLYPHS",
     "WATCHDOG_BOX_WIDTH",
     "WATCHDOG_CARD_HEIGHT",
     "WATCHDOG_GUTTER_WIDTH",
     "CardMetricRow",
     "GraphNode",
-    "ProvisionalNode",
     "RenderedCard",
     "abbreviate_metric_name",
     "bake_node_card",
@@ -87,25 +86,6 @@ __all__ = [
     "wire_selection_id",
     "wrap_card_title",
 ]
-
-
-@dataclass(frozen=True, slots=True)
-class ProvisionalNode:
-    """Read-only view projection of an authoring seat working in a pre-node direction/study step."""
-
-    workgroup: str
-    agent: str
-    role: str
-    step: str
-    state: str = "running"
-    turn_started_at_seconds: float | None = None
-    model: str | None = None
-    effort: str | None = None
-    specialty: str | None = None
-    active_subagents: int = 0
-    max_subagents: int | None = None
-    prior_agents: tuple[str, ...] = ()
-    parent_anchor_ids: tuple[str, ...] = ()
 
 
 type GraphNode = (
@@ -132,18 +112,6 @@ _COLUMN_STEP = BOX_WIDTH + GUTTER_WIDTH
 ROW_GAP = 1
 CANVAS_PAD_X = 2
 CANVAS_PAD_Y = 1
-
-STATUS_GLYPHS: dict[DisplayStatus, str] = {
-    "pending_confirmation": "◌",
-    "approved": "●",
-    "rejected": "✕",
-    "exploring": "●",
-    "queued_for_experiment": "◷",
-    "experimenting": "●",
-    "blocked": "!",
-    "retired": "○",
-    "mature": "✓",
-}
 
 TRIVIAL_CONDITIONS: frozenset[str] = frozenset({"", "default", "overall", "all", "main"})
 STAT_TOKENS: frozenset[str] = frozenset(

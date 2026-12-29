@@ -52,7 +52,7 @@ from forersi.ui.tui.work_progress.graphs.charts_view import (
     client_ssh_active,
     hide_charts_overlay,
 )
-from forersi.ui.tui.work_progress.graphs.dag_layout import GraphNode, ProvisionalNode, nodes_equal
+from forersi.ui.tui.work_progress.graphs.dag_layout import GraphNode, nodes_equal
 from forersi.ui.tui.work_progress.graphs.exploration_graph import ExplorationGraph
 from forersi.ui.tui.work_progress.graphs.sidecar_graphs import (
     CheckerVerdictNode,
@@ -98,6 +98,14 @@ from forersi.ui.tui.work_progress.panels.sidebar_controls import (
     write_coordinator_rotate_request,
 )
 from forersi.ui.tui.work_progress.session.inner_panes import InnerSessionPaneRegistry
+from forersi.ui.tui.work_progress.session.node_projection import (
+    NodeStatusProjection,
+    NodeVisualState,
+    ProvisionalNode,
+    build_active_nodes_timing_signature,
+    build_node_status_projection,
+    item_matches_provisional_seat,
+)
 from forersi.ui.tui.work_progress.session.node_timing import (
     LiveActiveClock,
     NodePhaseTimings,
@@ -130,14 +138,7 @@ from forersi.ui.tui.work_progress.session.subworkflows import (
     NodeInnerSession,
     file_stat_signature,
 )
-from forersi.ui.tui.work_progress.session.team_snapshot import (
-    AgentTeamSnapshot,
-    NodeStatusProjection,
-    NodeVisualState,
-    build_active_nodes_timing_signature,
-    build_node_status_projection,
-    item_matches_provisional_seat,
-)
+from forersi.ui.tui.work_progress.session.team_snapshot import AgentTeamSnapshot
 from forersi.workflow_runtimes.evaluation.ladder import AUTO_EVAL_AGENT_NAME
 from forersi.workflow_runtimes.exploration_pool import (
     ExplorationItem,
