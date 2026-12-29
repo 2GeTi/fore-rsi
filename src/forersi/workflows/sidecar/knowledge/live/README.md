@@ -12,9 +12,10 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 When `knowledge_curation_interval` is omitted (`null`) or positive and `Knowledge` (or donor) quota is active, the host initializes `subworkflows/sidecar-knowledge-live/` at zero tokens once the task is published. When omitted, `ProportionalPacingSnapshot` scales the curation batch stride smoothly with task horizon and concurrency (`2` to `max(6, explorer_slots)`) and bounds scouting scope (1 to 3 cards) so short and medium runs still get lean scouting and curation without crowding out execution workers. `knowledge-1` mounts `general/research-and-learning` plus any parent domain packages read-only and sleeps at zero tokens until an event wakes it:
 
 ```text
-Event wake (post-#0 opening scout | settled batch | impasse/disproof streak | knowledge_scout_focus)
-  --> curate_live_turn (snapshot -> knowledge-1 + <15 s pre-checks -> blind Checker probe + review)
-  --> advance processed_node_ids on approval, latch trigger signatures, & refresh frontier_brief.md
+Event wake (opening source/profile readiness | settled batch | impasse/disproof streak | knowledge_scout_focus)
+  --> curate_live_turn (seed private staging_knowledge/ -> knowledge-1 + <15 s real-import probes -> latch pending_review)
+  --> unified blind Checker review (whole-batch or per-card approved_cards + 1 rework round)
+  --> mirror_knowledge_tree() atomic publish -> advance processed_node_ids & refresh frontier_brief.md
 ```
 
 ### Empirical curation and write-time belief revision
@@ -23,15 +24,15 @@ Once unsettled empirical nodes reach `knowledge_curation_interval` (or on an exp
 
 ### Bounded proactive blind-spot scouting
 
-Without background polling, `sidecar-knowledge-live` launches one bounded post-`#0` opening scout once `#0`, `target_profile.md`, and `reference_landmarks.json` settle. It stays dormant when remaining horizon cannot amortize a candidate wave, on self-contained tasks (`no_external_benchmarks=True`), on already-progressed resumed runs, or when network reachability is offline.
+Without background polling, `sidecar-knowledge-live` launches one bounded opening scout once `#0` settles (or earlier on long-evaluation sessions once `target_profile.md`, `reference_landmarks.json`, `#0`'s deterministic checkout, and runbook, cached corpus, or peer explorations are ready while `#0` evaluates). It stays dormant when remaining horizon cannot amortize a candidate wave, on self-contained tasks (`no_external_benchmarks=True`), on already-progressed resumed runs, or when network reachability is offline.
 
-Additional scouts wake on frontier stagnation, local-probe disproof streaks, zero-external-source streaks, or explicit `knowledge_scout_focus` requests from `Watchdog` or `Coordinator` (routed from outer `rsi-default` into `<inner_session>/knowledge/`). On each scouting wake, `knowledge-1` selects 1 to 3 uncovered bottlenecks, pulls cloned reference repos, full-text papers, and tutorials into `SharedCache`, runs an exit-0 `verify_probe.py` probe under 15 seconds (`python3 -B`), and notes in Sections 5 and 6 that the card awaits full session benchmark evaluation.
+Additional scouts wake on frontier stagnation, local-probe disproof streaks, zero-external-source streaks, or explicit `knowledge_scout_focus` requests from `Watchdog` or `Coordinator` (routed from outer `rsi-default` into `<inner_session>/knowledge/`). On each scouting wake, `knowledge-1` selects 1 to 3 uncovered bottlenecks, pulls cloned reference repos, full-text papers, and tutorials into `SharedCache`, runs an exit-0 `verify_probe.py` probe under 15 seconds (`"$FORERSI_PROBE_PYTHON" -B` importing real task contracts wherever available), and notes in Sections 5 and 6 that the card awaits full session benchmark evaluation.
 
 ### Opt-out and verification boundaries
 
 Setting `knowledge_curation_interval` to 0 disables automatic batch curation and automatic opening or stagnation scouts (reclaiming unused subworkflow directories) while keeping immediate in-place repair active whenever a settled node disproves an existing card (`is_disproved=True`, including during closeout tail flush) and keeping manual `flush_knowledge_curation` and `knowledge_scout_focus` requests available. Setting `Knowledge` role quota explicitly to 0 disables both automatic and manual passes.
 
-Calling `submit_knowledge_turn` automatically cleans `__pycache__` or `.pyc` residue, rebuilds `index.md` in under 1 ms, and runs deterministic pre-checks (nine-section structure, relative links, Section-9 citation bounds, full-tree error aggregation, and touched `verify_probe.py` scripts under the task Python environment or `FORERSI_PROBE_PYTHON` in under 15 seconds) before single-owner `sidecar-checker` blind verification (reusing verified SHA-256 content digests) on substantive file changes. Approved turns advance `processed_node_ids` and refresh `index.md` plus `explorations/frontier_brief.md` immediately; rejected turns roll back from memory in under 1 ms while latching trigger signatures so failed scouts never retry in a loop, and interrupted or precheck-failing drafts are preserved under `pending_draft/` for in-place repair on the next turn.
+`knowledge-1` edits strictly inside private `staging_knowledge/` with single-source task Python, `PYTHONPATH`, and `LD_LIBRARY_PATH` pre-injected into both `knowledge-1` and `checker-1` shells. Calling `submit_knowledge_turn` cleans `__pycache__` or `.pyc` residue, rebuilds staged `index.md` in under 1 ms, runs deterministic pre-checks (nine-section structure, relative links, Section-9 citation bounds, full-tree error aggregation, and touched `verify_probe.py` scripts under `"$FORERSI_PROBE_PYTHON" -B` in under 15 seconds), and immediately latches `staging_state.json` (`pending_review`). Single-owner `sidecar-checker` blind verification supports whole-batch or per-card `approved_cards` approval with one unified rework round across normal and resumed runs, atomically publishing approved cards via `mirror_knowledge_tree()` while live readers never see unreviewed drafts; rejected drafts are discarded from staging while latching trigger signatures so failed scouts never loop.
 
 ## Standalone launch
 

@@ -423,6 +423,9 @@ class SidecarCheckerWorkflow(
                 if active_kb_req is not None:
                     kb_dir = active_kb_req.spec.target_knowledge_dir
                     dirs.append(kb_dir if kb_dir.is_dir() else kb_dir.parent)
+                    pub_dir = active_kb_req.spec.published_target_knowledge_dir
+                    if pub_dir is not None and (pub_dir.is_dir() or pub_dir.parent.is_dir()):
+                        dirs.append(pub_dir if pub_dir.is_dir() else pub_dir.parent)
                     ov_dir = active_kb_req.spec.overlay_knowledge_dir
                     if ov_dir is not None and (ov_dir.is_dir() or ov_dir.parent.is_dir()):
                         dirs.append(ov_dir if ov_dir.is_dir() else ov_dir.parent)

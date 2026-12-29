@@ -937,6 +937,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
     def launch_environment(self) -> dict[str, str | None]:
         """Return pane environment variables configuring MCP routing, timeout, and key isolation."""
         environment: dict[str, str | None] = {
+            **self.agent_config.environment_variables,
             **harness_launch_environment_overrides(
                 "claude",
                 profile_id=self.resolve_member_oauth_profile_id(),

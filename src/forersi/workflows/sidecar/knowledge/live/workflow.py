@@ -33,7 +33,10 @@ from forersi.workflow_runtimes.exploration_pool.task_state import (
     resolve_exploration_cadence_policy,
 )
 from forersi.workflow_runtimes.handoffs.turn_errors import AgentTurnError
-from forersi.workflow_runtimes.knowledge.shared_docs import probe_network_reachability
+from forersi.workflow_runtimes.knowledge.shared_docs import (
+    list_cached_corpus_entries,
+    probe_network_reachability,
+)
 from forersi.workflow_runtimes.monitoring.budget_pacing import (
     ProportionalPacingSnapshot,
     resolve_session_proportional_pacing,
@@ -46,9 +49,9 @@ from forersi.workflow_runtimes.monitoring.telemetry_snapshot import (
 from forersi.workflow_runtimes.runtime.subworkflows import read_persisted_session_references
 from forersi.workflow_runtimes.runtime.workflow_runner import WorkflowRunner
 from forersi.workflow_runtimes.types import WorkflowState
+from forersi.workflow_runtimes.workspaces.provisioning import is_populated_checkout_directory
 
 from ..agents import (
-    PENDING_REVIEW_MANIFEST_FILENAME,
     KnowledgeAgent,
     KnowledgeCheckpointBase,
     KnowledgeTurnOutcome,
@@ -106,13 +109,14 @@ class SidecarKnowledgeLiveWorkflow(
     """Curate `<session>/knowledge/` from empirical settlements and bounded non-blocking scouting.
 
     Dual-duty background flow (100% asynchronous, zero hardware lease claims, zero Explorer lock wait):
-        event wake (opening baseline/profile readiness | node settlement | impasse | explicit scout focus)
+        event wake (opening profile/source readiness | node settlement | impasse | explicit scout focus)
             --> inspect unprocessed settled nodes (`processed_node_ids`) & `evaluate_proactive_scout_plan`
             --> [neither empirical batch nor deduplicated scout due] --> rest at 0 tokens (`SLEEPING`)
             +-> [batch and/or scout due] --> `curate_live_turn` (unified single turn)
-                                            --> `<0.5ms` memory snapshot -> `knowledge-1` + `<15s` probe
-                                            --> zero-context `sidecar-checker` blind diff review
-                                            --> latch `processed_node_ids` + `scouted_trigger_signatures`
+                                            --> seed private `staging_knowledge/` (0ms dirty read on live tree)
+                                            --> `knowledge-1` + `<15s` probe -> latch `pending_review`
+                                            --> zero-context `sidecar-checker` blind review (whole-batch or per-card)
+                                            --> `mirror_knowledge_tree()` atomic publish -> latch watermarks
                                             --> refresh `<session>/knowledge/index.md` & `frontier_brief.md`
     """
 
@@ -203,16 +207,21 @@ class SidecarKnowledgeLiveWorkflow(
                 ]
             self.save_checkpoint()
 
-    async def resume_pending_live_review(self) -> KnowledgeTurnOutcome | None:
-        """Finish any interrupted precheck-validated blind review at 0 `knowledge-1` tokens."""
-        resumed = await self.resume_pending_blind_review()
+    async def resume_pending_live_review(
+        self,
+        workspace_id: str | None = None,
+    ) -> KnowledgeTurnOutcome | None:
+        """Finish any interrupted precheck-validated blind review via the unified rework/publish loop."""
+        resumed = await self.resume_pending_blind_review(
+            workspace_id=(workspace_id if workspace_id is not None else self.active_workspace_id),
+        )
         if resumed is None:
             return None
-        manifest, outcome = resumed
+        staged_state, outcome = resumed
         await self._settle_live_turn_checkpoint(
-            batch_node_ids=manifest.batch_node_ids,
-            scout_trigger_signatures=manifest.scout_trigger_signatures,
-            scout_explicit_focuses=manifest.scout_explicit_focuses,
+            batch_node_ids=staged_state.batch_node_ids,
+            scout_trigger_signatures=staged_state.scout_trigger_signatures,
+            scout_explicit_focuses=staged_state.scout_explicit_focuses,
             approved=outcome.approved,
         )
         return outcome
@@ -245,19 +254,16 @@ class SidecarKnowledgeLiveWorkflow(
             rec = WorkflowRunner.read_workflow_session(target_dir)
             target_live = isinstance(rec, dict) and rec.get("state") == WorkflowState.RUNNING.value
 
-            # Stage: resume any precheck-validated `pending_review/` bundle under the same
-            # backoff and circuit-breaker guard before scheduling new authoring turns.
+            # Stage: resume any precheck-validated `staging_state.json` (`status="pending_review"`)
+            # under the same backoff and circuit-breaker guard before scheduling new authoring turns.
             steering_feedback = (self.checkpoint.pending_feedback or "").strip()
             wake_reasons_key = tuple(self.checkpoint.pending_wake_reasons)
-            pending_review_manifest_path = (
-                self.pending_review_directory() / PENDING_REVIEW_MANIFEST_FILENAME
-            )
-            if pending_review_manifest_path.is_file():
-                review_manifest = await asyncio.to_thread(self.read_pending_review)
+            staged_state = await asyncio.to_thread(self.read_staged_state)
+            if staged_state is not None and staged_state.status == "pending_review":
                 review_trigger_key: tuple[object, ...] = (
                     "pending_review",
-                    review_manifest.before_tree_digest if review_manifest is not None else "",
-                    tuple(review_manifest.changed_files) if review_manifest is not None else (),
+                    staged_state.base_tree_digest,
+                    tuple(staged_state.changed_files),
                     steering_feedback,
                     wake_reasons_key,
                 )
@@ -276,7 +282,7 @@ class SidecarKnowledgeLiveWorkflow(
                     continue
                 saw_target_stopped = False
                 try:
-                    resumed_outcome = await self.resume_pending_live_review()
+                    resumed_outcome = await self.resume_pending_live_review(workspace_id)
                 except (TimeoutError, AgentTurnError) as err:
                     consecutive_faults += 1
                     attempts = max(
@@ -307,7 +313,7 @@ class SidecarKnowledgeLiveWorkflow(
                     )
                     logger.warning(
                         "Standalone sidecar-knowledge-live isolated transient pending-review "
-                        "fault (attempt {}/{}); preserving pending review state and backing "
+                        "fault (attempt {}/{}); preserving staged review state and backing "
                         "off {:.0f}s before retry: {}",
                         attempts,
                         _MAX_CONSECUTIVE_TURN_FAULTS,
@@ -328,12 +334,8 @@ class SidecarKnowledgeLiveWorkflow(
                 fault_counts.clear()
                 exhausted_fault_keys.clear()
                 if resumed_outcome is not None:
-                    if (
-                        not resumed_outcome.approved
-                        and review_manifest is not None
-                        and review_manifest.batch_node_ids
-                    ):
-                        last_unapproved_batch = tuple(review_manifest.batch_node_ids)
+                    if not resumed_outcome.approved and staged_state.batch_node_ids:
+                        last_unapproved_batch = tuple(staged_state.batch_node_ids)
                     elif resumed_outcome.approved:
                         last_unapproved_batch = ()
                     continue
@@ -362,9 +364,9 @@ class SidecarKnowledgeLiveWorkflow(
             has_steering = bool(
                 steering_feedback or "team_message_received" in wake_reasons_key
             )
-            has_pending_draft = (
-                self.pending_draft_directory() / PENDING_REVIEW_MANIFEST_FILENAME
-            ).is_file()
+            has_pending_draft = bool(
+                staged_state is not None and staged_state.status == "drafting"
+            )
             net_state = await asyncio.to_thread(probe_network_reachability)
             scout_plan = await asyncio.to_thread(
                 evaluate_proactive_scout_plan,
@@ -576,6 +578,18 @@ class SidecarKnowledgeLiveWorkflow(
             if pacing is not None
             else await asyncio.to_thread(resolve_session_proportional_pacing, target_session)
         )
+        baseline_settled = True
+        db_file = target_session / EXPLORATIONS_DIR_NAME / EXPLORATION_DB_FILENAME
+        if db_file.is_file():
+            with suppress(OSError, ValueError):
+                pool_items = await asyncio.to_thread(
+                    lambda: ExplorationPool(target_session, read_only=True).list()
+                )
+                baseline_settled = any(
+                    (it.exploration_id or "").strip() == BASELINE_ID
+                    and it.status in ("mature", "retired")
+                    for it in pool_items
+                )
         outcome = await self.execute_knowledge_turn_with_review(
             agent,
             template_name="knowledge/curate_batch.j2",
@@ -586,6 +600,7 @@ class SidecarKnowledgeLiveWorkflow(
                 "scout_trigger_descriptions": list(active_scout.trigger_descriptions),
                 "scout_focuses": list(active_scout.explicit_focuses),
                 "target_profile_exists": target_profile_exists,
+                "baseline_settled": baseline_settled,
                 "network_reachability": net_state,
                 "literature_cache_dir": lit_dir.resolve(),
                 "repos_cache_dir": repos_dir.resolve(),
@@ -679,15 +694,65 @@ def evaluate_proactive_scout_plan(
         resolved_session,
         workflow_name=workflow_name,
     )
-    has_settled_baseline = any(
-        (it.exploration_id or "").strip() == BASELINE_ID and it.status in ("mature", "retired")
-        for it in items
+    profile_ready = (resolved_session / "shared" / "target_profile.md").is_file()
+    baseline_item = next(
+        (it for it in items if (it.exploration_id or "").strip() == BASELINE_ID),
+        None,
     )
-    require_settled_baseline_for_focuses = (
+    has_baseline_node = baseline_item is not None
+    has_settled_baseline = baseline_item is not None and baseline_item.status in (
+        "mature",
+        "retired",
+    )
+    configured_refs = (
+        bool(read_persisted_session_references(resolved_session))
+        if has_configured_references is None
+        else bool(has_configured_references)
+    )
+    landmarks_ready = (
+        configured_refs or (resolved_session / "shared" / "reference_landmarks.json").is_file()
+    )
+    if not configured_refs:
+        pending_reference_adoption = False
+    elif reference_adoption_resolved is not None:
+        pending_reference_adoption = not reference_adoption_resolved
+    else:
+        pending_reference_adoption = not (profile_ready and has_baseline_node)
+
+    # Allow high-leverage pre-baseline opening cards on long-eval sessions once `#0`'s
+    # deterministic source checkout, `target_profile.md`, `reference_landmarks.json`, and
+    # runbook/corpus/peer explorations are ready while `#0` is still evaluating.
+    baseline_inflight_with_source = (
+        baseline_item is not None
+        and baseline_item.status in ("queued_for_experiment", "experimenting")
+        and is_populated_checkout_directory(baseline_item.code_workspace_path)
+    )
+    runbook_ready = (resolved_session / "shared" / "experiment_runbook.md").is_file()
+    has_inflight_non_baseline = any(
+        (it.exploration_id or "").strip() not in ("", BASELINE_ID) for it in items
+    )
+    has_cached_corpus = False
+    if baseline_inflight_with_source and not (runbook_ready or has_inflight_non_baseline):
+        lit_dir, repos_dir = resolve_cache_subdirs(resolved_session)
+        lit_entries, repo_entries = list_cached_corpus_entries(
+            literature_dir=lit_dir,
+            repos_dir=repos_dir,
+        )
+        has_cached_corpus = bool(lit_entries or repo_entries)
+    pre_baseline_opening_ready = (
+        baseline_inflight_with_source
+        and profile_ready
+        and landmarks_ready
+        and not primary_study_in_progress
+        and not pending_reference_adoption
+        and (runbook_ready or has_inflight_non_baseline or has_cached_corpus)
+    )
+    opening_foundation_ready = has_settled_baseline or pre_baseline_opening_ready
+    require_opening_foundation_for_focuses = (
         allow_automatic_triggers and resolved_wf not in ("forersi-maintain", "rsi-default")
     )
 
-    if not require_settled_baseline_for_focuses or has_settled_baseline:
+    if not require_opening_foundation_for_focuses or opening_foundation_ready:
         for raw_focus in pending_focuses:
             cleaned = normalize_scout_focus(raw_focus)
             if not cleaned:
@@ -734,8 +799,6 @@ def evaluate_proactive_scout_plan(
             explicit_focuses=tuple(explicit_focuses),
         )
 
-    profile_ready = (resolved_session / "shared" / "target_profile.md").is_file()
-    has_baseline_node = any((it.exploration_id or "").strip() == BASELINE_ID for it in items)
     has_mature_non_baseline = any(
         (it.exploration_id or "").strip() not in ("", BASELINE_ID)
         and it.reused_from is None
@@ -747,25 +810,11 @@ def evaluate_proactive_scout_plan(
         or any(str(nid).strip() for nid in processed_node_ids)
         or has_mature_non_baseline
     )
-    configured_refs = (
-        bool(read_persisted_session_references(resolved_session))
-        if has_configured_references is None
-        else bool(has_configured_references)
-    )
-    landmarks_ready = (
-        configured_refs or (resolved_session / "shared" / "reference_landmarks.json").is_file()
-    )
-    if not configured_refs:
-        pending_reference_adoption = False
-    elif reference_adoption_resolved is not None:
-        pending_reference_adoption = not reference_adoption_resolved
-    else:
-        pending_reference_adoption = not (profile_ready and has_baseline_node)
     if (
         resolved_wf not in ("forersi-maintain", "rsi-default")
         and OPENING_PROFILE_SCOUT_SIGNATURE not in seen_sigs
         and OPENING_PROFILE_SCOUT_SIGNATURE not in signatures
-        and has_settled_baseline
+        and opening_foundation_ready
         and not has_prior_progress
         and not pending_reference_adoption
         and not primary_study_in_progress
@@ -773,9 +822,15 @@ def evaluate_proactive_scout_plan(
         and landmarks_ready
     ):
         signatures.append(OPENING_PROFILE_SCOUT_SIGNATURE)
-        descriptions.append(
-            "opening knowledge blind-spot scout (target_profile=ready, baseline=#0_settled)"
-        )
+        if has_settled_baseline:
+            descriptions.append(
+                "opening knowledge blind-spot scout (target_profile=ready, baseline=#0_settled)"
+            )
+        else:
+            descriptions.append(
+                "opening pre-baseline knowledge scout (target_profile=ready, #0_source_ready_eval_in_flight; "
+                "ground in #0 deterministic source, corpus, and real-import probes)"
+            )
 
     if items:
         eff_impasse = max(1, int(impasse_streak))

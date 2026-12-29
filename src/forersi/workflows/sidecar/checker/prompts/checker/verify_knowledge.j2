@@ -3,21 +3,24 @@ SPDX-License-Identifier: Apache-2.0
 SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 #}
 
-Run a zero-context blind verification on a `knowledge-1` (`{{ mode }}`) turn updating `{{ target_knowledge_dir }}` for session `{{ target_session_directory }}` (task charter: `{{ operator_intent_path }}`{% if local_operator_intent_path and local_operator_intent_path is not boolean %}; standalone notes: `{{ local_operator_intent_path }}`{% endif %}; standards: {{ standards_text }}).
+Run a zero-context blind verification on a staged `knowledge-1` (`{{ mode }}`) turn targeting `{{ published_target_knowledge_dir | default(target_knowledge_dir) }}` (private staging tree under review: `{{ target_knowledge_dir }}`; session: `{{ target_session_directory }}`; task charter: `{{ operator_intent_path }}`{% if local_operator_intent_path and local_operator_intent_path is not boolean %}; standalone notes: `{{ local_operator_intent_path }}`{% endif %}; standards: {{ standards_text }}).
 {% if steering_feedback %}
 
 {{ steering_feedback }}
 {% endif %}
 
-### In-Place Knowledge Turn Footprint & Primary Evidence (Inspect First)
-- Target knowledge directory: `{{ target_knowledge_dir }}` (index: `{{ target_knowledge_dir }}/index.md`)
-{% if overlay_knowledge_dir %}- Paired local companion overlay (`@local/` entries): `{{ overlay_knowledge_dir }}`
-{% endif %}- Unified turn diff (`before_files -> after_files`): `{{ diff_file_path }}`
+### Staged Knowledge Turn Footprint & Primary Evidence (Inspect First)
+- Staged knowledge tree under review (not yet published to live readers): `{{ target_knowledge_dir }}` (index: `{{ target_knowledge_dir }}/index.md`)
+- Destination published directory (atomically swapped via `mirror_knowledge_tree` only after approval): `{{ published_target_knowledge_dir | default(target_knowledge_dir) }}`
+{% if overlay_knowledge_dir %}- Staged paired local companion overlay (`@local/` entries): `{{ overlay_knowledge_dir }}`
+{% endif %}- Unified turn diff (`before_files -> staged_files`): `{{ diff_file_path }}`
+- Touched cards ({{ touched_cards | default([]) | length }}): {{ touched_cards | default([]) | human_list(empty="none", code=true) }}
 - Added ({{ added_paths | length }}): {{ added_paths | human_list(empty="none", code=true) }} | Modified ({{ modified_paths | length }}): {{ modified_paths | human_list(empty="none", code=true) }} | Deleted ({{ deleted_paths | length }}): {{ deleted_paths | human_list(empty="none", code=true) }}
-{% if probe_precheck_error %}- Deterministic `<15s` probe / tree failure (MUST reject until fixed): {{ probe_precheck_error }}
-{% elif executed_companion_probes %}- Runtime-executed `<15s` probes (`python3 -B`, exit `0`): {{ executed_companion_probes | human_list(code=true) }}
-{% else %}- Runtime-executed `<15s` probes: none (run a `<15s` `python3 -B` probe yourself; reject any unbenchmarked scouted/survey card or quantitative parameter table missing a passing `<15s` probe)
-{% endif %}{% if touched_files %}- Full post-edit files to read end to end:
+- Task probe shell environment (pre-injected into your shell `FORERSI_PROBE_PYTHON`, `PATH`, `PYTHONPATH`, `LD_LIBRARY_PATH`): `{{ probe_python_path | default("$FORERSI_PROBE_PYTHON") }}`
+{% if probe_precheck_error %}- Deterministic `<15s` probe / tree failure (MUST reject affected cards until fixed): {{ probe_precheck_error }}
+{% elif executed_companion_probes %}- Runtime-executed `<15s` probes (`"$FORERSI_PROBE_PYTHON" -B`, exit `0`): {{ executed_companion_probes | human_list(code=true) }}
+{% else %}- Runtime-executed `<15s` probes: none (run a `<15s` `"$FORERSI_PROBE_PYTHON" -B` probe yourself against real task modules/contracts; reject any unbenchmarked scouted/survey card or quantitative parameter table missing a passing `<15s` probe)
+{% endif %}{% if touched_files %}- Full staged post-edit files to read end to end:
 {% for fpath in touched_files %}  - `{{ fpath }}`
 {% endfor %}{% endif %}{% if dossier_path %}- Structured `0..N` dossier: `{{ dossier_path }}`
 {% endif %}{% if evidence_paths %}- Primary evidence roots (`explorations/`, `artifacts/`, `cache/{repos,literature}/`):
@@ -28,10 +31,11 @@ Run a zero-context blind verification on a `knowledge-1` (`{{ mode }}`) turn upd
 - `knowledge-1` turn summary: `{{ claim_file_path }}`
 
 ### Knowledge Verification Contract
-Inspect `{{ diff_file_path }}`, every touched `.md` card and `./<slug>/` companion (plus any `@local/` overlay) in full, and primary `artifacts/`, workspace modules, or cached repos/papers BEFORE opening `{{ claim_file_path }}`:
-1. Truthfulness, Section-5 provenance vs three-tier Sections 2/6, and write-time belief revision:
+Inspect `{{ diff_file_path }}`, every touched staged `.md` card and `./<slug>/` companion (plus any `@local/` overlay) in full, and primary `artifacts/`, workspace modules, or cached repos/papers BEFORE opening `{{ claim_file_path }}`:
+1. Truthfulness, real-contract probes, Section-5 provenance vs three-tier Sections 2/6, and write-time belief revision:
    - Empirical cards: metrics and mechanisms match raw `artifacts/` and full source (zero `#1 -> #2` diaries), Section 5 states exact measurement setup (zero fabricated unmeasured metrics), Title/Sections 1/3/4 parameterize universal invariants, and Sections 2 and 6 stratify Tier 1 (cross-platform core), Tier 2 (`<15s` recalibrated params), and Tier 3 (vendor/version quirks).
-   - Scouted `live` priors and unbenchmarked `survey` cards: grounded in primary files under `cache/{repos,literature}/` plus an exit-`0` `<15s` `verify_probe.py`, with explicit Sections 5-6 pre-benchmark disclosure in `live` mode.
-   - Atomic invariant-coupled granularity and proactive in-place editing or deletion of disproved cards (with updated `../<category>/<slug>.md` links).
-2. Cognitive `.md`, companion hygiene & prose craft (`code_quality.md`, `ui_and_copy.md`): `<= 60-80` line Section-4 skeleton (no multi-hundred-line dumps, path tables, or `ln -s` symlinks), coordinates in `<category>/<slug>/code_refs.md` with `<15s` `verify_probe.py` (no `assert True` stubs), Apache-2.0 SPDX headers and zero `/Users/...`, `/home/...`, `local/knowledge/...`, or `cache/` leaks on public `knowledge/<pkg>/` targets (private companions belong under `local/knowledge/<pkg>/<cat>/<slug>/`), mental-model-first prose (`<= 1-2` inline backticks/sentence, zero em-dashes, zero `**` bold markers), valid Section-8 `../<category>/<slug>.md` links, and Section-9 `- [1] ...` clickable references matching inline `[1]` citations.
-3. Explain your primary-evidence findings plainly in visible prose, then invoke `{{ tool }}` in this same turn.
+   - Scouted `live` priors and unbenchmarked `survey` cards: grounded in primary files under `cache/{repos,literature}/` or `#0` deterministic task source/corpus plus an exit-`0` `<15s` `verify_probe.py` that imports and tests real task modules/contracts whenever task code exists (reject hand-copied synthetic toy constants masquerading as contract probes), with explicit Sections 5-6 pre-benchmark disclosure in `live` mode.
+   - Atomic invariant-coupled granularity and proactive in-place editing or deletion of disproved cards (with updated `../<category>/<slug>.md` links, or matching `<category>/<slug>.md` override cards when a read-only mounted card is disproved).
+2. Cognitive `.md`, companion hygiene & prose craft (`code_quality.md`, `ui_and_copy.md`): `<= 60-80` line Section-4 skeleton (no multi-hundred-line dumps, path tables, or `ln -s` symlinks), coordinates in `<category>/<slug>/code_refs.md` with `<15s` `verify_probe.py` (no `assert True` stubs), Apache-2.0 SPDX headers and zero `/Users/...`, `/home/...`, `local/knowledge/...`, or `cache/` leaks on public `knowledge/<pkg>/` targets (private companions belong under `local/knowledge/<pkg>/<cat>/<slug>/`), natural mental-model-first plain prose (free of backtick-stuffed symbol walls, em-dashes, and `**` bold walls), valid Section-8 `../<category>/<slug>.md` links, and Section-9 `- [1] ...` clickable references matching inline `[1]` citations.
+3. Per-card / partial-batch approval: when a multi-card turn mixes solid verified cards with one or more defective cards, set `approved=False` and pass the solid `<category>/<slug>.md` paths in `approved_cards` alongside the defective paths in `rejected_cards` so verified cards publish atomically right away while only the defective cards enter rework.
+4. Explain your primary-evidence findings plainly in visible prose, then invoke `{{ tool }}` in this same turn.

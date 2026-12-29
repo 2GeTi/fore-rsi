@@ -44,11 +44,14 @@ from forersi.workflow_runtimes.exploration_pool.task_submission import (
 from forersi.workflow_runtimes.handoffs.turn_errors import AgentStepSubmissionError
 from forersi.workflow_runtimes.knowledge.store import (
     IGNORED_KNOWLEDGE_ASSET_NAMES,
+    INDEX_FILENAME,
     LOCAL_OVERLAY_SNAPSHOT_PREFIX,
     KnowledgeTurnDiff,
+    build_probe_shell_environment,
     cleanup_knowledge_bytecode_artifacts,
     compute_knowledge_tree_digest,
     resolve_knowledge_probe_python,
+    resolve_knowledge_tree_visibility,
     snapshot_knowledge_files,
     verify_knowledge_turn_precheck,
 )
@@ -124,7 +127,7 @@ class PublicationCandidateSpec:
 
 @dataclass(frozen=True, slots=True)
 class KnowledgeReviewSpec:
-    """Immutable inputs describing one in-place `knowledge-1` turn submitted for blind `Checker` review."""
+    """Immutable inputs describing one staged `knowledge-1` turn submitted for blind `Checker` review."""
 
     mode: KnowledgeReviewMode
     target_knowledge_dir: Path
@@ -133,6 +136,8 @@ class KnowledgeReviewSpec:
     evidence_paths: tuple[Path, ...] = ()
     dossier_path: Path | None = None
     overlay_knowledge_dir: Path | None = None
+    published_target_knowledge_dir: Path | None = None
+    visibility: Literal["auto", "public", "private", "session"] = "auto"
     verified_tree_digest: str = ""
     verified_executed_probes: tuple[str, ...] = ()
     task_env: Mapping[str, str] | None = None
@@ -222,6 +227,21 @@ class KnowledgeCheckVerdict(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     approved: bool
+    approved_cards: list[SingleLineText] = Field(
+        default_factory=list,
+        description=(
+            "Optional `<category>/<slug>.md` card paths approved in a multi-card batch. "
+            "Leave empty when `approved=True` to approve all touched cards, or pass alongside "
+            "`approved=False` and `rejected_cards` for partial-batch publication."
+        ),
+    )
+    rejected_cards: list[SingleLineText] = Field(
+        default_factory=list,
+        description=(
+            "Optional `<category>/<slug>.md` card paths rejected in a multi-card batch "
+            "(must be empty when `approved=True`)."
+        ),
+    )
     inspected_primary_paths: list[RequiredText] = Field(min_length=1)
     independent_reconstruction: RequiredText = Field(
         description=(
@@ -259,6 +279,8 @@ class _KnowledgeReviewRequest:
     executed_companion_probes: tuple[str, ...] = ()
     verified_tree_digest: str = ""
     resolved_probe_python: str = ""
+    effective_visibility: Literal["public", "private", "session"] = "private"
+    touched_cards: tuple[str, ...] = ()
 
 
 class CoordinatorAgent(BaseCoordinatorAgent):
@@ -881,7 +903,7 @@ class CheckerAgent(BaseAgent):
                     self._active_reference_request = None
 
     async def verify_knowledge_turn(self, spec: KnowledgeReviewSpec) -> KnowledgeCheckVerdict:
-        """Run a fresh zero-context blind check on an in-place `knowledge-1` add/edit/merge/delete turn."""
+        """Run a fresh zero-context blind check on a staged `knowledge-1` add/edit/merge/delete turn."""
         async with self._review_lock:
             if spec.target_session_dir is not None:
                 target_dir = spec.target_session_dir.expanduser().resolve()
@@ -900,6 +922,34 @@ class CheckerAgent(BaseAgent):
             await self._prepare_fresh_blind_conversation()
             request = _KnowledgeReviewRequest(spec=spec)
             self._active_knowledge_request = request
+            resolved_probe_py = resolve_knowledge_probe_python(
+                task_env=spec.task_env,
+                working_directory=spec.working_directory,
+            )
+            request.resolved_probe_python = resolved_probe_py
+            published_dir = (
+                spec.published_target_knowledge_dir.expanduser().resolve()
+                if spec.published_target_knowledge_dir is not None
+                else spec.target_knowledge_dir.expanduser().resolve()
+            )
+            effective_visibility: Literal["public", "private", "session"] = (
+                resolve_knowledge_tree_visibility(published_dir)
+                if spec.visibility == "auto"
+                else spec.visibility
+            )
+            request.effective_visibility = effective_visibility
+            touched_cards = _extract_touched_card_paths(spec.turn_diff)
+            request.touched_cards = touched_cards
+            previous_env_vars = dict(self.agent_runtime.agent_config.environment_variables)
+            probe_shell_env = build_probe_shell_environment(
+                probe_python=resolved_probe_py,
+                task_env=spec.task_env,
+                working_directory=spec.working_directory,
+            )
+            if self.agent_runtime.agent_config.environment_variables != probe_shell_env:
+                self.agent_runtime.agent_config.environment_variables = probe_shell_env
+                if not self.agent_runtime.dormant and not self.agent_runtime.closed:
+                    self.agent_runtime.config_restart_pending = True
             self.refresh_system_prompt()
             self.sync_accessible_directories()
             self.workflow.begin_active_review()
@@ -943,11 +993,6 @@ class CheckerAgent(BaseAgent):
                     else None
                 )
                 changed_rels = (*spec.turn_diff.added, *spec.turn_diff.modified)
-                resolved_probe_py = resolve_knowledge_probe_python(
-                    task_env=spec.task_env,
-                    working_directory=spec.working_directory,
-                )
-                request.resolved_probe_python = resolved_probe_py
                 executed_probes: tuple[str, ...] = ()
                 probe_precheck_error = ""
                 verified_digest = ""
@@ -972,6 +1017,7 @@ class CheckerAgent(BaseAgent):
                                 verify_knowledge_turn_precheck,
                                 spec.target_knowledge_dir,
                                 overlay_root=active_overlay_dir,
+                                visibility=effective_visibility,
                                 changed_rel_paths=changed_rels,
                                 probe_python=resolved_probe_py,
                                 task_env=spec.task_env,
@@ -998,7 +1044,9 @@ class CheckerAgent(BaseAgent):
                         "mode": spec.mode,
                         "target_session_directory": target_dir,
                         "target_knowledge_dir": spec.target_knowledge_dir.resolve(),
+                        "published_target_knowledge_dir": published_dir,
                         "overlay_knowledge_dir": active_overlay_dir,
+                        "probe_python_path": resolved_probe_py,
                         "operator_intent_path": operator_intent_file_path(target_dir),
                         "local_operator_intent_path": local_intent_path,
                         "steering_feedback": steering_feedback,
@@ -1006,6 +1054,7 @@ class CheckerAgent(BaseAgent):
                         "added_paths": list(spec.turn_diff.added),
                         "modified_paths": list(spec.turn_diff.modified),
                         "deleted_paths": list(spec.turn_diff.removed),
+                        "touched_cards": list(touched_cards),
                         "touched_files": touched_files,
                         "executed_companion_probes": list(executed_probes),
                         "probe_precheck_error": probe_precheck_error,
@@ -1037,6 +1086,10 @@ class CheckerAgent(BaseAgent):
                 return request.verdict
             finally:
                 self.workflow.end_active_review()
+                if self.agent_runtime.agent_config.environment_variables != previous_env_vars:
+                    self.agent_runtime.agent_config.environment_variables = previous_env_vars
+                    if not self.agent_runtime.dormant and not self.agent_runtime.closed:
+                        self.agent_runtime.config_restart_pending = True
                 if self._active_knowledge_request is request:
                     self._active_knowledge_request = None
                 await asyncio.to_thread(
@@ -1074,8 +1127,10 @@ class CheckerAgent(BaseAgent):
         inspected_primary_paths: list[str],
         independent_reconstruction: str,
         reason: str,
+        approved_cards: list[str] | None = None,
+        rejected_cards: list[str] | None = None,
     ) -> dict[str, object]:
-        """Submit the blind verification decision for an in-place `knowledge-1` turn."""
+        """Submit the blind verification decision (whole-batch or per-card) for a staged `knowledge-1` turn."""
         self.require_tool_submission("submit_knowledge_check")
         active_req = self._active_knowledge_request
         if active_req is None:
@@ -1083,6 +1138,8 @@ class CheckerAgent(BaseAgent):
         try:
             verdict = KnowledgeCheckVerdict(
                 approved=approved,
+                approved_cards=list(approved_cards or ()),
+                rejected_cards=list(rejected_cards or ()),
                 inspected_primary_paths=inspected_primary_paths,
                 independent_reconstruction=independent_reconstruction,
                 reason=reason,
@@ -1094,13 +1151,60 @@ class CheckerAgent(BaseAgent):
                 raise ToolError(
                     f"`inspected_primary_paths` entry `{raw_path}` does not exist on disk."
                 )
+
+        spec = active_req.spec
+        touched_set = set(active_req.touched_cards)
+        norm_approved = _normalize_verdict_card_list(
+            verdict.approved_cards,
+            touched_cards=touched_set,
+            staging_dir=spec.target_knowledge_dir,
+            published_dir=spec.published_target_knowledge_dir,
+            field_name="approved_cards",
+        )
+        norm_rejected = _normalize_verdict_card_list(
+            verdict.rejected_cards,
+            touched_cards=touched_set,
+            staging_dir=spec.target_knowledge_dir,
+            published_dir=spec.published_target_knowledge_dir,
+            field_name="rejected_cards",
+        )
+        overlap = sorted(set(norm_approved) & set(norm_rejected))
+        if overlap:
+            raise ToolError(
+                f"Card(s) {overlap!r} cannot appear in both `approved_cards` and `rejected_cards`."
+            )
+        if verdict.approved and norm_rejected:
+            raise ToolError(
+                "Pass `approved=False` alongside `approved_cards` and `rejected_cards` when "
+                "approving only a subset of cards in a batch."
+            )
+        if verdict.approved and norm_approved and touched_set and set(norm_approved) != touched_set:
+            missing = sorted(touched_set - set(norm_approved))
+            raise ToolError(
+                f"Cannot pass `approved=True` with only a subset in `approved_cards` "
+                f"(omitted: {missing!r}). For partial-batch sign-off, pass `approved=False` "
+                "with explicit `approved_cards` and `rejected_cards`; to approve the whole "
+                "batch, leave `approved_cards` empty or list every touched card."
+            )
+        if verdict.approved and not norm_approved and active_req.touched_cards:
+            norm_approved = list(active_req.touched_cards)
+        elif not verdict.approved and norm_approved:
+            if not norm_rejected:
+                norm_rejected = [c for c in active_req.touched_cards if c not in set(norm_approved)]
+            if not norm_rejected and touched_set and set(norm_approved) == touched_set:
+                raise ToolError(
+                    "All touched cards are listed in `approved_cards`; pass `approved=True` instead."
+                )
+        verdict = verdict.model_copy(
+            update={"approved_cards": norm_approved, "rejected_cards": norm_rejected}
+        )
+
         if verdict.approved:
             if active_req.probe_precheck_error:
                 raise ToolError(
                     "Cannot approve knowledge turn while deterministic `<15s` probe or tree "
                     f"verification failed: {active_req.probe_precheck_error}"
                 )
-            spec = active_req.spec
             changed_rels = (*spec.turn_diff.added, *spec.turn_diff.modified)
             has_tree_mutations = bool(changed_rels or spec.turn_diff.removed)
             if spec.target_knowledge_dir.is_dir() and has_tree_mutations:
@@ -1135,6 +1239,7 @@ class CheckerAgent(BaseAgent):
                             verify_knowledge_turn_precheck,
                             spec.target_knowledge_dir,
                             overlay_root=active_overlay_dir,
+                            visibility=active_req.effective_visibility,
                             changed_rel_paths=changed_rels,
                             probe_python=probe_py,
                             task_env=spec.task_env,
@@ -1156,7 +1261,12 @@ class CheckerAgent(BaseAgent):
                             f"failed ({precheck_err})."
                         ) from precheck_err
         active_req.verdict = verdict
-        return {"recorded": True, "approved": verdict.approved}
+        return {
+            "recorded": True,
+            "approved": verdict.approved,
+            "approved_cards": list(verdict.approved_cards),
+            "rejected_cards": list(verdict.rejected_cards),
+        }
 
     def _target_requires_warm_state_hygiene(self, target_dir: Path) -> bool:
         """Resolve whether `target_dir`'s active contract or workflow requires `warm_state_hygiene`."""
@@ -1509,6 +1619,63 @@ def extract_inspected_file_clues(
                             block.get("input") or block.get("arguments"),
                         )
     return tuple(clues)
+
+
+def _extract_touched_card_paths(turn_diff: KnowledgeTurnDiff) -> tuple[str, ...]:
+    """Return sorted `<category>/<slug>.md` card paths owning every added, modified, or removed file."""
+    cards: set[str] = set()
+    for raw_rel in (*turn_diff.added, *turn_diff.modified, *turn_diff.removed):
+        clean = raw_rel.strip().removeprefix(LOCAL_OVERLAY_SNAPSHOT_PREFIX).lstrip("./")
+        if not clean or clean == INDEX_FILENAME:
+            continue
+        parts = clean.split("/")
+        if len(parts) == 2 and parts[1].endswith(".md"):
+            cards.add(clean)
+        elif len(parts) >= 3:
+            cards.add(f"{parts[0]}/{parts[1]}.md")
+    return tuple(sorted(cards))
+
+
+def _normalize_verdict_card_list(
+    raw_cards: Sequence[str],
+    *,
+    touched_cards: set[str],
+    staging_dir: Path,
+    published_dir: Path | None,
+    field_name: str,
+) -> list[str]:
+    """Normalize and validate Checker `approved_cards` / `rejected_cards` against `touched_cards`."""
+    resolved_staging = staging_dir.expanduser().resolve()
+    resolved_published = published_dir.expanduser().resolve() if published_dir is not None else None
+    normalized: list[str] = []
+    seen: set[str] = set()
+    for raw in raw_cards:
+        cleaned = raw.strip().strip("`'\"").replace("\\", "/")
+        if not cleaned:
+            continue
+        cand_path = Path(cleaned)
+        rel_str = cleaned
+        if cand_path.is_absolute():
+            resolved_cand = cand_path.expanduser().resolve(strict=False)
+            if resolved_cand.is_relative_to(resolved_staging):
+                rel_str = resolved_cand.relative_to(resolved_staging).as_posix()
+            elif resolved_published is not None and resolved_cand.is_relative_to(resolved_published):
+                rel_str = resolved_cand.relative_to(resolved_published).as_posix()
+        rel_str = rel_str.removeprefix(LOCAL_OVERLAY_SNAPSHOT_PREFIX).lstrip("./")
+        if rel_str.startswith("knowledge/"):
+            rel_str = rel_str.removeprefix("knowledge/")
+        parts = rel_str.split("/")
+        if len(parts) >= 3 or (len(parts) == 2 and not parts[1].endswith(".md")):
+            rel_str = f"{parts[0]}/{parts[1]}.md"
+        if touched_cards and rel_str not in touched_cards:
+            raise ToolError(
+                f"`{field_name}` entry `{raw}` (`{rel_str}`) does not match any touched card "
+                f"in this turn ({sorted(touched_cards)!r})."
+            )
+        if rel_str not in seen:
+            seen.add(rel_str)
+            normalized.append(rel_str)
+    return normalized
 
 
 def _append_companion_tree_files(

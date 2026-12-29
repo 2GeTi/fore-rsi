@@ -244,6 +244,7 @@ def write_frontier_brief(
                 resolved_items,
                 items_by_id=items_by_id,
                 session_directory=directory,
+                knowledge_store=resolved_kb,
                 is_zh=is_zh,
             )
         )
@@ -459,6 +460,7 @@ def render_brief_hot_index_lines(
     *,
     items_by_id: dict[str, ExplorationItem],
     session_directory: Path,
+    knowledge_store: KnowledgeStore | None = None,
     is_zh: bool,
 ) -> list[str]:
     """Render a compact Screen-1 Hot Index above the full frontier catalog and history."""
@@ -470,6 +472,41 @@ def render_brief_hot_index_lines(
             if is_zh
             else f"- Top unclosed bottleneck share (`shared/target_profile.md`): {top_sink}"
         )
+    if knowledge_store is not None and (kb_highlights := knowledge_store.session_card_highlights(limit=4)):
+        hot_rows.append(
+            "- 本场已过盲审知识卡与可运行探针（优先于同名挂载旧卡）："
+            if is_zh
+            else "- Newly published blind-verified session knowledge cards & probes (supersede matching mounted cards):"
+        )
+        for card in kb_highlights:
+            card_path = card["path"]
+            assert isinstance(card_path, Path)
+            rel_card = relative_posix_path(card_path, session_directory)
+            title = str(card["title"])
+            summary = compact_report_cell(str(card["summary"]), max_chars=120)
+            probe_path = card["probe_path"]
+            probe_note = (
+                (
+                    f" | 探针：`{relative_posix_path(probe_path, session_directory)}`"
+                    if is_zh
+                    else f" | probe: `{relative_posix_path(probe_path, session_directory)}`"
+                )
+                if isinstance(probe_path, Path)
+                else ""
+            )
+            overrides = card["overrides_packages"]
+            override_note = (
+                (
+                    f" [覆盖挂载旧卡: {', '.join(overrides)}]"
+                    if is_zh
+                    else f" [overrides mounted: {', '.join(overrides)}]"
+                )
+                if isinstance(overrides, tuple) and overrides
+                else ""
+            )
+            hot_rows.append(
+                f"  - `{rel_card}` ({title}){override_note}{probe_note}: {summary}"
+            )
     unabsorbed = find_unabsorbed_adoptable_nodes(resolved_items)
     if unabsorbed.has_any:
         bits: list[str] = []
@@ -1398,7 +1435,7 @@ def render_shared_infrastructure_lines(
 def _find_pending_knowledge_review_summary(
     session_directory: Path,
 ) -> tuple[Path, list[str], str] | None:
-    """Return `(pending_dir, changed_files, interrupted_reason)` when precheck-passed cards await blind review."""
+    """Return `(staging_dir, changed_files, status)` when precheck-passed cards await blind review."""
     from forersi.config import WorkflowConfig
 
     candidates = (
@@ -1407,27 +1444,24 @@ def _find_pending_knowledge_review_summary(
         / "sidecar-knowledge-live"
         / WorkflowConfig.RUNTIME_DIR_NAME
         / WorkflowConfig.WORKFLOW_RUNTIME_DIR_NAME
-        / "pending_review"
-        / "manifest.json",
+        / "staging_state.json",
         session_directory
         / WorkflowConfig.RUNTIME_DIR_NAME
         / WorkflowConfig.WORKFLOW_RUNTIME_DIR_NAME
-        / "pending_review"
-        / "manifest.json",
+        / "staging_state.json",
     )
-    for manifest_path in candidates:
-        if not manifest_path.is_file():
+    for state_path in candidates:
+        if not state_path.is_file():
             continue
         try:
-            raw = json.loads(manifest_path.read_text(encoding="utf-8"))
+            raw = json.loads(state_path.read_text(encoding="utf-8"))
         except (OSError, UnicodeError, json.JSONDecodeError):
             continue
-        if not isinstance(raw, Mapping):
+        if not isinstance(raw, Mapping) or raw.get("status") != "pending_review":
             continue
         changed = [str(item).strip() for item in (raw.get("changed_files") or ()) if str(item).strip()]
         if changed:
-            reason = str(raw.get("interrupted_reason") or "").strip()
-            return manifest_path.parent, changed, reason
+            return state_path.parent / "staging_knowledge", changed, "pending_review"
     return None
 
 
@@ -1438,9 +1472,10 @@ def render_knowledge_index_lines(
     is_zh: bool,
     max_entries: int = MAX_FRONTIER_KNOWLEDGE_ENTRIES,
 ) -> list[str]:
-    """Render a compact path-and-title index of session `knowledge/` and mounted knowledge entries."""
+    """Render a compact path-and-title index of session `knowledge/` and unshadowed mounted entries."""
     session_entries = knowledge_store.list_session()
-    mounted_entries = knowledge_store.list_packages()
+    mounted_entries = knowledge_store.list_packages(include_shadowed=False)
+    shadowed_map = knowledge_store.shadowed_package_map()
     pending_review = _find_pending_knowledge_review_summary(session_directory)
     if not (session_entries or mounted_entries or pending_review):
         return []
@@ -1464,13 +1499,28 @@ def render_knowledge_index_lines(
         tag = "本场知识" if is_zh else "session"
         for entry in shown:
             rel_entry = relative_posix_path(entry.path, session_directory)
-            code_hint = ""
+            probe_asset = next(
+                (asset for asset in entry.companion_assets if asset.path.name == "verify_probe.py"),
+                None,
+            )
+            meta_bits: list[str] = []
+            if overridden_pkgs := shadowed_map.get(entry.relative_path):
+                meta_bits.append(
+                    f"覆盖挂载旧卡：{', '.join(overridden_pkgs)}"
+                    if is_zh
+                    else f"overrides mounted: {', '.join(overridden_pkgs)}"
+                )
+            if probe_asset is not None:
+                rel_probe = relative_posix_path(probe_asset.path, session_directory)
+                meta_bits.append(f"探针：`{rel_probe}`" if is_zh else f"probe: `{rel_probe}`")
             if entry.companion_assets:
                 rel_assets = relative_posix_path(entry.assets_directory, session_directory)
-                code_hint = f"；配套代码：`{rel_assets}/`" if is_zh else f"; code: `{rel_assets}/`"
+                meta_bits.append(f"配套代码：`{rel_assets}/`" if is_zh else f"code: `{rel_assets}/`")
+            sep = "；" if is_zh else "; "
+            meta_suffix = f"{sep}{sep.join(meta_bits)}" if meta_bits else ""
             summary_snippet = compact_report_cell(entry.summary, max_chars=130)
             detail = f": {summary_snippet}" if summary_snippet else ""
-            out.append(f"- [{tag}] `{rel_entry}` ({entry.title}{code_hint}){detail}")
+            out.append(f"- [{tag}] `{rel_entry}` ({entry.title}{meta_suffix}){detail}")
         if len(session_entries) > len(shown):
             omitted = len(session_entries) - len(shown)
             idx_rel = relative_posix_path(
@@ -1484,9 +1534,16 @@ def render_knowledge_index_lines(
             )
 
     if pending_review is not None:
-        pending_dir, changed_files, _ = pending_review
-        rel_pending = relative_posix_path(pending_dir / "candidate_files", session_directory)
-        cards = [f for f in changed_files if f.endswith(".md") and not f.endswith("/code_refs.md")]
+        staging_dir, changed_files, _ = pending_review
+        rel_pending = relative_posix_path(staging_dir, session_directory)
+        cards = [
+            f
+            for f in changed_files
+            if not f.startswith("@local/")
+            and len(parts := f.split("/")) == 2
+            and parts[1].endswith(".md")
+            and parts[1] != "index.md"
+        ]
         preview_list = ", ".join(f"`{f}`" for f in (cards or changed_files)[:4])
         extra_n = max(0, len(cards or changed_files) - 4)
         if is_zh:
@@ -1503,11 +1560,11 @@ def render_knowledge_index_lines(
             extra_txt = ""
         if is_zh:
             out.append(
-                f"- [待盲审暂存] 已过确定性预检但盲审中途遇停机保留于 `{rel_pending}/`（未计入正式已审卡，`forersi resume` 自动零重写续审）：{preview_list}{extra_txt}"
+                f"- [待盲审暂存] 已过确定性预检并锁存于私有暂存区 `{rel_pending}/`（未发布至正式 `knowledge/`，盲审通过后原子发布）：{preview_list}{extra_txt}"
             )
         else:
             out.append(
-                f"- [pending blind review] Precheck-passed candidate staged at `{rel_pending}/` after interruption before Checker verdict (not promoted into approved `knowledge/`; `forersi resume` completes blind review at 0 re-authoring tokens): {preview_list}{extra_txt}"
+                f"- [pending blind review] Precheck-passed candidate staged in private `{rel_pending}/` (not yet published to live `knowledge/`; atomically mirrored after blind Checker sign-off): {preview_list}{extra_txt}"
             )
 
     if mounted_entries:
@@ -1520,13 +1577,23 @@ def render_knowledge_index_lines(
             f"`{relative_posix_path(p, session_directory)}`"
             for p in knowledge_store.active_package_index_paths()
         )
+        shadowed_count = len(shadowed_map)
+        shadowed_clause = (
+            (
+                f"；已自动遮蔽 {shadowed_count} 张被本场新卡覆盖的旧卡"
+                if is_zh
+                else f"; {shadowed_count} older card(s) shadowed by session `knowledge/`"
+            )
+            if shadowed_count > 0
+            else ""
+        )
         if is_zh:
             out.append(
-                f"- [挂载知识包] 共 {len(mounted_entries)} 条（{cat_summary}），索引：{idx_paths}"
+                f"- [挂载知识包] 共 {len(mounted_entries)} 条有效卡片（{cat_summary}{shadowed_clause}），索引：{idx_paths}"
             )
         else:
             out.append(
-                f"- [mounted knowledge] {len(mounted_entries)} entries ({cat_summary}), index: {idx_paths}"
+                f"- [mounted knowledge] {len(mounted_entries)} active entries ({cat_summary}{shadowed_clause}), index: {idx_paths}"
             )
     out.append("")
     return out

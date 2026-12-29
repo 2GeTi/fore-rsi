@@ -52,6 +52,7 @@ class AgentConfig:
     specialty: str = ""
     skills: tuple[str, ...] = ()
     knowledge: tuple[str, ...] = ()
+    environment_variables: dict[str, str | None] = field(default_factory=dict)
 
 
 @dataclass

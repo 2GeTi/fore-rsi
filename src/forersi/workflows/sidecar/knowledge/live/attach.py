@@ -50,10 +50,9 @@ from forersi.workflows.sidecar.checker.attach import (
 )
 
 from ..agents import (
-    PENDING_DRAFT_DIR_NAME,
-    PENDING_REVIEW_DIR_NAME,
-    PENDING_REVIEW_MANIFEST_FILENAME,
+    STAGING_STATE_FILENAME,
     KnowledgeAgent,
+    read_staged_knowledge_state,
 )
 from ..dossier import collect_settled_empirical_node_ids
 from .workflow import (
@@ -382,14 +381,16 @@ class AttachedKnowledgeLiveSidecar:
                 / WorkflowConfig.RUNTIME_DIR_NAME
                 / WorkflowConfig.WORKFLOW_RUNTIME_DIR_NAME
             )
-            pending_review_manifest = (
-                sidecar_wf_runtime / PENDING_REVIEW_DIR_NAME / PENDING_REVIEW_MANIFEST_FILENAME
+            disk_staged_state = await asyncio.to_thread(
+                read_staged_knowledge_state,
+                sidecar_wf_runtime / STAGING_STATE_FILENAME,
             )
-            pending_draft_manifest = (
-                sidecar_wf_runtime / PENDING_DRAFT_DIR_NAME / PENDING_REVIEW_MANIFEST_FILENAME
+            has_pending_review = bool(
+                disk_staged_state is not None and disk_staged_state.status == "pending_review"
             )
-            has_pending_review = pending_review_manifest.is_file()
-            has_pending_draft = pending_draft_manifest.is_file()
+            has_pending_draft = bool(
+                disk_staged_state is not None and disk_staged_state.status == "drafting"
+            )
             has_explicit_request = (
                 explicit_flush
                 or has_pending_scouts
@@ -452,11 +453,11 @@ class AttachedKnowledgeLiveSidecar:
                     allow_curation_when_zero_interval=allow_zero_interval,
                 )
                 if has_pending_review:
-                    review_manifest = await asyncio.to_thread(sub_wf.read_pending_review)
+                    staged_state = await asyncio.to_thread(sub_wf.read_staged_state)
                     review_trigger_key: tuple[object, ...] = (
                         "pending_review",
-                        review_manifest.before_tree_digest if review_manifest is not None else "",
-                        tuple(review_manifest.changed_files) if review_manifest is not None else (),
+                        staged_state.base_tree_digest if staged_state is not None else "",
+                        tuple(staged_state.changed_files) if staged_state is not None else (),
                         (sub_wf.checkpoint.pending_feedback or "").strip(),
                         tuple(sub_wf.checkpoint.pending_wake_reasons),
                     )
@@ -469,7 +470,9 @@ class AttachedKnowledgeLiveSidecar:
                         if self._fault_backoff_until > monotonic():
                             return False
                     try:
-                        resumed_outcome = await sub_wf.resume_pending_live_review()
+                        resumed_outcome = await sub_wf.resume_pending_live_review(
+                            sub_wf.active_workspace_id
+                        )
                     except Exception:
                         if self._consecutive_faults + 1 >= _MAX_ATTACHED_CONSECUTIVE_FAULTS:
                             self._exhausted_fault_trigger = review_trigger_key

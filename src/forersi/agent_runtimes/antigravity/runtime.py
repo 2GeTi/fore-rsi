@@ -425,6 +425,7 @@ class AntigravityAgentRuntime(AgentRuntime):
         if os.name == "nt":
             isolated_home_overrides["USERPROFILE"] = str(isolated_home)
         return {
+            **self.agent_config.environment_variables,
             "HERDR_AGENT": self.harness_name,
             **profile_overrides,
             **isolated_home_overrides,

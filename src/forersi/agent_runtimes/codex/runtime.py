@@ -415,7 +415,12 @@ class CodexAgentRuntime(AgentRuntime):
             codex_home=str(isolated_home),
             cwd=self.agent_working_directory,
             skill_roots=self.skill_directories,
-            env_overrides=self.member_session_key_overrides(),
+            env_overrides={
+                **self.agent_config.environment_variables,
+                **harness_launch_environment_overrides("codex", profile_id=member_profile_id),
+                **self.member_session_key_overrides(),
+                "CODEX_HOME": str(isolated_home),
+            },
         )
         return server
 
@@ -495,6 +500,7 @@ class CodexAgentRuntime(AgentRuntime):
         if self.app_server is None or not hasattr(self.app_server, "codex_home"):
             raise RuntimeError("Start the Codex app-server before attaching the TUI.")
         return {
+            **self.agent_config.environment_variables,
             **harness_launch_environment_overrides(
                 "codex",
                 profile_id=self.resolve_member_oauth_profile_id(),

@@ -631,6 +631,7 @@ class PiAgentRuntime(AgentRuntime):
     def launch_environment(self) -> dict[str, str | None]:
         """Expose `PI_CODING_AGENT_DIR`, session key overrides, context scope, and entry flag."""
         return {
+            **self.agent_config.environment_variables,
             **harness_launch_environment_overrides(
                 "pi",
                 profile_id=self.resolve_member_oauth_profile_id(),
