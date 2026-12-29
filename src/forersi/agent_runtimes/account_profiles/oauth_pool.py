@@ -63,6 +63,7 @@ from .provisioning import (
 )
 from .quota_state import harness_model_matches_quota_key
 from .session_keys import (
+    HOST_OCCUPANCY_STALE_SECONDS,
     SESSION_API_KEYS_FILENAME,
     SESSION_SINGLE_API_KEY_FILENAME,
     candidate_session_harness_dirs,
@@ -78,6 +79,7 @@ from .session_keys import (
 
 __all__ = [
     "HOST_ACTIVE_OCCUPANCY_FILENAME",
+    "HOST_OCCUPANCY_STALE_SECONDS",
     "SESSION_OAUTH_PROFILES_FILENAME",
     "CliAccountProfileSpec",
     "SeatProfileLease",
@@ -89,23 +91,27 @@ __all__ = [
     "export_session_account_profile_specs",
     "has_healthy_session_oauth_profile",
     "host_active_occupancy_path",
+    "is_seat_lease_stale",
     "list_session_enabled_profiles",
     "ordered_session_oauth_profiles_for_auth",
     "parse_cli_account_profile_specs",
     "probe_session_oauth_pool_login",
     "read_host_sibling_seat_occupancy",
+    "release_session_seat_lease",
+    "seat_lease_activity_timestamp",
     "seat_load_weight",
     "seed_child_session_oauth_profiles",
     "session_oauth_state_signature",
     "set_session_profile_enabled",
     "sync_session_host_occupancy",
+    "touch_session_seat_lease",
     "validate_cli_account_profile_specs",
 ]
 
 SESSION_OAUTH_PROFILES_FILENAME = "oauth_profiles.json"
 HOST_ACTIVE_OCCUPANCY_FILENAME = "active_occupancy.json"
-HOST_OCCUPANCY_STALE_SECONDS = 3600.0
 _HOST_OCCUPANCY_HEARTBEAT_INTERVAL_SECONDS = 120.0
+_HOST_OCCUPANCY_FRESHNESS_BUCKET_SECONDS = 600.0
 _LIGHT_CONTROL_SEAT_WEIGHT = 0.15
 _HEAVY_EXECUTION_SEAT_WEIGHT = 1.0
 _LIGHT_CONTROL_SEAT_ROLES: frozenset[str] = frozenset(
@@ -152,7 +158,7 @@ _SEAT_WATCH_PATHS_CACHE: OrderedDict[
 _HOST_OCCUPANCY_WRITE_LOCK = threading.Lock()
 _HOST_OCCUPANCY_WRITE_CACHE: OrderedDict[
     tuple[str, str, Path | None],
-    tuple[float, tuple[tuple[str, str, str, float], ...]],
+    tuple[float, tuple[tuple[str, str, str, float, int], ...]],
 ] = OrderedDict()
 _PROCESS_IDENTITY_CACHE: tuple[int, float | None] | None = None
 
@@ -950,6 +956,7 @@ def build_seat_resolution_signature(
         env.get("AGY_ADC_AUTH"),
         env.get("GEMINI_API_KEYS"),
         env.get("GEMINI_API_KEY"),
+        env.get("GOOGLE_API_KEY"),
         env.get("OPENAI_API_KEYS"),
         env.get("ANTHROPIC_API_KEYS"),
         env.get("PI_API_KEYS"),
@@ -1127,13 +1134,14 @@ def persist_seat_lease(
     lease: SeatProfileLease,
     *,
     home: Path | None = None,
+    now: float | None = None,
 ) -> None:
     """Atomically write one updated `SeatProfileLease` into `oauth_profiles.json` and mirror host occupancy."""
     target_session = enclosing_subworkflow_root_dir(workflow_directory)
     pool_file = (
         session_harness_dir(normalized_harness, target_session) / SESSION_OAUTH_PROFILES_FILENAME
     )
-    now_ts = time.time()
+    now_ts = time.time() if now is None else now
     mirrored_leases: dict[str, SeatProfileLease] | None = None
     with mutate_locked_private_json(pool_file) as payload:
         leases = parse_seat_leases_field(payload.get("seat_leases"))
@@ -1280,6 +1288,260 @@ def _is_host_occupancy_session_live(entry: Mapping[str, object], *, now: float) 
     return live
 
 
+def seat_lease_activity_timestamp(lease: SeatProfileLease) -> float:
+    """Return the latest positive finite activity epoch recorded on `lease`, or `0.0` when unset."""
+    candidates = [
+        float(ts)
+        for ts in (lease.last_turn_at, lease.pinned_at)
+        if ts is not None and math.isfinite(ts) and ts > 0.0
+    ]
+    return max(candidates) if candidates else 0.0
+
+
+def is_seat_lease_stale(
+    lease: SeatProfileLease,
+    *,
+    now: float,
+    stale_seconds: float = HOST_OCCUPANCY_STALE_SECONDS,
+) -> bool:
+    """Return `True` when `lease` has no positive activity timestamp within `stale_seconds` of `now`."""
+    activity_ts = seat_lease_activity_timestamp(lease)
+    return activity_ts <= 0.0 or (now - activity_ts) > stale_seconds
+
+
+def _evict_host_occupancy_write_cache(
+    normalized_harness: str,
+    session_key: str,
+    *,
+    home: Path | None,
+) -> None:
+    """Evict cached host-occupancy write signatures for `(normalized_harness, session_key, home)`."""
+    with _HOST_OCCUPANCY_WRITE_LOCK:
+        for cached_key in [
+            k
+            for k in _HOST_OCCUPANCY_WRITE_CACHE
+            if k[0] == normalized_harness
+            and k[2] == home
+            and (k[1] == session_key or k[1].startswith(f"{session_key}|"))
+        ]:
+            _HOST_OCCUPANCY_WRITE_CACHE.pop(cached_key, None)
+
+
+def release_session_seat_lease(
+    harness_key: str,
+    session_directory: Path | None,
+    workgroup_name: str,
+    agent_name: str,
+    *,
+    home: Path | None = None,
+    now: float | None = None,
+) -> bool:
+    """Remove a retired/closed member seat from both `oauth_profiles.json` and host `active_occupancy.json`.
+
+    Called off the event loop when a member closes with `retire=True` (and no live same-seat peer
+    remains on the same harness) or when an unspawned over-quota seat is archived as retired.
+    Handles both multi-profile sessions (`oauth_profiles.json["seat_leases"]`) and single-profile
+    sessions whose seat occupancy lives solely inside host `active_occupancy.json`.
+    """
+    normalized = normalize_budget_harness_key(harness_key)
+    if normalized not in ISOLATED_PROFILE_HARNESSES or session_directory is None:
+        return False
+    _, _, _, base_full_seat = normalize_member_base_seat(workgroup_name, agent_name)
+    if not base_full_seat:
+        return False
+
+    base_now = time.time() if now is None else now
+    target_session = enclosing_subworkflow_root_dir(session_directory)
+    session_key = str(target_session)
+    pool_file = session_harness_dir(normalized, target_session) / SESSION_OAUTH_PROFILES_FILENAME
+    occ_path = host_active_occupancy_path(normalized, home=home)
+
+    removed_from_pool = False
+    remaining_leases: dict[str, SeatProfileLease] | None = None
+    if pool_file.is_file():
+        cached_pool = read_cached_private_json(pool_file)
+        cached_leases = (
+            cached_pool.get("seat_leases") if isinstance(cached_pool, Mapping) else None
+        )
+        if isinstance(cached_leases, Mapping) and base_full_seat in cached_leases:
+            with (
+                suppress(OSError, TimeoutError),
+                mutate_locked_private_json(pool_file, timeout_seconds=1.5) as payload,
+            ):
+                raw_leases = parse_seat_leases_field(payload.get("seat_leases"))
+                if raw_leases.pop(base_full_seat, None) is not None:
+                    write_or_clear_leases(payload, raw_leases)
+                    payload["updated_at"] = base_now
+                    removed_from_pool = True
+                remaining_leases = dict(raw_leases)
+
+    removed_from_host = False
+    if removed_from_pool and remaining_leases is not None:
+        _evict_host_occupancy_write_cache(normalized, session_key, home=home)
+        sync_session_host_occupancy(
+            normalized,
+            target_session,
+            remaining_leases,
+            home=home,
+            now=base_now,
+        )
+        removed_from_host = True
+    elif occ_path.is_file():
+        cached_occ = read_cached_private_json(occ_path)
+        cached_sessions = (
+            cached_occ.get("sessions") if isinstance(cached_occ, Mapping) else None
+        )
+        cached_self = (
+            cached_sessions.get(session_key) if isinstance(cached_sessions, Mapping) else None
+        )
+        cached_seats = cached_self.get("seats") if isinstance(cached_self, Mapping) else None
+        if isinstance(cached_seats, Mapping) and base_full_seat in cached_seats:
+            _evict_host_occupancy_write_cache(normalized, session_key, home=home)
+            with (
+                suppress(OSError, TimeoutError),
+                mutate_locked_private_json(occ_path, timeout_seconds=1.0) as payload,
+            ):
+                raw_sessions = payload.get("sessions")
+                if isinstance(raw_sessions, Mapping):
+                    sessions: dict[str, dict[str, object]] = {}
+                    for raw_key, raw_entry in raw_sessions.items():
+                        if not isinstance(raw_key, str) or not isinstance(raw_entry, Mapping):
+                            continue
+                        if raw_key != session_key:
+                            if _is_host_occupancy_session_live(raw_entry, now=base_now):
+                                sessions[raw_key] = dict(raw_entry)
+                            continue
+                        raw_seats = raw_entry.get("seats")
+                        if not isinstance(raw_seats, Mapping):
+                            continue
+                        kept_seats: dict[str, dict[str, object]] = {}
+                        for raw_sk, raw_sv in raw_seats.items():
+                            if not isinstance(raw_sk, str) or not isinstance(raw_sv, Mapping):
+                                continue
+                            if raw_sk == base_full_seat:
+                                removed_from_host = True
+                                continue
+                            sv_ts = parse_optional_float(raw_sv.get("updated_at"))
+                            if sv_ts is None or (base_now - sv_ts) > HOST_OCCUPANCY_STALE_SECONDS:
+                                continue
+                            kept_seats[raw_sk] = dict(raw_sv)
+                        if kept_seats:
+                            updated_entry = dict(raw_entry)
+                            updated_entry["updated_at"] = round(base_now, 3)
+                            updated_entry["seats"] = kept_seats
+                            sessions[session_key] = updated_entry
+                    if removed_from_host:
+                        payload["version"] = 1
+                        payload["sessions"] = sessions
+
+    if removed_from_pool or removed_from_host:
+        invalidate_seat_resolution_cache()
+        return True
+    return False
+
+
+def touch_session_seat_lease(
+    harness_key: str,
+    session_directory: Path | None,
+    workgroup_name: str,
+    agent_name: str,
+    *,
+    profile_id: str | None = None,
+    model: str | None = None,
+    home: Path | None = None,
+    now: float | None = None,
+) -> bool:
+    """Refresh only this active seat's heartbeat timestamp during long-running turns.
+
+    Called off the event loop by `BaseAgent.stream_inflight_turn_usage` so genuinely active turns
+    running longer than `HOST_OCCUPANCY_STALE_SECONDS` stay counted in `active_occupancy.json`
+    without resurrecting any stale sibling or retired seats.
+    """
+    normalized = normalize_budget_harness_key(harness_key)
+    if normalized not in ISOLATED_PROFILE_HARNESSES or session_directory is None:
+        return False
+    if describe_session_auth(normalized, session_directory, default_model=model).mode == "api_key":
+        return False
+    _, _, _, base_full_seat = normalize_member_base_seat(workgroup_name, agent_name)
+    if not base_full_seat:
+        return False
+
+    base_now = time.time() if now is None else now
+    target_session = enclosing_subworkflow_root_dir(session_directory)
+    pool_file = session_harness_dir(normalized, target_session) / SESSION_OAUTH_PROFILES_FILENAME
+    if pool_file.is_file():
+        cached_pool = read_cached_private_json(pool_file)
+        cached_leases = parse_seat_leases_field(
+            cached_pool.get("seat_leases") if isinstance(cached_pool, Mapping) else None
+        )
+        if (existing := cached_leases.get(base_full_seat)) is not None:
+            existing_ts = seat_lease_activity_timestamp(existing)
+            if existing_ts > 0.0 and (base_now - existing_ts) < _HOST_OCCUPANCY_HEARTBEAT_INTERVAL_SECONDS:
+                return False
+            mirrored_leases: dict[str, SeatProfileLease] | None = None
+            with (
+                suppress(OSError, TimeoutError),
+                mutate_locked_private_json(pool_file, timeout_seconds=1.5) as payload,
+            ):
+                leases = parse_seat_leases_field(payload.get("seat_leases"))
+                if (live_lease := leases.get(base_full_seat)) is None:
+                    return False
+                live_ts = seat_lease_activity_timestamp(live_lease)
+                if (
+                    live_ts > 0.0
+                    and (base_now - live_ts) < _HOST_OCCUPANCY_HEARTBEAT_INTERVAL_SECONDS
+                ):
+                    return False
+                leases[base_full_seat] = SeatProfileLease(
+                    profile_id=live_lease.profile_id,
+                    model_key=live_lease.model_key,
+                    pinned_at=live_lease.pinned_at or base_now,
+                    fingerprint=live_lease.fingerprint,
+                    anchor_long_reset_at=live_lease.anchor_long_reset_at,
+                    anchor_short_reset_at=live_lease.anchor_short_reset_at,
+                    post_long_reset_turn_at=live_lease.post_long_reset_turn_at,
+                    last_turn_at=base_now,
+                )
+                payload["seat_leases"] = serialize_seat_leases(leases)
+                payload["updated_at"] = base_now
+                mirrored_leases = dict(leases)
+            if mirrored_leases is not None:
+                sync_session_host_occupancy(
+                    normalized,
+                    target_session,
+                    mirrored_leases,
+                    home=home,
+                    now=base_now,
+                )
+                invalidate_seat_resolution_cache()
+                return True
+            return False
+
+    pool = describe_session_oauth_pool(normalized, target_session, home=home, now=base_now)
+    if len(pool.enabled_profiles) == 1:
+        only_profile = pool.enabled_profiles[0]
+        if profile_id and profile_id != only_profile.profile_id:
+            return False
+        sync_session_host_occupancy(
+            normalized,
+            target_session,
+            {
+                base_full_seat: SeatProfileLease(
+                    profile_id=only_profile.profile_id,
+                    model_key="*",
+                    pinned_at=base_now,
+                    fingerprint=only_profile.fingerprint,
+                    last_turn_at=base_now,
+                )
+            },
+            merge_existing_seats=True,
+            home=home,
+            now=base_now,
+        )
+        return True
+    return False
+
+
 def sync_session_host_occupancy(
     normalized_harness: str,
     session_directory: Path,
@@ -1289,7 +1551,7 @@ def sync_session_host_occupancy(
     home: Path | None = None,
     now: float | None = None,
 ) -> None:
-    """Mirror this session's active `seat_leases` into host-level `active_occupancy.json` with auto-pruning."""
+    """Mirror this session's active, non-stale `seat_leases` into host `active_occupancy.json`."""
     if normalized_harness not in ISOLATED_PROFILE_HARNESSES:
         return
     base_now = time.time() if now is None else now
@@ -1298,13 +1560,13 @@ def sync_session_host_occupancy(
     occ_path = host_active_occupancy_path(normalized_harness, home=home)
 
     seats_payload: dict[str, dict[str, object]] = {}
-    sig_rows: list[tuple[str, str, str, float]] = []
+    sig_rows: list[tuple[str, str, str, float, int]] = []
     for seat_key in sorted(leases):
         lease = leases[seat_key]
+        seat_ts = seat_lease_activity_timestamp(lease)
+        if seat_ts <= 0.0 or (base_now - seat_ts) > HOST_OCCUPANCY_STALE_SECONDS:
+            continue
         weight = round(seat_load_weight(seat_key), 4)
-        seat_ts = lease.last_turn_at or lease.pinned_at or base_now
-        if (base_now - seat_ts) > HOST_OCCUPANCY_STALE_SECONDS:
-            seat_ts = base_now
         row: dict[str, object] = {
             "profile_id": lease.profile_id,
             "weight": weight,
@@ -1313,7 +1575,8 @@ def sync_session_host_occupancy(
         if lease.fingerprint:
             row["fingerprint"] = lease.fingerprint
         seats_payload[seat_key] = row
-        sig_rows.append((seat_key, lease.profile_id, lease.fingerprint, weight))
+        freshness_bucket = int(seat_ts // _HOST_OCCUPANCY_FRESHNESS_BUCKET_SECONDS)
+        sig_rows.append((seat_key, lease.profile_id, lease.fingerprint, weight, freshness_bucket))
     sig_tuple = tuple(sig_rows)
     scope_tag = f"merge:{','.join(sorted(seats_payload))}" if merge_existing_seats else "replace"
     cache_key = (normalized_harness, f"{session_key}|{scope_tag}", home)
@@ -1357,7 +1620,7 @@ def sync_session_host_occupancy(
                     if not isinstance(raw_sk, str) or not isinstance(raw_sv, Mapping):
                         continue
                     sv_ts = parse_optional_float(raw_sv.get("updated_at"))
-                    if sv_ts is not None and (base_now - sv_ts) > HOST_OCCUPANCY_STALE_SECONDS:
+                    if sv_ts is None or (base_now - sv_ts) > HOST_OCCUPANCY_STALE_SECONDS:
                         continue
                     merged_seats[raw_sk] = dict(raw_sv)
         merged_seats.update(seats_payload)
@@ -1400,15 +1663,7 @@ def clear_session_host_occupancy(
         normalized = normalize_budget_harness_key(raw_harness)
         if normalized not in ISOLATED_PROFILE_HARNESSES:
             continue
-        with _HOST_OCCUPANCY_WRITE_LOCK:
-            for cached_key in [
-                k
-                for k in _HOST_OCCUPANCY_WRITE_CACHE
-                if k[0] == normalized
-                and k[2] == home
-                and (k[1] == session_key or k[1].startswith(f"{session_key}|"))
-            ]:
-                _HOST_OCCUPANCY_WRITE_CACHE.pop(cached_key, None)
+        _evict_host_occupancy_write_cache(normalized, session_key, home=home)
         occ_path = host_active_occupancy_path(normalized, home=home)
         if not occ_path.is_file():
             continue
@@ -1477,7 +1732,7 @@ def read_host_sibling_seat_occupancy(
             if not isinstance(seat_key, str) or not isinstance(seat_val, Mapping):
                 continue
             seat_ts = parse_optional_float(seat_val.get("updated_at"))
-            if seat_ts is not None and (base_now - seat_ts) > HOST_OCCUPANCY_STALE_SECONDS:
+            if seat_ts is None or (base_now - seat_ts) > HOST_OCCUPANCY_STALE_SECONDS:
                 continue
             fp = str(seat_val.get("fingerprint") or "").strip()
             raw_pid = str(seat_val.get("profile_id") or "").strip()

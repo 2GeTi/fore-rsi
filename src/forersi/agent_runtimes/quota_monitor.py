@@ -35,6 +35,8 @@ from pydantic import BaseModel, Field
 from forersi.agent_runtimes.account_profiles import (
     AGY_3P_POOL_KEY,
     GEMINI_FLASH_TIER_TOKENS,
+    HARNESS_AMBIENT_API_KEYS,
+    HARNESS_AMBIENT_OAUTH_GATEWAY_VARS,
     ISOLATED_PROFILE_HARNESSES,
     SIGNED_OUT_PROFILE_ID,
     SavedAccountProfile,
@@ -61,6 +63,7 @@ from forersi.agent_runtimes.account_profiles.provisioning import (
 )
 from forersi.agent_runtimes.account_profiles.quota_state import CODEX_SPARK_TIER_TOKENS
 from forersi.agent_runtimes.account_profiles.session_keys import (
+    HOST_OCCUPANCY_STALE_SECONDS,
     read_cached_private_json,
     session_harness_dir,
 )
@@ -1119,17 +1122,31 @@ def evaluate_profile_runway_slack(
 def _active_leased_profile_ids_for_session(
     normalized: str,
     session_directory: Path,
+    *,
+    now: float | None = None,
 ) -> set[str]:
-    """Read actively leased `profile_id`s from `oauth_profiles.json` without importing `oauth_pool`."""
+    """Read non-stale actively leased `profile_id`s from `oauth_profiles.json` without importing `oauth_pool`."""
     pool_path = session_harness_dir(normalized, session_directory) / "oauth_profiles.json"
     payload = read_cached_private_json(pool_path) if pool_path.is_file() else None
     if not isinstance(payload, dict) or not isinstance(raw_leases := payload.get("seat_leases"), dict):
         return set()
-    return {
-        pid
-        for entry in raw_leases.values()
-        if isinstance(entry, dict) and (pid := str(entry.get("profile_id") or "").strip())
-    }
+    base_now = time() if now is None else now
+    active_ids: set[str] = set()
+    for entry in raw_leases.values():
+        if not isinstance(entry, dict) or not (pid := str(entry.get("profile_id") or "").strip()):
+            continue
+        ts_candidates = [
+            float(raw_ts)
+            for key in ("last_turn_at", "pinned_at")
+            if isinstance(raw_ts := entry.get(key), int | float)
+            and not isinstance(raw_ts, bool)
+            and math.isfinite(float(raw_ts))
+            and float(raw_ts) > 0.0
+        ]
+        if not ts_candidates or (base_now - max(ts_candidates)) > HOST_OCCUPANCY_STALE_SECONDS:
+            continue
+        active_ids.add(pid)
+    return active_ids
 
 
 def _compute_active_refresh_interval_seconds(account: str, checked: float) -> float:
@@ -1758,6 +1775,12 @@ async def query_account_windows(
                         [],
                         codex_home=str(codex_home),
                         cwd=Path(isolated_cwd),
+                        env_overrides=dict.fromkeys(
+                            (
+                                *HARNESS_AMBIENT_API_KEYS["codex"],
+                                *HARNESS_AMBIENT_OAUTH_GATEWAY_VARS["codex"],
+                            )
+                        ),
                     )
                     return parse_account_windows(
                         harness, await server.request("account/rateLimits/read", {})
@@ -1786,7 +1809,17 @@ async def query_account_windows(
     if executable is None:
         return []
     claude_env = (
-        apply_harness_profile_environment("claude", os.environ, profile_id=profile_id)
+        apply_harness_profile_environment(
+            "claude",
+            os.environ,
+            profile_id=profile_id,
+            extra_overrides=dict.fromkeys(
+                (
+                    *HARNESS_AMBIENT_API_KEYS["claude"],
+                    *HARNESS_AMBIENT_OAUTH_GATEWAY_VARS["claude"],
+                )
+            ),
+        )
         if harness == "claude"
         else None
     )
@@ -1802,15 +1835,22 @@ async def query_account_windows(
         match = re.match(r"v?(\d+)\.(\d+)\.(\d+)\b", version.strip())
         if timed_out or code or not match or tuple(map(int, match.groups())) < (2, 1, 273):
             return []
+    agy_oauth_strip = frozenset(
+        (
+            *HARNESS_AMBIENT_API_KEYS["antigravity"],
+            *HARNESS_AMBIENT_OAUTH_GATEWAY_VARS["antigravity"],
+        )
+    )
     environment = (
         apply_harness_profile_environment(
             "antigravity",
             {
                 key: val
                 for key, val in agy_probe_environment(os.environ).items()
-                if key not in ("GEMINI_API_KEY", "GEMINI_API_KEYS")
+                if key not in agy_oauth_strip
             },
             profile_id=profile_id,
+            extra_overrides=dict.fromkeys(agy_oauth_strip),
         )
         if harness == "antigravity" and agy_probe_environment is not None
         else claude_env

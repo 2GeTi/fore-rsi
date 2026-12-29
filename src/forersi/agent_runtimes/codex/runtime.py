@@ -23,6 +23,8 @@ from mcp.server.mcpserver.exceptions import ToolError
 from websockets.exceptions import WebSocketException
 
 from forersi.agent_runtimes.account_profiles import (
+    HARNESS_AMBIENT_API_KEYS,
+    HARNESS_AMBIENT_OAUTH_GATEWAY_VARS,
     apply_harness_profile_environment,
     default_harness_config_dir,
     describe_session_auth,
@@ -330,7 +332,11 @@ class CodexAgentRuntime(AgentRuntime):
             command = [str(executable), "login", *(["--device-auth"] if choice == 1 else [])]
             return_code = await run_interactive_login(command, environment=environment)
         target_home = Path(environment["CODEX_HOME"]) if "CODEX_HOME" in environment else None
-        return return_code == 0 and await cls.is_authenticated(executable, codex_home=target_home)
+        return return_code == 0 and await cls.is_authenticated(
+            executable,
+            codex_home=target_home,
+            ignore_ambient_api_key=(choice != 2),
+        )
 
     # -------------------------------------------------------------------------
     # Core member lifecycle (thread open, dispatch, app-server teardown)
@@ -1154,7 +1160,16 @@ class CodexAgentRuntime(AgentRuntime):
                     [],
                     codex_home=str(profile_home),
                     cwd=isolated_path,
-                    env_overrides={"OPENAI_API_KEY": None} if ignore_ambient_api_key else None,
+                    env_overrides=(
+                        dict.fromkeys(
+                            (
+                                *HARNESS_AMBIENT_API_KEYS["codex"],
+                                *HARNESS_AMBIENT_OAUTH_GATEWAY_VARS["codex"],
+                            )
+                        )
+                        if ignore_ambient_api_key
+                        else None
+                    ),
                 )
                 config = (await server.request("config/read", {"cwd": str(isolated_path)}))[
                     "config"

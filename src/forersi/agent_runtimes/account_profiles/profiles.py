@@ -636,6 +636,7 @@ def _build_profile_list_signature(
             "AGY_ADC_AUTH",
             "GEMINI_API_KEY",
             "GEMINI_API_KEYS",
+            "GOOGLE_API_KEY",
             AGY_MEMBERSHIP_LEDGER_ENV_VAR,
         )
     elif normalized == "codex":

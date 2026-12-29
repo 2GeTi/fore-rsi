@@ -159,7 +159,7 @@ async def run_agy_ephemeral_subagent(
             tool_matcher = "|".join(denied_tools)
 
         use_gemini_key = bool(
-            environment.get("GEMINI_API_KEY")
+            (environment.get("GEMINI_API_KEY") or environment.get("GOOGLE_API_KEY"))
             and environment.get("AGY_ADC_AUTH", "").lower() != "true"
         )
         has_mounted_skills, skill_parent_dirs = materialize_agy_ephemeral_workspace(

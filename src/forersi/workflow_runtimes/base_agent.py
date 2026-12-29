@@ -40,6 +40,8 @@ from forersi.agent_runtimes.account_profiles import (
     ISOLATED_PROFILE_HARNESSES,
     bind_member_session_oauth_lease,
     has_pending_seat_assignment_switch,
+    release_session_seat_lease,
+    touch_session_seat_lease,
 )
 from forersi.agent_runtimes.lifecycle.cache_lifecycle import (
     WindowLifecycleDecision,
@@ -162,6 +164,7 @@ class BaseAgent:
     system_template_dir: ClassVar[str | None] = None
     TURN_WAIT_LOG_INTERVAL_SECONDS: ClassVar[float] = 300.0
     INFLIGHT_USAGE_REFRESH_SECONDS: ClassVar[float] = 2.0
+    INFLIGHT_LEASE_HEARTBEAT_SECONDS: ClassVar[float] = 300.0
     TRANSIENT_TURN_RETRY_LIMIT: ClassVar[int] = 4
     CREDENTIAL_RECOVERY_RETRY_LIMIT: ClassVar[int] = 8
     SAME_PROFILE_CREDENTIAL_RELOAD_LIMIT: ClassVar[int] = 2
@@ -1314,11 +1317,12 @@ class BaseAgent:
             await self.set_state(self.idle_state)
 
     async def stream_inflight_turn_usage(self) -> None:
-        """Refresh incremental token/USD billing, mid-turn compaction re-anchors, and 55% wrap-up steers."""
+        """Refresh incremental token/USD billing, active seat lease heartbeats, and compaction steers."""
         last_activity = 0.0
         last_mtime = 0.0
         last_inflight_compaction_count = self.last_reanchored_compaction_events
         watermark_wrapup_steered = False
+        last_lease_heartbeat = time.monotonic()
 
         def _latest_conversation_mtime() -> float:
             latest = 0.0
@@ -1326,9 +1330,12 @@ class BaseAgent:
                 for path in self.agent_runtime.conversation_files():
                     latest = max(latest, path.stat().st_mtime)
             return latest
-
         while not self.base_workflow.shutting_down:
             await asyncio.sleep(self.INFLIGHT_USAGE_REFRESH_SECONDS)
+            now_mono = time.monotonic()
+            if (now_mono - last_lease_heartbeat) >= self.INFLIGHT_LEASE_HEARTBEAT_SECONDS:
+                last_lease_heartbeat = now_mono
+                await self._touch_inflight_oauth_seat_lease()
             current_activity = self.agent_runtime.last_stream_activity_at
             current_mtime = await asyncio.to_thread(_latest_conversation_mtime)
             if current_activity <= last_activity and current_mtime <= last_mtime:
@@ -2476,7 +2483,12 @@ class BaseAgent:
         finally:
             self._entry_handoff_in_flight = False
 
-    async def close(self, *, retire: bool = True) -> None:
+    async def close(
+        self,
+        *,
+        retire: bool = True,
+        release_oauth_lease: bool = True,
+    ) -> None:
         """Retire, yield, or pause the agent, close its native runtime, and release its scheduler slot."""
         self.step_tool_calls = None
         fast = self.base_workflow.shutting_down
@@ -2504,6 +2516,8 @@ class BaseAgent:
         )
         async with AsyncExitStack() as cleanup:
             cleanup.push_async_callback(self.agent_scheduler.release, self)
+            if retire and release_oauth_lease and not pausing:
+                cleanup.push_async_callback(self._release_retired_oauth_seat_lease)
             cleanup.callback(self.collect_undelivered_messages)
             cleanup.push_async_callback(
                 self.agent_runtime.close,
@@ -2518,6 +2532,46 @@ class BaseAgent:
                 self.base_workflow.publish_agent_states()
             else:
                 self.state = self.idle_state
+
+    async def _touch_inflight_oauth_seat_lease(self) -> None:
+        """Keep this active member's OAuth seat lease fresh across long-running silent turns."""
+        if self.base_workflow.storage_abandoned or self.agent_runtime.closed:
+            return
+        harness = normalize_budget_harness_key(self.agent_runtime.harness_name)
+        if harness not in ISOLATED_PROFILE_HARNESSES:
+            return
+        stamp = self.agent_runtime.launched_profile_stamp
+        profile_id = stamp[0] if stamp is not None and stamp[0] else None
+        model = self.agent_runtime.model_selection()[0] or self.agent_runtime.agent_config.model
+        with suppress(OSError, TimeoutError, ValueError):
+            await asyncio.to_thread(
+                touch_session_seat_lease,
+                harness,
+                self.agent_runtime.workflow_directory,
+                self.workgroup.workgroup_name,
+                self.agent_name,
+                profile_id=profile_id,
+                model=model,
+            )
+
+    async def _release_retired_oauth_seat_lease(self) -> None:
+        """Release this retired member's OAuth seat lease when no live same-seat peer shares it."""
+        if self.base_workflow.storage_abandoned:
+            return
+        harness = normalize_budget_harness_key(self.agent_runtime.harness_name)
+        if harness not in ISOLATED_PROFILE_HARNESSES:
+            return
+        live_harnesses, _ = self.workgroup.same_seat_peer_state(self.agent_name, exclude=self)
+        if harness in live_harnesses:
+            return
+        with suppress(OSError, TimeoutError, ValueError):
+            await asyncio.to_thread(
+                release_session_seat_lease,
+                harness,
+                self.agent_runtime.workflow_directory,
+                self.workgroup.workgroup_name,
+                self.agent_name,
+            )
 
     # ------------------------------------------------------------------
     # Inbox mutations and step tool-call observation

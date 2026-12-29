@@ -886,7 +886,12 @@ def inspect_profile_directory(
             if has_oauth
             else ""
         )
-        uses_gateway = claude_dir_uses_gateway(config_dir, include_ambient=is_default)
+        uses_gateway = claude_dir_uses_gateway(
+            config_dir,
+            include_ambient=is_default,
+            ignore_stripped_ambient_oauth_vars=has_oauth,
+            ambient_env=ambient,
+        )
         quota_seed = (
             ""
             if not has_oauth or uses_gateway
@@ -962,6 +967,7 @@ def _inspect_agy_profile_directory(
             str(ambient.get("AGY_ADC_AUTH") or "").strip().lower() == "true"
             or str(ambient.get("GEMINI_API_KEY") or "").strip()
             or str(ambient.get("GEMINI_API_KEYS") or "").strip()
+            or str(ambient.get("GOOGLE_API_KEY") or "").strip()
         )
     )
     digest, quota_seed = (
@@ -1142,7 +1148,13 @@ def claude_account_file_for_dir(home: Path, *, profile_dir: Path, is_default: bo
     return home / ".claude.json"
 
 
-def claude_dir_uses_gateway(profile_dir: Path, *, include_ambient: bool = True) -> bool:
+def claude_dir_uses_gateway(
+    profile_dir: Path,
+    *,
+    include_ambient: bool = True,
+    ignore_stripped_ambient_oauth_vars: bool = False,
+    ambient_env: Mapping[str, str] | None = None,
+) -> bool:
     """Return whether `profile_dir` routes Claude Code through an API helper or cloud gateway."""
     settings = profile_config(profile_dir / "settings.json")
     if settings is None or any(
@@ -1151,14 +1163,22 @@ def claude_dir_uses_gateway(profile_dir: Path, *, include_ambient: bool = True) 
         return True
     if not isinstance(configured := settings.get("env", {}), dict):
         return True
-    environments = (os.environ, configured) if include_ambient else (configured,)
-    return any(
-        any(str(env.get(key) or "").strip() for key in CLAUDE_GATEWAY_VARS)
-        or any(
-            str(env.get(key) or "").strip().lower() not in ("", "0", "false", "no", "off")
-            for key in CLAUDE_CLOUD_FLAGS
-        )
-        for env in environments
+    if any(str(configured.get(key) or "").strip() for key in CLAUDE_GATEWAY_VARS) or any(
+        str(configured.get(key) or "").strip().lower() not in ("", "0", "false", "no", "off")
+        for key in CLAUDE_CLOUD_FLAGS
+    ):
+        return True
+    if not include_ambient:
+        return False
+    ambient = os.environ if ambient_env is None else ambient_env
+    ambient_gateway_vars = (
+        ("FORERSI_CLAUDE_EXECUTABLE",)
+        if ignore_stripped_ambient_oauth_vars
+        else CLAUDE_GATEWAY_VARS
+    )
+    return any(str(ambient.get(key) or "").strip() for key in ambient_gateway_vars) or any(
+        str(ambient.get(key) or "").strip().lower() not in ("", "0", "false", "no", "off")
+        for key in CLAUDE_CLOUD_FLAGS
     )
 
 

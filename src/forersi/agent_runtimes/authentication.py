@@ -17,6 +17,8 @@ from loguru import logger
 
 from forersi.agent_runtimes.account_profiles import (
     AUTH_PROBE_CACHE_FILENAME,
+    HARNESS_AMBIENT_API_KEYS,
+    HARNESS_AMBIENT_OAUTH_GATEWAY_VARS,
     ISOLATED_PROFILE_HARNESSES,
     PROFILE_METADATA_FILENAME,
     SIGNED_OUT_PROFILE_ID,
@@ -557,7 +559,18 @@ async def run_isolated_or_default_sign_in(
             staging_dir = prepare_staged_login_directory(harness_name)
             child_env = apply_harness_profile_environment(harness_name, staging_dir=staging_dir)
         else:
-            child_env = apply_harness_profile_environment(harness_name, profile_id="default")
+            default_sign_in_unsets: dict[str, str | None] = dict.fromkeys(
+                (
+                    *HARNESS_AMBIENT_API_KEYS.get(harness_name, ()),
+                    *HARNESS_AMBIENT_OAUTH_GATEWAY_VARS.get(harness_name, ()),
+                    *(("AGY_ADC_AUTH",) if harness_name == "antigravity" else ()),
+                )
+            )
+            child_env = apply_harness_profile_environment(
+                harness_name,
+                profile_id="default",
+                extra_overrides=default_sign_in_unsets,
+            )
             if harness_name != "claude":
                 default_harness_config_dir(harness_name).mkdir(
                     mode=0o700, parents=True, exist_ok=True

@@ -963,7 +963,11 @@ def resolve_runtime_endpoint_hints(
         if prov_lookup in ("anthropic",):
             base_url = environ.get("ANTHROPIC_BASE_URL", "").strip() or None
         elif prov_lookup in ("google", "google-gemini-cli", "google-antigravity"):
-            base_url = environ.get("GEMINI_API_BASE_URL", "").strip() or None
+            base_url = (
+                environ.get("GEMINI_API_BASE_URL", "").strip()
+                or environ.get("GOOGLE_GEMINI_BASE_URL", "").strip()
+                or None
+            )
         elif prov_lookup in ("openai", "openai-codex"):
             base_url = environ.get("OPENAI_BASE_URL", "").strip() or None
 

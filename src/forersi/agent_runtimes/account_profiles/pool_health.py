@@ -41,6 +41,7 @@ from .oauth_pool import (
     SESSION_OAUTH_PROFILES_FILENAME,
     SessionOAuthPoolSnapshot,
     describe_session_oauth_pool,
+    is_seat_lease_stale,
     match_saved_profile,
     normalize_node_host_token,
     resolve_coupled_oauth_session_dirs,
@@ -1151,6 +1152,7 @@ def _collect_scope_raw_seat_records(
     scope_dir: Path,
     pool: SessionOAuthPoolSnapshot | None = None,
     live_members_override: tuple[Path, Sequence[Mapping[str, object]]] | None = None,
+    now: float | None = None,
 ) -> tuple[dict[str, dict[str, object]], list[str], bool, str, str]:
     """Single-owner scan of `workflow.json`, `agent_states.json`, `revision_<N>.json`, and `pool`."""
     wf_record = (
@@ -1393,7 +1395,17 @@ def _collect_scope_raw_seat_records(
         active_models.append(default_model)
 
     if pool is not None:
-        for raw_seat_key in (*pool.seat_leases.keys(), *pool.assignments.keys()):
+        now_ts = time.time() if now is None else now
+        lease_keys = (
+            (
+                seat_key
+                for seat_key, lease in pool.seat_leases.items()
+                if session_state != "running" or not is_seat_lease_stale(lease, now=now_ts)
+            )
+            if pool.seat_leases
+            else ()
+        )
+        for raw_seat_key in (*lease_keys, *pool.assignments.keys()):
             explicit_node, seat_part = (
                 (
                     normalize_node_host_token(raw_seat_key.split(":", 1)[0]),
@@ -1449,6 +1461,7 @@ def _discover_single_scope_seat_bindings(
         normalized,
         scope_dir=scope_dir,
         pool=pool,
+        now=now,
     )
     ordered_keys = sorted(
         seat_records,

@@ -615,7 +615,12 @@ class SidecarCheckerWorkflow(
             await self.record_active_checker_seats()
         return mutated
 
-    async def retire_faulted_checker_seat(self, checker: CheckerAgent) -> None:
+    async def retire_faulted_checker_seat(
+        self,
+        checker: CheckerAgent,
+        *,
+        release_oauth_lease: bool = False,
+    ) -> None:
         """Archive `checker`'s usage/transcript and rotate its seat name onto a fresh successor."""
         with suppress(OSError, ValueError):
             await self.record_member_turn_usage_async(checker)
@@ -623,7 +628,11 @@ class SidecarCheckerWorkflow(
         checker_group = checker.workgroup
         next_name = checker_group.allocate_successor_member_name(prior_name)
         if prior_name in checker_group.agents:
-            await checker_group.discard_member(checker, forget_saved_name=True)
+            await checker_group.discard_member(
+                checker,
+                forget_saved_name=True,
+                release_oauth_lease=release_oauth_lease,
+            )
         if next_name not in checker_group.saved_member_names:
             checker_group.saved_member_names.append(next_name)
         if self.checkpoint.checker_name in (None, prior_name):
@@ -776,7 +785,10 @@ class SidecarCheckerWorkflow(
 
             if evict_same_family is not None:
                 try:
-                    await self.retire_faulted_checker_seat(evict_same_family)
+                    await self.retire_faulted_checker_seat(
+                        evict_same_family,
+                        release_oauth_lease=True,
+                    )
                 finally:
                     async with self._pool_condition:
                         self._busy_checkers.discard(evict_same_family)

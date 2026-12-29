@@ -24,11 +24,13 @@ Briefing lifecycle:
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 import sqlite3
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Sequence
 from contextlib import suppress
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
@@ -86,10 +88,13 @@ __all__ = [
     "DeadEndAutopsy",
     "HandoffSection",
     "KickDirective",
+    "PendingSeatLeaseRelease",
     "Turn1Briefing",
     "VerifiedFact",
+    "active_role_harnesses",
     "append_rotation_record",
     "archive_unspawned_member_retirement",
+    "archive_unspawned_member_retirement_async",
     "build_agent_compaction_note",
     "build_default_boundary_briefing",
     "check_boundary_rotation_due",
@@ -102,11 +107,38 @@ __all__ = [
     "prepare_quota_failover_successor",
     "read_kick_respawn_counts",
     "read_planned_rotation_counts",
+    "release_pending_seat_leases",
     "render_turn1_briefing_markdown",
     "retire_agent_onto_successor_seat",
     "retire_unspawned_member_onto_successor_seat",
+    "schedule_pending_seat_leases_release",
     "write_pending_turn1_briefing",
 ]
+
+_PENDING_LEASE_RELEASE_TASKS: set[asyncio.Task[None]] = set()
+
+
+@dataclass(frozen=True, slots=True)
+class PendingSeatLeaseRelease:
+    """Deferred off-loop OAuth seat-lease cleanup extracted from in-memory workgroup archival."""
+
+    workgroup_name: str
+    agent_name: str
+    candidate_harnesses: tuple[str, ...]
+    saved_peer_names: tuple[str, ...] = ()
+
+
+def active_role_harnesses(workflow: BaseWorkflow, role_cls: type[BaseAgent]) -> set[str]:
+    """Return normalized harnesses that currently hold healthy nonzero quota for `role_cls`."""
+    from forersi.workflow_runtimes.exploration_pool.task_state import normalize_budget_harness_key
+
+    sched = workflow.agent_scheduler
+    active: set[str] = set()
+    for (harness, model, _effort), cap in sched.quotas.get(role_cls, {}).items():
+        has_cap = cap == "unlimited" or (isinstance(cap, int) and cap > 0)
+        if has_cap and not sched.is_pair_exhausted(harness, model):
+            active.add(normalize_budget_harness_key(harness))
+    return active
 
 
 class VerifiedFact(BaseModel):
@@ -561,10 +593,9 @@ async def retire_agent_onto_successor_seat(
     reason: str,
     briefing: Turn1Briefing | None = None,
     planned: bool = True,
+    release_oauth_lease: bool = False,
 ) -> str:
     """Archive `agent` as `RETIRED` in its workgroup and arm a 4D Turn-1 handoff onto its `-2/-3/-4` successor seat."""
-    import asyncio
-
     from forersi.agent_runtimes.usage.saved_transcript import discover_saved_members
     from forersi.workflow_runtimes.handoffs.history import persist_rotation_seat_heritage
 
@@ -589,7 +620,11 @@ async def retire_agent_onto_successor_seat(
         historical_names=historical_wg_names,
     )
     successor_full = f"{wg.workgroup_name}/{successor_name}"
-    await wg.discard_member(agent, forget_saved_name=True)
+    await wg.discard_member(
+        agent,
+        forget_saved_name=True,
+        release_oauth_lease=release_oauth_lease,
+    )
     if (
         not workflow.owns_workgroup_member_names_externally(wg.workgroup_name)
         and successor_name not in wg.saved_member_names
@@ -635,16 +670,103 @@ async def retire_agent_onto_successor_seat(
     return successor_name
 
 
+def _scan_unspawned_member_history(
+    session_directory: Path,
+    workgroup_name: str,
+    agent_name: str,
+    *,
+    explicit_files: Sequence[Path] | None = None,
+) -> tuple[tuple[Path, ...], bool]:
+    """Scan saved transcripts and harness storage markers for one unspawned seat off the event loop."""
+    from forersi.agent_runtimes import find_saved_member_harnesses
+    from forersi.agent_runtimes.usage.saved_transcript import list_saved_member_transcript_files
+
+    files = (
+        tuple(explicit_files)
+        if explicit_files is not None
+        else tuple(list_saved_member_transcript_files(session_directory, workgroup_name, agent_name))
+    )
+    has_history = bool(files) or bool(
+        find_saved_member_harnesses(session_directory, workgroup_name, agent_name)
+    )
+    return (files, has_history)
+
+
+def release_pending_seat_leases(
+    session_directory: Path,
+    releases: Sequence[PendingSeatLeaseRelease],
+) -> None:
+    """Release deferred unspawned-member OAuth seat leases off the event loop."""
+    if not releases:
+        return
+    from forersi.agent_runtimes import find_saved_member_harnesses
+    from forersi.agent_runtimes.account_profiles import (
+        ISOLATED_PROFILE_HARNESSES,
+        release_session_seat_lease,
+    )
+    from forersi.workflow_runtimes.exploration_pool.task_state import normalize_budget_harness_key
+
+    for release in releases:
+        protected: set[str] = set()
+        for saved_peer in release.saved_peer_names:
+            if saved_harnesses := find_saved_member_harnesses(
+                session_directory, release.workgroup_name, saved_peer
+            ):
+                protected.update(normalize_budget_harness_key(h) for h in saved_harnesses)
+            else:
+                protected.update(ISOLATED_PROFILE_HARNESSES)
+                break
+        for harness in release.candidate_harnesses:
+            if harness in protected:
+                continue
+            with suppress(OSError, TimeoutError, ValueError):
+                release_session_seat_lease(
+                    harness,
+                    session_directory,
+                    release.workgroup_name,
+                    release.agent_name,
+                )
+
+
+def schedule_pending_seat_leases_release(
+    session_directory: Path,
+    releases: Sequence[PendingSeatLeaseRelease],
+) -> None:
+    """Offload deferred OAuth seat-lease releases to a thread when an event loop is running, else run sync."""
+    batch = tuple(releases)
+    if not batch:
+        return
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        release_pending_seat_leases(session_directory, batch)
+        return
+    task = loop.create_task(asyncio.to_thread(release_pending_seat_leases, session_directory, batch))
+    _PENDING_LEASE_RELEASE_TASKS.add(task)
+    task.add_done_callback(_PENDING_LEASE_RELEASE_TASKS.discard)
+
+
 def archive_unspawned_member_retirement(
     workflow: BaseWorkflow,
     workgroup_or_name: Workgroup | str,
     agent_name: str,
     *,
     explicit_files: Sequence[Path] | None = None,
+    has_saved_history: bool | None = None,
+    release_oauth_lease: bool = True,
+    preserve_harnesses: Collection[str] = (),
+    pending_oauth_releases: list[PendingSeatLeaseRelease] | None = None,
 ) -> bool:
-    """Consume `agent_name` from saved member lists and archive any saved transcripts onto `retired_records`."""
-    from forersi.agent_runtimes import find_saved_member_harnesses
-    from forersi.agent_runtimes.usage.saved_transcript import list_saved_member_transcript_files
+    """Archive `agent_name` in memory and extract/schedule off-loop OAuth seat-lease release.
+
+    Mutates only in-memory `workgroup` and `workflow.checkpoint` state (safe strictly on the event
+    loop or synchronous startup). Never blocks on `oauth_profiles.json` or `active_occupancy.json`
+    file locks on a running event loop: callers passing `pending_oauth_releases` await
+    `release_pending_seat_leases` off-loop themselves, and other callers delegate via
+    `schedule_pending_seat_leases_release`.
+    """
+    from forersi.agent_runtimes.account_profiles import ISOLATED_PROFILE_HARNESSES
+    from forersi.workflow_runtimes.exploration_pool.task_state import normalize_budget_harness_key
 
     wg_name = (
         workgroup_or_name.strip()
@@ -655,14 +777,16 @@ def archive_unspawned_member_retirement(
     if not wg_name or not clean_agent:
         return False
     session_dir = workflow.session_directory
-    files = (
-        tuple(explicit_files)
-        if explicit_files
-        else tuple(list_saved_member_transcript_files(session_dir, wg_name, clean_agent))
-    )
-    has_history = bool(files) or bool(
-        find_saved_member_harnesses(session_dir, wg_name, clean_agent)
-    )
+    if explicit_files is not None and has_saved_history is not None:
+        files = tuple(explicit_files)
+        has_history = bool(files) or has_saved_history
+    else:
+        files, has_history = _scan_unspawned_member_history(
+            session_dir,
+            wg_name,
+            clean_agent,
+            explicit_files=explicit_files,
+        )
     group = (
         workflow.workgroups.workgroups_by_name.get(wg_name)
         if isinstance(workgroup_or_name, str)
@@ -679,10 +803,79 @@ def archive_unspawned_member_retirement(
         retired_map = getattr(getattr(workflow, "checkpoint", None), "retired_records", None)
         if isinstance(retired_map, dict):
             retired_map[full_key] = [str(p) for p in merged_files]
-        return True
-    if group is not None:
+    elif group is not None:
         group.consume_saved_member_name(clean_agent)
-    return False
+
+    if release_oauth_lease and not workflow.storage_abandoned:
+        live_harnesses, saved_peers = (
+            group.same_seat_peer_state(clean_agent) if group is not None else (set(), ())
+        )
+        protected_harnesses = {
+            *live_harnesses,
+            *(normalize_budget_harness_key(h) for h in preserve_harnesses if h),
+        }
+        candidate_harnesses = tuple(
+            h for h in ISOLATED_PROFILE_HARNESSES if h not in protected_harnesses
+        )
+        if candidate_harnesses:
+            pending_item = PendingSeatLeaseRelease(
+                workgroup_name=wg_name,
+                agent_name=clean_agent,
+                candidate_harnesses=candidate_harnesses,
+                saved_peer_names=saved_peers,
+            )
+            if pending_oauth_releases is not None:
+                pending_oauth_releases.append(pending_item)
+            else:
+                schedule_pending_seat_leases_release(session_dir, (pending_item,))
+    return has_history
+
+
+async def archive_unspawned_member_retirement_async(
+    workflow: BaseWorkflow,
+    workgroup_or_name: Workgroup | str,
+    agent_name: str,
+    *,
+    explicit_files: Sequence[Path] | None = None,
+    has_saved_history: bool | None = None,
+    release_oauth_lease: bool = True,
+    preserve_harnesses: Collection[str] = (),
+) -> bool:
+    """Async event-loop-safe unspawned retirement: scan off-loop, archive on-loop, release off-loop."""
+    wg_name = (
+        workgroup_or_name.strip()
+        if isinstance(workgroup_or_name, str)
+        else workgroup_or_name.workgroup_name
+    )
+    clean_agent = agent_name.strip()
+    if not wg_name or not clean_agent:
+        return False
+    session_dir = workflow.session_directory
+    if explicit_files is not None and has_saved_history is not None:
+        files = tuple(explicit_files)
+        has_history = bool(files) or has_saved_history
+    else:
+        files, has_history = await asyncio.to_thread(
+            _scan_unspawned_member_history,
+            session_dir,
+            wg_name,
+            clean_agent,
+            explicit_files=explicit_files,
+        )
+    pending_releases: list[PendingSeatLeaseRelease] = []
+    archived = archive_unspawned_member_retirement(
+        workflow,
+        workgroup_or_name,
+        clean_agent,
+        explicit_files=files,
+        has_saved_history=has_history,
+        release_oauth_lease=release_oauth_lease,
+        preserve_harnesses=preserve_harnesses,
+        pending_oauth_releases=pending_releases,
+    )
+    if pending_releases:
+        await asyncio.to_thread(release_pending_seat_leases, session_dir, pending_releases)
+    return archived
 
 
 async def prepare_quota_failover_successor(
@@ -794,6 +987,7 @@ def retire_unspawned_member_onto_successor_seat(
             workgroup,
             prior_short,
             explicit_files=files,
+            release_oauth_lease=False,
         )
         if workgroup.saved_agent_names.get(role_name) == prior_short:
             workgroup.saved_agent_names.pop(role_name, None)

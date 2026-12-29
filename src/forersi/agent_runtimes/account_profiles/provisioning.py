@@ -58,6 +58,7 @@ from .inspection import (
 
 __all__ = [
     "HARNESS_AMBIENT_API_KEYS",
+    "HARNESS_AMBIENT_OAUTH_GATEWAY_VARS",
     "PROFILE_METADATA_FILENAME",
     "active_account_profile_id",
     "active_account_profile_stamp",
@@ -85,10 +86,21 @@ CLAUDE_SECRET_SETTINGS_KEYS: frozenset[str] = frozenset(
     {"apiKeyHelper", "awsAuthRefresh", "gcpAuthRefresh"}
 )
 HARNESS_AMBIENT_API_KEYS: dict[str, tuple[str, ...]] = {
-    "antigravity": ("GEMINI_API_KEY", "GEMINI_API_KEYS"),
+    "antigravity": ("GEMINI_API_KEY", "GEMINI_API_KEYS", "GOOGLE_API_KEY"),
     "codex": ("OPENAI_API_KEY", "OPENAI_API_KEYS"),
     "claude": (*CLAUDE_SECRET_ENV_KEYS, "ANTHROPIC_API_KEYS"),
     "pi": (*PI_AMBIENT_KEY_ENV_VARS, "PI_API_KEYS"),
+}
+HARNESS_AMBIENT_OAUTH_GATEWAY_VARS: dict[str, tuple[str, ...]] = {
+    "antigravity": ("GOOGLE_GEMINI_BASE_URL", "GEMINI_API_BASE_URL"),
+    "codex": ("OPENAI_BASE_URL",),
+    "claude": ("ANTHROPIC_BASE_URL",),
+    "pi": (
+        "GOOGLE_GEMINI_BASE_URL",
+        "GEMINI_API_BASE_URL",
+        "OPENAI_BASE_URL",
+        "ANTHROPIC_BASE_URL",
+    ),
 }
 PROFILE_STAMP_CACHE: dict[Path, tuple[int, int, tuple[str, int, int]]] = {}
 _CREDENTIAL_DIGEST_CACHE: dict[
@@ -411,7 +423,12 @@ def harness_launch_environment_overrides(
     if (env_var := HARNESS_DIR_ENV_VAR.get(normalized)) is None:
         return {}
     if staging_dir is not None:
-        unsets: dict[str, str | None] = dict.fromkeys(HARNESS_AMBIENT_API_KEYS.get(normalized, ()))
+        unsets: dict[str, str | None] = dict.fromkeys(
+            (
+                *HARNESS_AMBIENT_API_KEYS.get(normalized, ()),
+                *HARNESS_AMBIENT_OAUTH_GATEWAY_VARS.get(normalized, ()),
+            )
+        )
         return {**unsets, env_var: str(staging_dir.resolve())}
     effective_id = resolve_effective_profile_id(normalized, profile_id, home)
     if effective_id == "default":
@@ -897,7 +914,11 @@ def _agy_launch_environment_overrides(
             resolved_staging.name, resolved_staging, home=host_home
         )
         unsets: dict[str, str | None] = dict.fromkeys(
-            (*HARNESS_AMBIENT_API_KEYS["antigravity"], "AGY_ADC_AUTH")
+            (
+                *HARNESS_AMBIENT_API_KEYS["antigravity"],
+                *HARNESS_AMBIENT_OAUTH_GATEWAY_VARS["antigravity"],
+                "AGY_ADC_AUTH",
+            )
         )
         return {
             **unsets,

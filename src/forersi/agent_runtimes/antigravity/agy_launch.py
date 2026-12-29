@@ -239,9 +239,13 @@ def apply_session_api_key_override() -> None:
                     cleaned = raw_line.strip()
                     if cleaned and not cleaned.startswith("#"):
                         os.environ["GEMINI_API_KEY"] = cleaned
+                        os.environ.pop("GOOGLE_API_KEY", None)
                         break
 
-    effective_key = os.environ.get("GEMINI_API_KEY", "").strip()
+    effective_key = (
+        os.environ.get("GEMINI_API_KEY", "").strip()
+        or os.environ.get("GOOGLE_API_KEY", "").strip()
+    )
     raw_settings = os.environ.get("FORERSI_AGY_SETTINGS_FILE", "").strip()
     if effective_key and not adc_enabled and raw_settings:
         settings_path = Path(raw_settings)

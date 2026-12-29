@@ -37,14 +37,18 @@ from loguru import logger
 from forersi.agent_runtimes import canonical_harness_name
 from forersi.agent_runtimes.usage.store import parse_member_seat_and_generation
 from forersi.workflow_runtimes.base_agent import AgentState
+from forersi.workflow_runtimes.exploration_pool.task_state import normalize_budget_harness_key
 from forersi.workflow_runtimes.handoffs.briefing import (
+    PendingSeatLeaseRelease,
     Turn1Briefing,
     VerifiedFact,
+    active_role_harnesses,
     archive_unspawned_member_retirement,
     build_default_boundary_briefing,
     check_boundary_rotation_due,
     finalize_quota_failover_handoff,
     prepare_quota_failover_successor,
+    release_pending_seat_leases,
     retire_agent_onto_successor_seat,
 )
 from forersi.workflow_runtimes.handoffs.turn_errors import AgentQuotaExhaustedError
@@ -848,6 +852,7 @@ class ExperimenterSeatPool:
             candidate_names,
         )
         trimmed_any = False
+        pending_oauth_releases: list[PendingSeatLeaseRelease] = []
         workflow = self.table.workflow
         live_desired = self.table.desired_worker_count()
         effective_desired = max(desired_workers, live_desired)
@@ -861,25 +866,24 @@ class ExperimenterSeatPool:
                 continue
             self.saved_agent_names[w_idx] = ""
             files, has_history = scanned_history.get(saved_name, ((), False))
-            if files:
-                archive_unspawned_member_retirement(
-                    workflow,
-                    EXPERIMENTERS_WORKGROUP_NAME,
-                    saved_name,
-                    explicit_files=files,
-                )
-            elif has_history:
-                archive_unspawned_member_retirement(
-                    workflow,
-                    EXPERIMENTERS_WORKGROUP_NAME,
-                    saved_name,
-                )
-            elif group := workflow.workgroups.workgroups_by_name.get(EXPERIMENTERS_WORKGROUP_NAME):
-                group.consume_saved_member_name(saved_name)
+            archive_unspawned_member_retirement(
+                workflow,
+                EXPERIMENTERS_WORKGROUP_NAME,
+                saved_name,
+                explicit_files=files,
+                has_saved_history=has_history,
+                pending_oauth_releases=pending_oauth_releases,
+            )
             trimmed_any = True
         if trimmed_any:
             while self.saved_agent_names and not self.saved_agent_names[-1]:
                 self.saved_agent_names.pop()
+        if pending_oauth_releases:
+            await asyncio.to_thread(
+                release_pending_seat_leases,
+                workflow.session_directory,
+                pending_oauth_releases,
+            )
         return trimmed_any
 
     async def _retire_worker_agent_if_over_quota_locked(
@@ -924,11 +928,16 @@ class ExperimenterSeatPool:
                     kind="boundary",
                 )
             )
+            prior_harness = normalize_budget_harness_key(agent.agent_runtime.harness_name)
             successor_name = await retire_agent_onto_successor_seat(
                 agent,
                 reason=f"Live backend/model switch from {prior_full}",
                 briefing=briefing,
                 planned=False,
+                release_oauth_lease=(
+                    prior_harness
+                    not in active_role_harnesses(self.table.workflow, ExperimenterAgent)
+                ),
             )
             self.drop_live_worker_agent(worker_index, agent)
             self.set_worker_saved_agent_name(worker_index, successor_name)

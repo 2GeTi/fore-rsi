@@ -27,6 +27,8 @@ from weakref import WeakKeyDictionary
 from loguru import logger
 
 from forersi.agent_runtimes.account_profiles import (
+    HARNESS_AMBIENT_API_KEYS,
+    HARNESS_AMBIENT_OAUTH_GATEWAY_VARS,
     SIGNED_OUT_PROFILE_ID,
     active_account_profile_id,
     agy_profile_credential_paths,
@@ -119,11 +121,13 @@ class AgyAuthGateTimeoutError(TimeoutError):
 
 
 def is_agy_non_oauth_environment(environment: Mapping[str, str] | None) -> bool:
-    """Return whether `environment` authenticates `agy` via `GEMINI_API_KEY` or `AGY_ADC_AUTH`."""
+    """Return whether `environment` authenticates `agy` via `GEMINI_API_KEY`, `GOOGLE_API_KEY`, or `AGY_ADC_AUTH`."""
     if environment is None:
         return False
-    return environment.get("AGY_ADC_AUTH", "").strip().lower() == "true" or bool(
-        environment.get("GEMINI_API_KEY", "").strip()
+    return (
+        environment.get("AGY_ADC_AUTH", "").strip().lower() == "true"
+        or bool(environment.get("GEMINI_API_KEY", "").strip())
+        or bool(environment.get("GOOGLE_API_KEY", "").strip())
     )
 
 
@@ -223,6 +227,12 @@ async def ensure_agy_headless_auth(
                 "antigravity",
                 agy_probe_environment(os.environ),
                 profile_id=target_profile,
+                extra_overrides=dict.fromkeys(
+                    (
+                        *HARNESS_AMBIENT_API_KEYS["antigravity"],
+                        *HARNESS_AMBIENT_OAUTH_GATEWAY_VARS["antigravity"],
+                    )
+                ),
             )
             poll_status, poll_models = await _probe_agy_account_status_with_models(
                 executable, refreshed_env
@@ -740,11 +750,13 @@ async def has_agy_account_login(
         if environment is not None
         else apply_harness_profile_environment("antigravity", agy_probe_environment(os.environ))
     )
-    clean_env = {
-        key: value
-        for key, value in base_env.items()
-        if key not in ("GEMINI_API_KEY", "GEMINI_API_KEYS")
-    }
+    stripped_keys = frozenset(
+        (
+            *HARNESS_AMBIENT_API_KEYS["antigravity"],
+            *HARNESS_AMBIENT_OAUTH_GATEWAY_VARS["antigravity"],
+        )
+    )
+    clean_env = {key: value for key, value in base_env.items() if key not in stripped_keys}
     cli_dir = _resolve_agy_cli_dir_from_environment(clean_env)
     default_dir = default_harness_config_dir("antigravity")
     is_default = True

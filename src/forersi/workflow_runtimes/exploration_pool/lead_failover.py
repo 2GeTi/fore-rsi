@@ -30,10 +30,12 @@ from forersi.workflow_runtimes.exploration_pool.cycle_checkpoint import (
     CHECKPOINT_FILENAME,
     configured_role_quota_cap,
 )
+from forersi.workflow_runtimes.exploration_pool.task_state import normalize_budget_harness_key
 from forersi.workflow_runtimes.handoffs.briefing import (
     Turn1Briefing,
     VerifiedFact,
-    archive_unspawned_member_retirement,
+    active_role_harnesses,
+    archive_unspawned_member_retirement_async,
     build_default_boundary_briefing,
     check_boundary_rotation_due,
     finalize_quota_failover_handoff,
@@ -475,10 +477,12 @@ async def retire_member_if_over_quota(
         and needs_replacement_seat
         and workflow.agent_scheduler.has_healthy_role_quota(role_cls)
     ):
+        prior_harness = normalize_budget_harness_key(member.agent_runtime.harness_name)
         successor_name = await retire_agent_onto_successor_seat(
             member,
             reason=f"Live backend/model switch from {prior_full}",
             planned=False,
+            release_oauth_lease=(prior_harness not in active_role_harnesses(workflow, role_cls)),
         )
         if workflow.saved_lead_agent_name == prior_name:
             workflow.set_saved_lead_agent_name(successor_name)
@@ -571,8 +575,7 @@ async def retire_over_quota_workgroup_seats(
         for trimmed_name in unspawned[:excess]:
             if group.saved_agent_names.get(role_cls.role_name) == trimmed_name:
                 group.saved_agent_names.pop(role_cls.role_name, None)
-            await asyncio.to_thread(
-                archive_unspawned_member_retirement,
+            await archive_unspawned_member_retirement_async(
                 workflow,
                 group,
                 trimmed_name,
@@ -1042,14 +1045,18 @@ async def _retire_faulted_checker_member(
     else:
         if prior_name in workgroup.agents:
             workgroup.consume_saved_member_name(prior_name)
-            await workgroup.discard_member(checker, forget_saved_name=True)
+            await workgroup.discard_member(
+                checker,
+                forget_saved_name=True,
+                release_oauth_lease=False,
+            )
         else:
-            await asyncio.to_thread(
-                archive_unspawned_member_retirement,
+            await archive_unspawned_member_retirement_async(
                 workflow,
                 workgroup,
                 prior_name,
                 explicit_files=checker.agent_runtime.conversation_files() or None,
+                release_oauth_lease=False,
             )
         discovered = await asyncio.to_thread(discover_saved_members, workflow.session_directory)
         historical_wg_names = tuple(

@@ -525,12 +525,53 @@ class Workgroup:
             if isinstance(result, BaseException):
                 raise result
 
+    def same_seat_peer_state(
+        self,
+        agent_name: str,
+        *,
+        exclude: BaseAgent | None = None,
+    ) -> tuple[set[str], tuple[str, ...]]:
+        """Return `(live_peer_harnesses, non_retired_saved_peer_names)` sharing `agent_name`'s base seat."""
+        from forersi.agent_runtimes.account_profiles import normalize_member_base_seat
+        from forersi.workflow_runtimes.exploration_pool.task_state import (
+            normalize_budget_harness_key,
+        )
+
+        clean_agent = agent_name.strip()
+        _, _, _, target_base_seat = normalize_member_base_seat(self.workgroup_name, clean_agent)
+        live_harnesses: set[str] = set()
+        for peer in tuple(self.agents.values()):
+            if peer is exclude or peer.agent_runtime.closed or peer.state.is_terminal:
+                continue
+            if (
+                normalize_member_base_seat(self.workgroup_name, peer.agent_name)[3]
+                == target_base_seat
+            ):
+                live_harnesses.add(normalize_budget_harness_key(peer.agent_runtime.harness_name))
+        saved_peers: list[str] = []
+        for saved_name in (*self.saved_member_names, *self.saved_agent_names.values()):
+            clean_saved = saved_name.strip()
+            if (
+                not clean_saved
+                or clean_saved == clean_agent
+                or clean_saved in saved_peers
+                or self.is_member_retired(clean_saved)
+            ):
+                continue
+            if (
+                normalize_member_base_seat(self.workgroup_name, clean_saved)[3]
+                == target_base_seat
+            ):
+                saved_peers.append(clean_saved)
+        return (live_harnesses, tuple(saved_peers))
+
     async def discard_member(
         self,
         agent: BaseAgent,
         *,
         forget_saved_name: bool = False,
         record_retired: bool = True,
+        release_oauth_lease: bool = True,
     ) -> None:
         """Close `agent`, optionally archive its retired transcript paths, and remove it from `self.agents`."""
         if forget_saved_name:
@@ -540,7 +581,10 @@ class Workgroup:
                 self.saved_member_names.remove(agent.agent_name)
         prior_files = agent.agent_runtime.conversation_files()
         try:
-            await agent.close(retire=record_retired)
+            await agent.close(
+                retire=record_retired,
+                release_oauth_lease=release_oauth_lease,
+            )
         finally:
             if unread := agent.take_inbox():
                 self.stash_saved_inbox(agent.agent_name, unread, prepend=True)
@@ -572,7 +616,14 @@ class Workgroup:
             if self.saved_agent_names.get(agent.role_name) == agent.agent_name:
                 successor_by_role[agent.role_name] = next_name
         results = await asyncio.gather(
-            *(self.discard_member(agent, forget_saved_name=True) for agent in failed),
+            *(
+                self.discard_member(
+                    agent,
+                    forget_saved_name=True,
+                    release_oauth_lease=False,
+                )
+                for agent in failed
+            ),
             return_exceptions=True,
         )
         for next_name in successor_members:

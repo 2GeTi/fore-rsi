@@ -35,9 +35,11 @@ from forersi.agent_runtimes import canonical_harness_name, find_saved_member_har
 from forersi.reporting import BASELINE_ID
 from forersi.workflow_runtimes.base_agent import AgentState
 from forersi.workflow_runtimes.exploration_pool import ACTIVE_EXPLORATION_STATUSES, ExplorationItem
+from forersi.workflow_runtimes.exploration_pool.task_state import normalize_budget_harness_key
 from forersi.workflow_runtimes.handoffs.briefing import (
     Turn1Briefing,
-    archive_unspawned_member_retirement,
+    active_role_harnesses,
+    archive_unspawned_member_retirement_async,
     build_default_boundary_briefing,
     check_boundary_rotation_due,
     clear_pending_turn1_briefing,
@@ -748,13 +750,24 @@ class ExplorerSeatManager:
             prior_short_name = (
                 prior_agent.agent_name if prior_agent is not None else slot.saved_agent_name
             )
+            retiring_slot = slot.slot_index >= wf.authorized_explorer_slots()
+            remaining_harnesses = active_role_harnesses(wf, ExplorerAgent)
             if prior_agent is not None:
                 prior_model_label = (
                     prior_agent.agent_runtime.model_selection()[0]
                     or prior_agent.agent_runtime.agent_config.model
                 )
                 prior_full = prior_agent.get_full_name()
-                await prior_agent.workgroup.discard_member(prior_agent, forget_saved_name=True)
+                prior_harness = normalize_budget_harness_key(
+                    prior_agent.agent_runtime.harness_name
+                )
+                await prior_agent.workgroup.discard_member(
+                    prior_agent,
+                    forget_saved_name=True,
+                    release_oauth_lease=(
+                        retiring_slot or prior_harness not in remaining_harnesses
+                    ),
+                )
                 clear_pending_turn1_briefing(
                     wf.workflow_runtime_directory,
                     prior_full,
@@ -762,11 +775,12 @@ class ExplorerSeatManager:
                 slot.agent = None
                 had_unspawned_history = False
             elif prior_short_name:
-                had_unspawned_history = await asyncio.to_thread(
-                    archive_unspawned_member_retirement,
+                had_unspawned_history = await archive_unspawned_member_retirement_async(
                     wf,
                     EXPLORERS_WORKGROUP_NAME,
                     prior_short_name,
+                    release_oauth_lease=True,
+                    preserve_harnesses=() if retiring_slot else remaining_harnesses,
                 )
             else:
                 had_unspawned_history = False
@@ -1087,11 +1101,15 @@ class ExplorerSeatManager:
                     agent,
                     kind="boundary",
                 )
+            prior_harness = normalize_budget_harness_key(agent.agent_runtime.harness_name)
             successor_name = await retire_agent_onto_successor_seat(
                 agent,
                 reason=f"Live backend/model switch from {prior_full_name}",
                 briefing=failover_briefing,
                 planned=False,
+                release_oauth_lease=(
+                    prior_harness not in active_role_harnesses(wf, ExplorerAgent)
+                ),
             )
             slot.saved_agent_name = successor_name
         else:
