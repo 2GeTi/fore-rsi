@@ -1216,7 +1216,7 @@ class AgentScheduler:
     ) -> bool:
         """Fail over `agent` onto a healthy pool account in place, or project depleted role quotas.
 
-        Called by `BaseWorkflow.resolve_quota_exhaustion` and `turn_recovery` on `429` limits.
+        Called by `resolve_workflow_quota_exhaustion` and `turn_recovery` on `429` limits.
         Attempts in-place account failover first; only when every enabled account in the session
         pool is exhausted for that model bucket does it mark the model (and co-depleted sibling
         buckets on the same harness) exhausted and shift quotas onto healthy sibling models.

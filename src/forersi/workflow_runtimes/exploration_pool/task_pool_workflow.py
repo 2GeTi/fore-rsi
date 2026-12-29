@@ -63,12 +63,15 @@ from forersi.workflow_runtimes.handoffs.briefing import HandoffSection
 from forersi.workflow_runtimes.handoffs.intent_projection import (
     build_operator_intent_pointer_lines,
 )
+from forersi.workflow_runtimes.knowledge.resolver import discover_unmounted_session_knowledge
 from forersi.workflow_runtimes.knowledge.shared_docs import OPERATOR_INTENT_FILENAME
+from forersi.workflow_runtimes.knowledge.skills import discover_unmounted_session_skills
 from forersi.workflow_runtimes.knowledge.store import KnowledgeStore
 from forersi.workflow_runtimes.monitoring.budget_pacing import EffectiveSessionBudgetSnapshot
 from forersi.workflow_runtimes.monitoring.sidebar_panes import sync_workflow_sidebar_panes
 from forersi.workflow_runtimes.monitoring.status_header import build_session_overview
 from forersi.workflow_runtimes.runtime.agent_scheduler import AgentAllocation
+from forersi.workflow_runtimes.runtime.persistence import mark_workflow_stopping_mode
 from forersi.workflow_runtimes.runtime.session_records import session_record_file
 from forersi.workflow_runtimes.standards import PRINCIPLES_DIR
 from forersi.workflow_runtimes.types import BASELINE_ID, WorkflowState
@@ -328,10 +331,16 @@ class TaskPoolWorkflow(BaseWorkflow):
                 "global_situation_snapshot",
                 "" if is_fresh_initial_parse else self.global_situation_snapshot(),
             )
-            merged.setdefault("discoverable_skills", self.discoverable_optional_skills())
+            merged.setdefault(
+                "discoverable_skills",
+                discover_unmounted_session_skills(self.working_directory, self.session_skills),
+            )
             merged.setdefault(
                 "discoverable_knowledge",
-                self.discoverable_optional_knowledge(),
+                discover_unmounted_session_knowledge(
+                    self.working_directory,
+                    self.session_knowledge,
+                ),
             )
 
     def render_role_prompt(
@@ -488,7 +497,7 @@ class TaskPoolWorkflow(BaseWorkflow):
         self.stop_reason = reason
         self.report_outcome = reason
         self.shutting_down = True
-        self.mark_session_stopping_mode("pause")
+        mark_workflow_stopping_mode(self, "pause")
         self._wake_all_for_shutdown()
         self.after_operator_stop(finish_task=False)
 
@@ -518,7 +527,7 @@ class TaskPoolWorkflow(BaseWorkflow):
                 self.stop_reason = self.operator_pause_reason
             mode = "paused"
         self.shutting_down = True
-        self.mark_session_stopping_mode("finish" if finish_task else "pause")
+        mark_workflow_stopping_mode(self, "finish" if finish_task else "pause")
         self._wake_all_for_shutdown()
         self.after_operator_stop(finish_task=finish_task)
         return mode

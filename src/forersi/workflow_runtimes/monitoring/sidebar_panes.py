@@ -28,6 +28,7 @@ from forersi.utils.terminal import (
     report_terminal_metadata,
 )
 from forersi.workflow_runtimes.monitoring.member_snapshot import (
+    materialize_saved_member_specs,
     read_preserved_pause_member_states,
     resolve_effective_member_state,
 )
@@ -103,7 +104,11 @@ async def sync_workflow_sidebar_panes(
     inner_prefix = workflow.subworkflow_pane_prefix or ""
     uninstantiated_by_pair: dict[tuple[str, str], Mapping[str, object]] = {
         (str(entry.get("workgroup") or ""), str(entry.get("agent") or "")): entry
-        for entry in workflow.uninstantiated_member_state_entries(paused_all=workflow.standby)
+        for entry in materialize_saved_member_specs(
+            workflow,
+            workflow.uninstantiated_member_state_specs(),
+            paused_all=workflow.standby,
+        )
         if entry.get("workgroup") and entry.get("agent")
     }
     desired_by_key: dict[str, tuple[str, str, str]] = {}

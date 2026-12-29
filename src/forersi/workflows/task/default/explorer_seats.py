@@ -55,6 +55,7 @@ from forersi.workflow_runtimes.handoffs.turn_errors import (
 )
 from forersi.workflow_runtimes.monitoring.sidebar_panes import sync_workflow_sidebar_panes
 from forersi.workflow_runtimes.runtime.agent_scheduler import ModelSettings, infer_model_family
+from forersi.workflow_runtimes.runtime.quota_lifecycle import resolve_workflow_quota_exhaustion
 
 from .checkpoint import EXPLORERS_WORKGROUP_NAME
 from .explorer_agent import ExplorerAgent
@@ -700,7 +701,8 @@ class ExplorerSeatManager:
 
         locked_family = self.locked_slot_model_family(slot)
         live_to_discard = agent if prior_short in workgroup.agents else None
-        replaced = await wf.resolve_quota_exhaustion(
+        replaced = await resolve_workflow_quota_exhaustion(
+            wf,
             live_to_discard,
             error,
             required_roles=(ExplorerAgent,),

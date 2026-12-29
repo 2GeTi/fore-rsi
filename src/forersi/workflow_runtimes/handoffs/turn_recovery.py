@@ -5,7 +5,7 @@
 
 Owns the recovery state machine behind `BaseAgent.execute_locked_submission` plus the single
 transactional primitive (`rebind_member_credentials_in_place`) shared across in-place quota
-failover, expired-auth profile rotation, and `BaseWorkflow.resolve_quota_exhaustion`.
+failover, expired-auth profile rotation, and `resolve_workflow_quota_exhaustion`.
 
 Turn recovery flow:
     runtime error in `execute_locked_submission`
@@ -28,9 +28,10 @@ import asyncio
 import random
 import sqlite3
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from loguru import logger
@@ -77,6 +78,7 @@ from forersi.workflow_runtimes.types import AgentState
 
 if TYPE_CHECKING:
     from forersi.workflow_runtimes.base_agent import BaseAgent
+    from forersi.workflow_runtimes.base_workflow import BaseWorkflow
 
 __all__ = [
     "TurnAttemptLoopState",
@@ -132,7 +134,7 @@ async def rebind_member_credentials_in_place(
     """Purge any unsettled Turn-1 shell and hot-reload credentials on `agent` in one transaction.
 
     Called by `try_switch_quota_exhausted_account_in_place`, `_try_rotate_expired_auth_profile`,
-    and `BaseWorkflow.resolve_quota_exhaustion`. Preserves live multi-turn native conversation IDs
+    and `resolve_workflow_quota_exhaustion`. Preserves live multi-turn native conversation IDs
     while discarding zero-progress Turn-1 error stubs before rebinding the new OAuth profile.
 
     Failure invariants:
@@ -466,7 +468,8 @@ async def try_rollback_first_lap_overlay_on_fault(
         if not isinstance(typed_err, (AgentNonRetryableTurnError, AgentStepSubmissionError)):
             return False
     fault_nodes = tuple(agent.resolved_active_work_node_ids())
-    rolled_back = await agent.base_workflow.try_rollback_active_overlay_on_first_lap_fault(
+    rolled_back = await _try_rollback_active_overlay_on_first_lap_fault(
+        agent.base_workflow,
         hook_name=hook_name,
         error=error,
         fault_node_ids=fault_nodes,
@@ -506,6 +509,94 @@ async def try_rollback_first_lap_overlay_on_fault(
 # ------------------------------------------------------------------
 # Private recovery stage helpers
 # ------------------------------------------------------------------
+
+
+async def _try_rollback_active_overlay_on_first_lap_fault(
+    workflow: BaseWorkflow,
+    *,
+    hook_name: str,
+    error: BaseException,
+    fault_node_ids: Sequence[str] = (),
+) -> bool:
+    """Atomically roll back an active `.workflow-switch` overlay in `<1ms` on a first-lap fault.
+
+    Uses duck-typed overlay attributes (`active_overlay`, `overlay_for_node`, `node_overlays`,
+    `rollback_overlay`, `exploration_pool`) so `workflow_runtimes/` stays workflow-neutral
+    while protecting live `.workflow-switch` sessions when a candidate triggers a first-lap
+    turn or submission crash before any node settles on the new overlay.
+
+    Multi-slot ownership guard: when `fault_node_ids` is non-empty, confirms at least one
+    faulting node is actually bound to `active_overlay` (not pinned to an older overlay in
+    `node_overlays`) before rolling back, and reads `exploration_pool.list()` via
+    `asyncio.to_thread` so SQLite never blocks the event loop.
+    """
+    active_overlay = getattr(workflow, "active_overlay", None)
+    rollback_fn = getattr(workflow, "rollback_overlay", None)
+    if active_overlay is None or not callable(rollback_fn):
+        return False
+    overlay_dir = getattr(active_overlay, "package_dir", None)
+    if not isinstance(overlay_dir, Path):
+        return False
+    overlay_source_dir = getattr(active_overlay, "source_dir", None)
+    if not isinstance(overlay_source_dir, Path):
+        overlay_source_dir = overlay_dir
+
+    clean_fault_nodes = tuple(str(nid).strip() for nid in fault_node_ids if str(nid).strip())
+    if clean_fault_nodes:
+        overlay_for_node = getattr(workflow, "overlay_for_node", None)
+        node_overlays = getattr(workflow, "node_overlays", None)
+        if callable(overlay_for_node):
+            if not any(overlay_for_node(nid) is active_overlay for nid in clean_fault_nodes):
+                return False
+        elif isinstance(node_overlays, Mapping) and not any(
+            node_overlays.get(nid, active_overlay) is active_overlay
+            for nid in clean_fault_nodes
+        ):
+            return False
+
+    pool = getattr(workflow, "exploration_pool", None)
+    if pool is not None:
+        from forersi.workflow_runtimes.monitoring.session_monitor import (
+            matches_workflow_source,
+            normalize_workflow_source_targets,
+        )
+
+        targets = normalize_workflow_source_targets(str(overlay_dir)) | (
+            normalize_workflow_source_targets(str(overlay_source_dir))
+            if overlay_source_dir != overlay_dir
+            else frozenset()
+        )
+        try:
+            items = await asyncio.to_thread(pool.list)
+            settled_on_overlay = sum(
+                1
+                for item in items
+                if item.status in ("mature", "retired", "rejected")
+                and matches_workflow_source(item.workflow_source, targets)
+            )
+        except (sqlite3.Error, OSError, ValueError) as pool_error:
+            logger.warning(
+                "Skipping first-lap `.workflow-switch` overlay rollback for {} after {} "
+                "because exploration pool could not be read: {}",
+                overlay_dir,
+                hook_name,
+                pool_error,
+            )
+            return False
+        if settled_on_overlay > 0:
+            return False
+
+    # Re-verify `active_overlay` did not change across the `to_thread` yield.
+    if getattr(workflow, "active_overlay", None) is not active_overlay:
+        return False
+    logger.warning(
+        "Auto-rolling back first-lap `.workflow-switch` overlay {} after {}: {}",
+        overlay_dir,
+        hook_name,
+        error,
+    )
+    rollback_fn(active_overlay, hook_name, error)
+    return True
 
 
 async def _try_rotate_expired_auth_profile(agent: BaseAgent, detail: str) -> bool:

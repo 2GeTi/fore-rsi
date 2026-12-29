@@ -351,7 +351,7 @@ def count_member_tool_calls(
 ) -> int:
     """Return cumulative tool-call steps executed by `(workgroup_name, agent_name)` in `O(1)` / `O(delta)`.
 
-    Called on worker threads by `BaseWorkflow.refresh_member_tool_calls`, `BaseAgent.set_state`,
+    Called on worker threads by `refresh_workflow_member_tool_calls`, `BaseAgent.set_state`,
     `sidebar_panes.sync_workflow_sidebar_panes`, `handoffs/roster.py`, `saved_transcript` offline
     and dormant hydration, and `SessionPollCache` fallback views.
     """

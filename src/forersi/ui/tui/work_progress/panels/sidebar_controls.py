@@ -77,7 +77,6 @@ from forersi.utils.terminal import (
     run_terminal,
     terminal_session_snapshot,
 )
-from forersi.workflow_runtimes.base_workflow import BaseWorkflow
 from forersi.workflow_runtimes.exploration_pool import (
     ExplorationItem,
     SessionProgress,
@@ -88,6 +87,7 @@ from forersi.workflow_runtimes.handoffs.quota_recovery import (
     effective_quota_auto_resume_enabled,
     spawn_detached_session_resume,
 )
+from forersi.workflow_runtimes.runtime.operator_lifecycle import coordinator_rotate_request_path
 from forersi.workflow_runtimes.runtime.session_records import (
     read_workflow_session,
     resolve_saved_workflow_class,
@@ -842,7 +842,7 @@ def build_coordinator_refresh_modal(
 
 def write_coordinator_rotate_request(session_directory: Path, agent_name: str) -> None:
     """Write a one-shot request asking the live host to rotate `agent_name` in place."""
-    request_file = BaseWorkflow.coordinator_rotate_request_path(session_directory)
+    request_file = coordinator_rotate_request_path(session_directory)
     with suppress(OSError):
         request_file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         write_private_text(request_file, f"{agent_name}\n")

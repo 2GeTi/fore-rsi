@@ -449,7 +449,11 @@ def build_saved_member_state_entry(
             preferred_harness=preferred_h,
         )
         if role_cfg is None and preferred_h is None:
-            role_cfg = workflow.saved_standby_role_configs().get(role_name)
+            from forersi.workflow_runtimes.runtime.quota_lifecycle import (
+                resolve_saved_standby_role_configs,
+            )
+
+            role_cfg = resolve_saved_standby_role_configs(workflow).get(role_name)
         raw_harness = (
             preferred_h
             if preferred_h is not None
@@ -613,8 +617,10 @@ def list_workflow_team_members(
             if owner_wf.standby
             else {}
         )
-        for saved_entry in owner_wf.uninstantiated_member_state_entries(
-            paused_all=owner_wf.standby and not is_completed_standby
+        for saved_entry in materialize_saved_member_specs(
+            owner_wf,
+            owner_wf.uninstantiated_member_state_specs(),
+            paused_all=owner_wf.standby and not is_completed_standby,
         ):
             wg_val = str(saved_entry.get("workgroup") or "")
             ag_val = str(saved_entry.get("agent") or "")

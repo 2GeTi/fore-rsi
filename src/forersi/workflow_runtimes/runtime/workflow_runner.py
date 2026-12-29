@@ -43,6 +43,10 @@ from forersi.workflow_runtimes.runtime.loader import (
     archive_prior_session_workflow,
     canonicalize_workflow_spec,
 )
+from forersi.workflow_runtimes.runtime.operator_lifecycle import (
+    coordinator_rotate_request_path,
+    poll_workflow_operator_chat_lifecycle,
+)
 from forersi.workflow_runtimes.runtime.operator_pause import (
     OperatorPauseState,
     read_operator_pause_state,
@@ -236,7 +240,7 @@ class WorkflowRunner:
         for stale_marker in (
             resume_request_path(self.session_dir),
             stop_request_path(self.session_dir),
-            self.workflow.coordinator_rotate_request_path(self.session_dir),
+            coordinator_rotate_request_path(self.session_dir),
         ):
             with suppress(OSError):
                 stale_marker.unlink(missing_ok=True)
@@ -389,7 +393,7 @@ class WorkflowRunner:
                     cancel_workflow_once()
                     return
                 with suppress(OSError, sqlite3.Error, ValueError, RuntimeError):
-                    await self.workflow.poll_operator_chat_lifecycle()
+                    await poll_workflow_operator_chat_lifecycle(self.workflow)
 
         watcher = asyncio.create_task(watch_host_lifecycle())
         outer_cancelled = False
@@ -527,7 +531,7 @@ class WorkflowRunner:
             "max_attempts": workflow_config.max_attempts,
             "elastic_slots": workflow_config.elastic_slots,
             "auto_resume_on_quota_reset": workflow_config.auto_resume_on_quota_reset,
-            "supports_progress_charts": self.workflow.has_progress_charts(),
+            "supports_progress_charts": self.workflow.supports_progress_charts,
             "task": str(workflow_config.task) if workflow_config.task is not None else None,
             "session_uuid": self.workflow.session_uuid,
             "cache_dir": str(self.workflow.cache_directory),

@@ -57,6 +57,7 @@ from forersi.workflow_runtimes.runtime.agent_scheduler import (
     ModelSettings,
     infer_model_family,
 )
+from forersi.workflow_runtimes.runtime.quota_lifecycle import resolve_workflow_quota_exhaustion
 from forersi.workflow_runtimes.types import BASELINE_ID
 
 if TYPE_CHECKING:
@@ -630,7 +631,7 @@ async def failover_exhausted_agent(
         `prepare_quota_failover_successor`
           +-- unsettled Turn-1 (`not had_saved_history`) --> retain `prior_name` in `saved_member_names`
           +-- settled history --> build 4D briefing (for non-Checker) & advance checkpoint pointers
-        --> `workflow.resolve_quota_exhaustion(..., before_replace=...)`
+        --> `resolve_workflow_quota_exhaustion(workflow, ..., before_replace=...)`
           +-- [replaced & non-Checker & settled] --> `finalize_quota_failover_handoff`
     """
     exhausted_agent = error.agent or fallback_agent
@@ -683,7 +684,8 @@ async def failover_exhausted_agent(
         )
         else None
     )
-    replaced = await workflow.resolve_quota_exhaustion(
+    replaced = await resolve_workflow_quota_exhaustion(
+        workflow,
         live_to_discard,
         error,
         required_roles=required_roles,

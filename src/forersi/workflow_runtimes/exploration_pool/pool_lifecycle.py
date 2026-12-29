@@ -28,7 +28,6 @@ Owns the shared session control loops and recovery routines invoked by `TaskDefa
 from __future__ import annotations
 
 import asyncio
-import json
 import time
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
@@ -43,38 +42,31 @@ from forersi.agent_runtimes.usage.saved_transcript import mount_saved_member_pan
 from forersi.agent_runtimes.usage.summary import normalize_short_harness
 from forersi.config import Config, WorkflowConfig
 from forersi.sessions.location import rebase_session_internal_path
-from forersi.utils.paths import read_json_object, write_private_text
-from forersi.utils.terminal import call_terminal_rpc, run_terminal, terminal_session_snapshot
-from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent
-from forersi.workflow_runtimes.exploration_pool import (
-    ACTIVE_EXPLORATION_STATUSES,
-    EXPLORATION_DB_FILENAME,
-    EXPLORATIONS_DIR_NAME,
-    ExplorationPool,
+from forersi.utils.terminal import (
+    call_terminal_rpc,
+    run_terminal,
+    terminal_attached_clients,
+    terminal_session_snapshot,
 )
+from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent
 from forersi.workflow_runtimes.exploration_pool.coordinator_loop import (
     coordinator_events_path,
     pop_coordinator_events,
 )
-from forersi.workflow_runtimes.exploration_pool.task import Task, check_team_backends_ready
+from forersi.workflow_runtimes.exploration_pool.task import check_team_backends_ready
 from forersi.workflow_runtimes.exploration_pool.task_state import (
     knowledge_curation_requests_path,
     pop_knowledge_curation_request,
 )
 from forersi.workflow_runtimes.handoffs.turn_errors import TURN_RUNTIME_EXCEPTIONS
-from forersi.workflow_runtimes.knowledge.store import (
-    KnowledgeStore,
-    discover_persisted_session_knowledge_roots,
-)
-from forersi.workflow_runtimes.monitoring.budget_pacing import redact_worker_budget_figures
 from forersi.workflow_runtimes.monitoring.member_snapshot import read_preserved_pause_member_states
+from forersi.workflow_runtimes.runtime.quota_lifecycle import resolve_saved_standby_role_configs
 from forersi.workflow_runtimes.runtime.session_records import (
     resume_request_path,
-    session_record_file,
     stop_request_path,
 )
-from forersi.workflow_runtimes.types import BASELINE_ID, WorkflowState
-from forersi.workflow_runtimes.workspaces.reclamation import reclaim_retired_workspaces
+from forersi.workflow_runtimes.runtime.session_teardown import finalize_paused_workflow_session
+from forersi.workflow_runtimes.types import WorkflowState
 
 if TYPE_CHECKING:
     from forersi.workflow_runtimes.exploration_pool.task_pool_workflow import TaskPoolWorkflow
@@ -154,7 +146,7 @@ async def start_coordinator_or_standby[CoordinatorT: BaseAgent](
                 workspace_id,
                 paused_members=active_paused,
                 member_states=preserved_states or None,
-                role_configs=workflow.saved_standby_role_configs(),
+                role_configs=resolve_saved_standby_role_configs(workflow),
                 skip_members=((global_wg, expected_coord),),
                 inner_session_name=workflow.subworkflow_pane_prefix,
             ),
@@ -178,7 +170,7 @@ async def start_coordinator_or_standby[CoordinatorT: BaseAgent](
                 workspace_id,
                 member_states=live_states,
                 default_state=fallback_state,
-                role_configs=workflow.saved_standby_role_configs(),
+                role_configs=resolve_saved_standby_role_configs(workflow),
                 skip_members=(
                     (
                         workflow.workgroups.global_workgroup.workgroup_name,
@@ -260,6 +252,7 @@ async def watch_stop_requests(workflow: TaskPoolWorkflow) -> None:
 async def watch_resume_requests(workflow: TaskPoolWorkflow) -> None:
     """Watch `<session>/runtime/.resume-request` and client presence while in standby."""
     request_file = resume_request_path(workflow.session_directory)
+    standby_tracker = _UnattachedStandbyTracker(workflow.terminal_session_name)
     while not workflow.active_event.is_set() and not workflow.shutting_down:
         await _poll_external_task_revision(workflow)
         if request_file.is_file():
@@ -322,7 +315,10 @@ async def watch_resume_requests(workflow: TaskPoolWorkflow) -> None:
                         )
             finally:
                 request_file.unlink(missing_ok=True)
-        if await workflow.should_exit_unattached_standby(is_active=workflow.active_event.is_set()):
+        if await standby_tracker.should_exit(
+            standby=workflow.standby,
+            is_active=workflow.active_event.is_set(),
+        ):
             workflow.stop_requested.set()
             return
         await asyncio.sleep(WorkflowConfig.STOP_POLL_INTERVAL_SECONDS)
@@ -420,53 +416,21 @@ async def finalize_paused_pool_session_stop(
 ) -> None:
     """Finalize an already-paused pool session offline from `forersi stop` or the UI.
 
-    Called by `TaskPoolWorkflow.finalize_paused_session_stop`. Records an operator `TaskStop`,
-    retires unfinished pool items (preserving a valid `#0` baseline as `mature`), tears down
-    stopped resources, clears paused checkpoint state, reclaims retired checkouts, and renders the
-    final `<session>/report.md`.
+    Called by `TaskPoolWorkflow.finalize_paused_session_stop`. Delegates to the single-owner
+    `finalize_paused_workflow_session` with pool-specific checkpoint reset and control-file
+    cleanup paths.
     """
-    task = Task(session_directory, auto_start_clock=False)
-    if task.current_task is None:
-        return
-    stop = task.record_operator_stop(reason.strip())
-    db_path = session_directory / EXPLORATIONS_DIR_NAME / EXPLORATION_DB_FILENAME
-    has_owned_pool = workflow_cls.owns_exploration_pool or db_path.is_file()
-    pool = ExplorationPool(
-        session_directory,
-        read_only=not has_owned_pool,
-        elapsed_clock=lambda: task.elapsed_seconds,
-    )
-    if has_owned_pool:
-        pool.clear_open_active_work_spans()
-        worker_stop_reason = redact_worker_budget_figures(stop.reason)
-        for item in pool.list():
-            if item.exploration_id and item.status in ACTIVE_EXPLORATION_STATUSES:
-                baseline_ok = (
-                    workflow_cls.owns_exploration_pool
-                    and item.exploration_id == BASELINE_ID
-                    and (
-                        not item.experiment_spec
-                        or any(m.status == "valid" for m in item.measurements)
-                    )
-                )
-                pool.update(
-                    item.exploration_id,
-                    status="mature" if baseline_ok else "retired",
-                    branch_stop_reason=worker_stop_reason,
-                )
-    await workflow_cls.cleanup_stopped_session_resources(
-        session_directory,
-        reason=f"Workflow finalized (operator): {stop.reason}",
-        retire=True,
-    )
-    workflow_cls.reset_paused_stop_checkpoint(session_directory)
-    await asyncio.to_thread(
-        _finalize_stopped_pool_artifacts,
+    await finalize_paused_workflow_session(
         workflow_cls,
         session_directory,
-        pool,
-        task.current_task.task_submission.goal,
-        stop.reason,
+        reason,
+        owns_exploration_pool=workflow_cls.owns_exploration_pool,
+        workspaces_dir_name=workflow_cls.WORKSPACES_DIR_NAME,
+        reset_checkpoint=workflow_cls.reset_paused_stop_checkpoint,
+        extra_cleanup_paths=(
+            coordinator_events_path(session_directory),
+            knowledge_curation_requests_path(session_directory),
+        ),
     )
 
 
@@ -665,37 +629,39 @@ async def _drain_coordinator_events_if_non_resident(workflow: TaskPoolWorkflow) 
     return len(events)
 
 
-def _finalize_stopped_pool_artifacts(
-    workflow_cls: type[TaskPoolWorkflow],
-    session_directory: Path,
-    pool: ExplorationPool,
-    goal: str,
-    stop_reason: str,
-) -> None:
-    """Update `runtime/workflow.json`, reclaim retired checkouts, and render final `report.md`."""
-    record_path = session_record_file(session_directory)
-    try:
-        record = read_json_object(record_path)
-        if record is not None:
-            record["state"] = WorkflowState.STOPPED.value
-            record["stop_reason"] = stop_reason
-            write_private_text(record_path, json.dumps(record, indent=2) + "\n")
-    except OSError as error:
-        logger.warning("Failed to finalize workflow record at {}: {}", record_path, error)
-    with suppress(OSError):
-        coordinator_events_path(session_directory).unlink(missing_ok=True)
-        knowledge_curation_requests_path(session_directory).unlink(missing_ok=True)
-    reclaim_retired_workspaces(
-        pool,
-        (session_directory / workflow_cls.WORKSPACES_DIR_NAME).resolve(),
-    )
-    persisted_roots = discover_persisted_session_knowledge_roots(session_directory)
-    workflow_cls.render_session_report(
-        pool,
-        goal,
-        outcome=stop_reason,
-        knowledge_store=KnowledgeStore(
-            session_directory,
-            package_roots=persisted_roots or workflow_cls.knowledge_dirs,
-        ),
-    )
+class _UnattachedStandbyTracker:
+    """Track attached terminal client presence for one unactivated standby `watch_resume_requests` loop."""
+
+    def __init__(self, terminal_session_name: str) -> None:
+        self._terminal_session_name = terminal_session_name
+        self._started_at: float = time.monotonic()
+        self._last_client_check: float = 0.0
+        self._saw_terminal_server: bool = False
+        self._saw_attached_client: bool = False
+        self._unattached_since: float | None = None
+
+    async def should_exit(self, *, standby: bool, is_active: bool) -> bool:
+        """Return `True` when an unactivated standby host loses all attached terminal clients."""
+        if not standby or is_active:
+            return False
+        now = time.monotonic()
+        check_interval = (
+            2.0 if (self._saw_attached_client and self._unattached_since is None) else 0.5
+        )
+        if now - self._last_client_check < check_interval:
+            return False
+        self._last_client_check = now
+        attached = await terminal_attached_clients(self._terminal_session_name)
+        if attached is None:
+            return self._saw_terminal_server
+        self._saw_terminal_server = True
+        if attached > 0:
+            self._saw_attached_client = True
+            self._unattached_since = None
+            return False
+        if self._saw_attached_client:
+            if self._unattached_since is None:
+                self._unattached_since = now
+                return False
+            return now - self._unattached_since >= 1.5
+        return now - self._started_at >= 15.0

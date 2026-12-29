@@ -7,30 +7,21 @@ from __future__ import annotations
 
 import asyncio
 import inspect
-import json
 import math
 import os
 import sqlite3
 import threading
 import time
 from abc import ABC, abstractmethod
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
-from loguru import logger
-
-from forersi.agent_runtimes import canonical_harness_name
 from forersi.agent_runtimes.authentication import (
     default_effort_for_harness_model,
     default_harness_model,
-)
-from forersi.agent_runtimes.usage.store import (
-    parse_member_seat_and_generation,
-    resolve_canonical_member_target,
-    stat_sig,
 )
 from forersi.agent_runtimes.usage.summary import (
     SessionUsageSummary,
@@ -43,21 +34,13 @@ from forersi.sessions.location import (
 )
 from forersi.utils.paths import (
     prune_covered_directories,
-    read_json_object,
     resolve_project_path,
     safe_expanduser,
-    write_private_text,
 )
 from forersi.utils.prompt_renderer import render_prompt_from_dirs
-from forersi.workflow_runtimes.handoffs.briefing import (
-    HandoffSection,
-    has_pending_turn1_briefing,
-)
-from forersi.workflow_runtimes.handoffs.turn_recovery import rebind_member_credentials_in_place
+from forersi.workflow_runtimes.handoffs.briefing import HandoffSection
 from forersi.workflow_runtimes.knowledge.resolver import (
-    ResolvedKnowledge,
     SnapshottedKnowledge,
-    discover_unmounted_session_knowledge,
     inherit_reference_session_knowledge,
     initialize_session_knowledge,
     load_snapshotted_session_knowledge,
@@ -68,12 +51,9 @@ from forersi.workflow_runtimes.knowledge.resolver import (
 from forersi.workflow_runtimes.knowledge.shared_docs import (
     SharedDocs,
     SharedVisibilityScope,
-    normalize_team_message_newlines,
 )
 from forersi.workflow_runtimes.knowledge.skills import (
-    ResolvedSkill,
     SnapshottedSkill,
-    discover_unmounted_session_skills,
     inherit_reference_session_skills,
     initialize_session_skills,
     resolve_skill_specs,
@@ -84,19 +64,31 @@ from forersi.workflow_runtimes.monitoring.activity_log import ActivityRecord, ap
 from forersi.workflow_runtimes.monitoring.member_snapshot import (
     SavedMemberSpec,
     capture_workflow_agent_states_snapshot,
-    list_workflow_team_members,
-    materialize_saved_member_specs,
     resolve_effective_member_state,
     write_workflow_agent_states_snapshot,
 )
 from forersi.workflow_runtimes.monitoring.sidebar_panes import sync_workflow_sidebar_panes
 from forersi.workflow_runtimes.monitoring.usage_ledger import SessionUsageLedger
+from forersi.workflow_runtimes.runtime.operator_lifecycle import load_persisted_member_tool_calls
+from forersi.workflow_runtimes.runtime.persistence import CoalescedDiskWriter
+from forersi.workflow_runtimes.runtime.quota_lifecycle import (
+    reconcile_workflow_quota_recovery,
+    resolve_saved_member_config,
+)
 from forersi.workflow_runtimes.runtime.run_settlement import (
     RunSettlement,
     drain_tasks_uncancelled,
     execute_workflow_run,
 )
-from forersi.workflow_runtimes.types import BASELINE_ID, AgentState, RoleActivityKind, WorkflowState
+from forersi.workflow_runtimes.runtime.session_teardown import (
+    cleanup_subworkflow_stopped_resources,
+    finalize_paused_workflow_session,
+)
+from forersi.workflow_runtimes.runtime.team_messaging import (
+    deliver_workflow_agent_notice,
+    send_workflow_team_message,
+)
+from forersi.workflow_runtimes.types import AgentState, RoleActivityKind, WorkflowState
 from forersi.workflow_runtimes.workspaces.provisioning import (
     prune_git_common_dir,
     prune_git_worktrees,
@@ -108,7 +100,6 @@ if TYPE_CHECKING:
     from forersi.workflow_runtimes.base_agent import BaseAgent
     from forersi.workflow_runtimes.exploration_pool import ExplorationItem, ExplorationPool
     from forersi.workflow_runtimes.exploration_pool.task import TaskSubmission
-    from forersi.workflow_runtimes.handoffs.turn_errors import AgentQuotaExhaustedError
     from forersi.workflow_runtimes.knowledge.store import KnowledgeStore
     from forersi.workflow_runtimes.runtime.agent_scheduler import AgentScheduler
     from forersi.workflow_runtimes.runtime.subworkflows import SubworkflowResult
@@ -213,122 +204,6 @@ class SharedCache:
                 prune_git_common_dir(entry)
 
 
-class _CoalescedDiskWriter:
-    """Single-flight leading-edge + coalesced off-loop disk writer with monotonic sequence guard."""
-
-    def __init__(self, name: str, *, coalesce_seconds: float) -> None:
-        self._name = name
-        self._coalesce_seconds = coalesce_seconds
-        self._seq_lock = threading.Lock()
-        self._write_lock = threading.Lock()
-        self._latest_seq = 0
-        self._written_seq = 0
-        self._pending: tuple[int, Callable[[], None]] | None = None
-        self._task: asyncio.Task[None] | None = None
-        self._inflight_writes: set[asyncio.Task[None]] = set()
-        self._wake: asyncio.Event | None = None
-
-    def _next_seq(self) -> int:
-        with self._seq_lock:
-            self._latest_seq += 1
-            return self._latest_seq
-
-    def _run_guarded(self, seq: int, write_fn: Callable[[], None], *, force_sync: bool) -> None:
-        with self._write_lock:
-            if seq < self._written_seq:
-                return
-            if not force_sync:
-                with self._seq_lock:
-                    if seq < self._latest_seq:
-                        return
-            try:
-                write_fn()
-                self._written_seq = max(self._written_seq, seq)
-            except (OSError, sqlite3.Error, ValueError, RuntimeError) as error:
-                logger.warning("Failed to persist {} snapshot: {}", self._name, error)
-
-    def schedule(
-        self,
-        write_fn: Callable[[], None],
-        *,
-        force_sync: bool,
-        can_coalesce: Callable[[], bool],
-    ) -> None:
-        seq = self._next_seq()
-        if not force_sync:
-            try:
-                loop = asyncio.get_running_loop()
-            except RuntimeError:
-                loop = None
-            if loop is not None:
-                self._pending = (seq, write_fn)
-                if self._task is None or self._task.done():
-                    self._task = loop.create_task(self._drain_loop(can_coalesce), name=self._name)
-                return
-        self._pending = None
-        if self._wake is not None:
-            self._wake.set()
-        self._run_guarded(seq, write_fn, force_sync=True)
-
-    async def _run_off_loop(
-        self,
-        seq: int,
-        write_fn: Callable[[], None],
-        *,
-        force_sync: bool,
-    ) -> None:
-        write_task = asyncio.create_task(
-            asyncio.to_thread(self._run_guarded, seq, write_fn, force_sync=force_sync)
-        )
-        self._inflight_writes.add(write_task)
-        write_task.add_done_callback(self._inflight_writes.discard)
-        try:
-            await asyncio.shield(write_task)
-        except asyncio.CancelledError:
-            await drain_tasks_uncancelled((write_task,), cancel=False)
-            raise
-
-    async def flush_now(self, write_fn: Callable[[], None]) -> None:
-        seq = self._next_seq()
-        self._pending = None
-        if self._wake is not None:
-            self._wake.set()
-        await self._run_off_loop(seq, write_fn, force_sync=True)
-
-    async def drain(self) -> None:
-        if self._wake is not None:
-            self._wake.set()
-        while True:
-            inflight = tuple(
-                task
-                for task in (self._task, *self._inflight_writes)
-                if task is not None and not task.done()
-            )
-            if not inflight:
-                break
-            await drain_tasks_uncancelled(inflight, cancel=False)
-        self._task = None
-        if (pending := self._pending) is not None:
-            self._pending = None
-            seq, write_fn = pending
-            await self._run_off_loop(seq, write_fn, force_sync=True)
-
-    async def _drain_loop(self, can_coalesce: Callable[[], bool]) -> None:
-        while self._pending is not None:
-            seq, write_fn = self._pending
-            self._pending = None
-            await self._run_off_loop(seq, write_fn, force_sync=False)
-            if self._pending is not None and can_coalesce():
-                wake = asyncio.Event()
-                self._wake = wake
-                try:
-                    with suppress(TimeoutError):
-                        await asyncio.wait_for(wake.wait(), timeout=self._coalesce_seconds)
-                finally:
-                    if self._wake is wake:
-                        self._wake = None
-
-
 class BaseWorkflow(ABC):
     """Lifecycle, storage, and scheduling base class for ForeRSI workflows.
 
@@ -348,7 +223,7 @@ class BaseWorkflow(ABC):
         WorkflowRunner.run()
             --> enter subflow_tasks TaskGroup
                 --> run_workflow(workspace_id)
-                --> finally: close_workflow()
+                --> finally: drain_background_persistence() -> close_workflow()
             --> await remaining subflow_tasks
             --> finally: close_members() on every registered Workgroup
             --> return WorkflowState.STOPPED or WorkflowState.COMPLETED
@@ -377,7 +252,6 @@ class BaseWorkflow(ABC):
     # workflows isolate CLI agents under `<user_state_dir>/session-cwds/<session_uuid>/`.
     binds_launch_repository_cwd: ClassVar[bool] = False
     PORTABLE_SNAPSHOT_MIN_INTERVAL_SECONDS: ClassVar[float] = 180.0
-    COORDINATOR_ROTATE_REQUEST_NAME: ClassVar[str] = "coordinator_rotate.request"
     BACKGROUND_PERSIST_COALESCE_SECONDS: ClassVar[float] = 0.15
 
     def __init__(
@@ -445,6 +319,7 @@ class BaseWorkflow(ABC):
         self.session_knowledge: tuple[SnapshottedKnowledge, ...] = ()
         self.custom_knowledge_dirs: tuple[Path, ...] = ()
         self._unsnapshotted_custom_kb_dirs: tuple[Path, ...] = ()
+
         from forersi.agent_runtimes.tools.tool_mcp import ToolMcpHost
         from forersi.workflow_runtimes.runtime.agent_scheduler import AgentScheduler
         from forersi.workflow_runtimes.workgroup import Workgroups
@@ -471,8 +346,10 @@ class BaseWorkflow(ABC):
         self.prior_state: WorkflowState | None = None
         self.on_resumed: Callable[[], None] | None = None
         self.operator_transcript_sigs: dict[str, tuple[tuple[str, int, int], ...]] = {}
-        self.member_tool_call_counts: dict[str, int] = self._load_persisted_member_tool_calls()
-        self._saved_tool_calls_warmed = False
+        self.member_tool_call_counts: dict[str, int] = load_persisted_member_tool_calls(
+            self.runtime_directory
+        )
+        self.saved_tool_calls_warmed: bool = False
         self.shutting_down = False
         self.host_cancelled = False
         self.run_settlement = RunSettlement()
@@ -484,20 +361,15 @@ class BaseWorkflow(ABC):
         self.usage_ledger: SessionUsageLedger = SessionUsageLedger(self)
         self.last_published_states_entry: tuple[tuple[int, int] | None, str] | None = None
         self.async_persistence_enabled: bool = False
-        self._agent_states_writer = _CoalescedDiskWriter(
+        self._agent_states_writer = CoalescedDiskWriter(
             "agent-states-writer",
             coalesce_seconds=self.BACKGROUND_PERSIST_COALESCE_SECONDS,
         )
-        self._checkpoint_writer = _CoalescedDiskWriter(
+        self._checkpoint_writer = CoalescedDiskWriter(
             "checkpoint-writer",
             coalesce_seconds=self.BACKGROUND_PERSIST_COALESCE_SECONDS,
         )
-        self.standby_started_at: float = time.monotonic()
-        self.workflow_started_monotonic: float = self.standby_started_at
-        self.standby_last_client_check: float = 0.0
-        self.standby_saw_terminal_server: bool = False
-        self.standby_saw_attached_client: bool = False
-        self.standby_unattached_since: float | None = None
+        self.workflow_started_monotonic: float = time.monotonic()
         self.parent_usage_listener: Callable[[SessionUsageSummary], None] | None = None
         self.parent_auth_listener: Callable[[str, bool], None] | None = None
         self.parent_active_work_target: tuple[BaseWorkflow, str] | None = None
@@ -506,131 +378,9 @@ class BaseWorkflow(ABC):
         self.auth_required_harnesses: set[str] = set()
         self.auth_badge_sync_tasks: set[asyncio.Task[None]] = set()
 
-    def _workflow_skill_base_dir(self) -> Path:
-        """Return the base directory used to resolve relative paths in `cls.skills`."""
-        if self.workflow_package_dir is not None:
-            return Path(self.workflow_package_dir).expanduser().resolve()
-        with suppress(OSError, TypeError):
-            return Path(inspect.getfile(type(self))).resolve().parent
-        return Path.cwd().resolve()
-
-    def _initialize_session_skills(self) -> None:
-        """Resolve `cls.skills` + `config.skills` and materialize `<session>/runtime/skills/`."""
-        self.session_skills = initialize_session_skills(
-            self.session_directory,
-            declared_skills=self.skills,
-            config_skills=self.config.skills,
-            workflow_base_dir=self._workflow_skill_base_dir(),
-        )
-        self.sync_scheduler_available_skills()
-
-    def refresh_session_skills(
-        self,
-        extra_specs: Sequence[str | Path] = (),
-        *,
-        working_directory: Path | None = None,
-    ) -> tuple[SnapshottedSkill, ...]:
-        """Additively snapshot `extra_specs` into `<session>/runtime/skills/` (used by hot-switch overlays)."""
-        if extra_specs:
-            resolved_extra = resolve_skill_specs(
-                extra_specs,
-                working_directory=working_directory or self._workflow_skill_base_dir(),
-            )
-            self.session_skills = snapshot_session_skills(
-                self.session_directory,
-                resolved_extra,
-                additive=True,
-            )
-            self.sync_scheduler_available_skills()
-        return self.session_skills
-
-    def sync_scheduler_available_skills(self) -> None:
-        """Publish active session skill slugs and names to `self.agent_scheduler` for allocation checks."""
-        self.agent_scheduler.available_session_skill_names = frozenset(
-            {
-                *(skill.slug for skill in self.session_skills),
-                *(skill.name for skill in self.session_skills),
-            }
-        )
-
-    def discoverable_optional_skills(self) -> tuple[ResolvedSkill, ...]:
-        """Return valid optional skills in `local/skills/` and `skills/` not yet snapshotted onto this session."""
-        return discover_unmounted_session_skills(self.working_directory, self.session_skills)
-
-    def _initialize_session_knowledge(self) -> None:
-        """Resolve `cls.knowledge`, custom `cls.knowledge_dirs`, and `config.knowledge` into `<session>/runtime/knowledge/`."""
-        assembly = initialize_session_knowledge(
-            self.session_directory,
-            declared_knowledge=self.knowledge,
-            declared_knowledge_dirs=self.knowledge_dirs,
-            config_knowledge=self.config.knowledge,
-            working_directory=self.working_directory,
-            workflow_base_dir=self._workflow_skill_base_dir(),
-        )
-        self.session_knowledge = assembly.snapshots
-        self.session_knowledge_root = assembly.snapshots_root
-        self.custom_knowledge_dirs = assembly.custom_dirs
-        self._unsnapshotted_custom_kb_dirs = assembly.unsnapshotted_custom_dirs
-        self.sync_scheduler_available_knowledge()
-
-    def effective_knowledge_roots(self) -> tuple[Path, ...]:
-        """Return ordered read-only `KnowledgeStore.package_roots` backed by session snapshots and custom overlays."""
-        return tuple(
-            dict.fromkeys(
-                (
-                    *(kb.directory for kb in self.session_knowledge),
-                    *self._unsnapshotted_custom_kb_dirs,
-                )
-            )
-        )
-
-    def refresh_session_knowledge(
-        self,
-        extra_specs: Sequence[str | Path] = (),
-        *,
-        working_directory: Path | None = None,
-    ) -> tuple[SnapshottedKnowledge, ...]:
-        """Additively snapshot `extra_specs` or reload persisted `<session>/runtime/knowledge/` views."""
-        if extra_specs:
-            resolved_extra = resolve_knowledge_specs(
-                extra_specs,
-                working_directory=working_directory or self._workflow_skill_base_dir(),
-            )
-            self.session_knowledge = snapshot_session_knowledge(
-                self.session_directory,
-                resolved_extra,
-                additive=True,
-            )
-            self.session_knowledge_root = session_knowledge_snapshots_root(self.session_directory)
-            self.sync_scheduler_available_knowledge()
-            self.on_session_knowledge_refreshed()
-        elif reloaded := load_snapshotted_session_knowledge(self.session_directory):
-            self.session_knowledge = reloaded
-            self.session_knowledge_root = session_knowledge_snapshots_root(self.session_directory)
-            self.sync_scheduler_available_knowledge()
-        return self.session_knowledge
-
-    def on_session_knowledge_refreshed(self) -> None:
-        """Optional hook invoked after `refresh_session_knowledge` updates session snapshots."""
-
-    def sync_scheduler_available_knowledge(self) -> None:
-        """Publish active session knowledge package slugs, names, and categories to `self.agent_scheduler`."""
-        self.agent_scheduler.available_session_knowledge_names = frozenset(
-            {
-                *(kb.slug for kb in self.session_knowledge),
-                *(kb.name for kb in self.session_knowledge),
-            }
-        )
-        cat_map: dict[str, frozenset[str]] = {}
-        for kb in self.session_knowledge:
-            cats = frozenset((*kb.available_categories(), *kb.shadowed_categories()))
-            cat_map[kb.slug.lower()] = cats
-            cat_map[kb.name.lower()] = cats
-        self.agent_scheduler.available_session_knowledge_categories = cat_map
-
-    def discoverable_optional_knowledge(self) -> tuple[ResolvedKnowledge, ...]:
-        """Return valid optional knowledge packages in `local/knowledge/` and `knowledge/` not yet snapshotted onto this session."""
-        return discover_unmounted_session_knowledge(self.working_directory, self.session_knowledge)
+    # ------------------------------------------------------------------
+    # Primary execution lifecycle and subworkflow / entry-agent API
+    # ------------------------------------------------------------------
 
     @abstractmethod
     async def run_workflow(self, workspace_id: str) -> Literal[WorkflowState.STOPPED] | None:
@@ -641,8 +391,20 @@ class BaseWorkflow(ABC):
         """
         ...
 
+    async def run(self, workspace_id: str) -> WorkflowState:
+        """Execute `run_workflow`, drain `subflow_tasks`, and close all agent sessions concurrently."""
+        return await execute_workflow_run(self, workspace_id)
+
     async def close_workflow(self) -> None:
         """Optional hook invoked as `run_workflow` exits, before awaiting `subflow_tasks`."""
+
+    async def after_run_teardown(self) -> None:
+        """Run optional post-close report or usage publication after all member runtimes close."""
+
+    def on_turn_fault_pause(self, stop_reason: str) -> None:
+        """Persist resumable checkpoint state before closing members when a turn fault pauses execution."""
+        _ = stop_reason
+        self.save_checkpoint()
 
     def notify_host_cancellation(self) -> None:
         """Wake workflow event loops immediately when the host receives `.stop-<pid>` or `SIGTERM`."""
@@ -677,18 +439,6 @@ class BaseWorkflow(ABC):
             root_dir != self.session_directory
             and (root_dir / WorkflowConfig.RUNTIME_DIR_NAME / stop_name).is_file()
         )
-
-    def on_turn_fault_pause(self, stop_reason: str) -> None:
-        """Persist resumable checkpoint state before closing members when a turn fault pauses execution."""
-        _ = stop_reason
-        self.save_checkpoint()
-
-    async def after_run_teardown(self) -> None:
-        """Run optional post-close report or usage publication after all member runtimes close."""
-
-    async def run(self, workspace_id: str) -> WorkflowState:
-        """Execute `run_workflow`, drain `subflow_tasks`, and close all agent sessions concurrently."""
-        return await execute_workflow_run(self, workspace_id)
 
     async def start_entry_agent[AgentT: BaseAgent](
         self,
@@ -745,6 +495,134 @@ class BaseWorkflow(ABC):
             initial_state=initial_state,
         )
 
+    async def run_subworkflow(
+        self,
+        workflow: str | Path | type[BaseWorkflow],
+        *,
+        task: str | Path | TaskSubmission,
+        name: str | None = None,
+        node_id: str | None = None,
+        references: Sequence[str | Path] = (),
+        harness: str | None = None,
+        model: str | None = None,
+        effort: ReasoningEffort | None = None,
+        max_attempts: int | None = None,
+        resume: bool | None = None,
+        configure_workflow: Callable[[BaseWorkflow], None] | None = None,
+    ) -> SubworkflowResult:
+        """Execute or resume a subordinate workflow under `<session>/subworkflows/<name>/`.
+
+        Shares this session's loopback `ToolMcpHost` and `SharedCache` (plus the active terminal
+        workspace under `forersi.inner.<name>.*` for 1st-level subworkflows), rolls token/USD spend
+        up into this session (and `node_id` when supplied) for unified cost accounting and budget
+        enforcement, and publishes `<session>/runtime/subworkflows.json` so `Work progress`
+        displays the run directly with 1-click drill-down.
+        """
+        from forersi.workflow_runtimes.runtime.subworkflows import execute_subworkflow
+
+        return await execute_subworkflow(
+            self,
+            workflow,
+            task=task,
+            name=name,
+            node_id=node_id,
+            references=references,
+            harness=harness,
+            model=model,
+            effort=effort,
+            max_attempts=max_attempts,
+            resume=resume,
+            configure_workflow=configure_workflow,
+        )
+
+    # ------------------------------------------------------------------
+    # Session skills, knowledge snapshots, and `--reference` inheritance
+    # ------------------------------------------------------------------
+
+    def refresh_session_skills(
+        self,
+        extra_specs: Sequence[str | Path] = (),
+        *,
+        working_directory: Path | None = None,
+    ) -> tuple[SnapshottedSkill, ...]:
+        """Additively snapshot `extra_specs` into `<session>/runtime/skills/` (used by hot-switch overlays)."""
+        if extra_specs:
+            resolved_extra = resolve_skill_specs(
+                extra_specs,
+                working_directory=working_directory or self._workflow_skill_base_dir(),
+            )
+            self.session_skills = snapshot_session_skills(
+                self.session_directory,
+                resolved_extra,
+                additive=True,
+            )
+            self.sync_scheduler_available_skills()
+        return self.session_skills
+
+    def sync_scheduler_available_skills(self) -> None:
+        """Publish active session skill slugs and names to `self.agent_scheduler` for allocation checks."""
+        self.agent_scheduler.available_session_skill_names = frozenset(
+            {
+                *(skill.slug for skill in self.session_skills),
+                *(skill.name for skill in self.session_skills),
+            }
+        )
+
+    def effective_knowledge_roots(self) -> tuple[Path, ...]:
+        """Return ordered read-only `KnowledgeStore.package_roots` backed by session snapshots and custom overlays."""
+        return tuple(
+            dict.fromkeys(
+                (
+                    *(kb.directory for kb in self.session_knowledge),
+                    *self._unsnapshotted_custom_kb_dirs,
+                )
+            )
+        )
+
+    def refresh_session_knowledge(
+        self,
+        extra_specs: Sequence[str | Path] = (),
+        *,
+        working_directory: Path | None = None,
+    ) -> tuple[SnapshottedKnowledge, ...]:
+        """Additively snapshot `extra_specs` or reload persisted `<session>/runtime/knowledge/` views."""
+        if extra_specs:
+            resolved_extra = resolve_knowledge_specs(
+                extra_specs,
+                working_directory=working_directory or self._workflow_skill_base_dir(),
+            )
+            self.session_knowledge = snapshot_session_knowledge(
+                self.session_directory,
+                resolved_extra,
+                additive=True,
+            )
+            self.session_knowledge_root = session_knowledge_snapshots_root(self.session_directory)
+            self.sync_scheduler_available_knowledge()
+            self.on_session_knowledge_refreshed()
+        elif reloaded := load_snapshotted_session_knowledge(self.session_directory):
+            self.session_knowledge = reloaded
+            self.session_knowledge_root = session_knowledge_snapshots_root(self.session_directory)
+            self.sync_scheduler_available_knowledge()
+        return self.session_knowledge
+
+    def on_session_knowledge_refreshed(self) -> None:
+        """Optional hook invoked after `refresh_session_knowledge` updates session snapshots."""
+
+    def sync_scheduler_available_knowledge(self) -> None:
+        """Publish active session knowledge package slugs, names, and categories to `self.agent_scheduler`."""
+        self.agent_scheduler.available_session_knowledge_names = frozenset(
+            {
+                *(kb.slug for kb in self.session_knowledge),
+                *(kb.name for kb in self.session_knowledge),
+            }
+        )
+        cat_map: dict[str, frozenset[str]] = {}
+        for kb in self.session_knowledge:
+            cats = frozenset((*kb.available_categories(), *kb.shadowed_categories()))
+            cat_map[kb.slug.lower()] = cats
+            cat_map[kb.name.lower()] = cats
+        self.agent_scheduler.available_session_knowledge_categories = cat_map
+
     def bind_reference_sessions(self, reference_sessions: Sequence[ReferenceSession]) -> None:
         """Bind read-only prior sessions supplied via `--reference` and inherit their snapshotted skills and knowledge bases."""
         self.reference_sessions = tuple(reference_sessions)
@@ -770,9 +648,9 @@ class BaseWorkflow(ABC):
             self.sync_scheduler_available_knowledge()
             self.on_session_knowledge_refreshed()
 
-    def has_progress_charts(self) -> bool:
-        """Return whether this workflow produces or proxies numeric benchmark progress charts."""
-        return self.supports_progress_charts
+    # ------------------------------------------------------------------
+    # Subclass contracts, prompt/directory hooks, and workgroup seats
+    # ------------------------------------------------------------------
 
     def save_checkpoint(self) -> None:
         """Persist workflow-specific checkpoint state to disk (overridden by stateful subclasses)."""
@@ -788,18 +666,6 @@ class BaseWorkflow(ABC):
     def uninstantiated_member_state_specs(self) -> Sequence[SavedMemberSpec]:
         """Return pure in-memory specs for active or retired saved members not yet instantiated."""
         return ()
-
-    def uninstantiated_member_state_entries(
-        self,
-        *,
-        paused_all: bool = False,
-    ) -> Sequence[dict[str, object]]:
-        """Return `agent_states.json` member entries for active checkpointed members not yet instantiated."""
-        return materialize_saved_member_specs(
-            self,
-            self.uninstantiated_member_state_specs(),
-            paused_all=paused_all,
-        )
 
     def owns_workgroup_member_names_externally(self, workgroup_name: str) -> bool:
         """Return `True` when `workgroup_name` owns seat names per slot rather than scalar `saved_agent_names`."""
@@ -836,16 +702,6 @@ class BaseWorkflow(ABC):
             if wg and not spec.require_saved_history and wg not in names:
                 names.append(wg)
         return tuple(names)
-
-    @property
-    def cached_usage_summary(self) -> SessionUsageSummary | None:
-        """Return the latest cached `SessionUsageSummary` held by `self.usage_ledger`."""
-        return self.usage_ledger.cached_usage_summary
-
-    @property
-    def endpoint_cache_sample_pool(self) -> EndpointCacheSamplePool:
-        """Return the root workflow's single-owner `EndpointCacheSamplePool` across team & sidecars."""
-        return self.team_root_workflow().usage_ledger.endpoint_cache_sample_pool
 
     def team_root_workflow(self) -> BaseWorkflow:
         """Return the enclosing root workflow owning shared team messaging across attached sidecars."""
@@ -954,93 +810,6 @@ class BaseWorkflow(ABC):
         """
         return {}
 
-    async def try_rollback_active_overlay_on_first_lap_fault(
-        self,
-        *,
-        hook_name: str,
-        error: BaseException,
-        fault_node_ids: Sequence[str] = (),
-    ) -> bool:
-        """Atomically roll back an active `.workflow-switch` overlay in `<1ms` on a first-lap fault.
-
-        Uses duck-typed overlay attributes (`active_overlay`, `overlay_for_node`, `node_overlays`,
-        `rollback_overlay`, `exploration_pool`) so `workflow_runtimes/` stays workflow-neutral
-        while protecting live `.workflow-switch` sessions when a candidate triggers a first-lap
-        turn or submission crash before any node settles on the new overlay.
-
-        Multi-slot ownership guard: when `fault_node_ids` is non-empty, confirms at least one
-        faulting node is actually bound to `active_overlay` (not pinned to an older overlay in
-        `node_overlays`) before rolling back, and reads `exploration_pool.list()` via
-        `asyncio.to_thread` so SQLite never blocks the event loop.
-        """
-        active_overlay = getattr(self, "active_overlay", None)
-        rollback_fn = getattr(self, "rollback_overlay", None)
-        if active_overlay is None or not callable(rollback_fn):
-            return False
-        overlay_dir = getattr(active_overlay, "package_dir", None)
-        if not isinstance(overlay_dir, Path):
-            return False
-        overlay_source_dir = getattr(active_overlay, "source_dir", None)
-        if not isinstance(overlay_source_dir, Path):
-            overlay_source_dir = overlay_dir
-
-        clean_fault_nodes = tuple(str(nid).strip() for nid in fault_node_ids if str(nid).strip())
-        if clean_fault_nodes:
-            overlay_for_node = getattr(self, "overlay_for_node", None)
-            node_overlays = getattr(self, "node_overlays", None)
-            if callable(overlay_for_node):
-                if not any(overlay_for_node(nid) is active_overlay for nid in clean_fault_nodes):
-                    return False
-            elif isinstance(node_overlays, Mapping) and not any(
-                node_overlays.get(nid, active_overlay) is active_overlay
-                for nid in clean_fault_nodes
-            ):
-                return False
-
-        pool = getattr(self, "exploration_pool", None)
-        if pool is not None:
-            from forersi.workflow_runtimes.monitoring.session_monitor import (
-                matches_workflow_source,
-                normalize_workflow_source_targets,
-            )
-
-            targets = normalize_workflow_source_targets(str(overlay_dir)) | (
-                normalize_workflow_source_targets(str(overlay_source_dir))
-                if overlay_source_dir != overlay_dir
-                else frozenset()
-            )
-            try:
-                items = await asyncio.to_thread(pool.list)
-                settled_on_overlay = sum(
-                    1
-                    for item in items
-                    if item.status in ("mature", "retired", "rejected")
-                    and matches_workflow_source(item.workflow_source, targets)
-                )
-            except (sqlite3.Error, OSError, ValueError) as pool_error:
-                logger.warning(
-                    "Skipping first-lap `.workflow-switch` overlay rollback for {} after {} "
-                    "because exploration pool could not be read: {}",
-                    overlay_dir,
-                    hook_name,
-                    pool_error,
-                )
-                return False
-            if settled_on_overlay > 0:
-                return False
-
-        # Re-verify `active_overlay` did not change across the `to_thread` yield.
-        if getattr(self, "active_overlay", None) is not active_overlay:
-            return False
-        logger.warning(
-            "Auto-rolling back first-lap `.workflow-switch` overlay {} after {}: {}",
-            overlay_dir,
-            hook_name,
-            error,
-        )
-        rollback_fn(active_overlay, hook_name, error)
-        return True
-
     def render_role_prompt(
         self,
         template: str,
@@ -1090,323 +859,19 @@ class BaseWorkflow(ABC):
                 f"'forersi delete --session {session_directory.name}' or choose a new session name."
             ) from error
 
-    def saved_standby_role_configs(self) -> dict[str, AgentConfig]:
-        """Resolve one default `AgentConfig` per team role from the saved `TaskRevision` for standby viewing."""
-        configs: dict[str, AgentConfig] = {}
-        task_store = getattr(self, "task", None)
-        existing_revision = (
-            getattr(task_store, "current_task", None) if task_store is not None else None
-        )
-        if existing_revision is None:
-            return configs
-        default_harness = self.config.harness_or_default
-        saved_team = existing_revision.task_submission.agent_team
-        eff_fn = getattr(self, "effective_team_roles", None)
-        role_map = eff_fn(saved_team.roles) if callable(eff_fn) else saved_team.roles
-        for role_name, allocations in role_map.items():
-            if not allocations:
-                continue
-            chosen = next((a for a in allocations if a.quota != 0), allocations[0])
-            configs[role_name] = AgentConfig(
-                harness=chosen.harness or default_harness,
-                model=chosen.model,
-                effort=chosen.effort,
-                max_subagents=chosen.max_subagents,
-                auto_compact_tokens=saved_team.effective_auto_compact_tokens,
-                specialty=chosen.specialty,
-                skills=chosen.skills,
-                knowledge=chosen.knowledge,
-            )
-        return configs
+    # ------------------------------------------------------------------
+    # Usage ledger, active-work accounting, and activity logging
+    # ------------------------------------------------------------------
 
-    def resolve_saved_member_agent_config(
-        self,
-        role_name: str,
-        agent_name: str,
-        *,
-        preferred_harness: str | None = None,
-    ) -> AgentConfig | None:
-        """Resolve slice-accurate `AgentConfig` (with atomic `(harness, model, effort)`, `specialty`, `skills`, and `knowledge`) for a saved member."""
-        task_store = getattr(self, "task", None)
-        existing_revision = (
-            getattr(task_store, "current_task", None) if task_store is not None else None
-        )
-        if existing_revision is None:
-            return None
-        default_harness = self.config.harness_or_default
-        canonical_default = canonical_harness_name(default_harness)
-        target_canonical = (
-            canonical_harness_name(preferred_harness)
-            if preferred_harness and preferred_harness.strip()
-            else None
-        )
-        saved_team = existing_revision.task_submission.agent_team
-        eff_fn = getattr(self, "effective_team_roles", None)
-        role_map = eff_fn(saved_team.roles) if callable(eff_fn) else saved_team.roles
-        _, seat_num, _ = parse_member_seat_and_generation(agent_name)
-        slot_number: int | None = seat_num if seat_num >= 1 else None
-        raw_role_allocs = list(role_map.get(role_name, ()))
-        allocations = [a for a in raw_role_allocs if a.quota != 0]
+    @property
+    def cached_usage_summary(self) -> SessionUsageSummary | None:
+        """Return the latest cached `SessionUsageSummary` held by `self.usage_ledger`."""
+        return self.usage_ledger.cached_usage_summary
 
-        def _pick_by_seat_number[AllocT: Any](pool: Sequence[AllocT]) -> AllocT:
-            chosen_alloc = pool[0]
-            if slot_number is not None and len(pool) > 1:
-                running = 0
-                for alloc in pool:
-                    if alloc.quota == "unlimited":
-                        return alloc
-                    running += int(alloc.quota)
-                    if slot_number <= running:
-                        return alloc
-                return pool[-1]
-            return chosen_alloc
-
-        if target_canonical is not None:
-            # First try exact global seat-index resolution so heterogeneous harness pools map
-            # seat N to its original allocation shard rather than collapsing high seat numbers.
-            global_pick = _pick_by_seat_number(allocations) if allocations else None
-            if (
-                global_pick is not None
-                and canonical_harness_name(global_pick.harness or canonical_default)
-                == target_canonical
-            ):
-                allocations = [global_pick]
-            elif matching_nonzero := [
-                a
-                for a in allocations
-                if canonical_harness_name(a.harness or canonical_default) == target_canonical
-            ]:
-                allocations = matching_nonzero
-            elif matching_any_role := [
-                a
-                for a in raw_role_allocs
-                if canonical_harness_name(a.harness or canonical_default) == target_canonical
-            ]:
-                allocations = matching_any_role
-            else:
-                donor_match = next(
-                    (
-                        a
-                        for donor_allocs in role_map.values()
-                        for a in donor_allocs
-                        if canonical_harness_name(a.harness or canonical_default)
-                        == target_canonical
-                    ),
-                    None,
-                )
-                if donor_match is not None:
-                    return AgentConfig(
-                        harness=donor_match.harness or target_canonical,
-                        model=donor_match.model,
-                        effort=donor_match.effort,
-                        max_subagents=donor_match.max_subagents,
-                        auto_compact_tokens=saved_team.effective_auto_compact_tokens,
-                    )
-                return None
-        if not allocations:
-            fallback_cfg = self.saved_standby_role_configs().get(role_name)
-            if (
-                fallback_cfg is not None
-                and target_canonical is not None
-                and canonical_harness_name(fallback_cfg.harness) != target_canonical
-            ):
-                return None
-            return fallback_cfg
-        chosen = _pick_by_seat_number(allocations)
-        return AgentConfig(
-            harness=chosen.harness or default_harness,
-            model=chosen.model,
-            effort=chosen.effort,
-            max_subagents=chosen.max_subagents,
-            auto_compact_tokens=saved_team.effective_auto_compact_tokens,
-            specialty=chosen.specialty,
-            skills=chosen.skills,
-            knowledge=chosen.knowledge,
-        )
-
-    async def should_exit_unattached_standby(self, *, is_active: bool) -> bool:
-        """Return `True` when an unactivated standby host loses all attached terminal clients."""
-        if not self.standby or is_active:
-            return False
-        now = time.monotonic()
-        check_interval = (
-            2.0
-            if (self.standby_saw_attached_client and self.standby_unattached_since is None)
-            else 0.5
-        )
-        if now - self.standby_last_client_check < check_interval:
-            return False
-        self.standby_last_client_check = now
-        from forersi.utils.terminal import terminal_attached_clients
-
-        attached = await terminal_attached_clients(self.terminal_session_name)
-        if attached is None:
-            return self.standby_saw_terminal_server
-        self.standby_saw_terminal_server = True
-        if attached > 0:
-            self.standby_saw_attached_client = True
-            self.standby_unattached_since = None
-            return False
-        if self.standby_saw_attached_client:
-            if self.standby_unattached_since is None:
-                self.standby_unattached_since = now
-                return False
-            return now - self.standby_unattached_since >= 1.5
-        return now - self.standby_started_at >= 15.0
-
-    @classmethod
-    def render_session_report(
-        cls,
-        pool: ExplorationPool,
-        goal: str,
-        *,
-        outcome: str | None = None,
-        usage: SessionUsageSummary | None = None,
-        knowledge_store: KnowledgeStore | None = None,
-        write_brief: bool = True,
-        render_charts: bool = True,
-        chart_abort_event: threading.Event | None = None,
-    ) -> None:
-        """Render `<session>/report.md` (and optional `frontier_brief.md`) via the default report publisher."""
-        from forersi.reporting.task_report import write_task_report
-
-        write_task_report(
-            pool,
-            goal,
-            outcome=outcome,
-            usage=usage,
-            knowledge_store=knowledge_store,
-            write_brief=write_brief,
-            render_charts=render_charts,
-            chart_abort_event=chart_abort_event,
-        )
-
-    @classmethod
-    def render_session_frontier_brief(
-        cls,
-        pool: ExplorationPool,
-        goal: str,
-        *,
-        outcome: str | None = None,
-        usage: SessionUsageSummary | None = None,
-        knowledge_store: KnowledgeStore | None = None,
-    ) -> None:
-        """Render `<session>/explorations/frontier_brief.md` via the default brief publisher."""
-        from forersi.reporting.frontier_brief import write_frontier_brief
-
-        write_frontier_brief(
-            pool,
-            goal,
-            outcome=outcome,
-            usage=usage,
-            knowledge_store=knowledge_store,
-        )
-
-    @classmethod
-    async def cleanup_stopped_session_resources(
-        cls,
-        session_directory: Path,
-        *,
-        reason: str,
-        retire: bool = False,
-    ) -> None:
-        """Release persisted background or external session resources on explicit stop or delete."""
-        from forersi.workflow_runtimes.runtime.session_records import (
-            resolve_saved_workflow_class,
-        )
-
-        sub_root = session_directory / WorkflowConfig.SUBWORKFLOWS_DIR_NAME
-        if not sub_root.is_dir():
-            return
-        resolved_self = (
-            session_directory.resolve() if session_directory.exists() else session_directory
-        )
-        with suppress(OSError):
-            child_dirs = [
-                entry
-                for entry in sorted(sub_root.iterdir())
-                if entry.is_dir() and not entry.is_symlink()
-            ]
-        for child_dir in child_dirs:
-            if child_dir.resolve() == resolved_self:
-                continue
-            child_cls = resolve_saved_workflow_class(child_dir)
-            await child_cls.cleanup_stopped_session_resources(
-                child_dir,
-                reason=reason,
-                retire=retire,
-            )
-
-    @classmethod
-    async def finalize_paused_session_stop(cls, session_directory: Path, reason: str) -> None:
-        """Finalize an already-paused session offline when the user terminates it from the UI."""
-        from forersi.workflow_runtimes.exploration_pool import (
-            ACTIVE_EXPLORATION_STATUSES,
-            ExplorationPool,
-        )
-        from forersi.workflow_runtimes.exploration_pool.task import Task
-        from forersi.workflow_runtimes.knowledge.store import (
-            KnowledgeStore,
-            discover_persisted_session_knowledge_roots,
-        )
-        from forersi.workflow_runtimes.monitoring.budget_pacing import redact_worker_budget_figures
-        from forersi.workflow_runtimes.runtime.session_records import session_record_file
-        from forersi.workflow_runtimes.workspaces.reclamation import (
-            reclaim_retired_workspaces,
-        )
-
-        task = Task(session_directory, auto_start_clock=False)
-        if task.current_task is None:
-            return
-        stop = task.record_operator_stop(reason.strip())
-        pool = ExplorationPool(
-            session_directory,
-            elapsed_clock=lambda: task.elapsed_seconds,
-        )
-        pool.clear_open_active_work_spans()
-        worker_stop_reason = redact_worker_budget_figures(stop.reason)
-        for item in pool.list():
-            if item.exploration_id and item.status in ACTIVE_EXPLORATION_STATUSES:
-                baseline_ok = not item.experiment_spec or any(
-                    m.status == "valid" for m in item.measurements
-                )
-                status = (
-                    "mature" if item.exploration_id == BASELINE_ID and baseline_ok else "retired"
-                )
-                pool.update(
-                    item.exploration_id, status=status, branch_stop_reason=worker_stop_reason
-                )
-        await cls.cleanup_stopped_session_resources(
-            session_directory,
-            reason=f"Workflow finalized (operator): {stop.reason}",
-            retire=True,
-        )
-
-        def _finalize_on_disk() -> None:
-            reclaim_retired_workspaces(
-                pool,
-                session_directory / WorkflowConfig.WORKSPACES_DIR_NAME,
-            )
-            record_path = session_record_file(session_directory)
-            try:
-                record = read_json_object(record_path)
-                if record is not None:
-                    record["state"] = WorkflowState.STOPPED.value
-                    record["stop_reason"] = stop.reason
-                    write_private_text(record_path, json.dumps(record, indent=2) + "\n")
-            except OSError as error:
-                logger.warning("Failed to finalize workflow record at {}: {}", record_path, error)
-            persisted_roots = discover_persisted_session_knowledge_roots(session_directory)
-            package_roots = persisted_roots or tuple(getattr(cls, "knowledge_dirs", ()))
-            assert task.current_task is not None
-            cls.render_session_report(
-                pool,
-                task.current_task.task_submission.goal,
-                outcome=stop.reason,
-                knowledge_store=KnowledgeStore(session_directory, package_roots=package_roots),
-            )
-
-        await asyncio.to_thread(_finalize_on_disk)
+    @property
+    def endpoint_cache_sample_pool(self) -> EndpointCacheSamplePool:
+        """Return the root workflow's single-owner `EndpointCacheSamplePool` across team & sidecars."""
+        return self.team_root_workflow().usage_ledger.endpoint_cache_sample_pool
 
     def collect_usage(
         self,
@@ -1417,22 +882,61 @@ class BaseWorkflow(ABC):
         """Collect deduplicated LLM token usage, USD cost, and runtime metrics for this session."""
         return self.usage_ledger.collect_usage(active_seconds=active_seconds, items=items)
 
+    async def record_member_turn_usage_async(
+        self,
+        agent: BaseAgent,
+        *,
+        node_ids: Sequence[str] = (),
+        uncancelled: bool = False,
+    ) -> None:
+        """Attribute a member's newly consumed tokens/cost off the event loop."""
+        await self.usage_ledger.record_member_turn_usage_async(
+            agent,
+            node_ids=node_ids,
+            uncancelled=uncancelled,
+        )
+
+    def hydrate_member_prompt_trace(self, agent: BaseAgent) -> None:
+        """Seed `agent`'s active conversation prompt metrics and model verification from disk on resume."""
+        self.usage_ledger.hydrate_member_prompt_trace(agent)
+
+    async def flush_usage_async(
+        self,
+        *,
+        active_seconds: float | None = None,
+        items: Sequence[ExplorationItem] | None = None,
+        force: bool = False,
+    ) -> SessionUsageSummary:
+        """Persist session usage off-loop via the singleflight writer and throttled snapshots."""
+        return await self.usage_ledger.flush_usage_async(
+            active_seconds=active_seconds,
+            items=items,
+            force=force,
+        )
+
+    def notify_usage_listeners(self, summary: SessionUsageSummary) -> None:
+        """Invoke `on_usage_updated` and propagate nested subworkflow spend to any parent workflow."""
+        self.on_usage_updated(summary)
+        if self.parent_usage_listener is not None:
+            self.parent_usage_listener(summary)
+
+    def on_usage_updated(self, summary: SessionUsageSummary) -> None:
+        """Optional event-loop hook invoked when turn or report usage snapshots are refreshed."""
+
     def active_work_pool(self) -> ExplorationPool | None:
         """Return the owning `ExplorationPool` for per-node active work tracking, if any."""
         if self.storage_abandoned:
             return None
-        attached_parent = getattr(self, "attached_parent", None)
-        if isinstance(attached_parent, BaseWorkflow) and attached_parent is not self:
-            return None if attached_parent.storage_abandoned else attached_parent.active_work_pool()
+        if (parent := self._attached_parent_workflow()) is not None:
+            return None if parent.storage_abandoned else parent.active_work_pool()
         if not getattr(self, "owns_exploration_pool", True):
             return None
         return getattr(self, "exploration_pool", None)
 
     def sample_active_work_clock(self) -> float:
         """Return pause-excluded active session seconds, delegating attached sidecars to their parent."""
-        attached_parent = getattr(self, "attached_parent", None)
-        if isinstance(attached_parent, BaseWorkflow) and attached_parent is not self:
-            return attached_parent.sample_active_work_clock()
+        if (parent := self._attached_parent_workflow()) is not None:
+            return parent.sample_active_work_clock()
         task_elapsed = getattr(getattr(self, "task", None), "elapsed_seconds", None)
         if isinstance(task_elapsed, int | float) and not isinstance(task_elapsed, bool):
             return max(0.0, float(task_elapsed))
@@ -1443,9 +947,8 @@ class BaseWorkflow(ABC):
 
     def is_active_work_clock_running(self) -> bool:
         """Return `True` once the active session clock has started ticking (after initial `submit_task`)."""
-        attached_parent = getattr(self, "attached_parent", None)
-        if isinstance(attached_parent, BaseWorkflow) and attached_parent is not self:
-            return attached_parent.is_active_work_clock_running()
+        if (parent := self._attached_parent_workflow()) is not None:
+            return parent.is_active_work_clock_running()
         task_store = getattr(self, "task", None)
         if task_store is not None:
             return getattr(task_store, "active_since", None) is not None
@@ -1533,17 +1036,6 @@ class BaseWorkflow(ABC):
                 credited[node_id] = claimed
         return credited
 
-    def activity_log_runtime_directory(self) -> Path | None:
-        """Return the runtime directory owning `activity.jsonl` (delegating attached sidecars to parent)."""
-        attached_parent = getattr(self, "attached_parent", None)
-        if isinstance(attached_parent, BaseWorkflow) and attached_parent is not self:
-            if attached_parent.storage_abandoned:
-                return None
-            return attached_parent.activity_log_runtime_directory()
-        if self.storage_abandoned:
-            return None
-        return self.runtime_directory
-
     def record_member_activity_span(
         self,
         agent: BaseAgent,
@@ -1556,14 +1048,22 @@ class BaseWorkflow(ABC):
         is_intervention: bool = False,
     ) -> None:
         """Persist one completed `[started_clock, ended_clock]` turn/segment interval to `activity.jsonl`."""
-        target_runtime = self.activity_log_runtime_directory()
+        owner = self
+        seen: set[int] = {id(owner)}
+        while (parent := owner._attached_parent_workflow()) is not None:
+            if parent.storage_abandoned or id(parent) in seen:
+                return
+            seen.add(id(parent))
+            owner = parent
+        if owner.storage_abandoned:
+            return
         clean_pre_clock = (
             max(0.0, float(pre_clock_seconds)) if math.isfinite(float(pre_clock_seconds)) else 0.0
         )
-        if target_runtime is None or (ended_clock <= started_clock and clean_pre_clock <= 0.0):
+        if ended_clock <= started_clock and clean_pre_clock <= 0.0:
             return
         append_activity_record(
-            target_runtime,
+            owner.runtime_directory,
             ActivityRecord(
                 workgroup=agent.workgroup.workgroup_name,
                 agent=agent.agent_name,
@@ -1602,404 +1102,9 @@ class BaseWorkflow(ABC):
         """Run workflow-level post-attempt hooks when an agent turn attempt settles."""
         _ = agent, credited_by_node, started_clock, ended_clock
 
-    async def record_member_turn_usage_async(
-        self,
-        agent: BaseAgent,
-        *,
-        node_ids: Sequence[str] = (),
-        uncancelled: bool = False,
-    ) -> None:
-        """Attribute a member's newly consumed tokens/cost off the event loop."""
-        await self.usage_ledger.record_member_turn_usage_async(
-            agent,
-            node_ids=node_ids,
-            uncancelled=uncancelled,
-        )
-
-    def hydrate_member_prompt_trace(self, agent: BaseAgent) -> None:
-        """Seed `agent`'s active conversation prompt metrics and model verification from disk on resume."""
-        self.usage_ledger.hydrate_member_prompt_trace(agent)
-
-    def list_team_members(
-        self,
-        *,
-        caller: BaseAgent | None = None,
-        role: str | None = None,
-        workgroup: str | None = None,
-        node_id: str | None = None,
-        include_retired: bool = False,
-    ) -> list[dict[str, object]]:
-        """Return live team member identities, active steps/nodes, harnesses, and native session IDs."""
-        return list_workflow_team_members(
-            self,
-            caller=caller,
-            role=role,
-            workgroup=workgroup,
-            node_id=node_id,
-            include_retired=include_retired,
-        )
-
-    async def deliver_agent_notice(
-        self,
-        agent: BaseAgent,
-        message: str,
-        *,
-        sender: BaseAgent | str | None = None,
-        steer: bool = False,
-        coalesce_key: str | None = None,
-        recipient: str | None = None,
-    ) -> bool:
-        """Queue `message` into `agent`'s inbox by default, or steer mid-turn only when `steer=True`."""
-        from forersi.workflow_runtimes.base_agent import BaseAgent
-        from forersi.workflow_runtimes.handoffs.turn_errors import TURN_RUNTIME_EXCEPTIONS
-        from forersi.workflow_runtimes.state_graph import format_direct_speaker_note
-
-        sender_label = BaseAgent.sender_label(sender)
-        if steer and agent.state == AgentState.RUNNING:
-            steered_msg = format_direct_speaker_note(sender_label, message, multi_speaker=False)
-            try:
-                async with asyncio.timeout(5.0):
-                    if await agent.send_message(steered_msg, mode="steer", sender=sender):
-                        return True
-            except (TimeoutError, *TURN_RUNTIME_EXCEPTIONS) as error:
-                logger.warning(
-                    "Could not steer {} immediately; queued notice for next turn: {}",
-                    agent.get_full_name(),
-                    error,
-                )
-        can_queue = (
-            agent.state != AgentState.FAILED
-            and not agent.agent_runtime.closed
-            and agent.state != AgentState.RETIRED
-        )
-        if can_queue:
-            agent.add_to_inbox(
-                message,
-                sender=sender,
-                coalesce_key=coalesce_key,
-                recipient=recipient,
-            )
-            self.save_checkpoint()
-            return True
-        return False
-
-    async def send_team_message(
-        self,
-        *,
-        sender: BaseAgent,
-        scope: SharedVisibilityScope = "member",
-        message: str,
-        target: str | None = None,
-        urgent: bool = False,
-    ) -> dict[str, object]:
-        """Persist a scoped message and deliver point-to-point `scope="member"` notices.
-
-        Visibility and delivery contract:
-            - Worker execution roles (`Explorer`, `Experimenter`, `Maintainer`, `Knowledge`, and any
-              non-orchestration/non-oversight role) are restricted strictly to 1-to-1
-              `scope="member"` when a specific teammate's immediate action is required; calls with
-              `scope="global"` or `"workgroup"` are declined without writing broadcast files so
-              shared findings stay in `record.md`, `target_profile.md`, and `experiment_runbook.md`.
-            - `scope="member"` writes `shared/messages/direct/<wg>--<agent>.md` and delivers into
-              the single addressed teammate's inbox (`<workgroup>/<agent>` or unambiguous `<agent>`).
-            - `scope="global"` / `"workgroup"` (orchestration and oversight roles only) write
-              statically to `shared/messages/` without fanning out into worker inboxes.
-        """
-        if scope not in ("global", "workgroup", "member"):
-            raise ValueError("scope must be one of: 'global', 'workgroup', 'member'.")
-        clean_msg = normalize_team_message_newlines(message).strip()
-        if not clean_msg:
-            raise ValueError("message must be non-empty.")
-        if len(clean_msg) > 4000:
-            raise ValueError(
-                "message exceeds 4000 characters; write detailed artifacts under `<session>/shared/` "
-                "and reference the file path in your message."
-            )
-
-        sender_id = sender.get_full_name()
-        delivered_to: list[str] = []
-        team_workflows = self.iter_team_workflows()
-        root_wf = team_workflows[0]
-
-        def is_entry_or_coordinator(candidate: BaseAgent) -> bool:
-            return (
-                candidate.agent_runtime.operator_chat_owned or candidate.role_name == "Coordinator"
-            )
-
-        def is_orchestration_or_oversight(candidate: BaseAgent) -> bool:
-            return is_entry_or_coordinator(candidate) or candidate.activity_kind in (
-                "coordinating",
-                "supervising",
-                "oversight",
-            )
-
-        if scope != "member" and not is_orchestration_or_oversight(sender):
-            return {
-                "delivered": False,
-                "scope": scope,
-                "delivered_to": [],
-                "guidance": (
-                    "Execution roles only use 1-to-1 `scope='member'` with a specific "
-                    "`target='<workgroup>/<member>'` when that single teammate must take concrete "
-                    "action. Record shared findings, falsifications, and harness updates on disk "
-                    "in `record.md`, `shared/target_profile.md`, or `shared/experiment_runbook.md`."
-                ),
-            }
-
-        def iter_searchable_groups() -> list[tuple[BaseWorkflow, Workgroup]]:
-            pairs: list[tuple[BaseWorkflow, Workgroup]] = []
-            for owner_wf in team_workflows:
-                seen_wgs: set[str] = set()
-                for candidate_group in tuple(owner_wf.workgroups.values()):
-                    wg_name = candidate_group.workgroup_name
-                    seen_wgs.add(wg_name)
-                    if owner_wf is not root_wf and wg_name == owner_wf.config.GLOBAL_WORKGROUP_NAME:
-                        continue
-                    pairs.append((owner_wf, candidate_group))
-                for cand_wg in owner_wf.logical_workgroup_names():
-                    if (
-                        not cand_wg
-                        or cand_wg in seen_wgs
-                        or cand_wg == "checkers"
-                        or (
-                            owner_wf is not root_wf
-                            and cand_wg == owner_wf.config.GLOBAL_WORKGROUP_NAME
-                        )
-                    ):
-                        continue
-                    if owner_wf.saved_workgroup_member_names(cand_wg):
-                        seen_wgs.add(cand_wg)
-                        pairs.append((owner_wf, owner_wf.workgroups.ensure(cand_wg)))
-            return pairs
-
-        if scope == "global":
-            if target is not None and target.strip() and target.strip().lower() != "global":
-                raise ValueError("Omit `target` (or pass 'global') when scope='global'.")
-            resolved_audience = "global"
-            channel_path = root_wf.shared_docs.append_message(
-                sender=sender_id,
-                scope="global",
-                audience="global",
-                message=clean_msg,
-            )
-            return {
-                "scope": scope,
-                "audience": resolved_audience,
-                "delivered_to": delivered_to,
-                "channel_path": str(channel_path),
-            }
-
-        if scope == "workgroup":
-            raw_workgroup = (
-                target.strip() if target and target.strip() else sender.workgroup.workgroup_name
-            )
-            searchable_groups = iter_searchable_groups()
-            matched_pair: tuple[BaseWorkflow, Workgroup] | None = next(
-                (
-                    (owner_wf, candidate_group)
-                    for owner_wf, candidate_group in searchable_groups
-                    if candidate_group.workgroup_name == raw_workgroup
-                ),
-                None,
-            )
-            if matched_pair is None:
-                lowered = raw_workgroup.lower()
-                lowered_stem = lowered.rstrip("s")
-                matched_workgroups = [
-                    (owner_wf, candidate_group)
-                    for owner_wf, candidate_group in searchable_groups
-                    if candidate_group.workgroup_name.lower() == lowered
-                    or (
-                        bool(lowered_stem)
-                        and candidate_group.workgroup_name.lower().rstrip("s") == lowered_stem
-                    )
-                    or any(
-                        a.role_name.lower() == lowered
-                        for a in tuple(candidate_group.agents.values())
-                    )
-                ]
-                if len(matched_workgroups) == 1:
-                    matched_pair = matched_workgroups[0]
-            if matched_pair is None:
-                known = sorted(
-                    {
-                        candidate_group.workgroup_name
-                        for owner_wf, candidate_group in searchable_groups
-                        if candidate_group.workgroup_name
-                        not in (owner_wf.config.GLOBAL_WORKGROUP_NAME, "checkers")
-                    }
-                )
-                raise ValueError(
-                    f"Unknown workgroup {raw_workgroup!r} (available workgroups: {known or list(self.workgroups)})."
-                )
-            matched_wf, matched_group = matched_pair
-            if matched_group.workgroup_name == "checkers" or any(
-                a.role_name == "Checker" for a in tuple(matched_group.agents.values())
-            ):
-                raise ValueError("Independent Checker workgroups do not accept team messages.")
-            if (
-                matched_group.workgroup_name == matched_wf.config.GLOBAL_WORKGROUP_NAME
-                and all(is_entry_or_coordinator(a) for a in tuple(matched_group.agents.values()))
-                and not matched_wf.saved_workgroup_member_names(matched_group.workgroup_name)
-            ):
-                raise ValueError(
-                    "Use scope='global' to log a session-wide note rather than targeting the Coordinator workgroup."
-                )
-            resolved_audience = matched_group.workgroup_name
-            channel_path = root_wf.shared_docs.append_message(
-                sender=sender_id,
-                scope="workgroup",
-                audience=resolved_audience,
-                message=clean_msg,
-            )
-            return {
-                "scope": scope,
-                "audience": resolved_audience,
-                "delivered_to": delivered_to,
-                "channel_path": str(channel_path),
-            }
-
-        raw_member = target.strip() if target and target.strip() else ""
-        if not raw_member:
-            raise ValueError(
-                "Pass `target='<workgroup>/<agent>'` (or unambiguous `'<agent>'`) when scope='member'."
-            )
-        searchable_groups = iter_searchable_groups()
-        target_pair: tuple[BaseWorkflow, BaseAgent] | None = None
-        saved_target: tuple[BaseWorkflow, Workgroup, str] | None = None
-        if "/" in raw_member:
-            workgroup_part, agent_part = raw_member.split("/", 1)
-            wg_clean, ag_clean = workgroup_part.strip(), agent_part.strip()
-            for owner_wf, matched_group in searchable_groups:
-                if matched_group.workgroup_name != wg_clean:
-                    continue
-                found_agent = matched_group.agents.get(ag_clean)
-                if found_agent is not None:
-                    target_pair = (owner_wf, found_agent)
-                    break
-                if ag_clean in owner_wf.saved_workgroup_member_names(matched_group.workgroup_name):
-                    saved_target = (owner_wf, matched_group, ag_clean)
-                    break
-        else:
-            matches = [
-                (owner_wf, member)
-                for owner_wf, candidate_group in searchable_groups
-                for member in tuple(candidate_group.agents.values())
-                if member.agent_name == raw_member
-            ]
-            if len(matches) > 1:
-                options = [m.get_full_name() for _, m in matches]
-                raise ValueError(
-                    f"Ambiguous member name {raw_member!r}; qualify as `<workgroup>/<agent>` ({options})."
-                )
-            if len(matches) == 1:
-                target_pair = matches[0]
-            else:
-                saved_matches = [
-                    (owner_wf, candidate_group, raw_member)
-                    for owner_wf, candidate_group in searchable_groups
-                    if raw_member
-                    in owner_wf.saved_workgroup_member_names(candidate_group.workgroup_name)
-                ]
-                if len(saved_matches) == 1:
-                    saved_target = saved_matches[0]
-
-        if target_pair is None and saved_target is None:
-            live_roster: dict[str, tuple[BaseWorkflow, BaseAgent]] = {}
-            saved_roster: dict[str, tuple[BaseWorkflow, Workgroup, str]] = {}
-            for owner_wf, candidate_group in searchable_groups:
-                for member in tuple(candidate_group.agents.values()):
-                    live_roster[member.get_full_name()] = (owner_wf, member)
-                for saved_name in owner_wf.saved_workgroup_member_names(
-                    candidate_group.workgroup_name
-                ):
-                    full_saved = f"{candidate_group.workgroup_name}/{saved_name}"
-                    if full_saved not in live_roster:
-                        saved_roster[full_saved] = (owner_wf, candidate_group, saved_name)
-            resolved_seat = resolve_canonical_member_target(
-                raw_member,
-                (*live_roster, *saved_roster),
-            )
-            if resolved_seat is not None:
-                if resolved_seat in live_roster:
-                    target_pair = live_roster[resolved_seat]
-                elif resolved_seat in saved_roster:
-                    saved_target = saved_roster[resolved_seat]
-
-        if target_pair is not None:
-            target_wf, target_agent = target_pair
-            if target_agent is sender:
-                raise ValueError("Cannot send a direct message to yourself.")
-            if is_entry_or_coordinator(target_agent):
-                raise ValueError("The user-facing entry pane does not accept peer team messages.")
-            if target_agent.role_name == "Checker":
-                raise ValueError("Independent Checker agents do not accept team messages.")
-            effective_urgent = bool(urgent) and is_orchestration_or_oversight(sender)
-            resolved_audience = target_agent.get_full_name()
-            channel_path = root_wf.shared_docs.append_message(
-                sender=sender_id,
-                scope="member",
-                audience=resolved_audience,
-                message=clean_msg,
-            )
-            if await target_wf.deliver_agent_notice(
-                target_agent,
-                clean_msg,
-                sender=sender,
-                steer=effective_urgent,
-                recipient=resolved_audience,
-            ):
-                delivered_to.append(resolved_audience)
-                target_wf.notify_team_message_received(
-                    direct=True,
-                    urgent=effective_urgent,
-                    target=resolved_audience,
-                )
-            return {
-                "scope": scope,
-                "audience": resolved_audience,
-                "delivered_to": delivered_to,
-                "channel_path": str(channel_path),
-            }
-
-        if saved_target is not None:
-            saved_wf, saved_workgroup, saved_name = saved_target
-            if saved_workgroup.workgroup_name == "checkers":
-                raise ValueError("Independent Checker agents do not accept team messages.")
-            resolved_audience = f"{saved_workgroup.workgroup_name}/{saved_name}"
-            if resolved_audience == sender_id:
-                raise ValueError("Cannot send a direct message to yourself.")
-            effective_urgent_saved = bool(urgent) and is_orchestration_or_oversight(sender)
-            channel_path = root_wf.shared_docs.append_message(
-                sender=sender_id,
-                scope="member",
-                audience=resolved_audience,
-                message=clean_msg,
-            )
-            saved_workgroup.stash_saved_inbox(
-                saved_name,
-                [{"sender": sender_id, "message": clean_msg, "recipient": resolved_audience}],
-            )
-            saved_wf.save_checkpoint()
-            delivered_to.append(resolved_audience)
-            saved_wf.notify_team_message_received(
-                direct=True,
-                urgent=effective_urgent_saved,
-                target=resolved_audience,
-            )
-            return {
-                "scope": scope,
-                "audience": resolved_audience,
-                "delivered_to": delivered_to,
-                "channel_path": str(channel_path),
-            }
-
-        known_members = [
-            m["member"]
-            for m in self.list_team_members(caller=sender, include_retired=True)
-            if not m.get("is_self") and m.get("role") not in ("Coordinator", "Checker")
-        ]
-        raise ValueError(f"Unknown team member {raw_member!r} (eligible members: {known_members}).")
+    # ------------------------------------------------------------------
+    # Sidebar badges, auth status, and coalesced background persistence
+    # ------------------------------------------------------------------
 
     def effective_sidebar_state(self, agent: BaseAgent) -> str:
         """Return `agent`'s published state, surfacing `'auth_required'` on entry/Coordinator and resting waits."""
@@ -2070,9 +1175,6 @@ class BaseWorkflow(ABC):
         self.auth_badge_sync_tasks.add(task)
         task.add_done_callback(self.auth_badge_sync_tasks.discard)
 
-    def _can_coalesce_background_writes(self) -> bool:
-        return self.async_persistence_enabled and not self.shutting_down
-
     def publish_agent_states(
         self,
         *,
@@ -2114,528 +1216,196 @@ class BaseWorkflow(ABC):
         await self._checkpoint_writer.flush_now(flush_fn)
 
     async def drain_background_persistence(self) -> None:
-        """Disable async write offloading and wait uncancelled for all in-flight writers to finish."""
+        """Disable async write offloading and drain all in-flight persistence and badge sync tasks."""
         self.async_persistence_enabled = False
         await self._checkpoint_writer.drain()
         await self._agent_states_writer.drain()
-
-    def mark_session_stopping_mode(self, mode: Literal["pause", "finish"]) -> None:
-        """Mark an active `RUNNING` `runtime/workflow.json` as shutting down (`pause` or `finish`).
-
-        Bridges the cleanup/snapshot window between `publish_agent_states(paused_all=True)` and
-        `WorkflowRunner._write_session_record(WorkflowState.STOPPED)` so UI sidebars show
-        `Pausing…` / `Stopping…` instead of reverting to `Status: Running` + `[|| Pause]`.
-        """
-        if self.standby or self.storage_abandoned:
-            return
-        record_path = (
-            self.session_directory
-            / WorkflowConfig.RUNTIME_DIR_NAME
-            / WorkflowConfig.SESSION_RECORD_NAME
-        )
-        try:
-            record = read_json_object(record_path)
-            if (
-                record is not None
-                and record.get("state") == WorkflowState.RUNNING.value
-                and record.get("stopping_mode") != mode
-            ):
-                if mode == "pause" and record.get("stopping_mode") == "finish":
-                    return
-                record["stopping_mode"] = mode
-                write_private_text(record_path, json.dumps(record, indent=2) + "\n")
-        except OSError as error:
-            logger.warning("Failed to update stopping mode at {}: {}", record_path, error)
-
-    async def resolve_quota_exhaustion(
-        self,
-        agent: BaseAgent | None,
-        error: AgentQuotaExhaustedError,
-        *,
-        required_roles: Sequence[type[BaseAgent]],
-        required_family: str | None = None,
-        sync_target_scheduler: AgentScheduler | None = None,
-        on_pause: Callable[[], None] | None = None,
-        before_replace: Callable[[], Awaitable[None] | None] | None = None,
-    ) -> bool:
-        """Single-owner quota-exhaustion decision: switch/replace onto healthy quota (`True`) or pause (`False`).
-
-        Resolution flow:
-            report_quota_exhausted(agent) (+ optional parent scheduler sync)
-                +-- same `(harness, model)` still healthy in place (account failover succeeded)
-                |     --> reload runtime credentials in place, keep original `agent_name`, return `True`
-                +-- has_healthy_quota(required_roles, required_family=required_family)?
-                    +-- False --> run `on_pause()`, keep `agent` & saved member name in place,
-                    |             save checkpoint, publish states, return `False`
-                    +-- True  --> run `before_replace()`, `discard_member(..., forget_saved_name=True)`,
-                                  save checkpoint, publish states, return `True`
-        """
-        reported_agent = error.agent or agent
-        if reported_agent is not None and not error.quota_reported:
-            await self.agent_scheduler.report_quota_exhausted(reported_agent, reason=str(error))
-            error.quota_reported = True
-        if sync_target_scheduler is not None:
-            await sync_target_scheduler.sync_exhaustion_from(self.agent_scheduler)
-        if reported_agent is not None:
-            rep_harness = canonical_harness_name(reported_agent.agent_runtime.harness_name)
-            rep_model = reported_agent.agent_runtime.agent_config.model
-            same_model_healthy = not self.agent_scheduler.is_pair_exhausted(rep_harness, rep_model)
-            live_member_reusable = agent is None or (
-                not agent.agent_runtime.closed
-                and not self.agent_scheduler.is_agent_over_quota(agent)
-            )
-            if same_model_healthy and live_member_reusable:
-                if agent is not None:
-                    await rebind_member_credentials_in_place(
-                        agent,
-                        fail_fast=False,
-                        ready_if_idle=False,
-                        publish_states=False,
-                    )
-                    if agent.state == AgentState.QUOTA_EXHAUSTED:
-                        await agent.set_state(agent.idle_state)
-                self.save_checkpoint()
-                self.publish_agent_states()
-                return True
-        if not self.agent_scheduler.has_healthy_quota(
-            required_roles,
-            required_family=required_family,
+        if pending_badge_tasks := tuple(
+            task for task in self.auth_badge_sync_tasks if not task.done()
         ):
-            if on_pause is not None:
-                on_pause()
-            self.save_checkpoint()
-            self.publish_agent_states()
-            return False
-        target_member = agent or reported_agent
-        had_substantive_work = (
-            await asyncio.to_thread(target_member.has_substantive_work_history)
-            if target_member is not None
-            else True
+            await drain_tasks_uncancelled(pending_badge_tasks, cancel=True)
+
+    # ------------------------------------------------------------------
+    # Team messaging, quota recovery, reporting, and offline teardown
+    # ------------------------------------------------------------------
+
+    async def deliver_agent_notice(
+        self,
+        agent: BaseAgent,
+        message: str,
+        *,
+        sender: BaseAgent | str | None = None,
+        steer: bool = False,
+        coalesce_key: str | None = None,
+        recipient: str | None = None,
+    ) -> bool:
+        """Queue `message` into `agent`'s inbox by default, or steer mid-turn only when `steer=True`."""
+        return await deliver_workflow_agent_notice(
+            self,
+            agent,
+            message,
+            sender=sender,
+            steer=steer,
+            coalesce_key=coalesce_key,
+            recipient=recipient,
         )
-        if target_member is not None and not had_substantive_work:
-            await target_member.discard_unsettled_conversation(rebind_entry_pane=False)
-        if before_replace is not None:
-            maybe_coro = before_replace()
-            if inspect.isawaitable(maybe_coro):
-                await maybe_coro
-        if agent is not None:
-            await agent.workgroup.discard_member(
-                agent,
-                forget_saved_name=had_substantive_work,
-                record_retired=had_substantive_work,
-            )
-        self.save_checkpoint()
-        self.publish_agent_states()
-        return True
+
+    async def send_team_message(
+        self,
+        *,
+        sender: BaseAgent,
+        scope: SharedVisibilityScope = "member",
+        message: str,
+        target: str | None = None,
+        urgent: bool = False,
+    ) -> dict[str, object]:
+        """Persist a scoped message and deliver point-to-point `scope="member"` notices."""
+        return await send_workflow_team_message(
+            self,
+            sender=sender,
+            scope=scope,
+            message=message,
+            target=target,
+            urgent=urgent,
+        )
+
+    def resolve_saved_member_agent_config(
+        self,
+        role_name: str,
+        agent_name: str,
+        *,
+        preferred_harness: str | None = None,
+    ) -> AgentConfig | None:
+        """Resolve slice-accurate `AgentConfig` for a saved member from the persisted `TaskRevision`."""
+        return resolve_saved_member_config(
+            self,
+            role_name,
+            agent_name,
+            preferred_harness=preferred_harness,
+        )
 
     async def reconcile_live_quota_recovery(self) -> bool:
         """Restore recovered primary model quotas, reload switched entry credentials, and clear `QUOTA_EXHAUSTED` badges."""
-        if self.standby or self.shutting_down:
-            return False
-        workgroups_snapshot = tuple(self.workgroups.values())
-        live_agents = tuple(
-            agent
-            for group in workgroups_snapshot
-            for agent in tuple(group.agents.values())
-            if not agent.agent_runtime.closed
-        )
-        has_exhausted_member = any(
-            agent.state == AgentState.QUOTA_EXHAUSTED for agent in live_agents
-        )
-        has_pending_cred_reload = any(
-            agent.agent_runtime.has_pending_credential_reload() for agent in live_agents
-        )
-        has_subworkflow_work = any(
-            not child.shutting_down
-            and not child.storage_abandoned
-            and (
-                child.agent_scheduler.has_depleted_quota_shift
-                or any(
-                    not a.agent_runtime.closed
-                    and (
-                        a.state == AgentState.QUOTA_EXHAUSTED
-                        or a.agent_runtime.has_pending_credential_reload()
-                    )
-                    for g in tuple(child.workgroups.values())
-                    for a in tuple(g.agents.values())
-                )
-            )
-            for child in tuple(self.active_subworkflows.values())
-        )
-        if (
-            not self.agent_scheduler.has_depleted_quota_shift
-            and not has_exhausted_member
-            and not has_pending_cred_reload
-            and not has_subworkflow_work
-        ):
-            return False
+        return await reconcile_workflow_quota_recovery(self)
 
-        scheduler_recovered = await self.agent_scheduler.reconcile_quota_recovery()
-        badge_recovered = False
-        reloaded_idle_pane = False
-        for group in tuple(self.workgroups.values()):
-            for agent in tuple(group.agents.values()):
-                runtime = agent.agent_runtime
-                if runtime.closed:
-                    continue
-                cfg = runtime.agent_config
-                pair_healthy = not self.agent_scheduler.is_pair_exhausted(
-                    canonical_harness_name(cfg.harness),
-                    cfg.model,
-                )
-                runtime.sync_profile_reload_if_needed()
-                is_entry_or_coord = runtime.is_entry_pane or agent.role_name == "Coordinator"
-                if agent.state == AgentState.QUOTA_EXHAUSTED and pair_healthy:
-                    await agent.set_state(
-                        AgentState.READY if is_entry_or_coord else agent.idle_state
-                    )
-                    badge_recovered = True
-                if (
-                    pair_healthy
-                    and is_entry_or_coord
-                    and not runtime.dormant
-                    and not runtime.headless_active
-                ):
-                    with suppress(OSError, RuntimeError, ValueError):
-                        if await self._reconcile_idle_entry_or_coordinator_account(agent):
-                            reloaded_idle_pane = True
-
-        subworkflow_recovered = False
-        for child in tuple(self.active_subworkflows.values()):
-            if child.shutting_down or child.storage_abandoned:
-                continue
-            synced = await child.agent_scheduler.sync_exhaustion_from(self.agent_scheduler)
-            child_rec = await child.reconcile_live_quota_recovery()
-            if synced or child_rec:
-                subworkflow_recovered = True
-
-        if scheduler_recovered or badge_recovered or reloaded_idle_pane or subworkflow_recovered:
-            self.publish_agent_states()
-            await sync_workflow_sidebar_panes(self, include_live_panes=True)
-            return True
-        return False
-
-    async def flush_usage_async(
-        self,
+    @classmethod
+    def render_session_report(
+        cls,
+        pool: ExplorationPool,
+        goal: str,
         *,
-        active_seconds: float | None = None,
-        items: Sequence[ExplorationItem] | None = None,
-        force: bool = False,
-    ) -> SessionUsageSummary:
-        """Persist session usage off-loop via the singleflight writer and throttled snapshots."""
-        return await self.usage_ledger.flush_usage_async(
-            active_seconds=active_seconds,
-            items=items,
-            force=force,
+        outcome: str | None = None,
+        usage: SessionUsageSummary | None = None,
+        knowledge_store: KnowledgeStore | None = None,
+        write_brief: bool = True,
+        render_charts: bool = True,
+        chart_abort_event: threading.Event | None = None,
+    ) -> None:
+        """Render `<session>/report.md` (and optional `frontier_brief.md`) via the default report publisher."""
+        from forersi.reporting.task_report import write_task_report
+
+        write_task_report(
+            pool,
+            goal,
+            outcome=outcome,
+            usage=usage,
+            knowledge_store=knowledge_store,
+            write_brief=write_brief,
+            render_charts=render_charts,
+            chart_abort_event=chart_abort_event,
         )
 
-    def notify_usage_listeners(self, summary: SessionUsageSummary) -> None:
-        """Invoke `on_usage_updated` and propagate nested subworkflow spend to any parent workflow."""
-        self.on_usage_updated(summary)
-        if self.parent_usage_listener is not None:
-            self.parent_usage_listener(summary)
-
-    @staticmethod
-    def coordinator_rotate_request_path(session_directory: Path) -> Path:
-        """Return `<session>/runtime/workflow/coordinator_rotate.request` written by TUI refresh."""
-        return (
-            session_directory
-            / WorkflowConfig.RUNTIME_DIR_NAME
-            / WorkflowConfig.WORKFLOW_RUNTIME_DIR_NAME
-            / BaseWorkflow.COORDINATOR_ROTATE_REQUEST_NAME
-        )
-
-    def _load_persisted_member_tool_calls(self) -> dict[str, int]:
-        """Seed in-memory `member_tool_call_counts` from existing `<session>/runtime/agent_states.json`."""
-        states_file = self.runtime_directory / "agent_states.json"
-        if not states_file.is_file():
-            return {}
-        seeded: dict[str, int] = {}
-        with suppress(OSError, UnicodeError, json.JSONDecodeError):
-            parsed = json.loads(states_file.read_text(encoding="utf-8"))
-            raw_members = parsed.get("members") if isinstance(parsed, Mapping) else None
-            if isinstance(raw_members, list):
-                for entry in raw_members:
-                    if not isinstance(entry, Mapping):
-                        continue
-                    wg = str(entry.get("workgroup") or "").strip()
-                    ag = str(entry.get("agent") or "").strip()
-                    raw_tc = entry.get("tool_calls")
-                    if wg and ag and isinstance(raw_tc, int) and not isinstance(raw_tc, bool):
-                        seeded[f"{wg}/{ag}"] = max(0, int(raw_tc))
-        return seeded
-
-    @property
-    def saved_tool_calls_warmed(self) -> bool:
-        """Return `True` once historical saved-member tool-call counts have been warmed from disk."""
-        return self._saved_tool_calls_warmed
-
-    async def refresh_member_tool_calls(
-        self,
+    @classmethod
+    def render_session_frontier_brief(
+        cls,
+        pool: ExplorationPool,
+        goal: str,
         *,
-        include_saved: bool = False,
-        force_pairs: Sequence[tuple[str, str]] = (),
-    ) -> bool:
-        """Refresh `self.member_tool_call_counts` off the `asyncio` event loop for team and header views."""
-        from forersi.agent_runtimes.usage.saved_transcript import discover_saved_members
-        from forersi.workflow_runtimes.monitoring.member_tool_counts import count_member_tool_calls
+        outcome: str | None = None,
+        usage: SessionUsageSummary | None = None,
+        knowledge_store: KnowledgeStore | None = None,
+    ) -> None:
+        """Render `<session>/explorations/frontier_brief.md` via the default brief publisher."""
+        from forersi.reporting.frontier_brief import write_frontier_brief
 
-        live_targets: list[tuple[str, str, BaseAgent, tuple[Path, ...]]] = []
-        for group in tuple(self.workgroups.values()):
-            for agent in tuple(group.agents.values()):
-                runtime = agent.agent_runtime
-                if runtime.closed:
-                    continue
-                if self.standby and not include_saved and runtime.dormant:
-                    continue
-                live_targets.append(
-                    (
-                        group.workgroup_name,
-                        agent.agent_name,
-                        agent,
-                        runtime.conversation_files(),
-                    )
-                )
-
-        forced_pairs: set[tuple[str, str]] = {
-            (wg_name.strip(), ag_name.strip())
-            for wg_name, ag_name in force_pairs
-            if wg_name.strip() and ag_name.strip()
-        }
-        known_saved_pairs: set[tuple[str, str]] = set()
-        if include_saved:
-            known_saved_pairs.update(self.paused_checkpoint_members())
-            known_saved_pairs.update(self.saved_live_member_states())
-            for group in tuple(self.workgroups.values()):
-                for full_key in tuple(group.retired_records):
-                    wg_part, sep, ag_part = full_key.partition("/")
-                    wg_name = wg_part.strip() if sep and wg_part.strip() else group.workgroup_name
-                    ag_name = ag_part.strip() if sep else full_key.strip()
-                    if wg_name and ag_name:
-                        known_saved_pairs.add((wg_name, ag_name))
-
-        session_dir = self.session_directory
-
-        persisted_counts = dict(self.member_tool_call_counts)
-        already_warmed = self._saved_tool_calls_warmed
-
-        def _compute_off_loop() -> dict[tuple[str, str], int]:
-            computed: dict[tuple[str, str], int] = {}
-            live_pairs: set[tuple[str, str]] = set()
-            for wg_name, ag_name, _agent, active_files in live_targets:
-                pair = (wg_name, ag_name)
-                live_pairs.add(pair)
-                computed[pair] = count_member_tool_calls(
-                    session_dir,
-                    wg_name,
-                    ag_name,
-                    active_files=active_files,
-                )
-            for wg_name, ag_name in forced_pairs - live_pairs:
-                computed[wg_name, ag_name] = count_member_tool_calls(
-                    session_dir,
-                    wg_name,
-                    ag_name,
-                )
-            if include_saved:
-                all_saved = known_saved_pairs | discover_saved_members(session_dir)
-                for wg_name, ag_name in all_saved - live_pairs - forced_pairs:
-                    member_key = f"{wg_name}/{ag_name}"
-                    if already_warmed and member_key in persisted_counts:
-                        continue
-                    if persisted_counts.get(member_key, 0) > 0:
-                        continue
-                    computed[wg_name, ag_name] = count_member_tool_calls(
-                        session_dir,
-                        wg_name,
-                        ag_name,
-                    )
-            return computed
-
-        if not live_targets and not forced_pairs and not include_saved:
-            return False
-
-        computed_counts = await asyncio.to_thread(_compute_off_loop)
-        snapshot_dirty = False
-        live_agent_by_pair = {(wg, ag): agent for wg, ag, agent, _ in live_targets}
-        for (wg_name, ag_name), steps in computed_counts.items():
-            member_key = f"{wg_name}/{ag_name}"
-            if self.member_tool_call_counts.get(member_key) != steps:
-                self.member_tool_call_counts[member_key] = steps
-                snapshot_dirty = True
-            live_agent = live_agent_by_pair.get((wg_name, ag_name))
-            if live_agent is not None:
-                live_agent.agent_runtime.desired_pane_tool_calls = steps
-        if include_saved:
-            self._saved_tool_calls_warmed = True
-        return snapshot_dirty
-
-    COURTESY_OPERATOR_TYPING_QUIET_MS: ClassVar[float] = 12_000.0
-
-    async def _is_operator_typing_active(self, agent: BaseAgent) -> bool:
-        """Return `True` when a human operator typed in `agent`'s live pane within the quiet window."""
-        runtime = agent.agent_runtime
-        if runtime.closed or runtime.dormant or runtime.headless_active:
-            return False
-        latest_in_ms = await runtime.latest_operator_input_unix_ms()
-        editor_ms = getattr(runtime, "last_editor_change_unix_ms", None)
-        if isinstance(editor_ms, int | float) and not isinstance(editor_ms, bool) and editor_ms > 0:
-            latest_in_ms = (
-                max(int(latest_in_ms), int(editor_ms))
-                if latest_in_ms is not None
-                else int(editor_ms)
-            )
-        if latest_in_ms is None or latest_in_ms <= 0:
-            return False
-        now_ms = time.time() * 1000.0
-        if (now_ms - float(latest_in_ms)) >= self.COURTESY_OPERATOR_TYPING_QUIET_MS:
-            return False
-        latest_transcript_ms = 0.0
-        for path in runtime.conversation_files():
-            with suppress(OSError):
-                latest_transcript_ms = max(latest_transcript_ms, path.stat().st_mtime * 1000.0)
-        return not (
-            latest_transcript_ms > 0.0 and float(latest_in_ms) <= (latest_transcript_ms - 250.0)
+        write_frontier_brief(
+            pool,
+            goal,
+            outcome=outcome,
+            usage=usage,
+            knowledge_store=knowledge_store,
         )
 
-    async def _reconcile_idle_entry_or_coordinator_account(self, agent: BaseAgent) -> bool:
-        """Switch or refresh an idle `Coordinator` account in place while preserving conversation ID."""
-        runtime = agent.agent_runtime
-        if (
-            runtime.closed
-            or (self.standby and runtime.dormant)
-            or agent.foreground_turn_lock.locked()
-            or runtime.turn_active
-            or runtime.is_operator_turn_busy()
-            or bool(getattr(agent, "operator_rotation_in_flight", False))
-            or bool(getattr(agent, "_entry_handoff_in_flight", False))
-        ):
-            return False
-
-        pane_live = not runtime.dormant and runtime.has_live_pane_process()
-        if pane_live and (
-            has_pending_turn1_briefing(agent)
-            or getattr(runtime, "pending_missing_session_briefing_reason", None) is not None
-        ):
-            if await self._is_operator_typing_active(agent):
-                return False
-            return await agent.dispatch_pending_entry_handoff_if_needed()
-
-        if agent.needs_boundary_seat_account_switch():
-            if await self._is_operator_typing_active(agent):
-                return False
-            if await agent.apply_pending_seat_account_switch():
-                return True
-
-        if runtime.sync_profile_reload_if_needed():
-            if await self._is_operator_typing_active(agent):
-                return False
-            return await agent.refresh_tools_if_needed()
-        return False
-
-    async def poll_operator_chat_lifecycle(self) -> None:
-        """Sync operator chat watermarks, live member tool-call step badges, and confirmed rotations."""
-        if self.storage_abandoned or self.shutting_down:
-            return
-        has_woken_standby_agent = any(
-            not agent.agent_runtime.closed and not agent.agent_runtime.dormant
-            for group in tuple(self.workgroups.values())
-            for agent in tuple(group.agents.values())
-        )
-        if self.standby and not has_woken_standby_agent and self._saved_tool_calls_warmed:
-            return
-        rotate_req = self.coordinator_rotate_request_path(self.session_directory)
-        ui_requested = rotate_req.is_file()
-        states_dirty = False
-        for group in tuple(self.workgroups.values()):
-            for agent in tuple(group.agents.values()):
-                if agent.agent_runtime.closed or (self.standby and agent.agent_runtime.dormant):
-                    continue
-                if agent.agent_runtime.operator_chat_owned or agent.role_name == "Coordinator":
-                    with suppress(OSError, ValueError, RuntimeError):
-                        if await self._reconcile_idle_entry_or_coordinator_account(agent):
-                            states_dirty = True
-                if not agent.agent_runtime.operator_chat_owned:
-                    continue
-                files = agent.agent_runtime.conversation_files()
-                sig = tuple(
-                    (str(path), st[0], st[1])
-                    for path in files
-                    if (st := stat_sig(path)) is not None
-                )
-                member_key = agent.get_full_name()
-                if sig and sig != self.operator_transcript_sigs.get(member_key):
-                    self.operator_transcript_sigs[member_key] = sig
-                    prior_compactions = agent.observed_compaction_events
-                    prior_tokens = agent.last_observed_prompt_tokens
-                    prior_calls = agent.observed_call_count
-                    with suppress(OSError, ValueError, sqlite3.Error):
-                        await self.record_member_turn_usage_async(agent)
-                    if (
-                        agent.observed_compaction_events != prior_compactions
-                        or agent.last_observed_prompt_tokens != prior_tokens
-                        or agent.observed_call_count != prior_calls
-                    ):
-                        states_dirty = True
-                execute_rot = getattr(agent, "poll_operator_confirmed_rotation", None)
-                if callable(execute_rot):
-                    if ui_requested:
-                        request_fn = getattr(agent, "request_operator_confirmed_rotation", None)
-                        if callable(request_fn):
-                            request_fn(from_ui=True)
-                        with suppress(OSError):
-                            rotate_req.unlink(missing_ok=True)
-                        ui_requested = False
-                    await execute_rot()
-        need_saved_backfill = not self._saved_tool_calls_warmed
-        steps_dirty = await self.refresh_member_tool_calls(include_saved=need_saved_backfill)
-        if states_dirty or steps_dirty:
-            self.publish_agent_states()
-        if need_saved_backfill and steps_dirty and self.standby:
-            await sync_workflow_sidebar_panes(self, include_live_panes=True)
-
-    def on_usage_updated(self, summary: SessionUsageSummary) -> None:
-        """Optional event-loop hook invoked when turn or report usage snapshots are refreshed."""
-
-    async def run_subworkflow(
-        self,
-        workflow: str | Path | type[BaseWorkflow],
+    @classmethod
+    async def cleanup_stopped_session_resources(
+        cls,
+        session_directory: Path,
         *,
-        task: str | Path | TaskSubmission,
-        name: str | None = None,
-        node_id: str | None = None,
-        references: Sequence[str | Path] = (),
-        harness: str | None = None,
-        model: str | None = None,
-        effort: ReasoningEffort | None = None,
-        max_attempts: int | None = None,
-        resume: bool | None = None,
-        configure_workflow: Callable[[BaseWorkflow], None] | None = None,
-    ) -> SubworkflowResult:
-        """Execute or resume a subordinate workflow under `<session>/subworkflows/<name>/`.
-
-        Shares this session's loopback `ToolMcpHost` and `SharedCache` (plus the active terminal
-        workspace under `forersi.inner.<name>.*` for 1st-level subworkflows), rolls token/USD spend
-        up into this session (and `node_id` when supplied) for unified cost accounting and budget
-        enforcement, and publishes `<session>/runtime/subworkflows.json` so `Work progress`
-        displays the run directly with 1-click drill-down.
-        """
-        from forersi.workflow_runtimes.runtime.subworkflows import execute_subworkflow
-
-        return await execute_subworkflow(
-            self,
-            workflow,
-            task=task,
-            name=name,
-            node_id=node_id,
-            references=references,
-            harness=harness,
-            model=model,
-            effort=effort,
-            max_attempts=max_attempts,
-            resume=resume,
-            configure_workflow=configure_workflow,
+        reason: str,
+        retire: bool = False,
+    ) -> None:
+        """Release persisted background or external session resources on explicit stop or delete."""
+        await cleanup_subworkflow_stopped_resources(
+            session_directory,
+            reason=reason,
+            retire=retire,
         )
+
+    @classmethod
+    async def finalize_paused_session_stop(cls, session_directory: Path, reason: str) -> None:
+        """Finalize an already-paused session offline when the user terminates it from the UI."""
+        await finalize_paused_workflow_session(
+            cls,
+            session_directory,
+            reason,
+        )
+
+    # ------------------------------------------------------------------
+    # Private helpers
+    # ------------------------------------------------------------------
+
+    def _attached_parent_workflow(self) -> BaseWorkflow | None:
+        attached_parent = getattr(self, "attached_parent", None)
+        if isinstance(attached_parent, BaseWorkflow) and attached_parent is not self:
+            return attached_parent
+        return None
+
+    def _can_coalesce_background_writes(self) -> bool:
+        return self.async_persistence_enabled and not self.shutting_down
+
+    def _workflow_skill_base_dir(self) -> Path:
+        """Return the base directory used to resolve relative paths in `cls.skills`."""
+        if self.workflow_package_dir is not None:
+            return Path(self.workflow_package_dir).expanduser().resolve()
+        with suppress(OSError, TypeError):
+            return Path(inspect.getfile(type(self))).resolve().parent
+        return Path.cwd().resolve()
+
+    def _initialize_session_skills(self) -> None:
+        """Resolve `cls.skills` + `config.skills` and materialize `<session>/runtime/skills/`."""
+        self.session_skills = initialize_session_skills(
+            self.session_directory,
+            declared_skills=self.skills,
+            config_skills=self.config.skills,
+            workflow_base_dir=self._workflow_skill_base_dir(),
+        )
+        self.sync_scheduler_available_skills()
+
+    def _initialize_session_knowledge(self) -> None:
+        """Resolve `cls.knowledge`, custom `cls.knowledge_dirs`, and `config.knowledge` into `<session>/runtime/knowledge/`."""
+        assembly = initialize_session_knowledge(
+            self.session_directory,
+            declared_knowledge=self.knowledge,
+            declared_knowledge_dirs=self.knowledge_dirs,
+            config_knowledge=self.config.knowledge,
+            working_directory=self.working_directory,
+            workflow_base_dir=self._workflow_skill_base_dir(),
+        )
+        self.session_knowledge = assembly.snapshots
+        self.session_knowledge_root = assembly.snapshots_root
+        self.custom_knowledge_dirs = assembly.custom_dirs
+        self._unsnapshotted_custom_kb_dirs = assembly.unsnapshotted_custom_dirs
+        self.sync_scheduler_available_knowledge()
 
 
 def _default_entry_agent_effort(

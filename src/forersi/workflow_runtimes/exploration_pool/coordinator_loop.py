@@ -58,6 +58,9 @@ from forersi.workflow_runtimes.monitoring.budget_pacing import (
     resolve_effective_session_budget_and_usage,
 )
 from forersi.workflow_runtimes.monitoring.status_header import build_session_overview
+from forersi.workflow_runtimes.runtime.operator_lifecycle import (
+    poll_workflow_operator_chat_lifecycle,
+)
 from forersi.workflow_runtimes.standards import resolve_principle_paths
 from forersi.workflow_runtimes.state_graph import ExpectedToolCalls, StateGraph, StepSpec
 
@@ -967,7 +970,7 @@ async def _maybe_auto_rotate_idle_coordinator(
     coordinator: BaseCoordinatorAgent,
 ) -> None:
     """Losslessly rotate `Coordinator` at the post-2-compaction 55% watermark during 60s operator idle."""
-    await workflow.poll_operator_chat_lifecycle()
+    await poll_workflow_operator_chat_lifecycle(workflow)
     trigger = coordinator.evaluate_window_lifecycle_decision().reason
     if trigger is None:
         return

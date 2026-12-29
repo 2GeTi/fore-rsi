@@ -21,7 +21,7 @@ without ever terminating healthy running benchmark processes:
 
     handle_experimenter_quota_failover(worker_index, agent, quota_err)
         --> before_replace: prepare successor, build lease-preserving briefing, transfer_owned_leases
-        --> workflow.resolve_quota_exhaustion(..., before_replace=...)
+        --> resolve_workflow_quota_exhaustion(workflow, ..., before_replace=...)
         --> finalize_quota_failover_handoff + notify_queue (running hardware leases stay alive)
 """
 
@@ -53,6 +53,7 @@ from forersi.workflow_runtimes.handoffs.briefing import (
 )
 from forersi.workflow_runtimes.handoffs.turn_errors import AgentQuotaExhaustedError
 from forersi.workflow_runtimes.runtime.agent_scheduler import AllocationProfileTuple, ModelSettings
+from forersi.workflow_runtimes.runtime.quota_lifecycle import resolve_workflow_quota_exhaustion
 from forersi.workflow_runtimes.state_graph import InboxMessage, is_direct_oversight_sender
 
 from .checkpoint import EXPERIMENTERS_WORKGROUP_NAME
@@ -717,7 +718,7 @@ class ExperimenterSeatPool:
         Purpose:
             Handle `AgentQuotaExhaustedError` on an `Experimenter` slot by promoting the seat onto
             its successor, transferring any active hardware leases without killing healthy running
-            processes, and delegating quota exhaustion resolution to `workflow.resolve_quota_exhaustion`.
+            processes, and delegating quota exhaustion resolution to `resolve_workflow_quota_exhaustion`.
         Callers:
             `ExperimenterWorkerPool.run_worker` and
             `ExperimenterMaintenanceController._run_authorized_shared_turn`.
@@ -778,7 +779,8 @@ class ExperimenterSeatPool:
             )
             else None
         )
-        if not await workflow.resolve_quota_exhaustion(
+        if not await resolve_workflow_quota_exhaustion(
+            workflow,
             live_to_discard,
             error,
             required_roles=(ExperimenterAgent,),

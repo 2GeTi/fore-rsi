@@ -336,6 +336,11 @@ async def run_teardown_sequence(
 
 async def execute_workflow_run(workflow: BaseWorkflow, workspace_id: str) -> WorkflowState:
     """Execute `workflow.run_workflow`, drain `subflow_tasks`, close members, and settle outcome."""
+    from forersi.workflow_runtimes.runtime.operator_lifecycle import (
+        refresh_workflow_member_tool_calls,
+    )
+    from forersi.workflow_runtimes.runtime.persistence import mark_workflow_stopping_mode
+
     settlement_ctl = workflow.run_settlement
     current_task, entry_cancelling = settlement_ctl.begin_run(workflow)
     raw_outcome: WorkflowState | None = None
@@ -354,7 +359,7 @@ async def execute_workflow_run(workflow: BaseWorkflow, workspace_id: str) -> Wor
         await workflow.usage_ledger.ensure_node_usage_loaded_async()
     if workflow.resume or workflow.standby:
         try:
-            await workflow.refresh_member_tool_calls(include_saved=True)
+            await refresh_workflow_member_tool_calls(workflow, include_saved=True)
         except (OSError, sqlite3.Error, ValueError, RuntimeError) as exc:
             logger.warning("Skipping initial member tool-call refresh: {}", exc)
 
@@ -388,7 +393,7 @@ async def execute_workflow_run(workflow: BaseWorkflow, workspace_id: str) -> Wor
                     raw_outcome=raw_outcome,
                 )
                 if workflow.pausing_on_shutdown:
-                    workflow.mark_session_stopping_mode("pause")
+                    mark_workflow_stopping_mode(workflow, "pause")
                     workflow.publish_agent_states(paused_all=True)
                 await run_teardown_sequence(
                     workflow.drain_background_persistence,
@@ -414,7 +419,7 @@ async def execute_workflow_run(workflow: BaseWorkflow, workspace_id: str) -> Wor
             final_paused = settlement_ctl.is_pausing(workflow, raw_outcome=settled_state)
             workflow.pausing_on_shutdown = final_paused
             if final_paused:
-                workflow.mark_session_stopping_mode("pause")
+                mark_workflow_stopping_mode(workflow, "pause")
                 workflow.publish_agent_states(paused_all=True)
             closing_member_pairs = tuple(
                 dict.fromkeys(
@@ -450,7 +455,8 @@ async def execute_workflow_run(workflow: BaseWorkflow, workspace_id: str) -> Wor
             if not workflow.standby and not workflow.storage_abandoned:
                 await workflow.usage_ledger.drain_and_snapshot_portable_storage()
                 try:
-                    await workflow.refresh_member_tool_calls(
+                    await refresh_workflow_member_tool_calls(
+                        workflow,
                         include_saved=not workflow.saved_tool_calls_warmed,
                         force_pairs=closing_member_pairs,
                     )
@@ -598,6 +604,9 @@ async def _mount_post_run_transcript_panes(
             mount_saved_member_panes,
         )
         from forersi.utils.terminal import run_terminal
+        from forersi.workflow_runtimes.runtime.quota_lifecycle import (
+            resolve_saved_standby_role_configs,
+        )
 
         info_res = await run_terminal(
             ["session", "info", "--json"],
@@ -639,7 +648,7 @@ async def _mount_post_run_transcript_panes(
             paused_members=paused_set,
             member_states=preserved_states or None,
             member_tool_calls=known_tool_calls or None,
-            role_configs=workflow.saved_standby_role_configs(),
+            role_configs=resolve_saved_standby_role_configs(workflow),
             inner_session_name=workflow.subworkflow_pane_prefix,
         )
     except (OSError, ValueError, RuntimeError, CalledProcessError) as exc:

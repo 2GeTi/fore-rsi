@@ -16,10 +16,11 @@ import json
 import os
 import sqlite3
 from collections import deque
+from collections.abc import Callable, Sequence
 from contextlib import suppress
 from pathlib import Path
 from time import monotonic
-from typing import cast
+from typing import TYPE_CHECKING, cast
 
 import psutil
 from loguru import logger
@@ -47,10 +48,15 @@ from forersi.workflow_runtimes.runtime.session_records import (
     session_directory,
     session_record_path,
 )
-from forersi.workflow_runtimes.types import WorkflowState
+from forersi.workflow_runtimes.types import BASELINE_ID, WorkflowState
+
+if TYPE_CHECKING:
+    from forersi.workflow_runtimes.base_workflow import BaseWorkflow
 
 __all__ = [
+    "cleanup_subworkflow_stopped_resources",
     "delete_workflow_session",
+    "finalize_paused_workflow_session",
     "stop_workflow_session",
 ]
 
@@ -342,6 +348,136 @@ async def delete_workflow_session(session_name: str, output_dir: Path) -> None:
             SharedCache(cache_root).prune_worktrees()
 
     await asyncio.to_thread(_remove_files_and_prune_worktrees)
+
+
+async def cleanup_subworkflow_stopped_resources(
+    session_directory: Path,
+    *,
+    reason: str,
+    retire: bool = False,
+) -> None:
+    """Cascade explicit stop or delete resource cleanup across direct `subworkflows/*` children."""
+    sub_root = session_directory / WorkflowConfig.SUBWORKFLOWS_DIR_NAME
+    if not sub_root.is_dir():
+        return
+    resolved_self = session_directory.resolve() if session_directory.exists() else session_directory
+    child_dirs: list[Path] = []
+    with suppress(OSError):
+        child_dirs = [
+            entry
+            for entry in sorted(sub_root.iterdir())
+            if entry.is_dir() and not entry.is_symlink()
+        ]
+    for child_dir in child_dirs:
+        if child_dir.resolve() == resolved_self:
+            continue
+        child_cls = resolve_saved_workflow_class(child_dir)
+        await child_cls.cleanup_stopped_session_resources(
+            child_dir,
+            reason=reason,
+            retire=retire,
+        )
+
+
+async def finalize_paused_workflow_session(
+    workflow_cls: type[BaseWorkflow],
+    session_directory: Path,
+    reason: str,
+    *,
+    owns_exploration_pool: bool = True,
+    workspaces_dir_name: str = WorkflowConfig.WORKSPACES_DIR_NAME,
+    reset_checkpoint: Callable[[Path], None] | None = None,
+    extra_cleanup_paths: Sequence[Path] = (),
+) -> None:
+    """Finalize an already-paused session offline from `forersi stop` or the UI.
+
+    Single-owner implementation shared by `BaseWorkflow.finalize_paused_session_stop` and
+    `TaskPoolWorkflow.finalize_paused_session_stop`. Records the operator stop, retires active
+    explorations when the workflow owns an exploration pool, cascades resource cleanup across
+    subworkflows, optionally resets paused checkpoints and control files, reclaims retired
+    workspaces, updates `runtime/workflow.json` to `STOPPED`, and renders the final `report.md`.
+    """
+    from forersi.workflow_runtimes.exploration_pool import (
+        ACTIVE_EXPLORATION_STATUSES,
+        EXPLORATION_DB_FILENAME,
+        EXPLORATIONS_DIR_NAME,
+        ExplorationPool,
+    )
+    from forersi.workflow_runtimes.exploration_pool.task import Task
+    from forersi.workflow_runtimes.knowledge.store import (
+        KnowledgeStore,
+        discover_persisted_session_knowledge_roots,
+    )
+    from forersi.workflow_runtimes.monitoring.budget_pacing import redact_worker_budget_figures
+    from forersi.workflow_runtimes.runtime.session_records import session_record_file
+    from forersi.workflow_runtimes.workspaces.reclamation import reclaim_retired_workspaces
+
+    task = Task(session_directory, auto_start_clock=False)
+    if task.current_task is None:
+        return
+    stop = task.record_operator_stop(reason.strip())
+    db_path = session_directory / EXPLORATIONS_DIR_NAME / EXPLORATION_DB_FILENAME
+    has_owned_pool = owns_exploration_pool or db_path.is_file()
+    pool = ExplorationPool(
+        session_directory,
+        read_only=not has_owned_pool,
+        elapsed_clock=lambda: task.elapsed_seconds,
+    )
+    if has_owned_pool:
+        pool.clear_open_active_work_spans()
+        worker_stop_reason = redact_worker_budget_figures(stop.reason)
+        for item in pool.list():
+            if item.exploration_id and item.status in ACTIVE_EXPLORATION_STATUSES:
+                baseline_ok = (
+                    owns_exploration_pool
+                    and item.exploration_id == BASELINE_ID
+                    and (
+                        not item.experiment_spec
+                        or any(m.status == "valid" for m in item.measurements)
+                    )
+                )
+                pool.update(
+                    item.exploration_id,
+                    status="mature" if baseline_ok else "retired",
+                    branch_stop_reason=worker_stop_reason,
+                )
+    await workflow_cls.cleanup_stopped_session_resources(
+        session_directory,
+        reason=f"Workflow finalized (operator): {stop.reason}",
+        retire=True,
+    )
+    if reset_checkpoint is not None:
+        reset_checkpoint(session_directory)
+
+    goal = task.current_task.task_submission.goal
+
+    def _finalize_on_disk() -> None:
+        record_path = session_record_file(session_directory)
+        try:
+            record = read_json_object(record_path)
+            if record is not None:
+                record["state"] = WorkflowState.STOPPED.value
+                record["stop_reason"] = stop.reason
+                write_private_text(record_path, json.dumps(record, indent=2) + "\n")
+        except OSError as error:
+            logger.warning("Failed to finalize workflow record at {}: {}", record_path, error)
+        for cleanup_path in extra_cleanup_paths:
+            with suppress(OSError):
+                cleanup_path.unlink(missing_ok=True)
+        reclaim_retired_workspaces(
+            pool,
+            (session_directory / workspaces_dir_name).resolve(),
+        )
+        persisted_roots = discover_persisted_session_knowledge_roots(session_directory)
+        package_roots = persisted_roots or tuple(getattr(workflow_cls, "knowledge_dirs", ()))
+        workflow_cls.render_session_report(
+            pool,
+            goal,
+            outcome=stop.reason,
+            knowledge_store=KnowledgeStore(session_directory, package_roots=package_roots),
+        )
+
+    await asyncio.to_thread(_finalize_on_disk)
 
 
 # ------------------------------------------------------------------
