@@ -42,7 +42,10 @@ from pathlib import Path, PurePosixPath
 from pydantic import BaseModel, ConfigDict, Field
 
 from forersi.utils.paths import safe_expanduser
-from forersi.workflow_runtimes.evaluation.ladder import DeterministicEvalContract
+from forersi.workflow_runtimes.evaluation.ladder import (
+    PRIVATE_EVAL_SUBDIR,
+    DeterministicEvalContract,
+)
 from forersi.workflow_runtimes.types import BASELINE_ID
 
 __all__ = [
@@ -749,12 +752,14 @@ def _expand_contract_session_tokens(
 
 
 def _is_sealable_session_path(target: Path, *, session_root: Path, shared_root: Path) -> bool:
-    """Return `True` when `target` is inside `shared/` or a non-mutable top-level `<session>/` file."""
+    """Return `True` for `shared/`, `runtime/private_eval/splits/`, or non-mutable `<session>/` files."""
     if target == shared_root or target.is_relative_to(shared_root):
         return True
     if not target.is_relative_to(session_root) or target == session_root:
         return False
     rel_parts = target.relative_to(session_root).parts
+    if len(rel_parts) >= 3 and rel_parts[:3] == ("runtime", PRIVATE_EVAL_SUBDIR, "splits"):
+        return True
     return bool(rel_parts and rel_parts[0] not in _MUTABLE_SESSION_TOP_DIRS)
 
 
@@ -841,6 +846,8 @@ def _collect_contract_readonly_roots(
     contract: DeterministicEvalContract,
 ) -> tuple[list[Path], list[tuple[str, Path, Path]]]:
     shared_root = (session_root / "shared").resolve()
+    runtime_root = (session_root / "runtime").resolve()
+    private_eval_dir_root = (runtime_root / PRIVATE_EVAL_SUBDIR).resolve()
     resolved_roots: list[Path] = []
     seen: set[Path] = set()
     workspace_roots: list[tuple[str, Path, Path]] = []
@@ -861,6 +868,16 @@ def _collect_contract_readonly_roots(
             ):
                 raise ValueError(
                     f"Read-only path `{raw_path}` is a symlink escaping `{session_root}`."
+                )
+        if explicit:
+            resolved_explicit = raw_path.resolve()
+            if resolved_explicit in (runtime_root, private_eval_dir_root):
+                rel_bad = resolved_explicit.relative_to(session_root).as_posix()
+                raise ValueError(
+                    f"Declared `readonly_paths` entry `{raw_path}` targets mutable session "
+                    f"directory `{rel_bad}`, which receives per-run runtime state and "
+                    f"per-candidate `$FRSI_PRIVATE_EVAL_DIR` traces. Seal frozen blind holdout "
+                    f"splits under `runtime/{PRIVATE_EVAL_SUBDIR}/splits` instead."
                 )
         if not raw_path.exists():
             if explicit:
@@ -960,10 +977,17 @@ def _collect_contract_readonly_roots(
                 )
                 continue
             session_cand = session_root / rel_posix
-            if session_cand.exists() or rel_posix == "shared" or rel_posix.startswith("shared/"):
+            if (
+                session_cand.exists()
+                or rel_posix in ("shared", f"runtime/{PRIVATE_EVAL_SUBDIR}")
+                or rel_posix.startswith("shared/")
+            ):
                 _add(session_cand, explicit=True)
                 continue
             if _try_add_workspace_rel(rel_posix, raw_entry=raw_entry):
+                continue
+            if rel_posix == "runtime":
+                _add(session_cand, explicit=True)
                 continue
             checked_ws = ", ".join(f"`{w / rel_posix}`" for w in _get_ref_workspaces())
             ws_clause = f" or baseline workspace ({checked_ws})" if checked_ws else ""

@@ -21,6 +21,7 @@ from forersi.reporting import (
     group_measurements,
 )
 from forersi.utils.prompt_renderer import merge_prompts
+from forersi.workflow_runtimes.evaluation.ladder import private_eval_directory_for_item
 from forersi.workflow_runtimes.evaluation.metrics import format_declared_expected_vs_parents
 from forersi.workflow_runtimes.evaluation.report import (
     EXPERIMENT_REPORT_FILENAME,
@@ -130,6 +131,9 @@ def _build_item_entry(
         "code_workspace_path": item.code_workspace_path,
         "exploration_record_path": item_dir / item.exploration_record_path,
         "artifacts_directory": item_dir / ARTIFACTS_DIR_NAME,
+        "private_eval_directory": private_eval_directory_for_item(
+            table.workflow.session_directory, eid
+        ),
         "report_path": item_dir / EXPERIMENT_REPORT_FILENAME,
         "report_markdown_path": item_dir / EXPERIMENT_REPORT_MARKDOWN_FILENAME,
         "leased_units": list(lease.units) if lease is not None else [],

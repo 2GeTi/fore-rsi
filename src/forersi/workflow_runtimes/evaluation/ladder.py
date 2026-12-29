@@ -4,9 +4,10 @@
 """Immutable evaluation ladder contracts, parameterized command rendering, and `$FRSI_*` env validation.
 
 Owns the workflow- and domain-neutral evaluation contract schema (`EvaluationRung`,
-`EvaluationLadder`, `DeterministicEvalContract`), the shared 17-variable `EvalCommandContext`
-renderer (`render_deterministic_command`), and registration-time shell `$FRSI_*` environment
-variable validation (`validate_contract_env_references`).
+`EvaluationLadder`, `DeterministicEvalContract`), the shared 18-variable `EvalCommandContext`
+renderer (`render_deterministic_command`), single-owner private evaluation path helpers
+(`private_eval_root`, `private_eval_directory_for_item`), and registration-time shell `$FRSI_*`
+environment variable validation (`validate_contract_env_references`).
 
 Orthogonal execution, integrity, and batch-planning responsibilities live in sibling modules:
   - `readonly_integrity.py`: `ReadonlyIntegrityManifest`, SHA-256 sealing, OS read-only locking,
@@ -40,10 +41,13 @@ __all__ = [
     "DETERMINISTIC_ENV_VAR_NAMES",
     "DETERMINISTIC_EVAL_LOG_RELPATH",
     "MAX_INLINE_FAST_SCREEN_SECONDS",
+    "PRIVATE_EVAL_SUBDIR",
     "DeterministicEvalContract",
     "EvalCommandContext",
     "EvaluationLadder",
     "EvaluationRung",
+    "private_eval_directory_for_item",
+    "private_eval_root",
     "render_deterministic_command",
     "validate_contract_env_references",
 ]
@@ -52,11 +56,12 @@ AUTO_EVAL_AGENT_NAME = "auto-eval"
 DEFAULT_MILESTONES_RELPATH = "artifacts/milestones.jsonl"
 DETERMINISTIC_EVAL_LOG_RELPATH = "artifacts/deterministic_eval.log"
 MAX_INLINE_FAST_SCREEN_SECONDS = 300.0
+PRIVATE_EVAL_SUBDIR = "private_eval"
 
 _MAX_INLINE_SCREEN_TIMEOUT_SECONDS = 450.0
 _PLACEHOLDER_TOKEN_RE = re.compile(
     r"\{(workspace|parent_workspace|resident_topology|expected_execution_mode|topology_key|"
-    r"artifacts_dir|report_json|milestones_file|item_dir|"
+    r"artifacts_dir|private_eval_dir|report_json|milestones_file|item_dir|"
     r"exploration_id|evaluation_mode|rung_id|evaluation_scope|session_dir|shared_dir|units|unit_count)\}"
 )
 
@@ -66,6 +71,7 @@ DETERMINISTIC_ENV_VAR_NAMES: frozenset[str] = frozenset(
         "FRSI_SHARED_DIR",
         "FRSI_ITEM_DIR",
         "FRSI_ARTIFACTS_DIR",
+        "FRSI_PRIVATE_EVAL_DIR",
         "FRSI_REPORT_JSON",
         "FRSI_MILESTONES_FILE",
         "FRSI_WORKSPACE",
@@ -96,6 +102,10 @@ _COMMON_FRSI_ENV_TYPOS: Mapping[str, tuple[str, str]] = {
     "FRSI_REPORT": ("FRSI_REPORT_JSON", "{report_json}"),
     "FRSI_ARTIFACTS": ("FRSI_ARTIFACTS_DIR", "{artifacts_dir}"),
     "FRSI_ARTIFACT_DIR": ("FRSI_ARTIFACTS_DIR", "{artifacts_dir}"),
+    "FRSI_PRIVATE_EVAL": ("FRSI_PRIVATE_EVAL_DIR", "{private_eval_dir}"),
+    "FRSI_PRIVATE_DIR": ("FRSI_PRIVATE_EVAL_DIR", "{private_eval_dir}"),
+    "FRSI_PRIVATE_ARTIFACTS_DIR": ("FRSI_PRIVATE_EVAL_DIR", "{private_eval_dir}"),
+    "FRSI_HOLDOUT_DIR": ("FRSI_PRIVATE_EVAL_DIR", "{private_eval_dir}"),
     "FRSI_EXP_ID": ("FRSI_EXPLORATION_ID", "{exploration_id}"),
     "FRSI_NODE_ID": ("FRSI_EXPLORATION_ID", "{exploration_id}"),
     "FRSI_RUNG": ("FRSI_EVALUATION_RUNG", "{rung_id}"),
@@ -320,11 +330,12 @@ class DeterministicEvalContract(BaseModel):
         description=(
             "Evaluator scripts and reference truth files/directories sealed against tampering. "
             "Session-level paths (`shared/...`, `{shared_dir}/...`, `{session_dir}/...`) resolve "
-            "under `<session>` and are OS-locked read-only in `shared/`; absolute external paths "
-            "are hash-verified in place; workspace-relative paths (`{workspace}/...`, "
-            "`$FRSI_WORKSPACE/...`, or bare relative paths present in the baseline workspace such "
-            "as `verifiers`) are hash-verified against each candidate checkout before and after "
-            "evaluation without mutating source permissions."
+            "under `<session>` and are OS-locked read-only in `shared/`; session-private frozen "
+            "holdout splits (`runtime/private_eval/splits/...`) and absolute external paths are "
+            "hash-verified in place without mutating permissions; workspace-relative paths "
+            "(`{workspace}/...`, `$FRSI_WORKSPACE/...`, or bare relative paths present in the "
+            "baseline workspace such as `verifiers`) are hash-verified against each candidate "
+            "checkout before and after evaluation without mutating source permissions."
         ),
     )
     topology_paths: tuple[str, ...] = Field(
@@ -520,6 +531,63 @@ class DeterministicEvalContract(BaseModel):
         return None
 
 
+def private_eval_root(session_directory: Path) -> Path:
+    """Return `<session>/runtime/private_eval` for evaluator/reviewer/Watchdog private assets.
+
+    Purpose: give evaluators, blind `Checker`, and `Watchdog` one portable session-scoped home
+        for blind/unseen holdout splits (`splits/`) and per-candidate blind traces (`<id>/`) that
+        is never advertised to `Explorer`.
+    Caller: `private_eval_directory_for_item` (and exported for workflow/sidecar callers needing
+        the shared private evaluation root).
+    Output and side effects: pure path resolution with zero filesystem mutation.
+    Failure invariants: always resolves inside `<session>/runtime/private_eval`.
+    """
+    return (session_directory.resolve() / "runtime" / PRIVATE_EVAL_SUBDIR).resolve()
+
+
+def private_eval_directory_for_item(
+    session_directory: Path,
+    exploration_id: str,
+    *,
+    item_directory: Path | None = None,
+) -> Path:
+    """Return the per-node private evaluation output directory for `exploration_id`.
+
+    Purpose: map normal exploration runs to `<session>/runtime/private_eval/<exploration_id>`
+        while isolating ephemeral `<session>/runtime/eval_tmp/<run>/...` calibration runs under
+        `<item_directory>/private_eval` so `#0` screen calibration never overwrites `#0`'s
+        canonical private evaluation traces.
+    Caller: `EvalCommandContext.for_item`, `render_deterministic_command`, `lease_teardown`,
+        `promotion_hooks`, `baseline_calibration`, `experimenter_agent`, `experimenter_prompts`,
+        and `checker`.
+    Output and side effects: pure path resolution with zero filesystem mutation.
+    Failure invariants: sanitizes `exploration_id` (stripping leading/trailing dots to prevent
+        `.`/`..` traversal and Windows trailing-dot collisions), reserves `splits`
+        (case-insensitively) for frozen holdout data, requires `item_directory` to be a strict
+        subpath of `<session>/runtime/eval_tmp`, and verifies the resolved path stays strictly
+        under `<session>/runtime/private_eval`.
+    """
+    session_root = session_directory.resolve()
+    eval_tmp_root = (session_root / "runtime" / "eval_tmp").resolve()
+    if item_directory is not None:
+        resolved_item = item_directory.resolve()
+        if resolved_item != eval_tmp_root and resolved_item.is_relative_to(eval_tmp_root):
+            return (resolved_item / PRIVATE_EVAL_SUBDIR).resolve()
+    clean_id = exploration_id.strip()
+    safe_id = "".join(ch if ch.isalnum() or ch in "-_." else "_" for ch in clean_id).strip(".")
+    if not safe_id:
+        safe_id = "unknown"
+    elif safe_id.lower() == "splits":
+        safe_id = f"node_{safe_id}"
+    root = private_eval_root(session_root)
+    candidate = (root / safe_id).resolve()
+    if candidate == root or not candidate.is_relative_to(root):
+        raise ValueError(
+            f"Private evaluation directory for exploration {exploration_id!r} escapes `{root}`."
+        )
+    return candidate
+
+
 @dataclass(frozen=True, slots=True)
 class EvalCommandContext:
     """Immutable template substitution and `FRSI_*` environment context for one deterministic run."""
@@ -540,6 +608,7 @@ class EvalCommandContext:
     topology_key: str = "default"
     rung_id: str | None = None
     evaluation_scope: str = "global"
+    private_eval_directory: Path | None = None
 
     @classmethod
     def for_item(
@@ -559,13 +628,24 @@ class EvalCommandContext:
         milestone_file: str = DEFAULT_MILESTONES_RELPATH,
         rung_id: str | None = None,
         evaluation_scope: str = "global",
+        private_eval_directory: Path | None = None,
     ) -> Self:
-        """Build an `EvalCommandContext` deriving `artifacts/`, `report_json`, and `milestones_file`."""
+        """Build an `EvalCommandContext` deriving `artifacts/`, `private_eval/`, `report_json`, and `milestones_file`."""
+        resolved_private_eval = (
+            private_eval_directory.resolve()
+            if private_eval_directory is not None
+            else private_eval_directory_for_item(
+                session_directory,
+                exploration_id,
+                item_directory=item_directory,
+            )
+        )
         return cls(
             session_directory=session_directory,
             shared_directory=shared_directory,
             item_directory=item_directory,
             artifacts_directory=(item_directory / "artifacts").resolve(),
+            private_eval_directory=resolved_private_eval,
             report_json_path=(item_directory / EXPERIMENT_REPORT_FILENAME).resolve(),
             milestones_path=(item_directory / milestone_file).resolve(),
             workspace_path=workspace_path,
@@ -593,7 +673,7 @@ def render_deterministic_command(
     """Substitute known placeholders safely and build the isolated `FRSI_*` environment mapping.
 
     Purpose: expand contract shell placeholders (`{workspace}`, `{report_json}`, `{units}`, etc.)
-        with OS-appropriate shell quoting while injecting all 17 `DETERMINISTIC_ENV_VAR_NAMES`
+        with OS-appropriate shell quoting while injecting all 18 `DETERMINISTIC_ENV_VAR_NAMES`
         plus `PYTHONUTF8=1` and `PYTHONDONTWRITEBYTECODE=1`.
     Caller: `wave_planning.run_candidate_wave_precheck`,
         `deterministic_runner.execute_deterministic_evaluation`, and
@@ -605,6 +685,16 @@ def render_deterministic_command(
     shared_str = str(context.shared_directory.resolve())
     item_str = str(context.item_directory.resolve())
     artifacts_str = str(context.artifacts_directory.resolve())
+    private_eval_path = (
+        context.private_eval_directory.resolve()
+        if context.private_eval_directory is not None
+        else private_eval_directory_for_item(
+            context.session_directory,
+            context.exploration_id,
+            item_directory=context.item_directory,
+        )
+    )
+    private_eval_str = str(private_eval_path)
     report_str = str(context.report_json_path.resolve())
     milestones_str = str(context.milestones_path.resolve())
     workspace_str = (
@@ -630,6 +720,7 @@ def render_deterministic_command(
         "expected_execution_mode": expected_mode_str,
         "topology_key": clean_topo_key,
         "artifacts_dir": artifacts_str,
+        "private_eval_dir": private_eval_str,
         "report_json": report_str,
         "milestones_file": milestones_str,
         "item_dir": item_str,
@@ -666,6 +757,7 @@ def render_deterministic_command(
         "FRSI_SHARED_DIR": shared_str,
         "FRSI_ITEM_DIR": item_str,
         "FRSI_ARTIFACTS_DIR": artifacts_str,
+        "FRSI_PRIVATE_EVAL_DIR": private_eval_str,
         "FRSI_REPORT_JSON": report_str,
         "FRSI_MILESTONES_FILE": milestones_str,
         "FRSI_WORKSPACE": workspace_str,

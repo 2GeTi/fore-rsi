@@ -25,6 +25,7 @@ from forersi.reporting import BASELINE_ID
 from forersi.utils.paths import safe_expanduser, write_private_text
 from forersi.utils.prompt_renderer import format_human_list
 from forersi.workflow_runtimes.base_agent import BaseAgent, ExpectedToolCalls
+from forersi.workflow_runtimes.evaluation.ladder import private_eval_directory_for_item
 from forersi.workflow_runtimes.evaluation.report import (
     EXPERIMENT_REPORT_FILENAME,
     ExperimentReportSubmission,
@@ -678,6 +679,7 @@ class CheckerAgent(BaseAgent):
                 else (Path(item.code_workspace_path) if item.code_workspace_path else item_dir)
             )
             artifacts_dir = item_dir / "artifacts"
+            private_eval_dir = private_eval_directory_for_item(target_dir, spec.exploration_id)
             mode_bits: list[str] = []
             if spec.is_baseline:
                 mode_bits.append("baseline #0 calibration")
@@ -694,6 +696,11 @@ class CheckerAgent(BaseAgent):
             )
             diff_coords = collect_candidate_diff_coordinates(pool, item, checkout)
             artifacts_inventory = summarize_artifacts_inventory(artifacts_dir)
+            private_eval_inventory = (
+                summarize_artifacts_inventory(private_eval_dir)
+                if private_eval_dir.is_dir()
+                else ()
+            )
             report_json_path = item_dir / EXPERIMENT_REPORT_FILENAME
             eff_exec_mode = item.execution_mode or ""
             warm_hygiene_summary = ""
@@ -737,6 +744,11 @@ class CheckerAgent(BaseAgent):
                     "artifacts_inventory": artifacts_inventory,
                     "artifacts_inventory_text": (
                         ", ".join(artifacts_inventory) if artifacts_inventory else "empty"
+                    ),
+                    "private_eval_dir": private_eval_dir,
+                    "private_eval_inventory": private_eval_inventory,
+                    "private_eval_inventory_text": (
+                        ", ".join(private_eval_inventory) if private_eval_inventory else ""
                     ),
                     "experiment_report_json_path": report_json_path,
                     "claim_file_path": claim_file,

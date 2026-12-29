@@ -33,6 +33,7 @@ from forersi.workflow_runtimes.evaluation.ladder import (
     DETERMINISTIC_EVAL_LOG_RELPATH,
     DeterministicEvalContract,
     EvalCommandContext,
+    private_eval_directory_for_item,
     render_deterministic_command,
 )
 from forersi.workflow_runtimes.evaluation.readonly_integrity import (
@@ -274,6 +275,15 @@ async def execute_deterministic_evaluation(
         evaluation_scope=effective_scope,
     )
     artifacts_dir = command_context.artifacts_directory
+    private_eval_dir = (
+        command_context.private_eval_directory
+        if command_context.private_eval_directory is not None
+        else private_eval_directory_for_item(
+            session_directory,
+            exploration_id,
+            item_directory=item_directory,
+        )
+    )
     report_json_path = command_context.report_json_path
     milestones_path = command_context.milestones_path
     log_path = (item_directory / DETERMINISTIC_EVAL_LOG_RELPATH).resolve()
@@ -292,6 +302,7 @@ async def execute_deterministic_evaluation(
 
         def _prepare_dirs() -> None:
             artifacts_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+            private_eval_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
             log_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             milestones_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             shutil.rmtree(run_tmp_dir, ignore_errors=True)
@@ -405,6 +416,7 @@ async def execute_deterministic_evaluation(
                     _sample_artifacts_progress_signature,
                     artifacts_dir,
                     report_json_path,
+                    private_eval_dir,
                 )
                 if cur_sig != last_progress_sig:
                     last_progress_sig = cur_sig
@@ -541,6 +553,9 @@ async def execute_deterministic_evaluation(
                     with suppress(OSError):
                         if run_tmp_dir.parent.is_dir() and not any(run_tmp_dir.parent.iterdir()):
                             run_tmp_dir.parent.rmdir()
+                    with suppress(OSError):
+                        if private_eval_dir.is_dir() and not any(private_eval_dir.iterdir()):
+                            private_eval_dir.rmdir()
 
     wall_seconds = max(0.001, prior_elapsed + (time.monotonic() - started_mono))
 
@@ -762,7 +777,9 @@ def _is_non_destructive_clean_exit(
 
 
 def _sample_artifacts_progress_signature(
-    artifacts_dir: Path, report_json_path: Path
+    artifacts_dir: Path,
+    report_json_path: Path,
+    private_eval_dir: Path | None = None,
 ) -> tuple[int, int]:
     total_bytes = latest_mtime = 0
     if report_json_path.is_file():
@@ -770,14 +787,15 @@ def _sample_artifacts_progress_signature(
             st = report_json_path.stat()
             total_bytes += st.st_size
             latest_mtime = max(latest_mtime, st.st_mtime_ns)
-    if artifacts_dir.is_dir():
-        with suppress(OSError):
-            for entry in artifacts_dir.rglob("*"):
-                with suppress(OSError):
-                    if entry.is_file():
-                        st = entry.stat()
-                        total_bytes += st.st_size
-                        latest_mtime = max(latest_mtime, st.st_mtime_ns)
+    for watched_dir in (artifacts_dir, private_eval_dir):
+        if watched_dir is not None and watched_dir.is_dir():
+            with suppress(OSError):
+                for entry in watched_dir.rglob("*"):
+                    with suppress(OSError):
+                        if entry.is_file():
+                            st = entry.stat()
+                            total_bytes += st.st_size
+                            latest_mtime = max(latest_mtime, st.st_mtime_ns)
     return total_bytes, latest_mtime
 
 

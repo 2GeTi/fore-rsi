@@ -2314,8 +2314,8 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         Public Custom Workflow SDK hook (`docs/workflows.md`): subclasses may override this async
         method; the default implementation runs `<session>/shared/on_mature_promoted.py` when
         present with `--session-dir`, `--exploration-id`, `--workspace` and `FRSI_SESSION_DIR`,
-        `FRSI_EXPLORATION_ID`, `FRSI_WORKSPACE`, `FRSI_ITEM_DIR`, and `FRSI_ARTIFACTS_DIR`
-        environment variables, capturing stdout/stderr atomically to
+        `FRSI_EXPLORATION_ID`, `FRSI_WORKSPACE`, `FRSI_ITEM_DIR`, `FRSI_ARTIFACTS_DIR`, and
+        `FRSI_PRIVATE_EVAL_DIR` environment variables, capturing stdout/stderr atomically to
         `<session>/runtime/hooks/on_mature_promoted-<id>.log` without rolling back promotion on
         non-zero exit.
         """

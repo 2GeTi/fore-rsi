@@ -28,7 +28,10 @@ from forersi.config import AgentConfig
 from forersi.reporting import BASELINE_ID
 from forersi.utils.process import is_pid_alive
 from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent
-from forersi.workflow_runtimes.evaluation.ladder import DeterministicEvalContract
+from forersi.workflow_runtimes.evaluation.ladder import (
+    DeterministicEvalContract,
+    private_eval_directory_for_item,
+)
 from forersi.workflow_runtimes.evaluation.report import (
     EXPERIMENT_REPORT_FILENAME,
     ExecutionMode,
@@ -159,13 +162,18 @@ class ExperimenterAgent(BaseAgent):
                     extra_flags += f", cleanup_command={lease.cleanup_command!r}"
                 if lease.last_cleanup_status:
                     extra_flags += f", last_cleanup_status={lease.last_cleanup_status!r}"
+                private_eval_dir = private_eval_directory_for_item(
+                    self.workflow.session_directory, eid
+                )
                 lines.append(
                     f"- Active lease `#{eid}` (`{item.name}`): units={list(lease.units)}, "
                     f"mode=`{lease.evaluation_mode}`"
                     f"{f', execution_mode=`{lease.execution_mode}`' if lease.execution_mode else ''}, "
                     f"pid={lease.pid}{extra_flags}, "
                     f"estimated_seconds={lease.estimated_seconds}, note={lease.note!r}, "
-                    f"artifacts=`{item_dir / 'artifacts'}`, report_json=`{item_dir / EXPERIMENT_REPORT_FILENAME}`"
+                    f"artifacts=`{item_dir / 'artifacts'}`, "
+                    f"private_eval_dir=`{private_eval_dir}`, "
+                    f"report_json=`{item_dir / EXPERIMENT_REPORT_FILENAME}`"
                 )
         return tuple(lines)
 
@@ -193,19 +201,23 @@ class ExperimenterAgent(BaseAgent):
         Pass `evaluation_contract` whenever the task's `EvaluationLadder` (`ladder={"rungs": [...]}`)
         runs via parameterized `shared/` commands consuming host-injected `FRSI_*` env vars
         (`FRSI_SESSION_DIR`, `FRSI_SHARED_DIR`, `FRSI_ITEM_DIR`, `FRSI_ARTIFACTS_DIR`,
-        `FRSI_REPORT_JSON`, `FRSI_MILESTONES_FILE`, `FRSI_WORKSPACE`, `FRSI_PARENT_WORKSPACE`,
-        `FRSI_RESIDENT_TOPOLOGY`, `FRSI_EXPECTED_EXECUTION_MODE`, `FRSI_TOPOLOGY_KEY`,
-        `FRSI_EXPLORATION_ID`, `FRSI_EVALUATION_MODE`, `FRSI_EVALUATION_RUNG`,
+        `FRSI_PRIVATE_EVAL_DIR`, `FRSI_REPORT_JSON`, `FRSI_MILESTONES_FILE`, `FRSI_WORKSPACE`,
+        `FRSI_PARENT_WORKSPACE`, `FRSI_RESIDENT_TOPOLOGY`, `FRSI_EXPECTED_EXECUTION_MODE`,
+        `FRSI_TOPOLOGY_KEY`, `FRSI_EXPLORATION_ID`, `FRSI_EVALUATION_MODE`, `FRSI_EVALUATION_RUNG`,
         `FRSI_EVALUATION_SCOPE`, `FRSI_LEASED_UNITS`, and `FRSI_UNIT_COUNT`, or `{workspace}` /
-        `{units}` / `{report_json}` placeholders) and atomically writing `ExperimentReportSubmission`
-        JSON to the file path `$FRSI_REPORT_JSON`, so the runtime's 0-token
-        `DeterministicEvalScheduler` and read-only integrity guard execute routine batches without
-        waking LLM turns (or pass `clear_evaluation_contract=True` when custom interactive
-        `Experimenter` orchestration is required). Pass `shared_file_updates` mapping target paths
-        under `shared/` to staged source files (`{"shared/run_eval.py": "runtime/eval_staging/..."}`)
-        to atomically replace sealed `shared/` scripts under the host's short write lock and re-seal
-        immediately. When updating `resource_units`, pass `[{"unit_id": ..., "description": ...}]`
-        describing only objective hardware or concurrency topology.
+        `{units}` / `{private_eval_dir}` / `{report_json}` placeholders) and atomically writing
+        `ExperimentReportSubmission` JSON to the file path `$FRSI_REPORT_JSON`, so the runtime's
+        0-token `DeterministicEvalScheduler` and read-only integrity guard execute routine batches
+        without waking LLM turns (or pass `clear_evaluation_contract=True` when custom interactive
+        `Experimenter` orchestration is required). Keep blind/unseen holdout splits under
+        `runtime/private_eval/splits/` (or an external read-only host path) sealed via
+        `readonly_paths`, route per-item blind holdout traces to `$FRSI_PRIVATE_EVAL_DIR`, and
+        emit only aggregate holdout scores in `$FRSI_ARTIFACTS_DIR` and `$FRSI_REPORT_JSON`. Pass
+        `shared_file_updates` mapping target paths under `shared/` to staged source files
+        (`{"shared/run_eval.py": "runtime/eval_staging/..."}`) to atomically replace sealed
+        `shared/` scripts under the host's short write lock and re-seal immediately. When updating
+        `resource_units`, pass `[{"unit_id": ..., "description": ...}]` describing only objective
+        hardware or concurrency topology.
         """
         self.require_tool_submission("complete_environment_study")
         if not self.workflow.runbook_path.is_file():
@@ -257,16 +269,17 @@ class ExperimenterAgent(BaseAgent):
     ) -> dict[str, object]:
         """Register, update, replace `shared/` files for, or clear the 0-token `DeterministicEvalContract`.
 
-        Contract commands receive all 17 `DETERMINISTIC_ENV_VAR_NAMES` (`FRSI_SESSION_DIR`,
-        `FRSI_SHARED_DIR`, `FRSI_ITEM_DIR`, `FRSI_ARTIFACTS_DIR`, `FRSI_REPORT_JSON` as the
-        output file path for `ExperimentReportSubmission` JSON, `FRSI_MILESTONES_FILE`,
-        `FRSI_WORKSPACE`, `FRSI_PARENT_WORKSPACE`, `FRSI_RESIDENT_TOPOLOGY`,
-        `FRSI_EXPECTED_EXECUTION_MODE`, `FRSI_TOPOLOGY_KEY`, `FRSI_EXPLORATION_ID`,
-        `FRSI_EVALUATION_MODE`, `FRSI_EVALUATION_RUNG`, `FRSI_EVALUATION_SCOPE`,
-        `FRSI_LEASED_UNITS`, and `FRSI_UNIT_COUNT`, plus matching `{workspace}` / `{units}` /
-        `{report_json}` placeholders). Pass `shared_file_updates={"shared/...": "<staged_path>"}`
-        (alone or alongside `evaluation_contract`) to atomically swap verified staged files into
-        sealed `shared/` paths and re-seal `ReadonlyIntegrityManifest` under a short write lock.
+        Contract commands receive all 18 `DETERMINISTIC_ENV_VAR_NAMES` (`FRSI_SESSION_DIR`,
+        `FRSI_SHARED_DIR`, `FRSI_ITEM_DIR`, `FRSI_ARTIFACTS_DIR`, `FRSI_PRIVATE_EVAL_DIR`,
+        `FRSI_REPORT_JSON` as the output file path for `ExperimentReportSubmission` JSON,
+        `FRSI_MILESTONES_FILE`, `FRSI_WORKSPACE`, `FRSI_PARENT_WORKSPACE`,
+        `FRSI_RESIDENT_TOPOLOGY`, `FRSI_EXPECTED_EXECUTION_MODE`, `FRSI_TOPOLOGY_KEY`,
+        `FRSI_EXPLORATION_ID`, `FRSI_EVALUATION_MODE`, `FRSI_EVALUATION_RUNG`,
+        `FRSI_EVALUATION_SCOPE`, `FRSI_LEASED_UNITS`, and `FRSI_UNIT_COUNT`, plus matching
+        `{workspace}` / `{units}` / `{private_eval_dir}` / `{report_json}` placeholders). Pass
+        `shared_file_updates={"shared/...": "<staged_path>"}` (alone or alongside
+        `evaluation_contract`) to atomically swap verified staged files into sealed `shared/` paths
+        and re-seal `ReadonlyIntegrityManifest` under a short write lock.
         """
         has_updates = evaluation_contract is not None or bool(shared_file_updates)
         if has_updates == bool(clear):

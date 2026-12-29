@@ -42,6 +42,7 @@ from forersi.utils.process import (
     terminate_local_pid_tree,
     terminate_process_tree,
 )
+from forersi.workflow_runtimes.evaluation.ladder import private_eval_directory_for_item
 from forersi.workflow_runtimes.evaluation.report import EXPERIMENT_REPORT_FILENAME
 from forersi.workflow_runtimes.exploration_pool import (
     EXPLORATION_DB_FILENAME,
@@ -838,7 +839,7 @@ async def run_lease_cleanup_command(
     topology_key: str | None = None,
     milestone_file: str | None = None,
 ) -> tuple[bool, str, Path]:
-    """Execute a lease's registered shell `cleanup_command` with all 17 `FRSI_*` env vars initialized."""
+    """Execute a lease's registered shell `cleanup_command` with all 18 `FRSI_*` env vars initialized."""
     eid = exploration_id.strip()
     log_path = _lease_cleanup_log_path(runtime_directory, eid)
     session_root = session_directory.resolve()
@@ -849,6 +850,9 @@ async def run_lease_cleanup_command(
     clean_units = [str(unit).strip() for unit in leased_units if str(unit).strip()]
     units_csv = ",".join(clean_units)
     unit_count_str = str(len(clean_units))
+    private_eval_str = str(
+        private_eval_directory_for_item(session_root, eid, item_directory=item_directory)
+    )
     if item_directory is not None:
         resolved_item = item_directory.resolve()
         item_dir_str = str(resolved_item)
@@ -877,6 +881,7 @@ async def run_lease_cleanup_command(
         "FRSI_SHARED_DIR": shared_dir_str,
         "FRSI_ITEM_DIR": item_dir_str,
         "FRSI_ARTIFACTS_DIR": artifacts_str,
+        "FRSI_PRIVATE_EVAL_DIR": private_eval_str,
         "FRSI_REPORT_JSON": report_str,
         "FRSI_MILESTONES_FILE": milestones_str,
         "FRSI_WORKSPACE": workspace_str,

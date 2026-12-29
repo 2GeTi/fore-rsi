@@ -40,6 +40,7 @@ from loguru import logger
 from forersi.reporting import BASELINE_ID
 from forersi.utils.paths import safe_expanduser, write_private_text
 from forersi.utils.process import BACKGROUND_PROCESS_FLAGS, terminate_process_tree
+from forersi.workflow_runtimes.evaluation.ladder import private_eval_directory_for_item
 from forersi.workflow_runtimes.exploration_pool import (
     canonical_valid_conditions,
     item_settlement_order_key,
@@ -80,6 +81,7 @@ MATURE_PROMOTION_HOOK_ENV_VARS: tuple[str, ...] = (
     "FRSI_WORKSPACE",
     "FRSI_ITEM_DIR",
     "FRSI_ARTIFACTS_DIR",
+    "FRSI_PRIVATE_EVAL_DIR",
 )
 MATURE_PROMOTION_HOOK_TIMEOUT_ENV_VAR = "FRSI_MATURE_HOOK_TIMEOUT_SECONDS"
 # Post-promotion hooks such as `shared/on_mature_promoted.py` may wait up to ~10 min
@@ -841,6 +843,9 @@ async def execute_default_mature_promotion_hook(
     )
     item_dir_str = str(workflow.exploration_pool.item_directory(eid, item.name).resolve())
     artifacts_dir_str = str((Path(item_dir_str) / "artifacts").resolve())
+    private_eval_dir_str = str(
+        private_eval_directory_for_item(workflow.session_directory, eid)
+    )
     timeout_seconds = runner.timeout_seconds(item)
     python_executable = _resolve_promotion_hook_python(workflow, item, script_path)
     cli_values = {
@@ -857,6 +862,7 @@ async def execute_default_mature_promotion_hook(
         "FRSI_WORKSPACE": workspace_str,
         "FRSI_ITEM_DIR": item_dir_str,
         "FRSI_ARTIFACTS_DIR": artifacts_dir_str,
+        "FRSI_PRIVATE_EVAL_DIR": private_eval_dir_str,
     }
     hook_env = {
         **os.environ,
@@ -909,6 +915,7 @@ async def execute_default_mature_promotion_hook(
             f"session_dir: {session_dir_str}",
             f"item_dir: {item_dir_str}",
             f"artifacts_dir: {artifacts_dir_str}",
+            f"private_eval_dir: {private_eval_dir_str}",
             f"workspace: {workspace_str}",
             f"timeout_seconds: {timeout_seconds}",
             "cancelled: True",
@@ -931,6 +938,7 @@ async def execute_default_mature_promotion_hook(
         f"session_dir: {session_dir_str}",
         f"item_dir: {item_dir_str}",
         f"artifacts_dir: {artifacts_dir_str}",
+        f"private_eval_dir: {private_eval_dir_str}",
         f"workspace: {workspace_str}",
         f"timeout_seconds: {timeout_seconds}",
         f"timed_out: {timed_out}",
