@@ -43,6 +43,8 @@ from forersi.workflow_runtimes.exploration_pool import (
 )
 from forersi.workflow_runtimes.exploration_pool.lineage_queries import (
     deduplicate_external_references,
+    extract_portable_cache_ref,
+    relativize_session_external_refs,
     transitive_non_baseline_ancestors,
 )
 from forersi.workflow_runtimes.exploration_pool.models import (
@@ -647,6 +649,7 @@ class ExplorerAgent(BaseAgent):
             clean_refs = _normalize_and_validate_external_refs(
                 external_refs,
                 is_baseline=is_baseline,
+                session_directory=self.workflow.session_directory,
                 literature_dir=self.workflow.shared_cache.literature_dir,
                 repos_dir=self.workflow.shared_cache.repos_dir,
             )
@@ -976,6 +979,7 @@ class ExplorerAgent(BaseAgent):
                 updates["external_refs"] = _normalize_and_validate_external_refs(
                     external_refs,
                     is_baseline=(eid == BASELINE_ID),
+                    session_directory=self.workflow.session_directory,
                     literature_dir=self.workflow.shared_cache.literature_dir,
                     repos_dir=self.workflow.shared_cache.repos_dir,
                 )
@@ -1932,47 +1936,38 @@ def _resolve_cached_external_ref_path(
     literature_dir: Path | None,
     repos_dir: Path | None,
 ) -> tuple[str | None, Path | None]:
-    """Return `('literature' | 'repos' | None, resolved_path)` for a `cache/{literature,repos}/...` ref."""
-    normalized = ref.replace("\\", "/").strip()
-    if normalized.startswith(("http://", "https://")):
+    """Return `('literature' | 'repos' | None, resolved_path)` via `extract_portable_cache_ref`."""
+    pair = extract_portable_cache_ref(
+        ref,
+        literature_dir=literature_dir,
+        repos_dir=repos_dir,
+    )
+    if pair is None:
         return None, None
-    lower = normalized.lower()
-    for kind, base_dir in (("literature", literature_dir), ("repos", repos_dir)):
-        marker = f"cache/{kind}/"
-        rel: str | None = None
-        if lower.startswith(marker):
-            rel = normalized[len(marker) :].lstrip("/")
-        elif (idx := lower.find(f"/{marker}")) >= 0:
-            rel = normalized[idx + len(marker) + 1 :].lstrip("/")
-        if rel is None:
-            continue
-        direct = safe_expanduser(normalized)
-        if direct is not None and direct.is_absolute():
-            if direct.exists():
-                return kind, direct
-            if base_dir is not None:
-                return kind, base_dir / rel
-            return kind, direct
-        if base_dir is not None:
-            return kind, base_dir / rel
-        return kind, direct or Path(normalized)
-    return None, None
+    kind, rel = pair
+    base_dir = literature_dir if kind == "literature" else repos_dir
+    return (kind, base_dir / rel) if base_dir is not None else (kind, Path(f"cache/{kind}/{rel}"))
 
 
 def _normalize_and_validate_external_refs(
     external_refs: Sequence[str] | None,
     *,
     is_baseline: bool,
+    session_directory: Path | None = None,
     literature_dir: Path | None = None,
     repos_dir: Path | None = None,
 ) -> list[str]:
-    """Normalize, verify on-disk `cache/` existence, reject stubs, and deduplicate `external_refs` by canonical ID."""
+    """Normalize to portable `cache/` paths, verify on-disk assets, and deduplicate `external_refs`."""
     cleaned = _normalize_text_entries(external_refs)
     if not is_baseline and cleaned:
         normalized: list[str] = []
         invalid: list[str] = []
         for raw_ref in cleaned:
-            canonical = normalize_external_reference(raw_ref)
+            canonical = normalize_external_reference(
+                raw_ref,
+                literature_dir=literature_dir,
+                repos_dir=repos_dir,
+            )
             if canonical is None:
                 invalid.append(raw_ref)
             elif canonical not in normalized:
@@ -2029,7 +2024,18 @@ def _normalize_and_validate_external_refs(
                 "LaTeX source, official tutorial, or shallow-cloned repository into "
                 "`cache/literature/` or `cache/repos/` and inspect its derivations or code before citing it."
             )
-        return deduplicate_external_references(normalized, repos_dir=repos_dir)
+        return deduplicate_external_references(
+            normalized,
+            literature_dir=literature_dir,
+            repos_dir=repos_dir,
+        )
+    if is_baseline and cleaned:
+        return relativize_session_external_refs(
+            cleaned,
+            session_dir=session_directory,
+            literature_dir=literature_dir,
+            repos_dir=repos_dir,
+        )
     return cleaned
 
 

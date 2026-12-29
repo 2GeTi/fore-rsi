@@ -41,8 +41,9 @@ from typing import TYPE_CHECKING
 from loguru import logger
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from forersi.config import WorkflowConfig
 from forersi.reporting import BASELINE_ID, compute_ancestors_map
-from forersi.utils.paths import write_private_text
+from forersi.utils.paths import is_foreign_os_path, read_json_object, write_private_text
 from forersi.workflow_runtimes.evaluation.report import (
     EXPERIMENT_REPORT_FILENAME,
     EXPERIMENT_REPORT_MARKDOWN_FILENAME,
@@ -60,6 +61,9 @@ from forersi.workflow_runtimes.exploration_pool.git_lineage import (
     NodeSnapshotRef,
     materialize_snapshot_ref_readonly,
     resolve_node_snapshot_ref,
+)
+from forersi.workflow_runtimes.exploration_pool.lineage_queries import (
+    relativize_session_external_refs,
 )
 from forersi.workflow_runtimes.exploration_pool.task_state import REFERENCE_LANDMARKS_FILENAME
 from forersi.workflow_runtimes.knowledge.markdown import validate_knowledge_markdown
@@ -81,6 +85,7 @@ from forersi.workflow_runtimes.knowledge.store import (
     INDEX_FILENAME,
     KNOWLEDGE_DIR_NAME,
 )
+from forersi.workflow_runtimes.monitoring.telemetry_snapshot import resolve_cache_subdirs
 from forersi.workflow_runtimes.types import RequiredText, SingleLineText
 from forersi.workflow_runtimes.workspaces.patches import apply_archived_workspace_patch
 from forersi.workflow_runtimes.workspaces.provisioning import (
@@ -812,6 +817,7 @@ def commit_reference_adoption(
                 )
                 for entry in src_item.reusable_contributions
             ]
+            ref_lit_dir, ref_repos_dir = _resolve_reference_cache_dirs(node.reference.directory)
             adopted_item = ExplorationItem.model_validate(
                 {
                     "exploration_id": node.new_id,
@@ -843,7 +849,12 @@ def commit_reference_adoption(
                     "required_units": src_item.required_units,
                     "target_metrics": adopted_targets,
                     "mechanism_family": src_item.mechanism_family,
-                    "external_refs": list(src_item.external_refs),
+                    "external_refs": relativize_session_external_refs(
+                        src_item.external_refs,
+                        session_dir=node.reference.directory,
+                        literature_dir=(workflow.shared_cache.literature_dir, ref_lit_dir),
+                        repos_dir=(workflow.shared_cache.repos_dir, ref_repos_dir),
+                    ),
                     "knowledge_refs": list(src_item.knowledge_refs),
                     "probe_command": adopted_probe_cmd,
                     "probe_summary": adopted_probe_summary,
@@ -931,6 +942,28 @@ def commit_reference_adoption(
 # ------------------------------------------------------------------
 # Workspace cloning, evidence remapping, and knowledge import helpers
 # ------------------------------------------------------------------
+
+
+def _resolve_reference_cache_dirs(reference_dir: Path) -> tuple[Path | str, Path | str]:
+    """Return `(literature_dir, repos_dir)` for `reference_dir`, preserving foreign-OS `cache_dir` verbatim."""
+    record_roots = (
+        reference_dir,
+        *([reference_dir.parent.parent] if reference_dir.parent.name == "subworkflows" else ()),
+    )
+    for root_dir in record_roots:
+        payload = read_json_object(
+            root_dir / WorkflowConfig.RUNTIME_DIR_NAME / WorkflowConfig.SESSION_RECORD_NAME
+        )
+        if (
+            payload is not None
+            and isinstance(raw_cache := payload.get("cache_dir"), str)
+            and (clean_cache := raw_cache.strip())
+        ):
+            if is_foreign_os_path(clean_cache):
+                trimmed = clean_cache.rstrip("/\\")
+                return f"{trimmed}/literature", f"{trimmed}/repos"
+            return resolve_cache_subdirs(reference_dir)
+    return resolve_cache_subdirs(reference_dir)
 
 
 def resolve_reference_node_source(

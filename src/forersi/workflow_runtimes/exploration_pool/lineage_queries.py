@@ -9,6 +9,8 @@ coupling graph analysis to SQLite connection management.
 
 from __future__ import annotations
 
+import os
+import posixpath
 import re
 import threading
 from collections import OrderedDict
@@ -18,6 +20,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from forersi.utils.paths import is_foreign_os_path, safe_expanduser
 from forersi.workflow_runtimes.evaluation.metrics import (
     BASELINE_ID,
     ComparisonKey,
@@ -56,6 +59,7 @@ __all__ = [
     "count_trailing_local_self_retirements",
     "count_trailing_zero_hardware_retirements",
     "deduplicate_external_references",
+    "extract_portable_cache_ref",
     "find_unabsorbed_adoptable_nodes",
     "format_synthesis_cadence_summary",
     "has_external_primary_grounding",
@@ -68,6 +72,7 @@ __all__ = [
     "map_superseded_parents",
     "measure_self_retire_escalation",
     "normalize_external_reference",
+    "relativize_session_external_refs",
     "summarize_research_grounding",
     "summarize_synthesis_cadence",
     "transitive_non_baseline_ancestors",
@@ -733,55 +738,147 @@ def _strip_trailing_parenthetical_notes(text: str) -> str:
     return cur
 
 
-def _has_valid_cache_external_subpath(normalized_slashes: str) -> bool:
-    """Return `True` only for non-empty `cache/repos/<asset>` or `cache/literature/<asset>` paths."""
-    if any(ch.isspace() for ch in normalized_slashes) or "://" in normalized_slashes:
-        return False
-    all_parts = [seg for seg in normalized_slashes.split("/") if seg]
-    if not all_parts or ".." in all_parts:
-        return False
-    lower = normalized_slashes.lower()
-    is_abs = normalized_slashes.startswith("/") or bool(re.match(r"^[a-zA-Z]:/", normalized_slashes))
-    for prefix in ("cache/repos/", "cache/literature/"):
+_PathRoots = Path | str | Sequence[Path | str] | None
+_WIN_DRIVE_RE = re.compile(r"^[a-zA-Z]:/")
+
+
+def _clean_portable_relpath(rel: str) -> str | None:
+    """Return a normalized non-empty POSIX relative path free of `..` and whitespace."""
+    trimmed = rel.strip("/")
+    if not trimmed or any(ch.isspace() for ch in trimmed):
+        return None
+    parts = [seg for seg in trimmed.split("/") if seg and seg != "."]
+    return "/".join(parts) if parts and ".." not in parts else None
+
+
+def _normalize_lexical_path(raw_path: str) -> tuple[str, bool]:
+    """Return `(normalized_slash_path, is_windows_path)` preserving relative suffix casing."""
+    stripped = raw_path.strip()
+    slashed = stripped.replace("\\", "/")
+    collapsed = re.sub(r"(?<!:)/{2,}", "/", slashed)
+    if _WIN_DRIVE_RE.match(slashed):
+        rest = posixpath.normpath("/" + collapsed[2:].lstrip("/"))
+        return f"{collapsed[:2].lower()}{rest}", True
+    if stripped.startswith("\\\\") or (
+        os.name == "nt" and slashed.startswith("//") and not slashed.startswith("///")
+    ):
+        return "//" + posixpath.normpath(collapsed.lstrip("/")), True
+    return posixpath.normpath(collapsed), False
+
+
+def _relative_subpath_under(candidate: Path | str, base: Path | str) -> str | None:
+    """Return a clean POSIX relative path when `candidate` lies strictly under `base`."""
+    cand_raw, base_raw = str(candidate).strip(), str(base).strip()
+    if not cand_raw or not base_raw:
+        return None
+    cand_norm, cand_win = _normalize_lexical_path(cand_raw)
+    base_norm, base_win = _normalize_lexical_path(base_raw)
+    base_prefix = base_norm.rstrip("/") + "/"
+    matched = (
+        cand_norm.lower().startswith(base_prefix.lower())
+        if (cand_win or base_win)
+        else cand_norm.startswith(base_prefix)
+    )
+    if matched and (clean := _clean_portable_relpath(cand_norm[len(base_prefix) :])):
+        return clean
+    if is_foreign_os_path(cand_raw) or is_foreign_os_path(base_raw) or (
+        os.name != "nt" and (cand_win or base_win)
+    ):
+        return None
+    cand_path, base_path = safe_expanduser(cand_raw), safe_expanduser(base_raw)
+    if cand_path is None or base_path is None:
+        return None
+    cand_variants, base_variants = [cand_path], [base_path]
+    with suppress(OSError, ValueError):
+        cand_variants.append(cand_path.resolve())
+    with suppress(OSError, ValueError):
+        base_variants.append(base_path.resolve())
+    for cand in cand_variants:
+        for root in base_variants:
+            with suppress(ValueError):
+                if clean := _clean_portable_relpath(cand.relative_to(root).as_posix()):
+                    return clean
+    return None
+
+
+def _nonempty_roots(roots: _PathRoots) -> tuple[Path | str, ...]:
+    """Normalize a single root or sequence of roots to non-empty entries."""
+    seq = (roots,) if isinstance(roots, (Path, str)) else (roots or ())
+    return tuple(r for r in seq if r and str(r).strip())
+
+
+def extract_portable_cache_ref(
+    normalized_slashes: str,
+    *,
+    literature_dir: _PathRoots = None,
+    repos_dir: _PathRoots = None,
+) -> tuple[str, str] | None:
+    """Return `('literature' | 'repos', '<relpath>')` for a valid `SharedCache` path."""
+    if "://" in normalized_slashes:
+        return None
+    raw_stripped = normalized_slashes.strip()
+    trimmed = raw_stripped.replace("\\", "/")
+    while trimmed.startswith("./"):
+        trimmed = trimmed[2:]
+    if not trimmed or ".." in trimmed.split("/"):
+        return None
+    is_abs = trimmed.startswith(("/", "~/")) or bool(_WIN_DRIVE_RE.match(trimmed))
+    lit_roots, repo_roots = _nonempty_roots(literature_dir), _nonempty_roots(repos_dir)
+    has_explicit_roots = bool(lit_roots or repo_roots)
+    if is_abs or trimmed.startswith("~"):
+        for kind, roots in (("literature", lit_roots), ("repos", repo_roots)):
+            for base_dir in roots:
+                if (rel := _relative_subpath_under(raw_stripped, base_dir)) is not None:
+                    return (kind, rel)
+    lower = trimmed.lower()
+    for kind in ("repos", "literature"):
+        prefix = f"cache/{kind}/"
         tail: str | None = None
         if lower.startswith(prefix):
-            tail = normalized_slashes[len(prefix) :].strip("/")
-        elif is_abs and (idx := lower.find(f"/{prefix}")) >= 0:
-            prefix_parts = [seg.lower() for seg in normalized_slashes[:idx].split("/") if seg]
-            if prefix_parts and prefix_parts[-1] in _SESSION_INTERNAL_CACHE_PARENT_DIRS:
-                return False
-            if len(prefix_parts) >= 2 and prefix_parts[-2] in _SESSION_INTERNAL_CACHE_GRANDPARENT_DIRS:
-                return False
-            tail = normalized_slashes[idx + len(prefix) + 1 :].strip("/")
-        if tail is not None:
-            parts = [seg for seg in tail.split("/") if seg]
-            return bool(parts) and any(seg != "." for seg in parts)
-    return False
+            tail = trimmed[len(prefix) :]
+        elif not has_explicit_roots and is_abs and (idx := lower.find(f"/{prefix}")) >= 0:
+            prefix_parts = [seg.lower() for seg in trimmed[:idx].split("/") if seg]
+            if (prefix_parts and prefix_parts[-1] in _SESSION_INTERNAL_CACHE_PARENT_DIRS) or (
+                len(prefix_parts) >= 2
+                and prefix_parts[-2] in _SESSION_INTERNAL_CACHE_GRANDPARENT_DIRS
+            ):
+                return None
+            tail = trimmed[idx + len(prefix) + 1 :]
+        if tail is not None and (clean := _clean_portable_relpath(tail)):
+            return (kind, clean)
+    return None
 
 
-def normalize_external_reference(ref: str) -> str | None:
-    """Extract and validate a canonical external URL, paper/repo ID, or `cache/{repos,literature}/<asset>`.
-
-    Strips outer quotes/backticks, Markdown `[label](url)` wrappers, and trailing English ` (...)`
-    or Chinese `（...）` annotations while rejecting local workspace paths, bare `cache/` relative
-    paths outside `cache/{repos,literature}/<asset>`, and path traversal segments.
-    """
+def _unwrap_external_ref_core(ref: str) -> str:
+    """Strip surrounding quotes/backticks, Markdown link wrappers, and trailing notes."""
     cleaned = " ".join(str(ref).split()).strip().strip("`'\"").strip()
     if not cleaned:
-        return None
+        return ""
     stripped_outer = _strip_trailing_parenthetical_notes(cleaned).strip().strip("`'\"").strip()
     if md_match := _MARKDOWN_LINK_RE.match(stripped_outer):
         stripped_outer = (md_match.group(1) or md_match.group(2) or "").strip()
-    core = _strip_trailing_parenthetical_notes(stripped_outer).strip().strip("`'\"").strip()
+    return _strip_trailing_parenthetical_notes(stripped_outer).strip().strip("`'\"").strip()
+
+
+def normalize_external_reference(
+    ref: str,
+    *,
+    literature_dir: _PathRoots = None,
+    repos_dir: _PathRoots = None,
+) -> str | None:
+    """Extract and validate a canonical external URL, paper/repo ID, or portable `cache/{repos,literature}/<asset>`."""
+    core = _unwrap_external_ref_core(ref)
     if not core:
         return None
-    normalized_slashes = core.replace("\\", "/")
-    if _has_valid_cache_external_subpath(normalized_slashes):
-        return normalized_slashes
+    if cache_pair := extract_portable_cache_ref(
+        core, literature_dir=literature_dir, repos_dir=repos_dir
+    ):
+        return f"cache/{cache_pair[0]}/{cache_pair[1]}"
     if _EXPLICIT_EXTERNAL_ID_RE.match(core):
         return core
-    if normalized_slashes.startswith(("/", "./", "../", "~/")) or re.match(
-        r"^[a-zA-Z]:/", normalized_slashes
+    normalized_slashes = core.replace("\\", "/")
+    if normalized_slashes.startswith(("/", "./", "../", "~/")) or _WIN_DRIVE_RE.match(
+        normalized_slashes
     ):
         return None
     match = _GITHUB_ORG_REPO_SHORTHAND_RE.match(core)
@@ -790,10 +887,47 @@ def normalize_external_reference(ref: str) -> str | None:
     org, repo = match.group(1), match.group(2)
     if org.lower() in _LOCAL_TOP_SEGMENTS:
         return None
-    repo_base = repo.removesuffix(".git")
-    if Path(repo_base).suffix.lower() in _SOURCE_FILE_EXTENSIONS:
+    if Path(repo.removesuffix(".git")).suffix.lower() in _SOURCE_FILE_EXTENSIONS:
         return None
     return core
+
+
+def relativize_session_external_refs(
+    refs: Sequence[str],
+    *,
+    session_dir: Path | str | None = None,
+    literature_dir: _PathRoots = None,
+    repos_dir: _PathRoots = None,
+) -> list[str]:
+    """Rewrite `SharedCache` or session-local absolute paths into portable relative paths without rejecting free text."""
+    result: list[str] = []
+    has_explicit_roots = bool(_nonempty_roots(literature_dir) or _nonempty_roots(repos_dir))
+    for raw_ref in refs:
+        cleaned = " ".join(str(raw_ref).split()).strip()
+        if not cleaned:
+            continue
+        core = _unwrap_external_ref_core(cleaned)
+        slashed = core.replace("\\", "/")
+        is_abs = slashed.startswith(("/", "~/")) or bool(_WIN_DRIVE_RE.match(slashed))
+        item: str | None = None
+        if has_explicit_roots and core and (
+            cache_pair := extract_portable_cache_ref(
+                core, literature_dir=literature_dir, repos_dir=repos_dir
+            )
+        ):
+            item = f"cache/{cache_pair[0]}/{cache_pair[1]}"
+        if item is None and is_abs and session_dir:
+            item = _relative_subpath_under(core, session_dir)
+        if item is None:
+            item = (
+                normalize_external_reference(
+                    cleaned, literature_dir=literature_dir, repos_dir=repos_dir
+                )
+                or cleaned
+            )
+        if item not in result:
+            result.append(item)
+    return result
 
 
 _ARXIV_NEW_OR_OLD_ID_RE = re.compile(
@@ -827,20 +961,6 @@ _REPO_SHORTHAND_EXTRACT_RE = re.compile(
     re.IGNORECASE,
 )
 _GIT_ORIGIN_URL_RE = re.compile(r"^\s*url\s*=\s*(\S+)\s*$", re.MULTILINE)
-
-
-def _extract_cache_relpath(normalized_slashes: str) -> tuple[str, str] | None:
-    """Return `('literature' | 'repos', '<relpath>')` when `normalized_slashes` points into `SharedCache`."""
-    lower = normalized_slashes.lower()
-    for kind in ("literature", "repos"):
-        prefix = f"cache/{kind}/"
-        if lower.startswith(prefix):
-            rel = normalized_slashes[len(prefix) :].strip("/")
-            return (kind, rel) if rel else None
-        if (idx := lower.find(f"/{prefix}")) >= 0:
-            rel = normalized_slashes[idx + len(prefix) + 1 :].strip("/")
-            return (kind, rel) if rel else None
-    return None
 
 
 def _read_cached_repo_origin_url(repo_path: Path) -> str | None:
@@ -881,6 +1001,7 @@ def _read_cached_repo_origin_url(repo_path: Path) -> str | None:
 def canonical_external_reference_key(
     ref: str,
     *,
+    literature_dir: Path | None = None,
     repos_dir: Path | None = None,
 ) -> str:
     """Return a canonical paper/repo identity key so paired URL + `cache/` refs deduplicate cleanly.
@@ -890,7 +1011,10 @@ def canonical_external_reference_key(
     URLs/shorthands/cached clones (`github:<org>/<repo>`), and duplicate `cache/{literature,repos}`
     paths into one deterministic key.
     """
-    normalized = normalize_external_reference(ref) or " ".join(str(ref).split()).strip()
+    normalized = (
+        normalize_external_reference(ref, literature_dir=literature_dir, repos_dir=repos_dir)
+        or " ".join(str(ref).split()).strip()
+    )
     if not normalized:
         return ""
     norm_slashes = normalized.replace("\\", "/")
@@ -907,23 +1031,31 @@ def canonical_external_reference_key(
     if oa_match := _OPENALEX_EXTRACT_RE.search(norm_slashes):
         return f"openalex:{oa_match.group(1).upper()}"
 
-    if cache_pair := _extract_cache_relpath(norm_slashes):
+    if cache_pair := extract_portable_cache_ref(
+        norm_slashes,
+        literature_dir=literature_dir,
+        repos_dir=repos_dir,
+    ):
         kind, rel = cache_pair
         if kind == "literature":
             stem = Path(rel).name
-            if lit_arxiv := _CACHE_FILENAME_ARXIV_ID_RE.search(stem):
+            if lit_arxiv := (
+                _CACHE_FILENAME_ARXIV_ID_RE.search(stem) or _CACHE_FILENAME_ARXIV_ID_RE.search(rel)
+            ):
                 return f"arxiv:{lit_arxiv.group(1).lower()}"
             return f"cache:literature/{rel.lower()}"
         if kind == "repos" and repos_dir is not None:
-            repo_cand = Path(norm_slashes) if Path(norm_slashes).is_absolute() else (repos_dir / rel)
-            if not repo_cand.is_dir():
-                repo_cand = repos_dir / rel
-            if repo_cand.is_dir():
-                origin_url = _read_cached_repo_origin_url(repo_cand)
-                if origin_url:
-                    origin_key = canonical_external_reference_key(origin_url)
-                    if origin_key:
-                        return origin_key
+            resolved_repos = safe_expanduser(repos_dir)
+            if resolved_repos is not None:
+                repo_cand = resolved_repos / rel
+                while repo_cand != resolved_repos and repo_cand != repo_cand.parent:
+                    if repo_cand.is_dir():
+                        origin_url = _read_cached_repo_origin_url(repo_cand)
+                        if origin_url:
+                            origin_key = canonical_external_reference_key(origin_url)
+                            if origin_key:
+                                return origin_key
+                    repo_cand = repo_cand.parent
         return f"cache:repos/{rel.lower()}"
 
     if host_match := _CODE_HOST_URL_RE.match(norm_slashes):
@@ -963,6 +1095,7 @@ def canonical_external_reference_key(
 def deduplicate_external_references(
     refs: Sequence[str],
     *,
+    literature_dir: Path | None = None,
     repos_dir: Path | None = None,
 ) -> list[str]:
     """Deduplicate normalized external references by canonical paper/repo ID preserving first-seen order."""
@@ -970,10 +1103,18 @@ def deduplicate_external_references(
     seen_keys: set[str] = set()
     repo_basenames_seen: set[str] = set()
     for raw_ref in refs:
-        canonical = normalize_external_reference(raw_ref)
+        canonical = normalize_external_reference(
+            raw_ref,
+            literature_dir=literature_dir,
+            repos_dir=repos_dir,
+        )
         if canonical is None:
             continue
-        key = canonical_external_reference_key(canonical, repos_dir=repos_dir)
+        key = canonical_external_reference_key(
+            canonical,
+            literature_dir=literature_dir,
+            repos_dir=repos_dir,
+        )
         if not key or key in seen_keys:
             continue
         # Also collapse `cache/repos/<repo>` against an already-listed `github:<org>/<repo>` when
