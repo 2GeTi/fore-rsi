@@ -49,9 +49,6 @@ VERIFY_LOCK_TIMEOUT_SECONDS = 3600.0
 DEFAULT_LOCAL_CARGO_JOBS = "2"
 DEFAULT_REMOTE_CARGO_JOBS = "24"
 DEFAULT_REMOTE_PYTEST_MAX_WORKERS = 16
-REMOTE_WORKSPACE_RETENTION_HOURS = 24
-REMOTE_MAX_UNLOCKED_BUILD_CACHES = 4
-REMOTE_STAGING_GRACE_SECONDS = 900
 MAX_AGENTS_MD_BYTES = 23_500
 SPDX_MARKER = "SPDX-License-Identifier: Apache-2.0"
 
@@ -90,6 +87,7 @@ RSYNC_EXCLUDES: tuple[str, ...] = (
     "node_modules",
     ".astro",
     "*.tgz",
+    "*.py[cod]",
 )
 FORBIDDEN_REMOTE_ROOT_PREFIXES: tuple[str, ...] = (
     "/home",
@@ -305,7 +303,9 @@ def run_full_local_verification(
         finally:
             cleanup_temporary_build_dirs(resolved_root)
 
-    stray = list_stray_build_artifacts(resolved_root)
+    from forersi.workflow_runtimes.workflow_check.hygiene import find_stray_build_artifacts
+
+    stray = find_stray_build_artifacts(resolved_root)
     if stray:
         sys.stderr.write(f"FAILED [clean-tree] leftover build artifacts: {stray}\n")
         return 1
@@ -325,7 +325,7 @@ def run_fast_pulse_check(
     if target_src_dir.is_dir() and str(target_src_dir) not in sys.path:
         sys.path.insert(0, str(target_src_dir))
 
-    from forersi.workflow_runtimes.host_pulse import run_host_fast_pulse
+    from forersi.workflow_runtimes.monitoring.host_pulse import run_host_fast_pulse
     from forersi.workflows.maintain.default.state_machine import scan_orphan_new_files
 
     base_ref = resolve_git_merge_base(resolved_root)
@@ -379,7 +379,7 @@ def check_repo_hygiene(root_directory: Path) -> list[str]:
     if target_src_dir.is_dir() and str(target_src_dir) not in sys.path:
         sys.path.insert(0, str(target_src_dir))
 
-    from forersi.workflow_runtimes.hygiene import check_workflow_hygiene
+    from forersi.workflow_runtimes.workflow_check.hygiene import check_workflow_hygiene
 
     violations: list[str] = []
     python_and_template_targets = [
@@ -409,14 +409,14 @@ def check_repo_hygiene(root_directory: Path) -> list[str]:
     if (resolved_root / "src" / "forersi" / "workflows").is_dir():
         from forersi.workflow_runtimes.workflow_check import verify_all_builtin_workflows
 
-        for bundle in verify_all_builtin_workflows().values():
+        for bundle in verify_all_builtin_workflows(skip_package_hygiene=True).values():
             violations.extend(bundle.violations)
     return violations
 
 
 def check_spdx_headers(resolved_root: Path) -> list[str]:
     """Verify Apache-2.0 SPDX headers on ForeRSI-owned Python, Rust, and documentation files."""
-    from forersi.workflow_runtimes.hygiene import has_excluded_directory
+    from forersi.workflow_runtimes.workflow_check.hygiene import has_excluded_directory
 
     violations: list[str] = []
     scan_specs: tuple[tuple[str, tuple[str, ...]], ...] = (
@@ -425,7 +425,7 @@ def check_spdx_headers(resolved_root: Path) -> list[str]:
         ("tests", (".py",)),
         ("docs", (".md",)),
         ("knowledge", (".md", ".py")),
-        ("src/forersi/workflows/principles", (".md",)),
+        ("src/forersi/workflow_runtimes/standards", (".md",)),
         ("terminal/src/client/shell/sidebar_fore_rsi", (".rs",)),
     )
     explicit_spdx_files: tuple[str, ...] = ("terminal/src/app/workflow_panes.rs",)
@@ -479,7 +479,7 @@ def check_spdx_headers(resolved_root: Path) -> list[str]:
 
 def check_builtin_workflow_readmes(resolved_root: Path) -> list[str]:
     """Verify every built-in workflow package under `src/forersi/workflows/` maintains a sibling `README.md`."""
-    from forersi.workflow_runtimes.hygiene import has_excluded_directory
+    from forersi.workflow_runtimes.workflow_check.hygiene import has_excluded_directory
 
     workflows_root = resolved_root / "src" / "forersi" / "workflows"
     if not workflows_root.is_dir():
@@ -508,7 +508,7 @@ def check_builtin_workflow_readmes(resolved_root: Path) -> list[str]:
 
 def check_bilingual_counterparts(resolved_root: Path) -> list[str]:
     """Verify every tracked `docs/*.md` or `tasks/**/*.md` file has its `_zh.md` / `.md` pair."""
-    from forersi.workflow_runtimes.hygiene import has_excluded_directory
+    from forersi.workflow_runtimes.workflow_check.hygiene import has_excluded_directory
 
     violations: list[str] = []
     for rel_dir in ("docs", "tasks"):
@@ -714,6 +714,7 @@ def resolve_and_prepare_remote_root(
         f"{shlex.quote(normalized_root + '/dev-workspaces/forersi-verify')} "
         f"{shlex.quote(normalized_root + '/.cache_home/forersi/worktree-build/' + slug + '/cargo-target')} "
         f"{shlex.quote(normalized_root + '/.cache_home/forersi/worktree-build/' + slug + '/zig-cache')} "
+        f"{shlex.quote(normalized_root + '/.cache_home/forersi/terminal-bin')} "
         f"{shlex.quote(normalized_root + '/.cache_home/pre-commit')} "
         f"{shlex.quote(normalized_root + '/.cache_home/uv')} "
         f"{shlex.quote(normalized_root + '/.cache_home/uv-tools')} "
@@ -721,7 +722,6 @@ def resolve_and_prepare_remote_root(
         f"{shlex.quote(normalized_root + '/.cache_home/matplotlib')} "
         f"{shlex.quote(normalized_root + '/.cache_home/xdg-data')} "
         f"{shlex.quote(normalized_root + '/.cache_home/xdg-state')}; "
-        f"touch {shlex.quote(remote_workspace + '.staging')}; "
         f"mount_target=$(df -Pk {quoted_root} | awk 'NR==2 {{print $NF}}'); "
         f"avail_kb=$(df -Pk {quoted_root} | awk 'NR==2 {{print $4}}'); "
         'if [ "$mount_target" = "/home" ] || [ "${mount_target#/home/}" != "$mount_target" ] || '
@@ -744,547 +744,90 @@ def resolve_and_prepare_remote_root(
     return normalized_root
 
 
-_REMOTE_LOCK_HELPERS_PYTHON = """
-def owned_lstat(path: Path) -> os.stat_result | None:
-    try:
-        st = os.lstat(path)
-    except OSError:
-        return None
-    return st if st.st_uid == uid else None
-
-
-def is_actively_staging(staging_file: Path) -> bool:
-    st = owned_lstat(staging_file)
-    return st is not None and (now - st.st_mtime) < staging_grace_seconds
-
-
-def is_lock_held(lock_file: Path) -> bool:
-    if owned_lstat(lock_file) is None:
-        return False
-    try:
-        fd = os.open(str(lock_file), os.O_RDWR)
-    except FileNotFoundError:
-        return False
-    except OSError:
-        return True
-    try:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
-            return True
-        return False
-    finally:
-        with suppress(OSError):
-            os.close(fd)
-"""
-
-REMOTE_CACHE_RECLAIM_PYTHON = (
-    """from __future__ import annotations
-
-import fcntl
-import os
-import shutil
-import stat
-import sys
-import time
-from contextlib import suppress
-from pathlib import Path
-
-remote_root = Path(sys.argv[1])
-active_slug = sys.argv[2]
-max_age_seconds = float(sys.argv[3]) * 3600.0
-max_unlocked_caches = int(sys.argv[4])
-staging_grace_seconds = float(sys.argv[5])
-
-ws_root = remote_root / "dev-workspaces" / "forersi-verify"
-cache_root = remote_root / ".cache_home" / "forersi" / "worktree-build"
-uid = os.geteuid()
-now = time.time()
-"""
-    + _REMOTE_LOCK_HELPERS_PYTHON
-    + """
-def remove_owned_path(path: Path) -> None:
-    st = owned_lstat(path)
-    if st is None:
-        return
-    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
-        try:
-            path.unlink()
-        except OSError:
-            pass
-        return
-
-    def on_rm_error(func, failed_path, _exc_info):
-        try:
-            failed_st = os.lstat(failed_path)
-            if failed_st.st_uid != uid:
-                return
-            parent = os.path.dirname(failed_path)
-            if parent:
-                parent_st = os.lstat(parent)
-                if parent_st.st_uid == uid and not stat.S_ISLNK(parent_st.st_mode):
-                    os.chmod(parent, parent_st.st_mode | 0o700)
-            if not stat.S_ISLNK(failed_st.st_mode):
-                os.chmod(failed_path, failed_st.st_mode | 0o700)
-            func(failed_path)
-        except OSError:
-            pass
-
-    shutil.rmtree(path, onerror=on_rm_error)
-
-
-ws_root.mkdir(parents=True, exist_ok=True)
-try:
-    gc_lock_fd = os.open(str(ws_root / ".reclaim.lock"), os.O_CREAT | os.O_RDWR, 0o600)
-except OSError:
-    raise SystemExit(0)
-
-try:
-    try:
-        fcntl.flock(gc_lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
-        raise SystemExit(0)
-
-    candidate_slugs: set[str] = set()
-    if ws_root.is_dir():
-        for entry in ws_root.iterdir():
-            name = entry.name
-            if not name or name.startswith(".") or owned_lstat(entry) is None:
-                continue
-            if name.endswith(".lock"):
-                slug = name[:-5]
-            elif name.endswith(".staging"):
-                slug = name[:-8]
-            else:
-                slug = name
-            if slug and not slug.startswith(".") and "/" not in slug:
-                candidate_slugs.add(slug)
-
-    if cache_root.is_dir():
-        for entry in cache_root.iterdir():
-            name = entry.name
-            if not name or name.startswith(".") or "/" in name or owned_lstat(entry) is None:
-                continue
-            candidate_slugs.add(name)
-
-    unlocked_entries: list[tuple[float, str]] = []
-    stray_slugs: list[str] = []
-
-    for slug in sorted(candidate_slugs):
-        if slug == active_slug:
-            continue
-        ws_dir = ws_root / slug
-        cache_dir = cache_root / slug
-        lock_file = ws_root / f"{slug}.lock"
-        staging_file = ws_root / f"{slug}.staging"
-
-        foreign_entry = False
-        for guarded in (ws_dir, cache_dir, lock_file, staging_file):
-            try:
-                raw_st = os.lstat(guarded)
-            except FileNotFoundError:
-                continue
-            except OSError:
-                foreign_entry = True
-                break
-            if raw_st.st_uid != uid:
-                foreign_entry = True
-                break
-        if foreign_entry or is_actively_staging(staging_file) or is_lock_held(lock_file):
-            continue
-
-        ws_st = owned_lstat(ws_dir)
-        cache_st = owned_lstat(cache_dir)
-        has_dir = (ws_st is not None and stat.S_ISDIR(ws_st.st_mode)) or (
-            cache_st is not None and stat.S_ISDIR(cache_st.st_mode)
-        )
-        if not has_dir:
-            stray_slugs.append(slug)
-            continue
-
-        mtimes = [
-            pst.st_mtime
-            for probe in (
-                ws_dir,
-                lock_file,
-                cache_dir,
-                cache_dir / "cargo-target",
-                cache_dir / "zig-cache",
-            )
-            if (pst := owned_lstat(probe)) is not None
-        ]
-        unlocked_entries.append((max(mtimes) if mtimes else 0.0, slug))
-
-    unlocked_entries.sort(key=lambda item: (-item[0], item[1]))
-    to_reclaim = list(stray_slugs)
-    for idx, (last_mtime, slug) in enumerate(unlocked_entries):
-        if idx >= max_unlocked_caches or (now - last_mtime) > max_age_seconds:
-            to_reclaim.append(slug)
-
-    for slug in to_reclaim:
-        if slug == active_slug:
-            continue
-        ws_dir = ws_root / slug
-        cache_dir = cache_root / slug
-        lock_file = ws_root / f"{slug}.lock"
-        staging_file = ws_root / f"{slug}.staging"
-        if is_actively_staging(staging_file):
-            continue
-        lock_existed = owned_lstat(lock_file) is not None
-        try:
-            lock_fd = os.open(str(lock_file), os.O_CREAT | os.O_RDWR, 0o600)
-        except OSError:
-            continue
-        try:
-            try:
-                fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except OSError:
-                continue
-            if is_actively_staging(staging_file):
-                if not lock_existed:
-                    remove_owned_path(lock_file)
-                continue
-            remove_owned_path(ws_dir)
-            remove_owned_path(cache_dir)
-            remove_owned_path(staging_file)
-            remove_owned_path(lock_file)
-        finally:
-            try:
-                os.close(lock_fd)
-            except OSError:
-                pass
-finally:
-    try:
-        os.close(gc_lock_fd)
-    except OSError:
-        pass
-"""
-)
-
-REMOTE_BUILD_CACHE_SEED_PYTHON = (
-    """from __future__ import annotations
-
-import fcntl
-import os
-import shutil
-import stat
-import subprocess
-import sys
-import time
-from contextlib import suppress
-from pathlib import Path
-
-remote_root = Path(sys.argv[1])
-active_slug = sys.argv[2]
-staging_grace_seconds = float(sys.argv[3])
-
-ws_root = remote_root / "dev-workspaces" / "forersi-verify"
-cache_root = remote_root / ".cache_home" / "forersi" / "worktree-build"
-dst_dir = cache_root / active_slug
-uid = os.geteuid()
-now = time.time()
-"""
-    + _REMOTE_LOCK_HELPERS_PYTHON
-    + """
-def has_cargo_artifacts(cargo_dir: Path) -> bool:
-    for probe in (cargo_dir / "release" / ".fingerprint", cargo_dir / "debug" / ".fingerprint"):
-        if probe.is_dir():
-            try:
-                if any(probe.iterdir()):
-                    return True
-            except OSError:
-                continue
-    for sub in cargo_dir.glob("*/release/.fingerprint"):
-        if sub.is_dir():
-            try:
-                if any(sub.iterdir()):
-                    return True
-            except OSError:
-                continue
-    return False
-
-
-def has_zig_artifacts(zig_dir: Path) -> bool:
-    probe = zig_dir / "o"
-    if not probe.is_dir():
-        return False
-    try:
-        return any(probe.iterdir())
-    except OSError:
-        return False
-
-
-dst_cargo = dst_dir / "cargo-target"
-dst_zig = dst_dir / "zig-cache"
-need_cargo = not has_cargo_artifacts(dst_cargo)
-need_zig = not has_zig_artifacts(dst_zig)
-if (not need_cargo and not need_zig) or not cache_root.is_dir():
-    raise SystemExit(0)
-
-candidates: list[tuple[float, str, Path]] = []
-for entry in cache_root.iterdir():
-    slug = entry.name
-    if not slug or slug.startswith(".") or slug == active_slug:
-        continue
-    st = owned_lstat(entry)
-    if st is None or not stat.S_ISDIR(st.st_mode):
-        continue
-    if is_actively_staging(ws_root / f"{slug}.staging") or is_lock_held(ws_root / f"{slug}.lock"):
-        continue
-    mtimes = [
-        pst.st_mtime
-        for p in (entry, entry / "cargo-target", entry / "zig-cache")
-        if (pst := owned_lstat(p)) is not None
-    ]
-    candidates.append((max(mtimes) if mtimes else st.st_mtime, slug, entry))
-
-candidates.sort(key=lambda item: (-item[0], item[1]))
-
-
-def copy_tree_reflink(src: Path, dst: Path, *, skip_names: set[str]) -> bool:
-    dst.mkdir(parents=True, exist_ok=True)
-    copied = False
-    for child in src.iterdir():
-        if child.name in skip_names or owned_lstat(child) is None:
-            continue
-        target = dst / child.name
-        if target.exists():
-            continue
-        proc = subprocess.run(
-            ["cp", "-a", "--reflink=auto", str(child), str(target)],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            check=False,
-        )
-        if proc.returncode != 0:
-            if child.is_dir() and not child.is_symlink():
-                shutil.copytree(child, target, symlinks=True, dirs_exist_ok=True)
-            else:
-                shutil.copy2(child, target, follow_symlinks=False)
-        copied = True
-    return copied
-
-
-for _, slug, sib_dir in candidates:
-    lock_file = ws_root / f"{slug}.lock"
-    lock_existed = owned_lstat(lock_file) is not None
-    try:
-        lock_fd = os.open(str(lock_file), os.O_CREAT | os.O_RDWR, 0o600)
-    except OSError:
-        continue
-    try:
-        try:
-            fcntl.flock(lock_fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
-        except OSError:
-            continue
-        if is_actively_staging(ws_root / f"{slug}.staging"):
-            continue
-        if need_zig and has_zig_artifacts(sib_dir / "zig-cache"):
-            if copy_tree_reflink(sib_dir / "zig-cache", dst_zig, skip_names={"tmp"}):
-                need_zig = False
-                sys.stdout.write(f"==> [verify-remote] Seeded warm zig-cache from `{slug}`.\\n")
-        if need_cargo and has_cargo_artifacts(sib_dir / "cargo-target"):
-            if copy_tree_reflink(
-                sib_dir / "cargo-target",
-                dst_cargo,
-                skip_names={".cargo-lock", "tmp", "incremental"},
-            ):
-                for inc_dir in dst_cargo.rglob("incremental"):
-                    if inc_dir.is_dir() and not inc_dir.is_symlink():
-                        shutil.rmtree(inc_dir, ignore_errors=True)
-                for cargo_lock in dst_cargo.rglob(".cargo-lock"):
-                    cargo_lock.unlink(missing_ok=True)
-                need_cargo = False
-                sys.stdout.write(f"==> [verify-remote] Seeded warm cargo-target from `{slug}`.\\n")
-        sys.stdout.flush()
-    finally:
-        with suppress(OSError):
-            os.close(lock_fd)
-        if not lock_existed:
-            with suppress(OSError):
-                lock_file.unlink(missing_ok=True)
-    if not need_cargo and not need_zig:
-        break
-"""
-)
-
-
 def build_remote_verification_script(
     *,
     normalized_root: str,
     remote_workspace: str,
     slug: str,
-    locally_added: Sequence[str],
     skip_wheel_e2e: bool,
     include_terminal_hooks: bool,
     remote_cargo_jobs: str,
 ) -> str:
-    """Build the remote shell payload with per-slug `flock`, `/dev/shm` reaping, dual-cap cache GC, and Git staging."""
-    remote_flags = ["--skip-wheel-e2e"] if skip_wheel_e2e else []
-    quoted_root = shlex.quote(normalized_root)
-    quoted_workspace = shlex.quote(remote_workspace)
-    quoted_slug = shlex.quote(slug)
-    quoted_reclaim_py = shlex.quote(REMOTE_CACHE_RECLAIM_PYTHON)
-    quoted_seed_py = shlex.quote(REMOTE_BUILD_CACHE_SEED_PYTHON)
-    quoted_flags = " ".join(shlex.quote(flag) for flag in remote_flags)
-    quoted_added = " ".join(shlex.quote(rel_path) for rel_path in locally_added)
-    caller_skip = os.environ.get("SKIP", "").strip()
-    skip_export = f"\nexport SKIP={shlex.quote(caller_skip)}" if caller_skip else ""
-    terminal_env_line = (
-        f"export FORERSI_VERIFY_TERMINAL={'1' if include_terminal_hooks else '0'}{skip_export}"
-    )
+    """Build a compact remote bash runner executing `verify_local.py --local` under per-slug `flock`."""
+    cache_home = f"{normalized_root}/.cache_home"
+    build_cache = f"{cache_home}/forersi/worktree-build/{slug}"
+    flags = ["--local"]
+    if skip_wheel_e2e:
+        flags.append("--skip-wheel-e2e")
+    if include_terminal_hooks:
+        flags.append("--full-terminal")
+    quoted_flags = " ".join(shlex.quote(flag) for flag in flags)
     return f"""set -euo pipefail
-REMOTE_ROOT={quoted_root}
-REMOTE_WS={quoted_workspace}
-SLUG={quoted_slug}
-SHORT_HASH="${{SLUG##*-}}"
-BUILD_CACHE_DIR="$REMOTE_ROOT/.cache_home/forersi/worktree-build/$SLUG"
-
-reclaim_remote_caches() {{
-  python3 -c {quoted_reclaim_py} \\
-    "$REMOTE_ROOT" \\
-    "${{1:-}}" \\
-    {REMOTE_WORKSPACE_RETENTION_HOURS} \\
-    {REMOTE_MAX_UNLOCKED_BUILD_CACHES} \\
-    {REMOTE_STAGING_GRACE_SECONDS}
-}}
-
-SHM_BASE="/dev/shm"
-if [ ! -d "$SHM_BASE" ] || [ ! -w "$SHM_BASE" ]; then
-  mkdir -p "$REMOTE_ROOT/.cache_home/tmp"
-  SHM_BASE="$REMOTE_ROOT/.cache_home/tmp"
-fi
-
-for stale_shm in "$SHM_BASE"/frsi-v-*; do
-  [ -d "$stale_shm" ] || continue
-  [ -O "$stale_shm" ] || continue
-  stale_pid="${{stale_shm##*-}}"
-  case "$stale_pid" in
-    ''|*[!0-9]*) continue ;;
-  esac
-  if ! kill -0 "$stale_pid" 2>/dev/null; then
-    rm -rf "$stale_shm" 2>/dev/null || true
-  fi
-done
-
-RUN_TMP="$SHM_BASE/frsi-v-$SHORT_HASH-$$"
-mkdir -p -m 700 "$RUN_TMP"
-WATCHDOG_PID=""
-cleanup() {{
-  status=$?
-  if [ -n "$WATCHDOG_PID" ]; then
-    kill "$WATCHDOG_PID" 2>/dev/null || true
-  fi
-  rm -rf "$RUN_TMP" 2>/dev/null || true
-  rm -f "$REMOTE_WS.staging" 2>/dev/null || true
-  touch -c "$REMOTE_WS" "$BUILD_CACHE_DIR" 2>/dev/null || true
-  exec 9>&- 2>/dev/null || true
-  reclaim_remote_caches "" || true
-  exit "$status"
-}}
-trap cleanup EXIT
-trap 'trap - INT TERM HUP; kill -TERM -$$ 2>/dev/null || true; exit 143' INT TERM HUP
-(cat <&7 >/dev/null 2>&1 || true; kill -TERM -$$ 2>/dev/null || true) &
-WATCHDOG_PID=$!
-exec 7<&-
-
-mkdir -p "$REMOTE_WS" "$BUILD_CACHE_DIR/cargo-target" "$BUILD_CACHE_DIR/zig-cache"
-
-if command -v flock >/dev/null 2>&1; then
-  exec 9>"$REMOTE_WS.lock"
-  if ! flock -n 9; then
-    echo "==> [verify-remote] Waiting for active verification lock on $REMOTE_WS.lock..."
-    flock 9
-  fi
-fi
-rm -f "$REMOTE_WS.staging"
-touch "$REMOTE_WS" "$REMOTE_WS.lock" "$BUILD_CACHE_DIR"
-reclaim_remote_caches "$SLUG"
-python3 -c {quoted_seed_py} "$REMOTE_ROOT" "$SLUG" {REMOTE_STAGING_GRACE_SECONDS} || true
-
-export TMPDIR="$RUN_TMP"
-export TMP="$RUN_TMP"
-export TEMP="$RUN_TMP"
-export XDG_CACHE_HOME="$REMOTE_ROOT/.cache_home"
-export XDG_DATA_HOME="$REMOTE_ROOT/.cache_home/xdg-data"
-export XDG_STATE_HOME="$REMOTE_ROOT/.cache_home/xdg-state"
-export MPLCONFIGDIR="$REMOTE_ROOT/.cache_home/matplotlib"
-export UV_CACHE_DIR="$REMOTE_ROOT/.cache_home/uv"
-export UV_TOOL_DIR="$REMOTE_ROOT/.cache_home/uv-tools"
-if compgen -G "$HOME/.local/share/uv/python/cpython-3.13*" >/dev/null 2>&1; then
-  export UV_PYTHON_INSTALL_DIR="$HOME/.local/share/uv/python"
-else
-  export UV_PYTHON_INSTALL_DIR="$REMOTE_ROOT/.cache_home/uv-python"
-fi
-export PRE_COMMIT_HOME="$REMOTE_ROOT/.cache_home/pre-commit"
-if [ -d "$REMOTE_ROOT/tools/rust/rustup" ]; then
-  export RUSTUP_HOME="$REMOTE_ROOT/tools/rust/rustup"
-else
-  export RUSTUP_HOME="$REMOTE_ROOT/.cache_home/rustup"
-fi
-if [ -d "$REMOTE_ROOT/tools/rust/cargo" ]; then
-  export CARGO_HOME="$REMOTE_ROOT/tools/rust/cargo"
-else
-  export CARGO_HOME="$REMOTE_ROOT/.cache_home/cargo"
-fi
-if [ -x "$REMOTE_ROOT/tools/zig/zig" ]; then
-  export ZIG="$REMOTE_ROOT/tools/zig/zig"
-fi
-export CARGO_TARGET_DIR="$BUILD_CACHE_DIR/cargo-target"
-export ZIG_LOCAL_CACHE_DIR="$BUILD_CACHE_DIR/zig-cache"
-export CARGO_BUILD_JOBS={shlex.quote(remote_cargo_jobs)}
-export PATH="$REMOTE_ROOT/tools/git/bin:$REMOTE_ROOT/tools/zig:$CARGO_HOME/bin:$HOME/.local/bin:$PATH"
+export PATH="$HOME/.local/bin:$HOME/.cargo/bin:/usr/local/bin:$PATH"
 export {VERIFY_REMOTE_ACTIVE_ENV_VAR}=1
-export {VERIFY_LOCK_HELD_ENV_VAR}=1
-{terminal_env_line}
-
-cd "$REMOTE_WS"
-if [ -f .forersi-sync-list.nul ]; then
-  python3 -c '
-import os
-from pathlib import Path
-keep = set(e.decode("utf-8", "surrogateescape") for e in Path(".forersi-sync-list.nul").read_bytes().split(b"\\0") if e)
-Path(".forersi-sync-list.nul").unlink(missing_ok=True)
-for root, dirs, files in os.walk(".", topdown=True):
-    if root == ".":
-        dirs[:] = [d for d in dirs if d not in (".git", ".venv")]
-    rel_root = "" if root == "." else root[2:]
-    for name in files:
-        rel = f"{{rel_root}}/{{name}}" if rel_root else name
-        if rel not in keep:
-            Path(rel).unlink(missing_ok=True)
-for root, dirs, _ in os.walk(".", topdown=False):
-    if root in ("./.git", "./.venv") or root.startswith(("./.git/", "./.venv/")):
-        continue
-    for d in dirs:
-        if root == "." and d in (".git", ".venv"):
-            continue
-        dp = Path(root) / d
-        try:
-            dp.rmdir()
-        except OSError:
-            pass
-'
-fi
+export FORERSI_VERIFY_LOCAL_ONLY=1
+export FORERSI_VERIFY_TERMINAL={'1' if include_terminal_hooks else '0'}
+export CARGO_BUILD_JOBS={shlex.quote(remote_cargo_jobs)}
+export CARGO_TARGET_DIR={shlex.quote(build_cache + '/cargo-target')}
+export ZIG_LOCAL_CACHE_DIR={shlex.quote(build_cache + '/zig-cache')}
+export FORERSI_TERMINAL_CACHE_DIR={shlex.quote(cache_home + '/forersi/terminal-bin')}
+export PRE_COMMIT_HOME={shlex.quote(cache_home + '/pre-commit')}
+export UV_CACHE_DIR={shlex.quote(cache_home + '/uv')}
+export UV_TOOL_DIR={shlex.quote(cache_home + '/uv-tools')}
+export UV_PYTHON_INSTALL_DIR={shlex.quote(cache_home + '/uv-python')}
+export MPLCONFIGDIR={shlex.quote(cache_home + '/matplotlib')}
+export XDG_DATA_HOME={shlex.quote(cache_home + '/xdg-data')}
+export XDG_STATE_HOME={shlex.quote(cache_home + '/xdg-state')}
+export TMPDIR="/dev/shm/forersi-verify-{slug}-$$"
+mkdir -p "$TMPDIR" "$CARGO_TARGET_DIR" "$ZIG_LOCAL_CACHE_DIR"
+trap 'rm -rf "$TMPDIR"' EXIT
+exec 9>{shlex.quote(remote_workspace + '.lock')}
+flock -x 9
+cd {shlex.quote(remote_workspace)}
 if [ ! -d .git ]; then
   git init -q -b main 2>/dev/null || git init -q
   git config user.email "verify@forersi.local"
   git config user.name "ForeRSI Verify"
 fi
 git add -A
-for added_rel in {quoted_added}; do
-  git rm -rf --cached -q --ignore-unmatch -- "$added_rel"
-done
-git commit -q --allow-empty -m "verify-base-sync"
-for added_rel in {quoted_added}; do
-  if [ -e "$added_rel" ] || [ -L "$added_rel" ]; then
-    git add -- "$added_rel"
-  fi
-done
+git commit -q --allow-empty -m "verify-sync"
 uv sync --frozen --no-install-project --quiet
 .venv/bin/python scripts/verify_local.py {quoted_flags}
 """
+
+
+def escape_rsync_literal_pattern(rel_path: str) -> str:
+    """Anchor `rel_path` to the transfer root and escape wildcards only when rsync enables `\\` escapes."""
+    anchored = rel_path.lstrip("/")
+    if any(ch in anchored for ch in ("*", "?", "[")):
+        escaped = (
+            anchored.replace("\\", "\\\\")
+            .replace("*", "\\*")
+            .replace("?", "\\?")
+            .replace("[", "\\[")
+        )
+        return f"/{escaped}"
+    return f"/{anchored}"
+
+
+def collect_git_ignored_rsync_excludes(repository_root: Path) -> list[str] | None:
+    """Return root-anchored rsync exclude patterns honoring root/nested `.gitignore`, `.git/info/exclude`, and `core.excludesFile`."""
+    if not (repository_root / ".git").exists():
+        return []
+    if shutil.which("git") is None:
+        return None
+    ignored_paths = run_git_nul_paths(
+        repository_root,
+        "ls-files",
+        "-z",
+        "--others",
+        "--ignored",
+        "--exclude-standard",
+        "--directory",
+    )
+    if ignored_paths is None:
+        return None
+    return [escape_rsync_literal_pattern(path) for path in ignored_paths]
 
 
 def run_remote_verification(
@@ -1297,11 +840,9 @@ def run_remote_verification(
     """Sync `resolved_root` to `target` and execute parallel verification in a monitored process group.
 
     Remote execution lifecycle:
-        resolve_and_prepare_remote_root (reject `/` & `/home` via `df -P`, touch `<slug>.staging`)
-          --> rsync worktree to `<remote_root>/dev-workspaces/forersi-verify/<slug>`
-          --> launch `setsid bash` over open-stdin SSH pipe (stdin-EOF tears down remote PGID)
-          --> acquire per-slug `flock` + dual-cap cache GC (`<= 24h` & `<= 4` unlocked sets)
-          --> stage locally-added files as `A` + run `verify_local.py` + exit-hook cache GC
+        resolve_and_prepare_remote_root (reject `/` & `/home` via `df -P`, enforce >=10 GiB free)
+          --> rsync --delete under per-slug remote `flock` with full Git ignore parity (`--exclude-from`)
+          --> launch `setsid bash` over open-stdin SSH pipe (acquires same per-slug `flock` + runs `verify_local.py --local`)
           --> `finally:` clean local transient build dirs & check clean-tree invariant
     """
     slug = compute_worktree_slug(resolved_root)
@@ -1309,42 +850,46 @@ def run_remote_verification(
     if normalized_root is None:
         return 1
 
-    locally_added = collect_locally_added_paths(resolved_root)
+    git_ignored_excludes = collect_git_ignored_rsync_excludes(resolved_root)
+    if git_ignored_excludes is None:
+        sys.stderr.write(
+            f"FAILED [verify-remote] Unable to enumerate Git-ignored paths in `{resolved_root}`.\n"
+        )
+        return 1
+
     remote_workspace = f"{normalized_root}/dev-workspaces/forersi-verify/{slug}"
+    remote_lock_file = f"{remote_workspace}.lock"
     sys.stdout.write(
         f"\n==> [verify-remote] Syncing `{resolved_root}` -> `{target.host}:{remote_workspace}`\n"
     )
     sys.stdout.flush()
 
     try:
-        git_files = (
-            run_git_nul_paths(
-                resolved_root, "ls-files", "-z", "--cached", "--others", "--exclude-standard"
-            )
-            if (resolved_root / ".git").exists() and shutil.which("git") is not None
-            else None
-        )
-        if git_files is not None:
-            live_files = [
-                rel
-                for rel in git_files
-                if (resolved_root / rel).exists() or (resolved_root / rel).is_symlink()
-            ]
+        rsync_base_command = [
+            "rsync",
+            "-az",
+            "--delete",
+            f"--rsync-path=flock -x {shlex.quote(remote_lock_file)} rsync",
+            *(f"--exclude={pattern}" for pattern in RSYNC_EXCLUDES),
+        ]
+        if git_ignored_excludes:
             sync_tmp_parent = resolve_local_verify_tmp_root(resolved_root)
             sync_tmp_parent.mkdir(parents=True, exist_ok=True)
             try:
                 with tempfile.TemporaryDirectory(prefix="rsync-", dir=sync_tmp_parent) as sync_tmp:
-                    list_path = Path(sync_tmp) / ".forersi-sync-list.nul"
-                    list_path.write_bytes(
-                        b"\0".join(p.encode("utf-8", errors="surrogateescape") for p in live_files)
+                    exclude_list_path = Path(sync_tmp) / "git-ignored.nul"
+                    exclude_list_path.write_bytes(
+                        b"\0".join(
+                            pattern.encode("utf-8", errors="surrogateescape")
+                            for pattern in git_ignored_excludes
+                        )
                         + b"\0"
                     )
                     synced = subprocess.run(
                         [
-                            "rsync",
-                            "-az",
+                            *rsync_base_command,
                             "--from0",
-                            f"--files-from={list_path}",
+                            f"--exclude-from={exclude_list_path}",
                             f"{resolved_root}/",
                             f"{target.host}:{remote_workspace}/",
                         ],
@@ -1352,31 +897,15 @@ def run_remote_verification(
                         check=False,
                         creationflags=subprocess_background_flags(),
                     )
-                    if synced.returncode == 0:
-                        synced = subprocess.run(
-                            [
-                                "rsync",
-                                "-az",
-                                str(list_path),
-                                f"{target.host}:{remote_workspace}/.forersi-sync-list.nul",
-                            ],
-                            stdin=subprocess.DEVNULL,
-                            check=False,
-                            creationflags=subprocess_background_flags(),
-                        )
             finally:
                 prune_empty_local_tmp_root(sync_tmp_parent, resolved_root)
         else:
-            rsync_command = [
-                "rsync",
-                "-az",
-                "--delete",
-                *(f"--exclude={pattern}" for pattern in RSYNC_EXCLUDES),
-                f"{resolved_root}/",
-                f"{target.host}:{remote_workspace}/",
-            ]
             synced = subprocess.run(
-                rsync_command,
+                [
+                    *rsync_base_command,
+                    f"{resolved_root}/",
+                    f"{target.host}:{remote_workspace}/",
+                ],
                 stdin=subprocess.DEVNULL,
                 check=False,
                 creationflags=subprocess_background_flags(),
@@ -1392,7 +921,6 @@ def run_remote_verification(
             normalized_root=normalized_root,
             remote_workspace=remote_workspace,
             slug=slug,
-            locally_added=locally_added,
             skip_wheel_e2e=skip_wheel_e2e,
             include_terminal_hooks=include_terminal_hooks,
             remote_cargo_jobs=remote_cargo_jobs,
@@ -1442,7 +970,9 @@ def run_remote_verification(
 
     if return_code != 0:
         return return_code
-    stray = list_stray_build_artifacts(resolved_root)
+    from forersi.workflow_runtimes.workflow_check.hygiene import find_stray_build_artifacts
+
+    stray = find_stray_build_artifacts(resolved_root)
     if stray:
         sys.stderr.write(f"FAILED [clean-tree] leftover local build artifacts: {stray}\n")
         return 1
@@ -1496,28 +1026,6 @@ def resolve_git_merge_base(repository_root: Path) -> str | None:
     return None
 
 
-def collect_locally_added_paths(repository_root: Path) -> list[str]:
-    """Return workspace-relative paths newly added relative to `origin/main`."""
-    if shutil.which("git") is None:
-        return []
-    base_ref = resolve_git_merge_base(repository_root)
-    untracked = run_git_nul_paths(
-        repository_root, "ls-files", "-z", "--others", "--exclude-standard"
-    )
-    added: set[str] = set(untracked or ())
-    if base_ref:
-        diff_added = run_git_nul_paths(
-            repository_root, "diff", "-z", "--name-only", "--diff-filter=A", base_ref
-        )
-        added.update(diff_added or ())
-    else:
-        cached_added = run_git_nul_paths(
-            repository_root, "diff", "-z", "--name-only", "--cached", "--diff-filter=A"
-        )
-        added.update(cached_added or ())
-    return sorted(added)
-
-
 def has_terminal_or_packaging_changes(
     repository_root: Path,
     *,
@@ -1565,6 +1073,7 @@ def build_verification_env(*, include_terminal_hooks: bool) -> dict[str, str]:
     if cache_root is not None:
         env.setdefault("CARGO_TARGET_DIR", str(cache_root / "cargo-target"))
         env.setdefault("ZIG_LOCAL_CACHE_DIR", str(cache_root / "zig-cache"))
+        env.setdefault("FORERSI_TERMINAL_CACHE_DIR", str(cache_root / "terminal-bin"))
         env.setdefault("CARGO_BUILD_JOBS", DEFAULT_LOCAL_CARGO_JOBS)
     if not include_terminal_hooks:
         existing_skip = [item.strip() for item in env.get("SKIP", "").split(",") if item.strip()]
@@ -1849,13 +1358,6 @@ def cleanup_temporary_build_dirs(repository_root: Path) -> None:
     ):
         if egg_dir.exists():
             shutil.rmtree(egg_dir, ignore_errors=True)
-
-
-def list_stray_build_artifacts(worktree_root: Path) -> list[str]:
-    """Return relative names of leftover temporary build/packaging directories."""
-    from forersi.workflow_runtimes.hygiene import find_stray_build_artifacts
-
-    return find_stray_build_artifacts(worktree_root)
 
 
 def is_ci_environment() -> bool:

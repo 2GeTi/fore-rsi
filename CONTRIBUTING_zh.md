@@ -23,7 +23,7 @@ uv tool install --python 3.13 -e .
 uv tool install --python 3.13 --reinstall -e .
 ```
 
-标准安装包或虚拟环境 `pip install -e .` 方式见 [README_zh.md](README_zh.md#安装)。
+标准安装包或虚拟环境 `pip install -e .` 方式见 [README_zh.md](README_zh.md#快速开始)。
 
 ## 仓库目录职责
 
@@ -32,12 +32,12 @@ uv tool install --python 3.13 --reinstall -e .
 | `src/forersi/__init__.py`、`py.typed` | 按需延迟加载的公开 SDK 导出（`BaseWorkflow`、`BaseAgent` 及顶层工作流与配置类）与 PEP 561 类型声明标记。 |
 | `src/forersi/cli/`、`main.py` | 命令行参数解析、入口边界校验（`cli/validation.py`，退出码 `2`）与命令分发。 |
 | `src/forersi/sessions/` | 独立工作流宿主启动、待命与恢复流程（`host.py`）、会话锁、SQLite 绑定（`manager.py`）与 `--ssh` 远程镜像。 |
-| `src/forersi/workflow_runtimes/` | 与具体工作流解耦的核心运行时：工作流发现（`loader.py`）、五级 `skills` 与 `knowledge` 解析及会话快照、角色配额调度、工作组、子工作流、零空闲 Token 监听与 `ExplorationPool` 存储。 |
-| `src/forersi/workflows/` | 跨层原则 `principles/`，以及任务层、工作流层、基础设施层与通用子工作流包（各包同目录维护 `README.md` 与 `prompts/`）。自定义工作流见 [docs/workflows_zh.md](docs/workflows_zh.md)。 |
-| `knowledge/`、`skills/` | 随包发行的只读知识包（`task-default`、`task-inference`、`rsi-default`、`forersi-maintain`）与可选 Agent Skill，并与 Git 忽略的私有目录 `local/knowledge/` 和 `local/skills/` 对称配合。 |
-| `src/forersi/agent_runtimes/` | 原生 Agent CLI 适配层、登录检查、用量统计与本地回环 MCP 通信（`tool_mcp.py`）。 |
+| `src/forersi/workflow_runtimes/` | 与具体工作流解耦的核心运行时：公开 SDK 根层（`base_workflow.py`、`base_agent.py`、`state_graph.py`、`workgroup.py`、`types.py`）、共享 `prompts/`，以及 9 个领域子包（`runtime/` 收纳宿主运行器、工作流发现加载、子工作流、调度器与结算引擎；`exploration_pool/` 含 `coordinator_loop.py`；`workspaces/`、`knowledge/`、`handoffs/`、`evaluation/` 含 `EvaluationLadder`、`monitoring/`、`standards/`、`workflow_check/`）。 |
+| `src/forersi/workflows/` | 内置任务层（`task/`）、工作流层（`rsi/`）、基础设施层（`maintain/`）与通用子工作流（`sidecar/`）包，各包同目录维护 `README.md` 与 `prompts/`。自定义工作流见 [docs/workflows_zh.md](docs/workflows_zh.md)。 |
+| `knowledge/`、`skills/` | 随包发行的只读领域知识包（`general`、`inference`、`quantum`、`workflows`，配套可运行 `verify_probe.py` 探针）与可选 Agent Skill，并与 Git 忽略的私有目录 `local/knowledge/` 和 `local/skills/` 对称配合。 |
+| `src/forersi/agent_runtimes/` | 原生 Agent CLI 适配层（`pi/`、`codex/`、`claude_code/`、`antigravity/` 及 `telemetry/`）、`account_profiles/`、`lifecycle/`（满 2 次压缩 55% 水位生命周期与上下文预算）、`usage/`（计费、账本、轨迹与跨棒记忆）与 `tools/`（回环 MCP 与 stdio 桥接）。 |
 | `src/forersi/reporting/` | 实时 `report.md` 与 `explorations/frontier_brief.md` 生成、对比表与 Matplotlib 进展曲线。 |
-| `src/forersi/ui/tui/`、`src/forersi/ui/web/` | 终端工作区管理、只读的 Textual `Work progress` 进展查看界面及同级只读 Web 前端包。 |
+| `src/forersi/ui/tui/` | 终端工作区管理与只读的 Textual `Work progress` 进展查看界面（`work_progress/{graphs,panels,budget,session}/`）。 |
 | `src/forersi/utils/` | 分层 Jinja2 提示词渲染（`prompt_renderer.py`）、原子文件写入与跨平台进程工具。 |
 | `terminal/` | 内置 Rust 终端复用器与工作区服务端（`terminal/vendor/` 存放上游 crate，不放业务逻辑）。 |
 | `tests/` | 隔离沙盒真实端到端生命周期验证套件（`pytest`，零 Mock、零孤立内部函数单测）。 |

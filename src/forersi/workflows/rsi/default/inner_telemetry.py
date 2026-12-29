@@ -1,0 +1,1013 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
+
+"""Read-only inner telemetry, macro-wave wake filtering, blind USD sanitization, and first-lap rollback recovery.
+
+Separates pure observation, spend aggregation, stagnation/imbalance circuit breakers, and blind
+Checker context sanitization from `RsiDefaultWorkflow` (`workflow.py`) and the supervision driver
+(`supervision_loop.py`).
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import sqlite3
+from collections.abc import Mapping, Sequence
+from contextlib import suppress
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+from loguru import logger
+
+from forersi.agent_runtimes.usage.summary import (
+    SessionUsageSummary,
+    TokenUsage,
+    normalize_harness_usage_map,
+)
+from forersi.config import WorkflowConfig
+from forersi.reporting import BASELINE_ID
+from forersi.utils.paths import write_private_text
+from forersi.workflow_runtimes.exploration_pool import (
+    EXPLORATION_DB_FILENAME,
+    EXPLORATIONS_DIR_NAME,
+    ExplorationPool,
+    compute_settled_since_primary_advance,
+    is_unprobed_draft_retirement,
+    is_zero_hardware_local_retirement,
+    item_settlement_order_key,
+    measure_self_retire_escalation,
+)
+from forersi.workflow_runtimes.exploration_pool.task_state import read_reference_landmarks
+from forersi.workflow_runtimes.handoffs.briefing import read_kick_respawn_counts
+from forersi.workflow_runtimes.monitoring.budget_pacing import (
+    OVERSIGHT_ROLE_NAMES,
+    SIDECAR_KNOWLEDGE_ROLE_NAMES,
+    ProportionalPacingSnapshot,
+    collect_richer_session_usage,
+    resolve_session_proportional_pacing,
+)
+from forersi.workflow_runtimes.monitoring.session_monitor import (
+    count_settled_candidates_behind_external_reference,
+    count_settled_nodes_for_workflow_source,
+    derive_session_checkin_horizon_seconds,
+    matches_workflow_source,
+    normalize_workflow_source_targets,
+    read_active_explorer_slot_count,
+)
+from forersi.workflow_runtimes.monitoring.telemetry_snapshot import (
+    collect_session_telemetry_metrics,
+    summarize_full_evaluation_durations,
+)
+from forersi.workflow_runtimes.runtime.subworkflows import discover_session_subworkflows
+from forersi.workflow_runtimes.runtime.workflow_runner import WorkflowRunner
+from forersi.workflow_runtimes.types import WorkflowState
+from forersi.workflows.task.default.overlay import (
+    ACTIVE_WORKFLOW_STATE_NAME,
+    WORKFLOW_SWITCH_REQUEST_NAME,
+    write_active_workflow_state,
+)
+
+from .checkpoint import MIN_OUTER_WAKE_EVENTS, FirstLapHypothesis
+
+if TYPE_CHECKING:
+    from .workflow import RsiDefaultWorkflow
+
+__all__ = [
+    "collect_managed_inner_usages",
+    "combined_spend_telemetry",
+    "compute_first_lap_slot_summary",
+    "derive_inner_verification_horizon_seconds",
+    "detect_inner_frontier_or_gap_stagnation",
+    "evaluate_inner_process_imbalance_wakeups",
+    "filter_macro_outer_wake_reasons",
+    "has_settled_node_on_active_overlay",
+    "read_inner_full_evaluation_summary",
+    "read_inner_graduation_bytes",
+    "read_inner_kick_counts",
+    "read_settled_non_baseline_count",
+    "recover_first_lap_switch_on_inner_fault",
+    "revert_inner_workflow_if_active",
+    "sanitize_inner_context_for_blind_checker",
+]
+
+_IMMEDIATE_OUTER_WAKE_PREFIXES: tuple[str, ...] = (
+    "overlay_rolled_back",
+    "overlay_rejected",
+    "overlay_progress_advanced",
+    "inner_session_",
+    "inner_experiment_team_blocked",
+    "inner_zero_eval_burn",
+    "operator_",
+    "coordinator_",
+    "supervisor_kicked_respawn",
+    "checker_rework_requested",
+)
+_BLIND_CHECKER_SPEND_KEYS: frozenset[str] = frozenset(
+    {
+        "budget_status",
+        "spend_telemetry",
+        "cost_usd",
+        "cost_budget",
+        "cost_budget_usd",
+        "outer_cost_usd",
+        "managed_inner_cost_usd",
+        "combined_cost_usd",
+        "workers_cost_usd",
+        "oversight_cost_usd",
+        "knowledge_cost_usd",
+    }
+)
+
+
+_BLIND_CHECKER_SPEND_KEY_TOKENS: frozenset[str] = frozenset(
+    {"usd", "cost", "spend", "budget", "billing", "dollar", "dollars", "price"}
+)
+_BLIND_CHECKER_USD_TEXT_RE = re.compile(
+    r"(?:\$\s*\d[\d,]*(?:\.\d+)?|\b\d[\d,]*(?:\.\d+)?\s*USD\b|\bUSD\s*\d[\d,]*(?:\.\d+)?)",
+    re.IGNORECASE,
+)
+
+
+def _is_blind_checker_spend_key(raw_key: object) -> bool:
+    """Return `True` when a mapping key names USD cost, spend, or budget telemetry."""
+    lowered = str(raw_key).strip().lower()
+    if lowered in _BLIND_CHECKER_SPEND_KEYS or lowered.endswith("_usd"):
+        return True
+    tokens = {tok for tok in re.split(r"[^a-z0-9]+", lowered) if tok}
+    return bool(tokens & _BLIND_CHECKER_SPEND_KEY_TOKENS)
+
+
+# ------------------------------------------------------------------
+# Blind Checker USD sanitization & first-lap rollback recovery
+# ------------------------------------------------------------------
+
+
+def sanitize_inner_context_for_blind_checker(
+    raw_context: Mapping[str, Any] | None,
+) -> dict[str, Any]:
+    """Return a deep copy of `inner_context` stripped of all USD cost and budget keys.
+
+    Called by `run_blind_rsi_checker` before rendering `checker/pass2_evidence_and_verdict.j2`
+    so blind `Checker` sees all technical evidence (locations, nodes, turns, tokens, durations,
+    transcripts, artifacts) with zero `$` / `cost_usd` leakage.
+    """
+    if not raw_context:
+        return {}
+
+    def _scrub(obj: Any) -> Any:
+        if isinstance(obj, Mapping):
+            return {
+                key: _scrub(val) for key, val in obj.items() if not _is_blind_checker_spend_key(key)
+            }
+        if isinstance(obj, list):
+            return [_scrub(item) for item in obj]
+        if isinstance(obj, tuple):
+            return tuple(_scrub(item) for item in obj)
+        if isinstance(obj, str) and ("$" in obj or "usd" in obj.lower()):
+            return _BLIND_CHECKER_USD_TEXT_RE.sub("[redacted]", obj)
+        return obj
+
+    cleaned = _scrub(raw_context)
+    return cleaned if isinstance(cleaned, dict) else {}
+
+
+_NON_CRASH_STOP_REASON_TOKENS: tuple[str, ...] = (
+    "quota",
+    "rate limit",
+    "paused",
+    "operator",
+    "manual",
+    "budget",
+    "time_budget",
+    "token_budget",
+    "cost_budget",
+    "stop requested",
+    "user stop",
+)
+
+
+def recover_first_lap_switch_on_inner_fault(
+    workflow: RsiDefaultWorkflow,
+    inner_dir: Path | None,
+    wake_reasons: Sequence[str],
+) -> str | None:
+    """Detect or atomically stage `<1ms` `.workflow-switch` rollback when a first-lap overlay fails.
+
+    Called by `run_supervision_subflow` right after `SLEEP_MONITOR_INNER` wakes. Handles two
+    first-lap failure cases without stalling the inner session or mistaking quota/manual pauses
+    for crashes:
+      1. Inner host already rolled back or rejected `<inner>/runtime/active_workflow.json`:
+         clears stale `first_lap_hypothesis` and returns a concise diagnostic note for `Supervisor`.
+      2. Inner `runtime/workflow.json` recorded a real crash (`state == "failed"`, never a
+         recoverable `stopped` quota/budget/operator pause) during first lap (`0` settled nodes on
+         the switched overlay) while `active_workflow.json` still points to the suspect overlay:
+         marks `active_workflow.json` `rolled_back` with `fallback_dir` and unlinks any stale
+         `.workflow-switch` file so inner `resume` restores the stable baseline atomically via
+         `restore_active_workflow_overlay()` without dual-write conflicts.
+    """
+    if inner_dir is None or not inner_dir.is_dir():
+        return None
+    runtime_dir = inner_dir / WorkflowConfig.RUNTIME_DIR_NAME
+    active_wf_path = runtime_dir / ACTIVE_WORKFLOW_STATE_NAME
+    active_payload: dict[str, Any] = {}
+    if active_wf_path.is_file():
+        with suppress(OSError, json.JSONDecodeError):
+            parsed = json.loads(active_wf_path.read_text(encoding="utf-8"))
+            if isinstance(parsed, dict):
+                active_payload = parsed
+
+    status = str(active_payload.get("status") or "").strip().lower()
+    hyp = workflow.checkpoint.first_lap_hypothesis
+    bare_reasons = [
+        r.split("] ", 1)[-1] if r.startswith("[") and "] " in r else r for r in wake_reasons
+    ]
+
+    if status in ("rolled_back", "rejected") or any(
+        r.startswith(("overlay_rolled_back", "overlay_rejected")) for r in bare_reasons
+    ):
+        failed_dir = str(
+            active_payload.get("workflow_dir") or (hyp.switched_workflow_dir if hyp else "")
+        )
+        fallback_dir = str(
+            active_payload.get("fallback_dir")
+            or active_payload.get("previous_workflow_dir")
+            or "base workflow"
+        )
+        err_excerpt = " ".join(str(active_payload.get("error") or "").split())[:260]
+        if hyp is not None:
+            workflow.checkpoint.first_lap_hypothesis = None
+            workflow.save_checkpoint()
+        return (
+            f"Inner `.workflow-switch` candidate `{failed_dir}` was automatically {status or 'rolled_back'} "
+            f"to `{fallback_dir}` without stalling the inner session"
+            + (f" ({err_excerpt})." if err_excerpt else ".")
+        )
+
+    if hyp is None or has_settled_node_on_active_overlay(inner_dir, hyp):
+        return None
+
+    inner_record: Mapping[str, Any] | None = None
+    with suppress(OSError, ValueError, KeyError, TypeError):
+        parsed_rec = WorkflowRunner.read_workflow_session(inner_dir)
+        if isinstance(parsed_rec, Mapping):
+            inner_record = parsed_rec
+    if inner_record is None:
+        wf_json_path = runtime_dir / WorkflowConfig.SESSION_RECORD_NAME
+        if wf_json_path.is_file():
+            with suppress(OSError, UnicodeError, json.JSONDecodeError):
+                raw_wf = json.loads(wf_json_path.read_text(encoding="utf-8"))
+                if isinstance(raw_wf, Mapping):
+                    inner_record = raw_wf
+    if not isinstance(inner_record, Mapping):
+        return None
+    inner_state = str(inner_record.get("state") or "").strip().lower()
+    stop_reason_low = str(inner_record.get("stop_reason") or "").strip().lower()
+    if inner_state != WorkflowState.FAILED.value:
+        return None
+    if any(token in stop_reason_low for token in _NON_CRASH_STOP_REASON_TOKENS):
+        return None
+
+    active_dir = str(active_payload.get("workflow_dir") or "").strip()
+    if active_dir and active_dir != hyp.switched_workflow_dir.strip():
+        return None
+
+    fallback_target = _resolve_stable_fallback_workflow_dir(
+        workflow,
+        active_payload,
+        suspect_dir=hyp.switched_workflow_dir,
+    )
+    if fallback_target is None:
+        return None
+
+    runtime_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    # Inner is already stopped in `failed` state: persist `rolled_back` in `active_workflow.json`
+    # and clear any stray `.workflow-switch` so `restore_active_workflow_overlay()` restores
+    # `fallback_target` once on resume without `watch_workflow_switches()` overwriting it.
+    (runtime_dir / WORKFLOW_SWITCH_REQUEST_NAME).unlink(missing_ok=True)
+    write_active_workflow_state(
+        inner_dir,
+        host_workflow_spec=str(active_payload.get("host_workflow_spec") or "task-default"),
+        status="rolled_back",
+        workflow_dir=Path(hyp.switched_workflow_dir),
+        class_name=str(active_payload.get("class_name") or ""),
+        fallback_dir=fallback_target,
+        previous_dir=fallback_target,
+        error=(
+            f"Outer L2 auto-rollback after first-lap inner crash "
+            f"(state={inner_state}, stop_reason={stop_reason_low or 'unrecorded'})"
+        ),
+        switched_at_elapsed_seconds=float(active_payload.get("switched_at_elapsed_seconds") or 0.0),
+        snapshot_portable=False,
+    )
+    workflow.checkpoint.first_lap_hypothesis = None
+    workflow.save_checkpoint()
+    logger.warning(
+        "Outer L2 auto-rolled back first-lap `.workflow-switch` {} -> {} after inner state=failed ({})",
+        hyp.switched_workflow_dir,
+        fallback_target,
+        stop_reason_low or bare_reasons,
+    )
+    return (
+        f"First-lap inner crash confirmed (`state=failed`, 0 settled nodes on "
+        f"`{hyp.switched_workflow_dir}`); marked `active_workflow.json` `rolled_back` to stable "
+        f"`{fallback_target}` for clean resume."
+    )
+
+
+def _collect_retired_workspace_dirs(workflow: RsiDefaultWorkflow) -> set[Path]:
+    """Return resolved workspace paths belonging to `retired` outer workflow candidates."""
+    retired_dirs: set[Path] = set()
+    for item in workflow.exploration_pool.list():
+        if item.status == "retired" and item.code_workspace_path:
+            with suppress(OSError):
+                retired_dirs.add(Path(item.code_workspace_path).expanduser().resolve())
+    return retired_dirs
+
+
+def revert_inner_workflow_if_active(
+    workflow: RsiDefaultWorkflow,
+    inner_dir: Path | None,
+    retired_candidate_id: str | None,
+    *,
+    reason: str = "",
+) -> Path | None:
+    """Safely cancel pending `.workflow-switch` or roll back active inner overlay for `retired_candidate_id`.
+
+    Called by `run_supervision_subflow` whenever `Supervisor` retires a candidate or blind `Checker`
+    rejects it with `rejection_kind='premise_or_bloat'`. Preserves healthy running overlays when an
+    unconsumed `.workflow-switch` is cancelled (`unlink` only), avoids clobbering a newer non-retired
+    `.workflow-switch` staged in the same turn, and never falls back to a `retired` candidate.
+    """
+    cid = (retired_candidate_id or "").strip().lstrip("#")
+    if not cid or cid == BASELINE_ID:
+        return None
+    try:
+        cand = workflow.exploration_pool.get(cid)
+    except FileNotFoundError:
+        return None
+    if not cand.code_workspace_path:
+        return None
+    retired_dir = Path(cand.code_workspace_path).expanduser().resolve()
+    retired_dirs = _collect_retired_workspace_dirs(workflow)
+    retired_dirs.add(retired_dir)
+
+    target_dirs: list[Path] = []
+    if inner_dir is not None and inner_dir.is_dir():
+        target_dirs.append(inner_dir.resolve())
+    output_root = workflow.session_directory.parent.resolve()
+    for ref in workflow.checkpoint.candidate_inner_sessions.get(cid, ()):
+        cand_inner = (
+            Path(ref).expanduser().resolve()
+            if Path(ref).is_absolute()
+            else (output_root / ref).resolve()
+        )
+        if cand_inner.is_dir() and cand_inner not in target_dirs:
+            target_dirs.append(cand_inner)
+
+    reverted_to: Path | None = None
+    for target_dir in target_dirs:
+        runtime_dir = target_dir / WorkflowConfig.RUNTIME_DIR_NAME
+        active_wf_path = runtime_dir / ACTIVE_WORKFLOW_STATE_NAME
+        switch_path = runtime_dir / WORKFLOW_SWITCH_REQUEST_NAME
+
+        active_payload: dict[str, Any] = {}
+        if active_wf_path.is_file():
+            with suppress(OSError, json.JSONDecodeError):
+                parsed = json.loads(active_wf_path.read_text(encoding="utf-8"))
+                if isinstance(parsed, dict):
+                    active_payload = parsed
+
+        active_status = str(active_payload.get("status") or "").strip().lower()
+        active_raw = str(active_payload.get("workflow_dir") or "").strip()
+        active_matches = False
+        if active_raw and active_status not in ("rolled_back", "rejected"):
+            with suppress(OSError):
+                active_matches = Path(active_raw).expanduser().resolve() == retired_dir
+
+        pending_dir: Path | None = None
+        if switch_path.is_file():
+            with suppress(OSError):
+                pending_raw = switch_path.read_text(encoding="utf-8", errors="replace").strip()
+                if pending_raw:
+                    pending_dir = Path(pending_raw).expanduser().resolve()
+        pending_matches = pending_dir is not None and pending_dir == retired_dir
+
+        if not active_matches and not pending_matches:
+            continue
+
+        if pending_matches and not active_matches:
+            switch_path.unlink(missing_ok=True)
+            logger.info(
+                "Cancelled unconsumed `.workflow-switch` on {} for retired #{} ({}); kept active overlay intact.",
+                target_dir.name,
+                cid,
+                retired_dir,
+            )
+            continue
+
+        if (
+            pending_dir is not None
+            and not pending_matches
+            and pending_dir.is_dir()
+            and pending_dir not in retired_dirs
+        ):
+            logger.info(
+                "Preserved newer non-retired `.workflow-switch` ({}) on {} while retiring #{}.",
+                pending_dir,
+                target_dir.name,
+                cid,
+            )
+            continue
+
+        fallback_target = _resolve_stable_fallback_workflow_dir(
+            workflow,
+            active_payload,
+            suspect_dir=str(retired_dir),
+            retired_dirs=retired_dirs,
+        )
+        if fallback_target is None:
+            continue
+        runtime_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        write_private_text(switch_path, str(fallback_target) + "\n")
+        logger.info(
+            "Staged `.workflow-switch` rollback on {} after retiring #{}: {} -> {} ({})",
+            target_dir.name,
+            cid,
+            retired_dir,
+            fallback_target,
+            " ".join(reason.split())[:160] or "candidate retired",
+        )
+        if reverted_to is None:
+            reverted_to = fallback_target
+    return reverted_to
+
+
+def _resolve_stable_fallback_workflow_dir(
+    workflow: RsiDefaultWorkflow,
+    active_payload: Mapping[str, Any],
+    *,
+    suspect_dir: str,
+    retired_dirs: set[Path] | None = None,
+) -> Path | None:
+    """Resolve the prior non-retired stable workflow directory (`previous_workflow_dir`, latest mature, or `#0`)."""
+    suspect = Path(suspect_dir.strip()).expanduser().resolve() if suspect_dir.strip() else None
+    excluded = (
+        set(retired_dirs) if retired_dirs is not None else _collect_retired_workspace_dirs(workflow)
+    )
+    if suspect is not None:
+        excluded.add(suspect)
+
+    raw_prev = str(active_payload.get("previous_workflow_dir") or "").strip()
+    if raw_prev:
+        with suppress(OSError):
+            prev_resolved = Path(raw_prev).expanduser().resolve()
+            if prev_resolved.is_dir() and prev_resolved not in excluded:
+                return prev_resolved
+    mature_dirs = [
+        Path(it.code_workspace_path).resolve()
+        for it in reversed(workflow.exploration_pool.list())
+        if it.status == "mature"
+        and it.code_workspace_path
+        and Path(it.code_workspace_path).is_dir()
+        and Path(it.code_workspace_path).resolve() not in excluded
+    ]
+    if mature_dirs:
+        return mature_dirs[0]
+    base_dir = workflow.baseline_workspace_path()
+    if base_dir is not None and base_dir not in excluded:
+        return base_dir
+    return None
+
+
+# ------------------------------------------------------------------
+# Combined spend aggregation & inner duration calibration
+# ------------------------------------------------------------------
+
+
+def collect_managed_inner_usages(
+    workflow: RsiDefaultWorkflow,
+) -> tuple[TokenUsage, dict[str, TokenUsage], dict[Path, SessionUsageSummary]]:
+    """Collect `TokenUsage` totals across detached managed inner sessions."""
+    if not workflow.checkpoint.managed_inner_sessions:
+        return TokenUsage(), {}, {}
+    subworkflow_dirs = {
+        b.directory.resolve() for b in discover_session_subworkflows(workflow.session_directory)
+    }
+    usage_by_dir: dict[Path, SessionUsageSummary] = {}
+    extra_total = TokenUsage()
+    extra_by_harness: dict[str, TokenUsage] = {}
+    for resolved in workflow.list_existing_managed_inner_directories(
+        exclude_references=False,
+        include_active=False,
+    ):
+        if resolved in subworkflow_dirs:
+            continue
+        chosen = collect_richer_session_usage(resolved)
+        usage_by_dir[resolved] = chosen
+        extra_total = extra_total.add(chosen.total)
+        for hk, hu in normalize_harness_usage_map(chosen.by_harness).items():
+            extra_by_harness[hk] = extra_by_harness.get(hk, TokenUsage()).add(hu)
+    return extra_total, extra_by_harness, usage_by_dir
+
+
+def combined_spend_telemetry(workflow: RsiDefaultWorkflow) -> dict[str, object]:
+    """Return outer, managed-inner, combined, and workers-vs-oversight/knowledge spend telemetry."""
+    outer = workflow.cached_usage_summary or workflow.collect_usage()
+    inner_total, _, inner_by_dir = collect_managed_inner_usages(workflow)
+    worker_usage = TokenUsage()
+    oversight_usage = TokenUsage()
+    knowledge_usage = TokenUsage()
+    for summary in (outer, *inner_by_dir.values()):
+        if summary.by_role:
+            for role_name, role_usage in summary.by_role.items():
+                role_low = role_name.strip().lower()
+                if role_low in OVERSIGHT_ROLE_NAMES:
+                    oversight_usage = oversight_usage.add(role_usage)
+                elif role_low in SIDECAR_KNOWLEDGE_ROLE_NAMES:
+                    knowledge_usage = knowledge_usage.add(role_usage)
+                else:
+                    worker_usage = worker_usage.add(role_usage)
+        elif summary is outer:
+            oversight_usage = oversight_usage.add(summary.total)
+        else:
+            worker_usage = worker_usage.add(summary.total)
+
+    combined_cost = outer.total.cost_usd + inner_total.cost_usd
+    combined_tokens = outer.total.total_tokens + inner_total.total_tokens
+    denom_cost = worker_usage.cost_usd + oversight_usage.cost_usd + knowledge_usage.cost_usd
+    denom_tok = (
+        worker_usage.total_tokens + oversight_usage.total_tokens + knowledge_usage.total_tokens
+    )
+    if denom_cost > 0.0:
+        workers_pct = round(worker_usage.cost_usd / denom_cost * 100.0, 1)
+        oversight_pct = round(oversight_usage.cost_usd / denom_cost * 100.0, 1)
+        knowledge_pct = round(knowledge_usage.cost_usd / denom_cost * 100.0, 1)
+        outer_pct = (
+            round(outer.total.cost_usd / combined_cost * 100.0, 1) if combined_cost > 0.0 else 0.0
+        )
+    elif denom_tok > 0:
+        workers_pct = round(worker_usage.total_tokens / denom_tok * 100.0, 1)
+        oversight_pct = round(oversight_usage.total_tokens / denom_tok * 100.0, 1)
+        knowledge_pct = round(knowledge_usage.total_tokens / denom_tok * 100.0, 1)
+        outer_pct = (
+            round(outer.total.total_tokens / combined_tokens * 100.0, 1)
+            if combined_tokens > 0
+            else 0.0
+        )
+    else:
+        workers_pct = 0.0
+        oversight_pct = 0.0
+        knowledge_pct = 0.0
+        outer_pct = 0.0
+
+    rev = workflow.task.current_task
+    cost_budget = (
+        float(rev.task_submission.constraints.cost_budget)
+        if rev is not None and rev.task_submission.constraints.cost_budget is not None
+        else None
+    )
+    time_budget = (
+        float(rev.task_submission.constraints.time_budget)
+        if rev is not None and rev.task_submission.constraints.time_budget is not None
+        else None
+    )
+    return {
+        "outer_active_seconds": round(workflow.task.elapsed_seconds, 1),
+        "outer_turns": outer.total.turns,
+        "outer_tokens": outer.total.total_tokens,
+        "outer_cost_usd": round(outer.total.cost_usd, 4),
+        "outer_share_pct": outer_pct,
+        "managed_inner_tokens": inner_total.total_tokens,
+        "managed_inner_cost_usd": round(inner_total.cost_usd, 4),
+        "combined_tokens": combined_tokens,
+        "combined_cost_usd": round(combined_cost, 4),
+        "cost_budget_usd": cost_budget,
+        "time_budget_seconds": time_budget,
+        "workers_tokens": worker_usage.total_tokens,
+        "workers_cost_usd": round(worker_usage.cost_usd, 4),
+        "workers_share_pct": workers_pct,
+        "oversight_tokens": oversight_usage.total_tokens,
+        "oversight_cost_usd": round(oversight_usage.cost_usd, 4),
+        "oversight_share_pct": oversight_pct,
+        "knowledge_tokens": knowledge_usage.total_tokens,
+        "knowledge_cost_usd": round(knowledge_usage.cost_usd, 4),
+        "knowledge_share_pct": knowledge_pct,
+        "non_execution_share_pct": round(oversight_pct + knowledge_pct, 1),
+    }
+
+
+def read_inner_full_evaluation_summary(inner_dir: Path | None) -> tuple[float | None, str]:
+    """Read `(median_full_node_seconds, prose_summary)` for settled valid full evaluations in `inner_dir`."""
+    if (
+        inner_dir is None
+        or not (inner_dir / EXPLORATIONS_DIR_NAME / EXPLORATION_DB_FILENAME).is_file()
+    ):
+        return None, "no settled full evaluations yet"
+    with suppress(OSError, sqlite3.Error, ValueError):
+        inner_items = ExplorationPool(inner_dir, read_only=True).list()
+        return summarize_full_evaluation_durations(inner_items)
+    return None, "no settled full evaluations yet"
+
+
+def derive_inner_verification_horizon_seconds(
+    workflow: RsiDefaultWorkflow,
+    inner_dir: Path | None,
+    *,
+    fallback_elapsed_seconds: float = 0.0,
+) -> int | None:
+    """Derive a node-lifecycle-scaled re-check horizon so fast evals never cause rapid-fire outer reviews."""
+    if inner_dir is None or not inner_dir.is_dir():
+        return None
+    full_node_p50, _ = read_inner_full_evaluation_summary(inner_dir)
+    snap = workflow.inner_monitor.snapshot(str(inner_dir))
+    snap_node_p50 = (
+        snap.settled_node_p50_seconds
+        if snap is not None and snap.settled_node_p50_seconds > 0
+        else None
+    )
+    pacing = resolve_session_proportional_pacing(
+        workflow.session_directory,
+        active_seconds=fallback_elapsed_seconds or None,
+        node_duration_p50_seconds=full_node_p50 or snap_node_p50,
+        companion_session_directory=inner_dir,
+    )
+    derived_snap = derive_session_checkin_horizon_seconds(
+        snap,
+        fallback_elapsed_seconds=fallback_elapsed_seconds,
+    )
+    return max(
+        pacing.outer_verification_horizon_seconds,
+        int(derived_snap) if derived_snap is not None and derived_snap > 0 else 0,
+    )
+
+
+# ------------------------------------------------------------------
+# Macro-wave wake filters, stagnation, imbalance, and first-lap slot probes
+# ------------------------------------------------------------------
+
+
+def read_inner_graduation_bytes(inner_dir: Path | None) -> int:
+    """Return byte length of `<inner>/shared/upstream_graduation.md`, or `0` when absent."""
+    if inner_dir is None:
+        return 0
+    grad_file = inner_dir / "shared" / "upstream_graduation.md"
+    if not grad_file.is_file():
+        return 0
+    with suppress(OSError):
+        return max(0, int(grad_file.stat().st_size))
+    return 0
+
+
+def read_inner_kick_counts(inner_dir: Path | None) -> dict[str, int]:
+    """Read per-member `kick_respawn` counts from `<inner>/runtime/workflow`."""
+    if inner_dir is None or not inner_dir.is_dir():
+        return {}
+    wf_runtime = (
+        inner_dir / WorkflowConfig.RUNTIME_DIR_NAME / WorkflowConfig.WORKFLOW_RUNTIME_DIR_NAME
+    )
+    return dict(read_kick_respawn_counts(wf_runtime))
+
+
+def read_settled_non_baseline_count(inner_dir: Path | None) -> int:
+    """Return the count of substantive settled (`mature`, `retired`, `rejected`) non-`#0` nodes in `inner_dir`."""
+    if (
+        inner_dir is None
+        or not (inner_dir / EXPLORATIONS_DIR_NAME / EXPLORATION_DB_FILENAME).is_file()
+    ):
+        return 0
+    with suppress(OSError, sqlite3.Error, ValueError):
+        return sum(
+            1
+            for item in ExplorationPool(inner_dir, read_only=True).list()
+            if item.exploration_id != BASELINE_ID
+            and item.reused_from is None
+            and item.status in ("mature", "retired", "rejected")
+            and not is_unprobed_draft_retirement(item)
+            and not is_zero_hardware_local_retirement(item)
+        )
+    return 0
+
+
+def has_settled_node_on_active_overlay(
+    inner_dir: Path | None,
+    hypothesis: FirstLapHypothesis,
+) -> bool:
+    """Return `True` once at least one node executing on `hypothesis.switched_workflow_dir` settles."""
+    target_dir = hypothesis.switched_workflow_dir.strip()
+    if not target_dir:
+        return True
+    return count_settled_nodes_for_workflow_source(inner_dir, target_dir) > 0
+
+
+def detect_inner_frontier_or_gap_stagnation(inner_dir: Path | None) -> str | None:
+    """Detect inner hardware-evaluated frontier stagnation, sub-floor micro-tweak plateaus, or local self-retire streaks."""
+    if (
+        inner_dir is None
+        or not (inner_dir / EXPLORATIONS_DIR_NAME / EXPLORATION_DB_FILENAME).is_file()
+    ):
+        return None
+    with suppress(OSError, sqlite3.Error, ValueError):
+        pool = ExplorationPool(inner_dir, read_only=True)
+        items = pool.list()
+        hardware_settled = [
+            item
+            for _, item in sorted(
+                enumerate(items),
+                key=lambda entry: item_settlement_order_key(entry[0], entry[1]),
+            )
+            if item.exploration_id != BASELINE_ID
+            and item.reused_from is None
+            and item.status in ("mature", "retired", "rejected")
+            and not is_unprobed_draft_retirement(item)
+            and not is_zero_hardware_local_retirement(item)
+        ]
+        landmarks = read_reference_landmarks(inner_dir)
+        if len(hardware_settled) >= MIN_OUTER_WAKE_EVENTS:
+            trailing = hardware_settled[-MIN_OUTER_WAKE_EVENTS:]
+            if all(item.status != "mature" or not item.adopted_conditions for item in trailing):
+                return (
+                    f"inner_frontier_stagnation(trailing_hardware_settled_unadopted="
+                    f"{[it.exploration_id for it in trailing]})"
+                )
+            stagnant_since_advance = compute_settled_since_primary_advance(
+                items,
+                landmarks=landmarks,
+            )
+            if stagnant_since_advance >= MIN_OUTER_WAKE_EVENTS:
+                return (
+                    f"inner_landmark_gap_stagnation(settled_since_primary_advance="
+                    f"{stagnant_since_advance},recent={[it.exploration_id for it in trailing]})"
+                )
+            ref_lag = count_settled_candidates_behind_external_reference(inner_dir, items)
+            if ref_lag >= MIN_OUTER_WAKE_EVENTS:
+                return f"inner_landmark_gap_stagnation(settled_behind_reference={ref_lag})"
+
+        active_slots = read_active_explorer_slot_count(inner_dir)
+        self_retire_streak = measure_self_retire_escalation(
+            items, active_explorer_slots=active_slots
+        )
+        if self_retire_streak:
+            return (
+                f"inner_local_self_retire_stagnation(streak={self_retire_streak},"
+                f"slots={active_slots})"
+            )
+    return None
+
+
+def evaluate_inner_process_imbalance_wakeups(
+    workflow: RsiDefaultWorkflow,
+    inner_dir: Path | None,
+    *,
+    pacing: ProportionalPacingSnapshot | None = None,
+    spend_telemetry: Mapping[str, object] | None = None,
+    last_zero_eval_burn_bucket: int | None = None,
+    last_process_imbalance_bucket: int | None = None,
+) -> tuple[list[str], int | None, int | None]:
+    """Read-only check for genuine inner stalls on `inner_dir` without mutating checkpoint state."""
+    if inner_dir is None or not inner_dir.is_dir():
+        return [], None, None
+    rec = WorkflowRunner.read_workflow_session(inner_dir)
+    if not isinstance(rec, Mapping) or rec.get("state") != WorkflowState.RUNNING.value:
+        return [], None, None
+
+    try:
+        metrics = collect_session_telemetry_metrics(inner_dir)
+    except Exception:
+        return [], None, None
+
+    uses_eval = bool(int(metrics.get("uses_eval_pool") or 0))
+    if not uses_eval:
+        return [], None, None
+
+    elapsed_s = int(metrics.get("elapsed_seconds") or 0)
+    formal_evals = int(metrics.get("formal_evaluations") or 0)
+    inner_cost = float(metrics.get("total_cost_usd") or 0.0)
+    off_node_pct = float(metrics.get("off_node_spend_share_pct") or 0.0)
+    hw_idle_pct = float(metrics.get("eval_hardware_idle_pct") or 0.0)
+    total_units = int(metrics.get("experiment_resource_units") or 0)
+
+    eff_pacing = pacing or resolve_session_proportional_pacing(
+        workflow.session_directory,
+        active_seconds=workflow.task.elapsed_seconds,
+        companion_session_directory=inner_dir,
+    )
+    spend = spend_telemetry if spend_telemetry is not None else workflow.combined_spend_telemetry()
+    raw_cap = spend.get("cost_budget_usd") if isinstance(spend, Mapping) else None
+    cost_cap = (
+        float(raw_cap)
+        if isinstance(raw_cap, int | float)
+        and not isinstance(raw_cap, bool)
+        and float(raw_cap) > 0.0
+        else 65.0
+    )
+    spend_ratio = inner_cost / max(1.0, cost_cap)
+    window_sec = max(240, eff_pacing.cold_start_stall_seconds)
+
+    prior_zero_bucket = (
+        last_zero_eval_burn_bucket
+        if last_zero_eval_burn_bucket is not None
+        else workflow.checkpoint.last_zero_eval_burn_bucket
+    )
+    prior_imbalance_bucket = (
+        last_process_imbalance_bucket
+        if last_process_imbalance_bucket is not None
+        else workflow.checkpoint.last_process_imbalance_bucket
+    )
+
+    triggers: list[str] = []
+    next_zero_bucket: int | None = None
+    if formal_evals == 0:
+        spend_bucket = int(spend_ratio // 0.12)
+        time_bucket = elapsed_s // window_sec
+        zero_bucket = max(spend_bucket, time_bucket)
+        if zero_bucket >= 1 and zero_bucket > prior_zero_bucket:
+            next_zero_bucket = zero_bucket
+            triggers.append(
+                f"inner_zero_eval_burn(formal_evals=0,inner_cost=${inner_cost:.2f},"
+                f"spend_ratio={spend_ratio:.0%},elapsed={elapsed_s}s)"
+            )
+    else:
+        next_zero_bucket = 0
+
+    imbalance_window = max(300, round(window_sec * eff_pacing.outer_overhead_dilation))
+    imbalance_bucket = int(spend_ratio // 0.15) + (elapsed_s // imbalance_window)
+    high_hw_idle = total_units > 0 and hw_idle_pct > 90.0 and elapsed_s >= imbalance_window
+    high_inner_off_node_stall = off_node_pct >= 78.0 and (formal_evals == 0 or high_hw_idle)
+    next_imbalance_bucket: int | None = None
+    if (
+        elapsed_s >= imbalance_window
+        and (inner_cost >= 4.0 or spend_ratio >= 0.10)
+        and (high_inner_off_node_stall or high_hw_idle)
+        and imbalance_bucket > prior_imbalance_bucket
+    ):
+        next_imbalance_bucket = imbalance_bucket
+        triggers.append(
+            f"inner_process_imbalance(off_node={off_node_pct:.0f}%,"
+            f"hw_idle={hw_idle_pct:.0f}%,"
+            f"formal_evals={formal_evals},inner_cost=${inner_cost:.2f})"
+        )
+    return triggers, next_zero_bucket, next_imbalance_bucket
+
+
+def _is_immediate_outer_wake_reason(reason: str) -> bool:
+    """Return `True` for hard inner faults, operator steers, or post-switch overlay progress."""
+    bare = reason.split("] ", 1)[-1] if reason.startswith("[") and "] " in reason else reason
+    return bare.startswith(_IMMEDIATE_OUTER_WAKE_PREFIXES)
+
+
+def filter_macro_outer_wake_reasons(
+    raw_reasons: Sequence[str],
+    *,
+    workflow: RsiDefaultWorkflow,
+    inner_dir: Path | None,
+    pre_sleep_settled: int,
+    last_reviewed_kicks: Mapping[str, int],
+    last_stagnation_settled_count: int,
+    last_self_retire_escalation_watermark: int = 0,
+    in_outer_cooldown: bool = False,
+) -> tuple[list[str], int, int]:
+    """Filter raw `SessionMonitor` signals down to macro Workflow-layer wave or structural inflections."""
+    macro: list[str] = []
+    current_kicks = read_inner_kick_counts(inner_dir)
+    kick_delta_since_review = sum(
+        max(0, count - int(last_reviewed_kicks.get(member, 0)))
+        for member, count in current_kicks.items()
+    )
+    repeated_member_kick = any(
+        count >= 2 and count > int(last_reviewed_kicks.get(member, 0))
+        for member, count in current_kicks.items()
+    )
+
+    current_settled = read_settled_non_baseline_count(inner_dir)
+    wave_target = workflow.default_outer_wave_events(inner_dir)
+    active_hyp = workflow.checkpoint.first_lap_hypothesis
+    observing_overlay = bool(active_hyp is not None or workflow.checkpoint.observing_candidate_id)
+
+    for reason in raw_reasons:
+        bare = reason.split("] ", 1)[-1] if reason.startswith("[") and "] " in reason else reason
+        if bare == "baseline_settled":
+            continue
+        if bare == "inner_upstream_graduation_updated":
+            if not in_outer_cooldown and not observing_overlay:
+                macro.append(reason)
+            continue
+        if bare.startswith("inner_kick_respawn_published"):
+            if (kick_delta_since_review >= 2 or repeated_member_kick) and not in_outer_cooldown:
+                macro.append(f"repeated_inner_kick_respawns(delta=+{kick_delta_since_review})")
+            continue
+        if bare.startswith("overlay_progress_advanced"):
+            macro.append(reason)
+            continue
+        if bare.startswith("inner_progress_advanced"):
+            if active_hyp is not None and has_settled_node_on_active_overlay(inner_dir, active_hyp):
+                macro.append(reason)
+                continue
+            if current_settled - pre_sleep_settled >= wave_target and not in_outer_cooldown:
+                macro.append(reason)
+            continue
+        if bare == "inner_watchdog_intervention_published":
+            continue
+        if in_outer_cooldown and not _is_immediate_outer_wake_reason(reason):
+            continue
+        macro.append(reason)
+
+    if (
+        not in_outer_cooldown
+        and not observing_overlay
+        and read_inner_graduation_bytes(inner_dir)
+        > workflow.checkpoint.last_reviewed_graduation_bytes
+        and "inner_upstream_graduation_updated" not in macro
+    ):
+        macro.append("inner_upstream_graduation_updated")
+
+    stagnation_wave_step = max(MIN_OUTER_WAKE_EVENTS, wave_target)
+    next_stagnation_count = last_stagnation_settled_count
+    next_self_retire_watermark = last_self_retire_escalation_watermark
+    stagnation_due = (
+        not in_outer_cooldown
+        and current_settled >= last_stagnation_settled_count + stagnation_wave_step
+    )
+    if not in_outer_cooldown and inner_dir is not None:
+        db_file = inner_dir / EXPLORATIONS_DIR_NAME / EXPLORATION_DB_FILENAME
+        if db_file.is_file():
+            with suppress(OSError, sqlite3.Error, ValueError):
+                inner_items = ExplorationPool(inner_dir, read_only=True).list()
+                inner_slots = max(1, read_active_explorer_slot_count(inner_dir))
+                self_retire_streak = measure_self_retire_escalation(
+                    inner_items,
+                    active_explorer_slots=inner_slots,
+                )
+                if self_retire_streak == 0:
+                    next_self_retire_watermark = 0
+                elif (
+                    next_self_retire_watermark == 0
+                    or self_retire_streak >= next_self_retire_watermark + max(2, inner_slots)
+                ):
+                    next_self_retire_watermark = self_retire_streak
+                    stagnation_due = True
+    if stagnation_due and (stagnation := detect_inner_frontier_or_gap_stagnation(inner_dir)):
+        next_stagnation_count = current_settled
+        if stagnation not in macro:
+            macro.append(stagnation)
+    return macro, next_stagnation_count, next_self_retire_watermark
+
+
+def compute_first_lap_slot_summary(
+    inner_dir: Path | None,
+    hypothesis: FirstLapHypothesis | None,
+) -> dict[str, object] | None:
+    """Summarize active vs legacy workflow slot transition counts for an active `FirstLapHypothesis`."""
+    if hypothesis is None:
+        return None
+    active_dir = hypothesis.switched_workflow_dir.strip()
+    on_active = 0
+    on_legacy = 0
+    if inner_dir is not None and inner_dir.is_dir():
+        active_wf_file = inner_dir / WorkflowConfig.RUNTIME_DIR_NAME / ACTIVE_WORKFLOW_STATE_NAME
+        if active_wf_file.is_file():
+            with suppress(OSError, json.JSONDecodeError):
+                raw_aw = json.loads(active_wf_file.read_text(encoding="utf-8"))
+                if isinstance(raw_aw, dict) and raw_aw.get("workflow_dir"):
+                    active_dir = str(raw_aw["workflow_dir"]).strip() or active_dir
+        items_by_id = {}
+        db_file = inner_dir / EXPLORATIONS_DIR_NAME / EXPLORATION_DB_FILENAME
+        if db_file.is_file():
+            with suppress(OSError, ValueError, sqlite3.Error):
+                items_by_id = {
+                    it.exploration_id: it
+                    for it in ExplorationPool(inner_dir, read_only=True).list()
+                    if it.exploration_id
+                }
+        active_targets = normalize_workflow_source_targets(active_dir)
+        states_file = inner_dir / WorkflowConfig.RUNTIME_DIR_NAME / "agent_states.json"
+        if states_file.is_file():
+            with suppress(OSError, json.JSONDecodeError):
+                raw_states = json.loads(states_file.read_text(encoding="utf-8"))
+                members = raw_states.get("members") if isinstance(raw_states, dict) else None
+                if isinstance(members, list):
+                    for entry in members:
+                        if not isinstance(entry, dict) or entry.get("role") != "Explorer":
+                            continue
+                        item_ids = entry.get("item_ids") or []
+                        if not item_ids:
+                            on_active += 1
+                            continue
+                        item = items_by_id.get(str(item_ids[0]))
+                        if item is not None and matches_workflow_source(
+                            item.workflow_source,
+                            active_targets,
+                        ):
+                            on_active += 1
+                        else:
+                            on_legacy += 1
+    return {
+        "switched_workflow_dir": active_dir,
+        "target_mechanism": hypothesis.target_mechanism,
+        "expected_observable_delta": hypothesis.expected_observable_delta,
+        "falsification_signal": hypothesis.falsification_signal,
+        "verification_horizon_sec": hypothesis.verification_horizon_sec,
+        "switched_at_elapsed": hypothesis.switched_at_elapsed,
+        "slots_on_active_workflow": on_active,
+        "slots_pinned_to_legacy_workflow": on_legacy,
+    }

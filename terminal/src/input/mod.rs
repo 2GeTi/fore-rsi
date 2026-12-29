@@ -1,3 +1,7 @@
+pub(crate) mod copy_mode;
+pub(crate) mod raw_input;
+pub(crate) mod selection;
+
 mod keybind_help;
 mod keybindings;
 mod lease;

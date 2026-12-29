@@ -1,0 +1,23 @@
+{#
+SPDX-License-Identifier: Apache-2.0
+SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
+#}
+The team and blind `Checker` propose closing session `{{ session_directory.name }}`{% if candidate_id %} on candidate `#{{ candidate_id }}`{% endif %}. Final delivery hooks and `TaskStop` wait on your firsthand sign-off:
+
+{{ primary_summary }}
+{% if candidate_context %}
+
+Candidate under closeout check:
+{{ candidate_context }}
+{% endif %}
+
+{{ situation_snapshot }}
+{%- if open_watchpoints is defined and open_watchpoints %}
+
+Open watchpoints in `{{ coordinator_register_path }}` (verify every item on disk before approving):
+{% for wp in open_watchpoints %}- {{ wp }}
+{% endfor %}{%- endif %}
+
+{% include "principles/periodic_principles_refresh.j2" %}Re-read `shared/operator_intent.md` in full and check every deliverable, target condition, and quality bar directly against files and raw `artifacts/` on disk (never trusting self-authored check scripts or `0 fail / PASS` summaries alone):
+1. Verify macro-to-micro: confirm every requested deliverable is genuinely necessary and sound in overall design, reads naturally in plain human copy, renders cleanly at `1440px`/`375px` when UI or visuals are in scope, and reconciles against the prior strongest version with zero regression in stability, knowledge compounding, or real output.
+2. Explain your verification plainly in visible prose matching the task's language (focusing on real deliverable substance without reciting lint, build, or test pass counts), then call `complete_closeout_verification(approved=..., summary=..., ...)` in this same turn (`approved=True` with `inspected_primary_paths` when complete, or `approved=False` with objective `followup_directions` naming the exact remaining gaps while leaving the implementation fix to workers).

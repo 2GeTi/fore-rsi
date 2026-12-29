@@ -1,12 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Binding-radius hot-rebind engine and synchronized speculative multi-graph recapture.
+"""Binding-radius hot-rebind engine, multi-graph recapture, and mutable-cache rollback guards.
 
 Transaction flow:
     candidate patch --> should_use_hot_reload crossover check
                     --> apply_hot_transaction (instance-scoped hook rebind + copy_in recapture)
-                    --> verify pointer layout & call_counts > 0 (LIFO rollback on violation)
+                    --> verify pointer layout, call_counts > 0, & cache arity conservation
+                        (LIFO rollback including mutable cache snapshots on violation)
 """
 
 from __future__ import annotations
@@ -14,6 +15,7 @@ from __future__ import annotations
 import ast
 import ctypes
 import dis
+import hashlib
 import types
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -25,11 +27,14 @@ __all__ = [
     "CapturedDeviceGraph",
     "ColdRestartRequiredError",
     "CustomAllReduceTable",
+    "ExtensionCacheDecision",
     "HotTransactionReport",
     "ResidentSpeculativeWorker",
     "TransactionRung",
     "apply_hot_transaction",
+    "resolve_content_hashed_extension_cache",
     "should_use_hot_reload",
+    "verify_mutable_cache_arity_safety",
 ]
 
 TransactionRung = Literal["r0_noop", "r1_live_policy", "r3_multi_graph_recapture"]
@@ -57,6 +62,34 @@ class HotTransactionReport:
         raise KeyError(symbol_name)
 
 
+@dataclass(frozen=True, slots=True)
+class ExtensionCacheDecision:
+    """Outcome of `.cuh.sha256` content-hashed prebuilt extension cache validation."""
+
+    cache_hit: bool
+    header_sha256: str
+    estimated_load_ms: float
+
+
+def resolve_content_hashed_extension_cache(
+    header_source: bytes,
+    *,
+    prebuilt_so_exists: bool,
+    recorded_sha256: str | None,
+    header_mtime_newer_than_so: bool = False,
+    use_content_hash: bool = True,
+) -> ExtensionCacheDecision:
+    """Validate prebuilt `.so` currency via `.cuh.sha256` digest rather than fragile `st_mtime`."""
+    digest = hashlib.sha256(header_source).hexdigest()
+    if not prebuilt_so_exists:
+        return ExtensionCacheDecision(False, digest, 228_000.0)
+    if use_content_hash:
+        hit = recorded_sha256 is not None and recorded_sha256.strip() == digest
+    else:
+        hit = not header_mtime_newer_than_so
+    return ExtensionCacheDecision(hit, digest, 2.65 if hit else 228_000.0)
+
+
 def should_use_hot_reload(
     *,
     cold_boot_seconds: float,
@@ -65,11 +98,7 @@ def should_use_hot_reload(
     escalation_probability: float = 0.05,
     hook_setup_seconds: float = 0.5,
 ) -> bool:
-    """Decide whether amortized hot-rebinding saves wall time over clean cached restarts.
-
-    Called before installing live reload hooks on a serving benchmark campaign.
-    Returns `False` when `expected_trials <= 0` or when fast IPC restarts beat graph recapture.
-    """
+    """Decide whether amortized hot-rebinding saves wall time over clean cached restarts."""
     if expected_trials <= 0:
         return False
     effective_boot_cost = (1.0 - escalation_probability) * cold_boot_seconds
@@ -79,6 +108,33 @@ def should_use_hot_reload(
     return effective_boot_cost > amortized_swap_cost
 
 
+def verify_mutable_cache_arity_safety(
+    *,
+    snapshot_cache_on_swap: bool,
+) -> bool:
+    """Simulate why mutating module-level cache tuple arity breaks function-only LIFO rollback."""
+    module_cache: dict[str, tuple[int, ...]] = {"sync_buf": (4, 8)}
+
+    def baseline_caller() -> int:
+        rows, cols = module_cache["sync_buf"]
+        return rows * cols
+
+    saved_fn = baseline_caller
+    saved_cache = dict(module_cache) if snapshot_cache_on_swap else None
+
+    # Candidate patch mutates global cache tuple arity from 2-tuple to 3-tuple, then aborts:
+    module_cache["sync_buf"] = (4, 8, 16)
+    active_fn = saved_fn
+    if saved_cache is not None:
+        module_cache.clear()
+        module_cache.update(saved_cache)
+
+    try:
+        return active_fn() == 32
+    except ValueError:
+        return False
+
+
 def apply_hot_transaction(
     worker: ResidentSpeculativeWorker,
     *,
@@ -86,19 +142,7 @@ def apply_hot_transaction(
     candidate_source: str = "",
     recapture_speculative: bool = True,
 ) -> HotTransactionReport:
-    """Apply an isolated hot update to `worker` and roll back atomically on invariant failure.
-
-    Flow:
-        apply r1 policy knobs (push undo) --> compile AST & filter comment/line-shift r0 no-ops
-          +-- 0 rebound hooks -------------> commit r0_noop or r1_live_policy immediately
-          +-> >=1 rebound instance hooks --> copy_in multi-graph recapture
-                                             --> check buffer pointers & call_counts >= 1
-                                             +-> on error: LIFO undo + clean baseline recapture
-
-    Called by the worker control loop while requests are drained. Mutates only `worker`
-    (never mutating `ResidentSpeculativeWorker` class attributes shared by peer ranks) and
-    raises `ColdRestartRequiredError` after restoring baseline state if any guard trips.
-    """
+    """Apply an isolated hot update to `worker` and roll back atomically on invariant failure."""
     undo_stack: list[Callable[[], None]] = []
     updated_policies: list[str] = []
     for attr_name, new_value in (policy_updates or {}).items():
@@ -106,9 +150,7 @@ def apply_hot_transaction(
             raise ValueError(f"Unsupported live policy attribute {attr_name!r}.")
         previous_value = worker.chunked_prefill_size
         worker.chunked_prefill_size = new_value
-        undo_stack.append(
-            lambda prev=previous_value: setattr(worker, "chunked_prefill_size", prev)
-        )
+        undo_stack.append(lambda prev=previous_value: setattr(worker, "chunked_prefill_size", prev))
         updated_policies.append(attr_name)
 
     rebound_symbols: list[str] = []
@@ -145,7 +187,9 @@ def apply_hot_transaction(
         )
 
     saved_weight_scale = worker.weight_scale
+    saved_cache = dict(worker.shared_tuple_cache)
     undo_stack.append(lambda scale=saved_weight_scale: setattr(worker, "weight_scale", scale))
+    undo_stack.append(lambda snap=saved_cache: _restore_dict(worker.shared_tuple_cache, snap))
 
     try:
         worker.recapture_device_graphs(
@@ -173,9 +217,14 @@ def apply_hot_transaction(
     )
 
 
+def _restore_dict(target: dict[str, tuple[int, ...]], snapshot: dict[str, tuple[int, ...]]) -> None:
+    target.clear()
+    target.update(snapshot)
+
+
 @dataclass(slots=True)
 class CustomAllReduceTable:
-    """Models SGLang Custom AllReduce fixed-size IPC rank-data slots versus `copy_in` capture."""
+    """Models Custom AllReduce fixed-size IPC rank-data slots versus `copy_in` capture."""
 
     max_ipc_rows: int = 32
     used_ipc_rows: int = 0
@@ -217,6 +266,7 @@ def _default_target_decode(
     inputs: np.ndarray,
     outputs: np.ndarray,
 ) -> None:
+    _r, _c = self.shared_tuple_cache["meta"]
     outputs[:] = inputs * self.weight_scale[: len(inputs)]
 
 
@@ -241,6 +291,9 @@ class ResidentSpeculativeWorker:
     weight_scale: np.ndarray = field(
         default_factory=lambda: np.array([2.0, 2.0, 2.0, 2.0], dtype=np.float32)
     )
+    shared_tuple_cache: dict[str, tuple[int, ...]] = field(
+        default_factory=lambda: {"meta": (4, 128)}
+    )
     _input_slab: np.ndarray = field(default_factory=lambda: np.zeros(8, dtype=np.float32))
     _output_slab: np.ndarray = field(default_factory=lambda: np.zeros(8, dtype=np.float32))
     _input_buffer: np.ndarray = field(init=False)
@@ -249,17 +302,13 @@ class ResidentSpeculativeWorker:
     _target_hook: KernelHook = field(default=_default_target_decode, repr=False)
     _speculative_hook: KernelHook = field(default=_default_speculative_verify, repr=False)
     _target_raw_fn: types.FunctionType = field(default=_default_target_decode, repr=False)
-    _speculative_raw_fn: types.FunctionType = field(
-        default=_default_speculative_verify, repr=False
-    )
+    _speculative_raw_fn: types.FunctionType = field(default=_default_speculative_verify, repr=False)
 
     def __post_init__(self) -> None:
         self._input_buffer = self._input_slab[: self.active_width]
         self._output_buffer = self._output_slab[: self.active_width]
         self._reference_layout = self.snapshot_buffer_layout()
         self.recapture_device_graphs(include_speculative=True, use_copy_in=False)
-
-    # ---- Read-only state queries ----
 
     def snapshot_buffer_layout(self) -> tuple[tuple[int, tuple[int, ...], str], ...]:
         """Return `(data_ptr, shape, dtype)` across all By-Address slabs and weights."""
@@ -280,8 +329,6 @@ class ResidentSpeculativeWorker:
             return self._speculative_raw_fn
         raise KeyError(symbol_name)
 
-    # ---- Instance-isolated mutations & graph execution ----
-
     def bind_instance_hook(
         self,
         symbol_name: str,
@@ -301,13 +348,7 @@ class ResidentSpeculativeWorker:
         raise KeyError(symbol_name)
 
     def recapture_device_graphs(self, *, include_speculative: bool, use_copy_in: bool) -> None:
-        """Destroy invalidated runners and recapture device graphs against fixed slab pointers.
-
-        Flow:
-            toggle copy_in flag --> release old target (& optional draft) graphs
-                                --> trace active hooks once --> freeze raw buffer addresses
-                                --> restore capture flag in finally
-        """
+        """Destroy invalidated runners and recapture device graphs against fixed slab pointers."""
         previous_flag = self.custom_allreduce.enable_register_for_capturing
         if use_copy_in:
             self.custom_allreduce.enable_register_for_capturing = False

@@ -20,12 +20,14 @@ fn close_state(confirm: bool, tab_count: usize) -> ClientShellState {
 }
 
 fn click(state: &mut ClientShellState, rect: Rect) -> ClientShellInput {
-    state.handle_raw_events(vec![crate::raw_input::RawInputEvent::Mouse(MouseEvent {
-        kind: MouseEventKind::Down(MouseButton::Left),
-        column: rect.x,
-        row: rect.y,
-        modifiers: KeyModifiers::empty(),
-    })])
+    state.handle_raw_events(vec![crate::input::raw_input::RawInputEvent::Mouse(
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: rect.x,
+            row: rect.y,
+            modifiers: KeyModifiers::empty(),
+        },
+    )])
 }
 
 fn request_close(state: &mut ClientShellState, menu: bool) -> ClientShellInput {

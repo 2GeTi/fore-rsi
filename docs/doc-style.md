@@ -11,9 +11,11 @@ This guide covers English documentation and website copy across ForeRSI, includi
 
 Read this page before editing English documentation. When syncing a Chinese counterpart, check [docs/doc-style_zh.md](doc-style_zh.md) for Chinese rhythm and typography. For Python, Rust, and `.j2` prompt rules, see [docs/code-style.md](code-style.md).
 
-## Design from reader tasks and code truth, not from diffs
+## Design macro-to-micro from reader tasks and code truth, not from diffs
 
-Check the owning Python or Rust module under `src/forersi/` or `terminal/` before writing so flags, defaults, keybindings, timeouts, and paths match the code on disk. Before editing an existing doc, judge its structure from a blank sheet: if the page is organized around an old feature inventory, an outdated default, or a source-file tour table (such as component READMEs listing internal `.py` filenames), redesign it around what the reader needs to decide and run from start to finish rather than clearing bold markers or patching one paragraph in place.
+Check the owning Python or Rust module under `src/forersi/` or `terminal/` before writing so flags, defaults, keybindings, timeouts, and paths match the code on disk. Design and review every page strictly from macro to micro: first ask whether the page or section needs to exist at all and whether its overall structure fits the reader's real task; second read the whole page aloud for natural human prose tone; third inspect full-viewport `1440px` and `375px` visual composition and spacing; only after those three macro pillars hold, polish local punctuation or line spacing.
+
+If an existing page is organized around an old feature inventory, an outdated default, or a source-file tour table (such as component READMEs listing internal `.py` filenames), redesign it from a blank sheet rather than clearing bold markers or patching one paragraph in place. Never treat a passing lint or site-build check as proof that the prose reads well: self-authored checks pass trivially while leaving stiff, uninformative copy intact. Handle lint, hygiene, and site-build checks silently as zero-score prerequisites and never boast pass counts or green check badges in PRs or reports.
 
 When an existing sentence has accumulated parenthetical caveats or no longer matches current behavior, delete the old sentence and write two or three plain sentences from scratch, then trace every linked sibling page (`README*.md`, `docs/guide*.md`, `docs/cli*.md`, `docs/workflows*.md`, component READMEs, and `tasks/`) so examples and defaults never contradict each other across pages.
 
@@ -136,7 +138,6 @@ class KernelTaskWorkflow(TaskDefaultWorkflow):
 - Pure click-to-copy `bash` blocks: clicking Copy copies the code text verbatim. Omit `$ ` prompts and bracketed syntax placeholders from runnable `bash` blocks; use `text` blocks for command synopses and sample output.
 - No bold markers: use headings, code spans, tables, and list leads for visual hierarchy without double-asterisk or double-underscore bold markup.
 - Four-space nested lists: Python-Markdown uses `tab_length=4`, so indent child list items by 4 spaces and keep child bullets contiguous with their parent item.
-- Uniform list leads: when using `- Lead: explanation` bullets, keep the lead text between 2 and 46 visible characters so `build_site.py` highlights leads consistently across the list.
 - Column-zero `<details>` folds: place collapsible tags and `<summary>` headers at column 0 outside code fences, with blank lines around inner Markdown blocks.
 - Numbers and units: use ASCII digits with one space before unit symbols (such as "64 MB" or "5 minutes") except `%`, and write decreases as percentages ("latency drops by 35%").
 - Headers and bilingual pairs: start `docs/*.md` files with the 4-line Apache-2.0 SPDX HTML comment header. Keep paired `*.md` and `*_zh.md` files synchronized across root guides, `docs/`, and task templates with top language links.

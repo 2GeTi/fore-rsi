@@ -228,20 +228,20 @@ impl HeadlessServer {
         &mut self,
         pty_sources: &HashSet<crate::layout::PaneId>,
     ) -> bool {
-        crate::render_prof::event("retained_surface.attempt");
-        let started = crate::render_prof::timer();
+        crate::ui::render_prof::event("retained_surface.attempt");
+        let started = crate::ui::render_prof::timer();
         macro_rules! fallback {
             ($reason:literal) => {{
-                crate::render_prof::event(concat!("retained_surface.fallback.", $reason));
-                crate::render_prof::duration_since("retained_surface.total", started);
+                crate::ui::render_prof::event(concat!("retained_surface.fallback.", $reason));
+                crate::ui::render_prof::duration_since("retained_surface.total", started);
                 return false;
             }};
         }
         macro_rules! success {
             ($reason:literal) => {{
-                crate::render_prof::event("retained_surface.success");
-                crate::render_prof::event(concat!("retained_surface.success.", $reason));
-                crate::render_prof::duration_since("retained_surface.total", started);
+                crate::ui::render_prof::event("retained_surface.success");
+                crate::ui::render_prof::event(concat!("retained_surface.success.", $reason));
+                crate::ui::render_prof::duration_since("retained_surface.total", started);
                 return true;
             }};
         }
@@ -277,7 +277,7 @@ impl HeadlessServer {
                 fallback!("client_missing");
             };
             if client.deferred_render() != DeferredRender::None {
-                crate::render_prof::event("retained_surface.recipient_deferred");
+                crate::ui::render_prof::event("retained_surface.recipient_deferred");
                 continue;
             }
             if client.render_state.requires_recompute() {
@@ -343,7 +343,7 @@ impl HeadlessServer {
             };
             let patch = match snapshot.patch {
                 crate::pane::TerminalDirtyPatchOutcome::Clean => {
-                    crate::render_prof::event("retained_surface.pane_clean");
+                    crate::ui::render_prof::event("retained_surface.pane_clean");
                     crate::pane::TerminalDirtyPatch { rows: Vec::new() }
                 }
                 crate::pane::TerminalDirtyPatchOutcome::Patch(patch) => patch,
@@ -446,7 +446,7 @@ impl HeadlessServer {
                 };
                 let client = &self.clients[&client_id];
                 let Some((graphics, delivery, sources)) =
-                    crate::server::client_shell_graphics::collect_retained(
+                    crate::server::client_io::shell_graphics::collect_retained(
                         &self.app,
                         &panes,
                         target,
@@ -562,7 +562,7 @@ impl HeadlessServer {
                 };
                 serialized.extend_from_slice(&file_frame);
             }
-            crate::render_prof::counter("retained_surface.bytes", serialized.len() as u64);
+            crate::ui::render_prof::counter("retained_surface.bytes", serialized.len() as u64);
             let send = if native_upload.is_some() || self.native_graphics.is_pending(client_id) {
                 writer.render.send_ordered(serialized)
             } else {
@@ -603,8 +603,8 @@ impl HeadlessServer {
         for client_id in disconnected {
             self.remove_client_and_resize_if_needed(client_id);
         }
-        crate::render_prof::counter("retained_surface.recipients.sent", sent);
-        crate::render_prof::counter("retained_surface.recipients.deferred", deferred);
+        crate::ui::render_prof::counter("retained_surface.recipients.sent", sent);
+        crate::ui::render_prof::counter("retained_surface.recipients.deferred", deferred);
         if sent > 0 {
             success!("sent");
         }

@@ -1,0 +1,16 @@
+{#
+SPDX-License-Identifier: Apache-2.0
+SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
+-#}
+{%- set _refresh_reason = principles_refresh_reason | default("compaction" if (compaction_reanchor_due | default(false)) else "") -%}
+{%- set _refresh_due = (principles_refresh_due | default(false)) or (compaction_reanchor_due | default(false)) -%}
+{%- if _refresh_due -%}
+{%- if _refresh_reason == "compaction" -%}
+Your conversation just compacted (active task requirements from `shared/operator_intent.md` are inline above).
+{%- elif _refresh_reason == "stage_transition" -%}
+You just transitioned into a new workflow stage.
+{%- else -%}
+Periodic principle check-in after multiple turns in this conversation.
+{%- endif %} Re-read our core principles directly on disk{% if core_principles_disk_path is defined and core_principles_disk_path %} at `{{ core_principles_disk_path }}`{% endif %}{% if principle_reanchor_paths is defined and principle_reanchor_paths %} (and matched standards {{ principle_reanchor_paths | human_list(code=true) }}){% elif principle_paths is defined and principle_paths %} (and matched standards {{ principle_paths | human_list(code=true) }}){% endif %}, browse `shared/`, `<session>/knowledge/`, mounted `runtime/knowledge/`, and `cache/{repos,literature}/` as needed, and state the user's source intent and governing causal principles aloud in your own plain words in your visible reply before editing or settling.
+
+{% endif -%}

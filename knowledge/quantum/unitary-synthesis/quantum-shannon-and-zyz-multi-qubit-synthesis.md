@@ -21,7 +21,11 @@ Use QSD with KAK two-qubit leaves whenever compiling arbitrary dense 3-qubit to 
 n-qubit U --> Pure-NumPy CSD --> 2x Unitary Demultiplexing + 3x Walsh-Gray Multiplexers --> 2q KAK leaves
 ```
 
-Apply QSD selectively by checking gate density first. A 3-qubit subblock with more than 20 CNOTs or a 4-qubit subblock with more than 100 CNOTs is guaranteed to shrink under QSD+KAK resynthesis. Never contract a sparse 5-qubit subblock containing 18 CNOTs into a $32 \times 32$ matrix for QSD resynthesis, because universal QSD expands generic 5-qubit matrices to roughly 444 CNOTs.
+### Three-Tier Cross-Platform Applicability Scope
+
+- Tier 1 universal core: Cosine-Sine Decomposition, unitary demultiplexing $U_0 \oplus U_1 = (I_2 \otimes V)(D \oplus D^\dagger)(I_2 \otimes W)$ [1], reflected Gray-code uniformly controlled rotations [2], and 2-qubit KAK base termination hold across all continuous-rotation gate sets in Qiskit [5], BQSKit [4], and TKET `ThreeQubitSquash` [7].
+- Tier 2 recalibrated parameters: resynthesize 3-qubit windows only above 20 CNOTs (or 24 CNOTs without diagonal absorption) and 4-qubit windows only above 100 CNOTs; never contract sparse $\ge 5$-qubit subblocks where universal QSD's $\frac{22}{48}4^n$ scaling [3] explodes past 444 CNOTs.
+- Tier 3 topology and basis specifics: disable dense QSD on discrete Clifford+$T$ fault-tolerant circuits (use algebraic XAG, QROAM, or phase-polynomial synthesis instead), and account for $+50\%$ to $+90\%$ routing overhead when mapping all-to-all Walsh-Gray multiplexers onto linear nearest-neighbor hardware.
 
 ## Principles and Analysis
 
@@ -74,7 +78,7 @@ Stopping the recursion at $n = 2$ where Cartan KAK ([kak-su4-optimal-cnot-decomp
 
 ## Method and Implementation
 
-The companion directory packages the recursive Quantum Shannon Decomposer with Walsh-Gray multiplexers and 2-qubit Cartan KAK base leaves in [qsd_synthesis.py](./quantum-shannon-and-zyz-multi-qubit-synthesis/qsd_synthesis.py) alongside its Haar, Toffoli, and sparse-inflation probe in [verify_probe.py](./quantum-shannon-and-zyz-multi-qubit-synthesis/verify_probe.py). The two core analytical primitives below perform single-SVD orthogonal-completion Cosine-Sine Decomposition and Hermitian-stabilized unitary demultiplexing without SciPy dependencies:
+Upstream implementations in Qiskit, BQSKit, and Quantinuum TKET (`ThreeQubitSquash.cpp` [7]) are indexed in [code_refs.md](./quantum-shannon-and-zyz-multi-qubit-synthesis/code_refs.md). The companion directory packages the recursive Quantum Shannon Decomposer with Walsh-Gray multiplexers and 2-qubit Cartan KAK base leaves in [qsd_synthesis.py](./quantum-shannon-and-zyz-multi-qubit-synthesis/qsd_synthesis.py) alongside its Haar, Toffoli, and sparse-inflation probe in [verify_probe.py](./quantum-shannon-and-zyz-multi-qubit-synthesis/verify_probe.py). The two core analytical primitives below perform single-SVD orthogonal-completion Cosine-Sine Decomposition and Hermitian-stabilized unitary demultiplexing without SciPy dependencies:
 
 ```python
 from __future__ import annotations
@@ -147,9 +151,11 @@ Terminating QSD at 2-qubit KAK leaves and commuting two-qubit diagonals (`opt_a1
 | $n = 5$ | 252 CNOTs | 720 CNOTs | 528 CNOTs | 444 CNOTs |
 | $n = 6$ | 1,019 CNOTs | 2,976 CNOTs | 2,208 CNOTs | 1,868 CNOTs |
 
-### Exponential Crossover Boundary for Subblock Resynthesis
+### Three-Tier Boundary Summary
 
-Because $C_{\text{QSD}}(n) \approx \frac{22}{48} 4^n$ grows fourfold with every added qubit, block-contraction resynthesis crosses over sharply at $n = 3$ and $n = 4$. Resynthesizing a 3-qubit window pays off whenever the window holds $\ge 21$ CNOTs (or $\ge 25$ CNOTs without diagonal absorption), and resynthesizing a 4-qubit window pays off only above 101 CNOTs. Never invoke dense QSD above $n = 5$ inside an automated compiler pass; partition wide circuits into 3-qubit blocks and test `candidate.cnot_count < original_cnots` before replacing any block.
+- Tier 1 universal crossovers: because $C_{\text{QSD}}(n) \approx \frac{22}{48} 4^n$ quadruples with every added qubit, guard every block replacement strictly with `candidate.cnot_count < original_cnots` (crossing over at $> 20$ CNOTs for $n = 3$ and $> 100$ CNOTs for $n = 4$) and never invoke dense QSD above $n = 5$ inside automated passes.
+- Tier 2 structured-block alternatives: on sparse 3-qubit blocks with 8 to 19 CNOTs (such as Toffoli or 3-qubit Trotter steps), analytical QSD cannot compress below 20 CNOTs; switch to e-graph equality saturation or bottom-up numerical instantiation (`QSearch` [4]) when compile budgets allow.
+- Tier 3 SVD subspace alignment guard: derive $L_1$ and $R_1^\dagger$ by orthogonal projection from a single `svd(U00)` call and diagonalize Hermitian combinations in `demultiplex_pair` so degenerate singular values on structured unitaries never misalign subspaces.
 
 ## Pitfalls and Troubleshooting
 
@@ -183,3 +189,4 @@ Within `knowledge/quantum/`, delegate every 2-qubit base leaf to [kak-su4-optima
 - [4] BQSKit Quantum Shannon and Block-ZXZ Synthesis Passes (`FullQSDPass` and `BlockZXZPass`). [BQSKit/bqskit@9324d64a (qsd.py)](https://github.com/BQSKit/bqskit/blob/9324d64a/bqskit/passes/synthesis/qsd.py); [bzxz.py](https://github.com/BQSKit/bqskit/blob/9324d64a/bqskit/passes/synthesis/bzxz.py)
 - [5] Qiskit Recursive Quantum Shannon Decomposer (`qs_decomposition` with two-qubit diagonal absorption). [Qiskit/qiskit@941bd1a3 (qsd.py)](https://github.com/Qiskit/qiskit/blob/941bd1a3/qiskit/synthesis/unitary/qsd.py)
 - [6] Vivek V. Shende, Stephen S. Bullock, and Igor L. Markov, "Recognizing Small-Circuit Structure in Two-Qubit Operators," Physical Review A 70, 012310 (2004), Proposition III.1 universal parameter-counting lower bound. [arXiv:quant-ph/0308045](https://arxiv.org/abs/quant-ph/0308045)
+- [7] Quantinuum TKET Three-Qubit Shannon Squash Transformation (`ThreeQubitSquash.cpp`). [Quantinuum/tket@45f7d779 (ThreeQubitSquash.cpp)](https://github.com/Quantinuum/tket/blob/45f7d779/tket/src/Transformations/ThreeQubitSquash.cpp)

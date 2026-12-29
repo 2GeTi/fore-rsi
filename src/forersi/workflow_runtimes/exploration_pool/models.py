@@ -1,23 +1,25 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Typed exploration lineage models, deterministic `record.md` / `progress.md` rendering, and 1D spans.
+"""Typed exploration lineage models, execution-efficiency telemetry, and 1D active-work spans.
 
 Owns the `ExplorationSubmission`, `ExplorationItem`, and `SessionProgress` domain contracts,
-deterministic `<3 KB` `record.md` and `progress.md` formatters, and non-overlapping 1D active-work
+execution-efficiency and evaluation-turnaround aggregators, and non-overlapping 1D active-work
 span interval algebra shared across `ExplorationPool` and runtime telemetry readers.
 """
 
 from __future__ import annotations
 
+import math
+import os
 import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from statistics import median
-from textwrap import indent
 from typing import Annotated, Literal
-from urllib.parse import quote
+from urllib.parse import quote, unquote, urlsplit
 
 from pydantic import (
     BaseModel,
@@ -25,11 +27,11 @@ from pydantic import (
     Field,
     FiniteFloat,
     PositiveInt,
+    ValidationInfo,
     field_validator,
 )
-from rich.cells import cell_len
 
-from forersi.workflow_runtimes.experiment_report import (
+from forersi.workflow_runtimes.evaluation.report import (
     ExecutionMode,
     ExperimentMetricResult,
     MetricTarget,
@@ -44,8 +46,8 @@ __all__ = [
     "EXPLORATION_DB_FILENAME",
     "EXPLORATION_NAME_FIELD_DESCRIPTION",
     "EXPLORATION_RECORD_FILENAME",
-    "MAX_EXPLORATION_NAME_CELLS",
-    "MAX_STRUCTURED_RECORD_BYTES",
+    "NODE_PREFIX_PATH_RE",
+    "NON_KNOWLEDGE_BARE_PREFIXES",
     "PROGRESS_FILENAME",
     "SETTLED_EXPLORATION_STATUSES",
     "ExecutionEfficiencySummary",
@@ -53,20 +55,17 @@ __all__ = [
     "ExplorationItemStatus",
     "ExplorationNameInput",
     "ExplorationSubmission",
-    "ParsedExplorationRecord",
     "SessionProgress",
+    "adoptable_conditions_for_measurements",
     "claim_uncovered_active_work_window",
-    "clip_record_lines_bytes",
     "exploration_item_directory",
-    "format_compact_duration",
     "format_item_execution_efficiency",
     "format_minute_duration",
     "format_seconds",
     "latest_closed_overlap_end",
+    "looks_like_local_file_path_description",
     "merge_closed_active_work_interval",
-    "parse_exploration_record",
-    "progress_markdown",
-    "record_markdown",
+    "normalize_knowledge_ref_entry",
     "summarize_evaluation_turnaround_telemetry",
     "summarize_execution_efficiency",
 ]
@@ -75,23 +74,253 @@ EXPLORATIONS_DIR_NAME = "explorations"
 EXPLORATION_DB_FILENAME = "lineage.sqlite3"
 EXPLORATION_RECORD_FILENAME = "record.md"
 PROGRESS_FILENAME = "progress.md"
-MAX_EXPLORATION_NAME_CELLS = 64
-MAX_STRUCTURED_RECORD_BYTES = 2900
-_RECORD_SUPPLEMENT_SEPARATOR = "\n\n---\n\n"
-_RECORD_PROSE_SCALES: tuple[float, ...] = (1.0, 0.6, 0.38, 0.25)
-_WORKSPACE_META_LINE_RE = re.compile(
-    r"^([ \t]*- Workspace:[ \t]+)`[^\n`]+`[ \t]*$",
-    flags=re.MULTILINE,
+_BARE_KNOWLEDGE_REL_RE = re.compile(
+    r"^(?:\.\./)?([A-Za-z0-9][A-Za-z0-9_-]*(?:/[A-Za-z0-9][A-Za-z0-9_-]*){1,3}\.[A-Za-z0-9_-]+)$"
+)
+NON_KNOWLEDGE_BARE_PREFIXES: frozenset[str] = frozenset(
+    {
+        "cache",
+        "shared",
+        "workspaces",
+        "workspace",
+        "explorations",
+        "artifacts",
+        "report_assets",
+        "subworkflows",
+        "runtime",
+        "outputs",
+        "tmp",
+        "src",
+        "docs",
+        "tests",
+        "scripts",
+        "configs",
+        "benchmarks",
+        "benchmark",
+        "tasks",
+        "skills",
+        "notes",
+        "examples",
+        "reports",
+        "report",
+    }
+)
+_NON_KNOWLEDGE_BARE_FILENAMES: frozenset[str] = frozenset(
+    {
+        "index.md",
+        "readme.md",
+        "readme_zh.md",
+        "record.md",
+        "progress.md",
+        "report.md",
+        "target_profile.md",
+        "frontier_brief.md",
+        "experiment_runbook.md",
+        "operator_intent.md",
+        "codebase_hotspots.md",
+        "code_refs.md",
+        "local_code_refs.md",
+        "agents.md",
+        "claude.md",
+    }
+)
+_EXPLICIT_DISPROVED_PREFIX_RE = re.compile(
+    r"^(?:\[\s*)?(?:disproved|falsified|refuted|outdated|narrowed|inapplicable|已证伪|证伪)(?:\s*\])?\s*[:：]\s*",
+    re.IGNORECASE,
+)
+_EXPLICIT_DISPROVED_SUFFIX_RE = re.compile(
+    r"\s*(?:\(|\[)\s*(?:disproved|falsified|refuted|outdated|superseded|narrowed|inapplicable|"
+    r"cannot\s+fire|does\s+not\s+apply|已证伪|证伪|不适用|失效)(?:[^)\]]*)\s*(?:\)|\])\s*$",
+    re.IGNORECASE,
 )
 EXPLORATION_NAME_FIELD_DESCRIPTION = (
-    "Natural everyday engineering title in the active task's language within 64 display cells "
-    "(<= 32 Chinese characters or <= 64 English characters): for derived nodes, state plainly "
-    "with ordinary verbs which parent `#ID` (or merged `#ID`s) this node builds on and what "
-    "concrete change it makes (for example, 'Build on #12 to replace linear scan with hash join' "
-    "or 'Merge #12 and #15 shard routing and zero-copy buffer' in the task's language; on `#0`, "
-    "name the starting baseline), avoiding telegraphic abbreviations, verb-less noun piles, or "
-    "ceremonial wrappers."
+    "Natural everyday engineering title in the active task's language (aim for ~64 display cells, "
+    "around 32 Chinese characters or 64 English characters, so UI cards stay scannable): for "
+    "derived nodes, state plainly with ordinary verbs which parent `#ID` (or merged `#ID`s) this "
+    "node builds on and what concrete change it makes (for example, 'Build on #12 to replace "
+    "linear scan with hash join' or 'Merge #12 and #15 shard routing and zero-copy buffer' in the "
+    "task's language; on `#0`, name the starting baseline), avoiding telegraphic abbreviations, "
+    "verb-less noun piles, or ceremonial wrappers."
 )
+
+NODE_PREFIX_PATH_RE = re.compile(r"^#([A-Za-z0-9][A-Za-z0-9._-]*)[/\\](.+)$")
+
+_WINDOWS_DRIVE_PATH_RE = re.compile(r"^[a-zA-Z]:[\\/]")
+_OS_ABSOLUTE_PATH_RE = re.compile(
+    r"^(?:/Users/[^/\s]+/|/home/[^/\s]+/|/root/|/tmp/|/export/|/var/folders/|/private/(?:tmp|var)/|"
+    r"/mnt/[^/\s]+/|/workspace/|/workspaces/|/scratch/|/opt/|/srv/)"
+)
+_UNAMBIGUOUS_LOCAL_PATH_PREFIXES: tuple[str, ...] = (
+    "./",
+    "../",
+    "~/",
+    "~\\",
+    ".\\",
+    "..\\",
+    "file://",
+)
+_SENTENCE_PUNCTUATION_CHARS: tuple[str, ...] = (
+    "`",
+    '"',
+    "'",
+    ",",
+    ";",
+    "?",
+    "!",
+    "(",
+    ")",
+    "[",
+    "]",
+    "，",
+    "。",
+    "；",
+    "？",
+    "！",
+    "：",
+    "、",
+    "（",
+    "）",
+    "【",
+    "】",
+)
+_MAX_EXPLORATION_DIR_NAME_BYTES = 200
+
+
+def looks_like_local_file_path_description(
+    raw_description: str,
+    *,
+    search_roots: Sequence[Path] = (),
+    node_roots: Mapping[str, Sequence[Path]] | None = None,
+) -> bool:
+    """Return `True` when `raw_description` is a bare local file path rather than a prose summary.
+
+    Relies strictly on `file://` URIs, real on-disk path existence (directly or under
+    `search_roots` / `node_roots`), and unambiguous single-token local path prefixes (`./`, `../`,
+    `~/`, drive letters, or OS root prefixes) rather than lexical prose heuristics.
+    """
+    cleaned = raw_description.strip()
+    if (
+        len(cleaned) >= 2
+        and cleaned[0] == cleaned[-1]
+        and cleaned[0] in ("'", '"', "`")
+        and cleaned[0] not in cleaned[1:-1]
+    ):
+        cleaned = cleaned[1:-1].strip()
+    if not cleaned or "\n" in cleaned or "\r" in cleaned or "\x00" in cleaned or len(cleaned) > 512:
+        return False
+
+    lower = cleaned.lower()
+    if lower.startswith(("http://", "https://")):
+        return False
+    is_file_uri = lower.startswith("file://")
+    raw_path_text = _extract_file_uri_local_path(cleaned) if is_file_uri else cleaned
+    node_prefix_match = None if is_file_uri else NODE_PREFIX_PATH_RE.match(raw_path_text)
+    if raw_path_text not in ("", "/", "\\", ".", ".."):
+        with suppress(OSError, ValueError):
+            probes: list[Path] = []
+            if node_prefix_match is not None:
+                probes.extend(
+                    _iter_node_prefix_probes(
+                        node_prefix_match.group(1),
+                        node_prefix_match.group(2),
+                        search_roots=search_roots,
+                        node_roots=node_roots,
+                    )
+                )
+            candidate = Path(raw_path_text).expanduser()
+            probes.append(candidate)
+            if not candidate.is_absolute():
+                probes.extend(root / candidate for root in search_roots)
+            for probe in probes:
+                if probe.exists() and probe.resolve() != Path(probe.anchor or "/"):
+                    return True
+            if (
+                candidate.is_absolute()
+                and not any(ch in cleaned for ch in _SENTENCE_PUNCTUATION_CHARS)
+                and _is_within_any_search_root(candidate, search_roots)
+            ):
+                return True
+    if is_file_uri:
+        return bool(raw_path_text.strip("/\\"))
+
+    if any(ch.isspace() for ch in cleaned) or any(
+        ch in cleaned for ch in _SENTENCE_PUNCTUATION_CHARS
+    ):
+        return False
+
+    return bool(
+        lower.startswith(_UNAMBIGUOUS_LOCAL_PATH_PREFIXES)
+        or _WINDOWS_DRIVE_PATH_RE.match(cleaned)
+        or _OS_ABSOLUTE_PATH_RE.match(cleaned)
+    )
+
+
+def _extract_file_uri_local_path(uri_text: str) -> str:
+    """Decode a `file://` URI into a local POSIX, UNC, or Windows drive filesystem path."""
+    parsed = urlsplit(uri_text)
+    path_text = unquote(parsed.path or "")
+    if parsed.netloc and parsed.netloc.lower() != "localhost":
+        return f"//{parsed.netloc}{path_text}"
+    if len(path_text) >= 3 and path_text[0] == "/" and _WINDOWS_DRIVE_PATH_RE.match(path_text[1:]):
+        return path_text[1:]
+    return path_text
+
+
+def _is_within_any_search_root(candidate: Path, search_roots: Sequence[Path]) -> bool:
+    """Return `True` when absolute `candidate` is nested inside any configured `search_roots`."""
+    cand_abs = Path(os.path.abspath(candidate))
+    cand_resolved = candidate.resolve(strict=False)
+    for root in search_roots:
+        with suppress(OSError, ValueError):
+            expanded = root.expanduser()
+            root_abs = Path(os.path.abspath(expanded))
+            if cand_abs != root_abs and cand_abs.is_relative_to(root_abs):
+                return True
+            root_resolved = expanded.resolve(strict=False)
+            if cand_resolved != root_resolved and cand_resolved.is_relative_to(root_resolved):
+                return True
+    return False
+
+
+def _iter_node_prefix_probes(
+    node_id: str,
+    rel_subpath: str,
+    *,
+    search_roots: Sequence[Path],
+    node_roots: Mapping[str, Sequence[Path]] | None,
+) -> list[Path]:
+    """Expand `#<node_id>/<rel_subpath>` against explicit node roots and workspace directories."""
+    rel = Path(rel_subpath)
+    if rel.is_absolute():
+        return []
+    probes: list[Path] = []
+    if node_roots is not None:
+        for n_root in node_roots.get(node_id, ()):
+            probes.append(n_root / rel)
+    prefix = f"{node_id}-"
+    for s_root in search_roots:
+        if s_root.name == node_id or s_root.name.startswith(prefix):
+            probes.append(s_root / rel)
+        with suppress(OSError):
+            if not s_root.is_dir():
+                continue
+            direct = s_root / node_id
+            if direct.is_dir():
+                probes.append(direct / rel)
+            for match_dir in s_root.glob(f"{node_id}-*"):
+                if match_dir.is_dir():
+                    probes.append(match_dir / rel)
+            for sub_name in ("workspaces", "explorations"):
+                sub_dir = s_root / sub_name
+                if sub_dir.is_dir():
+                    sub_direct = sub_dir / node_id
+                    if sub_direct.is_dir():
+                        probes.append(sub_direct / rel)
+                    for match_dir in sub_dir.glob(f"{node_id}-*"):
+                        if match_dir.is_dir():
+                            probes.append(match_dir / rel)
+    return probes
+
 
 type ExplorationItemStatus = Literal[
     "pending_confirmation",
@@ -139,20 +368,6 @@ class ExplorationSubmission(BaseModel):
         description=EXPLORATION_NAME_FIELD_DESCRIPTION,
     )
 
-    @field_validator("name")
-    @classmethod
-    def validate_card_name(cls, value: str) -> str:
-        """Enforce `<= 64` display cells on node names so titles stay concise and readable."""
-        width = cell_len(value)
-        if width > MAX_EXPLORATION_NAME_CELLS:
-            raise ValueError(
-                f"Node `name` is {width} display cells ({value!r}); keep it <= {MAX_EXPLORATION_NAME_CELLS} "
-                "display cells (at most 32 Chinese characters or 64 English characters), written "
-                "as a natural everyday phrase in the task's language stating which `#ID` it "
-                "builds on or merges and what concrete change it makes."
-            )
-        return value
-
     description: RequiredText = Field(
         description=(
             "Concise Markdown executive summary displayed at the top of `Work progress -> Proposal -> "
@@ -166,6 +381,22 @@ class ExplorationSubmission(BaseModel):
             "from your structured submission fields."
         )
     )
+
+    @field_validator("description")
+    @classmethod
+    def reject_bare_local_file_path_description(cls, value: str, info: ValidationInfo) -> str:
+        """Reject bare local file paths on new submissions while keeping persisted sessions readable."""
+        if isinstance(info.context, Mapping) and (
+            info.context.get("from_storage") or info.context.get("allow_legacy_description")
+        ):
+            return value
+        if looks_like_local_file_path_description(value):
+            raise ValueError(
+                f"`description` looks like a bare local file path ({value!r}); pass the actual "
+                "2-4 sentence proposal summary text directly instead of a path."
+            )
+        return value
+
     parent_exploration_ids: list[RequiredText] = Field(
         default_factory=list,
         description=(
@@ -216,6 +447,13 @@ class ExplorationSubmission(BaseModel):
             "this node's mechanism."
         ),
     )
+    knowledge_refs: list[SingleLineText] = Field(
+        default_factory=list,
+        description=(
+            "Optional session or mounted `knowledge/<category>/<slug>.md` (or companion "
+            "`<category>/<slug>/...`) paths grounded, narrowed, or disproved by this node."
+        ),
+    )
     probe_command: str = Field(
         default="",
         description=(
@@ -254,6 +492,23 @@ class ExplorationSubmission(BaseModel):
     def strip_probe_fields(cls, value: str) -> str:
         """Strip outer whitespace from optional `<15s` probe command and observation text."""
         return value.strip()
+
+    @field_validator("knowledge_refs")
+    @classmethod
+    def normalize_knowledge_refs(cls, value: list[str]) -> list[str]:
+        """Normalize and deduplicate explicit in-session or mounted `knowledge/` card paths."""
+        ordered: list[str] = []
+        disproved_by_path: dict[str, bool] = {}
+        for raw in value:
+            norm, disproved = normalize_knowledge_ref_entry(raw, allow_bare_category=True)
+            if not norm:
+                continue
+            if norm not in disproved_by_path:
+                ordered.append(norm)
+                disproved_by_path[norm] = disproved
+            elif disproved:
+                disproved_by_path[norm] = True
+        return [f"{path} (disproved)" if disproved_by_path[path] else path for path in ordered]
 
 
 class ExplorationItem(ExplorationSubmission):
@@ -347,6 +602,10 @@ class ExplorationItem(ExplorationSubmission):
         default=None,
         description="Execution launch mode ('hot_reload', 'warm_reuse', or 'cold_start') of the latest evaluation.",
     )
+    topology_key: SingleLineText = Field(
+        default="default",
+        description="Service or build topology key ('default' when homogeneous) of the latest evaluation.",
+    )
     startup_load_seconds: FiniteFloat | None = Field(
         default=None,
         ge=0,
@@ -404,18 +663,16 @@ class ExplorationItem(ExplorationSubmission):
 
     @property
     def adoptable_conditions(self) -> list[str]:
-        """Return condition names whose reported metrics are all `valid`, in first-observed order.
+        """Return canonical condition names backed by global `valid` metrics with zero failed rows.
 
-        Consumed by `submit_next_action` and reporting views so Explorers only adopt
-        workload conditions backed exclusively by valid measurements.
+        Consumed by `submit_next_action`, `CheckerAgent`, and reporting views so global
+        condition-adopting `mature` promotions require aligned canonical measurements, while
+        pure-`reference` screens or scoped ladder wins (`scope != 'global'`) promote with
+        `adopted_conditions=[]` as orthogonal stepping stones.
         """
         if not self.experiment_result:
             return []
-        valid: dict[str, bool] = {}
-        for measurement in self.measurements:
-            condition = measurement.condition
-            valid[condition] = valid.get(condition, True) and measurement.status == "valid"
-        return [condition for condition, all_valid in valid.items() if all_valid]
+        return adoptable_conditions_for_measurements(self.measurements)
 
     def drifted_during_measurement(self) -> bool:
         """Return True when settled measurements lack a verified fingerprint after a submitted tree."""
@@ -582,31 +839,41 @@ class ExecutionEfficiencySummary:
         """Format a compact human-readable execution-mode and startup-vs-eval split clause."""
         if self.total_runs <= 0:
             return "暂无已记录的评测运行" if is_zh else "0 evaluation runs recorded"
-        counts_clause = (
-            f"hot_reload {self.hot_reload_runs} / warm_reuse {self.warm_reuse_runs} / "
-            f"cold_start {self.cold_start_runs}"
-        )
         hit_pct = self.warm_or_hot_pct
         if hit_pct is not None:
-            uncls = (
-                (
-                    f"，另 {self.unclassified_runs} 次未标注模式"
-                    if is_zh
-                    else f", +{self.unclassified_runs} unrecorded"
-                )
-                if self.unclassified_runs > 0
-                else ""
-            )
-            rate_clause = (
-                f"（热加载/常驻连测命中率 {hit_pct:.0f}%{uncls}）"
-                if is_zh
-                else f" ({hit_pct:.0f}% warm/hot reuse{uncls})"
-            )
+            if is_zh:
+                parts: list[str] = []
+                if self.hot_reload_runs:
+                    parts.append(f"热加载 {self.hot_reload_runs} 次")
+                if self.warm_reuse_runs:
+                    parts.append(f"常驻复用 {self.warm_reuse_runs} 次")
+                if self.cold_start_runs or not parts:
+                    parts.append(f"冷启动 {self.cold_start_runs} 次")
+                if self.unclassified_runs > 0:
+                    parts.append(f"未标注 {self.unclassified_runs} 次")
+                mode_clause = f"{'、'.join(parts)}（热/常驻复用率 {hit_pct:.0f}%）"
+            else:
+                parts = []
+                if self.hot_reload_runs:
+                    parts.append(
+                        f"{self.hot_reload_runs} hot reload{'s' if self.hot_reload_runs != 1 else ''}"
+                    )
+                if self.warm_reuse_runs:
+                    parts.append(
+                        f"{self.warm_reuse_runs} warm reuse{'s' if self.warm_reuse_runs != 1 else ''}"
+                    )
+                if self.cold_start_runs or not parts:
+                    parts.append(
+                        f"{self.cold_start_runs} cold start{'s' if self.cold_start_runs != 1 else ''}"
+                    )
+                if self.unclassified_runs > 0:
+                    parts.append(f"{self.unclassified_runs} unrecorded")
+                mode_clause = f"{', '.join(parts)} ({hit_pct:.0f}% reused)"
         else:
-            rate_clause = (
-                f"（共 {self.total_runs} 次评测未标注启动模式）"
+            mode_clause = (
+                f"共 {self.total_runs} 次评测（未记录启动模式）"
                 if is_zh
-                else f" (execution_mode unrecorded across {self.total_runs} run(s))"
+                else f"{self.total_runs} run{'s' if self.total_runs != 1 else ''} (launch mode not recorded)"
             )
         span = self.startup_load_seconds + self.active_eval_seconds
         if self.timed_runs > 0 and span > 0.0:
@@ -615,13 +882,13 @@ class ExecutionEfficiencySummary:
             load_lbl = format_seconds(round(self.startup_load_seconds))
             eval_lbl = format_seconds(round(self.active_eval_seconds))
             time_clause = (
-                f"；启动加载 {load_lbl}（{load_pct}%）vs 有效压测 {eval_lbl}（{eval_pct}%）"
+                f"；启动加载 {load_lbl}（{load_pct}%），有效评测 {eval_lbl}（{eval_pct}%）"
                 if is_zh
-                else f"; startup/load {load_lbl} ({load_pct}%) vs active eval {eval_lbl} ({eval_pct}%)"
+                else f"; startup {load_lbl} ({load_pct}%), active eval {eval_lbl} ({eval_pct}%)"
             )
         else:
             time_clause = ""
-        return f"{counts_clause}{rate_clause}{time_clause}"
+        return f"{mode_clause}{time_clause}"
 
 
 def summarize_execution_efficiency(
@@ -804,18 +1071,21 @@ def format_item_execution_efficiency(
     is_zh: bool = False,
 ) -> str:
     """Format a compact per-node execution mode and startup/active-eval timing tag."""
+    mode_labels = (
+        {"hot_reload": "热加载", "warm_reuse": "常驻复用", "cold_start": "冷启动"}
+        if is_zh
+        else {"hot_reload": "hot reload", "warm_reuse": "warm reuse", "cold_start": "cold start"}
+    )
     parts: list[str] = []
     if item.execution_mode:
-        parts.append(item.execution_mode)
+        parts.append(mode_labels.get(item.execution_mode, item.execution_mode.replace("_", " ")))
     if item.startup_load_seconds is not None or item.active_eval_seconds is not None:
         load_s = round(float(item.startup_load_seconds or 0.0), 1)
         act_s = round(float(item.active_eval_seconds or 0.0), 1)
         parts.append(
-            f"加载 {load_s:g}s / 压测 {act_s:g}s"
-            if is_zh
-            else f"load {load_s:g}s / eval {act_s:g}s"
+            f"加载 {load_s:g}s，评测 {act_s:g}s" if is_zh else f"load {load_s:g}s, eval {act_s:g}s"
         )
-    return ", ".join(parts)
+    return ("，" if is_zh else ", ").join(parts)
 
 
 @dataclass(frozen=True)
@@ -827,19 +1097,50 @@ class SessionProgress:
     blocked_experiments: frozenset[str] = frozenset()
 
 
-@dataclass(frozen=True, slots=True)
-class ParsedExplorationRecord:
-    """Authoritative classification and `---` supplement split of an on-disk `record.md` file.
+def _is_valid_finite_number(value: object) -> bool:
+    """Return `True` when `value` is a non-boolean finite `int` or `float`."""
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(float(value))
+    )
 
-    `is_structured` is True when `record.md` is empty or its leading section was rendered by
-    `ExplorationPool` (`record_markdown`), including `<2,900`-byte shrunk headers (`...`) and
-    sessions relocated across directories, hosts, or OS path formats. `supplement` carries any
-    incremental notes stored below `---` when `is_structured` is True, or `""` for pre-structured
-    hand-written `record.md` files.
+
+def adoptable_conditions_for_measurements(
+    measurements: Sequence[ExperimentMetricResult],
+) -> list[str]:
+    """Return canonical conditions backed by global `valid` metrics with zero failed/invalid rows.
+
+    A condition is adoptable when it has at least one global-scoped (`scope` empty or `'global'`)
+    `status='valid'` measurement with a finite numeric value and zero disqualifying rows
+    (`status='failed'`, value-less/non-finite/boolean `'valid'`, non-finite/boolean `'reference'`,
+    or any status outside `('valid', 'reference')`) under the same condition. Co-located finite or
+    value-less `status='reference'` diagnostic rows (such as `runtime_seconds`) and scoped
+    breakdown rows neither grant global adoptability on their own nor disqualify a condition
+    already backed by global `valid` primary metrics.
     """
-
-    is_structured: bool
-    supplement: str = ""
+    has_canonical_valid: dict[str, bool] = {}
+    disqualified: set[str] = set()
+    for measurement in measurements:
+        condition = measurement.condition
+        has_canonical_valid.setdefault(condition, False)
+        status = measurement.status
+        if status == "valid":
+            if not _is_valid_finite_number(measurement.value):
+                disqualified.add(condition)
+                continue
+            if not measurement.scope or measurement.scope.strip().lower() == "global":
+                has_canonical_valid[condition] = True
+        elif status == "reference":
+            if measurement.value is not None and not _is_valid_finite_number(measurement.value):
+                disqualified.add(condition)
+        else:
+            disqualified.add(condition)
+    return [
+        condition
+        for condition, has_valid in has_canonical_valid.items()
+        if has_valid and condition not in disqualified
+    ]
 
 
 def exploration_item_directory(
@@ -847,10 +1148,19 @@ def exploration_item_directory(
     exploration_id: str,
     name: str,
 ) -> Path:
-    """Return `<explorations_directory>/<encoded-id>-<sanitized-name>` for one exploration item."""
+    """Return `<explorations_directory>/<encoded-id>-<sanitized-name>` within filesystem byte limits."""
     key = quote(exploration_id, safe="").replace(".", "%2E").replace("-", "%2D")
     label = re.sub(r'[<>:"/\\|?*\x00-\x1f\x7f]|[ .]+$', "-", name)
-    return explorations_directory / f"{key}-{label}"
+    prefix = f"{key}-"
+    max_label_bytes = max(16, _MAX_EXPLORATION_DIR_NAME_BYTES - len(prefix.encode("utf-8")))
+    encoded_label = label.encode("utf-8")
+    if len(encoded_label) > max_label_bytes:
+        raw_candidate = explorations_directory / f"{prefix}{label}"
+        with suppress(OSError):
+            if raw_candidate.is_dir():
+                return raw_candidate
+        label = encoded_label[:max_label_bytes].decode("utf-8", errors="ignore").rstrip(" .") or "-"
+    return explorations_directory / f"{prefix}{label}"
 
 
 def format_seconds(seconds: int) -> str:
@@ -877,475 +1187,56 @@ def format_minute_duration(seconds: int | float) -> str:
     return f"{minutes}m"
 
 
-def format_compact_duration(seconds: int) -> str:
-    """Format duration seconds compactly (`42s`, `7m20s`, `23m`, `1h12m`) for badges and charts."""
-    total = max(0, int(seconds))
-    if total < 60:
-        return f"{total}s"
-    if total < 600:
-        minutes, remaining_seconds = divmod(total, 60)
-        return f"{minutes}m{remaining_seconds:02d}s" if remaining_seconds else f"{minutes}m"
-    rounded_minutes = round(total / 60)
-    if rounded_minutes < 60:
-        return f"{rounded_minutes}m"
-    hours, remaining_minutes = divmod(rounded_minutes, 60)
-    return f"{hours}h{remaining_minutes:02d}m" if remaining_minutes else f"{hours}h"
-
-
-def progress_markdown(item: ExplorationItem) -> str:
-    """Render `item`'s human-readable `progress.md` summary placed alongside `record.md`."""
-    parents = ", ".join(f"#{parent}" for parent in item.parent_exploration_ids) or "None"
-    primary_parent_id = item.parent_exploration_ids[0] if item.parent_exploration_ids else None
-    provisioned_note = ""
-    if item.provisioned_from_parent_id:
-        if primary_parent_id is not None and item.provisioned_from_parent_id != primary_parent_id:
-            provisioned_note = (
-                f" (workspace provisioned from `#{item.provisioned_from_parent_id}`; "
-                f"fallback from primary `#{primary_parent_id}`)"
-            )
-        elif len(item.parent_exploration_ids) > 1:
-            provisioned_note = (
-                f" (workspace provisioned from primary `#{item.provisioned_from_parent_id}`)"
-            )
-    checkout = f"`{item.code_workspace_path}`" if item.code_workspace_path else "Not assigned"
-    fp_line = ""
-    if item.verified_workspace_fingerprint or item.submitted_workspace_fingerprint:
-        if item.drifted_during_measurement():
-            fp_line = (
-                f"- Workspace fingerprint: submitted `{item.submitted_workspace_fingerprint}` "
-                "(drifted during measurement; re-measure required)\n"
-            )
-        elif item.verified_workspace_fingerprint:
-            fp_line = f"- Workspace fingerprint: verified `{item.verified_workspace_fingerprint}`\n"
-        else:
-            fp_line = (
-                f"- Workspace fingerprint: submitted `{item.submitted_workspace_fingerprint}`\n"
-            )
-    node_dur = item.node_duration_seconds()
-    node_duration_line = (
-        f"- Node duration: {format_minute_duration(node_dur)}\n"
-        if node_dur is not None and node_dur > 0
-        else ""
-    )
-    timing_details: list[str] = []
-    cur_exp_secs = item.current_experiment_seconds()
-    total_exp_secs = item.total_experiment_seconds()
-    if item.prior_stage_evaluations:
-        latest_bits: list[str] = []
-        if item.expected_duration_seconds is not None:
-            latest_bits.append(f"expected: {format_seconds(item.expected_duration_seconds)}")
-        if item.estimated_seconds is not None:
-            latest_bits.append(f"estimated: {format_seconds(item.estimated_seconds)}")
-        if item.experiment_duration_seconds is not None or cur_exp_secs > 0:
-            latest_bits.append(f"actual: {format_seconds(cur_exp_secs)}")
-        if eff_tag := format_item_execution_efficiency(item, is_zh=False):
-            latest_bits.append(eff_tag)
-        stage_count = len(item.prior_stage_evaluations) + (
-            1
-            if (
-                latest_bits
-                or item.measurements
-                or item.experiment_result is not None
-                or item.status in ("queued_for_experiment", "experimenting")
-            )
-            else 0
-        )
-        if latest_bits:
-            timing_details.append(f"latest stage ({', '.join(latest_bits)})")
-        if total_exp_secs > 0:
-            timing_details.append(
-                f"cumulative across {stage_count} stages: {format_seconds(total_exp_secs)}"
-            )
-    else:
-        if item.expected_duration_seconds is not None:
-            timing_details.append(f"expected: {format_seconds(item.expected_duration_seconds)}")
-        if item.estimated_seconds is not None:
-            timing_details.append(f"estimated: {format_seconds(item.estimated_seconds)}")
-        if item.experiment_duration_seconds is not None or total_exp_secs > 0:
-            timing_details.append(f"actual: {format_seconds(total_exp_secs)}")
-        if eff_tag := format_item_execution_efficiency(item, is_zh=False):
-            timing_details.append(eff_tag)
-    timing_line = f"- Experiment duration: {', '.join(timing_details)}\n" if timing_details else ""
-    summary = f"- Experiment: {item.experiment_summary}\n" if item.experiment_summary else ""
-    reusable_line = (
-        f"- Reusable contributions: {'; '.join(item.reusable_contributions)}\n"
-        if item.reusable_contributions
-        else ""
-    )
-    reused = f"- Reused from: `{item.reused_from}`\n" if item.reused_from else ""
-    wf_line = f"- Workflow: `{item.workflow_source}`\n" if item.workflow_source else ""
-    role_bits: list[str] = []
-    for role_label, agent_name, model_name in (
-        ("Explorer", item.explorer_name, item.explorer_model),
-        ("Checker", item.checker_name, item.checker_model),
-        ("Experimenter", item.experimenter_name, item.experimenter_model),
-    ):
-        clean_agent = agent_name.rsplit("/", 1)[-1].strip() if agent_name else ""
-        if clean_agent and model_name:
-            role_bits.append(f"{role_label}: `{clean_agent}` (`{model_name}`)")
-        elif clean_agent:
-            role_bits.append(f"{role_label}: `{clean_agent}`")
-        elif model_name:
-            role_bits.append(f"{role_label}: `{model_name}`")
-    owners_line = f"- Attribution: {', '.join(role_bits)}\n" if role_bits else ""
-    status = "blocked" if item.cleanup_pending else item.status
-    header = (
-        f"# Exploration {item.exploration_id}: {item.name}\n\n{item.description}\n\n"
-        f"- Status: `{status}`\n{reused}{wf_line}{owners_line}"
-        f"- Parents: {parents}{provisioned_note}\n- Recorded checkout: {checkout}\n"
-        f"{fp_line}{node_duration_line}{timing_line}{summary}{reusable_line}\n"
-        f"[Detailed exploration record]({EXPLORATION_RECORD_FILENAME})\n"
-    )
-    sections = [header]
-    if item.branch_stop_reason:
-        sections.append(f"\n## Branch stop reason\n\n{item.branch_stop_reason}\n")
-    if item.cleanup_pending:
-        sections.append(
-            "\n## Resource cleanup\n\nThe experiment's resource cleanup has not been confirmed.\n"
-        )
-    if item.probe_command or item.probe_summary:
-        probe_parts = ["\n## Fast probe\n\n"]
-        if item.probe_command:
-            if "\n" in item.probe_command:
-                probe_parts.append(f"```sh\n{item.probe_command}\n```\n\n")
-            else:
-                probe_parts.append(f"- Command: `{item.probe_command}`\n")
-        if item.probe_summary:
-            probe_parts.append(f"{item.probe_summary}\n")
-        sections.append("".join(probe_parts))
-    if item.experiment_spec:
-        sections.append(f"\n## Experiment request\n\n{item.experiment_spec}\n")
-    if item.experiment_commands:
-        commands_text = "\n".join(item.experiment_commands)
-        sections.append(f"\n## Executed commands\n\n```sh\n{commands_text}\n```\n")
-    if item.profile_paths:
-        profile_lines = "".join(f"- `{p}`\n" for p in item.profile_paths)
-        sections.append(f"\n## Profile & diagnostic artifacts\n\n{profile_lines}")
-    if item.target_metrics and not item.measurements:
-        sections.append("\n## Target metrics\n\n")
-        for target in item.target_metrics:
-            exp_clause = (
-                f"expected {target.expected_value:g} " if target.expected_value is not None else ""
-            )
-            sections.append(
-                f"- `{target.condition} / {target.metric}`: {exp_clause}"
-                f"({target.unit}; {target.direction} is better)\n"
-            )
-    if item.measurements:
-        sections.append("\n## Measurements\n\n")
-        for measurement in item.measurements:
-            value = "No value" if measurement.value is None else str(measurement.value)
-            sections.append(
-                f"- `{measurement.condition} / {measurement.metric}`: {value} "
-                f"({measurement.unit}; {measurement.direction} is better; {measurement.status})\n"
-                f"{indent(f'- Evidence: {measurement.evidence}', '  ')}\n"
-            )
-            for parent in measurement.parents:
-                comparison = (
-                    f"- Measured parent #{parent.exploration_id}: "
-                    f"{parent.value} ({parent.evidence})\n"
-                )
-                sections.append(indent(comparison, "  "))
-    if item.analysis_summary or item.causal_notes or item.adopted_conditions:
-        sections.append("\n## Analysis\n\n")
-        if item.analysis_summary:
-            sections.append(f"{item.analysis_summary}\n\n")
-        if item.causal_notes and item.causal_notes != (item.analysis_summary or ""):
-            sections.append(f"{item.causal_notes}\n\n")
-        if item.adopted_conditions:
-            sections.append("Adopted conditions: " + ", ".join(item.adopted_conditions) + "\n")
-    return "".join(sections)
-
-
-def _clip_prose_bytes(text: str, *, max_bytes: int) -> str:
-    """Bound `text` cleanly within `max_bytes` UTF-8 bytes without bold markup or mid-char cuts."""
-    cleaned = text.replace("**", "").strip()
-    raw = cleaned.encode("utf-8")
-    if len(raw) <= max_bytes:
-        return cleaned
-    budget = max(32, max_bytes - 4)
-    clipped = raw[:budget].decode("utf-8", errors="ignore").rstrip()
-    for sep in ("\n", "。", ". ", "；", "; ", "，", ", ", " "):
-        cut = clipped.rfind(sep)
-        if cut >= len(clipped) // 2:
-            clipped = clipped[: cut + (1 if sep in ("。", "；", "，") else 0)].rstrip()
-            break
-    return f"{clipped}..."
-
-
-def clip_record_lines_bytes(text: str, *, max_bytes: int = MAX_STRUCTURED_RECORD_BYTES) -> str:
-    """Guarantee rendered `record.md` stays within `max_bytes` while closing any open code fence."""
-    encoded = text.encode("utf-8")
-    if len(encoded) <= max_bytes:
-        return text
-    kept: list[str] = []
-    used = 0
-    in_fence = False
-    reserve = 24
-    for line in text.splitlines():
-        line_bytes = len(line.encode("utf-8")) + 1
-        if used + line_bytes + (4 if in_fence else 0) + reserve > max_bytes:
-            break
-        kept.append(line)
-        used += line_bytes
-        if line.lstrip().startswith("```"):
-            in_fence = not in_fence
-    if in_fence:
-        kept.append("```")
-    kept.append("...")
-    return "\n".join(kept).rstrip() + "\n"
-
-
-def _render_record_markdown_at_scale(item: ExplorationItem, *, scale: float) -> str:
-    """Render `item`'s structured `record.md` sections at proportional prose budget `scale`."""
-    eid_label = f"#{item.exploration_id}" if item.exploration_id is not None else "Draft"
-    clean_title = item.name.replace("**", "").strip()
-    lead_desc = _clip_prose_bytes(item.description, max_bytes=max(160, round(620 * scale)))
-
-    status = "blocked" if item.cleanup_pending else item.status
-    if status == "mature":
-        if item.adopted_conditions:
-            adopted_txt = ", ".join(f"`{c}`" for c in item.adopted_conditions)
-            status_clause = f"`mature` (adopted: {adopted_txt})"
-        elif item.exploration_id == BASELINE_ID:
-            status_clause = "`mature` (baseline anchor)"
-        else:
-            status_clause = "`mature` (`adopted_conditions=[]` stepping stone)"
-    else:
-        status_clause = f"`{status}`"
-
-    parents_txt = (
-        ", ".join(f"`#{pid}`" for pid in item.parent_exploration_ids)
-        if item.parent_exploration_ids
-        else "none (root baseline)"
-    )
-    primary_parent = item.parent_exploration_ids[0] if item.parent_exploration_ids else None
-    parent_notes: list[str] = []
-    if item.provisioned_from_parent_id and (
-        len(item.parent_exploration_ids) > 1 or item.provisioned_from_parent_id != primary_parent
-    ):
-        parent_notes.append(f"provisioned from `#{item.provisioned_from_parent_id}`")
-    if item.reused_from:
-        parent_notes.append(f"reused from `{item.reused_from}`")
-    parent_suffix = f" ({'; '.join(parent_notes)})" if parent_notes else ""
-
-    meta_lines = [
-        f"- Status: {status_clause}",
-        f"- Parents: {parents_txt}{parent_suffix}",
-    ]
-    if item.mechanism_family:
-        meta_lines.append(f"- Mechanism family: `{item.mechanism_family}`")
-    if item.code_workspace_path:
-        meta_lines.append(f"- Workspace: `{item.code_workspace_path}`")
-    if item.external_refs:
-        ref_cap = 6 if scale >= 0.9 else (4 if scale >= 0.5 else 2)
-        refs_txt = ", ".join(f"`{ref}`" for ref in item.external_refs[:ref_cap])
-        more_refs = (
-            f" (+{len(item.external_refs) - ref_cap} more)"
-            if len(item.external_refs) > ref_cap
-            else ""
-        )
-        meta_lines.append(f"- External references: {refs_txt}{more_refs}")
-    norm_analysis = " ".join((item.analysis_summary or "").split())
-    norm_stop = " ".join((item.branch_stop_reason or "").split())
-    if norm_stop and norm_stop != norm_analysis:
-        meta_lines.append(
-            f"- Stop reason: {_clip_prose_bytes(norm_stop, max_bytes=max(120, round(280 * scale)))}"
-        )
-
-    blocks: list[str] = [
-        f"# {eid_label}: {clean_title}",
-        lead_desc,
-        "\n".join(meta_lines),
-    ]
-
-    if item.probe_command or item.probe_summary:
-        probe_lines = ["## Fast Probe (<15s)"]
-        if item.probe_command:
-            cmd_txt = _clip_prose_bytes(
-                item.probe_command,
-                max_bytes=max(110, round(320 * scale)),
-            )
-            if "\n" in cmd_txt:
-                probe_lines.append(f"```sh\n{cmd_txt}\n```")
-            else:
-                probe_lines.append(f"Command: `{cmd_txt}`")
-        if item.probe_summary:
-            probe_lines.append(
-                _clip_prose_bytes(item.probe_summary, max_bytes=max(140, round(480 * scale)))
-            )
-        blocks.append("\n\n".join(probe_lines))
-
-    if item.target_metrics or item.experiment_spec or item.experiment_commands:
-        eval_parts = ["## Evaluation & Targets"]
-        if item.target_metrics:
-            target_cap = 6 if scale >= 0.9 else (4 if scale >= 0.5 else 3)
-            t_lines: list[str] = []
-            for target in item.target_metrics[:target_cap]:
-                exp_txt = (
-                    f"expected {target.expected_value:g}"
-                    if target.expected_value is not None
-                    else "baseline anchor"
-                )
-                unit_txt = f" {target.unit}" if target.unit else ""
-                t_lines.append(
-                    f"- Target `{target.condition} / {target.metric}`: "
-                    f"{exp_txt}{unit_txt} (`{target.direction}` is better)"
-                )
-            if len(item.target_metrics) > target_cap:
-                t_lines.append(
-                    f"- (+{len(item.target_metrics) - target_cap} more declared target metrics)"
-                )
-            eval_parts.append("\n".join(t_lines))
-        if item.experiment_spec:
-            eval_parts.append(
-                _clip_prose_bytes(item.experiment_spec, max_bytes=max(120, round(460 * scale)))
-            )
-        if item.experiment_commands:
-            cmds_txt = _clip_prose_bytes(
-                "\n".join(item.experiment_commands[:4]),
-                max_bytes=max(110, round(320 * scale)),
-            )
-            eval_parts.append(f"```sh\n{cmds_txt}\n```")
-        blocks.append("\n\n".join(eval_parts))
-
-    has_outcome = bool(
-        item.measurements
-        or item.analysis_summary
-        or item.experiment_summary
-        or item.causal_notes
-        or item.reusable_contributions
-    )
-    if has_outcome:
-        out_parts = ["## Outcome & Causal Notes"]
-        if item.measurements:
-            meas_cap = 6 if scale >= 0.5 else 4
-            m_lines: list[str] = []
-            for m in item.measurements[:meas_cap]:
-                val_txt = (
-                    "no value"
-                    if m.value is None
-                    else f"{m.value:g}{f' {m.unit}' if m.unit else ''}"
-                )
-                p_clause = (
-                    f", parent #{m.parents[0].exploration_id}: {m.parents[0].value:g}"
-                    if m.parents
-                    else ""
-                )
-                ev_clause = (
-                    f", evidence: `{_clip_prose_bytes(m.evidence, max_bytes=max(48, round(80 * scale)))}`"
-                    if m.evidence
-                    else ""
-                )
-                m_lines.append(
-                    f"- Measured `{m.condition} / {m.metric}`: "
-                    f"{val_txt} (`{m.status}`{p_clause}{ev_clause})"
-                )
-            if len(item.measurements) > meas_cap:
-                m_lines.append(
-                    f"- (+{len(item.measurements) - meas_cap} more measurements in `experiment_report.json`)"
-                )
-            out_parts.append("\n".join(m_lines))
-        headline = (item.analysis_summary or item.experiment_summary or "").strip()
-        if headline:
-            out_parts.append(_clip_prose_bytes(headline, max_bytes=max(140, round(360 * scale))))
-        norm_causal = " ".join(item.causal_notes.split())
-        if norm_causal and norm_causal not in (norm_analysis, norm_stop):
-            out_parts.append(
-                _clip_prose_bytes(item.causal_notes, max_bytes=max(240, round(680 * scale)))
-            )
-        if item.reusable_contributions:
-            contrib_txt = _clip_prose_bytes(
-                "; ".join(item.reusable_contributions[:6]),
-                max_bytes=max(120, round(320 * scale)),
-            )
-            out_parts.append(f"- Reusable contributions: {contrib_txt}")
-        blocks.append("\n\n".join(out_parts))
-
-    return "\n\n".join(blocks).rstrip() + "\n"
-
-
-def record_markdown(
-    item: ExplorationItem,
+def normalize_knowledge_ref_entry(
+    raw_entry: str,
     *,
-    max_bytes: int = MAX_STRUCTURED_RECORD_BYTES,
-) -> str:
-    """Deterministically render `item`'s `<3 KB`, 10-second human-readable `record.md` single source of truth."""
-    rendered = ""
-    for scale in _RECORD_PROSE_SCALES:
-        rendered = _render_record_markdown_at_scale(item, scale=scale)
-        if len(rendered.encode("utf-8")) <= max_bytes:
-            return rendered
-    return clip_record_lines_bytes(rendered, max_bytes=max_bytes)
+    allow_bare_category: bool = False,
+) -> tuple[str, bool]:
+    """Normalize a cited `knowledge/` card or companion script path and detect explicit disproof tags."""
+    text = " ".join(str(raw_entry).strip().split()).strip("`'\"")
+    if not text:
+        return "", False
+    explicit_disproved = False
+    if _EXPLICIT_DISPROVED_PREFIX_RE.search(text):
+        explicit_disproved = True
+        text = _EXPLICIT_DISPROVED_PREFIX_RE.sub("", text).strip().strip("`'\"")
+    if _EXPLICIT_DISPROVED_SUFFIX_RE.search(text):
+        explicit_disproved = True
+        text = _EXPLICIT_DISPROVED_SUFFIX_RE.sub("", text).strip().strip("`'\"")
+    normalized = text.replace("\\", "/").strip()
+    while normalized.startswith("./"):
+        normalized = normalized[2:]
+    if "://" in normalized:
+        return "", False
 
-
-def _canonicalize_structured_record_head(text: str) -> str:
-    """Normalize line endings and volatile `- Workspace:` paths for relocation-safe head matching."""
-    normalized = text.lstrip("\ufeff").replace("\r\n", "\n").rstrip("\n")
-    return _WORKSPACE_META_LINE_RE.sub(r"\1`<workspace>`", normalized)
-
-
-def _is_structured_record_head(
-    head_text: str,
-    canonical_bases: Sequence[str],
-) -> bool:
-    """Return True when `head_text` matches any deterministic `record_markdown` scale tier or clip."""
-    cleaned = _canonicalize_structured_record_head(head_text)
-    for base in canonical_bases:
-        if cleaned == base:
-            return True
-    if cleaned.endswith("\n..."):
-        body = cleaned[:-4]
-        unclosed_prefix = body.removesuffix("\n```") if body.endswith("\n```") else None
-        for base in canonical_bases:
-            if len(body) >= 32 and base.startswith(body):
-                return True
-            if (
-                unclosed_prefix is not None
-                and len(unclosed_prefix) >= 32
-                and base.startswith(unclosed_prefix)
-            ):
-                return True
-    return False
-
-
-def parse_exploration_record(
-    raw_text: str,
-    item: ExplorationItem,
-) -> ParsedExplorationRecord:
-    """Classify `raw_text` as `ExplorationPool`-managed or legacy prose and split any `---` supplement.
-
-    Called by `sqlite_store.sync_record_file`, `reference_adoption.commit_reference_adoption`, and
-    `ui.tui.work_progress.node_tabs.clean_inline_record_markdown` so structured-head recognition and
-    supplement extraction live in one authoritative place independent of host workspace path moves
-    or `<2,900`-byte adaptive header shrinking. Pure function with zero disk or database mutations.
-    """
-    normalized = raw_text.lstrip("\ufeff").replace("\r\n", "\n")
-    if not normalized.strip():
-        return ParsedExplorationRecord(is_structured=True, supplement="")
-
-    canonical_bases = tuple(
-        _canonicalize_structured_record_head(_render_record_markdown_at_scale(item, scale=scale))
-        for scale in _RECORD_PROSE_SCALES
-    )
-    if _is_structured_record_head(normalized, canonical_bases):
-        return ParsedExplorationRecord(is_structured=True, supplement="")
-
-    search_end = len(normalized)
-    sep_len = len(_RECORD_SUPPLEMENT_SEPARATOR)
-    while True:
-        split_at = normalized.rfind(_RECORD_SUPPLEMENT_SEPARATOR, 0, search_end)
-        if split_at < 0:
+    lower = normalized.lower()
+    rel_knowledge = ""
+    for marker in ("runtime/knowledge/", "local/knowledge/", "knowledge/"):
+        if lower.startswith(marker):
+            rel_knowledge = normalized
             break
-        head_part = normalized[:split_at]
-        if _is_structured_record_head(head_part, canonical_bases):
-            supplement = normalized[split_at + sep_len :].strip()
-            if supplement.endswith("\n..."):
-                supplement = supplement[:-4].rstrip()
-            return ParsedExplorationRecord(is_structured=True, supplement=supplement)
-        search_end = split_at
-
-    return ParsedExplorationRecord(is_structured=False, supplement="")
+        nested = f"/{marker}"
+        pos = lower.rfind(nested)
+        if pos >= 0:
+            rel_knowledge = normalized[pos + 1 :]
+            break
+    if not rel_knowledge and allow_bare_category:
+        trimmed = normalized.rstrip(".,;:!?)]}'\"`")
+        match = _BARE_KNOWLEDGE_REL_RE.match(trimmed)
+        if match is not None:
+            rel_body = match.group(1)
+            parts = rel_body.split("/")
+            head = parts[0].lower()
+            tail_name = parts[-1].lower()
+            if (
+                head not in NON_KNOWLEDGE_BARE_PREFIXES
+                and tail_name not in _NON_KNOWLEDGE_BARE_FILENAMES
+            ):
+                rel_knowledge = f"knowledge/{rel_body}"
+    rel_knowledge = rel_knowledge.rstrip(".,;:!?)]}'\"`")
+    if not rel_knowledge or rel_knowledge.lower().endswith("/index.md"):
+        return "", False
+    return rel_knowledge, explicit_disproved
 
 
 def merge_closed_active_work_interval(

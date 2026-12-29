@@ -14,10 +14,11 @@ from collections.abc import Mapping
 from pathlib import Path
 
 from forersi.config import user_config_dir, user_state_dir
-from forersi.ui.tui.work_progress.work_progress_runner import ensure_work_progress_pane
-from forersi.ui.tui.work_progress.work_progress_runtime import prepare_progress_runtime
+from forersi.ui.tui.work_progress.runner import ensure_work_progress_pane
+from forersi.ui.tui.work_progress.runtime import prepare_progress_runtime
 from forersi.utils.terminal import (
     call_terminal_rpc,
+    is_forersi_socket_path,
     run_terminal,
     terminal_command,
     terminal_executable,
@@ -85,7 +86,7 @@ class TuiRunner:
             if not await _should_bounce_idle_stale_server(self.session_name, socket_path):
                 self.progress_archive = await prepare_progress_runtime(
                     self.session_name,
-                    known_session_dir=socket_path.parent,
+                    known_session_dir=user_state_dir() / "sessions" / self.session_name,
                     server_running=True,
                 )
                 return
@@ -161,17 +162,14 @@ def inside_forersi_pane() -> bool:
     socket_path = os.environ.get("HERDR_SOCKET_PATH")
     if not socket_path:
         return False
-    try:
-        return Path(socket_path).resolve().is_relative_to(user_state_dir().resolve())
-    except OSError:
-        return False
+    return is_forersi_socket_path(Path(socket_path))
 
 
 def active_terminal_session_name(fallback_session_name: str) -> str:
     """Resolve the authoritative `forersi-terminal` session name inside a managed viewer pane.
 
     Called by `WorkProgressApp`, `sidebar_controls`, `InnerSessionPaneRegistry`,
-    `work_progress_runner`, and `budget_accounts`. Prefers explicit `HERDR_SESSION`, then derives
+    `work_progress.runner`, and `budget_accounts`. Prefers explicit `HERDR_SESSION`, then derives
     `<terminal_session>` directly from `HERDR_SOCKET_PATH` (`<user_state_dir>/sessions/<name>/herdr.sock`)
     so `--ssh` remote mirror sessions (`ssh-<host>-<session>`) and aliased session directories
     always address the owning terminal server rather than `root_session_directory.name`.

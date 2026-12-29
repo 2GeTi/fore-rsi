@@ -35,6 +35,7 @@ __all__ = [
     "predict_allreduce_us",
     "select_allreduce_protocol",
     "simulate_lockfree_ext_mailbox_burst",
+    "simulate_reader_asymmetric_buffer_zeroing",
 ]
 
 AllReduceProtocol = Literal["ipc_1stage", "ipc_2stage", "ring_or_switch"]
@@ -117,26 +118,48 @@ def predict_allreduce_us(
 
 
 def plan_p2p_island_push_pull_ctas(
-    payload_bytes: int,
+    payload_bytes_per_rank: int,
     *,
     total_cus: int = 104,
     is_reduce: bool = False,
     oversubscribe_remote_push: bool = False,
 ) -> P2PIslandPlan:
-    """Select `(remote_push_ctas, local_pull_ctas)` and model coherence-snoop penalty if oversubscribed."""
-    if payload_bytes <= 4096:
-        return P2PIslandPlan("micro_1cta_inline", 1, 1, 1.35 + payload_bytes / 1.2e5)
-    split_bytes = 384 * 1024 if is_reduce else 192 * 1024
-    if payload_bytes < split_bytes:
-        return P2PIslandPlan("medium_8cta_inline", 8, 8, 2.10 + payload_bytes / 1.4e5)
+    """Select `(remote_push_ctas, local_pull_ctas)` matching `1 / 8 / 8+26 / 8+52` at `4 / 192 / 384 KiB/rank`."""
+    _ = is_reduce  # Both 4-way gather and 4-way reduce-scatter share the 4 / 192 / 384 KiB/rank bounds.
+    if payload_bytes_per_rank <= 4096:
+        return P2PIslandPlan("micro_1cta_inline", 1, 1, 1.35 + payload_bytes_per_rank / 1.2e5)
+    if payload_bytes_per_rank < 192 * 1024:
+        return P2PIslandPlan("medium_8cta_inline", 8, 8, 2.10 + payload_bytes_per_rank / 1.4e5)
 
-    local_pull = (total_cus // 2) if payload_bytes >= 768 * 1024 else (total_cus // 4)
+    local_pull = (total_cus // 2) if payload_bytes_per_rank >= 384 * 1024 else (total_cus // 4)
     remote_push = local_pull if oversubscribe_remote_push else 8
     # Oversubscribing >8 cross-die remote push CTAs triggers coherence-directory snoop thrashing
     push_bw_bytes_per_us = 0.52e5 if remote_push > 8 else 1.45e5
     local_bw_bytes_per_us = min(1.35e6, local_pull * 3.4e4)
-    est_us = 2.40 + (payload_bytes / push_bw_bytes_per_us) + (3.0 * payload_bytes / local_bw_bytes_per_us)
-    return P2PIslandPlan("large_split_push8_local_pull", remote_push, local_pull, est_us)
+    est_us = (
+        2.40
+        + (payload_bytes_per_rank / push_bw_bytes_per_us)
+        + (3.0 * payload_bytes_per_rank / local_bw_bytes_per_us)
+    )
+    regime = "large_split_push8_pull52" if payload_bytes_per_rank >= 384 * 1024 else "large_split_push8_pull26"
+    return P2PIslandPlan(regime, remote_push, local_pull, est_us)
+
+
+def simulate_reader_asymmetric_buffer_zeroing(
+    *,
+    zero_buffers0_in_recv: bool,
+    zero_buffers1_in_recv: bool,
+    num_layers: int = 47,
+) -> tuple[int, int]:
+    """Return `(cross_stream_race_events, extra_clean_barriers)` for ping-pong dispatch flags.
+
+    `buffers[0]` has a single reader (`dispatch_recv`), so in-place zeroing on consume eliminates
+    `num_layers` clean barriers with 0 races. `buffers[1]` has concurrent dual-stream readers, so
+    zeroing it in place before the next layer's `dispatch_unified` introduces cross-stream races.
+    """
+    races = num_layers if zero_buffers1_in_recv else 0
+    extra_barriers = 0 if zero_buffers0_in_recv else num_layers
+    return races, extra_barriers
 
 
 def simulate_lockfree_ext_mailbox_burst(

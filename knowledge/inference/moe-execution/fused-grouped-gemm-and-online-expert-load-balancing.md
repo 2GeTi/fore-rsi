@@ -89,6 +89,7 @@ import numpy as np
 @dataclass(frozen=True, slots=True)
 class EplbPlacementPlan:
     """Physical expert-replica placement across `num_ranks` GPUs and load-imbalance metrics."""
+
     replica_counts: tuple[int, ...]
     rank_to_logical_experts: tuple[tuple[int, ...], ...]
     static_max_over_mean: float = 1.0
@@ -97,7 +98,11 @@ class EplbPlacementPlan:
 
 
 def quantize_swiglu_bf16_parity_int8(
-    gate_fp32: np.ndarray, up_fp32: np.ndarray, *, clamp_limit: float = 10.0, simulate_skip_bf16_round: bool = False
+    gate_fp32: np.ndarray,
+    up_fp32: np.ndarray,
+    *,
+    clamp_limit: float = 10.0,
+    simulate_skip_bf16_round: bool = False,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Fused clamped SwiGLU + dynamic per-token INT8 quant with 0-ULP two-step BF16 parity."""
     g_c = np.minimum(gate_fp32.astype(np.float32), np.float32(clamp_limit))
@@ -128,8 +133,10 @@ def evaluate_eplb_roofline_step_us(
     flat_choices = step_selected_experts.reshape(-1)
     logical_counts = np.bincount(flat_choices, minlength=num_experts)
     static_us = max(
-        int(np.sum(logical_counts[r * per_rank_static : (r + 1) * per_rank_static] > 0)) * weight_load_us
-        + int(np.sum(logical_counts[r * per_rank_static : (r + 1) * per_rank_static])) * compute_us_per_tok
+        int(np.sum(logical_counts[r * per_rank_static : (r + 1) * per_rank_static] > 0))
+        * weight_load_us
+        + int(np.sum(logical_counts[r * per_rank_static : (r + 1) * per_rank_static]))
+        * compute_us_per_tok
         for r in range(num_ranks)
     )
     locations: dict[int, list[tuple[int, int]]] = {}
@@ -144,7 +151,8 @@ def evaluate_eplb_roofline_step_us(
         rr_cursor[e_int] += 1
         rep_slot_counts[dst_r][dst_s] += 1
     rep_us = max(
-        sum(1 for c in row if c > 0) * weight_load_us + sum(row) * compute_us_per_tok for row in rep_slot_counts
+        sum(1 for c in row if c > 0) * weight_load_us + sum(row) * compute_us_per_tok
+        for row in rep_slot_counts
     )
     return static_us, rep_us
 ```
@@ -163,7 +171,7 @@ MoE Grouped-GEMM, Roofline-EPLB & BF16-parity quant probe passed
 
 ## Experimental Setup
 
-DeepGEMM [3] and `EPLB` [1, 2] were validated on DeepSeek-V3 production clusters (256 routed experts plus 1 shared expert), alongside fused Triton MoE kernels in SGLang [5]. Low-batch speculative decode `EPLB` negative-transfer boundaries, loop-hoisted $2K+1$ router gating, and BF16-parity fused SwiGLU dynamic INT8 quantization [6] were evaluated on a 24-GPU $3 \times 8$ 1P2D cluster. Two 8-GPU decode nodes ran TP16/EP16/DP16 on 64 GiB 104-CU 64-lane-wavefront GPUs at 1.39 to 1.52 TB/s active weight bandwidth. The cluster served a 42-MoE-layer W8A8 model with 288 routed experts top-8, 1 shared expert, clamp limit 10.0, and 5-step speculative decoding (`max_tokens = 2048` reasoning limit) on 30-problem 5-shot GSM8K and 1,792 single-turn 3,072-input / 1,024-output requests.
+DeepGEMM [3] and `EPLB` [1, 2] were validated on DeepSeek-V3 production clusters (256 routed experts plus 1 shared expert), alongside fused Triton MoE kernels in SGLang [5]. Low-batch speculative decode `EPLB` negative-transfer boundaries, `BM = 64` active-block decode weight-reuse failure bounds, loop-hoisted $2K+1$ router gating, and BF16-parity fused SwiGLU dynamic INT8 quantization [6] were evaluated on a 24x MetaX C500X (64 GiB, 104 CUs, 64-lane wavefronts, 1.39 to 1.52 TB/s active weight bandwidth) MACA 1P2D cluster running SGLang. Two 8-GPU decode nodes ran TP16/EP16/DP16 serving W8A8 GLM-5.3-Flash (42 MoE layers with 288 routed experts top-8, 1 shared expert, clamp limit 10.0, and 5-step NextN speculative decoding with a 2,048-token reasoning limit) on 30-problem 5-shot GSM8K and 1,792 single-turn 3,072-input / 1,024-output requests.
 
 ## Results and Boundaries
 
@@ -172,6 +180,7 @@ Matching kernel tile schedules, `EPLB` replication gates, and exact intermediate
 | MoE Regime & Mechanism ($E = 256\text{..}288, k = 8, R = 16$) | Naive or Unchecked Baseline | Calibrated Implementation | Verified Net Effect & Boundary |
 | --- | --- | --- | --- |
 | Sparse decode tile selection ($B_{\text{rank}} = 8, \bar{m} = 2.5$) | Contiguous $B_M = 128$ (under 6% row util) | Device-masked $B_M = 16$ MoE kernel [3, 5] | 2.1x to 3.0x faster MoE compute; skips `m_e == 0` weights |
+| Wide $B_M = 64 \times B_N = 64$ Triton decode weight reuse (falsified) | Native masked $B_M = 16$ ASM GEMM (c=64 4,779.39 tok/s, TPOT 11.22 ms) | 20,736-block `BM=64` Triton + 259.9 MiB static quant buffer | 16.7% row occupancy + 2x activation re-reads; `flush k3_kl_max` 24.64, accept drops 4.78 to 4.72, c=64 collapses -14.8% to 4,071.74 tok/s (TPOT 13.50 ms) |
 | High-batch skewed `EPLB` ($B \ge 64$ compute-bound) | Static 1:1 EP ($\text{Max/Mean} = 3.1\times$) | `EPLB` +2 slots/GPU ($\text{Max/Mean} = 1.12\times$) [2] | +2.4x MoE throughput under domain skew |
 | Low-batch decode `EPLB` ($\bar{m} \in [1, 12] \ll M_{\text{ridge}} \approx 140$) | Replicating 288 to 352 physical slots (+4/GPU) | Keep 1:1 288 logical slots (0 redundant copies) | Replication raises touched slabs from 17..18 to 20..22/GPU and regresses c=32 by -2.97% |
 | Fused SwiGLU + INT8 dynamic quant across 45 FFN layers | Skip BF16 round (mean KL 0.024, `k3_kl_max` 46.7, GSM8K 28/30) | In-register $\Pi_{\text{bf16}}$ + 1e-10 zero-row floor | `max_int8_diff == 0` on all shapes, GSM8K 29/30 (96.67%) restored |
@@ -184,6 +193,10 @@ Matching kernel tile schedules, `EPLB` replication gates, and exact intermediate
 - Tier 3 library bounds: keep physical expert counts within 256-to-288 single-warp RDMA dispatch template limits, and avoid BF16 global `atomic_add` reductions in MoE `down_proj` epilogues on large prefill buckets.
 
 ## Pitfalls and Troubleshooting
+
+### Replacing Masked `BM=16` Decode ASM GEMMs With Wide `BM=64` Weight-Reuse Kernels
+
+At medium speculative decode concurrency ($c = 64$, average 10.7 tokens per active local expert), widening the decode MoE tile from $B_M = 16$ to $B_M = 64$ in a custom 20,736-block Triton kernel drops active-row tile occupancy to 16.7%, doubles activation re-reads across $B_N = 64$ splits, and introduces a flushed `k3_kl_max` spike of 24.64 (warm `prefill_hit` 8.73) that pulls speculative acceptance down from 4.78 to 4.72 and crashes concurrency-64 throughput by -14.8% (4,779.39 to 4,071.74 tok/s, TPOT 11.22 to 13.50 ms). In a closed-loop benchmark, that decode slowdown also shrinks prefill queue depth by Little's law and produces an illusory TTFT improvement (1,474.59 to 1,347.34 ms); always verify both TPOT and throughput before accepting wide-tile decode GEMMs.
 
 ### Deploying Redundant Expert Replication in Weight-Bandwidth-Bound Low-Batch Decode
 
@@ -201,7 +214,7 @@ Calling `.cpu()` or `torch.nonzero()` on expert histograms inside forward execut
 
 Gale et al. [4] eliminated capacity-factor token dropping via block-sparse matrix multiplication in MegaBlocks, while DeepSeek-V3 [1, 2, 3] introduced fine-grained FP8/INT8 grouped GEMMs and online `EPLB` replication, integrated with Triton MoE and quantization kernels in SGLang [5, 6].
 
-Within `knowledge/inference/`, overlap non-cooperative dual-stream AllToAll dispatch and combine with immediate IBGDA doorbells and $O(1)$ graph-pool reuse in [shape-routed-collectives-and-moe-dispatch-overlap](../parallelism-communication/shape-routed-collectives-and-moe-dispatch-overlap.md), suppress static weight outliers via [outlier-rotation-and-hessian-aware-block-quantization](../quantization/outlier-rotation-and-hessian-aware-block-quantization.md), certify lossless numerics with [critical-path-roofline-and-teacher-forced-kl-verification](../measurement-simulation/critical-path-roofline-and-teacher-forced-kl-verification.md), and bound speculative tree width $W$ to control unique-expert fan-out in [expected-speedup-adaptive-draft-trees-and-fused-rejection](../speculative-decoding/expected-speedup-adaptive-draft-trees-and-fused-rejection.md).
+Within `knowledge/inference/`, overlap non-cooperative dual-stream AllToAll dispatch and combine with immediate IBGDA doorbells and $O(1)$ graph-pool reuse in [shape-routed-collectives-and-moe-dispatch-overlap](../parallelism-communication/shape-routed-collectives-and-moe-dispatch-overlap.md), enforce phase-constant symmetric RDMA `LowLatencyLayout` strides and per-rank request capacity guards in [lockfree-island-mailboxes-symmetric-ep-guards-and-recurrent-state-bounds](../parallelism-communication/lockfree-island-mailboxes-symmetric-ep-guards-and-recurrent-state-bounds.md), suppress static weight outliers via [outlier-rotation-and-hessian-aware-block-quantization](../quantization/outlier-rotation-and-hessian-aware-block-quantization.md), certify lossless numerics with [critical-path-roofline-and-teacher-forced-kl-verification](../measurement-simulation/critical-path-roofline-and-teacher-forced-kl-verification.md), and bound speculative tree width $W$ to control unique-expert fan-out in [expected-speedup-adaptive-draft-trees-and-fused-rejection](../speculative-decoding/expected-speedup-adaptive-draft-trees-and-fused-rejection.md).
 
 ## References
 

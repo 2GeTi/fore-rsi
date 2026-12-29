@@ -21,29 +21,29 @@ import pytest
 from forersi import BaseWorkflow, WorkflowConfig, WorkflowState
 from forersi.config import user_state_dir
 from forersi.reporting.activity_lanes import extract_session_activity_timeline
+from forersi.sessions.location import (
+    HOST_LOCATION_MARKER_NAME,
+    current_host_name,
+    is_relocated_session_directory,
+)
 from forersi.sessions.manager import (
     bind_session_storage,
     read_session_bindings,
     stop_inactive_session,
 )
+from forersi.sessions.portability import rebase_relocated_session_directory
 from forersi.sessions.remote_mirror import (
     RemoteSessionMirror,
     local_mirror_identity,
     read_next_protocol_frame,
 )
 from forersi.sessions.remote_responder import REMOTE_HOST_RESOURCES_RELATIVE_PATH
-from forersi.ui.tui.work_progress.resource_status import read_resource_telemetry
+from forersi.ui.tui.work_progress.session.resource_status import read_resource_telemetry
 from forersi.utils.paths import write_private_text
 from forersi.utils.terminal import run_terminal, terminal_attached_clients
 from forersi.workflow_runtimes import WorkflowRunner
 from forersi.workflow_runtimes.exploration_pool import ExplorationItem, ExplorationPool
-from forersi.workflow_runtimes.session_location import (
-    HOST_LOCATION_MARKER_NAME,
-    current_host_name,
-    is_relocated_session_directory,
-)
-from forersi.workflow_runtimes.session_portability import rebase_relocated_session_directory
-from forersi.workflow_runtimes.task import Task
+from forersi.workflow_runtimes.exploration_pool.task import Task
 
 from .conftest import SANDBOX_ID_ENV, ForersiSandbox, wait_until_async
 from .test_stores_and_git_lineage import build_sample_submission, init_git_repo
@@ -259,6 +259,10 @@ async def test_remote_session_mirror_batch_atomic_deltas_and_control_forwarding(
         '{"elapsed_seconds": 300.0}\n',
     )
     write_private_text(
+        remote_runtime / "task" / "stop.json",
+        '{"cause":"budget","reason":"Budget exhausted","revision_number":0,"evidence":null}\n',
+    )
+    write_private_text(
         remote_runtime / "activity.jsonl",
         '{"workgroup":"supervisor","agent":"supervisor","role":"Supervisor","kind":"supervising","step":"diagnose","node_ids":["1"],"start_seconds":10.0,"end_seconds":90.0}\n',
     )
@@ -295,6 +299,10 @@ async def test_remote_session_mirror_batch_atomic_deltas_and_control_forwarding(
     write_private_text(
         inner_runtime / "task" / "elapsed.json",
         '{"elapsed_seconds": 280.0}\n',
+    )
+    write_private_text(
+        inner_runtime / "task" / "stop.json",
+        '{"cause":"budget","reason":"Inner budget exhausted","revision_number":1,"evidence":null}\n',
     )
     large_activity_line = (
         '{"workgroup":"explorer","agent":"explorer-1","role":"Explorer","kind":"working",'
@@ -363,9 +371,12 @@ async def test_remote_session_mirror_batch_atomic_deltas_and_control_forwarding(
             assert WorkflowRunner.stop_request_path(mirror.mirror_directory).is_file()
             assert not (remote_runtime / ".stop-request").exists()
 
-            # Unlocking the batch forwards `push_task_revision`, `stop_request`, and `resume_request`
-            # over live stdio to `remote_responder.py`, which writes them atomically and returns `ack`s.
+            # Unlocking the batch forwards `push_task_revision`, `clear_task_stop`, `stop_request`,
+            # and `resume_request` over live stdio to `remote_responder.py`, which applies them in order.
             mirror.batch_in_progress = False
+            mirrored_root_stop = mirror.mirror_directory / "runtime" / "task" / "stop.json"
+            assert mirrored_root_stop.is_file()
+            mirrored_root_stop.unlink()
             write_private_text(
                 mirror.mirror_directory / "runtime" / "task" / "revision_1.json",
                 '{"revision_number": 1}\n',
@@ -374,20 +385,33 @@ async def test_remote_session_mirror_batch_atomic_deltas_and_control_forwarding(
             await mirror.forward_local_controls()
 
             assert mirror.process is not None
+            expected_root_acks = [
+                "push_task_revision",
+                "clear_task_stop",
+                "stop_request",
+                "resume_request",
+            ]
             acked_cmds: list[str] = []
-            while len(acked_cmds) < 3:
-                frame = await read_next_protocol_frame(
-                    mirror.process,
-                    ssh_target="gpu-host",
-                    timeout_seconds=10.0,
-                )
-                if frame.get("type") == "ack":
-                    assert frame.get("error") is None
-                    acked_cmds.append(str(frame.get("cmd")))
-                elif frame.get("type") == "delta":
-                    mirror.apply_delta_frame(frame, initial=False)
+            try:
+                async with asyncio.timeout(10.0):
+                    while len(acked_cmds) < len(expected_root_acks):
+                        frame = await read_next_protocol_frame(
+                            mirror.process,
+                            ssh_target="gpu-host",
+                            timeout_seconds=10.0,
+                        )
+                        if frame.get("type") == "ack":
+                            assert frame.get("error") is None
+                            acked_cmds.append(str(frame.get("cmd")))
+                        elif frame.get("type") == "delta":
+                            mirror.apply_delta_frame(frame, initial=False)
+            except TimeoutError as error:
+                raise AssertionError(
+                    f"Timed out waiting for root control acks {expected_root_acks!r}; got {acked_cmds!r}"
+                ) from error
 
-            assert acked_cmds == ["push_task_revision", "stop_request", "resume_request"]
+            assert acked_cmds == expected_root_acks
+            assert not (remote_runtime / "task" / "stop.json").exists()
             assert not WorkflowRunner.stop_request_path(mirror.mirror_directory).exists()
             assert not WorkflowRunner.resume_request_path(mirror.mirror_directory).exists()
             assert (remote_runtime / "task" / "revision_1.json").read_text(
@@ -398,14 +422,20 @@ async def test_remote_session_mirror_batch_atomic_deltas_and_control_forwarding(
 
             # Verify live incremental delta streaming from `remote_responder.py` to `mirror_directory`.
             write_private_text(remote_session / "frontier_brief.md", "# Live Frontier\n")
-            while not (mirror.mirror_directory / "frontier_brief.md").is_file():
-                frame = await read_next_protocol_frame(
-                    mirror.process,
-                    ssh_target="gpu-host",
-                    timeout_seconds=10.0,
-                )
-                if frame.get("type") == "delta":
-                    mirror.apply_delta_frame(frame, initial=False)
+            try:
+                async with asyncio.timeout(10.0):
+                    while not (mirror.mirror_directory / "frontier_brief.md").is_file():
+                        frame = await read_next_protocol_frame(
+                            mirror.process,
+                            ssh_target="gpu-host",
+                            timeout_seconds=10.0,
+                        )
+                        if frame.get("type") == "delta":
+                            mirror.apply_delta_frame(frame, initial=False)
+            except TimeoutError as error:
+                raise AssertionError(
+                    "Timed out waiting for incremental frontier_brief.md delta frame"
+                ) from error
             assert (mirror.mirror_directory / "frontier_brief.md").read_text(
                 encoding="utf-8"
             ) == "# Live Frontier\n"
@@ -440,6 +470,61 @@ async def test_remote_session_mirror_batch_atomic_deltas_and_control_forwarding(
             assert mirrored_inner_activity.stat().st_size == len(
                 initial_inner_activity.encode("utf-8")
             )
+            # Verify standalone `clear_task_stop` on `@inner/` preserves a newer remote stop on
+            # summary mismatch, resyncs that newer stop locally, and clears it once matched.
+            mirrored_inner_stop = inner_mirror_dir / "runtime" / "task" / "stop.json"
+            assert mirrored_inner_stop.is_file()
+            mirrored_inner_stop.unlink()
+            newer_inner_stop = '{"cause":"condition","reason":"Inner goal met","revision_number":2,"evidence":"ok"}\n'
+            write_private_text(inner_runtime / "task" / "stop.json", newer_inner_stop)
+            await mirror.forward_local_controls()
+            stale_clear_acks: list[str] = []
+            try:
+                async with asyncio.timeout(10.0):
+                    while len(stale_clear_acks) < 1 or not mirrored_inner_stop.is_file():
+                        frame = await read_next_protocol_frame(
+                            mirror.process,
+                            ssh_target="gpu-host",
+                            timeout_seconds=10.0,
+                        )
+                        if frame.get("type") == "ack":
+                            assert frame.get("error") is None
+                            stale_clear_acks.append(str(frame.get("cmd")))
+                        elif frame.get("type") == "delta":
+                            mirror.apply_delta_frame(frame, initial=False)
+            except TimeoutError as error:
+                raise AssertionError(
+                    f"Timed out waiting for stale inner clear_task_stop ack/resync; got {stale_clear_acks!r}"
+                ) from error
+            assert stale_clear_acks == ["clear_task_stop"]
+            assert (inner_runtime / "task" / "stop.json").read_text(
+                encoding="utf-8"
+            ) == newer_inner_stop
+            assert mirrored_inner_stop.read_text(encoding="utf-8") == newer_inner_stop
+
+            mirrored_inner_stop.unlink()
+            await mirror.forward_local_controls()
+            standalone_inner_acks: list[str] = []
+            try:
+                async with asyncio.timeout(10.0):
+                    while len(standalone_inner_acks) < 1:
+                        frame = await read_next_protocol_frame(
+                            mirror.process,
+                            ssh_target="gpu-host",
+                            timeout_seconds=10.0,
+                        )
+                        if frame.get("type") == "ack":
+                            assert frame.get("error") is None
+                            standalone_inner_acks.append(str(frame.get("cmd")))
+                        elif frame.get("type") == "delta":
+                            mirror.apply_delta_frame(frame, initial=False)
+            except TimeoutError as error:
+                raise AssertionError(
+                    f"Timed out waiting for standalone inner clear_task_stop ack; got {standalone_inner_acks!r}"
+                ) from error
+            assert standalone_inner_acks == ["clear_task_stop"]
+            assert not (inner_runtime / "task" / "stop.json").exists()
+
             write_private_text(
                 inner_mirror_dir / "runtime" / "task" / "revision_2.json",
                 '{"revision_number": 2}\n',
@@ -447,17 +532,23 @@ async def test_remote_session_mirror_batch_atomic_deltas_and_control_forwarding(
             write_private_text(WorkflowRunner.stop_request_path(inner_mirror_dir), "pause\n")
             await mirror.forward_local_controls()
             inner_acks: list[str] = []
-            while len(inner_acks) < 2:
-                frame = await read_next_protocol_frame(
-                    mirror.process,
-                    ssh_target="gpu-host",
-                    timeout_seconds=10.0,
-                )
-                if frame.get("type") == "ack":
-                    assert frame.get("error") is None
-                    inner_acks.append(str(frame.get("cmd")))
-                elif frame.get("type") == "delta":
-                    mirror.apply_delta_frame(frame, initial=False)
+            try:
+                async with asyncio.timeout(10.0):
+                    while len(inner_acks) < 2:
+                        frame = await read_next_protocol_frame(
+                            mirror.process,
+                            ssh_target="gpu-host",
+                            timeout_seconds=10.0,
+                        )
+                        if frame.get("type") == "ack":
+                            assert frame.get("error") is None
+                            inner_acks.append(str(frame.get("cmd")))
+                        elif frame.get("type") == "delta":
+                            mirror.apply_delta_frame(frame, initial=False)
+            except TimeoutError as error:
+                raise AssertionError(
+                    f"Timed out waiting for inner control acks ['push_task_revision', 'stop_request']; got {inner_acks!r}"
+                ) from error
             assert inner_acks == ["push_task_revision", "stop_request"]
             assert (inner_runtime / "task" / "revision_2.json").read_text(
                 encoding="utf-8"
@@ -469,14 +560,23 @@ async def test_remote_session_mirror_batch_atomic_deltas_and_control_forwarding(
             )
             with (inner_runtime / "activity.jsonl").open("a", encoding="utf-8") as stream:
                 stream.write(tail_record)
-            while tail_record not in mirrored_inner_activity.read_text(encoding="utf-8")[-512:]:
-                frame = await read_next_protocol_frame(
-                    mirror.process,
-                    ssh_target="gpu-host",
-                    timeout_seconds=10.0,
-                )
-                if frame.get("type") == "delta":
-                    mirror.apply_delta_frame(frame, initial=False)
+            try:
+                async with asyncio.timeout(10.0):
+                    while (
+                        tail_record
+                        not in mirrored_inner_activity.read_text(encoding="utf-8")[-512:]
+                    ):
+                        frame = await read_next_protocol_frame(
+                            mirror.process,
+                            ssh_target="gpu-host",
+                            timeout_seconds=10.0,
+                        )
+                        if frame.get("type") == "delta":
+                            mirror.apply_delta_frame(frame, initial=False)
+            except TimeoutError as error:
+                raise AssertionError(
+                    "Timed out waiting for incremental inner activity.jsonl append delta"
+                ) from error
             mirrored_tl = extract_session_activity_timeline(mirror.mirror_directory, is_zh=False)
             assert mirrored_tl.is_two_layer is True
             assert {ln.kind for ln in mirrored_tl.lanes} >= {"supervising", "working", "reviewing"}

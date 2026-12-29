@@ -6,17 +6,12 @@
 //! - `theme_sync.rs` — theme runtime resolution and host-terminal appearance synchronization
 
 pub(crate) mod actions;
-mod agent_resume;
-#[cfg(test)]
-mod agent_suspend_tests;
-pub(crate) mod agent_view;
-mod agents;
+pub(crate) mod agents;
 pub(crate) use agents::{AGENT_START_SETTLE_DELAY, MAX_AGENT_START_TIMEOUT};
 mod api;
+pub(crate) use api::helpers::limit_snapshot_lines;
 #[cfg(test)]
 pub(crate) use api::test_support::exiting_test_command;
-mod api_helpers;
-pub(crate) use api_helpers::limit_snapshot_lines;
 mod config_reload;
 mod creation;
 mod custom_commands;
@@ -26,18 +21,14 @@ mod popup;
 mod runtime;
 mod session;
 pub mod state;
-mod tab_bar_status;
-mod terminal_targets;
-mod terminal_titles;
 #[cfg(test)]
 mod tests;
 mod theme_sync;
+pub(crate) mod titles;
 pub(crate) use theme_sync::{
     client_palette_for_appearance, client_palette_for_theme, client_palette_from_config,
     client_theme_runtime_from_config,
 };
-mod window_title;
-pub(crate) mod workflow_panes;
 
 use std::collections::HashMap;
 #[cfg(unix)]
@@ -140,7 +131,7 @@ pub struct App {
     pub(crate) agent_metadata_deadline: Option<Instant>,
     pub(crate) pending_agent_resume_deadline: Option<Instant>,
     pub(crate) pending_host_appearance_deadline: Option<Instant>,
-    pane_host_appearance: Option<crate::terminal_theme::HostAppearance>,
+    pane_host_appearance: Option<crate::host_term::theme::HostAppearance>,
     startup_per_agent_delay: Duration,
     next_agent_resume_at: Option<Instant>,
     pub(crate) session_save_deadline: Option<Instant>,
@@ -150,8 +141,8 @@ pub struct App {
     server_hangup_probe: fn() -> bool,
     pub(crate) detached_process_children: Vec<std::process::Child>,
     tab_bar_status_generation: u64,
-    tab_bar_datetimes: Vec<tab_bar_status::TabBarDatetimeRuntime>,
-    tab_bar_commands: Vec<tab_bar_status::TabBarCommandRuntime>,
+    tab_bar_datetimes: Vec<titles::tab_bar_status::TabBarDatetimeRuntime>,
+    tab_bar_commands: Vec<titles::tab_bar_status::TabBarCommandRuntime>,
     next_tab_bar_datetime_refresh: Option<Instant>,
     /// Parsed `ui.window_title` plus the hostname resolved when it was applied.
     window_title_template: Option<(crate::config::WindowTitleTemplate, String)>,
@@ -161,7 +152,7 @@ pub struct App {
     /// Last attempt that could update a connected presentation surface.
     pub(crate) last_presentation_at: Option<Instant>,
     pub render_notify: Arc<Notify>,
-    pub(crate) render_dirty: Arc<crate::render_signal::RenderSignal>,
+    pub(crate) render_dirty: Arc<crate::ui::render_signal::RenderSignal>,
     pub(crate) full_redraw_pending: bool,
     pub(crate) overlay_panes: HashMap<crate::layout::PaneId, OverlayPaneState>,
     pub(crate) config_reloaded_from_disk: bool,
@@ -193,7 +184,7 @@ impl App {
         crate::kitty_graphics::set_enabled(config.kitty_graphics_enabled());
         let (event_tx, event_rx) = mpsc::channel::<AppEvent>(APP_EVENT_CHANNEL_CAPACITY);
         let render_notify = Arc::new(Notify::new());
-        let render_dirty = Arc::new(crate::render_signal::RenderSignal::new());
+        let render_dirty = Arc::new(crate::ui::render_signal::RenderSignal::new());
 
         // Viewing a saved workflow uses the native shell but never replays old agent commands
         // or replaces their layout with the progress-only workspace. A live attach needs no restore.
@@ -337,7 +328,7 @@ impl App {
             agent_manifest_summaries,
             agent_manifest_update_status: crate::detect::manifest_update::load_status(),
             popup_pane: None,
-            host_terminal_theme: crate::terminal_theme::TerminalTheme::default(),
+            host_terminal_theme: crate::host_term::theme::TerminalTheme::default(),
             host_cell_size: crate::kitty_graphics::HostCellSize::default(),
             session_dirty: false,
             terminal_runtime_shutdowns: Vec::new(),

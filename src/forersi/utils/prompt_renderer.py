@@ -7,14 +7,27 @@ from __future__ import annotations
 
 import dataclasses
 import re
+import threading
 from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
 from typing import Any
 
+from jinja2 import (
+    BaseLoader,
+    ChoiceLoader,
+    Environment,
+    PrefixLoader,
+    StrictUndefined,
+    TemplateNotFound,
+    Undefined,
+)
+from jinja2.loaders import split_template_path
+from loguru import logger
 from pydantic import BaseModel
 
-from forersi.workflow_runtimes.loader import (
+from forersi.workflow_runtimes.runtime.loader import (
     discover_builtin_workflows,
     scan_workflow_file_name,
 )
@@ -31,12 +44,136 @@ __all__ = [
     "format_human_pace_summary",
     "format_human_runs_summary",
     "format_human_wake_reasons",
+    "invalidate_prompt_template_snapshots",
     "merge_prompts",
     "prompt_json_default",
     "register_human_prompt_filters",
     "render_prompt",
     "render_prompt_from_dirs",
+    "summarize_wake_reasons_compact",
 ]
+
+_MAX_SNAPSHOT_TEMPLATE_BYTES = 2 * 1024 * 1024
+_SNAPSHOT_SKIPPED_DIR_NAMES: frozenset[str] = frozenset(
+    {"__pycache__", ".git", ".mypy_cache", ".pytest_cache", ".ruff_cache"}
+)
+
+
+@dataclass(frozen=True, slots=True)
+class _DirectoryTemplateSnapshot:
+    """Immutable in-memory snapshot of all template files under one resolved directory root."""
+
+    root: Path
+    generation: int
+    templates: Mapping[str, str]
+    declared_workflow_name: str | None = None
+
+
+class _TemplateSnapshotStore:
+    """Thread-safe in-memory snapshot cache protecting editable-install sessions from disk drift.
+
+    First-access snapshotting captures the entire template tree under each mounted directory root
+    so late-rendered templates (including transitive `{% include %}` and `{% extends %}` targets)
+    stay consistent with the in-memory Python classes even if `git pull` or branch switches mutate
+    the source checkout mid-run. Only explicit `.workflow-switch` or dynamic reload calls invoke
+    `invalidate(...)` for the reloaded package paths.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+        self._generation = 0
+        self._snapshots: dict[Path, _DirectoryTemplateSnapshot] = {}
+
+    def snapshot_directory(self, directory: Path) -> _DirectoryTemplateSnapshot:
+        """Return the cached snapshot for `directory`, capturing it from disk on first access."""
+        resolved = directory.expanduser().resolve()
+        with self._lock:
+            cached = self._snapshots.get(resolved)
+            if cached is not None:
+                return cached
+
+        templates: dict[str, str] = {}
+        if resolved.is_dir():
+            for file_path in sorted(resolved.rglob("*")):
+                if file_path.is_symlink() or not file_path.is_file():
+                    continue
+                rel_parts = file_path.relative_to(resolved).parts
+                if any(
+                    part.startswith(".") or part in _SNAPSHOT_SKIPPED_DIR_NAMES
+                    for part in rel_parts
+                ):
+                    continue
+                try:
+                    if file_path.stat().st_size > _MAX_SNAPSHOT_TEMPLATE_BYTES:
+                        continue
+                    source = file_path.read_text(encoding="utf-8")
+                except (OSError, UnicodeDecodeError) as error:
+                    logger.debug("Skipping unreadable prompt asset {}: {}", file_path, error)
+                    continue
+                templates["/".join(rel_parts)] = source
+        declared_name = scan_workflow_file_name(resolved.parent / "workflow.py")
+
+        with self._lock:
+            existing = self._snapshots.get(resolved)
+            if existing is not None:
+                return existing
+            self._generation += 1
+            snapshot = _DirectoryTemplateSnapshot(
+                root=resolved,
+                generation=self._generation,
+                templates=templates,
+                declared_workflow_name=declared_name,
+            )
+            self._snapshots[resolved] = snapshot
+            return snapshot
+
+    def has_snapshot(self, directory: Path) -> bool:
+        """Return `True` when `directory` already has an active in-memory template snapshot."""
+        resolved = directory.expanduser().resolve()
+        with self._lock:
+            return resolved in self._snapshots
+
+    def is_current(self, directory: Path, generation: int) -> bool:
+        """Return `True` when `directory`'s active snapshot still matches `generation`."""
+        with self._lock:
+            snap = self._snapshots.get(directory)
+            return snap is not None and snap.generation == generation
+
+    def invalidate(self, paths: Sequence[str | Path] | None = None) -> int:
+        """Evict cached directory snapshots globally (`paths=None`) or overlapping `paths`."""
+        with self._lock:
+            if paths is None:
+                evicted = len(self._snapshots)
+                self._snapshots.clear()
+                if evicted > 0:
+                    self._generation += 1
+                return evicted
+            targets = [Path(p).expanduser().resolve() for p in paths]
+            if not targets:
+                return 0
+            to_drop = [
+                root
+                for root in self._snapshots
+                if any(
+                    root == target
+                    or root.is_relative_to(target)
+                    or target.is_relative_to(root)
+                    for target in targets
+                )
+            ]
+            for root in to_drop:
+                self._snapshots.pop(root, None)
+            if to_drop:
+                self._generation += 1
+            return len(to_drop)
+
+
+_TEMPLATE_SNAPSHOT_STORE = _TemplateSnapshotStore()
+
+
+def invalidate_prompt_template_snapshots(paths: Sequence[str | Path] | None = None) -> int:
+    """Invalidate in-memory `.j2` template snapshots for reloaded workflow paths (or all when `None`)."""
+    return _TEMPLATE_SNAPSHOT_STORE.invalidate(paths)
 
 WAKE_REASON_LABELS: Mapping[str, str] = {
     "cold_start_bootstrap": "initial session startup",
@@ -84,40 +221,72 @@ def render_prompt_from_dirs(
     return environment.get_template(template_name).render(context or {})
 
 
-def build_prompt_environment(search_dirs: Sequence[str | Path]):
-    """Build a `StrictUndefined` Jinja2 `Environment` mounting self-declared workflow prefixes."""
-    from jinja2 import (
-        ChoiceLoader,
-        Environment,
-        FileSystemLoader,
-        PrefixLoader,
-        StrictUndefined,
-    )
+class _SnapshotFileSystemLoader(BaseLoader):
+    """Jinja2 loader serving all templates exclusively from `_TEMPLATE_SNAPSHOT_STORE`."""
 
-    paths = [Path(directory).resolve() for directory in search_dirs if Path(directory).is_dir()]
-    prefixed: dict[str, FileSystemLoader] = {}
+    def __init__(self, search_paths: Sequence[Path]) -> None:
+        self.searchpath = tuple(path.expanduser().resolve() for path in search_paths)
+
+    def get_source(self, environment: Environment, template: str):
+        _ = environment
+        pieces = split_template_path(template)
+        rel_posix = "/".join(pieces)
+        for root in self.searchpath:
+            snapshot = _TEMPLATE_SNAPSHOT_STORE.snapshot_directory(root)
+            source = snapshot.templates.get(rel_posix)
+            if source is not None:
+                filename = str(root.joinpath(*pieces))
+                gen = snapshot.generation
+                return (
+                    source,
+                    filename,
+                    lambda r=root, g=gen: _TEMPLATE_SNAPSHOT_STORE.is_current(r, g),
+                )
+        raise TemplateNotFound(template)
+
+    def list_templates(self) -> list[str]:
+        found: set[str] = set()
+        for root in self.searchpath:
+            found.update(_TEMPLATE_SNAPSHOT_STORE.snapshot_directory(root).templates)
+        return sorted(found)
+
+
+def build_prompt_environment(search_dirs: Sequence[str | Path]) -> Environment:
+    """Build a `StrictUndefined` Jinja2 `Environment` backed solely by in-memory template snapshots."""
+    paths = [
+        Path(directory).expanduser().resolve()
+        for directory in search_dirs
+        if Path(directory).is_dir() or _TEMPLATE_SNAPSHOT_STORE.has_snapshot(Path(directory))
+    ]
+    prefixed: dict[str, BaseLoader] = {}
     for path in paths:
-        loader = FileSystemLoader(path)
+        snapshot = _TEMPLATE_SNAPSHOT_STORE.snapshot_directory(path)
+        loader = _SnapshotFileSystemLoader((path,))
         if path.parent.name:
             prefixed[path.parent.name] = loader
             prefixed[path.parent.name.replace("_", "-")] = loader
-        declared = scan_workflow_file_name(path.parent / "workflow.py")
-        if declared:
-            prefixed[declared] = loader
+        if snapshot.declared_workflow_name:
+            prefixed[snapshot.declared_workflow_name] = loader
 
     for declaration in discover_builtin_workflows().values():
         builtin_prompts = declaration.package_dir / "prompts"
-        if builtin_prompts.is_dir():
-            prefixed[declaration.workflow_name] = FileSystemLoader(builtin_prompts)
-    principles_dir = Path(__file__).resolve().parent.parent / "workflows" / "principles"
+        if builtin_prompts.is_dir() or _TEMPLATE_SNAPSHOT_STORE.has_snapshot(builtin_prompts):
+            _TEMPLATE_SNAPSHOT_STORE.snapshot_directory(builtin_prompts)
+            prefixed[declaration.workflow_name] = _SnapshotFileSystemLoader((builtin_prompts,))
+    runtimes_dir = Path(__file__).resolve().parent.parent / "workflow_runtimes"
+    principles_dir = runtimes_dir / "standards"
     fallback_paths = list(paths)
-    if principles_dir.is_dir():
-        prefixed["principles"] = FileSystemLoader(principles_dir)
-        shared_prompts_dir = (principles_dir / "prompts").resolve()
-        if shared_prompts_dir.is_dir() and shared_prompts_dir not in fallback_paths:
-            fallback_paths.append(shared_prompts_dir)
+    if principles_dir.is_dir() or _TEMPLATE_SNAPSHOT_STORE.has_snapshot(principles_dir):
+        _TEMPLATE_SNAPSHOT_STORE.snapshot_directory(principles_dir)
+        prefixed["principles"] = _SnapshotFileSystemLoader((principles_dir,))
+    shared_prompts_dir = (runtimes_dir / "prompts").resolve()
+    if (
+        shared_prompts_dir.is_dir() or _TEMPLATE_SNAPSHOT_STORE.has_snapshot(shared_prompts_dir)
+    ) and shared_prompts_dir not in fallback_paths:
+        _TEMPLATE_SNAPSHOT_STORE.snapshot_directory(shared_prompts_dir)
+        fallback_paths.append(shared_prompts_dir)
     environment = Environment(
-        loader=ChoiceLoader([FileSystemLoader(fallback_paths), PrefixLoader(prefixed)]),
+        loader=ChoiceLoader([_SnapshotFileSystemLoader(fallback_paths), PrefixLoader(prefixed)]),
         undefined=StrictUndefined,
         autoescape=False,
         keep_trailing_newline=True,
@@ -151,8 +320,6 @@ def merge_prompts(prompts: Iterable[str]) -> str:
 
 def normalize_prompt_value(value: object) -> Any:
     """Unwrap Pydantic models, dataclasses, `Path`s, `Enum`s, and sets into plain Python containers."""
-    from jinja2 import Undefined
-
     if isinstance(value, Undefined):
         value._fail_with_undefined_error()
     if isinstance(value, BaseModel):
@@ -319,10 +486,36 @@ def format_single_wake_reason(raw_reason: str) -> str:
                 "queued experiment candidates are waiting while evaluation units sit idle without "
                 f"an active launch ({detail})"
             )
+        if head == "idle_units_with_inflight_explorer_grind":
+            return (
+                "evaluation units are sitting free with an empty queue while an Explorer seat "
+                f"accumulates long single-turn tool or micro-slice churn ({detail})"
+            )
+        if head == "idle_hardware_empty_queue_explorer_grind":
+            return (
+                "all evaluation units have been sitting idle with an empty queue after #0 while "
+                f"active Explorers remain mid-turn without submitting ({detail})"
+            )
         if head == "experiment_queue_backlog_pressure":
             return (
                 "the evaluation queue accumulated significant backlog pressure needing batch "
                 f"co-leasing or queue triage ({detail})"
+            )
+        if head in ("zero_eval_burn_imbalance", "inner_zero_eval_burn"):
+            return (
+                "significant time or budget burned with zero formal evaluations completed "
+                f"({detail})"
+            )
+        if head in ("off_node_idle_hardware_imbalance", "inner_process_imbalance"):
+            return (
+                "input-output structural imbalance detected (high off-node overhead or >90% "
+                f"evaluation hardware idle rate: {detail})"
+            )
+        if head == "low_host_disk_space":
+            return f"host free disk space dropped below the safe waterline ({detail})"
+        if head == "checker_turn_timeout":
+            return (
+                f"a blind Checker review hit its wall-clock timeout and wrote a diagnostic summary ({detail})"
             )
         readable_head = head.replace("_", " ")
         return f"{readable_head} ({detail})" if detail else readable_head
@@ -331,17 +524,179 @@ def format_single_wake_reason(raw_reason: str) -> str:
     return cleaned.replace("_", " ")
 
 
-def format_human_wake_reasons(value: object, empty: str = "routine check-in") -> str:
-    """Format a list of wake trigger strings into natural conversational English."""
+def _split_top_level_wake_reasons(raw_text: str) -> list[str]:
+    """Split a comma-joined wake-reason string on top-level commas outside parentheses."""
+    parts: list[str] = []
+    depth = 0
+    start = 0
+    for idx, ch in enumerate(raw_text):
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth = max(0, depth - 1)
+        elif ch == "," and depth == 0:
+            if chunk := raw_text[start:idx].strip():
+                parts.append(chunk)
+            start = idx + 1
+    if tail := raw_text[start:].strip():
+        parts.append(tail)
+    return parts
+
+
+def _parse_wake_reason_token(raw_reason: str) -> tuple[str, str, str]:
+    """Parse one wake token into `(inner_session_name, category_head, detail)`."""
+    cleaned = raw_reason.strip()
+    if not cleaned:
+        return "", "", ""
+    inner_name = ""
+    body = cleaned
+    if body.startswith("inner_session(") and "): " in body:
+        prefix, rest = body.split("): ", 1)
+        inner_name = prefix[len("inner_session(") :].strip()
+        body = rest.strip()
+    match = PARENTHETICAL_WAKE_RE.match(body)
+    if match:
+        return inner_name, match.group(1).lower(), match.group(2).strip()
+    return inner_name, body, ""
+
+
+def _extract_wake_detail_identity(detail: str) -> str:
+    """Return a per-member dedup key from a parenthetical wake detail, or empty string if none."""
+    if not detail:
+        return ""
+    first_tok = detail.split(",", 1)[0].strip()
+    if first_tok.startswith("member="):
+        return first_tok.removeprefix("member=").strip()
+    if "=" not in first_tok and "/" in first_tok:
+        return first_tok
+    for segment in detail.split(","):
+        cleaned = segment.strip()
+        if cleaned.startswith("member="):
+            return cleaned.removeprefix("member=").strip()
+    return ""
+
+
+def _deduplicate_wake_reason_groups(
+    raw_reasons: Sequence[str],
+) -> list[tuple[str, str, list[str]]]:
+    """Group wake reasons by `(inner_name, category_head)` while deduplicating repeated members."""
+    groups: dict[tuple[str, str], list[str]] = {}
+    group_member_pos: dict[tuple[str, str], dict[str, int]] = {}
+    order: list[tuple[str, str]] = []
+
+    for raw in raw_reasons:
+        inner_name, head, detail = _parse_wake_reason_token(raw)
+        if not head:
+            continue
+        key = (inner_name, head)
+        if key not in groups:
+            groups[key] = []
+            group_member_pos[key] = {}
+            order.append(key)
+        if not detail:
+            continue
+        entries = groups[key]
+        member_key = _extract_wake_detail_identity(detail)
+        if member_key:
+            pos_map = group_member_pos[key]
+            if member_key in pos_map:
+                entries[pos_map[member_key]] = detail
+            else:
+                pos_map[member_key] = len(entries)
+                entries.append(detail)
+        elif detail not in entries:
+            entries.append(detail)
+    return [(inner_name, head, groups[(inner_name, head)]) for inner_name, head in order]
+
+
+def _normalize_wake_reason_inputs(value: object) -> list[str]:
+    """Normalize a string or sequence of wake reason tokens into individual trimmed strings."""
     val = normalize_prompt_value(value)
     if isinstance(val, str):
-        translated = format_single_wake_reason(val)
-        return translated or empty
+        return _split_top_level_wake_reasons(val)
     if isinstance(val, Sequence):
-        items = [format_single_wake_reason(str(item)) for item in val if str(item).strip()]
-        items = [it for it in items if it]
-        return format_human_list(items, empty=empty)
-    return empty
+        tokens: list[str] = []
+        for item in val:
+            raw = str(item).strip()
+            if not raw:
+                continue
+            tokens.extend(_split_top_level_wake_reasons(raw))
+        return tokens
+    return []
+
+
+def summarize_wake_reasons_compact(value: object, empty: str = "routine check-in") -> str:
+    """Return a compact category-aggregated tag summary for registers and prior check-in deltas."""
+    tokens = _normalize_wake_reason_inputs(value)
+    if not tokens:
+        return empty
+    grouped = _deduplicate_wake_reason_groups(tokens)
+    parts: list[str] = []
+    for inner_name, head, details in grouped:
+        prefix = f"inner `{inner_name}`: " if inner_name else ""
+        if head in WAKE_REASON_LABELS:
+            parts.append(f"{prefix}{WAKE_REASON_LABELS[head]}")
+            continue
+        readable = head.replace("_", " ")
+        if not details:
+            parts.append(f"{prefix}{readable}")
+        elif len(details) == 1:
+            member_id = _extract_wake_detail_identity(details[0])
+            suffix = f" ({member_id})" if member_id else f" ({details[0][:64]})"
+            parts.append(f"{prefix}{readable}{suffix}")
+        else:
+            members = [m for d in details if (m := _extract_wake_detail_identity(d))]
+            if members:
+                shown = ", ".join(members[:3])
+                more = f" +{len(members) - 3}" if len(members) > 3 else ""
+                parts.append(f"{prefix}{readable} ({len(details)} seats: {shown}{more})")
+            else:
+                parts.append(f"{prefix}{readable} (x{len(details)})")
+    return "; ".join(parts) if parts else empty
+
+
+def format_human_wake_reasons(value: object, empty: str = "routine check-in") -> str:
+    """Format wake trigger strings into category-deduplicated natural conversational English."""
+    tokens = _normalize_wake_reason_inputs(value)
+    if not tokens:
+        return empty
+    grouped = _deduplicate_wake_reason_groups(tokens)
+    rendered: list[str] = []
+    for inner_name, head, details in grouped:
+        if not details:
+            raw_token = f"inner_session({inner_name}): {head}" if inner_name else head
+            item = format_single_wake_reason(raw_token)
+            if item:
+                rendered.append(item)
+            continue
+        if len(details) == 1:
+            raw_token = (
+                f"inner_session({inner_name}): {head}({details[0]})"
+                if inner_name
+                else f"{head}({details[0]})"
+            )
+            item = format_single_wake_reason(raw_token)
+            if item:
+                rendered.append(item)
+            continue
+        if head == "candidate_nodes_settled":
+            merged_nodes = list(
+                dict.fromkeys(
+                    node.strip() for detail in details for node in detail.split(",") if node.strip()
+                )
+            )
+            merged_detail = ",".join(merged_nodes)
+        else:
+            merged_detail = f"{len(details)}x: " + "; ".join(details)
+        raw_token = (
+            f"inner_session({inner_name}): {head}({merged_detail})"
+            if inner_name
+            else f"{head}({merged_detail})"
+        )
+        item = format_single_wake_reason(raw_token)
+        if item:
+            rendered.append(item)
+    return format_human_list(rendered, empty=empty)
 
 
 def format_human_pace_summary(value: object) -> str:
@@ -414,17 +769,24 @@ def format_human_budget_summary(value: object) -> str:
         i_s = f"${i_usd:.4f}" if isinstance(i_usd, (int, float)) else str(i_usd)
         clauses.append(f"outer supervision {o_s} vs managed inner runs {i_s}")
     if "workers_share_pct" in val and "oversight_share_pct" in val:
-        clauses.append(
-            f"work-vs-oversight split {val['workers_share_pct']}% workers / "
-            f"{val['oversight_share_pct']}% oversight"
-        )
-    if "elapsed_seconds" in val and "time_budget_seconds" in val:
+        kb_pct = val.get("knowledge_share_pct")
+        if isinstance(kb_pct, (int, float)) and not isinstance(kb_pct, bool) and kb_pct > 0:
+            clauses.append(
+                f"work-vs-overhead split {val['workers_share_pct']}% workers / "
+                f"{val['oversight_share_pct']}% oversight / {kb_pct}% knowledge"
+            )
+        else:
+            clauses.append(
+                f"work-vs-oversight split {val['workers_share_pct']}% workers / "
+                f"{val['oversight_share_pct']}% oversight"
+            )
+    if "elapsed_seconds" in val and val.get("time_budget_seconds") is not None:
         rem_s = val.get("remaining_seconds")
         rem_clause = f" ({rem_s}s left)" if rem_s is not None else ""
         clauses.append(
             f"time {val['elapsed_seconds']}s / {val['time_budget_seconds']}s{rem_clause}"
         )
-    if "used_tokens" in val and "token_budget" in val:
+    if "used_tokens" in val and val.get("token_budget") is not None:
         u_t = val["used_tokens"]
         b_t = val["token_budget"]
         r_t = val.get("remaining_tokens")
@@ -436,7 +798,7 @@ def format_human_budget_summary(value: object) -> str:
             else (f" ({r_t} left)" if r_t is not None else "")
         )
         clauses.append(f"tokens {u_s} / {b_s}{r_s}")
-    if "cost_budget_usd" in val:
+    if val.get("cost_budget_usd") is not None:
         b_c = val["cost_budget_usd"]
         u_c = val.get("used_cost_usd")
         r_c = val.get("remaining_cost_usd")
@@ -466,6 +828,12 @@ def format_human_catalog_summary(value: object) -> str:
     for entry in val:
         if not isinstance(entry, Mapping):
             summaries.append(format_human_scalar(entry))
+            continue
+        if isinstance(omitted_n := entry.get("omitted_diagnostic_series"), int) and omitted_n > 0:
+            brief_path = str(
+                entry.get("frontier_brief_path") or "explorations/frontier_brief.md"
+            ).strip()
+            summaries.append(f"+{omitted_n} diagnostic series in `{brief_path}`")
             continue
         cond = entry.get("condition", "default")
         metric = entry.get("metric", "metric")
@@ -658,7 +1026,9 @@ def format_human_inner_context(value: object) -> str:
     counts = val.get("counts")
     usage = val.get("usage")
     rotations = val.get("planned_context_rotations")
+    kicks = val.get("kick_respawns")
     resets = val.get("stateful_role_resets")
+    convs = val.get("agent_conversations")
     stat_bits: list[str] = []
     if isinstance(counts, Mapping) and counts:
         stat_bits.append("node counts: " + format_human_kv(counts))
@@ -666,8 +1036,27 @@ def format_human_inner_context(value: object) -> str:
         stat_bits.append("usage: " + format_human_kv(usage))
     if isinstance(rotations, Mapping) and rotations:
         stat_bits.append("context rotations: " + format_human_kv(rotations))
+    if isinstance(kicks, Mapping) and kicks:
+        stat_bits.append("kick respawns: " + format_human_kv(kicks))
     if isinstance(resets, Mapping) and resets:
         stat_bits.append("role resets: " + format_human_kv(resets))
+    if isinstance(convs, Sequence) and not isinstance(convs, (str, bytes)) and convs:
+        seg_entries: list[str] = []
+        total_segs = 0
+        for row in convs:
+            if not isinstance(row, Mapping):
+                continue
+            m_name = str(row.get("member") or "").strip()
+            seg_n = row.get("conversation_count")
+            if m_name and isinstance(seg_n, int) and not isinstance(seg_n, bool) and seg_n > 0:
+                total_segs += seg_n
+                if seg_n >= 2 or len(convs) <= 6:
+                    seg_entries.append(f"`{m_name}`={seg_n}")
+        if total_segs > 0:
+            seg_detail = f" ({', '.join(seg_entries[:8])})" if seg_entries else ""
+            stat_bits.append(
+                f"session segments: {total_segs} across {len(convs)} seat(s){seg_detail}"
+            )
     if stat_bits:
         lines.append("Activity: " + "; ".join(stat_bits) + ".")
 
@@ -750,8 +1139,6 @@ def format_human_kv(value: object, empty: str = "none") -> str:
 
 def prompt_json_default(value: object) -> object:
     """Serialize Pydantic models, dataclasses, `Path`s, `Enum`s, and sets safely in Jinja `tojson`."""
-    from jinja2 import Undefined
-
     if isinstance(value, Undefined):
         value._fail_with_undefined_error()
     if isinstance(value, BaseModel):

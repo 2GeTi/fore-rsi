@@ -9,6 +9,7 @@ control bytes are rejected uniformly while embedded line breaks normalize to sin
 """
 
 import re
+from enum import StrEnum
 from typing import Annotated, Literal
 
 from pydantic import BeforeValidator, StringConstraints
@@ -39,6 +40,7 @@ __all__ = [
     "RequiredText",
     "RoleActivityKind",
     "SingleLineText",
+    "WorkflowState",
 ]
 
 # Built-in and custom workflows register the initial unedited configuration as exploration `#0`.
@@ -63,3 +65,22 @@ SingleLineText = Annotated[
     BeforeValidator(normalize_single_line_text),
     StringConstraints(pattern=r"^[^\x00-\x1f\x7f-\x9f  ]+$"),
 ]
+
+
+class WorkflowState(StrEnum):
+    """Persisted outcomes and observed liveness states for a workflow session.
+
+    Lifecycle transitions:
+        RUNNING --> COMPLETED    (all workflow branches settled normally)
+                +-> STOPPED      (stopped via `forersi stop`, Ctrl+C, deadline, or stop condition)
+                +-> FAILED       (unhandled workflow exception)
+                +-> INTERRUPTED  (observed when saved state is RUNNING but host process exited)
+        UNKNOWN                  (host PID/timestamp missing or OS denied process inspection)
+    """
+
+    RUNNING = "running"
+    COMPLETED = "completed"
+    STOPPED = "stopped"
+    FAILED = "failed"
+    INTERRUPTED = "interrupted"
+    UNKNOWN = "unknown"

@@ -18,6 +18,7 @@ from cp_prefill_and_late_binding import (
     simulate_island_interleaved_late_dispatch,
     simulate_pinned_ring_lifetime_safety,
     verify_cp_planar_permutation_invariance,
+    verify_dual_state_prefill_parity,
 )
 
 
@@ -42,13 +43,19 @@ def run_falsification_probe() -> None:
 
     # 2) Pre-bind_replay req_pool_indices[:bs] alignment vs non-zero slot corruption counterexample
     true_slots = [11, 14, 19, 23, 27, 31]
-    aligned = simulate_double_buffered_replay_slots(true_slots, refresh_static_buffer_before_bind=True)
-    buggy = simulate_double_buffered_replay_slots(true_slots, refresh_static_buffer_before_bind=False)
+    aligned = simulate_double_buffered_replay_slots(
+        true_slots, refresh_static_buffer_before_bind=True
+    )
+    buggy = simulate_double_buffered_replay_slots(
+        true_slots, refresh_static_buffer_before_bind=False
+    )
     assert aligned == true_slots
     assert buggy[4:] == [0, 0]
 
     # 3) Saturation-gated POST_REPLAY (>=15360) beats both always-UNKNOWN and ungated POST_REPLAY
     assert select_war_barrier_mode(18432) == "POST_REPLAY"
+    assert select_war_barrier_mode(15360) == "POST_REPLAY"
+    assert select_war_barrier_mode(12288) == "UNKNOWN"
     assert select_war_barrier_mode(6144) == "UNKNOWN"
     m_sync = evaluate_saturation_gated_war_coalescing(gate_mode="always_unknown")
     m_ungated = evaluate_saturation_gated_war_coalescing(gate_mode="always_post_replay")
@@ -56,13 +63,34 @@ def run_falsification_probe() -> None:
     assert m_gated.saturated_bucket_ms < m_sync.saturated_bucket_ms
     assert m_gated.medium_load_wave_ms < m_ungated.medium_load_wave_ms
 
+    # Dual-state parity audit: clean cold_start holds 3.3503 in both states, whereas warm
+    # prefill_hit 27.2463 under hot_reload is explicitly flagged for cold_start confirmation:
+    ok_cold, tag_cold = verify_dual_state_prefill_parity(
+        cold_flush_k3_kl_max=3.3503,
+        warm_prefill_hit_k3_kl_max=3.3503,
+        evaluated_via_hot_reload=False,
+    )
+    ok_warm_hot, tag_warm_hot = verify_dual_state_prefill_parity(
+        cold_flush_k3_kl_max=3.3503,
+        warm_prefill_hit_k3_kl_max=27.2463,
+        evaluated_via_hot_reload=True,
+    )
+    assert ok_cold and tag_cold == "cold_start_dual_state_parity"
+    assert not ok_warm_hot and tag_warm_hot == "warm_hot_reload_spike_requires_cold_start_confirm"
+
     # 4) BMC VGA (0x1a03) filtering prevents off-by-1 cross-root GPU-to-NIC mis-binding
     bus = [
         PciDeviceEntry("0000:01:00.0", "root_bmc", 0x1A03, "vga_or_3d", "aspeed_bmc"),
-        *[PciDeviceEntry(f"0000:03:0{i}.0", "root_a", 0x9999, "vga_or_3d", f"gpu{i}") for i in range(4)],
+        *[
+            PciDeviceEntry(f"0000:03:0{i}.0", "root_a", 0x10DE, "vga_or_3d", f"gpu{i}")
+            for i in range(4)
+        ],
         PciDeviceEntry("0000:03:10.0", "root_a", 0x15B3, "rdma_nic", "mlx5_0"),
         PciDeviceEntry("0000:03:11.0", "root_a", 0x15B3, "rdma_nic", "mlx5_1"),
-        *[PciDeviceEntry(f"0000:2d:0{i}.0", "root_b", 0x9999, "vga_or_3d", f"gpu{i+4}") for i in range(4)],
+        *[
+            PciDeviceEntry(f"0000:2d:0{i}.0", "root_b", 0x1002, "vga_or_3d", f"gpu{i + 4}")
+            for i in range(4)
+        ],
         PciDeviceEntry("0000:2d:10.0", "root_b", 0x15B3, "rdma_nic", "mlx5_2"),
         PciDeviceEntry("0000:2d:11.0", "root_b", 0x15B3, "rdma_nic", "mlx5_3"),
     ]
@@ -99,7 +127,12 @@ def run_falsification_probe() -> None:
     assert list(interleaved_burst8.reshape(2, 4).sum(axis=1)) == [2, 2]
 
     interleaved_burst32 = simulate_island_interleaved_late_dispatch(
-        8, num_ranks=32, island_size=4, snapshot_staleness_burst=8, interleave_islands=True, rotate_cursor=True
+        8,
+        num_ranks=32,
+        island_size=4,
+        snapshot_staleness_burst=8,
+        interleave_islands=True,
+        rotate_cursor=True,
     )
     assert list(interleaved_burst32.reshape(8, 4).sum(axis=1)) == [1] * 8
 
@@ -113,8 +146,13 @@ def run_falsification_probe() -> None:
     assert int(np.max(even_loads)) == 1 and int(np.min(even_loads)) == 1
     assert int(np.max(skewed_loads)) == 4 and int(np.sum(skewed_loads == 0)) == 12
 
-    assert simulate_pinned_ring_lifetime_safety(300, ring_slots=64, direction="h2d_same_stream") == 0
-    assert simulate_pinned_ring_lifetime_safety(300, ring_slots=64, direction="d2h_uncounted_views") > 0
+    assert (
+        simulate_pinned_ring_lifetime_safety(300, ring_slots=64, direction="h2d_same_stream") == 0
+    )
+    assert (
+        simulate_pinned_ring_lifetime_safety(300, ring_slots=64, direction="d2h_uncounted_views")
+        > 0
+    )
 
     elapsed_ms = (time.perf_counter() - started) * 1000.0
     assert elapsed_ms < 2000.0

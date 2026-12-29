@@ -7,7 +7,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 [English](cli.md) | 简体中文
 
-本文列出 `forersi`（命令行别名 fore-rsi、frsi）的命令语法、子命令、参数默认值、环境变量、退出码与磁盘目录结构。
+本文列出 `forersi`（命令行别名 `fore-rsi`、`frsi`）的命令语法、子命令、参数默认值、环境变量、退出码与磁盘目录结构。
 
 - 任务编写、后端登录、额度管理与 `Work progress` 操作：见[用户指南](guide_zh.md)
 - 内置工作流导航与 Python 工作流扩展接口：见[自定义工作流](workflows_zh.md)
@@ -93,7 +93,7 @@ forersi stop --ssh gpu-box --session sglang-opt
 | `--detach` | `False` | 新建会话或 `resume` 已有会话时转入后台运行；在 `forersi check` 中跳过交互界面直接向标准输出打印报告 |
 | `--static-only` | `False` | 仅在 `forersi check` 中有效：执行零 Token 跨语言静态契约核验后立即退出 |
 | `--allow-risk` | `False` | 仅在 `forersi check` 中有效：当第 2 层无 `BLOCKED` 阻断但存在 `RISK` 条件性风险时，按退出码 `0` 放行而非默认退出码 `3` |
-| `--timeout SECONDS` | 无 | 仅在 `forersi check` 中有效：第 2 层只读源码挂载走查的总挂钟秒数上限，省略时沿用内置超时 |
+| `--timeout SECONDS` | `900` | 仅在 `forersi check` 中有效：第 2 层只读源码挂载走查的总挂钟秒数上限 |
 | `--budget USD` | 无 | 仅在 `forersi check` 搭配 `pi` 后端时有效：预估花费超出 `USD` 美元上限即停止第 2 层预检（任务会话的时长、美元与 Token 预算在 `--task` 任务书或面板 `b` / `a` 账号与预算中设置） |
 
 ## 工作流与 Agent 参数
@@ -105,21 +105,23 @@ forersi stop --ssh gpu-box --session sglang-opt
 | `--workflow TARGET` | `rsi-default` | 启动 / 恢复 / 预检 | 内置工作流名、已安装插件名、本地目录、Python 脚本路径或 `module:ClassName` |
 | `--task PATH` / `NAME` | 无 | 启动 / 预检 | Markdown 任务文件路径或内置示例任务名（`house-prices-cpu`、`house-prices-cpu_zh`） |
 | `--reference SESSION [...]` | 无 | 启动 / 预检 | 以只读方式挂载一个或多个历史会话名或目录，支持空格、逗号或重复传参（详见[用户指南](guide_zh.md#延续历史会话与跨机迁移)） |
-| `--skill TARGET [...]` | 无 | 启动 / 恢复 / 预检 | 按短名、分类相对路径或本地目录路径挂载一个或多个可选 Agent Skill（检索 `local/skills/`、`<user_config_dir>/skills/` 与 `skills/`；仅在 `--task` 任务书里提名字不会加载技能）；支持传入父级分类目录展开全部叶子技能，自动快照至 `<session>/runtime/skills/`（`resume` 时增量追加），保留本机 CLI 默认技能，且不挂载至独立盲审 `Checker` 与 `check` 只读走查 |
-| `--knowledge TARGET [...]` | 无 | 启动 / 恢复 / 预检 | 按包名、`<pkg>/<category>` 子专题切片或目录路径挂载只读知识包，依次检索 `local/knowledge/`、`knowledge/` 与 `<user_config_dir>/knowledge/`。校验九小节 `index.md` 目录树，将匹配的 `local/knowledge/` 本地私有配套叠加文件一并快照至 `<session>/runtime/knowledge/`（`resume` 时增量追加），且不挂载至独立盲审 `Checker` 与 `check` 只读走查（详见[知识库说明](../knowledge/README_zh.md)） |
-| `--account-profile SPEC [...]` | 全部已保存账号 | 启动 / 恢复 | 按邮箱标签或目录 ID（`default`、`acct-*`）限定当前会话启用的 OAuth 账号子集或绑定 `<seat>=<profile>`（`<seat>=all` 解除单席位绑定），支持 `agy:`、`codex:`、`claude:`、`pi:` 前缀 |
+| `--skill TARGET [...]` | 无 | 启动 / 恢复 / 预检 | 按显式路径、短名或分类相对路径挂载可选 Agent Skill，按优先级依次检索显式路径、`local/skills/`、项目 `skills/`、`<user_config_dir>/skills/` 与随包内置 `skills/`。支持展开父级目录、快照至 `<session>/runtime/skills/`（`resume` 时增量追加），在四后端隔离宿主机无关个人技能，且跳过盲审 `Checker` 与 `check` 走查（仅在 `--task` 提名字不会加载） |
+| `--knowledge TARGET [...]` | 无 | 启动 / 恢复 / 预检 | 按显式路径、包名或 `<pkg>/<category>` 切片挂载只读知识包，按优先级依次检索显式路径、`local/knowledge/`、项目 `knowledge/`、`<user_config_dir>/knowledge/` 与随包内置 `knowledge/`。校验九小节 `index.md` 目录树，合并 `local/knowledge/` 配套叠加文件至 `<session>/runtime/knowledge/`（`resume` 时增量追加），且跳过盲审 `Checker` 与 `check` 走查（见[知识库说明](../knowledge/README_zh.md)） |
+| `--account-profile SPEC [...]` | 全部已保存账号 | 启动 / 恢复 | 按邮箱标签或目录 ID（`default`、`acct-*`）限定当前会话启用的 OAuth 账号子集、绑定 `<seat>=<profile>`（`<seat>=all` 解除单席位绑定），或通过 `<profile>@expires=<YYYY-MM-DD\|ISO\|none>` 声明/清除账号会员永久到期日，支持 `agy:`、`codex:`、`claude:`、`pi:` 前缀 |
 | `--harness {pi,codex,claude,agy}` | `pi` | 启动 / 预检 | 未按角色单独指定后端时的默认 CLI 后端（同时兼容 `antigravity` 全称） |
-| `--model STR` | 后端默认 | 启动 / 恢复 / 预检 | 入口角色（或 `check` 只读认知走查）使用的模型标识 |
-| `--effort {off,minimal,low,medium,high,xhigh,max}` | 后端默认 | 启动 / 恢复 / 预检 | 入口角色（或 `check` 只读认知走查）的推理强度档位 |
+| `--model STR` | 后端默认 | 启动 / 恢复 / 预检 | 入口角色（或 `check` 只读认知走查）使用的模型标识（`agy` OAuth/ADC 默认 `gemini-4-neon`） |
+| `--effort LEVEL` | 后端默认 | 启动 / 恢复 / 预检 | 入口角色或 `check` 只读走查的推理强度：`agy` 支持 `low` 至 `xhigh`（默认 `high`），`claude` 支持 `low` 至 `max`（默认 `medium`），`codex` 支持 `minimal` 至 `xhigh`（默认 `medium`），`pi` 支持 `off` 至 `max`（默认 `medium`）；不支持的组合以退出码 `2` 拦截 |
 | `--max-attempts INT` | `3` | 启动 / 恢复 | 必选工具调用、方向提案、代码审查或结束核验的最大重试次数（至少为 `1`） |
 | `--elastic-slots` | `False` | 启动 / 恢复 | 允许角色在前序成员等待下游实验或审查时，按需弹性扩展至最高 2 倍并发槽位 |
 | `--auto-resume-on-quota-reset` | `False` | 启动 / 恢复 | 在服务商滚动额度重置到期后自动从断点续跑，并在宿主进程意外终止时自动拉起 |
+| `--pause-after-cost USD` | 无 | 启动 / 恢复 | 从本次启动或恢复起再累计花满 `USD` 美元后自动无损暂停复盘。在 `rsi-default` 上按内外层合并花费判定，对所有智能体不可见且不改总预算，配额自动续跑沿用原水位，触发或普通 `forersi resume` 后清零 |
 
-每条 `--account-profile` 参数以 `0600` 权限写入 `<session>/runtime/harnesses/<harness>/oauth_profiles.json`，不改写宿主机全局 `active.json`。可传入启用账号列表（如 `codex:default,acct-99a1b2c3`），也可单传 `<seat>=<profile>` 固定指定席位及其 `-2`、`-3` 换班后代（其余席位继续共享其他已保存账号）；在 `resume` 时传 `<seat>=all` 可解除单席位固定，传 `agy:all` 则恢复启用全部已保存账号并清空旧绑定：
+每条 `--account-profile` 参数以 `0600` 权限写入 `<session>/runtime/harnesses/<harness>/oauth_profiles.json`，不改写宿主机全局 `active.json`。你可以传入启用账号列表（如 `codex:default,acct-99a1b2c3`），或单传 `<seat>=<profile>` 固定指定席位及其 `-2`、`-3` 换班后代（其余席位继续共享其他已保存账号），或传 `<profile>@expires=<YYYY-MM-DD|ISO|none>` 在账号持久化元数据中写入/清除会员永久断续日（按真实物理截止 `min(周刷时间, 会员到期日)` 与余量排序，永久断续在同一紧迫小时内决胜）；在 `resume` 时传 `<seat>=all` 可解除单席位固定，传 `agy:all` 则重新启用全部已保存账号并清空旧绑定：
 
 ```bash
 forersi --session multi-acct --harness agy \
   --account-profile agy:explorers/explorer-1=alice@example.com \
+  --account-profile agy:bob@example.com@expires=2026-12-31 \
   --account-profile codex:default,acct-99a1b2c3
 ```
 
@@ -129,7 +131,7 @@ forersi --session multi-acct --harness agy \
 
 | 参数 | 默认值 | 说明 |
 | --- | --- | --- |
-| `--log-level {TRACE,DEBUG,INFO,SUCCESS,WARNING,ERROR,CRITICAL}` | `INFO` | Python 诊断日志最低输出级别 |
+| `--log-level LEVEL` | `INFO` | Python 诊断日志最低输出级别（`TRACE`、`DEBUG`、`INFO`、`SUCCESS`、`WARNING`、`ERROR`、`CRITICAL`） |
 | `--log-file PATH` | 无 | 覆盖工作流宿主默认日志路径，或为管理类子命令额外指定日志文件 |
 | `--log-format {text,json}` | `text` | 所有已启用日志输出端的记录格式 |
 
@@ -168,15 +170,15 @@ forersi --session multi-acct --harness agy \
 
 ```text
 <output-dir>/<session>/
-├── report.md                 # 实时更新的任务进展、成本与节点汇总报告
-├── report_assets/            # 自动生成的 SVG 与 PNG 进展图表
-├── explorations/             # 探索节点记录、frontier_brief.md 摘要与 lineage.sqlite3 图谱库
-├── workspaces/               # 按候选节点隔离的独立 Git 工作目录
-├── knowledge/                # 本场会话经核验产出的九小节领域与机制知识条目
-├── shared/                   # 任务意图、codebase_hotspots.md 符号行号表、目标画像、实验运行手册与团队消息空间
-├── watchdog/                 # 已发布的巡查报告与 published.json 索引
-├── subworkflows/             # 内嵌挂载的 Sidecar 与子工作流目录（rsi-default 内层任务位于同级 <output-dir>/<inner-session>/）
-└── runtime/                  # 会话状态、交接档案、工作记录、tool_outputs 折叠原日志、各后端对话日志与断点文件
+├── report.md        # 实时更新的任务进展、成本与节点汇总报告
+├── report_assets/   # 自动生成的 SVG 与 PNG 进展图表
+├── explorations/    # 节点记录、frontier_brief.md 与 lineage.sqlite3 图谱库
+├── workspaces/      # 按候选节点隔离的独立 Git 工作目录
+├── knowledge/       # 本场会话经核验产出的九小节领域与机制知识条目
+├── shared/          # 任务意图、codebase_hotspots.md、目标画像、手册与消息
+├── watchdog/        # 已发布的巡查报告与 published.json 索引
+├── subworkflows/    # 内嵌 Sidecar 与子工作流（rsi-default 内层在同级目录）
+└── runtime/         # 会话状态、交接档案、工作记录、tool_outputs 与断点日志
 ```
 
 跨会话共享的用户级配置与状态保存在系统标准路径下。Linux 与 macOS 默认位于 `~/.config/forersi/` 和 `~/.local/state/forersi/`，Windows 默认位于 `%APPDATA%\forersi` 和 `%LOCALAPPDATA%\forersi`：

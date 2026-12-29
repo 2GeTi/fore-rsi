@@ -26,7 +26,7 @@ from forersi.reporting.chart_layout import (
     localize_metric_identifier,
     visual_text_units,
 )
-from forersi.workflow_runtimes.deterministic_evaluator import AUTO_EVAL_AGENT_NAME
+from forersi.workflow_runtimes.evaluation.ladder import AUTO_EVAL_AGENT_NAME
 
 if TYPE_CHECKING:
     from matplotlib.axes import Axes

@@ -8,7 +8,7 @@ use super::mapper::{
 use crate::input::WindowsKeyRecord;
 
 pub(super) struct WindowsInputPump {
-    pub(super) framer: crate::raw_input::RawInputFramer,
+    pub(super) framer: crate::input::raw_input::RawInputFramer,
     pending_escape_origin: Option<EscapeOrigin>,
     paste_from_win32_key_records: bool,
     pending_physical_escape: Option<(crate::protocol::ClientInputEvent, bool)>,
@@ -26,7 +26,7 @@ struct DefaultMouseCandidate {
 impl Default for WindowsInputPump {
     fn default() -> Self {
         Self {
-            framer: crate::raw_input::RawInputFramer::for_host_input(),
+            framer: crate::input::raw_input::RawInputFramer::for_host_input(),
             pending_escape_origin: None,
             paste_from_win32_key_records: false,
             pending_physical_escape: None,
@@ -183,7 +183,7 @@ impl WindowsInputPump {
         events
     }
 
-    fn flush_before_semantic(&mut self) -> Vec<crate::raw_input::RawInputEvent> {
+    fn flush_before_semantic(&mut self) -> Vec<crate::input::raw_input::RawInputEvent> {
         // A scan-code-zero reply prefix can outlive an unrelated keyboard record.
         if self.pending_escape_origin == Some(EscapeOrigin::HostReply)
             && self.framer.holds_host_default_color_escape()
@@ -196,10 +196,10 @@ impl WindowsInputPump {
 
     fn process_raw_events(
         &mut self,
-        mut events: Vec<crate::raw_input::RawInputEvent>,
+        mut events: Vec<crate::input::raw_input::RawInputEvent>,
     ) -> Vec<crate::protocol::ClientInputEvent> {
         for event in &mut events {
-            if let crate::raw_input::RawInputEvent::Paste(text) = event {
+            if let crate::input::raw_input::RawInputEvent::Paste(text) = event {
                 let decoded = if self.paste_from_win32_key_records {
                     None
                 } else {
@@ -217,7 +217,7 @@ impl WindowsInputPump {
         let accepted_default_mouse = self.default_mouse_candidate.active
             && events
                 .iter()
-                .any(|event| matches!(event, crate::raw_input::RawInputEvent::Mouse(_)));
+                .any(|event| matches!(event, crate::input::raw_input::RawInputEvent::Mouse(_)));
         let mut output = Self::raw_events_to_client_events(events);
         if self.default_mouse_candidate.active && !self.framer.has_pending_default_mouse_sequence()
         {
@@ -269,7 +269,7 @@ impl WindowsInputPump {
     }
 
     fn raw_events_to_client_events(
-        events: Vec<crate::raw_input::RawInputEvent>,
+        events: Vec<crate::input::raw_input::RawInputEvent>,
     ) -> Vec<crate::protocol::ClientInputEvent> {
         events
             .into_iter()

@@ -122,19 +122,22 @@ impl ClientRenderState {
                 repaint_pending,
             } => {
                 if !*repaint_pending && blit_encoder.is_current(&frame) {
-                    crate::render_prof::event("prepare_frame.ansi.skip_current");
+                    crate::ui::render_prof::event("prepare_frame.ansi.skip_current");
                     return None;
                 }
                 let mut encoded = blit_encoder.encode(&frame, *repaint_pending);
-                crate::render_prof::event("prepare_frame.ansi.changed");
-                crate::render_prof::counter("prepare_frame.ansi.bytes", encoded.bytes.len() as u64);
+                crate::ui::render_prof::event("prepare_frame.ansi.changed");
+                crate::ui::render_prof::counter(
+                    "prepare_frame.ansi.bytes",
+                    encoded.bytes.len() as u64,
+                );
                 if encoded.full {
-                    crate::render_prof::event("prepare_frame.ansi.full");
+                    crate::ui::render_prof::event("prepare_frame.ansi.full");
                 } else {
-                    crate::render_prof::event("prepare_frame.ansi.partial");
+                    crate::ui::render_prof::event("prepare_frame.ansi.partial");
                 }
                 insert_graphics_before_sync_end(&mut encoded.bytes, &frame.graphics);
-                crate::render_prof::counter(
+                crate::ui::render_prof::counter(
                     "prepare_frame.graphics.bytes",
                     frame.graphics.len() as u64,
                 );

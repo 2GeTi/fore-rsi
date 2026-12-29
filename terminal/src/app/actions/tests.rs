@@ -1184,7 +1184,7 @@ fn completion_guard_idle_session_replacement_clears_seen_and_pending_delivery() 
             source: "herdr:claude".into(),
             agent_label: "claude".into(),
             seq: Some(seq),
-            session_ref: crate::agent_resume::AgentSessionRef::id(session),
+            session_ref: crate::agent_meta::resume::AgentSessionRef::id(session),
             session_start_source: Some(reason.into()),
         });
         if seq == 1 {
@@ -1327,7 +1327,7 @@ fn first_idle_after_process_detection_is_not_completion() {
 fn waiting_sound_plays_even_in_active_workspace() {
     assert_eq!(
         notification_sound_for_state_change(true, AgentState::Working, AgentState::Blocked),
-        Some(crate::sound::Sound::Request)
+        Some(crate::host_term::sound::Sound::Request)
     );
 }
 
@@ -1335,7 +1335,7 @@ fn waiting_sound_plays_even_in_active_workspace() {
 fn done_sound_only_plays_in_background() {
     assert_eq!(
         notification_sound_for_state_change(false, AgentState::Working, AgentState::Idle),
-        Some(crate::sound::Sound::Done)
+        Some(crate::host_term::sound::Sound::Done)
     );
     assert_eq!(
         notification_sound_for_state_change(true, AgentState::Working, AgentState::Idle),
@@ -1810,7 +1810,7 @@ fn reserved_native_state_report_does_not_override_screen_state() {
         state: AgentState::Blocked,
         message: None,
         seq: Some(1),
-        session_ref: crate::agent_resume::AgentSessionRef::id("claude-session"),
+        session_ref: crate::agent_meta::resume::AgentSessionRef::id("claude-session"),
     });
     let terminal = state.terminals.get(&terminal_id).unwrap();
     assert_eq!(terminal.state, AgentState::Working);
@@ -1853,10 +1853,10 @@ fn official_release_preserves_process_owned_agent_identity() {
         observed_at: std::time::Instant::now(),
     });
     let terminal = state.terminals.get_mut(&terminal_id).unwrap();
-    terminal.set_persisted_agent_session(crate::agent_resume::PersistedAgentSession {
+    terminal.set_persisted_agent_session(crate::agent_meta::resume::PersistedAgentSession {
         source: "herdr:pi".into(),
         agent: "pi".into(),
-        session_ref: crate::agent_resume::AgentSessionRef::path(
+        session_ref: crate::agent_meta::resume::AgentSessionRef::path(
             std::env::current_dir()
                 .unwrap()
                 .join("release-session.jsonl")
@@ -1919,7 +1919,7 @@ fn devin_state_report_refreshes_session_without_overriding_screen_state() {
         state: AgentState::Working,
         message: None,
         seq: Some(1),
-        session_ref: crate::agent_resume::AgentSessionRef::id("devin-session"),
+        session_ref: crate::agent_meta::resume::AgentSessionRef::id("devin-session"),
     });
 
     let terminal = state.terminals.get(&terminal_id).unwrap();
@@ -1943,7 +1943,7 @@ fn hidden_custom_session_ref_only_update_marks_session_dirty_without_visible_upd
         state: AgentState::Working,
         message: None,
         seq: Some(20),
-        session_ref: crate::agent_resume::AgentSessionRef::path(first_session),
+        session_ref: crate::agent_meta::resume::AgentSessionRef::path(first_session),
     });
     assert_eq!(first_updates.len(), 1);
     state.session_dirty = false;
@@ -1955,7 +1955,7 @@ fn hidden_custom_session_ref_only_update_marks_session_dirty_without_visible_upd
         state: AgentState::Working,
         message: None,
         seq: Some(21),
-        session_ref: crate::agent_resume::AgentSessionRef::path(second_session),
+        session_ref: crate::agent_meta::resume::AgentSessionRef::path(second_session),
     });
 
     assert!(second_updates.is_empty());

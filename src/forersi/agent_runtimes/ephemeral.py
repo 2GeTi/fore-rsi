@@ -1,39 +1,66 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Shared result model, NDJSON stream readers, and process-tree runner for headless CLI turns."""
+"""Shared result model, stateless failover runner, NDJSON stream readers, and process-tree control for headless CLI turns."""
 
 from __future__ import annotations
 
 import asyncio
 import json
 import os
+import random
+import time
 from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Protocol, cast
 
 import psutil
+from loguru import logger
 from mcp.server.mcpserver.exceptions import ToolError
 
-from forersi.config import user_pricing_path
+from forersi.agent_runtimes.account_profiles import (
+    ISOLATED_PROFILE_HARNESSES,
+    SIGNED_OUT_PROFILE_ID,
+    SessionApiKeyEntry,
+    active_account_profile_id,
+    classify_profile_quota_or_auth_fault,
+    clear_profile_quota_exhaustion,
+    describe_session_auth,
+    extract_quota_reset_timestamp,
+    infer_enclosing_session_dir,
+    is_burst_rate_limit_fault,
+    parse_burst_retry_delay_seconds,
+    probe_session_api_key_pool,
+    record_profile_quota_exhausted,
+    resolve_quota_exhaustion_key,
+    select_ephemeral_session_api_key,
+    session_key_launch_overrides,
+)
+from forersi.agent_runtimes.usage.pricing import resolve_model_pricing
+from forersi.config import AgentConfig, ReasoningEffort, user_pricing_path
 from forersi.utils.process import (
     BACKGROUND_PROCESS_FLAGS,
     iter_stream_lines,
     terminate_process_tree,
 )
+from forersi.workflow_runtimes.exploration_pool.task_state import normalize_budget_harness_key
 
 if TYPE_CHECKING:
-    from .windows_job import WindowsProcessJob
+    from forersi.agent_runtimes.lifecycle.windows_job import WindowsProcessJob
 
 __all__ = [
     "DEFAULT_EPHEMERAL_TIMEOUT_SECONDS",
+    "HEADLESS_LEADER_EXIT_GRACE_SECONDS",
+    "HEADLESS_STDERR_DRAIN_TIMEOUT_SECONDS",
     "EphemeralSubagentError",
     "EphemeralSubagentResult",
+    "EphemeralSubagentRuntime",
     "iter_jsonl_dicts",
     "iter_ndjson_objects",
-    "merge_ephemeral_results",
+    "resolve_ephemeral_subagent_auth",
+    "run_ephemeral_subagent_with_failover",
     "run_headless_cli",
     "spawn_headless_tree",
     "stop_headless_runner",
@@ -44,6 +71,76 @@ __all__ = [
 ]
 
 DEFAULT_EPHEMERAL_TIMEOUT_SECONDS = 900
+HEADLESS_LEADER_EXIT_GRACE_SECONDS = 5.0
+HEADLESS_STDERR_DRAIN_TIMEOUT_SECONDS = 2.0
+
+
+class EphemeralSubagentRuntime(Protocol):
+    """Structural contract for runtime classes exposing headless one-shot `run_ephemeral_subagent`."""
+
+    @property
+    def harness_name(self) -> str:
+        """Canonical short harness identifier for this runtime class."""
+        ...
+
+    @property
+    def supports_ephemeral_budget(self) -> bool:
+        """Whether this runtime reports mid-run token usage to enforce `max_cost_usd`."""
+        ...
+
+    async def run_ephemeral_subagent(
+        self,
+        executable: Path,
+        *,
+        prompt: str,
+        cwd: Path,
+        model: str | None = None,
+        effort: ReasoningEffort | None = None,
+        timeout_seconds: float | None = DEFAULT_EPHEMERAL_TIMEOUT_SECONDS,
+        extra_directories: Sequence[Path] = (),
+        skill_directories: Sequence[Path] = (),
+        read_only: bool = False,
+        auto_compact_tokens: int = AgentConfig.AUTO_COMPACT_TOKENS,
+        context_scope_root: Path | None = None,
+        profile_id: str | None = None,
+    ) -> EphemeralSubagentResult:
+        """Execute a headless one-shot ephemeral subagent turn without persisting sessions."""
+        ...
+
+
+class _BudgetCapableEphemeralRuntime(Protocol):
+    """Structural contract for runtimes (`supports_ephemeral_budget = True`) enforcing mid-run USD caps."""
+
+    async def resolve_ephemeral_model(
+        self,
+        executable: Path,
+        *,
+        model: str | None = None,
+        timeout_seconds: float | None = None,
+        context_scope_root: Path | None = None,
+    ) -> str | None:
+        """Resolve the effective model identifier used by `run_ephemeral_subagent`."""
+        ...
+
+    async def run_ephemeral_subagent(
+        self,
+        executable: Path,
+        *,
+        prompt: str,
+        cwd: Path,
+        model: str | None = None,
+        effort: ReasoningEffort | None = None,
+        timeout_seconds: float | None = DEFAULT_EPHEMERAL_TIMEOUT_SECONDS,
+        extra_directories: Sequence[Path] = (),
+        skill_directories: Sequence[Path] = (),
+        read_only: bool = False,
+        max_cost_usd: float | None = None,
+        auto_compact_tokens: int = AgentConfig.AUTO_COMPACT_TOKENS,
+        context_scope_root: Path | None = None,
+        profile_id: str | None = None,
+    ) -> EphemeralSubagentResult:
+        """Execute a headless ephemeral subagent enforcing `max_cost_usd` mid-run."""
+        ...
 
 
 @dataclass(frozen=True)
@@ -79,7 +176,7 @@ class EphemeralSubagentError(ToolError):
         self.partial_result = partial_result
 
 
-def merge_ephemeral_results(
+def _merge_ephemeral_results(
     prior: EphemeralSubagentResult | None,
     current: EphemeralSubagentResult,
 ) -> EphemeralSubagentResult:
@@ -116,6 +213,390 @@ def unpriced_budget_model_error(model_label: str) -> RuntimeError:
         f"Model {model_label} has no known USD token pricing in {user_pricing_path()}; "
         "cannot enforce a USD budget cap."
     )
+
+
+async def run_ephemeral_subagent_with_failover(
+    runtime_cls: EphemeralSubagentRuntime,
+    executable: Path,
+    *,
+    prompt: str,
+    cwd: Path,
+    model: str | None = None,
+    effort: ReasoningEffort | None = None,
+    timeout_seconds: float | None = DEFAULT_EPHEMERAL_TIMEOUT_SECONDS,
+    extra_directories: Sequence[Path] = (),
+    skill_directories: Sequence[Path] = (),
+    read_only: bool = False,
+    max_cost_usd: float | None = None,
+    auto_compact_tokens: int = AgentConfig.AUTO_COMPACT_TOKENS,
+    context_scope_root: Path | None = None,
+) -> EphemeralSubagentResult:
+    """Execute `runtime_cls.run_ephemeral_subagent`, preserving remaining time and USD budget across profile failover.
+
+    Called by `workflow_runtimes.runtime.subworkflows.delegate_subagent` and
+    `workflow_runtimes.workflow_check.cognitive_runner` for stateless one-shot subagent turns.
+    Forwards caller-supplied `skill_directories` unchanged across all four backends so blind
+    `read_only=True` checks (`skill_directories=()`) mount zero skills and isolate host personal
+    skills while callers passing explicit read-only `skill_directories` get symmetric mounting.
+
+    Failover flow:
+        validate budget capability & schedule background OAuth pool probe
+            --> loop: select profile/key --> check remaining timeout & USD budget
+            --> runtime_cls.run_ephemeral_subagent(...)
+                +-- success         --> _merge_ephemeral_results(prior_usage, attempt) --> return
+                +-- burst 429 (<4)  --> sleep jittered backoff --> retry same profile
+                +-- api_key fault   --> re-probe & quarantine unhealthy key --> retry healthy key
+                +-- OAuth fault     --> record exhausted/auth_expired --> select next healthy profile
+                                        +-- no healthy backup --> rollback temporary `*` auth_expired --> raise
+    """
+    from forersi.agent_runtimes.account_profiles import (
+        list_session_enabled_profiles,
+        select_ephemeral_session_oauth_profile,
+    )
+    from forersi.agent_runtimes.quota_monitor import schedule_session_pool_quota_probe
+
+    effective_skill_dirs: tuple[Path, ...] = tuple(skill_directories)
+    if max_cost_usd is not None and not runtime_cls.supports_ephemeral_budget:
+        raise RuntimeError(
+            f"Harness {runtime_cls.harness_name!r} does not report token usage mid-run and cannot "
+            "enforce a USD budget cap."
+        )
+    started_at = time.monotonic()
+    tried_profiles: set[str] = set()
+    auth_expired_records: list[tuple[str, float]] = []
+    burst_retries = 0
+    key_failover_retries = 0
+    harness_name = runtime_cls.harness_name
+    harness_key = normalize_budget_harness_key(harness_name)
+    supports_profiles = harness_key in ISOLATED_PROFILE_HARNESSES
+    inferred_session = infer_enclosing_session_dir((context_scope_root, cwd, *extra_directories))
+    shard_seed = f"{cwd}:{prompt[:256]}"
+    prior_usage: EphemeralSubagentResult | None = None
+    if supports_profiles and (
+        describe_session_auth(harness_key, inferred_session, default_model=model).mode != "api_key"
+    ):
+        enabled_ephemeral = await asyncio.to_thread(
+            list_session_enabled_profiles,
+            harness_key,
+            inferred_session,
+        )
+        if len(enabled_ephemeral) >= 2:
+            schedule_session_pool_quota_probe(
+                inferred_session,
+                harness_key,
+                enabled_ephemeral,
+                model=model,
+            )
+
+    while True:
+        if supports_profiles and (
+            describe_session_auth(harness_key, inferred_session, default_model=model).mode
+            != "api_key"
+        ):
+            current_profile = (
+                await asyncio.to_thread(
+                    select_ephemeral_session_oauth_profile,
+                    harness_key,
+                    (context_scope_root, cwd, *extra_directories),
+                    shard_seed=shard_seed,
+                    default_model=model,
+                    exclude_profile_ids=tried_profiles,
+                )
+            )[0]
+        else:
+            current_profile = (
+                active_account_profile_id(harness_key) if supports_profiles else "default"
+            )
+        tried_profiles.add(current_profile)
+        if timeout_seconds is not None:
+            remaining_timeout = timeout_seconds - (time.monotonic() - started_at)
+            if remaining_timeout <= 0.0:
+                return _merge_ephemeral_results(
+                    prior_usage,
+                    EphemeralSubagentResult(
+                        harness=harness_name,
+                        model=model,
+                        output="",
+                        timed_out=True,
+                    ),
+                )
+        else:
+            remaining_timeout = None
+
+        resolved_model: str | None = None
+        if max_cost_usd is not None:
+            budget_runtime = cast(_BudgetCapableEphemeralRuntime, runtime_cls)
+            try:
+                resolved_model = await budget_runtime.resolve_ephemeral_model(
+                    executable,
+                    model=model,
+                    timeout_seconds=remaining_timeout,
+                    context_scope_root=inferred_session or context_scope_root or cwd,
+                )
+            except TimeoutError as exc:
+                if (
+                    timeout_seconds is not None
+                    and (time.monotonic() - started_at) >= timeout_seconds
+                ):
+                    return _merge_ephemeral_results(
+                        prior_usage,
+                        EphemeralSubagentResult(
+                            harness=harness_name,
+                            model=model,
+                            output="",
+                            timed_out=True,
+                        ),
+                    )
+                raise RuntimeError(
+                    f"Timed out resolving effective {harness_name} model before USD budget check."
+                ) from exc
+            if resolved_model is None or resolve_model_pricing(resolved_model) is None:
+                clean_requested = model.strip() if model and model.strip() else None
+                model_label = (
+                    repr(resolved_model)
+                    if resolved_model
+                    else (
+                        repr(clean_requested)
+                        if clean_requested
+                        else f"default {harness_name} model"
+                    )
+                )
+                raise unpriced_budget_model_error(model_label)
+            spent_so_far = (
+                prior_usage.accumulated_cost_usd
+                if prior_usage is not None and prior_usage.accumulated_cost_usd is not None
+                else 0.0
+            )
+            remaining_budget = max_cost_usd - spent_so_far
+            if remaining_budget <= 0.0:
+                assert prior_usage is not None
+                return replace(prior_usage, output="", budget_exceeded=True)
+            if timeout_seconds is not None:
+                remaining_timeout = timeout_seconds - (time.monotonic() - started_at)
+                if remaining_timeout <= 0.0:
+                    return _merge_ephemeral_results(
+                        prior_usage,
+                        EphemeralSubagentResult(
+                            harness=harness_name,
+                            model=resolved_model or model,
+                            output="",
+                            timed_out=True,
+                        ),
+                    )
+        else:
+            remaining_budget = None
+
+        try:
+            if remaining_budget is not None:
+                attempt_result = await cast(
+                    _BudgetCapableEphemeralRuntime, runtime_cls
+                ).run_ephemeral_subagent(
+                    executable,
+                    prompt=prompt,
+                    cwd=cwd,
+                    model=model,
+                    effort=effort,
+                    timeout_seconds=remaining_timeout,
+                    extra_directories=extra_directories,
+                    skill_directories=effective_skill_dirs,
+                    read_only=read_only,
+                    max_cost_usd=remaining_budget,
+                    auto_compact_tokens=auto_compact_tokens,
+                    context_scope_root=context_scope_root,
+                    profile_id=current_profile if supports_profiles else None,
+                )
+            else:
+                attempt_result = await runtime_cls.run_ephemeral_subagent(
+                    executable,
+                    prompt=prompt,
+                    cwd=cwd,
+                    model=model,
+                    effort=effort,
+                    timeout_seconds=remaining_timeout,
+                    extra_directories=extra_directories,
+                    skill_directories=effective_skill_dirs,
+                    read_only=read_only,
+                    auto_compact_tokens=auto_compact_tokens,
+                    context_scope_root=context_scope_root,
+                    profile_id=current_profile if supports_profiles else None,
+                )
+            return _merge_ephemeral_results(prior_usage, attempt_result)
+        except ToolError as error:
+            if isinstance(error, EphemeralSubagentError) and error.partial_result is not None:
+                prior_usage = _merge_ephemeral_results(prior_usage, error.partial_result)
+            if (
+                max_cost_usd is not None
+                and prior_usage is not None
+                and (prior_usage.accumulated_cost_usd or 0.0) > max_cost_usd
+            ):
+                return replace(prior_usage, output="", budget_exceeded=True)
+            if timeout_seconds is not None and (time.monotonic() - started_at) >= timeout_seconds:
+                return _merge_ephemeral_results(
+                    prior_usage,
+                    EphemeralSubagentResult(
+                        harness=harness_name,
+                        model=model,
+                        output="",
+                        timed_out=True,
+                    ),
+                )
+            detail = str(error)
+            if is_burst_rate_limit_fault(detail) and burst_retries < 4:
+                burst_retries += 1
+                base_retry_delay = parse_burst_retry_delay_seconds(detail) or min(
+                    45.0, 10.0 * (2 ** (burst_retries - 1))
+                )
+                retry_delay = base_retry_delay * random.uniform(0.85, 1.30)
+                if (
+                    timeout_seconds is None
+                    or (time.monotonic() - started_at) + retry_delay < timeout_seconds
+                ):
+                    logger.warning(
+                        "Ephemeral {} subagent hit per-minute burst rate limit on profile '{}' "
+                        "(retry {}/4 in {:.1f}s): {}",
+                        harness_name,
+                        current_profile,
+                        burst_retries,
+                        retry_delay,
+                        detail[:240],
+                    )
+                    await asyncio.sleep(retry_delay)
+                    tried_profiles.discard(current_profile)
+                    continue
+            is_quota_fault, is_auth_fault = classify_profile_quota_or_auth_fault(detail)
+            if is_quota_fault or is_auth_fault:
+                session_snap = describe_session_auth(
+                    harness_key, inferred_session, default_model=model
+                )
+                if (
+                    session_snap.mode == "api_key"
+                    and len(session_snap.all_keys) > 1
+                    and key_failover_retries < len(session_snap.all_keys) - 1
+                ):
+                    report = await probe_session_api_key_pool(
+                        harness_key,
+                        inferred_session,
+                        default_model=model,
+                        use_cache=False,
+                        persist_quarantine=True,
+                    )
+                    if report.healthy_entries:
+                        key_failover_retries += 1
+                        tried_profiles.discard(current_profile)
+                        continue
+                if (
+                    supports_profiles
+                    and session_snap.mode != "api_key"
+                    and current_profile != SIGNED_OUT_PROFILE_ID
+                ):
+                    now = time.time()
+                    live_model = (
+                        prior_usage.model
+                        if prior_usage is not None and prior_usage.model
+                        else (resolved_model or model)
+                    )
+                    await asyncio.to_thread(
+                        record_profile_quota_exhausted,
+                        harness_key,
+                        current_profile,
+                        model=None if is_auth_fault else model,
+                        runtime_model=None if is_auth_fault else live_model,
+                        reason=detail,
+                        resets_at=(
+                            None
+                            if is_auth_fault
+                            else extract_quota_reset_timestamp(detail, now=now)
+                        ),
+                        auth_expired=is_auth_fault,
+                        now=now,
+                    )
+                    if is_auth_fault:
+                        auth_expired_records.append((current_profile, now))
+                        target_model = live_model or model
+                    else:
+                        exhausted_key = resolve_quota_exhaustion_key(
+                            harness_key,
+                            model,
+                            runtime_model=live_model,
+                            reason=detail,
+                        )
+                        target_model = (
+                            live_model
+                            or model
+                            or (exhausted_key if exhausted_key != "*" else None)
+                        )
+                    next_profile = (
+                        await asyncio.to_thread(
+                            select_ephemeral_session_oauth_profile,
+                            harness_key,
+                            (context_scope_root, cwd, *extra_directories),
+                            shard_seed=shard_seed,
+                            default_model=target_model,
+                            exclude_profile_ids=tried_profiles,
+                            allow_unassessed_fallback=False,
+                            now=now,
+                        )
+                    )[0]
+                    if (
+                        next_profile
+                        and next_profile != SIGNED_OUT_PROFILE_ID
+                        and next_profile not in tried_profiles
+                    ):
+                        continue
+                    for expired_pid, recorded_now in auth_expired_records:
+                        await asyncio.to_thread(
+                            clear_profile_quota_exhaustion,
+                            harness_key,
+                            expired_pid,
+                            exact_key="*",
+                            max_exhausted_at=recorded_now,
+                            now=recorded_now,
+                        )
+            raise
+
+
+def resolve_ephemeral_subagent_auth(
+    harness_key: str,
+    *,
+    cwd: Path,
+    context_scope_root: Path | None,
+    extra_directories: Sequence[Path],
+    prompt: str,
+    model: str | None,
+    profile_id: str | None,
+) -> tuple[SessionApiKeyEntry | None, Path | None, str | None, dict[str, str | None]]:
+    """Resolve `(key_entry, session_dir, effective_profile_id, key_overrides)` for ephemeral turns."""
+    from forersi.agent_runtimes.account_profiles import select_ephemeral_session_oauth_profile
+
+    shard_seed = f"{cwd}:{prompt[:256]}"
+    scope_paths = (context_scope_root, cwd, *extra_directories)
+    auth_mode, key_entry, session_dir = select_ephemeral_session_api_key(
+        harness_key,
+        scope_paths,
+        shard_seed=shard_seed,
+        default_model=model,
+    )
+    effective_profile = (
+        profile_id
+        if profile_id is not None
+        else (
+            select_ephemeral_session_oauth_profile(
+                harness_key,
+                scope_paths,
+                shard_seed=shard_seed,
+                default_model=model,
+            )[0]
+            if key_entry is None
+            else None
+        )
+    )
+    key_overrides = session_key_launch_overrides(
+        harness_key,
+        session_dir,
+        entry=key_entry,
+        auth_mode=auth_mode,
+    )
+    return key_entry, session_dir, effective_profile, key_overrides
 
 
 async def run_headless_cli(
@@ -187,16 +668,38 @@ async def run_headless_cli(
                 if not stopped_early:
                     timed_out = True
             await terminate_ephemeral_tree(process, job)
-            out_bytes, err_bytes = await asyncio.gather(out_task, err_task)
-            await process.wait()
+            try:
+                async with asyncio.timeout(HEADLESS_STDERR_DRAIN_TIMEOUT_SECONDS):
+                    out_bytes, err_bytes = await asyncio.gather(out_task, err_task)
+            except TimeoutError:
+                for reader in (out_task, err_task):
+                    if not reader.done():
+                        reader.cancel()
+                gathered = await asyncio.gather(out_task, err_task, return_exceptions=True)
+                out_bytes = gathered[0] if isinstance(gathered[0], bytes) else b""
+                err_bytes = gathered[1] if isinstance(gathered[1], bytes) else b""
+            with suppress(TimeoutError, OSError):
+                await asyncio.wait_for(
+                    process.wait(),
+                    timeout=HEADLESS_STDERR_DRAIN_TIMEOUT_SECONDS,
+                )
         except BaseException:
-            await terminate_ephemeral_tree(process, job)
-            for reader in (out_task, err_task):
-                if not reader.done():
-                    reader.cancel()
-            await asyncio.gather(out_task, err_task, return_exceptions=True)
-            with suppress(BaseException):
-                await process.wait()
+            try:
+                await terminate_ephemeral_tree(process, job)
+            finally:
+                for reader in (out_task, err_task):
+                    if not reader.done():
+                        reader.cancel()
+                with suppress(BaseException):
+                    await asyncio.wait_for(
+                        asyncio.gather(out_task, err_task, return_exceptions=True),
+                        timeout=HEADLESS_STDERR_DRAIN_TIMEOUT_SECONDS,
+                    )
+                with suppress(BaseException):
+                    await asyncio.wait_for(
+                        process.wait(),
+                        timeout=HEADLESS_STDERR_DRAIN_TIMEOUT_SECONDS,
+                    )
             raise
     return (
         out_bytes.decode("utf-8", errors="replace"),
@@ -219,12 +722,11 @@ async def spawn_headless_tree(
     job = None
     creationflags = BACKGROUND_PROCESS_FLAGS
     if os.name == "nt":
-        from . import windows_job
+        from forersi.agent_runtimes.lifecycle import windows_job
 
         job = windows_job.WindowsProcessJob()
         creationflags |= windows_job.CREATE_SUSPENDED
     child_env = dict(os.environ if env is None else env)
-    child_env.setdefault("PYTHONDONTWRITEBYTECODE", "1")
     try:
         process = await asyncio.create_subprocess_exec(
             *command,
@@ -318,22 +820,43 @@ async def stop_headless_runner(
         await asyncio.gather(runner_task, return_exceptions=True)
 
 
-async def wait_for_leader_exit(process: asyncio.subprocess.Process) -> None:
-    """Return once the top-level CLI PID exits even if an orphaned child holds pipe FDs open."""
-    while process.returncode is None:
-        try:
-            proc = psutil.Process(process.pid)
-            if not proc.is_running() or proc.status() in (
-                psutil.STATUS_ZOMBIE,
-                psutil.STATUS_DEAD,
-            ):
+async def wait_for_leader_exit(
+    process: asyncio.subprocess.Process,
+    *,
+    timeout: float | None = None,
+) -> bool:
+    """Wait until the top-level CLI PID exits even if an orphaned child holds pipe FDs open.
+
+    Returns `True` when the leader exited cleanly (or is already zombie/dead) before `timeout`, or
+    `False` when a finite `timeout` elapsed while the leader was still alive so callers can
+    immediately escalate to `terminate_ephemeral_tree`.
+    """
+
+    async def _poll_until_exit() -> None:
+        while process.returncode is None:
+            try:
+                proc = psutil.Process(process.pid)
+                if not proc.is_running() or proc.status() in (
+                    psutil.STATUS_ZOMBIE,
+                    psutil.STATUS_DEAD,
+                ):
+                    return
+            except psutil.NoSuchProcess:
                 return
-        except psutil.NoSuchProcess:
-            return
-        except psutil.Error:
-            await process.wait()
-            return
-        await asyncio.sleep(0.05)
+            except psutil.Error:
+                await process.wait()
+                return
+            await asyncio.sleep(0.05)
+
+    if timeout is None:
+        await _poll_until_exit()
+        return True
+    try:
+        async with asyncio.timeout(max(0.0, float(timeout))):
+            await _poll_until_exit()
+        return True
+    except TimeoutError:
+        return False
 
 
 async def terminate_ephemeral_tree(
@@ -341,4 +864,9 @@ async def terminate_ephemeral_tree(
     job: WindowsProcessJob | None,
 ) -> None:
     """Release the headless invocation's Windows job or POSIX process group immediately."""
-    await terminate_process_tree(process, timeout=0.0, job=job)
+    await terminate_process_tree(
+        process,
+        timeout=0.0,
+        job=job,
+        assume_pgrp_leader=(os.name != "nt"),
+    )

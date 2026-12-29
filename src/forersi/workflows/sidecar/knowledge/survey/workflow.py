@@ -5,27 +5,24 @@
 
 from __future__ import annotations
 
-import asyncio
 from collections.abc import Mapping
 from enum import StrEnum
 from pathlib import Path
 from typing import ClassVar
 
-from forersi.utils.prompt_renderer import merge_prompts
+from pydantic import Field
+
 from forersi.workflow_runtimes.base_agent import BaseAgent
+from forersi.workflow_runtimes.handoffs.turn_errors import AgentStepSubmissionError
 from forersi.workflow_runtimes.state_graph import StateGraph, StepSpec
-from forersi.workflow_runtimes.turn_errors import AgentStepSubmissionError
-from forersi.workflow_runtimes.working_register import append_working_register_reminder
-from forersi.workflows.principles import resolve_principle_paths
 
 from ..agents import (
-    KNOWLEDGE_WORKGROUP_NAME,
+    KnowledgeCheckpointBase,
     KnowledgeCoordinatorAgent,
     KnowledgeWorkflowBase,
     SurveyKnowledgeAgent,
 )
 from . import COMMON_PROMPTS_DIR, PROMPTS_DIR
-from .checkpoint import SidecarKnowledgeSurveyCheckpoint
 
 __all__ = [
     "SURVEY_KNOWLEDGE_GRAPH",
@@ -33,6 +30,16 @@ __all__ = [
     "SidecarKnowledgeSurveyWorkflow",
     "SurveyStep",
 ]
+
+
+class SidecarKnowledgeSurveyCheckpoint(KnowledgeCheckpointBase):
+    """Durable checkpoint persisted at `<session>/runtime/workflow/checkpoint.json`."""
+
+    screening_completed: bool = False
+    screened_topics: list[str] = Field(default_factory=list)
+    cached_repos: list[str] = Field(default_factory=list)
+    cached_literature: list[str] = Field(default_factory=list)
+    credibility_and_probe_plan: str = ""
 
 
 class SurveyStep(StrEnum):
@@ -84,13 +91,15 @@ class SidecarKnowledgeSurveyWorkflow(
     checkpoint_cls = SidecarKnowledgeSurveyCheckpoint
     lead_role_cls = SurveyKnowledgeAgent
     checker_role_cls = SurveyKnowledgeAgent
-    lead_workgroup_name = KNOWLEDGE_WORKGROUP_NAME
-    checker_workgroup_name = KNOWLEDGE_WORKGROUP_NAME
     knowledge_review_mode = "survey"
     session_concluded_reason = "Multi-source knowledge survey completed."
 
     async def run_lead_subflow(self, workspace_id: str) -> None:
         """Execute `SURVEY_AND_SCREEN` -> `AUTHOR_KNOWLEDGE` + `sidecar-checker` review, then exit."""
+        if (resumed := await self.resume_pending_blind_review()) is not None:
+            _, resumed_outcome = resumed
+            if resumed_outcome.approved:
+                return
         agent = await self.ensure_lead_member(workspace_id)
         target_kb_dir = self.resolve_target_knowledge_dir()
 
@@ -135,67 +144,27 @@ class SidecarKnowledgeSurveyWorkflow(
         target_kb_dir: Path,
     ) -> None:
         """Run Phase 1 (`SURVEY_AND_SCREEN`) pulling multi-source evidence into `SharedCache`."""
-        agent.refresh_system_prompt()
-        agent.sync_accessible_directories()
-        register_reanchor_due = agent.reanchor_due
-        compacted_now = agent.compaction_reanchor_due
-        feedback = (self.checkpoint.pending_feedback or "").strip() or None
         paired_overlay_dir = self.resolve_paired_overlay_dir(target_kb_dir)
-        extra_ctx = self.extra_prompt_context()
-        standards = [str(p) for p in resolve_principle_paths(("eval", "ui_copy", "code_style"))]
-        reanchor_paths = [
-            *(
-                [str(extra_ctx["local_operator_intent_path"])]
-                if extra_ctx.get("local_operator_intent_path") is not None
-                else []
-            ),
-            str(extra_ctx["operator_intent_path"]),
-            *standards,
-        ]
-        rendered_body = self.render_role_prompt(
-            "knowledge/survey_and_screen.j2",
-            {
-                "target_knowledge_dir": target_kb_dir,
-                "target_index_path": (target_kb_dir / "index.md").resolve(),
-                "paired_overlay_dir": paired_overlay_dir,
-                "literature_cache_dir": self.shared_cache.literature_dir.resolve(),
-                "repos_cache_dir": self.shared_cache.repos_dir.resolve(),
-                "steering_feedback": feedback,
-                "compaction_reanchor_due": compacted_now,
-                "principle_paths": standards,
-                "principle_reanchor_paths": reanchor_paths,
-                "tool": "complete_survey_screening",
-            },
-        )
-        user_hdr = self.render_role_prompt(
-            "common/user.j2",
-            {
-                "viewer_workgroup": agent.workgroup.workgroup_name,
-                "viewer_member": agent.get_full_name(),
-            },
-        )
+        lit_dir = self.shared_cache.literature_dir.resolve()
+        repos_dir = self.shared_cache.repos_dir.resolve()
         screening_lines = [f"- Target knowledge directory: `{target_kb_dir}`"]
         if paired_overlay_dir is not None:
             screening_lines.append(
                 f"- Paired local companion overlay directory: `{paired_overlay_dir}`"
             )
         screening_lines.extend(
-            (
-                f"- Literature cache: `{self.shared_cache.literature_dir.resolve()}`",
-                f"- Repository cache: `{self.shared_cache.repos_dir.resolve()}`",
-            )
+            (f"- Literature cache: `{lit_dir}`", f"- Repository cache: `{repos_dir}`")
         )
-        outbound = await asyncio.to_thread(
-            append_working_register_reminder,
-            merge_prompts([user_hdr, rendered_body]),
-            self.session_directory,
-            target_session_directory=self.resolve_target_session_dir(),
+        outbound, feedback = await self._build_knowledge_step_prompt(
+            agent,
+            template_name="knowledge/survey_and_screen.j2",
+            tool_name="complete_survey_screening",
             active_step=SurveyStep.SURVEY_AND_SCREEN.value,
-            active_member=agent.get_full_name(),
-            compaction_events=agent.observed_compaction_events,
-            compaction_reanchor_due=register_reanchor_due,
-            latest_steers=[feedback] if feedback else (),
-            dynamic_sections=(("Multi-Source Survey & Credibility Screening", screening_lines),),
+            target_dir=target_kb_dir,
+            paired_overlay_dir=paired_overlay_dir,
+            prompt_context={"literature_cache_dir": lit_dir, "repos_cache_dir": repos_dir},
+            section_title="Multi-Source Survey & Credibility Screening",
+            section_lines=screening_lines,
             default_topics=("eval", "ui_copy", "code_style"),
         )
         agent.pending_screening = None
@@ -221,5 +190,5 @@ class SidecarKnowledgeSurveyWorkflow(
             self.checkpoint.cached_repos = list(sc.cached_repos)
             self.checkpoint.cached_literature = list(sc.cached_literature)
             self.checkpoint.credibility_and_probe_plan = sc.credibility_and_probe_plan
-            agent.note_unit_settled_in_window()
             self.save_checkpoint()
+        await self.rotate_lead_if_needed(agent, allow_active_worktree_relay=True)

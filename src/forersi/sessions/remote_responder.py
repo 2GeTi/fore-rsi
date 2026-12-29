@@ -61,13 +61,68 @@ if os.name == "nt":
     WINDOWS_KERNEL32.CloseHandle.argtypes = (wintypes.HANDLE,)
     WINDOWS_KERNEL32.CloseHandle.restype = wintypes.BOOL
 
+_DARWIN_HOST_VM_INFO64 = 4
+_DARWIN_LIBC: Any = None
+_DARWIN_TASK_SELF: int = 0
+
+
+class _DarwinVmStatistics64(ctypes.Structure):
+    """XNU `<mach/vm_statistics.h>` `struct vm_statistics64` rev1 layout (`38` 32-bit words)."""
+
+    _fields_ = [
+        ("free_count", ctypes.c_uint32),
+        ("active_count", ctypes.c_uint32),
+        ("inactive_count", ctypes.c_uint32),
+        ("wire_count", ctypes.c_uint32),
+        ("zero_fill_count", ctypes.c_uint64),
+        ("reactivations", ctypes.c_uint64),
+        ("pageins", ctypes.c_uint64),
+        ("pageouts", ctypes.c_uint64),
+        ("faults", ctypes.c_uint64),
+        ("cow_faults", ctypes.c_uint64),
+        ("lookups", ctypes.c_uint64),
+        ("hits", ctypes.c_uint64),
+        ("purges", ctypes.c_uint64),
+        ("purgeable_count", ctypes.c_uint32),
+        ("speculative_count", ctypes.c_uint32),
+        ("decompressions", ctypes.c_uint64),
+        ("compressions", ctypes.c_uint64),
+        ("swapins", ctypes.c_uint64),
+        ("swapouts", ctypes.c_uint64),
+        ("compressor_page_count", ctypes.c_uint32),
+        ("throttled_count", ctypes.c_uint32),
+        ("external_page_count", ctypes.c_uint32),
+        ("internal_page_count", ctypes.c_uint32),
+        ("total_uncompressed_pages_in_compressor", ctypes.c_uint64),
+    ]
+
+
+if sys.platform == "darwin":
+    with suppress(OSError, AttributeError, ValueError, TypeError):
+        _darwin_cdll = ctypes.CDLL(None)
+        _darwin_cdll.mach_host_self.argtypes = ()
+        _darwin_cdll.mach_host_self.restype = ctypes.c_uint32
+        _darwin_cdll.host_statistics64.argtypes = (
+            ctypes.c_uint32,
+            ctypes.c_int,
+            ctypes.POINTER(_DarwinVmStatistics64),
+            ctypes.POINTER(ctypes.c_uint32),
+        )
+        _darwin_cdll.host_statistics64.restype = ctypes.c_int
+        _darwin_cdll.mach_port_deallocate.argtypes = (ctypes.c_uint32, ctypes.c_uint32)
+        _darwin_cdll.mach_port_deallocate.restype = ctypes.c_int
+        _DARWIN_TASK_SELF = int(ctypes.c_uint32.in_dll(_darwin_cdll, "mach_task_self_").value)
+        _DARWIN_LIBC = _darwin_cdll
+
 REMOTE_PROTOCOL_PREFIX = "FORERSI_SYNC:"
 INNER_MIRROR_PREFIX = "@inner/"
 REMOTE_HOST_RESOURCES_RELATIVE_PATH = "runtime/remote_host_resources.json"
 HOST_RESOURCES_POLL_INTERVAL_SECONDS = 5.0
+ACCOUNT_SNAPSHOT_POLL_INTERVAL_SECONDS = 30.0
+ACCOUNT_SNAPSHOT_TIMEOUT_SECONDS = 60.0
 WORKFLOW_LOG_TAIL_BYTE_CAP = 131_072
 APPEND_STREAM_CHUNK_BYTES = 524_288
-MAX_SYNCED_FILE_BYTES = 2_097_152
+MAX_SYNCED_FILE_BYTES = 67_108_864
 MAX_DELTA_FRAME_ENCODED_BYTES = 1_048_576
 HEARTBEAT_INTERVAL_SECONDS = 15.0
 CODEX_MISSING_ROLLOUT_RECHECK_SECONDS = 5.0
@@ -101,6 +156,7 @@ EXCLUDED_DIRECTORY_NAMES: frozenset[str] = frozenset(
         "git_lineage",
         "ephemeral_subagents",
         "tool_outputs",
+        "homes",
         "__pycache__",
         ".git",
         ".pytest_cache",
@@ -110,9 +166,12 @@ EXCLUDED_DIRECTORY_NAMES: frozenset[str] = frozenset(
 )
 EXCLUDED_FILE_NAMES: frozenset[str] = frozenset(
     {
+        ".account-control.jsonl",
         ".client-kitty",
         ".client-light",
         ".client-ssh",
+        ".client-ssh-error",
+        ".client-ssh-sync-warnings.json",
         ".charts-overlay.json",
         ".host-location.json",
         ".resume-request",
@@ -229,7 +288,7 @@ def run_remote_stdio_responder(encoded_argument: str | None = None) -> None:
 
     if mode == "resume_and_stream":
         _, effective_state, _ = reconcile_remote_workflow_record(
-            read_json_dictionary(record_file),
+            _read_json(record_file),
             session_directory=session_directory,
         )
         if effective_state != "running":
@@ -266,62 +325,109 @@ def run_remote_stdio_responder(encoded_argument: str | None = None) -> None:
     known_signatures: dict[str, tuple[int, ...]] = {}
     streamed_offsets: dict[str, tuple[int, int, int, int, int]] = {}
     codex_rollout_cache: dict[str, tuple[Path | None, float]] = {}
-    host_resources_bytes = _serialize_host_resources(session_directory)
-    last_host_sample_at = time.monotonic()
-    initial_updates, initial_appends, initial_removed = collect_session_delta(
-        session_directory,
-        known_signatures,
-        streamed_offsets,
-        codex_rollout_cache,
-        host_resources_bytes,
-    )
-    emit_delta_frames(initial_updates, initial_appends, initial_removed, initial=True)
-    last_heartbeat_at = time.monotonic()
-
-    while True:
-        batch = drain_pending_commands(command_queue, timeout=0.5)
-        for raw_command in batch:
-            if raw_command is None:
-                return
-            decoded_line = raw_command.decode("utf-8", errors="replace").strip()
-            if not decoded_line:
-                continue
-            try:
-                command_message = json.loads(decoded_line)
-            except json.JSONDecodeError:
-                continue
-            if not isinstance(command_message, dict):
-                continue
-            command_name = str(command_message.get("cmd") or "")
-            if command_name == "quit":
-                return
-            command_error: str | None = None
-            try:
-                handle_remote_control_command(command_message, session_directory, session_name)
-            except Exception as error:
-                command_error = str(error)
-            ack_frame: dict[str, object] = {"type": "ack", "cmd": command_name}
-            if command_error is not None:
-                ack_frame["error"] = command_error
-            emit_protocol_frame(ack_frame)
-
-        now_monotonic = time.monotonic()
-        if now_monotonic - last_host_sample_at >= HOST_RESOURCES_POLL_INTERVAL_SECONDS:
-            host_resources_bytes = _serialize_host_resources(session_directory)
-            last_host_sample_at = now_monotonic
-        updates, appends, removed = collect_session_delta(
-            session_directory,
-            known_signatures,
-            streamed_offsets,
-            codex_rollout_cache,
-            host_resources_bytes,
+    child_tracker = _RemoteChildProcessTracker()
+    try:
+        refresh_remote_account_pools_snapshot(session_directory, child_tracker=child_tracker)
+        last_account_snapshot_at = time.monotonic()
+        host_resources_bytes = _serialize_host_resources(session_directory)
+        last_host_sample_at = time.monotonic()
+        initial_updates, initial_appends, initial_removed, initial_sync_warnings = (
+            collect_session_delta(
+                session_directory,
+                known_signatures,
+                streamed_offsets,
+                codex_rollout_cache,
+                host_resources_bytes,
+            )
         )
-        if updates or appends or removed:
-            emit_delta_frames(updates, appends, removed, initial=False)
-            last_heartbeat_at = time.monotonic()
-        elif time.monotonic() - last_heartbeat_at >= HEARTBEAT_INTERVAL_SECONDS:
-            emit_protocol_frame({"type": "keepalive"})
-            last_heartbeat_at = time.monotonic()
+        emit_delta_frames(
+            initial_updates,
+            initial_appends,
+            initial_removed,
+            initial=True,
+            sync_warnings=initial_sync_warnings,
+        )
+        last_sync_warning_keys = _sync_warning_dedup_key(initial_sync_warnings)
+        initial_updates.clear()
+        initial_appends.clear()
+        initial_removed.clear()
+        initial_sync_warnings.clear()
+        last_heartbeat_at = time.monotonic()
+
+        while True:
+            child_tracker.reap_finished()
+            batch = drain_pending_commands(command_queue, timeout=0.5)
+            for raw_command in batch:
+                if raw_command is None:
+                    return
+                decoded_line = raw_command.decode("utf-8", errors="replace").strip()
+                if not decoded_line:
+                    continue
+                try:
+                    command_message = json.loads(decoded_line)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(command_message, dict):
+                    continue
+                command_name = str(command_message.get("cmd") or "")
+                if command_name == "quit":
+                    return
+                command_error: str | None = None
+                try:
+                    handle_remote_control_command(
+                        command_message,
+                        session_directory,
+                        session_name,
+                        child_tracker=child_tracker,
+                    )
+                except Exception as error:
+                    command_error = str(error)
+                ack_frame: dict[str, object] = {"type": "ack", "cmd": command_name}
+                if command_error is not None:
+                    ack_frame["error"] = command_error
+                emit_protocol_frame(ack_frame)
+
+            child_tracker.reap_finished()
+            now_monotonic = time.monotonic()
+            if now_monotonic - last_host_sample_at >= HOST_RESOURCES_POLL_INTERVAL_SECONDS:
+                host_resources_bytes = _serialize_host_resources(session_directory)
+                last_host_sample_at = now_monotonic
+            if now_monotonic - last_account_snapshot_at >= ACCOUNT_SNAPSHOT_POLL_INTERVAL_SECONDS:
+                refresh_remote_account_pools_snapshot(
+                    session_directory,
+                    background=True,
+                    child_tracker=child_tracker,
+                )
+                last_account_snapshot_at = now_monotonic
+            updates, appends, removed, sync_warnings = collect_session_delta(
+                session_directory,
+                known_signatures,
+                streamed_offsets,
+                codex_rollout_cache,
+                host_resources_bytes,
+            )
+            warning_keys = _sync_warning_dedup_key(sync_warnings)
+            warnings_changed = warning_keys != last_sync_warning_keys
+            if updates or appends or removed or warnings_changed:
+                emit_delta_frames(
+                    updates,
+                    appends,
+                    removed,
+                    initial=False,
+                    sync_warnings=sync_warnings if warnings_changed else None,
+                )
+                if warnings_changed:
+                    last_sync_warning_keys = warning_keys
+                updates.clear()
+                appends.clear()
+                removed.clear()
+                sync_warnings.clear()
+                last_heartbeat_at = time.monotonic()
+            elif time.monotonic() - last_heartbeat_at >= HEARTBEAT_INTERVAL_SECONDS:
+                emit_protocol_frame({"type": "keepalive"})
+                last_heartbeat_at = time.monotonic()
+    finally:
+        child_tracker.close()
 
 
 def resolve_workflow_record_python(
@@ -373,64 +479,245 @@ def resolve_workflow_record_python(
     return discover_remote_forersi_python()
 
 
+class _RemoteChildProcessTracker:
+    """Own and reap all background `subprocess.Popen` children spawned by `remote_responder.py`.
+
+    Guarantees single-flight execution for periodic account-pool refreshes, enforces a timeout cap
+    on wedged background refreshes, and polls all detached control launchers (`forersi stop` /
+    `resume --detach`) on every responder loop tick so long-running `--ssh` streams never leak
+    `<defunct>` zombie processes.
+    """
+
+    def __init__(self) -> None:
+        self._account_snapshot: tuple[subprocess.Popen[bytes], float] | None = None
+        self._detached_controls: list[subprocess.Popen[bytes]] = []
+
+    def reap_finished(self) -> None:
+        """Poll every tracked child process and terminate/reap any timed-out account snapshot."""
+        if self._account_snapshot is not None:
+            snapshot_proc, started_at = self._account_snapshot
+            if snapshot_proc.poll() is not None:
+                self._account_snapshot = None
+            elif time.monotonic() - started_at >= ACCOUNT_SNAPSHOT_TIMEOUT_SECONDS:
+                self._terminate_and_reap(snapshot_proc, grace_seconds=1.0)
+                self._account_snapshot = None
+
+        if self._detached_controls:
+            still_running: list[subprocess.Popen[bytes]] = []
+            for control_proc in self._detached_controls:
+                if control_proc.poll() is None:
+                    still_running.append(control_proc)
+            self._detached_controls = still_running
+
+    def spawn_account_snapshot(self, argv: Sequence[str]) -> bool:
+        """Spawn a single-flight background account snapshot child unless one is already active."""
+        self.reap_finished()
+        if self._account_snapshot is not None:
+            return False
+        proc = subprocess.Popen(
+            argv,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=REMOTE_SUBPROCESS_CREATIONFLAGS,
+        )
+        self._account_snapshot = (proc, time.monotonic())
+        return True
+
+    def spawn_detached_control(
+        self,
+        argv: Sequence[str],
+        *,
+        env: Mapping[str, str] | None = None,
+    ) -> None:
+        """Spawn a detached control command in its own session while retaining its handle to reap."""
+        self.reap_finished()
+        proc = subprocess.Popen(
+            argv,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=(os.name != "nt"),
+            creationflags=REMOTE_SUBPROCESS_CREATIONFLAGS,
+        )
+        self._detached_controls.append(proc)
+
+    def close(self) -> None:
+        """Terminate and reap any in-flight periodic snapshot; reap already-exited detached controls."""
+        if self._account_snapshot is not None:
+            snapshot_proc, _ = self._account_snapshot
+            self._terminate_and_reap(snapshot_proc, grace_seconds=1.0)
+            self._account_snapshot = None
+        self.reap_finished()
+
+    @staticmethod
+    def _terminate_and_reap(proc: subprocess.Popen[bytes], *, grace_seconds: float) -> None:
+        """Terminate `proc` if still running and always wait so no zombie survives."""
+        if proc.poll() is not None:
+            return
+        with suppress(OSError):
+            proc.terminate()
+        try:
+            proc.wait(timeout=grace_seconds)
+            return
+        except subprocess.TimeoutExpired:
+            pass
+        with suppress(OSError):
+            proc.kill()
+        with suppress(OSError, subprocess.SubprocessError):
+            proc.wait(timeout=2.0)
+
+
+class _SyncFileSizeLimitError(Exception):
+    """Raised when a file grows past `MAX_SYNCED_FILE_BYTES` while being read."""
+
+    def __init__(self, observed_size: int) -> None:
+        super().__init__(f"File exceeded sync cap ({observed_size} bytes)")
+        self.observed_size = observed_size
+
+
+def _sync_warning_dedup_key(
+    sync_warnings: Sequence[Mapping[str, object]],
+) -> tuple[tuple[str, str], ...]:
+    """Deduplicate skipped-file warnings by `(path, reason)` so growing files warn once."""
+    keys: list[tuple[str, str]] = []
+    for entry in sync_warnings:
+        path = str(entry.get("path") or "")
+        reason = str(entry.get("reason") or "")
+        keys.append((path, reason))
+    keys.sort()
+    return tuple(keys)
+
+
+def _iter_delta_entries(
+    updates: Mapping[str, str],
+    appends: Sequence[tuple[str, str]],
+) -> Iterator[tuple[str, str, str]]:
+    """Yield `(kind, relative_posix, encoded_blob)` lazily, slicing oversized blobs on demand."""
+    for relative_posix, encoded_blob in updates.items():
+        if len(encoded_blob) <= MAX_DELTA_FRAME_ENCODED_BYTES:
+            yield ("update", relative_posix, encoded_blob)
+        else:
+            for offset in range(0, len(encoded_blob), MAX_DELTA_FRAME_ENCODED_BYTES):
+                yield (
+                    "update_chunk",
+                    relative_posix,
+                    encoded_blob[offset : offset + MAX_DELTA_FRAME_ENCODED_BYTES],
+                )
+    for relative_posix, encoded_blob in appends:
+        yield ("append", relative_posix, encoded_blob)
+
+
+def _iter_delta_batches(
+    updates: Mapping[str, str],
+    appends: Sequence[tuple[str, str]],
+) -> Iterator[tuple[dict[str, str], list[list[str]], list[list[str]]]]:
+    """Pack lazy delta entries into bounded `<= MAX_DELTA_FRAME_ENCODED_BYTES` frame batches."""
+    current_updates: dict[str, str] = {}
+    current_update_chunks: list[list[str]] = []
+    current_appends: list[list[str]] = []
+    current_encoded_bytes = 0
+    for entry_kind, relative_posix, encoded_blob in _iter_delta_entries(updates, appends):
+        entry_bytes = len(relative_posix) + len(encoded_blob) + 12
+        if (
+            current_updates or current_update_chunks or current_appends
+        ) and current_encoded_bytes + entry_bytes > MAX_DELTA_FRAME_ENCODED_BYTES:
+            yield (current_updates, current_update_chunks, current_appends)
+            current_updates = {}
+            current_update_chunks = []
+            current_appends = []
+            current_encoded_bytes = 0
+        if entry_kind == "update":
+            current_updates[relative_posix] = encoded_blob
+        elif entry_kind == "update_chunk":
+            current_update_chunks.append([relative_posix, encoded_blob])
+        else:
+            current_appends.append([relative_posix, encoded_blob])
+        current_encoded_bytes += entry_bytes
+    if current_updates or current_update_chunks or current_appends:
+        yield (current_updates, current_update_chunks, current_appends)
+
+
+def _emit_packed_delta_batch(
+    batch: tuple[dict[str, str], list[list[str]], list[list[str]]],
+    *,
+    initial: bool,
+    batch_index: int,
+    is_final_batch: bool,
+    removed: list[str],
+    warnings_list: list[dict[str, object]] | None,
+) -> None:
+    """Emit one bounded `delta` protocol frame from a packed batch tuple."""
+    batch_updates, batch_update_chunks, batch_appends = batch
+    frame: dict[str, object] = {
+        "type": "delta",
+        "initial": initial,
+        "batch_complete": is_final_batch,
+        "updates": batch_updates,
+        "removed": removed if batch_index == 0 else [],
+    }
+    if batch_update_chunks:
+        frame["update_chunks"] = batch_update_chunks
+    if batch_appends:
+        frame["appends"] = batch_appends
+    if is_final_batch and warnings_list is not None:
+        frame["sync_warnings"] = warnings_list
+    emit_protocol_frame(frame)
+
+
 def emit_delta_frames(
     updates: Mapping[str, str],
     appends: Sequence[tuple[str, str]],
     removed: Sequence[str],
     *,
     initial: bool,
+    sync_warnings: Sequence[Mapping[str, object]] | None = None,
 ) -> None:
-    """Split `updates`, `appends`, and `removed` into bounded `delta` frames tagged with `batch_complete`."""
+    """Stream `updates`, chunked oversized blobs, `appends`, and `removed` as bounded `delta` frames.
+
+    Any single compressed Base64 update exceeding `MAX_DELTA_FRAME_ENCODED_BYTES` is sliced lazily
+    into ordered `update_chunks` frames using 1-batch lookahead (holding at most one frame batch in
+    memory at a time) and reassembled atomically on the mirror when `batch_complete` is `True`.
+    """
     removed_list = list(removed)
+    warnings_list = [dict(entry) for entry in sync_warnings] if sync_warnings is not None else None
     if not updates and not appends:
-        emit_protocol_frame(
-            {
-                "type": "delta",
-                "initial": initial,
-                "batch_complete": True,
-                "updates": {},
-                "removed": removed_list,
-            }
-        )
-        return
-
-    packed_batches: list[tuple[dict[str, str], list[list[str]]]] = []
-    current_updates: dict[str, str] = {}
-    current_appends: list[list[str]] = []
-    current_encoded_bytes = 0
-    all_entries: list[tuple[bool, str, str]] = [
-        *((False, k, v) for k, v in updates.items()),
-        *((True, k, v) for k, v in appends),
-    ]
-    for is_append, relative_posix, encoded_blob in all_entries:
-        entry_bytes = len(relative_posix) + len(encoded_blob) + 12
-        if (
-            current_updates or current_appends
-        ) and current_encoded_bytes + entry_bytes > MAX_DELTA_FRAME_ENCODED_BYTES:
-            packed_batches.append((current_updates, current_appends))
-            current_updates = {}
-            current_appends = []
-            current_encoded_bytes = 0
-        if is_append:
-            current_appends.append([relative_posix, encoded_blob])
-        else:
-            current_updates[relative_posix] = encoded_blob
-        current_encoded_bytes += entry_bytes
-    if current_updates or current_appends:
-        packed_batches.append((current_updates, current_appends))
-
-    total_batches = len(packed_batches)
-    for batch_index, (batch_updates, batch_appends) in enumerate(packed_batches):
-        frame: dict[str, object] = {
+        empty_frame: dict[str, object] = {
             "type": "delta",
             "initial": initial,
-            "batch_complete": batch_index == total_batches - 1,
-            "updates": batch_updates,
-            "removed": removed_list if batch_index == 0 else [],
+            "batch_complete": True,
+            "updates": {},
+            "removed": removed_list,
         }
-        if batch_appends:
-            frame["appends"] = batch_appends
-        emit_protocol_frame(frame)
+        if warnings_list is not None:
+            empty_frame["sync_warnings"] = warnings_list
+        emit_protocol_frame(empty_frame)
+        return
+
+    pending_batch: tuple[dict[str, str], list[list[str]], list[list[str]]] | None = None
+    batch_index = 0
+    for next_batch in _iter_delta_batches(updates, appends):
+        if pending_batch is not None:
+            _emit_packed_delta_batch(
+                pending_batch,
+                initial=initial,
+                batch_index=batch_index,
+                is_final_batch=False,
+                removed=removed_list,
+                warnings_list=warnings_list,
+            )
+            batch_index += 1
+        pending_batch = next_batch
+    if pending_batch is not None:
+        _emit_packed_delta_batch(
+            pending_batch,
+            initial=initial,
+            batch_index=batch_index,
+            is_final_batch=True,
+            removed=removed_list,
+            warnings_list=warnings_list,
+        )
 
 
 def drain_pending_commands(
@@ -458,10 +745,11 @@ def collect_session_delta(
     streamed_offsets: dict[str, tuple[int, int, int, int, int]],
     codex_rollout_cache: dict[str, tuple[Path | None, float]],
     host_resources_bytes: bytes | None = None,
-) -> tuple[dict[str, str], list[tuple[str, str]], list[str]]:
+) -> tuple[dict[str, str], list[tuple[str, str]], list[str], list[dict[str, object]]]:
     """Scan `session_directory`, managed inner sessions, and Codex rollouts into compressed deltas."""
     updates: dict[str, str] = {}
     appends: list[tuple[str, str]] = []
+    sync_warnings: list[dict[str, object]] = []
     current_paths: set[str] = set()
     managed_inners = discover_remote_managed_inner_directories(session_directory)
     scan_targets: list[tuple[Path, str]] = [
@@ -505,11 +793,35 @@ def collect_session_delta(
                     file_stat = full_path.stat()
                 except OSError:
                     continue
-                signature = build_file_signature(full_path, relative_path.parts, file_stat)
                 current_paths.add(relative_posix)
+                is_append_stream = is_append_stream_path(relative_path.parts)
+                is_workflow_log = len(relative_path.parts) >= 2 and tuple(
+                    relative_path.parts[-2:]
+                ) == ("runtime", "workflow.log")
+                if (
+                    not is_append_stream
+                    and file_name != "lineage.sqlite3"
+                    and not is_workflow_log
+                    and file_stat.st_size > MAX_SYNCED_FILE_BYTES
+                ):
+                    known_signatures[relative_posix] = (
+                        -1,
+                        file_stat.st_mtime_ns,
+                        file_stat.st_size,
+                    )
+                    sync_warnings.append(
+                        {
+                            "path": relative_posix,
+                            "reason": "size_limit",
+                            "size_bytes": file_stat.st_size,
+                            "limit_bytes": MAX_SYNCED_FILE_BYTES,
+                        }
+                    )
+                    continue
+                signature = build_file_signature(full_path, relative_path.parts, file_stat)
                 if known_signatures.get(relative_posix) == signature:
                     continue
-                if is_append_stream_path(relative_path.parts):
+                if is_append_stream:
                     streamed = read_append_stream_chunks(
                         full_path, relative_posix, file_stat.st_size, streamed_offsets
                     )
@@ -524,9 +836,31 @@ def collect_session_delta(
                 pre_wal_signature = (
                     read_sqlite_wal_signature(full_path) if file_name == "lineage.sqlite3" else ()
                 )
-                payload_bytes = read_syncable_file_bytes(
-                    full_path, relative_path.parts, file_stat.st_size
-                )
+                try:
+                    payload_bytes = read_syncable_file_bytes(
+                        full_path,
+                        relative_path.parts,
+                        file_stat.st_size,
+                        raise_on_size_limit=True,
+                    )
+                except _SyncFileSizeLimitError as size_err:
+                    latest_mtime_ns = file_stat.st_mtime_ns
+                    with suppress(OSError):
+                        latest_mtime_ns = full_path.stat().st_mtime_ns
+                    known_signatures[relative_posix] = (
+                        -1,
+                        latest_mtime_ns,
+                        size_err.observed_size,
+                    )
+                    sync_warnings.append(
+                        {
+                            "path": relative_posix,
+                            "reason": "size_limit",
+                            "size_bytes": size_err.observed_size,
+                            "limit_bytes": MAX_SYNCED_FILE_BYTES,
+                        }
+                    )
+                    continue
                 if payload_bytes is None:
                     continue
                 if (
@@ -584,7 +918,7 @@ def collect_session_delta(
     for removed_key in removed_paths:
         known_signatures.pop(removed_key, None)
         streamed_offsets.pop(removed_key, None)
-    return updates, appends, removed_paths
+    return updates, appends, removed_paths, sync_warnings
 
 
 def encode_compressed_blob(raw_bytes: bytes) -> str:
@@ -698,7 +1032,7 @@ def read_append_stream_chunks(
 
 def discover_remote_managed_inner_directories(session_directory: Path) -> list[tuple[str, Path]]:
     """Return up to 2 recent managed inner `(session_name, directory)` pairs for outer RSI sessions."""
-    ckpt = read_json_dictionary(session_directory / "runtime" / "workflow" / "checkpoint.json")
+    ckpt = _read_json(session_directory / "runtime" / "workflow" / "checkpoint.json")
     if not ckpt:
         return []
     refs: list[str] = []
@@ -745,7 +1079,7 @@ def discover_remote_managed_inner_directories(session_directory: Path) -> list[t
 
 
 def sample_host_resources(target_path: Path) -> dict[str, object]:
-    """Sample zero-subprocess host OS, CPU, RAM, load, and disk headroom using stdlib only."""
+    """Sample zero-subprocess host OS, CPU, RAM, GPU, load, and disk headroom using stdlib only."""
     sys_name = platform.system()
     os_label = "macOS" if sys_name == "Darwin" else (sys_name or "Host")
     arch = platform.machine() or ""
@@ -760,8 +1094,10 @@ def sample_host_resources(target_path: Path) -> dict[str, object]:
             if isinstance(load_tuple, tuple) and load_tuple:
                 load_1m = round(float(load_tuple[0]), 1)
 
-    ram_raw = _detect_total_ram_gib()
-    ram_total_gib = round(ram_raw, 1) if ram_raw is not None else None
+    ram_total_raw, ram_avail_raw = _detect_ram_gib()
+    ram_total_gib = round(ram_total_raw, 1) if ram_total_raw is not None else None
+    ram_available_gib = round(ram_avail_raw, 1) if ram_avail_raw is not None else None
+    gpu_summary = _detect_host_gpus()
 
     disk_free_gib = 0.0
     disk_total_gib = 0.0
@@ -780,6 +1116,8 @@ def sample_host_resources(target_path: Path) -> dict[str, object]:
         "cpu_cores": cpu_cores,
         "load_1m": load_1m,
         "ram_total_gib": ram_total_gib,
+        "ram_available_gib": ram_available_gib,
+        "gpu_summary": gpu_summary,
         "disk_free_gib": disk_free_gib,
         "disk_total_gib": disk_total_gib,
         "disk_used_pct": disk_used_pct,
@@ -792,16 +1130,75 @@ def _serialize_host_resources(session_directory: Path) -> bytes:
     return (json.dumps(payload, separators=(",", ":"), sort_keys=True) + "\n").encode("utf-8")
 
 
-def _detect_total_ram_gib() -> float | None:
-    """Detect physical RAM in GiB without spawning subprocesses."""
+def _detect_ram_gib() -> tuple[float | None, float | None]:
+    """Detect `(total_gib, available_gib)` physical RAM without spawning subprocesses."""
     gib = float(1024**3)
+    kib_per_gib = float(1024**2)
+    total_gib: float | None = None
+    avail_gib: float | None = None
+
+    meminfo = Path("/proc/meminfo")
+    if meminfo.is_file():
+        with suppress(OSError, ValueError):
+            for raw_line in meminfo.read_text(encoding="utf-8", errors="ignore").splitlines():
+                if raw_line.startswith("MemTotal:"):
+                    parts = raw_line.split()
+                    if len(parts) >= 2 and int(parts[1]) > 0:
+                        total_gib = int(parts[1]) / kib_per_gib
+                elif raw_line.startswith("MemAvailable:"):
+                    parts = raw_line.split()
+                    if len(parts) >= 2 and int(parts[1]) >= 0:
+                        avail_gib = int(parts[1]) / kib_per_gib
+                if total_gib is not None and avail_gib is not None:
+                    return (total_gib, avail_gib)
+
     sysconf_fn = getattr(os, "sysconf", None)
+    page_size = 0
     if callable(sysconf_fn):
         with suppress(OSError, ValueError, KeyError):
             page_size = int(sysconf_fn("SC_PAGE_SIZE"))
             phys_pages = int(sysconf_fn("SC_PHYS_PAGES"))
-            if page_size > 0 and phys_pages > 0:
-                return (page_size * phys_pages) / gib
+            if total_gib is None and page_size > 0 and phys_pages > 0:
+                total_gib = (page_size * phys_pages) / gib
+
+    if (
+        sys.platform == "darwin"
+        and avail_gib is None
+        and page_size > 0
+        and _DARWIN_LIBC is not None
+    ):
+        with suppress(OSError, AttributeError, ValueError, TypeError):
+            host_port = int(_DARWIN_LIBC.mach_host_self())
+            if host_port:
+                try:
+                    vm_stat = _DarwinVmStatistics64()
+                    word_count = ctypes.c_uint32(
+                        ctypes.sizeof(_DarwinVmStatistics64) // ctypes.sizeof(ctypes.c_uint32)
+                    )
+                    if (
+                        _DARWIN_LIBC.host_statistics64(
+                            host_port,
+                            _DARWIN_HOST_VM_INFO64,
+                            ctypes.byref(vm_stat),
+                            ctypes.byref(word_count),
+                        )
+                        == 0
+                    ):
+                        reclaimable = max(
+                            0,
+                            int(vm_stat.free_count)
+                            + int(vm_stat.inactive_count)
+                            + int(vm_stat.purgeable_count),
+                        )
+                        if reclaimable > 0:
+                            cand_avail = (reclaimable * page_size) / gib
+                            avail_gib = (
+                                min(total_gib, cand_avail) if total_gib is not None else cand_avail
+                            )
+                finally:
+                    if _DARWIN_TASK_SELF:
+                        _DARWIN_LIBC.mach_port_deallocate(_DARWIN_TASK_SELF, host_port)
+
     if sys.platform == "win32":
         with suppress(OSError, AttributeError, ValueError, TypeError):
 
@@ -826,8 +1223,56 @@ def _detect_total_ram_gib() -> float | None:
                 and windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(mem_stat))
                 and mem_stat.ullTotalPhys > 0
             ):
-                return float(mem_stat.ullTotalPhys) / gib
-    return None
+                total_gib = float(mem_stat.ullTotalPhys) / gib
+                avail_gib = float(mem_stat.ullAvailPhys) / gib
+    return (total_gib, avail_gib)
+
+
+def _detect_host_gpus() -> str:
+    """Detect installed NVIDIA or AMD Instinct GPUs from `/proc` or `/sys` without subprocesses."""
+    models: list[str] = []
+    nvidia_dir = Path("/proc/driver/nvidia/gpus")
+    if nvidia_dir.is_dir():
+        with suppress(OSError):
+            for entry in sorted(nvidia_dir.iterdir()):
+                info_file = entry / "information"
+                if not info_file.is_file():
+                    continue
+                for raw_line in info_file.read_text(encoding="utf-8", errors="ignore").splitlines():
+                    if raw_line.startswith("Model:"):
+                        model = " ".join(raw_line.partition(":")[2].split())
+                        if model:
+                            models.append(model)
+                        break
+    if not models:
+        kfd_nodes = Path("/sys/class/kfd/kfd/topology/nodes")
+        if kfd_nodes.is_dir():
+            with suppress(OSError):
+                for node_dir in sorted(kfd_nodes.iterdir()):
+                    props_file = node_dir / "properties"
+                    if not props_file.is_file():
+                        continue
+                    simd_count = 0
+                    mkt_name = ""
+                    for raw_line in props_file.read_text(
+                        encoding="utf-8", errors="ignore"
+                    ).splitlines():
+                        parts = raw_line.split(None, 1)
+                        if len(parts) != 2:
+                            continue
+                        if parts[0] == "simd_count":
+                            with suppress(ValueError):
+                                simd_count = int(parts[1].strip())
+                        elif parts[0] == "marketing_name":
+                            mkt_name = " ".join(parts[1].split())
+                    if simd_count > 0:
+                        models.append(mkt_name or "AMD GPU")
+    if not models:
+        return ""
+    counts: dict[str, int] = {}
+    for name in models:
+        counts[name] = counts.get(name, 0) + 1
+    return ", ".join(f"{cnt}× {name}" for name, cnt in counts.items())
 
 
 def collect_codex_virtual_entries(
@@ -866,7 +1311,7 @@ def collect_codex_virtual_entries(
         workflow_keys = {str(workflow_root), str(workflow_root.resolve())}
         owns_native_storage = not is_remote_relocated_session_directory(
             workflow_root,
-            read_json_dictionary(workflow_root / "runtime" / "workflow.json") or {},
+            _read_json(workflow_root / "runtime" / "workflow.json") or {},
         )
         matched_member_threads: dict[str, list[str]] = {}
         matched_subagent_threads: dict[str, list[str]] = {}
@@ -1050,14 +1495,14 @@ def collect_external_agy_and_claude_entries(
     claude_profile_roots: list[Path] = []
     claude_account_root = remote_user_state_directory() / "account_profiles" / "claude"
     active_claude_id = str(
-        read_json_dictionary(claude_account_root / "active.json").get("profile_id") or ""
+        _read_json(claude_account_root / "active.json").get("profile_id") or ""
     ).strip()
     if active_claude_id and active_claude_id not in ("default", "none"):
         cand_active_claude = claude_account_root / "profiles" / active_claude_id
         if cand_active_claude.is_dir():
             claude_profile_roots.append(cand_active_claude)
     env_claude_dir = os.environ.get("CLAUDE_CONFIG_DIR", "").strip()
-    if env_claude_dir and not remote_is_foreign_os_path(env_claude_dir):
+    if env_claude_dir and not _is_foreign_os_path(env_claude_dir):
         cand_env_claude = Path(env_claude_dir).expanduser()
         if cand_env_claude.is_dir() and cand_env_claude not in claude_profile_roots:
             claude_profile_roots.append(cand_env_claude)
@@ -1075,7 +1520,7 @@ def collect_external_agy_and_claude_entries(
     for workflow_root, root_prefix in workflow_roots:
         if is_remote_relocated_session_directory(
             workflow_root,
-            read_json_dictionary(workflow_root / "runtime" / "workflow.json") or {},
+            _read_json(workflow_root / "runtime" / "workflow.json") or {},
         ):
             continue
 
@@ -1166,7 +1611,7 @@ def collect_external_agy_and_claude_entries(
                     stem = session_file.name.split(".", 1)[0]
                     if not stem.startswith("member-"):
                         continue
-                    parsed_sess = read_json_dictionary(session_file)
+                    parsed_sess = _read_json(session_file)
                     if parsed_sess:
                         claude_bindings.append((stem, parsed_sess))
 
@@ -1187,7 +1632,7 @@ def collect_external_agy_and_claude_entries(
                 candidate_paths: list[Path] = []
                 bound_link_present = False
                 for idx, link_str in enumerate(all_links):
-                    if not link_str or remote_is_foreign_os_path(link_str):
+                    if not link_str or _is_foreign_os_path(link_str):
                         continue
                     link_cand = Path(link_str).expanduser()
                     if link_cand not in candidate_paths:
@@ -1199,7 +1644,7 @@ def collect_external_agy_and_claude_entries(
                 if not bound_link_present:
                     raw_profile = str(parsed.get("native_profile") or "").strip()
                     search_profiles: list[Path] = []
-                    if raw_profile and not remote_is_foreign_os_path(raw_profile):
+                    if raw_profile and not _is_foreign_os_path(raw_profile):
                         search_profiles.append(Path(raw_profile).expanduser())
                     for fb_prof in claude_profile_roots:
                         if fb_prof not in search_profiles:
@@ -1380,7 +1825,7 @@ def build_file_signature(
                 parts.extend([wal_stat.st_mtime_ns, wal_stat.st_size])
     elif is_workflow_record_relative_parts(relative_parts):
         _, effective_state, standby_live = reconcile_remote_workflow_record(
-            read_json_dictionary(full_path),
+            _read_json(full_path),
             session_directory=full_path.parent.parent,
         )
         parts.extend(
@@ -1389,22 +1834,46 @@ def build_file_signature(
                 1 if standby_live else 0,
             ]
         )
+    elif len(relative_parts) >= 2 and tuple(relative_parts[-2:]) == (
+        "runtime",
+        "operator_pause.json",
+    ):
+        with suppress(OSError):
+            parts.append(zlib.crc32(full_path.read_bytes()))
     return tuple(parts)
+
+
+def _read_bounded_file_bytes(full_path: Path, limit_bytes: int) -> bytes:
+    """Read at most `limit_bytes + 1` bytes and raise `_SyncFileSizeLimitError` if the file exceeds `limit_bytes`."""
+    with full_path.open("rb") as handle:
+        data = handle.read(limit_bytes + 1)
+    if len(data) > limit_bytes:
+        observed_size = len(data)
+        with suppress(OSError):
+            observed_size = max(observed_size, full_path.stat().st_size)
+        raise _SyncFileSizeLimitError(observed_size)
+    return data
 
 
 def read_syncable_file_bytes(
     full_path: Path,
     relative_parts: Sequence[str],
     file_size: int,
+    *,
+    raise_on_size_limit: bool = False,
 ) -> bytes | None:
     """Read consistent SQLite backup bytes, reconciled workflow JSON, or bounded metadata files."""
     try:
         if full_path.name == "lineage.sqlite3":
             return snapshot_sqlite_database_bytes(full_path)
         if is_workflow_record_relative_parts(relative_parts):
-            raw_record = read_json_dictionary(full_path)
+            raw_record = _read_json(full_path)
             if not raw_record:
-                return full_path.read_bytes() if file_size <= MAX_SYNCED_FILE_BYTES else None
+                if file_size > MAX_SYNCED_FILE_BYTES:
+                    if raise_on_size_limit:
+                        raise _SyncFileSizeLimitError(file_size)
+                    return None
+                return _read_bounded_file_bytes(full_path, MAX_SYNCED_FILE_BYTES)
             target_session_dir = full_path.parent.parent
             reconciled_record, _, _ = reconcile_remote_workflow_record(
                 raw_record,
@@ -1418,21 +1887,28 @@ def read_syncable_file_bytes(
             return (json.dumps(reconciled_record, indent=2, ensure_ascii=False) + "\n").encode(
                 "utf-8"
             )
-        if (
-            len(relative_parts) >= 2
-            and tuple(relative_parts[-2:]) == ("runtime", "workflow.log")
-            and file_size > WORKFLOW_LOG_TAIL_BYTE_CAP
-        ):
+        if len(relative_parts) >= 2 and tuple(relative_parts[-2:]) == ("runtime", "workflow.log"):
             with full_path.open("rb") as handle:
-                handle.seek(max(0, file_size - WORKFLOW_LOG_TAIL_BYTE_CAP))
-                tail_chunk = handle.read()
-            newline_offset = tail_chunk.find(b"\n")
-            return tail_chunk[newline_offset + 1 :] if newline_offset != -1 else tail_chunk
-        if file_size <= MAX_SYNCED_FILE_BYTES:
-            return full_path.read_bytes()
+                handle.seek(0, os.SEEK_END)
+                current_size = handle.tell()
+                if current_size > WORKFLOW_LOG_TAIL_BYTE_CAP:
+                    handle.seek(current_size - WORKFLOW_LOG_TAIL_BYTE_CAP)
+                    tail_chunk = handle.read(WORKFLOW_LOG_TAIL_BYTE_CAP)
+                    newline_offset = tail_chunk.find(b"\n")
+                    return tail_chunk[newline_offset + 1 :] if newline_offset != -1 else tail_chunk
+                handle.seek(0)
+                return handle.read(WORKFLOW_LOG_TAIL_BYTE_CAP)
+        if file_size > MAX_SYNCED_FILE_BYTES:
+            if raise_on_size_limit:
+                raise _SyncFileSizeLimitError(file_size)
+            return None
+        return _read_bounded_file_bytes(full_path, MAX_SYNCED_FILE_BYTES)
+    except _SyncFileSizeLimitError:
+        if raise_on_size_limit:
+            raise
+        return None
     except (OSError, sqlite3.Error, UnicodeError, ValueError):
         return None
-    return None
 
 
 def should_sync_relative_path(relative_parts: Sequence[str]) -> bool:
@@ -1473,8 +1949,10 @@ def handle_remote_control_command(
     command_message: Mapping[str, object],
     session_directory: Path,
     session_name: str,
+    *,
+    child_tracker: _RemoteChildProcessTracker,
 ) -> None:
-    """Apply stop/resume, task revisions, steering prompts, or workflow preferences atomically."""
+    """Apply stop/resume requests, task revisions, `stop.json` clears, or workflow preferences atomically."""
     command_kind = str(command_message.get("cmd") or "")
     target_workflow_dir = resolve_target_workflow_directory(
         session_directory, command_message.get("subworkflow")
@@ -1488,7 +1966,7 @@ def handle_remote_control_command(
 
     if command_kind == "stop_request":
         stop_mode = "finish" if command_message.get("mode") == "finish" else "pause"
-        raw_record = read_json_dictionary(record_file)
+        raw_record = _read_json(record_file)
         _, effective_state, standby_live = reconcile_remote_workflow_record(
             raw_record,
             session_directory=target_workflow_dir,
@@ -1503,7 +1981,7 @@ def handle_remote_control_command(
                     [
                         remote_python,
                         "-m",
-                        "forersi.workflow_runtimes.quota_recovery",
+                        "forersi.workflow_runtimes.handoffs.quota_recovery",
                         "--finalize-paused-stop",
                         str(target_workflow_dir),
                     ],
@@ -1521,36 +1999,34 @@ def handle_remote_control_command(
                     target_workflow_dir / "runtime" / ".stop-request", b"finish\n"
                 )
                 with suppress(OSError, subprocess.SubprocessError):
-                    subprocess.Popen(
+                    child_tracker.spawn_detached_control(
                         build_remote_forersi_cli_command(
                             "stop",
                             session_name=target_session_name,
                             session_directory=target_workflow_dir,
                             record=raw_record,
-                        ),
-                        stdin=subprocess.DEVNULL,
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                        start_new_session=(os.name != "nt"),
-                        creationflags=REMOTE_SUBPROCESS_CREATIONFLAGS,
+                        )
                     )
         else:
             write_atomic_remote_bytes(
                 target_workflow_dir / "runtime" / ".stop-request", f"{stop_mode}\n".encode()
             )
     elif command_kind == "resume_request":
-        raw_record = read_json_dictionary(record_file)
+        raw_record = _read_json(record_file)
+        preserve_pause = bool(command_message.get("preserve_pause_at_cost"))
         _, _, standby_live = reconcile_remote_workflow_record(
             raw_record,
             session_directory=target_workflow_dir,
         )
         if standby_live:
-            write_atomic_remote_bytes(
-                target_workflow_dir / "runtime" / ".resume-request", b"resume\n"
-            )
+            payload = b"resume_preserve_pause\n" if preserve_pause else b"resume\n"
+            write_atomic_remote_bytes(target_workflow_dir / "runtime" / ".resume-request", payload)
         else:
+            child_env = (
+                {**os.environ, "FORERSI_PRESERVE_PAUSE_AT_COST": "1"} if preserve_pause else None
+            )
             with suppress(OSError, subprocess.SubprocessError):
-                subprocess.Popen(
+                child_tracker.spawn_detached_control(
                     build_remote_forersi_cli_command(
                         "resume",
                         "--detach",
@@ -1558,11 +2034,7 @@ def handle_remote_control_command(
                         session_directory=target_workflow_dir,
                         record=raw_record,
                     ),
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    start_new_session=(os.name != "nt"),
-                    creationflags=REMOTE_SUBPROCESS_CREATIONFLAGS,
+                    env=child_env,
                 )
     elif command_kind == "push_task_revision":
         file_name = str(command_message.get("filename") or "")
@@ -1576,6 +2048,24 @@ def handle_remote_control_command(
             if not destination.exists():
                 decoded_bytes = base64.b64decode(str(command_message.get("content_b64") or ""))
                 write_atomic_remote_bytes(destination, decoded_bytes)
+    elif command_kind == "clear_task_stop":
+        stop_file = target_workflow_dir / "runtime" / "task" / "stop.json"
+        expected_cause = command_message.get("cause")
+        expected_revision = command_message.get("revision_number")
+        has_cause = isinstance(expected_cause, str) and bool(expected_cause)
+        has_revision = isinstance(expected_revision, int) and not isinstance(
+            expected_revision, bool
+        )
+        should_clear = True
+        if (has_cause or has_revision) and stop_file.is_file():
+            current_stop = _read_json(stop_file)
+            if (has_cause and current_stop.get("cause") != expected_cause) or (
+                has_revision and current_stop.get("revision_number") != expected_revision
+            ):
+                should_clear = False
+        if should_clear:
+            with suppress(OSError):
+                stop_file.unlink(missing_ok=True)
     elif command_kind == "update_workflow_preferences" and record_file.is_file():
         apply_remote_workflow_preferences(
             session_name=target_session_name,
@@ -1583,6 +2073,64 @@ def handle_remote_control_command(
             record_file=record_file,
             command_message=command_message,
         )
+    elif command_kind == "account_control":
+        payload_b64 = str(command_message.get("payload_b64") or "").strip()
+        if payload_b64:
+            raw_record = _read_json(record_file)
+            remote_python = resolve_workflow_record_python(
+                raw_record,
+                session_directory=target_workflow_dir,
+            )
+            with suppress(OSError, subprocess.SubprocessError):
+                subprocess.run(
+                    [
+                        remote_python,
+                        "-m",
+                        "forersi.agent_runtimes.account_profiles.pool_snapshot",
+                        "--apply-account-control",
+                        str(target_workflow_dir),
+                        payload_b64,
+                    ],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    timeout=30.0,
+                    check=False,
+                    creationflags=REMOTE_SUBPROCESS_CREATIONFLAGS,
+                )
+
+
+def refresh_remote_account_pools_snapshot(
+    session_directory: Path,
+    *,
+    background: bool = False,
+    child_tracker: _RemoteChildProcessTracker,
+) -> None:
+    """Invoke `forersi.agent_runtimes.account_profiles.pool_snapshot --snapshot-remote-accounts` on the remote host."""
+    record_file = session_directory / "runtime" / "workflow.json"
+    raw_record = _read_json(record_file)
+    remote_python = resolve_workflow_record_python(
+        raw_record,
+        session_directory=session_directory,
+    )
+    argv = [
+        remote_python,
+        "-m",
+        "forersi.agent_runtimes.account_profiles.pool_snapshot",
+        "--snapshot-remote-accounts",
+        str(session_directory),
+    ]
+    with suppress(OSError, subprocess.SubprocessError):
+        if background:
+            child_tracker.spawn_account_snapshot(argv)
+        else:
+            subprocess.run(
+                argv,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                timeout=5.0,
+                check=False,
+                creationflags=REMOTE_SUBPROCESS_CREATIONFLAGS,
+            )
 
 
 def resolve_target_workflow_directory(
@@ -1635,11 +2183,14 @@ def apply_remote_workflow_preferences(
     raw_harness = command_message.get("harness")
     has_entry_model = "entry_model" in command_message
     raw_entry_model = command_message.get("entry_model")
+    has_pause_at_cost = bool(command_message.get("has_pause_at_cost"))
+    raw_pause_at_cost = command_message.get("pause_at_cost_usd")
+    armed_for_next_resume = bool(command_message.get("armed_for_next_resume"))
 
     prior_stat = None
     with suppress(OSError):
         prior_stat = record_file.stat()
-    parsed_record = read_json_dictionary(record_file)
+    parsed_record = _read_json(record_file)
     _, effective_state, _ = reconcile_remote_workflow_record(
         parsed_record,
         session_directory=record_file.parent.parent,
@@ -1678,6 +2229,39 @@ def apply_remote_workflow_preferences(
                 with suppress(OSError):
                     os.utime(record_file, ns=(prior_stat.st_atime_ns, prior_stat.st_mtime_ns))
 
+    if has_pause_at_cost:
+        pause_file = session_directory / "runtime" / "operator_pause.json"
+        existing_pause = _read_json(pause_file)
+        existing_triggered = (
+            existing_pause.get("triggered_pause") if isinstance(existing_pause, dict) else None
+        )
+        raw_rev = existing_pause.get("rev") if isinstance(existing_pause, dict) else 0
+        next_rev = (raw_rev if isinstance(raw_rev, int) and not isinstance(raw_rev, bool) else 0) + 1
+        normalized_pause: float | None = None
+        if (
+            raw_pause_at_cost is not None
+            and not isinstance(raw_pause_at_cost, bool)
+            and isinstance(raw_pause_at_cost, int | float)
+            and math.isfinite(float(raw_pause_at_cost))
+            and float(raw_pause_at_cost) > 0.0
+        ):
+            normalized_pause = round(float(raw_pause_at_cost), 6)
+        if normalized_pause is None and not isinstance(existing_triggered, dict):
+            with suppress(OSError):
+                pause_file.unlink(missing_ok=True)
+        else:
+            next_payload: dict[str, object] = {"rev": next_rev}
+            if normalized_pause is not None:
+                next_payload["pause_at_cost_usd"] = normalized_pause
+                if armed_for_next_resume and effective_state != "running":
+                    next_payload["armed_for_next_resume"] = True
+            if isinstance(existing_triggered, dict):
+                next_payload["triggered_pause"] = existing_triggered
+            encoded_pause = (
+                json.dumps(next_payload, indent=2, ensure_ascii=False) + "\n"
+            ).encode("utf-8")
+            write_atomic_remote_bytes(pause_file, encoded_pause)
+
     should_sync_quota_watcher = (
         isinstance(auto_resume, bool)
         and session_directory.parent.name != "subworkflows"
@@ -1703,7 +2287,7 @@ def apply_remote_workflow_preferences(
                 [
                     remote_python,
                     "-m",
-                    "forersi.workflow_runtimes.quota_recovery",
+                    "forersi.workflow_runtimes.handoffs.quota_recovery",
                     "--set-auto-resume",
                     session_name,
                     str(session_directory),
@@ -1731,14 +2315,14 @@ def is_remote_relocated_session_directory(
     probe_roots = (resolved, root_session) if is_subworkflow else (resolved,)
     has_root_marker = False
     for root in probe_roots:
-        marker_data = read_json_dictionary(root / "runtime" / ".host-location.json")
+        marker_data = _read_json(root / "runtime" / ".host-location.json")
         if marker_data and isinstance(marker_data.get("host_location"), str):
             if root == root_session:
                 has_root_marker = True
             if marker_data["host_location"] != f"{current_hostname}:{root}":
                 return True
     root_record = (
-        read_json_dictionary(root_session / "runtime" / "workflow.json") or {}
+        _read_json(root_session / "runtime" / "workflow.json") or {}
         if is_subworkflow
         else raw_record
     )
@@ -1760,7 +2344,7 @@ def detect_remote_unmarked_relocation(
 ) -> bool:
     """Infer cross-directory or cross-host relocation on the remote host when `.host-location.json` is absent."""
     runtime_dir = session_root / "runtime"
-    subworkflows_payload = read_json_dictionary(runtime_dir / "subworkflows.json")
+    subworkflows_payload = _read_json(runtime_dir / "subworkflows.json")
     raw_subworkflows = (
         subworkflows_payload.get("subworkflows") if isinstance(subworkflows_payload, dict) else None
     )
@@ -1819,13 +2403,13 @@ def detect_remote_unmarked_relocation(
         claude_marker = "/runtime/harnesses/claude/"
         with suppress(OSError):
             for session_file in claude_dir.glob("member-*.session"):
-                parsed_session = read_json_dictionary(session_file)
+                parsed_session = _read_json(session_file)
                 if not isinstance(parsed_session, dict):
                     continue
                 raw_link = str(parsed_session.get("transcript_link") or "").strip()
                 if not raw_link:
                     continue
-                if remote_is_foreign_os_path(raw_link):
+                if _is_foreign_os_path(raw_link):
                     return True
                 link_path = Path(raw_link).expanduser()
                 if link_path.is_symlink():
@@ -1873,7 +2457,7 @@ def detect_remote_unmarked_relocation(
                     ):
                         return True
 
-    active_payload = read_json_dictionary(runtime_dir / "active_workflow.json")
+    active_payload = _read_json(runtime_dir / "active_workflow.json")
     if isinstance(active_payload, dict):
         effective_key = (
             "workflow_dir" if active_payload.get("status") == "active" else "fallback_dir"
@@ -1946,7 +2530,7 @@ def remote_path_is_inside(candidate: Path, root: Path) -> bool:
         return False
 
 
-def remote_is_foreign_os_path(raw_path: str) -> bool:
+def _is_foreign_os_path(raw_path: str) -> bool:
     """Return whether `raw_path` uses another OS family's path syntax."""
     if os.name != "nt":
         return "\\" in raw_path or (
@@ -1992,7 +2576,7 @@ def remote_path_has_session_internal_marker(raw_path: str, session_root: Path) -
 def remote_is_usable_cache_dir(raw_cache: str) -> bool:
     """Return whether `raw_cache` is a native-OS path whose nearest existing ancestor is writable."""
     cleaned = raw_cache.strip()
-    if not cleaned or remote_is_foreign_os_path(cleaned):
+    if not cleaned or _is_foreign_os_path(cleaned):
         return False
     candidate = Path(cleaned).expanduser()
     if not candidate.is_absolute():
@@ -2139,8 +2723,17 @@ def list_remote_sessions_table(explicit_output_dir: str | None) -> list[list[str
     for root_directory in search_roots:
         if not root_directory.is_dir():
             continue
-        for child_directory in sorted(root_directory.iterdir()):
-            record_data = read_json_dictionary(child_directory / "runtime" / "workflow.json")
+        try:
+            children = sorted(root_directory.iterdir())
+        except OSError:
+            continue
+        for child_directory in children:
+            try:
+                if not child_directory.is_dir():
+                    continue
+            except OSError:
+                continue
+            record_data = _read_json(child_directory / "runtime" / "workflow.json")
             if not record_data:
                 continue
             name = child_directory.name
@@ -2258,6 +2851,11 @@ def discover_remote_forersi_executable() -> Path | None:
         candidates.append(Path(xdg_bin_home) / executable_name)
     candidates.append(Path.home() / ".local" / "bin" / executable_name)
     candidates.extend(bin_dir / executable_name for bin_dir in remote_uv_forersi_bin_dirs())
+    candidates.append(Path(sys.executable).parent / executable_name)
+    candidates.append(Path.home() / ".cargo" / "bin" / executable_name)
+    if os.name != "nt":
+        candidates.append(Path("/opt/homebrew/bin") / executable_name)
+        candidates.append(Path("/usr/local/bin") / executable_name)
     for candidate in candidates:
         if candidate.is_file():
             return candidate
@@ -2395,14 +2993,19 @@ def snapshot_sqlite_database_bytes(database_path: Path) -> bytes:
             temp_database_path.unlink(missing_ok=True)
 
 
-def read_json_dictionary(json_path: Path) -> dict[str, object]:
-    """Read `json_path` as a JSON object dictionary, returning `{}` on missing or corrupt data."""
-    with suppress(OSError, UnicodeError, json.JSONDecodeError):
-        if json_path.is_file():
-            parsed = json.loads(json_path.read_text(encoding="utf-8"))
-            if isinstance(parsed, dict):
-                return parsed
-    return {}
+def _read_json(json_path: Path) -> dict[str, object]:
+    """Read `json_path` as a JSON object dictionary, returning `{}` on missing or malformed data."""
+    try:
+        parsed = json.loads(json_path.read_text(encoding="utf-8"))
+    except (
+        FileNotFoundError,
+        IsADirectoryError,
+        NotADirectoryError,
+        UnicodeError,
+        json.JSONDecodeError,
+    ):
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
 
 
 def write_atomic_remote_bytes(destination: Path, data: bytes) -> None:

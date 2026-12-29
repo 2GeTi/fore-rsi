@@ -20,33 +20,37 @@ from __future__ import annotations
 import json
 from collections import deque
 from collections.abc import Collection, Mapping, Sequence
-from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, cast
 
 from jinja2 import meta as jinja_meta
 from jinja2 import nodes as jinja_nodes
+from loguru import logger
 
+from forersi.sessions.snapshots import snapshot_active_workflow_overlay
 from forersi.utils.paths import write_private_text
 from forersi.utils.prompt_renderer import (
     build_prompt_environment,
+    invalidate_prompt_template_snapshots,
     render_prompt_from_dirs,
 )
-from forersi.workflow_runtimes.agent_scheduler import AgentAllocation
 from forersi.workflow_runtimes.base_workflow import BaseWorkflow
-from forersi.workflow_runtimes.knowledge import (
+from forersi.workflow_runtimes.knowledge.resolver import (
     ResolvedKnowledge,
     resolve_knowledge_specs,
 )
-from forersi.workflow_runtimes.knowledge_store import (
+from forersi.workflow_runtimes.knowledge.skills import ResolvedSkill, resolve_skill_specs
+from forersi.workflow_runtimes.knowledge.store import (
     KNOWLEDGE_DIR_NAME,
     validate_knowledge_tree,
 )
-from forersi.workflow_runtimes.loader import load_workflow_class_from_directory
-from forersi.workflow_runtimes.session_snapshots import snapshot_active_workflow_overlay
-from forersi.workflow_runtimes.skills import ResolvedSkill, resolve_skill_specs
-from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
+from forersi.workflow_runtimes.runtime.agent_scheduler import AgentAllocation
+from forersi.workflow_runtimes.runtime.loader import (
+    BUILTIN_WORKFLOWS_ROOT,
+    load_workflow_class_from_directory,
+)
+from forersi.workflow_runtimes.runtime.workflow_runner import WorkflowRunner
 from forersi.workflows.sidecar.checker import PROMPTS_DIR as SIDECAR_CHECKER_PROMPTS_DIR
 from forersi.workflows.sidecar.knowledge.live import (
     COMMON_PROMPTS_DIR as SIDECAR_KNOWLEDGE_COMMON_PROMPTS_DIR,
@@ -71,6 +75,7 @@ __all__ = [
     "compile_workflow_overlay",
     "find_hot_switch_incompatible_overrides",
     "normalize_team_role_allocations",
+    "validate_overlay_template_filters_and_tests",
     "write_active_workflow_state",
 ]
 
@@ -121,7 +126,10 @@ def compile_workflow_overlay(
     session state; raises `TypeError`, `ValueError`, `ImportError`, `SyntaxError`, `OSError`, or
     `TemplateError` before mount if any class contract or Jinja2 template link is invalid.
     """
-    loaded_cls = load_workflow_class_from_directory(candidate_dir)
+    resolved_candidate = candidate_dir.expanduser().resolve()
+    if not resolved_candidate.is_relative_to(BUILTIN_WORKFLOWS_ROOT):
+        invalidate_prompt_template_snapshots((resolved_candidate,))
+    loaded_cls = load_workflow_class_from_directory(resolved_candidate)
     base_cls = next(
         (
             cls
@@ -175,6 +183,11 @@ def compile_workflow_overlay(
         for p in getattr(workflow_type, "prompts_dirs", ())
         if Path(p).resolve() not in host_workflow.base_prompts_dirs
     )
+    dynamic_extra_prompts = tuple(
+        p for p in extra_prompts if not p.is_relative_to(BUILTIN_WORKFLOWS_ROOT)
+    )
+    if dynamic_extra_prompts:
+        invalidate_prompt_template_snapshots(dynamic_extra_prompts)
     merged_prompts = tuple(dict.fromkeys((*extra_prompts, *host_workflow.base_prompts_dirs)))
     snap_sources = {
         Path(kb.source_directory).resolve()
@@ -270,6 +283,11 @@ def compile_workflow_overlay(
                 continue
             rel_name = tpl_path.relative_to(candidate_prompts_root).as_posix()
             parsed_ast = compile_env.parse(tpl_path.read_text(encoding="utf-8"))
+            validate_overlay_template_filters_and_tests(
+                parsed_ast,
+                compile_env,
+                template_name=rel_name,
+            )
             compile_env.get_template(rel_name)
             checked_refs.add(rel_name)
             optional_inc = collect_optional_include_templates(parsed_ast)
@@ -315,10 +333,12 @@ def write_active_workflow_state(
         "switched_at_elapsed_seconds": round(float(switched_at_elapsed_seconds), 3),
         "error": error,
     }
-    with suppress(OSError):
+    try:
         write_private_text(state_path, json.dumps(payload, indent=2) + "\n")
         if snapshot_portable:
             snapshot_active_workflow_overlay(session_directory)
+    except OSError as exc:
+        logger.warning("Failed to persist active workflow state at {}: {}", state_path, exc)
 
 
 def find_hot_switch_incompatible_overrides(workflow_class: type[BaseWorkflow]) -> list[str]:
@@ -370,6 +390,29 @@ def normalize_team_role_allocations(
                 f"effective_team_roles must retain nonzero quota for {req_role_name!r}."
             )
     return normalized
+
+
+def validate_overlay_template_filters_and_tests(
+    parsed_ast: jinja_nodes.Template,
+    compile_env: object,
+    *,
+    template_name: str,
+) -> None:
+    """Reject candidate `.j2` templates referencing unregistered Jinja2 filters or tests before mount."""
+    env_filters = getattr(compile_env, "filters", {})
+    env_tests = getattr(compile_env, "tests", {})
+    for filter_node in parsed_ast.find_all(jinja_nodes.Filter):
+        if filter_node.name not in env_filters:
+            raise ValueError(
+                f"Candidate template `{template_name}:{filter_node.lineno}` references unknown "
+                f"Jinja2 filter `{filter_node.name}`."
+            )
+    for test_node in parsed_ast.find_all(jinja_nodes.Test):
+        if test_node.name not in env_tests:
+            raise ValueError(
+                f"Candidate template `{template_name}:{test_node.lineno}` references unknown "
+                f"Jinja2 test `{test_node.name}`."
+            )
 
 
 def collect_optional_include_templates(parsed_ast: jinja_nodes.Template) -> set[str]:

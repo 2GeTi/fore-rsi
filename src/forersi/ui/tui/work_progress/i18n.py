@@ -21,12 +21,13 @@ from forersi.agent_runtimes.account_profiles import (
     match_seat_assignment,
     normalize_member_base_seat,
 )
-from forersi.agent_runtimes.saved_transcript import normalize_model_and_effort
-from forersi.agent_runtimes.usage_store import (
+from forersi.agent_runtimes.usage.saved_transcript import normalize_model_and_effort
+from forersi.agent_runtimes.usage.store import (
     infer_role_name,
     localize_role_noun,
     split_member_reference,
 )
+from forersi.agent_runtimes.usage.summary import format_usd
 from forersi.config import UiLanguage
 from forersi.reporting import (
     BASELINE_ID,
@@ -36,14 +37,14 @@ from forersi.reporting import (
     improvement_percent,
     relative_improvement_percent,
 )
-from forersi.utils.text import contains_cjk
-from forersi.workflow_runtimes.deterministic_evaluator import AUTO_EVAL_AGENT_NAME
-from forersi.workflow_runtimes.experiment_report import ExperimentMetricResult
+from forersi.utils.math_text import contains_cjk
+from forersi.workflow_runtimes.evaluation.ladder import AUTO_EVAL_AGENT_NAME
+from forersi.workflow_runtimes.evaluation.report import ExperimentMetricResult
 from forersi.workflow_runtimes.exploration_pool import (
     ExplorationItem,
     ExplorationItemStatus,
 )
-from forersi.workflow_runtimes.quota_recovery import (
+from forersi.workflow_runtimes.handoffs.quota_recovery import (
     AUTH_STOP_KEYWORDS,
     QUOTA_AUTO_RESUME_GRACE_SECONDS,
     ROLLING_QUOTA_KEYWORDS,
@@ -113,6 +114,7 @@ type PauseKind = Literal[
     "auth",
     "budget",
     "deadline",
+    "spend_pause",
     "condition",
     "operator",
     "fault",
@@ -145,15 +147,19 @@ class PauseDiagnostic:
             return COLOR_ROSE
         if self.kind == "quota" and self.quota_reset_due:
             return COLOR_GREEN
+        if self.kind == "spend_pause":
+            return COLOR_SKY
         if self.kind in ("quota", "auth", "budget", "deadline"):
             return COLOR_AMBER
         return COLOR_SLATE
 
     @property
     def glyph(self) -> str:
-        """Return single-cell leading status glyph (`●`, `■`, or `!`)."""
+        """Return single-cell leading status glyph (`●`, `■`, `‖`, or `!`)."""
         if self.kind == "quota" and self.quota_reset_due:
             return "●"
+        if self.kind == "spend_pause":
+            return "‖"
         return "■" if self.kind in ("budget", "deadline") else "!"
 
 
@@ -750,6 +756,9 @@ def format_compact_account_handle(
         if common_len >= 3 and common_len < len(stem):
             max_diverge_tail = max(max_diverge_tail, len(stem) - common_len)
 
+    if trailing_digits == 0 and max_diverge_tail == 0 and cell_len(full_badge) - max_cells <= 2:
+        return _truncate_badge_cells(full_badge, max_cells)
+
     desired_tail = max(trailing_digits, max_diverge_tail, min(3, budget // 3))
     max_tail_budget = max(2, budget - 3)
     keep_tail_cells = min(max_tail_budget, max(2, desired_tail)) if budget >= 5 else 1
@@ -1133,8 +1142,16 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Open →": "进入 →",
     "{total} nodes ({mature} mature)": "{total} 节点（{mature} 已成熟）",
     "{total} nodes": "{total} 节点",
-    "Show full goal": "展开全文",
-    "Collapse goal": "收起",
+    "Expand": "展开",
+    "Experiment host & resources": "实验主机与资源",
+    "Host & resources": "主机与资源",
+    "SSH ({host})": "远端 {host}",
+    "Local": "本机",
+    "Compute slots": "实验槽位",
+    "{busy}/{online} in use": "{busy}/{online} 使用中",
+    "{online} ready": "{online} 就绪",
+    "RAM {avail:.0f} / {total:.0f} GiB avail": "内存可用 {avail:.0f} / {total:.0f} GiB",
+    "GPU {gpu}": "GPU {gpu}",
     "Explorations": "探索进展",
     "Unadopted": "未采纳",
     "Benchmark comparison": "实验对比",
@@ -1254,6 +1271,7 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Reusable contributions": "可复用产出",
     "Mechanism family": "机制类别",
     "External references": "外部引用",
+    "Knowledge references": "知识引用",
     "Fast probe (<15s)": "快速探针 (<15s)",
     "Exploration graph": "探索图",
     "Knowledge graph": "知识图谱",
@@ -1351,16 +1369,16 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Awaiting conclusion": "已测待结项",
     "Awaiting closeout": "待结项确认",
     "Awaiting instruction": "待新指令",
-    "Awaiting quota": "等配额恢复",
+    "Awaiting quota": "待配额",
     "Awaiting slot": "等调度槽位",
-    "{item} queued for experiment": "{item} 排队等实验",
-    "{item} queued for review": "{item} 待盲审",
+    "{item} queued for experiment": "等 {item} 评测",
+    "{item} queued for review": "等 {item} 盲审",
     "{item} awaiting conclusion": "{item} 已测待结项",
     "{item} awaiting instruction": "{item} 待新指令",
     "{item} awaiting slot": "{item} 等调度槽位",
-    "Awaiting experiment queue": "待命等实验队列",
-    "Awaiting review queue": "待命等盲审任务",
-    "Awaiting curation batch": "待命等知识整理",
+    "Awaiting experiment queue": "等评测队列",
+    "Awaiting review queue": "等盲审",
+    "Awaiting curation batch": "等知识整理",
     "Oversight standby": "巡检静默待命",
     "Pending explorers (×{count})": "待启动探索者（×{count}）",
     "Starts once baseline #0 is registered": "基线 #0 登记通过后启动",
@@ -1397,21 +1415,22 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "sub {active}/{limit}": "子代理 {active}/{limit}",
     "sub {active}": "子代理 {active}",
     "Queued {item}": "{item} 排队中",
-    "Awaiting {item} eval": "等待 {item} 实验",
-    "Awaiting {item} review": "等待 {item} 盲审",
-    "Waiting on {item} experiment": "等待 {item} 实验结果",
-    "Waiting on {item} review": "等待 {item} 盲审结果",
-    "Waiting on {item} closeout": "等待 {item} 结项确认",
+    "Awaiting {item} eval": "等 {item} 评测",
+    "Awaiting {item} review": "等 {item} 盲审",
+    "Waiting on {item} experiment": "等 {item} 评测",
+    "Waiting on {item} review": "等 {item} 盲审",
+    "Waiting on {item} closeout": "等 {item} 结项",
     "Monitoring {item}": "监控 {item} 实验",
     "Monitoring {item} inner run": "观察 {item} 内层运行",
     "Monitoring inner run": "观察内层运行",
-    "Ready": "就绪",
+    "Ready": "已就绪",
     "Queued": "排队中",
     "Sign in required": "需登录",
     "Sign in required ({harnesses})": "需登录（{harnesses}）",
-    "Idle": "休眠",
-    "Retired": "已退役",
-    "retired": "已退役",
+    "Idle": "休眠中",
+    "Shift ended": "已换班",
+    "Retired": "已换班",
+    "retired": "已换班",
     "Finished": "已结束",
     "{count} reviews": "已发 {count} 份报告",
     "Team": "负责组",
@@ -1446,12 +1465,13 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Expected value": "预期值",
     "Expected": "预期值",
     "Control baseline": "对照基线",
-    "Failed": "失败",
+    "Failed": "已失败",
     "Improved": "有效提升",
     "Screen reference": "快筛参考",
     "Regressed": "回退",
     "Regressed / failed": "回退/失败",
     "Branch stop reason": "分支停止原因",
+    "Pausing": "暂停中",
     "Paused": "已暂停",
     "Running": "运行中",
     "Completed": "已完成",
@@ -1498,10 +1518,10 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Partial quota": "部分模型限流",
     "Failover active": "已自动接力",
     "Remote host ({host})": "远端主机（{host}）",
-    "Compute & local resources": "实验与本机资源",
-    "Compute & remote resources": "实验与远端资源",
+    "Experiment compute resources": "实验计算资源",
     "Local machine": "本机环境",
     "{cores} CPU cores": "{cores} 核 CPU",
+    "{cores} CPU cores (load {load:.1f})": "{cores} 核 CPU（负载 {load:.1f}）",
     "{ram:.0f} GiB RAM": "{ram:.0f} GiB 内存",
     "load {load:.1f}": "负载 {load:.1f}",
     "Disk {free:.1f} / {total:.1f} GiB free ({used:.0f}% used)": (
@@ -1531,21 +1551,23 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Slots {busy}/{online}": "槽位 {busy}/{online}",
     "Inner experiments ({name})": "内层实验 ({name})",
     "Compacted {count}x (press R to refresh)": "已压缩 {count} 次（按 R 刷新）",
+    "Context ceiling reached (press R to refresh)": "上下文已达上限（按 R 刷新）",
+    "Refresh {agent} conversation (1 compaction)?": "原位刷新 {agent} 对话会话（已压缩 1 次）？",
     "Refresh {agent} conversation ({count} compactions)?": "原位刷新 {agent} 对话会话（已压缩 {count} 次）？",
+    "Refresh {agent} conversation (context ceiling reached)?": "原位刷新 {agent} 对话会话（上下文已达上限）？",
     "Replaces the degraded context window in place while deterministically carrying over all verbatim user prompts, recent visible replies, and live session ledgers.": (
         "原位替换多次压缩老化的对话窗口，自动零改写带入本场全部用户原话、近期完整可见问答与实时工作记录。"
     ),
-    "Refresh now [R]": "立即刷新 [R]",
-    "Cancel [Esc]": "取消 [Esc]",
+    "Refresh now (R)": "立即刷新 (R)",
+    "Cancel (Esc)": "取消 (Esc)",
     "Refreshing {agent} conversation in place…": "正在原位刷新 {agent} 对话窗口…",
     "Details": "详情",
-    "Details [d]": "详情 [d]",
+    "Details (d)": "详情 (d)",
     "Pause & fault diagnostics": "异常与暂停诊断",
-    "Show full reason": "展开完整原因",
     "Collapse": "收起",
     "Copy details": "复制详情",
-    "Copy [c]": "复制 [c]",
-    "Close [Esc]": "关闭 [Esc]",
+    "Copy (c)": "复制 (c)",
+    "Close (Esc)": "关闭 (Esc)",
     "Open {member} →": "定位 {member} →",
     "Open inner session →": "进入子会话 →",
     "Inner session": "关联子会话",
@@ -1568,6 +1590,7 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Seat focus": "席位分工",
     "Open {member} terminal →": "进入 {member} 终端 →",
     "Copied full diagnostic details": "已复制完整诊断信息",
+    "Remote SSH mirror skipped oversized file(s): {files}": "远端文件超出同步上限已跳过：{files}",
 }
 
 
@@ -1594,6 +1617,7 @@ def summarize_pause_reason(
     quota_inspection: tuple[float | None, bool] | None = None,
     task_stop_evidence: str | None = None,
     ssh_disconnect_error: str | None = None,
+    spend_checkpoint_pause: tuple[float, float] | None = None,
 ) -> PauseDiagnostic | None:
     """Classify and localize why a session is currently paused, stopped, or failed."""
     is_zh = language == "zh"
@@ -1751,6 +1775,26 @@ def summarize_pause_reason(
             msg,
             trivial=not raw_multiline or ("\n" not in raw_multiline and len(clean_raw) <= 52),
         )
+
+    if spend_checkpoint_pause is not None:
+        spent_lbl = format_usd(spend_checkpoint_pause[0])
+        target_lbl = format_usd(spend_checkpoint_pause[1])
+        title = "已达阶段花费暂停点" if is_zh else "Spend checkpoint pause reached"
+        short = (
+            f"已达阶段花费暂停点（{target_lbl}）"
+            if is_zh
+            else f"Paused at spend checkpoint ({target_lbl})"
+        )
+        detail = (
+            f"累计花费已达本次设定的暂停水位 {target_lbl}（当前 {spent_lbl}），"
+            "全部现场与检查点已完整保留，复盘后可直接恢复运行。"
+            if is_zh
+            else (
+                f"Cumulative spend reached the one-shot pause watermark ({spent_lbl} / {target_lbl}). "
+                "All in-flight state and checkpoints are preserved; resume anytime after review."
+            )
+        )
+        return _diag("spend_pause", "paused", short, title, detail)
 
     is_standard_operator_msg = is_controlled_operator_stop_reason(raw)
     if task_stop_cause == "operator" or is_standard_operator_msg:

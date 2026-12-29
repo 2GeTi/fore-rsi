@@ -21,9 +21,11 @@ Use Cartan KAK synthesis whenever a circuit or compiler pass produces two-qubit 
 2q gate chain --> contract 4x4 U --> Magic-basis KAK --> Weyl (a, b, c) --> 0/1/2/3 CNOTs
 ```
 
-The method applies directly in three compilation settings. First, run it after non-adjacent gate commutation ([commutation-dag-cnot-cancellation-and-two-qubit-resynthesis](../qubit-routing/commutation-dag-cnot-cancellation-and-two-qubit-resynthesis.md)) to fuse every maximal two-qubit superblock exceeding 3 CNOTs down to at most 3 CNOTs. Second, use it as the two-qubit base case of recursive multi-qubit synthesis ([quantum-shannon-and-zyz-multi-qubit-synthesis](../unitary-synthesis/quantum-shannon-and-zyz-multi-qubit-synthesis.md)). Third, run it after routing ([sabre-bidirectional-swap-routing](../qubit-routing/sabre-bidirectional-swap-routing.md)) when an inserted three-CNOT `SWAP` lands adjacent to an existing two-qubit gate on the same physical edge, collapsing the combined block from 4 CNOTs to 2 or 3 CNOTs.
+### Three-Tier Cross-Platform Applicability Scope
 
-Do not apply KAK resynthesis across a subblock whose objective function penalizes arbitrary-angle non-Clifford $R_z(\theta)$ rotations on fault-tolerant Clifford+$T$ tracks. Collapsing four Clifford+T gates into continuous Euler angles creates three to seven single-qubit rotations that each require dozens of $T$ gates under Ross-Selinger gridsynth approximation.
+- Tier 1 universal core: Magic Bell basis isomorphism $M^\dagger (SU(2) \otimes SU(2)) M = SO(4)$ [4], canonical Weyl chamber folding $\frac{\pi}{4} \ge a \ge b \ge |c| \ge 0$, and the exact 0, 1, 2, or 3 CNOT Vatan-Williams stratification [1, 2] hold across all continuous single-qubit + CNOT gate sets.
+- Tier 2 recalibrated parameters: apply KAK to every maximal two-qubit superblock with $\ge 4$ CNOTs (or 2-to-3-CNOT blocks crossing Weyl zero strata), and re-calibrate the 2-versus-3-CNOT super-fidelity threshold $1 - \cos^2(c) < \epsilon_{2q}$ when noisy physical process fidelity is scored instead of exact unitary equivalence [3].
+- Tier 3 fault-tolerant and coupler guards: never run generic KAK Euler resynthesis on discrete Clifford+$T$ fault-tolerant tracks where continuous $R_z(\theta)$ rotations incur $\sim 3 \log_2(1/\epsilon)$ $T$-gate synthesis penalties; switch to `XXDecomposer` [3, 6] when hardware exposes fractional $R_{ZX}(\theta)$ gates natively.
 
 ## Principles and Analysis
 
@@ -82,7 +84,7 @@ Notice the strict 1-CNOT subtlety: a single CNOT generates the fixed nonlocal co
 
 ## Method and Implementation
 
-The companion directory packages the complete Magic-basis Cartan KAK synthesizer in [kak_su4.py](./kak-su4-optimal-cnot-decomposition/kak_su4.py) alongside its four-stratum and 40-Haar-unitary falsification probe in [verify_probe.py](./kak-su4-optimal-cnot-decomposition/verify_probe.py). In the OpenQASM gate list convention where gates act left-to-right on state vectors, Vatan and Williams's Figure 5 angles [1] carry negated exponents relative to their paper definition. The core Magic-basis Weyl invariant extractor and exact CNOT stratum classifier run in closed form:
+Upstream implementations in Qiskit and Quantinuum TKET (`KAKDecomposition` [7]) are indexed in [code_refs.md](./kak-su4-optimal-cnot-decomposition/code_refs.md). The companion directory packages the complete Magic-basis Cartan KAK synthesizer in [kak_su4.py](./kak-su4-optimal-cnot-decomposition/kak_su4.py) alongside its four-stratum and 40-Haar-unitary falsification probe in [verify_probe.py](./kak-su4-optimal-cnot-decomposition/verify_probe.py). In the OpenQASM gate list convention where gates act left-to-right on state vectors, Vatan and Williams's Figure 5 angles [1] carry negated exponents relative to their paper definition. The core Magic-basis Weyl invariant extractor and exact CNOT stratum classifier run in closed form:
 
 ```python
 from __future__ import annotations
@@ -157,9 +159,11 @@ Consolidating connected two-qubit gate runs with Cartan KAK enforces a hard cons
 | Arbitrary 8-gate two-qubit peephole block | 8 CNOTs | $\le 3$ CNOTs | -62.5% to -100% |
 | Single `CRZ(theta)` ($\theta \notin k\pi$) | 2 CNOTs | 2 CNOTs ($a = |\theta|/4, b = c = 0$) | 0% (already minimal) |
 
-### Crossover Against Clifford+T Fault-Tolerant Synthesis
+### Three-Tier Boundary Summary
 
-KAK resynthesis flips from beneficial to destructive whenever the leaderboard metric counts fault-tolerant non-Clifford $T$ gates rather than CNOTs. A 4-CNOT block containing two discrete $T$ gates costs $T\text{-count} = 2$. Contracting that block into a $4 \times 4$ matrix and re-emitting generic ZYZ Euler angles produces up to 8 continuous $R_z(\theta)$ rotations; approximating each continuous angle to precision $\epsilon = 10^{-10}$ via Ross-Selinger synthesis (roughly $3 \log_2(1/\epsilon)$ $T$ gates per rotation) inflates the T-count past 200. Restrict KAK resynthesis to tracks with continuous single-qubit rotation bases (`{U3, CNOT}` or `{RZ, SX, X, CNOT}`).
+- Tier 1 universal crossovers: KAK resynthesis flips from optimal to destructive whenever the objective scores discrete fault-tolerant $T$ gates rather than CNOTs (expanding a 2-$T$ discrete block into up to 8 continuous Euler angles costing $> 200$ $T$ gates under gridsynth); restrict KAK strictly to continuous single-qubit rotation bases.
+- Tier 2 numerical degeneracy tolerance: set stratum classification tolerance `atol` around $10^{-9}$ and diagonalize Hermitian mixtures $\mathrm{Re}(P) + \gamma\,\mathrm{Im}(P)$ via `eigh` so degenerate SWAP and CNOT eigenvalues preserve real orthogonal eigenvectors.
+- Tier 3 sign and orientation guards: negate Vatan-Williams positive-exponent paper angles when emitting OpenQASM $R_z(\theta) = \exp(-i\theta Z / 2)$ gates, and enforce $\mathrm{Re}\,\mathrm{Tr}((A \otimes B)^\dagger K) > 0$ when splitting Kronecker factors.
 
 ## Pitfalls and Troubleshooting
 
@@ -193,3 +197,4 @@ Within `knowledge/quantum/`, collect maximal two-qubit superblocks upstream via 
 - [4] Yuri Makhlin, "Nonlocal properties of two-qubit gates and mixed states, and the optimization of quantum computations," Quantum Information Processing, Vol. 1, No. 4, pp. 243-252 (2002). [arXiv:quant-ph/0002045](https://arxiv.org/abs/quant-ph/0002045)
 - [5] Barbara Kraus and J. Ignacio Cirac, "Optimal creation of entanglement using a two-qubit gate," Physical Review A 63, 062309 (2001). [arXiv:quant-ph/0011050](https://arxiv.org/abs/quant-ph/0011050)
 - [6] Robert R. Tucci, "An Introduction to Cartan's KAK Decomposition for QC Programmers" (2005), fractional two-qubit interaction generalization. [arXiv:quant-ph/0507171](https://arxiv.org/abs/quant-ph/0507171)
+- [7] Quantinuum TKET Two-Qubit KAK Squash and Fidelity Decomposition (`Decomposition.cpp`). [Quantinuum/tket@45f7d779 (Decomposition.cpp)](https://github.com/Quantinuum/tket/blob/45f7d779/tket/src/Transformations/Decomposition.cpp)

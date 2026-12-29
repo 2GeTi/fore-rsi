@@ -15,26 +15,25 @@ from typing import TYPE_CHECKING
 from forersi.config import WorkflowConfig
 from forersi.reporting import BASELINE_ID
 from forersi.utils.paths import write_private_text
-from forersi.utils.prompt_renderer import merge_prompts
-from forersi.workflow_runtimes.exploration_pool import ExplorationItem
-from forersi.workflow_runtimes.inflight_pulse import (
-    MemberInFlightPulse,
-    read_agent_state_rows,
-    read_pool_items_safe,
+from forersi.utils.prompt_renderer import merge_prompts, summarize_wake_reasons_compact
+from forersi.workflow_runtimes.exploration_pool import (
+    SETTLED_EXPLORATION_STATUSES,
+    ExplorationItem,
+    is_unprobed_draft_retirement,
 )
-from forersi.workflow_runtimes.run_state import WorkflowState
-from forersi.workflow_runtimes.task_pool_workflow import operator_intent_file_path
-from forersi.workflow_runtimes.telemetry_header import (
-    build_zero_prose_telemetry_header,
-    collect_session_telemetry_metrics,
-)
-from forersi.workflow_runtimes.turn1_briefing import (
+from forersi.workflow_runtimes.exploration_pool.cycle_checkpoint import has_active_role_quota
+from forersi.workflow_runtimes.exploration_pool.task_pool_workflow import operator_intent_file_path
+from forersi.workflow_runtimes.handoffs.briefing import (
     DeadEndAutopsy,
     Turn1Briefing,
     VerifiedFact,
     write_pending_turn1_briefing,
 )
-from forersi.workflow_runtimes.turn_errors import (
+from forersi.workflow_runtimes.handoffs.register import (
+    append_working_register_reminder,
+    archive_and_clear_seat_scratchpad,
+)
+from forersi.workflow_runtimes.handoffs.turn_errors import (
     AgentKickedTurnError,
     AgentQuotaExhaustedError,
     AgentStepSubmissionError,
@@ -43,11 +42,21 @@ from forersi.workflow_runtimes.turn_errors import (
     is_conversation_local_turn_fault,
     isolate_local_worker_fault,
 )
-from forersi.workflow_runtimes.watchdog_reports import WatchdogReports
-from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
-from forersi.workflow_runtimes.working_register import append_working_register_reminder
-from forersi.workflow_runtimes.workspace_change_ledger import compute_session_tree_review_digest
-from forersi.workflows.principles import resolve_principle_paths
+from forersi.workflow_runtimes.monitoring.activity_pulse import (
+    MemberInFlightPulse,
+    read_agent_state_rows,
+    read_pool_items_safe,
+)
+from forersi.workflow_runtimes.monitoring.budget_pacing import resolve_session_proportional_pacing
+from forersi.workflow_runtimes.monitoring.status_header import build_status_header
+from forersi.workflow_runtimes.monitoring.telemetry_snapshot import (
+    collect_session_telemetry_metrics,
+)
+from forersi.workflow_runtimes.monitoring.watchdog_reports import WatchdogReports
+from forersi.workflow_runtimes.runtime.workflow_runner import WorkflowRunner
+from forersi.workflow_runtimes.standards import resolve_principle_paths
+from forersi.workflow_runtimes.types import WorkflowState
+from forersi.workflow_runtimes.workspaces.change_summary import compute_session_tree_review_digest
 
 from .checkpoint import (
     capture_applied_interventions,
@@ -129,7 +138,7 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
                 or workflow.attached_close_event.is_set()
                 or workflow.stop_requested.is_set()
                 or workflow.task.should_stop
-                or not workflow._has_active_role_quota(AuditorAgent)
+                or not has_active_role_quota(workflow, AuditorAgent)
             ):
                 return
 
@@ -198,10 +207,17 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
 
             def load_target_snapshot(
                 session_root: Path = target_dir,
-            ) -> tuple[list[dict[str, object]], list[ExplorationItem]]:
-                return read_agent_state_rows(session_root), read_pool_items_safe(session_root)
+                inner_root: Path | None = inner_target_dir,
+            ) -> tuple[list[dict[str, object]], list[ExplorationItem], list[ExplorationItem]]:
+                return (
+                    read_agent_state_rows(session_root),
+                    read_pool_items_safe(session_root),
+                    read_pool_items_safe(inner_root) if inner_root is not None else [],
+                )
 
-            target_state_rows, target_items = await asyncio.to_thread(load_target_snapshot)
+            target_state_rows, target_items, inner_items_reviewed = await asyncio.to_thread(
+                load_target_snapshot
+            )
             header_lead_ws = _resolve_lead_workspace(target_items)
             intervention_followups, still_open_interventions = reconcile_pending_interventions(
                 workflow.checkpoint.pending_interventions,
@@ -231,18 +247,54 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
                 "unchanged_count": max(0, len(current_file_digests) - len(changed_since)),
             }
 
-            reflection_interval = workflow.effective_watchdog_reflection_interval(
+            base_reflection_interval = workflow.effective_watchdog_reflection_interval(
                 target_dir,
                 inner_dir=inner_target_dir,
             )
+            turn_pacing = await asyncio.to_thread(
+                resolve_session_proportional_pacing,
+                target_dir,
+                companion_session_directory=inner_target_dir,
+            )
+            # `overhead_dilation` already throttles how frequently Watchdog wakes up; avoid
+            # double-penalizing strategic reflection by dilating `reflection_interval` again.
+            reflection_interval = base_reflection_interval
+            prior_reflection_count = max(
+                workflow.checkpoint.reflection_count,
+                sum(1 for sample in workflow.checkpoint.checkin_history if sample.is_reflection),
+            )
+            last_reflection_review_number = max(
+                workflow.checkpoint.last_reflection_review_number,
+                max(
+                    (
+                        sample.review_number
+                        for sample in workflow.checkpoint.checkin_history
+                        if sample.is_reflection
+                    ),
+                    default=0,
+                ),
+            )
+            periodic_reflection_due = bool(
+                reflection_interval > 0
+                and rev_num - last_reflection_review_number >= reflection_interval
+            )
+            mid_horizon_reflection_due = bool(
+                reflection_interval > 0
+                and prior_reflection_count == 0
+                and rev_num >= 2
+                and turn_pacing.time_budget_seconds is not None
+                and turn_pacing.remaining_time_ratio <= 0.55
+            )
             is_owner_reflection_turn = (
-                reflection_interval > 0 and rev_num > 0 and rev_num % reflection_interval == 0
+                reflection_interval > 0
+                and rev_num > 0
+                and (periodic_reflection_due or mid_horizon_reflection_due)
             )
             reflection_cycle_number = (
-                rev_num // reflection_interval if is_owner_reflection_turn else 0
+                (prior_reflection_count + 1) if is_owner_reflection_turn else 0
             )
             next_reflection_in = (
-                reflection_interval - (rev_num % reflection_interval)
+                max(1, reflection_interval - (rev_num - last_reflection_review_number))
                 if reflection_interval > 0 and not is_owner_reflection_turn
                 else 0
             )
@@ -258,14 +310,34 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
                 else list(wake_reasons)
             )
 
+            compacted_now = auditor.compaction_reanchor_due
+            principles_refresh_reason = auditor.principles_refresh_reason(auditor.audit_tools.step)
+            register_reanchor_due = auditor.reanchor_due
+            has_continuous_watchdog_context = bool(
+                workflow.checkpoint.initial_checkin_done
+                and auditor.agent_runtime.has_saved_conversation()
+                and not register_reanchor_due
+                and not compacted_now
+                and not standalone_one_shot
+            )
+            incremental_watchdog_turn = bool(
+                has_continuous_watchdog_context and not is_owner_reflection_turn
+            )
+            incremental_settled_skip = (
+                tuple(workflow.checkpoint.seen_reviewed_settled_ids)
+                if has_continuous_watchdog_context
+                else ()
+            )
             header = await asyncio.to_thread(
-                build_zero_prose_telemetry_header,
+                build_status_header,
                 target_dir,
                 pulses=pulses,
                 wake_reasons=effective_wake_reasons,
                 prior_expectation=prior_expectation,
                 principle_reanchor_paths=reanchor_paths,
                 review_tree_delta=review_tree_delta,
+                already_reviewed_settled_ids=incremental_settled_skip,
+                incremental_watchdog_turn=incremental_watchdog_turn,
             )
             inner_telemetry_header = ""
             if inner_target_dir is not None:
@@ -274,7 +346,7 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
                     inner_target_dir,
                 )
                 inner_telemetry_header = await asyncio.to_thread(
-                    build_zero_prose_telemetry_header,
+                    build_status_header,
                     inner_target_dir,
                     pulses=inner_pulses,
                     companion_session_directory=target_dir,
@@ -298,8 +370,6 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
                 landed_intervention_count=landed_interventions,
                 open_intervention_count=len(still_open_interventions),
             )
-            register_reanchor_due = auditor.reanchor_due
-            compacted_now = auditor.compaction_reanchor_due
             active_policy_txt = format_active_wake_policy_summary(
                 workflow.checkpoint.wake_policy,
                 snoozed_member_steps=workflow.checkpoint.snoozed_member_steps,
@@ -323,6 +393,8 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
                     "principle_paths": standards,
                     "principle_reanchor_paths": reanchor_paths,
                     "compaction_reanchor_due": compacted_now,
+                    "principles_refresh_due": principles_refresh_reason is not None,
+                    "principles_refresh_reason": principles_refresh_reason or "",
                     "telemetry_header": header,
                     "watchdog_self_telemetry": watchdog_self_telemetry,
                     "watchdog_reflection_interval": reflection_interval,
@@ -345,10 +417,11 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
                 if is_owner_reflection_turn
                 else "Incremental circuit-breaker check-in"
             )
+            compact_wake_tag = summarize_wake_reasons_compact(effective_wake_reasons, empty="initial")
             watchdog_register_lines = [
                 f"- Target session: `{target_dir}`"
                 + (f" | Managed inner session: `{inner_target_dir}`" if inner_target_dir else ""),
-                f"- Check-in `#{rev_num}` ({mode_tag}) | Wake reasons: {', '.join(f'`{r}`' for r in effective_wake_reasons) or 'initial'}",
+                f"- Check-in `#{rev_num}` ({mode_tag}) | Trigger: {compact_wake_tag}",
                 f"- Active wake policy: {active_policy_txt or 'default'}",
             ]
             if workflow.checkpoint.expected_delta_evidence:
@@ -363,6 +436,7 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
             outbound_prompt = append_working_register_reminder(
                 merge_prompts([user_hdr, review_body]),
                 workflow.session_directory,
+                target_session_directory=target_dir,
                 active_step="watchdog_review",
                 active_member=auditor.get_full_name(),
                 compaction_events=auditor.observed_compaction_events,
@@ -461,17 +535,17 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
             workflow.checkpoint.last_heartbeat_summary = (
                 decision.summary.strip()[:240]
                 if decision.summary.strip()
-                else f"Check-in #{rev_num} (`{decision.action}`, quiet; woke on {', '.join(wake_reasons)[:160]})"
+                else f"Check-in #{rev_num} (`{decision.action}`, quiet; trigger: {summarize_wake_reasons_compact(wake_reasons)[:140]})"
             )
             new_interventions = capture_applied_interventions(
                 action=decision.action,
-                steers=decision.steers,
-                queued_steers=decision.queued_steers,
+                steers=decision.steers_map(),
+                queued_steers=decision.queued_steers_map(),
                 kick_target_member=decision.kick_target_member,
                 summary=decision.summary,
                 invalidate_node_ids=decision.invalidate_node_ids,
                 demote_mature_node_ids=decision.demote_mature_node_ids,
-                role_quotas=decision.role_quotas,
+                role_quotas=decision.role_quotas_map(),
                 intent_ambiguity_notice=decision.intent_ambiguity_notice,
                 pulses=pulses,
                 agent_state_rows=target_state_rows,
@@ -502,6 +576,12 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
                 target_dir,
                 pulses=pulses,
             )
+            post_pacing = await asyncio.to_thread(
+                resolve_session_proportional_pacing,
+                target_dir,
+                active_seconds=float(metrics_now.get("elapsed_seconds") or 0.0) or None,
+                companion_session_directory=inner_target_dir,
+            )
             if decision.next_check_after_seconds is not None:
                 raw_horizon: int | None = (
                     max(
@@ -516,6 +596,7 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
                     target_dir,
                     inner_dir=inner_target_dir,
                     fallback_elapsed_seconds=float(metrics_now.get("elapsed_seconds") or 0.0),
+                    pacing=post_pacing,
                 )
             has_active_work = any(
                 int(metrics_now.get(k) or 0) > 0
@@ -528,15 +609,33 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
                 pulses=pulses,
                 has_active_items=has_active_work,
                 inner_dir=inner_target_dir,
+                pacing=post_pacing,
             )
             now_wall = time.time()
-            workflow.checkpoint.quiet_until_epoch = (
-                now_wall + float(active_policy.min_quiet_seconds)
+            effective_quiet_sec = (
+                round(
+                    float(active_policy.min_quiet_seconds)
+                    * (1.0 if decision.horizon_mode == "tight" else post_pacing.overhead_dilation)
+                )
                 if active_policy.min_quiet_seconds > 0
-                else None
+                else 0
+            )
+            if (
+                post_pacing.remaining_time_seconds is not None
+                and post_pacing.remaining_time_seconds > 90.0
+                and effective_quiet_sec > 0
+            ):
+                effective_quiet_sec = min(
+                    effective_quiet_sec,
+                    max(45, round(post_pacing.remaining_time_seconds * 0.35)),
+                )
+            if resolved_horizon is not None and resolved_horizon > 0 and effective_quiet_sec > 0:
+                effective_quiet_sec = min(effective_quiet_sec, resolved_horizon)
+            workflow.checkpoint.quiet_until_epoch = (
+                now_wall + float(effective_quiet_sec) if effective_quiet_sec > 0 else None
             )
             intervened_targets = [
-                *(list(decision.steers) if decision.action == "preempt_steer" else []),
+                *(list(decision.steers_map()) if decision.action == "preempt_steer" else []),
                 *([decision.kick_target_member] if decision.kick_target_member else []),
             ]
             workflow.checkpoint.update_snoozed_member_steps(
@@ -553,9 +652,54 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
             workflow.checkpoint.expected_delta_evidence = decision.expected_delta_evidence.strip()
             workflow.checkpoint.last_checkin_metrics = metrics_now
             workflow.checkpoint.initial_checkin_done = True
-            workflow.checkpoint.prior_due_reason = ", ".join(effective_wake_reasons)
+            workflow.checkpoint.prior_due_reason = summarize_wake_reasons_compact(
+                effective_wake_reasons, empty="initial"
+            )
             workflow.checkpoint.last_reviewed_tree_digest = current_tree_digest
             workflow.checkpoint.last_reviewed_file_digests = current_file_digests
+            settled_seen = set(workflow.checkpoint.seen_reviewed_settled_ids)
+            reviewed_settled_candidates: list[ExplorationItem] = []
+            for it in target_items:
+                eid = (it.exploration_id or "").strip()
+                if eid and it.status in SETTLED_EXPLORATION_STATUSES:
+                    if eid not in settled_seen:
+                        workflow.checkpoint.seen_reviewed_settled_ids.append(eid)
+                        settled_seen.add(eid)
+                    if eid != BASELINE_ID and (
+                        inner_target_dir is not None or not is_unprobed_draft_retirement(it)
+                    ):
+                        reviewed_settled_candidates.append(it)
+            if reviewed_settled_candidates:
+                workflow.checkpoint.record_seen_settled_candidates(reviewed_settled_candidates)
+            stall_floor = max(1, int(active_policy.frontier_stall_threshold))
+            await asyncio.to_thread(
+                workflow.checkpoint.sync_pool_anomaly_watermarks,
+                target_dir,
+                target_items,
+                stall_step=stall_floor,
+                base_stall_floor=stall_floor,
+                check_closed_door=(inner_target_dir is None),
+                inner=False,
+            )
+            if inner_target_dir is not None:
+                inner_wd_snap = workflow.target_monitor.snapshot(
+                    str(inner_target_dir / WorkflowConfig.SUBWORKFLOWS_DIR_NAME / "sidecar-watchdog")
+                )
+                inner_has_wd = bool(
+                    inner_wd_snap
+                    and inner_wd_snap.exists
+                    and inner_wd_snap.state == WorkflowState.RUNNING.value
+                )
+                await asyncio.to_thread(
+                    workflow.checkpoint.sync_pool_anomaly_watermarks,
+                    inner_target_dir,
+                    inner_items_reviewed,
+                    stall_step=stall_floor * 2 if inner_has_wd else stall_floor,
+                    base_stall_floor=stall_floor,
+                    zero_hw_multiplier=2 if inner_has_wd else 1,
+                    check_closed_door=True,
+                    inner=True,
+                )
             workflow.checkpoint.record_checkin_sample(
                 review_number=rev_num,
                 wall_epoch=now_wall,
@@ -567,12 +711,10 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
                 horizon_seconds=resolved_horizon,
                 wake_reasons=wake_reasons,
             )
-            auditor.note_unit_settled_in_window()
             workflow.save_checkpoint()
             await workflow.rotate_lead_if_needed(
                 auditor,
                 allow_active_worktree_relay=True,
-                expected_wait_seconds=float(resolved_horizon or 0.0),
             )
         finally:
             if not decision_applied and not suppress_watermark_rollback:
@@ -625,13 +767,19 @@ async def maybe_rotate_watchdog_causally(
             faults.append(
                 DeadEndAutopsy(
                     attempted_route="Previous Watchdog oversight posture flagged by outer RSI Supervisor.",
-                    physical_falsification=note[:400],
+                    physical_falsification=note,
                 )
             )
 
     if reset_reasons:
         workflow.checkpoint.reset_for_causal_replacement()
-        await auditor.reset_conversation()
+        joined_reasons = ", ".join(reset_reasons)
+        archive_and_clear_seat_scratchpad(
+            workflow.session_directory,
+            auditor.get_full_name(),
+            reason=joined_reasons,
+        )
+        await auditor.reset_conversation(preserve_heritage=False)
         principle_facts = tuple(
             VerifiedFact(
                 source=str(path),
@@ -643,7 +791,7 @@ async def maybe_rotate_watchdog_causally(
             kind="kick",
             attribution_categories=("stochastic_worker_drift",),
             clarified_stage_goal=(
-                "Re-read `workflows/principles/` and `shared/operator_intent.md`, inspect modified "
+                "Re-read `workflow_runtimes/standards/` and `shared/operator_intent.md`, inspect modified "
                 "workspace modules and call chains in full, and open raw `artifacts/` and execution "
                 "logs directly before every audit verdict."
             ),
@@ -781,9 +929,12 @@ async def apply_watchdog_decision(
             )
 
     steer_hook = getattr(parent, "execute_watchdog_steers", None) if parent is not None else None
+    steers_by_member = decision.steers_map()
+    queued_steers_by_member = decision.queued_steers_map()
+    role_quotas_by_role = decision.role_quotas_map()
     queued_payload = {
-        **(dict(decision.steers) if decision.action == "queue_steer" else {}),
-        **dict(decision.queued_steers),
+        **(steers_by_member if decision.action == "queue_steer" else {}),
+        **queued_steers_by_member,
     }
 
     if decision.action == "observe":
@@ -793,13 +944,13 @@ async def apply_watchdog_decision(
 
     elif decision.action == "preempt_steer" and callable(steer_hook):
         applied_meta["steered_members"] = await steer_hook(
-            decision.steers,
+            steers_by_member,
             sender=auditor.get_full_name(),
             preempt=True,
         )
         report_lines.extend(
             f"- Preempt-steered `{target_member}`: {steer_text}"
-            for target_member, steer_text in decision.steers.items()
+            for target_member, steer_text in steers_by_member.items()
         )
 
     elif decision.action == "kick_respawn" and parent is not None:
@@ -831,7 +982,7 @@ async def apply_watchdog_decision(
         repaired = await repair_hook(
             invalidate_node_ids=decision.invalidate_node_ids,
             demote_mature_node_ids=decision.demote_mature_node_ids,
-            role_quotas=decision.role_quotas,
+            role_quotas=role_quotas_by_role,
             reason=cleaned_summary,
         )
         applied_meta["pool_repair"] = repaired

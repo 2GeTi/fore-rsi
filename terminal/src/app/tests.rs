@@ -412,7 +412,7 @@ fn theme_auto_switch_uses_sibling_map_and_explicit_appearance() {
 
     assert_eq!(app.state.theme_name, "tokyo-night");
     assert!(app.set_host_terminal_appearance_state(
-        Some(crate::terminal_theme::HostAppearance::Light),
+        Some(crate::host_term::theme::HostAppearance::Light),
         true,
     ));
 
@@ -439,7 +439,7 @@ fn theme_auto_switch_applies_custom_overrides_after_active_base() {
     );
 
     app.set_host_terminal_appearance_state(
-        Some(crate::terminal_theme::HostAppearance::Light),
+        Some(crate::host_term::theme::HostAppearance::Light),
         true,
     );
 
@@ -497,7 +497,7 @@ fn theme_auto_switch_layers_active_mode_overrides_last() {
     );
 
     app.set_host_terminal_appearance_state(
-        Some(crate::terminal_theme::HostAppearance::Light),
+        Some(crate::host_term::theme::HostAppearance::Light),
         true,
     );
 
@@ -1275,7 +1275,7 @@ fn terminal_and_agent_targets_treat_terminal_ids_differently() {
 
     assert!(matches!(
         app.resolve_agent_target(&resolved.terminal_id),
-        Err(crate::app::terminal_targets::TerminalTargetError::NotFound { .. })
+        Err(crate::app::titles::terminal_targets::TerminalTargetError::NotFound { .. })
     ));
 }
 
@@ -1297,7 +1297,7 @@ fn agent_target_rejects_a_pane_that_only_has_a_launch_command() {
     assert!(app.resolve_terminal_target(&pane_id).is_ok());
     assert!(matches!(
         app.resolve_agent_target(&pane_id),
-        Err(crate::app::terminal_targets::TerminalTargetError::NotFound { .. })
+        Err(crate::app::titles::terminal_targets::TerminalTargetError::NotFound { .. })
     ));
 }
 
@@ -1387,7 +1387,7 @@ fn terminal_target_reports_missing_target() {
 
     assert_eq!(
         err,
-        crate::app::terminal_targets::TerminalTargetError::NotFound {
+        crate::app::titles::terminal_targets::TerminalTargetError::NotFound {
             target: "missing-agent".into()
         }
     );
@@ -1426,7 +1426,8 @@ fn terminal_target_reports_ambiguous_duplicate_agent_name() {
 
     let err = app.resolve_terminal_target("worker").unwrap_err();
 
-    let crate::app::terminal_targets::TerminalTargetError::Ambiguous { target, candidates } = err
+    let crate::app::titles::terminal_targets::TerminalTargetError::Ambiguous { target, candidates } =
+        err
     else {
         panic!("expected ambiguous terminal target");
     };

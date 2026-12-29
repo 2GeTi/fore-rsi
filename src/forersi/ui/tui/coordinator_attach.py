@@ -25,10 +25,11 @@ from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from pathlib import Path
 
-from forersi.agent_runtimes.base_runtime import member_pane_key
+from forersi.agent_runtimes.pane_state import member_pane_key
 from forersi.config import WorkflowConfig, read_ui_language, ui_language_path
 from forersi.sessions.manager import resolve_session_storage
 from forersi.ui.tui.tui_runner import sanitized_terminal_env
+from forersi.utils.paths import read_json_object
 from forersi.utils.process import BACKGROUND_PROCESS_FLAGS
 from forersi.utils.terminal import (
     list_terminal_panes,
@@ -36,8 +37,8 @@ from forersi.utils.terminal import (
     terminal_executable,
     terminal_session_snapshot,
 )
-from forersi.workflow_runtimes.run_state import WorkflowState
-from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
+from forersi.workflow_runtimes.runtime.workflow_runner import WorkflowRunner
+from forersi.workflow_runtimes.types import WorkflowState
 
 __all__ = [
     "build_coordinator_attach_command",
@@ -105,8 +106,11 @@ def build_coordinator_attach_command(
             +-- `remote_ssh_target` present --> `coordinator_attach --ssh-target <host> ...`
             +---------------------------------> `coordinator_attach --session <name> --session-dir <dir>`
     """
-    raw_record = read_raw_json_record(
-        session_directory / WorkflowConfig.RUNTIME_DIR_NAME / WorkflowConfig.SESSION_RECORD_NAME
+    raw_record = (
+        read_json_object(
+            session_directory / WorkflowConfig.RUNTIME_DIR_NAME / WorkflowConfig.SESSION_RECORD_NAME
+        )
+        or {}
     )
     ssh_target = str(raw_record.get("remote_ssh_target") or "").strip()
     base_command = [
@@ -126,10 +130,13 @@ def build_coordinator_attach_command(
         remote_python = str(raw_record.get("remote_python_executable") or "").strip()
         fallback_remote_session = ""
         if session_directory.parent.name == WorkflowConfig.SUBWORKFLOWS_DIR_NAME:
-            parent_record = read_raw_json_record(
-                session_directory.parent.parent
-                / WorkflowConfig.RUNTIME_DIR_NAME
-                / WorkflowConfig.SESSION_RECORD_NAME
+            parent_record = (
+                read_json_object(
+                    session_directory.parent.parent
+                    / WorkflowConfig.RUNTIME_DIR_NAME
+                    / WorkflowConfig.SESSION_RECORD_NAME
+                )
+                or {}
             )
             fallback_remote_session = str(
                 parent_record.get("remote_session_name") or parent_record.get("session_name") or ""
@@ -456,8 +463,11 @@ def is_session_running_locally(session_directory: Path) -> bool:
 
 def is_mirrored_session_running(mirror_directory: Path) -> bool:
     """Return `True` when the local SSH mirror record reports `state == 'running'`."""
-    raw_record = read_raw_json_record(
-        mirror_directory / WorkflowConfig.RUNTIME_DIR_NAME / WorkflowConfig.SESSION_RECORD_NAME
+    raw_record = (
+        read_json_object(
+            mirror_directory / WorkflowConfig.RUNTIME_DIR_NAME / WorkflowConfig.SESSION_RECORD_NAME
+        )
+        or {}
     )
     return str(raw_record.get("state") or "") == WorkflowState.RUNNING.value
 
@@ -467,17 +477,6 @@ def resolve_default_session_directory(session_name: str) -> Path:
     default_outputs = (Path.cwd() / "outputs").resolve()
     output_root = resolve_session_storage(session_name, default_outputs)
     return (output_root / session_name).resolve()
-
-
-def read_raw_json_record(record_path: Path) -> dict[str, object]:
-    """Read a JSON dictionary from `record_path`, returning `{}` on missing or partial files."""
-    if not record_path.is_file():
-        return {}
-    with suppress(OSError, UnicodeError, json.JSONDecodeError):
-        loaded = json.loads(record_path.read_text(encoding="utf-8"))
-        if isinstance(loaded, Mapping):
-            return dict(loaded)
-    return {}
 
 
 def wait_for_operator_reattach_confirmation(*, remote_disconnected: bool = False) -> bool:

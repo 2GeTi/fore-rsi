@@ -32,6 +32,8 @@ from loguru import logger
 from pydantic import BaseModel, Field
 
 from forersi.agent_runtimes.account_profiles import (
+    AGY_3P_POOL_KEY,
+    GEMINI_FLASH_TIER_TOKENS,
     ISOLATED_PROFILE_HARNESSES,
     SIGNED_OUT_PROFILE_ID,
     SavedAccountProfile,
@@ -41,37 +43,51 @@ from forersi.agent_runtimes.account_profiles import (
     default_harness_config_dir,
     find_claude_cli,
     find_pi_cli,
+    harness_model_matches_quota_key,
+    inspect_profile_directory,
     is_offline_verification_sandbox,
+    is_profile_model_exhausted,
     isolated_profiles_directory,
-    models_match_quota_key,
+    pi_profile_model_tier,
     profile_exhausted_models,
-    read_json_dict,
+    resolve_effective_harness_model,
     resolve_profile_config_dir,
     state_root_for_home,
 )
-from forersi.agent_runtimes.account_profiles.inspection import inspect_profile_directory
-from forersi.agent_runtimes.account_profiles.profiles import pi_profile_model_tier
 from forersi.agent_runtimes.account_profiles.provisioning import (
     is_promoted_profile_dir,
     resolve_effective_profile_id,
+)
+from forersi.agent_runtimes.account_profiles.quota_state import CODEX_SPARK_TIER_TOKENS
+from forersi.agent_runtimes.account_profiles.session_keys import (
+    read_cached_private_json,
+    session_harness_dir,
 )
 from forersi.agent_runtimes.ephemeral import run_headless_cli
 from forersi.agent_runtimes.installation import find_installed_cli
 from forersi.agent_runtimes.pi.quota import pi_balance_keys, query_pi_balances
 from forersi.config import WorkflowConfig, user_state_dir
-from forersi.utils.paths import try_lock_file_nonblocking, unlock_file, write_private_text
-from forersi.workflow_runtimes.session_location import owns_native_harness_storage
-from forersi.workflow_runtimes.subworkflows import resolve_root_owning_session_dir
-from forersi.workflow_runtimes.task_state import normalize_budget_harness_key
+from forersi.sessions.location import owns_native_harness_storage
+from forersi.utils.paths import (
+    read_json_object,
+    try_lock_file_nonblocking,
+    unlock_file,
+    write_private_text,
+)
+from forersi.workflow_runtimes.exploration_pool.task_state import normalize_budget_harness_key
+from forersi.workflow_runtimes.runtime.subworkflows import resolve_root_owning_session_dir
 
 __all__ = [
     "AccountQuota",
     "ProfileRunwayAssessment",
     "QuotaReading",
     "QuotaWindowPolicy",
+    "currency_pool_matches_model",
     "ensure_session_pool_quotas_fresh",
     "evaluate_profile_runway_slack",
+    "has_depleted_model_bucket",
     "is_profile_quota_healthy",
+    "needs_active_quota_refresh",
     "parse_account_windows",
     "peek_cached_account_quota",
     "query_depleted_profile_reset_at",
@@ -83,17 +99,27 @@ __all__ = [
 
 CACHE_SECONDS = 300
 CACHE_JITTER_RANGE: tuple[float, float] = (0.85, 1.20)
+ACTIVE_PROBE_INTERVAL_SECONDS = 900.0
+ACTIVE_PROBE_JITTER_RANGE: tuple[float, float] = (1.0, 1.333)
 DEPLETED_REUSE_SECONDS = 15.0
 DEPLETED_REUSE_JITTER_RANGE: tuple[float, float] = (0.80, 1.30)
 QUERY_TIMEOUT = 25
 URGENT_SHORT_IGNITION_SLACK_SECONDS = 21_600.0
+SUBSCRIPTION_EXPIRY_DRAIN_HORIZON_SECONDS = 604_800.0
+SUBSCRIPTION_EXPIRY_FINAL_GRACE_SECONDS = 172_800.0
+SUBSCRIPTION_EXPIRY_HIGH_QUOTA_FRACTION = 0.20
+SUBSCRIPTION_EXPIRY_STALE_GRACE_SECONDS = 86_400.0
 _DEPLETED_PERCENT_THRESHOLD = 0.5
 _MAX_SNAPSHOT_CACHE_ENTRIES = 256
 
 _GENERIC_POOL_TOKENS: frozenset[str] = frozenset(
     {"weekly", "5h", "daily", "session", "all", "claude", "code", "codex", "3p", "gemini"}
 )
-_GEMINI_FLASH_TIER_TOKENS: frozenset[str] = frozenset({"flash", "lite", "helium", "hydrogen"})
+_POOL_GOVERNED_BUCKET_PROBES: dict[str, tuple[str, ...]] = {
+    "antigravity": ("gemini-pro", "gemini-4-hydrogen", "claude-opus-4-6", "gpt-oss-120b"),
+    "codex": ("gpt-5.4", "gpt-5.3-codex-spark"),
+    "claude": ("claude-sonnet-4-6", "claude-opus-4-6", "claude-haiku-4-5"),
+}
 
 _SNAPSHOT_CACHE_LOCK = threading.RLock()
 _SNAPSHOT_FILE_CACHE: OrderedDict[Path, tuple[int, int, AccountQuota]] = OrderedDict()
@@ -148,7 +174,7 @@ class QuotaWindowPolicy:
 
 @dataclass(frozen=True, slots=True)
 class ProfileRunwayAssessment:
-    """Computed quota runway slack and countdown-ignition state for one candidate profile."""
+    """Computed quota runway slack, countdown-ignition state, and permanent-expiry drain priority."""
 
     profile: SavedAccountProfile
     pi_tier: int
@@ -165,6 +191,62 @@ class ProfileRunwayAssessment:
     needs_long_ignition: bool
     needs_urgent_short_ignition: bool
     active_seat_count: int
+    active_seat_load: float = 0.0
+    subscription_expires_at: float | None = None
+    subscription_expiry_priority: bool = False
+
+
+def _active_subscription_expiry(
+    profile: SavedAccountProfile,
+    *,
+    now: float,
+) -> float | None:
+    """Return `profile.subscription_expires_at` when active or within 24h same-day grace."""
+    raw_exp = profile.subscription_expires_at
+    if raw_exp is None or not math.isfinite(raw_exp):
+        return None
+    if raw_exp + SUBSCRIPTION_EXPIRY_STALE_GRACE_SECONDS <= now:
+        return None
+    return raw_exp
+
+
+def _unprobed_expiry_runway_seconds(policy: QuotaWindowPolicy) -> float:
+    """Return conservative burn runway estimate when a permanently expiring account lacks long-window readings."""
+    if policy.short_to_long_capacity_ratio is not None:
+        return (
+            3.0 * policy.default_short_window_seconds
+            + policy.burn_duration_per_short_window_seconds
+        )
+    return max(
+        policy.default_short_window_seconds,
+        min(
+            policy.default_long_window_seconds * 0.20,
+            4.0 * policy.default_short_window_seconds,
+        ),
+    )
+
+
+def _is_subscription_expiry_priority(
+    subscription_expires_at: float | None,
+    *,
+    long_resets_at: int | None,
+    long_remaining_fraction: float | None,
+    now: float,
+) -> bool:
+    """Return `True` when an account is in its final cycle before permanent cutoff with quota to drain."""
+    if subscription_expires_at is None:
+        return False
+    remaining_s = max(0.0, subscription_expires_at - now)
+    in_final_cycle = remaining_s <= SUBSCRIPTION_EXPIRY_DRAIN_HORIZON_SECONDS or (
+        long_resets_at is not None and subscription_expires_at <= float(long_resets_at)
+    )
+    if not in_final_cycle:
+        return False
+    if long_remaining_fraction is None:
+        return True
+    if remaining_s <= SUBSCRIPTION_EXPIRY_FINAL_GRACE_SECONDS:
+        return long_remaining_fraction > 0.05
+    return long_remaining_fraction >= SUBSCRIPTION_EXPIRY_HIGH_QUOTA_FRACTION
 
 
 # Empirical window parameters:
@@ -221,36 +303,94 @@ def quota_window_policy_for_harness(harness_key: str) -> QuotaWindowPolicy:
     )
 
 
-def quota_pool_matches_model(pool: str, model: str | None) -> bool:
+def _is_codex_spark_label(raw_label: str) -> bool:
+    """Return whether `raw_label` names Codex's independent `Codex Spark` (`bengalfox`) bucket."""
+    tokens = set(re.findall(r"[a-z0-9]+", raw_label.lower()))
+    return bool(tokens & CODEX_SPARK_TIER_TOKENS)
+
+
+def quota_pool_matches_model(
+    pool: str,
+    model: str | None,
+    *,
+    harness: str | None = None,
+) -> bool:
     """Return whether a native quota window `pool` governs `model` without cross-tier false positives."""
     pool_lower = pool.lower().strip()
-    if pool_lower in ("codex", "claude"):
-        return True
-    pool_tokens = set(re.findall(r"[a-z0-9]+", pool_lower))
-    model_clean = (model or "").lower().removesuffix("[1m]").strip()
+    normalized_harness = normalize_budget_harness_key(harness) if harness else ""
+    effective_raw = (model or "").strip()
+    if not effective_raw and normalized_harness:
+        effective_raw = resolve_effective_harness_model(normalized_harness, None)
+    model_clean = effective_raw.lower().removesuffix("[1m]").strip()
     model_tokens = set(re.findall(r"[a-z0-9]+", model_clean))
+    if "bengalfox" in model_tokens:
+        model_tokens = (model_tokens - {"bengalfox"}) | {"spark"}
+
+    pool_tokens = set(re.findall(r"[a-z0-9]+", pool_lower))
+    if "bengalfox" in pool_tokens:
+        pool_tokens = (pool_tokens - {"bengalfox"}) | {"spark"}
+
+    if "spark" in pool_tokens:
+        return "spark" in model_tokens
+    if pool_lower == "codex":
+        return "spark" not in model_tokens and (
+            not model_tokens
+            or not normalized_harness
+            or normalized_harness in ("codex", "pi")
+            or bool(model_tokens & {"codex", "gpt", "o1", "o3", "o4"})
+        )
+    if pool_lower == "claude":
+        return (
+            not model_tokens
+            or not normalized_harness
+            or normalized_harness == "claude"
+            or "claude" in model_tokens
+            or model_clean == AGY_3P_POOL_KEY
+        )
+
     if not model_tokens:
-        if pool_lower == "3p" or pool_lower.startswith("3p-"):
+        if pool_lower == "3p" or pool_lower.startswith(("3p-", "3p_")):
             return False
-        if pool_lower == "gemini" or pool_lower.startswith("gemini-"):
+        if "spark" in pool_tokens or bool(pool_tokens & {"opus", "haiku"}):
+            return False
+        if pool_lower.startswith(("claude-", "claude_")):
+            return False
+        if pool_lower == "gemini" or pool_lower.startswith(("gemini-", "gemini_")):
             extra_tiers = pool_tokens - _GENERIC_POOL_TOKENS
             return not extra_tiers or "pro" in extra_tiers
         return not bool(pool_tokens - _GENERIC_POOL_TOKENS)
-    if pool_lower == "gemini" or pool_lower.startswith("gemini-"):
-        if "gemini" not in model_tokens:
+
+    if claude_tiers := (pool_tokens & {"opus", "sonnet", "haiku"}):
+        if "gemini" in model_tokens or "gemma" in model_tokens:
+            return False
+        return model_clean == AGY_3P_POOL_KEY or bool(claude_tiers & model_tokens)
+
+    if pool_lower == "gemini" or pool_lower.startswith(("gemini-", "gemini_")):
+        if "gemini" not in model_tokens and "gemma" not in model_tokens:
             return False
         extra_tiers = pool_tokens - _GENERIC_POOL_TOKENS
         if not extra_tiers:
             return True
         if "flash" in extra_tiers:
-            return bool(model_tokens & _GEMINI_FLASH_TIER_TOKENS)
+            return bool(model_tokens & GEMINI_FLASH_TIER_TOKENS)
         if "pro" in extra_tiers:
-            return not bool(model_tokens & _GEMINI_FLASH_TIER_TOKENS)
+            return not bool(model_tokens & GEMINI_FLASH_TIER_TOKENS)
         return bool(extra_tiers & model_tokens)
-    if pool_lower == "3p" or pool_lower.startswith("3p-"):
-        if "gemini" in model_tokens:
+    if pool_lower == "3p" or pool_lower.startswith(("3p-", "3p_", "claude-", "claude_")):
+        if "gemini" in model_tokens or "gemma" in model_tokens:
             return False
-        extra_tiers = pool_tokens - {"3p", "weekly", "5h", "daily", "session", "all"}
+        if model_clean == AGY_3P_POOL_KEY:
+            return True
+        extra_tiers = pool_tokens - {
+            "3p",
+            "claude",
+            "code",
+            "weekly",
+            "5h",
+            "daily",
+            "session",
+            "all",
+        }
         return not extra_tiers or bool(extra_tiers & model_tokens)
     extra_tiers = pool_tokens - _GENERIC_POOL_TOKENS
     if extra_tiers:
@@ -301,6 +441,12 @@ async def refresh_account(
                 _reconcile_quota_state_from_readings, normalized, profile_id, cached
             )
             return _overlay_recorded_exhaustion(normalized, profile_id, cached, now=time())
+        prior_snapshot: AccountQuota | None = None
+        with suppress(OSError, ValueError):
+            if path.is_file():
+                candidate_prior = AccountQuota.model_validate_json(path.read_bytes())
+                if candidate_prior.account == key:
+                    prior_snapshot = candidate_prior
         try:
             if normalized == "pi":
                 readings = [
@@ -317,6 +463,22 @@ async def refresh_account(
         now = time()
         valid = [row for row in readings if row.resets_at is None or row.resets_at > now]
         next_probe_after = now + _compute_jittered_ttl_seconds(key, now)
+        if not valid and prior_snapshot is not None:
+            prior_valid = [
+                row
+                for row in prior_snapshot.readings
+                if row.resets_at is None or row.resets_at > now
+            ]
+            if prior_valid:
+                result = AccountQuota(
+                    account=key,
+                    checked=prior_snapshot.checked,
+                    readings=prior_valid,
+                    next_probe_after=next_probe_after,
+                )
+                await asyncio.to_thread(write_private_text, path, result.model_dump_json())
+                _evict_snapshot_cache(path)
+                return _overlay_recorded_exhaustion(normalized, profile_id, result, now=now)
         result = AccountQuota(
             account=key,
             checked=now,
@@ -387,6 +549,118 @@ def is_profile_quota_healthy(
     )
 
 
+def has_depleted_model_bucket(
+    harness_key: str,
+    profile: SavedAccountProfile | None,
+    *,
+    target_models: Sequence[str | None] = (None,),
+    quota_override: AccountQuota | None = None,
+    home: Path | None = None,
+    now: float | None = None,
+    future_resets_out: list[float] | None = None,
+) -> bool:
+    """Return whether `profile` (or `quota_override`) has any depleted bucket matching `target_models`."""
+    normalized = normalize_budget_harness_key(harness_key)
+    base_now = time() if now is None else now
+    prof_id = profile.profile_id if profile is not None else None
+    prof_dir = profile.config_directory if profile is not None else None
+    is_def_prof = (profile.profile_id == "default") if profile is not None else None
+    effective_models = tuple(
+        resolve_effective_harness_model(
+            normalized,
+            tm,
+            profile_id=prof_id,
+            profile_dir=prof_dir,
+            is_default_profile=is_def_prof,
+            home=home,
+        )
+        for tm in target_models
+    )
+    depleted = False
+    if profile is not None:
+        if any(
+            is_profile_model_exhausted(
+                normalized,
+                profile.profile_id,
+                eff_m,
+                now=base_now,
+                home=home,
+            )
+            for eff_m in effective_models
+        ):
+            depleted = True
+        combined_exhausted = dict(profile.exhausted_models)
+        for rec_k, rec_ts in profile_exhausted_models(
+            normalized,
+            profile.profile_id,
+            now=base_now,
+            home=home,
+        ):
+            prior_ts = combined_exhausted.get(rec_k)
+            if rec_k not in combined_exhausted or (
+                rec_ts is not None and (prior_ts is None or rec_ts > prior_ts)
+            ):
+                combined_exhausted[rec_k] = rec_ts
+        for recorded_key, reset_ts in combined_exhausted.items():
+            if (reset_ts is None or reset_ts > base_now) and any(
+                harness_model_matches_quota_key(
+                    normalized,
+                    eff_m,
+                    recorded_key,
+                    profile_id=profile.profile_id,
+                    profile_dir=prof_dir,
+                    is_default_profile=is_def_prof,
+                    home=home,
+                )
+                for eff_m in effective_models
+            ):
+                depleted = True
+                if future_resets_out is not None and reset_ts is not None and reset_ts > base_now:
+                    future_resets_out.append(reset_ts)
+    cached = (
+        quota_override
+        if quota_override is not None
+        else (
+            peek_cached_account_quota(
+                normalized,
+                profile_id=profile.profile_id,
+                home=home,
+                now=base_now,
+            )
+            if profile is not None
+            else None
+        )
+    )
+    if cached is not None:
+        for row in cached.readings:
+            if row.resets_at is not None and row.resets_at <= base_now:
+                continue
+            matched = (
+                any(
+                    quota_pool_matches_model(row.pool, eff_m, harness=normalized)
+                    for eff_m in effective_models
+                )
+                if row.unit == "%"
+                else any(
+                    currency_pool_matches_model(row.pool, eff_m, profile_dir=prof_dir)
+                    for eff_m in effective_models
+                )
+            )
+            if not matched:
+                continue
+            if (row.unit == "%" and row.remaining <= _DEPLETED_PERCENT_THRESHOLD) or (
+                row.unit != "%" and row.remaining <= 0.0
+            ):
+                depleted = True
+                if (
+                    future_resets_out is not None
+                    and row.resets_at is not None
+                    and row.resets_at > base_now
+                ):
+                    future_resets_out.append(float(row.resets_at))
+    return depleted
+
+
 def evaluate_profile_runway_slack(
     harness_key: str,
     profile: SavedAccountProfile,
@@ -394,19 +668,48 @@ def evaluate_profile_runway_slack(
     model: str | None = None,
     lease: _LeaseResetAnchor | None = None,
     active_seat_count: int = 0,
+    active_seat_load: float | None = None,
     home: Path | None = None,
     now: float | None = None,
 ) -> ProfileRunwayAssessment | None:
     """Evaluate `profile`'s compatibility, runway `slack_seconds`, and lazy-countdown ignition state."""
     normalized = normalize_budget_harness_key(harness_key)
     base_now = time() if now is None else now
-    if any(models_match_quota_key(model, key) for key, _ in profile.exhausted_models):
+    effective_seat_load = float(active_seat_count) if active_seat_load is None else active_seat_load
+    is_def_prof = profile.profile_id == "default"
+    effective_model = resolve_effective_harness_model(
+        normalized,
+        model,
+        profile_id=profile.profile_id,
+        profile_dir=profile.config_directory,
+        is_default_profile=is_def_prof,
+        home=home,
+    )
+    if any(
+        harness_model_matches_quota_key(
+            normalized,
+            effective_model,
+            key,
+            profile_id=profile.profile_id,
+            profile_dir=profile.config_directory,
+            is_default_profile=is_def_prof,
+            home=home,
+        )
+        for key, _ in profile.exhausted_models
+    ) or is_profile_model_exhausted(
+        normalized,
+        profile.profile_id,
+        effective_model,
+        now=base_now,
+        home=home,
+    ):
         return None
     pi_tier = pi_profile_model_tier(profile, model) if normalized == "pi" else 0
     if pi_tier is None:
         return None
 
     policy = quota_window_policy_for_harness(normalized)
+    sub_expires_at = _active_subscription_expiry(profile, now=base_now)
     raw_snapshot = _read_raw_cached_account_quota(
         normalized,
         profile_id=profile.profile_id,
@@ -435,14 +738,14 @@ def evaluate_profile_runway_slack(
     if overlaid is not None:
         for row in overlaid.readings:
             if row.unit != "%":
-                if (
-                    row.remaining <= 0.0
-                    and model is not None
-                    and _currency_pool_matches_key(row.pool, model)
+                if row.remaining <= 0.0 and currency_pool_matches_model(
+                    row.pool,
+                    effective_model,
+                    profile_dir=profile.config_directory,
                 ):
                     return None
                 continue
-            if not quota_pool_matches_model(row.pool, model):
+            if not quota_pool_matches_model(row.pool, effective_model, harness=normalized):
                 continue
             if row.resets_at is None or row.resets_at > base_now:
                 active_pct_windows.append(row)
@@ -479,16 +782,34 @@ def evaluate_profile_runway_slack(
         )
         post_ignited_slack: float | None = None
         synth_long_reset: int | None = None
+        unprobed_runway: float | None = None
         if (
             policy.lazy_countdown_ignition
             and locked_post_reset_turn
             and post_reset_turn is not None
         ):
             synth_long_reset = int(post_reset_turn + policy.default_long_window_seconds)
-            post_ignited_slack = max(0.0, float(synth_long_reset) - base_now) - (
+            unprobed_runway = (
                 3.0 * policy.default_short_window_seconds
                 + policy.burn_duration_per_short_window_seconds
             )
+            eff_deadline = (
+                min(float(synth_long_reset), sub_expires_at)
+                if sub_expires_at is not None
+                else float(synth_long_reset)
+            )
+            post_ignited_slack = max(0.0, eff_deadline - base_now) - unprobed_runway
+        elif sub_expires_at is not None and (
+            max(0.0, sub_expires_at - base_now) <= SUBSCRIPTION_EXPIRY_DRAIN_HORIZON_SECONDS
+        ):
+            unprobed_runway = _unprobed_expiry_runway_seconds(policy)
+            post_ignited_slack = max(0.0, sub_expires_at - base_now) - unprobed_runway
+        sub_priority = _is_subscription_expiry_priority(
+            sub_expires_at,
+            long_resets_at=synth_long_reset,
+            long_remaining_fraction=1.0 if synth_long_reset is not None else None,
+            now=base_now,
+        )
         return ProfileRunwayAssessment(
             profile=profile,
             pi_tier=pi_tier,
@@ -500,11 +821,14 @@ def evaluate_profile_runway_slack(
             short_resets_at=None,
             crossed_long_reset_at=crossed_long_reset_at,
             required_short_resets=0,
-            min_runway_seconds=None,
+            min_runway_seconds=unprobed_runway,
             slack_seconds=post_ignited_slack,
             needs_long_ignition=needs_long_ign,
             needs_urgent_short_ignition=False,
             active_seat_count=active_seat_count,
+            active_seat_load=effective_seat_load,
+            subscription_expires_at=sub_expires_at,
+            subscription_expiry_priority=sub_priority,
         )
 
     short_candidates, long_candidates = _partition_short_and_long_windows(active_pct_windows)
@@ -630,9 +954,25 @@ def evaluate_profile_runway_slack(
                     + (lw_k - 1) * short_period_s
                     + tail_frac * policy.burn_duration_per_short_window_seconds
                 )
-            lw_slack = (float(lw_reset) - base_now) - lw_runway if lw_reset is not None else None
+            eff_deadline: float | None = None
+            if lw_reset is not None and sub_expires_at is not None:
+                eff_deadline = min(float(lw_reset), sub_expires_at)
+            elif lw_reset is not None:
+                eff_deadline = float(lw_reset)
+            elif sub_expires_at is not None and (
+                max(0.0, sub_expires_at - base_now) <= SUBSCRIPTION_EXPIRY_DRAIN_HORIZON_SECONDS
+            ):
+                eff_deadline = sub_expires_at
+            lw_slack = (
+                max(0.0, eff_deadline - base_now) - lw_runway
+                if eff_deadline is not None
+                else None
+            )
             long_evals.append((lw_slack, lw_reset, lw_k, lw_runway))
-        elif lw_reset is not None:
+        elif lw_reset is not None or (
+            sub_expires_at is not None
+            and max(0.0, sub_expires_at - base_now) <= SUBSCRIPTION_EXPIRY_DRAIN_HORIZON_SECONDS
+        ):
             dynamic_full_burn_s = max(
                 short_period_s,
                 min(lw_period * 0.20, 4.0 * short_period_s),
@@ -644,7 +984,12 @@ def evaluate_profile_runway_slack(
             ]
             short_choke_wait_s = max(choke_waits, default=0.0)
             lw_runway = eff_lw_rem * dynamic_full_burn_s + short_choke_wait_s
-            lw_slack = (float(lw_reset) - base_now) - lw_runway
+            eff_deadline = (
+                min(float(lw_reset), sub_expires_at)
+                if (lw_reset is not None and sub_expires_at is not None)
+                else (float(lw_reset) if lw_reset is not None else cast(float, sub_expires_at))
+            )
+            lw_slack = max(0.0, eff_deadline - base_now) - lw_runway
             long_evals.append((lw_slack, lw_reset, 0, lw_runway))
 
     if (
@@ -683,8 +1028,13 @@ def evaluate_profile_runway_slack(
             )
             lw_k = 0
             lw_runway = dynamic_full_burn_s
+        eff_synth_deadline = (
+            min(float(synth_reset), sub_expires_at)
+            if sub_expires_at is not None
+            else float(synth_reset)
+        )
         long_evals.append(
-            ((float(synth_reset) - base_now) - lw_runway, synth_reset, lw_k, lw_runway)
+            (max(0.0, eff_synth_deadline - base_now) - lw_runway, synth_reset, lw_k, lw_runway)
         )
 
     with_known_long_slack = [item for item in long_evals if item[0] is not None]
@@ -709,12 +1059,24 @@ def evaluate_profile_runway_slack(
                 if sp_reset is None or sp_reset >= sw_reset
             )
             sw_runway = eff_sw_rem * policy.burn_duration_per_short_window_seconds
-            short_evals.append(((float(sw_reset) - base_now) - sw_runway, sw_reset, sw_runway))
+            eff_sw_deadline = (
+                min(float(sw_reset), sub_expires_at)
+                if sub_expires_at is not None
+                else float(sw_reset)
+            )
+            short_evals.append(
+                (max(0.0, eff_sw_deadline - base_now) - sw_runway, sw_reset, sw_runway)
+            )
         if short_evals:
             slack_s, short_reset, min_runway_s = min(
                 short_evals,
                 key=lambda item: (item[0], item[1]),
             )
+        elif sub_expires_at is not None and (
+            max(0.0, sub_expires_at - base_now) <= SUBSCRIPTION_EXPIRY_DRAIN_HORIZON_SECONDS
+        ):
+            min_runway_s = _unprobed_expiry_runway_seconds(policy)
+            slack_s = max(0.0, sub_expires_at - base_now) - min_runway_s
 
     needs_urgent_short_ignition = bool(
         policy.lazy_countdown_ignition
@@ -722,6 +1084,13 @@ def evaluate_profile_runway_slack(
         and short_unignited
         and slack_s is not None
         and slack_s <= URGENT_SHORT_IGNITION_SLACK_SECONDS
+    )
+
+    sub_priority = _is_subscription_expiry_priority(
+        sub_expires_at,
+        long_resets_at=long_reset,
+        long_remaining_fraction=long_rem,
+        now=base_now,
     )
 
     return ProfileRunwayAssessment(
@@ -740,6 +1109,55 @@ def evaluate_profile_runway_slack(
         needs_long_ignition=needs_long_ignition,
         needs_urgent_short_ignition=needs_urgent_short_ignition,
         active_seat_count=active_seat_count,
+        active_seat_load=effective_seat_load,
+        subscription_expires_at=sub_expires_at,
+        subscription_expiry_priority=sub_priority,
+    )
+
+
+def _active_leased_profile_ids_for_session(
+    normalized: str,
+    session_directory: Path,
+) -> set[str]:
+    """Read actively leased `profile_id`s from `oauth_profiles.json` without importing `oauth_pool`."""
+    pool_path = session_harness_dir(normalized, session_directory) / "oauth_profiles.json"
+    payload = read_cached_private_json(pool_path) if pool_path.is_file() else None
+    if not isinstance(payload, dict) or not isinstance(raw_leases := payload.get("seat_leases"), dict):
+        return set()
+    return {
+        pid
+        for entry in raw_leases.values()
+        if isinstance(entry, dict) and (pid := str(entry.get("profile_id") or "").strip())
+    }
+
+
+def _compute_active_refresh_interval_seconds(account: str, checked: float) -> float:
+    """Return deterministic jittered active-consumption refresh interval in `[15m, 20m]`."""
+    digest = sha256(f"active:{account}:{checked:.3f}".encode()).digest()
+    unit = int.from_bytes(digest[:4], "big") / 0xFFFFFFFF
+    lo, hi = ACTIVE_PROBE_JITTER_RANGE
+    return ACTIVE_PROBE_INTERVAL_SECONDS * (lo + (hi - lo) * unit)
+
+
+def needs_active_quota_refresh(
+    harness_key: str,
+    profile_id: str,
+    *,
+    home: Path | None = None,
+    now: float | None = None,
+) -> bool:
+    """Return `True` in `<0.05ms` when an actively consuming account's cached snapshot is 15–20m stale."""
+    normalized = normalize_budget_harness_key(harness_key)
+    if normalized not in ("antigravity", "codex", "claude"):
+        return False
+    base_now = time() if now is None else now
+    snapshot = _read_raw_cached_account_quota(normalized, profile_id=profile_id, home=home)
+    if snapshot is None or not snapshot.readings:
+        return False
+    if base_now < _effective_next_probe_after(snapshot):
+        return False
+    return (base_now - snapshot.checked) >= _compute_active_refresh_interval_seconds(
+        snapshot.account, snapshot.checked
     )
 
 
@@ -750,30 +1168,16 @@ async def ensure_session_pool_quotas_fresh(
     *,
     model: str | None = None,
     only_profile_ids: Sequence[str] | None = None,
+    active_profile_ids: Sequence[str] | None = None,
     min_checked_at: float = 0.0,
 ) -> None:
-    """Refresh missing or newly-reset quota snapshots on demand one profile at a time with jitter.
+    """Refresh missing, newly-reset, or actively-consuming stale quota snapshots one profile at a time.
 
     Called via `schedule_session_pool_quota_probe` from `AgentRuntime` and `AgentScheduler` (or
-    awaited directly by diagnostic probes). Persists `AccountQuota.next_probe_after` in
-    `<user_state_dir>/subscription_quota/<stem>.json` so empty-reading accounts and unignited 100%
-    idle accounts are never re-polled periodically across turns or host restarts.
-
-    Probe decision & anti-risk flow:
-        validate multi-profile local session & non-sandbox environment
-          --> acquire per-harness `asyncio.Lock` (coalesces concurrent member startups)
-          --> for each non-exhausted target `profile`:
-                read raw on-disk `AccountQuota`
-                  +-- `min_checked_at > 0` (post-reset ignition turn completed):
-                  |     +-- `snapshot.checked >= min_checked_at` --> skip
-                  |     +-> probe once after `0.55..1.45s` jitter
-                  +-> `min_checked_at <= 0` (startup / turn check):
-                        +-- `snapshot is None` --> probe once (guarded by in-memory retry cooldown)
-                        +-- `now < snapshot.next_probe_after` --> skip (persisted cooldown)
-                        +-- no recorded window crossed `resets_at <= now` since `checked` --> skip
-                        +-> window crossed `resets_at <= now` --> probe once after jitter
-          [probe error] --> `refresh_account` logs & writes empty `AccountQuota` with persisted
-                            `next_probe_after` so failed/unsupported CLIs do not loop
+    awaited directly by diagnostic probes). Idle backup accounts and empty-reading CLIs are never
+    periodically polled; actively consuming accounts (leased in `oauth_profiles.json` or listed in
+    `active_profile_ids`) refresh every 15–20 minutes (jittered) while preserving prior valid
+    readings across transient timeouts.
     """
     normalized = normalize_budget_harness_key(harness_key)
     if (
@@ -785,6 +1189,15 @@ async def ensure_session_pool_quotas_fresh(
     if len(profiles) < 2 and not only_profile_ids:
         return
     target_filter = set(only_profile_ids) if only_profile_ids is not None else None
+    active_ids = (
+        set(active_profile_ids)
+        if active_profile_ids is not None
+        else await asyncio.to_thread(
+            _active_leased_profile_ids_for_session,
+            normalized,
+            session_directory,
+        )
+    )
 
     harness_lock = _ON_DEMAND_HARNESS_LOCKS.setdefault(normalized, asyncio.Lock())
     async with harness_lock:
@@ -792,7 +1205,17 @@ async def ensure_session_pool_quotas_fresh(
         for profile in profiles:
             if target_filter is not None and profile.profile_id not in target_filter:
                 continue
-            if any(models_match_quota_key(model, key) for key, _ in profile.exhausted_models):
+            if any(
+                harness_model_matches_quota_key(
+                    normalized,
+                    model,
+                    key,
+                    profile_id=profile.profile_id,
+                    profile_dir=profile.config_directory,
+                    is_default_profile=(profile.profile_id == "default"),
+                )
+                for key, _ in profile.exhausted_models
+            ):
                 continue
             now = time()
             raw_snapshot = await asyncio.to_thread(
@@ -801,6 +1224,8 @@ async def ensure_session_pool_quotas_fresh(
                 profile_id=profile.profile_id,
                 expected_key=profile.quota_account_key or None,
             )
+            requested_ts = min_checked_at if min_checked_at > 0.0 else 0.0
+            active_refresh = False
             if min_checked_at > 0.0:
                 if raw_snapshot is not None and raw_snapshot.checked >= min_checked_at:
                     continue
@@ -811,8 +1236,19 @@ async def ensure_session_pool_quotas_fresh(
                     row.resets_at is not None and raw_snapshot.checked < row.resets_at <= now
                     for row in raw_snapshot.readings
                 )
-                if not has_crossed_window:
+                active_stale = (
+                    profile.profile_id in active_ids
+                    and bool(raw_snapshot.readings)
+                    and (now - raw_snapshot.checked)
+                    >= _compute_active_refresh_interval_seconds(
+                        raw_snapshot.account, raw_snapshot.checked
+                    )
+                )
+                if not has_crossed_window and not active_stale:
                     continue
+                if active_stale:
+                    active_refresh = True
+                    requested_ts = now
 
             cooldown_key = (normalized, profile.profile_id)
             with _SNAPSHOT_CACHE_LOCK:
@@ -822,10 +1258,13 @@ async def ensure_session_pool_quotas_fresh(
 
             if probed_count > 0 or min_checked_at > 0.0:
                 await asyncio.sleep(random.uniform(0.55, 1.45))
+            cooldown_seconds = (
+                ACTIVE_PROBE_INTERVAL_SECONDS * random.uniform(*ACTIVE_PROBE_JITTER_RANGE)
+                if active_refresh
+                else CACHE_SECONDS * random.uniform(0.85, 1.25)
+            )
             with _SNAPSHOT_CACHE_LOCK:
-                _ON_DEMAND_PROBE_COOLDOWNS[cooldown_key] = time() + CACHE_SECONDS * random.uniform(
-                    0.85, 1.25
-                )
+                _ON_DEMAND_PROBE_COOLDOWNS[cooldown_key] = time() + cooldown_seconds
                 _ON_DEMAND_PROBE_COOLDOWNS.move_to_end(cooldown_key)
                 while len(_ON_DEMAND_PROBE_COOLDOWNS) > _MAX_SNAPSHOT_CACHE_ENTRIES:
                     _ON_DEMAND_PROBE_COOLDOWNS.popitem(last=False)
@@ -833,7 +1272,7 @@ async def ensure_session_pool_quotas_fresh(
                 session_directory,
                 normalized,
                 profile_id=profile.profile_id,
-                requested=min_checked_at if min_checked_at > 0.0 else 0.0,
+                requested=requested_ts,
             )
             probed_count += 1
 
@@ -845,6 +1284,7 @@ def schedule_session_pool_quota_probe(
     *,
     model: str | None = None,
     only_profile_ids: Sequence[str] | None = None,
+    active_profile_ids: Sequence[str] | None = None,
     min_checked_at: float = 0.0,
 ) -> asyncio.Task[None] | None:
     """Schedule a non-blocking single-flight background quota refresh off the turn critical path."""
@@ -861,6 +1301,7 @@ def schedule_session_pool_quota_probe(
     except RuntimeError:
         return None
     filter_tuple = tuple(sorted(set(only_profile_ids))) if only_profile_ids is not None else ()
+    active_tuple = tuple(sorted(set(active_profile_ids))) if active_profile_ids is not None else None
     flight_key = (normalized, str(session_directory), filter_tuple)
     existing = _BACKGROUND_PROBE_TASKS.get(flight_key)
     if existing is not None and not existing.done() and min_checked_at <= 0.0:
@@ -875,6 +1316,7 @@ def schedule_session_pool_quota_probe(
                 profiles_snapshot,
                 model=model,
                 only_profile_ids=filter_tuple if only_profile_ids is not None else None,
+                active_profile_ids=active_tuple,
                 min_checked_at=min_checked_at,
             )
         except Exception as error:
@@ -896,15 +1338,16 @@ async def query_depleted_profile_reset_at(
     directory: Path, harness: str, profile_id: str, *, model: str | None = None
 ) -> float | None:
     """Query `quota_monitor` live for `(harness, profile_id)`, coalescing concurrent exhaustion probes."""
+    normalized = normalize_budget_harness_key(harness)
     now = time()
     jittered_reuse = DEPLETED_REUSE_SECONDS * random.uniform(*DEPLETED_REUSE_JITTER_RANGE)
     quota = await refresh_account(
-        directory, harness, profile_id=profile_id, requested=max(0.0, now - jittered_reuse)
+        directory, normalized, profile_id=profile_id, requested=max(0.0, now - jittered_reuse)
     )
-    matched = depleted_matching_resets(quota, model=model, now=now)
+    matched = depleted_matching_resets(quota, model=model, now=now, harness=normalized)
     if not matched and quota is not None and quota.checked < now:
-        quota = await refresh_account(directory, harness, profile_id=profile_id, requested=now)
-        matched = depleted_matching_resets(quota, model=model, now=now)
+        quota = await refresh_account(directory, normalized, profile_id=profile_id, requested=now)
+        matched = depleted_matching_resets(quota, model=model, now=now, harness=normalized)
     return float(max(matched)) if matched else None
 
 
@@ -945,10 +1388,17 @@ def parse_account_windows(harness: str, payload: dict[str, Any]) -> list[QuotaRe
         pools = pools if isinstance(pools, dict) and pools else {"codex": payload.get("rateLimits")}
         for key, pool in pools.items():
             if isinstance(pool, dict):
+                raw_pool_id = str(pool.get("limitId") or key or "codex").strip()
+                raw_limit_name = str(pool.get("limitName") or "").strip()
+                pool_id = (
+                    "codex-spark"
+                    if _is_codex_spark_label(raw_pool_id) or _is_codex_spark_label(raw_limit_name)
+                    else raw_pool_id
+                )
                 for name in ("primary", "secondary"):
                     if isinstance(window := pool.get(name), dict):
                         record(
-                            pool.get("limitId") or key,
+                            pool_id,
                             window.get("windowDurationMins"),
                             window.get("usedPercent"),
                             window.get("resetsAt"),
@@ -995,7 +1445,11 @@ def close_account_lock(handle: BinaryIO, locked: bool) -> None:
 
 
 def depleted_matching_resets(
-    quota: AccountQuota | None, *, model: str | None, now: float
+    quota: AccountQuota | None,
+    *,
+    model: str | None,
+    now: float,
+    harness: str | None = None,
 ) -> list[int]:
     """Extract future `resets_at` timestamps from depleted (`<= 0.5%`) percentage windows matching `model`."""
     if quota is None or not quota.readings:
@@ -1007,7 +1461,7 @@ def depleted_matching_resets(
         and row.remaining <= _DEPLETED_PERCENT_THRESHOLD
         and row.resets_at is not None
         and row.resets_at > now
-        and quota_pool_matches_model(row.pool, model)
+        and quota_pool_matches_model(row.pool, model, harness=harness)
     ]
 
 
@@ -1102,7 +1556,13 @@ def _overlay_recorded_exhaustion(
     home: Path | None = None,
     now: float,
 ) -> AccountQuota:
-    """Overlay active `quota_state.json` `429` exhaustion timestamps onto cached `QuotaReading`s."""
+    """Overlay active `quota_state.json` `429` exhaustion timestamps onto cached `QuotaReading`s.
+
+    Umbrella subscription windows (`gemini-5h`, `claude`, `codex`, `3p-5h`) govern multiple
+    sub-model quota buckets one-way. Only zeroes an umbrella `QuotaReading` when an account-wide
+    `*` exhaustion is recorded or every sub-bucket governed by `row.pool` is exhausted, so a
+    sub-bucket `429` never bleeds backward into sibling model families on the same account.
+    """
     if not snapshot.readings:
         return snapshot
     effective_id = resolve_effective_profile_id(normalized, profile_id, home)
@@ -1112,30 +1572,105 @@ def _overlay_recorded_exhaustion(
     if not exhausted:
         return snapshot
 
+    wildcard_resets = [reset_ts for rec_key, reset_ts in exhausted if rec_key == "*"]
+    probe_models = _POOL_GOVERNED_BUCKET_PROBES.get(normalized, ())
     updated_readings: list[QuotaReading] = []
     changed = False
     for row in snapshot.readings:
-        matching_resets: list[float | None] = []
-        for recorded_key, reset_ts in exhausted:
-            if (
-                row.unit == "%"
-                and (recorded_key == "*" or quota_pool_matches_model(row.pool, recorded_key))
-            ) or (
-                row.unit != "%"
-                and (recorded_key == "*" or _currency_pool_matches_key(row.pool, recorded_key))
-            ):
-                matching_resets.append(reset_ts)
-        if not matching_resets:
+        overlaid_reset = row.resets_at
+        row_depleted = False
+        if wildcard_resets:
+            row_depleted = True
+            known_wild = [int(ts) for ts in wildcard_resets if ts is not None and ts > now]
+            if known_wild or (row.resets_at and row.resets_at > now):
+                overlaid_reset = max(
+                    [
+                        *([row.resets_at] if row.resets_at and row.resets_at > now else []),
+                        *known_wild,
+                    ]
+                )
+        elif row.unit != "%":
+            matching_resets = [
+                reset_ts
+                for rec_key, reset_ts in exhausted
+                if currency_pool_matches_model(row.pool, rec_key)
+            ]
+            if matching_resets:
+                row_depleted = True
+                known_resets = [int(ts) for ts in matching_resets if ts is not None and ts > now]
+                if known_resets or (row.resets_at and row.resets_at > now):
+                    overlaid_reset = max(
+                        [
+                            *([row.resets_at] if row.resets_at and row.resets_at > now else []),
+                            *known_resets,
+                        ]
+                    )
+        else:
+            governed_probes = [
+                rep
+                for rep in probe_models
+                if quota_pool_matches_model(row.pool, rep, harness=normalized)
+            ]
+            if governed_probes:
+                per_probe_unlock: list[int] = []
+                all_governed_exhausted = True
+                for rep in governed_probes:
+                    rep_matches = [
+                        reset_ts
+                        for rec_key, reset_ts in exhausted
+                        if harness_model_matches_quota_key(
+                            normalized,
+                            rep,
+                            rec_key,
+                            profile_id=effective_id,
+                            home=home,
+                        )
+                    ]
+                    if not rep_matches:
+                        all_governed_exhausted = False
+                        break
+                    known_rep = [int(ts) for ts in rep_matches if ts is not None and ts > now]
+                    if known_rep:
+                        per_probe_unlock.append(max(known_rep))
+                if all_governed_exhausted:
+                    row_depleted = True
+                    unlock_ts = min(per_probe_unlock) if per_probe_unlock else None
+                    if unlock_ts is not None or (row.resets_at and row.resets_at > now):
+                        overlaid_reset = max(
+                            [
+                                *([row.resets_at] if row.resets_at and row.resets_at > now else []),
+                                *([unlock_ts] if unlock_ts is not None else []),
+                            ]
+                        )
+            else:
+                pool_tokens = set(re.findall(r"[a-z0-9]+", row.pool.lower()))
+                is_specific_pool = bool(pool_tokens - _GENERIC_POOL_TOKENS)
+                if is_specific_pool:
+                    matching_resets = [
+                        reset_ts
+                        for rec_key, reset_ts in exhausted
+                        if quota_pool_matches_model(row.pool, rec_key, harness=normalized)
+                    ]
+                    if matching_resets:
+                        row_depleted = True
+                        known_resets = [
+                            int(ts) for ts in matching_resets if ts is not None and ts > now
+                        ]
+                        if known_resets or (row.resets_at and row.resets_at > now):
+                            overlaid_reset = max(
+                                [
+                                    *(
+                                        [row.resets_at]
+                                        if row.resets_at and row.resets_at > now
+                                        else []
+                                    ),
+                                    *known_resets,
+                                ]
+                            )
+
+        if not row_depleted:
             updated_readings.append(row)
             continue
-        known_resets = [int(ts) for ts in matching_resets if ts is not None and ts > now]
-        overlaid_reset = (
-            max(
-                [*([row.resets_at] if row.resets_at and row.resets_at > now else []), *known_resets]
-            )
-            if (known_resets or (row.resets_at and row.resets_at > now))
-            else row.resets_at
-        )
         if row.remaining > 0.0 or overlaid_reset != row.resets_at:
             updated_readings.append(
                 row.model_copy(update={"remaining": 0.0, "resets_at": overlaid_reset})
@@ -1185,8 +1720,11 @@ def local_session(directory: Path, root_session_directory: Path | None = None) -
     """Use the enclosing run's state while keeping both views local to this host."""
     directory = directory.resolve()
     root = resolve_root_owning_session_dir(root_session_directory or directory)
-    record = read_json_dict(
-        root / WorkflowConfig.RUNTIME_DIR_NAME / WorkflowConfig.SESSION_RECORD_NAME
+    record = (
+        read_json_object(
+            root / WorkflowConfig.RUNTIME_DIR_NAME / WorkflowConfig.SESSION_RECORD_NAME
+        )
+        or {}
     )
     if record.get("state") not in ("running", "stopped", "failed", "interrupted"):
         return False
@@ -1304,10 +1842,25 @@ def _quota_snapshot_stem(normalized: str, profile_id: str | None) -> str:
     )
 
 
-def _currency_pool_matches_key(pool: str, recorded_key: str) -> bool:
-    """Return whether a currency balance `pool` (`deepseek`, `openrouter/key`) covers `recorded_key`."""
+def currency_pool_matches_model(
+    pool: str,
+    model: str | None,
+    *,
+    profile_dir: Path | None = None,
+) -> bool:
+    """Return whether a currency balance `pool` (`deepseek`, `openrouter/key`) governs `model`.
+
+    When `model` is omitted on a Pi profile, inspects `settings.json`'s `defaultProvider` so unused
+    `$0` third-party API balances never mark an OAuth subscription profile (`google-ai-ultra`,
+    `openai-codex`, etc.) depleted or cooling.
+    """
+    effective_key = (model or "").strip()
+    if not effective_key and profile_dir is not None:
+        effective_key = str(
+            (read_json_object(profile_dir / "settings.json") or {}).get("defaultProvider") or ""
+        ).strip()
     provider = pool.split("/", 1)[0].strip().lower()
-    key_lower = recorded_key.strip().lower()
+    key_lower = effective_key.lower()
     if not provider or not key_lower:
         return False
     if provider in ("moonshotai", "moonshotai-cn"):
@@ -1317,13 +1870,20 @@ def _currency_pool_matches_key(pool: str, recorded_key: str) -> bool:
     return key_lower == provider or key_lower.startswith(f"{provider}/")
 
 
-def _readings_prove_key_recovered(readings: list[QuotaReading], recorded_key: str) -> bool:
+def _readings_prove_key_recovered(
+    readings: list[QuotaReading],
+    recorded_key: str,
+    *,
+    harness: str | None = None,
+) -> bool:
     """Return `True` when every matching window in `readings` is non-depleted (`> 0.5%` or `> 0`)."""
     pct_matches = [
         row
         for row in readings
         if row.unit == "%"
-        and (recorded_key == "*" or quota_pool_matches_model(row.pool, recorded_key))
+        and (
+            recorded_key == "*" or quota_pool_matches_model(row.pool, recorded_key, harness=harness)
+        )
     ]
     if pct_matches:
         return all(row.remaining > _DEPLETED_PERCENT_THRESHOLD for row in pct_matches)
@@ -1331,7 +1891,8 @@ def _readings_prove_key_recovered(readings: list[QuotaReading], recorded_key: st
         row
         for row in readings
         if row.unit != "%"
-        and (recorded_key == "*" or _currency_pool_matches_key(row.pool, recorded_key))
+        and recorded_key != "*"
+        and currency_pool_matches_model(row.pool, recorded_key)
     ]
     if bal_matches:
         return all(row.remaining > 0.0 for row in bal_matches)
@@ -1384,12 +1945,19 @@ def _reconcile_quota_state_from_readings(
                         target_ids.append(entry_dir.name)
 
     for target_pid in target_ids:
-        for recorded_key, _ in profile_exhausted_models(normalized, target_pid, now=quota.checked):
-            if _readings_prove_key_recovered(quota.readings, recorded_key):
+        exhausted = profile_exhausted_models(
+            normalized,
+            target_pid,
+            include_auth_expired=False,
+            now=quota.checked,
+        )
+        for recorded_key, _ in exhausted:
+            if _readings_prove_key_recovered(quota.readings, recorded_key, harness=normalized):
                 clear_profile_quota_exhaustion(
                     normalized,
                     target_pid,
                     exact_key=recorded_key,
+                    preserve_auth_expired=True,
                     max_exhausted_at=quota.checked,
                     now=quota.checked,
                 )

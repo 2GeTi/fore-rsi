@@ -18,8 +18,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from urllib.parse import quote
 
-from forersi.agent_runtimes.account_profiles import QUOTA_RESET_ETA_RE, compact_reset_eta
-from forersi.agent_runtimes.usage import (
+from forersi.agent_runtimes.usage.store import localize_role_noun
+from forersi.agent_runtimes.usage.summary import (
     SessionUsageSummary,
     TokenUsage,
     collect_session_usage,
@@ -27,11 +27,10 @@ from forersi.agent_runtimes.usage import (
     format_usd,
     session_overhead_usage,
 )
-from forersi.agent_runtimes.usage_store import localize_role_noun
 from forersi.config import WorkflowConfig
+from forersi.utils.math_text import contains_cjk
 from forersi.utils.paths import replace_path, write_private_text
 from forersi.utils.prompt_renderer import render_prompt
-from forersi.utils.text import contains_cjk
 from forersi.workflow_runtimes.exploration_pool import (
     ACTIVE_EXPLORATION_STATUSES,
     PROGRESS_FILENAME,
@@ -42,18 +41,16 @@ from forersi.workflow_runtimes.exploration_pool import (
     format_seconds,
     summarize_execution_efficiency,
 )
-from forersi.workflow_runtimes.knowledge_store import KnowledgeEntry, KnowledgeStore
-from forersi.workflow_runtimes.oversight_spend import resolve_effective_session_budget_and_usage
-from forersi.workflow_runtimes.quota_recovery import (
-    AUTH_STOP_KEYWORDS,
-    ROLLING_QUOTA_KEYWORDS,
-    is_controlled_operator_stop_reason,
-    is_parent_controlled_sidecar_stop_reason,
-    parse_quota_stop_actor_and_model,
+from forersi.workflow_runtimes.exploration_pool.task import TaskBudgets
+from forersi.workflow_runtimes.exploration_pool.task_state import (
+    ReferenceLandmark,
+    read_reference_landmarks,
 )
-from forersi.workflow_runtimes.task import TaskBudgets
-from forersi.workflow_runtimes.task_state import ReferenceLandmark, read_reference_landmarks
-from forersi.workflow_runtimes.watchdog_reports import WatchdogReports
+from forersi.workflow_runtimes.knowledge.store import KnowledgeEntry, KnowledgeStore
+from forersi.workflow_runtimes.monitoring.budget_pacing import (
+    resolve_effective_session_budget_and_usage,
+)
+from forersi.workflow_runtimes.monitoring.watchdog_reports import WatchdogReports
 
 from . import (
     BASELINE_ID,
@@ -66,6 +63,7 @@ from . import (
     format_catalog_external_anchor_clauses,
     format_catalog_unbeaten_streak,
     format_improvement_percent,
+    format_report_outcome,
     group_measurements,
     improvement_percent,
     match_active_landmarks_for_key,
@@ -145,6 +143,35 @@ def write_task_report(
         current_elapsed_seconds=usage.active_seconds,
     )
     groups = comparable_groups(items, groups)
+    canonical_base_sigs = {
+        (
+            obs.measurement.metric.strip().lower(),
+            obs.measurement.unit.strip().lower(),
+            f"{float(obs.measurement.value):.6g}",
+        )
+        for obs_list in groups.values()
+        for obs in obs_list
+        if obs.exploration_id == BASELINE_ID
+        and obs.measurement.status == "valid"
+        and obs.measurement.value is not None
+    }
+    groups = {
+        k: obs_list
+        for k, obs_list in groups.items()
+        if any(obs.exploration_id != BASELINE_ID for obs in obs_list)
+        or any(obs.measurement.status == "valid" for obs in obs_list)
+        or not all(
+            obs.measurement.value is not None
+            and not (obs.measurement.scope and obs.measurement.scope.strip().lower() != "global")
+            and (
+                obs.measurement.metric.strip().lower(),
+                obs.measurement.unit.strip().lower(),
+                f"{float(obs.measurement.value):.6g}",
+            )
+            in canonical_base_sigs
+            for obs in obs_list
+        )
+    }
     is_zh = contains_cjk(goal)
     paused = bool(outcome)
     explorations = build_report_exploration_rows(
@@ -214,8 +241,13 @@ def write_task_report(
             explorations,
             leader_ids=leader_ids,
         )
-        metric_progress = build_metric_progress_rows(catalog_entries, is_zh=is_zh)
-        has_external_landmarks = any(bool(row.get("external")) for row in metric_progress)
+        canonical_catalog = [e for e in catalog_entries if e.is_canonical_series]
+        scoped_catalog = [e for e in catalog_entries if not e.is_canonical_series]
+        metric_progress = build_metric_progress_rows(canonical_catalog, is_zh=is_zh)
+        scoped_ladder_progress = build_metric_progress_rows(scoped_catalog, is_zh=is_zh)
+        has_external_landmarks = any(
+            bool(row.get("external")) for row in (*metric_progress, *scoped_ladder_progress)
+        )
         eff_budget = resolve_effective_session_budget_and_usage(directory, own_usage=usage)
         efficiency_cost = build_efficiency_cost_context(
             usage,
@@ -225,7 +257,13 @@ def write_task_report(
             budgets=eff_budget.budgets,
             combined_usage=eff_budget.combined_usage if eff_budget.is_coupled else None,
         )
-        knowledge_entries = format_knowledge_report_entries(directory, list(resolved_kb.list_all()))
+        session_kb_entries = format_knowledge_report_entries(
+            directory, list(resolved_kb.list_session())
+        )
+        mounted_kb_summary = format_mounted_knowledge_summary(
+            list(resolved_kb.list_packages()),
+            is_zh=is_zh,
+        )
         watchdog_paths = WatchdogReports(directory).list()
         latest_watchdog = (
             {
@@ -252,11 +290,13 @@ def write_task_report(
                 "operator_blocker": operator_blocker,
                 "latest_watchdog": latest_watchdog,
                 "metric_progress": metric_progress,
+                "scoped_ladder_progress": scoped_ladder_progress,
                 "has_external_landmarks": has_external_landmarks,
                 "efficiency_cost": efficiency_cost,
                 "explorations": displayed_explorations,
                 "total_explorations_count": len(explorations),
-                "knowledge_entries": knowledge_entries,
+                "knowledge_entries": session_kb_entries,
+                "mounted_knowledge_summary": mounted_kb_summary,
                 "comparisons": comparisons,
                 "condition_tables": condition_tables,
                 "markdown_cell": escape_markdown_cell,
@@ -267,7 +307,8 @@ def write_task_report(
             for asset in staging.iterdir():
                 active_files.add(asset.name)
                 replace_path(asset, assets_directory / asset.name)
-        write_private_text(report_path, contents.rstrip() + "\n")
+        normalized_contents = re.sub(r"\n{3,}", "\n\n", contents).rstrip() + "\n"
+        write_private_text(report_path, normalized_contents)
         if assets_directory.is_dir():
             for existing in assets_directory.iterdir():
                 if (
@@ -317,40 +358,6 @@ def format_report_metric_value(value: object) -> str:
             return f"{value:.4f}".rstrip("0").rstrip(".")
         return f"{value:.4g}"
     return str(value)
-
-
-def format_report_outcome(outcome: str | None, *, is_zh: bool) -> str | None:
-    """Localize raw English runtime pause/stop messages cleanly inside Chinese `report.md` snapshots."""
-    if outcome is None:
-        return None
-    cleaned = " ".join(outcome.split())
-    if not cleaned or not is_zh or contains_cjk(cleaned):
-        return outcome.strip()
-    lower = cleaned.lower()
-    if is_parent_controlled_sidecar_stop_reason(cleaned):
-        return "伴随子工作流已随父会话受控停用，检查点已保存。"
-    if lower.startswith(("stopped by user", "stopped from ui")):
-        return "已手动停止会话。"
-    if is_controlled_operator_stop_reason(cleaned):
-        return "已按用户请求暂停，检查点已保存。"
-    if "per-harness budget reached" in lower or any(
-        keyword in lower for keyword in ROLLING_QUOTA_KEYWORDS
-    ):
-        _, model_name = parse_quota_stop_actor_and_model(cleaned)
-        eta_match = QUOTA_RESET_ETA_RE.search(cleaned)
-        eta_text = compact_reset_eta(eta_match.group(1)) if eta_match else ""
-        eta_note = f"（预计 {eta_text} 后重置）" if eta_text else ""
-        prefix = f"{model_name} 模型额度已用尽" if model_name else "当前模型额度已用尽"
-        return (
-            f"{prefix}{eta_note}，检查点已保存，额度恢复或切换模型后可运行 `forersi resume` 继续。"
-        )
-    if any(keyword in lower for keyword in AUTH_STOP_KEYWORDS):
-        return "当前运行后端需要完成登录授权，登录后可运行 `forersi resume` 从断点恢复。"
-    if "time budget" in lower or "time limit" in lower or "deadline" in lower:
-        return "已达到设定的运行时长上限，会话已保存并暂停。"
-    if "cost budget" in lower or "token budget" in lower or "budget reached" in lower:
-        return "已达到设定的费用或 Token 预算上限，会话已保存并暂停。"
-    return f"运行暂停：{cleaned}"
 
 
 def build_report_exploration_rows(
@@ -458,7 +465,7 @@ def render_comparisons(
             if is_zh
             else ("Higher is better" if direction == "higher" else "Lower is better")
         )
-        title = f"{condition} · {metric} ({unit})"
+        title = f"{condition} / {metric} ({unit})" if unit else f"{condition} / {metric}"
         stem = stems_by_key[key]
         baseline = comparison_baseline(observations, baseline_index)
         baseline_source = baseline.source.exploration_id if baseline is not None else None
@@ -473,7 +480,7 @@ def render_comparisons(
             unit=unit,
             reference_lines=matched_refs,
         )
-        chart_title = f"{title} · {objective}"
+        chart_title = f"{title} ({objective})"
         milestones, search = render_progress_charts(
             staging,
             stem,
@@ -576,14 +583,23 @@ def build_metric_progress_rows(
     for entry in entries:
         arrow = "↑" if entry.direction == "higher" else "↓"
         unit_lbl = f" ({entry.unit})" if entry.unit else ""
-        label = f"{entry.condition} · {entry.metric}{unit_lbl} {arrow}"
+        scope_prefix = (
+            f"[{entry.scope}] " if entry.scope and entry.scope.lower() != "global" else ""
+        )
+        label = f"{scope_prefix}{entry.condition} / {entry.metric}{unit_lbl} {arrow}"
 
         if entry.baseline_value is not None:
-            src_note = (
-                f" ({entry.baseline_source})"
-                if entry.baseline_source and entry.baseline_source != "#0"
-                else ""
-            )
+            raw_src = (entry.baseline_source or "").strip()
+            if raw_src and raw_src != "#0":
+                if is_zh:
+                    clean_src = raw_src.replace(" (reference)", "，参考")
+                    clean_src = re.sub(r"\s*\(([^()]+)\)", r"，\1", clean_src)
+                    src_note = f"（{clean_src}）"
+                else:
+                    clean_src = re.sub(r"\s*\(([^()]+)\)", r", \1", raw_src)
+                    src_note = f" ({clean_src})"
+            else:
+                src_note = ""
             baseline_cell = f"{format_report_metric_value(entry.baseline_value)}{src_note}"
         elif entry.baseline_settled:
             baseline_cell = "#0 未测此项" if is_zh else "not measured on #0"
@@ -788,7 +804,7 @@ def build_efficiency_cost_context(
     if exec_eff is not None and exec_eff.total_runs > 0:
         eff_txt = exec_eff.format_summary(is_zh=is_zh)
         bullets.append(
-            f"实验启动与热复用：{eff_txt}" if is_zh else f"Evaluation launch & reuse: {eff_txt}"
+            f"评测复用与耗时：{eff_txt}" if is_zh else f"Evaluation reuse and timing: {eff_txt}"
         )
 
     tot = usage.total
@@ -804,7 +820,7 @@ def build_efficiency_cost_context(
                 else ""
             )
             bullets.append(
-                f"LLM Token 用量：{tok_str}（{tot.turns} 次调用 · "
+                f"LLM Token 用量：{tok_str}（{tot.turns} 次调用，"
                 f"未缓存输入 {format_token_count(tot.input_tokens)}、"
                 f"缓存命中 {format_token_count(tot.cache_read_tokens)}{write_clause}、"
                 f"输出 {format_token_count(tot.output_tokens)}，缓存命中率 {hit}）"
@@ -816,10 +832,10 @@ def build_efficiency_cost_context(
                 else ""
             )
             bullets.append(
-                f"LLM token usage: {tok_str} ({tot.turns} calls · "
+                f"LLM token usage: {tok_str} ({tot.turns} calls, "
                 f"{format_token_count(tot.input_tokens)} uncached input, "
                 f"{format_token_count(tot.cache_read_tokens)} cache read{write_clause}, "
-                f"{format_token_count(tot.output_tokens)} output; {hit} cache hit)"
+                f"{format_token_count(tot.output_tokens)} output, {hit} cache hit)"
             )
         if tot.has_cost or usage.unpriced_models:
             cost_str = (
@@ -917,7 +933,10 @@ def build_efficiency_cost_context(
         overhead = session_overhead_usage(usage)
         if overhead.total_tokens > 0 or overhead.cost_usd > 0.0:
             node_rows.append(
-                format_usage_row("会话公共开销" if is_zh else "Session overhead", overhead)
+                format_usage_row(
+                    "公共协调与审核开销" if is_zh else "Shared coordination overhead",
+                    overhead,
+                )
             )
     return {
         "bullets": bullets,
@@ -1036,6 +1055,28 @@ def experiment_outcome(item: ExplorationItem, *, is_zh: bool = False, paused: bo
     if item.status in {"rejected", "retired", "mature"}:
         return "未测量" if is_zh else "Not measured"
     return ("待测量" if is_zh else "Not measured") + expected_preview
+
+
+def format_mounted_knowledge_summary(
+    entries: Sequence[KnowledgeEntry],
+    *,
+    is_zh: bool,
+) -> str | None:
+    """Format a compact one-line summary of mounted reference knowledge packages for `report.md`."""
+    if not entries:
+        return None
+    pkg_counts = Counter(entry.package_name or entry.category_title for entry in entries)
+    shown_pkgs = [
+        f"`{name}` ({count})" for name, count in pkg_counts.most_common(4) if name
+    ]
+    more = len(pkg_counts) - len(shown_pkgs)
+    pkg_text = ("、".join(shown_pkgs) if is_zh else ", ".join(shown_pkgs)) + (
+        (f" 等另 {more} 个知识包" if is_zh else f" (+{more} more)") if more > 0 else ""
+    )
+    total = len(entries)
+    if is_zh:
+        return f"已挂载参考知识：共 {total} 张卡片（{pkg_text}），详见 `runtime/knowledge/`。"
+    return f"Mounted reference knowledge: {total} cards across {pkg_text} (see `runtime/knowledge/`)."
 
 
 def format_knowledge_report_entries(

@@ -16,17 +16,17 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from forersi.agent_runtimes.usage_store import (
+from forersi.agent_runtimes.usage.store import (
     decode_member_entry,
     parse_member_seat_and_generation,
 )
 from forersi.config import WorkflowConfig
 from forersi.utils.paths import write_private_text
-from forersi.workflow_runtimes.deterministic_evaluator import (
+from forersi.workflow_runtimes.evaluation.ladder import (
     DeterministicEvalContract,
     ReadonlyIntegrityManifest,
 )
-from forersi.workflow_runtimes.experiment_report import ExecutionMode
+from forersi.workflow_runtimes.evaluation.report import ExecutionMode
 from forersi.workflow_runtimes.workgroup import InboxNoticeCheckpoint
 
 __all__ = [
@@ -39,9 +39,11 @@ __all__ = [
     "InboxNoticeCheckpoint",
     "InterruptedRunCheckpoint",
     "NextAction",
+    "PendingConclusionCheckpoint",
     "TargetProfileStudyMode",
     "TaskDefaultWorkflowCheckpoint",
     "checkpoint_file_path",
+    "is_canonical_evaluation_mode",
     "load_checkpoint",
     "save_checkpoint",
 ]
@@ -50,7 +52,20 @@ CHECKPOINT_FILENAME = "checkpoint.json"
 EXPLORERS_WORKGROUP_NAME = "explorers"
 EXPERIMENTERS_WORKGROUP_NAME = "experimenters"
 
-type EvaluationMode = Literal["screen", "full"]
+type EvaluationMode = str
+
+
+def is_canonical_evaluation_mode(
+    mode: str | None,
+    contract: DeterministicEvalContract | None = None,
+) -> bool:
+    """Return `True` when `mode` targets top-level canonical formal evaluation (`'full'`/`'canonical'`)."""
+    cleaned = (mode or "").strip()
+    if contract is not None:
+        return contract.is_canonical_mode(cleaned or "full")
+    return cleaned.lower() in ("", "full", "canonical")
+
+
 type TargetProfileStudyMode = Literal[
     "cold_start",
     "calibrate_baseline",
@@ -67,6 +82,19 @@ type NextAction = Literal[
 ]
 
 
+class PendingConclusionCheckpoint(BaseModel):
+    """Serializable pending `BLIND_CHECK` conclusion preserved across resumable faults and pauses."""
+
+    model_config = ConfigDict(extra="ignore", frozen=True)
+
+    exploration_id: str
+    action: NextAction
+    analysis_summary: str
+    adopted_conditions: tuple[str, ...] = ()
+    publish: bool = True
+    reusable_contributions: tuple[str, ...] | None = None
+
+
 class ExplorerSlotCheckpoint(BaseModel):
     """Saved identity and explicit small-step state position for one `ExplorerSlot`."""
 
@@ -80,6 +108,7 @@ class ExplorerSlotCheckpoint(BaseModel):
     dormant: bool = False
     no_viable_direction_parked: bool = False
     prenode_settled_at_elapsed: float = 0.0
+    pending_conclusion: PendingConclusionCheckpoint | None = None
 
 
 class InterruptedRunCheckpoint(BaseModel):
@@ -115,6 +144,7 @@ class DeterministicSchedulerCheckpoint(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
     contract: DeterministicEvalContract | None = None
+    contract_owner: str | None = None
     readonly_manifest: ReadonlyIntegrityManifest | None = None
     fault_reason: str | None = None
     resident_topology_by_group: dict[str, str] = Field(default_factory=dict)
@@ -142,10 +172,10 @@ class TaskDefaultWorkflowCheckpoint(BaseModel):
     watchdog_reflection_interval_override: int | None = None
     exploration_policy_revision: int = 0
     suggested_orthogonal_tracks: int = 0
+    deterministic_scheduler: DeterministicSchedulerCheckpoint | None = None
     last_infra_frontier_id: str | None = None
     proactive_infra_ready: bool = False
     proactive_infra_settled_eval_count: int = 0
-    deterministic_scheduler: DeterministicSchedulerCheckpoint | None = None
     requested_directions: list[str] = Field(default_factory=list)
     experimenter_pool_agents: list[str] = Field(default_factory=list)
     experiment_resource_units: dict[str, str] = Field(default_factory=dict)
@@ -164,6 +194,11 @@ class TaskDefaultWorkflowCheckpoint(BaseModel):
     pending_closeout_is_finish: bool = False
     coordinator_decision_log: list[str] = Field(default_factory=list)
     coordinator_open_watchpoints: list[str] = Field(default_factory=list)
+    authorized_worker_concurrency_cap: int | None = None
+    authorized_worker_concurrency_cap_revision: int = 0
+    post_baseline_ratio_reviewed: bool = False
+    last_team_ratio_rebalance_elapsed: float | None = None
+    last_team_ratio_review_elapsed: float | None = None
 
     @field_validator("queued_experiments", mode="before")
     @classmethod
@@ -178,7 +213,8 @@ class TaskDefaultWorkflowCheckpoint(BaseModel):
                     normalized.append((cleaned, "full"))
             elif isinstance(entry, (list, tuple)) and len(entry) == 2:
                 eid = str(entry[0]).strip()
-                mode = entry[1] if entry[1] in ("screen", "full") else "full"
+                raw_mode = str(entry[1]).strip() if entry[1] is not None else ""
+                mode = raw_mode or "full"
                 if eid:
                     normalized.append((eid, mode))
             else:

@@ -12,13 +12,13 @@ from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from pathlib import Path
 
+from forersi.workflow_runtimes.evaluation.metrics import format_landmark_number
 from forersi.workflow_runtimes.exploration_pool import (
     ACTIVE_EXPLORATION_STATUSES,
     ExplorationItem,
     collect_workspace_code_footprint,
 )
-from forersi.workflow_runtimes.metric_comparisons import format_landmark_number
-from forersi.workflow_runtimes.workspace_provisioning import is_populated_checkout_directory
+from forersi.workflow_runtimes.workspaces.provisioning import is_populated_checkout_directory
 
 from . import (
     BASELINE_ID,

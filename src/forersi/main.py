@@ -72,7 +72,7 @@ async def main(args: Sequence[str] | None = None) -> None:
 
     # Import session host and TUI modules only on the interactive/detached workflow launch route.
     from forersi.sessions.host import resume_existing_workflow, run_new_workflow
-    from forersi.ui.tui.work_progress.work_progress_runtime import (
+    from forersi.ui.tui.work_progress.runtime import (
         consume_staged_runtime_pythonpath,
     )
 
@@ -83,17 +83,17 @@ async def main(args: Sequence[str] | None = None) -> None:
         stop_inactive_session,
         stop_session,
     )
+    from forersi.sessions.portability import (
+        ResolvedSessionTarget,
+        inspect_cli_session_target,
+        materialize_cli_session_target,
+    )
     from forersi.ui.tui.host_terminal import maybe_handoff_to_gpu_terminal
     from forersi.ui.tui.tui_runner import (
         TuiRunner,
         nested_forersi_blocked,
     )
-    from forersi.workflow_runtimes.session_portability import (
-        ResolvedSessionTarget,
-        inspect_cli_session_target,
-        materialize_cli_session_target,
-    )
-    from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
+    from forersi.workflow_runtimes.runtime.workflow_runner import WorkflowRunner
 
     if not config.detach:
         if not (sys.stdin.isatty() and sys.stdout.isatty()):
@@ -226,7 +226,7 @@ async def dispatch_workflow_check(
     """
     from forersi.logging import setup_logging
     from forersi.sessions.manager import read_session_bindings
-    from forersi.workflow_runtimes.session_portability import inspect_cli_session_target
+    from forersi.sessions.portability import inspect_cli_session_target
     from forersi.workflow_runtimes.workflow_check import (
         format_walkthrough_terminal_report,
         run_workflow_cognitive_check,
@@ -340,7 +340,7 @@ async def dispatch_local_session_action(
         stop_session,
         unbind_session_storage,
     )
-    from forersi.workflow_runtimes.session_portability import inspect_cli_session_target
+    from forersi.sessions.portability import inspect_cli_session_target
 
     setup_logging(config.logging)
     if config.session_action == "list":
@@ -390,7 +390,7 @@ def validate_session_launch_state(
 ) -> None:
     """Verify existing vs new session invariants before allocating terminal or host processes."""
     # Lazy-import `WorkflowRunner` after `parse_args` fast-exit paths.
-    from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
+    from forersi.workflow_runtimes.runtime.workflow_runner import WorkflowRunner
 
     if saved and (
         config.session_action == "run" or (config.detach and config.session_action is None)
@@ -405,10 +405,8 @@ def validate_session_launch_state(
         )
     if not saved and config.session_action == "resume":
         usage_error(f"Session {name!r} does not exist.")
-    if config.workflow.account_profiles:
+    if config.workflow.account_profiles or config.workflow.entry_effort is not None:
         import json
-
-        from forersi.agent_runtimes.session_profiles import validate_cli_account_profile_specs
 
         effective_harness = config.workflow.harness_or_default
         if saved and config.workflow.harness is None:
@@ -422,13 +420,31 @@ def validate_session_launch_state(
                 cleaned_harness = saved_harness.strip()
                 if cleaned_harness:
                     effective_harness = cleaned_harness
-        try:
-            validate_cli_account_profile_specs(
-                config.workflow.account_profiles,
-                default_harness=effective_harness,
-            )
-        except ValueError as error:
-            usage_error(str(error))
+        if config.workflow.entry_effort is not None:
+            from forersi.agent_runtimes import canonical_harness_name
+            from forersi.agent_runtimes.authentication import HARNESS_SUPPORTED_EFFORTS
+
+            try:
+                resolved_harness = canonical_harness_name(effective_harness)
+            except ValueError as error:
+                usage_error(str(error))
+            supported_efforts = HARNESS_SUPPORTED_EFFORTS[resolved_harness]
+            if config.workflow.entry_effort not in supported_efforts:
+                supported_list = ", ".join(sorted(supported_efforts))
+                usage_error(
+                    f"Harness {resolved_harness!r} does not support --effort "
+                    f"{config.workflow.entry_effort!r} (supported: {supported_list})."
+                )
+        if config.workflow.account_profiles:
+            from forersi.agent_runtimes.account_profiles import validate_cli_account_profile_specs
+
+            try:
+                validate_cli_account_profile_specs(
+                    config.workflow.account_profiles,
+                    default_harness=effective_harness,
+                )
+            except ValueError as error:
+                usage_error(str(error))
     if saved and config.session_action is None:
         try:
             conflicts = WorkflowRunner.conflicting_new_session_options(

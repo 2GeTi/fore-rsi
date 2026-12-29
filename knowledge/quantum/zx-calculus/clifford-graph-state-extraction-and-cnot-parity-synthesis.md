@@ -15,13 +15,18 @@ Plain $\mathbb{F}_2$ Gaussian elimination clears one matrix entry per row additi
 
 ## Applicability
 
-Apply PMH block-LU synthesis and greedy min-sum graph extraction whenever compiling dense linear reversible blocks (`{CNOT}` circuits), stabilizer/Clifford subcircuits, or `full_reduce` ZX-diagrams under all-to-all qubit connectivity:
+Apply PMH block-LU synthesis, Boyar-Peralta / Paar XOR straight-line program (`SLP`) common-subexpression sharing [8], and greedy min-sum graph extraction whenever compiling dense linear reversible CNOT blocks, finite-field basis transforms, stabilizer subcircuits, or `full_reduce` ZX-diagrams under all-to-all qubit connectivity:
 
 ```text
-Dense CNOT / ZX frontier --> n x n F_2 parity matrix A --> PMH log2(n)-block gauss + greedy row-sums --> compressed CNOTs
+Small/medium F_2 map (n <= 24) --> PLU / target-cascade Paar & Boyar-Peralta XOR SLP --> min-CNOT schedule
+Wide parity / ZX frontier      --> Swept log2(n)-block PMH Gauss + greedy weight-1 row sums --> O(n^2/log n) CNOTs
 ```
 
-This technique delivers large two-qubit gate reductions when the input CNOT count exceeds $\frac{n^2}{2 \log_2 n}$ or when a competition track optimizes total CNOT count on dense stabilizer, encoding, or oracle parity stages. Do not apply full matrix resynthesis blindly to already sparse circuits containing $k \ll n$ CNOTs, because an isolated sequence of $k$ long-range CNOTs can induce a dense inverse matrix or lose cancellation structure under fixed pivot ordering.
+### Three-Tier Cross-Platform Applicability Scope
+
+- Tier 1 universal core: $\mathbb{F}_2$ row-operation reversibility, Patel-Markov-Hayes pigeonhole sub-row deduplication achieving $\Theta(n^2 / \log_2 n)$ CNOTs [1], Boyar-Peralta minimum-distance and Paar pair-frequency XOR SLP factorization [8], and ZX frontier biadjacency extraction [2] hold across all gate-based quantum intermediate representations.
+- Tier 2 recalibrated parameters: sweep PMH section width $m \in \{1, 2, 3, 4, \lfloor \log_2 n \rfloor\}$ per block width $n$, route $n \le 24$ structured linear transforms (such as extension-field tower and additive-FFT basis changes) through Paar / Boyar-Peralta SLP synthesis before crossing over to PMH block-LU at $n \ge 32$, and gate resynthesis with `len(candidate) < len(original)` on sparse circuits ($N_{\text{CNOT}} < 0.35 n^2 / \log_2 n$).
+- Tier 3 hardware and cost-model specifics: on fault-tolerant Toffoli-only metrics where `CX` gates carry zero non-Clifford penalty, SLP minimization still reduces simulator memory and physical Clifford volume; on restricted nearest-neighbor topologies, replace all-to-all row additions with Steiner-tree Gaussian elimination [5].
 
 ## Principles and Analysis
 
@@ -57,11 +62,20 @@ Choosing $m = \max(1, \lfloor \frac{1}{2} \log_2 n \rfloor)$ sets $2^m \le \sqrt
 
 In Backens et al.'s ZX extraction algorithm [2, 3], outputs connect to a frontier $F$ of $n$ Z-spiders that connect via Hadamard edges to remaining interior spiders $W$, forming an $n \times |W|$ biadjacency matrix $M \in \mathbb{F}_2^{n \times |W|}$. Adding frontier row $j$ to frontier row $i$ in $M$ corresponds via the ZX bialgebra law to extracting $\mathrm{CNOT}(i, j)$ onto the output circuit (note the transposed control/target direction relative to direct state parity elimination). Whenever a frontier row achieves Hamming weight 1 in $M$, its unique interior neighbor extracts onto that wire as a Hadamard gate plus a $Z(\alpha)$ phase spider, advancing the frontier by one vertex without Gaussian elimination of the entire matrix.
 
-Before falling back to full block-Gaussian reduction, PyZX's extraction pass runs `column_optimal_swap` (bipartite matching to maximize diagonal ones via output wire permutation) and `greedy_reduction` (breadth-first search for the smallest subset of frontier rows whose XOR has Hamming weight 1) [2, 3].
+Before falling back to full block-Gaussian reduction, PyZX and QuiZX run `column_optimal_swap` (bipartite matching to maximize diagonal ones via output wire permutation) and `greedy_reduction` (breadth-first search for the smallest subset of frontier rows whose XOR has Hamming weight 1) [2, 3].
+
+### Paar and Boyar-Peralta XOR Straight-Line Programs Below the Asymptotic Regime
+
+On small-to-medium structured $\mathbb{F}_2$ transforms ($6 \le n \le 24$, such as Galois extension-field multiplication matrices, MDS layers, and polynomial basis conversions), asymptotic $O(n^2 / \log_2 n)$ block deduplication leaves substantial common-subexpression redundancy on the table. Distinguish carefully between two out-of-place target regimes for $M \in \mathbb{F}_2^{k \times n}$:
+
+- Clean zero-state target (`|0>^k -> |M x>`): Boyar-Peralta minimum-distance synthesis [8] maintains a growing basis $B$ initialized to unit vectors $\{e_0, \dots, e_{n-1}\}$ and allows already-synthesized target wires to act directly as zero-uncompute cascade controls for denser rows, cutting CNOTs 35% to 55% below naive row sums.
+- Live-state target (`|y> -> |y ^ M x>`): because target wires already hold unknown quantum data $|y\rangle$, target wires must never act as controls (doing so would inject $y_i$ into other target wires). Instead, shared column intersections are folded reversibly on the input register $[0, n)$ via `CNOT(c2, c1)`, emitted onto shared targets, and uncomputed in exact reverse order on $[0, n)$ so $|x\rangle$ returns untouched and the target block preserves $I_k$.
+
+For in-place invertible transforms $A \in GL(n, \mathbb{F}_2)$, factoring $P A = L U$ and applying zero-ancilla Paar row/column pair elimination (`U = U' E_{c1, c2}` or `U = E_{r1, r2} U'`) inside each unit triangular factor preserves triangularity while removing shared off-diagonal structure.
 
 ## Method and Implementation
 
-The companion directory packages the swept-blocksize Patel-Markov-Hayes $\mathbb{F}_2$ synthesizer and greedy biadjacency frontier reducer in [pmh_parity_extraction.py](./clifford-graph-state-extraction-and-cnot-parity-synthesis/pmh_parity_extraction.py) alongside its $2^6 \times 2^6$ unitary and 24-qubit scaling probe in [verify_probe.py](./clifford-graph-state-extraction-and-cnot-parity-synthesis/verify_probe.py). The core PMH sub-row deduplication step clears repeated $m$-bit patterns with one row addition before pivot elimination runs:
+Upstream coordinates across PyZX, QuiZX, Qualtran, and Boyar-Peralta SLP suites are indexed in [code_refs.md](./clifford-graph-state-extraction-and-cnot-parity-synthesis/code_refs.md). The companion directory packages the swept-blocksize Patel-Markov-Hayes $\mathbb{F}_2$ synthesizer, Paar/SLP common-subexpression reducer, and greedy biadjacency frontier reducer in [pmh_parity_extraction.py](./clifford-graph-state-extraction-and-cnot-parity-synthesis/pmh_parity_extraction.py) alongside its $2^6 \times 2^6$ unitary, $8 \times 8$ SLP, and 24-qubit scaling probe in [verify_probe.py](./clifford-graph-state-extraction-and-cnot-parity-synthesis/verify_probe.py). The core PMH sub-row deduplication step clears repeated $m$-bit patterns with one row addition before pivot elimination runs:
 
 ```python
 from __future__ import annotations
@@ -118,7 +132,7 @@ def deduplicate_subrow_section(
 Run the standalone falsification probe to confirm exact $2^6 \times 2^6$ permutation unitary equivalence, $>22\%$ CNOT savings over standard Gaussian elimination at 24 qubits, greedy weight-1 biadjacency extraction, and sparse-circuit inflation gating:
 
 ```bash
-python3 knowledge/quantum/zx-calculus/clifford-graph-state-extraction-and-cnot-parity-synthesis/verify_probe.py
+python3 -B knowledge/quantum/zx-calculus/clifford-graph-state-extraction-and-cnot-parity-synthesis/verify_probe.py
 ```
 
 ## Experimental Setup
@@ -140,9 +154,11 @@ Sweeping blocksize $m$ around $\lfloor \log_2 n \rfloor$ yields immediate sub-qu
 | $n = 24$ | 500 CNOTs | 272.7 avg CNOTs | 191.4 avg CNOTs | -29.8% |
 | $n = 64$ (PMH Table 1 [1]) | 2,000 CNOTs | ~1,980 avg CNOTs | ~1,110 avg CNOTs | -43.9% |
 
-### Crossover Against Phase Teleportation on Sparse Structured Circuits
+### Three-Tier Boundary Summary
 
-When an input Clifford+$T$ circuit starts with a sparse, hardware-friendly CNOT skeleton ($N_{\text{CNOT}} < 0.35 n^2 / \log_2 n$), running `full_reduce` followed by `extract_circuit` [2, 3] replaces that sparse skeleton with a dense graph-state extraction matrix and routinely multiplies CNOT count by 1.5x to 4x [4]. In that sparse regime, use [zx-phase-teleportation-t-reduction](../zx-calculus/zx-phase-teleportation-t-reduction.md) to eliminate $T$ gates inside the original CNOT skeleton, and wrap every local linear parity resynthesizer in a strict `if len(candidate) < len(original)` acceptance guard.
+- Tier 1 universal crossovers: when an input Clifford+$T$ circuit starts with a sparse CNOT skeleton ($N_{\text{CNOT}} < 0.35 n^2 / \log_2 n$), running `full_reduce` plus `extract_circuit` [2, 3] replaces that sparse skeleton with a dense graph-state matrix and multiplies CNOT count by 1.5x to 4x [4]; use [zx-phase-teleportation-t-reduction](../zx-calculus/zx-phase-teleportation-t-reduction.md) instead and guard every local parity resynthesizer with `len(candidate) < len(original)`.
+- Tier 2 width-dependent algorithm crossover: Boyar-Peralta minimum-distance SLP search [8] dominates on $n \le 20$ structured finite-field and parity blocks (-35% to -45% CNOTs) before its $O(|B|^2 k)$ distance table crosses over in compile time around $n \ge 32$ to Paar greedy factoring and swept-blocksize PMH ($m \approx \lfloor \log_2 n \rfloor$).
+- Tier 3 topology and ancilla guards: out-of-place scratch-assisted SLP steps must uncompute every temporary scratch wire in reverse order so scratch qubits return strictly to $|0\rangle$.
 
 ## Pitfalls and Troubleshooting
 
@@ -177,3 +193,4 @@ Within `knowledge/quantum/`, compare against [zx-phase-teleportation-t-reduction
 - [5] Aleks Kissinger and Arianne Meijer-van de Griend, "CNOT circuit extraction for topologically-constrained quantum memories," Quantum Information and Computation, Vol. 20, No. 7-8, pp. 581-596 (2020), Steiner-tree parity synthesis. [arXiv:1904.00633](https://arxiv.org/abs/1904.00633)
 - [6] Scott Aaronson and Daniel Gottesman, "Improved Simulation of Stabilizer Circuits," Physical Review A 70, 052328 (2004). [arXiv:quant-ph/0406196](https://arxiv.org/abs/quant-ph/0406196)
 - [7] Sergey Bravyi and Dmitri Maslov, "Hadamard-free circuits expose the structure of the Clifford group," IEEE Transactions on Information Theory, Vol. 67, No. 7, pp. 4546-4563 (2021). [arXiv:2003.09412](https://arxiv.org/abs/2003.09412)
+- [8] Joan Boyar and Rene Peralta, "A New Combinational Logic Minimization Technique with Applications to Cryptology," Proceedings of SEA, LNCS Vol. 6049, pp. 178-189 (2010), minimum-distance linear straight-line program heuristic. [rub-hgi/shorter_linear_slps_for_mds_matrices@1de21b4e (slp_heuristic.cpp)](https://github.com/rub-hgi/shorter_linear_slps_for_mds_matrices/blob/1de21b4e/slp_heuristic.cpp)

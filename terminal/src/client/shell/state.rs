@@ -561,7 +561,7 @@ pub(super) enum PendingEndpointKind {
         generation: u64,
     },
     PaneLinkResolve {
-        target: super::link_hover::LinkHoverTarget,
+        target: crate::client::shell::input_handling::link_hover::LinkHoverTarget,
     },
     PaneLinkActivate {
         pane_id: String,
@@ -620,7 +620,7 @@ pub(crate) struct ClientShellEndpointError {
 
 pub(crate) enum ClientShellNotificationEffect {
     Sound {
-        sound: crate::sound::Sound,
+        sound: crate::host_term::sound::Sound,
         agent: Option<String>,
     },
     Terminal {
@@ -765,7 +765,8 @@ pub(super) struct ClientCopyModeState {
 }
 
 pub(crate) struct ClientShellState {
-    pub(super) machine_diagnostics: super::machine_diagnostics::MachineDiagnostics,
+    pub(super) machine_diagnostics:
+        crate::client::shell::endpoints::diagnostics::MachineDiagnostics,
     pub(super) config: ClientShellConfig,
     pub(super) snapshot: Option<Box<ClientShellSnapshot>>,
     pub(super) active_snapshot_generation: Option<u64>,
@@ -816,7 +817,7 @@ pub(crate) struct ClientShellState {
     pub(super) previous_pane_id: Option<String>,
     pub(super) pane_mouse_gesture: Option<ClientPaneMouseGesture>,
     pub(super) last_pane_hover: Option<(bool, String, u16, u16, u8)>,
-    pub(super) link_hover: Option<super::link_hover::LinkHover>,
+    pub(super) link_hover: Option<crate::client::shell::input_handling::link_hover::LinkHover>,
     pub(super) url_click_consumes_until_up: bool,
     /// The host terminal reports key releases (Kitty event types), so text
     /// presses can be tracked until their release arrives.
@@ -828,7 +829,7 @@ pub(crate) struct ClientShellState {
     /// report-all to the host; plain text input then reaches it as text.
     pub(super) host_reports_all_keys: bool,
     pub(super) replaying_url_click: bool,
-    pub(super) selection: Option<crate::selection::Selection<String>>,
+    pub(super) selection: Option<crate::input::selection::Selection<String>>,
     pub(super) last_pane_click: Option<ClientPaneClick>,
     pub(super) selection_autoscroll: Option<ClientSelectionAutoscroll>,
     pub(super) selection_autoscroll_deadline: Option<std::time::Instant>,
@@ -861,9 +862,9 @@ pub(crate) struct ClientShellState {
     pub(super) outer_focused: Option<bool>,
     pub(super) ascii_input_source_active: bool,
     pub(super) pending_input_source_changes: Vec<bool>,
-    pub(super) host_appearance: Option<crate::terminal_theme::HostAppearance>,
+    pub(super) host_appearance: Option<crate::host_term::theme::HostAppearance>,
     pub(super) host_appearance_explicit: bool,
-    pub(super) host_background: Option<crate::terminal_theme::RgbColor>,
+    pub(super) host_background: Option<crate::host_term::theme::RgbColor>,
     pub(super) local_config_diagnostic: Option<String>,
     pub(super) config_diagnostic: Option<String>,
     pub(super) endpoint_error: Option<String>,

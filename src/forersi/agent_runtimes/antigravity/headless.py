@@ -13,12 +13,14 @@ from contextlib import suppress
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from loguru import logger
+
 from forersi.agent_runtimes.ephemeral import (
+    HEADLESS_STDERR_DRAIN_TIMEOUT_SECONDS,
     spawn_headless_tree,
     stop_headless_runner,
     terminate_ephemeral_tree,
     wait_for_leader_exit,
-    write_headless_stdin,
 )
 
 from .auth_gate import (
@@ -78,6 +80,10 @@ async def run_agy_headless_turn_loop(runtime: AntigravityAgentRuntime) -> None:
                 runtime.headless_steer_preempted = False
                 runtime.headless_awaiting_background = False
                 runtime.headless_stop_error = None
+                runtime.headless_stop_settled_at = None
+                runtime.headless_stop_fully_idle = False
+                runtime.headless_stop_event.clear()
+                runtime.headless_active_subagents = 0
                 runtime.headless_in_flight_steps.clear()
                 runtime.changed.notify_all()
 
@@ -104,25 +110,74 @@ async def run_agy_headless_turn_loop(runtime: AntigravityAgentRuntime) -> None:
             assert process.stdout is not None and process.stderr is not None
             stderr_task = asyncio.create_task(process.stderr.read())
             result_error: str | None = None
+            err_bytes = b""
+            clean_result_received = False
+            leader_timed_out = False
             try:
-                await write_headless_stdin(process, stdin_payload, append_newline=True)
-                result_error = await consume_agy_headless_stdout(runtime, process.stdout)
+                try:
+                    await _write_headless_stream_line(process, stdin_payload)
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    _close_headless_stdin(process)
+                result_error, clean_result_received = await consume_agy_headless_stdout(
+                    runtime, process
+                )
             except BaseException:
                 await terminate_ephemeral_tree(process, job)
                 raise
             finally:
-                # Reap the process group completely so `<conversation_id>.db` unlocks immediately.
-                await wait_for_leader_exit(process)
-                await terminate_ephemeral_tree(process, job)
-                err_bytes = await stderr_task
-                with suppress(BaseException):
-                    await process.wait()
-                runtime.headless_process = None
-                runtime.headless_job = None
-                runtime.headless_awaiting_background = False
-                runtime.headless_in_flight_steps.clear()
-                runtime.subagents.pending_step_spawns = 0
-                runtime.sync_owned_conversations()
+                try:
+                    # Close stdin and reap the process group completely so `<conversation_id>.db` unlocks.
+                    _close_headless_stdin(process)
+                    leader_grace = 1.5 if runtime.completed_step_cancelled else 3.0
+                    try:
+                        if not await wait_for_leader_exit(
+                            process,
+                            timeout=leader_grace,
+                        ):
+                            leader_timed_out = True
+                            logger.warning(
+                                "Antigravity headless leader PID {} did not exit within {:.1f}s after stream EOF; "
+                                "terminating process tree.",
+                                process.pid,
+                                leader_grace,
+                            )
+                    finally:
+                        await terminate_ephemeral_tree(process, job)
+                    try:
+                        err_bytes = await asyncio.wait_for(
+                            stderr_task,
+                            timeout=HEADLESS_STDERR_DRAIN_TIMEOUT_SECONDS,
+                        )
+                    except TimeoutError:
+                        stderr_task.cancel()
+                        await asyncio.gather(stderr_task, return_exceptions=True)
+                        err_bytes = b""
+                    with suppress(BaseException):
+                        await asyncio.wait_for(
+                            process.wait(),
+                            timeout=HEADLESS_STDERR_DRAIN_TIMEOUT_SECONDS,
+                        )
+                finally:
+                    if not stderr_task.done():
+                        stderr_task.cancel()
+                        with suppress(BaseException):
+                            await asyncio.wait_for(
+                                asyncio.gather(stderr_task, return_exceptions=True),
+                                timeout=HEADLESS_STDERR_DRAIN_TIMEOUT_SECONDS,
+                            )
+                    if job is not None:
+                        with suppress(OSError):
+                            job.close()
+                    runtime.headless_process = None
+                    runtime.headless_job = None
+                    runtime.headless_awaiting_background = False
+                    runtime.headless_stop_settled_at = None
+                    runtime.headless_stop_fully_idle = False
+                    runtime.headless_stop_event.clear()
+                    runtime.headless_active_subagents = 0
+                    runtime.headless_in_flight_steps.clear()
+                    runtime.subagents.pending_step_spawns = 0
+                    await asyncio.to_thread(runtime.sync_owned_conversations)
 
             rc = process.returncode or 0
             async with runtime.changed:
@@ -145,11 +200,12 @@ async def run_agy_headless_turn_loop(runtime: AntigravityAgentRuntime) -> None:
                     else:
                         runtime.pending_delivery = None
                 if not was_cancelled and not runtime.closed:
+                    killed_after_clean_result = clean_result_received and leader_timed_out
                     if result_error:
                         runtime.failure = result_error
                     elif stop_error:
                         runtime.failure = stop_error
-                    elif rc != 0:
+                    elif rc != 0 and not killed_after_clean_result:
                         err_tail = err_bytes.decode("utf-8", errors="replace").strip()[-800:]
                         runtime.failure = (
                             f"Antigravity headless turn failed: {err_tail}"
@@ -161,7 +217,7 @@ async def run_agy_headless_turn_loop(runtime: AntigravityAgentRuntime) -> None:
                     if is_agy_session_auth_error(runtime.failure):
                         invalidate_agy_headless_auth(executable, environment=env)
                         runtime.notify_auth_required(True)
-                    elif runtime.failure is None and rc == 0:
+                    elif runtime.failure is None and (rc == 0 or killed_after_clean_result):
                         write_agy_auth_stamp(executable, status="ok", environment=env)
                 if runtime.failure is not None or (
                     not runtime.has_ready_steers and not runtime.queue
@@ -171,7 +227,7 @@ async def run_agy_headless_turn_loop(runtime: AntigravityAgentRuntime) -> None:
             if runtime.on_model_selection_changed is not None:
                 runtime.on_model_selection_changed()
     except Exception as error:
-        runtime.sync_owned_conversations()
+        await asyncio.to_thread(runtime.sync_owned_conversations)
         async with runtime.changed:
             if not runtime.closed and runtime.failure is None:
                 runtime.failure = str(error) or type(error).__name__
@@ -183,6 +239,10 @@ async def run_agy_headless_turn_loop(runtime: AntigravityAgentRuntime) -> None:
             runtime.headless_steer_preempted = False
             runtime.headless_awaiting_background = False
             runtime.headless_stop_error = None
+            runtime.headless_stop_settled_at = None
+            runtime.headless_stop_fully_idle = False
+            runtime.headless_stop_event.clear()
+            runtime.headless_active_subagents = 0
             runtime.changed.notify_all()
         if runtime.on_model_selection_changed is not None:
             runtime.on_model_selection_changed()
@@ -198,12 +258,16 @@ async def stop_agy_headless_turn(runtime: AntigravityAgentRuntime) -> None:
     process, runtime.headless_process = runtime.headless_process, None
     job, runtime.headless_job = runtime.headless_job, None
     await stop_headless_runner(task, process, job)
-    runtime.sync_owned_conversations()
+    await asyncio.to_thread(runtime.sync_owned_conversations)
     async with runtime.changed:
         runtime.headless_in_flight_steps.clear()
         runtime.headless_awaiting_background = False
         runtime.headless_steer_preempted = False
         runtime.headless_stop_error = None
+        runtime.headless_stop_settled_at = None
+        runtime.headless_stop_fully_idle = False
+        runtime.headless_stop_event.clear()
+        runtime.headless_active_subagents = 0
         runtime.subagents.pending_step_spawns = 0
         if runtime.headless_active:
             runtime.queue.clear()
@@ -221,7 +285,10 @@ def build_agy_headless_command(
     prompt: str,
 ) -> tuple[list[str], dict[str, str], str]:
     """Build `agy --input-format stream-json --output-format stream-json`, env, and `stdin` payload."""
-    runtime.prepare_member_customizations(system_prompt=runtime.effective_system_prompt())
+    has_mounted_skills = runtime.prepare_member_customizations(
+        system_prompt=runtime.effective_system_prompt()
+    )
+    runtime.launched_skill_directories = runtime.skill_directories
     runtime.acknowledge_profile_reload()
     conv_id = runtime.native_session_id()
     safe_prompt = sanitize_composer_prompt(prompt)
@@ -242,6 +309,7 @@ def build_agy_headless_command(
         "--output-format",
         "stream-json",
         "--dangerously-skip-permissions",
+        *([] if has_mounted_skills else ["--disable-slash-commands"]),
         *add_dir_args,
         "--settings",
         str(runtime.settings_file.resolve()),
@@ -266,45 +334,266 @@ def build_agy_headless_command(
 
 
 HEADLESS_IDLE_STALL_TIMEOUT_SECONDS = 900.0
+_HEADLESS_STOP_RESULT_GRACE_IDLE_SECONDS = 2.0
+_HEADLESS_STOP_RESULT_GRACE_BACKGROUND_SECONDS = 1.0
+
+
+async def _write_headless_stream_line(
+    process: asyncio.subprocess.Process,
+    payload: str,
+) -> None:
+    """Write one NDJSON line to an open `agy --input-format stream-json` `stdin` pipe and flush."""
+    if process.stdin is None:
+        return
+    encoded = (payload.rstrip("\r\n") + "\n").encode("utf-8")
+    process.stdin.write(encoded)
+    await process.stdin.drain()
+
+
+def _close_headless_stdin(process: asyncio.subprocess.Process) -> None:
+    """Close `process.stdin` idempotently so `agy --input-format stream-json` exits cleanly."""
+    if process.stdin is None:
+        return
+    with suppress(OSError):
+        if not process.stdin.is_closing():
+            process.stdin.close()
+
+
+async def _handle_headless_turn_result_stdin(
+    runtime: AntigravityAgentRuntime,
+    process: asyncio.subprocess.Process,
+    *,
+    result_error: str | None,
+) -> bool:
+    """Feed any pending gentle steer onto the open `stdin` stream or close `stdin` to finish cleanly.
+
+    Returns `True` when a follow-up steer NDJSON turn was written onto the warm `agy` process so
+    `consume_agy_headless_stdout` should continue reading its `result` event.
+    """
+    if (
+        result_error
+        or runtime.headless_stop_error
+        or runtime.closed
+        or runtime.completed_step_cancelled
+        or runtime.headless_steer_preempted
+        or process.stdin is None
+        or process.stdin.is_closing()
+    ):
+        _close_headless_stdin(process)
+        return False
+
+    steered_entries: list[dict[str, str]] = []
+    async with runtime.changed:
+        if runtime.has_ready_steers:
+            if runtime.pending_delivery == "steer":
+                runtime.pending_delivery = None
+            steered_entries = [
+                {
+                    "sender": str(entry.get("sender") or "workflow"),
+                    "message": str(entry.get("message") or ""),
+                }
+                for entry in runtime.steers
+            ]
+            runtime.clear_steers()
+            runtime.changed.notify_all()
+    if not steered_entries:
+        _close_headless_stdin(process)
+        return False
+
+    merged_steer = "\n\n".join(
+        text for entry in steered_entries if (text := str(entry.get("message") or "").strip())
+    )
+    if not merged_steer:
+        _close_headless_stdin(process)
+        return False
+    steer_payload = format_agy_stream_user_input(sanitize_composer_prompt(merged_steer))
+    try:
+        await _write_headless_stream_line(process, steer_payload)
+        return True
+    except (BrokenPipeError, ConnectionResetError, OSError):
+        async with runtime.changed:
+            for entry in reversed(steered_entries):
+                runtime.steers.appendleft(
+                    {
+                        "sender": str(entry.get("sender") or "workflow"),
+                        "message": str(entry.get("message") or ""),
+                    }
+                )
+            runtime.changed.notify_all()
+        _close_headless_stdin(process)
+        return False
+
+
+def _is_result_stream_line(raw_line: str) -> bool:
+    """Return `True` when `raw_line` parses as an Antigravity `stream-json` `result` event."""
+    stripped = raw_line.strip()
+    if not stripped.startswith("{") or '"result"' not in stripped:
+        return False
+    try:
+        event = json.loads(stripped)
+    except ValueError:
+        return False
+    return isinstance(event, dict) and event.get("event") == "result"
 
 
 async def consume_agy_headless_stdout(
     runtime: AntigravityAgentRuntime,
-    stdout: asyncio.StreamReader,
-) -> str | None:
-    """Parse NDJSON lines from `agy --print --output-format stream-json`, returning any error text."""
+    process: asyncio.subprocess.Process,
+) -> tuple[str | None, bool]:
+    """Parse NDJSON lines from `agy --input-format stream-json --output-format stream-json`.
+
+    Returns `(result_error, clean_result_received)`. Keeps `process.stdin` open across the turn so
+    any gentle steer queued around turn settlement can be written directly as a follow-up NDJSON
+    line onto the warm `agy` process without a cold subprocess restart. Returns immediately once a
+    terminal `result` arrives with no pending steers (so orphaned child stdout FDs cannot hang
+    turn teardown), or after a short grace period once the `Stop` hook confirms a completed step
+    with zero active subagents and no follow-up `result`.
+    """
+    stdout = process.stdout
+    assert stdout is not None
     result_error: str | None = None
     buffer = bytearray()
     last_activity_mono = time.monotonic()
-    while True:
-        try:
-            chunk = await asyncio.wait_for(stdout.read(16384), timeout=30.0)
-        except TimeoutError:
-            if runtime.headless_in_flight_steps or runtime.native_active_subagents() > 0:
+    read_task: asyncio.Task[bytes] | None = None
+    try:
+        while True:
+            if read_task is None:
+                read_task = asyncio.create_task(stdout.read(16384))
+            stop_at = runtime.headless_stop_settled_at
+            stop_wait_task: asyncio.Task[bool] | None = None
+            wait_set: set[asyncio.Task[object]] = {read_task}
+            if stop_at is None:
+                stop_wait_task = asyncio.create_task(runtime.headless_stop_event.wait())
+                wait_set.add(stop_wait_task)
+                wait_timeout = 30.0
+            else:
+                grace = (
+                    _HEADLESS_STOP_RESULT_GRACE_IDLE_SECONDS
+                    if runtime.headless_stop_fully_idle
+                    else _HEADLESS_STOP_RESULT_GRACE_BACKGROUND_SECONDS
+                )
+                now_mono = time.monotonic()
+                remaining_grace = grace - (now_mono - stop_at)
+                if remaining_grace > 0.0:
+                    wait_timeout = max(0.05, remaining_grace)
+                else:
+                    stop_idle_limit = (
+                        runtime.BACKGROUND_TASK_WAIT_TIMEOUT_SECONDS
+                        if (
+                            runtime.headless_awaiting_background
+                            or not runtime.headless_stop_fully_idle
+                        )
+                        else HEADLESS_IDLE_STALL_TIMEOUT_SECONDS
+                    )
+                    remaining_idle = stop_idle_limit - (now_mono - max(last_activity_mono, stop_at))
+                    wait_timeout = max(0.05, min(5.0, remaining_idle))
+
+            done, _ = await asyncio.wait(
+                wait_set,
+                timeout=wait_timeout,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if stop_wait_task is not None and not stop_wait_task.done():
+                stop_wait_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await stop_wait_task
+
+            if read_task in done:
+                chunk = read_task.result()
+                read_task = None
+                if not chunk:
+                    clean_tail_result = False
+                    if buffer:
+                        tail_line = buffer.decode("utf-8", errors="replace")
+                        err = await apply_agy_headless_stream_line(runtime, tail_line)
+                        if err:
+                            result_error = err
+                        clean_tail_result = (
+                            _is_result_stream_line(tail_line) and result_error is None
+                        )
+                    return result_error, clean_tail_result
+                last_activity_mono = time.monotonic()
+                buffer.extend(chunk)
+                while (nl := buffer.find(b"\n")) != -1:
+                    raw_line = bytes(buffer[:nl]).decode("utf-8", errors="replace")
+                    del buffer[: nl + 1]
+                    err = await apply_agy_headless_stream_line(runtime, raw_line)
+                    if err:
+                        result_error = err
+                    if _is_result_stream_line(raw_line):
+                        continued = await _handle_headless_turn_result_stdin(
+                            runtime,
+                            process,
+                            result_error=result_error,
+                        )
+                        if continued:
+                            last_activity_mono = time.monotonic()
+                            runtime.headless_stop_settled_at = None
+                            runtime.headless_stop_fully_idle = False
+                            runtime.headless_stop_event.clear()
+                        else:
+                            return result_error, (result_error is None)
+                continue
+
+            stop_at = runtime.headless_stop_settled_at
+            if stop_at is not None:
+                grace = (
+                    _HEADLESS_STOP_RESULT_GRACE_IDLE_SECONDS
+                    if runtime.headless_stop_fully_idle
+                    else _HEADLESS_STOP_RESULT_GRACE_BACKGROUND_SECONDS
+                )
+                now_mono = time.monotonic()
+                if (now_mono - stop_at) < grace:
+                    continue
+                if (
+                    runtime.step_completed
+                    and not runtime.has_ready_steers
+                    and not runtime.headless_in_flight_steps
+                ):
+                    active_subagents = await asyncio.to_thread(runtime.native_active_subagents)
+                    runtime.headless_active_subagents = active_subagents
+                    if active_subagents == 0:
+                        async with runtime.changed:
+                            runtime.completed_step_cancelled = True
+                            runtime.changed.notify_all()
+                        _close_headless_stdin(process)
+                        return result_error, False
+                stop_idle_limit = (
+                    runtime.BACKGROUND_TASK_WAIT_TIMEOUT_SECONDS
+                    if (
+                        runtime.headless_awaiting_background
+                        or not runtime.headless_stop_fully_idle
+                    )
+                    else HEADLESS_IDLE_STALL_TIMEOUT_SECONDS
+                )
+                stop_idle_elapsed = now_mono - max(last_activity_mono, stop_at)
+                if stop_idle_elapsed >= stop_idle_limit:
+                    raise TimeoutError(
+                        "Antigravity headless turn stalled after Stop with no completion for "
+                        f"{stop_idle_elapsed:.0f}s."
+                    ) from None
+                continue
+
+            active_subagents = await asyncio.to_thread(runtime.native_active_subagents)
+            runtime.headless_active_subagents = active_subagents
+            if runtime.headless_in_flight_steps or active_subagents > 0:
                 last_activity_mono = time.monotonic()
                 continue
+            idle_limit = (
+                runtime.BACKGROUND_TASK_WAIT_TIMEOUT_SECONDS
+                if runtime.headless_awaiting_background
+                else HEADLESS_IDLE_STALL_TIMEOUT_SECONDS
+            )
             idle_elapsed = time.monotonic() - last_activity_mono
-            if idle_elapsed >= HEADLESS_IDLE_STALL_TIMEOUT_SECONDS:
+            if idle_elapsed >= idle_limit:
                 raise TimeoutError(
                     f"Antigravity headless turn stalled with no stream or tool activity for {idle_elapsed:.0f}s."
                 ) from None
-            continue
-        if not chunk:
-            if buffer:
-                err = await apply_agy_headless_stream_line(
-                    runtime, buffer.decode("utf-8", errors="replace")
-                )
-                if err:
-                    result_error = err
-            return result_error
-        last_activity_mono = time.monotonic()
-        buffer.extend(chunk)
-        while (nl := buffer.find(b"\n")) != -1:
-            raw_line = bytes(buffer[:nl]).decode("utf-8", errors="replace")
-            del buffer[: nl + 1]
-            err = await apply_agy_headless_stream_line(runtime, raw_line)
-            if err:
-                result_error = err
+    finally:
+        if read_task is not None and not read_task.done():
+            read_task.cancel()
+            with suppress(BaseException):
+                await read_task
 
 
 async def apply_agy_headless_stream_line(
@@ -326,6 +615,7 @@ async def apply_agy_headless_stream_line(
     kind = event.get("event")
     if kind == "init":
         async with runtime.changed:
+            runtime.headless_stop_error = None
             runtime.accept_prompt()
             runtime.changed.notify_all()
         init_obj = event.get("init")
@@ -353,6 +643,11 @@ async def apply_agy_headless_stream_line(
                 runtime.headless_in_flight_steps.discard(step_key)
             runtime.record_stream_activity(assistant_output=False)
         else:
+            if step_type == "agent_response":
+                # Backgrounded `run_command` steps remain `ACTIVE` without emitting a `DONE`
+                # `step_update`; once the model streams `agent_response`, no foreground tool is
+                # blocking this invocation.
+                runtime.headless_in_flight_steps.clear()
             runtime.record_stream_activity(assistant_output=(step_type == "agent_response"))
         return None
 

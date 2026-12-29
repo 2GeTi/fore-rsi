@@ -262,6 +262,6 @@ pub struct AgentInfo {
 pub struct AgentSessionInfo {
     pub source: String,
     pub agent: String,
-    pub kind: crate::agent_resume::AgentSessionRefKind,
+    pub kind: crate::agent_meta::resume::AgentSessionRefKind,
     pub value: String,
 }

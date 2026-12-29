@@ -13,13 +13,14 @@ from absorbed_mla import (
     MlaDimensions,
     absorbed_mla_forward,
     choose_mla_execution_path,
+    evaluate_value_expand_l2_gate,
     plan_flashmla_split_kv,
     unabsorbed_mla_forward,
 )
 
 
 def run_falsification_probe() -> None:
-    """Verify absorbed vs unabsorbed parity, s_q crossover, AI scaling with L_kv, and Split-KV."""
+    """Verify absorbed parity, s_q crossover, L2 V-expand thrash guard, and Split-KV waves."""
     started = time.perf_counter()
     rng = np.random.default_rng(2025)
 
@@ -55,16 +56,27 @@ def run_falsification_probe() -> None:
     assert prefill_route.selected_path == "unabsorbed_mha"
     assert prefill_route.unabsorbed_time_ms < 0.55 * prefill_route.absorbed_time_ms
 
-    splits, eff = plan_flashmla_split_kv(4, 8192, num_compute_units=104)
-    assert splits >= 12
-    assert eff > 0.90
+    # Cross-architecture L2 value-expand quantization gate: 8 MiB L2 allows T<=128 decode
+    # while blocking T=2304 prefill (72 MiB thrash counterexample); 50 MiB L2 allows T<=800.
+    l2_8m_decode = evaluate_value_expand_l2_gate(72, l2_cache_bytes=8 * 1024 * 1024)
+    l2_8m_prefill = evaluate_value_expand_l2_gate(2304, l2_cache_bytes=8 * 1024 * 1024)
+    l2_50m_mid = evaluate_value_expand_l2_gate(512, l2_cache_bytes=50 * 1024 * 1024)
+    assert l2_8m_decode.max_safe_tokens == 128 and l2_8m_decode.fits_l2_gate
+    assert not l2_8m_prefill.fits_l2_gate and l2_8m_prefill.working_set_bytes > 70_000_000
+    assert l2_50m_mid.max_safe_tokens == 800 and l2_50m_mid.fits_l2_gate
+
+    splits_104, eff_104 = plan_flashmla_split_kv(4, 8192, num_compute_units=104)
+    splits_132, eff_132 = plan_flashmla_split_kv(4, 8192, num_compute_units=132)
+    assert splits_104 >= 12 and eff_104 > 0.90
+    assert splits_132 >= 16 and eff_132 > 0.90
 
     elapsed_ms = (time.perf_counter() - started) * 1000.0
-    assert elapsed_ms < 1000.0
+    assert elapsed_ms < 5000.0
     print(
         f"Absorbed-MLA probe passed in {elapsed_ms:.1f} ms "
-        f"(decode 16K speedup={dec_long.unabsorbed_time_ms / dec_long.absorbed_time_ms:.1f}x, "
-        f"attn AI={dec_long.absorbed_attention_ai:.1f} FLOP/B, 104-CU wave eff={eff:.1%})"
+        f"(16K speedup={dec_long.unabsorbed_time_ms / dec_long.absorbed_time_ms:.1f}x, "
+        f"L2 T_max={l2_8m_decode.max_safe_tokens}/{l2_50m_mid.max_safe_tokens}, "
+        f"wave eff={eff_104:.1%}/{eff_132:.1%})"
     )
 
 

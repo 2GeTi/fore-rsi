@@ -8,8 +8,8 @@ use tokio::sync::{mpsc, Notify};
 use crate::events::AppEvent;
 use crate::layout::{Node, PaneId, TileLayout};
 use crate::pane::{PaneLaunchEnv, PaneState};
-use crate::render_signal::RenderSignal;
 use crate::terminal::{TerminalId, TerminalRuntime, TerminalRuntimeRegistry, TerminalState};
+use crate::ui::render_signal::RenderSignal;
 
 pub(crate) type DetachedPane = (PaneId, TerminalId);
 
@@ -60,8 +60,8 @@ impl Tab {
         rows: u16,
         cols: u16,
         scrollback_limit_bytes: usize,
-        host_terminal_theme: crate::terminal_theme::TerminalTheme,
-        host_terminal_appearance: Option<crate::terminal_theme::HostAppearance>,
+        host_terminal_theme: crate::host_term::theme::TerminalTheme,
+        host_terminal_appearance: Option<crate::host_term::theme::HostAppearance>,
         shell_config: crate::pane::PaneShellConfig<'_>,
         launch_env: &PaneLaunchEnv,
         events: mpsc::Sender<AppEvent>,
@@ -94,8 +94,8 @@ impl Tab {
         cols: u16,
         argv: &[String],
         scrollback_limit_bytes: usize,
-        host_terminal_theme: crate::terminal_theme::TerminalTheme,
-        host_terminal_appearance: Option<crate::terminal_theme::HostAppearance>,
+        host_terminal_theme: crate::host_term::theme::TerminalTheme,
+        host_terminal_appearance: Option<crate::host_term::theme::HostAppearance>,
         launch_env: &PaneLaunchEnv,
         events: mpsc::Sender<AppEvent>,
         render_notify: Arc<Notify>,
@@ -125,8 +125,8 @@ impl Tab {
         rows: u16,
         cols: u16,
         scrollback_limit_bytes: usize,
-        host_terminal_theme: crate::terminal_theme::TerminalTheme,
-        host_terminal_appearance: Option<crate::terminal_theme::HostAppearance>,
+        host_terminal_theme: crate::host_term::theme::TerminalTheme,
+        host_terminal_appearance: Option<crate::host_term::theme::HostAppearance>,
         shell_config: crate::pane::PaneShellConfig<'_>,
         launch_env: &PaneLaunchEnv,
         events: mpsc::Sender<AppEvent>,
@@ -250,8 +250,8 @@ impl Tab {
         command: &str,
         launch_env: &PaneLaunchEnv,
         scrollback_limit_bytes: usize,
-        host_terminal_theme: crate::terminal_theme::TerminalTheme,
-        host_terminal_appearance: Option<crate::terminal_theme::HostAppearance>,
+        host_terminal_theme: crate::host_term::theme::TerminalTheme,
+        host_terminal_appearance: Option<crate::host_term::theme::HostAppearance>,
     ) -> std::io::Result<NewPane> {
         self.split_pane_with_runtime(
             self.layout.focused(),
@@ -287,8 +287,8 @@ impl Tab {
         cols: u16,
         cwd: Option<PathBuf>,
         scrollback_limit_bytes: usize,
-        host_terminal_theme: crate::terminal_theme::TerminalTheme,
-        host_terminal_appearance: Option<crate::terminal_theme::HostAppearance>,
+        host_terminal_theme: crate::host_term::theme::TerminalTheme,
+        host_terminal_appearance: Option<crate::host_term::theme::HostAppearance>,
         shell_config: crate::pane::PaneShellConfig<'_>,
         launch_env: &PaneLaunchEnv,
     ) -> std::io::Result<NewPane> {
@@ -324,8 +324,8 @@ impl Tab {
         argv: &[String],
         launch_env: &PaneLaunchEnv,
         scrollback_limit_bytes: usize,
-        host_terminal_theme: crate::terminal_theme::TerminalTheme,
-        host_terminal_appearance: Option<crate::terminal_theme::HostAppearance>,
+        host_terminal_theme: crate::host_term::theme::TerminalTheme,
+        host_terminal_appearance: Option<crate::host_term::theme::HostAppearance>,
     ) -> std::io::Result<NewPane> {
         self.split_pane_with_runtime(
             target,
@@ -356,8 +356,8 @@ impl Tab {
         cols: u16,
         cwd: Option<PathBuf>,
         scrollback_limit_bytes: usize,
-        host_terminal_theme: crate::terminal_theme::TerminalTheme,
-        host_terminal_appearance: Option<crate::terminal_theme::HostAppearance>,
+        host_terminal_theme: crate::host_term::theme::TerminalTheme,
+        host_terminal_appearance: Option<crate::host_term::theme::HostAppearance>,
         shell_config: crate::pane::PaneShellConfig<'_>,
         launch_env: &PaneLaunchEnv,
         command: Option<SplitCommand<'_>>,

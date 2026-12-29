@@ -4,21 +4,31 @@
 """Git-root path resolution and atomic owner-only (`0700`) UTF-8 file writes."""
 
 import errno
+import json
 import os
+import secrets
 import shutil
 import stat
+import threading
 import time
-from collections.abc import Callable, Iterable, Sequence
-from contextlib import suppress
+from collections.abc import Callable, Generator, Iterable, Sequence
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-from typing import BinaryIO
+from typing import Any, BinaryIO
 
 __all__ = [
     "append_unique_lines",
+    "exclusive_file_lock",
+    "is_foreign_os_path",
     "is_link_or_junction",
     "link_directory",
+    "link_or_copy_shared_file",
+    "merge_and_link_shared_subdir",
     "prune_covered_directories",
+    "read_json_object",
+    "read_jsonl_objects",
+    "read_text_optional",
     "read_unique_lines",
     "remove_directory_tree",
     "replace_path",
@@ -38,7 +48,7 @@ WINDOWS_REPLACE_RETRY_DELAYS_SECONDS = (0.01, 0.02, 0.04, 0.08, 0.1, 0.15, 0.2, 
 def resolve_project_path(path: Path) -> Path:
     """Resolve relative `path` against the enclosing `.git` root, or `Path.cwd()` outside Git.
 
-    Called by `forersi.main`, `sessions.host`, and `workflow_runtimes.loader` when normalizing `--cache-dir`
+    Called by `forersi.main`, `sessions.host`, and `workflow_runtimes.runtime.loader` when normalizing `--cache-dir`
     and local workflow module paths so commands invoked from repository subdirectories address the
     same project root. Absolute paths (after `~` expansion) are returned unchanged.
     """
@@ -148,16 +158,65 @@ def write_private_bytes(path: Path, data: bytes) -> None:
                 temporary_path.unlink(missing_ok=True)
 
 
+def is_foreign_os_path(raw_path: str) -> bool:
+    """Return whether `raw_path` uses another OS family's path syntax (`C:\\...` on POSIX or `/...` on Windows)."""
+    if os.name != "nt":
+        return "\\" in raw_path or (
+            len(raw_path) >= 2 and raw_path[0].isalpha() and raw_path[1] == ":"
+        )
+    return raw_path.startswith("/") and not raw_path.startswith("//")
+
+
+def read_text_optional(path: Path) -> str | None:
+    """Read UTF-8 text from `path`, returning `None` only when the file does not exist."""
+    try:
+        return path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return None
+
+
+def read_json_object(path: Path) -> dict[str, Any] | None:
+    """Read a top-level JSON dictionary from UTF-8 `path`, returning `None` if absent or malformed."""
+    try:
+        raw_text = path.read_text(encoding="utf-8")
+    except (FileNotFoundError, IsADirectoryError, UnicodeError):
+        return None
+    try:
+        parsed = json.loads(raw_text)
+    except ValueError:
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def read_jsonl_objects(path: Path) -> list[dict[str, object]]:
+    """Read valid JSON dictionary rows from JSONL `path`, skipping blank or truncated lines."""
+    try:
+        raw_bytes = path.read_bytes()
+    except (FileNotFoundError, IsADirectoryError):
+        return []
+    rows: list[dict[str, object]] = []
+    for raw_line in raw_bytes.splitlines():
+        stripped = raw_line.strip()
+        if not stripped or not stripped.startswith(b"{"):
+            continue
+        with suppress(UnicodeDecodeError, ValueError):
+            parsed = json.loads(stripped.decode("utf-8"))
+            if isinstance(parsed, dict):
+                rows.append(parsed)
+    return rows
+
+
 def read_unique_lines(path: Path) -> list[str]:
     """Return stripped non-empty lines from UTF-8 `path` in first-seen order, or `[]` if absent."""
-    if not path.is_file():
+    try:
+        raw_text = path.read_text(encoding="utf-8", errors="replace")
+    except (FileNotFoundError, IsADirectoryError):
         return []
     seen: list[str] = []
-    with suppress(OSError):
-        for raw_line in path.read_text(encoding="utf-8", errors="replace").splitlines():
-            cleaned = raw_line.strip()
-            if cleaned and cleaned not in seen:
-                seen.append(cleaned)
+    for raw_line in raw_text.splitlines():
+        cleaned = raw_line.strip()
+        if cleaned and cleaned not in seen:
+            seen.append(cleaned)
     return seen
 
 
@@ -205,8 +264,20 @@ def link_directory(
             if link_path.resolve() == resolved_target:
                 return
         if replace_stale:
+            if os.name != "nt" and link_path.is_symlink():
+                temp_link: Path | None = None
+                try:
+                    temp_link = link_path.parent / f".{link_path.name}.{secrets.token_hex(6)}.tmp"
+                    temp_link.symlink_to(resolved_target, target_is_directory=True)
+                    replace_path(temp_link, link_path)
+                    temp_link = None
+                    return
+                finally:
+                    if temp_link is not None:
+                        with suppress(OSError):
+                            temp_link.unlink(missing_ok=True)
             unlink_link_or_junction(link_path)
-    if replace_stale and link_path.exists():
+    elif replace_stale and link_path.exists():
         return
     try:
         link_path.symlink_to(resolved_target, target_is_directory=True)
@@ -220,6 +291,89 @@ def link_directory(
 
         if not is_link_or_junction(link_path) and not link_path.exists():
             _winapi.CreateJunction(str(resolved_target), str(link_path))
+
+
+def link_or_copy_shared_file(link_path: Path, source_file: Path) -> None:
+    """Atomically symlink `link_path -> source_file`, falling back to byte-checked atomic copy on Windows `1314`."""
+    resolved_source = source_file.resolve()
+    if link_path.is_symlink():
+        with suppress(OSError):
+            if link_path.resolve() == resolved_source:
+                return
+    elif is_link_or_junction(link_path):
+        unlink_link_or_junction(link_path)
+    elif link_path.is_dir():
+        remove_directory_tree(link_path, ignore_errors=True)
+
+    link_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    temp_link: Path | None = None
+    try:
+        if not link_path.exists() and not link_path.is_symlink():
+            link_path.symlink_to(resolved_source)
+            return
+        temp_link = link_path.parent / f".{link_path.name}.{secrets.token_hex(6)}.tmp"
+        temp_link.symlink_to(resolved_source)
+        replace_path(temp_link, link_path)
+        temp_link = None
+        return
+    except OSError as error:
+        if getattr(error, "winerror", None) != 1314:
+            raise
+    finally:
+        if temp_link is not None:
+            with suppress(OSError):
+                temp_link.unlink(missing_ok=True)
+
+    source_bytes = resolved_source.read_bytes()
+    if link_path.is_file() and not link_path.is_symlink():
+        with suppress(OSError):
+            if link_path.read_bytes() == source_bytes:
+                return
+    write_private_bytes(link_path, source_bytes)
+
+
+def _merge_directory_contents(source_dir: Path, target_dir: Path) -> None:
+    """Non-destructively merge entries from `source_dir` into `target_dir` before linking."""
+    target_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    for child in list(source_dir.iterdir()):
+        dest = target_dir / child.name
+        if is_link_or_junction(child):
+            if not dest.exists() and not is_link_or_junction(dest):
+                with suppress(OSError):
+                    link_directory(dest, child.resolve())
+            unlink_link_or_junction(child)
+        elif child.is_dir():
+            if not dest.exists() and not is_link_or_junction(dest):
+                shutil.move(str(child), str(dest))
+            else:
+                if dest.is_dir():
+                    _merge_directory_contents(child, dest)
+                remove_directory_tree(child, ignore_errors=True)
+        else:
+            if not dest.exists() and not is_link_or_junction(dest):
+                shutil.move(str(child), str(dest))
+            else:
+                with suppress(OSError):
+                    if dest.is_file() and child.stat().st_size > dest.stat().st_size:
+                        replace_path(child, dest)
+                    else:
+                        child.unlink(missing_ok=True)
+
+
+def merge_and_link_shared_subdir(profile_subdir: Path, canonical_dir: Path) -> None:
+    """Rescue any real `profile_subdir` contents into `canonical_dir` and bind a shared directory link."""
+    canonical_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    resolved_canonical = canonical_dir.resolve()
+    if is_link_or_junction(profile_subdir):
+        with suppress(OSError):
+            if profile_subdir.resolve() == resolved_canonical:
+                return
+    elif profile_subdir.is_dir():
+        _merge_directory_contents(profile_subdir, resolved_canonical)
+        remove_directory_tree(profile_subdir, ignore_errors=True)
+    elif profile_subdir.exists():
+        profile_subdir.unlink(missing_ok=True)
+    link_directory(profile_subdir, resolved_canonical, replace_stale=True)
 
 
 def stage_runtime_asset(source: Path, namespace: str) -> Path:
@@ -319,6 +473,66 @@ def remove_directory_tree(path: Path, *, ignore_errors: bool = False) -> None:
     except OSError:
         if not ignore_errors:
             raise
+
+
+_PROCESS_LOCKS_GUARD = threading.Lock()
+_PROCESS_FILE_LOCKS: dict[Path, tuple[threading.RLock, list[int], list[BinaryIO | None]]] = {}
+
+
+@contextmanager
+def exclusive_file_lock(
+    lock_path: Path,
+    *,
+    timeout_seconds: float = 15.0,
+) -> Generator[None]:
+    """Acquire a thread-reentrant and cross-process exclusive OS lock on `lock_path`.
+
+    Serializes both multi-threaded callers inside the current Python process (via a per-path
+    `threading.RLock`, allowing deadlock-free same-thread re-entry) and separate OS processes (via
+    `try_lock_file_nonblocking` / `unlock_file`) within a bounded monotonic `timeout_seconds`.
+    """
+    lock_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    canonical = lock_path.resolve()
+    with _PROCESS_LOCKS_GUARD:
+        entry = _PROCESS_FILE_LOCKS.get(canonical)
+        if entry is None:
+            entry = (threading.RLock(), [0], [None])
+            _PROCESS_FILE_LOCKS[canonical] = entry
+    rlock, depth_cell, handle_cell = entry
+    deadline = time.monotonic() + max(0.1, float(timeout_seconds))
+    remaining = max(0.05, deadline - time.monotonic())
+    if not rlock.acquire(timeout=remaining):
+        raise TimeoutError(f"Timed out waiting for in-process lock on {canonical}")
+    try:
+        if depth_cell[0] == 0:
+            handle = canonical.open("a+b")
+            locked = False
+            try:
+                while not (locked := try_lock_file_nonblocking(handle)):
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(f"Timed out waiting for file lock on {canonical}")
+                    time.sleep(0.02)
+            except BaseException:
+                if locked:
+                    unlock_file(handle)
+                handle.close()
+                raise
+            handle_cell[0] = handle
+        depth_cell[0] += 1
+        try:
+            yield
+        finally:
+            depth_cell[0] -= 1
+            if depth_cell[0] == 0:
+                active_handle = handle_cell[0]
+                handle_cell[0] = None
+                if active_handle is not None:
+                    try:
+                        unlock_file(active_handle)
+                    finally:
+                        active_handle.close()
+    finally:
+        rlock.release()
 
 
 def try_lock_file_nonblocking(handle: BinaryIO) -> bool:

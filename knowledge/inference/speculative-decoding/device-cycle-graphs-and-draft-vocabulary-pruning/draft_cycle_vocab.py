@@ -188,7 +188,11 @@ def evaluate_lockstep_lmhead_gather_us(
     m_max = max(rank_row_counts)
     total_act_bytes = group_size * m_max * hidden_dim * 2.0
     is_direct_p2p = group_size <= 4 or host_bridge_bw_gbps >= 250.0
-    link_bw = max(island_p2p_bw_gbps, host_bridge_bw_gbps) if is_direct_p2p else (host_bridge_bw_gbps * 0.35)
+    link_bw = (
+        max(island_p2p_bw_gbps, host_bridge_bw_gbps)
+        if is_direct_p2p
+        else (host_bridge_bw_gbps * 0.35)
+    )
     # Direct 1-stage P2P avoids 2*(G-1)-hop ring barriers across both activation & top-1 gathers
     alpha_two_collectives_us = 4.0 if is_direct_p2p else (2.0 * (group_size - 1) * 9.5)
     glue_zero_slice_us = 94.0 if use_all_reduce_instead_of_gather else 0.0

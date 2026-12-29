@@ -62,7 +62,7 @@ pub(crate) struct ReceivedHandoff {
 
 #[cfg(unix)]
 pub(crate) fn handoff_socket_path() -> PathBuf {
-    crate::session::data_dir().join(format!("herdr-handoff-{}.sock", std::process::id()))
+    crate::session::handoff_socket_path_for_current_session()
 }
 
 #[cfg(unix)]
@@ -140,6 +140,9 @@ pub(crate) fn cleanup_failed_import_child(child: &mut Child) {
 
 #[cfg(unix)]
 pub(crate) fn bind_listener(socket_path: &Path) -> io::Result<UnixListener> {
+    if let Some(parent) = socket_path.parent() {
+        crate::ipc::ensure_private_socket_parent(parent)?;
+    }
     let _ = std::fs::remove_file(socket_path);
     let listener = UnixListener::bind(socket_path)?;
     listener.set_nonblocking(true)?;

@@ -67,10 +67,12 @@ impl SoundConfig {
         !matches!(self.agents.for_agent(agent), AgentSoundSetting::Off)
     }
 
-    pub fn path_for(&self, sound: crate::sound::Sound) -> Option<PathBuf> {
+    pub fn path_for(&self, sound: crate::host_term::sound::Sound) -> Option<PathBuf> {
         let path = match sound {
-            crate::sound::Sound::Done => self.done_path.as_ref().or(self.path.as_ref()),
-            crate::sound::Sound::Request => self.request_path.as_ref().or(self.path.as_ref()),
+            crate::host_term::sound::Sound::Done => self.done_path.as_ref().or(self.path.as_ref()),
+            crate::host_term::sound::Sound::Request => {
+                self.request_path.as_ref().or(self.path.as_ref())
+            }
         }?;
 
         Some(resolve_config_relative_path(path))
@@ -252,11 +254,17 @@ done_path = "sounds/done.mp3"
 
         let config_root = config_path().parent().unwrap().to_path_buf();
         assert_eq!(
-            config.ui.sound.path_for(crate::sound::Sound::Done),
+            config
+                .ui
+                .sound
+                .path_for(crate::host_term::sound::Sound::Done),
             Some(config_root.join("sounds/done.mp3"))
         );
         assert_eq!(
-            config.ui.sound.path_for(crate::sound::Sound::Request),
+            config
+                .ui
+                .sound
+                .path_for(crate::host_term::sound::Sound::Request),
             Some(config_root.join("sounds/all.mp3"))
         );
     }

@@ -18,11 +18,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from forersi.workflow_runtimes.exploration_pool.models import (
-    ACTIVE_EXPLORATION_STATUSES,
-    ExplorationItem,
-)
-from forersi.workflow_runtimes.metric_comparisons import (
+from forersi.workflow_runtimes.evaluation.metrics import (
     BASELINE_ID,
     ComparisonKey,
     Observation,
@@ -34,14 +30,18 @@ from forersi.workflow_runtimes.metric_comparisons import (
     group_measurements,
     improvement_percent,
 )
-from forersi.workflow_runtimes.task_state import (
+from forersi.workflow_runtimes.exploration_pool.models import (
+    ACTIVE_EXPLORATION_STATUSES,
+    ExplorationItem,
+)
+from forersi.workflow_runtimes.exploration_pool.task_state import (
     DEFAULT_MAX_INFLIGHT_SYNTHESES,
     DEFAULT_MIN_NON_MERGE_NODES_BETWEEN_SYNTHESES,
 )
 
 if TYPE_CHECKING:
     from forersi.workflow_runtimes.exploration_pool.pool import ExplorationPool
-    from forersi.workflow_runtimes.task_state import ReferenceLandmark
+    from forersi.workflow_runtimes.exploration_pool.task_state import ReferenceLandmark
 
 __all__ = [
     "MAX_INFLIGHT_SYNTHESIS_NODES",
@@ -57,14 +57,18 @@ __all__ = [
     "find_unabsorbed_adoptable_nodes",
     "format_synthesis_cadence_summary",
     "has_external_primary_grounding",
+    "has_local_probe_disproof",
     "is_genuine_external_reference",
     "is_multi_parent_synthesis",
+    "is_unprobed_draft_retirement",
     "is_zero_hardware_local_retirement",
     "item_settlement_order_key",
     "map_superseded_parents",
     "measure_self_retire_escalation",
+    "normalize_external_reference",
     "summarize_research_grounding",
     "summarize_synthesis_cadence",
+    "transitive_non_baseline_ancestors",
     "validate_and_select_parent_anchors",
 ]
 
@@ -92,6 +96,7 @@ _GITHUB_ORG_REPO_SHORTHAND_RE = re.compile(
 )
 _LOCAL_TOP_SEGMENTS = frozenset(
     {
+        "cache",
         "workspaces",
         "workspace",
         "explorations",
@@ -104,7 +109,6 @@ _LOCAL_TOP_SEGMENTS = frozenset(
         "revisions",
         "attempts",
         "outputs",
-        "python",
         "src",
         "lib",
         "include",
@@ -117,7 +121,6 @@ _LOCAL_TOP_SEGMENTS = frozenset(
         "private",
         "home",
         "root",
-        "data",
         "mnt",
         "export",
         "tests",
@@ -125,17 +128,7 @@ _LOCAL_TOP_SEGMENTS = frozenset(
         "scripts",
         "docs",
         "doc",
-        "benchmarks",
-        "benchmark",
-        "examples",
-        "configs",
-        "config",
-        "models",
-        "kernels",
-        "layers",
         "csrc",
-        "sglang",
-        "vllm",
     }
 )
 _SOURCE_FILE_EXTENSIONS = frozenset(
@@ -359,11 +352,62 @@ def build_comparison_catalog(
     status_by_id = {
         item.exploration_id: item.status for item in items if item.exploration_id is not None
     }
+    canonical_baseline_signatures = {
+        (
+            obs.measurement.metric.strip().lower(),
+            obs.measurement.unit.strip().lower(),
+            f"{float(obs.measurement.value):.6g}",
+        )
+        for obs_list in grouped.values()
+        for obs in obs_list
+        if obs.exploration_id == BASELINE_ID
+        and obs.measurement.status == "valid"
+        and obs.measurement.value is not None
+    }
 
     catalog: list[dict[str, object]] = []
     for key in ordered_keys:
         condition, metric, unit, direction = key
         observations = grouped.get(key, [])
+        has_valid_obs = any(
+            obs.measurement.status == "valid" and obs.measurement.value is not None
+            for obs in observations
+        )
+        has_non_base_obs = any(obs.exploration_id != BASELINE_ID for obs in observations)
+        explicit_scopes = [
+            obs.measurement.scope.strip()
+            for obs in observations
+            if obs.measurement.scope and obs.measurement.scope.strip().lower() != "global"
+        ]
+        if not explicit_scopes:
+            explicit_scopes = [
+                tm.scope.strip()
+                for it in items
+                if it.status != "rejected"
+                for tm in it.target_metrics
+                if tm.comparison_key() == key and tm.scope and tm.scope.strip().lower() != "global"
+            ]
+        series_scope = explicit_scopes[0] if explicit_scopes else ""
+        if (
+            not has_valid_obs
+            and not has_non_base_obs
+            and not series_scope
+            and observations
+            and all(
+                obs.exploration_id == BASELINE_ID
+                and obs.measurement.status == "reference"
+                and obs.measurement.value is not None
+                and (
+                    metric.strip().lower(),
+                    unit.strip().lower(),
+                    f"{float(obs.measurement.value):.6g}",
+                )
+                in canonical_baseline_signatures
+                for obs in observations
+            )
+        ):
+            continue
+        is_canonical_series = (has_valid_obs or not observations) and not series_scope
         resolved = comparison_baseline(observations, baseline_index) if observations else None
         best_obs: Observation | None = None
         best_oriented: float | None = None
@@ -475,6 +519,8 @@ def build_comparison_catalog(
                 "best_reference_value": best_ref_value,
                 "best_reference_source": best_ref_source,
                 "best_reference_vs_baseline": best_ref_vs_baseline,
+                "is_canonical_series": is_canonical_series,
+                "scope": series_scope,
                 "landmarks": [lm.to_dict() for lm in gap_summary.matched_landmarks],
                 "strongest_floor": (
                     gap_summary.strongest_floor.to_dict()
@@ -499,13 +545,18 @@ def build_comparison_catalog(
 
 WATCHDOG_RESPAWN_STOP_PREFIX = "Watchdog circuit-breaker respawn:"
 SUPERSEDED_STOP_PREFIX = "Superseded by #"
+_SUBSTANTIVE_LOCAL_WORK_SECONDS = 300
+_ADMIN_LOCAL_RETIRE_PREFIXES: tuple[str, ...] = (
+    "Retired locally after ",
+    "Retired deterministically without cross-family continuation",
+)
 
 
 def is_zero_hardware_local_retirement(item: ExplorationItem) -> bool:
     """Return `True` when a candidate self-retired or was superseded locally with zero hardware run."""
     if item.exploration_id == BASELINE_ID or item.status != "retired":
         return False
-    if item.cleanup_pending:
+    if item.checker_name is not None or item.cleanup_pending:
         return False
     stop_reason = (item.branch_stop_reason or "").strip()
     if stop_reason.startswith(WATCHDOG_RESPAWN_STOP_PREFIX):
@@ -517,6 +568,42 @@ def is_zero_hardware_local_retirement(item: ExplorationItem) -> bool:
         and not item.experiment_commands
         and item.total_experiment_seconds() == 0
     )
+
+
+def has_local_probe_disproof(item: ExplorationItem) -> bool:
+    """Return `True` when a zero-hardware retired node executed a real local probe or substantive work."""
+    if not is_zero_hardware_local_retirement(item):
+        return False
+    if _is_superseded_zero_hw_draft(item):
+        return False
+    stop_reason = (item.branch_stop_reason or "").strip()
+    if stop_reason.startswith(_ADMIN_LOCAL_RETIRE_PREFIXES):
+        return False
+    if (
+        item.probe_command.strip()
+        or item.probe_summary.strip()
+        or item.causal_notes.strip()
+        or item.reusable_contributions
+        or item.knowledge_refs
+    ):
+        return True
+    duration_secs = item.node_duration_seconds()
+    return duration_secs is not None and duration_secs >= _SUBSTANTIVE_LOCAL_WORK_SECONDS
+
+
+def is_unprobed_draft_retirement(item: ExplorationItem) -> bool:
+    """Return `True` strictly for zero-hardware `retired` nodes lacking local-probe evidence or substantive work.
+
+    Separates throwaway/cancelled empty drafts, queue deduplications (`Superseded by #...`), and
+    administrative harness/family aborts from real local-probe falsifications (`has_experiment=False`
+    backed by `probe_command`, `probe_summary`, `causal_notes`, `reusable_contributions`,
+    `knowledge_refs`, or `>= 300s` of active exploration work) so substantive local disproofs count
+    normally toward `impasse_restudy_streak`, external-reference lag, `Watchdog` settled batches,
+    and `sidecar-knowledge-live` curation.
+    """
+    if item.checker_name is not None:
+        return False
+    return is_zero_hardware_local_retirement(item) and not has_local_probe_disproof(item)
 
 
 def is_unilateral_explorer_self_retirement(item: ExplorationItem) -> bool:
@@ -534,7 +621,7 @@ def is_unilateral_explorer_self_retirement(item: ExplorationItem) -> bool:
 
 
 def count_trailing_local_self_retirements(items: Sequence[ExplorationItem]) -> int:
-    """Count trailing unilateral `publish=False` self-retirements since the last Checker review or `mature` promotion."""
+    """Count trailing substantive unilateral `publish=False` self-retirements since the last Checker review or `mature` promotion."""
     settled = [
         (index, item)
         for index, item in enumerate(items)
@@ -545,11 +632,7 @@ def count_trailing_local_self_retirements(items: Sequence[ExplorationItem]) -> i
     ordered = sorted(settled, key=lambda entry: item_settlement_order_key(entry[0], entry[1]))
     streak = 0
     for _, item in reversed(ordered):
-        stop_reason = (item.branch_stop_reason or "").strip()
-        if item.status == "retired" and (
-            stop_reason.startswith(SUPERSEDED_STOP_PREFIX)
-            or ("superseded" in stop_reason.lower() and is_zero_hardware_local_retirement(item))
-        ):
+        if item.status == "retired" and is_unprobed_draft_retirement(item):
             continue
         if is_unilateral_explorer_self_retirement(item):
             streak += 1
@@ -576,7 +659,7 @@ def measure_self_retire_escalation(
 
 
 def count_trailing_zero_hardware_retirements(items: Sequence[ExplorationItem]) -> int:
-    """Count trailing consecutive zero-hardware local retirements (`has_experiment=False` or queue supersedes) since the last hardware-evaluated settlement."""
+    """Count trailing substantive zero-hardware local retirements (`has_experiment=False`) since the last hardware-evaluated settlement."""
     settled = [
         (index, item)
         for index, item in enumerate(items)
@@ -587,6 +670,8 @@ def count_trailing_zero_hardware_retirements(items: Sequence[ExplorationItem]) -
     ordered = sorted(settled, key=lambda entry: item_settlement_order_key(entry[0], entry[1]))
     streak = 0
     for _, item in reversed(ordered):
+        if is_unprobed_draft_retirement(item):
+            continue
         if is_zero_hardware_local_retirement(item):
             streak += 1
         else:
@@ -594,33 +679,124 @@ def count_trailing_zero_hardware_retirements(items: Sequence[ExplorationItem]) -
     return streak
 
 
-def is_genuine_external_reference(ref: str) -> bool:
-    """Return `True` strictly for external URLs, paper/repo IDs, or `cache/{repos,literature}/` assets."""
-    cleaned = " ".join(str(ref).split()).strip()
-    if not cleaned:
+_MARKDOWN_LINK_RE = re.compile(
+    r"""^\[[^\]]*\]\(\s*(?:<([^<>\s]+)>|([^()\s]+(?:\([^()]*\)[^()\s]*)*))(?:\s+(?:"[^"]*"|'[^']*'|\([^)]*\)))?\s*\)$"""
+)
+_SESSION_INTERNAL_CACHE_PARENT_DIRS = frozenset(
+    {
+        "workspace",
+        "runtime",
+        "shared",
+        "artifacts",
+        "attempts",
+        "revisions",
+        "knowledge",
+    }
+)
+_SESSION_INTERNAL_CACHE_GRANDPARENT_DIRS = frozenset(
+    {
+        "workspaces",
+        "explorations",
+        "subworkflows",
+    }
+)
+
+
+def _strip_trailing_parenthetical_notes(text: str) -> str:
+    """Strip trailing English ` (...)` or Chinese `（...）` remarks without harming balanced URL parens."""
+    cur = text.strip()
+    while cur:
+        close_ch = cur[-1]
+        if close_ch not in (")", "）"):
+            break
+        open_ch = "(" if close_ch == ")" else "（"
+        depth = 0
+        match_idx = -1
+        for idx in range(len(cur) - 1, -1, -1):
+            ch = cur[idx]
+            if ch == close_ch:
+                depth += 1
+            elif ch == open_ch:
+                depth -= 1
+                if depth == 0:
+                    match_idx = idx
+                    break
+        if match_idx <= 0:
+            break
+        # Fullwidth Chinese `（...）` is never part of an ASCII URL/ID; ASCII `(...)` is treated as
+        # a trailing annotation only when separated by whitespace so URLs like Wikipedia links stay intact.
+        if close_ch == ")" and not cur[match_idx - 1].isspace():
+            break
+        cur = cur[:match_idx].rstrip()
+    return cur
+
+
+def _has_valid_cache_external_subpath(normalized_slashes: str) -> bool:
+    """Return `True` only for non-empty `cache/repos/<asset>` or `cache/literature/<asset>` paths."""
+    if any(ch.isspace() for ch in normalized_slashes) or "://" in normalized_slashes:
         return False
-    normalized_slashes = cleaned.replace("\\", "/")
+    all_parts = [seg for seg in normalized_slashes.split("/") if seg]
+    if not all_parts or ".." in all_parts:
+        return False
     lower = normalized_slashes.lower()
-    if (
-        lower.startswith(("cache/repos/", "cache/literature/"))
-        or "/cache/repos/" in lower
-        or "/cache/literature/" in lower
-    ):
-        return True
-    if _EXPLICIT_EXTERNAL_ID_RE.match(cleaned):
-        return True
+    is_abs = normalized_slashes.startswith("/") or bool(re.match(r"^[a-zA-Z]:/", normalized_slashes))
+    for prefix in ("cache/repos/", "cache/literature/"):
+        tail: str | None = None
+        if lower.startswith(prefix):
+            tail = normalized_slashes[len(prefix) :].strip("/")
+        elif is_abs and (idx := lower.find(f"/{prefix}")) >= 0:
+            prefix_parts = [seg.lower() for seg in normalized_slashes[:idx].split("/") if seg]
+            if prefix_parts and prefix_parts[-1] in _SESSION_INTERNAL_CACHE_PARENT_DIRS:
+                return False
+            if len(prefix_parts) >= 2 and prefix_parts[-2] in _SESSION_INTERNAL_CACHE_GRANDPARENT_DIRS:
+                return False
+            tail = normalized_slashes[idx + len(prefix) + 1 :].strip("/")
+        if tail is not None:
+            parts = [seg for seg in tail.split("/") if seg]
+            return bool(parts) and any(seg != "." for seg in parts)
+    return False
+
+
+def normalize_external_reference(ref: str) -> str | None:
+    """Extract and validate a canonical external URL, paper/repo ID, or `cache/{repos,literature}/<asset>`.
+
+    Strips outer quotes/backticks, Markdown `[label](url)` wrappers, and trailing English ` (...)`
+    or Chinese `（...）` annotations while rejecting local workspace paths, bare `cache/` relative
+    paths outside `cache/{repos,literature}/<asset>`, and path traversal segments.
+    """
+    cleaned = " ".join(str(ref).split()).strip().strip("`'\"").strip()
+    if not cleaned:
+        return None
+    stripped_outer = _strip_trailing_parenthetical_notes(cleaned).strip().strip("`'\"").strip()
+    if md_match := _MARKDOWN_LINK_RE.match(stripped_outer):
+        stripped_outer = (md_match.group(1) or md_match.group(2) or "").strip()
+    core = _strip_trailing_parenthetical_notes(stripped_outer).strip().strip("`'\"").strip()
+    if not core:
+        return None
+    normalized_slashes = core.replace("\\", "/")
+    if _has_valid_cache_external_subpath(normalized_slashes):
+        return normalized_slashes
+    if _EXPLICIT_EXTERNAL_ID_RE.match(core):
+        return core
     if normalized_slashes.startswith(("/", "./", "../", "~/")) or re.match(
         r"^[a-zA-Z]:/", normalized_slashes
     ):
-        return False
-    match = _GITHUB_ORG_REPO_SHORTHAND_RE.match(cleaned)
+        return None
+    match = _GITHUB_ORG_REPO_SHORTHAND_RE.match(core)
     if match is None:
-        return False
+        return None
     org, repo = match.group(1), match.group(2)
     if org.lower() in _LOCAL_TOP_SEGMENTS:
-        return False
+        return None
     repo_base = repo.removesuffix(".git")
-    return Path(repo_base).suffix.lower() not in _SOURCE_FILE_EXTENSIONS
+    if Path(repo_base).suffix.lower() in _SOURCE_FILE_EXTENSIONS:
+        return None
+    return core
+
+
+def is_genuine_external_reference(ref: str) -> bool:
+    """Return `True` strictly for external URLs, paper/repo IDs, or `cache/{repos,literature}/<asset>`."""
+    return normalize_external_reference(ref) is not None
 
 
 def has_external_primary_grounding(item: ExplorationItem) -> bool:
@@ -694,7 +870,7 @@ def count_trailing_closed_door_candidates(
         if item.exploration_id != BASELINE_ID
         and item.reused_from is None
         and item.status in ("mature", "retired")
-        and (is_milestone_pool or not is_zero_hardware_local_retirement(item))
+        and (is_milestone_pool or not is_unprobed_draft_retirement(item))
         and not _is_superseded_zero_hw_draft(item)
     ]
     ordered = sorted(candidates, key=lambda entry: item_settlement_order_key(entry[0], entry[1]))
@@ -806,14 +982,32 @@ def _is_superseded_zero_hw_draft(item: ExplorationItem) -> bool:
     return reason.startswith(SUPERSEDED_STOP_PREFIX) or "superseded" in reason.lower()
 
 
+def transitive_non_baseline_ancestors(
+    parents: Sequence[str],
+    ancestors_by_id: Mapping[str, frozenset[str]],
+) -> frozenset[str]:
+    """Return the transitive closure of non-`#0` parent IDs for redundant-synthesis detection."""
+    closure: set[str] = set()
+    for raw_pid in parents:
+        pid = raw_pid.strip().lstrip("#")
+        if not pid or pid == BASELINE_ID:
+            continue
+        closure.add(pid)
+        for anc in ancestors_by_id.get(pid, ()):
+            if anc and anc != BASELINE_ID:
+                closure.add(anc)
+    return frozenset(closure)
+
+
 def summarize_synthesis_cadence(
     items: Sequence[ExplorationItem],
     *,
     max_inflight_merges: int = MAX_INFLIGHT_SYNTHESIS_NODES,
     min_non_merge_spacing: int = MIN_NON_MERGE_NODES_BETWEEN_SYNTHESES,
 ) -> SynthesisCadenceSummary:
-    """Measure live multi-parent synthesis occupancy, non-merge node spacing, and subset-merge overlaps."""
+    """Measure live multi-parent synthesis occupancy, non-merge node spacing, and transitive subset-merge overlaps."""
     items_by_id = {eid: item for item in items if (eid := (item.exploration_id or "").strip())}
+    ancestors_by_id = compute_ancestors_map(items)
     active_merges: list[tuple[str, tuple[str, ...], str]] = []
     mature_merges: list[tuple[str, tuple[str, ...]]] = []
     counted_session_nodes: list[tuple[str, bool]] = []
@@ -847,22 +1041,37 @@ def summarize_synthesis_cadence(
             non_merge_since_last += 1
 
     subset_overlaps: list[str] = []
-    reference_merges: list[tuple[int, str, set[str], str]] = [
-        *((idx, mid, set(mparents), "mature") for idx, (mid, mparents) in enumerate(mature_merges)),
+    reference_merges: list[tuple[int, str, tuple[str, ...], frozenset[str], str]] = [
         *(
-            (len(mature_merges) + idx, aid, set(aparents), astatus)
+            (
+                idx,
+                mid,
+                mparents,
+                transitive_non_baseline_ancestors(mparents, ancestors_by_id),
+                "mature",
+            )
+            for idx, (mid, mparents) in enumerate(mature_merges)
+        ),
+        *(
+            (
+                len(mature_merges) + idx,
+                aid,
+                aparents,
+                transitive_non_baseline_ancestors(aparents, ancestors_by_id),
+                astatus,
+            )
             for idx, (aid, aparents, astatus) in enumerate(active_merges)
         ),
     ]
     for a_idx, (aid, aparents, _) in enumerate(active_merges):
-        aset = set(aparents)
+        aclosure = transitive_non_baseline_ancestors(aparents, ancestors_by_id)
         a_rank = len(mature_merges) + a_idx
-        for b_rank, bid, bset, bstatus in reference_merges:
+        for b_rank, bid, bparents, bclosure, bstatus in reference_merges:
             if bid == aid:
                 continue
-            if aset < bset or (aset == bset and b_rank < a_rank):
+            if aclosure < bclosure or (aclosure == bclosure and b_rank < a_rank):
                 a_txt = "+".join(f"#{p}" for p in aparents)
-                b_txt = "+".join(f"#{p}" for p in sorted(bset, key=lambda x: (len(x), x)))
+                b_txt = "+".join(f"#{p}" for p in bparents)
                 subset_overlaps.append(
                     f"`#{aid}` ({a_txt}) covered by `#{bid}` ({b_txt}, `{bstatus}`)"
                 )
@@ -1036,6 +1245,7 @@ def compute_settled_since_primary_advance(
 
     strongest_floor_by_key: dict[ComparisonKey, tuple[ReferenceLandmark, float]] = {}
     milestones_by_key: dict[ComparisonKey, tuple[tuple[ReferenceLandmark, float], ...]] = {}
+    ceiling_bound_by_key: dict[ComparisonKey, tuple[ReferenceLandmark, float]] = {}
     if landmarks:
         for key in comparable:
             higher = key[3] == "higher"
@@ -1049,6 +1259,13 @@ def compute_settled_since_primary_advance(
                 milestones.append((floor_landmark, floor_oriented))
                 floor_oriented_bound = floor_oriented
             for target_landmark in gap_summary.matched_landmarks:
+                if target_landmark.kind == "theoretical_bound":
+                    if not target_landmark.falsified_by_checker:
+                        bound_oriented = target_landmark.value if higher else -target_landmark.value
+                        existing_bound = ceiling_bound_by_key.get(key)
+                        if existing_bound is None or bound_oriented > existing_bound[1]:
+                            ceiling_bound_by_key[key] = (target_landmark, bound_oriented)
+                    continue
                 if target_landmark.kind != "leaderboard_target":
                     continue
                 target_oriented = target_landmark.value if higher else -target_landmark.value
@@ -1086,7 +1303,7 @@ def compute_settled_since_primary_advance(
     has_any_comparable_metrics = bool(comparable)
     stagnant = 0
     for _, candidate in ordered_settled:
-        if is_zero_hardware_local_retirement(candidate):
+        if is_unprobed_draft_retirement(candidate):
             continue
         advanced = False
         if has_any_comparable_metrics:
@@ -1109,6 +1326,21 @@ def compute_settled_since_primary_advance(
                 )
                 prior_best = running_best.get(metric_key)
                 if prior_best is None or oriented_value > prior_best + 1e-12:
+                    gain = (oriented_value - prior_best) if prior_best is not None else None
+                    # Continuous post-floor noise filter: once floors/targets are met, avoid
+                    # resetting stagnation on sub-0.1% floating-point/measurement jitter while
+                    # still crediting any genuine improvement closing >=0.5% of remaining
+                    # theoretical headroom near a ceiling.
+                    is_meaningful_gain = True
+                    if gain is not None and prior_best is not None:
+                        rel_gain = gain / max(abs(prior_best), 1e-12)
+                        ceiling_entry = ceiling_bound_by_key.get(metric_key)
+                        if ceiling_entry is not None and ceiling_entry[1] > prior_best + 1e-12:
+                            headroom = ceiling_entry[1] - prior_best
+                            headroom_closed = gain / headroom
+                            is_meaningful_gain = headroom_closed >= 0.005 or rel_gain >= 0.0025
+                        else:
+                            is_meaningful_gain = rel_gain >= 0.001
                     if metric_key in milestones_by_key:
                         if candidate.status == "mature" and measurement.condition in adopted_set:
                             running_best[metric_key] = oriented_value
@@ -1139,6 +1371,8 @@ def compute_settled_since_primary_advance(
                             >= landmark_oriented - max(1e-12, abs(landmark.value) * 1e-9)
                             for landmark, landmark_oriented in unbeaten_milestones
                         ):
+                            continue
+                        if not unbeaten_milestones and not is_meaningful_gain:
                             continue
                         if metric_key in milestones_by_key:
                             improved_anchored_milestone = True

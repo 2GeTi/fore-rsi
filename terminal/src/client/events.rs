@@ -7,7 +7,7 @@ pub(super) enum ClientLoopEvent {
     #[cfg(unix)]
     PixelMouse(Vec<u8>, crate::input::mouse::HostGeometry),
     #[cfg(unix)]
-    DirectGraphicsResponse(direct_graphics::Response),
+    DirectGraphicsResponse(super::graphics::direct::Response),
     #[cfg(windows)]
     StdinEvents(Vec<crate::protocol::ClientInputEvent>),
     #[cfg(windows)]

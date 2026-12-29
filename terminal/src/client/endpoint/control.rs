@@ -38,7 +38,7 @@ pub(crate) fn decode_endpoint_control(
                 .map_err(|_| ())
                 .and_then(|mut view| {
                     view.as_mut()
-                        .map(crate::app::agent_view::validate_agent_view)
+                        .map(crate::app::agents::view::validate_agent_view)
                         .transpose()
                         .map(|_| view)
                         .map_err(|_| ())

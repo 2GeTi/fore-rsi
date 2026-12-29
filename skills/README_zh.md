@@ -7,7 +7,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 [English](README.md) | 简体中文
 
-ForeRSI 支持按需向工作角色挂载外部 Agent Skill，同时完整保留本机各 CLI 默认的全局技能。任何包含 `SKILL.md` 的文件夹都会识别为一个叶子技能，可以按任意深度的多级分类子目录组织。
+ForeRSI 在全部四个 CLI 后端（`pi`、`codex`、`claude` 与 `agy`）上将工作流席位与宿主机无关个人技能隔离，仅精准挂载为当前会话或席位显式配置的可选 Agent Skill（且不改动宿主机原有的 CLI 配置文件）。任何包含 `SKILL.md` 的文件夹都会识别为一个叶子技能，可以按任意深度的多级分类子目录组织。
 
 ## 公共与私有技能目录
 
@@ -18,6 +18,14 @@ ForeRSI 支持按需向工作角色挂载外部 Agent Skill，同时完整保留
 3. 项目或仓库下的公共目录 `skills/`
 4. 用户全局私有目录 `~/.config/forersi/skills/`（Windows 为 `%APPDATA%\forersi\skills`）
 5. ForeRSI 随包发行的公共目录 `skills/`（打包安装至 `share/forersi/skills/`）
+
+## 技能编写与最小准入规范
+
+每新增一个技能都会带来长期维护成本，编写和引入技能遵循最小准入原则：
+
+1. 先学官方系统教程与一手文档：把目标框架或工具链当前主版本的官方教程、命令行手册与标杆实现读透，再动手编写技能说明或配套脚本。
+2. 优先最小修改复用成熟上游技能：新建目录前先检查随包 `skills/`、`local/skills/` 与成熟开源社区技能，能通过小幅改动复用的，不另起炉灶重写平行版本。
+3. 非极必要不新造技能：只有反复跨会话出现、且原生命令行工具、已有技能或 9 小节 `knowledge/` 知识卡无法干净承载的操作流程，才新建独立技能。保持 `SKILL.md` 精炼可核验，过时或空薄的包装技能直接整块删除。
 
 ## 技能目录结构
 

@@ -6,7 +6,7 @@
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from forersi.workflow_runtimes.knowledge import resolve_builtin_knowledge_dir
+from forersi.workflow_runtimes.knowledge.resolver import resolve_builtin_knowledge_dir
 
 PROMPTS_DIR = Path(__file__).with_name("prompts")
 KNOWLEDGE_DIR = resolve_builtin_knowledge_dir("inference")

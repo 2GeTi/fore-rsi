@@ -11,7 +11,7 @@ ForeRSI tests what users actually install. Every CI and release run builds a rea
 
 ## Testing philosophy
 
-- Maintain one simple practical real end-to-end closed loop without adding isolated unit tests: one cohesive session flow verifies package installation, `forersi-terminal` startup and teardown, loopback MCP tool calls, SQLite and Git lineage persistence, `.workflow-switch` fault rollback, report rendering, and `Work progress` UI views; routine development never adds isolated unit tests for internal functions or local classes to `tests/`, relying instead on ephemeral real-data probes during debugging (deleted before commit) plus full-module call-chain causal logic checks.
+- Maintain one practical real end-to-end closed loop without adding isolated unit tests: one cohesive session flow verifies package installation, `forersi-terminal` startup and teardown, loopback MCP tool calls, SQLite and Git lineage persistence, `.workflow-switch` fault rollback, report rendering, and `Work progress` views. Routine development relies on temporary real-data probes (deleted before commit) plus full-module causal logic reviews rather than adding isolated unit tests to `tests/`.
 - Real processes, zero mocks, zero API spend: automated tests run against real SQLite files, local sockets, and terminal daemons, and never call external paid LLM endpoints.
 - Test the built wheel outside the repo: editable installs (`-e .`) read straight from the Git checkout and can hide missing `package-data` files, so CI installs the built `.whl` into an isolated directory before running tests.
 
@@ -38,17 +38,18 @@ pull_request / push (main)
   |
   --> pre-commit (YAML/JSON/TOML, actionlint, ruff, 3-OS ty check, repo hygiene;
                   plus 3-OS rustfmt & clippy when terminal/ or docs/assets/ changes)
-  --> [skipped when only Markdown docs, non-packaged tasks/*.md, or site/ changed]
+  --> [skipped when only non-packaged docs, non-packaged tasks/*.md, or site/ changed;
+       packaged README.md and tasks/kaggle/* still trigger wheel & E2E]
         uv build --wheel --> twine check --strict
           --> clean-room `uv run --isolated --no-project --with dist/*.whl`
               running `pytest tests/`
 ```
 
-Pushing a new commit to the same branch cancels older in-flight runs (`cancel-in-progress: true`), and Zig plus Cargo caches stay warm on the single Linux runner.
+Pushing a new commit to the same branch cancels older in-flight runs (`cancel-in-progress: true`). Both CI and `scripts/verify_local.py` cache the prebuilt `forersi-terminal` binary under a deterministic SHA-256 fingerprint of `terminal/`, embedded terminal assets, `setup.py`, and package version (invalidating automatically on any Rust or packaging change while skipping redundant Rust/Zig compilation on pure-Python pull requests), and Zig plus Cargo caches stay warm whenever a rebuild is required.
 
 ## Pull request labeling and release categories
 
-[.github/workflows/labeler.yaml](../.github/workflows/labeler.yaml) syncs module labels from [.github/labeler.yml](../.github/labeler.yml) via `actions/labeler@v6` (`sync-labels: true`) and syncs type labels from leading title tags (`[Feat]` maps to `enhancement`; `[Fix]` and `[Bug]` map to `bug`). In-repo branch pull requests run immediately on `pull_request` events (`opened`, `synchronize`, `reopened`, and `edited`), while external fork pull requests run in `main`'s trusted context via `workflow_run` once `CI` finishes. Both paths grant only `contents: read` and `pull-requests: write` and talk purely to the GitHub API without checking out untrusted pull request code.
+[.github/workflows/labeler.yaml](../.github/workflows/labeler.yaml) syncs module labels from [.github/labeler.yml](../.github/labeler.yml) via `actions/labeler@v6` and maps leading title tags to type labels (`[Feat]` to `enhancement`, `[Fix]` and `[Bug]` to `bug`). In-repo pull requests run directly on `pull_request` events, while external fork pull requests run in `main`'s trusted context via `workflow_run` once `CI` finishes. Both paths request read-only contents plus pull-request write permissions and talk only to the GitHub API without checking out untrusted branch code.
 
 When a tagged release runs, [.github/release.yml](../.github/release.yml) groups merged pull requests into sections matching those module labels and omits `duplicate` entries from the generated GitHub Release notes.
 

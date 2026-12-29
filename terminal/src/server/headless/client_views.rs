@@ -1,6 +1,6 @@
 use super::*;
-use crate::server::client_shell::resize_popup_runtime;
-use crate::server::clients::ClientShellTopology;
+use crate::server::client_io::clients::ClientShellTopology;
+use crate::server::client_io::shell::resize_popup_runtime;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct ShellFocusTarget {
@@ -69,7 +69,7 @@ impl HeadlessServer {
             .get(&client_id)?
             .shell_location
             .as_ref()
-            .and_then(crate::server::clients::ClientShellLocation::focused_tab_id);
+            .and_then(crate::server::client_io::clients::ClientShellLocation::focused_tab_id);
         tab_id
             .and_then(|tab_id| self.app.parse_tab_id(tab_id))
             .map(|(workspace_index, tab_index)| crate::ui::TabSurfaceTarget {
@@ -151,7 +151,7 @@ impl HeadlessServer {
             .filter(|client| client.is_shell_client())
         {
             let location = client.shell_location.get_or_insert_with(|| {
-                crate::server::clients::ClientShellLocation {
+                crate::server::client_io::clients::ClientShellLocation {
                     focused_workspace_id: topology.focused_workspace_id.clone(),
                     active_tab_ids: topology.active_tab_ids.clone(),
                 }
@@ -177,7 +177,7 @@ impl HeadlessServer {
             .filter(|client| client.is_shell_client())
         {
             let location = client.shell_location.get_or_insert_with(|| {
-                crate::server::clients::ClientShellLocation {
+                crate::server::client_io::clients::ClientShellLocation {
                     focused_workspace_id: topology.focused_workspace_id.clone(),
                     active_tab_ids: topology.active_tab_ids.clone(),
                 }

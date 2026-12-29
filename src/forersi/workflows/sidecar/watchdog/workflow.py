@@ -12,51 +12,18 @@ from contextlib import suppress
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar
 
-from jinja2 import TemplateError
-from loguru import logger
 from pydantic import BaseModel
 
 from forersi.config import WorkflowConfig
 from forersi.utils.paths import prune_covered_directories
-from forersi.utils.prompt_renderer import render_prompt_from_dirs
 from forersi.workflow_runtimes import HandoffSection
-from forersi.workflow_runtimes.agent_scheduler import AgentAllocation
 from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent
+from forersi.workflow_runtimes.evaluation.metrics import FRONTIER_BRIEF_FILENAME
 from forersi.workflow_runtimes.exploration_pool import EXPLORATIONS_DIR_NAME
-from forersi.workflow_runtimes.knowledge import (
-    SnapshottedKnowledge,
-    load_snapshotted_session_knowledge,
-    session_knowledge_snapshots_root,
-)
-from forersi.workflow_runtimes.knowledge_store import (
-    KnowledgeStore,
-    list_knowledge_companion_files,
-)
-from forersi.workflow_runtimes.lead_checker_workflow import LeadCheckerPoolWorkflow
-from forersi.workflow_runtimes.metric_comparisons import FRONTIER_BRIEF_FILENAME
-from forersi.workflow_runtimes.pool_handoff import (
-    extract_recent_operator_intent_lines,
-)
-from forersi.workflow_runtimes.session_monitor import (
-    SessionMonitor,
-    collect_target_accessible_directories,
-    resolve_monitored_session_target,
-)
-from forersi.workflow_runtimes.shared_docs import SharedDocs
-from forersi.workflow_runtimes.sidebar_panes import sync_workflow_sidebar_panes
-from forersi.workflow_runtimes.skills import (
-    SnapshottedSkill,
-    load_snapshotted_session_skills,
-)
-from forersi.workflow_runtimes.subworkflows import (
-    read_persisted_session_references,
-    resolve_enclosing_parent_session_dir,
-    resolve_session_sibling_root,
-)
-from forersi.workflow_runtimes.task_pool_workflow import (
-    operator_intent_file_path,
-)
-from forersi.workflow_runtimes.task_state import (
+from forersi.workflow_runtimes.exploration_pool.cycle_checkpoint import has_active_role_quota
+from forersi.workflow_runtimes.exploration_pool.lead_checker_workflow import LeadCheckerPoolWorkflow
+from forersi.workflow_runtimes.exploration_pool.task_pool_workflow import operator_intent_file_path
+from forersi.workflow_runtimes.exploration_pool.task_state import (
     DEFAULT_WATCHDOG_REFLECTION_INTERVAL,
     ExplorationCadencePolicy,
     is_cadence_override_superseded,
@@ -65,6 +32,32 @@ from forersi.workflow_runtimes.task_state import (
     read_task_cadence_revisions,
     read_task_revision_by_number,
     resolve_exploration_cadence_policy,
+)
+from forersi.workflow_runtimes.handoffs.register import build_operator_intent_pointer_lines
+from forersi.workflow_runtimes.knowledge.resolver import (
+    SnapshottedKnowledge,
+    load_snapshotted_session_knowledge,
+    session_knowledge_snapshots_root,
+)
+from forersi.workflow_runtimes.knowledge.skills import (
+    SnapshottedSkill,
+    load_snapshotted_session_skills,
+)
+from forersi.workflow_runtimes.knowledge.store import (
+    KnowledgeStore,
+    list_knowledge_companion_files,
+)
+from forersi.workflow_runtimes.monitoring.session_monitor import (
+    SessionMonitor,
+    collect_target_accessible_directories,
+    resolve_monitored_session_target,
+)
+from forersi.workflow_runtimes.monitoring.sidebar_panes import sync_workflow_sidebar_panes
+from forersi.workflow_runtimes.runtime.agent_scheduler import AgentAllocation
+from forersi.workflow_runtimes.runtime.subworkflows import (
+    publish_attached_sidecar_submission,
+    resolve_session_sibling_root,
+    resolve_sidecar_target_session_dir,
 )
 
 from . import PROMPTS_DIR
@@ -84,8 +77,7 @@ from .watchdog_loop import run_watchdog_loop
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
-    from forersi.agent_runtimes.tool_mcp import AgentTool
-    from forersi.workflow_runtimes.task_pool_workflow import TaskPoolWorkflow
+    from forersi.agent_runtimes.tools.tool_mcp import AgentTool
 
 __all__ = [
     "AUDITORS_WORKGROUP_NAME",
@@ -124,8 +116,6 @@ class SidecarWatchdogWorkflow(
         cache_directory: Path | None = None,
     ) -> None:
         super().__init__(config, session_directory, cache_directory=cache_directory)
-        self.attached_parent: TaskPoolWorkflow | None = None
-        self.parent_prompts_dirs: tuple[Path, ...] = ()
         self.synced_parent_revision: int = -1
         self.synced_auditor_allocations: tuple[AgentAllocation, ...] = ()
         self.synced_parent_prompts: tuple[Path, ...] = ()
@@ -133,7 +123,6 @@ class SidecarWatchdogWorkflow(
         self.target_monitor = SessionMonitor(resolve_session_sibling_root(self.session_directory))
         self.alerted_zero_probe_keys: set[tuple[str, str]] = set()
         self.cached_target_reset_origins: tuple[Path, frozenset[str]] | None = None
-        self._cached_target_shared_docs: tuple[Path, SharedDocs] | None = None
 
     def after_checkpoint_restored(self) -> None:
         """Restore Coordinator state and align cold-start + hardware-settled watermarks on resume."""
@@ -158,6 +147,11 @@ class SidecarWatchdogWorkflow(
                 self.checkpoint.seen_experiment_runbook_ready = True
             if snap.baseline_settled:
                 self.checkpoint.seen_baseline_settled = True
+        if self.checkpoint.seen_settled_node_ids:
+            self.checkpoint.seen_settled_candidate_count = len(
+                self.checkpoint.seen_settled_node_ids
+            )
+            return
         if snap is not None and inner_dir is None:
             raw_hw = self.checkpoint.last_checkin_metrics.get("hardware_settled_nodes")
             if isinstance(raw_hw, int | float) and not isinstance(raw_hw, bool):
@@ -182,9 +176,17 @@ class SidecarWatchdogWorkflow(
         """Drive the anomaly-triggered `AuditorAgent` Priority-0 supervision loop."""
         await run_watchdog_loop(self, workspace_id)
 
+    async def wait_for_terminal_stop(self) -> None:
+        """Wake immediately on `Task.wait_for_stop()`, `stop_requested`, or `attached_close_event`."""
+        await self.wait_for_first_signal(
+            self.task.wait_for_stop(),
+            self.stop_requested.wait(),
+            self.attached_close_event.wait(),
+        )
+
     async def after_lead_subflow(self) -> None:
         """Retire `watchdog-*` seats cleanly if disabled on the parent session mid-turn."""
-        if self.attached_parent is not None and not self._has_active_role_quota(AuditorAgent):
+        if self.attached_parent is not None and not has_active_role_quota(self, AuditorAgent):
             await self.retire_over_quota_workgroup_seats(self.lead_workgroup_name, AuditorAgent)
             self.publish_agent_states()
             await sync_workflow_sidebar_panes(self)
@@ -280,7 +282,7 @@ class SidecarWatchdogWorkflow(
                 scan_roots.append(inner_dir)
         for root_dir in scan_roots:
             candidates: list[Path] = [
-                operator_intent_file_path(root_dir),
+                (root_dir / "shared" / "operator_intent.md").resolve(),
                 (root_dir / "shared" / "target_profile.md").resolve(),
                 (root_dir / EXPLORATIONS_DIR_NAME / FRONTIER_BRIEF_FILENAME).resolve(),
             ]
@@ -297,27 +299,10 @@ class SidecarWatchdogWorkflow(
         sections = list(super().handoff_sections(agent))
         target_dir = self.resolve_target_session_dir()
         if target_dir is not None and target_dir != self.session_directory.resolve():
-            target_lines = list(
-                extract_recent_operator_intent_lines(operator_intent_file_path(target_dir))
-            )
+            target_lines = build_operator_intent_pointer_lines(target_dir)
             if target_lines:
                 sections.insert(0, ("Monitored Target Session Directives", tuple(target_lines)))
         return tuple(sections)
-
-    def target_shared_docs(self) -> SharedDocs:
-        """Return `SharedDocs` bound to the monitored target session."""
-        if self.attached_parent is not None:
-            return self.attached_parent.shared_docs
-        target_dir = self.resolve_target_session_dir()
-        if not target_dir or target_dir.resolve() == self.session_directory.resolve():
-            return self.shared_docs
-        resolved_target = target_dir.resolve()
-        if (
-            self._cached_target_shared_docs is None
-            or self._cached_target_shared_docs[0] != resolved_target
-        ):
-            self._cached_target_shared_docs = (resolved_target, SharedDocs(resolved_target))
-        return self._cached_target_shared_docs[1]
 
     def target_knowledge_store(self) -> KnowledgeStore:
         """Return `KnowledgeStore` bound to the monitored target session."""
@@ -607,30 +592,11 @@ class SidecarWatchdogWorkflow(
 
     def resolve_target_session_dir(self) -> Path | None:
         """Resolve attached parent, explicit/persisted `--reference`, or enclosing parent session."""
-        if self.attached_parent is not None:
-            return self.attached_parent.session_directory.resolve()
-        enclosing = resolve_enclosing_parent_session_dir(self.session_directory)
-        sibling_root = enclosing.parent if enclosing is not None else self.session_directory.parent
-        persisted_refs = read_persisted_session_references(self.session_directory)
-        resolved: Path | None = None
-        if self.reference_sessions:
-            _, _, resolved = resolve_monitored_session_target(
-                sibling_root, str(self.reference_sessions[0].directory)
-            )
-        elif enclosing is not None and not persisted_refs:
-            resolved = enclosing
-        else:
-            raw = (self.checkpoint.target_session or "").strip()
-            if raw:
-                _, _, candidate = resolve_monitored_session_target(sibling_root, raw)
-                if candidate.is_dir() or not persisted_refs:
-                    resolved = candidate
-            if resolved is None and persisted_refs:
-                _, _, resolved = resolve_monitored_session_target(sibling_root, persisted_refs[0])
-        if resolved is None:
-            return None
-        self.checkpoint.target_session = str(resolved)
-        return resolved
+        return resolve_sidecar_target_session_dir(
+            self,
+            persist_checkpoint=True,
+            fallback_own_session=False,
+        )
 
     def extra_role_tools(self, agent: BaseAgent) -> Sequence[AgentTool]:
         """Forward read-only inspection tools from `attached_parent.extra_role_tools` onto `Watchdog`."""
@@ -695,31 +661,13 @@ class SidecarWatchdogWorkflow(
                 if had_synced_revision
                 else None
             )
-            self.cached_standby_targets = parent.cached_standby_targets
-            effective_roles = await self.with_standby_harness_allocations(
-                self.effective_team_roles(new_submission.agent_team.roles),
+            await publish_attached_sidecar_submission(
+                parent,
+                self,
+                new_submission=new_submission,
                 constraints=parent_revision.task_submission.constraints,
+                zero_preserve_role=AuditorAgent.role_name,
             )
-            if not any(a.quota != 0 for a in next_auditor_allocs):
-                zeroed_auditors = [
-                    a.model_copy(update={"quota": 0})
-                    for a in (
-                        next_auditor_allocs or effective_roles.get(AuditorAgent.role_name, ())
-                    )
-                ]
-                effective_roles[AuditorAgent.role_name] = zeroed_auditors or [
-                    AgentAllocation(
-                        model=parent.config.entry_model or "gpt-5.4",
-                        effort=parent.config.entry_effort or "medium",
-                        quota=0,
-                    )
-                ]
-            async with self.agent_scheduler.role_quota_update(
-                effective_roles,
-                auto_compact_tokens=new_submission.agent_team.effective_auto_compact_tokens,
-                elastic_slots=new_submission.agent_team.elastic_slots,
-            ):
-                self.task.publish_task(new_submission)
             self.synced_parent_revision = parent_revision.revision_number
             self.synced_auditor_allocations = next_auditor_allocs
             requirements_changed = had_synced_revision and (
@@ -739,8 +687,8 @@ class SidecarWatchdogWorkflow(
         self.publish_agent_states()
         await sync_workflow_sidebar_panes(self)
         if disabled_on_parent:
-            self.attached_close_event.set()
             self.request_operator_stop("Watchdog disabled on parent session")
+            self.attached_close_event.set()
 
     def render_role_prompt(
         self,
@@ -750,52 +698,13 @@ class SidecarWatchdogWorkflow(
         exploration_id: str | None = None,
     ) -> str:
         """Render `template`, propagating parent/overlay `auditor/` prompts with `<1ms` fault rollback."""
-        if (self.attached_parent is not None or self.parent_prompts_dirs) and template.startswith(
-            "auditor/"
-        ):
-            merged: dict[str, Any] = {
-                "session_directory": self.session_directory,
-                "workspaces_directory": self.workspaces_directory,
-                "shared_directory": self.shared_directory,
-                "shared_docs": self.target_shared_docs(),
-                "shared_cache": self.shared_cache,
-                "knowledge_store": self.target_knowledge_store(),
-                "overview_report_path": self.overview_report_path,
-                "frontier_brief_path": self.frontier_brief_path,
-                "reference_sessions": self.reference_sessions,
-                **self.extra_prompt_context(),
-            }
-            if context:
-                merged.update(context)
-            parent = self.attached_parent
-            target_overlay = None
-            effective_parent_dirs = self.parent_prompts_dirs
-            if parent is not None:
-                overlay_hook = getattr(parent, "overlay_for_node", None)
-                if callable(overlay_hook):
-                    target_overlay = overlay_hook(None)
-                    if target_overlay is not None and getattr(target_overlay, "prompts_dirs", None):
-                        effective_parent_dirs = tuple(
-                            Path(p).resolve() for p in target_overlay.prompts_dirs
-                        )
-                    else:
-                        effective_parent_dirs = tuple(
-                            Path(p).resolve() for p in parent.prompts_dirs
-                        )
-            search_dirs = tuple(dict.fromkeys((*effective_parent_dirs, *self.prompts_dirs)))
-            try:
-                return render_prompt_from_dirs(template, search_dirs, merged)
-            except (TemplateError, TypeError, ValueError) as error:
-                if parent is not None and target_overlay is not None:
-                    rollback_hook = getattr(parent, "rollback_overlay", None)
-                    if callable(rollback_hook):
-                        rollback_hook(
-                            target_overlay,
-                            f"sidecar_watchdog.render_role_prompt({template})",
-                            error,
-                        )
-                logger.warning(
-                    "Falling back to built-in sidecar-watchdog template {}: {}", template, error
-                )
-                return render_prompt_from_dirs(template, self.prompts_dirs, merged)
-        return super().render_role_prompt(template, context, exploration_id=exploration_id)
+        return self.render_attached_sidecar_prompt(
+            template,
+            context,
+            allowed_prefixes=("auditor/",),
+            exploration_id=exploration_id,
+            use_node_overlay=False,
+            shared_docs=self.target_shared_docs(),
+            knowledge_store=self.target_knowledge_store(),
+            include_overview_report=True,
+        )

@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use super::common::AgentStatus;
 use crate::cli::projection::{cli_params, Field, Input};
-use crate::cli::workspace_bindings as bindings;
+use crate::cli::workspace::bindings;
 
 pub(crate) fn workspace_option(value_name: &'static str) -> Input<Option<String>> {
     Input::value("workspace", value_name, |slot, value| {

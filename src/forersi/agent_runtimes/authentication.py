@@ -13,6 +13,8 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import suppress
 from pathlib import Path
 
+from loguru import logger
+
 from forersi.agent_runtimes.account_profiles import (
     AUTH_PROBE_CACHE_FILENAME,
     ISOLATED_PROFILE_HARNESSES,
@@ -22,24 +24,30 @@ from forersi.agent_runtimes.account_profiles import (
     apply_harness_profile_environment,
     clear_profile_quota_exhaustion,
     default_harness_config_dir,
+    describe_session_auth,
     finalize_staged_account_profile,
     inspect_local_harness_account,
     prepare_staged_login_directory,
-    read_json_dict,
     remove_isolated_profile_storage,
 )
 from forersi.agent_runtimes.account_profiles.provisioning import write_active_profile_marker
-from forersi.config import CanonicalHarness, user_state_dir
-from forersi.utils.paths import write_private_text
+from forersi.config import CanonicalHarness, ReasoningEffort, user_state_dir
+from forersi.utils.paths import read_json_object, write_private_text
 from forersi.utils.process import BACKGROUND_PROCESS_FLAGS
-from forersi.workflow_runtimes.task_state import normalize_budget_harness_key
+from forersi.workflow_runtimes.exploration_pool.task_state import normalize_budget_harness_key
 
 __all__ = [
     "AUTH_PROBE_CACHE_FILENAME",
     "CANCELLED_SIGN_IN",
+    "HARNESS_SUPPORTED_EFFORTS",
     "STANDBY_HARNESS_MODELS",
     "cached_account_auth_probe",
+    "default_effort_for_harness_model",
+    "default_harness_allocation_model",
+    "default_harness_effort",
+    "default_harness_model",
     "has_fast_local_harness_credentials",
+    "normalize_and_validate_harness_model_effort",
     "prompt_login_choice",
     "prompt_secret",
     "run_auth_probe",
@@ -52,9 +60,218 @@ AUTH_PROBE_CACHE_TTL_SECONDS = 1800.0
 STANDBY_HARNESS_MODELS: tuple[tuple[CanonicalHarness, str, str], ...] = (
     ("codex", "gpt-5.4", "gpt-5.4"),
     ("claude", "claude-opus-4-6", "claude-sonnet-4-6"),
-    ("antigravity", "gemini-4-carbon", "gemini-4-neon"),
+    ("antigravity", "gemini-4-neon", "gemini-4-neon"),
     ("pi", "gpt-5.4", "gpt-5.4"),
 )
+HARNESS_SUPPORTED_EFFORTS: dict[CanonicalHarness, frozenset[ReasoningEffort]] = {
+    "antigravity": frozenset({"low", "medium", "high", "xhigh"}),
+    "claude": frozenset({"low", "medium", "high", "xhigh", "max"}),
+    "codex": frozenset({"minimal", "low", "medium", "high", "xhigh"}),
+    "pi": frozenset({"off", "minimal", "low", "medium", "high", "xhigh", "max"}),
+}
+
+
+def default_harness_effort(harness: str) -> ReasoningEffort:
+    """Return default reasoning effort (`high` for `antigravity`/`agy`, `medium` elsewhere; never `xhigh`)."""
+    return "high" if normalize_budget_harness_key(harness) == "antigravity" else "medium"
+
+
+def default_effort_for_harness_model(
+    harness: str,
+    model: str | None,
+    *,
+    session_directory: Path | None = None,
+) -> ReasoningEffort | None:
+    """Return default reasoning effort for `(harness, model)`, or `None` when effort is unsupported."""
+    norm = normalize_budget_harness_key(harness)
+    if norm == "antigravity":
+        if _is_agy_api_key_mode(session_directory):
+            return None
+        if model:
+            from forersi.agent_runtimes.antigravity.customizations import (
+                agy_model_supported_efforts,
+                canonicalize_agy_model_slug,
+            )
+
+            supported = agy_model_supported_efforts(model)
+            if not supported:
+                return None
+            _, embedded = canonicalize_agy_model_slug(model)
+            if (
+                embedded is not None
+                and embedded in supported
+                and embedded in HARNESS_SUPPORTED_EFFORTS["antigravity"]
+            ):
+                return embedded
+            return "high" if "high" in supported else "medium"
+    return default_harness_effort(norm)
+
+
+def _is_agy_api_key_mode(session_directory: Path | None = None) -> bool:
+    """Return whether Antigravity is running in `GEMINI_API_KEY` mode for `session_directory`."""
+    if os.environ.get("AGY_ADC_AUTH", "").strip().lower() == "true":
+        return False
+    return describe_session_auth("antigravity", session_directory).mode == "api_key"
+
+
+def default_harness_model(
+    harness: str,
+    *,
+    session_directory: Path | None = None,
+) -> str | None:
+    """Return ForeRSI's default entry model when `--model` is omitted (`gemini-4-neon` on `agy` OAuth/ADC)."""
+    if normalize_budget_harness_key(harness) == "antigravity" and not _is_agy_api_key_mode(
+        session_directory
+    ):
+        return "gemini-4-neon"
+    return None
+
+
+def default_harness_allocation_model(
+    harness: str,
+    *,
+    session_directory: Path | None = None,
+) -> str:
+    """Return a concrete non-Opus fallback model slug for `harness` when no donor or `--model` exists."""
+    norm = normalize_budget_harness_key(harness)
+    if norm == "antigravity":
+        return "gemini-2.5-pro" if _is_agy_api_key_mode(session_directory) else "gemini-4-neon"
+    if norm == "pi":
+        from forersi.agent_runtimes.account_profiles import (
+            healthy_family_canonical_slugs,
+            summarize_session_model_family_readiness,
+        )
+
+        rows = summarize_session_model_family_readiness(
+            session_directory,
+            default_harness="pi",
+        )
+        for short_harness, family, healthy_n, _, _, is_api_key in rows:
+            if short_harness != "pi" or healthy_n <= 0:
+                continue
+            slugs = healthy_family_canonical_slugs(
+                "pi",
+                family,
+                is_api_key=is_api_key,
+                default_harness="pi",
+            )
+            if slugs:
+                return slugs[0]
+    for candidate_harness, _, pool_model in STANDBY_HARNESS_MODELS:
+        if candidate_harness == norm:
+            return pool_model
+    return "gpt-5.4"
+
+
+def normalize_and_validate_harness_model_effort(
+    harness: str,
+    model: str,
+    effort: ReasoningEffort | None,
+    *,
+    default_effort: ReasoningEffort | None = None,
+    allowed_models: Sequence[str] = (),
+    session_directory: Path | None = None,
+    home: Path | None = None,
+) -> tuple[str, ReasoningEffort | None]:
+    """Canonicalize and validate `(harness, model, effort)` before admitting a team allocation.
+
+    Called at `submit_task` intake (both Layer-1 and Layer-2 inner role validation) so display names
+    normalize into executable slugs, standalone models never inherit unsupported `--effort`, and
+    invalid `(harness, model, effort)` combinations fail immediately in-turn regardless of whether
+    `cost_budget` is set.
+    """
+    norm_harness = normalize_budget_harness_key(harness)
+    clean_model = " ".join((model or "").strip().split())
+    if not clean_model:
+        raise ValueError(f"Model name for harness {norm_harness!r} cannot be empty.")
+
+    if norm_harness == "antigravity":
+        from forersi.agent_runtimes.antigravity.customizations import (
+            normalize_and_validate_agy_model_effort,
+        )
+
+        return normalize_and_validate_agy_model_effort(
+            clean_model,
+            effort,
+            default_effort=default_effort or default_harness_effort("antigravity"),
+            api_key_mode=_is_agy_api_key_mode(session_directory),
+            allowed_models=allowed_models,
+            home=home,
+        )
+
+    if any(ch.isspace() for ch in clean_model):
+        raise ValueError(
+            f"Model {clean_model!r} for harness {norm_harness!r} looks like a display label "
+            "rather than an executable model slug; pass a canonical model ID with no spaces."
+        )
+
+    lower_model = clean_model.lower()
+    if norm_harness == "codex" and lower_model.startswith(
+        (
+            "gemini-",
+            "claude-",
+            "google/",
+            "google-ai-ultra/",
+            "google-gemini-cli/",
+            "anthropic/",
+            "openai-codex/",
+        )
+    ):
+        raise ValueError(
+            f"Model {clean_model!r} belongs to another vendor/harness and cannot run on `codex`; "
+            "pass a Codex-compatible model slug (such as `gpt-5.4` or `gpt-5.3-codex-spark`)."
+        )
+    if norm_harness == "claude" and (
+        lower_model.startswith(
+            (
+                "gemini-",
+                "gpt-",
+                "o1-",
+                "o3-",
+                "o4-",
+                "codex-",
+                "openai/",
+                "openai-codex/",
+                "google/",
+                "google-ai-ultra/",
+                "google-gemini-cli/",
+            )
+        )
+        or lower_model in {"o1", "o3", "o4"}
+    ):
+        raise ValueError(
+            f"Model {clean_model!r} belongs to another vendor/harness and cannot run on `claude`; "
+            "pass a Claude model slug (such as `claude-sonnet-4-6` or `claude-haiku-4-5`)."
+        )
+
+    supported_efforts = HARNESS_SUPPORTED_EFFORTS.get(
+        norm_harness,  # type: ignore[arg-type]
+        HARNESS_SUPPORTED_EFFORTS["pi"],
+    )
+    if norm_harness == "pi" and ":" in clean_model:
+        base_candidate, _, suffix = clean_model.rpartition(":")
+        norm_suffix = suffix.strip().lower()
+        if base_candidate and norm_suffix in supported_efforts:
+            if effort is not None and effort != norm_suffix:
+                raise ValueError(
+                    f"Pi model {clean_model!r} already embeds thinking level {norm_suffix!r}, "
+                    f"which conflicts with explicit effort {effort!r}."
+                )
+            clean_model = base_candidate
+            effort = norm_suffix  # type: ignore[assignment]
+
+    if effort is not None:
+        if effort not in supported_efforts:
+            supported_text = ", ".join(sorted(supported_efforts))
+            raise ValueError(
+                f"Harness {norm_harness!r} does not support effort {effort!r} "
+                f"(supported: {supported_text})."
+            )
+        return clean_model, effort
+
+    inherited = default_effort if default_effort in supported_efforts else None
+    resolved_effort = inherited or default_harness_effort(norm_harness)
+    return clean_model, resolved_effort
 
 
 async def cached_account_auth_probe(
@@ -77,7 +294,7 @@ async def cached_account_auth_probe(
     watched_mtimes = {str(path): stat_mtime_ns(path) for path in resolved_watched}
     cache_key = f"{harness}:{resolved_exec}"
     cache_file = user_state_dir() / AUTH_PROBE_CACHE_FILENAME
-    entries = read_json_dict(cache_file)
+    entries = read_json_object(cache_file) or {}
     now = time.time()
     cached = entries.get(cache_key)
     if (
@@ -304,5 +521,7 @@ def stat_mtime_ns(path: Path) -> int:
 
 def write_auth_probe_cache(cache_file: Path, entries: Mapping[str, object]) -> None:
     """Persist `entries` privately (`0o600`) to `auth_probe_cache.json`."""
-    with suppress(OSError):
+    try:
         write_private_text(cache_file, json.dumps(dict(entries), separators=(",", ":")))
+    except OSError as error:
+        logger.debug("Failed to persist auth probe cache {}: {}", cache_file, error)

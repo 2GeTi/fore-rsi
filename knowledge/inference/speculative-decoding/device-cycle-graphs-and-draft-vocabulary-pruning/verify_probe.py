@@ -46,10 +46,18 @@ def run_falsification_probe() -> None:
     flat_probs = (ranks ** (-0.42)) / float(np.sum(ranks ** (-0.42)))
     flat_cov = np.cumsum(flat_probs)
     _, _, tps_4k = evaluate_cycle_tokens_per_second(
-        cfg, draft_vocab_size=4096, draft_steps=4, vocab_coverage=float(flat_cov[4095]), device_cycle_graph_fused=True
+        cfg,
+        draft_vocab_size=4096,
+        draft_steps=4,
+        vocab_coverage=float(flat_cov[4095]),
+        device_cycle_graph_fused=True,
     )
     _, _, tps_full = evaluate_cycle_tokens_per_second(
-        cfg, draft_vocab_size=vocab, draft_steps=4, vocab_coverage=1.0, device_cycle_graph_fused=True
+        cfg,
+        draft_vocab_size=vocab,
+        draft_steps=4,
+        vocab_coverage=1.0,
+        device_cycle_graph_fused=True,
     )
     assert tps_4k < tps_full
 
@@ -58,7 +66,10 @@ def run_falsification_probe() -> None:
     p_target = rng.dirichlet(np.ones(256))
     vocab_map = rng.choice(256, size=48, replace=False)
     q_pruned = rng.dirichlet(np.ones(48))
-    assert np.max(np.abs(verify_pruned_draft_lossless(p_target, q_pruned, vocab_map) - p_target)) < 1e-13
+    assert (
+        np.max(np.abs(verify_pruned_draft_lossless(p_target, q_pruned, vocab_map) - p_target))
+        < 1e-13
+    )
 
     # 3) Order-preserving 0x7FFFFFFF signed int64 argmax vs 0xFFFFFFFF sign-bit-31 bug (-0.25 > 2.5)
     logits = np.array([-12.5, -0.25, -0.0, 0.0, 1.5, 2.5, 2.5, 9.75], dtype=np.float32)
@@ -72,7 +83,9 @@ def run_falsification_probe() -> None:
         np.array([10, 20], dtype=np.int32),
         use_buggy_full_xor=True,
     )
-    assert keys_bug[0] > keys_bug[1]  # 0xFFFFFFFF clears sign bit 31 on -0.25, ranking -0.25 > +2.5!
+    assert (
+        keys_bug[0] > keys_bug[1]
+    )  # 0xFFFFFFFF clears sign bit 31 on -0.25, ranking -0.25 > +2.5!
 
     # 4) Lockstep 4-GPU P2P vs 8-GPU dual-root bridge (33.2 GB/s) & 8-GPU NVSwitch (400 GB/s) crossover
     ok_p2p, lat_p2p4 = evaluate_lockstep_lmhead_gather_us([6, 0, 6, 1], group_size=4)
@@ -80,14 +93,17 @@ def run_falsification_probe() -> None:
         [6, 0, 6, 1], group_size=4, branch_on_local_zero_rows=True
     )
     _, lat_bridge8_ar = evaluate_lockstep_lmhead_gather_us(
-        [6, 0, 6, 1, 6, 6, 0, 6], group_size=8, host_bridge_bw_gbps=33.2, use_all_reduce_instead_of_gather=True
+        [6, 0, 6, 1, 6, 6, 0, 6],
+        group_size=8,
+        host_bridge_bw_gbps=33.2,
+        use_all_reduce_instead_of_gather=True,
     )
     _, lat_nvswitch8 = evaluate_lockstep_lmhead_gather_us(
         [6, 0, 6, 1, 6, 6, 0, 6], group_size=8, host_bridge_bw_gbps=400.0
     )
     assert ok_p2p and not ok_deadlock
     assert lat_p2p4 < lat_bridge8_ar  # Dual-root 33.2 GB/s PCIe bridge: G=4 direct P2P wins!
-    assert lat_nvswitch8 < lat_p2p4   # Full-bisection 400 GB/s NVSwitch: G=8 weight halving wins!
+    assert lat_nvswitch8 < lat_p2p4  # Full-bisection 400 GB/s NVSwitch: G=8 weight halving wins!
 
     # 5) Read-only >=2048 sparse-seed MoE batch invariance + post-precapture empty_cache() headroom
     full_seeds = np.arange(1, 33, dtype=np.int32).reshape(2, 16)
@@ -98,7 +114,9 @@ def run_falsification_probe() -> None:
         full_seeds, overwrite_historical_cols_in_draft=True
     )
     assert np.array_equal(seeds_ro, full_seeds)
-    assert moe_cnt_ro != moe_cnt_bug  # Rejected-draft seed overwrite perturbs accepted expert |T_e|!
+    assert (
+        moe_cnt_ro != moe_cnt_bug
+    )  # Rejected-draft seed overwrite perturbs accepted expert |T_e|!
 
     assert check_post_precapture_driver_headroom(call_empty_cache_after_precapture=True)
     assert not check_post_precapture_driver_headroom(call_empty_cache_after_precapture=False)

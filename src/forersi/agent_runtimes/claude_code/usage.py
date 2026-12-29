@@ -12,8 +12,8 @@ from contextlib import suppress
 from dataclasses import replace
 from pathlib import Path
 
-from forersi.agent_runtimes.pricing import ModelPricing, int_field
-from forersi.agent_runtimes.usage_store import (
+from forersi.agent_runtimes.usage.pricing import ModelPricing, int_field
+from forersi.agent_runtimes.usage.store import (
     IncrementalFileLedger,
     MemberAccumulator,
     MemberUsage,
@@ -28,6 +28,7 @@ from forersi.agent_runtimes.usage_store import (
     store_cached_member,
     update_incremental_jsonl_ledger,
 )
+from forersi.agent_runtimes.usage.transcript_heritage import is_synthetic_api_error_record
 
 __all__ = [
     "collect_claude_members",
@@ -318,6 +319,8 @@ def apply_claude_record(ledger: IncrementalFileLedger, parsed: dict[str, object]
         ledger.prompt_tracker.record_compaction(
             f"compact:{raw_uuid}" if isinstance(raw_uuid, str) and raw_uuid else None
         )
+        return
+    if is_synthetic_api_error_record(parsed):
         return
     msg = parsed.get("message")
     if not isinstance(msg, dict) or not isinstance(usage := msg.get("usage"), dict):

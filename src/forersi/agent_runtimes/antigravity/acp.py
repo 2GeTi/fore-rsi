@@ -61,7 +61,6 @@ async def check_auth_method(
     clean_env.update(
         {key: value for key, value in environment.items() if not key.startswith("ANTIGRAVITY_")}
     )
-    clean_env.setdefault("PYTHONDONTWRITEBYTECODE", "1")
     try:
         process = await asyncio.create_subprocess_exec(
             str(executable),

@@ -645,9 +645,10 @@ fn mobile_items(
             "menu"
         };
         items.push(MobileItem::section(menu_title, palette));
-        for (index, (label, _)) in super::global_menu::global_menu_items(snapshot, config.fore_rsi)
-            .into_iter()
-            .enumerate()
+        for (index, (label, _)) in
+            crate::client::shell::render::global_menu::global_menu_items(snapshot, config.fore_rsi)
+                .into_iter()
+                .enumerate()
         {
             items.push(MobileItem {
                 lines: vec![Line::from(Span::styled(
@@ -661,7 +662,7 @@ fn mobile_items(
         return items;
     }
 
-    let agents = super::aggregate_navigation::aggregate_agent_rows(
+    let agents = crate::client::shell::input_handling::aggregate_navigation::aggregate_agent_rows(
         endpoints,
         active_endpoint_id,
         config.agent_panel_sort,
@@ -806,7 +807,11 @@ fn mobile_items(
             palette,
         ));
     }
-    for endpoint in super::aggregate_navigation::cached_endpoint_snapshots(endpoints) {
+    for endpoint in
+        crate::client::shell::input_handling::aggregate_navigation::cached_endpoint_snapshots(
+            endpoints,
+        )
+    {
         for entry in super::render::workspace_entries(endpoint.snapshot, &HashSet::new()) {
             let Some(workspace) = endpoint.snapshot.workspaces.get(entry.index) else {
                 continue;
@@ -979,9 +984,10 @@ fn mobile_items(
     }
 
     items.push(MobileItem::section("menu", palette));
-    for (index, (label, _)) in super::global_menu::global_menu_items(snapshot, config.fore_rsi)
-        .into_iter()
-        .enumerate()
+    for (index, (label, _)) in
+        crate::client::shell::render::global_menu::global_menu_items(snapshot, config.fore_rsi)
+            .into_iter()
+            .enumerate()
     {
         items.push(MobileItem {
             lines: vec![Line::from(Span::styled(
@@ -1152,7 +1158,7 @@ impl ClientShellState {
             Some(ClientMobileTarget::Menu(index)) => {
                 let fore_rsi = self.config.fore_rsi;
                 let actionable = self.snapshot.as_deref().is_some_and(|snapshot| {
-                    super::global_menu::global_menu_items(snapshot, fore_rsi)
+                    crate::client::shell::render::global_menu::global_menu_items(snapshot, fore_rsi)
                         .get(index)
                         .is_some()
                 });

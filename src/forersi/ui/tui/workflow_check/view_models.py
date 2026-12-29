@@ -14,14 +14,17 @@ from rich.console import Group
 from rich.style import Style
 from rich.text import Text
 
-from forersi.agent_runtimes.usage import format_token_count, format_usd
+from forersi.agent_runtimes.usage.summary import format_token_count, format_usd
 from forersi.config import Config, UiLanguage
+from forersi.ui.tui.work_progress.panels.detail_widgets import (
+    display_cell_len,
+    format_action_button,
+)
 from forersi.workflow_runtimes.workflow_check import (
     WorkflowCheckBundle,
     WorkflowCognitiveCheckResult,
 )
 
-from ..work_progress.detail_widgets import display_cell_len, format_action_button
 from ..work_progress.i18n import (
     COLOR_AMBER,
     COLOR_BLUE,
@@ -128,9 +131,9 @@ def build_inspector_entries(bundle: WorkflowCheckBundle) -> tuple[CheckInspector
         entries.append(
             CheckInspectorEntry(
                 kind="prompt",
-                title="Prompt Growth :: Turn 1..4 Byte Profile",
-                catalog_label="prompt_growth.md (Turn 1..4)",
-                subtitle=f"Uncompacted 4-turn byte profile ({bundle.workflow_name})",
+                title="Prompt Profile :: Rendered Prompt Bytes",
+                catalog_label="prompt_growth.md (Prompt Bytes)",
+                subtitle=f"Rendered prompt byte profile ({bundle.workflow_name})",
                 content=growth_md,
                 lexer="markdown",
                 line_count=len(growth_md.splitlines()) or 1,

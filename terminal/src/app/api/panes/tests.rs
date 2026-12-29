@@ -1,4 +1,3 @@
-use super::super::super::api_helpers::{METADATA_SOURCE_MAX_CHARS, METADATA_TTL_MAX_MS};
 use super::topology::PaneMoveRecoveryContext;
 use super::*;
 use crate::api::types::{
@@ -8,6 +7,7 @@ use crate::api::types::{
     PaneSendInputParams, PaneSendKeysParams, PaneSwapParams, PaneSwapReason, PaneTextPoint,
     PaneZoomMode, PaneZoomParams, PaneZoomReason,
 };
+use crate::app::api::helpers::{METADATA_SOURCE_MAX_CHARS, METADATA_TTL_MAX_MS};
 use crate::app::Mode;
 use crate::{
     api::types::{ErrorResponse, SplitDirection, SuccessResponse},
@@ -1188,7 +1188,7 @@ fn api_pane_move_to_existing_tab_across_workspace_reassigns_public_pane_id() {
     assert_eq!(app.parse_pane_id(&previous_pane_id), Some((0, source)));
     assert!(matches!(
         app.resolve_agent_target(&previous_pane_id),
-        Err(crate::app::terminal_targets::TerminalTargetError::NotFound { .. })
+        Err(crate::app::titles::terminal_targets::TerminalTargetError::NotFound { .. })
     ));
     assert!(app.resolve_agent_target(&move_result.pane.pane_id).is_ok());
 }

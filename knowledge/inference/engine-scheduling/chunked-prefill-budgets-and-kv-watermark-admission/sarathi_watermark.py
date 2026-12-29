@@ -1,12 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""SLO-calibrated dynamic chunked-prefill token budgeting and KV watermark admission simulator.
+"""SLO-calibrated chunked-prefill budgeting, KV watermarks, anti-sawtooth pacing, and DP snapshots.
 
 Simulation loop:
     Arrival queue --> watermark admission check: free_tokens >= prompt + (active + 1) * headroom
                   --> step token budget: solve max tile-aligned chunk c keeping T_step <= SLO_TPOT
                   --> hybrid forward step [B_dec decode + c prefill] --> commit KV or evict on OOM
+    Disagg helper --> should_defer_partial_disagg_prefill + aggregate_dp_rank_load_snapshots
 """
 
 from __future__ import annotations
@@ -19,7 +20,9 @@ import numpy as np
 __all__ = [
     "RequestSpec",
     "ScheduleMetrics",
+    "aggregate_dp_rank_load_snapshots",
     "compute_dynamic_prefill_chunk",
+    "should_defer_partial_disagg_prefill",
     "simulate_serving_schedule",
 ]
 
@@ -55,6 +58,42 @@ class _LiveSequence:
     decoded_tokens: int = 0
     first_token_ms: float | None = None
     last_decode_ms: float = 0.0
+
+
+def should_defer_partial_disagg_prefill(
+    ready_tokens: int,
+    *,
+    full_bucket_tokens: int = 18_432,
+    gpu_inflight_batches: int,
+    upstream_bootstrap_inflight: int,
+    waited_ms: float,
+    max_coalesce_ms: float = 1.2,
+) -> bool:
+    """Defer partial disaggregated prefill strictly behind active GPU work; flush in 0 ms when idle."""
+    if ready_tokens >= full_bucket_tokens:
+        return False
+    if gpu_inflight_batches <= 0 and upstream_bootstrap_inflight <= 0:
+        return False
+    return gpu_inflight_batches > 0 and waited_ms < max_coalesce_ms
+
+
+def aggregate_dp_rank_load_snapshots(
+    messages: Sequence[tuple[int, int, int]],
+    *,
+    num_dp_ranks: int,
+    use_conflate_single_slot: bool = False,
+) -> tuple[int, ...]:
+    """Aggregate `(rank, seq_no, running_reqs)` updates via lossless RCVHWM vs buggy CONFLATE=1."""
+    if num_dp_ranks <= 0:
+        raise ValueError("num_dp_ranks must be positive.")
+    known_loads = [0] * num_dp_ranks
+    latest_seq = [-1] * num_dp_ranks
+    delivered = [messages[-1]] if (use_conflate_single_slot and messages) else list(messages)
+    for rank, seq_no, running_reqs in delivered:
+        if 0 <= rank < num_dp_ranks and seq_no > latest_seq[rank]:
+            latest_seq[rank] = seq_no
+            known_loads[rank] = running_reqs
+    return tuple(known_loads)
 
 
 def compute_dynamic_prefill_chunk(

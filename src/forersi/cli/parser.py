@@ -115,6 +115,7 @@ def try_fast_parse_args(arguments: list[str]) -> Config | None:
             "--cache-dir",
             "--timeout",
             "--budget",
+            "--pause-after-cost",
         ):
             return None
         if has_eq:
@@ -142,9 +143,14 @@ def try_fast_parse_args(arguments: list[str]) -> Config | None:
                 config.timeout = float(value)
             except ValueError:
                 return None
-        else:
+        elif normalized == "--budget":
             try:
                 config.budget = float(value)
+            except ValueError:
+                return None
+        else:
+            try:
+                config.workflow.pause_after_cost = float(value)
             except ValueError:
                 return None
     return config

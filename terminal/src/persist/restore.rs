@@ -10,8 +10,8 @@ use crate::detect::AgentState;
 use crate::events::AppEvent;
 use crate::layout::{Node, PaneId, TileLayout};
 use crate::pane::{PaneLaunchEnv, PaneState};
-use crate::render_signal::RenderSignal;
 use crate::terminal::{TerminalId, TerminalRuntime, TerminalState};
+use crate::ui::render_signal::RenderSignal;
 use crate::workspace::Workspace;
 
 use super::snapshot::{
@@ -29,7 +29,7 @@ struct AgentRestoreState<'a> {
 }
 
 struct PaneRestoreStartup<'a> {
-    restore_plan: Option<crate::agent_resume::AgentResumePlan>,
+    restore_plan: Option<crate::agent_meta::resume::AgentResumePlan>,
     initial_history_ansi: Option<&'a str>,
     duplicate_agent_session: bool,
     reserved_agent_session: Option<String>,
@@ -425,7 +425,7 @@ fn restore_workspace(
             cached_git_ahead_behind: None,
             cached_git_space: None,
             worktree_space: snap.worktree_space.clone(),
-            metadata_tokens: crate::metadata_tokens::MetadataTokens::default(),
+            metadata_tokens: crate::agent_meta::metadata_tokens::MetadataTokens::default(),
             metadata_token_sequences: HashMap::new(),
             public_pane_numbers,
             next_public_pane_number,
@@ -655,7 +655,7 @@ fn restore_tab(
                     &launch_env,
                     crate::pane::AgentDetection::Enabled,
                     runtime_context.scrollback_limit_bytes,
-                    crate::terminal_theme::TerminalTheme::default(),
+                    crate::host_term::theme::TerminalTheme::default(),
                     None,
                     runtime_context.events.clone(),
                     runtime_context.render_notify.clone(),
@@ -668,7 +668,7 @@ fn restore_tab(
                     cols,
                     cwd.clone(),
                     runtime_context.scrollback_limit_bytes,
-                    crate::terminal_theme::TerminalTheme::default(),
+                    crate::host_term::theme::TerminalTheme::default(),
                     None,
                     runtime_context.shell_config,
                     &launch_env,
@@ -688,7 +688,7 @@ fn restore_tab(
                         state: imported.state.with_pane_id(*id),
                     },
                     runtime_context.scrollback_limit_bytes,
-                    crate::terminal_theme::TerminalTheme::default(),
+                    crate::host_term::theme::TerminalTheme::default(),
                     None,
                     runtime_context.events.clone(),
                     runtime_context.render_notify.clone(),
@@ -889,13 +889,13 @@ fn pane_restore_startup<'a>(
 fn saved_reported_resume(pane: &super::snapshot::PaneSnapshot) -> Option<&PaneAgentResumeSnapshot> {
     pane.agent_resume
         .as_ref()
-        .filter(|resume| crate::agent_resume::validate_resume_argv(&resume.argv).is_ok())
+        .filter(|resume| crate::agent_meta::resume::validate_resume_argv(&resume.argv).is_ok())
 }
 
 fn reported_resume_from_snapshot(
     resume: &PaneAgentResumeSnapshot,
-) -> crate::agent_resume::ReportedAgentResume {
-    crate::agent_resume::ReportedAgentResume {
+) -> crate::agent_meta::resume::ReportedAgentResume {
+    crate::agent_meta::resume::ReportedAgentResume {
         source: resume.source.clone(),
         agent: resume.agent.clone(),
         argv: resume.argv.clone(),
@@ -905,18 +905,18 @@ fn reported_resume_from_snapshot(
 fn restore_plan_for_snapshot(
     session: &PaneAgentSessionSnapshot,
     resume_agents_on_restore: bool,
-) -> Option<crate::agent_resume::AgentResumePlan> {
+) -> Option<crate::agent_meta::resume::AgentResumePlan> {
     if !resume_agents_on_restore {
         return None;
     }
     let persisted = persisted_agent_session_from_snapshot(session)?;
-    crate::agent_resume::plan(&session.source, &session.agent, &persisted.session_ref)
+    crate::agent_meta::resume::plan(&session.source, &session.agent, &persisted.session_ref)
 }
 
 fn persisted_agent_session_from_snapshot(
     session: &PaneAgentSessionSnapshot,
-) -> Option<crate::agent_resume::PersistedAgentSession> {
-    crate::agent_resume::session_ref_from_snapshot(
+) -> Option<crate::agent_meta::resume::PersistedAgentSession> {
+    crate::agent_meta::resume::session_ref_from_snapshot(
         &session.source,
         &session.agent,
         session.kind,
@@ -927,7 +927,7 @@ fn persisted_agent_session_from_snapshot(
 fn restored_terminal_agent_session(
     session: Option<&PaneAgentSessionSnapshot>,
     duplicate_agent_session: bool,
-) -> Option<crate::agent_resume::PersistedAgentSession> {
+) -> Option<crate::agent_meta::resume::PersistedAgentSession> {
     if duplicate_agent_session {
         return None;
     }
@@ -939,7 +939,7 @@ fn take_restore_plan_for_snapshot(
     session: &PaneAgentSessionSnapshot,
     resume_agents_on_restore: bool,
     resumed_agent_sessions: &mut HashSet<String>,
-) -> Option<crate::agent_resume::AgentResumePlan> {
+) -> Option<crate::agent_meta::resume::AgentResumePlan> {
     restore_plan_for_snapshot(session, resume_agents_on_restore)
         .filter(|plan| resumed_agent_sessions.insert(plan.dedupe_key.clone()))
 }
@@ -1198,7 +1198,7 @@ mod tests {
         let session = super::super::snapshot::PaneAgentSessionSnapshot {
             source: "herdr:pi".into(),
             agent: "pi".into(),
-            kind: crate::agent_resume::AgentSessionRefKind::Path,
+            kind: crate::agent_meta::resume::AgentSessionRefKind::Path,
             value: pi_session_path.clone(),
         };
 
@@ -1211,7 +1211,7 @@ mod tests {
         let unsupported_path = super::super::snapshot::PaneAgentSessionSnapshot {
             source: "herdr:claude".into(),
             agent: "claude".into(),
-            kind: crate::agent_resume::AgentSessionRefKind::Path,
+            kind: crate::agent_meta::resume::AgentSessionRefKind::Path,
             value: test_session_path("claude-session"),
         };
         assert!(restore_plan_for_snapshot(&unsupported_path, true).is_none());
@@ -1223,7 +1223,7 @@ mod tests {
         let session = super::super::snapshot::PaneAgentSessionSnapshot {
             source: "herdr:pi".into(),
             agent: "pi".into(),
-            kind: crate::agent_resume::AgentSessionRefKind::Path,
+            kind: crate::agent_meta::resume::AgentSessionRefKind::Path,
             value: pi_session_path.clone(),
         };
         let mut resumed = HashSet::new();
@@ -1245,7 +1245,7 @@ mod tests {
         let session = super::super::snapshot::PaneAgentSessionSnapshot {
             source: "herdr:pi".into(),
             agent: "pi".into(),
-            kind: crate::agent_resume::AgentSessionRefKind::Path,
+            kind: crate::agent_meta::resume::AgentSessionRefKind::Path,
             value: test_session_path("pi-session.jsonl"),
         };
         let history = super::super::snapshot::PaneHistorySnapshot {
@@ -1276,7 +1276,7 @@ mod tests {
         let session = super::super::snapshot::PaneAgentSessionSnapshot {
             source: "herdr:pi".into(),
             agent: "pi".into(),
-            kind: crate::agent_resume::AgentSessionRefKind::Path,
+            kind: crate::agent_meta::resume::AgentSessionRefKind::Path,
             value: test_session_path("pi-session.jsonl"),
         };
         let history = super::super::snapshot::PaneHistorySnapshot {
@@ -1316,7 +1316,7 @@ mod tests {
         let session = super::super::snapshot::PaneAgentSessionSnapshot {
             source: "herdr:pi".into(),
             agent: "pi".into(),
-            kind: crate::agent_resume::AgentSessionRefKind::Path,
+            kind: crate::agent_meta::resume::AgentSessionRefKind::Path,
             value: test_session_path("pi-session.jsonl"),
         };
         let resume = super::super::snapshot::PaneAgentResumeSnapshot {
@@ -1389,7 +1389,7 @@ mod tests {
         let session = super::super::snapshot::PaneAgentSessionSnapshot {
             source: "herdr:pi".into(),
             agent: "pi".into(),
-            kind: crate::agent_resume::AgentSessionRefKind::Path,
+            kind: crate::agent_meta::resume::AgentSessionRefKind::Path,
             value: test_session_path("pi-session.jsonl"),
         };
         let history = super::super::snapshot::PaneHistorySnapshot {
@@ -1421,7 +1421,7 @@ mod tests {
         let session = super::super::snapshot::PaneAgentSessionSnapshot {
             source: "herdr:hermes".into(),
             agent: "hermes".into(),
-            kind: crate::agent_resume::AgentSessionRefKind::Id,
+            kind: crate::agent_meta::resume::AgentSessionRefKind::Id,
             value: "hermes-session".into(),
         };
 
@@ -1437,7 +1437,7 @@ mod tests {
         let session = super::super::snapshot::PaneAgentSessionSnapshot {
             source: "herdr:pi".into(),
             agent: "pi".into(),
-            kind: crate::agent_resume::AgentSessionRefKind::Path,
+            kind: crate::agent_meta::resume::AgentSessionRefKind::Path,
             value: test_session_path("pi-session.jsonl"),
         };
         let mut resumed = HashSet::new();
@@ -1479,7 +1479,7 @@ mod tests {
             failed.agent_session = Some(super::super::snapshot::PaneAgentSessionSnapshot {
                 source: "herdr:opencode".into(),
                 agent: "opencode".into(),
-                kind: crate::agent_resume::AgentSessionRefKind::Id,
+                kind: crate::agent_meta::resume::AgentSessionRefKind::Id,
                 value: "keep-my-session".into(),
             });
             let (events, _rx) = mpsc::channel(32);
@@ -1573,7 +1573,7 @@ mod tests {
                             agent_session: Some(super::super::snapshot::PaneAgentSessionSnapshot {
                                 source: "herdr:opencode".into(),
                                 agent: "opencode".into(),
-                                kind: crate::agent_resume::AgentSessionRefKind::Id,
+                                kind: crate::agent_meta::resume::AgentSessionRefKind::Id,
                                 value: "opencode-session".into(),
                             }),
                             agent_resume: None,
@@ -1741,7 +1741,7 @@ mod tests {
             agent_session: Some(super::super::snapshot::PaneAgentSessionSnapshot {
                 source: "herdr:codex".into(),
                 agent: "codex".into(),
-                kind: crate::agent_resume::AgentSessionRefKind::Id,
+                kind: crate::agent_meta::resume::AgentSessionRefKind::Id,
                 value: "codex-session".into(),
             }),
             agent_resume: None,
@@ -1894,7 +1894,7 @@ mod tests {
                             agent_session: Some(super::super::snapshot::PaneAgentSessionSnapshot {
                                 source: "herdr:codex".into(),
                                 agent: "codex".into(),
-                                kind: crate::agent_resume::AgentSessionRefKind::Id,
+                                kind: crate::agent_meta::resume::AgentSessionRefKind::Id,
                                 value: "codex-session".into(),
                             }),
                             agent_resume: None,
@@ -1994,21 +1994,23 @@ mod tests {
             let terminal = terminals.values_mut().next().unwrap();
             terminal
                 .set_detected_agent_process_at(crate::detect::Agent::Pi, std::time::Instant::now());
-            terminal.set_persisted_agent_session(crate::agent_resume::PersistedAgentSession {
-                source: "herdr:pi".into(),
-                agent: "pi".into(),
-                session_ref: crate::agent_resume::AgentSessionRef::path(
-                    "/var/tmp/handoff-test.jsonl",
-                )
-                .unwrap(),
-            });
+            terminal.set_persisted_agent_session(
+                crate::agent_meta::resume::PersistedAgentSession {
+                    source: "herdr:pi".into(),
+                    agent: "pi".into(),
+                    session_ref: crate::agent_meta::resume::AgentSessionRef::path(
+                        "/var/tmp/handoff-test.jsonl",
+                    )
+                    .unwrap(),
+                },
+            );
             terminal.set_hook_authority_with_session_ref(
                 "herdr:pi".into(),
                 "pi".into(),
                 state_before_handoff,
                 None,
                 Some(
-                    crate::agent_resume::AgentSessionRef::path("/var/tmp/handoff-test.jsonl")
+                    crate::agent_meta::resume::AgentSessionRef::path("/var/tmp/handoff-test.jsonl")
                         .unwrap(),
                 ),
                 Some(1),
@@ -2057,7 +2059,7 @@ mod tests {
                 AgentState::Idle,
                 None,
                 Some(
-                    crate::agent_resume::AgentSessionRef::path("/var/tmp/handoff-test.jsonl")
+                    crate::agent_meta::resume::AgentSessionRef::path("/var/tmp/handoff-test.jsonl")
                         .unwrap(),
                 ),
                 Some(2),

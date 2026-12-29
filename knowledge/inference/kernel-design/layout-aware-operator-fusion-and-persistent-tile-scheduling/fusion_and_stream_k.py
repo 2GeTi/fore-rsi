@@ -1,25 +1,33 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Online-softmax tiling, fused Residual+RMSNorm+Quant accounting, and Stream-K work partitioning.
+"""Online-softmax tiling, epilogue/mHC fusion, dual-constraint occupancy, and Stream-K scheduling.
 
 Execution & planning flow:
-    tiled_online_softmax_attention --> 1-pass (m, l, O_acc) block rescaling (0 HBM score matrix)
-    fused_residual_rmsnorm_int8    --> 1-pass residual update + row-tile INT8 scales & byte count
-    plan_and_verify_stream_k_gemm  --> balanced MAC interval partition + exact partial-tile fixup
+    tiled_online_softmax_attention             --> 1-pass (m, l, O_acc) rescaling (0 HBM score matrix)
+    fused_residual_rmsnorm_int8                --> 1-pass residual + row-tile INT8 scales & byte count
+    contract_terminal_hyper_connections_rmsnorm--> algebraic 1-pass S-stream column-mean + RMSNorm
+    evaluate_cta_occupancy_and_waves           --> dual-constraint LDS & VGPR occupancy cliff model
+    should_route_single_scan_unaligned_lmhead  --> M <= 64 non-4-aligned single-scan LM-head router
+    plan_and_verify_stream_k_gemm              --> balanced MAC interval partition + partial fixup
 """
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 import numpy as np
 
 __all__ = [
+    "DualConstraintOccupancyReport",
     "FusedNormQuantOutput",
     "StreamKScheduleSummary",
+    "contract_terminal_hyper_connections_rmsnorm",
+    "evaluate_cta_occupancy_and_waves",
     "fused_residual_rmsnorm_int8",
     "plan_and_verify_stream_k_gemm",
+    "should_route_single_scan_unaligned_lmhead",
     "tiled_online_softmax_attention",
 ]
 
@@ -33,6 +41,16 @@ class FusedNormQuantOutput:
     tile_scales_fp32: np.ndarray
     unfused_hbm_bytes: int
     fused_hbm_bytes: int
+
+
+@dataclass(frozen=True, slots=True)
+class DualConstraintOccupancyReport:
+    """CTA residency per CU, concurrent device slots, and discrete execution waves."""
+
+    ctas_per_cu: int
+    concurrent_device_slots: int
+    num_waves: int
+    wave_efficiency: float
 
 
 @dataclass(frozen=True, slots=True)
@@ -118,6 +136,91 @@ def fused_residual_rmsnorm_int8(
         unfused_hbm_bytes=unfused_bytes,
         fused_hbm_bytes=fused_bytes,
     )
+
+
+def contract_terminal_hyper_connections_rmsnorm(
+    streams_msd: np.ndarray,
+    branch_out_md: np.ndarray,
+    h_res_ss: np.ndarray,
+    h_post_s: np.ndarray,
+    rms_gamma: np.ndarray,
+    *,
+    eps: float = 1e-6,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Compare 3-step `H_res @ X + h_post * y -> mean -> RMSNorm` vs 1-pass column-mean contraction."""
+    num_streams = h_res_ss.shape[0]
+    mixed_3step = (
+        np.einsum("ts,msd->mtd", h_res_ss, streams_msd)
+        + h_post_s[None, :, None] * branch_out_md[:, None, :]
+    )
+    mean_3step = np.mean(mixed_3step, axis=1)
+    rms_3step = np.sqrt(np.mean(mean_3step * mean_3step, axis=-1, keepdims=True) + eps)
+    ref_out = (mean_3step / rms_3step) * rms_gamma[None, :]
+
+    inv_s = 1.0 / float(num_streams)
+    alpha_s = inv_s * np.sum(h_res_ss, axis=0)
+    beta = inv_s * float(np.sum(h_post_s))
+    merged_1pass = np.einsum("s,msd->md", alpha_s, streams_msd) + beta * branch_out_md
+    rms_1pass = np.sqrt(np.mean(merged_1pass * merged_1pass, axis=-1, keepdims=True) + eps)
+    fused_out = (merged_1pass / rms_1pass) * rms_gamma[None, :]
+    return ref_out, fused_out
+
+
+def evaluate_cta_occupancy_and_waves(
+    grid_ctas: int,
+    *,
+    num_cus: int = 104,
+    wavefront_lanes: int = 64,
+    warps_per_cta: int = 4,
+    lds_bytes_per_cta: int = 24_576,
+    vgprs_per_thread: int = 160,
+    max_threads_per_cu: int = 1024,
+    max_lds_per_cu: int = 65_536,
+    max_vgprs_per_cu: int = 131_072,
+    max_vgprs_per_thread: int = 256,
+) -> DualConstraintOccupancyReport:
+    """Compute dual-constraint (LDS + VGPR) CTA occupancy and wave efficiency for `grid_ctas`."""
+    if grid_ctas <= 0 or num_cus <= 0:
+        raise ValueError("grid_ctas and num_cus must be positive.")
+    if lds_bytes_per_cta > max_lds_per_cu or vgprs_per_thread > max_vgprs_per_thread:
+        raise ValueError("CTA exceeds hardware per-CU LDS or per-thread VGPR ceiling.")
+    threads = wavefront_lanes * warps_per_cta
+    ctas_per_cu = min(
+        max_threads_per_cu // threads,
+        max_lds_per_cu // max(lds_bytes_per_cta, 1),
+        max_vgprs_per_cu // max(threads * vgprs_per_thread, 1),
+    )
+    if ctas_per_cu <= 0:
+        raise ValueError("CTA configuration cannot fit even 1 block per CU.")
+    slots = num_cus * ctas_per_cu
+    waves = math.ceil(grid_ctas / slots)
+    return DualConstraintOccupancyReport(
+        ctas_per_cu=ctas_per_cu,
+        concurrent_device_slots=slots,
+        num_waves=waves,
+        wave_efficiency=float(grid_ctas) / float(waves * slots),
+    )
+
+
+def should_route_single_scan_unaligned_lmhead(
+    num_rows: int,
+    vocab_size: int,
+    *,
+    is_sharded_tp: bool = False,
+    block_m_cap: int = 64,
+) -> tuple[bool, int]:
+    """Return `(use_single_scan_triton, weight_scan_passes)` for unsharded DP vocabulary GEMM."""
+    if num_rows <= 0 or vocab_size <= 0 or block_m_cap <= 0:
+        raise ValueError("num_rows, vocab_size, and block_m_cap must be positive.")
+    weight_scans = math.ceil(num_rows / block_m_cap)
+    use_custom = (
+        (not is_sharded_tp)
+        and vocab_size >= 65_536
+        and 1 < num_rows <= block_m_cap
+        and (num_rows % 4) != 0
+        and weight_scans == 1
+    )
+    return use_custom, weight_scans
 
 
 def plan_and_verify_stream_k_gemm(

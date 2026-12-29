@@ -465,11 +465,6 @@ body {
   margin-top: 12px;
 }
 
-.prose .li-lead {
-  font-weight: 650;
-  color: var(--ink);
-}
-
 .prose a {
   color: var(--brand);
   text-decoration: none;
@@ -661,7 +656,8 @@ body {
   border-bottom: 1px solid var(--line);
   font-weight: 650;
   color: var(--ink);
-  white-space: nowrap;
+  white-space: normal;
+  overflow-wrap: break-word;
 }
 
 .prose td {
@@ -670,22 +666,110 @@ body {
   border-bottom: 1px solid var(--rail);
   color: var(--ink-2);
   line-height: 1.62;
+  overflow-wrap: break-word;
 }
 
 .prose table code {
-  white-space: nowrap;
-  overflow-wrap: normal;
+  white-space: normal;
+  overflow-wrap: break-word;
 }
 
 .prose tr:last-child td {
   border-bottom: none;
 }
 
+/* Two-column reference tables (e.g. Environment variables, Paths, Exit codes) always fit 100% without pushing column 2 off-screen */
+.prose table:has(thead th:first-child:nth-last-child(2)) {
+  table-layout: fixed;
+}
+
+.prose table:has(thead th:first-child:nth-last-child(2)) th:first-child,
+.prose table:has(thead th:first-child:nth-last-child(2)) td:first-child {
+  width: 35%;
+  overflow-wrap: break-word;
+}
+
 @media (min-width: 640px) {
   .prose td:first-child {
-    white-space: nowrap;
+    min-width: 106px;
+    max-width: 268px;
+    overflow-wrap: break-word;
     font-weight: 500;
     color: var(--ink);
+  }
+}
+
+@media (max-width: 639px) {
+  .docs-table-wrap {
+    -webkit-overflow-scrolling: touch;
+  }
+  .prose table {
+    font-size: 12.2px;
+  }
+  .prose th,
+  .prose td {
+    padding: 8px 10px;
+  }
+  /* Two-column reference tables stack into clean full-width vertical cards on narrow phones */
+  .prose table:has(thead th:first-child:nth-last-child(2)) {
+    display: block;
+    table-layout: auto;
+  }
+  .prose table:has(thead th:first-child:nth-last-child(2)) thead {
+    display: none;
+  }
+  .prose table:has(thead th:first-child:nth-last-child(2)) tbody {
+    display: block;
+  }
+  .prose table:has(thead th:first-child:nth-last-child(2)) tr {
+    display: block;
+    padding: 10px 12px;
+    border-bottom: 1px solid var(--rail);
+  }
+  .prose table:has(thead th:first-child:nth-last-child(2)) tr:last-child {
+    border-bottom: none;
+  }
+  .prose table:has(thead th:first-child:nth-last-child(2)) td {
+    display: block;
+    width: 100%;
+    padding: 0;
+    border: none;
+  }
+  .prose table:has(thead th:first-child:nth-last-child(2)) td:first-child {
+    width: 100%;
+    margin-bottom: 4px;
+    font-weight: 600;
+    color: var(--ink);
+  }
+  .prose table:has(thead th:first-child:nth-last-child(2)) code {
+    white-space: normal;
+    overflow-wrap: break-word;
+  }
+  /* Multi-column tables keep natural readable column widths inside the scrollable .docs-table-wrap */
+  .prose table:not(:has(thead th:first-child:nth-last-child(2))) {
+    width: max-content;
+    min-width: 100%;
+  }
+  .prose table:not(:has(thead th:first-child:nth-last-child(2))) th:first-child,
+  .prose table:not(:has(thead th:first-child:nth-last-child(2))) td:first-child {
+    min-width: 132px;
+    max-width: 240px;
+    font-weight: 500;
+    color: var(--ink);
+  }
+  .prose table:not(:has(thead th:first-child:nth-last-child(2))) th:not(:first-child):not(:last-child),
+  .prose table:not(:has(thead th:first-child:nth-last-child(2))) td:not(:first-child):not(:last-child) {
+    min-width: 120px;
+    max-width: 220px;
+  }
+  .prose table:not(:has(thead th:first-child:nth-last-child(2))) th:last-child,
+  .prose table:not(:has(thead th:first-child:nth-last-child(2))) td:last-child {
+    min-width: 210px;
+    max-width: 300px;
+  }
+  .prose table:not(:has(thead th:first-child:nth-last-child(2))) code {
+    white-space: nowrap;
+    overflow-wrap: normal;
   }
 }
 

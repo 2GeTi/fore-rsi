@@ -43,7 +43,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from forersi.reporting import BASELINE_ID, compute_ancestors_map
 from forersi.utils.paths import write_private_text
-from forersi.workflow_runtimes.experiment_report import (
+from forersi.workflow_runtimes.evaluation.report import (
     EXPERIMENT_REPORT_FILENAME,
     EXPERIMENT_REPORT_MARKDOWN_FILENAME,
     ExperimentMetricResult,
@@ -53,21 +53,16 @@ from forersi.workflow_runtimes.experiment_report import (
 from forersi.workflow_runtimes.exploration_pool import (
     ExplorationItem,
     ExplorationPool,
+    adoptable_conditions_for_measurements,
     parse_exploration_record,
 )
-from forersi.workflow_runtimes.git_lineage import (
+from forersi.workflow_runtimes.exploration_pool.git_lineage import (
     NodeSnapshotRef,
     materialize_snapshot_ref_readonly,
     resolve_node_snapshot_ref,
 )
-from forersi.workflow_runtimes.knowledge_store import (
-    IGNORED_KNOWLEDGE_ASSET_NAMES,
-    INDEX_FILENAME,
-    KNOWLEDGE_DIR_NAME,
-    rebuild_knowledge_index,
-    validate_knowledge_markdown,
-)
-from forersi.workflow_runtimes.shared_docs import (
+from forersi.workflow_runtimes.exploration_pool.task_state import REFERENCE_LANDMARKS_FILENAME
+from forersi.workflow_runtimes.knowledge.shared_docs import (
     CODE_EXTENSIONS,
     EPHEMERAL_SHARED_DIRS,
     MAX_SHARED_PREVIEW_BYTES,
@@ -76,16 +71,22 @@ from forersi.workflow_runtimes.shared_docs import (
     TEXT_EXTENSIONS,
     SharedDocs,
 )
-from forersi.workflow_runtimes.task_state import REFERENCE_LANDMARKS_FILENAME
+from forersi.workflow_runtimes.knowledge.store import (
+    IGNORED_KNOWLEDGE_ASSET_NAMES,
+    INDEX_FILENAME,
+    KNOWLEDGE_DIR_NAME,
+    rebuild_knowledge_index,
+    validate_knowledge_markdown,
+)
 from forersi.workflow_runtimes.types import RequiredText, SingleLineText
-from forersi.workflow_runtimes.workspace_patches import apply_archived_workspace_patch
-from forersi.workflow_runtimes.workspace_provisioning import (
+from forersi.workflow_runtimes.workspaces.patches import apply_archived_workspace_patch
+from forersi.workflow_runtimes.workspaces.provisioning import (
     commit_dirty_git_checkout,
     compute_workspace_fingerprint,
     provision_workspace_checkout_readonly,
     remove_provisioned_workspace,
 )
-from forersi.workflow_runtimes.workspace_reclamation import (
+from forersi.workflow_runtimes.workspaces.reclamation import (
     resolve_live_item_checkout,
     resolve_parent_checkout_source,
 )
@@ -98,6 +99,7 @@ if TYPE_CHECKING:
     from .workflow import TaskDefaultWorkflow
 
 __all__ = [
+    "ADOPTED_TARGET_PROFILE_STUB_MARKER",
     "PlannedReferenceNode",
     "ReferenceAdoptionPlan",
     "ReferenceAdoptionSubmission",
@@ -105,8 +107,13 @@ __all__ = [
     "commit_reference_adoption",
     "copy_reference_shared_docs",
     "format_adoption_plan_for_review",
+    "import_reference_session_knowledge",
+    "is_uncalibrated_shell_target_profile",
     "plan_reference_adoption",
 ]
+
+ADOPTED_TARGET_PROFILE_STUB_MARKER = "# Target Profile (Adopted Baseline `#0`)"
+_MAX_IMPORTED_SHARED_HELPER_FILES = 24
 
 MAX_COPIED_ARTIFACT_BYTES = 64 * 1024 * 1024
 AUTHORITATIVE_SHARED_DOCS: tuple[str, ...] = (
@@ -645,11 +652,6 @@ def commit_reference_adoption(
             )
             parsed_source_record = parse_exploration_record(raw_source_record, src_item)
             has_valid_measurements = any(m.status == "valid" for m in remapped_measurements)
-            cond_validity: dict[str, bool] = {}
-            for m in remapped_measurements:
-                cond_validity[m.condition] = (
-                    cond_validity.get(m.condition, True) and m.status == "valid"
-                )
             is_settled_baseline_source = node.keep_evaluation and (
                 src_item.status == "mature"
                 or (src_item.status == "retired" and has_valid_measurements)
@@ -661,7 +663,7 @@ def commit_reference_adoption(
                     adopted_conds = (
                         list(src_item.adopted_conditions)
                         if src_item.adopted_conditions
-                        else [cond for cond, all_valid in cond_validity.items() if all_valid]
+                        else adoptable_conditions_for_measurements(remapped_measurements)
                     )
                 else:
                     adopted_status = "exploring"
@@ -803,55 +805,59 @@ def commit_reference_adoption(
                 )
                 for entry in src_item.reusable_contributions
             ]
-            adopted_item = ExplorationItem(
-                exploration_id=node.new_id,
-                name=src_item.name,
-                description=src_item.description,
-                status=adopted_status,
-                reused_from=f"{node.reference.name} #{node.source_id}",
-                parent_exploration_ids=node.remapped_parents,
-                code_workspace_path=str(dest_ws),
-                experiment_spec=adopted_exp_spec,
-                experiment_commands=adopted_exp_commands,
-                expected_duration_seconds=(
-                    None
-                    if (clear_source_evaluation or node.new_id == BASELINE_ID)
-                    else src_item.expected_duration_seconds
-                ),
-                estimated_seconds=None,
-                experiment_duration_seconds=None,
-                experiment_unit_seconds=None,
-                execution_mode=(
-                    None
-                    if (clear_source_evaluation or node.new_id == BASELINE_ID)
-                    else src_item.execution_mode
-                ),
-                startup_load_seconds=None,
-                active_eval_seconds=None,
-                active_work_seconds=None,
-                active_work_started_at_seconds=None,
-                required_units=src_item.required_units,
-                target_metrics=adopted_targets,
-                mechanism_family=src_item.mechanism_family,
-                external_refs=list(src_item.external_refs),
-                probe_command=adopted_probe_cmd,
-                probe_summary=adopted_probe_summary,
-                reusable_contributions=adopted_reusable,
-                experiment_result=adopted_exp_result,
-                experiment_summary=adopted_exp_summary,
-                measurements=adopted_measurements,
-                analysis_summary=adopted_analysis,
-                causal_notes=adopted_causal_notes,
-                adopted_conditions=adopted_conds,
-                workgroup_name=workgroup_name,
-                explorer_name=explorer_name,
-                explorer_model=origin_model,
-                checker_name=adopted_checker_name,
-                checker_model=adopted_checker_model,
-                experimenter_name=None,
-                experimenter_model=(
-                    None if clear_source_evaluation else src_item.experimenter_model
-                ),
+            adopted_item = ExplorationItem.model_validate(
+                {
+                    "exploration_id": node.new_id,
+                    "name": src_item.name,
+                    "description": src_item.description,
+                    "status": adopted_status,
+                    "reused_from": f"{node.reference.name} #{node.source_id}",
+                    "parent_exploration_ids": node.remapped_parents,
+                    "code_workspace_path": str(dest_ws),
+                    "experiment_spec": adopted_exp_spec,
+                    "experiment_commands": adopted_exp_commands,
+                    "expected_duration_seconds": (
+                        None
+                        if (clear_source_evaluation or node.new_id == BASELINE_ID)
+                        else src_item.expected_duration_seconds
+                    ),
+                    "estimated_seconds": None,
+                    "experiment_duration_seconds": None,
+                    "experiment_unit_seconds": None,
+                    "execution_mode": (
+                        None
+                        if (clear_source_evaluation or node.new_id == BASELINE_ID)
+                        else src_item.execution_mode
+                    ),
+                    "startup_load_seconds": None,
+                    "active_eval_seconds": None,
+                    "active_work_seconds": None,
+                    "active_work_started_at_seconds": None,
+                    "required_units": src_item.required_units,
+                    "target_metrics": adopted_targets,
+                    "mechanism_family": src_item.mechanism_family,
+                    "external_refs": list(src_item.external_refs),
+                    "knowledge_refs": list(src_item.knowledge_refs),
+                    "probe_command": adopted_probe_cmd,
+                    "probe_summary": adopted_probe_summary,
+                    "reusable_contributions": adopted_reusable,
+                    "experiment_result": adopted_exp_result,
+                    "experiment_summary": adopted_exp_summary,
+                    "measurements": adopted_measurements,
+                    "analysis_summary": adopted_analysis,
+                    "causal_notes": adopted_causal_notes,
+                    "adopted_conditions": adopted_conds,
+                    "workgroup_name": workgroup_name,
+                    "explorer_name": explorer_name,
+                    "explorer_model": origin_model,
+                    "checker_name": adopted_checker_name,
+                    "checker_model": adopted_checker_model,
+                    "experimenter_name": None,
+                    "experimenter_model": (
+                        None if clear_source_evaluation else src_item.experimenter_model
+                    ),
+                },
+                context={"from_storage": True},
             )
             assigned_id = pool.add(
                 adopted_item,
@@ -1052,21 +1058,17 @@ def remap_measurements(
                 )
             )
         remapped.append(
-            ExperimentMetricResult(
-                condition=m.condition,
-                metric=m.metric,
-                unit=m.unit,
-                direction=m.direction,
-                status=m.status,
-                value=m.value,
-                evidence=rewrite_reference_local_paths(
-                    m.evidence,
-                    source_item_dir=source_item_dir,
-                    source_workspace=source_workspace,
-                    dest_item_dir=dest_item_dir,
-                    dest_workspace=dest_workspace,
-                ),
-                parents=new_parents,
+            m.model_copy(
+                update={
+                    "evidence": rewrite_reference_local_paths(
+                        m.evidence,
+                        source_item_dir=source_item_dir,
+                        source_workspace=source_workspace,
+                        dest_item_dir=dest_item_dir,
+                        dest_workspace=dest_workspace,
+                    ),
+                    "parents": new_parents,
+                }
             )
         )
     return remapped
@@ -1084,6 +1086,55 @@ def require_reference_session(
             f"Unknown reference session {session_name!r} in {field_name} (available: {available})."
         )
     return matched
+
+
+def is_uncalibrated_shell_target_profile(profile_path: Path) -> bool:
+    """Return `True` when `profile_path` is absent, empty, or an uncalibrated `--reference` shell stub.
+
+    Allows calibrated profiles that keep the adopted `#0` H1 title once the placeholder instruction
+    line has been removed and real sections or substantive non-stub body lines have been written.
+    """
+    if not profile_path.is_file() or profile_path.is_symlink():
+        return True
+    try:
+        text = profile_path.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return True
+    if not text:
+        return True
+    if "Refresh active bottleneck shares and ceiling bounds in place against `#0`" in text:
+        return True
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    body_lines = [line for line in lines if not line.startswith("#")]
+    if not body_lines:
+        return True
+    if ADOPTED_TARGET_PROFILE_STUB_MARKER in text:
+        has_level2_section = any(line.startswith("## ") for line in lines)
+        stub_bullet_prefixes = (
+            "- Seeded baseline `#0`",
+            "- Active `#0` checkout:",
+            "- Archived prior profile",
+            "- Prior reference archive directory",
+        )
+        has_substantive_body = any(
+            not line.startswith(stub_bullet_prefixes) for line in body_lines
+        )
+        if not has_level2_section and not has_substantive_body:
+            return True
+    return False
+
+
+def import_reference_session_knowledge(workflow: TaskDefaultWorkflow) -> int:
+    """Pre-import valid 9-section `<reference>/knowledge/` cards idempotently at `t = 0` startup."""
+    if not workflow.reference_sessions:
+        return 0
+    total_imported = 0
+    dest_kb = workflow.knowledge_store.directory
+    for ref in workflow.reference_sessions:
+        total_imported += _import_reference_knowledge(ref.directory, dest_kb)
+    if total_imported > 0:
+        workflow.on_session_knowledge_refreshed()
+    return total_imported
 
 
 def _import_reference_knowledge(reference_dir: Path, destination_root: Path) -> int:
@@ -1308,6 +1359,12 @@ def copy_reference_shared_docs(
         eligible_by_rel[rel_posix] = resolved
 
     selected_rel_paths = collect_referenced_shared_files(eligible_by_rel, seed_docs)
+    if len(selected_rel_paths) > _MAX_IMPORTED_SHARED_HELPER_FILES:
+        authoritative_only = {rel for rel in selected_rel_paths if rel in AUTHORITATIVE_SHARED_DOCS}
+        non_auth = sorted(selected_rel_paths - authoritative_only)[
+            :_MAX_IMPORTED_SHARED_HELPER_FILES
+        ]
+        selected_rel_paths = authoritative_only | set(non_auth)
     dest_name = dest_session_resolved.name
     sessions_pattern = (
         re.compile(rf"/sessions/{re.escape(ref_label)}(?=$|[/\\:;,)'\"\s`])")

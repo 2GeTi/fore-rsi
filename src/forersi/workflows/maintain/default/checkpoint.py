@@ -9,12 +9,12 @@ from typing import Literal
 
 from pydantic import ConfigDict, Field
 
-from forersi.workflow_runtimes.agent_scheduler import AgentAllocation
-from forersi.workflow_runtimes.lead_checker_workflow import (
+from forersi.workflow_runtimes.exploration_pool.cycle_checkpoint import (
     CHECKERS_WORKGROUP_NAME,
     CHECKPOINT_FILENAME,
     LeadCheckerCheckpoint,
 )
+from forersi.workflow_runtimes.runtime.agent_scheduler import AgentAllocation
 
 __all__ = [
     "CHECKERS_WORKGROUP_NAME",

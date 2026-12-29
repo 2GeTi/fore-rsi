@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Optimal dynamic-programming CUDA Graph batch bucketing and shared-pool lifetime model.
+"""Optimal dynamic-programming CUDA Graph bucketing, shared-pool lifetimes, and glue precapture.
 
 Optimization flow:
     batch histogram p(1..B_max) + bucket budget M --> optimize_graph_buckets_dp
                                                   --> simulate_graph_pool_high_water_mark
-                                                  --> compare padding & HBM vs power-of-two ladder
+                                                  --> plan_boot_glue_precapture_and_driver_headroom
 """
 
 from __future__ import annotations
@@ -18,9 +18,11 @@ import numpy as np
 
 __all__ = [
     "BucketPlan",
+    "GluePrecaptureMemoryReport",
     "PoolMemoryReport",
     "expected_padded_batch",
     "optimize_graph_buckets_dp",
+    "plan_boot_glue_precapture_and_driver_headroom",
     "simulate_graph_pool_high_water_mark",
 ]
 
@@ -37,11 +39,24 @@ class BucketPlan:
 
 @dataclass(frozen=True, slots=True)
 class PoolMemoryReport:
-    """Peak reserved device memory across private and descending-shared graph pools."""
+    """Peak reserved device memory across private, ascending, and descending-shared graph pools."""
 
     private_pools_mib: float
+    ascending_shared_pool_mib: float
     descending_shared_pool_mib: float
     leaked_if_cycle_retained_mib: float
+
+
+@dataclass(frozen=True, slots=True)
+class GluePrecaptureMemoryReport:
+    """Folded metadata glue-graph count and post-precapture raw driver HBM headroom."""
+
+    verify_glue_graphs: int
+    unfolded_extend_glue_graphs: int
+    folded_extend_glue_graphs: int
+    total_precaptured_glue_graphs: int
+    driver_free_bytes_after_capture: int
+    lazy_module_load_safe: bool
 
 
 def optimize_graph_buckets_dp(
@@ -49,13 +64,7 @@ def optimize_graph_buckets_dp(
     *,
     max_buckets: int,
 ) -> BucketPlan:
-    """Solve exact dynamic programming for `<= max_buckets` minimizing `E[b(n)]`.
-
-    Flow:
-        normalize p[1..B_max] --> prefix sums P[v] = sum_{n<=v} p[n]
-                              --> DP[m, v] = min_{u < v} (DP[m-1, u] + v * (P[v] - P[u]))
-                              --> backtrack optimal bucket sizes b_1 < ... < b_M = B_max
-    """
+    """Solve exact dynamic programming for `<= max_buckets` minimizing `E[b(n)]`."""
     b_max = len(batch_probs)
     if batch_probs.ndim != 1 or b_max == 0 or max_buckets < 1:
         raise ValueError("Require non-empty 1-D batch_probs and max_buckets >= 1.")
@@ -121,13 +130,54 @@ def simulate_graph_pool_high_water_mark(
     fixed_overhead_mib: float = 64.0,
     retain_stale_reference_on_reload: bool = False,
 ) -> PoolMemoryReport:
-    """Model device-pool peak reservation across private vs descending shared graph capture."""
-    sizes = [fixed_overhead_mib + mib_per_token_workspace * float(b) for b in buckets]
+    """Model device-pool peak reservation across private, ascending, and descending shared pools."""
+    ordered = sorted(set(buckets))
+    sizes = [fixed_overhead_mib + mib_per_token_workspace * float(b) for b in ordered]
     private_sum = float(sum(sizes))
     shared_peak = float(max(sizes)) if sizes else 0.0
+    # Ascending capture allocates non-overlapping segments whenever a larger bucket outgrows prior slabs:
+    asc_reserved = 0.0
+    largest_seg = 0.0
+    for sz in sizes:
+        if sz > largest_seg:
+            asc_reserved += sz - 0.55 * largest_seg
+            largest_seg = sz
     reload_footprint = (2.0 * shared_peak) if retain_stale_reference_on_reload else shared_peak
     return PoolMemoryReport(
         private_pools_mib=private_sum,
+        ascending_shared_pool_mib=max(shared_peak, asc_reserved),
         descending_shared_pool_mib=shared_peak,
         leaked_if_cycle_retained_mib=reload_footprint - shared_peak,
+    )
+
+
+def plan_boot_glue_precapture_and_driver_headroom(
+    buckets: Sequence[int] = tuple(range(1, 13)),
+    *,
+    device_only_seqlens: bool = True,
+    call_empty_cache_after_capture: bool = True,
+    total_hbm_bytes: int = 64 * 1024**3,
+    allocated_after_capture_bytes: int = int(60.59 * 1024**3),
+    reserved_by_allocator_bytes: int = 64 * 1024**3,
+    min_driver_module_bytes: int = 64 * 1024**2,
+) -> GluePrecaptureMemoryReport:
+    """Model `90 + 24` glue-graph key folding and post-capture `empty_cache()` driver HBM safety."""
+    clean_buckets = sorted({int(b) for b in buckets})
+    if not clean_buckets or clean_buckets[0] <= 0:
+        raise ValueError("buckets must contain positive integers.")
+    verify_graphs = sum(b + 1 for b in clean_buckets)
+    unfolded_extend = 2 * sum(b for b in clean_buckets)
+    folded_extend = 2 * (
+        len(clean_buckets) if device_only_seqlens else sum(b for b in clean_buckets)
+    )
+    raw_driver_free = max(0, total_hbm_bytes - reserved_by_allocator_bytes)
+    reclaimable = max(0, reserved_by_allocator_bytes - allocated_after_capture_bytes)
+    final_driver_free = raw_driver_free + (reclaimable if call_empty_cache_after_capture else 0)
+    return GluePrecaptureMemoryReport(
+        verify_glue_graphs=verify_graphs,
+        unfolded_extend_glue_graphs=unfolded_extend,
+        folded_extend_glue_graphs=folded_extend,
+        total_precaptured_glue_graphs=verify_graphs + folded_extend,
+        driver_free_bytes_after_capture=final_driver_free,
+        lazy_module_load_safe=(final_driver_free >= min_driver_module_bytes),
     )

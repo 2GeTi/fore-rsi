@@ -13,8 +13,10 @@ from collections.abc import AsyncIterator, Sequence
 from contextlib import suppress
 from dataclasses import replace
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from uuid import UUID, uuid4
 
+from loguru import logger
 from mcp.server.mcpserver.exceptions import ToolError
 from starlette.requests import Request
 from starlette.responses import Response, StreamingResponse
@@ -26,26 +28,19 @@ from forersi.agent_runtimes.account_profiles import (
     describe_session_auth,
     find_claude_cli,
     harness_launch_environment_overrides,
+    probe_session_oauth_pool_login,
     resolve_profile_config_dir,
-    select_ephemeral_session_api_key,
     session_key_launch_overrides,
 )
 from forersi.agent_runtimes.authentication import (
-    CANCELLED_SIGN_IN,
     cached_account_auth_probe,
     prompt_login_choice,
     run_auth_probe,
     run_interactive_login,
-    run_isolated_or_default_sign_in,
 )
-from forersi.agent_runtimes.base_runtime import (
-    LOOPBACK_MCP_TIMEOUT_SECONDS,
-    AgentRuntime,
-    MessageDeliveryMode,
-    PromptStartTimeout,
-)
+from forersi.agent_runtimes.base_runtime import AgentRuntime
 from forersi.agent_runtimes.claude_code.context_window import (
-    build_claude_ancestor_exclude_patterns,
+    build_claude_isolated_settings_payload,
     resolve_claude_effective_compact_tokens,
     resolve_claude_launch_context,
     same_claude_model_family,
@@ -57,14 +52,19 @@ from forersi.agent_runtimes.claude_code.record_file import (
     prepare_claude_session,
     reconcile_claude_relocated_storage,
     remove_claude_workflow_storage,
+    remove_project_link,
+    sanitize_claude_session_thinking_signatures,
     session_directory,
     snapshot_claude_member_transcript,
     snapshot_claude_portable_storage,
 )
 from forersi.agent_runtimes.ephemeral import (
     DEFAULT_EPHEMERAL_TIMEOUT_SECONDS,
+    HEADLESS_LEADER_EXIT_GRACE_SECONDS,
+    HEADLESS_STDERR_DRAIN_TIMEOUT_SECONDS,
     EphemeralSubagentResult,
     iter_ndjson_objects,
+    resolve_ephemeral_subagent_auth,
     run_headless_cli,
     spawn_headless_tree,
     stop_headless_runner,
@@ -76,17 +76,19 @@ from forersi.agent_runtimes.installation import (
     get_or_install_cli,
     resolve_cli_executable,
 )
-from forersi.agent_runtimes.pricing import float_field, int_field
-from forersi.agent_runtimes.session_profiles import (
-    probe_session_oauth_pool_login,
-    select_ephemeral_session_oauth_profile,
+from forersi.agent_runtimes.pane_state import (
+    LOOPBACK_MCP_TIMEOUT_SECONDS,
+    MessageDeliveryMode,
+    PromptStartTimeout,
 )
-from forersi.agent_runtimes.tool_mcp import (
+from forersi.agent_runtimes.tools.tool_mcp import (
     AgentTool,
     ToolMcpHost,
 )
+from forersi.agent_runtimes.usage.pricing import float_field, int_field
 from forersi.config import AgentConfig, ReasoningEffort
 from forersi.utils.paths import append_unique_lines, stage_runtime_asset, write_private_text
+from forersi.workflow_runtimes.handoffs.turn_errors import CLAUDE_THINKING_SIGNATURE_RE
 
 __all__ = [
     "ClaudeCodeAgentRuntime",
@@ -158,6 +160,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         self.launched_context_settings: int = agent_config.auto_compact_tokens
         self.launched_tool_names: tuple[str, ...] = tuple(tool.__name__ for tool in self.tools)
         self.launched_directories: tuple[Path, ...] = self.accessible_directories()
+        self.launched_skill_directories: tuple[Path, ...] = self.skill_directories
         self.config_restart_pending = False
         self.headless_executable: Path | None = None
         self.headless_runner_task: asyncio.Task[None] | None = None
@@ -232,15 +235,13 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         session_dir: Path | None = None,
     ) -> None:
         """Check `claude auth status --json` (or 1-token session keys) across the session pool and guide interactive login."""
-        if await cls.verify_session_api_keys_or_exit(model=model, session_dir=session_dir):
-            return
-        if await cls._has_session_oauth_login(executable, model=model, session_dir=session_dir):
-            return
-        if not await run_isolated_or_default_sign_in(
-            "claude",
-            lambda env: cls.interactive_sign_in(executable, environment=env, model=model),
-        ):
-            raise SystemExit(CANCELLED_SIGN_IN)
+        await cls._ensure_session_or_interactive_auth(
+            executable,
+            lambda exe: cls._has_session_oauth_login(exe, model=model, session_dir=session_dir),
+            harness_key="claude",
+            model=model,
+            session_dir=session_dir,
+        )
 
     @classmethod
     async def interactive_sign_in(
@@ -274,27 +275,22 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         session_dir: Path | None = None,
     ) -> bool:
         """Return non-interactively whether `claude` is installed and signed in."""
-        if (executable := find_claude_cli()) is None:
-            return False
-        try:
-            if (
-                keys_ok := await cls.check_session_api_keys_ready(
-                    model=model, session_dir=session_dir
-                )
-            ) is not None:
-                return keys_ok
-            return await cls._has_session_oauth_login(
-                executable, model=model, session_dir=session_dir
-            )
-        except (OSError, SystemExit):
-            return False
+        return await cls._can_open_session_standby(
+            find_claude_cli(),
+            lambda exe: cls._has_session_oauth_login(exe, model=model, session_dir=session_dir),
+            model=model,
+            session_dir=session_dir,
+        )
 
     # -------------------------------------------------------------------------
     # Core member lifecycle (launch command, prompt dispatch, settlement)
     # -------------------------------------------------------------------------
 
     def prepare_claude_command_options(
-        self, *, system_prompt: str | None
+        self,
+        *,
+        system_prompt: str | None,
+        disable_slash_commands_when_no_skills: bool = False,
     ) -> tuple[list[str], Path, Path]:
         """Bind the member's Claude session/context state and return `(common_options, profile, instructions)`."""
         profile = resolve_profile_config_dir(
@@ -321,34 +317,40 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         self.launched_context_settings = self.agent_config.auto_compact_tokens
         self.launched_tool_names = tuple(tool.__name__ for tool in self.tools)
         self.launched_directories = self.accessible_directories()
+        self.launched_skill_directories = self.skill_directories
         self.acknowledge_profile_reload()
         options = [
             *session_arguments,
             "--permission-mode",
             "dontAsk",
+            "--setting-sources",
+            "",
             *self.claude_add_dir_args(),
             f"--disallowedTools={','.join(disallowed_tools)}",
             "--name",
             self.session_display_name,
         ]
-        if excludes := build_claude_ancestor_exclude_patterns(
+        settings_file = self.get_agent_file_path(".settings.json")
+        if settings_payload := build_claude_isolated_settings_payload(
+            profile,
             self.context_scope_root,
-            profile=profile,
         ):
-            options.extend(
-                [
-                    "--settings",
-                    json.dumps({"claudeMdExcludes": excludes}, ensure_ascii=False),
-                ]
+            write_private_text(
+                settings_file,
+                json.dumps(settings_payload, ensure_ascii=False) + "\n",
             )
+            options.extend(["--settings", str(settings_file.resolve())])
+        else:
+            settings_file.unlink(missing_ok=True)
         if selected_model is not None:
             options.extend(["--model", selected_model])
         if auto_compact_window is not None:
             options.extend(["--autocompact", str(auto_compact_window)])
         if self.agent_config.effort is not None:
             options.extend(["--effort", self.agent_config.effort])
+        skill_plugin_dir: Path | None = None
         if self.skill_directories:
-            from forersi.workflow_runtimes.skills import ensure_claude_skill_plugin_dir
+            from forersi.workflow_runtimes.knowledge.skills import ensure_claude_skill_plugin_dir
 
             skill_plugin_dir = ensure_claude_skill_plugin_dir(self.skill_directories)
             if skill_plugin_dir is not None:
@@ -358,6 +360,8 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                     for accessible in self.launched_directories
                 ):
                     options.extend(["--add-dir", str(skill_plugin_dir)])
+        if disable_slash_commands_when_no_skills and skill_plugin_dir is None:
+            options.append("--disable-slash-commands")
         instructions = self.get_agent_file_path(".instructions.md")
         if system_prompt is not None:
             write_private_text(instructions, system_prompt)
@@ -404,13 +408,12 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
     def build_headless_command(self, executable: Path) -> tuple[list[str], Path]:
         """Build a replayable `claude -p --output-format stream-json` command and return `(argv, profile)`."""
         common_options, profile, instructions = self.prepare_claude_command_options(
-            system_prompt=self.effective_system_prompt()
+            system_prompt=self.effective_system_prompt(),
+            disable_slash_commands_when_no_skills=True,
         )
         options = ["-p", "--output-format", "stream-json", "--verbose", *common_options]
-        if instructions.is_file() and (
-            role_body := instructions.read_text(encoding="utf-8").strip()
-        ):
-            options.extend(["--append-system-prompt", role_body])
+        if instructions.is_file() and instructions.stat().st_size > 0:
+            options.extend(["--append-system-prompt-file", str(instructions)])
         return [str(executable), *self.tool_mcp_args(), *options], profile
 
     async def run_headless_turn_loop(self) -> None:
@@ -464,6 +467,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                 assert process.stdout is not None and process.stderr is not None
                 stderr_task = asyncio.create_task(process.stderr.read())
                 result_error: str | None = None
+                err_bytes = b""
                 try:
                     await write_headless_stdin(process, prompt, append_newline=True)
                     async for event in iter_ndjson_objects(process.stdout):
@@ -473,27 +477,78 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                     await terminate_ephemeral_tree(process, job)
                     raise
                 finally:
-                    # Reap child tree and bind `<uuid>.jsonl` into workflow storage after FD close.
-                    await wait_for_leader_exit(process)
-                    await terminate_ephemeral_tree(process, job)
-                    err_bytes = await stderr_task
-                    with suppress(BaseException):
-                        await process.wait()
-                    self.headless_process = None
-                    self.headless_job = None
-                    self.headless_in_flight_tool_ids.clear()
-                    had_subs = bool(self.headless_subagent_tool_ids)
-                    self.headless_subagent_tool_ids.clear()
-                    if had_subs and self.on_model_selection_changed is not None:
-                        self.on_model_selection_changed()
-                    await asyncio.to_thread(self.sync_headless_transcript, profile)
-                    if self.headless_preempt_requested and self.conversation_id is not None:
-                        owned_path = (
-                            session_directory(self.get_agent_file_path(""))
-                            / f"{self.conversation_id}.jsonl"
-                        )
-                        with suppress(OSError):
-                            await asyncio.to_thread(heal_dangling_claude_tool_uses, owned_path)
+                    try:
+                        # Reap child tree and bind `<uuid>.jsonl` into workflow storage after FD close.
+                        try:
+                            if not await wait_for_leader_exit(
+                                process,
+                                timeout=HEADLESS_LEADER_EXIT_GRACE_SECONDS,
+                            ):
+                                logger.warning(
+                                    "Claude Code headless leader PID {} did not exit within {:.1f}s after stream EOF; "
+                                    "terminating process tree.",
+                                    process.pid,
+                                    HEADLESS_LEADER_EXIT_GRACE_SECONDS,
+                                )
+                        finally:
+                            await terminate_ephemeral_tree(process, job)
+                        try:
+                            err_bytes = await asyncio.wait_for(
+                                stderr_task,
+                                timeout=HEADLESS_STDERR_DRAIN_TIMEOUT_SECONDS,
+                            )
+                        except TimeoutError:
+                            stderr_task.cancel()
+                            await asyncio.gather(stderr_task, return_exceptions=True)
+                            err_bytes = b""
+                        with suppress(BaseException):
+                            await asyncio.wait_for(
+                                process.wait(),
+                                timeout=HEADLESS_STDERR_DRAIN_TIMEOUT_SECONDS,
+                            )
+                    finally:
+                        if not stderr_task.done():
+                            stderr_task.cancel()
+                            with suppress(BaseException):
+                                await asyncio.wait_for(
+                                    asyncio.gather(stderr_task, return_exceptions=True),
+                                    timeout=HEADLESS_STDERR_DRAIN_TIMEOUT_SECONDS,
+                                )
+                        if job is not None:
+                            with suppress(OSError):
+                                job.close()
+                        self.headless_process = None
+                        self.headless_job = None
+                        self.headless_in_flight_tool_ids.clear()
+                        had_subs = bool(self.headless_subagent_tool_ids)
+                        self.headless_subagent_tool_ids.clear()
+                        if had_subs and self.on_model_selection_changed is not None:
+                            self.on_model_selection_changed()
+                        with suppress(BaseException):
+                            await asyncio.to_thread(self.sync_headless_transcript, profile)
+                        if (
+                            self.headless_preempt_requested
+                            or result_error is not None
+                            or (process.returncode or 0) != 0
+                        ) and self.conversation_id is not None:
+                            owned_path = (
+                                session_directory(self.get_agent_file_path(""))
+                                / f"{self.conversation_id}.jsonl"
+                            )
+                            with suppress(BaseException):
+                                await asyncio.to_thread(heal_dangling_claude_tool_uses, owned_path)
+                            err_summary = " ".join(
+                                (
+                                    result_error or "",
+                                    err_bytes.decode("utf-8", errors="replace")[-600:],
+                                )
+                            )
+                            if CLAUDE_THINKING_SIGNATURE_RE.search(err_summary):
+                                with suppress(BaseException):
+                                    await asyncio.to_thread(
+                                        sanitize_claude_session_thinking_signatures,
+                                        owned_path,
+                                    )
 
                 rc = process.returncode or 0
                 async with self.changed:
@@ -711,6 +766,63 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         self.conversation_id = None
         return had_session
 
+    async def purge_unsettled_conversation_files(self) -> bool:
+        """Delete a zero-progress Turn-1 `.session` binding without recording `.history-sessions`."""
+        from loguru import logger
+
+        from forersi.sessions.location import owns_native_harness_storage
+
+        session_file = self.get_agent_file_path(".session")
+        had_session = session_file.is_file()
+        conv_id = self.native_session_id()
+        candidate_links: list[Path] = []
+        native_profiles: list[Path] = []
+        if had_session:
+            with suppress(OSError, ValueError):
+                parsed = json.loads(session_file.read_text(encoding="utf-8"))
+                if isinstance(parsed, dict):
+                    raw_id = parsed.get("id")
+                    if isinstance(raw_id, str) and raw_id.strip():
+                        conv_id = raw_id.strip()
+                    raw_link = parsed.get("transcript_link")
+                    if isinstance(raw_link, str) and raw_link:
+                        candidate_links.append(Path(raw_link))
+                    raw_prev = parsed.get("previous_transcript_links")
+                    if isinstance(raw_prev, list):
+                        for item in raw_prev:
+                            if isinstance(item, str) and item:
+                                candidate_links.append(Path(item))
+                    raw_prof = parsed.get("native_profile")
+                    if isinstance(raw_prof, str) and raw_prof.strip():
+                        native_profiles.append(Path(raw_prof.strip()).expanduser())
+        if conv_id:
+            owned_jsonl = session_directory(self.get_agent_file_path("")) / f"{conv_id}.jsonl"
+            for link_path in candidate_links:
+                remove_project_link(link_path, owned_jsonl)
+            if owns_native_harness_storage(self.workflow_directory):
+                active_prof = resolve_profile_config_dir(
+                    "claude",
+                    self.resolve_member_oauth_profile_id(),
+                )
+                if active_prof not in native_profiles:
+                    native_profiles.append(active_prof)
+                for prof_dir in native_profiles:
+                    projects_root = prof_dir / "projects"
+                    if not projects_root.is_dir():
+                        continue
+                    for unbound in projects_root.glob(f"*/{conv_id}.jsonl"):
+                        try:
+                            if unbound.is_symlink() or unbound.is_file():
+                                unbound.unlink(missing_ok=True)
+                        except OSError as error:
+                            logger.debug(
+                                "Failed to unlink unbound Claude transcript {}: {}", unbound, error
+                            )
+            owned_jsonl.unlink(missing_ok=True)
+        session_file.unlink(missing_ok=True)
+        self.conversation_id = None
+        return had_session
+
     async def preempt_and_steer(
         self,
         message: str,
@@ -811,6 +923,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
             or self.launched_context_settings != current_context
             or self.launched_tool_names != current_tools
             or self.launched_directories != self.accessible_directories()
+            or self.launched_skill_directories != self.skill_directories
         ):
             self.config_restart_pending = True
 
@@ -1081,14 +1194,18 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         )
 
     @classmethod
-    def snapshot_portable_storage(cls, workflow_directory: Path) -> None:
+    def snapshot_portable_storage(cls, workflow_directory: Path) -> bool:
         """Mirror unbound turn-1 headless transcripts and native subagent JSONLs into `workflow_directory`."""
-        snapshot_claude_portable_storage(workflow_directory, cls.harness_dir(workflow_directory))
+        return snapshot_claude_portable_storage(
+            workflow_directory, cls.harness_dir(workflow_directory)
+        )
 
     @classmethod
-    def reconcile_relocated_storage(cls, workflow_directory: Path) -> None:
+    def reconcile_relocated_storage(cls, workflow_directory: Path) -> bool:
         """Archive relocated `member-*.session` bindings whose native profile or transcript differs."""
-        reconcile_claude_relocated_storage(workflow_directory, cls.harness_dir(workflow_directory))
+        return reconcile_claude_relocated_storage(
+            workflow_directory, cls.harness_dir(workflow_directory)
+        )
 
     # -------------------------------------------------------------------------
     # Custom HTTP routes (`/inputs`, `/turn`) and MCP / auth helpers
@@ -1215,6 +1332,20 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         if kind in ("subagent_complete", "complete", "failed"):
             with suppress(OSError):
                 await asyncio.to_thread(self.snapshot_active_transcript)
+        if (
+            kind in ("complete", "failed")
+            and self.failure
+            and self.conversation_id is not None
+            and CLAUDE_THINKING_SIGNATURE_RE.search(self.failure)
+        ):
+            owned_path = (
+                session_directory(self.get_agent_file_path("")) / f"{self.conversation_id}.jsonl"
+            )
+            with suppress(OSError):
+                await asyncio.to_thread(
+                    sanitize_claude_session_thinking_signatures,
+                    owned_path,
+                )
         return Response(status_code=200)
 
     async def disconnect(self, stream_token: object | None = None) -> None:
@@ -1334,34 +1465,16 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         """Execute `claude -p --output-format json --no-session-persistence`."""
         resolved_cwd = cwd.resolve()
         scope_root = (context_scope_root or resolved_cwd).expanduser().resolve()
-        shard_seed = f"{cwd}:{prompt[:256]}"
-        auth_mode, key_entry, session_dir = select_ephemeral_session_api_key(
+        _, _, effective_profile, key_overrides = resolve_ephemeral_subagent_auth(
             "claude",
-            (context_scope_root, cwd, *extra_directories),
-            shard_seed=shard_seed,
-            default_model=model,
-        )
-        effective_profile = (
-            profile_id
-            if profile_id is not None
-            else (
-                select_ephemeral_session_oauth_profile(
-                    "claude",
-                    (context_scope_root, cwd, *extra_directories),
-                    shard_seed=shard_seed,
-                    default_model=model,
-                )[0]
-                if key_entry is None
-                else None
-            )
+            cwd=cwd,
+            context_scope_root=context_scope_root,
+            extra_directories=extra_directories,
+            prompt=prompt,
+            model=model,
+            profile_id=profile_id,
         )
         profile = resolve_profile_config_dir("claude", effective_profile).resolve()
-        key_overrides = session_key_launch_overrides(
-            "claude",
-            session_dir,
-            entry=key_entry,
-            auth_mode=auth_mode,
-        )
         selected_model, auto_compact_window, context_env = resolve_claude_launch_context(
             profile,
             resolved_cwd,
@@ -1374,8 +1487,8 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         if read_only:
             disallowed.extend(["Bash", "Write", "Edit", "MultiEdit", "NotebookEdit"])
         skill_plugin_dir: Path | None = None
-        if not read_only and skill_directories:
-            from forersi.workflow_runtimes.skills import ensure_claude_skill_plugin_dir
+        if skill_directories:
+            from forersi.workflow_runtimes.knowledge.skills import ensure_claude_skill_plugin_dir
 
             skill_plugin_dir = ensure_claude_skill_plugin_dir(skill_directories)
         extra_candidates = (
@@ -1392,17 +1505,19 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         if skill_plugin_dir is not None:
             add_dir_args.extend(["--plugin-dir", str(skill_plugin_dir)])
         if read_only and not resolved_extra_dirs:
-            tool_args = ["--tools", ""]
+            tool_args = ["--tools", "", "--disable-slash-commands"]
         elif read_only:
             disallowed.extend(READ_ONLY_WEB_TOOLS)
             tool_args = [
                 *add_dir_args,
+                *([] if skill_plugin_dir is not None else ["--disable-slash-commands"]),
                 "--allowedTools=Read,Glob,Grep,LS",
                 f"--disallowedTools={','.join(disallowed)}",
             ]
         else:
             tool_args = [
                 *add_dir_args,
+                *([] if skill_plugin_dir is not None else ["--disable-slash-commands"]),
                 f"--allowedTools={','.join(READ_ONLY_WEB_TOOLS)}",
                 f"--disallowedTools={','.join(disallowed)}",
             ]
@@ -1414,32 +1529,37 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
             "--no-session-persistence",
             "--permission-mode",
             "dontAsk",
+            "--setting-sources",
+            "",
             *tool_args,
         ]
-        if excludes := build_claude_ancestor_exclude_patterns(scope_root, profile=profile):
-            cmd.extend(
-                [
-                    "--settings",
-                    json.dumps({"claudeMdExcludes": excludes}, ensure_ascii=False),
-                ]
-            )
+        settings_payload = build_claude_isolated_settings_payload(profile, scope_root)
         if selected_model is not None:
             cmd.extend(["--model", selected_model])
         if auto_compact_window is not None:
             cmd.extend(["--autocompact", str(auto_compact_window)])
         if effort is not None:
             cmd.extend(["--effort", effort])
-        stdout, stderr, code, timed_out = await run_headless_cli(
-            cmd,
-            cwd=cwd,
-            stdin_text=prompt,
-            env=apply_harness_profile_environment(
-                "claude",
-                profile_id=effective_profile,
-                extra_overrides={**context_env, **key_overrides},
-            ),
-            timeout_seconds=timeout_seconds,
-        )
+        with TemporaryDirectory(prefix="forersi-claude-sub-") as tmp_dir:
+            launch_cmd = list(cmd)
+            if settings_payload:
+                settings_file = Path(tmp_dir) / "settings.json"
+                write_private_text(
+                    settings_file,
+                    json.dumps(settings_payload, ensure_ascii=False) + "\n",
+                )
+                launch_cmd.extend(["--settings", str(settings_file.resolve())])
+            stdout, stderr, code, timed_out = await run_headless_cli(
+                launch_cmd,
+                cwd=cwd,
+                stdin_text=prompt,
+                env=apply_harness_profile_environment(
+                    "claude",
+                    profile_id=effective_profile,
+                    extra_overrides={**context_env, **key_overrides},
+                ),
+                timeout_seconds=timeout_seconds,
+            )
         effective_fallback = selected_model or model
         if timed_out:
             try:

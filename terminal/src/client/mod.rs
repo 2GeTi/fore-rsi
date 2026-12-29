@@ -13,21 +13,13 @@
 //! - Displays sound/toast notifications forwarded from server
 
 mod attach;
-mod catalog_reload;
-mod clipboard_forwarding;
-mod clipboard_images;
-mod config_reload;
-#[cfg(unix)]
-mod direct_graphics;
+mod clipboard;
 pub(crate) mod endpoint;
-mod endpoint_commands;
 mod errors;
 mod events;
-mod frame_output;
-#[cfg(test)]
-mod frame_output_tests;
+mod graphics;
 mod handshake;
-mod image_files;
+mod host;
 mod input;
 mod loop_config;
 mod notifications;
@@ -35,19 +27,16 @@ mod shell;
 mod shell_runtime;
 mod startup;
 mod state;
-mod terminal_geometry;
-mod terminal_sessions;
-mod terminal_setup;
 mod timer;
 mod transport;
 
 #[cfg(test)]
-use clipboard_forwarding::decode_clipboard_payload;
-use clipboard_forwarding::forward_clipboard;
-use config_reload::apply_reload;
-#[cfg(test)]
-use config_reload::reload_local_client_config;
+use clipboard::forwarding::decode_clipboard_payload;
+use clipboard::forwarding::forward_clipboard;
 use events::ClientLoopEvent;
+use host::config_reload::apply_reload;
+#[cfg(test)]
+use host::config_reload::reload_local_client_config;
 use loop_config::ClientLoopConfig;
 use shell_runtime::*;
 use state::ClientState;
@@ -55,27 +44,27 @@ use state::ClientState;
 use state::RetiredDirectGraphicsMatch;
 use transport::*;
 
+pub use host::terminal_sessions::{run_terminal_session_control, run_terminal_session_observe};
 #[cfg(test)]
 pub(crate) use shell::{ClientShellConfig, ClientShellState};
 pub(crate) use startup::{init_logging, run_fore_rsi_client};
 pub use startup::{run_client, run_terminal_attach};
-pub use terminal_sessions::{run_terminal_session_control, run_terminal_session_observe};
 
 #[cfg(not(windows))]
-use terminal_geometry::query_host_terminal_appearance;
+use host::terminal_geometry::query_host_terminal_appearance;
 #[cfg(test)]
-use terminal_geometry::{
+use host::terminal_geometry::{
     cell_size_fallback, current_terminal_geometry_with, ioctl_cell_size, pack_cell_size,
     resize_report_required, should_query_host_cell_size, write_host_cell_size_query,
     write_host_terminal_appearance_query, write_host_terminal_theme_query_for_session,
 };
-use terminal_geometry::{
+use host::terminal_geometry::{
     host_cell_size_query_required, initial_terminal_geometry, query_host_cell_size,
     query_host_terminal_theme, resize_poll_loop,
 };
 #[cfg(unix)]
-use terminal_geometry::{reported_cell_size_from_events, store_reported_cell_size};
-use terminal_setup::{
+use host::terminal_geometry::{reported_cell_size_from_events, store_reported_cell_size};
+use host::terminal_setup::{
     effective_mouse_capture, effective_sgr_pixel_mouse, set_mouse_capture,
     setup_direct_attach_terminal, setup_terminal, should_draw_host_cursor, TerminalGuard,
 };
@@ -101,9 +90,9 @@ fn refresh_host_keyboard_protocol(
 }
 
 #[cfg(windows)]
-use terminal_setup::is_ssh_session;
+use host::terminal_setup::is_ssh_session;
 #[cfg(test)]
-use terminal_setup::{
+use host::terminal_setup::{
     should_enable_host_color_scheme_reports, windows_virtual_terminal_input_mode,
     windows_win32_input_mode_enabled, write_host_color_scheme_report_mode,
     write_terminal_restore_postlude,
@@ -116,28 +105,28 @@ use attach::AttachEscapeState;
 use attach::AttachEventsAction;
 #[cfg(unix)]
 use attach::{write_attach_semantic_action, AttachInputAction};
-use clipboard_images::{
+use clipboard::images::{
     client_remote_image_paste_key, endpoint_accepts_local_images, write_remote_image_to_server,
 };
 #[cfg(windows)]
-use clipboard_images::{read_image_file_from_client_events, should_bridge_clipboard_image_events};
+use clipboard::images::{read_image_file_from_client_events, should_bridge_clipboard_image_events};
 #[cfg(unix)]
-use clipboard_images::{read_image_file_from_terminal_drop, should_bridge_clipboard_image_paste};
+use clipboard::images::{read_image_file_from_terminal_drop, should_bridge_clipboard_image_paste};
 pub use errors::ClientError;
 #[cfg(test)]
-use frame_output::{clear_received_kitty_graphics, kitty_graphics_image_ids};
-use frame_output::{
+use graphics::frame_output::{clear_received_kitty_graphics, kitty_graphics_image_ids};
+use graphics::frame_output::{
     contains_kitty_graphics_bytes, record_received_kitty_graphics,
     write_encoded_frame_with_graphics,
 };
 #[cfg(test)]
 use handshake::direct_graphics_profile_values;
 use handshake::{client_shell_keybinding_source, do_handshake, HandshakePixelCapabilities};
+#[cfg(test)]
+use host::terminal_sessions::terminal_control_command_from_json;
 use notifications::{handle_notify, handle_shell_notification_effects};
 #[cfg(test)]
 use notifications::{handle_notify_with_notifiers, sound_from_notify_message};
-#[cfg(test)]
-use terminal_sessions::terminal_control_command_from_json;
 
 #[cfg(unix)]
 use std::collections::HashMap;
@@ -202,7 +191,7 @@ fn run_client_with_mode(
     // client initializes the terminal, so defer the host mouse reset to
     // `setup_terminal_with_capabilities` instead of emitting raw escapes early.
     #[cfg(not(windows))]
-    crate::terminal_modes::clear_host_mouse_reporting(&mut io::stdout())?;
+    crate::host_term::modes::clear_host_mouse_reporting(&mut io::stdout())?;
     let client_rendered_shell = attach_request.is_none();
     let socket_path = client_socket_path();
     let keybinding_source = client_shell_keybinding_source();
@@ -480,14 +469,14 @@ async fn run_client_loop(
 
     let mut state = ClientState {
         blit_encoder: render_ansi::BlitEncoder::new(),
-        image_files: image_files::FileTransport::from_environment(),
+        image_files: clipboard::image_files::FileTransport::from_environment(),
         mouse_capture_active: config.mouse_capture_active,
         endpoint_mouse_capture_requested: false,
         endpoint_sgr_pixels_requested: false,
         host_theme_updates: Vec::new(),
         direct_mouse_capture_preference: attach_escape.is_some() && config.mouse_capture_active,
         shell_mouse_capture_preference: config.mouse_capture_active,
-        direct_keyboard_protocol: crate::terminal_modes::DirectHostKeyboardState::default(),
+        direct_keyboard_protocol: crate::host_term::modes::DirectHostKeyboardState::default(),
         pane_keyboard_report_all: false,
         keyboard_report_all_active: false,
         reported_size: (cols, rows),
@@ -498,7 +487,9 @@ async fn run_client_loop(
         pixel_geometry_exact: initial_pixel_geometry_exact,
         host_sgr_pixel_mouse: config.host_sgr_pixel_mouse,
         #[cfg(unix)]
-        direct_graphics_response: Arc::new(Mutex::new(direct_graphics::ResponseMatcher::default())),
+        direct_graphics_response: Arc::new(
+            Mutex::new(graphics::direct::ResponseMatcher::default()),
+        ),
         #[cfg(unix)]
         retired_direct_graphics: HashMap::new(),
         #[cfg(unix)]
@@ -564,7 +555,7 @@ async fn run_client_loop(
     #[cfg(unix)]
     let stdin_tx = event_tx.clone();
 
-    let mut endpoint_commands = endpoint_commands::EndpointCommands::default();
+    let mut endpoint_commands = host::endpoint_commands::EndpointCommands::default();
 
     // Spawn the stdin reader thread.
     let will_query_host_terminal_theme = state.attach_escape.is_none();
@@ -692,7 +683,7 @@ async fn run_client_loop(
     let mut deferred_loop_event: Option<ClientLoopEvent> = None;
     let mut pending_catalog: Option<Result<Vec<endpoint::SavedSshEndpoint>, String>> = None;
     if config.fore_rsi_view.is_none() && state.shell.is_some() && !is_remote_client {
-        catalog_reload::watch_profiles(event_tx.clone(), should_quit.clone());
+        host::catalog_reload::watch_profiles(event_tx.clone(), should_quit.clone());
     }
     let mut focus_progress_on_attach = config.fore_rsi_view == Some(ForeRsiClientView::Progress);
 
@@ -737,7 +728,7 @@ async fn run_client_loop(
                                 }
                             }
                         }
-                        let active_removed = catalog_reload::apply_profiles(
+                        let active_removed = host::catalog_reload::apply_profiles(
                             &mut state,
                             &mut write_stream,
                             &mut endpoint_commands,
@@ -906,7 +897,7 @@ async fn run_client_loop(
                 );
                 if state.shell.is_some() {
                     if will_query_host_cell_size {
-                        let events = crate::raw_input::parse_framed_input(&data);
+                        let events = crate::input::raw_input::parse_framed_input(&data);
                         if let Some((width_px, height_px)) = reported_cell_size_from_events(&events)
                         {
                             store_reported_cell_size(&reported_cell_size, width_px, height_px);
@@ -947,19 +938,19 @@ async fn run_client_loop(
                             continue;
                         }
                     }
-                    let events = crate::raw_input::parse_framed_input(&data);
+                    let events = crate::input::raw_input::parse_framed_input(&data);
                     if events.iter().any(|event| {
                         matches!(
                             event,
-                            crate::raw_input::RawInputEvent::Key(_)
-                                | crate::raw_input::RawInputEvent::Text(_)
-                                | crate::raw_input::RawInputEvent::Paste(_)
-                                | crate::raw_input::RawInputEvent::Mouse(_)
+                            crate::input::raw_input::RawInputEvent::Key(_)
+                                | crate::input::raw_input::RawInputEvent::Text(_)
+                                | crate::input::raw_input::RawInputEvent::Paste(_)
+                                | crate::input::raw_input::RawInputEvent::Mouse(_)
                         )
                     }) {
                         supervisors.user_activity(now);
                     }
-                    if crate::raw_input::events_require_host_mode_refresh(&events) {
+                    if crate::input::raw_input::events_require_host_mode_refresh(&events) {
                         refresh_host_mouse_capture(
                             state.mouse_capture_active,
                             host_sgr_pixels_active.load(Ordering::Acquire),
@@ -1038,17 +1029,19 @@ async fn run_client_loop(
                         AttachInputAction::None => continue,
                     }
                 } else {
-                    let events = crate::raw_input::parse_framed_input(&data);
-                    if crate::raw_input::events_require_host_surface_redraw(
+                    let events = crate::input::raw_input::parse_framed_input(&data);
+                    if crate::input::raw_input::events_require_host_surface_redraw(
                         &events,
                         state.redraw_on_focus_gained,
                     ) {
                         state.request_repaint();
                     }
-                    if crate::raw_input::events_require_host_terminal_appearance_query(&events) {
+                    if crate::input::raw_input::events_require_host_terminal_appearance_query(
+                        &events,
+                    ) {
                         query_host_terminal_appearance();
                     }
-                    if crate::raw_input::events_require_host_terminal_theme_query(&events) {
+                    if crate::input::raw_input::events_require_host_terminal_theme_query(&events) {
                         query_host_terminal_theme();
                     }
                     if let Some((width_px, height_px)) = reported_cell_size_from_events(&events) {
@@ -1679,13 +1672,13 @@ async fn run_client_loop(
                         }
                     }
                     ServerMessage::PaneSurfacePatch(patch) => {
-                        let patch_started = crate::render_prof::timer();
-                        let apply_started = crate::render_prof::timer();
+                        let patch_started = crate::ui::render_prof::timer();
+                        let apply_started = crate::ui::render_prof::timer();
                         let outcome = state
                             .shell
                             .as_mut()
                             .map(|shell| shell.apply_pane_surface_patch(patch));
-                        crate::render_prof::duration_since(
+                        crate::ui::render_prof::duration_since(
                             "client_surface_patch.apply",
                             apply_started,
                         );
@@ -1715,11 +1708,11 @@ async fn run_client_loop(
                                 state.present_frame(frame);
                             }
                         }
-                        crate::render_prof::duration_since(
+                        crate::ui::render_prof::duration_since(
                             "client_surface_patch.total",
                             patch_started,
                         );
-                        crate::render_prof::flush_if_due();
+                        crate::ui::render_prof::flush_if_due();
                     }
                     ServerMessage::Terminal(frame) => {
                         if state.kitty_graphics_enabled
@@ -1740,9 +1733,10 @@ async fn run_client_loop(
                         }
                     }
                     ServerMessage::TerminalBell { count } => {
-                        if let Err(err) =
-                            crate::terminal_effects::write_terminal_bells(&mut io::stdout(), count)
-                        {
+                        if let Err(err) = crate::host_term::effects::write_terminal_bells(
+                            &mut io::stdout(),
+                            count,
+                        ) {
                             warn!(err = %err, "failed to emit terminal bell");
                         }
                     }
@@ -1820,7 +1814,7 @@ async fn run_client_loop(
                                     let path = std::path::Path::new(&path);
                                     let valid_source = crate::pane_graphics_files::validate_direct_source(path, len).is_ok()
                                         || (native && crate::pane_graphics_files::validate_native_source(path, len).is_ok());
-                                    valid_source && direct_graphics::valid_control(&control, image_id, len)
+                                    valid_source && graphics::direct::valid_control(&control, image_id, len)
                                 })
                                 && state
                                     .direct_graphics_response
@@ -2125,7 +2119,7 @@ async fn run_client_loop(
                         let _ = io::stdout().flush();
                     }
                     ServerMessage::WindowTitle { title } => {
-                        let _ = crate::terminal_effects::write_window_title(
+                        let _ = crate::host_term::effects::write_window_title(
                             &mut io::stdout(),
                             title.as_deref(),
                         );
@@ -2178,7 +2172,7 @@ async fn run_client_loop(
                         modify_other_keys_level,
                     } => {
                         if state.attach_escape.is_some() {
-                            crate::terminal_modes::set_direct_host_keyboard_protocol(
+                            crate::host_term::modes::set_direct_host_keyboard_protocol(
                                 &mut io::stdout(),
                                 &mut state.direct_keyboard_protocol,
                                 flags,

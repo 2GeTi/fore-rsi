@@ -1,6 +1,6 @@
 use super::*;
+use crate::host_term::theme::{RgbColor, TerminalTheme};
 use crate::terminal::{TerminalId, TerminalRuntime};
-use crate::terminal_theme::{RgbColor, TerminalTheme};
 use bytes::Bytes;
 use tokio::sync::mpsc;
 

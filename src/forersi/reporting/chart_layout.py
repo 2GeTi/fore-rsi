@@ -19,7 +19,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
-from forersi.utils.text import contains_cjk
+from forersi.utils.math_text import contains_cjk
 
 from . import (
     BASELINE_ID,
@@ -31,7 +31,7 @@ from .activity_lanes import SessionActivityTimeline, extract_session_activity_ti
 if TYPE_CHECKING:
     from matplotlib.axes import Axes
 
-    from forersi.agent_runtimes.usage import SessionUsageSummary
+    from forersi.agent_runtimes.usage.summary import SessionUsageSummary
     from forersi.workflow_runtimes.exploration_pool import ExplorationItem
 
 type ChartXAxis = Literal["auto", "time", "step", "cost", "calls", "tokens", "compute"]

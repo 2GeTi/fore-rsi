@@ -20,7 +20,7 @@ const AGENT_PROMPT_SUBMIT_DELAY: Duration = Duration::from_millis(300);
 // submission a deterministic paste boundary regardless of prompt size or delivery speed.
 #[cfg(windows)]
 fn append_codex_paste_boundary(runtime: &crate::terminal::TerminalRuntime, text: &mut Vec<u8>) {
-    let keys = match crate::app::api_helpers::encode_api_keys(runtime, &["right".to_string()]) {
+    let keys = match crate::app::api::helpers::encode_api_keys(runtime, &["right".to_string()]) {
         Ok(keys) => keys,
         Err(key) => {
             tracing::warn!(key = %key, "failed to encode Codex paste boundary key");
@@ -260,7 +260,7 @@ impl App {
             }
         }
         let (text, enter) =
-            crate::app::api_helpers::encode_api_submission_parts(runtime, &params.text);
+            crate::app::api::helpers::encode_api_submission_parts(runtime, &params.text);
         #[cfg(windows)]
         let text = if expected_agent == crate::detect::Agent::Codex {
             let mut text = text;
@@ -293,7 +293,7 @@ impl App {
         else {
             return agent_not_found(id, &params.target);
         };
-        let snapshot = crate::app::api_helpers::read_terminal_snapshot(
+        let snapshot = crate::app::api::helpers::read_terminal_snapshot(
             pane,
             params.source,
             params.format,
@@ -423,7 +423,7 @@ impl App {
         if !super::super::agents::runtime_hosts_agent(runtime, expected_agent) {
             return agent_not_ready(id, &params.target);
         }
-        let encoded = match super::super::api_helpers::encode_api_keys(runtime, &params.keys) {
+        let encoded = match crate::app::api::helpers::encode_api_keys(runtime, &params.keys) {
             Ok(encoded) => encoded,
             Err(key) => {
                 return encode_error(id, "invalid_key", format!("unsupported key {key}"));

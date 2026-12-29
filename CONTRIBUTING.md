@@ -23,7 +23,7 @@ Edits to Python files under `src/forersi/` take effect immediately on `forersi` 
 uv tool install --python 3.13 --reinstall -e .
 ```
 
-For prebuilt wheels or virtual-environment `pip install -e .` instructions, see [README.md](README.md#install).
+For prebuilt wheels or virtual-environment `pip install -e .` instructions, see [README.md](README.md#quick-start).
 
 ## Repository layout
 
@@ -32,12 +32,12 @@ For prebuilt wheels or virtual-environment `pip install -e .` instructions, see 
 | `src/forersi/__init__.py`, `py.typed` | Lazy-loaded public SDK exports (`BaseWorkflow`, `BaseAgent`, and top-level workflow and config classes) plus PEP 561 inline typing metadata. |
 | `src/forersi/cli/`, `main.py` | Command-line flag parsing, boundary checks (`cli/validation.py`, exit code `2`), and command dispatch. |
 | `src/forersi/sessions/` | Detached host startup, standby and resume flows (`host.py`), session locks, SQLite bindings (`manager.py`), and `--ssh` remote mirroring. |
-| `src/forersi/workflow_runtimes/` | Workflow-neutral runtime building blocks: workflow discovery (`loader.py`), five-tier `skills` and `knowledge` resolution and session snapshotting, role scheduling, workgroups, subworkflows, zero-token monitoring, and `ExplorationPool` stores. |
-| `src/forersi/workflows/` | Shared `principles/` and built-in task, RSI, maintenance, and sidecar workflow packages, each with its own `README.md` and `prompts/`. See [docs/workflows.md](docs/workflows.md) for custom workflows. |
-| `knowledge/`, `skills/` | Packaged read-only knowledge packages (`task-default`, `task-inference`, `rsi-default`, `forersi-maintain`) and optional Agent Skills, paired with Git-ignored `local/knowledge/` and `local/skills/` for private assets. |
-| `src/forersi/agent_runtimes/` | Native CLI adapters, sign-in checks, usage accounting, and loopback MCP transport (`tool_mcp.py`). |
+| `src/forersi/workflow_runtimes/` | Workflow-neutral runtime building blocks: public SDK root (`base_workflow.py`, `base_agent.py`, `state_graph.py`, `workgroup.py`, `types.py`), shared `prompts/`, plus 9 domain subpackages (`runtime/` for host runner, discovery loader, subworkflows, scheduler, and settlement; `exploration_pool/` including `coordinator_loop.py`; `workspaces/`, `knowledge/`, `handoffs/`, `evaluation/` including `EvaluationLadder`, `monitoring/`, `standards/`, `workflow_check/`). |
+| `src/forersi/workflows/` | Built-in task (`task/`), RSI (`rsi/`), maintenance (`maintain/`), and sidecar (`sidecar/`) workflow packages, each with its own `README.md` and `prompts/`. See [docs/workflows.md](docs/workflows.md) for custom workflows. |
+| `knowledge/`, `skills/` | Packaged read-only domain knowledge packages (`general`, `inference`, `quantum`, `workflows`) with runnable `verify_probe.py` scripts and optional Agent Skills, paired with Git-ignored `local/knowledge/` and `local/skills/` for private assets. |
+| `src/forersi/agent_runtimes/` | Native CLI adapters (`pi/`, `codex/`, `claude_code/`, `antigravity/` with `telemetry/`), `account_profiles/`, `lifecycle/` (2-compaction 55% window lifecycle and context sizing), `usage/` (pricing, ledgers, transcripts, heritage), and `tools/` (loopback MCP and stdio bridge). |
 | `src/forersi/reporting/` | Live `report.md` and `explorations/frontier_brief.md` generation, comparison tables, and Matplotlib progress charts. |
-| `src/forersi/ui/tui/`, `src/forersi/ui/web/` | Terminal workspace management, the read-only Textual `Work progress` viewer, and the sibling read-only Web frontend package. |
+| `src/forersi/ui/tui/` | Terminal workspace management and the read-only Textual `Work progress` viewer (`work_progress/{graphs,panels,budget,session}/`). |
 | `src/forersi/utils/` | Layered Jinja2 prompt rendering (`prompt_renderer.py`), atomic file writes, and cross-platform process utilities. |
 | `terminal/` | Built-in Rust terminal multiplexer and workspace server (`terminal/vendor/` holds upstream crates without ForeRSI business logic). |
 | `tests/` | Isolated sandbox real end-to-end lifecycle verification suite (`pytest`, zero mocks and zero isolated internal-function unit tests). |

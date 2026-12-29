@@ -2,7 +2,7 @@
 
 English | [简体中文](README_zh.md)
 
-Ready-to-run task specifications for `--task`. Launch the bundled CPU House Prices starter task from any directory (`--task house-prices-cpu`, with no repository clone, GPU, or account signup required), or copy and adapt the GPU inference and workflow-evolution templates for your cluster.
+Ready-to-run task specifications for `--task`. Launch the bundled CPU House Prices starter task from any directory (`--task house-prices-cpu`, with no repository clone, GPU, or account signup required), or copy and adapt the GPU inference and workflow-evolution templates for your cluster. For verified benchmark outcomes across 24x MetaX C500X disaggregated serving, Google Quantum AI compilation, and local CPU modeling, see [Verified case studies](../README.md#verified-case-studies).
 
 ## Launch a starter task
 

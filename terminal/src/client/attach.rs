@@ -87,7 +87,7 @@ impl AttachEscapeState {
         const PREFIX: u8 = 0x02; // Ctrl+B
 
         if !self.detach_prefix_enabled {
-            if crate::raw_input::is_complete_text_bracketed_paste(&data) {
+            if crate::input::raw_input::is_complete_text_bracketed_paste(&data) {
                 return AttachInputAction::Forward(data);
             }
             if let Some(action) = attach_scroll_action(&data, viewport_rows, mouse_scroll_lines) {
@@ -100,7 +100,7 @@ impl AttachEscapeState {
             };
         }
 
-        if crate::raw_input::is_complete_text_bracketed_paste(&data) {
+        if crate::input::raw_input::is_complete_text_bracketed_paste(&data) {
             return if let Some(prefix) = self.pending_prefix.take() {
                 AttachInputAction::ForwardPair(prefix, data)
             } else {
@@ -199,7 +199,7 @@ impl AttachEscapeState {
 
         for event in events {
             match event.to_raw_input_event() {
-                crate::raw_input::RawInputEvent::Key(key) => {
+                crate::input::raw_input::RawInputEvent::Key(key) => {
                     let is_prefix = self.detach_prefix_enabled
                         && matches!(key.code, KeyCode::Char('b' | 'B'))
                         && key.modifiers == KeyModifiers::CONTROL;
@@ -241,7 +241,7 @@ impl AttachEscapeState {
                         output.push(pane_key);
                     }
                 }
-                crate::raw_input::RawInputEvent::Text(text) => {
+                crate::input::raw_input::RawInputEvent::Text(text) => {
                     if let Some(prefix_events) = self.pending_prefix_events.take() {
                         output.extend(prefix_events);
                     }
@@ -249,13 +249,13 @@ impl AttachEscapeState {
                         text.as_str().to_owned(),
                     ));
                 }
-                crate::raw_input::RawInputEvent::Paste(text) => {
+                crate::input::raw_input::RawInputEvent::Paste(text) => {
                     if let Some(prefix_events) = self.pending_prefix_events.take() {
                         output.extend(prefix_events);
                     }
                     output.push(crate::protocol::ClientPaneInputEvent::Paste(text));
                 }
-                crate::raw_input::RawInputEvent::Mouse(mouse) => {
+                crate::input::raw_input::RawInputEvent::Mouse(mouse) => {
                     if let Some(prefix_events) = self.pending_prefix_events.take() {
                         output.extend(prefix_events);
                     }
@@ -273,13 +273,13 @@ impl AttachEscapeState {
                         });
                     }
                 }
-                crate::raw_input::RawInputEvent::OuterFocusGained
-                | crate::raw_input::RawInputEvent::OuterFocusLost
-                | crate::raw_input::RawInputEvent::HostDefaultColor { .. }
-                | crate::raw_input::RawInputEvent::HostPaletteColors { .. }
-                | crate::raw_input::RawInputEvent::HostColorSchemeChanged(_)
-                | crate::raw_input::RawInputEvent::HostCellSizeReport { .. }
-                | crate::raw_input::RawInputEvent::Unsupported => {}
+                crate::input::raw_input::RawInputEvent::OuterFocusGained
+                | crate::input::raw_input::RawInputEvent::OuterFocusLost
+                | crate::input::raw_input::RawInputEvent::HostDefaultColor { .. }
+                | crate::input::raw_input::RawInputEvent::HostPaletteColors { .. }
+                | crate::input::raw_input::RawInputEvent::HostColorSchemeChanged(_)
+                | crate::input::raw_input::RawInputEvent::HostCellSizeReport { .. }
+                | crate::input::raw_input::RawInputEvent::Unsupported => {}
             }
         }
 
@@ -293,12 +293,12 @@ impl AttachEscapeState {
 
 #[cfg(unix)]
 fn single_attach_key(data: &[u8]) -> Option<crate::input::TerminalKey> {
-    let mut events = crate::raw_input::parse_framed_input(data);
+    let mut events = crate::input::raw_input::parse_framed_input(data);
     if events.len() != 1 {
         return None;
     }
     match events.pop()? {
-        crate::raw_input::RawInputEvent::Key(key) => Some(key),
+        crate::input::raw_input::RawInputEvent::Key(key) => Some(key),
         _ => None,
     }
 }
@@ -312,7 +312,7 @@ pub(super) fn direct_attach_pixel_mouse(
     crate::protocol::ClientMousePosition,
     u8,
 )> {
-    let report = crate::raw_input::parse_sgr_mouse_report(data)?;
+    let report = crate::input::raw_input::parse_sgr_mouse_report(data)?;
     let (column, row) = geometry.cell(report.x, report.y)?;
     let mouse = report.at_cell(column, row);
     Some((
@@ -333,13 +333,13 @@ fn attach_scroll_action(
     viewport_rows: u16,
     mouse_scroll_lines: usize,
 ) -> Option<AttachSemanticAction> {
-    let mut events = crate::raw_input::parse_framed_input(data);
+    let mut events = crate::input::raw_input::parse_framed_input(data);
     if events.len() != 1 {
         return None;
     }
 
     match events.pop()? {
-        crate::raw_input::RawInputEvent::Mouse(mouse) => match mouse.kind {
+        crate::input::raw_input::RawInputEvent::Mouse(mouse) => match mouse.kind {
             MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
                 let direction = if mouse.kind == MouseEventKind::ScrollUp {
                     AttachScrollDirection::Up
@@ -364,7 +364,7 @@ fn attach_scroll_action(
                 modifiers: mouse.modifiers.bits(),
             }),
         },
-        crate::raw_input::RawInputEvent::Key(key)
+        crate::input::raw_input::RawInputEvent::Key(key)
             if key.modifiers.is_empty()
                 && matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) =>
         {
@@ -384,7 +384,7 @@ fn attach_scroll_action(
                 modifiers: KeyModifiers::empty().bits(),
             })
         }
-        crate::raw_input::RawInputEvent::Key(key)
+        crate::input::raw_input::RawInputEvent::Key(key)
             if key.modifiers.is_empty()
                 && key.kind == KeyEventKind::Release
                 && matches!(key.code, KeyCode::PageUp | KeyCode::PageDown) =>

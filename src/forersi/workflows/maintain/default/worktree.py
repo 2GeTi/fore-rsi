@@ -16,10 +16,13 @@ from mcp.server.mcpserver.exceptions import ToolError
 
 from forersi.reporting import BASELINE_ID
 from forersi.utils.process import BACKGROUND_PROCESS_FLAGS
-from forersi.workflow_runtimes.codebase_hotspots import write_codebase_hotspots
 from forersi.workflow_runtimes.exploration_pool import ExplorationItem
-from forersi.workflow_runtimes.hygiene import check_workflow_hygiene, find_stray_build_artifacts
-from forersi.workflow_runtimes.workspace_provisioning import (
+from forersi.workflow_runtimes.workflow_check.hygiene import (
+    check_workflow_hygiene,
+    find_stray_build_artifacts,
+)
+from forersi.workflow_runtimes.workspaces.hotspots import write_codebase_hotspots
+from forersi.workflow_runtimes.workspaces.provisioning import (
     acquire_git_worktree_lock,
     is_git_working_tree_dirty,
     provision_workspace_checkout,

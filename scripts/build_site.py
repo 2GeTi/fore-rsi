@@ -82,6 +82,24 @@ PAGE_SPECS: tuple[PageSpec, ...] = (
         "docs/workflows_zh.md",
     ),
     PageSpec(
+        "knowledge",
+        "Reference & SDK",
+        "参考手册与工作流",
+        "Knowledge Packages",
+        "知识包目录",
+        "knowledge/README.md",
+        "knowledge/README_zh.md",
+    ),
+    PageSpec(
+        "skills",
+        "Reference & SDK",
+        "参考手册与工作流",
+        "Optional Skills",
+        "可选技能目录",
+        "skills/README.md",
+        "skills/README_zh.md",
+    ),
+    PageSpec(
         "tasks",
         "Example Tasks",
         "示例任务模板",
@@ -386,7 +404,6 @@ def render_doc_page(
     )
     rendered, has_mermaid = upgrade_code_and_tables(rendered, ui["copy"])
     rendered = rewrite_html_links(rendered, repo_root, src_path.parent, root_prefix, md_to_url)
-    rendered = enhance_list_readability(rendered)
     rendered, toc_items, section_chunks = inject_heading_anchors(rendered, ui["anchor_label"])
 
     if spec.slug == "":
@@ -564,9 +581,10 @@ def preprocess_markdown(raw_md: str, src_rel: str, lang: str, root_prefix: str) 
             text,
         )
         vid_file = "walkthrough_zh.mp4" if lang == "zh" else "walkthrough.mp4"
+        poster_file = "forersi-demo_zh.svg" if lang == "zh" else "forersi-demo.svg"
         video_block = (
             f'<div class="docs-video-bezel">'
-            f'<video src="{root_prefix}assets/{vid_file}" autoplay loop muted playsinline preload="metadata"></video>'
+            f'<video src="{root_prefix}assets/{vid_file}" poster="{root_prefix}docs/assets/{poster_file}" autoplay loop muted playsinline preload="auto"></video>'
             f"</div>"
         )
         text = re.sub(
@@ -670,27 +688,6 @@ def upgrade_code_and_tables(rendered_html: str, copy_label: str) -> tuple[str, b
     return out, has_mermaid
 
 
-def enhance_list_readability(rendered_html: str) -> str:
-    """Highlight concise lead phrases (`Lead：` or `Lead: `) inside list items for effortless scanning."""
-
-    def format_li(match: re.Match[str]) -> str:
-        open_tag, lead, colon = match.group(1), match.group(2), match.group(3)
-        if re.search(r"<(?:ul|ol|pre|div|table|blockquote)\b", lead):
-            return match.group(0)
-        if lead.count("<code") != lead.count("</code>") or lead.count("<a") != lead.count("</a>"):
-            return match.group(0)
-        plain = html.unescape(re.sub(r"<[^>]+>", "", lead)).strip()
-        if not (2 <= len(plain) <= 46) or "\n" in plain:
-            return match.group(0)
-        return f'{open_tag}<span class="li-lead">{lead}{colon}</span>'
-
-    return re.sub(
-        r"(<li>(?:\s*<p>)?)((?:[^<\n：:]|:(?!\s)|<(?:code|a)\b[^>]*>[^<\n]*?</(?:code|a)>)+?)(：|:\s+)",
-        format_li,
-        rendered_html,
-    )
-
-
 def rewrite_html_links(
     rendered_html: str,
     repo_root: Path,
@@ -783,10 +780,11 @@ def inject_overview_hero(
 ) -> str:
     """Insert the live walkthrough video and 2x2 quick-navigation cards below the Overview H1."""
     vid_file = "walkthrough_zh.mp4" if lang == "zh" else "walkthrough.mp4"
+    poster_file = "forersi-demo_zh.svg" if lang == "zh" else "forersi-demo.svg"
     hero_block = f"""
       <div class="docs-overview-hero">
         <div class="docs-video-bezel">
-          <video src="{root_prefix}assets/{vid_file}" autoplay loop muted playsinline preload="metadata"></video>
+          <video src="{root_prefix}assets/{vid_file}" poster="{root_prefix}docs/assets/{poster_file}" autoplay loop muted playsinline preload="auto"></video>
         </div>
         <div class="docs-quick-grid">
           <a class="docs-quick-card" href="{root_prefix}{page_rel_url(lang, "quickstart")}">

@@ -11,7 +11,9 @@ from collections.abc import Sequence
 from contextlib import suppress
 from pathlib import Path
 
-from forersi.agent_runtimes.saved_transcript import (
+from loguru import logger
+
+from forersi.agent_runtimes.usage.saved_transcript import (
     discover_saved_members,
     list_saved_member_transcript_files,
     workgroup_order,
@@ -19,7 +21,7 @@ from forersi.agent_runtimes.saved_transcript import (
 from forersi.config import WorkflowConfig
 from forersi.reporting import BASELINE_ID
 from forersi.utils.paths import write_private_text
-from forersi.workflow_runtimes.experiment_report import EXPERIMENT_REPORT_FILENAME
+from forersi.workflow_runtimes.evaluation.report import EXPERIMENT_REPORT_FILENAME
 from forersi.workflow_runtimes.exploration_pool import (
     ACTIVE_EXPLORATION_STATUSES,
     EXPLORATION_DB_FILENAME,
@@ -27,23 +29,30 @@ from forersi.workflow_runtimes.exploration_pool import (
     ExplorationItem,
     ExplorationPool,
     compute_settled_since_primary_advance,
-    is_zero_hardware_local_retirement,
+    format_knowledge_ref_label,
+    is_unprobed_draft_retirement,
+    resolve_item_knowledge_refs,
     summarize_research_grounding,
 )
-from forersi.workflow_runtimes.knowledge_store import (
+from forersi.workflow_runtimes.exploration_pool.task_state import (
+    read_no_external_benchmarks_confirmed,
+    read_reference_landmarks,
+)
+from forersi.workflow_runtimes.knowledge.shared_docs import (
+    list_cached_corpus_entries,
+    list_cached_literature_stubs,
+)
+from forersi.workflow_runtimes.knowledge.store import (
     INDEX_FILENAME,
     discover_effective_session_knowledge_roots,
     validate_knowledge_tree,
 )
-from forersi.workflow_runtimes.oversight_spend import resolve_session_workflow_and_external_refs
-from forersi.workflow_runtimes.shared_docs import list_cached_corpus_entries
-from forersi.workflow_runtimes.task_state import (
-    read_no_external_benchmarks_confirmed,
-    read_reference_landmarks,
+from forersi.workflow_runtimes.monitoring.budget_pacing import (
+    resolve_session_workflow_and_external_refs,
 )
-from forersi.workflow_runtimes.telemetry_header import resolve_cache_subdirs
-from forersi.workflow_runtimes.watchdog_reports import WatchdogReports
-from forersi.workflow_runtimes.workspace_change_ledger import (
+from forersi.workflow_runtimes.monitoring.telemetry_snapshot import resolve_cache_subdirs
+from forersi.workflow_runtimes.monitoring.watchdog_reports import WatchdogReports
+from forersi.workflow_runtimes.workspaces.change_summary import (
     WORKSPACE_PATCH_FILENAME,
     summarize_artifacts_inventory,
 )
@@ -53,8 +62,8 @@ __all__ = [
     "write_empirical_dossier",
 ]
 
-_KNOWLEDGE_COUNTEREVIDENCE_RE = re.compile(
-    r"(?:knowledge/|\.\./[a-z0-9-]+/[a-z0-9-]+\.md|[a-z0-9-]+/[a-z0-9-]+\.md|falsif|disprov|supersede|证伪|推翻|收窄|修正)",
+_KNOWLEDGE_CARD_MENTION_RE = re.compile(
+    r"(?:knowledge/|\.\./[a-z0-9-]+/[a-z0-9-]+\.md|\b(?!shared/|explorations/|workspaces/)[a-z0-9-]+/[a-z0-9-]+\.md\b)",
     re.IGNORECASE,
 )
 
@@ -64,10 +73,12 @@ def collect_settled_empirical_node_ids(
     *,
     include_reused: bool = False,
 ) -> list[str]:
-    """Return ordered non-baseline settled empirical node IDs (`mature` or hardware-tested `retired`).
+    """Return ordered non-baseline settled empirical node IDs (`mature` or substantive `retired`).
 
     Called by `AttachedKnowledgeLiveSidecar.maybe_curate` and standalone
-    `SidecarKnowledgeLiveWorkflow.run_lead_subflow`. Excludes `--reference` imported nodes
+    `SidecarKnowledgeLiveWorkflow.run_lead_subflow`. Counts both hardware-measured settlements and
+    substantive local-probe falsifications (`has_experiment=False` backed by probe/counter-evidence)
+    while ignoring unprobed throwaway draft cancellations. Excludes `--reference` imported nodes
     (`item.reused_from is not None`) by default so adopted historical anchors stay in full `0..N`
     dossiers via `write_empirical_dossier` without triggering a false Turn-1 live curation pass
     before new empirical nodes settle in the active session.
@@ -80,7 +91,7 @@ def collect_settled_empirical_node_ids(
         if not include_reused and item.reused_from is not None:
             continue
         if item.status == "mature" or (
-            item.status == "retired" and not is_zero_hardware_local_retirement(item)
+            item.status == "retired" and not is_unprobed_draft_retirement(item)
         ):
             settled_ids.append(eid)
     return settled_ids
@@ -92,6 +103,7 @@ def write_empirical_dossier(
     target_sessions: Sequence[Path],
     target_knowledge_dir: Path,
     focus_node_ids: Sequence[str] = (),
+    processed_node_ids: Sequence[str] = (),
     scout_triggers: Sequence[str] = (),
     scout_focuses: Sequence[str] = (),
     mode_label: str = "live",
@@ -104,8 +116,11 @@ def write_empirical_dossier(
     owning workspace modules, and `SharedCache` primary-source coverage gaps.
     """
     focus_set = {nid.strip() for nid in focus_node_ids if nid.strip()}
-    clean_triggers = [trig.strip() for trig in scout_triggers if trig.strip()]
-    clean_focuses = [" ".join(foc.split()) for foc in scout_focuses if foc and foc.strip()]
+    processed_set = {nid.strip() for nid in processed_node_ids if nid.strip()} - focus_set
+    clean_triggers = list(dict.fromkeys(trig.strip() for trig in scout_triggers if trig.strip()))
+    clean_focuses = list(
+        dict.fromkeys(" ".join(foc.split()) for foc in scout_focuses if foc and foc.strip())
+    )
     evidence_roots: list[Path] = []
     if target_knowledge_dir.exists():
         evidence_roots.append(target_knowledge_dir.resolve())
@@ -170,9 +185,7 @@ def write_empirical_dossier(
             candidate = session_dir / rel_shared
             if candidate.is_file():
                 lines.append(f"- `{rel_shared}`: `{candidate.resolve()}`")
-        archive_root = (
-            session_dir / WorkflowConfig.RUNTIME_DIR_NAME / "reference_shared_archive"
-        )
+        archive_root = session_dir / WorkflowConfig.RUNTIME_DIR_NAME / "reference_shared_archive"
         if archive_root.is_dir():
             archived_profiles = sorted(archive_root.glob("*/target_profile.md"))
             if archived_profiles:
@@ -193,6 +206,7 @@ def write_empirical_dossier(
             literature_dir=lit_dir,
             repos_dir=repos_dir,
         )
+        lit_stubs = list_cached_literature_stubs(lit_dir)
         for label, cdir, valid_entries in (
             ("Literature cache", lit_dir, lit_entries),
             ("Repository cache", repos_dir, repo_entries),
@@ -203,11 +217,17 @@ def write_empirical_dossier(
             lines.append(
                 f"- {label} (`{cdir.resolve()}`): {len(entries)} item(s) ({preview}{more})"
             )
+        if lit_stubs:
+            stub_preview = ", ".join(f"`{p.name}`" for p in lit_stubs[:6])
+            lines.append(
+                f"- Abstract/landing HTML stubs in `{lit_dir.resolve()}` (not full text; replace "
+                f"with full PDF/HTML/source before citing): {stub_preview}"
+            )
 
         wf_name, session_ext_refs = resolve_session_workflow_and_external_refs(session_dir)
         no_benchmarks = read_no_external_benchmarks_confirmed(session_dir)
 
-        pool, items = _load_pool_readonly(session_dir)
+        pool, items, pool_load_error = _load_pool_readonly(session_dir)
         if items:
             total_cand, ext_grounded, fam_count, closed_streak = summarize_research_grounding(
                 items,
@@ -262,19 +282,81 @@ def write_empirical_dossier(
             )
 
         lines.extend(["", "### `0..N` Exploration Nodes, Raw `artifacts/`, and Counter-Evidence"])
+        if pool_load_error is not None:
+            one_line_error = " ".join(pool_load_error.split())
+            lines.append(
+                f"- Failed to load `ExplorationPool` from `explorations/lineage.sqlite3`: {one_line_error}"
+            )
+            continue
         if pool is None or not items:
             lines.append("- No `ExplorationPool` items recorded in `explorations/lineage.sqlite3`.")
             continue
 
-        for item in items:
+        eligible_items = [
+            it
+            for it in items
+            if (eid := (it.exploration_id or "?")) == BASELINE_ID
+            or it.status in ("mature", "retired")
+            or eid in focus_set
+        ]
+        recent_live_ids = {
+            (it.exploration_id or "") for it in eligible_items[-6:] if it.exploration_id
+        }
+        recent_mature_ids = {
+            (it.exploration_id or "")
+            for it in [x for x in eligible_items if x.status == "mature"][-8:]
+            if it.exploration_id
+        }
+        compact_historical_rows: list[str] = []
+        for item in eligible_items:
             eid = item.exploration_id or "?"
-            if (
-                eid != BASELINE_ID
-                and item.status not in ("mature", "retired")
-                and eid not in focus_set
-            ):
-                continue
-            lines.extend(_format_node_dossier_block(pool, item, is_focus=(eid in focus_set)))
+            is_focus = eid in focus_set
+            keep_full_in_live = (
+                eid == BASELINE_ID
+                or is_focus
+                or eid in recent_live_ids
+                or (
+                    item.status == "mature"
+                    and (eid in recent_mature_ids or eid not in processed_set)
+                )
+            )
+            if mode_label == "live" and not keep_full_in_live:
+                item_dir = pool.item_directory(eid, item.name)
+                rec_path = item_dir / item.exploration_record_path
+                has_unprocessed_card_cue = eid not in processed_set and (
+                    any(is_disproved for _, is_disproved in resolve_item_knowledge_refs(item))
+                    or (rec_path.is_file() and bool(_extract_counterevidence_mentions(rec_path)))
+                )
+                if not has_unprocessed_card_cue:
+                    parents = ", ".join(f"`#{p}`" for p in item.parent_exploration_ids) or "none"
+                    summary_txt = " ".join(
+                        (
+                            item.branch_stop_reason
+                            or "; ".join(item.reusable_contributions[:2])
+                            or "settled earlier"
+                        ).split()
+                    )[:160]
+                    reusable_clause = (
+                        f"; reusable: {'; '.join(item.reusable_contributions[:2])}"
+                        if item.reusable_contributions and item.branch_stop_reason
+                        else ""
+                    )
+                    art_dir = item_dir / "artifacts"
+                    art_clause = f", artifacts `{art_dir.resolve()}`" if art_dir.is_dir() else ""
+                    rec_clause = f", record `{rec_path.resolve()}`" if rec_path.is_file() else ""
+                    compact_historical_rows.append(
+                        f"- Earlier `{item.status}` `#{eid}` (`{item.name}`, parents: {parents}): "
+                        f"{summary_txt}{reusable_clause}{rec_clause}{art_clause}"
+                    )
+                    continue
+            lines.extend(_format_node_dossier_block(pool, item, is_focus=is_focus))
+        if compact_historical_rows:
+            lines.extend(
+                [
+                    "#### Earlier Already-Curated Historical Nodes (Archival Index)",
+                    *compact_historical_rows,
+                ]
+            )
 
     output_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     write_private_text(output_path, "\n".join(lines).rstrip() + "\n")
@@ -314,15 +396,23 @@ def _collect_all_role_transcripts(session_dir: Path) -> list[str]:
     return rows
 
 
-def _load_pool_readonly(session_dir: Path) -> tuple[ExplorationPool | None, list[ExplorationItem]]:
-    """Open `ExplorationPool` read-only when `explorations/lineage.sqlite3` exists."""
+def _load_pool_readonly(
+    session_dir: Path,
+) -> tuple[ExplorationPool | None, list[ExplorationItem], str | None]:
+    """Open `ExplorationPool` read-only when `explorations/lineage.sqlite3` exists, surfacing errors."""
     db_file = session_dir / EXPLORATIONS_DIR_NAME / EXPLORATION_DB_FILENAME
     if not db_file.is_file():
-        return None, []
-    with suppress(OSError, sqlite3.Error, ValueError):
+        return None, [], None
+    try:
         pool = ExplorationPool(session_dir, read_only=True)
-        return pool, pool.list()
-    return None, []
+        return pool, pool.list(), None
+    except (OSError, sqlite3.Error, ValueError) as error:
+        logger.warning(
+            "Failed to open read-only ExplorationPool at {}: {}",
+            db_file,
+            error,
+        )
+        return None, [], str(error)
 
 
 def _format_node_dossier_block(
@@ -342,7 +432,7 @@ def _format_node_dossier_block(
         else "none (`adopted_conditions=[]`)"
     )
     out = [
-        f"#### Node `#{eid}` — `{item.name}` (`{item.status}`, parents: {parents}, adopted: {adopted}){focus_badge}",
+        f"#### Node `#{eid}`: `{item.name}` (`{item.status}`, parents: {parents}, adopted: {adopted}){focus_badge}",
     ]
     if item.measurements:
         m_bits = [
@@ -365,6 +455,15 @@ def _format_node_dossier_block(
             "- Cited external references: "
             + ", ".join(f"`{ref}`" for ref in item.external_refs[:6])
         )
+    resolved_kb_refs = resolve_item_knowledge_refs(item)
+    if resolved_kb_refs:
+        out.append(
+            "- Cited knowledge cards: "
+            + ", ".join(
+                format_knowledge_ref_label(path, is_disproved)
+                for path, is_disproved in resolved_kb_refs[:6]
+            )
+        )
 
     if item.code_workspace_path and Path(item.code_workspace_path).is_dir():
         out.append(f"- Workspace checkout: `{Path(item.code_workspace_path).resolve()}`")
@@ -376,10 +475,14 @@ def _format_node_dossier_block(
         out.append(f"- Experiment report JSON: `{exp_json.resolve()}`")
     artifacts_dir = item_dir / "artifacts"
     if artifacts_dir.is_dir():
-        out.append(
-            f"- Raw `artifacts/` (`{artifacts_dir.resolve()}`): "
-            f"{summarize_artifacts_inventory(artifacts_dir)}"
-        )
+        resolved_art = artifacts_dir.resolve()
+        prefix = f"`{resolved_art}/"
+        rel_entries = [
+            f"`{entry[len(prefix) :]}" if entry.startswith(prefix) else entry
+            for entry in summarize_artifacts_inventory(artifacts_dir)
+        ]
+        if rel_entries:
+            out.append(f"- Raw `artifacts/` (`{resolved_art}`): " + ", ".join(rel_entries))
     rec_path = item_dir / item.exploration_record_path
     if rec_path.is_file():
         out.append(
@@ -403,7 +506,7 @@ def _extract_counterevidence_mentions(record_path: Path) -> list[str]:
             if (
                 cleaned
                 and not cleaned.startswith("#")
-                and _KNOWLEDGE_COUNTEREVIDENCE_RE.search(cleaned)
+                and _KNOWLEDGE_CARD_MENTION_RE.search(cleaned)
             ):
                 matches.append(cleaned[:180])
                 if len(matches) >= 3:

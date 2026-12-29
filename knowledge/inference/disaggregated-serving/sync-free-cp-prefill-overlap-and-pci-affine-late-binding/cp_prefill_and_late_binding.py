@@ -31,6 +31,7 @@ __all__ = [
     "simulate_island_interleaved_late_dispatch",
     "simulate_pinned_ring_lifetime_safety",
     "verify_cp_planar_permutation_invariance",
+    "verify_dual_state_prefill_parity",
 ]
 
 BMC_VGA_VENDORS: frozenset[int] = frozenset({0x1A03, 0x102B})
@@ -98,6 +99,25 @@ def verify_cp_planar_permutation_invariance(
 def select_war_barrier_mode(static_num_tokens: int, *, saturation_threshold: int = 15360) -> str:
     """Return `POST_REPLAY` on saturated buckets and `UNKNOWN` on partial buckets."""
     return "POST_REPLAY" if static_num_tokens >= saturation_threshold else "UNKNOWN"
+
+
+def verify_dual_state_prefill_parity(
+    *,
+    cold_flush_k3_kl_max: float,
+    warm_prefill_hit_k3_kl_max: float,
+    baseline_k3_kl_max: float = 3.3503,
+    tolerance: float = 0.05,
+    evaluated_via_hot_reload: bool = False,
+) -> tuple[bool, str]:
+    """Require both `cold_flush` and `warm prefill_hit` parity; flag warm hot-reload spikes."""
+    limit = baseline_k3_kl_max + tolerance
+    cold_ok = cold_flush_k3_kl_max <= limit
+    warm_ok = warm_prefill_hit_k3_kl_max <= limit
+    if cold_ok and warm_ok:
+        return True, "cold_start_dual_state_parity"
+    if cold_ok and not warm_ok and evaluated_via_hot_reload:
+        return False, "warm_hot_reload_spike_requires_cold_start_confirm"
+    return False, "dual_state_parity_violation"
 
 
 def simulate_double_buffered_replay_slots(

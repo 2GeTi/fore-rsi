@@ -20,50 +20,38 @@ from pathlib import Path
 from typing import Any, cast
 
 from forersi.config import AgentConfig, WorkflowConfig
-from forersi.workflow_runtimes import loader
 from forersi.workflow_runtimes.base_agent import BaseAgent
 from forersi.workflow_runtimes.base_workflow import BaseWorkflow, ReferenceSession
-from forersi.workflow_runtimes.hygiene import check_workflow_hygiene
+from forersi.workflow_runtimes.runtime import loader
+from forersi.workflow_runtimes.runtime.workflow_runner import WorkflowRunner
 from forersi.workflow_runtimes.state_graph import discover_workflow_state_graphs
-from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
+from forersi.workflow_runtimes.workflow_check.hygiene import check_workflow_hygiene
 
 from .cross_sections import (
     CompanionSidecarSpec,
     build_prompt_growth_markdown,
     clear_cross_section_caches,
     collect_check_context_documents,
-    profile_continuous_window_growth,
     render_call_site_cross_sections,
     snapshot_reference_reality_in_sandbox,
 )
 from .models import (
-    CapacityBoundaryProfile,
-    LatchClosureFinding,
     LifecycleEntrypoint,
     ReferenceRealitySnapshot,
-    RoleLifecycleSummary,
     StateGraphSummary,
-    WakeupSubscriptionFact,
     WorkflowCheckBundle,
 )
 from .static_contracts import (
-    WorkflowIntrospectionUnit,
-    analyze_async_blocking_chains,
-    analyze_state_latches,
     clear_static_contract_caches,
     cluster_lifecycle_entrypoints,
     collect_first_party_import_closure,
     extract_and_lint_mcp_schemas,
-    extract_lifecycle_and_wakeups,
-    extract_prompt_call_site_bindings,
     format_display_path,
     get_cached_prompt_environment,
     infer_role_continuity_policy,
     match_role_for_graph,
-    probe_capacity_functions,
     summarize_companion_turn_gates,
     summarize_state_graph,
-    verify_call_site_template_variables,
     verify_state_graph,
     verify_workflow_templates_ast,
 )
@@ -96,7 +84,6 @@ _HYGIENE_CACHE: dict[tuple[Path, int], tuple[str, ...]] = {}
 class _LoadedVerification:
     bundle: WorkflowCheckBundle
     session_directory: Path
-    units: tuple[WorkflowIntrospectionUnit, ...]
 
 
 def verify_workflow_contracts(
@@ -143,7 +130,10 @@ def verify_workflow_contracts(
         sys.dont_write_bytecode = prior_no_bytecode
 
 
-def verify_all_builtin_workflows() -> dict[str, WorkflowCheckBundle]:
+def verify_all_builtin_workflows(
+    *,
+    skip_package_hygiene: bool = False,
+) -> dict[str, WorkflowCheckBundle]:
     """Verify every built-in workflow discovered under `src/forersi/workflows/`."""
     results: dict[str, WorkflowCheckBundle] = {}
     prior_no_bytecode = sys.dont_write_bytecode
@@ -161,6 +151,7 @@ def verify_all_builtin_workflows() -> dict[str, WorkflowCheckBundle]:
                     workflow_name=wf_name,
                     sandbox_root=wf_sandbox,
                     allow_inner_coupling=True,
+                    skip_package_hygiene=skip_package_hygiene,
                 ).bundle
     finally:
         clear_static_contract_caches()
@@ -237,10 +228,6 @@ def build_navigation_index_markdown(
     workflow_name: str,
     workflow_spec: str,
     entrypoints: Sequence[LifecycleEntrypoint],
-    capacity_profiles: Sequence[CapacityBoundaryProfile],
-    latch_findings: Sequence[LatchClosureFinding],
-    role_lifecycles: Sequence[RoleLifecycleSummary],
-    wakeup_subscriptions: Sequence[WakeupSubscriptionFact],
     companion_sidecars: Sequence[str],
     coupled_inner_name: str | None,
     reference_snapshot: ReferenceRealitySnapshot | None,
@@ -250,7 +237,7 @@ def build_navigation_index_markdown(
     lines: list[str] = [
         f"# Mounted Workflow Navigation Index: `{workflow_name}` (`{workflow_spec}`)",
         "",
-        "- Mounted source layout: `workflow/` (target package), `inherited/` (MRO base workflows & principles), "
+        "- Mounted source layout: `workflow/` (target package), `inherited/` (MRO base workflows & standards), "
         "`runtime_deps/` (direct runtime modules), `sidecars/` (companion sidecars), "
         "`coupled_inner/` (when outer supervises inner), `cross_sections/` (100% unfolded prompts + "
         "`prompt_growth.md`), and `context/` (`--task` / `--reference` files). Use `grep -n` to confirm "
@@ -274,62 +261,8 @@ def build_navigation_index_markdown(
                 f"- `{ep.stage}` | `{ep.qualname}` -> `{ep.mounted_location}` — {ep.summary}"
             )
 
-    if capacity_profiles:
-        lines.extend(
-            (
-                "",
-                "## Slot-Capacity Boundary Valuation Table",
-                "",
-                "| Function | Scenario | Active Slots | Status | Inputs |",
-                "| :--- | :--- | ---: | :--- | :--- |",
-            )
-        )
-        for cap in capacity_profiles[:6]:
-            for r in cap.rows:
-                lines.append(
-                    f"| `{cap.function_name}` (`{cap.source_location}`) | `{r.scenario}` | "
-                    f"`{r.active_slots}` | `{r.finding_kind}` | `{r.inputs_repr}` |"
-                )
-
-    if latch_findings:
-        lines.extend(
-            (
-                "",
-                "## State-Latch Read/Write Closure Matrix",
-                "",
-                "| Latch | Status | Reads | Writes | Detail |",
-                "| :--- | :--- | ---: | ---: | :--- |",
-            )
-        )
-        for lf in latch_findings[:18]:
-            lines.append(
-                f"| `{lf.owner_name}.{lf.field_name}` | `{lf.status}` | "
-                f"{len(lf.read_locations)} | {len(lf.write_locations)} | {lf.detail[:110]} |"
-            )
-
-    if role_lifecycles:
-        lines.extend(
-            (
-                "",
-                "## Role Conversation Continuity & Wakeup Matrix",
-                "",
-                "| Controller | Continuity | Driver | Wakeup Triggers |",
-                "| :--- | :--- | :--- | :--- |",
-            )
-        )
-        wakes_by_ctrl: dict[str, list[str]] = {}
-        for w in wakeup_subscriptions:
-            wakes_by_ctrl.setdefault(w.controller_id, []).append(
-                f"`{w.signal_family}` @ `{w.source_location}`"
-            )
-        for lc in role_lifecycles[:14]:
-            w_str = ", ".join(wakes_by_ctrl.get(lc.controller_id, ())[:3]) or "turn_loop"
-            lines.append(
-                f"| `{lc.controller_id}` | `{lc.continuity_kind}` | `{lc.concurrency_driver}` | {w_str} |"
-            )
-
     if advisories:
-        lines.extend(("", "## Layer-1 Static Advisories to Verify in Source", ""))
+        lines.extend(("", "## Layer-1 Advisories to Verify in Source", ""))
         for adv in advisories[:10]:
             lines.append(f"- {adv}")
 
@@ -362,6 +295,7 @@ def _verify_loaded_workflow(
     inner_workflow_spec: str | Path | None = None,
     allow_inner_coupling: bool = True,
     layer_prefix: str = "primary",
+    skip_package_hygiene: bool = False,
 ) -> _LoadedVerification:
     outputs_dir = sandbox_root / "outputs"
     cache_dir = sandbox_root / "cache"
@@ -417,7 +351,7 @@ def _verify_loaded_workflow(
     advisories: list[str] = []
     package_dir = _resolve_workflow_package_dir(workflow_cls, workflow_spec)
 
-    if package_dir is not None and package_dir.is_dir():
+    if not skip_package_hygiene and package_dir is not None and package_dir.is_dir():
         h_key = (package_dir, package_dir.stat().st_mtime_ns)
         cached_h = _HYGIENE_CACHE.get(h_key)
         if cached_h is None:
@@ -429,11 +363,10 @@ def _verify_loaded_workflow(
 
     ref_snapshot: ReferenceRealitySnapshot | None = None
     if layer_prefix != "inner" and valid_ref_dirs:
-        ref_snapshot, ref_v, ref_a = snapshot_reference_reality_in_sandbox(
+        ref_snapshot, ref_v = snapshot_reference_reality_in_sandbox(
             valid_ref_dirs[0], sandbox_root / "ref_snapshots"
         )
         violations.extend(ref_v)
-        advisories.extend(ref_a)
 
     workflow_obj = _instantiate_sandbox_workflow(
         workflow_cls=workflow_cls,
@@ -542,7 +475,7 @@ def _verify_loaded_workflow(
         if synthesized_gate_graph is not None:
             graph_summaries.append(synthesized_gate_graph)
 
-    companion_specs, comp_v, comp_a = _mount_companion_sidecars(
+    companion_specs, comp_v = _mount_companion_sidecars(
         workflow_obj=workflow_obj,
         workflow_name=workflow_name,
         task_path=sandbox_task_path,
@@ -553,7 +486,6 @@ def _verify_loaded_workflow(
         role_schemas=role_schemas,
     )
     violations.extend(comp_v)
-    advisories.extend(comp_a)
     companion_names = tuple(c.sidecar_name for c in companion_specs)
     companion_pkg_dirs = {
         c.sidecar_name: c.package_dir for c in companion_specs if c.package_dir is not None
@@ -563,13 +495,6 @@ def _verify_loaded_workflow(
         pfx for c in companion_specs for pfx in c.prompt_prefixes if pfx not in own_prefixes
     }
 
-    prefix_tool_map: dict[str, Mapping[str, Mapping[str, Any]]] = {}
-    for r_name, pfxs in role_prefixes.items():
-        for pfx in pfxs:
-            prefix_tool_map[pfx] = role_schemas.get(r_name, {})
-    for comp in companion_specs:
-        for pfx in comp.prompt_prefixes:
-            prefix_tool_map.setdefault(pfx, role_schemas.get(comp.role_name, {}))
     primary_include_prefixes: frozenset[str] | None = None
     if companion_only_prefixes:
         discovered_primary_prefixes = {
@@ -579,15 +504,12 @@ def _verify_loaded_workflow(
             if len(j2_path.relative_to(root).parts) > 1
         }
         primary_include_prefixes = frozenset(discovered_primary_prefixes - companion_only_prefixes)
-    tpl_checked, br_checked, ast_v, ast_a = verify_workflow_templates_ast(
+    tpl_checked, br_checked, ast_v = verify_workflow_templates_ast(
         workflow_name,
         prompts_dirs,
-        prefix_tool_map,
         include_prefixes=primary_include_prefixes,
-        uses_resident_coordinator=uses_resident_coord,
     )
     violations.extend(ast_v)
-    advisories.extend(ast_a)
 
     for comp in companion_specs:
         tpl_checked += comp.templates_checked
@@ -618,6 +540,7 @@ def _verify_loaded_workflow(
                 skills=(*skills, *(str(s.directory) for s in workflow_obj.session_skills)),
                 knowledge=knowledge,
                 fallback_on_reference_error=(inner_workflow_spec is None),
+                skip_package_hygiene=skip_package_hygiene,
             )
             advisories.extend(coupled_warn)
             if coupled_verif is not None:
@@ -626,110 +549,7 @@ def _verify_loaded_workflow(
                     for v in coupled_verif.bundle.violations
                 )
 
-    own_units: list[WorkflowIntrospectionUnit] = [
-        WorkflowIntrospectionUnit(
-            scope_name=workflow_name,
-            workflow_obj=workflow_obj,
-            package_dir=package_dir,
-            role_instances=role_instances,
-            role_schemas=own_role_schemas,
-            is_companion=False,
-        ),
-        *(
-            WorkflowIntrospectionUnit(
-                scope_name=f"{workflow_name}[{c.sidecar_name}]",
-                workflow_obj=c.sidecar_obj,
-                package_dir=c.package_dir,
-                role_instances={c.role_name: c.agent_instance},
-                role_schemas={c.role_name: role_schemas.get(c.role_name, {})},
-                is_companion=True,
-            )
-            for c in companion_specs
-        ),
-    ]
-    all_units = (
-        (*own_units, *coupled_verif.units) if coupled_verif is not None else tuple(own_units)
-    )
-    lifecycles, wakeups = (
-        extract_lifecycle_and_wakeups(all_units) if layer_prefix != "inner" else ((), ())
-    )
-
-    bindings = extract_prompt_call_site_bindings(
-        workflow_obj=workflow_obj,
-        package_dir=package_dir,
-        state_graphs=graph_summaries,
-        role_schemas=role_schemas,
-        role_prefixes=role_prefixes,
-        role_lifecycles=lifecycles,
-    )
-    injected_keys: set[str] = {
-        "session_directory",
-        "workspaces_directory",
-        "shared_directory",
-        "shared_docs",
-        "shared_cache",
-        "reference_sessions",
-        "knowledge_store",
-        "session_knowledge",
-        "mounted_knowledge",
-        "overview_report_path",
-        "frontier_brief_path",
-        "operator_intent_path",
-    }
-    for ctx_hook in ("active_prompt_context", "extra_prompt_context"):
-        hook_fn = getattr(workflow_obj, ctx_hook, None)
-        if callable(hook_fn):
-            with suppress(Exception):
-                raw_ctx = hook_fn()
-                if isinstance(raw_ctx, Mapping):
-                    injected_keys.update(str(k) for k in raw_ctx)
-
-    var_v, var_a = verify_call_site_template_variables(
-        workflow_name,
-        prompts_dirs,
-        bindings,
-        workflow_injected_keys=frozenset(injected_keys),
-    )
-    violations.extend(var_v)
-    advisories.extend(var_a)
-
-    latches, latch_v = analyze_state_latches(
-        workflow_name=workflow_name,
-        workflow_obj=workflow_obj,
-        package_dir=package_dir,
-        runtime_dep_files=runtime_deps,
-        call_site_bindings=bindings,
-    )
-    violations.extend(latch_v)
-
-    cap_profiles = probe_capacity_functions(
-        workflow_obj=workflow_obj,
-        package_dir=package_dir,
-        runtime_dep_files=runtime_deps,
-    )
-    for cp in cap_profiles:
-        for r in cp.rows:
-            if r.finding_kind in ("idle_starvation", "exceeds_configured_max"):
-                violations.append(
-                    f"[{workflow_name}::capacity::{cp.function_name}] ({cp.source_location}) "
-                    f"{r.scenario}: {r.detail}"
-                )
-            elif r.finding_kind == "mid_run_peer_collapse":
-                advisories.append(
-                    f"[{workflow_name}::capacity::{cp.function_name}] ({cp.source_location}) "
-                    f"{r.scenario}: {r.detail}"
-                )
-
-    async_chains, async_v, async_a = analyze_async_blocking_chains(
-        workflow_name=workflow_name,
-        workflow_obj=workflow_obj,
-        package_dir=package_dir,
-        runtime_dep_files=runtime_deps,
-    )
-    violations.extend(async_v)
-    advisories.extend(async_a)
-
-    sections, sec_v, sec_a = render_call_site_cross_sections(
+    sections, sec_v = render_call_site_cross_sections(
         workflow_obj=workflow_obj,
         workflow_name=workflow_name,
         task_path=sandbox_task_path,
@@ -738,25 +558,11 @@ def _verify_loaded_workflow(
         role_schemas=role_schemas,
         role_prefixes=role_prefixes,
         state_graphs=graph_summaries,
-        call_site_bindings=bindings,
         companion_specs=companion_specs,
         uses_resident_coordinator=uses_resident_coord,
     )
     violations.extend(sec_v)
-    advisories.extend(sec_a)
-
-    growth_profiles, gr_v, gr_a = profile_continuous_window_growth(
-        workflow_obj=workflow_obj,
-        workflow_name=workflow_name,
-        task_path=sandbox_task_path,
-        prompts_dirs=prompts_dirs,
-        role_schemas=role_schemas,
-        call_site_bindings=bindings,
-        role_lifecycles=lifecycles,
-    )
-    violations.extend(gr_v)
-    advisories.extend(gr_a)
-    growth_md = build_prompt_growth_markdown(workflow_name, growth_profiles)
+    growth_md = build_prompt_growth_markdown(workflow_name, sections)
 
     def _mount_rel(py_path: Path) -> str:
         res = py_path.resolve()
@@ -798,10 +604,6 @@ def _verify_loaded_workflow(
         workflow_name=workflow_name,
         workflow_spec=workflow_spec,
         entrypoints=entrypoints,
-        capacity_profiles=cap_profiles,
-        latch_findings=latches,
-        role_lifecycles=lifecycles,
-        wakeup_subscriptions=wakeups,
         companion_sidecars=companion_names,
         coupled_inner_name=inner_name,
         reference_snapshot=ref_snapshot,
@@ -820,11 +622,6 @@ def _verify_loaded_workflow(
         branches_checked=br_checked,
         mcp_schemas=role_schemas,
         state_graphs=tuple(graph_summaries),
-        call_site_bindings=bindings,
-        window_byte_profiles=growth_profiles,
-        latch_findings=latches,
-        capacity_profiles=cap_profiles,
-        async_blocking_chains=async_chains,
         lifecycle_entrypoints=entrypoints,
         cross_sections=sections,
         violations=dedup_v,
@@ -834,12 +631,10 @@ def _verify_loaded_workflow(
         task_text=(task_text if (user_task_path or inline_task_text) else None),
         task_path=user_task_path,
         context_documents=ctx_docs,
-        role_lifecycles=lifecycles,
-        wakeup_subscriptions=wakeups,
         navigation_index_markdown=index_md,
         prompt_growth_markdown=growth_md,
     )
-    return _LoadedVerification(bundle, workflow_obj.session_directory, tuple(all_units))
+    return _LoadedVerification(bundle, workflow_obj.session_directory)
 
 
 # ---------------------------------------------------------------------------
@@ -885,7 +680,7 @@ def _collect_inherited_package_dirs(
                     if parent not in seen and parent.is_dir():
                         seen.add(parent)
                         dirs.append(parent)
-    principles_dir = Path(__file__).resolve().parents[2] / "workflows" / "principles"
+    principles_dir = Path(__file__).resolve().parents[1] / "standards"
     if principles_dir.is_dir() and principles_dir.resolve() not in seen:
         dirs.append(principles_dir.resolve())
     return tuple(dirs)
@@ -950,14 +745,13 @@ def _mount_companion_sidecars(
     cache_dir: Path,
     probe_agent_config: AgentConfig,
     role_schemas: dict[str, dict[str, dict[str, Any]]],
-) -> tuple[tuple[CompanionSidecarSpec, ...], list[str], list[str]]:
+) -> tuple[tuple[CompanionSidecarSpec, ...], list[str]]:
     declared_roles = getattr(workflow_obj, "companion_role_names", frozenset())
     if not declared_roles:
-        return (), [], []
+        return (), []
 
     mounted: list[CompanionSidecarSpec] = []
     violations: list[str] = []
-    advisories: list[str] = []
     mounted_sidecar_names: set[str] = set()
 
     for role_name in ("Checker", "Watchdog", "Knowledge", *sorted(str(r) for r in declared_roles)):
@@ -966,7 +760,7 @@ def _mount_companion_sidecars(
         sidecar_name = loader.companion_sidecar_workflow_name(role_name)
         if sidecar_name is None or sidecar_name in mounted_sidecar_names:
             continue
-        with suppress(Exception):
+        try:
             sidecar_cls = loader.load_workflow_class(sidecar_name)
             sidecar_pkg_dir = _resolve_workflow_package_dir(sidecar_cls, sidecar_name)
             sidecar_dir = (sandbox_root / "subworkflows" / sidecar_name).resolve()
@@ -1044,15 +838,12 @@ def _mount_companion_sidecars(
                 )
                 cls_pfx = sc_role_cls.__name__.removesuffix("Agent").lower()
                 pfxs = tuple(dict.fromkeys((sc_role_name.lower(), cls_pfx)))
-                tpl_c, br_c, ast_v, ast_a = verify_workflow_templates_ast(
+                tpl_c, br_c, ast_v = verify_workflow_templates_ast(
                     sidecar_name,
                     combined_dirs,
-                    {p: schemas for p in pfxs},
                     include_prefixes=frozenset(pfxs),
-                    uses_resident_coordinator=False,
                 )
                 violations.extend(ast_v)
-                advisories.extend(ast_a)
 
                 matched_graph = None
                 for sc_g in sc_graphs:
@@ -1088,13 +879,6 @@ def _mount_companion_sidecars(
                         is_companion=True,
                         registered_step_tools=tuple(inst.registered_step_models.values()),
                     )
-                sc_bindings = extract_prompt_call_site_bindings(
-                    workflow_obj=sidecar_obj,
-                    package_dir=sidecar_pkg_dir,
-                    state_graphs=(g_sum,) if g_sum is not None else (),
-                    role_schemas={sc_role_name: schemas},
-                    role_prefixes={sc_role_name: pfxs},
-                )
                 mounted.append(
                     CompanionSidecarSpec(
                         role_name=sc_role_name,
@@ -1107,10 +891,14 @@ def _mount_companion_sidecars(
                         branches_checked=br_c,
                         graph_summary=g_sum,
                         package_dir=sidecar_pkg_dir,
-                        call_site_bindings=sc_bindings,
                     )
                 )
-    return tuple(mounted), violations, advisories
+        except Exception as exc:
+            violations.append(
+                f"[{workflow_name}[{sidecar_name}]::{role_name}] Failed to mount or verify "
+                f"companion sidecar ({type(exc).__name__}: {exc})"
+            )
+    return tuple(mounted), violations
 
 
 def _read_recorded_session_workflow_spec(session_dir: Path) -> str | None:
@@ -1221,6 +1009,7 @@ def _instantiate_coupled_inner_verification(
     skills: Sequence[str],
     knowledge: Sequence[str] = (),
     fallback_on_reference_error: bool,
+    skip_package_hygiene: bool = False,
 ) -> tuple[_LoadedVerification | None, list[str]]:
     warnings: list[str] = []
     candidates = [inner_spec]
@@ -1248,6 +1037,7 @@ def _instantiate_coupled_inner_verification(
                 knowledge=knowledge,
                 allow_inner_coupling=False,
                 layer_prefix="inner",
+                skip_package_hygiene=skip_package_hygiene,
             )
         except Exception as exc:
             if idx == 0 and len(candidates) > 1:
@@ -1317,7 +1107,6 @@ def _populate_readonly_mount(mount_dir: Path, bundle: WorkflowCheckBundle) -> No
         hdr = (
             f"<!-- role={sec.role_name} template={sec.template_name} "
             f"variant={sec.variant_label} step={sec.step_name or 'none'} "
-            f"call_site={sec.call_site_location or 'n/a'} "
             f"expected_tools={','.join(sec.expected_tools)} -->\n\n"
         )
         (cs_root / fname).write_text(f"{hdr}{sec.rendered_text}\n", encoding="utf-8")

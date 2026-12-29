@@ -21,7 +21,11 @@ Use e-graph equality saturation on bounded peephole windows (15 to 80 gates) or 
 Circuit window --> Sequential expression tree --> Non-destructive e-graph rewrites + rebuild() --> Min-cost DP extraction
 ```
 
-Run equality saturation on sliding DAG windows after fast linear-time global passes ([zx-phase-teleportation-t-reduction](../zx-calculus/zx-phase-teleportation-t-reduction.md) and [commutation-dag-cnot-cancellation-and-two-qubit-resynthesis](../qubit-routing/commutation-dag-cnot-cancellation-and-two-qubit-resynthesis.md)) have removed obvious bulk redundancy. Do not feed a 5,000-gate circuit into a single monolithic e-graph with associative/commutation axioms active: associativity plus commutativity generates $O(2^k)$ e-classes unless capped by a strict node budget (`max_enodes <= 10_000`) per window.
+### Three-Tier Cross-Platform Applicability Scope
+
+- Tier 1 universal core: non-destructive union-find congruence closure, deferred `rebuild()` restoration [1], and monotonic Bellman-Ford additive cost extraction hold across arbitrary discrete or native hardware gate sets in egg [1], Quartz [2], and QUESO [3].
+- Tier 2 recalibrated parameters: run linear global passes ([zx-phase-teleportation-t-reduction](../zx-calculus/zx-phase-teleportation-t-reduction.md) and [commutation-dag-cnot-cancellation-and-two-qubit-resynthesis](../qubit-routing/commutation-dag-cnot-cancellation-and-two-qubit-resynthesis.md)) first, slice remaining 3-to-6-qubit pockets into 15-to-40-gate DAG windows, and enforce `max_enodes <= 10_000` inside the inner match loop to prevent $O(2^k)$ associative-commutative blowup.
+- Tier 3 angle-hashing specifics: encode rational multiples of $\pi$ via exact `Fraction(p, q)` modulo 2 (or quantized integer bins) in hashcons keys so IEEE-754 rounding drift never splits equal rotations across distinct e-classes.
 
 ## Principles and Analysis
 
@@ -72,7 +76,7 @@ Because $w(f) \ge 0$, relaxation converges monotonically without negative-cycle 
 
 ## Method and Implementation
 
-The companion directory packages the complete e-graph saturation engine with 2-to-3 CNOT commutator and Hadamard-orientation rewrites plus Bellman-Ford cost extraction in [circuit_egraph.py](./egraph-equality-saturation-peephole-optimization/circuit_egraph.py) alongside its $2^n \times 2^n$ unitary equivalence and node-budget probe in [verify_probe.py](./egraph-equality-saturation-peephole-optimization/verify_probe.py). The union-find, hashcons, and non-destructive merge primitives below preserve all equivalent expressions simultaneously until deferred congruence rebuilding [1]:
+Upstream coordinates across egg, Quartz, and MQT QCEC are indexed in [code_refs.md](./egraph-equality-saturation-peephole-optimization/code_refs.md). The companion directory packages the complete e-graph saturation engine with 2-to-3 CNOT commutator and Hadamard-orientation rewrites plus Bellman-Ford cost extraction in [circuit_egraph.py](./egraph-equality-saturation-peephole-optimization/circuit_egraph.py) alongside its $2^n \times 2^n$ unitary equivalence and node-budget probe in [verify_probe.py](./egraph-equality-saturation-peephole-optimization/verify_probe.py). The union-find, hashcons, and non-destructive merge primitives below preserve all equivalent expressions simultaneously until deferred congruence rebuilding [1]:
 
 ```python
 from __future__ import annotations
@@ -152,9 +156,11 @@ Equality saturation systematically outperforms destructive greedy peephole loops
 | Nam / IBM native-basis circuits (Table 2 [2]) | Reference (`Qiskit -O3`) | -15% to -37% total gates | Partitioned windows + node budget |
 | $k$ mutually commuting disjoint gates in `Seq` | $O(k)$ linear scan | $O(2^k)$ permutation e-classes | Cap window at $k \le 25$ or canonicalize DAG |
 
-### Crossover Against Analytical Unitary Synthesis (`KAK` and `ZX`)
+### Three-Tier Boundary Summary
 
-Do not use generic symbolic e-graph saturation to optimize a single 2-qubit continuous-angle chain (where [kak-su4-optimal-cnot-decomposition](../unitary-synthesis/kak-su4-optimal-cnot-decomposition.md) hits the exact 0-to-3 CNOT global minimum in under 0.1 ms) or to cancel $T$ gates separated across 80-gate Hadamard arithmetic stages (where [zx-phase-teleportation-t-reduction](../zx-calculus/zx-phase-teleportation-t-reduction.md) teleports phases globally in milliseconds). E-graphs shine specifically in the 3-to-6-qubit discrete/native-basis gap where analytical Lie-group decompositions (`QSD`) blow up exponentially and linear commutation misses multi-wire non-monotonic identities.
+- Tier 1 universal crossovers: delegate isolated 2-qubit continuous chains directly to [kak-su4-optimal-cnot-decomposition](../unitary-synthesis/kak-su4-optimal-cnot-decomposition.md) ($< 0.1$ ms exact global minimum) and long-range cross-Hadamard $T$ cancellations to [zx-phase-teleportation-t-reduction](../zx-calculus/zx-phase-teleportation-t-reduction.md), reserving e-graphs for 3-to-6-qubit discrete windows where non-monotonic bridges (`+1 CNOT` or `+4 H`) unlock cancellations.
+- Tier 2 window-size and budget calibration: cap mutually commuting disjoint gates per `Seq` window at $k \le 25$ and check `max_enodes` inside the inner rewrite loop so extraction always terminates within sub-second compile budgets.
+- Tier 3 cycle-extraction guard: relax e-class costs strictly with $> 10^{-12}$ improvement margins from leaf primitives upward so zero-cost identity cycles (`A <-> Seq(A, I)`) never trigger infinite recursion.
 
 ## Pitfalls and Troubleshooting
 

@@ -24,7 +24,7 @@ from forersi.agent_runtimes.account_profiles import (
     resolve_profile_config_dir,
 )
 from forersi.agent_runtimes.codex.threads import CodexThread
-from forersi.agent_runtimes.context_window import infer_model_context_capacity
+from forersi.agent_runtimes.lifecycle.context_window import infer_model_context_capacity
 from forersi.config import AgentConfig
 from forersi.utils.process import (
     BACKGROUND_PROCESS_FLAGS,
@@ -165,7 +165,6 @@ class CodexAppServer:
             Path(codex_home).expanduser() if codex_home else resolve_profile_config_dir("codex")
         )
         child_env = {**os.environ, "CODEX_HOME": str(effective_dir)}
-        child_env.setdefault("PYTHONDONTWRITEBYTECODE", "1")
         child_env.pop("OPENAI_API_KEYS", None)
         with suppress(OSError):
             if effective_dir.resolve() != default_harness_config_dir("codex").resolve():

@@ -126,11 +126,56 @@ pub(crate) fn bind_local_listener(path: &Path) -> io::Result<LocalListener> {
     }
 }
 
+#[cfg(unix)]
+pub(crate) fn ensure_private_socket_parent(parent: &Path) -> io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true).mode(0o700);
+    if !parent.exists() {
+        builder.create(parent)?;
+    }
+    let meta = fs::symlink_metadata(parent)?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "refusing to bind socket in non-directory or symlink path {}",
+                parent.display()
+            ),
+        ));
+    }
+    let euid = unsafe { libc::geteuid() };
+    if meta.uid() != euid {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "refusing to bind socket in directory {} owned by uid {} (expected {})",
+                parent.display(),
+                meta.uid(),
+                euid
+            ),
+        ));
+    }
+    let is_shared_tmp_socket_dir = parent
+        .to_str()
+        .is_some_and(|s| s.starts_with("/tmp/frsi-") || s.ends_with("/frsi"));
+    if is_shared_tmp_socket_dir && (meta.mode() & 0o077) != 0 {
+        let mut perms = meta.permissions();
+        perms.set_mode(0o700);
+        fs::set_permissions(parent, perms)?;
+    }
+    Ok(())
+}
+
 pub(crate) fn prepare_socket_path(
     path: &Path,
     busy_message: impl FnOnce(&Path) -> String,
 ) -> io::Result<()> {
     if let Some(parent) = path.parent() {
+        #[cfg(unix)]
+        ensure_private_socket_parent(parent)?;
+        #[cfg(not(unix))]
         fs::create_dir_all(parent)?;
     }
 

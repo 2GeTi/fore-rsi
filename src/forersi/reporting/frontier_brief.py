@@ -5,20 +5,21 @@
 
 from __future__ import annotations
 
+import json
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from pathlib import Path
 
-from forersi.agent_runtimes.usage import (
+from forersi.agent_runtimes.usage.summary import (
     SessionUsageSummary,
     format_token_count,
-    format_usd,
     normalize_harness_usage_map,
 )
+from forersi.utils.math_text import contains_cjk
 from forersi.utils.paths import write_private_text
-from forersi.utils.text import contains_cjk
+from forersi.workflow_runtimes.evaluation.metrics import FRONTIER_BRIEF_FILENAME
 from forersi.workflow_runtimes.exploration_pool import (
     ACTIVE_EXPLORATION_STATUSES,
     EXPLORATION_RECORD_FILENAME,
@@ -32,23 +33,22 @@ from forersi.workflow_runtimes.exploration_pool import (
     format_synthesis_cadence_summary,
     summarize_execution_efficiency,
 )
-from forersi.workflow_runtimes.knowledge_store import KnowledgeStore
-from forersi.workflow_runtimes.metric_comparisons import FRONTIER_BRIEF_FILENAME
-from forersi.workflow_runtimes.oversight_spend import resolve_effective_session_budget_and_usage
-from forersi.workflow_runtimes.shared_docs import (
+from forersi.workflow_runtimes.exploration_pool.task_state import (
+    resolve_exploration_cadence_policy,
+)
+from forersi.workflow_runtimes.knowledge.shared_docs import (
     CODEBASE_HOTSPOTS_FILENAME,
     PER_ITEM_WRAPPER_RE,
     SHARED_DIR_NAME,
     SharedDocs,
     extract_target_profile_top_bottleneck,
 )
-from forersi.workflow_runtimes.task_state import (
-    CostBudgetRemaining,
-    compute_cost_budget_remaining,
-    resolve_exploration_cadence_policy,
+from forersi.workflow_runtimes.knowledge.store import KnowledgeStore
+from forersi.workflow_runtimes.monitoring.budget_pacing import (
+    resolve_effective_session_budget_and_usage,
 )
-from forersi.workflow_runtimes.telemetry_header import extract_dead_end_triples
-from forersi.workflow_runtimes.workspace_provisioning import (
+from forersi.workflow_runtimes.monitoring.frontier_ledger import extract_dead_end_triples
+from forersi.workflow_runtimes.workspaces.provisioning import (
     is_imported_code_snapshot,
     is_populated_checkout_directory,
     is_screen_verified_lookahead,
@@ -63,6 +63,7 @@ from . import (
     format_catalog_external_anchor_clauses,
     format_catalog_metric_value,
     format_catalog_unbeaten_streak,
+    format_report_outcome,
     parse_catalog_entries,
     resolve_catalog_leader_ids,
 )
@@ -143,9 +144,9 @@ def write_frontier_brief(
     exec_eff = summarize_execution_efficiency(resolved_items)
     exec_eff_line = (
         (
-            f"实验启动与热复用：{exec_eff.format_summary(is_zh=True)}"
+            f"评测复用与耗时：{exec_eff.format_summary(is_zh=True)}"
             if is_zh
-            else f"Evaluation launch & reuse: {exec_eff.format_summary(is_zh=False)}"
+            else f"Evaluation reuse & timing: {exec_eff.format_summary(is_zh=False)}"
         )
         if exec_eff.total_runs > 0
         else None
@@ -446,8 +447,9 @@ def render_brief_header_lines(
     if cadence_policy_line:
         lines.append(cadence_policy_line)
     if outcome:
+        formatted_outcome = format_report_outcome(outcome, is_zh=is_zh) or outcome
         prefix = "当前状态：" if is_zh else "Outcome: "
-        lines.append(f"{prefix}{compact_report_cell(outcome, max_chars=180)}")
+        lines.append(f"{prefix}{compact_report_cell(formatted_outcome, max_chars=180)}")
     lines.append("")
     return lines
 
@@ -507,7 +509,7 @@ def render_brief_hot_index_lines(
         hot_rows.extend(f"  {t}" for t in triples)
     if not hot_rows:
         return []
-    return ["## 首屏热索引" if is_zh else "## Screen-1 Hot Index", "", *hot_rows, ""]
+    return ["## 当前要点" if is_zh else "## Current Snapshot", "", *hot_rows, ""]
 
 
 def render_brief_catalog_lines(
@@ -516,14 +518,23 @@ def render_brief_catalog_lines(
     limit: int,
     is_zh: bool,
 ) -> list[str]:
-    """Render canonical `#0` baseline vs strongest-node catalog lines."""
+    """Render canonical `#0` baseline vs strongest-node catalog lines and scoped ladder progress."""
     if not catalog_entries:
         return []
-    lines = ["## 核心指标进展" if is_zh else "## Metric Progress", ""]
     open_p, close_p = ("（", "）") if is_zh else (" (", ")")
     comma_sep = "，" if is_zh else ", "
     shown_catalog = catalog_entries[:limit]
-    for entry in shown_catalog:
+    canonical_entries = [e for e in shown_catalog if e.is_canonical_series]
+    scoped_entries = [e for e in shown_catalog if not e.is_canonical_series]
+
+    def _format_val_with_unit(val: object, unit: str) -> str:
+        val_txt = format_catalog_metric_value(val)
+        clean_unit = unit.strip()
+        if not clean_unit:
+            return val_txt
+        return f"{val_txt}{clean_unit}" if clean_unit == "%" else f"{val_txt} {clean_unit}"
+
+    def _format_entry_bullet(entry: CatalogMetricEntry) -> str:
         unit = entry.unit
         streak = format_catalog_unbeaten_streak(
             entry.settled_since_best,
@@ -532,19 +543,26 @@ def render_brief_catalog_lines(
             style="brief",
         )
         base_val_unit = (
-            f"{format_catalog_metric_value(entry.baseline_value)} {unit}".strip()
+            _format_val_with_unit(entry.baseline_value, unit)
             if entry.baseline_value is not None
             else ""
         )
         if entry.baseline_value is not None:
-            base_note = f"{base_val_unit}{open_p}{entry.baseline_source}{close_p}"
+            raw_bsrc = (entry.baseline_source or "").strip()
+            clean_bsrc = (
+                raw_bsrc.replace(" (reference)", "，参考" if is_zh else ", reference")
+                if raw_bsrc
+                else ""
+            )
+            base_note = f"{base_val_unit}{open_p}{clean_bsrc}{close_p}"
         elif entry.baseline_settled:
             base_note = "#0 未测此项" if is_zh else "not measured on #0"
         else:
             base_note = "待 #0 实验" if is_zh else "pending #0"
         ref_clause = ""
+        ref_only_note = ""
         if entry.best_reference_value is not None and entry.best_reference_source is not None:
-            ref_val = f"{format_catalog_metric_value(entry.best_reference_value)} {unit}".strip()
+            ref_val = _format_val_with_unit(entry.best_reference_value, unit)
             ref_delta = (
                 (
                     f"，较基线 {entry.best_reference_vs_baseline}"
@@ -554,12 +572,13 @@ def render_brief_catalog_lines(
                 if entry.best_reference_vs_baseline
                 else ""
             )
-            ref_prefix = "；另有快筛待全量转正 " if is_zh else "; unverified reference "
-            ref_clause = (
-                f"{ref_prefix}{ref_val}{open_p}{entry.best_reference_source}{ref_delta}{close_p}"
+            ref_only_note = f"{ref_val}{open_p}{entry.best_reference_source}{ref_delta}{close_p}"
+            ref_prefix = (
+                "；另有阶梯/快筛待正式评测确认 " if is_zh else "; ladder reference "
             )
+            ref_clause = f"{ref_prefix}{ref_only_note}"
         if entry.best_value is not None and entry.best_source is not None:
-            best_val = f"{format_catalog_metric_value(entry.best_value)} {unit}".strip()
+            best_val = _format_val_with_unit(entry.best_value, unit)
             delta_clause = (
                 (
                     f"，较基线 {entry.best_vs_baseline}"
@@ -575,21 +594,43 @@ def render_brief_catalog_lines(
                 + ref_clause
             )
         else:
-            best_note = ("暂无有效实验结果" if is_zh else "no valid run yet") + ref_clause
+            best_note = (
+                ref_only_note
+                if (not entry.is_canonical_series and ref_only_note)
+                else ("暂无正式评测结果" if is_zh else "no canonical run yet") + ref_clause
+            )
 
+        scope_badge = (
+            (f"[作用域: {entry.scope}] " if is_zh else f"[scope: {entry.scope}] ")
+            if entry.scope and entry.scope.lower() != "global"
+            else ""
+        )
         ext_clauses = format_catalog_external_anchor_clauses(entry, is_zh=is_zh)
         ext_suffix = f" | {' | '.join(ext_clauses)}" if ext_clauses else ""
+        best_label_zh = "当前最优" if not entry.is_canonical_series else "当前最强"
+        best_label_en = "Best" if not entry.is_canonical_series else "Strongest"
         if is_zh:
             dir_note = "越高越好" if entry.direction == "higher" else "越低越好"
-            lines.append(
-                f"- `{entry.condition} / {entry.metric}`（{unit}，{dir_note}）："
-                f"初始基线 {base_note} | 当前最强 {best_note}{ext_suffix}"
+            return (
+                f"- {scope_badge}`{entry.condition} / {entry.metric}`（{unit}，{dir_note}）："
+                f"初始基线 {base_note} | {best_label_zh} {best_note}{ext_suffix}"
             )
-        else:
+        return (
+            f"- {scope_badge}`{entry.condition} / {entry.metric}` ({unit}, {entry.direction} is better): "
+            f"Baseline {base_note} | {best_label_en} {best_note}{ext_suffix}"
+        )
+
+    lines: list[str] = ["## 核心指标进展" if is_zh else "## Metric Progress", ""]
+    if canonical_entries:
+        lines.extend(_format_entry_bullet(entry) for entry in canonical_entries)
+    if scoped_entries:
+        if canonical_entries:
+            lines.append("")
             lines.append(
-                f"- `{entry.condition} / {entry.metric}` ({unit}, {entry.direction} is better): "
-                f"Baseline {base_note} | Strongest {best_note}{ext_suffix}"
+                "### 辅助与快筛指标" if is_zh else "### Supporting & Fast-Screen Metrics"
             )
+            lines.append("")
+        lines.extend(_format_entry_bullet(entry) for entry in scoped_entries)
     if len(catalog_entries) > len(shown_catalog):
         omitted_metrics = len(catalog_entries) - len(shown_catalog)
         lines.append(
@@ -899,7 +940,7 @@ def format_budget_brief_line(
     usage: SessionUsageSummary | None,
     is_zh: bool,
 ) -> str | None:
-    """Format remaining time, token, USD, and per-harness budgets concisely when configured."""
+    """Format non-dollar remaining time and token budgets concisely when configured."""
     eff_budget = resolve_effective_session_budget_and_usage(
         session_directory,
         own_usage=usage,
@@ -914,7 +955,6 @@ def format_budget_brief_line(
         else (pool.sample_elapsed_seconds() or 0.0)
     )
     total_usage = effective_usage.total
-    partial_cost = bool(effective_usage.unpriced_models) or total_usage.unpriced_tokens > 0
     clauses: list[str] = []
     if budgets.time_budget is not None:
         remaining_seconds = max(0, round(budgets.time_budget - elapsed_seconds))
@@ -923,84 +963,29 @@ def format_budget_brief_line(
             if is_zh
             else f"time remaining {format_seconds(remaining_seconds)} / {format_seconds(round(budgets.time_budget))}"
         )
-    clauses.extend(
-        format_token_and_cost_budget_clauses(
-            budgets.token_budget,
-            budgets.cost_budget,
-            used_tokens=total_usage.total_tokens if total_usage is not None else 0,
-            used_cost_usd=total_usage.cost_usd if total_usage is not None else 0.0,
-            has_cost=total_usage is not None and total_usage.has_cost,
-            partial_cost=partial_cost,
-            is_zh=is_zh,
+    if budgets.token_budget is not None:
+        used_tokens = total_usage.total_tokens if total_usage is not None else 0
+        rem_tokens = max(0, budgets.token_budget - used_tokens)
+        clauses.append(
+            f"Token 剩余 {format_token_count(rem_tokens)} / {format_token_count(budgets.token_budget)}"
+            if is_zh
+            else f"tokens remaining {format_token_count(rem_tokens)} / {format_token_count(budgets.token_budget)}"
         )
-    )
     by_harness = normalize_harness_usage_map(effective_usage.by_harness)
     for harness_key, spec in budgets.harness_budgets.items():
+        if spec.token_budget is None:
+            continue
         harness_usage = by_harness.get(harness_key)
-        harness_parts = format_token_and_cost_budget_clauses(
-            spec.token_budget,
-            spec.cost_budget,
-            used_tokens=harness_usage.total_tokens if harness_usage is not None else 0,
-            used_cost_usd=harness_usage.cost_usd if harness_usage is not None else 0.0,
-            has_cost=harness_usage is not None and harness_usage.has_cost,
-            partial_cost=harness_usage is not None and harness_usage.unpriced_tokens > 0,
-            is_zh=is_zh,
+        used_h_tokens = harness_usage.total_tokens if harness_usage is not None else 0
+        rem_h_tokens = max(0, spec.token_budget - used_h_tokens)
+        clauses.append(
+            f"{harness_key}: Token 剩余 {format_token_count(rem_h_tokens)} / {format_token_count(spec.token_budget)}"
+            if is_zh
+            else f"{harness_key}: tokens remaining {format_token_count(rem_h_tokens)} / {format_token_count(spec.token_budget)}"
         )
-        if harness_parts:
-            separator = "、" if is_zh else ", "
-            clauses.append(f"{harness_key}: {separator.join(harness_parts)}")
     if not clauses:
         return None
     return ("预算余量：" if is_zh else "Budget status: ") + " | ".join(clauses)
-
-
-def format_token_and_cost_budget_clauses(
-    token_budget: int | None,
-    cost_budget: float | None,
-    *,
-    used_tokens: int,
-    used_cost_usd: float,
-    has_cost: bool,
-    partial_cost: bool,
-    is_zh: bool,
-) -> list[str]:
-    """Format token and USD cost budget remaining clauses for whole-task or per-harness specs."""
-    parts: list[str] = []
-    if token_budget is not None:
-        remaining_tokens = max(0, token_budget - used_tokens)
-        parts.append(
-            f"Token 剩余 {format_token_count(remaining_tokens)} / {format_token_count(token_budget)}"
-            if is_zh
-            else f"tokens remaining {format_token_count(remaining_tokens)} / {format_token_count(token_budget)}"
-        )
-    if cost_budget is not None:
-        parts.append(
-            format_cost_budget_clause(
-                compute_cost_budget_remaining(
-                    cost_budget,
-                    used_tokens=used_tokens,
-                    used_cost_usd=used_cost_usd,
-                    has_cost=has_cost,
-                    partial_cost=partial_cost,
-                ),
-                is_zh=is_zh,
-            )
-        )
-    return parts
-
-
-def format_cost_budget_clause(cost_status: CostBudgetRemaining, *, is_zh: bool) -> str:
-    """Format one whole-task or per-harness USD cost budget clause with honest unpriced bounds."""
-    budget_label = format_usd(cost_status.budget_usd)
-    if cost_status.remaining_usd is not None:
-        remaining_label = format_usd(cost_status.remaining_usd)
-        remaining_text = f"<={remaining_label}" if cost_status.partial else remaining_label
-        return (
-            f"费用剩余 {remaining_text} / {budget_label}"
-            if is_zh
-            else f"cost remaining {remaining_text} / {budget_label}"
-        )
-    return f"费用上限 {budget_label}" if is_zh else f"cost budget {budget_label}"
 
 
 def render_synthesis_reference_lines(
@@ -1070,7 +1055,7 @@ def render_synthesis_reference_lines(
     unabsorbed_mature_nodes = [*unabsorbed.stepping_stones, *unabsorbed.orthogonal_mature]
     unabsorbed_reusable_retired = list(unabsorbed.reusable_retired)
     if pool is not None and unabsorbed_reusable_retired:
-        from forersi.workflow_runtimes.workspace_reclamation import resolve_parent_checkout_source
+        from forersi.workflow_runtimes.workspaces.reclamation import resolve_parent_checkout_source
 
         unabsorbed_reusable_retired = [
             it
@@ -1100,7 +1085,9 @@ def render_synthesis_reference_lines(
         if is_populated_checkout_directory(leaf.code_workspace_path):
             parts.append("代码可用" if is_zh else "live checkout")
         elif pool is not None and leaf.exploration_id is not None:
-            from forersi.workflow_runtimes.git_lineage import resolve_node_snapshot_ref
+            from forersi.workflow_runtimes.exploration_pool.git_lineage import (
+                resolve_node_snapshot_ref,
+            )
 
             if resolve_node_snapshot_ref(pool, leaf.exploration_id) is not None:
                 parts.append("Git 快照可重建" if is_zh else "git snapshot")
@@ -1129,20 +1116,32 @@ def render_synthesis_reference_lines(
         shown_unabs = unabsorbed_mature_nodes[:MAX_FRONTIER_UNMERGED_LEAVES]
         unabs_tags = ", ".join(
             f"`#{it.exploration_id}` ({it.name}{leaf_source_tag(it)}"
-            + (f"; {'; '.join(it.reusable_contributions[:2])}" if it.reusable_contributions else "")
+            + (
+                f"; {compact_report_cell('; '.join(it.reusable_contributions[:2]), max_chars=96)}"
+                if it.reusable_contributions
+                else ""
+            )
             + ")"
             for it in shown_unabs
         )
         if len(unabsorbed_mature_nodes) > len(shown_unabs):
             extra_unabs = len(unabsorbed_mature_nodes) - len(shown_unabs)
             unabs_tags += f" 等另 {extra_unabs} 个" if is_zh else f" (+{extra_unabs} more)"
+        leader_ref_zh = (
+            "基线 `#0`" if primary_leader_id == BASELINE_ID else f"当前领跑主干 `#{primary_leader_id}`"
+        )
+        leader_ref_en = (
+            "baseline `#0`"
+            if primary_leader_id == BASELINE_ID
+            else f"current leader `#{primary_leader_id}`"
+        )
         if is_zh:
             out.append(
-                f"- 尚未并入当前领跑主干 `#{primary_leader_id}` 祖先链的可吸纳成熟垫脚石或正交分支：{unabs_tags}。可直接传入 `parent_exploration_ids` 合流吸纳（将选定的开发起点排在首位），或单独基于它们分叉继续深挖。"
+                f"- 尚未并入{leader_ref_zh}的成熟垫脚石或正交分支：{unabs_tags}。可直接传入 `parent_exploration_ids` 合流吸纳（将选定的开发起点排在首位），或单独基于它们分叉继续深挖。"
             )
         else:
             out.append(
-                f"- Unabsorbed mature stepping stones and orthogonal branches (not yet in current leader `#{primary_leader_id}` ancestry): {unabs_tags}. "
+                f"- Unabsorbed mature stepping stones and orthogonal branches (not yet merged into {leader_ref_en}): {unabs_tags}. "
                 "Pass directly in `parent_exploration_ids` to absorb (placing your chosen starting checkout base first) or branch from them directly."
             )
     elif len(unmerged_leaves) >= 2:
@@ -1380,7 +1379,10 @@ def render_shared_infrastructure_lines(
         "",
     ]
     for entry in shown:
-        desc = compact_report_cell(entry.summary or entry.title, max_chars=140)
+        raw_desc = (entry.summary or "").strip()
+        if not raw_desc and entry.title.strip() != entry.path.name:
+            raw_desc = entry.title.strip()
+        desc = compact_report_cell(raw_desc, max_chars=140) if raw_desc else ""
         out.append(f"- `{entry.key}`: {desc}" if desc else f"- `{entry.key}`")
     if len(reusable_global) > len(shown):
         omitted = len(reusable_global) - len(shown)
@@ -1393,6 +1395,42 @@ def render_shared_infrastructure_lines(
     return out
 
 
+def _find_pending_knowledge_review_summary(
+    session_directory: Path,
+) -> tuple[Path, list[str], str] | None:
+    """Return `(pending_dir, changed_files, interrupted_reason)` when precheck-passed cards await blind review."""
+    from forersi.config import WorkflowConfig
+
+    candidates = (
+        session_directory
+        / WorkflowConfig.SUBWORKFLOWS_DIR_NAME
+        / "sidecar-knowledge-live"
+        / WorkflowConfig.RUNTIME_DIR_NAME
+        / WorkflowConfig.WORKFLOW_RUNTIME_DIR_NAME
+        / "pending_review"
+        / "manifest.json",
+        session_directory
+        / WorkflowConfig.RUNTIME_DIR_NAME
+        / WorkflowConfig.WORKFLOW_RUNTIME_DIR_NAME
+        / "pending_review"
+        / "manifest.json",
+    )
+    for manifest_path in candidates:
+        if not manifest_path.is_file():
+            continue
+        try:
+            raw = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, json.JSONDecodeError):
+            continue
+        if not isinstance(raw, Mapping):
+            continue
+        changed = [str(item).strip() for item in (raw.get("changed_files") or ()) if str(item).strip()]
+        if changed:
+            reason = str(raw.get("interrupted_reason") or "").strip()
+            return manifest_path.parent, changed, reason
+    return None
+
+
 def render_knowledge_index_lines(
     knowledge_store: KnowledgeStore,
     *,
@@ -1403,7 +1441,8 @@ def render_knowledge_index_lines(
     """Render a compact path-and-title index of session `knowledge/` and mounted knowledge entries."""
     session_entries = knowledge_store.list_session()
     mounted_entries = knowledge_store.list_packages()
-    if not (session_entries or mounted_entries):
+    pending_review = _find_pending_knowledge_review_summary(session_directory)
+    if not (session_entries or mounted_entries or pending_review):
         return []
     if max_entries <= 0:
         total_entries = len(session_entries) + len(mounted_entries)
@@ -1442,6 +1481,33 @@ def render_knowledge_index_lines(
                 f"- （其余 {omitted} 条已折叠，详见 `{idx_rel}`）"
                 if is_zh
                 else f"- ({omitted} earlier entries omitted; see `{idx_rel}`)"
+            )
+
+    if pending_review is not None:
+        pending_dir, changed_files, _ = pending_review
+        rel_pending = relative_posix_path(pending_dir / "candidate_files", session_directory)
+        cards = [f for f in changed_files if f.endswith(".md") and not f.endswith("/code_refs.md")]
+        preview_list = ", ".join(f"`{f}`" for f in (cards or changed_files)[:4])
+        extra_n = max(0, len(cards or changed_files) - 4)
+        if is_zh:
+            extra_txt = (
+                f" 等 {len(changed_files)} 个文件"
+                if (extra_n > 0 or len(changed_files) > len(cards))
+                else ""
+            )
+        elif extra_n > 0:
+            extra_txt = f" (+{extra_n} more; {len(changed_files)} files total)"
+        elif len(changed_files) > len(cards):
+            extra_txt = f" ({len(changed_files)} files total)"
+        else:
+            extra_txt = ""
+        if is_zh:
+            out.append(
+                f"- [待盲审暂存] 已过确定性预检但盲审中途遇停机保留于 `{rel_pending}/`（未计入正式已审卡，`forersi resume` 自动零重写续审）：{preview_list}{extra_txt}"
+            )
+        else:
+            out.append(
+                f"- [pending blind review] Precheck-passed candidate staged at `{rel_pending}/` after interruption before Checker verdict (not promoted into approved `knowledge/`; `forersi resume` completes blind review at 0 re-authoring tokens): {preview_list}{extra_txt}"
             )
 
     if mounted_entries:

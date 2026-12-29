@@ -1,12 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""DeepSeek MLA associative matrix absorption equivalence, crossover router, and Split-KV planner.
+"""DeepSeek MLA associative matrix absorption, Roofline router, L2 V-expand gate, and Split-KV planner.
 
 Execution flow:
     Compressed paged KV [L_ctx, d_c + d_r] + query [s_q, H, d_nope + d_r]
       --> choose_mla_execution_path(s_q, L_ctx)
             +-- s_q < crossover (~171) --> absorbed_mla_forward (128:1 MQA directly on 576-dim KV)
+            |                              + evaluate_value_expand_l2_gate (T <= T_max(C_L2))
             +-> s_q >= crossover       --> unabsorbed_mla_forward (3.4x cheaper quadratic FLOPs)
 """
 
@@ -20,8 +21,10 @@ import numpy as np
 __all__ = [
     "MlaDimensions",
     "MlaRouteDecision",
+    "ValueExpandL2Gate",
     "absorbed_mla_forward",
     "choose_mla_execution_path",
+    "evaluate_value_expand_l2_gate",
     "plan_flashmla_split_kv",
     "unabsorbed_mla_forward",
 ]
@@ -29,7 +32,7 @@ __all__ = [
 
 @dataclass(frozen=True, slots=True)
 class MlaDimensions:
-    """Canonical DeepSeek-V2/V3 Multi-Head Latent Attention dimensions."""
+    """Canonical Multi-Head Latent Attention dimensions."""
 
     num_heads: int = 128
     dc_kv: int = 512
@@ -49,6 +52,17 @@ class MlaRouteDecision:
     absorbed_attention_ai: float
 
 
+@dataclass(frozen=True, slots=True)
+class ValueExpandL2Gate:
+    """L2 cache working-set check for absorbed `[H_local, T, d_v]` BF16 value-expand quantization."""
+
+    num_tokens: int
+    working_set_bytes: int
+    cross_head_stride_bytes: int
+    max_safe_tokens: int
+    fits_l2_gate: bool
+
+
 def choose_mla_execution_path(
     dims: MlaDimensions,
     *,
@@ -61,13 +75,7 @@ def choose_mla_execution_path(
     peak_flops_per_s: float = 300e12,
     hbm_bw_bytes_per_s: float = 3.0e12,
 ) -> MlaRouteDecision:
-    """Select `'absorbed_mqa'` vs `'unabsorbed_mha'` from complete Roofline FLOPs and HBM bytes.
-
-    Flow:
-        count absorbed FLOPs & HBM reads (compressed KV + W_UK/W_UV weights)
-          --> count unabsorbed FLOPs & HBM reads/writes (compressed KV + weights + materialized KV)
-          --> compare max(FLOPs / pi_peak, Bytes / beta_mem) across both paths
-    """
+    """Select `'absorbed_mqa'` vs `'unabsorbed_mha'` from complete Roofline FLOPs and HBM bytes."""
     sq = float(query_tokens_per_seq)
     lkv = float(total_kv_len)
     bs = float(batch_seqs)
@@ -104,6 +112,30 @@ def choose_mla_execution_path(
         unabsorbed_time_ms=t_unabs_ms,
         absorbed_total_ai=total_ai,
         absorbed_attention_ai=attn_ai,
+    )
+
+
+def evaluate_value_expand_l2_gate(
+    num_tokens: int,
+    *,
+    local_heads: int = 64,
+    v_head_dim: int = 256,
+    l2_cache_bytes: int = 8 * 1024 * 1024,
+    l2_working_set_fraction: float = 0.5,
+) -> ValueExpandL2Gate:
+    """Evaluate `[H_local, T, d_v]` BF16 working set against hardware `l2_cache_bytes`."""
+    if num_tokens < 0 or local_heads <= 0 or v_head_dim <= 0 or l2_cache_bytes <= 0:
+        raise ValueError("num_tokens must be >= 0 and head/cache dimensions must be positive.")
+    bytes_per_token = 2 * local_heads * v_head_dim
+    max_safe = max(1, int((l2_cache_bytes * l2_working_set_fraction) // bytes_per_token))
+    stride_h = 2 * num_tokens * v_head_dim
+    total_bytes = local_heads * stride_h
+    return ValueExpandL2Gate(
+        num_tokens=num_tokens,
+        working_set_bytes=total_bytes,
+        cross_head_stride_bytes=stride_h,
+        max_safe_tokens=max_safe,
+        fits_l2_gate=(0 < num_tokens <= max_safe),
     )
 
 

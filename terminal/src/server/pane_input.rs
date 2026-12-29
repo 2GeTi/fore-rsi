@@ -190,7 +190,7 @@ pub(super) fn apply_terminal_attach_input(
 ) -> Result<(), String> {
     let non_empty = !data.is_empty();
     runtime.scroll_reset();
-    let result = if let Some(text) = crate::raw_input::complete_text_bracketed_paste(&data) {
+    let result = if let Some(text) = crate::input::raw_input::complete_text_bracketed_paste(&data) {
         runtime
             .try_send_paste(text.to_owned())
             .map_err(|err| format!("terminal attach paste failed: {err}"))
@@ -307,7 +307,7 @@ pub(super) fn apply_client_terminal_input_events(
         }
 
         match event.to_raw_input_event() {
-            crate::raw_input::RawInputEvent::Key(key) => {
+            crate::input::raw_input::RawInputEvent::Key(key) => {
                 let key_event = key.as_key_event();
                 if host_page_keys
                     && matches!(key_event.code, KeyCode::PageUp | KeyCode::PageDown)
@@ -340,7 +340,7 @@ pub(super) fn apply_client_terminal_input_events(
                     }
                 }
             }
-            crate::raw_input::RawInputEvent::Text(text) => {
+            crate::input::raw_input::RawInputEvent::Text(text) => {
                 runtime.scroll_reset();
                 let non_empty = !text.as_str().is_empty();
                 runtime
@@ -351,7 +351,7 @@ pub(super) fn apply_client_terminal_input_events(
                     *keyboard_forwarded = true;
                 }
             }
-            crate::raw_input::RawInputEvent::Paste(text) => {
+            crate::input::raw_input::RawInputEvent::Paste(text) => {
                 runtime.scroll_reset();
                 let non_empty = !text.is_empty();
                 runtime
@@ -361,14 +361,14 @@ pub(super) fn apply_client_terminal_input_events(
                     runtime.record_user_input();
                 }
             }
-            crate::raw_input::RawInputEvent::Mouse(_)
-            | crate::raw_input::RawInputEvent::OuterFocusGained
-            | crate::raw_input::RawInputEvent::OuterFocusLost
-            | crate::raw_input::RawInputEvent::HostDefaultColor { .. }
-            | crate::raw_input::RawInputEvent::HostPaletteColors { .. }
-            | crate::raw_input::RawInputEvent::HostColorSchemeChanged(_)
-            | crate::raw_input::RawInputEvent::HostCellSizeReport { .. }
-            | crate::raw_input::RawInputEvent::Unsupported => {
+            crate::input::raw_input::RawInputEvent::Mouse(_)
+            | crate::input::raw_input::RawInputEvent::OuterFocusGained
+            | crate::input::raw_input::RawInputEvent::OuterFocusLost
+            | crate::input::raw_input::RawInputEvent::HostDefaultColor { .. }
+            | crate::input::raw_input::RawInputEvent::HostPaletteColors { .. }
+            | crate::input::raw_input::RawInputEvent::HostColorSchemeChanged(_)
+            | crate::input::raw_input::RawInputEvent::HostCellSizeReport { .. }
+            | crate::input::raw_input::RawInputEvent::Unsupported => {
                 return Err("non-pane input reached targeted pane input".to_owned());
             }
         }

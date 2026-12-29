@@ -17,9 +17,9 @@ use crate::protocol::{
     self, ClientMessage, RenderEncoding, ServerMessage, MAX_FRAME_SIZE, PROTOCOL_VERSION,
 };
 
-#[cfg(unix)]
-use super::terminal_setup::is_ssh_session;
 use super::{shell, ClientError};
+#[cfg(unix)]
+use crate::client::host::terminal_setup::is_ssh_session;
 
 /// Time to wait for the server's Welcome reply during the handshake.
 ///

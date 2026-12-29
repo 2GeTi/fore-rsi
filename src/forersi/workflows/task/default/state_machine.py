@@ -15,13 +15,13 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any
 
-from forersi.workflow_runtimes.experiment_report import ExecutionMode
+from forersi.workflow_runtimes.evaluation.report import ExecutionMode
 from forersi.workflow_runtimes.state_graph import StateGraph, StepSpec
 
 from .checkpoint import EvaluationMode, NextAction, TargetProfileStudyMode
 
 if TYPE_CHECKING:
-    from .tools import ExplorerAgent
+    from .explorer_agent import ExplorerAgent
 
 __all__ = [
     "EXPERIMENTER_STATE_GRAPH",
@@ -279,6 +279,8 @@ class ExplorerSlot:
     study_mode: TargetProfileStudyMode | None = None
     active_item_id: str | None = None
     continuation_parent_id: str | None = None
+    scratch_workspace_path: str | None = None
+    scratch_parent_id: str | None = None
     suggested_direction: str | None = None
     feedback: str | None = None
     prose_fix_used: bool = False

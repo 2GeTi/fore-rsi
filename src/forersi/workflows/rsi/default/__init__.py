@@ -6,7 +6,7 @@
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from forersi.workflow_runtimes.knowledge import resolve_builtin_knowledge_dir
+from forersi.workflow_runtimes.knowledge.resolver import resolve_builtin_knowledge_dir
 
 if TYPE_CHECKING:
     from .workflow import RsiDefaultWorkflow

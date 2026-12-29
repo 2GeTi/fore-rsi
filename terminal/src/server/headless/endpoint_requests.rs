@@ -15,8 +15,8 @@ impl HeadlessServer {
             return true;
         }
         let request_id = request.id.clone();
-        if !crate::server::client_commands::supports_client_shell_method(&request.method) {
-            let message = crate::server::client_commands::error_message(
+        if !crate::server::client_io::commands::supports_client_shell_method(&request.method) {
+            let message = crate::server::client_io::commands::error_message(
                 boot_id,
                 request_id,
                 "unsupported_endpoint_command",
@@ -26,7 +26,7 @@ impl HeadlessServer {
             return false;
         }
         if boot_id != self.client_shell_boot_id {
-            let message = crate::server::client_commands::error_message(
+            let message = crate::server::client_io::commands::error_message(
                 boot_id,
                 request_id,
                 "stale_boot",
@@ -44,7 +44,7 @@ impl HeadlessServer {
             };
             self.send_to_client(
                 client_id,
-                crate::server::client_commands::success_message_with_result(
+                crate::server::client_io::commands::success_message_with_result(
                     boot_id,
                     request_id,
                     api::types::ResponseResult::ClientShellSurfaceSet {
@@ -56,7 +56,7 @@ impl HeadlessServer {
             return changed;
         }
         if client.shell_endpoint_command_in_flight {
-            let message = crate::server::client_commands::error_message(
+            let message = crate::server::client_io::commands::error_message(
                 boot_id,
                 request_id,
                 "endpoint_busy",
@@ -66,7 +66,7 @@ impl HeadlessServer {
             return false;
         }
         if !surface_active {
-            let message = crate::server::client_commands::error_message(
+            let message = crate::server::client_io::commands::error_message(
                 boot_id,
                 request_id,
                 "surface_inactive",
@@ -82,14 +82,14 @@ impl HeadlessServer {
         );
         request.id = api_request_id.clone();
         let (respond_to, response_rx) = std::sync::mpsc::channel();
-        if let Err(err) = crate::server::client_commands::spawn_response_waiter(
+        if let Err(err) = crate::server::client_io::commands::spawn_response_waiter(
             client_id,
             boot_id.clone(),
             request_id.clone(),
             response_rx,
             self.server_event_tx.clone(),
         ) {
-            let message = crate::server::client_commands::error_message(
+            let message = crate::server::client_io::commands::error_message(
                 boot_id,
                 request_id,
                 "server_unavailable",

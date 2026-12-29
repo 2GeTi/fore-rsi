@@ -74,7 +74,9 @@ mod tests {
         );
         for operation in Method::OPERATIONS {
             assert_eq!(
-                crate::server::client_commands::supports_client_shell_method_name(operation.name),
+                crate::server::client_io::commands::supports_client_shell_method_name(
+                    operation.name
+                ),
                 operation.client_shell
             );
         }

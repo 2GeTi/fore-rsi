@@ -1112,7 +1112,8 @@ fn local_escape(source_state: &str) {
 #[test]
 fn local_selection_abandons_every_unfinished_remote_handoff_phase() {
     use crate::client::{
-        endpoint_commands::EndpointCommands, shell_runtime::begin_endpoint_activation, ClientState,
+        host::endpoint_commands::EndpointCommands, shell_runtime::begin_endpoint_activation,
+        ClientState,
     };
     for phase in ["release", "target", "rollback", "restore"] {
         let (shell, mut endpoints, local_sent, _remote_sent) = shell_and_registry();
@@ -1221,7 +1222,7 @@ fn local_selection_abandons_every_unfinished_remote_handoff_phase() {
 #[test]
 fn local_selection_waits_for_fresh_metadata_without_abandoning_remote() {
     use crate::client::{
-        endpoint_commands::EndpointCommands,
+        host::endpoint_commands::EndpointCommands,
         shell_runtime::{begin_endpoint_activation, take_ready_local_activation},
         ClientLoopEvent, ClientState,
     };
@@ -1349,7 +1350,8 @@ fn local_selection_waits_for_fresh_metadata_without_abandoning_remote() {
 #[test]
 fn newer_remote_selection_cancels_deferred_local_selection() {
     use crate::client::{
-        endpoint_commands::EndpointCommands, shell_runtime::begin_endpoint_activation, ClientState,
+        host::endpoint_commands::EndpointCommands, shell_runtime::begin_endpoint_activation,
+        ClientState,
     };
     let (shell, mut endpoints, _, _) = shell_and_registry();
     let mut state = ClientState::test_new();
@@ -1386,7 +1388,8 @@ fn newer_remote_selection_cancels_deferred_local_selection() {
 fn notification_successor_replay_rejects_a_restarted_destination() {
     use crate::client::shell::ClientEndpointFocusTarget;
     use crate::client::{
-        endpoint_commands::EndpointCommands, shell_runtime::begin_endpoint_activation, ClientState,
+        host::endpoint_commands::EndpointCommands, shell_runtime::begin_endpoint_activation,
+        ClientState,
     };
     for destination_boot in ["local-boot", "replacement-boot"] {
         let (shell, mut endpoints, local_sent, remote_sent) = shell_and_registry();
@@ -1533,8 +1536,8 @@ fn rollback_keeps_the_latest_intent_even_when_it_returns_to_the_target() {
 fn notification_click_on_remote_source_supersedes_a_handoff() {
     use crate::client::shell::{ClientEndpointFocusTarget, ClientSystemNotificationTarget};
     use crate::client::{
-        endpoint_commands::EndpointCommands,
         events::ClientLoopEvent,
+        host::endpoint_commands::EndpointCommands,
         shell_runtime::{begin_endpoint_activation, dispatch_client_shell_actions},
         ClientState,
     };

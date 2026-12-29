@@ -18,27 +18,16 @@ from forersi.config import user_state_dir
 from forersi.utils.paths import write_private_text
 
 __all__ = [
-    "AsyncBlockingChain",
-    "CadenceParameterFact",
-    "CapacityBoundaryProfile",
-    "CapacityBoundaryRow",
-    "CapacityFindingKind",
     "ContextDocument",
-    "ContinuousWindowByteProfile",
     "ConversationContinuityKind",
-    "LatchClosureFinding",
-    "LatchClosureStatus",
     "LifecycleEntrypoint",
     "LifecycleStage",
     "PillarGateStatus",
     "PillarVerdict",
-    "PromptCallSiteBinding",
     "PromptCrossSection",
     "ReferenceRealitySnapshot",
-    "RoleLifecycleSummary",
     "StateGraphSummary",
     "StateStepSummary",
-    "WakeupSubscriptionFact",
     "WorkflowCheckBundle",
     "WorkflowCognitiveCheckResult",
     "format_check_seconds",
@@ -58,20 +47,6 @@ ConversationContinuityKind = Literal[
     "per_invocation_blind_reset",
     "ephemeral_subagent",
     "unconditional_per_turn_reset",
-]
-
-LatchClosureStatus = Literal[
-    "closed",
-    "dead_unwritten_guard",
-    "guarded_step_write_gap",
-    "write_only",
-]
-
-CapacityFindingKind = Literal[
-    "nominal",
-    "mid_run_peer_collapse",
-    "idle_starvation",
-    "exceeds_configured_max",
 ]
 
 _PILLAR_LINE_RE = re.compile(
@@ -122,80 +97,6 @@ class StateGraphSummary:
     is_companion: bool = False
 
 
-@dataclass(frozen=True, slots=True)
-class PromptCallSiteBinding:
-    """One traced Python `render_*_prompt` / `run_step` call site bound to a `.j2` template."""
-
-    template_name: str
-    role_name: str
-    caller_qualname: str
-    source_location: str
-    step_name: str | None
-    passed_keys: tuple[str, ...]
-    literal_overrides: Mapping[str, Any]
-    negated_latch_guards: Mapping[str, str]
-    sticky_true_booleans: tuple[str, ...]
-
-
-@dataclass(frozen=True, slots=True)
-class ContinuousWindowByteProfile:
-    """Turn 1..4 prompt byte profile for a continuous-window role template."""
-
-    role_name: str
-    template_name: str
-    source_location: str
-    continuity_kind: ConversationContinuityKind
-    turn_bytes: tuple[int, int, int, int]
-    repeated_static_bytes: int
-    sticky_uncompacted_keys: tuple[str, ...]
-
-
-@dataclass(frozen=True, slots=True)
-class LatchClosureFinding:
-    """Read/write closure record for one boolean latch on a checkpoint, driver, or workflow."""
-
-    owner_name: str
-    field_name: str
-    default_repr: str
-    read_locations: tuple[str, ...]
-    write_locations: tuple[str, ...]
-    status: LatchClosureStatus
-    detail: str
-
-
-@dataclass(frozen=True, slots=True)
-class CapacityBoundaryRow:
-    """One finite-domain evaluation point of a concurrency slot-capacity pure function."""
-
-    scenario: str
-    inputs_repr: str
-    active_slots: int
-    finding_kind: CapacityFindingKind
-    detail: str
-
-
-@dataclass(frozen=True, slots=True)
-class CapacityBoundaryProfile:
-    """Finite-domain boundary valuation summary for one workflow concurrency capacity function."""
-
-    function_name: str
-    source_location: str
-    rows: tuple[CapacityBoundaryRow, ...]
-
-
-@dataclass(frozen=True, slots=True)
-class AsyncBlockingChain:
-    """Reachable synchronous blocking sink from an `async def` without `asyncio.to_thread`."""
-
-    entry_async_fn: str
-    entry_location: str
-    sink_call: str
-    sink_location: str
-    call_chain: tuple[str, ...]
-    loop_amplified: bool
-    severity: Literal["violation", "advisory"]
-
-
 LifecycleStage = Literal[
     "1_cold_start_bootstrap",
     "2_steady_state_dispatch",
@@ -217,7 +118,7 @@ class LifecycleEntrypoint:
 
 @dataclass(frozen=True, slots=True)
 class PromptCrossSection:
-    """100% unfolded rendered prompt view bound to real call-site overrides."""
+    """100% unfolded rendered prompt view for one workflow role template."""
 
     role_name: str
     template_name: str
@@ -225,7 +126,6 @@ class PromptCrossSection:
     step_name: str | None
     expected_tools: tuple[str, ...]
     rendered_text: str
-    call_site_location: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -240,51 +140,6 @@ class ContextDocument:
     line_count: int
     clipped: bool = False
     priority_rank: int = 5
-
-
-@dataclass(frozen=True, slots=True)
-class CadenceParameterFact:
-    """Numeric cadence or rotation threshold extracted from a workflow Pydantic config model."""
-
-    owner_model: str
-    field_name: str
-    default_repr: str
-    constraints_repr: str
-    source_location: str
-
-
-@dataclass(frozen=True, slots=True)
-class RoleLifecycleSummary:
-    """Static conversation continuity and cadence profile for one role loop."""
-
-    controller_id: str
-    scope_name: str
-    role_name: str
-    agent_class_name: str
-    is_companion: bool
-    continuity_kind: ConversationContinuityKind
-    reset_call_sites: tuple[str, ...]
-    rotation_call_sites: tuple[str, ...]
-    concurrency_driver: str
-    cadence_parameters: tuple[CadenceParameterFact, ...]
-
-
-@dataclass(frozen=True, slots=True)
-class WakeupSubscriptionFact:
-    """One wakeup trigger condition extracted from a role controller's wait/monitor path."""
-
-    controller_id: str
-    signal_family: Literal[
-        "lineage_retirement",
-        "inflight_pulse",
-        "peer_controller_event",
-        "frontier_stall_streak",
-        "periodic_timer",
-        "lifecycle_or_stop",
-    ]
-    signal_detail: str
-    effective_gate_expr: str
-    source_location: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -372,11 +227,6 @@ class WorkflowCheckBundle:
     branches_checked: int
     mcp_schemas: Mapping[str, Mapping[str, Mapping[str, Any]]]
     state_graphs: tuple[StateGraphSummary, ...]
-    call_site_bindings: tuple[PromptCallSiteBinding, ...]
-    window_byte_profiles: tuple[ContinuousWindowByteProfile, ...]
-    latch_findings: tuple[LatchClosureFinding, ...]
-    capacity_profiles: tuple[CapacityBoundaryProfile, ...]
-    async_blocking_chains: tuple[AsyncBlockingChain, ...]
     lifecycle_entrypoints: tuple[LifecycleEntrypoint, ...]
     cross_sections: tuple[PromptCrossSection, ...]
     violations: tuple[str, ...]
@@ -386,8 +236,6 @@ class WorkflowCheckBundle:
     task_text: str | None = None
     task_path: Path | None = None
     context_documents: tuple[ContextDocument, ...] = ()
-    role_lifecycles: tuple[RoleLifecycleSummary, ...] = ()
-    wakeup_subscriptions: tuple[WakeupSubscriptionFact, ...] = ()
     navigation_index_markdown: str = ""
     prompt_growth_markdown: str = ""
 
@@ -619,15 +467,9 @@ def format_static_check_report(bundle: WorkflowCheckBundle) -> str:
         (
             f"Templates verified: {bundle.templates_checked} "
             f"({bundle.branches_checked} conditional branches) | "
+            f"State graphs: {len(bundle.state_graphs)} | "
             f"MCP tools verified: {total_tools} | "
             f"Cross-sections rendered: {len(bundle.cross_sections)}"
-        ),
-        (
-            f"Static compiler probes: {len(bundle.call_site_bindings)} call-site bindings | "
-            f"{len(bundle.latch_findings)} state latches | "
-            f"{len(bundle.capacity_profiles)} capacity functions | "
-            f"{len(bundle.role_lifecycles)} role loops "
-            f"({len(bundle.wakeup_subscriptions)} wakeup triggers)"
         ),
     ]
     if bundle.coupled_inner_bundle is not None:

@@ -14,18 +14,30 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from uuid import UUID
 
+from loguru import logger
 from mcp.server.mcpserver.exceptions import ToolError
 
-from forersi.agent_runtimes.account_profiles import resolve_host_home
+from forersi.agent_runtimes.account_profiles import (
+    resolve_host_home,
+)
+from forersi.agent_runtimes.antigravity.telemetry.usage import (
+    discover_agy_descendant_ids,
+    find_agy_transcript,
+)
 from forersi.agent_runtimes.ephemeral import (
     DEFAULT_EPHEMERAL_TIMEOUT_SECONDS,
     EphemeralSubagentResult,
     iter_jsonl_dicts,
     run_headless_cli,
 )
-from forersi.agent_runtimes.pricing import float_field, int_field
+from forersi.agent_runtimes.usage.pricing import float_field, int_field
+from forersi.sessions.location import is_isolated_session_cwd
 from forersi.sessions.manager import immediate_sqlite_transaction
-from forersi.workflow_runtimes.session_location import is_isolated_session_cwd
+from forersi.workflow_runtimes.knowledge.skills import (
+    agy_isolated_homes_root,
+    remove_isolated_agy_home,
+    stage_isolated_agy_home,
+)
 
 from .auth_gate import (
     AGY_AUTH_WAIT_TIMEOUT_SECONDS,
@@ -36,7 +48,6 @@ from .auth_gate import (
 from .customizations import materialize_agy_ephemeral_workspace
 from .native_status import stage_agy_script, stage_windows_runner
 from .turn_events import EPHEMERAL_DENY_REASON_ENV, EPHEMERAL_ID_FILE_ENV
-from .usage import discover_agy_descendant_ids, find_agy_transcript
 
 __all__ = [
     "READ_ONLY_DENIED_TOOLS",
@@ -101,8 +112,16 @@ async def run_agy_ephemeral_subagent(
             --> `finally`: `delete_agy_conversations` removes `.db`/`.pb`, `brain/<uuid>`, & SQLite rows
     """
     session_ids: set[str] = set()
-    with TemporaryDirectory(prefix="forersi-agy-sub-") as tmp:
+    host_home = resolve_host_home().resolve()
+    ephemeral_homes_parent = agy_isolated_homes_root(home=host_home) / "_ephemeral"
+    ephemeral_homes_parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with (
+        TemporaryDirectory(prefix="forersi-agy-sub-") as tmp,
+        TemporaryDirectory(prefix="home-", dir=str(ephemeral_homes_parent)) as home_tmp,
+    ):
         tmp_dir = Path(tmp)
+        home_tmp_dir = Path(home_tmp)
+        isolated_home: Path | None = None
         cid_file = tmp_dir / "conversation.id"
         ephemeral_ws = tmp_dir / "workspace"
         settings_path = tmp_dir / "settings.json"
@@ -125,7 +144,12 @@ async def run_agy_ephemeral_subagent(
         raw_extra_dirs = tuple(
             Path(item).expanduser().resolve() for item in extra_directories if Path(item).exists()
         )
-        if read_only and not raw_extra_dirs:
+        valid_skill_dirs = tuple(
+            Path(item).expanduser().resolve()
+            for item in skill_directories
+            if (Path(item).expanduser() / "SKILL.md").is_file()
+        )
+        if read_only and not raw_extra_dirs and not valid_skill_dirs:
             tool_matcher = ".*"
         elif read_only:
             tool_matcher = "|".join((*denied_tools, *READ_ONLY_DENIED_TOOLS))
@@ -140,7 +164,7 @@ async def run_agy_ephemeral_subagent(
             ephemeral_workspace=ephemeral_ws,
             settings_path=settings_path,
             tool_matcher=tool_matcher,
-            skill_directories=() if read_only else skill_directories,
+            skill_directories=valid_skill_dirs,
             read_only=read_only,
             use_gemini_api_key=use_gemini_key,
         )
@@ -155,63 +179,74 @@ async def run_agy_ephemeral_subagent(
             for key, value in environment.items()
             if not key.startswith("FORERSI_AGY_") and key != "FORERSI_MCP_ADDRESS_FILE"
         }
-        env["FORERSI_AGY_PYTHON"] = sys.executable
-        env["FORERSI_AGY_TURN_HOOK"] = str(staged_hook)
-        env[EPHEMERAL_ID_FILE_ENV] = str(cid_file)
-        if read_only and not resolved_extra_dirs:
-            env[EPHEMERAL_DENY_REASON_ENV] = (
-                "Read-only single-turn mode: all sections, schemas, and files are already "
-                "provided inline in the prompt; respond directly without calling tools."
-            )
-        elif read_only:
-            env[EPHEMERAL_DENY_REASON_ENV] = (
-                "Read-only ephemeral mode: shell commands and file modifications are disabled."
-            )
-        if os.name == "nt":
-            runner_dir = str(stage_windows_runner(staged_hook.parent).parent)
-            current_path = env.get("PATH", "")
-            env["PATH"] = f"{runner_dir}{os.pathsep}{current_path}" if current_path else runner_dir
-
-        use_ephemeral_ws_cwd = read_only or (has_mounted_skills and is_isolated_session_cwd(cwd))
-        add_dir_candidates = (
-            (ephemeral_ws.resolve(), cwd.resolve(), *resolved_extra_dirs)
-            if (use_ephemeral_ws_cwd and not read_only and cwd.exists())
-            else (ephemeral_ws.resolve(), *resolved_extra_dirs)
-        )
-        add_dir_args: list[str] = []
-        for directory in dict.fromkeys(add_dir_candidates):
-            add_dir_args.extend(["--add-dir", str(directory)])
-        cmd = [
-            str(executable),
-            "--input-format",
-            "stream-json",
-            "--output-format",
-            "stream-json",
-            "--dangerously-skip-permissions",
-            *([] if has_mounted_skills else ["--disable-slash-commands"]),
-            *(["--sandbox"] if read_only else []),
-            *add_dir_args,
-            "--settings",
-            str(settings_path),
-            *model_args,
-        ]
-        effective_cwd = ephemeral_ws.resolve() if use_ephemeral_ws_cwd else cwd
-
-        effective_auth_wait = (
-            min(AGY_AUTH_WAIT_TIMEOUT_SECONDS, max(5.0, float(timeout_seconds)))
-            if timeout_seconds is not None
-            else AGY_AUTH_WAIT_TIMEOUT_SECONDS
-        )
+        source_home_raw = env.get("HOME") or env.get("USERPROFILE")
+        source_home = Path(source_home_raw).expanduser() if source_home_raw else host_home
         try:
-            await ensure_agy_headless_auth(
-                executable,
-                env,
-                wait_timeout_seconds=effective_auth_wait,
-            )
-        except RuntimeError as error:
-            raise ToolError(f"Ephemeral `agy -p` failed: {error}") from error
+            isolated_home = stage_isolated_agy_home(source_home, home_tmp_dir)
+            env["FORERSI_HOST_HOME"] = str(host_home)
+            env["HOME"] = str(isolated_home)
+            if os.name == "nt":
+                env["USERPROFILE"] = str(isolated_home)
+            env["FORERSI_AGY_PYTHON"] = sys.executable
+            env["FORERSI_AGY_TURN_HOOK"] = str(staged_hook)
+            env[EPHEMERAL_ID_FILE_ENV] = str(cid_file)
+            if read_only and not resolved_extra_dirs:
+                env[EPHEMERAL_DENY_REASON_ENV] = (
+                    "Read-only single-turn mode: all sections, schemas, and files are already "
+                    "provided inline in the prompt; respond directly without calling tools."
+                )
+            elif read_only:
+                env[EPHEMERAL_DENY_REASON_ENV] = (
+                    "Read-only ephemeral mode: shell commands and file modifications are disabled."
+                )
+            if os.name == "nt":
+                runner_dir = str(stage_windows_runner(staged_hook.parent).parent)
+                current_path = env.get("PATH", "")
+                env["PATH"] = (
+                    f"{runner_dir}{os.pathsep}{current_path}" if current_path else runner_dir
+                )
 
-        try:
+            use_ephemeral_ws_cwd = read_only or (
+                has_mounted_skills and is_isolated_session_cwd(cwd)
+            )
+            add_dir_candidates = (
+                (ephemeral_ws.resolve(), cwd.resolve(), *resolved_extra_dirs)
+                if (use_ephemeral_ws_cwd and not read_only and cwd.exists())
+                else (ephemeral_ws.resolve(), *resolved_extra_dirs)
+            )
+            add_dir_args: list[str] = []
+            for directory in dict.fromkeys(add_dir_candidates):
+                add_dir_args.extend(["--add-dir", str(directory)])
+            cmd = [
+                str(executable),
+                "--input-format",
+                "stream-json",
+                "--output-format",
+                "stream-json",
+                "--dangerously-skip-permissions",
+                *([] if has_mounted_skills else ["--disable-slash-commands"]),
+                *(["--sandbox"] if read_only else []),
+                *add_dir_args,
+                "--settings",
+                str(settings_path),
+                *model_args,
+            ]
+            effective_cwd = ephemeral_ws.resolve() if use_ephemeral_ws_cwd else cwd
+
+            effective_auth_wait = (
+                min(AGY_AUTH_WAIT_TIMEOUT_SECONDS, max(5.0, float(timeout_seconds)))
+                if timeout_seconds is not None
+                else AGY_AUTH_WAIT_TIMEOUT_SECONDS
+            )
+            try:
+                await ensure_agy_headless_auth(
+                    executable,
+                    env,
+                    wait_timeout_seconds=effective_auth_wait,
+                )
+            except RuntimeError as error:
+                raise ToolError(f"Ephemeral `agy -p` failed: {error}") from error
+
             stdout, stderr, code, timed_out = await run_headless_cli(
                 cmd,
                 cwd=effective_cwd,
@@ -229,9 +264,11 @@ async def run_agy_ephemeral_subagent(
             if json_cid is not None:
                 session_ids.add(json_cid)
         finally:
-            # Stage: Remove transient `agy` `.db`, `brain/`, and summary rows even on timeout/cancel.
+            # Stage: Remove transient `agy` `.db`, `brain/`, summary rows, and isolated home links.
             session_ids.update(read_hook_conversation_id(cid_file))
             delete_agy_conversations(session_ids)
+            if isolated_home is not None:
+                remove_isolated_agy_home(isolated_home)
 
     if timed_out:
         return replace(parsed, timed_out=True)
@@ -254,7 +291,10 @@ def delete_agy_conversations(
 ) -> None:
     """Delete Antigravity `.db`/`.pb` files, `brain/<uuid>` links/trees, and SQLite summary rows."""
     # Break import cycle with `.record_file` -> `.usage`.
-    from .record_file import remove_agy_brain_entry
+    from forersi.agent_runtimes.antigravity.telemetry.record_file import (
+        iter_agy_profile_store_roots,
+        remove_agy_brain_entry,
+    )
 
     session_ids: set[str] = set()
     for raw_id in raw_session_ids:
@@ -265,12 +305,19 @@ def delete_agy_conversations(
     session_ids.update(discover_agy_descendant_ids(tuple(session_ids), agy_dir=agy_dir))
 
     native_root = resolve_host_home() / ".gemini"
-    for store in ("antigravity-cli", "antigravity"):
-        store_root = native_root / store
+    store_roots: list[Path] = [
+        *(native_root / store for store in ("antigravity-cli", "antigravity")),
+        *iter_agy_profile_store_roots(),
+    ]
+    for store_root in store_roots:
         conv_root = store_root / "conversations"
         for session_id in session_ids:
             for suffix in (".pb", ".db", ".db-wal", ".db-shm"):
-                (conv_root / f"{session_id}{suffix}").unlink(missing_ok=True)
+                conv_file = conv_root / f"{session_id}{suffix}"
+                try:
+                    conv_file.unlink(missing_ok=True)
+                except OSError as error:
+                    logger.debug("Failed to unlink agy conversation file {}: {}", conv_file, error)
             remove_agy_brain_entry(store_root / "brain" / session_id)
         summaries_db = store_root / "conversation_summaries.db"
         if summaries_db.is_file():

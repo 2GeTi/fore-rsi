@@ -4,17 +4,17 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 #}
 
 Stage 1 (`SCOPE_AND_DESIGN`) for task revision {{ revision }} (`{{ task_file }}`; woke on {{ (wake_reasons | default([])) | human_wake_reasons }}).
-{% if operator_intent_exists is defined and operator_intent_exists %}- Task requirements: `{{ operator_intent_path }}`
+{% if operator_intent_exists is defined and operator_intent_exists %}- Task charter: `{{ operator_intent_path }}`
 {% endif %}{% if coordinator_transcript_paths is defined and coordinator_transcript_paths %}- Coordinator transcript(s): {% for p in coordinator_transcript_paths %}`{{ p }}`{% if not loop.last %}, {% endif %}{% endfor %}
-{% endif %}- Repository root: `{{ repository_root }}` (remote GitHub PR actions {{ "allowed" if (allow_remote_pr_actions | default(false)) else "disabled, keep work local" }}){% if shared_directory is defined and shared_directory %}; optional `<100`-line read-only prototype scratch: `{{ shared_directory }}`{% endif %}
+{% endif %}- Repository root: `{{ repository_root }}` (remote PR actions {{ "allowed" if (allow_remote_pr_actions | default(false)) else "disabled, keep work local" }}){% if shared_directory is defined and shared_directory %}; optional `<100`-line read-only scratch: `{{ shared_directory }}`{% endif %}
 {% if graduation_paths is defined and graduation_paths %}- Upstream graduation handoffs: {{ graduation_paths | human_list(code=true) }}
-{% endif %}{% if principle_paths is defined and principle_paths %}- Topic standards on disk: {{ principle_paths | human_list(code=true) }}
+{% endif %}{% if principle_paths is defined and principle_paths %}- Topic standards: {{ principle_paths | human_list(code=true) }}
 {% endif %}{% if pool_items is defined and pool_items %}- Existing candidates in pool:
 {% for item in pool_items %}  - `#{{ item.exploration_id }}` ({{ item.name }}, status `{{ item.status }}`){% if item.code_workspace_path %} at `{{ item.code_workspace_path }}`{% endif %}
 {% endfor %}{% endif %}{% if feedback is defined and feedback %}
 {{ feedback }}
 {% endif %}
 {% include "principles/periodic_principles_refresh.j2" %}
-1. Read complete target modules (`<= 800` lines in parallel), `rg` callers/consumers across sibling surfaces, `git log -S/-L`, matched topic standards, and any `--reference` transcripts or `upstream_graduation.md`; verify problem existence, single-owner causal layer, official framework idioms, and cross-domain neutrality.
-2. Classify `small_local` vs `major_structural` (on `major_structural` in `evolve` mode, cite `external_primary_references` and compare at least two routes honestly in `route_tradeoffs`), and freeze `planned_slices` (`slice_id`, `target_modules`, `<3s` real-data `fast_probe_command` with zero added `tests/` unit tests, `expected_net_direction`), `superseded_paths_to_delete`, and `verification_plan` (or set `requires_new_worktree_execution=false` with `planned_slices=[]` for pure read-only `audit` / `review_pr`).
+1. Question existence necessity from zero (delete dead wrappers, check scripts, or layers completely to zero lines before simplifying). Read complete target modules (`<= 800` lines in parallel), `rg` callers across sibling surfaces, `git log -S/-L`, matched standards, official framework tutorials, and any `--reference` transcripts or `shared/upstream_graduation.md` (generalizing verified L2 `rsi-default` deltas and host gaps cleanly into core modules without single-task leaks). Verify problem existence, single-owner causal layer, official framework idioms, cross-domain neutrality, and net simplification over `main` with zero regression in stability, knowledge compounding, or real output.
+2. Classify `small_local` vs `major_structural` proportionally (no premature scaffolding; on `major_structural` `evolve`, cite `external_primary_references` and compare >= 2 routes in `route_tradeoffs`). Freeze `planned_slices` (`slice_id`, `target_modules`, real-data counterexample-tested `fast_probe_command` with zero added `tests/` unit tests, `expected_net_direction`), `superseded_paths_to_delete`, and `verification_plan` (or `requires_new_worktree_execution=false`, `planned_slices=[]` for read-only `audit` / `review_pr`).
 3. Explain your blank-sheet diagnosis and subtraction plan plainly in visible prose, then call `{{ step_tool }}` in this same turn.

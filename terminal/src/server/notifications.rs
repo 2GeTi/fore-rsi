@@ -116,13 +116,13 @@ mod tests {
             80,
             live_cwd.clone(),
             0,
-            crate::terminal_theme::TerminalTheme::default(),
+            crate::host_term::theme::TerminalTheme::default(),
             None,
             crate::pane::PaneShellConfig::new("/bin/sh", crate::config::ShellModeConfig::NonLogin),
             &crate::pane::PaneLaunchEnv::default(),
             events,
             std::sync::Arc::new(tokio::sync::Notify::new()),
-            std::sync::Arc::new(crate::render_signal::RenderSignal::new()),
+            std::sync::Arc::new(crate::ui::render_signal::RenderSignal::new()),
         )
         .unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);

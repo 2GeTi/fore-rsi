@@ -27,8 +27,8 @@ from textual.screen import ModalScreen
 from textual.timer import Timer
 from textual.widgets import Button, Static, Tab, Tabs
 
-from forersi.agent_runtimes.usage import SessionUsageSummary
-from forersi.agent_runtimes.usage_store import parse_member_seat_and_generation
+from forersi.agent_runtimes.usage.store import parse_member_seat_and_generation
+from forersi.agent_runtimes.usage.summary import SessionUsageSummary
 from forersi.config import (
     UiLanguage,
     WorkflowConfig,
@@ -41,73 +41,39 @@ from forersi.reporting import (
     Observation,
 )
 from forersi.ui.tui.tui_runner import active_terminal_session_name, inside_forersi_pane
-from forersi.workflow_runtimes.deterministic_evaluator import AUTO_EVAL_AGENT_NAME
-from forersi.workflow_runtimes.exploration_pool import (
-    ExplorationItem,
-    ExplorationPool,
-    SessionProgress,
+from forersi.ui.tui.work_progress.budget.modal import BudgetHarnessModal, BudgetModalOutcome
+from forersi.ui.tui.work_progress.graphs.agent_team_graph import AgentTeamGraph
+from forersi.ui.tui.work_progress.graphs.canvas_view import (
+    HORIZONTAL_WHEEL_CELLS,
+    CanvasPanScrollView,
 )
-from forersi.workflow_runtimes.knowledge_store import KnowledgeEntry
-from forersi.workflow_runtimes.quota_recovery import spawn_detached_session_resume
-from forersi.workflow_runtimes.run_state import WorkflowState
-from forersi.workflow_runtimes.shared_docs import SharedDocEntry
-from forersi.workflow_runtimes.subworkflows import resolve_enclosing_parent_session_dir
-from forersi.workflow_runtimes.task_state import TaskBudgets, TaskStop
-from forersi.workflow_runtimes.watchdog_reports import WatchdogReports
-from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
-
-from .agent_team_graph import AgentTeamGraph
-from .brand_logo import EmptyBrandState
-from .budget_modal import BudgetHarnessModal, BudgetModalOutcome
-from .canvas_view import HORIZONTAL_WHEEL_CELLS, CanvasPanScrollView
-from .charts_view import ProgressChartsView, client_ssh_active, hide_charts_overlay
-from .dag_layout import GraphNode, ProvisionalNode, nodes_equal
-from .detail_widgets import (
+from forersi.ui.tui.work_progress.graphs.charts_view import (
+    ProgressChartsView,
+    client_ssh_active,
+    hide_charts_overlay,
+)
+from forersi.ui.tui.work_progress.graphs.dag_layout import GraphNode, nodes_equal
+from forersi.ui.tui.work_progress.graphs.exploration_graph import ExplorationGraph
+from forersi.ui.tui.work_progress.graphs.sidecar_graphs import (
+    CheckerVerdictNode,
+    KnowledgeCardNode,
+    SidecarViewProjection,
+    WatchdogAuditNode,
+)
+from forersi.ui.tui.work_progress.panels.brand_logo import EmptyBrandState
+from forersi.ui.tui.work_progress.panels.detail_widgets import (
     WORK_PROGRESS_APP_CSS,
     ProgressDivider,
     ProgressPanels,
+    client_light_marker_signature,
     install_forersi_ansi_themes,
     resolve_tui_theme_config,
     set_active_syntax_light_theme,
+    with_forersi_css_variables,
 )
-from .details import SESSION_TABS, ProgressDetails
-from .exploration_graph import ExplorationGraph
-from .i18n import (
-    COLOR_BLUE,
-    COLOR_SKY,
-    STATUS_STYLES,
-    DisplayStatus,
-    PauseDiagnostic,
-    localize_knowledge_category,
-    translate,
-)
-from .inner_session_panes import InnerSessionPaneRegistry
-from .node_timing import (
-    LiveActiveClock,
-    NodePhaseTimings,
-    SessionPhaseTimingContext,
-    resolve_node_phase_timings,
-    resolve_provisional_elapsed_seconds,
-)
-from .pause_recovery import (
-    PauseAlertResolution,
-    PauseAlertTarget,
-    PauseDetailModal,
-    build_pause_detail_copy_text,
-    build_pause_detail_modal,
-    copy_to_clipboard_nonblocking,
-    extend_paused_session_budget,
-    resolve_pause_detail_target,
-    resolve_sidebar_budget_attention,
-    toggle_pause_alert_autoresume,
-)
-from .resource_status import InnerExperimentPulse, ResourceTelemetrySnapshot
-from .scrollbar import install_thin_scrollbar
-from .session_snapshot import (
-    SessionPollCache,
-    SessionViewSnapshot,
-)
-from .sidebar_controls import (
+from forersi.ui.tui.work_progress.panels.details import SESSION_TABS, ProgressDetails
+from forersi.ui.tui.work_progress.panels.scrollbar import install_thin_scrollbar
+from forersi.ui.tui.work_progress.panels.sidebar_controls import (
     MastheadTabLabelsSig,
     SidebarControlTuple,
     available_masthead_cost_columns,
@@ -131,27 +97,74 @@ from .sidebar_controls import (
     terminate_root_session,
     write_coordinator_rotate_request,
 )
-from .sidecar_graphs import (
-    CheckerVerdictNode,
-    KnowledgeCardNode,
-    SidecarViewProjection,
-    WatchdogAuditNode,
-)
-from .subworkflow_sessions import (
-    InnerSessionSummary,
-    NodeInnerSession,
-    file_stat_signature,
-)
-from .team_snapshot import (
-    AgentTeamSnapshot,
+from forersi.ui.tui.work_progress.session.inner_panes import InnerSessionPaneRegistry
+from forersi.ui.tui.work_progress.session.node_projection import (
     NodeStatusProjection,
     NodeVisualState,
+    ProvisionalNode,
     build_active_nodes_timing_signature,
     build_node_status_projection,
     item_matches_provisional_seat,
 )
-from .work_progress_runner import enclosing_viewer_pane_alive
-from .work_progress_runtime import (
+from forersi.ui.tui.work_progress.session.node_timing import (
+    LiveActiveClock,
+    NodePhaseTimings,
+    SessionPhaseTimingContext,
+    resolve_node_phase_timings,
+    resolve_provisional_elapsed_seconds,
+)
+from forersi.ui.tui.work_progress.session.pause_recovery import (
+    PauseAlertResolution,
+    PauseAlertTarget,
+    PauseDetailModal,
+    build_pause_detail_copy_text,
+    build_pause_detail_modal,
+    copy_to_clipboard_nonblocking,
+    extend_paused_session_budget,
+    resolve_pause_detail_target,
+    resolve_sidebar_budget_attention,
+    toggle_pause_alert_autoresume,
+)
+from forersi.ui.tui.work_progress.session.resource_status import (
+    InnerExperimentPulse,
+    ResourceTelemetrySnapshot,
+)
+from forersi.ui.tui.work_progress.session.snapshot import (
+    SessionPollCache,
+    SessionViewSnapshot,
+)
+from forersi.ui.tui.work_progress.session.subworkflows import (
+    InnerSessionSummary,
+    NodeInnerSession,
+    file_stat_signature,
+)
+from forersi.ui.tui.work_progress.session.team_snapshot import AgentTeamSnapshot
+from forersi.workflow_runtimes.evaluation.ladder import AUTO_EVAL_AGENT_NAME
+from forersi.workflow_runtimes.exploration_pool import (
+    ExplorationItem,
+    ExplorationPool,
+    SessionProgress,
+)
+from forersi.workflow_runtimes.exploration_pool.task_state import TaskBudgets, TaskStop
+from forersi.workflow_runtimes.handoffs.quota_recovery import spawn_detached_session_resume
+from forersi.workflow_runtimes.knowledge.shared_docs import SharedDocEntry
+from forersi.workflow_runtimes.knowledge.store import KnowledgeEntry
+from forersi.workflow_runtimes.monitoring.watchdog_reports import WatchdogReports
+from forersi.workflow_runtimes.runtime.subworkflows import resolve_enclosing_parent_session_dir
+from forersi.workflow_runtimes.runtime.workflow_runner import WorkflowRunner
+from forersi.workflow_runtimes.types import WorkflowState
+
+from .i18n import (
+    COLOR_BLUE,
+    COLOR_SKY,
+    STATUS_STYLES,
+    DisplayStatus,
+    PauseDiagnostic,
+    localize_knowledge_category,
+    translate,
+)
+from .runner import enclosing_viewer_pane_alive
+from .runtime import (
     progress_runtime_stamp_path,
     resolve_active_progress_runtime,
 )
@@ -192,7 +205,7 @@ MARKDOWN_CONSOLE_THEME = Theme(
 class WorkProgressApp(App[str | None], inherit_bindings=False):
     """Render the upper exploration/team/chart canvas and lower session/node detail tabs.
 
-    Launched inside the `Work progress` terminal pane by `work_progress_runner.run_embedded_page()`.
+    Launched inside the `Work progress` terminal pane by `work_progress.runner.run_embedded_page()`.
     Delegates all background SQLite, JSON, usage, and telemetry reads to `SessionPollCache`,
     displays live cost/quota badges in `#masthead` and `#pause-bar`, syncs the shared UI language
     preference (`~/.config/forersi/ui-language`), and forwards mouse text selections to OSC 52.
@@ -224,11 +237,19 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
 
     CSS = WORK_PROGRESS_APP_CSS
 
+    def get_css_variables(self) -> dict[str, str]:
+        """Extend active theme variables with ForeRSI defaults so built-in Textual themes resolve cleanly."""
+        return with_forersi_css_variables(super().get_css_variables())
+
     def __init__(self, session_directory: Path) -> None:
         """Bind read-only poll cache, pane registry, and UI state for `session_directory`."""
         install_thin_scrollbar()
         resolved_session_dir = session_directory.resolve()
-        ansi_color, theme_name = resolve_tui_theme_config(resolved_session_dir)
+        self._initial_client_light_sig = client_light_marker_signature(resolved_session_dir)
+        ansi_color, theme_name = resolve_tui_theme_config(
+            resolved_session_dir,
+            trust_client_light=inside_forersi_pane(),
+        )
         super().__init__(ansi_color=ansi_color)
         install_forersi_ansi_themes(self)
         if theme_name in self.available_themes:
@@ -278,6 +299,8 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         self.root_stopping_mode: Literal["pause", "finish"] | None = None
         self.ssh_disconnect_error: str | None = None
         self.root_ssh_disconnect_error: str | None = None
+        self.ssh_sync_warnings: tuple[tuple[str, str, str], ...] = ()
+        self._last_ssh_sync_warning_keys: tuple[tuple[str, str], ...] = ()
         self.root_auto_resume = False
         self.root_pause_diag: PauseDiagnostic | None = None
 
@@ -707,7 +730,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
                         zoom_btn = Button(Text(btn_label), id=btn_id, action=btn_action)
                         zoom_btn.can_focus = False
                         yield zoom_btn
-                toggle_btn = Button(Text("[▼]"), id="toggle-details")
+                toggle_btn = Button(self._details_toggle_label(), id="toggle-details")
                 toggle_btn.can_focus = False
                 yield toggle_btn
             yield ProgressDetails()
@@ -804,6 +827,8 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         self.supports_progress_charts = False
         self.workflow_state: WorkflowState | None = None
         self.stop_reason: str | None = None
+        self.pause_at_cost_usd: float | None = None
+        self.pause_effective_spent_usd: float | None = None
         self.standby_live = False
         self.ssh_disconnect_error = None
         self.last_workflow_sig: tuple[int, int] | None = None
@@ -1050,6 +1075,8 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         self.workflow_state = snapshot.workflow_state
         self.standby_live = snapshot.standby_live
         self.stop_reason = snapshot.stop_reason
+        self.pause_at_cost_usd = snapshot.pause_at_cost_usd
+        self.pause_effective_spent_usd = snapshot.pause_effective_spent_usd
         self.report_paths = list(snapshot.report_paths)
         self.report_timestamps = dict(snapshot.report_timestamps)
         self.item_record_paths = dict(snapshot.item_record_paths)
@@ -1077,6 +1104,8 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         self.root_stopping_mode = snapshot.root_stopping_mode
         self.ssh_disconnect_error = snapshot.ssh_disconnect_error
         self.root_ssh_disconnect_error = snapshot.root_ssh_disconnect_error
+        self.ssh_sync_warnings = snapshot.ssh_sync_warnings
+        self._flush_ssh_sync_warning_toast()
         self.reference_models = snapshot.reference_models
         self.viewed_auto_resume = snapshot.viewed_auto_resume
         self.root_auto_resume = snapshot.root_auto_resume
@@ -1091,7 +1120,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             changed = True
         if (
             pause_diag is not None
-            and pause_diag.kind in ("quota", "auth", "budget", "deadline")
+            and pause_diag.kind in ("quota", "auth", "budget", "deadline", "spend_pause")
             and prev_wf_sig is not None
             and snapshot.workflow_signature != prev_wf_sig
             and (prev_state == WorkflowState.RUNNING or not snapshot.standby_live)
@@ -1112,7 +1141,11 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             and inside_forersi_pane()
         ):
             self.auto_resumed_quota_sigs.add(snapshot.root_workflow_signature)
-            self.call_later(lambda: self._spawn_background_task(self.action_resume_session()))
+            self.call_later(
+                lambda: self._spawn_background_task(
+                    self.action_resume_session(preserve_pause_at_cost=True)
+                )
+            )
 
         if (
             self.stopping_mode == "pause" and self.root_workflow_state != WorkflowState.RUNNING
@@ -1140,6 +1173,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
                             spawn_detached_session_resume,
                             child_name,
                             child_parent_dir,
+                            preserve_pause_at_cost=True,
                         )
                     )
 
@@ -1705,7 +1739,9 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         self.details.expanded_knowledge_keys.discard(entry_key)
         self.details.discard_entry_companion_keys(entry_key)
         self.details.show_selection()
-        self.details.scroll_knowledge_anchor_if_above(
+        self.details.scroll_anchor_if_above(
+            "knowledge-pane",
+            "knowledge-body",
             f"app.toggle_knowledge_entry({entry_key!r})",
             before_scroll_y=before_y,
         )
@@ -1727,7 +1763,9 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         before_y = self.details.query_one("#knowledge-pane", VerticalScroll).scroll_y
         self.details.expanded_knowledge_asset_keys.discard(asset_key)
         self.details.show_selection()
-        self.details.scroll_knowledge_anchor_if_above(
+        self.details.scroll_anchor_if_above(
+            "knowledge-pane",
+            "knowledge-body",
             f"app.toggle_knowledge_asset({asset_key!r})",
             before_scroll_y=before_y,
         )
@@ -1751,8 +1789,25 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
 
     def action_toggle_section(self, section_key: str, default_expanded: bool = True) -> None:
         """Expand or collapse any major or nested section across `Overview`, `Cost`, `Proposal`, or `Experiments`."""
+        was_expanded = self.details.is_section_expanded(section_key, default=default_expanded)
+        overview_anchor = {
+            "overview:goal_full": "app.toggle_section('overview:goal', True)",
+            "overview:pause_diag_full": "app.toggle_section('overview:pause_diag', True)",
+        }.get(section_key)
+        before_y = (
+            self.details.query_one("#overview-pane", VerticalScroll).scroll_y
+            if (was_expanded and overview_anchor is not None)
+            else 0.0
+        )
         self.details.toggle_section(section_key, default=default_expanded)
         self.details.show_selection()
+        if was_expanded and overview_anchor is not None:
+            self.details.scroll_anchor_if_above(
+                "overview-pane",
+                "overview-body",
+                overview_anchor,
+                before_scroll_y=before_y,
+            )
 
     async def action_jump_to_node(
         self,
@@ -1992,7 +2047,10 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         if outcome.resume_requested:
             if outcome.message:
                 self.notify(outcome.message)
-            await self.resume_target_session(outcome.target_session_dir or self.session_directory)
+            await self.resume_target_session(
+                outcome.target_session_dir or self.session_directory,
+                preserve_pause_at_cost=True,
+            )
         elif outcome.message:
             self.notify(outcome.message)
 
@@ -2101,17 +2159,25 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             target.session_directory if target is not None else None
         )
 
-    async def resume_target_session(self, target_dir: Path) -> None:
+    async def resume_target_session(
+        self,
+        target_dir: Path,
+        *,
+        preserve_pause_at_cost: bool = False,
+    ) -> None:
         """Resume `target_dir`, dispatching root interactively and standalone child sessions detached/SSH."""
         resolved_target = target_dir.resolve()
         if resolved_target == self.root_session_directory.resolve():
-            await self.action_resume_session()
+            await self.action_resume_session(preserve_pause_at_cost=preserve_pause_at_cost)
             return
         if not self.is_independently_actionable_session(resolved_target):
             return
         self.notify(self.tr("Resuming workflow…"))
         self.last_pause_toast_at = 0.0
-        if await resume_child_session(resolved_target):
+        if await resume_child_session(
+            resolved_target,
+            preserve_pause_at_cost=preserve_pause_at_cost,
+        ):
             self._schedule_refresh(0.8)
 
     async def action_resume_viewed_session(self) -> None:
@@ -2222,7 +2288,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             await self.sync_sidebar_resume_metadata()
             self.notify(str(exc), severity="error")
 
-    async def action_resume_session(self) -> None:
+    async def action_resume_session(self, *, preserve_pause_at_cost: bool = False) -> None:
         """Trigger workflow resumption requested from the left terminal sidebar."""
         if not self.can_resume_session or self.resuming_session or self.stopping_mode is not None:
             return
@@ -2233,6 +2299,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             delay = await resume_root_session(
                 self.root_session_directory,
                 root_standby_live=self.root_standby_live,
+                preserve_pause_at_cost=preserve_pause_at_cost,
             )
             self._schedule_refresh(delay)
         except (OSError, subprocess.SubprocessError, ValueError, RuntimeError) as exc:
@@ -2318,6 +2385,11 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
     def apply_language(self, language: UiLanguage) -> None:
         """Update all static headings and tab titles to `language` and schedule off-thread re-poll."""
         self.language = language
+        with suppress(NoMatches, WrongType):
+            toggle_btn = self.query_one("#toggle-details", Button)
+            toggle_btn.label = self._details_toggle_label()
+            toggle_btn.refresh(layout=True)
+            self.query_one("#panel-divider").refresh(layout=True)
         self._refresh_local_node_projection()
         self.sync_tab_labels()
         self.update_pause_action_bar()
@@ -2354,7 +2426,14 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
 
     async def sync_client_theme(self) -> None:
         """Switch between `forersi-ansi-dark` and `forersi-ansi-light` when `.client-light` updates."""
-        _, desired_theme = resolve_tui_theme_config(self.root_session_directory)
+        trust_live = inside_forersi_pane() or (
+            client_light_marker_signature(self.root_session_directory)
+            != self._initial_client_light_sig
+        )
+        _, desired_theme = resolve_tui_theme_config(
+            self.root_session_directory,
+            trust_client_light=trust_live,
+        )
         if desired_theme != self.theme and desired_theme in self.available_themes:
             self.theme = desired_theme
             set_active_syntax_light_theme(not self.current_theme.dark)
@@ -2372,6 +2451,26 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
                 self.query_one("#empty", EmptyBrandState).refresh()
             self.redraw()
 
+    def _flush_ssh_sync_warning_toast(self) -> None:
+        """Present skipped remote-file warnings once per `(path, reason)` set while the viewer is active."""
+        if not self.ssh_sync_warnings:
+            self._last_ssh_sync_warning_keys = ()
+            return
+        if not self.viewer_active:
+            return
+        warning_keys = tuple((path, reason) for path, reason, _ in self.ssh_sync_warnings)
+        if warning_keys == self._last_ssh_sync_warning_keys:
+            return
+        self._last_ssh_sync_warning_keys = warning_keys
+        labels = [label for _, _, label in self.ssh_sync_warnings]
+        shown = ", ".join(labels[:3])
+        if len(labels) > 3:
+            shown += f" (+{len(labels) - 3})"
+        notice = self.tr("Remote SSH mirror skipped oversized file(s): {files}").format(
+            files=shown
+        )
+        self.notify(notice, severity="warning", timeout=10.0)
+
     def set_viewer_active(self, active: bool) -> None:
         """Resume 14.3 FPS animations and flush pending redraws immediately when viewed; throttle when hidden."""
         if active == self.viewer_active:
@@ -2386,6 +2485,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             if self._pending_hidden_redraw:
                 self._pending_hidden_redraw = False
                 self.redraw()
+            self._flush_ssh_sync_warning_toast()
             self.call_later(self.refresh_items)
 
     def on_resize(self) -> None:
@@ -2569,12 +2669,20 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             self.split_ratio = upper / available
         self.apply_split()
 
+    def _details_toggle_label(self) -> Text:
+        """Return the unified `[▾ 收起]` / `[▸ 展开]` fold indicator for `#toggle-details`."""
+        icon = "▾" if self.details_visible else "▸"
+        word = self.tr("Collapse" if self.details_visible else "Expand")
+        return Text(f"[{icon} {word}]")
+
     @on(Button.Pressed, "#toggle-details")
     async def action_toggle_details(self) -> None:
         """Collapse or expand the lower `#details` pane via the divider button."""
         self.details_visible = not self.details_visible
         button = self.query_one("#toggle-details", Button)
-        button.label = Text("[▼]" if self.details_visible else "[▲]")
+        button.label = self._details_toggle_label()
+        button.refresh(layout=True)
+        self.query_one("#panel-divider").refresh(layout=True)
         self.query_one(ProgressDivider).disabled = not self.details_visible
         self.apply_split()
         if self.details_visible:

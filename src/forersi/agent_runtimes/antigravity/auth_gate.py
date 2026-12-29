@@ -17,7 +17,7 @@ import os
 import random
 import re
 import time
-from collections.abc import AsyncGenerator, Callable, Mapping
+from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from typing import Literal
@@ -34,8 +34,10 @@ from forersi.agent_runtimes.account_profiles import (
     describe_session_auth,
     probe_and_configure_session_api_keys,
     probe_session_api_key_pool,
+    probe_session_oauth_pool_login,
     resolve_host_home,
     resolve_profile_config_dir,
+    state_root_for_home,
 )
 from forersi.agent_runtimes.authentication import (
     AUTH_PROBE_CACHE_FILENAME,
@@ -48,9 +50,13 @@ from forersi.agent_runtimes.authentication import (
     run_isolated_or_default_sign_in,
 )
 from forersi.agent_runtimes.installation import find_installed_cli, resolve_cli_executable
-from forersi.agent_runtimes.session_profiles import probe_session_oauth_pool_login
 from forersi.config import user_state_dir
-from forersi.utils.paths import try_lock_file_nonblocking, unlock_file, write_private_text
+from forersi.utils.paths import (
+    exclusive_file_lock,
+    try_lock_file_nonblocking,
+    unlock_file,
+    write_private_text,
+)
 
 from .acp import check_auth_method
 
@@ -73,6 +79,8 @@ __all__ = [
     "invalidate_agy_headless_auth",
     "is_agy_models_table_output",
     "is_agy_session_auth_error",
+    "parse_agy_models_table",
+    "read_cached_agy_models",
     "run_agy_interactive_sign_in",
     "write_agy_auth_stamp",
 ]
@@ -98,8 +106,10 @@ AGY_SESSION_AUTH_ERROR_RE = re.compile(
     re.IGNORECASE,
 )
 
-AGY_MODELS_TABLE_ROW_RE = re.compile(r"^([A-Za-z0-9][A-Za-z0-9._/-]*)(?:\t|\s{2,})\S")
+AGY_MODELS_TABLE_ROW_RE = re.compile(r"^([A-Za-z0-9][A-Za-z0-9._/-]*)(?:\t|\s{2,})(.+?)\s*$")
+AGY_MODELS_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 AGY_MODELS_HEADER_TOKENS: frozenset[str] = frozenset({"id", "model", "models", "name", "display"})
+_AGY_AUTH_STATE_CACHE: dict[Path, tuple[int, int, dict[str, object]]] = {}
 
 LOOP_AUTH_LOCKS: WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = WeakKeyDictionary()
 
@@ -155,11 +165,20 @@ async def ensure_agy_headless_auth(
         if already_verified or has_fresh_agy_auth_stamp(executable, environment=environment):
             notify(True)
             return
-        probe_status = await probe_agy_account_status(executable, environment)
+        probe_status, probed_models = await _probe_agy_account_status_with_models(
+            executable, environment
+        )
         if probe_status == "timeout" and time.monotonic() < deadline:
-            probe_status = await probe_agy_account_status(executable, environment)
+            probe_status, probed_models = await _probe_agy_account_status_with_models(
+                executable, environment
+            )
         if probe_status == "ok":
-            write_agy_auth_stamp(executable, status="ok", environment=environment)
+            write_agy_auth_stamp(
+                executable,
+                status="ok",
+                environment=environment,
+                models=probed_models,
+            )
             notify(True)
             return
         if probe_status == "timeout":
@@ -192,8 +211,16 @@ async def ensure_agy_headless_auth(
                 agy_probe_environment(os.environ),
                 profile_id=target_profile,
             )
-            if await probe_agy_account_status(executable, refreshed_env) == "ok":
-                write_agy_auth_stamp(executable, status="ok", environment=refreshed_env)
+            poll_status, poll_models = await _probe_agy_account_status_with_models(
+                executable, refreshed_env
+            )
+            if poll_status == "ok":
+                write_agy_auth_stamp(
+                    executable,
+                    status="ok",
+                    environment=refreshed_env,
+                    models=poll_models,
+                )
                 notify(True)
                 logger.info("Antigravity fresh account login detected; resuming headless turns.")
                 return
@@ -219,20 +246,88 @@ def is_agy_session_auth_error(detail: str | None) -> bool:
     return bool(detail and AGY_SESSION_AUTH_ERROR_RE.search(detail))
 
 
+def parse_agy_models_table(stdout: str) -> tuple[tuple[str, str], ...]:
+    """Parse `(model_id, display_name)` rows from `agy models` stdout, ignoring spinner frames and headers."""
+    rows: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for raw_line in stdout.split("\n"):
+        # Strip carriage-return spinner frames (e.g. `Fetching available models...\rgemini-4-neon-high ...`).
+        segment = raw_line.rstrip("\r").rsplit("\r", 1)[-1]
+        cleaned = AGY_MODELS_ANSI_ESCAPE_RE.sub("", segment).strip()
+        if not cleaned:
+            continue
+        row_match = AGY_MODELS_TABLE_ROW_RE.match(cleaned)
+        if row_match is None:
+            continue
+        model_id = row_match.group(1).strip()
+        display_name = " ".join(row_match.group(2).split())
+        if model_id.lower() in AGY_MODELS_HEADER_TOKENS:
+            continue
+        if not any(ch in model_id for ch in "-./0123456789"):
+            continue
+        lowered_id = model_id.lower()
+        if lowered_id in seen:
+            continue
+        seen.add(lowered_id)
+        rows.append((model_id, display_name))
+    return tuple(rows)
+
+
 def is_agy_models_table_output(returncode: int, stdout: str, stderr: str) -> bool:
     """Return whether `agy models` exited cleanly with at least one model ID + display-name row."""
     if returncode != 0 or "Error:" in stdout or "Error:" in stderr:
         return False
-    for raw_line in stdout.splitlines():
-        row_match = AGY_MODELS_TABLE_ROW_RE.match(raw_line.strip())
-        if row_match is None:
+    return bool(parse_agy_models_table(stdout))
+
+
+def read_cached_agy_models(
+    *,
+    environment: Mapping[str, str] | None = None,
+    home: Path | None = None,
+) -> tuple[tuple[str, str], ...]:
+    """Read the freshest cached `(model_id, display_name)` list from `agy_headless_auth.json`."""
+    state = read_agy_auth_state(home=home)
+    if not state:
+        return ()
+    preferred_cli_dir: str | None = None
+    if environment is not None:
+        preferred_cli_dir = os.path.normcase(
+            str(_resolve_agy_cli_dir_from_environment(environment))
+        )
+    else:
+        with suppress(OSError):
+            preferred_cli_dir = os.path.normcase(
+                str(resolve_profile_config_dir("antigravity", home=home).resolve())
+            )
+    candidates: list[tuple[int, float, tuple[tuple[str, str], ...]]] = []
+    for key, entry in state.items():
+        if not isinstance(entry, dict) or entry.get("status") != "ok":
             continue
-        model_id = row_match.group(1)
-        if model_id.lower() in AGY_MODELS_HEADER_TOKENS:
+        raw_models = entry.get("models")
+        if not isinstance(raw_models, list) or not raw_models:
             continue
-        if any(ch in model_id for ch in "-./0123456789"):
-            return True
-    return False
+        parsed: list[tuple[str, str]] = []
+        for item in raw_models:
+            if (
+                isinstance(item, list | tuple)
+                and len(item) == 2
+                and isinstance(item[0], str)
+                and isinstance(item[1], str)
+                and item[0].strip()
+            ):
+                parsed.append((item[0].strip(), " ".join(item[1].split())))
+        if not parsed:
+            continue
+        verified_at = entry.get("verified_at")
+        ts = float(verified_at) if isinstance(verified_at, int | float) else 0.0
+        matches_profile = (
+            1 if (preferred_cli_dir is not None and key.endswith(f"::{preferred_cli_dir}")) else 0
+        )
+        candidates.append((matches_profile, ts, tuple(parsed)))
+    if not candidates:
+        return ()
+    candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    return candidates[0][2]
 
 
 def agy_probe_environment(environment: Mapping[str, str]) -> dict[str, str]:
@@ -292,31 +387,47 @@ def write_agy_auth_stamp(
     *,
     status: str,
     environment: Mapping[str, str] | None = None,
+    models: Sequence[tuple[str, str]] | None = None,
 ) -> None:
-    """Persist jittered `status` (`'ok'` or `'unauthenticated'`) and credential mtime signature."""
+    """Persist jittered `status` (`'ok'` or `'unauthenticated'`), credential mtime, and model table."""
     state_file = user_state_dir() / AGY_HEADLESS_AUTH_STATE_FILENAME
-    state = read_agy_auth_state()
-    now = time.time()
-    if status == "ok":
-        cli_dir = _resolve_agy_cli_dir_from_environment(environment)
-        jittered_ttl = AGY_AUTH_STAMP_TTL_SECONDS * random.uniform(*AGY_AUTH_STAMP_JITTER_RANGE)
-        state[agy_auth_key(executable, environment)] = {
-            "status": "ok",
-            "verified_at": now,
-            "expires_at": now + jittered_ttl,
-            "cred_sig": _agy_credential_files_signature(cli_dir),
-        }
-    else:
-        state[agy_auth_key(executable, environment)] = {"status": status, "checked_at": now}
+    lock_file = state_file.with_suffix(".state.lock")
+    key = agy_auth_key(executable, environment)
     with suppress(OSError):
-        write_private_text(state_file, json.dumps(state, separators=(",", ":")) + "\n")
+        state_file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with exclusive_file_lock(lock_file):
+            state = read_agy_auth_state(bypass_cache=True)
+            now = time.time()
+            if status == "ok":
+                cli_dir = _resolve_agy_cli_dir_from_environment(environment)
+                jittered_ttl = AGY_AUTH_STAMP_TTL_SECONDS * random.uniform(
+                    *AGY_AUTH_STAMP_JITTER_RANGE
+                )
+                prior_entry = state.get(key)
+                entry_payload: dict[str, object] = {
+                    "status": "ok",
+                    "verified_at": now,
+                    "expires_at": now + jittered_ttl,
+                    "cred_sig": _agy_credential_files_signature(cli_dir),
+                }
+                if models:
+                    entry_payload["models"] = [[mid, label] for mid, label in models]
+                elif isinstance(prior_entry, dict) and isinstance(prior_entry.get("models"), list):
+                    entry_payload["models"] = prior_entry["models"]
+                state[key] = entry_payload
+            else:
+                state[key] = {"status": status, "checked_at": now}
+            write_private_text(state_file, json.dumps(state, separators=(",", ":")) + "\n")
+            with suppress(OSError):
+                st = state_file.stat()
+                _AGY_AUTH_STATE_CACHE[state_file] = (st.st_mtime_ns, st.st_size, dict(state))
 
 
-async def probe_agy_account_status(
+async def _probe_agy_account_status_with_models(
     executable: Path,
     environment: Mapping[str, str],
-) -> Literal["ok", "unauthenticated", "timeout"]:
-    """Run `agy models` non-interactively and distinguish sign-in status from RPC timeouts."""
+) -> tuple[Literal["ok", "unauthenticated", "timeout"], tuple[tuple[str, str], ...]]:
+    """Run `agy models` non-interactively and return `(status, parsed_model_rows)`."""
     try:
         returncode, stdout, stderr = await run_auth_probe(
             [str(executable), "models"],
@@ -324,10 +435,22 @@ async def probe_agy_account_status(
             timeout_seconds=AGY_AUTH_PROBE_TIMEOUT_SECONDS,
         )
     except TimeoutError:
-        return "timeout"
+        return "timeout", ()
     except OSError:
-        return "unauthenticated"
-    return "ok" if is_agy_models_table_output(returncode, stdout, stderr) else "unauthenticated"
+        return "unauthenticated", ()
+    if returncode != 0 or "Error:" in stdout or "Error:" in stderr:
+        return "unauthenticated", ()
+    parsed = parse_agy_models_table(stdout)
+    return ("ok", parsed) if parsed else ("unauthenticated", ())
+
+
+async def probe_agy_account_status(
+    executable: Path,
+    environment: Mapping[str, str],
+) -> Literal["ok", "unauthenticated", "timeout"]:
+    """Run `agy models` non-interactively and distinguish sign-in status from RPC timeouts."""
+    status, _ = await _probe_agy_account_status_with_models(executable, environment)
+    return status
 
 
 @asynccontextmanager
@@ -409,16 +532,30 @@ async def sleep_until_next_poll(
         await asyncio.sleep(min(0.25, remaining))
 
 
-def read_agy_auth_state() -> dict[str, object]:
-    """Read `agy_headless_auth.json` from `user_state_dir()`, returning `{}` when absent or corrupt."""
-    state_file = user_state_dir() / AGY_HEADLESS_AUTH_STATE_FILENAME
-    if not state_file.is_file():
+def read_agy_auth_state(
+    *,
+    home: Path | None = None,
+    bypass_cache: bool = False,
+) -> dict[str, object]:
+    """Read `agy_headless_auth.json` from state dir (stat-cached), returning `{}` when absent."""
+    base_dir = state_root_for_home(home) if home is not None else user_state_dir()
+    state_file = base_dir / AGY_HEADLESS_AUTH_STATE_FILENAME
+    try:
+        st = state_file.stat()
+    except OSError:
+        _AGY_AUTH_STATE_CACHE.pop(state_file, None)
         return {}
+    if not bypass_cache:
+        cached = _AGY_AUTH_STATE_CACHE.get(state_file)
+        if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+            return dict(cached[2])
     try:
         parsed = json.loads(state_file.read_text(encoding="utf-8"))
     except (OSError, UnicodeError, json.JSONDecodeError):
         return {}
-    return parsed if isinstance(parsed, dict) else {}
+    result = parsed if isinstance(parsed, dict) else {}
+    _AGY_AUTH_STATE_CACHE[state_file] = (st.st_mtime_ns, st.st_size, result)
+    return dict(result)
 
 
 def _resolve_agy_cli_dir_from_environment(environment: Mapping[str, str] | None) -> Path:
@@ -534,10 +671,15 @@ async def has_agy_account_login(
             [str(executable), "models"],
             environment=clean_env,
         )
-        ok = is_agy_models_table_output(returncode, stdout, stderr)
-        if ok:
-            write_agy_auth_stamp(executable, status="ok", environment=clean_env)
-        return ok
+        parsed = (
+            parse_agy_models_table(stdout)
+            if returncode == 0 and "Error:" not in stdout and "Error:" not in stderr
+            else ()
+        )
+        if parsed:
+            write_agy_auth_stamp(executable, status="ok", environment=clean_env, models=parsed)
+            return True
+        return False
 
     return await cached_account_auth_probe(cache_namespace, executable, watched, probe)
 

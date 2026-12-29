@@ -11,7 +11,7 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from forersi.agent_runtimes.usage import TokenUsage, format_token_count, format_usd
+from forersi.agent_runtimes.usage.summary import TokenUsage, format_token_count, format_usd
 from forersi.workflow_runtimes.exploration_pool import (
     ExplorationItem,
     compute_settled_since_primary_advance,
@@ -19,27 +19,27 @@ from forersi.workflow_runtimes.exploration_pool import (
     count_trailing_zero_hardware_retirements,
     measure_self_retire_escalation,
 )
-from forersi.workflow_runtimes.inflight_pulse import (
-    InFlightWakeCriteria,
-    MemberInFlightPulse,
-)
-from forersi.workflow_runtimes.lead_checker_workflow import (
+from forersi.workflow_runtimes.exploration_pool.cycle_checkpoint import (
     CHECKPOINT_FILENAME,
     LeadCheckerCheckpoint,
 )
-from forersi.workflow_runtimes.oversight_spend import (
+from forersi.workflow_runtimes.exploration_pool.task_state import (
+    read_no_external_benchmarks_confirmed,
+    read_reference_landmarks,
+)
+from forersi.workflow_runtimes.monitoring.activity_pulse import (
+    InFlightWakeCriteria,
+    MemberInFlightPulse,
+)
+from forersi.workflow_runtimes.monitoring.budget_pacing import (
     collect_richer_session_usage,
     compute_oversight_spend_breakdown,
     resolve_session_workflow_and_external_refs,
 )
-from forersi.workflow_runtimes.session_monitor import (
+from forersi.workflow_runtimes.monitoring.session_monitor import (
     count_settled_candidates_behind_external_reference,
     count_trailing_non_mature_candidates,
     read_active_explorer_slot_count,
-)
-from forersi.workflow_runtimes.task_state import (
-    read_no_external_benchmarks_confirmed,
-    read_reference_landmarks,
 )
 from forersi.workflow_runtimes.types import SingleLineText
 
@@ -56,13 +56,18 @@ _ROLLBACK_WATERMARK_FIELDS: set[str] = {
     "seen_experiment_runbook_ready",
     "seen_baseline_settled",
     "seen_settled_candidate_count",
+    "seen_settled_node_ids",
     "seen_retired_streak_watermark",
     "seen_reference_lag_watermark",
     "seen_self_retire_streak_watermark",
     "seen_zero_hardware_retire_watermark",
     "seen_closed_door_streak_watermark",
     "seen_idle_queue_gap_watermark",
+    "seen_idle_empty_hw_watermark",
     "seen_queue_backlog_watermark",
+    "seen_zero_eval_burn_watermark",
+    "seen_off_node_imbalance_watermark",
+    "seen_low_disk_free_gib_watermark",
     "seen_experiment_blocker",
     "seen_target_settled_turns",
     "seen_inner_watchdog_stopped_state",
@@ -212,7 +217,7 @@ class WatchdogWakePolicy(BaseModel):
         default=1,
         ge=1,
         le=8,
-        description="Wake after `N` newly hardware-settled candidates accumulate (`1` wakes per candidate; `2`-`4` batches multi-slot waves).",
+        description="Wake after `N` newly settled substantive candidates accumulate (`1` wakes per candidate; `2`-`4` batches multi-slot waves).",
     )
     wake_on_intent_update: bool = Field(
         default=True,
@@ -266,13 +271,19 @@ class SidecarWatchdogCheckpoint(LeadCheckerCheckpoint):
     seen_experiment_runbook_ready: bool = False
     seen_baseline_settled: bool = False
     seen_settled_candidate_count: int = 0
+    seen_settled_node_ids: list[str] = Field(default_factory=list)
     seen_retired_streak_watermark: int = 0
     seen_reference_lag_watermark: int = 0
     seen_self_retire_streak_watermark: int = 0
     seen_zero_hardware_retire_watermark: int = 0
     seen_closed_door_streak_watermark: int = 0
     seen_idle_queue_gap_watermark: int = 0
+    seen_idle_empty_hw_watermark: int = 0
     seen_queue_backlog_watermark: int = 0
+    seen_zero_eval_burn_watermark: int = 0
+    seen_off_node_imbalance_watermark: int = 0
+    seen_low_disk_free_gib_watermark: float | None = None
+    seen_reviewed_settled_ids: list[str] = Field(default_factory=list)
     seen_experiment_blocker: str = ""
     seen_target_settled_turns: int = 0
     seen_inner_watchdog_stopped_state: str = ""
@@ -300,6 +311,8 @@ class SidecarWatchdogCheckpoint(LeadCheckerCheckpoint):
     pending_interventions: list[WatchdogInterventionRecord] = Field(default_factory=list)
     watchdog_reflection_interval_override: int | None = None
     reflection_policy_revision: int = 0
+    reflection_count: int = 0
+    last_reflection_review_number: int = 0
     checkin_history: list[WatchdogCheckinSample] = Field(default_factory=list)
 
     def record_checkin_sample(
@@ -316,6 +329,15 @@ class SidecarWatchdogCheckpoint(LeadCheckerCheckpoint):
         wake_reasons: Sequence[str],
     ) -> None:
         """Append one completed check-in sample while keeping `checkin_history` bounded."""
+        if is_reflection:
+            self.reflection_count = max(
+                self.reflection_count,
+                sum(1 for sample in self.checkin_history if sample.is_reflection),
+            ) + 1
+            self.last_reflection_review_number = max(
+                self.last_reflection_review_number,
+                review_number,
+            )
         self.checkin_history.append(
             WatchdogCheckinSample(
                 review_number=review_number,
@@ -341,9 +363,37 @@ class SidecarWatchdogCheckpoint(LeadCheckerCheckpoint):
         for field_name, prior_val in snapshot.items():
             setattr(self, field_name, prior_val)
 
+    def unseen_settled_candidates(
+        self,
+        settled_items: Sequence[ExplorationItem],
+    ) -> list[ExplorationItem]:
+        """Return settled candidates not yet reported to Watchdog, upgrading legacy count-only checkpoints."""
+        if not self.seen_settled_node_ids and self.seen_settled_candidate_count > 0:
+            self.seen_settled_node_ids = [
+                item.exploration_id
+                for item in settled_items[: self.seen_settled_candidate_count]
+                if item.exploration_id
+            ]
+        seen_ids = set(self.seen_settled_node_ids)
+        return [
+            item
+            for item in settled_items
+            if item.exploration_id and item.exploration_id not in seen_ids
+        ]
+
+    def record_seen_settled_candidates(self, items: Sequence[ExplorationItem]) -> None:
+        """Mark newly reported settled candidates as seen while keeping `seen_settled_candidate_count` aligned."""
+        seen_ids = set(self.seen_settled_node_ids)
+        for item in items:
+            if item.exploration_id and item.exploration_id not in seen_ids:
+                self.seen_settled_node_ids.append(item.exploration_id)
+                seen_ids.add(item.exploration_id)
+        self.seen_settled_candidate_count = len(self.seen_settled_node_ids)
+
     def reset_for_causal_replacement(self) -> None:
         """Clear prior observation, policy, snooze, and intervention state on causal Watchdog replacement."""
         self.observed_node_ids.clear()
+        self.seen_reviewed_settled_ids.clear()
         self.wake_policy = WatchdogWakePolicy()
         self.quiet_until_epoch = None
         self.snoozed_member_steps.clear()
@@ -351,33 +401,14 @@ class SidecarWatchdogCheckpoint(LeadCheckerCheckpoint):
         self.pending_urgent_wake_reasons.clear()
         self.pending_interventions.clear()
 
-    def evaluate_pool_anomaly_streaks(
+    def _compute_pool_anomaly_streaks(
         self,
         session_dir: Path,
         items: Sequence[ExplorationItem],
         *,
-        blocker: str,
-        stall_step: int,
-        base_stall_floor: int,
         zero_hw_multiplier: int = 1,
-        check_closed_door: bool = True,
-        inner: bool = False,
-    ) -> list[str]:
-        """Advance pool blocker, stall, self-retire, reference-lag, and closed-door watermarks uniformly."""
-        attr_prefix = "seen_inner_" if inner else "seen_"
-        reason_prefix = f"inner_session({session_dir.name}): " if inner else ""
-        reasons: list[str] = []
-
-        blocker_attr = f"{attr_prefix}experiment_blocker"
-        if not blocker:
-            setattr(self, blocker_attr, "")
-        elif blocker != getattr(self, blocker_attr):
-            setattr(self, blocker_attr, blocker)
-            reasons.append(f"{reason_prefix}exploration_pool_blocked({blocker})")
-
-        if not items:
-            return reasons
-
+    ) -> tuple[int, int, int, int, int, int, int]:
+        """Compute `(slots, streak, self_retire, zero_hw, zero_hw_floor, ref_lag, closed_door)`."""
         landmarks = read_reference_landmarks(session_dir)
         no_benchmarks = read_no_external_benchmarks_confirmed(session_dir)
         wf_name, session_ext_refs = resolve_session_workflow_and_external_refs(session_dir)
@@ -392,6 +423,112 @@ class SidecarWatchdogCheckpoint(LeadCheckerCheckpoint):
                 workflow_name=wf_name,
             ),
         )
+        self_retire = measure_self_retire_escalation(item_list, active_explorer_slots=slots)
+        zero_hw = count_trailing_zero_hardware_retirements(item_list)
+        zero_hw_floor = max(2, slots) * max(1, zero_hw_multiplier)
+        ref_lag = count_settled_candidates_behind_external_reference(session_dir, item_list)
+        closed_door = count_trailing_closed_door_candidates(
+            item_list,
+            session_external_refs=session_ext_refs,
+            no_external_benchmarks=no_benchmarks,
+            workflow_name=wf_name,
+        )
+        return (slots, streak, self_retire, zero_hw, zero_hw_floor, ref_lag, closed_door)
+
+    def sync_pool_anomaly_watermarks(
+        self,
+        session_dir: Path,
+        items: Sequence[ExplorationItem],
+        *,
+        stall_step: int,
+        base_stall_floor: int,
+        zero_hw_multiplier: int = 1,
+        check_closed_door: bool = True,
+        inner: bool = False,
+    ) -> None:
+        """Advance streak watermarks for already-thresholded anomalies audited in a completed review.
+
+        Sub-threshold streaks reset to `0` so the first crossing of `stall_step` still fires on
+        future evaluations instead of being masked by intermediate settled-node check-ins.
+        """
+        if not items:
+            return
+        attr_prefix = "seen_inner_" if inner else "seen_"
+        slots, streak, self_retire, zero_hw, zero_hw_floor, ref_lag, closed_door = (
+            self._compute_pool_anomaly_streaks(
+                session_dir,
+                items,
+                zero_hw_multiplier=zero_hw_multiplier,
+            )
+        )
+        effective_step = max(1, int(stall_step))
+        effective_floor = max(1, int(base_stall_floor))
+        setattr(
+            self,
+            f"{attr_prefix}retired_streak_watermark",
+            streak if streak >= effective_step else 0,
+        )
+        setattr(self, f"{attr_prefix}self_retire_streak_watermark", self_retire)
+        setattr(
+            self,
+            f"{attr_prefix}zero_hardware_retire_watermark",
+            zero_hw if zero_hw >= zero_hw_floor else 0,
+        )
+        setattr(
+            self,
+            f"{attr_prefix}reference_lag_watermark",
+            ref_lag if ref_lag >= effective_step else 0,
+        )
+        setattr(
+            self,
+            f"{attr_prefix}closed_door_streak_watermark",
+            closed_door
+            if (check_closed_door and closed_door >= max(effective_step, effective_floor, slots))
+            else 0,
+        )
+
+    def evaluate_pool_anomaly_streaks(
+        self,
+        session_dir: Path,
+        items: Sequence[ExplorationItem],
+        *,
+        blocker: str,
+        stall_step: int,
+        base_stall_floor: int,
+        zero_hw_multiplier: int = 1,
+        check_closed_door: bool = True,
+        allow_routine_streaks: bool = True,
+        inner: bool = False,
+    ) -> list[str]:
+        """Advance pool blocker and routine streak watermarks uniformly.
+
+        Priority-0 `exploration_pool_blocked` always fires immediately; routine stagnation streaks
+        (`frontier_stall_streak`, `external_reference_lag_streak`, self-retire, zero-hardware,
+        and closed-door streaks) respect `allow_routine_streaks` so active `min_quiet_seconds`
+        windows stay undisturbed until expiry or `horizon_mode='tight'`.
+        """
+        attr_prefix = "seen_inner_" if inner else "seen_"
+        reason_prefix = f"inner_session({session_dir.name}): " if inner else ""
+        reasons: list[str] = []
+
+        blocker_attr = f"{attr_prefix}experiment_blocker"
+        if not blocker:
+            setattr(self, blocker_attr, "")
+        elif blocker != getattr(self, blocker_attr):
+            setattr(self, blocker_attr, blocker)
+            reasons.append(f"{reason_prefix}exploration_pool_blocked({blocker})")
+
+        if not items or not allow_routine_streaks:
+            return reasons
+
+        slots, streak, self_retire, zero_hw, zero_hw_floor, ref_lag, closed_door = (
+            self._compute_pool_anomaly_streaks(
+                session_dir,
+                items,
+                zero_hw_multiplier=zero_hw_multiplier,
+            )
+        )
+
         retired_attr = f"{attr_prefix}retired_streak_watermark"
         if streak == 0:
             setattr(self, retired_attr, 0)
@@ -399,7 +536,6 @@ class SidecarWatchdogCheckpoint(LeadCheckerCheckpoint):
             setattr(self, retired_attr, streak)
             reasons.append(f"{reason_prefix}frontier_stall_streak(non_advancing={streak})")
 
-        self_retire = measure_self_retire_escalation(item_list, active_explorer_slots=slots)
         sr_attr = f"{attr_prefix}self_retire_streak_watermark"
         if self_retire == 0:
             setattr(self, sr_attr, 0)
@@ -410,8 +546,6 @@ class SidecarWatchdogCheckpoint(LeadCheckerCheckpoint):
                 f"streak={self_retire},slots={slots})"
             )
 
-        zero_hw = count_trailing_zero_hardware_retirements(item_list)
-        zero_hw_floor = max(2, slots) * max(1, zero_hw_multiplier)
         zhw_attr = f"{attr_prefix}zero_hardware_retire_watermark"
         if zero_hw < zero_hw_floor:
             setattr(self, zhw_attr, 0)
@@ -422,7 +556,6 @@ class SidecarWatchdogCheckpoint(LeadCheckerCheckpoint):
                 f"streak={zero_hw},slots={slots})"
             )
 
-        ref_lag = count_settled_candidates_behind_external_reference(session_dir, item_list)
         ref_attr = f"{attr_prefix}reference_lag_watermark"
         if ref_lag == 0:
             setattr(self, ref_attr, 0)
@@ -432,12 +565,6 @@ class SidecarWatchdogCheckpoint(LeadCheckerCheckpoint):
                 f"{reason_prefix}external_reference_lag_streak(settled_behind_reference={ref_lag})"
             )
 
-        closed_door = count_trailing_closed_door_candidates(
-            item_list,
-            session_external_refs=session_ext_refs,
-            no_external_benchmarks=no_benchmarks,
-            workflow_name=wf_name,
-        )
         cd_attr = f"{attr_prefix}closed_door_streak_watermark"
         if closed_door < base_stall_floor:
             setattr(self, cd_attr, 0)
@@ -862,7 +989,7 @@ def format_watchdog_self_utilization_telemetry(
     ):
         watchdog_usage = collect_richer_session_usage(resolved_sidecar).total
 
-    total_usage = breakdown.worker_usage.add(breakdown.oversight_usage)
+    total_usage = breakdown.total_usage
     if total_usage.cost_usd > 0.0:
         wd_share = round(watchdog_usage.cost_usd / total_usage.cost_usd * 100.0, 1)
     elif total_usage.total_tokens > 0:
@@ -881,12 +1008,18 @@ def format_watchdog_self_utilization_telemetry(
             )
             break
 
+    kb_clause = (
+        f"; knowledge sidecar {format_usd(breakdown.knowledge_usage.cost_usd)} "
+        f"(`{breakdown.knowledge_share_pct:.1f}%`)"
+        if (breakdown.knowledge_usage.total_tokens > 0 or breakdown.knowledge_usage.cost_usd > 0.0)
+        else ""
+    )
     spend_line = (
         f"Watchdog spend {format_usd(watchdog_usage.cost_usd)} "
         f"({format_token_count(watchdog_usage.total_tokens)} tok, `{wd_share}%` of session "
         f"{format_usd(total_usage.cost_usd)}); total oversight "
-        f"{format_usd(breakdown.oversight_usage.cost_usd)} (`{breakdown.oversight_share_pct}%`) "
-        f"vs execution workers {format_usd(breakdown.worker_usage.cost_usd)}{experimenter_clause}"
+        f"{format_usd(breakdown.oversight_usage.cost_usd)} (`{breakdown.oversight_share_pct:.1f}%`)"
+        f"{kb_clause} vs execution workers {format_usd(breakdown.worker_usage.cost_usd)}{experimenter_clause}"
     )
 
     window_size = max(1, reflection_interval if reflection_interval > 0 else 5)

@@ -4,24 +4,27 @@
 """SQLite schema specification, WAL commit tokens, row serialization, and transactional file helpers.
 
 Owns the single canonical `explorations` table column specification (generating `CREATE TABLE`,
-`INSERT`, and `UPDATE` statements without duplicated column lists), 28B+24B WAL commit-token
-detection, recursive-CTE DAG cycle checks, and `ExitStack`-paired item file helpers.
+`INSERT`, and `UPDATE` statements without duplicated column lists), POSIX-lock-safe WAL
+commit-token detection, recursive-CTE DAG cycle checks, and `ExitStack`-paired item file helpers.
 """
 
 from __future__ import annotations
 
 import json
+import os
 import re
 import sqlite3
 from collections.abc import Collection, Sequence
 from contextlib import ExitStack, suppress
 from pathlib import Path
 from stat import S_ISREG
+from typing import NamedTuple
 
 from pydantic import ValidationError
 
+from forersi.sessions.location import rebase_workspace_path_string
 from forersi.utils.paths import write_private_text
-from forersi.workflow_runtimes.experiment_report import (
+from forersi.workflow_runtimes.evaluation.report import (
     EXPERIMENT_REPORT_FILENAME,
     ExperimentMetricResult,
     StageEvaluationRecord,
@@ -29,16 +32,17 @@ from forersi.workflow_runtimes.experiment_report import (
 from forersi.workflow_runtimes.exploration_pool.models import (
     EXPLORATION_RECORD_FILENAME,
     EXPLORATIONS_DIR_NAME,
-    MAX_STRUCTURED_RECORD_BYTES,
     PROGRESS_FILENAME,
     ExplorationItem,
-    clip_record_lines_bytes,
     exploration_item_directory,
+)
+from forersi.workflow_runtimes.exploration_pool.record_markdown import (
+    MAX_STRUCTURED_RECORD_BYTES,
+    clip_record_lines_bytes,
     parse_exploration_record,
     progress_markdown,
     record_markdown,
 )
-from forersi.workflow_runtimes.session_location import rebase_workspace_path_string
 
 __all__ = [
     "ADDITIVE_EXPLORATION_COLUMNS",
@@ -46,6 +50,7 @@ __all__ = [
     "INSERT_EXPLORATION_SQL",
     "SQLITE_BUSY_TIMEOUT_SECONDS",
     "UPDATE_EXPLORATION_SQL",
+    "DatabaseCommitToken",
     "allocate_item_workspace",
     "ancestor_ids_for_parents",
     "database_commit_token",
@@ -54,6 +59,7 @@ __all__ = [
     "item_from_row",
     "next_evaluation_step",
     "read_items",
+    "read_only_sqlite_uri",
     "row_values",
     "sync_progress_file",
     "sync_rebased_exploration_files",
@@ -96,6 +102,7 @@ EXPLORATION_TABLE_COLUMNS: tuple[tuple[str, str], ...] = (
     ("experiment_duration_seconds", "INTEGER"),
     ("experiment_unit_seconds", "INTEGER"),
     ("execution_mode", "TEXT"),
+    ("topology_key", "TEXT NOT NULL DEFAULT 'default'"),
     ("startup_load_seconds", "REAL"),
     ("active_eval_seconds", "REAL"),
     ("profile_paths", "TEXT NOT NULL DEFAULT '[]'"),
@@ -115,6 +122,7 @@ EXPLORATION_TABLE_COLUMNS: tuple[tuple[str, str], ...] = (
     ("workflow_source", "TEXT"),
     ("mechanism_family", "TEXT NOT NULL DEFAULT ''"),
     ("external_refs", "TEXT NOT NULL DEFAULT '[]'"),
+    ("knowledge_refs", "TEXT NOT NULL DEFAULT '[]'"),
     ("probe_command", "TEXT NOT NULL DEFAULT ''"),
     ("probe_summary", "TEXT NOT NULL DEFAULT ''"),
     ("causal_notes", "TEXT NOT NULL DEFAULT ''"),
@@ -130,6 +138,7 @@ ADDITIVE_EXPLORATION_COLUMNS: dict[str, str] = {
     "workflow_source": "TEXT",
     "experiment_unit_seconds": "INTEGER",
     "execution_mode": "TEXT",
+    "topology_key": "TEXT NOT NULL DEFAULT 'default'",
     "startup_load_seconds": "REAL",
     "active_eval_seconds": "REAL",
     "profile_paths": "TEXT NOT NULL DEFAULT '[]'",
@@ -139,6 +148,7 @@ ADDITIVE_EXPLORATION_COLUMNS: dict[str, str] = {
     "active_work_started_at_seconds": "REAL",
     "mechanism_family": "TEXT NOT NULL DEFAULT ''",
     "external_refs": "TEXT NOT NULL DEFAULT '[]'",
+    "knowledge_refs": "TEXT NOT NULL DEFAULT '[]'",
     "probe_command": "TEXT NOT NULL DEFAULT ''",
     "probe_summary": "TEXT NOT NULL DEFAULT ''",
     "causal_notes": "TEXT NOT NULL DEFAULT ''",
@@ -187,67 +197,125 @@ JSON_SERIALIZED_COLUMNS: tuple[str, ...] = (
     "measurements",
     "adopted_conditions",
     "external_refs",
+    "knowledge_refs",
     "reusable_contributions",
 )
 
 _ARCHIVED_ATTEMPT_FILE_RE = re.compile(r"^experiment_report\.attempt-(\d+)(?:-(\d+)s)?\.json$")
 
 
-def database_commit_token(database_path: Path) -> tuple[object, ...] | None:
-    """Read SQLite's file-change counter, WAL header, and SHM WAL-index header without open locks.
+class DatabaseCommitToken(NamedTuple):
+    """Stateless, POSIX-lock-safe change fingerprint for a SQLite WAL database."""
 
-    Combines `lineage.sqlite3`'s `(st_dev, st_ino, st_size, st_mtime_ns)` and 32-bit change counter
-    (`bytes[24:28]`), `lineage.sqlite3-wal`'s checkpoint/salt header (`bytes[12:24]`) and size, and
-    `lineage.sqlite3-shm`'s 96-byte dual `WalIndexHdr` (`iChange` + `mxFrame`) so both in-process,
-    external, and post-checkpoint in-place WAL commits invalidate caches deterministically across
-    Linux, macOS, and Windows.
+    db_dev: int
+    db_ino: int
+    db_size: int
+    db_mtime_ns: int
+    wal_ino: int
+    wal_size: int
+    wal_mtime_ns: int
+    wal_header: bytes
+    shm_ino: int
+    shm_size: int
+
+
+def database_commit_token(database_path: Path) -> DatabaseCommitToken | None:
+    """Read a POSIX-lock-safe SQLite DB/WAL/SHM commit fingerprint without opening locked files.
+
+    Called by `PoolChangeMonitor`, `ExplorationPool`, and `session_monitor` to detect external or
+    in-process commits across Linux, macOS, and Windows.
+
+    Invariant: on POSIX, calling `close()` on any file descriptor opened against `lineage.sqlite3`
+    or `lineage.sqlite3-shm` immediately drops all `fcntl()` advisory locks (including SQLite's
+    `WAL_DMS` and `WAL_READ_LOCK` locks) held by every open SQLite connection in the same process,
+    allowing concurrent writers or `--ssh` mirrors to truncate `-shm` underneath active readers and
+    trigger `SIGBUS` in `walFindFrame`. Inspect `lineage.sqlite3` and `-shm` strictly via `stat()`,
+    reading only the 24-byte WAL header (`bytes[12:24]`) from `-wal` where SQLite holds no locks.
+
+    Trade-off: because `lineage.sqlite3` and `-shm` are inspected via `stat()` only, two in-place
+    post-checkpoint WAL writes within one coarse filesystem `mtime_ns` tick can share a token;
+    long-lived watchers (`PoolChangeMonitor`) pair this token with `PRAGMA data_version` to catch
+    same-tick in-place commits without leaking persistent SQLite handles onto stateless callers.
     """
     try:
         db_stat = database_path.stat()
-        with database_path.open("rb") as db_stream:
-            db_header = db_stream.read(28)
     except OSError:
         return None
-    change_counter = db_header[24:28] if len(db_header) >= 28 else b""
     wal_path = database_path.with_name(f"{database_path.name}-wal")
+    wal_ino = 0
     wal_size = 0
-    wal_mtime = 0
+    wal_mtime_ns = 0
     wal_header = b""
     try:
         wal_stat = wal_path.stat()
-        wal_size = wal_stat.st_size
-        # An empty 0-byte `-wal` file carries zero uncommitted frames; normalize its mtime to 0 so
-        # merely opening a read connection never perturbs the commit token.
-        if wal_size > 0:
-            wal_mtime = wal_stat.st_mtime_ns
-            if wal_size >= 24:
-                with wal_path.open("rb") as wal_stream:
-                    wal_header = wal_stream.read(24)[12:24]
+        # Only a `-wal` file with a complete 24-byte checkpoint/salt header can carry committed WAL
+        # frames; normalize 0..23-byte files, concurrent truncations, and stat-vs-open inode swaps
+        # to all-zero WAL/SHM fields so callers never observe a hybrid token.
+        if wal_stat.st_size >= 24:
+            with wal_path.open("rb") as wal_stream:
+                open_stat = os.fstat(wal_stream.fileno())
+                if (
+                    open_stat.st_dev == wal_stat.st_dev
+                    and open_stat.st_ino == wal_stat.st_ino
+                    and open_stat.st_size >= 24
+                ):
+                    raw_header = wal_stream.read(24)
+                    if len(raw_header) == 24:
+                        wal_ino = open_stat.st_ino
+                        wal_size = open_stat.st_size
+                        wal_mtime_ns = open_stat.st_mtime_ns
+                        wal_header = raw_header[12:24]
     except OSError:
-        pass
+        wal_ino = 0
+        wal_size = 0
+        wal_mtime_ns = 0
+        wal_header = b""
     shm_path = database_path.with_name(f"{database_path.name}-shm")
+    shm_ino = 0
     shm_size = 0
-    shm_header = b""
     if wal_size > 0:
         try:
             shm_stat = shm_path.stat()
+            shm_ino = shm_stat.st_ino
             shm_size = shm_stat.st_size
-            if shm_size >= 96:
-                with shm_path.open("rb") as shm_stream:
-                    shm_header = shm_stream.read(96)
         except OSError:
-            pass
+            shm_ino = 0
+            shm_size = 0
+    return DatabaseCommitToken(
+        db_dev=db_stat.st_dev,
+        db_ino=db_stat.st_ino,
+        db_size=db_stat.st_size,
+        db_mtime_ns=db_stat.st_mtime_ns,
+        wal_ino=wal_ino,
+        wal_size=wal_size,
+        wal_mtime_ns=wal_mtime_ns,
+        wal_header=wal_header,
+        shm_ino=shm_ino,
+        shm_size=shm_size,
+    )
+
+
+def read_only_sqlite_uri(database_path: Path, *, zero_touch: bool = False) -> str:
+    """Build a read-only SQLite file URI, falling back to `immutable=1` on unwriteable WAL dirs.
+
+    Pass `zero_touch=True` for one-shot inspections (such as `forersi check --reference`) that must
+    never materialize `-wal`/`-shm` sidecar files in a cleanly checkpointed directory.
+    """
+    base_uri = database_path.resolve().as_uri()
+    shm_path = database_path.with_name(f"{database_path.name}-shm")
+    wal_path = database_path.with_name(f"{database_path.name}-wal")
+    has_live_wal = False
+    with suppress(OSError):
+        has_live_wal = wal_path.is_file() and wal_path.stat().st_size > 0
+    if zero_touch and not has_live_wal and not shm_path.is_file():
+        return f"{base_uri}?mode=ro&immutable=1"
+    can_open_wal_shm = os.access(database_path.parent, os.W_OK) or (
+        shm_path.is_file() and os.access(shm_path, os.W_OK)
+    )
     return (
-        db_stat.st_dev,
-        db_stat.st_ino,
-        db_stat.st_size,
-        db_stat.st_mtime_ns,
-        change_counter,
-        wal_size,
-        wal_mtime,
-        wal_header,
-        shm_size,
-        shm_header,
+        f"{base_uri}?mode=ro"
+        if (can_open_wal_shm or has_live_wal)
+        else f"{base_uri}?mode=ro&immutable=1"
     )
 
 
@@ -352,6 +420,7 @@ def row_values(item: ExplorationItem) -> dict[str, object]:
         "experiment_duration_seconds": item.experiment_duration_seconds,
         "experiment_unit_seconds": item.experiment_unit_seconds,
         "execution_mode": item.execution_mode,
+        "topology_key": item.topology_key or "default",
         "startup_load_seconds": item.startup_load_seconds,
         "active_eval_seconds": item.active_eval_seconds,
         "profile_paths": json.dumps(item.profile_paths, ensure_ascii=False),
@@ -378,6 +447,7 @@ def row_values(item: ExplorationItem) -> dict[str, object]:
         "workflow_source": item.workflow_source,
         "mechanism_family": item.mechanism_family,
         "external_refs": json.dumps(item.external_refs, ensure_ascii=False),
+        "knowledge_refs": json.dumps(item.knowledge_refs, ensure_ascii=False),
         "probe_command": item.probe_command,
         "probe_summary": item.probe_summary,
         "causal_notes": item.causal_notes,
@@ -401,6 +471,8 @@ def item_from_row(
         fields["mechanism_family"] = ""
     if fields.get("external_refs") is None:
         fields["external_refs"] = []
+    if fields.get("knowledge_refs") is None:
+        fields["knowledge_refs"] = []
     if fields.get("probe_command") is None:
         fields["probe_command"] = ""
     if fields.get("probe_summary") is None:
@@ -431,6 +503,8 @@ def item_from_row(
         )
     if fields.get("execution_mode") not in (None, "hot_reload", "warm_reuse", "cold_start"):
         fields["execution_mode"] = None
+    raw_topo = str(fields.get("topology_key") or "").strip()
+    fields["topology_key"] = raw_topo or "default"
     raw_exp_dur = fields.get("expected_duration_seconds")
     if raw_exp_dur is not None:
         try:
@@ -453,7 +527,7 @@ def item_from_row(
             session_directory,
             exploration_id=str(raw_exploration_id) if raw_exploration_id is not None else None,
         )
-    return ExplorationItem.model_validate(fields)
+    return ExplorationItem.model_validate(fields, context={"from_storage": True})
 
 
 def _backfill_legacy_retry_evaluations(

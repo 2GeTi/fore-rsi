@@ -191,7 +191,7 @@ impl ClientShellState {
 
         let fast_path_blocker = fast_path_blocker(self, &patch);
         if let Some(reason) = fast_path_blocker {
-            crate::render_prof::event(reason);
+            crate::ui::render_prof::event(reason);
         }
         let fast_path_area = fast_path_blocker.is_none().then(|| {
             let (cols, rows) = self.last_composed_size.unwrap_or_default();

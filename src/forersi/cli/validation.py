@@ -32,6 +32,7 @@ RESUME_OVERRIDE_OPTIONS = frozenset(
         "--no-elastic-slots",
         "--auto-resume-on-quota-reset",
         "--no-auto-resume-on-quota-reset",
+        "--pause-after-cost",
     }
 )
 
@@ -45,6 +46,7 @@ CHECK_REJECTED_OPTIONS = frozenset(
         "--no-elastic-slots",
         "--auto-resume-on-quota-reset",
         "--no-auto-resume-on-quota-reset",
+        "--pause-after-cost",
     }
 )
 
@@ -92,6 +94,11 @@ def validate_config(config: Config, arguments: Sequence[str]) -> None:
         raise SystemExit(2)
     if config.budget is not None and (not math.isfinite(config.budget) or config.budget <= 0):
         print("forersi: --budget must be a positive USD amount.", file=sys.stderr)
+        raise SystemExit(2)
+    if config.workflow.pause_after_cost is not None and (
+        not math.isfinite(config.workflow.pause_after_cost) or config.workflow.pause_after_cost <= 0
+    ):
+        print("forersi: --pause-after-cost must be a positive USD amount.", file=sys.stderr)
         raise SystemExit(2)
     if config.session_action == "check":
         rejected_check = sorted(
@@ -147,7 +154,7 @@ def validate_config(config: Config, arguments: Sequence[str]) -> None:
             raise SystemExit(2)
         if config.session is not None:
             # Lazy import to keep `--help`/`--version` CLI startup lightweight.
-            from forersi.workflow_runtimes.session_location import (
+            from forersi.sessions.location import (
                 is_valid_terminal_session_name,
             )
 
@@ -167,7 +174,7 @@ def validate_config(config: Config, arguments: Sequence[str]) -> None:
 
     if config.ssh is None and config.session is not None:
         # Lazy import to keep `--help`/`--version` CLI startup lightweight.
-        from forersi.workflow_runtimes.session_location import is_valid_terminal_session_name
+        from forersi.sessions.location import is_valid_terminal_session_name
 
         cleaned_session = config.session.strip()
         if not cleaned_session:
@@ -211,8 +218,8 @@ def validate_config(config: Config, arguments: Sequence[str]) -> None:
     if config.workflow.references:
         # Lazy imports to keep CLI startup fast when `--reference` is not supplied.
         from forersi.sessions.manager import read_session_bindings
+        from forersi.sessions.portability import inspect_cli_session_target
         from forersi.utils.paths import resolve_project_path
-        from forersi.workflow_runtimes.session_portability import inspect_cli_session_target
 
         bindings = read_session_bindings()
         explicit_output_dir = "--output-dir" in supplied_options
@@ -264,7 +271,7 @@ def validate_config(config: Config, arguments: Sequence[str]) -> None:
     # Stage 2: verify task file existence and pluggable workflow / harness names early.
     if config.workflow.task is not None:
         # Lazy import to keep `--help`/`--version` CLI startup lightweight.
-        from forersi.workflow_runtimes.starter_tasks import (
+        from forersi.workflow_runtimes.exploration_pool.starter_tasks import (
             available_builtin_task_names,
             resolve_task_path,
         )
@@ -284,7 +291,7 @@ def validate_config(config: Config, arguments: Sequence[str]) -> None:
 
     if "--workflow" in supplied_options:
         # Lazy import to avoid scanning workflow plugins during fast CLI parsing.
-        from forersi.workflow_runtimes.loader import (
+        from forersi.workflow_runtimes.runtime.loader import (
             canonicalize_workflow_spec,
             validate_workflow_spec,
         )
@@ -300,7 +307,7 @@ def validate_config(config: Config, arguments: Sequence[str]) -> None:
 
     if config.workflow.skills:
         # Lazy import to keep `--help`/`--version` CLI startup lightweight when `--skill` is omitted.
-        from forersi.workflow_runtimes.skills import resolve_skill_specs
+        from forersi.workflow_runtimes.knowledge.skills import resolve_skill_specs
 
         try:
             resolved_skills = resolve_skill_specs(
@@ -314,7 +321,7 @@ def validate_config(config: Config, arguments: Sequence[str]) -> None:
 
     if config.workflow.knowledge:
         # Lazy import to keep `--help`/`--version` CLI startup lightweight when `--knowledge` is omitted.
-        from forersi.workflow_runtimes.knowledge import resolve_knowledge_specs
+        from forersi.workflow_runtimes.knowledge.resolver import resolve_knowledge_specs
 
         try:
             resolved_kbs = resolve_knowledge_specs(
@@ -339,8 +346,25 @@ def validate_config(config: Config, arguments: Sequence[str]) -> None:
             print(f"forersi: {error}", file=sys.stderr)
             raise SystemExit(2) from None
 
+    if config.workflow.entry_effort is not None and (
+        config.session_action in (None, "run", "check") or config.workflow.harness is not None
+    ):
+        from forersi.agent_runtimes import canonical_harness_name
+        from forersi.agent_runtimes.authentication import HARNESS_SUPPORTED_EFFORTS
+
+        resolved_harness = canonical_harness_name(config.workflow.harness_or_default)
+        supported = HARNESS_SUPPORTED_EFFORTS[resolved_harness]
+        if config.workflow.entry_effort not in supported:
+            supported_list = ", ".join(sorted(supported))
+            print(
+                f"forersi: Harness {resolved_harness!r} does not support --effort "
+                f"{config.workflow.entry_effort!r} (supported: {supported_list}).",
+                file=sys.stderr,
+            )
+            raise SystemExit(2)
+
     if config.workflow.account_profiles:
-        from forersi.agent_runtimes.session_profiles import (
+        from forersi.agent_runtimes.account_profiles import (
             parse_cli_account_profile_specs,
             validate_cli_account_profile_specs,
         )

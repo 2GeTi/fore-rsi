@@ -126,7 +126,7 @@ pub struct PaneAgentResumeSnapshot {
 pub struct PaneAgentSessionSnapshot {
     pub source: String,
     pub agent: String,
-    pub kind: crate::agent_resume::AgentSessionRefKind,
+    pub kind: crate::agent_meta::resume::AgentSessionRefKind,
     pub value: String,
 }
 
@@ -1108,7 +1108,7 @@ mod tests {
             &crate::pane::PaneLaunchEnv::default(),
             events,
             std::sync::Arc::new(tokio::sync::Notify::new()),
-            std::sync::Arc::new(crate::render_signal::RenderSignal::new()),
+            std::sync::Arc::new(crate::ui::render_signal::RenderSignal::new()),
         )
         .unwrap();
         let pid = runtime.child_pid().unwrap();
@@ -1286,17 +1286,18 @@ mod tests {
             Some(crate::detect::Agent::Pi),
             crate::detect::AgentState::Idle,
         );
-        terminal.set_persisted_agent_session(crate::agent_resume::PersistedAgentSession {
+        terminal.set_persisted_agent_session(crate::agent_meta::resume::PersistedAgentSession {
             source: "herdr:pi".into(),
             agent: "pi".into(),
-            session_ref: crate::agent_resume::AgentSessionRef::path(session_path.clone()).unwrap(),
+            session_ref: crate::agent_meta::resume::AgentSessionRef::path(session_path.clone())
+                .unwrap(),
         });
         terminal.set_hook_authority_with_session_ref(
             "herdr:pi".into(),
             "pi".into(),
             crate::detect::AgentState::Working,
             None,
-            crate::agent_resume::AgentSessionRef::path(session_path.clone()),
+            crate::agent_meta::resume::AgentSessionRef::path(session_path.clone()),
             Some(20),
         );
 
@@ -1310,7 +1311,7 @@ mod tests {
         assert_eq!(agent_session.agent, "pi");
         assert_eq!(
             agent_session.kind,
-            crate::agent_resume::AgentSessionRefKind::Path
+            crate::agent_meta::resume::AgentSessionRefKind::Path
         );
         assert_eq!(agent_session.value, session_path);
     }
@@ -1361,10 +1362,11 @@ mod tests {
             .terminals
             .get_mut(&terminal_id)
             .unwrap()
-            .set_persisted_agent_session(crate::agent_resume::PersistedAgentSession {
+            .set_persisted_agent_session(crate::agent_meta::resume::PersistedAgentSession {
                 source: "herdr:opencode".into(),
                 agent: "opencode".into(),
-                session_ref: crate::agent_resume::AgentSessionRef::id("opencode-session").unwrap(),
+                session_ref: crate::agent_meta::resume::AgentSessionRef::id("opencode-session")
+                    .unwrap(),
             });
 
         let snapshot = capture_from_state(&state);
@@ -1377,7 +1379,7 @@ mod tests {
         assert_eq!(agent_session.agent, "opencode");
         assert_eq!(
             agent_session.kind,
-            crate::agent_resume::AgentSessionRefKind::Id
+            crate::agent_meta::resume::AgentSessionRefKind::Id
         );
         assert_eq!(agent_session.value, "opencode-session");
     }
