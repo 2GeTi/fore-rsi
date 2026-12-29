@@ -33,7 +33,7 @@ from forersi.sessions.location import (
     resolve_session_agent_working_directory,
     session_orphan_gc_output_dirs,
 )
-from forersi.sessions.portability import rebase_relocated_session_directory
+from forersi.sessions.portability.relocation import rebase_relocated_session_directory
 from forersi.sessions.snapshots import snapshot_portable_session_assets
 from forersi.utils.paths import resolve_project_path, safe_expanduser, write_private_text
 from forersi.utils.process import process_create_time

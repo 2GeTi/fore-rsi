@@ -31,7 +31,7 @@ from forersi.sessions.manager import (
     read_session_bindings,
     stop_inactive_session,
 )
-from forersi.sessions.portability import rebase_relocated_session_directory
+from forersi.sessions.portability.relocation import rebase_relocated_session_directory
 from forersi.sessions.remote_mirror.protocol import read_next_protocol_frame
 from forersi.sessions.remote_mirror.session import RemoteSessionMirror
 from forersi.sessions.remote_mirror.storage import local_mirror_identity

@@ -26,10 +26,11 @@ from forersi.sessions.location import (
     rebase_task_file_path,
     rebase_workflow_spec,
 )
-from forersi.sessions.portability import (
-    rebase_relocated_session_directory,
+from forersi.sessions.portability.cli_targets import (
+    inspect_cli_session_target,
     resolve_cli_session_target,
 )
+from forersi.sessions.portability.relocation import rebase_relocated_session_directory
 from forersi.utils.paths import read_json_object, resolve_project_path, safe_expanduser
 from forersi.workflow_runtimes.base_workflow import ReferenceSession
 from forersi.workflow_runtimes.runtime.session_records import (
@@ -519,8 +520,6 @@ def _has_reference_conflict(
     reference_output_dir: Path | None,
     explicit_output_dir: bool,
 ) -> bool:
-    from forersi.sessions.portability import inspect_cli_session_target
-
     effective_reference_output = (
         reference_output_dir.resolve()
         if reference_output_dir is not None

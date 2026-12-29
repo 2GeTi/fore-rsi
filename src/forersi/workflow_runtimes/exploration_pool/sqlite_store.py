@@ -753,7 +753,7 @@ def sync_rebased_exploration_files(
 ) -> None:
     """Refresh on-disk `progress.md` and structured `record.md` files after SQLite path rebasing.
 
-    Called by `session_portability.rebase_lineage_workspaces` after committing relocated
+    Called by `forersi.sessions.portability.relocation.rebase_relocated_session_directory` after committing relocated
     `code_workspace_path` or `workflow_source` updates in `lineage.sqlite3`. Re-renders structured
     `record.md` headers (preserving any `---` supplement notes) and `progress.md` summaries so disk
     artifacts match SQLite immediately, while leaving legacy hand-written `record.md` prose intact.

@@ -37,7 +37,7 @@ from forersi.sessions.location import (
     session_logical_name,
 )
 from forersi.sessions.manager import unbind_session_storage
-from forersi.sessions.portability import rebase_relocated_session_directory
+from forersi.sessions.portability.relocation import rebase_relocated_session_directory
 from forersi.sessions.remote_responder import INNER_MIRROR_PREFIX
 from forersi.utils.paths import remove_directory_tree, replace_path, write_private_bytes
 from forersi.workflow_runtimes.exploration_pool.task_state import TASK_DIR_NAME, TASK_STOP_FILENAME

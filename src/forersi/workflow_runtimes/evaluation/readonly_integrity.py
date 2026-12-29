@@ -455,7 +455,7 @@ def rebase_readonly_manifest_dict(
 
     Purpose: preserve read-only manifest integrity when a session directory is relocated or copied
         across directories or hosts.
-    Caller: `forersi.sessions.portability`.
+    Caller: `forersi.sessions.portability.records`.
     Output and side effects: pure transformation returning `(updated_manifest_dict, changed_flag)`.
     Failure invariants: never modifies `raw_manifest` in place or touches external absolute paths
         outside the old session root.

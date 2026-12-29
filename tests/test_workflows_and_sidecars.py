@@ -21,7 +21,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 import forersi
 from forersi.config import AgentConfig, WorkflowConfig
 from forersi.reporting.activity_lanes import extract_session_activity_timeline
-from forersi.sessions.portability import rebase_relocated_session_directory
+from forersi.sessions.portability.relocation import rebase_relocated_session_directory
 from forersi.ui.tui.work_progress.panels.node_tabs import clean_inline_record_markdown
 from forersi.utils.paths import write_private_text
 from forersi.utils.process import BACKGROUND_PROCESS_FLAGS

@@ -267,7 +267,7 @@ def validate_config(config: Config, arguments: Sequence[str]) -> None:
     if config.workflow.references:
         # Lazy imports to keep CLI startup fast when `--reference` is not supplied.
         from forersi.sessions.manager import read_session_bindings
-        from forersi.sessions.portability import inspect_cli_session_target
+        from forersi.sessions.portability.cli_targets import inspect_cli_session_target
         from forersi.utils.paths import resolve_project_path, safe_expanduser
         from forersi.workflow_runtimes.exploration_pool.starter_tasks import (
             builtin_task_name_for_path,

@@ -37,7 +37,7 @@ from forersi.sessions.manager import (
     stop_workflow_and_terminal,
     unbind_session_storage,
 )
-from forersi.sessions.portability import rebase_relocated_session_directory
+from forersi.sessions.portability.relocation import rebase_relocated_session_directory
 from forersi.utils.paths import resolve_project_path, safe_expanduser, write_private_text
 from forersi.utils.process import (
     process_create_time,

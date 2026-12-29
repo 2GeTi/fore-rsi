@@ -3,7 +3,7 @@
 
 """Relocated Git worktree repair, standalone materialization, and `workspace.patch` remapping.
 
-Single-owner module invoked by `session_portability.rebase_relocated_session_directory` whenever a
+Single-owner module invoked by `forersi.sessions.portability.relocation.rebase_relocated_session_directory` whenever a
 session directory moves across hosts or sibling paths so dangling `.git` worktree pointers, Git
 fingerprints in `explorations/lineage.sqlite3`, and `# base-git-head:` headers in archived
 `workspace.patch` files remain self-consistent without losing child edits or parent ancestry.
