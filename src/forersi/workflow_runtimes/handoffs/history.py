@@ -35,7 +35,7 @@ from forersi.agent_runtimes.usage.transcript_heritage import (
     resolve_logical_seat_identity,
 )
 from forersi.config import WorkflowConfig
-from forersi.utils.paths import write_private_text
+from forersi.utils.paths import safe_expanduser, write_private_text
 from forersi.workflow_runtimes.exploration_pool import (
     EXPLORATION_DB_FILENAME,
     EXPLORATIONS_DIR_NAME,
@@ -387,34 +387,37 @@ def _persist_seat_heritage(
             if rendered_body:
                 target_label = gen_label
                 existing_body = prior_blocks.get(gen_label, "").strip()
-                rendered_stripped = rendered_body.strip()
-                if (
-                    existing_body
-                    and existing_body != rendered_stripped
-                    and existing_body not in rendered_stripped
-                    and "#shift-" not in gen_label
-                ):
-                    shift_prefix = f"{gen_label}#shift-"
-                    matching_existing = next(
-                        (
-                            lbl
-                            for lbl in prior_order
-                            if lbl.startswith(shift_prefix)
-                            and prior_blocks.get(lbl, "").strip() == rendered_stripped
-                        ),
-                        None,
-                    )
-                    if matching_existing is not None:
-                        target_label = matching_existing
-                    else:
-                        shift_nums = [
-                            int(suffix)
-                            for lbl in prior_order
-                            if lbl.startswith(shift_prefix)
-                            and (suffix := lbl.removeprefix(shift_prefix)).isdigit()
-                        ]
-                        next_num = max(shift_nums, default=1) + 1
-                        target_label = f"{shift_prefix}{next_num}"
+                if existing_body and "#shift-" not in gen_label:
+                    existing_sources = _extract_shift_source_transcript_keys(existing_body)
+                    current_sources = _normalize_shift_source_transcript_keys(gen_files)
+                    if (
+                        existing_sources
+                        and current_sources
+                        and existing_sources.isdisjoint(current_sources)
+                    ):
+                        shift_prefix = f"{gen_label}#shift-"
+                        matching_existing = next(
+                            (
+                                lbl
+                                for lbl in prior_order
+                                if lbl.startswith(shift_prefix)
+                                and not _extract_shift_source_transcript_keys(
+                                    prior_blocks.get(lbl, "")
+                                ).isdisjoint(current_sources)
+                            ),
+                            None,
+                        )
+                        if matching_existing is not None:
+                            target_label = matching_existing
+                        else:
+                            shift_nums = [
+                                int(suffix)
+                                for lbl in prior_order
+                                if lbl.startswith(shift_prefix)
+                                and (suffix := lbl.removeprefix(shift_prefix)).isdigit()
+                            ]
+                            next_num = max(shift_nums, default=1) + 1
+                            target_label = f"{shift_prefix}{next_num}"
                 if target_label not in prior_order:
                     prior_order.append(target_label)
                 prior_blocks[target_label] = rendered_body
@@ -636,6 +639,32 @@ def _collect_rotation_generations(
     return rotation_generations
 
 
+def _normalize_shift_source_transcript_keys(paths: Sequence[Path | str]) -> frozenset[str]:
+    """Normalize shift transcript paths for overlap checks (`transcript_full` == `transcript`)."""
+    keys: set[str] = set()
+    for raw in paths:
+        text = str(raw).strip()
+        if not text:
+            continue
+        cand = safe_expanduser(text) or Path(text)
+        with suppress(OSError):
+            cand = cand.resolve()
+        if cand.name == "transcript_full.jsonl":
+            cand = cand.with_name("transcript.jsonl")
+        keys.add(str(cand).replace("\\", "/").lower())
+    return frozenset(keys)
+
+
+def _extract_shift_source_transcript_keys(shift_body: str) -> frozenset[str]:
+    """Extract normalized `- Source transcripts (...): ...` header paths from a shift document."""
+    for line in shift_body.splitlines()[:10]:
+        if line.startswith("- Source transcripts"):
+            _, sep, tail = line.partition(": ")
+            if sep:
+                return _normalize_shift_source_transcript_keys(re.findall(r"`([^`]+)`", tail))
+    return frozenset()
+
+
 def _load_seeded_shift_bodies(
     *,
     shifts_dir: Path,
@@ -687,12 +716,19 @@ def _render_shift_document_body(
     gen_files: Sequence[Path],
     is_human_chat_role: bool,
 ) -> str:
-    """Render one standalone 100% uncapped noise-stripped shift file body, or `""` when empty."""
+    """Render one standalone noise-stripped shift file body, or `""` when empty."""
+    source_desc = (
+        "tool stdout/stderr stripped; 100% of visible Q&A preserved"
+        if is_human_chat_role
+        else (
+            "tool outputs and intermediate tool-turn narrations stripped; final step conclusions, "
+            "structured submissions, and peer notices preserved"
+        )
+    )
     lines = [
         f"# Shift Heritage Record (`{gen_label}`)",
         f"- Seat: `{qualified_seat}` | Role: `{role_name}` | Session: `{session_name}`",
-        "- Source transcripts (tool stdout/stderr stripped; 100% of visible Q&A or settled step conclusions preserved): "
-        + ", ".join(f"`{p}`" for p in gen_files),
+        f"- Source transcripts ({source_desc}): " + ", ".join(f"`{p}`" for p in gen_files),
     ]
     if is_human_chat_role:
         u_spine, full_qa = extract_human_dialogue_heritage(gen_files)
@@ -711,10 +747,11 @@ def _render_shift_document_body(
     full_steps = extract_settled_step_heritage(gen_files)
     if not full_steps:
         return ""
+    deduped_steps = _deduplicate_live_heritage_entries(full_steps, is_human_chat_role=False)
     lines.extend(
         [
-            "## Complete Settled Step Conclusions, Structured Submissions & Peer Notices (100% Uncapped)",
-            *full_steps,
+            "## Settled Step Final Conclusions, Structured Submissions & Peer Notices",
+            *deduped_steps,
         ]
     )
     return "\n\n".join(lines).rstrip()
@@ -787,7 +824,7 @@ def _render_active_live_heritage_markdown(
     blocks.append(
         "\n\n".join(
             [
-                "## 3. Active Shift Pre-Compaction Settled Steps, Submissions & Notices (100% Uncapped)",
+                "## 3. Active Shift Pre-Compaction Settled Step Conclusions, Submissions & Notices",
                 *deduped_steps,
             ]
         )
@@ -1065,7 +1102,7 @@ def _render_compact_lineage_toc(
             ),
             (
                 "- Turn-1 reading contract: cross-window rotations read this full directory plus all "
-                "`<42KB` (`<=720` line) slices of the latest 3 shifts (`[Turn-1 mandatory full read]`) "
+                "`<42KB` (`<=720` line) slices of the latest shift (`[Turn-1 mandatory full read]`) "
                 "in parallel; open earlier `[on-demand by topic]` shifts via their exact slice ranges "
                 "when their indexed nodes or disproofs match your current direction."
             ),
@@ -1101,7 +1138,7 @@ def _render_compact_lineage_toc(
             reversed(list(enumerate(shift_entries, start=1))),
             start=1,
         ):
-            tier = "[Turn-1 mandatory full read]" if rev_pos <= 3 else "[on-demand by topic]"
+            tier = "[Turn-1 mandatory full read]" if rev_pos == 1 else "[on-demand by topic]"
             slices = compute_read_file_slices(shift_path)
             slice_desc = ", ".join(f"{s}-{e}" for s, e in slices) if slices else "1-1"
             lines_cnt, bytes_cnt, summary = _summarize_shift_all_turns(
@@ -1264,25 +1301,24 @@ def build_seat_heritage_handoff_lines(
 ) -> tuple[str, ...]:
     """Render unclippable 4D Turn-1 coordinates with `<42KB` (`<=720` line) mandatory slice plans.
 
-    Emits explicit parallel `read_file(StartLine=..., EndLine=...)` slices for the latest 3 shifts
-    (`shift_N .. shift_N-2`), the `<= 8 KB` all-shift TOC `_lineage_heritage.md`, the seat's
-    persistent `working_register`, and active primary role anchors on disk, plus a compact
-    (`<= 900 B`) inline preview of the immediate predecessor's final settled conclusion/exchange.
+    Emits explicit `read_file(StartLine=..., EndLine=...)` slices for the latest slimmed shift
+    (`shift_N`), the `<= 8 KB` all-shift TOC `_lineage_heritage.md` (indexing earlier shifts for
+    selective on-demand reads), the seat's persistent `working_register`, and active primary role
+    anchors on disk, plus a compact (`<= 900 B`) inline preview of the immediate predecessor's
+    final settled conclusion/exchange.
     """
     rows: list[str] = []
-    recent_shifts = list(reversed(bundle.shift_files[-3:]))
-    if not recent_shifts and bundle.shift_file is not None and bundle.shift_file.is_file():
-        recent_shifts = [bundle.shift_file]
+    latest_shift = next((p for p in reversed(bundle.shift_files) if p.is_file()), None)
+    if latest_shift is None and bundle.shift_file is not None and bundle.shift_file.is_file():
+        latest_shift = bundle.shift_file
 
-    if recent_shifts:
-        slice_plans = "; ".join(format_read_file_slice_plan(p) for p in recent_shifts)
+    if latest_shift is not None:
         rows.append(
-            f"- Dimension 1 (Latest {len(recent_shifts)} Shift Archive(s) on Disk; mandatory Turn-1 "
-            f"parallel `read_file` across every `<42KB` slice for 100% zero-truncation continuity): "
-            f"{slice_plans}"
+            "- Dimension 1 (Latest Shift Archive on Disk; mandatory Turn-1 full `read_file` "
+            f"across every `<42KB` slice for continuity): {format_read_file_slice_plan(latest_shift)}"
         )
         _, _, final_entry = _extract_final_shift_entry(
-            recent_shifts[0],
+            latest_shift,
             max_bytes=MAX_INLINE_SETTLEMENT_BYTES,
         )
         if final_entry:
@@ -1295,7 +1331,7 @@ def build_seat_heritage_handoff_lines(
             )
 
     if bundle.lineage_file is not None and bundle.lineage_file.is_file():
-        older_count = max(0, bundle.generation_count - len(recent_shifts))
+        older_count = max(0, bundle.generation_count - (1 if latest_shift is not None else 0))
         older_clause = (
             f"; indexes all turns/nodes of {older_count} earlier shift(s) for selective topic-matched reads"
             if older_count > 0
@@ -1348,8 +1384,8 @@ def build_compaction_heritage_lines(agent: BaseAgent) -> tuple[str, ...]:
 
     Flushes `_live_heritage.md` immediately and emits explicit `<42KB` (`<=720` line) slice ranges
     for **this active shift's `_live_heritage.md`**, the seat's persistent `working_register`, and
-    active primary role files/standards on disk without re-dumping 3 retired shifts into the
-    post-compaction `55%` token runway. Strictly returns `()` for zero-context blind `Checker`.
+    active primary role files/standards on disk without re-dumping retired predecessor shifts into
+    the post-compaction `55%` token runway. Strictly returns `()` for zero-context blind `Checker`.
     """
     if agent.role_name == "Checker":
         return ()
