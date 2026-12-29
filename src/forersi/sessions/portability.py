@@ -1531,19 +1531,57 @@ def rebase_workflow_checkpoint_file(
             payload["candidate_inner_sessions"] = rebased_candidate_map
             changed = True
 
-    raw_inner_watermarks = payload.get("inner_session_active_watermarks")
-    if isinstance(raw_inner_watermarks, dict):
-        rebased_watermarks: dict[str, object] = {}
-        for raw_session_key, raw_seconds in raw_inner_watermarks.items():
-            if isinstance(raw_session_key, str):
-                rebased_key = rebase_external_session_reference(raw_session_key)
-                existing_val = rebased_watermarks.get(rebased_key)
-                if isinstance(existing_val, int | float) and isinstance(raw_seconds, int | float):
-                    rebased_watermarks[rebased_key] = max(existing_val, raw_seconds)
-                else:
-                    rebased_watermarks[rebased_key] = raw_seconds
-        if rebased_watermarks != raw_inner_watermarks:
-            payload["inner_session_active_watermarks"] = rebased_watermarks
+    def rebase_checkpoint_overlay_dir(raw_dir: str) -> str:
+        rebased_ws = rebase_workspace_path_string(
+            raw_dir,
+            session_root,
+            prefer_portable_baseline=relocated_copy,
+        )
+        if rebased_ws and rebased_ws != raw_dir:
+            return rebased_ws
+        return rebase_session_internal_path(raw_dir, session_root)
+
+    raw_first_lap = payload.get("first_lap_hypothesis")
+    if isinstance(raw_first_lap, dict):
+        raw_switched = raw_first_lap.get("switched_workflow_dir")
+        if isinstance(raw_switched, str) and raw_switched.strip():
+            rebased_switched = rebase_checkpoint_overlay_dir(raw_switched)
+            if rebased_switched != raw_switched:
+                payload["first_lap_hypothesis"] = {
+                    **raw_first_lap,
+                    "switched_workflow_dir": rebased_switched,
+                }
+                changed = True
+
+    raw_sleep_baselines = payload.get("last_review_sleep_baselines")
+    if isinstance(raw_sleep_baselines, dict):
+        rebased_sleep_baselines: dict[str, object] = {}
+        for raw_session_key, raw_baseline in raw_sleep_baselines.items():
+            if not isinstance(raw_session_key, str):
+                continue
+            rebased_key = rebase_external_session_reference(raw_session_key)
+            entry_value: object = raw_baseline
+            if isinstance(raw_baseline, dict):
+                entry_copy = dict(raw_baseline)
+                raw_overlay_dir = entry_copy.get("overlay_workflow_dir")
+                if isinstance(raw_overlay_dir, str) and raw_overlay_dir.strip():
+                    entry_copy["overlay_workflow_dir"] = rebase_checkpoint_overlay_dir(
+                        raw_overlay_dir
+                    )
+                entry_value = entry_copy
+            existing_entry = rebased_sleep_baselines.get(rebased_key)
+            if (
+                isinstance(existing_entry, dict)
+                and isinstance(entry_value, dict)
+                and isinstance(existing_entry.get("hardware_settled_items"), int)
+                and isinstance(entry_value.get("hardware_settled_items"), int)
+                and existing_entry["hardware_settled_items"]
+                <= entry_value["hardware_settled_items"]
+            ):
+                continue
+            rebased_sleep_baselines[rebased_key] = entry_value
+        if rebased_sleep_baselines != raw_sleep_baselines:
+            payload["last_review_sleep_baselines"] = rebased_sleep_baselines
             changed = True
 
     raw_retired = payload.get("retired_records")
