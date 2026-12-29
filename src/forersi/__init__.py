@@ -31,8 +31,8 @@ if TYPE_CHECKING:
         BaseAgent,
     )
     from forersi.workflow_runtimes.base_workflow import BaseWorkflow, SharedCache
+    from forersi.workflow_runtimes.exploration_pool.cycle_checkpoint import LeadCheckerCheckpoint
     from forersi.workflow_runtimes.exploration_pool.lead_checker_workflow import (
-        LeadCheckerCheckpoint,
         LeadCheckerPoolWorkflow,
     )
     from forersi.workflow_runtimes.exploration_pool.task_pool_workflow import (
@@ -128,7 +128,7 @@ LAZY_EXPORTS = {
     "KnowledgeEntry": "forersi.workflow_runtimes.knowledge.store:KnowledgeEntry",
     "KnowledgeStore": "forersi.workflow_runtimes.knowledge.store:KnowledgeStore",
     "KnowledgeTurnDiff": "forersi.workflow_runtimes.knowledge.store:KnowledgeTurnDiff",
-    "LeadCheckerCheckpoint": "forersi.workflow_runtimes.exploration_pool.lead_checker_workflow:LeadCheckerCheckpoint",
+    "LeadCheckerCheckpoint": "forersi.workflow_runtimes.exploration_pool.cycle_checkpoint:LeadCheckerCheckpoint",
     "LeadCheckerPoolWorkflow": "forersi.workflow_runtimes.exploration_pool.lead_checker_workflow:LeadCheckerPoolWorkflow",
     "MemberUsage": "forersi.agent_runtimes.usage.summary:MemberUsage",
     "ModelPricing": "forersi.agent_runtimes.usage.pricing:ModelPricing",

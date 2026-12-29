@@ -29,8 +29,8 @@ from forersi.workflow_runtimes.exploration_pool import (
     item_settlement_order_key,
     resolve_item_knowledge_refs,
 )
+from forersi.workflow_runtimes.exploration_pool.cycle_checkpoint import CHECKPOINT_FILENAME
 from forersi.workflow_runtimes.exploration_pool.lead_checker_workflow import (
-    CHECKPOINT_FILENAME,
     LeadCheckerPoolWorkflow,
 )
 from forersi.workflow_runtimes.exploration_pool.task_state import (

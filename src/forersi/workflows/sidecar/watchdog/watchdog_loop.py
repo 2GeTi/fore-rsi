@@ -21,6 +21,7 @@ from forersi.workflow_runtimes.exploration_pool import (
     ExplorationItem,
     is_unprobed_draft_retirement,
 )
+from forersi.workflow_runtimes.exploration_pool.cycle_checkpoint import has_active_role_quota
 from forersi.workflow_runtimes.exploration_pool.task_pool_workflow import operator_intent_file_path
 from forersi.workflow_runtimes.handoffs.briefing import (
     DeadEndAutopsy,
@@ -137,7 +138,7 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
                 or workflow.attached_close_event.is_set()
                 or workflow.stop_requested.is_set()
                 or workflow.task.should_stop
-                or not workflow._has_active_role_quota(AuditorAgent)
+                or not has_active_role_quota(workflow, AuditorAgent)
             ):
                 return
 

@@ -48,8 +48,8 @@ if TYPE_CHECKING:
         ExplorationSubmission,
         validate_and_select_parent_anchors,
     )
+    from forersi.workflow_runtimes.exploration_pool.cycle_checkpoint import LeadCheckerCheckpoint
     from forersi.workflow_runtimes.exploration_pool.lead_checker_workflow import (
-        LeadCheckerCheckpoint,
         LeadCheckerPoolWorkflow,
     )
     from forersi.workflow_runtimes.exploration_pool.task import (
@@ -199,7 +199,7 @@ LAZY_EXPORTS = {
     "KnowledgeEntry": "forersi.workflow_runtimes.knowledge.store:KnowledgeEntry",
     "KnowledgeStore": "forersi.workflow_runtimes.knowledge.store:KnowledgeStore",
     "KnowledgeTurnDiff": "forersi.workflow_runtimes.knowledge.store:KnowledgeTurnDiff",
-    "LeadCheckerCheckpoint": "forersi.workflow_runtimes.exploration_pool.lead_checker_workflow:LeadCheckerCheckpoint",
+    "LeadCheckerCheckpoint": "forersi.workflow_runtimes.exploration_pool.cycle_checkpoint:LeadCheckerCheckpoint",
     "LeadCheckerPoolWorkflow": "forersi.workflow_runtimes.exploration_pool.lead_checker_workflow:LeadCheckerPoolWorkflow",
     "MAX_TURN1_BRIEFING_BYTES": "forersi.workflow_runtimes.handoffs.briefing:MAX_TURN1_BRIEFING_BYTES",
     "MESSAGES_DIR_NAME": "forersi.workflow_runtimes.knowledge.shared_docs:MESSAGES_DIR_NAME",

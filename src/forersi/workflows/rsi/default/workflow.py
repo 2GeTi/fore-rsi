@@ -33,9 +33,9 @@ from forersi.reporting import BASELINE_ID
 from forersi.utils.paths import prune_covered_directories
 from forersi.workflow_runtimes.base_agent import BaseAgent
 from forersi.workflow_runtimes.exploration_pool import ExplorationItem
+from forersi.workflow_runtimes.exploration_pool.cycle_checkpoint import load_pool_checkpoint
 from forersi.workflow_runtimes.exploration_pool.lead_checker_workflow import (
     LeadCheckerPoolWorkflow,
-    load_pool_checkpoint,
 )
 from forersi.workflow_runtimes.exploration_pool.task import Task, TaskRevision
 from forersi.workflow_runtimes.exploration_pool.task_pool_workflow import operator_intent_file_path

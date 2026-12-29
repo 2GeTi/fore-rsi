@@ -36,7 +36,7 @@ from forersi.workflow_runtimes.exploration_pool import (
     ExplorationSubmission,
     validate_and_select_parent_anchors,
 )
-from forersi.workflow_runtimes.exploration_pool.lead_checker_workflow import (
+from forersi.workflow_runtimes.exploration_pool.lead_tools import (
     steer_lead_member_tool,
     submit_lead_checker_task,
 )

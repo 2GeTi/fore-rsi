@@ -38,7 +38,7 @@ from forersi.sessions.manager import (
 )
 from forersi.utils.paths import write_private_text
 from forersi.workflow_runtimes.base_workflow import BaseWorkflow
-from forersi.workflow_runtimes.exploration_pool.lead_checker_workflow import load_pool_checkpoint
+from forersi.workflow_runtimes.exploration_pool.cycle_checkpoint import load_pool_checkpoint
 from forersi.workflow_runtimes.exploration_pool.task import (
     Task,
     TaskRevision,

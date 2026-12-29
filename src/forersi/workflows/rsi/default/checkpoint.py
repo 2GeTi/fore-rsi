@@ -12,7 +12,7 @@ from __future__ import annotations
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from forersi.workflow_runtimes.exploration_pool.lead_checker_workflow import (
+from forersi.workflow_runtimes.exploration_pool.cycle_checkpoint import (
     CHECKERS_WORKGROUP_NAME,
     CHECKPOINT_FILENAME,
     LeadCheckerCheckpoint,

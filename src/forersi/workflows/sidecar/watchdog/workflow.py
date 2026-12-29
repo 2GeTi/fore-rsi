@@ -20,6 +20,7 @@ from forersi.workflow_runtimes import HandoffSection
 from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent
 from forersi.workflow_runtimes.evaluation.metrics import FRONTIER_BRIEF_FILENAME
 from forersi.workflow_runtimes.exploration_pool import EXPLORATIONS_DIR_NAME
+from forersi.workflow_runtimes.exploration_pool.cycle_checkpoint import has_active_role_quota
 from forersi.workflow_runtimes.exploration_pool.lead_checker_workflow import LeadCheckerPoolWorkflow
 from forersi.workflow_runtimes.exploration_pool.task_pool_workflow import operator_intent_file_path
 from forersi.workflow_runtimes.exploration_pool.task_state import (
@@ -185,7 +186,7 @@ class SidecarWatchdogWorkflow(
 
     async def after_lead_subflow(self) -> None:
         """Retire `watchdog-*` seats cleanly if disabled on the parent session mid-turn."""
-        if self.attached_parent is not None and not self._has_active_role_quota(AuditorAgent):
+        if self.attached_parent is not None and not has_active_role_quota(self, AuditorAgent):
             await self.retire_over_quota_workgroup_seats(self.lead_workgroup_name, AuditorAgent)
             self.publish_agent_states()
             await sync_workflow_sidebar_panes(self)

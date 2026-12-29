@@ -19,7 +19,7 @@ from forersi.workflow_runtimes.exploration_pool import (
     count_trailing_zero_hardware_retirements,
     measure_self_retire_escalation,
 )
-from forersi.workflow_runtimes.exploration_pool.lead_checker_workflow import (
+from forersi.workflow_runtimes.exploration_pool.cycle_checkpoint import (
     CHECKPOINT_FILENAME,
     LeadCheckerCheckpoint,
 )

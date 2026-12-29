@@ -32,9 +32,11 @@ from forersi.utils.paths import (
 from forersi.utils.prompt_renderer import merge_prompts
 from forersi.workflow_runtimes.base_agent import BaseAgent, ExpectedToolCalls
 from forersi.workflow_runtimes.base_workflow import ReferenceSession
+from forersi.workflow_runtimes.exploration_pool.cycle_checkpoint import LeadCheckerCheckpoint
 from forersi.workflow_runtimes.exploration_pool.lead_checker_workflow import (
-    LeadCheckerCheckpoint,
     LeadCheckerPoolWorkflow,
+)
+from forersi.workflow_runtimes.exploration_pool.lead_tools import (
     steer_lead_member_tool,
     submit_lead_checker_task,
 )
