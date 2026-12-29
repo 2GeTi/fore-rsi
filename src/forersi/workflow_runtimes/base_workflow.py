@@ -2176,7 +2176,7 @@ class BaseWorkflow(ABC):
     ) -> bool:
         """Refresh `self.member_tool_call_counts` off the `asyncio` event loop for team and header views."""
         from forersi.agent_runtimes.usage.saved_transcript import discover_saved_members
-        from forersi.workflow_runtimes.monitoring.activity_pulse import count_member_tool_calls
+        from forersi.workflow_runtimes.monitoring.member_tool_counts import count_member_tool_calls
 
         live_targets: list[tuple[str, str, BaseAgent, tuple[Path, ...]]] = []
         for group in tuple(self.workgroups.values()):

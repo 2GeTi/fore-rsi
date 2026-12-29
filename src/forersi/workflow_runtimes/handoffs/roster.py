@@ -31,7 +31,7 @@ from forersi.agent_runtimes.usage.store import (
 )
 from forersi.config import WorkflowConfig
 from forersi.workflow_runtimes.exploration_pool.task_state import read_task_stop
-from forersi.workflow_runtimes.monitoring.activity_pulse import count_member_tool_calls
+from forersi.workflow_runtimes.monitoring.member_tool_counts import count_member_tool_calls
 from forersi.workflow_runtimes.runtime.agent_scheduler import AgentAllocation, infer_model_family
 
 __all__ = [

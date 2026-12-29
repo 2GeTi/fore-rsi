@@ -27,11 +27,11 @@ from forersi.utils.terminal import (
     remove_terminal_pane,
     report_terminal_metadata,
 )
-from forersi.workflow_runtimes.monitoring.activity_pulse import count_member_tool_calls
 from forersi.workflow_runtimes.monitoring.member_snapshot import (
     read_preserved_pause_member_states,
     resolve_effective_member_state,
 )
+from forersi.workflow_runtimes.monitoring.member_tool_counts import count_member_tool_calls
 
 if TYPE_CHECKING:
     from forersi.workflow_runtimes.base_workflow import BaseWorkflow

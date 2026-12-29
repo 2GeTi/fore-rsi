@@ -175,7 +175,7 @@ async def mount_saved_member_panes(
             --> sort by `(int(workgroup_order), workgroup, agent)` and skip `skip_members`
             --> `ensure_terminal_pane(key=member_pane_key(workgroup, agent), dormant=True, tokens={group, order, member, state})`
     """
-    from forersi.workflow_runtimes.monitoring.activity_pulse import count_member_tool_calls
+    from forersi.workflow_runtimes.monitoring.member_tool_counts import count_member_tool_calls
 
     skipped = set(skip_members)
     discovered = await asyncio.to_thread(discover_saved_members, session_directory)
@@ -447,7 +447,7 @@ def format_dormant_member_transcript(
     live_headless: bool = False,
 ) -> str:
     """Build the ANSI-styled header, full Turn-1-onward transcript body, and optional live footer."""
-    from forersi.workflow_runtimes.monitoring.activity_pulse import count_member_tool_calls
+    from forersi.workflow_runtimes.monitoring.member_tool_counts import count_member_tool_calls
 
     is_zh = read_ui_language(ui_language_path()) == "zh"
     counted_steps = count_member_tool_calls(session_directory, workgroup_name, agent_name)
@@ -1912,7 +1912,7 @@ def has_substantive_saved_member_work(
     extra_files: Sequence[Path] = (),
 ) -> bool:
     """Return `True` when `(workgroup_name, agent_name)` recorded any tool step or assistant reply."""
-    from forersi.workflow_runtimes.monitoring.activity_pulse import count_member_tool_calls
+    from forersi.workflow_runtimes.monitoring.member_tool_counts import count_member_tool_calls
 
     if (
         count_member_tool_calls(

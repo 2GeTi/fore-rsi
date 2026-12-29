@@ -912,7 +912,7 @@ class SessionPollCache:
             infer_member_role_name,
         )
         from forersi.workflow_runtimes.handoffs.roster import read_saved_role_quota_caps
-        from forersi.workflow_runtimes.monitoring.activity_pulse import count_member_tool_calls
+        from forersi.workflow_runtimes.monitoring.member_tool_counts import count_member_tool_calls
 
         raw_members = (
             raw_states.get("members")

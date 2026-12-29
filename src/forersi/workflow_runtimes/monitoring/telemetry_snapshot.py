@@ -64,13 +64,16 @@ from forersi.workflow_runtimes.monitoring import budget_pacing as spend_mod
 from forersi.workflow_runtimes.monitoring.activity_pulse import (
     InFlightPulseMonitor,
     MemberInFlightPulse,
-    TranscriptIncrementalCursor,
     load_agent_states_payload,
     resolve_live_transcript_path,
 )
 from forersi.workflow_runtimes.monitoring.team_queueing import (
     TeamQueueingSnapshot,
     compute_team_queueing_snapshot,
+)
+from forersi.workflow_runtimes.monitoring.transcript_cursor import (
+    TranscriptCursorStore,
+    TranscriptIncrementalCursor,
 )
 from forersi.workflow_runtimes.runtime import loader
 from forersi.workflow_runtimes.workspaces import change_summary as ledger_mod
@@ -101,6 +104,7 @@ _UNSET = _Unset.TOKEN
 _WORKFLOW_TELEMETRY_SUMMARY_FILENAME = "telemetry_summary.json"
 _EXPERIMENTER_CACHE: dict[str, bool] = {}
 _OWNER_READ_MONITOR = InFlightPulseMonitor()
+_OWNER_CURSOR_STORE = TranscriptCursorStore()
 
 _STANDARD_SHARED_DOC_NAMES = frozenset(
     {
@@ -938,7 +942,7 @@ def inspect_member_read_cursor(
     tx_path = resolve_live_transcript_path(
         ctx.session_dir, clean_key, entry.get("transcript_path") if entry is not None else None
     )
-    return _OWNER_READ_MONITOR.advance_transcript_cursor(tx_path) if tx_path is not None else None
+    return _OWNER_CURSOR_STORE.advance(tx_path) if tx_path is not None else None
 
 
 # ------------------------------------------------------------------
