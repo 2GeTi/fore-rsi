@@ -159,8 +159,11 @@ from .checkpoint import (
     load_checkpoint,
     save_checkpoint,
 )
+from .coordinator_agent import CoordinatorAgent
 from .deterministic_scheduler import is_deterministic_lease
+from .experimenter_agent import ExperimenterAgent
 from .experimenter_driver import ExperimentLeaseTable
+from .explorer_agent import ExplorerAgent
 from .explorer_driver import ExplorerPoolDriver
 from .lease_teardown import (
     drain_active_experiment_leases,
@@ -197,7 +200,6 @@ from .reference_adoption import (
     is_uncalibrated_shell_target_profile,
 )
 from .state_machine import ExperimenterStep, ExplorerSlot, ExplorerStep
-from .tools import CoordinatorAgent, ExperimenterAgent, ExplorerAgent
 
 __all__ = [
     "HOT_SWITCH_INCOMPATIBLE_OVERRIDES",

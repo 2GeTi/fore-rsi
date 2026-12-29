@@ -135,6 +135,7 @@ from .checkpoint import (
     ExplorerSlotCheckpoint,
     PendingConclusionCheckpoint,
 )
+from .explorer_agent import ExplorerAgent
 from .reference_adoption import is_uncalibrated_shell_target_profile
 from .state_machine import (
     EXPLORER_STATE_GRAPH,
@@ -143,7 +144,6 @@ from .state_machine import (
     PendingConclusionSubmission,
     compute_desired_active_explorers,
 )
-from .tools import ExplorerAgent
 
 if TYPE_CHECKING:
     from .workflow import TaskDefaultWorkflow

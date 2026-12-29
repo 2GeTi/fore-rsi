@@ -97,6 +97,7 @@ from .experiment_timing import (
     restore_checkpoint_leases_and_queue,
     settle_lease_standby_wait,
 )
+from .experimenter_agent import ExperimenterAgent
 from .lease_teardown import (
     is_pid_alive,
     resolve_cleanup_item_paths,
@@ -110,7 +111,6 @@ from .state_machine import (
     CompletedUnreportedRun,
     ExperimenterStep,
 )
-from .tools import ExperimenterAgent
 
 if TYPE_CHECKING:
     from forersi.workflow_runtimes.exploration_pool.task import TaskRevision

@@ -21,7 +21,7 @@ from forersi.workflow_runtimes.state_graph import StateGraph, StepSpec
 from .checkpoint import EvaluationMode, NextAction, TargetProfileStudyMode
 
 if TYPE_CHECKING:
-    from .tools import ExplorerAgent
+    from .explorer_agent import ExplorerAgent
 
 __all__ = [
     "EXPERIMENTER_STATE_GRAPH",
