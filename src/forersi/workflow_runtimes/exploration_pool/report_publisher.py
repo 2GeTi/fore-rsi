@@ -62,6 +62,9 @@ __all__ = [
     "TaskReportPublisher",
 ]
 
+_BACKGROUND_PUBLISH_COALESCE_SECONDS = 2.0
+_BACKGROUND_PUBLISH_RETRY_BACKOFF_SECONDS = 5.0
+
 
 class TaskReportPublisher:
     """Single-owner controller for coalesced `report.md`, `frontier_brief.md`, and workspace reclamation."""
@@ -70,6 +73,7 @@ class TaskReportPublisher:
         """Bind report/brief locks, dirty sequence counters, and single-flight reclamation state."""
         self._workflow = workflow
         self._report_requested = asyncio.Event()
+        self._shutdown_event = asyncio.Event()
         self._report_lock = asyncio.Lock()
         self._frontier_brief_lock = asyncio.Lock()
         self._publisher_active = False
@@ -103,21 +107,26 @@ class TaskReportPublisher:
 
     def wake_for_shutdown(self) -> None:
         """Unblock any waiting background report loop during stop or cancellation."""
+
+        def _signal_shutdown() -> None:
+            self._shutdown_event.set()
+            self._report_requested.set()
+
         try:
             running_loop = asyncio.get_running_loop()
         except RuntimeError:
             running_loop = None
         if running_loop is not None:
             self._event_loop = running_loop
-            self._report_requested.set()
+            _signal_shutdown()
             return
         loop = self._event_loop
         if loop is not None:
             if not loop.is_closed():
                 with suppress(RuntimeError):
-                    loop.call_soon_threadsafe(self._report_requested.set)
+                    loop.call_soon_threadsafe(_signal_shutdown)
             return
-        self._report_requested.set()
+        _signal_shutdown()
 
     async def ensure_fresh_report(self, *, wait_for_full_report: bool | None = None) -> Path:
         """Refresh `frontier_brief.md` immediately and flush or wake `report.md` publication.
@@ -191,6 +200,8 @@ class TaskReportPublisher:
         """Coalesce `ExplorationPool` update signals and refresh `report.md` in the background."""
         self._event_loop = asyncio.get_running_loop()
         wf = self._workflow
+        if not wf.shutting_down:
+            self._shutdown_event.clear()
         self._publisher_active = True
         try:
             while not wf.shutting_down:
@@ -198,9 +209,31 @@ class TaskReportPublisher:
                 if wf.storage_abandoned or wf.task.current_task is None:
                     await self._report_requested.wait()
                     continue
+                if wf.overview_report_path.is_file() and not self._shutdown_event.is_set():
+                    # Stage: briefly coalesce bursty pool/knowledge mutations into one off-process
+                    # chart pass; shutdown wakes this wait immediately.
+                    with suppress(TimeoutError):
+                        await asyncio.wait_for(
+                            self._shutdown_event.wait(),
+                            timeout=_BACKGROUND_PUBLISH_COALESCE_SECONDS,
+                        )
+                    if wf.shutting_down:
+                        return
+                    if self._flushed_seq >= self._dirty_seq and not self._report_requested.is_set():
+                        await self._report_requested.wait()
+                        continue
+                    self._report_requested.clear()
                 ok = await self.publish_task_report(min_seq=max(1, self._dirty_seq))
                 if wf.shutting_down:
                     return
+                if not ok and self._report_requested.is_set() and not self._shutdown_event.is_set():
+                    with suppress(TimeoutError):
+                        await asyncio.wait_for(
+                            self._shutdown_event.wait(),
+                            timeout=_BACKGROUND_PUBLISH_RETRY_BACKOFF_SECONDS,
+                        )
+                    if wf.shutting_down:
+                        return
                 if (not ok and not self._report_requested.is_set()) or (
                     self._flushed_seq >= self._dirty_seq
                 ):

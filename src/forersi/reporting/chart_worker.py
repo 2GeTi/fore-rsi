@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Isolated low-priority Matplotlib Agg subprocess worker for `report_assets/` chart rendering.
+"""Isolated single-threaded Matplotlib Agg subprocess worker for `report_assets/` chart rendering.
 
 Invoked by `reporting.task_report.render_comparisons` via
 `python -m forersi.reporting.chart_worker <request.pkl> <result.json>` so heavy Matplotlib Agg
@@ -15,7 +15,6 @@ import json
 import os
 import pickle
 import sys
-from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -45,26 +44,50 @@ class ChartWorkerTask:
     series_digest: str
 
 
-def _lower_process_priority() -> None:
-    """Lower CPU scheduling priority so background chart rendering never starves interactive loops."""
-    if sys.platform != "win32":
-        with suppress(OSError):
-            os.nice(5)
-        return
-    with suppress(ImportError, OSError):
-        import psutil
+def _configure_worker_runtime_env() -> None:
+    """Disable Linux NumPy `MADV_HUGEPAGE` compaction stalls and keep BLAS single-threaded."""
+    os.environ.setdefault("MPLBACKEND", "Agg")
+    os.environ.setdefault("NUMPY_MADVISE_HUGEPAGE", "0")
+    os.environ.setdefault("OMP_NUM_THREADS", "1")
+    os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+    os.environ.setdefault("MKL_NUM_THREADS", "1")
+    os.environ.setdefault("NUMEXPR_NUM_THREADS", "1")
+    os.environ.setdefault("VECLIB_MAXIMUM_THREADS", "1")
 
-        psutil.Process().nice(psutil.BELOW_NORMAL_PRIORITY_CLASS)
+
+def _write_worker_result(
+    result_path: Path,
+    *,
+    staging: Path,
+    rendered: dict[str, dict[str, object]],
+    series_updates: dict[str, str],
+) -> None:
+    """Atomically flush completed group outputs and digests so partial progress survives timeout."""
+    from .chart_cache import read_disk_chart_manifest
+
+    staging_digests = read_disk_chart_manifest(staging)
+    staging_digests.update(series_updates)
+    write_private_text(
+        result_path,
+        json.dumps(
+            {
+                "rendered": rendered,
+                "digests": staging_digests,
+            },
+            sort_keys=True,
+        )
+        + "\n",
+    )
 
 
 def main(argv: list[str] | None = None) -> int:
     """Render dirty metric-group PNG/SVG charts into `staging` and write digest metadata JSON.
 
     Subprocess lifecycle:
-        lower CPU priority --> force `matplotlib.use("Agg")`
+        configure single-threaded/no-THP env --> force `matplotlib.use("Agg")`
             --> load pickled `(staging, cache_directory, tasks)` payload
-            --> render each dirty group sequentially (no thread-pool lock contention)
-            --> write JSON result mapping with filenames + exact/series digests --> exit 0
+            --> render each dirty group sequentially and flush incremental result JSON
+            --> exit 0
     """
     args = list(sys.argv[1:] if argv is None else argv)
     if len(args) != 2:
@@ -73,13 +96,12 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 2
 
-    _lower_process_priority()
-    os.environ.setdefault("MPLBACKEND", "Agg")
+    _configure_worker_runtime_env()
     import matplotlib
 
     matplotlib.use("Agg", force=True)
 
-    from .chart_cache import read_disk_chart_manifest, series_manifest_key
+    from .chart_cache import series_manifest_key
     from .progress_charts import render_alternate_axis_charts, render_progress_charts
 
     request_path = Path(args[0])
@@ -94,6 +116,15 @@ def main(argv: list[str] | None = None) -> int:
 
     rendered: dict[str, dict[str, object]] = {}
     series_updates: dict[str, str] = {}
+    if not tasks:
+        _write_worker_result(
+            result_path,
+            staging=staging,
+            rendered=rendered,
+            series_updates=series_updates,
+        )
+        return 0
+
     for task in tasks:
         obs_list = list(task.observations)
         milestones, search = render_progress_charts(
@@ -132,20 +163,14 @@ def main(argv: list[str] | None = None) -> int:
             "search": search,
             "alt": list(alt_pair) if alt_pair is not None else None,
         }
-
-    staging_digests = read_disk_chart_manifest(staging)
-    staging_digests.update(series_updates)
-    write_private_text(
-        result_path,
-        json.dumps(
-            {
-                "rendered": rendered,
-                "digests": staging_digests,
-            },
-            sort_keys=True,
+        # Stage: persist incremental progress after each group so a late timeout never wastes
+        # already-rendered charts.
+        _write_worker_result(
+            result_path,
+            staging=staging,
+            rendered=rendered,
+            series_updates=series_updates,
         )
-        + "\n",
-    )
     return 0
 
 

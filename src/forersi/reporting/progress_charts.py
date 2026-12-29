@@ -1766,12 +1766,14 @@ def _draw_gradient_area(
 
     xlim_saved = axis.get_xlim()
     ylim_saved = axis.get_ylim()
+    # Invariant: `interpolation="none"` enables Matplotlib's native unsampled SVG path so
+    # `backend_svg` embeds the 144x1 gradient strip directly instead of resampling a 240-DPI bitmap.
     img = axis.imshow(
         rgba,
         extent=(x0, x1, y0, y1),
         origin="lower",
         aspect="auto",
-        interpolation="bilinear",
+        interpolation="none",
         zorder=1.8,
     )
     img.set_gid("forersi-gradient-area")

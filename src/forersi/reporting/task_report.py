@@ -10,8 +10,10 @@ import math
 import os
 import pickle
 import re
+import shutil
 import subprocess
 import sys
+import time
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import nullcontext, suppress
@@ -76,21 +78,17 @@ from . import (
     resolve_catalog_leader_ids,
 )
 from .chart_cache import (
+    SERIES_DIGEST_PREFIX,
     build_chart_pair_keys,
     build_chart_series_digest,
     chart_cache_key_digest,
     is_chart_series_on_disk_fresh,
     is_target_chart_pair_on_disk_fresh,
     record_disk_chart_digests,
-    series_manifest_key,
 )
 from .chart_layout import build_chart_session_meta, has_meaningful_time_axis
 from .chart_worker import ChartWorkerTask
 from .frontier_brief import write_frontier_brief
-from .progress_charts import (
-    render_alternate_axis_charts,
-    render_progress_charts,
-)
 
 __all__ = [
     "REPORT_ASSETS_DIRECTORY",
@@ -109,6 +107,8 @@ MAX_REPORT_USAGE_NODE_ROWS = 25
 _CHART_WORKER_TIMEOUT_SECONDS = 120.0
 _CHART_WORKER_REQUEST_NAME = ".chart-worker-request.pkl"
 _CHART_WORKER_RESULT_NAME = ".chart-worker-result.json"
+_STAGING_DIR_PREFIX = ".task-report-"
+_STALE_STAGING_DIR_MAX_AGE_SECONDS = max(300.0, _CHART_WORKER_TIMEOUT_SECONDS * 2.0)
 
 ZH_STATUS_NAMES: dict[str, str] = {
     "pending_confirmation": "待确认",
@@ -224,12 +224,12 @@ def write_task_report(
     # Stage: stage temporary assets inside `assets_directory` so `replace_path` stays on one
     # filesystem and never leaves partial files or broken Markdown links if rendering fails.
     with (
-        TemporaryDirectory(prefix=".task-report-", dir=assets_directory)
+        TemporaryDirectory(prefix=_STAGING_DIR_PREFIX, dir=assets_directory)
         if needs_assets
         else nullcontext()
     ) as temporary:
         staging = Path(temporary) if temporary is not None else None
-        comparisons, staged_digest_updates = (
+        comparisons, staged_digest_updates, staged_asset_names = (
             render_comparisons(
                 staging,
                 groups,
@@ -246,7 +246,7 @@ def write_task_report(
                 incremental_series_reuse=not paused,
             )
             if staging is not None and groups
-            else ([], {})
+            else ([], {}, set())
         )
         catalog_entries = parse_catalog_entries(pool.comparison_catalog())
         valid_leaders, reference_leaders = resolve_catalog_leader_ids(catalog_entries)
@@ -338,7 +338,8 @@ def write_task_report(
                 if isinstance(raw_url, str) and raw_url:
                     active_files.add(Path(raw_url).name)
         if staging is not None:
-            for asset in staging.iterdir():
+            for asset_name in sorted(staged_asset_names):
+                asset = staging / asset_name
                 if asset.is_file() and asset.suffix in {".png", ".svg"}:
                     active_files.add(asset.name)
                     replace_path(asset, assets_directory / asset.name)
@@ -354,6 +355,7 @@ def write_task_report(
                     and existing.name not in active_files
                 ):
                     existing.unlink(missing_ok=True)
+            _prune_stale_staging_directories(assets_directory, active_staging=staging)
             if active_files:
                 record_disk_chart_digests(assets_directory, assets_directory, {})
     return report_path
@@ -459,13 +461,101 @@ def build_report_exploration_rows(
     return explorations
 
 
+def _prune_stale_staging_directories(
+    assets_directory: Path,
+    *,
+    active_staging: Path | None,
+) -> None:
+    """Remove abandoned `.task-report-*` directories left behind by abruptly killed hosts."""
+    cutoff = time.time() - _STALE_STAGING_DIR_MAX_AGE_SECONDS
+    for entry in assets_directory.iterdir():
+        if (
+            entry == active_staging
+            or not entry.name.startswith(_STAGING_DIR_PREFIX)
+            or not entry.is_dir()
+            or entry.is_symlink()
+        ):
+            continue
+        with suppress(OSError):
+            if entry.stat().st_mtime <= cutoff:
+                shutil.rmtree(entry, ignore_errors=True)
+
+
+def _nonempty_file(path: Path) -> bool:
+    """Return `True` when `path` exists as a non-empty regular file."""
+    try:
+        return path.is_file() and path.stat().st_size > 0
+    except OSError:
+        return False
+
+
+def _staged_pair_complete(staging: Path, png_name: str) -> bool:
+    """Return `True` when both `png_name` and its sibling `.svg` are non-empty inside `staging`."""
+    png_path = staging / png_name
+    return _nonempty_file(png_path) and _nonempty_file(png_path.with_suffix(".svg"))
+
+
+def _read_chart_worker_result(
+    result_path: Path,
+    staging: Path,
+) -> tuple[dict[str, dict[str, object]], dict[str, str]]:
+    """Load verified rendered group metadata and staged-only digests from `result_path`."""
+    if not result_path.is_file():
+        return {}, {}
+    parsed = json.loads(result_path.read_text(encoding="utf-8"))
+    raw_rendered = parsed.get("rendered") if isinstance(parsed, dict) else None
+    raw_digests = parsed.get("digests") if isinstance(parsed, dict) else None
+    if not isinstance(raw_rendered, dict) or not isinstance(raw_digests, dict):
+        raise RuntimeError("Off-process chart worker returned malformed result metadata.")
+
+    verified_rendered: dict[str, dict[str, object]] = {}
+    verified_png_names: set[str] = set()
+    for raw_stem, raw_row in raw_rendered.items():
+        if not isinstance(raw_row, dict):
+            continue
+        milestones = raw_row.get("milestones")
+        search = raw_row.get("search")
+        if not isinstance(milestones, str) or not isinstance(search, str):
+            continue
+        if not (
+            _staged_pair_complete(staging, milestones) and _staged_pair_complete(staging, search)
+        ):
+            continue
+        verified_alt: list[str] | None = None
+        raw_alt = raw_row.get("alt")
+        if (
+            isinstance(raw_alt, list)
+            and len(raw_alt) == 2
+            and isinstance(raw_alt[0], str)
+            and isinstance(raw_alt[1], str)
+            and _staged_pair_complete(staging, raw_alt[0])
+            and _staged_pair_complete(staging, raw_alt[1])
+        ):
+            verified_alt = [raw_alt[0], raw_alt[1]]
+            verified_png_names.update(verified_alt)
+        verified_png_names.add(milestones)
+        verified_png_names.add(search)
+        verified_rendered[str(raw_stem)] = {
+            "milestones": milestones,
+            "search": search,
+            "alt": verified_alt,
+        }
+
+    verified_digests = {
+        str(k): str(v)
+        for k, v in raw_digests.items()
+        if str(k).removeprefix(SERIES_DIGEST_PREFIX) in verified_png_names
+    }
+    return verified_rendered, verified_digests
+
+
 def _run_chart_worker_subprocess(
     staging: Path,
     *,
     cache_directory: Path | None,
     tasks: Sequence[ChartWorkerTask],
 ) -> tuple[dict[str, dict[str, object]], dict[str, str]]:
-    """Run dirty Matplotlib chart rendering in an isolated low-priority child process."""
+    """Run dirty Matplotlib chart rendering in an isolated single-threaded child process."""
     request_path = staging / _CHART_WORKER_REQUEST_NAME
     result_path = staging / _CHART_WORKER_RESULT_NAME
     with request_path.open("wb") as handle:
@@ -481,6 +571,7 @@ def _run_chart_worker_subprocess(
     child_env = {
         **os.environ,
         "MPLBACKEND": "Agg",
+        "NUMPY_MADVISE_HUGEPAGE": "0",
         "OMP_NUM_THREADS": "1",
         "OPENBLAS_NUM_THREADS": "1",
         "MKL_NUM_THREADS": "1",
@@ -511,7 +602,7 @@ def _run_chart_worker_subprocess(
         except subprocess.TimeoutExpired:
             with suppress(OSError):
                 proc.kill()
-            with suppress(OSError):
+            with suppress(OSError, subprocess.TimeoutExpired):
                 proc.wait(timeout=2.0)
         raise TimeoutError(
             f"Off-process chart worker timed out after {_CHART_WORKER_TIMEOUT_SECONDS:.0f}s."
@@ -525,7 +616,7 @@ def _run_chart_worker_subprocess(
             except subprocess.TimeoutExpired:
                 with suppress(OSError):
                     proc.kill()
-                with suppress(OSError):
+                with suppress(OSError, subprocess.TimeoutExpired):
                     proc.wait(timeout=1.5)
         raise
     finally:
@@ -538,69 +629,62 @@ def _run_chart_worker_subprocess(
         raise RuntimeError(
             f"Off-process chart worker exited with status {proc.returncode}: {err_tail or 'no output'}"
         )
-    parsed = json.loads(result_path.read_text(encoding="utf-8"))
-    rendered = parsed.get("rendered") if isinstance(parsed, dict) else None
-    digests = parsed.get("digests") if isinstance(parsed, dict) else None
-    if not isinstance(rendered, dict) or not isinstance(digests, dict):
-        raise RuntimeError("Off-process chart worker returned malformed result metadata.")
-    return (
-        {str(k): v for k, v in rendered.items() if isinstance(v, dict)},
-        {str(k): str(v) for k, v in digests.items()},
-    )
+    return _read_chart_worker_result(result_path, staging)
 
 
-def _render_dirty_tasks_in_process(
-    staging: Path,
-    *,
+def _resolve_existing_disk_chart_urls(
     cache_directory: Path | None,
-    tasks: Sequence[ChartWorkerTask],
-) -> tuple[dict[str, dict[str, object]], dict[str, str]]:
-    """Fallback sequential renderer used only if spawning the isolated chart subprocess fails."""
-    from .chart_cache import read_disk_chart_manifest
+    *,
+    milestones_name: str,
+    search_name: str,
+    alt_pair_names: tuple[str, str] | None,
+) -> dict[str, str | None]:
+    """Build URL fields pointing only to pre-existing non-empty chart assets on disk."""
+    if cache_directory is None or not cache_directory.is_dir():
+        return {
+            "milestones_url": None,
+            "milestones_svg_url": None,
+            "search_url": None,
+            "search_svg_url": None,
+            "milestones_time_url": None,
+            "milestones_time_svg_url": None,
+            "search_step_url": None,
+            "search_step_svg_url": None,
+        }
 
-    rendered: dict[str, dict[str, object]] = {}
-    series_updates: dict[str, str] = {}
-    for task in tasks:
-        obs_list = list(task.observations)
-        milestones, search = render_progress_charts(
-            staging,
-            task.stem,
-            task.chart_title,
-            task.direction,
-            obs_list,
-            task.baseline_index,
-            task.baseline,
-            meta=task.meta,
-            cache_directory=cache_directory,
-        )
-        series_updates[series_manifest_key(milestones)] = task.series_digest
-        series_updates[series_manifest_key(search)] = task.series_digest
-        alt_pair = (
-            render_alternate_axis_charts(
-                staging,
-                task.stem,
-                task.chart_title,
-                task.direction,
-                obs_list,
-                task.baseline_index,
-                task.baseline,
-                meta=task.meta,
-                cache_directory=cache_directory,
-            )
-            if task.include_alternate_axes
+    def existing_pair(png_name: str) -> tuple[str | None, str | None]:
+        png_url = (
+            (REPORT_ASSETS_DIRECTORY / png_name).as_posix()
+            if _nonempty_file(cache_directory / png_name)
             else None
         )
-        if alt_pair is not None:
-            series_updates[series_manifest_key(alt_pair[0])] = task.series_digest
-            series_updates[series_manifest_key(alt_pair[1])] = task.series_digest
-        rendered[task.stem] = {
-            "milestones": milestones,
-            "search": search,
-            "alt": list(alt_pair) if alt_pair is not None else None,
-        }
-    digests = read_disk_chart_manifest(staging)
-    digests.update(series_updates)
-    return rendered, digests
+        svg_name = Path(png_name).with_suffix(".svg").name
+        svg_url = (
+            (REPORT_ASSETS_DIRECTORY / svg_name).as_posix()
+            if _nonempty_file(cache_directory / svg_name)
+            else None
+        )
+        return png_url, svg_url
+
+    m_url, m_svg = existing_pair(milestones_name)
+    s_url, s_svg = existing_pair(search_name)
+    mt_url: str | None = None
+    mt_svg: str | None = None
+    ss_url: str | None = None
+    ss_svg: str | None = None
+    if alt_pair_names is not None:
+        mt_url, mt_svg = existing_pair(alt_pair_names[0])
+        ss_url, ss_svg = existing_pair(alt_pair_names[1])
+    return {
+        "milestones_url": m_url,
+        "milestones_svg_url": m_svg,
+        "search_url": s_url,
+        "search_svg_url": s_svg,
+        "milestones_time_url": mt_url,
+        "milestones_time_svg_url": mt_svg,
+        "search_step_url": ss_url,
+        "search_step_svg_url": ss_svg,
+    }
 
 
 def render_comparisons(
@@ -618,13 +702,15 @@ def render_comparisons(
     session_directory: Path | None = None,
     include_alternate_axes: bool = True,
     incremental_series_reuse: bool = False,
-) -> tuple[list[dict[str, object]], dict[str, str]]:
+) -> tuple[list[dict[str, object]], dict[str, str], set[str]]:
     """Generate milestone and search PNG/SVG charts incrementally in an isolated subprocess.
 
     Called by `write_task_report` for sorted `ComparisonKey` groups. Checks on-disk freshness
     in pure Python first so unchanged metric groups stay untouched in `report_assets/` (zero
-    Matplotlib imports and zero host GIL blocking), dispatching only dirty groups to the
-    low-priority `forersi.reporting.chart_worker` subprocess.
+    Matplotlib/NumPy imports and zero host GIL blocking), dispatching only dirty groups to the
+    isolated `forersi.reporting.chart_worker` subprocess. On worker timeout or failure, salvages
+    any completed groups from `staging` and retains existing on-disk charts for deferred groups
+    without ever falling back to in-process Matplotlib rendering.
     """
     stems_by_key = comparison_asset_stems(list(groups))
     base_meta = build_chart_session_meta(
@@ -645,6 +731,7 @@ def render_comparisons(
     prepared: list[dict[str, object]] = []
     dirty_tasks: list[ChartWorkerTask] = []
     reused_outputs: dict[str, tuple[str, str, tuple[str, str] | None]] = {}
+    expected_outputs: dict[str, tuple[str, str, tuple[str, str] | None]] = {}
 
     for key, observations in sorted_items:
         condition, metric, unit, direction = key
@@ -755,6 +842,7 @@ def render_comparisons(
                 else:
                     is_fresh = primary_fresh
 
+        expected_outputs[stem] = (milestones_name, search_name, alt_pair_names)
         if is_fresh:
             reused_outputs[stem] = (milestones_name, search_name, alt_pair_names)
         else:
@@ -824,14 +912,24 @@ def render_comparisons(
                 tasks=dirty_tasks,
             )
         except (OSError, RuntimeError, TimeoutError, ValueError, json.JSONDecodeError) as error:
+            # Invariant: Never import Matplotlib/NumPy into the workflow host on worker failure.
+            # Salvage any completed groups from staging, keep existing on-disk charts for deferred
+            # groups, publish `report.md` normally, and let the next incremental pass retry them.
+            with suppress(OSError, RuntimeError, ValueError, json.JSONDecodeError):
+                rendered_map, digest_updates = _read_chart_worker_result(
+                    staging / _CHART_WORKER_RESULT_NAME,
+                    staging,
+                )
+            salvaged = sum(1 for task in dirty_tasks if task.stem in rendered_map)
+            deferred = len(dirty_tasks) - salvaged
             logger.warning(
-                "Off-process chart render failed ({}); falling back to sequential render.",
+                "Off-process chart render failed ({}); salvaged {}/{} dirty group(s) and deferred "
+                "{} group(s) to the next refresh while keeping existing on-disk charts and "
+                "avoiding in-process Matplotlib rendering.",
                 error,
-            )
-            rendered_map, digest_updates = _render_dirty_tasks_in_process(
-                staging,
-                cache_directory=cache_directory,
-                tasks=dirty_tasks,
+                salvaged,
+                len(dirty_tasks),
+                deferred,
             )
 
     def asset_url(filename: str) -> str:
@@ -843,11 +941,32 @@ def render_comparisons(
         ).as_posix()
 
     sections: list[dict[str, object]] = []
+    staged_asset_names: set[str] = set()
     for entry in prepared:
         stem = str(entry.pop("stem"))
         if stem in reused_outputs:
             milestones, search, alt_charts = reused_outputs[stem]
-        else:
+            entry.update(
+                {
+                    "milestones_url": asset_url(milestones),
+                    "milestones_svg_url": svg_url(milestones),
+                    "search_url": asset_url(search),
+                    "search_svg_url": svg_url(search),
+                    "milestones_time_url": (
+                        asset_url(alt_charts[0]) if alt_charts is not None else None
+                    ),
+                    "milestones_time_svg_url": (
+                        svg_url(alt_charts[0]) if alt_charts is not None else None
+                    ),
+                    "search_step_url": (
+                        asset_url(alt_charts[1]) if alt_charts is not None else None
+                    ),
+                    "search_step_svg_url": (
+                        svg_url(alt_charts[1]) if alt_charts is not None else None
+                    ),
+                }
+            )
+        elif stem in rendered_map:
             row_out = rendered_map[stem]
             milestones = str(row_out["milestones"])
             search = str(row_out["search"])
@@ -857,20 +976,45 @@ def render_comparisons(
                 if isinstance(raw_alt, list) and len(raw_alt) == 2
                 else None
             )
-        entry.update(
-            {
-                "milestones_url": asset_url(milestones),
-                "milestones_svg_url": svg_url(milestones),
-                "search_url": asset_url(search),
-                "search_svg_url": svg_url(search),
-                "milestones_time_url": asset_url(alt_charts[0]) if alt_charts is not None else None,
-                "milestones_time_svg_url": svg_url(alt_charts[0]) if alt_charts is not None else None,
-                "search_step_url": asset_url(alt_charts[1]) if alt_charts is not None else None,
-                "search_step_svg_url": svg_url(alt_charts[1]) if alt_charts is not None else None,
-            }
-        )
+            for png_name in (
+                milestones,
+                search,
+                *(alt_charts if alt_charts is not None else ()),
+            ):
+                staged_asset_names.add(png_name)
+                staged_asset_names.add(Path(png_name).with_suffix(".svg").name)
+            entry.update(
+                {
+                    "milestones_url": asset_url(milestones),
+                    "milestones_svg_url": svg_url(milestones),
+                    "search_url": asset_url(search),
+                    "search_svg_url": svg_url(search),
+                    "milestones_time_url": (
+                        asset_url(alt_charts[0]) if alt_charts is not None else None
+                    ),
+                    "milestones_time_svg_url": (
+                        svg_url(alt_charts[0]) if alt_charts is not None else None
+                    ),
+                    "search_step_url": (
+                        asset_url(alt_charts[1]) if alt_charts is not None else None
+                    ),
+                    "search_step_svg_url": (
+                        svg_url(alt_charts[1]) if alt_charts is not None else None
+                    ),
+                }
+            )
+        else:
+            exp_m, exp_s, exp_alt = expected_outputs[stem]
+            entry.update(
+                _resolve_existing_disk_chart_urls(
+                    cache_directory,
+                    milestones_name=exp_m,
+                    search_name=exp_s,
+                    alt_pair_names=exp_alt,
+                )
+            )
         sections.append(entry)
-    return sections, digest_updates
+    return sections, digest_updates, staged_asset_names
 
 
 def build_metric_progress_rows(

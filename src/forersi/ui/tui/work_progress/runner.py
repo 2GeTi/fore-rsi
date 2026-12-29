@@ -144,6 +144,9 @@ def enclosing_viewer_pane_alive(
 
 def run_embedded_page() -> None:
     """Run `WorkProgressApp` inside a ForeRSI terminal pane with strict single-instance lifecycle."""
+    os.environ.setdefault("NUMPY_MADVISE_HUGEPAGE", "0")
+    os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+    os.environ.setdefault("OMP_NUM_THREADS", "1")
     import sqlite3
 
     from pydantic import ValidationError
