@@ -30,10 +30,8 @@ from forersi.workflow_runtimes.exploration_pool import (
     ExplorationPool,
     SessionProgress,
     database_commit_token,
-    has_local_probe_disproof,
     is_unprobed_draft_retirement,
     item_settlement_order_key,
-    resolve_item_knowledge_refs,
 )
 from forersi.workflow_runtimes.exploration_pool.cycle_checkpoint import CHECKPOINT_FILENAME
 from forersi.workflow_runtimes.exploration_pool.lead_checker_workflow import (
@@ -42,7 +40,6 @@ from forersi.workflow_runtimes.exploration_pool.lead_checker_workflow import (
 from forersi.workflow_runtimes.exploration_pool.task_state import (
     read_latest_task_revision,
     resolve_effective_watchdog_interval_seconds,
-    resolve_exploration_cadence_policy,
 )
 from forersi.workflow_runtimes.knowledge.shared_docs import SHARED_DIR_NAME
 from forersi.workflow_runtimes.monitoring.activity_pulse import (
@@ -339,7 +336,6 @@ async def wait_for_watchdog_anomaly(
     target_reset_origins = seed.reset_origins
     pulse_monitor.seed_baseline(session_key, seed.pulses)
     seeded_inner_keys: set[str] = set()
-    flushed_probe_disproof_ids: set[str] = set()
     init_inner_states: dict[Path, _InnerPollState] = {}
     if seed.inner_dir is not None:
         resolved_init_inner = seed.inner_dir.resolve()
@@ -883,7 +879,7 @@ async def wait_for_watchdog_anomaly(
             if cold_start_baseline:
                 reasons.append("baseline_settled")
 
-        # Stage: Target pool settlements, local-probe counter-evidence flushes, and anomaly streaks.
+        # Stage: Target pool settlements and anomaly streaks.
         newly_settled_candidates: list[ExplorationItem] = []
         if items:
             target_slots = read_active_explorer_slot_count(target_dir)
@@ -900,35 +896,6 @@ async def wait_for_watchdog_anomaly(
             ]
             newly_settled_candidates = ckpt.unseen_settled_candidates(hardware_settled_candidates)
             settled_delta = len(newly_settled_candidates)
-            probe_counter_evidence = [
-                it
-                for it in newly_settled_candidates
-                if has_local_probe_disproof(it)
-                and (
-                    any(is_disproved for _, is_disproved in resolve_item_knowledge_refs(it))
-                    or "knowledge/" in it.causal_notes
-                    or "target_profile" in it.causal_notes
-                )
-            ]
-            new_probe_counter_evidence = [
-                it
-                for it in probe_counter_evidence
-                if it.exploration_id and it.exploration_id not in flushed_probe_disproof_ids
-            ]
-            if (
-                new_probe_counter_evidence
-                and parent is not None
-                and resolve_exploration_cadence_policy(target_dir).knowledge_curation_interval > 0
-            ):
-                for it in new_probe_counter_evidence:
-                    if it.exploration_id:
-                        flushed_probe_disproof_ids.add(it.exploration_id)
-                flush_fn = getattr(parent, "request_knowledge_curation_flush", None)
-                if callable(flush_fn):
-                    flush_fn(
-                        reason="local_probe_disproof_counter_evidence",
-                        flush_unsettled_batch=True,
-                    )
             base_batch = (
                 max(policy.settle_batch_size, 2)
                 if ckpt.horizon_mode != "tight"
