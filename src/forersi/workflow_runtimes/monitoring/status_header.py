@@ -703,11 +703,22 @@ def _format_global_structural_io_ledger_line(
     zd_usd = float(metrics.get("zero_diff_retired_cost_usd") or 0.0)
     zd_tok = int(metrics.get("zero_diff_retired_tokens") or 0)
     zd_pct = float(metrics.get("zero_diff_retired_spend_share_pct") or 0.0)
+    recent_win_s = int(metrics.get("recent_window_seconds") or 0)
+    recent_win_lbl = (
+        f"{max(1, round(recent_win_s / 60.0))}m" if recent_win_s >= 60 else f"{recent_win_s}s"
+    )
+    recent_zd_n = int(metrics.get("recent_zero_diff_retired_nodes") or 0)
+    recent_settled_n = int(metrics.get("recent_settled_nodes") or 0)
+    recent_zd_tail = (
+        f"; recent {recent_win_lbl}: {recent_zd_n}/{recent_settled_n} settled"
+        if recent_win_s >= 60 and recent_settled_n > 0 and recent_zd_n > 0
+        else ""
+    )
     zd_tail = (
         f", zero-diff retired {zd_n} node(s) {zd_pct:.0f}%/{format_usd(zd_usd)}"
-        f" ({format_token_count(zd_tok)} tok)"
+        f" ({format_token_count(zd_tok)} tok{recent_zd_tail})"
         if zd_n > 0 and (zd_usd > 0.0 or zd_tok > 0)
-        else (f", zero-diff retired {zd_n} node(s)" if zd_n > 0 else "")
+        else (f", zero-diff retired {zd_n} node(s){recent_zd_tail}" if zd_n > 0 else "")
     )
     spend_clause = (
         f"{elapsed}s{t_cap}, {format_token_count(cu.total_tokens)} tok, "
@@ -722,9 +733,15 @@ def _format_global_structural_io_ledger_line(
     if ctx.uses_eval_pool:
         exec_eff = pool_mod.summarize_execution_efficiency(ctx.items)
         reuse_tail = f", {exec_eff.format_summary(is_zh=False)}" if exec_eff.total_runs > 0 else ""
+        recent_hw_tail = (
+            f" / recent {recent_win_lbl} busy {float(metrics.get('recent_eval_hardware_busy_pct') or 0.0):.0f}%/"
+            f"idle {float(metrics.get('recent_eval_hardware_idle_pct') or 0.0):.0f}%"
+            if recent_win_s >= 60
+            else ""
+        )
         hw_clause = (
             f"eval hardware busy {float(metrics.get('eval_hardware_busy_pct') or 0.0):.0f}%/"
-            f"idle {float(metrics.get('eval_hardware_idle_pct') or 0.0):.0f}% "
+            f"idle {float(metrics.get('eval_hardware_idle_pct') or 0.0):.0f}% cum{recent_hw_tail} "
             f"({int(metrics.get('experimenting_nodes') or 0)} running, "
             f"{int(metrics.get('queued_for_experiment_nodes') or 0)} queued across "
             f"{int(metrics.get('experiment_resource_units') or 0)} unit(s), "
@@ -771,11 +788,7 @@ def _build_runtime_health_pulse_line(
         seat = f"{member_usage.workgroup}/{member_usage.agent}"
         if seat in retired_seats:
             continue
-        if (
-            ctx.agent_states
-            and seat not in ctx.agent_states
-            and seat not in pulse_member_names
-        ):
+        if ctx.agent_states and seat not in ctx.agent_states and seat not in pulse_member_names:
             continue
         latest_prompt = max(0, int(trace.latest_prompt_tokens))
         latest_ratio = trace.latest_cache_read_ratio
@@ -804,9 +817,7 @@ def _build_runtime_health_pulse_line(
                 if uncached_now > 0
                 else round(samples[-1].prompt_tokens * (1.0 - samples[-1].cache_read_ratio))
             )
-            eff_ratio = (
-                latest_ratio if latest_ratio is not None else samples[-1].cache_read_ratio
-            )
+            eff_ratio = latest_ratio if latest_ratio is not None else samples[-1].cache_read_ratio
             cliff_hits.append(
                 (
                     eff_uncached,
@@ -851,9 +862,7 @@ def _build_runtime_health_pulse_line(
         if hk := str(qn.get("harness") or "").strip().lower():
             used_harnesses.add(hk)
     team_cfg = (
-        ctx.task_submission.get("agent_team")
-        if isinstance(ctx.task_submission, Mapping)
-        else None
+        ctx.task_submission.get("agent_team") if isinstance(ctx.task_submission, Mapping) else None
     )
     roles_cfg = team_cfg.get("roles") if isinstance(team_cfg, Mapping) else None
     if isinstance(roles_cfg, Mapping):

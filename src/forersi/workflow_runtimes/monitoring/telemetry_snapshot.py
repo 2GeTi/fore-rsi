@@ -984,6 +984,188 @@ def _compute_cumulative_hardware_busy_pct(
     return 0.0, (100.0 if total_units > 0 else 0.0)
 
 
+def _compute_recent_rolling_window_ledger(
+    ctx: SessionTelemetryContext,
+    queue_backlog: EvaluationQueueSnapshot,
+    *,
+    zero_diff_retired_ids: set[str],
+    cum_hw_busy_pct: float,
+    cum_hw_idle_pct: float,
+) -> dict[str, int | float]:
+    """Compute smooth rolling recent-window hardware utilization and zero-diff retirement churn."""
+    own_elapsed = max(
+        0.0,
+        float(
+            ctx.own_elapsed_seconds
+            or ctx.eff_budget.effective_elapsed_seconds
+            or ctx.usage.active_seconds
+            or 0.0
+        ),
+    )
+    recent_window_s = (
+        min(own_elapsed, 1800.0 * own_elapsed / (own_elapsed + 1800.0))
+        if own_elapsed > 0.0
+        else 0.0
+    )
+    window_start = max(0.0, own_elapsed - recent_window_s)
+    total_units = max(0, queue_backlog.total_units)
+
+    # 1. Recent rolling hardware busy/idle percentage across completed runs and live leases.
+    now_ep = time.time()
+    live_unit_secs = 0.0
+    has_live_lease = False
+    for lrow in ctx.hardware_leases:
+        if bool(lrow.get("co_lease_standby")) or bool(lrow.get("interrupted")):
+            continue
+        has_live_lease = True
+        u_cnt = len(raw_u) if isinstance(raw_u := lrow.get("units"), list) and raw_u else 1
+        st_ep = lrow.get("started_at_epoch")
+        if (
+            isinstance(st_ep, int | float)
+            and not isinstance(st_ep, bool)
+            and 0.0 < float(st_ep) < now_ep
+        ):
+            live_dur = now_ep - float(st_ep)
+            live_unit_secs += min(live_dur, recent_window_s) * u_cnt
+
+    recent_completed_unit_secs = 0.0
+    any_hw_item_timestamped = False
+    for it in ctx.items:
+        if it.reused_from is not None:
+            continue
+        tot_exp = float(it.total_experiment_seconds())
+        if tot_exp <= 0.0:
+            continue
+        t_end_raw = (
+            it.measured_at_seconds
+            if it.measured_at_seconds is not None
+            else it.completed_at_seconds
+        )
+        if t_end_raw is None or float(t_end_raw) <= 0.0:
+            continue
+        any_hw_item_timestamped = True
+        t_end = float(t_end_raw)
+        t_start = max(0.0, t_end - tot_exp)
+        overlap = max(0.0, min(t_end, own_elapsed) - max(t_start, window_start))
+        if overlap > 0.0:
+            recent_completed_unit_secs += overlap * max(1, int(it.required_units or 1))
+
+    if total_units <= 0 or recent_window_s < 1.0:
+        recent_hw_busy_pct = cum_hw_busy_pct
+        recent_hw_idle_pct = cum_hw_idle_pct
+    elif (
+        not has_live_lease
+        and ctx.last_hardware_busy_elapsed is not None
+        and ctx.last_hardware_busy_elapsed <= window_start
+    ) or (
+        not has_live_lease
+        and (
+            queue_backlog.idle_empty_queue_seconds >= recent_window_s
+            or queue_backlog.idle_gap_seconds >= recent_window_s
+        )
+    ):
+        recent_hw_busy_pct = 0.0
+        recent_hw_idle_pct = 100.0
+    elif (
+        not has_live_lease
+        and not any_hw_item_timestamped
+        and float(ctx.usage.experiment_unit_seconds or 0) > 0.0
+        and ctx.last_hardware_busy_elapsed is None
+    ):
+        recent_hw_busy_pct = cum_hw_busy_pct
+        recent_hw_idle_pct = cum_hw_idle_pct
+    else:
+        recent_unit_secs = recent_completed_unit_secs + live_unit_secs
+        recent_hw_busy_pct = min(
+            100.0,
+            round(recent_unit_secs / (recent_window_s * total_units) * 100.0, 1),
+        )
+        recent_hw_idle_pct = round(max(0.0, 100.0 - recent_hw_busy_pct), 1)
+
+    # 2. Recent rolling settled & zero-diff retired nodes.
+    settled_ordered = [
+        item
+        for _, item in sorted(
+            enumerate(ctx.items),
+            key=lambda entry: pool_mod.item_settlement_order_key(entry[0], entry[1]),
+        )
+        if item.exploration_id != BASELINE_ID
+        and item.reused_from is None
+        and item.status in ("mature", "retired", "rejected")
+    ]
+    any_settled_timestamped = any(
+        it.completed_at_seconds is not None or it.measured_at_seconds is not None
+        for it in settled_ordered
+    )
+    if any_settled_timestamped and recent_window_s > 0.0:
+        recent_settled = [
+            it
+            for it in settled_ordered
+            if (
+                (
+                    ts := it.completed_at_seconds
+                    if it.completed_at_seconds is not None
+                    else it.measured_at_seconds
+                )
+                is not None
+                and float(ts) >= window_start
+            )
+        ]
+    else:
+        slot_tail = max(4, task_state.count_active_or_configured_explorer_slots(ctx.session_dir))
+        recent_settled = settled_ordered[-slot_tail:] if settled_ordered else []
+
+    recent_settled_n = len(recent_settled)
+    recent_hw_settled_n = sum(
+        1
+        for it in recent_settled
+        if not pool_mod.is_unprobed_draft_retirement(it)
+        and not pool_mod.is_zero_hardware_local_retirement(it)
+    )
+    recent_zd_nodes = 0
+    recent_zd_usd = 0.0
+    recent_zd_tok = 0
+    recent_total_usd = 0.0
+    recent_total_tok = 0
+    for it in recent_settled:
+        eid = (it.exploration_id or "").strip()
+        nu = ctx.usage.by_node.get(eid) if eid else None
+        node_usd = max(0.0, float(nu.cost_usd)) if nu is not None else 0.0
+        node_tok = max(0, int(nu.total_tokens)) if nu is not None else 0
+        recent_total_usd += node_usd
+        recent_total_tok += node_tok
+        if eid in zero_diff_retired_ids:
+            recent_zd_nodes += 1
+            recent_zd_usd += node_usd
+            recent_zd_tok += node_tok
+
+    recent_zd_ratio_pct = (
+        round(recent_zd_nodes / recent_settled_n * 100.0, 1) if recent_settled_n > 0 else 0.0
+    )
+    if recent_total_usd > 0.0:
+        recent_zd_spend_pct = round(
+            min(recent_total_usd, recent_zd_usd) / recent_total_usd * 100.0, 1
+        )
+    elif recent_total_tok > 0:
+        recent_zd_spend_pct = round(
+            min(recent_total_tok, recent_zd_tok) / recent_total_tok * 100.0, 1
+        )
+    else:
+        recent_zd_spend_pct = 0.0
+
+    return {
+        "recent_window_seconds": round(recent_window_s),
+        "recent_eval_hardware_busy_pct": recent_hw_busy_pct,
+        "recent_eval_hardware_idle_pct": recent_hw_idle_pct,
+        "recent_settled_nodes": recent_settled_n,
+        "recent_hardware_settled_nodes": recent_hw_settled_n,
+        "recent_zero_diff_retired_nodes": recent_zd_nodes,
+        "recent_zero_diff_retired_ratio_pct": recent_zd_ratio_pct,
+        "recent_zero_diff_retired_cost_usd": round(recent_zd_usd, 4),
+        "recent_zero_diff_retired_spend_share_pct": recent_zd_spend_pct,
+    }
+
+
 def _compute_structural_io_ledger(
     ctx: SessionTelemetryContext,
     *,
@@ -1007,6 +1189,7 @@ def _compute_structural_io_ledger(
     else:
         in_share_pct, off_share_pct = 0.0, 0.0
 
+    zero_diff_retired_ids: set[str] = set()
     zero_diff_retired_nodes = 0
     zero_diff_retired_usd = 0.0
     zero_diff_retired_tok = 0
@@ -1016,14 +1199,19 @@ def _compute_structural_io_ledger(
             continue
         if ledger_mod.collect_item_workspace_deltas(ctx.pool, ctx.items_by_id, it):
             continue
+        zero_diff_retired_ids.add(eid)
         zero_diff_retired_nodes += 1
         if (nu := ctx.usage.by_node.get(eid)) is not None:
             zero_diff_retired_usd += max(0.0, float(nu.cost_usd))
             zero_diff_retired_tok += max(0, int(nu.total_tokens))
     if own_usd > 0.0:
-        zero_diff_retired_share_pct = round(min(own_usd, zero_diff_retired_usd) / own_usd * 100.0, 1)
+        zero_diff_retired_share_pct = round(
+            min(own_usd, zero_diff_retired_usd) / own_usd * 100.0, 1
+        )
     elif own_tok > 0:
-        zero_diff_retired_share_pct = round(min(own_tok, zero_diff_retired_tok) / own_tok * 100.0, 1)
+        zero_diff_retired_share_pct = round(
+            min(own_tok, zero_diff_retired_tok) / own_tok * 100.0, 1
+        )
     else:
         zero_diff_retired_share_pct = 0.0
 
@@ -1033,6 +1221,13 @@ def _compute_structural_io_ledger(
         if it.prior_stage_evaluations or any(m.value is not None for m in it.measurements)
     )
     hw_busy_pct, hw_idle_pct = _compute_cumulative_hardware_busy_pct(ctx, queue_backlog)
+    recent_ledger = _compute_recent_rolling_window_ledger(
+        ctx,
+        queue_backlog,
+        zero_diff_retired_ids=zero_diff_retired_ids,
+        cum_hw_busy_pct=hw_busy_pct,
+        cum_hw_idle_pct=hw_idle_pct,
+    )
 
     worker_members: set[str] = set()
     ext_reading_seats: set[str] = set()
@@ -1090,6 +1285,7 @@ def _compute_structural_io_ledger(
         "zero_diff_retired_spend_share_pct": zero_diff_retired_share_pct,
         "eval_hardware_busy_pct": hw_busy_pct,
         "eval_hardware_idle_pct": hw_idle_pct,
+        **recent_ledger,
         "external_primary_read_seats": len(ext_reading_seats),
         "worker_seats_total": len(worker_members),
         "external_primary_grounding_pct": ext_grounding_pct,

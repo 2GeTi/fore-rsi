@@ -155,9 +155,7 @@ class _TemplateSnapshotStore:
                 root
                 for root in self._snapshots
                 if any(
-                    root == target
-                    or root.is_relative_to(target)
-                    or target.is_relative_to(root)
+                    root == target or root.is_relative_to(target) or target.is_relative_to(root)
                     for target in targets
                 )
             ]
@@ -174,6 +172,7 @@ _TEMPLATE_SNAPSHOT_STORE = _TemplateSnapshotStore()
 def invalidate_prompt_template_snapshots(paths: Sequence[str | Path] | None = None) -> int:
     """Invalidate in-memory `.j2` template snapshots for reloaded workflow paths (or all when `None`)."""
     return _TEMPLATE_SNAPSHOT_STORE.invalidate(paths)
+
 
 WAKE_REASON_LABELS: Mapping[str, str] = {
     "cold_start_bootstrap": "initial session startup",
@@ -508,15 +507,13 @@ def format_single_wake_reason(raw_reason: str) -> str:
             )
         if head in ("off_node_idle_hardware_imbalance", "inner_process_imbalance"):
             return (
-                "input-output structural imbalance detected (high off-node overhead or >90% "
-                f"evaluation hardware idle rate: {detail})"
+                "input-output structural imbalance detected (high off-node overhead, recent "
+                f"evaluation hardware idling, or zero-diff retirement churn: {detail})"
             )
         if head == "low_host_disk_space":
             return f"host free disk space dropped below the safe waterline ({detail})"
         if head == "checker_turn_timeout":
-            return (
-                f"a blind Checker review hit its wall-clock timeout and wrote a diagnostic summary ({detail})"
-            )
+            return f"a blind Checker review hit its wall-clock timeout and wrote a diagnostic summary ({detail})"
         readable_head = head.replace("_", " ")
         return f"{readable_head} ({detail})" if detail else readable_head
     if cleaned.startswith("<") and cleaned.endswith(">"):

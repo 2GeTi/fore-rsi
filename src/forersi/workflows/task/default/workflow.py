@@ -125,6 +125,7 @@ from .overlay import (
     WorkflowOverlay,
     WorkflowOverlayController,
     WorkflowValidationError,
+    find_non_compositional_overlay_hooks,
     merge_overlay_knowledge_mounts,
     merge_overlay_skill_mounts,
     normalize_team_role_allocations,
@@ -587,6 +588,11 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             super().close_workflow,
             lambda: self.promotion_hooks.drain(force_cancel=True),
         )
+
+    @classmethod
+    def validate_workflow_subclass_contracts(cls) -> tuple[str, ...]:
+        """Verify compositional `super()` delegation across overridden `WorkflowOverlayController` hooks."""
+        return tuple(find_non_compositional_overlay_hooks(cls))
 
     @classmethod
     def validate_saved_session(cls, session_directory: Path) -> None:

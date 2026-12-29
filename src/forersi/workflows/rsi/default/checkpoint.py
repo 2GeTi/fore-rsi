@@ -38,7 +38,7 @@ __all__ = [
 ]
 
 SUPERVISORS_WORKGROUP_NAME = "supervisors"
-MIN_OUTER_WAKE_EVENTS = 3
+MIN_OUTER_WAKE_EVENTS = 2
 DEFAULT_OUTER_WAKE_EVENTS = 6
 
 
@@ -178,7 +178,7 @@ class RsiCheckpoint(LeadCheckerCheckpoint):
     candidate_inner_sessions: dict[str, list[str]] = Field(default_factory=dict)
     observing_candidate_id: str | None = None
     next_check_after_seconds: int = 1800
-    wake_after_inner_events: int = DEFAULT_OUTER_WAKE_EVENTS
+    wake_after_inner_events: int | None = None
     first_lap_hypothesis: FirstLapHypothesis | None = None
     upstream_host_gaps: list[dict[str, str]] = Field(default_factory=list)
     watchdog_graduation_notes: list[dict[str, object]] = Field(default_factory=list)
@@ -202,6 +202,8 @@ class RsiCheckpoint(LeadCheckerCheckpoint):
 
     @field_validator("wake_after_inner_events", mode="after")
     @classmethod
-    def enforce_outer_wake_events_floor(cls, value: int) -> int:
-        """Upgrade legacy saved `wake_after_inner_events < 3` values cleanly on resume."""
+    def enforce_outer_wake_events_floor(cls, value: int | None) -> int | None:
+        """Preserve unset (`None`) adaptive wave sizing while clamping explicit counts to `MIN_OUTER_WAKE_EVENTS`."""
+        if value is None:
+            return None
         return max(MIN_OUTER_WAKE_EVENTS, int(value))

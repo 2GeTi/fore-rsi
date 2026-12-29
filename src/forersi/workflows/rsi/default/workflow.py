@@ -35,7 +35,7 @@ from forersi.agent_runtimes.usage.summary import (
 from forersi.config import WorkflowConfig
 from forersi.reporting import BASELINE_ID
 from forersi.sessions.location import resolve_local_workflow_spec_dir
-from forersi.utils.paths import prune_covered_directories, safe_expanduser
+from forersi.utils.paths import prune_covered_directories, remove_directory_tree, safe_expanduser
 from forersi.workflow_runtimes.base_agent import BaseAgent
 from forersi.workflow_runtimes.exploration_pool import (
     ACTIVE_EXPLORATION_STATUSES,
@@ -84,6 +84,10 @@ from forersi.workflow_runtimes.runtime.run_settlement import (
 )
 from forersi.workflow_runtimes.runtime.workflow_runner import WorkflowRunner
 from forersi.workflow_runtimes.types import WorkflowState
+from forersi.workflows.sidecar.knowledge.agents import (
+    STAGING_STATE_FILENAME,
+    read_staged_knowledge_state,
+)
 from forersi.workflows.sidecar.knowledge.dossier import collect_settled_empirical_node_ids
 from forersi.workflows.sidecar.knowledge.live.attach import (
     ATTACHED_KNOWLEDGE_LIVE_SIDECAR_NAME,
@@ -179,17 +183,33 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
         self._lead_subflow_active: bool = False
         self._running_loop: asyncio.AbstractEventLoop | None = None
 
-    def _has_persisted_outer_knowledge_sidecar_state(self) -> bool:
-        """Return `True` when `<outer>/subworkflows/sidecar-knowledge-live/` holds prior work or pending review."""
-        sidecar_dir = (
+    def _outer_knowledge_sidecar_workflow_runtime_dir(self) -> Path:
+        """Return `<outer>/subworkflows/sidecar-knowledge-live/runtime/workflow`."""
+        return (
             self.session_directory
             / WorkflowConfig.SUBWORKFLOWS_DIR_NAME
             / ATTACHED_KNOWLEDGE_LIVE_SIDECAR_NAME
+            / WorkflowConfig.RUNTIME_DIR_NAME
+            / WorkflowConfig.WORKFLOW_RUNTIME_DIR_NAME
         )
-        if not sidecar_dir.is_dir():
+
+    def _cleanup_legacy_outer_knowledge_staging_dirs(self) -> None:
+        """Remove legacy pre-#460 `pending_draft/` and `pending_review/` directory residue."""
+        wf_rt = self._outer_knowledge_sidecar_workflow_runtime_dir()
+        if not wf_rt.is_dir():
+            return
+        for legacy_name in ("pending_draft", "pending_review"):
+            legacy_dir = wf_rt / legacy_name
+            if legacy_dir.exists() or legacy_dir.is_symlink():
+                remove_directory_tree(legacy_dir, ignore_errors=True)
+
+    def _has_persisted_outer_knowledge_sidecar_state(self) -> bool:
+        """Return `True` when `<outer>/subworkflows/sidecar-knowledge-live/` holds prior work or staged state."""
+        wf_rt = self._outer_knowledge_sidecar_workflow_runtime_dir()
+        if not wf_rt.is_dir():
             return False
-        wf_rt = sidecar_dir / WorkflowConfig.RUNTIME_DIR_NAME / WorkflowConfig.WORKFLOW_RUNTIME_DIR_NAME
-        if (wf_rt / "staging_state.json").is_file():
+        staged_state = read_staged_knowledge_state(wf_rt / STAGING_STATE_FILENAME)
+        if staged_state is not None and staged_state.status in ("drafting", "pending_review"):
             return True
         ckpt_file = wf_rt / "checkpoint.json"
         if ckpt_file.is_file():
@@ -257,6 +277,7 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
             resumed_inners = await resume_paused_managed_inner_sessions(self)
         self._lead_subflow_active = True
         watchdog_task = asyncio.create_task(run_attached_watchdog_sidecar(self))
+        await asyncio.to_thread(self._cleanup_legacy_outer_knowledge_staging_dirs)
         if self._should_start_outer_knowledge_sidecar():
             self._ensure_outer_knowledge_sidecar_running()
         try:
@@ -391,9 +412,18 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
             reference_workflow_specs=reference_workflow_specs,
         )
 
-    def default_outer_wave_events(self, inner_dir: Path | None = None) -> int:
-        """Compute default macro wave wakeup size (`max(active_explorer_slots, 6)`) from inner session slots."""
-        return default_outer_wave_events(self, inner_dir)
+    def default_outer_wave_events(
+        self,
+        inner_dir: Path | None = None,
+        *,
+        node_duration_p50_seconds: float | None = None,
+    ) -> int:
+        """Compute default macro wave wakeup size scaled from inner slots and node duration p50."""
+        return default_outer_wave_events(
+            self,
+            inner_dir,
+            node_duration_p50_seconds=node_duration_p50_seconds,
+        )
 
     @classmethod
     def extra_paused_checkpoint_reset(cls) -> dict[str, object]:

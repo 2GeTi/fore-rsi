@@ -13,7 +13,7 @@ ForeRSI 的工作流就是普通的 Python 类。你可以直接在命令行运�
 
 ## 内置工作流导航
 
-命令行省略 `--workflow` 时默认启动 `rsi-default`，自动托管内层任务会话并在遇到共性流程瓶颈时在线演进工作流。需要单层直接运行任务时，显式传入 `--workflow task-default` 或 `--workflow task-inference`。
+命令行省略 `--workflow` 时默认启动 `rsi-default`，自动托管内层任务会话，对照已耗预算跟踪距目标的推进速率，并在推进滞缓或共性流程瓶颈反复出现时在线热演进工作流（内置 1 ms 内自动故障回滚）。需要单层直接运行任务时，显式传入 `--workflow task-default` 或 `--workflow task-inference`。
 
 每个内置工作流都在它自己的 `workflow.py` 同目录下维护一份 `README.md`，说明角色分工、目录约定与扩展点：
 
@@ -267,7 +267,7 @@ class KernelTaskWorkflow(TaskDefaultWorkflow):
 
 在旧父节点上验证通过的正交子模块突破、正确性或评测保真度修复、可复用评测工具以及高上限新求解范式的干净首版地基，均可通过空 `adopted_conditions` 晋升为 `mature` 垫脚石节点，不会覆盖正式工况领跑者。全局工况领跑的 `mature` 晋升始终要求对齐的正式评测数据与跨家族盲审通过，`starting_anchors` 与 `explorations/frontier_brief.md` 会单列未并入主干的垫脚石和带可复用资产的已结算节点，直到被新晋主干合流吸纳。
 
-基类的提交校验钩子默认核验父节点锚点、硬件资源释放状态、有效测量对应的非空 `artifacts/` 目录以及采纳工况的有效数据支撑。子类覆盖校验钩子时，先调用 `super()` 再对不合规参数抛出 `WorkflowValidationError`，即可让智能体在同一轮内修正重试。在线触发 `.workflow-switch` 时，`WorkflowOverlayController` 会把候选包固化为内层独享的不可变快照存入 `<session>/runtime/overlay_versions/`（叠加技能与知识隔离在 `.overlay_mounts/`），即使外层工作区随后被改动，未捕获的运行期异常仍会在 1 ms 内安全回滚到上一版已验证快照。
+基类的提交校验钩子默认核验父节点锚点、硬件资源释放状态、有效测量对应的非空 `artifacts/` 目录以及采纳工况的有效数据支撑。在 `WorkflowOverlayController` 下，在线触发 `.workflow-switch` 会把候选包固化为内层独享的不可变快照存入 `<session>/runtime/overlay_versions/`（叠加技能与知识隔离在 `.overlay_mounts/`），并仅在隔离的无状态策略代理（`_overlay_host`）上委托执行 9 个钩子（`compaction_reanchor_paths`、`handoff_sections`、`effective_team_roles`、`extra_role_tools`、`extra_prompt_context` 与四个 `validate_*` 方法）。覆盖上述任一钩子时都必须调用 `super().<hook>(...)`，这样热切换时由宿主防递归保护，独立执行 `--workflow <dir>` 启动时也能完整保留基类 Jinja 上下文变量和物理护栏；钩子内不要修改 `self.*` 或写磁盘状态，遇到不合规参数抛出 `WorkflowValidationError` 即可让智能体在同一轮内修正重试，即使外层工作区随后被改动，未捕获的运行期异常仍会在 1 ms 内安全回滚到上一版已验证快照。若修改超出上述委托面（如 `__init__`、`agent_roles`、`extra_subflow_workers`、`run_workflow`、`on_mature_promoted`），需要通过 `forersi stop` 加 `forersi resume --workflow <dir>` 生效。
 
 ### 绑定技能、知识包与晋级发布钩子
 

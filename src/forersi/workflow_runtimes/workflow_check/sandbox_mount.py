@@ -362,6 +362,9 @@ def _verify_loaded_workflow(
             _HYGIENE_CACHE[h_key] = cached_h
         violations.extend(f"[{workflow_name}::hygiene] {item}" for item in cached_h)
 
+    for contract_issue in workflow_cls.validate_workflow_subclass_contracts():
+        violations.append(f"[{workflow_name}::subclass-contract] {contract_issue}")
+
     ref_snapshot: ReferenceRealitySnapshot | None = None
     if layer_prefix != "inner" and valid_ref_dirs:
         ref_snapshot, ref_v = snapshot_reference_reality_in_sandbox(

@@ -20,12 +20,15 @@ state (`active_overlay`, `node_overlays`, fallback stack, rollback registry, tea
 
 from __future__ import annotations
 
+import ast
 import asyncio
 import hashlib
+import inspect
 import json
 import re
 import sys
 import tempfile
+import textwrap
 import traceback
 import weakref
 from collections import deque
@@ -112,6 +115,8 @@ if TYPE_CHECKING:
 __all__ = [
     "ACTIVE_WORKFLOW_STATE_NAME",
     "BASE_VALIDATED_HOOK",
+    "HOT_SWITCH_DELEGATED_CLASS_ATTRS",
+    "HOT_SWITCH_DELEGATED_HOOKS",
     "HOT_SWITCH_INCOMPATIBLE_OVERRIDES",
     "MAX_RETAINED_OVERLAY_VERSIONS",
     "OVERLAY_HOOK_RUNTIME_ERRORS",
@@ -125,6 +130,7 @@ __all__ = [
     "compile_workflow_overlay",
     "effective_active_workflow_dir",
     "find_hot_switch_incompatible_overrides",
+    "find_non_compositional_overlay_hooks",
     "materialize_immutable_overlay_snapshot",
     "merge_overlay_knowledge_mounts",
     "merge_overlay_skill_mounts",
@@ -145,6 +151,25 @@ _OVERLAY_VERSION_SEQ_RE = re.compile(r"^(\d+)-")
 BASE_VALIDATED_HOOK: ContextVar[str | None] = ContextVar(
     "_forersi_base_validated_hook",
     default=None,
+)
+HOT_SWITCH_DELEGATED_CLASS_ATTRS: tuple[str, ...] = (
+    "workflow_name",
+    "prompts_dirs",
+    "skills",
+    "knowledge",
+    "knowledge_dirs",
+    "explorer_quota_cap",
+)
+HOT_SWITCH_DELEGATED_HOOKS: tuple[str, ...] = (
+    "compaction_reanchor_paths",
+    "handoff_sections",
+    "effective_team_roles",
+    "extra_role_tools",
+    "extra_prompt_context",
+    "validate_direction_submission",
+    "validate_exploration_submission",
+    "validate_experiment_report",
+    "validate_conclusion_submission",
 )
 HOT_SWITCH_INCOMPATIBLE_OVERRIDES: tuple[str, ...] = (
     "__init__",
@@ -864,9 +889,8 @@ class WorkflowOverlayController:
         self._generation += 1
         self.apply_active_assets(refresh_explorer_item_ids=unpinned_node_ids)
 
-        revoked_source = (
-            resolved_revoked
-            or (current_active.source_dir if current_active is not None else resolved_fallback)
+        revoked_source = resolved_revoked or (
+            current_active.source_dir if current_active is not None else resolved_fallback
         )
         revoked_snapshot = (
             current_active.package_dir
@@ -1005,9 +1029,7 @@ class WorkflowOverlayController:
                 member.refresh_system_prompt()
             elif member.role_name == "Explorer":
                 bound_slot = getattr(member, "bound_slot", None)
-                active_eid = (
-                    bound_slot.active_item_id if bound_slot is not None else None
-                )
+                active_eid = bound_slot.active_item_id if bound_slot is not None else None
                 if active_eid is None or active_eid in refresh_ids:
                     member.refresh_system_prompt(exploration_id=active_eid)
         wf.explorers.wake_all()
@@ -1352,9 +1374,7 @@ def parse_workflow_switch_request(raw_text: str) -> WorkflowSwitchRequest | None
             )
             return None
         raw_action = str(payload.get("action") or "deploy").strip().lower()
-        action: Literal["deploy", "rollback"] = (
-            "rollback" if raw_action == "rollback" else "deploy"
-        )
+        action: Literal["deploy", "rollback"] = "rollback" if raw_action == "rollback" else "deploy"
         raw_dir = str(payload.get("workflow_dir") or payload.get("target") or "").strip()
         if not raw_dir:
             return None
@@ -1481,14 +1501,11 @@ def _materialize_overlay_extra_mounts(
             kb for kb in existing_kbs if kb.slug in target_kb_slugs and kb.directory.is_dir()
         )
         matched_skills = tuple(
-            sk
-            for sk in existing_skills
-            if sk.slug in target_skill_slugs and sk.directory.is_dir()
+            sk for sk in existing_skills if sk.slug in target_skill_slugs and sk.directory.is_dir()
         )
-        covered = (
-            {kb.slug for kb in matched_kbs} >= target_kb_slugs
-            and {sk.slug for sk in matched_skills} >= target_skill_slugs
-        )
+        covered = {kb.slug for kb in matched_kbs} >= target_kb_slugs and {
+            sk.slug for sk in matched_skills
+        } >= target_skill_slugs
         return matched_kbs, matched_skills, covered
 
     if mount_root.is_dir():
@@ -1797,7 +1814,26 @@ def write_active_workflow_state(
 
 
 def find_hot_switch_incompatible_overrides(workflow_class: type[BaseWorkflow]) -> list[str]:
-    """Return structural class attributes overridden by candidate code that break `hot_switch` parity."""
+    """Return structural or non-delegated base overrides that break live `.workflow-switch` parity.
+
+    Checks both explicit `HOT_SWITCH_INCOMPATIBLE_OVERRIDES` (`__init__`, `agent_roles`,
+    `extra_subflow_workers`) and any override of an existing non-delegated attribute or method on
+    `TaskDefaultWorkflow` / `BaseWorkflow` (such as `run_workflow` or `on_mature_promoted`) that
+    `WorkflowOverlayController` does not delegate during live hot-switch. New candidate-defined
+    helper methods and attributes not present on the base class remain allowed.
+    """
+    allowed_delegated = frozenset(
+        (*HOT_SWITCH_DELEGATED_CLASS_ATTRS, *HOT_SWITCH_DELEGATED_HOOKS, "workflow_package_dir")
+    )
+    base_cls = next(
+        (
+            cls
+            for cls in workflow_class.__mro__
+            if cls is BaseWorkflow
+            or cls.__module__.startswith(("forersi.workflows.", "forersi.workflow_runtimes."))
+        ),
+        BaseWorkflow,
+    )
     found: list[str] = []
     for cls in workflow_class.__mro__:
         if (
@@ -1809,7 +1845,90 @@ def find_hot_switch_incompatible_overrides(workflow_class: type[BaseWorkflow]) -
         for attr_name in HOT_SWITCH_INCOMPATIBLE_OVERRIDES:
             if attr_name in cls.__dict__ and attr_name not in found:
                 found.append(attr_name)
+        for attr_name in cls.__dict__:
+            if attr_name in found or attr_name in allowed_delegated:
+                continue
+            if (attr_name.startswith("__") and attr_name.endswith("__")) or attr_name.startswith(
+                "_abc_"
+            ):
+                continue
+            if hasattr(base_cls, attr_name):
+                found.append(attr_name)
     return found
+
+
+def _method_invokes_parent_hook(
+    fn: object,
+    hook_name: str,
+    *,
+    parent_class_names: frozenset[str],
+) -> bool:
+    """Return `True` when `fn`'s AST calls `super().<hook_name>(...)` or `<Parent>.<hook_name>(...)`."""
+    if not callable(fn):
+        return True
+    raw_fn = inspect.unwrap(fn)
+    try:
+        source = textwrap.dedent(inspect.getsource(raw_fn))
+        tree = ast.parse(source)
+    except (OSError, TypeError, SyntaxError):
+        return True
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        callee = node.func
+        if not isinstance(callee, ast.Attribute) or callee.attr != hook_name:
+            continue
+        target = callee.value
+        if (
+            isinstance(target, ast.Call)
+            and isinstance(target.func, ast.Name)
+            and target.func.id == "super"
+        ):
+            return True
+        if isinstance(target, ast.Name) and target.id in parent_class_names:
+            return True
+    return False
+
+
+def find_non_compositional_overlay_hooks(workflow_class: type[BaseWorkflow]) -> list[str]:
+    """Return violations for delegated `TaskDefaultWorkflow` hooks overridden without calling `super()`.
+
+    Under `WorkflowOverlayController`, `super()` on a live overlay delegate is recursion-guarded
+    (`_overlay_host` + `BASE_VALIDATED_HOOK`) while standalone `--workflow <dir>` launches and
+    multi-generation overlay chains (`#0 -> #1 -> #2`) execute `super()` directly to preserve
+    base Jinja context keys, submission physical safeguards, and parent overlay additions.
+    """
+    is_task_default_subclass = any(
+        base.__name__ == "TaskDefaultWorkflow" and hasattr(base, "activate_workflow_directory")
+        for base in workflow_class.__mro__
+    )
+    if not is_task_default_subclass:
+        return []
+    violations: list[str] = []
+    for cls in workflow_class.__mro__:
+        if (
+            cls is BaseWorkflow
+            or cls is object
+            or cls.__module__.startswith(("forersi.workflows.", "forersi.workflow_runtimes."))
+        ):
+            break
+        parent_names = frozenset(base.__name__ for base in cls.__mro__[1:])
+        for hook_name in HOT_SWITCH_DELEGATED_HOOKS:
+            if hook_name not in cls.__dict__:
+                continue
+            raw_attr = cls.__dict__[hook_name]
+            if not _method_invokes_parent_hook(
+                raw_attr,
+                hook_name,
+                parent_class_names=parent_names,
+            ):
+                violations.append(
+                    f"`{cls.__name__}.{hook_name}` overrides a delegated `TaskDefaultWorkflow` hook "
+                    f"without calling `super().{hook_name}(...)`. Under `WorkflowOverlayController`, "
+                    "`super()` is a safe recursion-guarded pass-through on live `.workflow-switch` "
+                    "and preserves base context/safeguards on standalone `--workflow <dir>` launches."
+                )
+    return violations
 
 
 def normalize_team_role_allocations(

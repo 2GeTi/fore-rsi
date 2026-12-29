@@ -317,12 +317,19 @@ def compute_proportional_pacing(
             min(600, round(valid_budget * (0.45 - 0.15 * h_scale))),
         )
 
-    outer_base_gap = max(est_cycle, 180.0 + 420.0 * h_scale)
-    outer_min_gap = outer_base_gap * outer_dilation
+    team_cycle = est_cycle / math.sqrt(max(1, int(explorer_slots)))
+    routine_floor = 180.0 + 420.0 * h_scale
+    base_gap_cap = max(routine_floor, float(base_default) * 0.5)
+    excess_cycle = max(0.0, team_cycle - routine_floor)
+    outer_base_gap = routine_floor + (base_gap_cap - routine_floor) * (
+        excess_cycle / (excess_cycle + base_gap_cap)
+    )
+    outer_min_gap = min(float(base_default), outer_base_gap * outer_dilation)
     if valid_budget is not None:
         outer_min_gap = min(outer_min_gap, max(120.0, valid_budget * 0.55))
 
-    outer_verif_horizon = round(max(est_cycle * 1.25, 180.0 + 300.0 * h_scale))
+    verif_floor = 180.0 + 300.0 * h_scale
+    outer_verif_horizon = round(min(float(base_default * 2), max(team_cycle * 1.25, verif_floor)))
     if valid_budget is not None:
         outer_verif_horizon = min(outer_verif_horizon, max(120, round(valid_budget * 0.5)))
 
@@ -407,6 +414,13 @@ def resolve_session_proportional_pacing(
     else:
         outer_share = 0.0
 
+    slot_source_dir = (
+        companion_session_directory.expanduser().resolve()
+        if eff.is_outer_session
+        and companion_session_directory is not None
+        and companion_session_directory.expanduser().is_dir()
+        else resolved
+    )
     return compute_proportional_pacing(
         time_budget_seconds=eff.budgets.time_budget,
         elapsed_seconds=eff.effective_elapsed_seconds,
@@ -418,7 +432,7 @@ def resolve_session_proportional_pacing(
         is_coupled_rsi=eff.is_coupled,
         eval_duration_p50_seconds=eval_duration_p50_seconds,
         node_duration_p50_seconds=node_duration_p50_seconds,
-        explorer_slots=max(1, count_active_or_configured_explorer_slots(resolved)),
+        explorer_slots=max(1, count_active_or_configured_explorer_slots(slot_source_dir)),
         configured_watchdog_default=configured_watchdog_default,
     )
 

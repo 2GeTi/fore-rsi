@@ -803,6 +803,11 @@ class BaseWorkflow(ABC):
                     kinds[comp_name] = comp_role_cls.activity_kind
         return kinds
 
+    @classmethod
+    def validate_workflow_subclass_contracts(cls) -> tuple[str, ...]:
+        """Return any static subclass contract violations checked during `forersi check`."""
+        return ()
+
     def team_graph_metadata(self) -> dict[str, object]:
         """Return optional workflow-neutral pool queues and cross-pool links for `AgentTeamGraph`.
 

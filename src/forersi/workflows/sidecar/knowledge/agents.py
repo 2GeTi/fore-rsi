@@ -1752,9 +1752,7 @@ class KnowledgeWorkflowBase[
 
             rec = WorkflowRunner.read_workflow_session(target_session)
             raw_wd = (
-                str(rec.get("working_directory") or "").strip()
-                if isinstance(rec, Mapping)
-                else ""
+                str(rec.get("working_directory") or "").strip() if isinstance(rec, Mapping) else ""
             )
             if raw_wd:
                 cand = safe_expanduser(raw_wd)
@@ -1817,10 +1815,12 @@ class KnowledgeWorkflowBase[
         return _write_staged_knowledge_state_sync(self.staging_state_path(), state)
 
     def clear_staging_workspace(self) -> None:
-        """Remove private `staging_knowledge/`, `staging_overlay/`, and `staging_state.json`."""
+        """Remove private `staging_knowledge/`, `staging_overlay/`, `staging_state.json`, and legacy staging dirs."""
         for candidate in (
             self.staging_knowledge_directory(),
             self.staging_overlay_directory(),
+            self.workflow_runtime_directory / "pending_draft",
+            self.workflow_runtime_directory / "pending_review",
         ):
             if candidate.exists() or candidate.is_symlink():
                 remove_directory_tree(candidate, ignore_errors=True)
@@ -1897,7 +1897,9 @@ class KnowledgeWorkflowBase[
             paired_overlay_dir=paired_overlay_dir,
             staging_dir=staging_dir,
             staging_overlay_dir=staging_overlay_dir,
-            active_gate=(author.curation_tools if author is not None else KnowledgeAgent.curation_tools),
+            active_gate=(
+                author.curation_tools if author is not None else KnowledgeAgent.curation_tools
+            ),
             feedback=None,
             turn_num=turn_num,
         )
@@ -2022,7 +2024,9 @@ class KnowledgeWorkflowBase[
                     ]
                     or existing_state.scout_explicit_focuses,
                     "dossier_path": (
-                        str(dossier_path) if dossier_path is not None else existing_state.dossier_path
+                        str(dossier_path)
+                        if dossier_path is not None
+                        else existing_state.dossier_path
                     ),
                     "evidence_paths": [str(p) for p in evidence_paths]
                     or existing_state.evidence_paths,
@@ -2391,7 +2395,11 @@ class KnowledgeWorkflowBase[
             await asyncio.to_thread(self.write_staged_state, current_state)
 
             if active_agent is None:
-                eff_ws_id = workspace_id if workspace_id is not None else getattr(self, "active_workspace_id", "")
+                eff_ws_id = (
+                    workspace_id
+                    if workspace_id is not None
+                    else getattr(self, "active_workspace_id", "")
+                )
                 active_agent = await self.ensure_lead_member(eff_ws_id)
             task_env, working_dir, resolved_probe_py = self.apply_probe_shell_environment(
                 active_agent
@@ -2414,7 +2422,7 @@ class KnowledgeWorkflowBase[
                 f"{partial_note}{rejected_clause}\n\n"
                 "Repair or remove the flagged sections/cards directly inside staging "
                 f"`{staging_dir}`{overlay_rework_clause} (verifying primary `artifacts/` or "
-                "`cache/` sources, `<15s` real-import probes via `\"$FORERSI_PROBE_PYTHON\" -B`, "
+                '`cache/` sources, `<15s` real-import probes via `"$FORERSI_PROBE_PYTHON" -B`, '
                 "natural mental-model-first prose with clickable `- [1] ...` Section-9 "
                 "references matching inline `[1]` citations per `ui_and_copy.md`, and valid "
                 "relative links), then call `submit_knowledge_turn` at the end of this turn."
@@ -2793,10 +2801,15 @@ def _inspect_target_session_pool_env_clues(
                 cmds = json.loads(raw_cmds) if isinstance(raw_cmds, str) else raw_cmds
                 if isinstance(cmds, list):
                     pool_cmds.extend(str(c) for c in cmds if isinstance(c, str) and c.strip())
-                if isinstance(raw_ws, str) and raw_ws.strip() and status in (
-                    "mature",
-                    "experimenting",
-                    "queued_for_experiment",
+                if (
+                    isinstance(raw_ws, str)
+                    and raw_ws.strip()
+                    and status
+                    in (
+                        "mature",
+                        "experimenting",
+                        "queued_for_experiment",
+                    )
                 ):
                     ws_cand = safe_expanduser(raw_ws.strip())
                     if ws_cand is not None and ws_cand.is_dir():

@@ -73,7 +73,7 @@ from .candidate_overlay import (
     validate_candidate_workflow_directory,
     write_latest_rsi_review_ledger,
 )
-from .checkpoint import DEFAULT_OUTER_WAKE_EVENTS, MIN_OUTER_WAKE_EVENTS, FirstLapHypothesis
+from .checkpoint import MIN_OUTER_WAKE_EVENTS, FirstLapHypothesis
 from .inner_bootstrap import (
     stage_managed_inner_session_files,
     validate_and_snapshot_inner_submission,
@@ -155,26 +155,35 @@ class EvidenceAndDynamicsReview(BaseModel):
     corruption_self_and_inner_audit: RequiredText = Field(
         description=(
             "Honest self-and-inner check: whether you read complete inner business modules, "
-            "`shared/` primary files, and raw `artifacts/` directly, whether any active "
-            "`.workflow-switch` candidate genuinely reduced external-floor/target gaps in budget, "
-            "and how inner workers, `Watchdog`, and `Checker` performed."
+            "`shared/` primary files, and raw `artifacts/` directly, how fast the active workflow "
+            "(baseline `#0` or `.workflow-switch` candidate) is closing external-floor/target gaps "
+            "relative to budget burned (including recent hardware idle rate, zero-diff churn, "
+            "external grounding, and turn compaction health), and how inner workers, `Watchdog`, "
+            "and `Checker` performed."
         ),
     )
     evaluation_complete_and_accurate: bool = True
     inaccurate_node_ids: list[str] = Field(default_factory=list)
     prior_workflow_effect: RequiredText
-    dynamics_and_imbalance_diagnosis: RequiredText = "Healthy inner dynamics."
+    dynamics_and_imbalance_diagnosis: RequiredText = "Primary dynamics not summarized separately."
     discovered_issues: list[str] = Field(default_factory=list)
     upstream_host_gaps: list[UpstreamHostGap] = Field(default_factory=list)
     resolved_or_falsified_host_gaps: list[str] = Field(default_factory=list)
-    requires_workflow_change: bool
+    requires_workflow_change: bool = Field(
+        description=(
+            "Set `True` when target-gap closure lags budget burned or recurring multi-seat waste "
+            "persists and a `<1ms`-rollback-protected structural L2 mechanism beats letting `#0` "
+            "crawl in place; never set `False` behind tiny incremental ticks, zero-based necessity, "
+            "or a prior failed candidate while recurring bottlenecks remain open."
+        ),
+    )
     ready_to_settle_candidate_or_finish: bool = False
     is_structural_change: bool = False
     target_bottleneck_summary: str | None = None
     superseded_rules_or_shims_to_delete: list[str] = Field(default_factory=list)
-    next_check_after_seconds: int = Field(default=1800, ge=10)
-    wake_after_inner_events: int = Field(
-        default=DEFAULT_OUTER_WAKE_EVENTS,
+    next_check_after_seconds: int | None = Field(default=None, ge=10)
+    wake_after_inner_events: int | None = Field(
+        default=None,
         ge=MIN_OUTER_WAKE_EVENTS,
     )
 
@@ -191,9 +200,9 @@ class SupervisionTurnDecision(BaseModel):
     changed_files: list[str] = Field(default_factory=list)
     verification_commands: list[str] = Field(default_factory=list)
     inspected_candidate_modules: list[str] = Field(default_factory=list)
-    next_check_after_seconds: int = Field(default=1800, ge=10)
-    wake_after_inner_events: int = Field(
-        default=DEFAULT_OUTER_WAKE_EVENTS,
+    next_check_after_seconds: int | None = Field(default=None, ge=10)
+    wake_after_inner_events: int | None = Field(
+        default=None,
         ge=MIN_OUTER_WAKE_EVENTS,
     )
     first_lap_hypothesis: FirstLapHypothesis | None = None
@@ -524,7 +533,7 @@ class SupervisorAgent(BaseAgent):
         reanchored_principles_and_raw_evidence: str = "",
         evaluation_complete_and_accurate: bool = True,
         inaccurate_node_ids: list[str] | None = None,
-        dynamics_and_imbalance_diagnosis: str = "Healthy inner dynamics.",
+        dynamics_and_imbalance_diagnosis: str = "Primary dynamics not summarized separately.",
         discovered_issues: list[str] | None = None,
         upstream_host_gaps: list[UpstreamHostGap] | None = None,
         resolved_or_falsified_host_gaps: list[str] | None = None,
@@ -537,14 +546,6 @@ class SupervisorAgent(BaseAgent):
     ) -> dict[str, object]:
         """Submit Step-1 primary inner-evidence diagnosis (settles pure wave observation in 1 step when `requires_workflow_change=False`)."""
         self.require_tool_submission("submit_evidence_and_dynamics_review")
-        effective_next_check = (
-            1800 if next_check_after_seconds is None else next_check_after_seconds
-        )
-        effective_wake_events = (
-            self.workflow.default_outer_wave_events()
-            if wake_after_inner_events is None
-            else wake_after_inner_events
-        )
         try:
             review = EvidenceAndDynamicsReview(
                 inspected_files=inspected_files or [],
@@ -562,8 +563,8 @@ class SupervisorAgent(BaseAgent):
                 is_structural_change=is_structural_change,
                 target_bottleneck_summary=target_bottleneck_summary,
                 superseded_rules_or_shims_to_delete=superseded_rules_or_shims_to_delete or [],
-                next_check_after_seconds=effective_next_check,
-                wake_after_inner_events=effective_wake_events,
+                next_check_after_seconds=next_check_after_seconds,
+                wake_after_inner_events=wake_after_inner_events,
             )
         except ValidationError as error:
             raise ToolError(str(error)) from error
@@ -853,8 +854,8 @@ class SupervisorAgent(BaseAgent):
         confirmed_stop_condition: str | None = None,
         finalize_session: bool = False,
         continue_immediately: bool = False,
-        next_check_after_seconds: int = 1800,
-        wake_after_inner_events: int = DEFAULT_OUTER_WAKE_EVENTS,
+        next_check_after_seconds: int | None = None,
+        wake_after_inner_events: int | None = None,
         first_lap_hypothesis: FirstLapHypothesis | None = None,
     ) -> dict[str, object]:
         """Submit Step-2 workflow supervision decision."""

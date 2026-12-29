@@ -61,7 +61,7 @@ from forersi.workflow_runtimes.types import WorkflowState
 from forersi.workflows.rsi.change_ledger import compute_directory_overlay_ledger
 
 from .candidate_overlay import supervisor_principle_file_paths
-from .checkpoint import InnerSleepBaseline
+from .checkpoint import DEFAULT_OUTER_WAKE_EVENTS, MIN_OUTER_WAKE_EVENTS, InnerSleepBaseline
 from .inner_bootstrap import (
     bootstrap_managed_inner_session_zero_token,
     build_inner_launch_defaults,
@@ -76,6 +76,7 @@ from .inner_telemetry import (
     read_inner_full_evaluation_summary,
     read_inner_graduation_bytes,
     read_inner_kick_counts,
+    read_inner_stagnation_watermarks,
     read_settled_non_baseline_count,
     recover_first_lap_switch_on_inner_fault,
     revert_inner_workflow_if_active,
@@ -369,17 +370,44 @@ async def run_supervision_subflow(
                 state = RsiStep.DIAGNOSE_INNER
                 continue
 
-            macro_wave_target = max(
-                workflow.default_outer_wave_events(sleep_inner_dir),
-                workflow.checkpoint.wake_after_inner_events,
+            p50_sec = (
+                pre_sleep_snap.settled_node_p50_seconds
+                if pre_sleep_snap is not None and pre_sleep_snap.settled_node_p50_seconds > 0
+                else None
             )
+            default_wave = workflow.default_outer_wave_events(
+                sleep_inner_dir,
+                node_duration_p50_seconds=p50_sec,
+            )
+            configured_wave = workflow.checkpoint.wake_after_inner_events
+            if configured_wave is None or (
+                p50_sec is not None
+                and configured_wave == DEFAULT_OUTER_WAKE_EVENTS
+                and default_wave < DEFAULT_OUTER_WAKE_EVENTS
+            ):
+                macro_wave_target = default_wave
+            else:
+                macro_wave_target = max(MIN_OUTER_WAKE_EVENTS, configured_wave)
             configured_check_sec = int(workflow.checkpoint.next_check_after_seconds or 0)
             stopped_cap = float(max(30, min(configured_check_sec or 300, 300)))
+            active_hyp_for_horizon = workflow.checkpoint.first_lap_hypothesis
+            explicit_verif_horizon = (
+                int(active_hyp_for_horizon.verification_horizon_sec)
+                if active_hyp_for_horizon is not None
+                and active_hyp_for_horizon.verification_horizon_sec is not None
+                and active_hyp_for_horizon.verification_horizon_sec > 0
+                else 0
+            )
             if has_pending_overlay_observation:
+                desired_verif = (
+                    configured_check_sec
+                    or explicit_verif_horizon
+                    or outer_pacing.outer_verification_horizon_seconds
+                )
                 normal_horizon_sec: float | None = float(
                     max(
-                        outer_pacing.outer_verification_horizon_seconds,
-                        configured_check_sec or outer_pacing.outer_verification_horizon_seconds,
+                        round(outer_pacing.outer_min_review_gap_seconds),
+                        desired_verif,
                     )
                 )
             elif configured_check_sec > 0:
@@ -474,7 +502,9 @@ async def run_supervision_subflow(
                     max(
                         0.0,
                         outer_pacing.outer_min_review_gap_seconds
-                        - max(0.0, float(workflow.task.elapsed_seconds) - float(last_review_elapsed)),
+                        - max(
+                            0.0, float(workflow.task.elapsed_seconds) - float(last_review_elapsed)
+                        ),
                     )
                     if last_review_elapsed is not None
                     else 0.0
@@ -906,6 +936,10 @@ async def run_supervision_subflow(
                 workflow.checkpoint.last_reviewed_graduation_bytes = read_inner_graduation_bytes(
                     inner_dir
                 )
+                (
+                    workflow.checkpoint.last_stagnation_settled_count,
+                    workflow.checkpoint.last_self_retire_escalation_watermark,
+                ) = await asyncio.to_thread(read_inner_stagnation_watermarks, inner_dir)
                 last_reviewed_kicks = read_inner_kick_counts(inner_dir)
                 last_reviewed_overlay_settled = (
                     await asyncio.to_thread(
@@ -925,7 +959,12 @@ async def run_supervision_subflow(
                 ):
                     _clear_settled_or_baseline_active_candidate(workflow, supervisor)
                     workflow.checkpoint.supervisor_review_number = next_review_num
-                    workflow.checkpoint.next_check_after_seconds = review.next_check_after_seconds
+                    if review.next_check_after_seconds is not None:
+                        workflow.checkpoint.next_check_after_seconds = (
+                            review.next_check_after_seconds
+                        )
+                    elif workflow.checkpoint.first_lap_hypothesis is None:
+                        workflow.checkpoint.next_check_after_seconds = 1800
                     workflow.checkpoint.wake_after_inner_events = review.wake_after_inner_events
                     _mark_review_sleep_boundary(workflow)
                     feedback = None
@@ -1063,7 +1102,6 @@ async def run_supervision_subflow(
 
         if is_diagnose_cycle:
             workflow.checkpoint.supervisor_review_number = next_review_num
-        workflow.checkpoint.next_check_after_seconds = decision.next_check_after_seconds
         workflow.checkpoint.wake_after_inner_events = decision.wake_after_inner_events
         if decision.first_lap_hypothesis is not None:
             workflow.checkpoint.first_lap_hypothesis = decision.first_lap_hypothesis
@@ -1076,18 +1114,19 @@ async def run_supervision_subflow(
         if decision.observing_candidate_id is not None:
             workflow.checkpoint.observing_candidate_id = decision.observing_candidate_id
         active_hyp = workflow.checkpoint.first_lap_hypothesis
-        if active_hyp is not None and decision.action == "observe":
+        if decision.next_check_after_seconds is not None:
+            workflow.checkpoint.next_check_after_seconds = decision.next_check_after_seconds
+        elif active_hyp is not None and decision.action == "observe":
             effective_horizon = (
                 active_hyp.verification_horizon_sec
                 if active_hyp.verification_horizon_sec is not None
                 else derive_inner_verification_horizon_seconds(workflow, inner_dir)
             )
             if effective_horizon is not None:
-                workflow.checkpoint.next_check_after_seconds = min(
-                    workflow.checkpoint.next_check_after_seconds,
-                    effective_horizon,
-                )
-        elif decision.action == "retire_candidate":
+                workflow.checkpoint.next_check_after_seconds = effective_horizon
+        elif workflow.checkpoint.next_check_after_seconds <= 0:
+            workflow.checkpoint.next_check_after_seconds = 1800
+        if decision.action == "retire_candidate":
             workflow.checkpoint.first_lap_hypothesis = None
             last_reviewed_overlay_settled = 0
             if decision.observing_candidate_id is None:
@@ -1097,6 +1136,10 @@ async def run_supervision_subflow(
             workflow.checkpoint.last_reviewed_graduation_bytes,
             read_inner_graduation_bytes(inner_dir),
         )
+        (
+            workflow.checkpoint.last_stagnation_settled_count,
+            workflow.checkpoint.last_self_retire_escalation_watermark,
+        ) = await asyncio.to_thread(read_inner_stagnation_watermarks, inner_dir)
         if decision.action == "observe":
             _clear_settled_or_baseline_active_candidate(workflow, supervisor)
             if active_hyp is not None:
@@ -1942,5 +1985,7 @@ def append_rsi_working_register(
         touched_paths=active_cand_touched,
         active_workspace=active_cand_ws,
         default_topics=("oversight", "eval", "code_style"),
-        items=() if step_label == RsiStep.DIAGNOSE_INNER.value else tuple(workflow.exploration_pool.list()),
+        items=()
+        if step_label == RsiStep.DIAGNOSE_INNER.value
+        else tuple(workflow.exploration_pool.list()),
     )

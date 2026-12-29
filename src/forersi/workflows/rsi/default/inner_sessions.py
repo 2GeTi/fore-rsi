@@ -339,8 +339,10 @@ def resolve_coupled_inner_workflow_spec(
 def default_outer_wave_events(
     workflow: RsiDefaultWorkflow,
     inner_dir: Path | None = None,
+    *,
+    node_duration_p50_seconds: float | None = None,
 ) -> int:
-    """Compute default macro wave wakeup size (`max(active_explorer_slots, 6)`) from inner session slots."""
+    """Compute default macro wave wakeup size scaled continuously from inner slots and node duration p50."""
     target_dir = inner_dir or workflow.resolve_active_inner_directory()
     explorer_slots = 0
     if target_dir is not None and target_dir.is_dir():
@@ -375,7 +377,22 @@ def default_outer_wave_events(
                                 quota = alloc.get("quota")
                                 if isinstance(quota, int) and not isinstance(quota, bool):
                                     explorer_slots += max(0, quota)
-    return max(DEFAULT_OUTER_WAKE_EVENTS, MIN_OUTER_WAKE_EVENTS, explorer_slots)
+    fast_wave = max(DEFAULT_OUTER_WAKE_EVENTS, MIN_OUTER_WAKE_EVENTS, explorer_slots)
+    p50 = (
+        float(node_duration_p50_seconds)
+        if node_duration_p50_seconds is not None and node_duration_p50_seconds > 0.0
+        else 0.0
+    )
+    if p50 <= 0.0 and target_dir is not None and target_dir.is_dir():
+        with suppress(OSError, ValueError, RuntimeError):
+            snap = workflow.inner_monitor.snapshot(str(target_dir))
+            if snap is not None and snap.settled_node_p50_seconds > 0.0:
+                p50 = float(snap.settled_node_p50_seconds)
+    if p50 > 0.0:
+        # Smooth hyperbolic scaling: preserves full `fast_wave` for fast tasks (<=300s/node)
+        # while contracting continuously toward `MIN_OUTER_WAKE_EVENTS` (2) on hour-scale nodes.
+        return max(MIN_OUTER_WAKE_EVENTS, round(fast_wave * (1800.0 / (1800.0 + p50))))
+    return fast_wave
 
 
 def detect_distinct_inner_task_file(workflow: RsiDefaultWorkflow) -> Path | None:

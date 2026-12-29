@@ -43,6 +43,7 @@ def run_falsification_probe() -> None:
             return f"threshold={score_threshold()}"
 
         def validate_direction_submission(self, payload: dict) -> None:
+            super().validate_direction_submission(payload)
             if "expected_value" not in payload:
                 raise WorkflowValidationError("Include quantitative expected_value.")
     """
