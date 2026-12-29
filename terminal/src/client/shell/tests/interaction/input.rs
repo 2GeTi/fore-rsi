@@ -2138,7 +2138,7 @@ fn fore_rsi_sidebar_footer_actions_and_bilingual_chrome() {
                 .frame;
             let expanded_old_rows = rendered_lines(&expanded_old_frame);
             let expanded_old_text = expanded_old_rows.join("\n");
-            let (pos_6, x_6) = member_row(&expanded_old_rows, "explorer-6", "已换班")
+            let (pos_6, x_6) = member_row(&expanded_old_rows, "explorer-6", "已退役")
                 .expect("explorer-6 rotated row");
             let (pos_7, x_7) = member_row(&expanded_old_rows, "explorer-7", "已暂停")
                 .unwrap_or_else(|| {

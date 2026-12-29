@@ -590,7 +590,7 @@ pub(super) fn localized_agent_state(state: &str, is_zh: bool) -> &str {
         "sleeping" => "休眠中",
         "pausing" => "暂停中",
         "paused" => "已暂停",
-        "retired" => "已换班",
+        "retired" => "已退役",
         "completed" => "已完成",
         "failed" => "已失败",
         _ => state,

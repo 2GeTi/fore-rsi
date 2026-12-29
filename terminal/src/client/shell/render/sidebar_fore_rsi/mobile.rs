@@ -121,7 +121,7 @@ pub(in crate::client::shell) fn render_fore_rsi_mobile_summary(
             palette.paused_slate(),
             Modifier::empty(),
         ),
-        (retired, "换班", "retired", palette.overlay0, Modifier::DIM),
+        (retired, "退役", "retired", palette.overlay0, Modifier::DIM),
     ] {
         if count > 0 {
             segments.push((
