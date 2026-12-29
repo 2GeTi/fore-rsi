@@ -43,7 +43,7 @@ from forersi.workflow_runtimes.knowledge.shared_docs import (
     list_cached_literature_stubs,
 )
 from forersi.workflow_runtimes.knowledge.store import (
-    INDEX_FILENAME,
+    KnowledgeStore,
     discover_effective_session_knowledge_roots,
     validate_knowledge_tree,
 )
@@ -194,12 +194,17 @@ def write_empirical_dossier(
                     + ", ".join(f"`{p.resolve()}`" for p in archived_profiles[:4])
                 )
         mounted_kb_roots = discover_effective_session_knowledge_roots(session_dir)
-        if mounted_kb_roots:
+        active_mounted_indexes = (
+            KnowledgeStore(session_dir, package_roots=mounted_kb_roots).active_package_index_paths()
+            if mounted_kb_roots
+            else []
+        )
+        if active_mounted_indexes:
             lines.append(
                 "- Mounted read-only knowledge package indexes (inspect before scouting so new cards target uncovered gaps): "
                 + ", ".join(
-                    f"`{kb_root.name}` (`{(kb_root / INDEX_FILENAME).resolve()}`)"
-                    for kb_root in mounted_kb_roots
+                    f"`{idx_path.parent.name}` (`{idx_path.resolve()}`)"
+                    for idx_path in active_mounted_indexes
                 )
             )
         lit_entries, repo_entries = list_cached_corpus_entries(

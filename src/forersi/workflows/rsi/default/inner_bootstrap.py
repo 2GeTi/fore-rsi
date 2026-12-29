@@ -1095,6 +1095,7 @@ def _snapshot_inner_skills_and_knowledge_sync(
             source_directory=kb.directory,
             origin=kb.origin,
             local_overlay_files=kb.local_overlay_files,
+            shadowed_cards=kb.shadowed_cards,
         )
         for kb in workflow.session_knowledge
         if kb.slug != "workflows"
@@ -1172,6 +1173,7 @@ def _snapshot_outer_mounts_for_inner_parse_task_sync(
                     source_directory=kb.directory,
                     origin=kb.origin,
                     local_overlay_files=kb.local_overlay_files,
+                    shadowed_cards=kb.shadowed_cards,
                 )
                 for kb in extra_outer_kbs
                 if is_knowledge_package_dir(kb.directory)

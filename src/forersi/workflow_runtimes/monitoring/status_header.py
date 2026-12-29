@@ -588,6 +588,36 @@ def build_screen1_hot_index(
         )
         lines.extend(f"  {t}" for t in triples)
 
+    kb_highlights = KnowledgeStore(ctx.session_dir).session_card_highlights(limit=4)
+    if kb_highlights:
+        resolved_session = ctx.session_dir.resolve()
+        kb_bits: list[str] = []
+        for card in kb_highlights:
+            c_path = card["path"]
+            assert isinstance(c_path, Path)
+            rel_card = (
+                c_path.relative_to(resolved_session).as_posix()
+                if c_path.is_relative_to(resolved_session)
+                else c_path.as_posix()
+            )
+            overrides = card["overrides_packages"]
+            ovr_tag = (
+                f" [overrides mounted {', '.join(overrides)}]"
+                if isinstance(overrides, tuple) and overrides
+                else ""
+            )
+            probe_p = card["probe_path"]
+            probe_tag = (
+                f" | probe `{probe_p.relative_to(resolved_session).as_posix() if probe_p.is_relative_to(resolved_session) else probe_p.as_posix()}`"
+                if isinstance(probe_p, Path)
+                else ""
+            )
+            kb_bits.append(f"`{rel_card}`{ovr_tag}{probe_tag}")
+        lines.append(
+            "- Published blind-verified session knowledge (supersedes pruned mounted cards): "
+            + "; ".join(kb_bits)
+        )
+
     pointer_specs = (
         (sh_root / "operator_intent.md", "shared/operator_intent.md"),
         (sh_root / CODEBASE_HOTSPOTS_FILENAME, f"shared/{CODEBASE_HOTSPOTS_FILENAME}"),

@@ -62,11 +62,13 @@ from forersi.workflow_runtimes.handoffs.turn_errors import (
     is_conversation_local_turn_fault,
 )
 from forersi.workflow_runtimes.knowledge.shared_docs import (
+    find_unpublished_knowledge_staging_leaks,
     is_abstract_or_landing_stub_file,
     probe_network_reachability,
 )
 from forersi.workflow_runtimes.knowledge.store import (
     discover_effective_session_knowledge_roots,
+    read_snapshot_package_provenance,
 )
 from forersi.workflow_runtimes.types import RequiredText, SingleLineText
 from forersi.workflow_runtimes.workgroup import Workgroup
@@ -307,6 +309,22 @@ class ExplorerAgent(BaseAgent):
                 "Replace the placeholder line with verified bottleneck shares, hard bounds, and "
                 "testable hypotheses before calling `complete_primary_study(continue_study=False)`."
             )
+        if not continue_study and self.workflow.target_profile_path.is_file():
+            profile_text = ""
+            with suppress(OSError, UnicodeDecodeError):
+                profile_text = self.workflow.target_profile_path.read_text(
+                    encoding="utf-8",
+                    errors="replace",
+                )
+            if leaked_staging := find_unpublished_knowledge_staging_leaks(profile_text):
+                raise ToolError(
+                    f"`{self.workflow.target_profile_path}` references private unpublished "
+                    f"knowledge staging marker(s) ({', '.join(f'`{t}`' for t in leaked_staging)}). "
+                    "Remove all staging paths (`staging_knowledge/`, `staging_overlay/`, "
+                    "`staging_state.json`, `[待盲审暂存]`) from `target_profile.md` and cite only "
+                    "blind-verified published cards under `<session>/knowledge/` or active "
+                    "mounted `runtime/knowledge/*` packages."
+                )
         if discovered_landmarks and no_external_benchmarks:
             raise ToolError(
                 "Pass either `discovered_landmarks=[...]` or `no_external_benchmarks=True`, not both."
@@ -2028,8 +2046,19 @@ def _validate_knowledge_refs_exist(
     session_root = session_directory.expanduser().resolve()
     kb_root_dir = knowledge_directory.expanduser().resolve()
     mounted_roots = discover_effective_session_knowledge_roots(session_root)
+    mounted_pkg_tokens: set[str] = set()
+    for mounted in mounted_roots:
+        mounted_pkg_tokens.add(mounted.name.lower())
+        manifest_name, _, _ = read_snapshot_package_provenance(mounted)
+        if manifest_name:
+            mounted_pkg_tokens.add(manifest_name.lower())
+    staging_refs: list[str] = []
+    superseded_refs: list[tuple[str, str]] = []
     missing: list[str] = []
     for raw_ref in cleaned:
+        if find_unpublished_knowledge_staging_leaks(raw_ref):
+            staging_refs.append(raw_ref)
+            continue
         norm_path, _ = normalize_knowledge_ref_entry(raw_ref, allow_bare_category=True)
         if not norm_path or ".." in Path(norm_path).parts:
             missing.append(raw_ref)
@@ -2050,8 +2079,49 @@ def _validate_knowledge_refs_exist(
         raw_p = safe_expanduser(raw_path_text)
         if raw_p is not None and raw_p.is_absolute():
             candidates.append(raw_p)
-        if not any(cand.exists() for cand in candidates):
+        if any(cand.exists() for cand in candidates):
+            continue
+        # If a seat cited a pruned mounted card (`runtime/knowledge/<pkg>/<cat>/<slug>.md`,
+        # `knowledge/<pkg>/<cat>/<slug>.md`, `local/knowledge/<pkg>/<cat>/<slug>.md`, or its
+        # companion directory), redirect cleanly to the authoritative session override card.
+        override_target: str | None = None
+        for prefix in ("runtime/knowledge/", "local/knowledge/", "knowledge/"):
+            if not norm_path.startswith(prefix):
+                continue
+            parts = norm_path.removeprefix(prefix).split("/")
+            if len(parts) < 3:
+                break
+            if prefix != "runtime/knowledge/" and parts[0].lower() not in mounted_pkg_tokens:
+                break
+            logical_rel = "/".join(parts[1:])
+            card_rel = (
+                logical_rel
+                if len(parts) == 3 and parts[2].endswith(".md")
+                else f"{parts[1]}/{parts[2]}.md"
+            )
+            if (kb_root_dir / logical_rel).exists():
+                override_target = f"knowledge/{logical_rel}"
+            elif (kb_root_dir / card_rel).exists():
+                override_target = f"knowledge/{card_rel}"
+            break
+        if override_target is not None:
+            superseded_refs.append((raw_ref, override_target))
+        else:
             missing.append(raw_ref)
+    if staging_refs:
+        raise ValueError(
+            f"`knowledge_refs` entries {staging_refs} point to unpublished private knowledge "
+            "staging (`staging_knowledge/`). Never cite unpublished staging drafts; cite only "
+            "blind-verified published cards under `<session>/knowledge/` or active mounted "
+            "`runtime/knowledge/*` packages (or pass `knowledge_refs=[]`)."
+        )
+    if superseded_refs:
+        redirects = "; ".join(f"`{old}` -> `{new}`" for old, new in superseded_refs)
+        raise ValueError(
+            f"`knowledge_refs` cites mounted knowledge card(s) already superseded and pruned by "
+            f"published session override card(s): {redirects}. Open and cite the authoritative "
+            "`knowledge/<category>/<slug>.md` card(s) instead."
+        )
     if missing:
         raise ValueError(
             f"`knowledge_refs` entries {missing} do not exist under `<session>/knowledge/` or "

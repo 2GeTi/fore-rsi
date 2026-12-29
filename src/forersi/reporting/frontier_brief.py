@@ -5,9 +5,8 @@
 
 from __future__ import annotations
 
-import json
 from collections import Counter
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from pathlib import Path
@@ -1432,39 +1431,6 @@ def render_shared_infrastructure_lines(
     return out
 
 
-def _find_pending_knowledge_review_summary(
-    session_directory: Path,
-) -> tuple[Path, list[str], str] | None:
-    """Return `(staging_dir, changed_files, status)` when precheck-passed cards await blind review."""
-    from forersi.config import WorkflowConfig
-
-    candidates = (
-        session_directory
-        / WorkflowConfig.SUBWORKFLOWS_DIR_NAME
-        / "sidecar-knowledge-live"
-        / WorkflowConfig.RUNTIME_DIR_NAME
-        / WorkflowConfig.WORKFLOW_RUNTIME_DIR_NAME
-        / "staging_state.json",
-        session_directory
-        / WorkflowConfig.RUNTIME_DIR_NAME
-        / WorkflowConfig.WORKFLOW_RUNTIME_DIR_NAME
-        / "staging_state.json",
-    )
-    for state_path in candidates:
-        if not state_path.is_file():
-            continue
-        try:
-            raw = json.loads(state_path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeError, json.JSONDecodeError):
-            continue
-        if not isinstance(raw, Mapping) or raw.get("status") != "pending_review":
-            continue
-        changed = [str(item).strip() for item in (raw.get("changed_files") or ()) if str(item).strip()]
-        if changed:
-            return state_path.parent / "staging_knowledge", changed, "pending_review"
-    return None
-
-
 def render_knowledge_index_lines(
     knowledge_store: KnowledgeStore,
     *,
@@ -1472,12 +1438,11 @@ def render_knowledge_index_lines(
     is_zh: bool,
     max_entries: int = MAX_FRONTIER_KNOWLEDGE_ENTRIES,
 ) -> list[str]:
-    """Render a compact path-and-title index of session `knowledge/` and unshadowed mounted entries."""
+    """Render a compact path-and-title index of published session `knowledge/` and unshadowed mounted entries."""
     session_entries = knowledge_store.list_session()
     mounted_entries = knowledge_store.list_packages(include_shadowed=False)
     shadowed_map = knowledge_store.shadowed_package_map()
-    pending_review = _find_pending_knowledge_review_summary(session_directory)
-    if not (session_entries or mounted_entries or pending_review):
+    if not (session_entries or mounted_entries):
         return []
     if max_entries <= 0:
         total_entries = len(session_entries) + len(mounted_entries)
@@ -1533,40 +1498,6 @@ def render_knowledge_index_lines(
                 else f"- ({omitted} earlier entries omitted; see `{idx_rel}`)"
             )
 
-    if pending_review is not None:
-        staging_dir, changed_files, _ = pending_review
-        rel_pending = relative_posix_path(staging_dir, session_directory)
-        cards = [
-            f
-            for f in changed_files
-            if not f.startswith("@local/")
-            and len(parts := f.split("/")) == 2
-            and parts[1].endswith(".md")
-            and parts[1] != "index.md"
-        ]
-        preview_list = ", ".join(f"`{f}`" for f in (cards or changed_files)[:4])
-        extra_n = max(0, len(cards or changed_files) - 4)
-        if is_zh:
-            extra_txt = (
-                f" 等 {len(changed_files)} 个文件"
-                if (extra_n > 0 or len(changed_files) > len(cards))
-                else ""
-            )
-        elif extra_n > 0:
-            extra_txt = f" (+{extra_n} more; {len(changed_files)} files total)"
-        elif len(changed_files) > len(cards):
-            extra_txt = f" ({len(changed_files)} files total)"
-        else:
-            extra_txt = ""
-        if is_zh:
-            out.append(
-                f"- [待盲审暂存] 已过确定性预检并锁存于私有暂存区 `{rel_pending}/`（未发布至正式 `knowledge/`，盲审通过后原子发布）：{preview_list}{extra_txt}"
-            )
-        else:
-            out.append(
-                f"- [pending blind review] Precheck-passed candidate staged in private `{rel_pending}/` (not yet published to live `knowledge/`; atomically mirrored after blind Checker sign-off): {preview_list}{extra_txt}"
-            )
-
     if mounted_entries:
         cat_counts = Counter(
             f"{entry.package_name}/{entry.category}" if entry.package_name else entry.category
@@ -1580,9 +1511,9 @@ def render_knowledge_index_lines(
         shadowed_count = len(shadowed_map)
         shadowed_clause = (
             (
-                f"；已自动遮蔽 {shadowed_count} 张被本场新卡覆盖的旧卡"
+                f"；已从挂载快照移除 {shadowed_count} 张被本场新卡覆盖的旧卡"
                 if is_zh
-                else f"; {shadowed_count} older card(s) shadowed by session `knowledge/`"
+                else f"; {shadowed_count} older card(s) pruned and superseded by session `knowledge/`"
             )
             if shadowed_count > 0
             else ""

@@ -38,6 +38,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 from forersi.agent_runtimes.usage.store import COMPACTION_DROP_RATIO, COMPACTION_PEAK_FLOOR_TOKENS
 from forersi.utils.paths import exclusive_file_lock, replace_path, write_private_text
 from forersi.workflow_runtimes.knowledge.store import (
+    KnowledgeStore,
     list_knowledge_companion_directories,
     list_knowledge_companion_files,
 )
@@ -1179,8 +1180,19 @@ def extract_probe_and_cache_anchors(agent: BaseAgent) -> tuple[str, ...]:
         lit, repos = getattr(cache, "literature_dir", None), getattr(cache, "repos_dir", None)
         if lit is not None or repos is not None:
             anchors.append(f"- Cache anchors: literature=`{lit}`, repos=`{repos}`")
-    if mounted_slices := agent.mounted_knowledge_slices():
-        kb_parts: list[str] = []
+    kb_store = getattr(base, "knowledge_store", None)
+    if isinstance(kb_store, KnowledgeStore):
+        seat_ctx = agent.seat_prompt_knowledge_context(kb_store)
+        mounted_slices = seat_ctx.get("mounted_knowledge_slices", ())
+        if mounted_slices:
+            kb_parts: list[str] = []
+            for entry in mounted_slices:
+                kb_parts.append(
+                    f"`{entry['spec']}` (index=`{entry['index_path']}`, cards=`{entry['focus_directory']}`)"
+                )
+            anchors.append("- Mounted seat knowledge: " + "; ".join(kb_parts))
+    elif mounted_slices := agent.mounted_knowledge_slices():
+        kb_parts = []
         for kb, sub, focus_dir in mounted_slices:
             label = f"`{kb.slug}/{sub}`" if sub else f"`{kb.slug}`"
             kb_parts.append(f"{label} (index=`{kb.index_path}`, cards=`{focus_dir}`)")
@@ -1264,6 +1276,35 @@ def build_default_boundary_briefing(
         if (session_kb := session_dir / "knowledge" / "index.md").is_file():
             session_companions = list_knowledge_companion_directories(session_kb.parent)
             session_comp_files = list_knowledge_companion_files(session_kb.parent)
+            kb_store = getattr(base, "knowledge_store", None)
+            live_store = kb_store if isinstance(kb_store, KnowledgeStore) else KnowledgeStore(session_dir)
+            highlights = live_store.session_card_highlights(limit=6)
+            card_note = ""
+            if highlights:
+                resolved_session = session_dir.resolve()
+                card_bits: list[str] = []
+                for card in highlights:
+                    c_path = card["path"]
+                    assert isinstance(c_path, Path)
+                    rel_display = (
+                        c_path.relative_to(resolved_session).as_posix()
+                        if c_path.is_relative_to(resolved_session)
+                        else c_path.as_posix()
+                    )
+                    overrides = card["overrides_packages"]
+                    ovr_tag = (
+                        f" [overrides mounted {', '.join(overrides)}]"
+                        if isinstance(overrides, tuple) and overrides
+                        else ""
+                    )
+                    probe_p = card["probe_path"]
+                    probe_tag = (
+                        f" (probe `{probe_p.relative_to(resolved_session).as_posix() if probe_p.is_relative_to(resolved_session) else probe_p.as_posix()}`)"
+                        if isinstance(probe_p, Path)
+                        else ""
+                    )
+                    card_bits.append(f"`{rel_display}`{ovr_tag}{probe_tag}")
+                card_note = " Published authoritative cards (supersede pruned mounted copies): " + ", ".join(card_bits) + "."
             facts.append(
                 VerifiedFact(
                     source=str(session_kb.resolve()),
@@ -1271,6 +1312,7 @@ def build_default_boundary_briefing(
                         "Session empirical knowledge (`<session>/knowledge/index.md` + "
                         "`<category>/<slug>.md` cards; "
                         f"{_format_companion_dir_hint(session_kb.parent, session_companions, companion_files=session_comp_files)})."
+                        f"{card_note}"
                     ),
                 )
             )

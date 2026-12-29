@@ -58,6 +58,7 @@ from forersi.agent_runtimes.account_profiles.inspection import (
 from forersi.agent_runtimes.account_profiles.provisioning import HARNESS_AMBIENT_API_KEYS
 from forersi.utils.math_text import contains_cjk
 from forersi.utils.paths import (
+    exclusive_file_lock,
     remove_directory_tree,
     replace_path,
     safe_expanduser,
@@ -95,7 +96,9 @@ __all__ = [
     "mirror_companion_overlay_tree",
     "mirror_knowledge_tree",
     "parse_knowledge_markdown",
+    "prune_shadowed_mounted_knowledge",
     "read_snapshot_package_provenance",
+    "read_snapshot_shadowed_cards",
     "rebuild_knowledge_index",
     "resolve_knowledge_probe_python",
     "resolve_knowledge_tree_visibility",
@@ -376,13 +379,19 @@ class KnowledgeStore:
             return {}
         shadowed: dict[str, list[str]] = {}
         for root in self.package_roots:
+            manifest_name, _, _ = read_snapshot_package_provenance(root)
+            default_pkg = manifest_name or root.name
             for entry in _read_indexed_entries(root, source="builtin"):
                 if entry.relative_path not in session_relpaths:
                     continue
-                pkg = entry.package_name or root.name
+                pkg = entry.package_name or default_pkg
                 bucket = shadowed.setdefault(entry.relative_path, [])
                 if pkg not in bucket:
                     bucket.append(pkg)
+            for rel in sorted(read_snapshot_shadowed_cards(root) & session_relpaths):
+                bucket = shadowed.setdefault(rel, [])
+                if default_pkg not in bucket:
+                    bucket.append(default_pkg)
         return {rel: tuple(pkgs) for rel, pkgs in shadowed.items()}
 
     def list_all(self) -> list[KnowledgeEntry]:
@@ -705,9 +714,7 @@ def rebuild_knowledge_index(
                 (f"{cat_dir.name}/{slug}.md", art_title, art_summary)
             )
         if cat_dir.name not in entries_by_cat and not errors:
-            with suppress(OSError):
-                if not any(cat_dir.iterdir()):
-                    cat_dir.rmdir()
+            _remove_empty_category_dir(cat_dir)
 
     if errors:
         raise ValueError(_format_aggregated_validation_errors(errors, scope_label=str(resolved_root)))
@@ -1156,12 +1163,16 @@ def validate_knowledge_tree(
                 "companion files inside `<category>/<slug>/`."
             )
 
+    shadowed_cards = (
+        read_snapshot_shadowed_cards(resolved_root) if source == "builtin" else frozenset()
+    )
     for article_path, raw_article in article_texts:
         errors.extend(
             _collect_article_relative_link_errors(
                 article_path,
                 raw_article,
                 resolved_root=resolved_root,
+                shadowed_cards=shadowed_cards,
             )
         )
         if effective_visibility == "public":
@@ -2027,6 +2038,239 @@ def mirror_companion_overlay_tree(
     return dst
 
 
+def _remove_empty_category_dir(cat_dir: Path) -> None:
+    """Remove `cat_dir` when it contains nothing except ignored non-symlink artifacts (e.g. `.DS_Store`)."""
+    if cat_dir.is_symlink() or not cat_dir.is_dir():
+        return
+    with suppress(OSError):
+        children = list(cat_dir.iterdir())
+        if any(
+            child.is_symlink()
+            or not (
+                child.name in IGNORED_KNOWLEDGE_ASSET_NAMES
+                or child.name.endswith((".pyc", ".pyo"))
+            )
+            for child in children
+        ):
+            return
+        for child in children:
+            if child.is_dir() and not child.is_symlink():
+                remove_directory_tree(child, ignore_errors=True)
+            else:
+                child.unlink(missing_ok=True)
+        cat_dir.rmdir()
+
+
+def _format_package_summary(entries: Sequence[KnowledgeEntry]) -> tuple[int, str]:
+    """Build `(entry_count, description)` summary matching `resolver._inspect_validated_knowledge_leaf`."""
+    count = len(entries)
+    cats: list[str] = []
+    for entry in entries:
+        if entry.category_title not in cats:
+            cats.append(entry.category_title)
+    cat_preview = ", ".join(cats[:4])
+    if len(cats) > 4:
+        cat_preview = f"{cat_preview}, +{len(cats) - 4} more"
+    noun = "article" if count == 1 else "articles"
+    desc = f"{count} {noun} ({cat_preview})" if cat_preview else f"{count} {noun}"
+    return count, desc
+
+
+def prune_shadowed_mounted_knowledge(session_directory: Path) -> dict[str, tuple[str, ...]]:
+    """Physically prune mounted `<session>/runtime/knowledge/<pkg>/` copies overridden by `<session>/knowledge/`.
+
+    Single physical owner ensuring published session override cards supersede mounted copies on
+    disk as well as in memory:
+        lock `<session>/runtime/knowledge/.manifest.lock`
+          --> read published `<category>/<slug>.md` keys from `<session>/knowledge/index.md`
+          --> per package: persist `shadowed_cards` tombstones into `manifest.json` FIRST
+          --> remove matching `<pkg>/<cat>/<slug>.md`, companion `<pkg>/<cat>/<slug>/`, and empty `<pkg>/<cat>/`
+          --> atomically rebuild `<pkg>/index.md` & refresh `entry_count`, `description`, and `local_overlay_files`
+    """
+    session_root = session_directory.expanduser().resolve()
+    runtime_kb_root = session_root / "runtime" / KNOWLEDGE_DIR_NAME
+    if runtime_kb_root.is_symlink() or not runtime_kb_root.is_dir():
+        return {}
+
+    pruned_by_rel: dict[str, list[str]] = {}
+    lock_path = runtime_kb_root / ".manifest.lock"
+    with exclusive_file_lock(lock_path):
+        session_entries = KnowledgeStore(session_root, package_roots=()).list_session()
+        session_relpaths = {entry.relative_path for entry in session_entries}
+        if not session_relpaths:
+            return {}
+
+        manifest_file = runtime_kb_root / "manifest.json"
+        manifest_payload: dict[str, object] = {}
+        manifest_entries: list[dict[str, object]] = []
+        if manifest_file.is_file() and not manifest_file.is_symlink():
+            with suppress(OSError, UnicodeError, json.JSONDecodeError):
+                parsed = json.loads(manifest_file.read_text(encoding="utf-8"))
+                if isinstance(parsed, dict):
+                    manifest_payload = dict(parsed)
+                    raw_list = parsed.get("knowledge")
+                    if isinstance(raw_list, list):
+                        manifest_entries = [
+                            dict(item) for item in raw_list if isinstance(item, dict)
+                        ]
+        by_slug: dict[str, dict[str, object]] = {
+            slug: item
+            for item in manifest_entries
+            if (slug := str(item.get("slug") or "").strip())
+        }
+
+        def _persist_manifest() -> None:
+            manifest_payload["knowledge"] = manifest_entries
+            write_private_text(
+                manifest_file,
+                json.dumps(manifest_payload, ensure_ascii=False, indent=2) + "\n",
+            )
+            with suppress(OSError):
+                manifest_file.chmod(0o644)
+
+        pkg_dirs: list[Path] = []
+        seen_pkg_dirs: set[Path] = set()
+        for item in manifest_entries:
+            slug = str(item.get("slug") or "").strip()
+            if not slug or "/" in slug or "\\" in slug:
+                continue
+            cand = (runtime_kb_root / slug).resolve()
+            if (
+                cand not in seen_pkg_dirs
+                and cand.is_dir()
+                and not cand.is_symlink()
+                and (cand / INDEX_FILENAME).is_file()
+            ):
+                seen_pkg_dirs.add(cand)
+                pkg_dirs.append(cand)
+        with suppress(OSError):
+            for child in sorted(runtime_kb_root.iterdir(), key=lambda p: p.name):
+                if (
+                    child.is_dir()
+                    and not child.is_symlink()
+                    and not child.name.startswith(".")
+                    and (child / INDEX_FILENAME).is_file()
+                ):
+                    resolved_child = child.resolve()
+                    if resolved_child not in seen_pkg_dirs:
+                        seen_pkg_dirs.add(resolved_child)
+                        pkg_dirs.append(resolved_child)
+
+        for pkg_dir in pkg_dirs:
+            slug = pkg_dir.name
+            entry_meta = by_slug.get(slug)
+            pkg_name = (
+                str(entry_meta.get("name") or "").strip() if entry_meta is not None else ""
+            ) or slug
+            prior_entries = _read_indexed_entries(pkg_dir, source="builtin")
+            matched_rels: set[str] = {
+                entry.relative_path
+                for entry in prior_entries
+                if entry.relative_path in session_relpaths
+            }
+            index_file = pkg_dir / INDEX_FILENAME
+            if index_file.is_file() and not index_file.is_symlink():
+                with suppress(OSError, UnicodeError):
+                    raw_index = _HTML_COMMENT_RE.sub(
+                        "", index_file.read_text(encoding="utf-8").lstrip("\ufeff")
+                    )
+                    for raw_line in raw_index.splitlines():
+                        if m_bul := _INDEX_BULLET_RE.match(raw_line):
+                            rel_posix = m_bul.group(2)
+                            if rel_posix in session_relpaths:
+                                matched_rels.add(rel_posix)
+            for rel in session_relpaths:
+                cat, filename = rel.split("/", 1)
+                card_slug = filename.removesuffix(".md")
+                md_cand = pkg_dir / cat / filename
+                assets_cand = pkg_dir / cat / card_slug
+                if (
+                    md_cand.exists()
+                    or md_cand.is_symlink()
+                    or assets_cand.exists()
+                    or assets_cand.is_symlink()
+                ):
+                    matched_rels.add(rel)
+
+            if not matched_rels:
+                continue
+
+            if entry_meta is None:
+                prior_count, prior_desc = _format_package_summary(prior_entries)
+                new_meta: dict[str, object] = {
+                    "slug": slug,
+                    "name": pkg_name,
+                    "description": prior_desc,
+                    "entry_count": prior_count,
+                    "origin": "explicit",
+                    "source_directory": "",
+                }
+                entry_meta = new_meta
+                manifest_entries.append(entry_meta)
+                by_slug[slug] = entry_meta
+
+            # Tombstone-first: persist `shadowed_cards` BEFORE deleting any card or companion files
+            # so concurrent validators and crash recovery never observe unexempted missing links.
+            raw_shadowed = entry_meta.get("shadowed_cards")
+            existing_shadowed = {
+                str(rel).strip()
+                for rel in (raw_shadowed if isinstance(raw_shadowed, list) else ())
+                if isinstance(rel, str) and str(rel).strip()
+            }
+            updated_shadowed = sorted(existing_shadowed | matched_rels)
+            if updated_shadowed != (
+                sorted(existing_shadowed) if isinstance(raw_shadowed, list) else []
+            ) or not manifest_file.is_file():
+                entry_meta["shadowed_cards"] = updated_shadowed
+                _persist_manifest()
+            else:
+                entry_meta["shadowed_cards"] = updated_shadowed
+
+            for rel in sorted(matched_rels):
+                cat, filename = rel.split("/", 1)
+                card_slug = filename.removesuffix(".md")
+                md_path = pkg_dir / cat / filename
+                assets_dir = pkg_dir / cat / card_slug
+                with suppress(OSError):
+                    md_path.unlink(missing_ok=True)
+                if assets_dir.is_symlink():
+                    with suppress(OSError):
+                        assets_dir.unlink(missing_ok=True)
+                elif assets_dir.is_dir():
+                    remove_directory_tree(assets_dir, ignore_errors=True)
+                elif assets_dir.is_file():
+                    with suppress(OSError):
+                        assets_dir.unlink(missing_ok=True)
+                _remove_empty_category_dir(pkg_dir / cat)
+                bucket = pruned_by_rel.setdefault(rel, [])
+                if pkg_name not in bucket:
+                    bucket.append(pkg_name)
+
+            rebuild_knowledge_index(pkg_dir)
+            remaining = _read_indexed_entries(pkg_dir, source="builtin")
+            rem_count, rem_desc = _format_package_summary(remaining)
+            entry_meta["entry_count"] = rem_count
+            entry_meta["description"] = rem_desc
+
+            raw_overlays = entry_meta.get("local_overlay_files")
+            if isinstance(raw_overlays, list):
+                pruned_prefixes = tuple(f"{rel.removesuffix('.md')}/" for rel in matched_rels)
+                kept_overlays = [
+                    str(ov).strip().strip("/")
+                    for ov in raw_overlays
+                    if isinstance(ov, str)
+                    and str(ov).strip()
+                    and not str(ov).strip().strip("/").startswith(pruned_prefixes)
+                ]
+                if kept_overlays:
+                    entry_meta["local_overlay_files"] = kept_overlays
+                else:
+                    entry_meta.pop("local_overlay_files", None)
+            _persist_manifest()
+
+    return {rel: tuple(pkgs) for rel, pkgs in pruned_by_rel.items()}
+
+
 def discover_persisted_session_knowledge_roots(session_directory: Path) -> tuple[Path, ...]:
     """Return snapshotted `<session>/runtime/knowledge/<slug>/` package roots on disk."""
     runtime_kb_root = session_directory.expanduser().resolve() / "runtime" / KNOWLEDGE_DIR_NAME
@@ -2464,6 +2708,7 @@ def _collect_article_relative_link_errors(
     markdown_text: str,
     *,
     resolved_root: Path,
+    shadowed_cards: frozenset[str] = frozenset(),
 ) -> list[str]:
     """Return errors for any broken or escaping `../<category>/<slug>.md` or `./<slug>/...` link."""
     without_comments = _HTML_COMMENT_RE.sub(
@@ -2472,6 +2717,7 @@ def _collect_article_relative_link_errors(
     )
     active_fence: str | None = None
     article_dir = article_path.parent.resolve(strict=True)
+    shadowed_categories = {card.split("/", 1)[0] for card in shadowed_cards if "/" in card}
     errors: list[str] = []
 
     for line_no, raw_line in enumerate(without_comments.splitlines(), start=1):
@@ -2514,9 +2760,25 @@ def _collect_article_relative_link_errors(
             else:
                 exists = resolved_target.is_file() and not resolved_target.is_symlink()
             if not exists:
+                rel_missing = resolved_target.relative_to(resolved_root).as_posix()
+                if shadowed_cards:
+                    rel_parts = rel_missing.split("/")
+                    if (
+                        path_part.endswith("/")
+                        and len(rel_parts) == 1
+                        and rel_parts[0] in shadowed_categories
+                    ):
+                        continue
+                    owner_card = (
+                        rel_missing
+                        if len(rel_parts) == 2 and rel_parts[1].endswith(".md")
+                        else (f"{rel_parts[0]}/{rel_parts[1]}.md" if len(rel_parts) >= 2 else "")
+                    )
+                    if owner_card and owner_card in shadowed_cards:
+                        continue
                 errors.append(
                     f"{article_path}:{line_no}: broken relative knowledge link `{raw_target}` "
-                    f"(missing `{resolved_target.relative_to(resolved_root).as_posix()}`)."
+                    f"(missing `{rel_missing}`)."
                 )
     return errors
 
@@ -2628,6 +2890,32 @@ def read_snapshot_package_provenance(
                 )
                 return (raw_name, origin, overlays)
     return (None, None, frozenset())
+
+
+def read_snapshot_shadowed_cards(package_root: Path) -> frozenset[str]:
+    """Read `<category>/<slug>.md` cards pruned from `package_root` via `manifest.json`."""
+    resolved_root = Path(package_root).expanduser().resolve()
+    manifest_file = resolved_root.parent / "manifest.json"
+    if not manifest_file.is_file() or manifest_file.is_symlink():
+        return frozenset()
+    with suppress(OSError, UnicodeError, json.JSONDecodeError):
+        payload = json.loads(manifest_file.read_text(encoding="utf-8"))
+        entries = payload.get("knowledge") if isinstance(payload, dict) else None
+        if isinstance(entries, list):
+            for item in entries:
+                if not isinstance(item, dict):
+                    continue
+                if str(item.get("slug") or "").strip() != resolved_root.name:
+                    continue
+                raw_shadowed = item.get("shadowed_cards")
+                if isinstance(raw_shadowed, list):
+                    return frozenset(
+                        str(rel).strip().strip("/")
+                        for rel in raw_shadowed
+                        if isinstance(rel, str) and str(rel).strip()
+                    )
+                return frozenset()
+    return frozenset()
 
 
 _COMPANION_LINE_COUNT_LOCK = threading.Lock()

@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import posixpath
 import re
 import shlex
 import shutil
@@ -78,6 +79,7 @@ from forersi.workflow_runtimes.knowledge.store import (
     locate_public_knowledge_anchor,
     mirror_companion_overlay_tree,
     mirror_knowledge_tree,
+    prune_shadowed_mounted_knowledge,
     resolve_knowledge_probe_python,
     resolve_knowledge_tree_visibility,
     resolve_sibling_local_overlay_path,
@@ -301,6 +303,311 @@ def _card_key_for_rel_path(rel_posix: str) -> str | None:
     return None
 
 
+_PARTIAL_FENCE_RE = re.compile(r"^(`{3,}|~{3,})")
+_PARTIAL_INLINE_CODE_RE = re.compile(r"`[^`\n]+`")
+_PARTIAL_INLINE_REL_LINK_RE = re.compile(
+    r"`((?:\.\./[a-z0-9][a-z0-9-]*/[a-z0-9][a-z0-9_.-]*(?:/[A-Za-z0-9_.-]+)*)"
+    r"|(?:\./[a-z0-9][a-z0-9-]*/[A-Za-z0-9_./-]+))`"
+)
+_PARTIAL_LINK_OR_CODE_RE = re.compile(
+    r"(?P<md>(?P<bang>!?)\[(?P<label>(?:`[^`\n]+`|[^\[\]`\n])*)\]"
+    r"\((?P<target>[^()\s]+)(?:\s+[\"'][^\"']*[\"'])?\))"
+    r"|(?P<code>`[^`\n]+`)"
+)
+_PARTIAL_INLINE_CITATION_RE = re.compile(r"(?<![!A-Za-z0-9_`])\[(\d+(?:\s*,\s*\d+)*)\](?!\s*[\(:])")
+_PARTIAL_RELATED_HEADINGS: frozenset[str] = frozenset({"Related Work", "相关工作与知识关联"})
+
+
+def _collect_parent_rel_dirs(relpaths: set[str]) -> set[str]:
+    """Return all ancestor relative POSIX directories for `relpaths`."""
+    dirs: set[str] = set()
+    for rel in relpaths:
+        parts = rel.split("/")
+        for depth in range(1, len(parts)):
+            dirs.add("/".join(parts[:depth]))
+    return dirs
+
+
+def _resolve_deferred_rel_target(
+    card_rel: str,
+    raw_target: str,
+    *,
+    deferred_relpaths: set[str],
+    deferred_dirs: set[str],
+) -> str | None:
+    """Return normalized deferred path when `raw_target` resolves into `deferred_relpaths`/`deferred_dirs`."""
+    cleaned = raw_target.strip()
+    if not cleaned or cleaned.startswith(("http://", "https://", "mailto:", "#", "file://")):
+        return None
+    path_part = cleaned.split("#", 1)[0].split("?", 1)[0].strip()
+    if not path_part or "<" in path_part or ">" in path_part or "{" in path_part:
+        return None
+    is_dir = path_part.endswith("/")
+    card_dir = posixpath.dirname(card_rel)
+    norm = posixpath.normpath(posixpath.join(card_dir, path_part))
+    if norm in ("", ".") or norm.startswith(("..", "/")):
+        return None
+    if is_dir:
+        return f"{norm}/" if norm in deferred_dirs else None
+    return norm if norm in deferred_relpaths else None
+
+
+def _split_line_html_comments(body: str, in_comment: bool) -> tuple[list[tuple[str, bool]], bool]:
+    """Split `body` into `(chunk, is_comment)` spans tracking `<!-- ... -->` across lines."""
+    chunks: list[tuple[str, bool]] = []
+    pos = 0
+    total_len = len(body)
+    while pos < total_len:
+        if in_comment:
+            close_idx = body.find("-->", pos)
+            if close_idx < 0:
+                chunks.append((body[pos:], True))
+                return chunks, True
+            end = close_idx + 3
+            chunks.append((body[pos:end], True))
+            pos = end
+            in_comment = False
+        else:
+            open_idx = body.find("<!--", pos)
+            if open_idx < 0:
+                chunks.append((body[pos:], False))
+                return chunks, False
+            if open_idx > pos:
+                chunks.append((body[pos:open_idx], False))
+            close_idx = body.find("-->", open_idx + 4)
+            if close_idx < 0:
+                chunks.append((body[open_idx:], True))
+                return chunks, True
+            end = close_idx + 3
+            chunks.append((body[open_idx:end], True))
+            pos = end
+    return chunks, in_comment
+
+
+def _rewrite_deferred_inline_rel_codes(
+    text: str,
+    *,
+    card_rel: str,
+    deferred_relpaths: set[str],
+    deferred_dirs: set[str],
+    line_deferred: list[str],
+) -> tuple[str, bool]:
+    """Rewrite backticked `../`/`./` deferred paths inside `text`, returning `(rewritten, had_surviving_rel)`."""
+    had_surviving_rel = False
+
+    def _replace_code(match: re.Match[str]) -> str:
+        nonlocal had_surviving_rel
+        matched_def = _resolve_deferred_rel_target(
+            card_rel,
+            match.group(1),
+            deferred_relpaths=deferred_relpaths,
+            deferred_dirs=deferred_dirs,
+        )
+        if matched_def is None:
+            had_surviving_rel = True
+            return match.group(0)
+        line_deferred.append(matched_def)
+        return f"`{matched_def}`"
+
+    return _PARTIAL_INLINE_REL_LINK_RE.sub(_replace_code, text), had_surviving_rel
+
+
+def _sanitize_deferred_links_in_chunk(
+    chunk: str,
+    *,
+    card_rel: str,
+    deferred_relpaths: set[str],
+    deferred_dirs: set[str],
+    line_deferred: list[str],
+) -> tuple[str, bool]:
+    """Single-pass scan protecting inline code while delinking deferred Markdown and backticked rel links."""
+    has_surviving_link = False
+
+    def _replace(match: re.Match[str]) -> str:
+        nonlocal has_surviving_link
+        if match.group("code") is not None:
+            code_token = match.group("code")
+            m_rel = _PARTIAL_INLINE_REL_LINK_RE.fullmatch(code_token)
+            if m_rel is not None:
+                matched_def = _resolve_deferred_rel_target(
+                    card_rel,
+                    m_rel.group(1),
+                    deferred_relpaths=deferred_relpaths,
+                    deferred_dirs=deferred_dirs,
+                )
+                if matched_def is not None:
+                    line_deferred.append(matched_def)
+                    return f"`{matched_def}`"
+                has_surviving_link = True
+            return code_token
+
+        bang = match.group("bang") or ""
+        label = match.group("label") or ""
+        target = match.group("target") or ""
+        matched_def = _resolve_deferred_rel_target(
+            card_rel,
+            target,
+            deferred_relpaths=deferred_relpaths,
+            deferred_dirs=deferred_dirs,
+        )
+        if matched_def is None:
+            has_surviving_link = True
+            rewritten_label, _ = _rewrite_deferred_inline_rel_codes(
+                label,
+                card_rel=card_rel,
+                deferred_relpaths=deferred_relpaths,
+                deferred_dirs=deferred_dirs,
+                line_deferred=line_deferred,
+            )
+            if rewritten_label == label:
+                return match.group(0)
+            return match.group(0).replace(f"[{label}](", f"[{rewritten_label}](", 1)
+
+        line_deferred.append(matched_def)
+        rewritten_label, label_has_surviving_rel = _rewrite_deferred_inline_rel_codes(
+            label,
+            card_rel=card_rel,
+            deferred_relpaths=deferred_relpaths,
+            deferred_dirs=deferred_dirs,
+            line_deferred=line_deferred,
+        )
+        if label_has_surviving_rel:
+            has_surviving_link = True
+        clean_label = rewritten_label.strip()
+        if bang:
+            return clean_label
+        return clean_label or matched_def
+
+    return _PARTIAL_LINK_OR_CODE_RE.sub(_replace, chunk), has_surviving_link
+
+
+def _strip_deferred_cross_links_from_card(
+    card_rel: str,
+    markdown_text: str,
+    *,
+    deferred_relpaths: set[str],
+    deferred_dirs: set[str],
+) -> tuple[str, list[str]]:
+    """Strip or delink relative links pointing strictly to unapproved same-batch staged files.
+
+    Never touches links to truly missing/hallucinated paths or escaping paths so downstream
+    `validate_knowledge_tree` continues catching genuine broken links without weakening checks.
+    """
+    lines = markdown_text.splitlines(keepends=True)
+    out_lines: list[str] = []
+    visible_lines: list[str] = []
+    stripped_targets: list[str] = []
+    section8_line_indices: list[int] = []
+    section8_removable_bullets: set[int] = set()
+
+    active_fence: str | None = None
+    in_html_comment = False
+    current_h2 = ""
+
+    for idx, raw_line in enumerate(lines):
+        line_ending = (
+            "\r\n" if raw_line.endswith("\r\n") else ("\n" if raw_line.endswith("\n") else "")
+        )
+        body = raw_line[: len(raw_line) - len(line_ending)] if line_ending else raw_line
+
+        if active_fence is not None:
+            stripped = body.strip()
+            fence_match = _PARTIAL_FENCE_RE.match(stripped)
+            if (
+                fence_match is not None
+                and stripped.startswith(active_fence[0])
+                and len(fence_match.group(1)) >= len(active_fence)
+            ):
+                active_fence = None
+            out_lines.append(raw_line)
+            visible_lines.append(body)
+            if current_h2 in _PARTIAL_RELATED_HEADINGS:
+                section8_line_indices.append(idx)
+            continue
+
+        chunks, in_html_comment = _split_line_html_comments(body, in_html_comment)
+        visible_body = "".join(chunk for chunk, is_c in chunks if not is_c)
+        visible_stripped = visible_body.strip()
+
+        fence_match = _PARTIAL_FENCE_RE.match(visible_stripped)
+        if fence_match is not None:
+            marker = fence_match.group(1)
+            active_fence = marker[0] * len(marker)
+            out_lines.append(raw_line)
+            visible_lines.append(visible_body)
+            if current_h2 in _PARTIAL_RELATED_HEADINGS:
+                section8_line_indices.append(idx)
+            continue
+
+        if visible_body.startswith("## ") and not visible_body.startswith("### "):
+            current_h2 = visible_body[3:].strip()
+            out_lines.append(raw_line)
+            visible_lines.append(visible_body)
+            continue
+
+        if current_h2 in _PARTIAL_RELATED_HEADINGS:
+            section8_line_indices.append(idx)
+
+        line_deferred: list[str] = []
+        rebuilt_chunks: list[str] = []
+        sanitized_visible_parts: list[str] = []
+        has_surviving_link = False
+        for chunk, is_comment in chunks:
+            if is_comment:
+                rebuilt_chunks.append(chunk)
+                continue
+            sanitized_chunk, chunk_has_link = _sanitize_deferred_links_in_chunk(
+                chunk,
+                card_rel=card_rel,
+                deferred_relpaths=deferred_relpaths,
+                deferred_dirs=deferred_dirs,
+                line_deferred=line_deferred,
+            )
+            if chunk_has_link:
+                has_surviving_link = True
+            rebuilt_chunks.append(sanitized_chunk)
+            sanitized_visible_parts.append(sanitized_chunk)
+
+        if not line_deferred:
+            out_lines.append(raw_line)
+            visible_lines.append(visible_body)
+            continue
+
+        for target_rel in line_deferred:
+            if target_rel not in stripped_targets:
+                stripped_targets.append(target_rel)
+
+        sanitized_body = "".join(rebuilt_chunks)
+        sanitized_visible = "".join(sanitized_visible_parts)
+        out_lines.append(sanitized_body + line_ending)
+        visible_lines.append(sanitized_visible)
+
+        # In Section 8 (`Related Work` / `相关工作与知识关联`), mark standalone top-level bullets
+        # whose sole reference was the deferred card (no remaining links, no inline `[k]` citations,
+        # and no indented continuation lines) for clean removal if other Section 8 content survives.
+        if current_h2 in _PARTIAL_RELATED_HEADINGS and re.match(r"^[-*]\s+", visible_body):
+            has_indented_child = (idx + 1) < len(lines) and lines[idx + 1].startswith(("  ", "\t"))
+            unmasked_visible = _PARTIAL_INLINE_CODE_RE.sub(" ", sanitized_visible)
+            has_citation = bool(_PARTIAL_INLINE_CITATION_RE.search(unmasked_visible))
+            if not has_indented_child and not has_surviving_link and not has_citation:
+                section8_removable_bullets.add(idx)
+
+    if section8_removable_bullets:
+        remaining_substantive = [
+            idx
+            for idx in section8_line_indices
+            if idx not in section8_removable_bullets
+            and (cleaned := visible_lines[idx].strip())
+            and not cleaned.startswith(">")
+        ]
+        if remaining_substantive:
+            out_lines = [
+                line for idx, line in enumerate(out_lines) if idx not in section8_removable_bullets
+            ]
+
+    return "".join(out_lines), stripped_targets
+
+
 def _publish_approved_card_subset_sync(
     *,
     before_files: Mapping[str, bytes],
@@ -313,11 +620,11 @@ def _publish_approved_card_subset_sync(
     probe_python: str,
     task_env: Mapping[str, str],
     working_directory: Path | None,
-) -> tuple[bool, str]:
+) -> tuple[bool, str, tuple[str, ...]]:
     """Validate and atomically mirror only `approved_cards` into `target_dir` without touching rejected cards."""
     approved_set = {c.strip() for c in approved_cards if c.strip()}
     if not approved_set:
-        return False, "No approved cards specified."
+        return False, "No approved cards specified.", ()
 
     merged: dict[str, bytes] = {}
     for rel_key, payload in before_files.items():
@@ -334,9 +641,44 @@ def _publish_approved_card_subset_sync(
         if owner is not None and owner in approved_set:
             merged[rel_key] = payload
 
+    after_base_relpaths = {
+        rel
+        for rel in after_files
+        if not rel.startswith(LOCAL_OVERLAY_SNAPSHOT_PREFIX) and rel != INDEX_FILENAME
+    }
+    merged_base_relpaths = {
+        rel
+        for rel in merged
+        if not rel.startswith(LOCAL_OVERLAY_SNAPSHOT_PREFIX) and rel != INDEX_FILENAME
+    }
+    deferred_relpaths = after_base_relpaths - merged_base_relpaths
+    deferred_dirs = _collect_parent_rel_dirs(deferred_relpaths) - _collect_parent_rel_dirs(
+        merged_base_relpaths
+    )
+    deferred_link_notes: list[str] = []
+    if deferred_relpaths:
+        for card_rel in sorted(approved_set):
+            raw_bytes = merged.get(card_rel)
+            if raw_bytes is None:
+                continue
+            try:
+                raw_text = raw_bytes.decode("utf-8")
+            except UnicodeDecodeError:
+                continue
+            sanitized_text, stripped_targets = _strip_deferred_cross_links_from_card(
+                card_rel,
+                raw_text,
+                deferred_relpaths=deferred_relpaths,
+                deferred_dirs=deferred_dirs,
+            )
+            if stripped_targets:
+                merged[card_rel] = sanitized_text.encode("utf-8")
+                for target_rel in stripped_targets:
+                    deferred_link_notes.append(f"`{card_rel}` -> `{target_rel}`")
+
     subset_diff = diff_knowledge_snapshots(before_files, merged)
     if not subset_diff.has_changes:
-        return False, "Approved card subset produced zero file changes."
+        return False, "Approved card subset produced zero file changes.", ()
 
     nonce = f"{os.getpid()}-{uuid.uuid4().hex[:8]}"
     tmp_root = staging_parent_dir / f".partial-publish-{nonce}"
@@ -381,9 +723,9 @@ def _publish_approved_card_subset_sync(
                 paired_overlay_dir,
                 base_package_root=target_dir,
             )
-        return True, ""
+        return True, "", tuple(deferred_link_notes)
     except (OSError, ValueError) as error:
-        return False, str(error)
+        return False, str(error), ()
     finally:
         if tmp_root.exists():
             remove_directory_tree(tmp_root, ignore_errors=True)
@@ -559,6 +901,8 @@ class KnowledgeAgent(BaseAgent):
         def add_slice(kb: SnapshottedKnowledge, subtopic: str | None) -> None:
             key = (kb.slug, subtopic)
             if key in seen:
+                return
+            if subtopic and not (kb.directory / subtopic).is_dir():
                 return
             focus_dir = kb.resolve_focus_directory(subtopic) if subtopic else kb.directory
             seen.add(key)
@@ -1928,6 +2272,7 @@ class KnowledgeWorkflowBase[
                         paired_overlay_dir,
                         base_package_root=target_dir,
                     )
+                await self._prune_shadowed_mounted_if_session_target(target_dir)
                 await asyncio.to_thread(self.clear_staging_workspace)
                 self._refresh_mounted_knowledge_stores()
                 await self._consume_feedback_and_bump_turn(feedback, turn_num)
@@ -1942,7 +2287,7 @@ class KnowledgeWorkflowBase[
             # consume them right away while only rejected cards stay staged for rework.
             partial_note = ""
             if verdict.approved_cards:
-                ok_partial, partial_err = await asyncio.to_thread(
+                ok_partial, partial_err, deferred_link_notes = await asyncio.to_thread(
                     _publish_approved_card_subset_sync,
                     before_files=current_before,
                     after_files=after_files,
@@ -1959,6 +2304,7 @@ class KnowledgeWorkflowBase[
                     for card in verdict.approved_cards:
                         if card not in published_cards:
                             published_cards.append(card)
+                    await self._prune_shadowed_mounted_if_session_target(target_dir)
                     self._refresh_mounted_knowledge_stores()
                     current_before = await asyncio.to_thread(
                         snapshot_knowledge_files,
@@ -1972,10 +2318,27 @@ class KnowledgeWorkflowBase[
                         }
                     )
                     await asyncio.to_thread(self.write_staged_state, current_state)
+                    deferred_clause = (
+                        "\n- Cross-links from published card(s) to still-staged unapproved card(s) "
+                        "were temporarily omitted/delinked in live output so approved cards could "
+                        "publish right away ("
+                        + ", ".join(deferred_link_notes[:8])
+                        + (
+                            f", +{len(deferred_link_notes) - 8} more"
+                            if len(deferred_link_notes) > 8
+                            else ""
+                        )
+                        + "); once you fix the rejected card(s) in staging, those staged cross-links "
+                        "will be restored automatically on approval (or remove them from staging if "
+                        "you drop a rejected card)."
+                        if deferred_link_notes
+                        else ""
+                    )
                     partial_note = (
                         f"\n- Already published approved card(s) to `{target_dir}`: "
                         + ", ".join(f"`{c}`" for c in verdict.approved_cards)
                         + " (keep these intact; focus your fixes on the rejected card(s) below)."
+                        + deferred_clause
                     )
                 elif partial_err:
                     partial_note = (
@@ -2113,6 +2476,22 @@ class KnowledgeWorkflowBase[
                     update={"status": "pending_review", "submission": rework_submission}
                 )
             )
+
+    async def _prune_shadowed_mounted_if_session_target(self, target_dir: Path) -> None:
+        """Prune superseded mounted snapshots on disk whenever `target_dir` is `<session>/knowledge/`."""
+        resolved_target = target_dir.expanduser().resolve()
+        candidate_sessions: list[Path] = []
+        if self.attached_parent is not None:
+            candidate_sessions.append(self.attached_parent.session_directory.expanduser().resolve())
+        candidate_sessions.append(self.resolve_target_session_dir().expanduser().resolve())
+        candidate_sessions.append(self.session_directory.expanduser().resolve())
+        seen: set[Path] = set()
+        for sess_dir in candidate_sessions:
+            if sess_dir in seen:
+                continue
+            seen.add(sess_dir)
+            if (sess_dir / KNOWLEDGE_DIR_NAME).resolve() == resolved_target:
+                await asyncio.to_thread(prune_shadowed_mounted_knowledge, sess_dir)
 
     def _refresh_mounted_knowledge_stores(self) -> None:
         """Refresh session `KnowledgeStore` views and trigger `report.md` / `frontier_brief.md` republish."""

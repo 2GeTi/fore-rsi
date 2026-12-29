@@ -48,7 +48,10 @@ from forersi.workflow_runtimes.handoffs.register import (
     read_task_goal_and_constraints,
     working_register_path,
 )
-from forersi.workflow_runtimes.knowledge.store import list_knowledge_companion_files
+from forersi.workflow_runtimes.knowledge.store import (
+    KnowledgeStore,
+    list_knowledge_companion_files,
+)
 
 if TYPE_CHECKING:
     from forersi.workflow_runtimes.base_agent import BaseAgent
@@ -1040,7 +1043,25 @@ def collect_role_dimension4_anchors(
                     )
 
     add_mandatory(target_session_dir / "knowledge" / "index.md")
-    for kb, _, _ in agent.mounted_knowledge_slices():
+    session_kb_store = KnowledgeStore(target_session_dir)
+    session_kb_entries = session_kb_store.list_session()
+    shadowed_relpaths = set(session_kb_store.shadowed_package_map())
+    active_mounted_slices: list[tuple[Path, str | None]] = []
+    for kb, sub, _ in agent.mounted_knowledge_slices():
+        kb_root_resolved = kb.directory.resolve()
+        slice_cards = KnowledgeStore(
+            target_session_dir,
+            directory=kb_root_resolved,
+            package_roots=(),
+        ).list_session()
+        if sub:
+            slice_cards = [entry for entry in slice_cards if entry.category == sub]
+        if not slice_cards or (
+            shadowed_relpaths
+            and all(entry.relative_path in shadowed_relpaths for entry in slice_cards)
+        ):
+            continue
+        active_mounted_slices.append((kb_root_resolved, sub))
         add_mandatory(kb.index_path)
 
     for std_path in agent.base_workflow.compaction_reanchor_paths(agent):
@@ -1071,12 +1092,24 @@ def collect_role_dimension4_anchors(
         "shared/experiment_runbook.md",
     ):
         add_ecosystem(target_session_dir / rel_doc)
+    for entry in reversed(session_kb_entries[-4:]):
+        add_ecosystem(entry.path)
     if (session_kb_dir := (target_session_dir / "knowledge").resolve()).is_dir():
         for comp_file in list_knowledge_companion_files(session_kb_dir)[:4]:
             add_ecosystem(comp_file)
-    for kb, sub, _ in agent.mounted_knowledge_slices():
-        for comp_file in list_knowledge_companion_files(kb.directory, category=sub)[:4]:
-            add_ecosystem(comp_file)
+    for kb_root_resolved, sub in active_mounted_slices:
+        for comp_file in list_knowledge_companion_files(kb_root_resolved, category=sub):
+            resolved_comp = comp_file.resolve()
+            if resolved_comp.is_relative_to(kb_root_resolved):
+                rel_parts = resolved_comp.relative_to(kb_root_resolved).parts
+                if (
+                    len(rel_parts) >= 2
+                    and f"{rel_parts[0]}/{rel_parts[1]}.md" in shadowed_relpaths
+                ):
+                    continue
+            add_ecosystem(resolved_comp)
+            if len(ecosystem) >= 8:
+                break
 
     return mandatory_capped, tuple(ecosystem[:8])
 

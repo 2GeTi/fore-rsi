@@ -38,6 +38,7 @@ __all__ = [
     "count_cached_corpus_entries",
     "extract_operator_intent_headings",
     "extract_target_profile_top_bottleneck",
+    "find_unpublished_knowledge_staging_leaks",
     "format_byte_size",
     "is_abstract_or_landing_stub_file",
     "is_operator_intent_entry_heading",
@@ -544,6 +545,22 @@ _DEAD_END_LINE_RE = re.compile(
 )
 _MARKDOWN_HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
 _BULLET_SUBHEADING_RE = re.compile(r"^(\s*)[-*]\s+\*\*([^*]+)\*\*\s*:?\s*$")
+_UNPUBLISHED_KNOWLEDGE_STAGING_RE = re.compile(
+    r"(?:staging_knowledge|staging_overlay|staging_state\.json|待盲审暂存|\[\s*pending\s+blind\s+review\s*\])",
+    flags=re.IGNORECASE,
+)
+
+
+def find_unpublished_knowledge_staging_leaks(text: str) -> tuple[str, ...]:
+    """Return unique matched unpublished knowledge staging tokens/paths present in `text`."""
+    if not text:
+        return ()
+    found: list[str] = []
+    for match in _UNPUBLISHED_KNOWLEDGE_STAGING_RE.finditer(text):
+        token = match.group(0).strip()
+        if token and token not in found:
+            found.append(token)
+    return tuple(found)
 
 
 def _entry_mtime_ns(path: Path) -> int:
@@ -646,7 +663,7 @@ def extract_target_profile_top_bottleneck(
             cleaned = clean_shared_preview_line(stripped)
         if len(cleaned) < 12:
             continue
-        if _DEAD_END_LINE_RE.search(cleaned):
+        if _DEAD_END_LINE_RE.search(cleaned) or _UNPUBLISHED_KNOWLEDGE_STAGING_RE.search(raw_line):
             continue
 
         fallback_lines.append(cleaned)

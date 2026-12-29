@@ -177,11 +177,7 @@ def resolve_mounted_knowledge_slices(
         )
         if matched is None:
             continue
-        if (
-            subtopic
-            and raw_spec not in requested_specs
-            and not matched.resolve_focus_directory(subtopic).is_dir()
-        ):
+        if subtopic and not (matched.directory / subtopic).is_dir():
             continue
         key = (matched.slug, subtopic)
         if key in seen:
@@ -228,18 +224,18 @@ def build_seat_prompt_knowledge_context(
     slice_entries: list[dict[str, Any]] = []
     for kb, sub, focus_dir in slices:
         kb_root_resolved = kb.directory.resolve()
-        if shadowed_relpaths:
-            slice_cards = RuntimeKnowledgeStore(
-                scoped_store.session_directory,
-                directory=kb_root_resolved,
-                package_roots=(),
-            ).list_session()
-            if sub:
-                slice_cards = [entry for entry in slice_cards if entry.category == sub]
-            if slice_cards and all(
-                entry.relative_path in shadowed_relpaths for entry in slice_cards
-            ):
-                continue
+        slice_cards = RuntimeKnowledgeStore(
+            scoped_store.session_directory,
+            directory=kb_root_resolved,
+            package_roots=(),
+        ).list_session()
+        if sub:
+            slice_cards = [entry for entry in slice_cards if entry.category == sub]
+        if not slice_cards or (
+            shadowed_relpaths
+            and all(entry.relative_path in shadowed_relpaths for entry in slice_cards)
+        ):
+            continue
         comp_files = list_knowledge_companion_files(kb.directory, category=sub)
         overlay_root = resolve_sibling_local_overlay_dir(kb_root_resolved)
         active_comp_files: list[str] = []
@@ -277,12 +273,22 @@ def build_seat_prompt_knowledge_context(
         "mounted_knowledge": active_mounted_kbs,
         "mounted_knowledge_slices": tuple(slice_entries),
     }
-    if not agent.mounts_session_knowledge or requested_specs:
+    has_active_inference = any(
+        entry["slug"] == "inference" or entry["name"] == "inference" for entry in slice_entries
+    )
+    had_mounted_inference = any(
+        kb.slug == "inference" or kb.name == "inference" for kb in mounted_kbs
+    )
+    if (
+        not agent.mounts_session_knowledge
+        or requested_specs
+        or (had_mounted_inference and not has_active_inference)
+    ):
         inf_dir = next(
             (
-                focus_dir
-                for kb, _, focus_dir in slices
-                if kb.slug == "inference" or kb.name == "inference"
+                entry["focus_directory"]
+                for entry in slice_entries
+                if entry["slug"] == "inference" or entry["name"] == "inference"
             ),
             None,
         )

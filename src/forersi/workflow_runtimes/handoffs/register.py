@@ -1590,14 +1590,17 @@ def build_and_persist_working_register(
                             )
         for kb_label, kb_root in kb_roots:
             is_session_kb = kb_label == "session" or kb_label.endswith(":session")
-            if not is_session_kb and session_shadowed_keys:
+            if not is_session_kb:
                 pkg_entries = KnowledgeStore(
                     target_session,
                     directory=kb_root,
                     package_roots=(),
                 ).list_session()
-                if pkg_entries and all(
-                    entry.relative_path in session_shadowed_keys for entry in pkg_entries
+                if not pkg_entries or (
+                    session_shadowed_keys
+                    and all(
+                        entry.relative_path in session_shadowed_keys for entry in pkg_entries
+                    )
                 ):
                     continue
             comp_files = list_knowledge_companion_files(kb_root)
@@ -1836,13 +1839,23 @@ def _build_compact_working_register_pointer(
         lines.append(f"- Hotspot symbol spans (`Lstart-Lend`): `{hotspots_candidate.resolve()}`")
     session_kb_index = target_session / "knowledge" / "index.md"
     if session_kb_index.is_file():
-        session_kb_entries = KnowledgeStore(target_session, package_roots=()).list_session()
+        session_kb_store = KnowledgeStore(target_session)
+        session_kb_entries = session_kb_store.list_session()
         if session_kb_entries:
-            preview = ", ".join(f"`{entry.relative_path}`" for entry in session_kb_entries[-6:])
+            shadowed_map = session_kb_store.shadowed_package_map()
+            preview = ", ".join(
+                (
+                    f"`{entry.relative_path}` [overrides {', '.join(overridden)}]"
+                    if (overridden := shadowed_map.get(entry.relative_path))
+                    else f"`{entry.relative_path}`"
+                )
+                for entry in session_kb_entries[-6:]
+            )
             more = f" (+{len(session_kb_entries) - 6} more)" if len(session_kb_entries) > 6 else ""
             lines.append(
                 f"- Live session knowledge (`{session_kb_index.resolve()}`, "
-                f"{len(session_kb_entries)} card(s)): {preview}{more}"
+                f"{len(session_kb_entries)} card(s), authoritative over mounted packages): "
+                f"{preview}{more}"
             )
     for _, sec_rows in dynamic_sections:
         clean_rows = [r.rstrip() for r in sec_rows if r and r.strip()]

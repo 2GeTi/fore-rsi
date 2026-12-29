@@ -60,6 +60,7 @@ from forersi.workflow_runtimes.knowledge.resolver import (
     discover_unmounted_session_knowledge,
     inherit_reference_session_knowledge,
     initialize_session_knowledge,
+    load_snapshotted_session_knowledge,
     resolve_knowledge_specs,
     session_knowledge_snapshots_root,
     snapshot_session_knowledge,
@@ -456,7 +457,7 @@ class BaseWorkflow(ABC):
         *,
         working_directory: Path | None = None,
     ) -> tuple[SnapshottedKnowledge, ...]:
-        """Additively snapshot `extra_specs` into `<session>/runtime/knowledge/` and refresh live views."""
+        """Additively snapshot `extra_specs` or reload persisted `<session>/runtime/knowledge/` views."""
         if extra_specs:
             resolved_extra = resolve_knowledge_specs(
                 extra_specs,
@@ -470,6 +471,10 @@ class BaseWorkflow(ABC):
             self.session_knowledge_root = session_knowledge_snapshots_root(self.session_directory)
             self.sync_scheduler_available_knowledge()
             self.on_session_knowledge_refreshed()
+        elif reloaded := load_snapshotted_session_knowledge(self.session_directory):
+            self.session_knowledge = reloaded
+            self.session_knowledge_root = session_knowledge_snapshots_root(self.session_directory)
+            self.sync_scheduler_available_knowledge()
         return self.session_knowledge
 
     def on_session_knowledge_refreshed(self) -> None:
@@ -485,7 +490,7 @@ class BaseWorkflow(ABC):
         )
         cat_map: dict[str, frozenset[str]] = {}
         for kb in self.session_knowledge:
-            cats = frozenset(kb.available_categories())
+            cats = frozenset((*kb.available_categories(), *kb.shadowed_categories()))
             cat_map[kb.slug.lower()] = cats
             cat_map[kb.name.lower()] = cats
         self.agent_scheduler.available_session_knowledge_categories = cat_map

@@ -75,6 +75,7 @@ from forersi.workflow_runtimes.knowledge.store import (
     IGNORED_KNOWLEDGE_ASSET_NAMES,
     INDEX_FILENAME,
     KNOWLEDGE_DIR_NAME,
+    prune_shadowed_mounted_knowledge,
     rebuild_knowledge_index,
     validate_knowledge_markdown,
 )
@@ -584,6 +585,10 @@ def commit_reference_adoption(
 
     for ref in plan.knowledge_sessions:
         _import_reference_knowledge(ref.directory, workflow.knowledge_store.directory)
+    if plan.knowledge_sessions:
+        prune_shadowed_mounted_knowledge(workflow.session_directory)
+        workflow.refresh_session_knowledge()
+        workflow.on_session_knowledge_refreshed()
 
     if not plan.nodes:
         copy_extra_knowledge_shared_docs(plan.knowledge_sessions, workflow=workflow)
@@ -1133,6 +1138,8 @@ def import_reference_session_knowledge(workflow: TaskDefaultWorkflow) -> int:
     for ref in workflow.reference_sessions:
         total_imported += _import_reference_knowledge(ref.directory, dest_kb)
     if total_imported > 0:
+        prune_shadowed_mounted_knowledge(workflow.session_directory)
+        workflow.refresh_session_knowledge()
         workflow.on_session_knowledge_refreshed()
     return total_imported
 

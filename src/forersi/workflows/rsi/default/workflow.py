@@ -189,7 +189,7 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
         if not sidecar_dir.is_dir():
             return False
         wf_rt = sidecar_dir / WorkflowConfig.RUNTIME_DIR_NAME / WorkflowConfig.WORKFLOW_RUNTIME_DIR_NAME
-        if (wf_rt / "pending_review").is_dir() or (wf_rt / "pending_draft").is_dir():
+        if (wf_rt / "staging_state.json").is_file():
             return True
         ckpt_file = wf_rt / "checkpoint.json"
         if ckpt_file.is_file():
