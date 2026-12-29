@@ -37,7 +37,7 @@ from loguru import logger
 from forersi.reporting import BASELINE_ID
 from forersi.utils.paths import write_private_text
 from forersi.utils.process import BACKGROUND_PROCESS_FLAGS, terminate_process_tree
-from forersi.workflow_runtimes._run_settlement import drain_tasks_uncancelled
+from forersi.workflow_runtimes.runtime.run_settlement import drain_tasks_uncancelled
 
 from .overlay import OVERLAY_HOOK_RUNTIME_ERRORS
 

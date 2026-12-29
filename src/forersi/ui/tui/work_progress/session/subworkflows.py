@@ -34,11 +34,11 @@ from forersi.workflow_runtimes.knowledge.store import (
     KnowledgeStore,
     resolve_session_knowledge_directory,
 )
-from forersi.workflow_runtimes.subworkflows import (
+from forersi.workflow_runtimes.runtime.subworkflows import (
     SubworkflowBinding,
     discover_session_subworkflows,
 )
-from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
+from forersi.workflow_runtimes.runtime.workflow_runner import WorkflowRunner
 
 __all__ = [
     "RSI_CHECKPOINT_KEYS",

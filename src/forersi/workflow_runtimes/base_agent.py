@@ -103,6 +103,7 @@ from forersi.workflow_runtimes.handoffs.turn_errors import (
     snapshot_git_workspace_patch,
 )
 from forersi.workflow_runtimes.monitoring.active_work import TurnActiveWorkTracker
+from forersi.workflow_runtimes.runtime.subworkflows import delegate_subagent
 from forersi.workflow_runtimes.state_graph import (
     MAX_PROGRESS_CONTINUATION_GRANTS,
     ExpectedToolCalls,
@@ -119,7 +120,6 @@ from forersi.workflow_runtimes.state_graph import (
     send_team_message,
     step_model_tool_name,
 )
-from forersi.workflow_runtimes.subworkflows import delegate_subagent
 from forersi.workflow_runtimes.types import RoleActivityKind
 
 if TYPE_CHECKING:

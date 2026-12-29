@@ -81,7 +81,7 @@ from forersi.workflow_runtimes.knowledge.store import (
     resolve_session_knowledge_directory,
 )
 from forersi.workflow_runtimes.monitoring.status_header import resolve_cache_subdirs
-from forersi.workflow_runtimes.subworkflows import resolve_enclosing_parent_session_dir
+from forersi.workflow_runtimes.runtime.subworkflows import resolve_enclosing_parent_session_dir
 
 __all__ = [
     "CheckerVerdictNode",

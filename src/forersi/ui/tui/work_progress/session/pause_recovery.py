@@ -73,8 +73,11 @@ from forersi.workflow_runtimes.handoffs.quota_recovery import (
     set_quota_auto_resume_enabled,
 )
 from forersi.workflow_runtimes.monitoring.member_snapshot import read_preserved_pause_member_states
-from forersi.workflow_runtimes.subworkflows import resolve_enclosing_parent_session_dir
-from forersi.workflow_runtimes.workflow_runner import WorkflowRunner, read_operator_pause_state
+from forersi.workflow_runtimes.runtime.subworkflows import resolve_enclosing_parent_session_dir
+from forersi.workflow_runtimes.runtime.workflow_runner import (
+    WorkflowRunner,
+    read_operator_pause_state,
+)
 
 _ACTIONABLE_PAUSE_KINDS: tuple[str, ...] = (
     "quota",

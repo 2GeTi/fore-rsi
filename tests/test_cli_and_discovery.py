@@ -22,7 +22,7 @@ from forersi.workflow_runtimes.exploration_pool.starter_tasks import (
     available_builtin_task_names,
     resolve_task_path,
 )
-from forersi.workflow_runtimes.loader import discover_builtin_workflows, load_workflow_class
+from forersi.workflow_runtimes.runtime.loader import discover_builtin_workflows, load_workflow_class
 from forersi.workflow_runtimes.workflow_check.hygiene import check_workflow_hygiene
 
 from .conftest import ForersiSandbox

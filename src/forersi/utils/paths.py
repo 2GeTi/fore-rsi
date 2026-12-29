@@ -48,7 +48,7 @@ WINDOWS_REPLACE_RETRY_DELAYS_SECONDS = (0.01, 0.02, 0.04, 0.08, 0.1, 0.15, 0.2, 
 def resolve_project_path(path: Path) -> Path:
     """Resolve relative `path` against the enclosing `.git` root, or `Path.cwd()` outside Git.
 
-    Called by `forersi.main`, `sessions.host`, and `workflow_runtimes.loader` when normalizing `--cache-dir`
+    Called by `forersi.main`, `sessions.host`, and `workflow_runtimes.runtime.loader` when normalizing `--cache-dir`
     and local workflow module paths so commands invoked from repository subdirectories address the
     same project root. Absolute paths (after `~` expansion) are returned unchanged.
     """

@@ -53,7 +53,7 @@ from forersi.sessions.location import (
 )
 from forersi.utils.paths import read_json_object, write_private_text
 from forersi.workflow_runtimes.exploration_pool import sync_rebased_exploration_files
-from forersi.workflow_runtimes.subworkflows import resolve_enclosing_parent_session_dir
+from forersi.workflow_runtimes.runtime.subworkflows import resolve_enclosing_parent_session_dir
 from forersi.workflow_runtimes.types import WorkflowState
 
 __all__ = [
@@ -569,8 +569,8 @@ def rebase_workflow_record_fields(
     prior_session_name: str | None = None,
 ) -> tuple[bool, Path, str, dict[str, str], bool]:
     """Rebase `runtime/workflow.json` fields in place and return `(changed, cache_dir, workflow_name, source_map, is_ssh)`."""
-    # Break import cycle with `workflow_runtimes.workflow_runner`.
-    from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
+    # Break import cycle with `workflow_runtimes.runtime.workflow_runner`.
+    from forersi.workflow_runtimes.runtime.workflow_runner import WorkflowRunner
 
     record_changed = False
     if name_changed:

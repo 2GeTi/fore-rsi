@@ -15,11 +15,6 @@ if TYPE_CHECKING:
         TokenUsage,
         collect_session_usage,
     )
-    from forersi.workflow_runtimes.agent_scheduler import (
-        AgentAllocation,
-        AgentScheduler,
-        Quota,
-    )
     from forersi.workflow_runtimes.base_agent import (
         AgentState,
         BaseAgent,
@@ -141,6 +136,17 @@ if TYPE_CHECKING:
         build_status_header,
     )
     from forersi.workflow_runtimes.monitoring.watchdog_reports import WatchdogReports
+    from forersi.workflow_runtimes.runtime.agent_scheduler import (
+        AgentAllocation,
+        AgentScheduler,
+        Quota,
+    )
+    from forersi.workflow_runtimes.runtime.subworkflows import (
+        SubworkflowBinding,
+        SubworkflowResult,
+        delegate_subagent,
+    )
+    from forersi.workflow_runtimes.runtime.workflow_runner import WorkflowRunner
     from forersi.workflow_runtimes.state_graph import (
         ExpectedToolCalls,
         InboxMessage,
@@ -149,17 +155,11 @@ if TYPE_CHECKING:
         StepSpec,
         TransitionRecord,
     )
-    from forersi.workflow_runtimes.subworkflows import (
-        SubworkflowBinding,
-        SubworkflowResult,
-        delegate_subagent,
-    )
     from forersi.workflow_runtimes.types import WorkflowState
     from forersi.workflow_runtimes.workflow_check.hygiene import (
         WorkflowHygieneReport,
         check_workflow_hygiene,
     )
-    from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
     from forersi.workflow_runtimes.workgroup import Workgroup, Workgroups
     from forersi.workflow_runtimes.workspaces.change_summary import collect_workspace_numstat_lines
     from forersi.workflow_runtimes.workspaces.provisioning import (
@@ -170,9 +170,9 @@ if TYPE_CHECKING:
 
 LAZY_EXPORTS = {
     "ACTIVE_EXPLORATION_STATUSES": "forersi.workflow_runtimes.exploration_pool:ACTIVE_EXPLORATION_STATUSES",
-    "AgentAllocation": "forersi.workflow_runtimes.agent_scheduler:AgentAllocation",
+    "AgentAllocation": "forersi.workflow_runtimes.runtime.agent_scheduler:AgentAllocation",
     "AgentKickedTurnError": "forersi.workflow_runtimes.handoffs.turn_errors:AgentKickedTurnError",
-    "AgentScheduler": "forersi.workflow_runtimes.agent_scheduler:AgentScheduler",
+    "AgentScheduler": "forersi.workflow_runtimes.runtime.agent_scheduler:AgentScheduler",
     "AgentState": "forersi.workflow_runtimes.base_agent:AgentState",
     "AttributionCategory": "forersi.workflow_runtimes.handoffs.briefing:AttributionCategory",
     "BaseAgent": "forersi.workflow_runtimes.base_agent:BaseAgent",
@@ -209,7 +209,7 @@ LAZY_EXPORTS = {
     "ModelPricing": "forersi.agent_runtimes.usage.summary:ModelPricing",
     "PlannedWaveRun": "forersi.workflow_runtimes.evaluation.ladder:PlannedWaveRun",
     "PricingTier": "forersi.agent_runtimes.usage.summary:PricingTier",
-    "Quota": "forersi.workflow_runtimes.agent_scheduler:Quota",
+    "Quota": "forersi.workflow_runtimes.runtime.agent_scheduler:Quota",
     "ReadonlyIntegrityManifest": "forersi.workflow_runtimes.evaluation.ladder:ReadonlyIntegrityManifest",
     "ReferenceBenchmark": "forersi.workflow_runtimes.exploration_pool.task:ReferenceBenchmark",
     "ReferenceSession": "forersi.workflow_runtimes.base_workflow:ReferenceSession",
@@ -226,8 +226,8 @@ LAZY_EXPORTS = {
     "StateGraph": "forersi.workflow_runtimes.state_graph:StateGraph",
     "StateTransitionError": "forersi.workflow_runtimes.state_graph:StateTransitionError",
     "StepSpec": "forersi.workflow_runtimes.state_graph:StepSpec",
-    "SubworkflowBinding": "forersi.workflow_runtimes.subworkflows:SubworkflowBinding",
-    "SubworkflowResult": "forersi.workflow_runtimes.subworkflows:SubworkflowResult",
+    "SubworkflowBinding": "forersi.workflow_runtimes.runtime.subworkflows:SubworkflowBinding",
+    "SubworkflowResult": "forersi.workflow_runtimes.runtime.subworkflows:SubworkflowResult",
     "Task": "forersi.workflow_runtimes.exploration_pool.task:Task",
     "TaskBudgets": "forersi.workflow_runtimes.exploration_pool.task:TaskBudgets",
     "TaskPoolWorkflow": "forersi.workflow_runtimes.exploration_pool.task_pool_workflow:TaskPoolWorkflow",
@@ -244,7 +244,7 @@ LAZY_EXPORTS = {
     "WatchdogReports": "forersi.workflow_runtimes.monitoring.watchdog_reports:WatchdogReports",
     "WaveCandidateDescriptor": "forersi.workflow_runtimes.evaluation.ladder:WaveCandidateDescriptor",
     "WorkflowHygieneReport": "forersi.workflow_runtimes.workflow_check.hygiene:WorkflowHygieneReport",
-    "WorkflowRunner": "forersi.workflow_runtimes.workflow_runner:WorkflowRunner",
+    "WorkflowRunner": "forersi.workflow_runtimes.runtime.workflow_runner:WorkflowRunner",
     "WorkflowState": "forersi.workflow_runtimes.types:WorkflowState",
     "Workgroup": "forersi.workflow_runtimes.workgroup:Workgroup",
     "Workgroups": "forersi.workflow_runtimes.workgroup:Workgroups",
@@ -259,7 +259,7 @@ LAZY_EXPORTS = {
     "collect_session_usage": "forersi.agent_runtimes.usage.summary:collect_session_usage",
     "collect_workspace_numstat_lines": "forersi.workflow_runtimes.workspaces.change_summary:collect_workspace_numstat_lines",
     "copy_knowledge_tree": "forersi.workflow_runtimes.knowledge.store:copy_knowledge_tree",
-    "delegate_subagent": "forersi.workflow_runtimes.subworkflows:delegate_subagent",
+    "delegate_subagent": "forersi.workflow_runtimes.runtime.subworkflows:delegate_subagent",
     "diff_knowledge_snapshots": "forersi.workflow_runtimes.knowledge.store:diff_knowledge_snapshots",
     "discover_available_knowledge": "forersi.workflow_runtimes.knowledge.resolver:discover_available_knowledge",
     "evaluate_wakeup_reasons": "forersi.workflow_runtimes.monitoring.session_monitor:evaluate_wakeup_reasons",

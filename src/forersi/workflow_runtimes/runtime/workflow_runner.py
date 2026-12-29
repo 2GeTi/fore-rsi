@@ -54,11 +54,11 @@ from forersi.utils.paths import (
 from forersi.utils.process import process_create_time
 from forersi.utils.terminal import terminal_socket_path
 from forersi.workflow_runtimes.base_workflow import ReferenceSession
-from forersi.workflow_runtimes.loader import (
+from forersi.workflow_runtimes.runtime.loader import (
     archive_prior_session_workflow,
     canonicalize_workflow_spec,
 )
-from forersi.workflow_runtimes.subworkflows import (
+from forersi.workflow_runtimes.runtime.subworkflows import (
     resolve_enclosing_parent_session_dir,
     resolve_session_sibling_root,
 )
@@ -69,17 +69,15 @@ if TYPE_CHECKING:
     from forersi.workflow_runtimes.base_workflow import BaseWorkflow
 
 __all__ = [
-    "OPERATOR_PAUSE_RECORD_NAME",
     "OperatorPauseState",
     "WorkflowRunner",
     "arm_operator_pause_from_delta",
     "operator_pause_record_path",
-    "parse_pause_at_cost_usd",
     "read_operator_pause_state",
     "write_operator_pause_state",
 ]
 
-OPERATOR_PAUSE_RECORD_NAME = "operator_pause.json"
+_OPERATOR_PAUSE_RECORD_NAME = "operator_pause.json"
 
 
 @dataclass(frozen=True, slots=True)
@@ -100,7 +98,7 @@ class OperatorPauseState:
         return None
 
 
-def parse_pause_at_cost_usd(raw: object) -> float | None:
+def _parse_pause_at_cost_usd(raw: object) -> float | None:
     """Validate and normalize an optional positive finite `pause_at_cost_usd` watermark."""
     if isinstance(raw, bool) or not isinstance(raw, int | float):
         return None
@@ -122,7 +120,7 @@ def _parse_non_negative_usd(raw: object) -> float | None:
 
 def operator_pause_record_path(session_directory: Path) -> Path:
     """Return `<session>/runtime/operator_pause.json` (operator-only, invisible to all agents)."""
-    return WorkflowRunner.runtime_directory(session_directory) / OPERATOR_PAUSE_RECORD_NAME
+    return WorkflowRunner.runtime_directory(session_directory) / _OPERATOR_PAUSE_RECORD_NAME
 
 
 def read_operator_pause_state(session_directory: Path) -> OperatorPauseState:
@@ -130,14 +128,14 @@ def read_operator_pause_state(session_directory: Path) -> OperatorPauseState:
     raw = read_json_object(operator_pause_record_path(session_directory))
     if not isinstance(raw, Mapping):
         return OperatorPauseState()
-    pause_at_cost = parse_pause_at_cost_usd(raw.get("pause_at_cost_usd"))
+    pause_at_cost = _parse_pause_at_cost_usd(raw.get("pause_at_cost_usd"))
     armed_for_next_resume = bool(raw.get("armed_for_next_resume")) and pause_at_cost is not None
     triggered_spent: float | None = None
     triggered_target: float | None = None
     raw_triggered = raw.get("triggered_pause")
     if isinstance(raw_triggered, Mapping):
         spent = _parse_non_negative_usd(raw_triggered.get("spent_usd"))
-        target = parse_pause_at_cost_usd(raw_triggered.get("target_usd"))
+        target = _parse_pause_at_cost_usd(raw_triggered.get("target_usd"))
         if spent is not None and target is not None:
             triggered_spent = spent
             triggered_target = target
@@ -163,14 +161,14 @@ def write_operator_pause_state(
     """Atomically persist `runtime/operator_pause.json`, unlinking it when completely unarmed."""
     path = operator_pause_record_path(session_directory)
     existing = read_operator_pause_state(session_directory)
-    normalized_target = parse_pause_at_cost_usd(pause_at_cost_usd)
+    normalized_target = _parse_pause_at_cost_usd(pause_at_cost_usd)
     normalized_armed = bool(armed_for_next_resume) and normalized_target is not None
     effective_triggered = existing.triggered_pause if preserve_triggered else triggered_pause
     triggered_spent: float | None = None
     triggered_target: float | None = None
     if effective_triggered is not None:
         spent = _parse_non_negative_usd(effective_triggered[0])
-        target = parse_pause_at_cost_usd(effective_triggered[1])
+        target = _parse_pause_at_cost_usd(effective_triggered[1])
         if spent is not None and target is not None:
             triggered_spent = spent
             triggered_target = target
@@ -207,7 +205,7 @@ def arm_operator_pause_from_delta(
     preserve_triggered: bool = True,
 ) -> OperatorPauseState:
     """Arm `pause_at_cost_usd = effective_spent + delta_usd` in `runtime/operator_pause.json`."""
-    normalized_delta = parse_pause_at_cost_usd(delta_usd)
+    normalized_delta = _parse_pause_at_cost_usd(delta_usd)
     if normalized_delta is None:
         raise ValueError("pause_after_cost must be a positive finite USD amount.")
     from forersi.workflow_runtimes.monitoring.budget_pacing import (
@@ -740,7 +738,7 @@ class WorkflowRunner:
     ) -> type["BaseWorkflow"]:
         """Resolve the concrete `BaseWorkflow` subclass recorded for `session_directory`."""
         from forersi.workflow_runtimes.base_workflow import BaseWorkflow
-        from forersi.workflow_runtimes.loader import load_workflow_class
+        from forersi.workflow_runtimes.runtime.loader import load_workflow_class
 
         effective_record = record
         if effective_record is None:
@@ -778,8 +776,8 @@ class WorkflowRunner:
     @staticmethod
     def validate_saved_session_directory(session_directory: Path) -> None:
         """Validate `runtime/workflow.json`, harness name, stores, and resumable workflow checkpoint."""
-        # Break import cycle with workflow_runtimes.loader.
-        from forersi.workflow_runtimes.loader import validate_saved_workflow_session
+        # Break import cycle with workflow_runtimes.runtime.loader.
+        from forersi.workflow_runtimes.runtime.loader import validate_saved_workflow_session
 
         record = WorkflowRunner.validate_reference_session_directory(session_directory)
         workflow_name = WorkflowRunner.infer_saved_workflow_name(session_directory, record)
@@ -1910,7 +1908,7 @@ class WorkflowRunner:
         preserve_pause_at_cost: bool,
     ) -> OperatorPauseState:
         """Compute and persist initial `runtime/operator_pause.json` state on launch or resume."""
-        delta = parse_pause_at_cost_usd(workflow_config.pause_after_cost)
+        delta = _parse_pause_at_cost_usd(workflow_config.pause_after_cost)
         if not resume:
             if delta is None:
                 return OperatorPauseState()

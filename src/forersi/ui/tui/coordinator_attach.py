@@ -37,8 +37,8 @@ from forersi.utils.terminal import (
     terminal_executable,
     terminal_session_snapshot,
 )
+from forersi.workflow_runtimes.runtime.workflow_runner import WorkflowRunner
 from forersi.workflow_runtimes.types import WorkflowState
-from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 
 __all__ = [
     "build_coordinator_attach_command",

@@ -68,8 +68,8 @@ from forersi.utils.terminal import (
 from forersi.workflow_runtimes.exploration_pool.task_state import TASK_DIR_NAME, TASK_STOP_FILENAME
 from forersi.workflow_runtimes.handoffs.quota_recovery import quota_auto_resume_preference
 from forersi.workflow_runtimes.handoffs.roster import resolve_external_session_member_roster
+from forersi.workflow_runtimes.runtime.workflow_runner import WorkflowRunner
 from forersi.workflow_runtimes.types import WorkflowState
-from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 
 __all__ = [
     "RemoteSessionMirror",
@@ -1416,7 +1416,7 @@ def read_local_workflow_preferences(
     workflow_directory: Path,
 ) -> tuple[bool | None, str | None, str | None, float | None, bool]:
     """Read `(auto_resume, harness, entry_model, pause_at_cost_usd, armed_for_next_resume)`."""
-    from forersi.workflow_runtimes.workflow_runner import read_operator_pause_state
+    from forersi.workflow_runtimes.runtime.workflow_runner import read_operator_pause_state
 
     auto_resume = quota_auto_resume_preference(workflow_directory)
     harness_name: str | None = None

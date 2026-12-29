@@ -36,7 +36,6 @@ from forersi.agent_runtimes.usage.summary import (
 )
 from forersi.config import AgentConfig, WorkflowConfig
 from forersi.utils.paths import exclusive_file_lock, write_private_text
-from forersi.workflow_runtimes.agent_scheduler import AgentAllocation
 from forersi.workflow_runtimes.exploration_pool.task_state import (
     CADENCE_CONSTRAINT_FIELDS,
     DEFAULT_IMPASSE_RESTUDY_STREAK,
@@ -67,6 +66,7 @@ from forersi.workflow_runtimes.exploration_pool.task_state import (
     resolve_exploration_cadence_policy,
     write_discovered_landmarks,
 )
+from forersi.workflow_runtimes.runtime.agent_scheduler import AgentAllocation
 from forersi.workflow_runtimes.types import RequiredText
 
 if TYPE_CHECKING:

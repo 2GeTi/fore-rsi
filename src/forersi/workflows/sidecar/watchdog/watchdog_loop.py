@@ -51,9 +51,9 @@ from forersi.workflow_runtimes.monitoring.status_header import (
     collect_session_telemetry_metrics,
 )
 from forersi.workflow_runtimes.monitoring.watchdog_reports import WatchdogReports
+from forersi.workflow_runtimes.runtime.workflow_runner import WorkflowRunner
 from forersi.workflow_runtimes.standards import resolve_principle_paths
 from forersi.workflow_runtimes.types import WorkflowState
-from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 from forersi.workflow_runtimes.workspaces.change_summary import compute_session_tree_review_digest
 
 from .checkpoint import (

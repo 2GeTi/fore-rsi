@@ -20,12 +20,12 @@ from pathlib import Path
 from typing import Any, cast
 
 from forersi.config import AgentConfig, WorkflowConfig
-from forersi.workflow_runtimes import loader
 from forersi.workflow_runtimes.base_agent import BaseAgent
 from forersi.workflow_runtimes.base_workflow import BaseWorkflow, ReferenceSession
+from forersi.workflow_runtimes.runtime import loader
+from forersi.workflow_runtimes.runtime.workflow_runner import WorkflowRunner
 from forersi.workflow_runtimes.state_graph import discover_workflow_state_graphs
 from forersi.workflow_runtimes.workflow_check.hygiene import check_workflow_hygiene
-from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 
 from .cross_sections import (
     CompanionSidecarSpec,

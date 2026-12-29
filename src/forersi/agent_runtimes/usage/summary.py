@@ -303,7 +303,7 @@ def collect_session_usage(
         if member_watermarks is not None
         else (dict(saved.member_watermarks) if saved is not None else {})
     )
-    from forersi.workflow_runtimes.subworkflows import (
+    from forersi.workflow_runtimes.runtime.subworkflows import (
         discover_session_subworkflows,
         subworkflows_directory,
         subworkflows_record_path,

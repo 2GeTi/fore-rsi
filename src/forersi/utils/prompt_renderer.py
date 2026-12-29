@@ -27,7 +27,7 @@ from jinja2.loaders import split_template_path
 from loguru import logger
 from pydantic import BaseModel
 
-from forersi.workflow_runtimes.loader import (
+from forersi.workflow_runtimes.runtime.loader import (
     discover_builtin_workflows,
     scan_workflow_file_name,
 )

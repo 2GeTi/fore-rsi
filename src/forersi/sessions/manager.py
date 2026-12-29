@@ -27,8 +27,8 @@ from forersi.sessions.location import (
 )
 from forersi.utils.paths import resolve_project_path
 from forersi.utils.terminal import run_terminal, terminal_attached_clients
+from forersi.workflow_runtimes.runtime.workflow_runner import WorkflowRunner
 from forersi.workflow_runtimes.types import WorkflowState
-from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 
 __all__ = [
     "bind_session_storage",

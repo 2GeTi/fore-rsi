@@ -242,17 +242,49 @@ def _check_cross_module_private_imports(
     *,
     violations: list[str],
 ) -> None:
-    """Flag cross-module imports of single-underscore PEP 8 `_private` symbols."""
+    """Flag cross-module imports of PEP 8 `_private` symbols and first-party `_private` modules."""
+
+    def _private_module_segments(module_name: str) -> list[str]:
+        return [
+            segment
+            for segment in module_name.split(".")
+            if segment.startswith("_") and not segment.startswith("__")
+        ]
+
     for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name.split(".", 1)[0] != "forersi":
+                    continue
+                if private_segments := _private_module_segments(alias.name):
+                    violations.append(
+                        f"`{rel_path}:{node.lineno}` imports private module `{alias.name}` "
+                        f"(private segment `{private_segments[0]}`); promote shared modules to "
+                        "a public module name without a leading underscore."
+                    )
+            continue
         if not isinstance(node, ast.ImportFrom):
             continue
         if node.module is None and node.level == 0:
             continue
+        source_mod = f"{'.' * node.level}{node.module or ''}"
+        is_first_party = node.level > 0 or (
+            node.module is not None and node.module.split(".", 1)[0] == "forersi"
+        )
+        if (
+            is_first_party
+            and node.module
+            and (private_segments := _private_module_segments(node.module))
+        ):
+            violations.append(
+                f"`{rel_path}:{node.lineno}` imports from private module `{source_mod}` "
+                f"(private segment `{private_segments[0]}`); promote shared modules to "
+                "a public module name without a leading underscore."
+            )
         for alias in node.names:
             name = alias.name
             if not name.startswith("_") or name.startswith("__"):
                 continue
-            source_mod = f"{'.' * node.level}{node.module or ''}"
             violations.append(
                 f"`{rel_path}:{node.lineno}` imports private symbol `{name}` from `{source_mod}`; "
                 "promote shared helpers to public symbols in the owning module's `__all__`."

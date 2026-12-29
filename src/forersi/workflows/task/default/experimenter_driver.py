@@ -28,7 +28,6 @@ from forersi.reporting import (
 from forersi.reporting.frontier_lineage import rank_mature_frontier_nodes
 from forersi.utils.paths import read_json_object, write_private_text
 from forersi.utils.prompt_renderer import merge_prompts
-from forersi.workflow_runtimes.agent_scheduler import AllocationProfileTuple, ModelSettings
 from forersi.workflow_runtimes.base_agent import AgentState
 from forersi.workflow_runtimes.evaluation.ladder import AUTO_EVAL_AGENT_NAME
 from forersi.workflow_runtimes.evaluation.metrics import (
@@ -75,6 +74,7 @@ from forersi.workflow_runtimes.handoffs.turn_errors import (
     isolate_local_worker_fault,
 )
 from forersi.workflow_runtimes.monitoring.budget_pacing import resolve_session_proportional_pacing
+from forersi.workflow_runtimes.runtime.agent_scheduler import AllocationProfileTuple, ModelSettings
 from forersi.workflow_runtimes.standards import resolve_principle_paths
 from forersi.workflow_runtimes.workspaces.provisioning import compute_workspace_fingerprint
 

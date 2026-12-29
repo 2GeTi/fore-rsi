@@ -72,8 +72,8 @@ from forersi.workflow_runtimes.monitoring.activity_pulse import (
     MemberInFlightPulse,
 )
 from forersi.workflow_runtimes.monitoring.watchdog_reports import WatchdogReports
+from forersi.workflow_runtimes.runtime.workflow_runner import WorkflowRunner
 from forersi.workflow_runtimes.types import BASELINE_ID
-from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 
 __all__ = [
     "InFlightPulseMonitor",

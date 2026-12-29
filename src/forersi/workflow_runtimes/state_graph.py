@@ -245,7 +245,7 @@ def discover_workflow_state_graphs(
         getattr(workflow_obj, "attached_parent", None) if workflow_obj is not None else None
     )
     if uses_resident and attached_parent is None:
-        from forersi.workflow_runtimes.coordinator_loop import (
+        from forersi.workflow_runtimes.exploration_pool.coordinator_loop import (
             build_coordinator_state_graph,
         )
 

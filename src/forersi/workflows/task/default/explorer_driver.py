@@ -25,7 +25,6 @@ from forersi.reporting import (
 )
 from forersi.reporting.frontier_lineage import rank_mature_frontier_nodes
 from forersi.utils.prompt_renderer import merge_prompts
-from forersi.workflow_runtimes.agent_scheduler import ModelSettings, infer_model_family
 from forersi.workflow_runtimes.base_agent import AgentState
 from forersi.workflow_runtimes.evaluation.metrics import (
     format_node_expectation_reconciliation,
@@ -112,6 +111,7 @@ from forersi.workflow_runtimes.monitoring.status_header import (
     extract_dead_end_triples,
     summarize_full_evaluation_durations,
 )
+from forersi.workflow_runtimes.runtime.agent_scheduler import ModelSettings, infer_model_family
 from forersi.workflow_runtimes.standards import resolve_principle_paths
 from forersi.workflow_runtimes.workspaces.change_summary import collect_workspace_numstat_lines
 from forersi.workflow_runtimes.workspaces.provisioning import (

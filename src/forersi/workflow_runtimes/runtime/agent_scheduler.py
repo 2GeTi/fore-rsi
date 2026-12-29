@@ -47,7 +47,7 @@ from forersi.agent_runtimes.usage.saved_transcript import discover_saved_members
 from forersi.agent_runtimes.usage.store import parse_member_seat_and_generation
 from forersi.config import AgentConfig, AgentHarness, CanonicalHarness, ReasoningEffort
 from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent
-from forersi.workflow_runtimes.coordinator_loop import enqueue_coordinator_event
+from forersi.workflow_runtimes.exploration_pool.coordinator_loop import enqueue_coordinator_event
 from forersi.workflow_runtimes.handoffs.turn_errors import (
     TURN_RUNTIME_EXCEPTIONS,
     AgentQuotaExhaustedError,

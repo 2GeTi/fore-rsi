@@ -35,7 +35,6 @@ from forersi.utils.prompt_renderer import (
     invalidate_prompt_template_snapshots,
     render_prompt_from_dirs,
 )
-from forersi.workflow_runtimes.agent_scheduler import AgentAllocation
 from forersi.workflow_runtimes.base_workflow import BaseWorkflow
 from forersi.workflow_runtimes.knowledge.resolver import (
     ResolvedKnowledge,
@@ -46,11 +45,12 @@ from forersi.workflow_runtimes.knowledge.store import (
     KNOWLEDGE_DIR_NAME,
     validate_knowledge_tree,
 )
-from forersi.workflow_runtimes.loader import (
+from forersi.workflow_runtimes.runtime.agent_scheduler import AgentAllocation
+from forersi.workflow_runtimes.runtime.loader import (
     BUILTIN_WORKFLOWS_ROOT,
     load_workflow_class_from_directory,
 )
-from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
+from forersi.workflow_runtimes.runtime.workflow_runner import WorkflowRunner
 from forersi.workflows.sidecar.checker import PROMPTS_DIR as SIDECAR_CHECKER_PROMPTS_DIR
 from forersi.workflows.sidecar.knowledge.live import (
     COMMON_PROMPTS_DIR as SIDECAR_KNOWLEDGE_COMMON_PROMPTS_DIR,

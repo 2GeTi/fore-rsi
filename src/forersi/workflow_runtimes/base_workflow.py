@@ -69,7 +69,6 @@ from forersi.utils.paths import (
     write_private_text,
 )
 from forersi.utils.prompt_renderer import render_prompt_from_dirs
-from forersi.workflow_runtimes._run_settlement import RunSettlement, execute_workflow_run
 from forersi.workflow_runtimes.base_agent import AgentState
 from forersi.workflow_runtimes.handoffs.briefing import (
     HandoffSection,
@@ -107,6 +106,7 @@ from forersi.workflow_runtimes.monitoring.member_snapshot import (
     resolve_effective_member_state,
 )
 from forersi.workflow_runtimes.monitoring.sidebar_panes import sync_workflow_sidebar_panes
+from forersi.workflow_runtimes.runtime.run_settlement import RunSettlement, execute_workflow_run
 from forersi.workflow_runtimes.types import BASELINE_ID, RoleActivityKind, WorkflowState
 from forersi.workflow_runtimes.workspaces.provisioning import (
     prune_git_common_dir,
@@ -116,13 +116,13 @@ from forersi.workflow_runtimes.workspaces.provisioning import (
 if TYPE_CHECKING:
     from forersi.agent_runtimes.tools.tool_mcp import AgentTool, ToolMcpHost
     from forersi.agent_runtimes.usage.store import PromptTokenTrace
-    from forersi.workflow_runtimes.agent_scheduler import AgentScheduler
     from forersi.workflow_runtimes.base_agent import BaseAgent
     from forersi.workflow_runtimes.exploration_pool import ExplorationItem, ExplorationPool
     from forersi.workflow_runtimes.exploration_pool.task import TaskSubmission
     from forersi.workflow_runtimes.handoffs.turn_errors import AgentQuotaExhaustedError
     from forersi.workflow_runtimes.knowledge.store import KnowledgeStore
-    from forersi.workflow_runtimes.subworkflows import SubworkflowResult
+    from forersi.workflow_runtimes.runtime.agent_scheduler import AgentScheduler
+    from forersi.workflow_runtimes.runtime.subworkflows import SubworkflowResult
     from forersi.workflow_runtimes.workgroup import Workgroup, Workgroups
 
 __all__ = [
@@ -341,7 +341,7 @@ class BaseWorkflow(ABC):
         self.custom_knowledge_dirs: tuple[Path, ...] = ()
         self._unsnapshotted_custom_kb_dirs: tuple[Path, ...] = ()
         from forersi.agent_runtimes.tools.tool_mcp import ToolMcpHost
-        from forersi.workflow_runtimes.agent_scheduler import AgentScheduler
+        from forersi.workflow_runtimes.runtime.agent_scheduler import AgentScheduler
         from forersi.workflow_runtimes.workgroup import Workgroups
 
         self.subflow_tasks = asyncio.TaskGroup()
@@ -689,7 +689,7 @@ class BaseWorkflow(ABC):
         stop_name = f".stop-{os.getpid()}"
         if (self.session_directory / WorkflowConfig.RUNTIME_DIR_NAME / stop_name).is_file():
             return True
-        from forersi.workflow_runtimes.subworkflows import resolve_root_owning_session_dir
+        from forersi.workflow_runtimes.runtime.subworkflows import resolve_root_owning_session_dir
 
         root_dir = resolve_root_owning_session_dir(self.session_directory)
         return (
@@ -1065,7 +1065,7 @@ class BaseWorkflow(ABC):
                 kinds[comp_name] = cls.companion_role_activity_kinds[comp_name]
                 continue
             with suppress(Exception):
-                from forersi.workflow_runtimes.loader import (
+                from forersi.workflow_runtimes.runtime.loader import (
                     companion_sidecar_workflow_name,
                     load_workflow_class,
                 )
@@ -1423,7 +1423,7 @@ class BaseWorkflow(ABC):
         retire: bool = False,
     ) -> None:
         """Release persisted background or external session resources on explicit stop or delete."""
-        from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
+        from forersi.workflow_runtimes.runtime.workflow_runner import WorkflowRunner
 
         sub_root = session_directory / WorkflowConfig.SUBWORKFLOWS_DIR_NAME
         if not sub_root.is_dir():
@@ -1459,7 +1459,7 @@ class BaseWorkflow(ABC):
             KnowledgeStore,
             discover_persisted_session_knowledge_roots,
         )
-        from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
+        from forersi.workflow_runtimes.runtime.workflow_runner import WorkflowRunner
         from forersi.workflow_runtimes.workspaces.reclamation import (
             reclaim_retired_workspaces,
         )
@@ -3162,7 +3162,7 @@ class BaseWorkflow(ABC):
             )
 
         from forersi.workflow_runtimes.exploration_pool.task import Task, TaskSubmission
-        from forersi.workflow_runtimes.subworkflows import (
+        from forersi.workflow_runtimes.runtime.subworkflows import (
             SubworkflowBinding,
             build_subworkflow_result,
             materialize_subworkflow_task,
@@ -3173,7 +3173,7 @@ class BaseWorkflow(ABC):
             summarize_subworkflow_outcome,
             upsert_subworkflow_binding,
         )
-        from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
+        from forersi.workflow_runtimes.runtime.workflow_runner import WorkflowRunner
 
         workflow_cls, workflow_spec = resolve_subworkflow_target(workflow)
         clean_node_id = node_id.strip() if node_id and node_id.strip() else None

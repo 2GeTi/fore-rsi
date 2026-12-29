@@ -58,9 +58,9 @@ from forersi.workflow_runtimes.monitoring.status_header import (
     collect_session_telemetry_metrics,
     summarize_full_evaluation_durations,
 )
-from forersi.workflow_runtimes.subworkflows import discover_session_subworkflows
+from forersi.workflow_runtimes.runtime.subworkflows import discover_session_subworkflows
+from forersi.workflow_runtimes.runtime.workflow_runner import WorkflowRunner
 from forersi.workflow_runtimes.types import WorkflowState
-from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 from forersi.workflows.task.default.overlay import (
     ACTIVE_WORKFLOW_STATE_NAME,
     WORKFLOW_SWITCH_REQUEST_NAME,

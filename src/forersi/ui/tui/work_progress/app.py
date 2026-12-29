@@ -150,9 +150,9 @@ from forersi.workflow_runtimes.handoffs.quota_recovery import spawn_detached_ses
 from forersi.workflow_runtimes.knowledge.shared_docs import SharedDocEntry
 from forersi.workflow_runtimes.knowledge.store import KnowledgeEntry
 from forersi.workflow_runtimes.monitoring.watchdog_reports import WatchdogReports
-from forersi.workflow_runtimes.subworkflows import resolve_enclosing_parent_session_dir
+from forersi.workflow_runtimes.runtime.subworkflows import resolve_enclosing_parent_session_dir
+from forersi.workflow_runtimes.runtime.workflow_runner import WorkflowRunner
 from forersi.workflow_runtimes.types import WorkflowState
-from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 
 from .i18n import (
     COLOR_BLUE,

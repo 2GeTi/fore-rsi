@@ -42,8 +42,8 @@ from forersi.sessions.portability import rebase_relocated_session_directory
 from forersi.utils.paths import resolve_project_path, write_private_text
 from forersi.utils.process import process_create_time
 from forersi.utils.terminal import run_terminal, terminal_attached_clients
+from forersi.workflow_runtimes.runtime.workflow_runner import WorkflowRunner
 from forersi.workflow_runtimes.types import WorkflowState
-from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 
 if TYPE_CHECKING:
     from forersi.ui.tui.tui_runner import TuiRunner
@@ -76,7 +76,7 @@ async def run_new_workflow(config: Config, terminal: TuiRunner, arguments: Seque
         [any startup error] --> stop newly started terminal & unbind storage (rollback_failed_launch)
     """
     from forersi.agent_runtimes import get_agent_runtime_class
-    from forersi.workflow_runtimes.loader import (
+    from forersi.workflow_runtimes.runtime.loader import (
         validate_workflow_spec,
         workflow_requires_agent_runtime,
     )
@@ -210,7 +210,7 @@ async def resume_existing_workflow(
                                                        --> return True
     """
     from forersi.agent_runtimes import get_agent_runtime_class
-    from forersi.workflow_runtimes.loader import (
+    from forersi.workflow_runtimes.runtime.loader import (
         validate_saved_workflow_session,
         validate_workflow_spec,
         workflow_requires_agent_runtime,
@@ -258,7 +258,9 @@ async def resume_existing_workflow(
                 "--pause-after-cost" in supplied_options
                 and config.workflow.pause_after_cost is not None
             ):
-                from forersi.workflow_runtimes.workflow_runner import arm_operator_pause_from_delta
+                from forersi.workflow_runtimes.runtime.workflow_runner import (
+                    arm_operator_pause_from_delta,
+                )
 
                 arm_operator_pause_from_delta(
                     session_dir,
@@ -282,7 +284,9 @@ async def resume_existing_workflow(
                 "--pause-after-cost" in supplied_options
                 and config.workflow.pause_after_cost is not None
             ):
-                from forersi.workflow_runtimes.workflow_runner import arm_operator_pause_from_delta
+                from forersi.workflow_runtimes.runtime.workflow_runner import (
+                    arm_operator_pause_from_delta,
+                )
 
                 arm_operator_pause_from_delta(
                     session_dir,
@@ -365,7 +369,7 @@ async def resume_existing_workflow(
                     "--pause-after-cost" in supplied_options
                     and config.workflow.pause_after_cost is not None
                 ):
-                    from forersi.workflow_runtimes.workflow_runner import (
+                    from forersi.workflow_runtimes.runtime.workflow_runner import (
                         arm_operator_pause_from_delta,
                     )
 
@@ -704,7 +708,7 @@ async def run_interactive_host(
     from forersi.ui.tui.work_progress.runtime import (
         consume_staged_runtime_pythonpath,
     )
-    from forersi.workflow_runtimes.loader import create_workflow_runner
+    from forersi.workflow_runtimes.runtime.loader import create_workflow_runner
 
     consume_staged_runtime_pythonpath()
     serialized_config = os.environ.pop(HOST_CONFIG_ENV_VAR, None)
@@ -823,7 +827,7 @@ async def can_enter_standby_after_stop(
 ) -> bool:
     """Return whether a stopped/completed interactive run can transition in-process into `standby`."""
     from forersi.agent_runtimes import get_agent_runtime_class
-    from forersi.workflow_runtimes.loader import (
+    from forersi.workflow_runtimes.runtime.loader import (
         workflow_requires_agent_runtime,
         workflow_supports_standby,
     )

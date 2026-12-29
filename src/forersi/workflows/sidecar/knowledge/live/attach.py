@@ -14,7 +14,6 @@ from loguru import logger
 
 from forersi.agent_runtimes import canonical_harness_name
 from forersi.config import WorkflowConfig
-from forersi.workflow_runtimes.agent_scheduler import AgentAllocation, infer_model_family
 from forersi.workflow_runtimes.exploration_pool import resolve_item_knowledge_refs
 from forersi.workflow_runtimes.exploration_pool.task import TaskRevision, TaskSubmission
 from forersi.workflow_runtimes.exploration_pool.task_state import (
@@ -33,7 +32,8 @@ from forersi.workflow_runtimes.monitoring.budget_pacing import (
 )
 from forersi.workflow_runtimes.monitoring.sidebar_panes import sync_workflow_sidebar_panes
 from forersi.workflow_runtimes.monitoring.status_header import summarize_full_evaluation_durations
-from forersi.workflow_runtimes.subworkflows import (
+from forersi.workflow_runtimes.runtime.agent_scheduler import AgentAllocation, infer_model_family
+from forersi.workflow_runtimes.runtime.subworkflows import (
     await_attached_subworkflow_startup,
     is_attached_parent_stopping,
     publish_attached_sidecar_submission,
@@ -62,7 +62,7 @@ from .workflow import (
 if TYPE_CHECKING:
     from forersi.workflow_runtimes.base_workflow import BaseWorkflow
     from forersi.workflow_runtimes.exploration_pool.task_pool_workflow import TaskPoolWorkflow
-    from forersi.workflow_runtimes.subworkflows import SubworkflowResult
+    from forersi.workflow_runtimes.runtime.subworkflows import SubworkflowResult
     from forersi.workflows.sidecar.checker.attach import AttachedCheckerSidecar
 
 __all__ = [

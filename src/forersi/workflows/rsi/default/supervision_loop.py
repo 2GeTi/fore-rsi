@@ -40,7 +40,6 @@ from forersi.workflow_runtimes.handoffs.turn_errors import (
     AgentStepSubmissionError,
     is_closed_runtime_turn_race,
 )
-from forersi.workflow_runtimes.loader import load_workflow_class_from_directory
 from forersi.workflow_runtimes.monitoring.budget_pacing import resolve_session_proportional_pacing
 from forersi.workflow_runtimes.monitoring.session_monitor import (
     SessionSnapshot,
@@ -52,6 +51,7 @@ from forersi.workflow_runtimes.monitoring.status_header import (
     build_checker_header,
     build_status_header,
 )
+from forersi.workflow_runtimes.runtime.loader import load_workflow_class_from_directory
 from forersi.workflow_runtimes.standards import resolve_principle_paths
 from forersi.workflow_runtimes.state_graph import ExpectedToolCalls, StateGraph, StepSpec
 from forersi.workflow_runtimes.types import WorkflowState

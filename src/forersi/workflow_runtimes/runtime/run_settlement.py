@@ -40,17 +40,15 @@ if TYPE_CHECKING:
     from forersi.workflow_runtimes.base_workflow import BaseWorkflow
 
 __all__ = [
-    "PrimarySettlement",
     "RunSettlement",
     "drain_tasks_uncancelled",
     "execute_workflow_run",
-    "format_unhandled_workflow_failure",
     "run_teardown_sequence",
 ]
 
 
 @dataclass(frozen=True, slots=True)
-class PrimarySettlement:
+class _PrimarySettlement:
     """Immutable terminal primary-execution disposition latched before teardown begins."""
 
     kind: Literal["completed", "paused", "failed"]
@@ -64,7 +62,7 @@ class RunSettlement:
     """Single owner of one `BaseWorkflow.run()` invocation's terminal disposition."""
 
     def __init__(self) -> None:
-        self.settlement: PrimarySettlement | None = None
+        self.settlement: _PrimarySettlement | None = None
 
     @property
     def is_latched(self) -> bool:
@@ -109,7 +107,7 @@ class RunSettlement:
         self,
         workflow: BaseWorkflow,
         exc: BaseException,
-    ) -> PrimarySettlement | None:
+    ) -> _PrimarySettlement | None:
         """Idempotently classify and latch `exc` before async teardown if primary work was not host-stopped."""
         workflow.shutting_down = True
         if self.settlement is not None:
@@ -122,13 +120,13 @@ class RunSettlement:
             return None
 
         turn_faults = extract_turn_faults(exc)
-        formatted = format_unhandled_workflow_failure(workflow, exc)
+        formatted = _format_unhandled_workflow_failure(workflow, exc)
         if turn_faults:
             reason = formatted or str(turn_faults[0])
             workflow.stop_reason = reason
             logger.error("Workflow paused on runtime/quota fault: {}", reason)
             workflow.on_turn_fault_pause(reason)
-            self.settlement = PrimarySettlement(
+            self.settlement = _PrimarySettlement(
                 kind="paused",
                 state=WorkflowState.STOPPED,
                 stop_reason=reason,
@@ -139,7 +137,7 @@ class RunSettlement:
 
         reason = formatted or type(exc).__name__
         workflow.stop_reason = reason
-        self.settlement = PrimarySettlement(
+        self.settlement = _PrimarySettlement(
             kind="failed",
             state=WorkflowState.FAILED,
             stop_reason=reason,
@@ -155,7 +153,7 @@ class RunSettlement:
         *,
         completed: bool,
         report_outcome: str | None = None,
-    ) -> PrimarySettlement | None:
+    ) -> _PrimarySettlement | None:
         """Idempotently latch a non-exception primary exit (`completed` or resumable/terminal `paused`)."""
         workflow.shutting_down = True
         if self.settlement is not None:
@@ -171,7 +169,7 @@ class RunSettlement:
             workflow.report_outcome = report_outcome
         if completed:
             workflow.stop_reason = None
-            self.settlement = PrimarySettlement(
+            self.settlement = _PrimarySettlement(
                 kind="completed",
                 state=WorkflowState.COMPLETED,
                 stop_reason=None,
@@ -179,7 +177,7 @@ class RunSettlement:
             )
             return self.settlement
 
-        self.settlement = PrimarySettlement(
+        self.settlement = _PrimarySettlement(
             kind="paused",
             state=WorkflowState.STOPPED,
             stop_reason=workflow.stop_reason,
@@ -262,7 +260,7 @@ class RunSettlement:
             return WorkflowState.STOPPED, swallow
 
         if not workflow.stop_reason:
-            workflow.stop_reason = format_unhandled_workflow_failure(workflow, error)
+            workflow.stop_reason = _format_unhandled_workflow_failure(workflow, error)
         return WorkflowState.FAILED, False
 
 
@@ -503,7 +501,7 @@ async def execute_workflow_run(workflow: BaseWorkflow, workspace_id: str) -> Wor
     return settlement_ctl.apply_before_persistence(workflow, fallback_outcome=fallback_outcome)
 
 
-def format_unhandled_workflow_failure(workflow: BaseWorkflow, error: BaseException) -> str:
+def _format_unhandled_workflow_failure(workflow: BaseWorkflow, error: BaseException) -> str:
     """Flatten `BaseExceptionGroup` leaves preserving multi-branch details and member tool errors."""
     leaves: list[BaseException] = []
 

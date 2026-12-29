@@ -47,12 +47,12 @@ from forersi.workflow_runtimes.exploration_pool.task_pool_workflow import (
     TaskSubmissionInput,
     resolve_coordinator_task_submission,
 )
-from forersi.workflow_runtimes.loader import copy_workflow_tree
 from forersi.workflow_runtimes.monitoring.session_monitor import (
     filter_non_report_primary_paths,
     resolve_monitored_session_target,
 )
 from forersi.workflow_runtimes.monitoring.status_header import collect_session_telemetry_metrics
+from forersi.workflow_runtimes.runtime.loader import copy_workflow_tree
 from forersi.workflow_runtimes.types import RequiredText
 from forersi.workflow_runtimes.workgroup import Workgroup
 from forersi.workflows.sidecar.watchdog.wakeup_monitor import WATCHDOG_CAUSAL_RESET_FILENAME

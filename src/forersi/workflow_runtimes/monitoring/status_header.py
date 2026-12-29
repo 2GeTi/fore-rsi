@@ -38,7 +38,6 @@ from forersi.utils.prompt_renderer import (
     summarize_wake_reasons_compact,
 )
 from forersi.workflow_runtimes import exploration_pool as pool_mod
-from forersi.workflow_runtimes import loader
 from forersi.workflow_runtimes.evaluation import metrics as mc
 from forersi.workflow_runtimes.evaluation.metrics import (
     BASELINE_ID,
@@ -89,6 +88,7 @@ from forersi.workflow_runtimes.monitoring.activity_pulse import (
     resolve_live_transcript_path,
 )
 from forersi.workflow_runtimes.monitoring.watchdog_reports import WatchdogReports
+from forersi.workflow_runtimes.runtime import loader
 from forersi.workflow_runtimes.workspaces import change_summary as ledger_mod
 from forersi.workflow_runtimes.workspaces.reclamation import inspect_workspace_disk_waterline
 

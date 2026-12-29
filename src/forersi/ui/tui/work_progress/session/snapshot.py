@@ -119,11 +119,11 @@ from forersi.workflow_runtimes.knowledge.store import (
     discover_effective_session_knowledge_roots,
 )
 from forersi.workflow_runtimes.monitoring.watchdog_reports import WatchdogReports
-from forersi.workflow_runtimes.subworkflows import (
+from forersi.workflow_runtimes.runtime.subworkflows import (
     discover_session_subworkflows,
 )
+from forersi.workflow_runtimes.runtime.workflow_runner import WorkflowRunner
 from forersi.workflow_runtimes.types import WorkflowState
-from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 
 __all__ = [
     "SessionPollCache",
@@ -432,7 +432,7 @@ class SessionPollCache:
                 fallback_charts=bool(self.items and not report_paths),
             )
         )
-        from forersi.workflow_runtimes.workflow_runner import read_operator_pause_state
+        from forersi.workflow_runtimes.runtime.workflow_runner import read_operator_pause_state
 
         pause_at_cost_usd = read_operator_pause_state(self.session_directory).pause_at_cost_usd
         sidecar_projection = self.sidecar_graph_cache.poll(

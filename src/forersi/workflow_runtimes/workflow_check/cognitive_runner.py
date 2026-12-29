@@ -19,7 +19,7 @@ from forersi.agent_runtimes.authentication import default_harness_model
 from forersi.agent_runtimes.ephemeral import EphemeralSubagentResult
 from forersi.agent_runtimes.usage.pricing import estimate_call_cost
 from forersi.config import AgentConfig, CanonicalHarness, Config
-from forersi.workflow_runtimes.agent_scheduler import infer_model_family
+from forersi.workflow_runtimes.runtime.agent_scheduler import infer_model_family
 
 from .cross_sections import collect_check_context_documents
 from .models import (

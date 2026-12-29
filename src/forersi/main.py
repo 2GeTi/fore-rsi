@@ -93,7 +93,7 @@ async def main(args: Sequence[str] | None = None) -> None:
         TuiRunner,
         nested_forersi_blocked,
     )
-    from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
+    from forersi.workflow_runtimes.runtime.workflow_runner import WorkflowRunner
 
     if not config.detach:
         if not (sys.stdin.isatty() and sys.stdout.isatty()):
@@ -390,7 +390,7 @@ def validate_session_launch_state(
 ) -> None:
     """Verify existing vs new session invariants before allocating terminal or host processes."""
     # Lazy-import `WorkflowRunner` after `parse_args` fast-exit paths.
-    from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
+    from forersi.workflow_runtimes.runtime.workflow_runner import WorkflowRunner
 
     if saved and (
         config.session_action == "run" or (config.detach and config.session_action is None)

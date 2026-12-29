@@ -18,7 +18,7 @@ from forersi.utils.process import BACKGROUND_PROCESS_FLAGS
 from forersi.workflow_runtimes.base_workflow import BaseWorkflow
 from forersi.workflow_runtimes.knowledge.resolver import resolve_knowledge_specs
 from forersi.workflow_runtimes.knowledge.store import KNOWLEDGE_DIR_NAME
-from forersi.workflow_runtimes.loader import (
+from forersi.workflow_runtimes.runtime.loader import (
     collect_workflow_files,
     discover_builtin_workflows,
     load_workflow_class_from_directory,

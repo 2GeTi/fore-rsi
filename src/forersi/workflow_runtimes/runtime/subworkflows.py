@@ -49,7 +49,6 @@ if TYPE_CHECKING:
     from forersi.workflow_runtimes.exploration_pool import ExplorationItem
 
 __all__ = [
-    "EphemeralSubagentResult",
     "SubworkflowBinding",
     "SubworkflowResult",
     "await_attached_subworkflow_startup",
@@ -61,7 +60,6 @@ __all__ = [
     "publish_attached_sidecar_submission",
     "read_persisted_session_references",
     "reclaim_disabled_subworkflow_if_empty",
-    "remove_subworkflow_binding",
     "resolve_enclosing_parent_session_dir",
     "resolve_resumable_subworkflow_name",
     "resolve_root_owning_session_dir",
@@ -70,7 +68,6 @@ __all__ = [
     "resolve_subworkflow_target",
     "stop_and_reclaim_attached_sidecar",
     "stop_attached_subworkflow_task",
-    "subworkflow_has_recorded_history",
     "subworkflows_directory",
     "subworkflows_record_path",
     "summarize_subworkflow_outcome",
@@ -171,7 +168,7 @@ class SubworkflowResult:
 
 def discover_session_subworkflows(session_directory: Path) -> tuple[SubworkflowBinding, ...]:
     """Discover all subworkflows bound via `runtime/subworkflows.json` or `<session>/subworkflows/*`."""
-    from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
+    from forersi.workflow_runtimes.runtime.workflow_runner import WorkflowRunner
 
     session_root = session_directory.resolve()
     by_name: dict[str, SubworkflowBinding] = {
@@ -237,7 +234,7 @@ def discover_session_subworkflows(session_directory: Path) -> tuple[SubworkflowB
 
 def read_subworkflow_bindings(session_directory: Path) -> tuple[SubworkflowBinding, ...]:
     """Read persisted `SubworkflowBinding` entries from `<session>/runtime/subworkflows.json`."""
-    from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
+    from forersi.workflow_runtimes.runtime.workflow_runner import WorkflowRunner
 
     record_file = subworkflows_record_path(session_directory)
     if not record_file.is_file():
@@ -326,7 +323,7 @@ def upsert_subworkflow_binding(
     write_private_text(record_file, json.dumps(serialized, ensure_ascii=False, indent=2) + "\n")
 
 
-def remove_subworkflow_binding(session_directory: Path, name: str) -> None:
+def _remove_subworkflow_binding(session_directory: Path, name: str) -> None:
     """Remove `name` from `<session>/runtime/subworkflows.json`, unlinking the file if empty."""
     clean_name = name.strip()
     if not clean_name:
@@ -357,7 +354,7 @@ def remove_subworkflow_binding(session_directory: Path, name: str) -> None:
     write_private_text(record_file, json.dumps(serialized, ensure_ascii=False, indent=2) + "\n")
 
 
-def subworkflow_has_recorded_history(subworkflow_directory: Path) -> bool:
+def _subworkflow_has_recorded_history(subworkflow_directory: Path) -> bool:
     """Return `True` when `subworkflow_directory` owns saved transcripts, spend, or published outputs."""
     from forersi.agent_runtimes.usage.saved_transcript import discover_saved_members
     from forersi.agent_runtimes.usage.summary import read_saved_session_usage
@@ -445,7 +442,7 @@ async def reclaim_disabled_subworkflow_if_empty(
         return False
     sub_root = subworkflows_directory(parent_session_directory)
     sub_dir = (sub_root / clean_name).resolve()
-    has_history = await asyncio.to_thread(subworkflow_has_recorded_history, sub_dir)
+    has_history = await asyncio.to_thread(_subworkflow_has_recorded_history, sub_dir)
     if has_history:
         return False
     if terminal_session_name:
@@ -461,7 +458,7 @@ async def reclaim_disabled_subworkflow_if_empty(
             and isolated_agent_working_directory.exists()
         ):
             remove_directory_tree(isolated_agent_working_directory, ignore_errors=True)
-        remove_subworkflow_binding(parent_session_directory, clean_name)
+        _remove_subworkflow_binding(parent_session_directory, clean_name)
         with suppress(OSError):
             if sub_root.is_dir() and not any(sub_root.iterdir()):
                 sub_root.rmdir()
@@ -721,7 +718,7 @@ def resolve_subworkflow_target(
     from forersi.workflow_runtimes.base_workflow import (
         BaseWorkflow as RuntimeBaseWorkflow,
     )
-    from forersi.workflow_runtimes.loader import (
+    from forersi.workflow_runtimes.runtime.loader import (
         canonicalize_workflow_spec,
         discover_builtin_workflows,
         load_workflow_class,
@@ -793,7 +790,7 @@ def resolve_resumable_subworkflow_name(
     resume: bool | None = None,
 ) -> tuple[str, bool]:
     """Resolve `(subworkflow_name, should_resume)` so named, `node_id`-scoped, or `resume=True` runs resume in place."""
-    from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
+    from forersi.workflow_runtimes.runtime.workflow_runner import WorkflowRunner
 
     has_requested_name = bool(requested_name and requested_name.strip())
     slug = derive_subworkflow_base_slug(
@@ -1014,7 +1011,7 @@ async def publish_attached_sidecar_submission(
     zero_preserve_role: str,
 ) -> None:
     """Apply `new_submission` role quotas (preserving explicit `quota=0` roles) onto an attached sidecar."""
-    from forersi.workflow_runtimes.agent_scheduler import AgentAllocation
+    from forersi.workflow_runtimes.runtime.agent_scheduler import AgentAllocation
 
     sub_wf.cached_standby_targets = parent.cached_standby_targets
     effective = await sub_wf.with_standby_harness_allocations(

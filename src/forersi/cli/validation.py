@@ -291,7 +291,7 @@ def validate_config(config: Config, arguments: Sequence[str]) -> None:
 
     if "--workflow" in supplied_options:
         # Lazy import to avoid scanning workflow plugins during fast CLI parsing.
-        from forersi.workflow_runtimes.loader import (
+        from forersi.workflow_runtimes.runtime.loader import (
             canonicalize_workflow_spec,
             validate_workflow_spec,
         )

@@ -51,7 +51,7 @@ from forersi.workflow_runtimes.knowledge.store import KNOWLEDGE_DIR_NAME
 
 if TYPE_CHECKING:
     from forersi.workflow_runtimes.base_workflow import BaseWorkflow
-    from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
+    from forersi.workflow_runtimes.runtime.workflow_runner import WorkflowRunner
 
 __all__ = [
     "BUILTIN_WORKFLOWS_ROOT",
@@ -87,7 +87,7 @@ class _DynamicWorkflowPackageRecord:
     snapshot_dirs: tuple[Path, ...]
 
 
-BUILTIN_WORKFLOWS_ROOT = (Path(__file__).resolve().parents[1] / "workflows").resolve()
+BUILTIN_WORKFLOWS_ROOT = (Path(__file__).resolve().parents[2] / "workflows").resolve()
 LOADED_DYNAMIC_WORKFLOW_PACKAGES: dict[str, _DynamicWorkflowPackageRecord] = {}
 
 SKIPPED_WORKFLOW_COPY_NAMES: frozenset[str] = frozenset(
@@ -263,7 +263,7 @@ def create_workflow_runner(
     Called by the detached session host (`sessions/host.py`) to run or resume the selected
     workflow inside `<output_dir>/<session>/`.
     """
-    from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
+    from forersi.workflow_runtimes.runtime.workflow_runner import WorkflowRunner
 
     canonical = canonicalize_workflow_spec(config.workflow.workflow_name)
     config.workflow.workflow_name = canonical

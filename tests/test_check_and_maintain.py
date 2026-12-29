@@ -27,7 +27,7 @@ from forersi.workflow_runtimes.handoffs.register import (
     append_working_register_reminder,
     working_register_path,
 )
-from forersi.workflow_runtimes.loader import discover_builtin_workflows
+from forersi.workflow_runtimes.runtime.loader import discover_builtin_workflows
 from forersi.workflow_runtimes.workflow_check import (
     verify_all_builtin_workflows,
     verify_workflow_contracts,

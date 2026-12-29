@@ -17,7 +17,6 @@ from pydantic import BaseModel
 from forersi.config import WorkflowConfig
 from forersi.utils.paths import prune_covered_directories
 from forersi.workflow_runtimes import HandoffSection
-from forersi.workflow_runtimes.agent_scheduler import AgentAllocation
 from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent
 from forersi.workflow_runtimes.evaluation.metrics import FRONTIER_BRIEF_FILENAME
 from forersi.workflow_runtimes.exploration_pool import EXPLORATIONS_DIR_NAME
@@ -53,7 +52,8 @@ from forersi.workflow_runtimes.monitoring.session_monitor import (
     resolve_monitored_session_target,
 )
 from forersi.workflow_runtimes.monitoring.sidebar_panes import sync_workflow_sidebar_panes
-from forersi.workflow_runtimes.subworkflows import (
+from forersi.workflow_runtimes.runtime.agent_scheduler import AgentAllocation
+from forersi.workflow_runtimes.runtime.subworkflows import (
     publish_attached_sidecar_submission,
     resolve_session_sibling_root,
     resolve_sidecar_target_session_dir,

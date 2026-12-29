@@ -25,7 +25,7 @@ from forersi.utils.math_text import contains_cjk
 from forersi.utils.paths import write_private_text
 from forersi.workflow_runtimes.evaluation.report import ExperimentMetricResult, MetricTarget
 from forersi.workflow_runtimes.exploration_pool import ExplorationItem, ExplorationSubmission
-from forersi.workflow_runtimes.loader import (
+from forersi.workflow_runtimes.runtime.loader import (
     collect_workflow_files,
     copy_workflow_tree,
     discover_builtin_workflows,

@@ -85,7 +85,7 @@ from forersi.workflow_runtimes.handoffs.quota_recovery import (
     inspect_paused_session_quota_state,
 )
 from forersi.workflow_runtimes.monitoring.budget_pacing import read_parent_outer_session_dir
-from forersi.workflow_runtimes.subworkflows import resolve_root_owning_session_dir
+from forersi.workflow_runtimes.runtime.subworkflows import resolve_root_owning_session_dir
 
 __all__ = [
     "DesktopAgyActionButton",

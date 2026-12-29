@@ -115,7 +115,6 @@ from forersi.ui.tui.work_progress.i18n import (
 from forersi.ui.tui.work_progress.session.pause_recovery import sync_task_store_usage
 from forersi.ui.tui.work_progress.session.team_snapshot import QuotaNoticeSnapshot
 from forersi.utils.paths import read_json_object
-from forersi.workflow_runtimes.agent_scheduler import AgentAllocation
 from forersi.workflow_runtimes.exploration_pool import format_seconds
 from forersi.workflow_runtimes.exploration_pool.task import (
     HarnessBudget,
@@ -135,16 +134,17 @@ from forersi.workflow_runtimes.monitoring.budget_pacing import (
     collect_richer_session_usage,
     resolve_effective_session_budget_and_usage,
 )
-from forersi.workflow_runtimes.subworkflows import (
+from forersi.workflow_runtimes.runtime.agent_scheduler import AgentAllocation
+from forersi.workflow_runtimes.runtime.subworkflows import (
     resolve_enclosing_parent_session_dir,
     resolve_root_owning_session_dir,
 )
-from forersi.workflow_runtimes.types import WorkflowState
-from forersi.workflow_runtimes.workflow_runner import (
+from forersi.workflow_runtimes.runtime.workflow_runner import (
     WorkflowRunner,
     read_operator_pause_state,
     write_operator_pause_state,
 )
+from forersi.workflow_runtimes.types import WorkflowState
 
 __all__ = [
     "BudgetHarnessModal",

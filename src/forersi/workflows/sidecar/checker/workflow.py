@@ -22,7 +22,6 @@ from forersi.agent_runtimes import canonical_harness_name
 from forersi.config import WorkflowConfig
 from forersi.reporting import BASELINE_ID
 from forersi.utils.paths import prune_covered_directories
-from forersi.workflow_runtimes.agent_scheduler import AgentQuotaExhaustedError, infer_model_family
 from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent
 from forersi.workflow_runtimes.exploration_pool import (
     ACTIVE_EXPLORATION_STATUSES,
@@ -41,12 +40,14 @@ from forersi.workflow_runtimes.exploration_pool.task_pool_workflow import (
     stop_pool_workflow,
 )
 from forersi.workflow_runtimes.exploration_pool.task_state import read_latest_task_revision
+from forersi.workflow_runtimes.handoffs.turn_errors import AgentQuotaExhaustedError
 from forersi.workflow_runtimes.monitoring.session_monitor import (
     collect_target_accessible_directories,
     resolve_monitored_session_target,
 )
 from forersi.workflow_runtimes.monitoring.watchdog_reports import WatchdogReports
-from forersi.workflow_runtimes.subworkflows import (
+from forersi.workflow_runtimes.runtime.agent_scheduler import infer_model_family
+from forersi.workflow_runtimes.runtime.subworkflows import (
     resolve_enclosing_parent_session_dir,
     resolve_sidecar_target_session_dir,
 )

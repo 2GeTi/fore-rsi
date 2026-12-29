@@ -26,11 +26,6 @@ if TYPE_CHECKING:
         ReasoningEffort,
         WorkflowConfig,
     )
-    from forersi.workflow_runtimes.agent_scheduler import (
-        AgentAllocation,
-        AgentScheduler,
-        Quota,
-    )
     from forersi.workflow_runtimes.base_agent import (
         AgentState,
         BaseAgent,
@@ -78,14 +73,19 @@ if TYPE_CHECKING:
         validate_knowledge_markdown,
         validate_knowledge_tree,
     )
-    from forersi.workflow_runtimes.loader import load_workflow_class_from_directory
+    from forersi.workflow_runtimes.runtime.agent_scheduler import (
+        AgentAllocation,
+        AgentScheduler,
+        Quota,
+    )
+    from forersi.workflow_runtimes.runtime.loader import load_workflow_class_from_directory
+    from forersi.workflow_runtimes.runtime.subworkflows import (
+        SubworkflowBinding,
+        SubworkflowResult,
+    )
     from forersi.workflow_runtimes.state_graph import (
         ExpectedToolCalls,
         InboxMessage,
-    )
-    from forersi.workflow_runtimes.subworkflows import (
-        SubworkflowBinding,
-        SubworkflowResult,
     )
     from forersi.workflow_runtimes.types import WorkflowState
     from forersi.workflow_runtimes.workgroup import Workgroup, Workgroups
@@ -107,11 +107,11 @@ if TYPE_CHECKING:
     from forersi.workflows.task.inference.workflow import TaskInferenceWorkflow
 
 LAZY_EXPORTS = {
-    "AgentAllocation": "forersi.workflow_runtimes.agent_scheduler:AgentAllocation",
+    "AgentAllocation": "forersi.workflow_runtimes.runtime.agent_scheduler:AgentAllocation",
     "AgentConfig": "forersi.config:AgentConfig",
     "AgentHarness": "forersi.config:AgentHarness",
     "AgentKickedTurnError": "forersi.workflow_runtimes.handoffs.turn_errors:AgentKickedTurnError",
-    "AgentScheduler": "forersi.workflow_runtimes.agent_scheduler:AgentScheduler",
+    "AgentScheduler": "forersi.workflow_runtimes.runtime.agent_scheduler:AgentScheduler",
     "AgentState": "forersi.workflow_runtimes.base_agent:AgentState",
     "AgentTool": "forersi.agent_runtimes.tools.tool_mcp:AgentTool",
     "AttributionCategory": "forersi.workflow_runtimes.handoffs.briefing:AttributionCategory",
@@ -133,7 +133,7 @@ LAZY_EXPORTS = {
     "MemberUsage": "forersi.agent_runtimes.usage.summary:MemberUsage",
     "ModelPricing": "forersi.agent_runtimes.usage.pricing:ModelPricing",
     "PricingTier": "forersi.agent_runtimes.usage.pricing:PricingTier",
-    "Quota": "forersi.workflow_runtimes.agent_scheduler:Quota",
+    "Quota": "forersi.workflow_runtimes.runtime.agent_scheduler:Quota",
     "ReasoningEffort": "forersi.config:ReasoningEffort",
     "ResolvedKnowledge": "forersi.workflow_runtimes.knowledge.resolver:ResolvedKnowledge",
     "RsiDefaultWorkflow": "forersi.workflows.rsi.default.workflow:RsiDefaultWorkflow",
@@ -148,8 +148,8 @@ LAZY_EXPORTS = {
     "SidecarKnowledgeSurveyWorkflow": "forersi.workflows.sidecar.knowledge.survey.workflow:SidecarKnowledgeSurveyWorkflow",
     "SidecarWatchdogWorkflow": "forersi.workflows.sidecar.watchdog.workflow:SidecarWatchdogWorkflow",
     "SnapshottedKnowledge": "forersi.workflow_runtimes.knowledge.resolver:SnapshottedKnowledge",
-    "SubworkflowBinding": "forersi.workflow_runtimes.subworkflows:SubworkflowBinding",
-    "SubworkflowResult": "forersi.workflow_runtimes.subworkflows:SubworkflowResult",
+    "SubworkflowBinding": "forersi.workflow_runtimes.runtime.subworkflows:SubworkflowBinding",
+    "SubworkflowResult": "forersi.workflow_runtimes.runtime.subworkflows:SubworkflowResult",
     "TaskDefaultWorkflow": "forersi.workflows.task.default.workflow:TaskDefaultWorkflow",
     "TaskInferenceWorkflow": "forersi.workflows.task.inference.workflow:TaskInferenceWorkflow",
     "TaskPoolWorkflow": "forersi.workflow_runtimes.exploration_pool.task_pool_workflow:TaskPoolWorkflow",
@@ -164,7 +164,7 @@ LAZY_EXPORTS = {
     "collect_session_usage": "forersi.agent_runtimes.usage.summary:collect_session_usage",
     "diff_knowledge_snapshots": "forersi.workflow_runtimes.knowledge.store:diff_knowledge_snapshots",
     "knowledge_template_path": "forersi.workflow_runtimes.knowledge.store:knowledge_template_path",
-    "load_workflow_class_from_directory": "forersi.workflow_runtimes.loader:load_workflow_class_from_directory",
+    "load_workflow_class_from_directory": "forersi.workflow_runtimes.runtime.loader:load_workflow_class_from_directory",
     "rebuild_knowledge_index": "forersi.workflow_runtimes.knowledge.store:rebuild_knowledge_index",
     "register_agent_tool": "forersi.agent_runtimes.tools.tool_mcp:register_agent_tool",
     "resolve_knowledge_output_target": "forersi.workflow_runtimes.knowledge.resolver:resolve_knowledge_output_target",

@@ -30,10 +30,10 @@ from forersi.ui.tui.work_progress.i18n import (
     display_harness_badge,
 )
 from forersi.ui.tui.work_progress.panels.detail_widgets import display_cell_len
-from forersi.workflow_runtimes.agent_scheduler import AgentAllocation
 from forersi.workflow_runtimes.exploration_pool import format_seconds
 from forersi.workflow_runtimes.exploration_pool.task import TaskRevision
 from forersi.workflow_runtimes.exploration_pool.task_state import normalize_budget_harness_key
+from forersi.workflow_runtimes.runtime.agent_scheduler import AgentAllocation
 
 __all__ = [
     "ALL_HARNESS_KEYS",

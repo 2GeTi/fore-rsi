@@ -253,8 +253,8 @@ def spawn_detached_host_guardian(session_name: str, session_directory: Path) -> 
     ):
         return False
 
-    # Break import cycle with workflow_runtimes.workflow_runner.
-    from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
+    # Break import cycle with workflow_runtimes.runtime.workflow_runner.
+    from forersi.workflow_runtimes.runtime.workflow_runner import WorkflowRunner
 
     host_pid = raw_record.get("pid")
     host_created_at = raw_record.get("process_created_at")
@@ -516,7 +516,7 @@ def set_quota_auto_resume_enabled(
     immediately when `enabled` is `True`.
     """
     from forersi.workflow_runtimes.exploration_pool.task import Task
-    from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
+    from forersi.workflow_runtimes.runtime.workflow_runner import WorkflowRunner
 
     resolved_directory = session_directory.resolve()
     task_store = Task(resolved_directory, auto_start_clock=False)
@@ -542,8 +542,8 @@ def should_recover_unexpected_host_death(
     expected_created_at: float,
 ) -> bool:
     """Return `True` when `expected_pid` died unexpectedly (`SIGKILL`/OOM) before zero-progress circuit break."""
-    # Break import cycle with workflow_runtimes.workflow_runner.
-    from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
+    # Break import cycle with workflow_runtimes.runtime.workflow_runner.
+    from forersi.workflow_runtimes.runtime.workflow_runner import WorkflowRunner
 
     if not effective_quota_auto_resume_enabled(session_directory):
         return False
@@ -1168,8 +1168,8 @@ def is_standby_viewer_live(raw_record: dict[str, object]) -> bool:
     """Return whether `raw_record` currently has an attached live `WorkProgressApp` standby host."""
     if raw_record.get("standby_live"):
         return True
-    # Break import cycle with workflow_runtimes.workflow_runner.
-    from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
+    # Break import cycle with workflow_runtimes.runtime.workflow_runner.
+    from forersi.workflow_runtimes.runtime.workflow_runner import WorkflowRunner
 
     standby_pid = raw_record.get("standby_pid")
     standby_created_at = raw_record.get("standby_created_at")
@@ -1234,8 +1234,8 @@ def run_host_guardian_loop(
     expected_created_at: float,
 ) -> int:
     """Monitor `(expected_pid, expected_created_at)` at zero tokens, recovering from `SIGKILL`/OOM or quota pause."""
-    # Break import cycle with workflow_runtimes.workflow_runner.
-    from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
+    # Break import cycle with workflow_runtimes.runtime.workflow_runner.
+    from forersi.workflow_runtimes.runtime.workflow_runner import WorkflowRunner
 
     lock_path = session_directory / WorkflowConfig.RUNTIME_DIR_NAME / HOST_GUARDIAN_LOCK_NAME
     expected_identity = [expected_pid, expected_created_at]
@@ -1320,7 +1320,7 @@ def run_quota_resume_watcher_cli(argv: list[str]) -> int:
     if argv and argv[0] == "--finalize-paused-stop":
         if len(argv) != 2:
             return 2
-        from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
+        from forersi.workflow_runtimes.runtime.workflow_runner import WorkflowRunner
 
         target_directory = Path(argv[1]).resolve()
         workflow_class = WorkflowRunner.resolve_saved_workflow_class(target_directory)

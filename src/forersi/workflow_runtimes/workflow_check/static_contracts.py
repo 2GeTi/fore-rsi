@@ -37,7 +37,7 @@ from forersi.utils.prompt_renderer import (
 from forersi.workflow_runtimes.base_agent import BaseAgent, ExpectedToolCalls
 from forersi.workflow_runtimes.base_workflow import BaseWorkflow
 from forersi.workflow_runtimes.exploration_pool.lead_checker_workflow import LeadCheckerPoolWorkflow
-from forersi.workflow_runtimes.loader import BUILTIN_WORKFLOWS_ROOT
+from forersi.workflow_runtimes.runtime.loader import BUILTIN_WORKFLOWS_ROOT
 from forersi.workflow_runtimes.state_graph import StateGraph
 
 from .models import (
