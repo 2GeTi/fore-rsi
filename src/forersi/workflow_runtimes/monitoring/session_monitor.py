@@ -99,6 +99,7 @@ __all__ = [
     "matches_workflow_source",
     "normalize_workflow_source_targets",
     "read_active_explorer_slot_count",
+    "resolve_inspected_primary_path",
     "resolve_monitored_session_target",
     "summarize_session_agent_conversations",
 ]
@@ -1128,6 +1129,66 @@ def is_derived_summary_report_path(candidate_path: str | Path) -> bool:
 def filter_non_report_primary_paths(paths: Sequence[str | Path]) -> list[str]:
     """Return entries from `paths` that point to raw primary sources rather than derived summary reports."""
     return [str(entry) for entry in paths if not is_derived_summary_report_path(entry)]
+
+
+def resolve_inspected_primary_path(
+    raw_path: str | Path,
+    *,
+    session_dirs: Sequence[Path | None] = (),
+    base_dir: Path | None = None,
+) -> Path | None:
+    """Resolve an audited primary path, tolerating node workspaces reclaimed during review.
+
+    Accepts any path that exists on disk, or any path under `<session>/workspaces/<name>/...`
+    whose workspace directory was reclaimed while its durable `<session>/explorations/<name>`
+    directory remains on disk. Pure disk stat check without opening SQLite.
+    """
+    expanded = safe_expanduser(str(raw_path).strip())
+    if expanded is None:
+        return None
+    if not expanded.is_absolute() and base_dir is not None:
+        expanded = base_dir / expanded
+    resolved = expanded.resolve(strict=False)
+    if expanded.exists():
+        return resolved
+
+    for session_dir in session_dirs:
+        if session_dir is None:
+            continue
+        try:
+            resolved_session = session_dir.expanduser().resolve()
+        except OSError:
+            continue
+        ws_root = (resolved_session / WorkflowConfig.WORKSPACES_DIR_NAME).resolve(strict=False)
+        if resolved == ws_root or not resolved.is_relative_to(ws_root):
+            continue
+        ws_name = resolved.relative_to(ws_root).parts[0]
+        if (ws_root / ws_name).exists():
+            return None
+        exp_dir = (resolved_session / EXPLORATIONS_DIR_NAME).resolve()
+        if not exp_dir.is_dir():
+            continue
+        base_name, sep, suffix = ws_name.rpartition("--")
+        canonical_name = base_name if (sep and suffix.isdigit() and base_name) else ws_name
+        for candidate_name in dict.fromkeys((ws_name, canonical_name)):
+            if (
+                not candidate_name
+                or candidate_name in (".", "..")
+                or "/" in candidate_name
+                or "\\" in candidate_name
+            ):
+                continue
+            cand_dir = exp_dir / candidate_name
+            try:
+                if (
+                    not cand_dir.is_symlink()
+                    and cand_dir.is_dir()
+                    and cand_dir.resolve().parent == exp_dir
+                ):
+                    return resolved
+            except OSError:
+                continue
+    return None
 
 
 def summarize_session_agent_conversations(session_dir: Path) -> list[dict[str, object]]:

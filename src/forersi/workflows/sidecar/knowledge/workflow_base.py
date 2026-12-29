@@ -82,7 +82,7 @@ from .staging import (
 
 __all__ = ["KnowledgeWorkflowBase"]
 
-_CONTEXT_RESET_PROMPT_RATIO = 0.30
+_CONTEXT_RESET_PROMPT_RATIO = 0.85
 _UNREAD_MAIL_WAKE_REASONS: frozenset[str] = frozenset(
     {"team_message_received", "watchdog_queued_steer"}
 )

@@ -402,9 +402,10 @@ class ExperimenterMaintenanceController:
             if self.table.deterministic.fault_reason == fault_note:
                 if self.table.deterministic.contract is not None:
                     try:
-                        await self.table.deterministic.register_contract(
+                        await self.table.deterministic.commit_shared_update(
                             self.table.deterministic.contract,
                             owner_id=agent.agent_name if agent is not None else None,
+                            allow_defer=False,
                         )
                     except ValueError as contract_err:
                         self.table.deterministic.fault_reason = str(contract_err)

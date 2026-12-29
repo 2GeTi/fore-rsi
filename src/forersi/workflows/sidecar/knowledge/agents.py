@@ -42,6 +42,7 @@ from forersi.workflow_runtimes.knowledge.resolver import (
     resolve_knowledge_output_target,
 )
 from forersi.workflow_runtimes.knowledge.store import resolve_knowledge_tree_visibility
+from forersi.workflow_runtimes.monitoring.session_monitor import resolve_inspected_primary_path
 from forersi.workflow_runtimes.types import RequiredText
 from forersi.workflow_runtimes.workgroup import Workgroup
 
@@ -393,9 +394,18 @@ class KnowledgeAgent(BaseAgent):
         except ValidationError as error:
             raise ToolError(str(error)) from error
 
+        target_sessions = (
+            self.workflow.resolve_target_session_dir(),
+            *self.workflow.resolve_all_reference_session_dirs(),
+        )
         for raw_path in submission.inspected_primary_paths:
-            expanded = safe_expanduser(raw_path)
-            if expanded is None or not expanded.exists():
+            if (
+                resolve_inspected_primary_path(
+                    raw_path,
+                    session_dirs=target_sessions,
+                )
+                is None
+            ):
                 raise ToolError(
                     f"`inspected_primary_paths` entry `{raw_path}` does not exist on disk."
                 )

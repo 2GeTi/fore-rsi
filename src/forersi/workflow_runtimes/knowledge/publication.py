@@ -77,6 +77,7 @@ __all__ = [
 ]
 
 _MAX_ENTRY_ASSETS_BYTES = 16 * 1024 * 1024
+_MAX_CODE_REFS_BYTES = 8 * 1024
 
 
 @dataclass(frozen=True, slots=True)
@@ -1040,6 +1041,12 @@ def _validate_entry_assets_directory(assets_directory: Path) -> list[Path]:
         if not candidate.is_file():
             raise ValueError(f"Companion asset {candidate} must be a regular file.")
         size = candidate.stat().st_size
+        if candidate.name in ("code_refs.md", "local_code_refs.md") and size > _MAX_CODE_REFS_BYTES:
+            raise ValueError(
+                f"Companion coordinate index {candidate} ({size:,} bytes) exceeds 8 KiB limit; "
+                f"rewrite `{candidate.name}` cleanly in place as a compact current-state path/commit/"
+                "symbol index and prune superseded trial nodes instead of appending chronological logs."
+            )
         if size > MAX_ASSET_FILE_BYTES:
             raise ValueError(
                 f"Companion asset {candidate} ({size:,} bytes) exceeds 2 MiB per-file limit."

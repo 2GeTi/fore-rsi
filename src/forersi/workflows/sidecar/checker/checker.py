@@ -63,6 +63,7 @@ from forersi.workflow_runtimes.knowledge.store import (
     resolve_knowledge_tree_visibility,
 )
 from forersi.workflow_runtimes.monitoring.member_tool_counts import count_member_tool_breakdown
+from forersi.workflow_runtimes.monitoring.session_monitor import resolve_inspected_primary_path
 from forersi.workflow_runtimes.monitoring.status_header import build_checker_header
 from forersi.workflow_runtimes.monitoring.transcript_cursor import READ_TOOL_TOKENS
 from forersi.workflow_runtimes.standards import resolve_principle_paths
@@ -1168,14 +1169,19 @@ class CheckerAgent(BaseAgent):
             )
         except ValidationError as error:
             raise ToolError(str(error)) from error
+        spec = active_req.spec
+        kb_target_dir = spec.target_session_dir or self.workflow.resolve_target_session_dir()
         for raw_path in verdict.inspected_primary_paths:
-            expanded = safe_expanduser(raw_path)
-            if expanded is None or not expanded.exists():
+            if (
+                resolve_inspected_primary_path(
+                    raw_path,
+                    session_dirs=(kb_target_dir, self.workflow.resolve_target_session_dir()),
+                )
+                is None
+            ):
                 raise ToolError(
                     f"`inspected_primary_paths` entry `{raw_path}` does not exist on disk."
                 )
-
-        spec = active_req.spec
         touched_set = set(active_req.touched_cards)
         norm_approved = _normalize_verdict_card_list(
             verdict.approved_cards,
@@ -1426,8 +1432,13 @@ class CheckerAgent(BaseAgent):
         for cid, spec in active_req.specs.items():
             verdict = by_id[cid]
             for raw_path in verdict.inspected_primary_paths:
-                expanded = safe_expanduser(raw_path)
-                if expanded is None or not expanded.exists():
+                if (
+                    resolve_inspected_primary_path(
+                        raw_path,
+                        session_dirs=(target_dir,),
+                    )
+                    is None
+                ):
                     raise ToolError(
                         f"`inspected_primary_paths` entry `{raw_path}` does not exist on disk."
                     )

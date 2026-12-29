@@ -27,7 +27,7 @@ from forersi.agent_runtimes.tools.tool_mcp import register_agent_tool
 from forersi.config import AgentConfig
 from forersi.reporting import BASELINE_ID
 from forersi.utils.process import is_pid_alive
-from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent
+from forersi.workflow_runtimes.base_agent import BaseAgent
 from forersi.workflow_runtimes.evaluation.ladder import (
     DeterministicEvalContract,
     private_eval_directory_for_item,
@@ -40,6 +40,7 @@ from forersi.workflow_runtimes.evaluation.report import (
 from forersi.workflow_runtimes.types import RequiredText
 from forersi.workflow_runtimes.workgroup import Workgroup
 
+from .deterministic_scheduler import SharedCommitResult
 from .experiment_timing import (
     resolve_tracked_lease_duration_targets,
     settle_lease_standby_wait,
@@ -233,7 +234,7 @@ class ExperimenterAgent(BaseAgent):
             )
         if resource_units is not None:
             self._apply_resource_units(resource_units)
-        sealed_files, promoted_files = await self._commit_shared_contract_update(
+        commit_result = await self._commit_shared_contract_update(
             evaluation_contract=evaluation_contract,
             shared_file_updates=shared_file_updates,
             clear=clear_evaluation_contract,
@@ -249,14 +250,27 @@ class ExperimenterAgent(BaseAgent):
             "infra_ready": bool(self.completed_infra_ready),
             "units": list(self.workflow.experiments.resource_units),
             "deterministic_contract_active": (
-                self.workflow.experiments.deterministic.contract is not None
+                commit_result.contract_active
+                if commit_result is not None
+                else self.workflow.experiments.deterministic.contract is not None
             ),
             "summary": summary.strip(),
         }
-        if sealed_files is not None:
-            payload["readonly_sealed_files"] = sealed_files
-        if promoted_files:
-            payload["promoted_shared_files"] = promoted_files
+        if commit_result is not None:
+            if commit_result.deferred:
+                payload["deferred_until_active_runs_drain"] = True
+                payload["active_readers"] = commit_result.active_readers
+                if commit_result.promoted_files:
+                    payload["pending_shared_files"] = list(commit_result.promoted_files)
+                payload["note"] = (
+                    "Validated and staged atomically; the host will apply and re-seal these "
+                    "updates automatically as soon as active evaluations drain. Do not retry."
+                )
+            else:
+                if commit_result.sealed_files is not None:
+                    payload["readonly_sealed_files"] = commit_result.sealed_files
+                if commit_result.promoted_files:
+                    payload["promoted_shared_files"] = list(commit_result.promoted_files)
         return payload
 
     async def register_evaluation_contract(
@@ -288,37 +302,50 @@ class ExperimenterAgent(BaseAgent):
                 "update, or atomically replace sealed `shared/` files, or `clear=True` to fall "
                 "back to `Experimenter` LLM orchestration."
             )
-        sealed_files, promoted_files = await self._commit_shared_contract_update(
+        commit_result = await self._commit_shared_contract_update(
             evaluation_contract=evaluation_contract,
             shared_file_updates=shared_file_updates,
             clear=clear,
         )
+        assert commit_result is not None
+        if commit_result.deferred:
+            payload: dict[str, object] = {
+                "deterministic_contract_active": commit_result.contract_active,
+                "deferred_until_active_runs_drain": True,
+                "active_readers": commit_result.active_readers,
+                "reason": reason.strip(),
+                "note": (
+                    "Validated and staged atomically; the host will apply and re-seal these "
+                    "updates automatically as soon as active evaluations drain. Do not retry."
+                ),
+            }
+            if commit_result.promoted_files:
+                payload["pending_shared_files"] = list(commit_result.promoted_files)
+            return payload
         if clear:
             return {
                 "deterministic_contract_active": False,
                 "reason": reason.strip(),
             }
         if evaluation_contract is None:
-            payload: dict[str, object] = {
-                "deterministic_contract_active": (
-                    self.workflow.experiments.deterministic.contract is not None
-                ),
-                "promoted_shared_files": promoted_files,
+            payload = {
+                "deterministic_contract_active": commit_result.contract_active,
+                "promoted_shared_files": list(commit_result.promoted_files),
                 "reason": reason.strip(),
             }
-            if sealed_files is not None:
-                payload["readonly_sealed_files"] = sealed_files
+            if commit_result.sealed_files is not None:
+                payload["readonly_sealed_files"] = commit_result.sealed_files
             return payload
         payload = {
             "deterministic_contract_active": True,
-            "readonly_sealed_files": sealed_files,
+            "readonly_sealed_files": commit_result.sealed_files,
             "exclusive_service": evaluation_contract.exclusive_service,
             "supports_hot_reload": evaluation_contract.supports_hot_reload,
             "supports_warm_reuse": evaluation_contract.supports_warm_reuse,
             "reason": reason.strip(),
         }
-        if promoted_files:
-            payload["promoted_shared_files"] = promoted_files
+        if commit_result.promoted_files:
+            payload["promoted_shared_files"] = list(commit_result.promoted_files)
         return payload
 
     async def set_experiment_capacity(
@@ -919,52 +946,27 @@ class ExperimenterAgent(BaseAgent):
         evaluation_contract: DeterministicEvalContract | None,
         shared_file_updates: dict[str, str] | None,
         clear: bool,
-    ) -> tuple[int | None, list[str]]:
-        """Commit contract clear/registration or atomic `shared/` file replacement under short write lock."""
+    ) -> SharedCommitResult | None:
+        """Commit contract clear/update or `shared/` file swap non-blockingly without stalling MCP."""
         if not clear and evaluation_contract is None and not shared_file_updates:
-            return None, []
+            return None
         det = self.workflow.experiments.deterministic
         expected_epoch = self.concurrent_maintenance_epoch
-        allow_clear_fault = expected_epoch is None
-        set_waiting = False
-        if (
-            not det.shared_rw_lock.is_write_owner(self.agent_name)
-            and (det.shared_rw_lock.active_readers > 0 or det.shared_rw_lock.has_writer_or_waiting)
-            and self.state == AgentState.RUNNING
-        ):
-            await self.set_state(AgentState.WAITING)
-            set_waiting = True
+        allow_clear_fault = det.shared_rw_lock.is_write_owner(self.agent_name)
         try:
-            if clear:
-                await det.clear_contract(
-                    owner_id=self.agent_name,
-                    allow_clear_fault=allow_clear_fault,
-                    expected_shared_epoch=expected_epoch,
-                )
-                if expected_epoch is not None:
-                    self.concurrent_maintenance_epoch = det.shared_write_epoch
-                return None, []
-            manifest, promoted_files = await det.register_contract(
+            result = await det.commit_shared_update(
                 evaluation_contract,
                 owner_id=self.agent_name,
                 shared_file_updates=shared_file_updates,
+                clear=clear,
                 allow_clear_fault=allow_clear_fault,
                 expected_shared_epoch=expected_epoch,
             )
             if expected_epoch is not None:
                 self.concurrent_maintenance_epoch = det.shared_write_epoch
-            sealed = (
-                len(manifest.entries) + len(manifest.workspace_entries)
-                if manifest is not None
-                else None
-            )
-            return sealed, promoted_files
+            return result
         except _DOMAIN_TOOL_ERRORS as error:
             raise ToolError(str(error)) from error
-        finally:
-            if set_waiting and self.state == AgentState.WAITING:
-                with suppress(Exception):
-                    await self.set_state(AgentState.RUNNING)
 
     def _apply_resource_units(self, resource_units: Sequence[ResourceUnitSpec]) -> None:
         """Convert structured `ResourceUnitSpec` entries and persist them onto `workflow.experiments`."""

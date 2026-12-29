@@ -30,10 +30,10 @@ from __future__ import annotations
 import asyncio
 import os
 import secrets
-import shutil
 from collections import deque
-from collections.abc import AsyncGenerator, Mapping
+from collections.abc import AsyncGenerator, Mapping, Sequence
 from contextlib import asynccontextmanager, suppress
+from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING
 
@@ -55,12 +55,36 @@ if TYPE_CHECKING:
 
 __all__ = [
     "SharedHarnessRWLock",
+    "StagedSharedFileUpdate",
+    "apply_staged_shared_file_updates",
     "authorized_shared_edit_scope",
-    "replace_shared_files",
+    "prepare_shared_file_updates",
     "restore_shared_files",
     "seal_contract_for_active_writer",
     "validate_contract_registration",
 ]
+
+
+_DISALLOWED_SHARED_DST_CHARS: frozenset[str] = frozenset({'"', "'", "`", "\n", "\r", "\0"})
+_DISALLOWED_SHARED_SRC_CHARS: frozenset[str] = frozenset({"\n", "\r", "\0"})
+
+
+@dataclass(frozen=True, slots=True)
+class StagedSharedFileUpdate:
+    """Immutable validated replacement payload ready for atomic swap under `shared_rw_lock`."""
+
+    dst: Path
+    rel_path: str
+    data: bytes
+    exec_bit: bool
+
+
+def _strip_outer_quotes(raw: str) -> str:
+    """Strip surrounding whitespace and balanced outer quote/backtick pairs."""
+    cleaned = raw.strip()
+    while len(cleaned) >= 2 and cleaned[0] in "'\"`" and cleaned[-1] == cleaned[0]:
+        cleaned = cleaned[1:-1].strip()
+    return cleaned
 
 
 class SharedHarnessRWLock:
@@ -80,6 +104,7 @@ class SharedHarnessRWLock:
         self._active_writers: int = 0
         self._waiting_writers: int = 0
         self._write_owner: str | None = None
+        self._write_task: asyncio.Task[object] | None = None
         self._anon_seq: int = 0
         self._read_waiters: deque[asyncio.Future[None]] = deque()
         self._write_waiters: deque[asyncio.Future[None]] = deque()
@@ -109,6 +134,10 @@ class SharedHarnessRWLock:
         clean_owner = (owner_id or "").strip()
         return self._active_writers > 0 and bool(clean_owner) and self._write_owner == clean_owner
 
+    def is_write_task(self, task: asyncio.Task[object] | None) -> bool:
+        """Return `True` when `task` currently holds the outermost exclusive write lock."""
+        return self._active_writers > 0 and task is not None and self._write_task is task
+
     def _normalize_owner(self, owner_id: str | None) -> str:
         clean_owner = (owner_id or "").strip()
         if clean_owner:
@@ -130,7 +159,7 @@ class SharedHarnessRWLock:
         self._readers += 1
 
     def release_read(self) -> None:
-        """Release one shared read lock and wake a queued writer when the last reader exits."""
+        """Release one shared read lock and wake queued writers or readers."""
         self._readers = max(0, self._readers - 1)
         self._wake()
 
@@ -174,6 +203,7 @@ class SharedHarnessRWLock:
                     with suppress(ValueError):
                         self._write_waiters.remove(fut)
             self._write_owner = clean_owner
+            self._write_task = asyncio.current_task()
             self._active_writers = 1
             acquired = True
             return True
@@ -188,6 +218,7 @@ class SharedHarnessRWLock:
         is_outermost = self._active_writers == 0
         if is_outermost:
             self._write_owner = None
+            self._write_task = None
             self._wake()
         return is_outermost
 
@@ -238,17 +269,18 @@ def validate_contract_registration(
         )
 
 
-def replace_shared_files(
+def prepare_shared_file_updates(
     file_updates: Mapping[str, str],
     *,
     session_directory: Path,
     shared_cache_root: Path | None = None,
-) -> tuple[list[str], dict[Path, tuple[bytes, int] | None]]:
-    """Validate and atomically replace `shared/` files under an active `shared_rw_lock` write lock.
+) -> tuple[StagedSharedFileUpdate, ...]:
+    """Validate and snapshot staged `shared/` replacements into immutable in-memory payloads.
 
-    Maps destination path inside `<session>/shared/` to staged source path inside the session or
-    shared cache, writes all sibling temp files before any `os.replace`, and returns canonical
-    session-relative target paths plus prior-state snapshots for rollback on seal failure.
+    Strips balanced outer quotes/backticks on destination keys and source paths, rejects any
+    embedded quotes or control characters in destination paths (preventing dirty directories such
+    as `shared/"shared/`), enforces session/shared-cache root containment and symlink checks, and
+    reads source bytes upfront so callers fail fast before acquiring `shared_rw_lock` or deferring.
     """
     session_root = session_directory.resolve()
     shared_root = (session_root / "shared").resolve()
@@ -256,20 +288,28 @@ def replace_shared_files(
     allowed_roots = [session_root] + (
         [shared_cache_root.resolve()] if shared_cache_root is not None else []
     )
-    pairs: list[tuple[Path, Path]] = []
+    staged: list[StagedSharedFileUpdate] = []
     seen_targets: set[Path] = set()
 
     for raw_dst, raw_src in file_updates.items():
-        src_cand = Path(raw_src.strip())
+        clean_src = _strip_outer_quotes(raw_src)
+        if not clean_src or any(ch in _DISALLOWED_SHARED_SRC_CHARS for ch in clean_src):
+            raise ValueError(f"Staged source path is empty or invalid: `{raw_src}`.")
+        src_cand = Path(clean_src)
         if not src_cand.is_absolute():
-            src_cand = session_root / raw_src.strip()
+            src_cand = session_root / clean_src
         if src_cand.is_symlink() or not src_cand.is_file():
             raise ValueError(f"Staged source must be a regular non-symlink file: `{raw_src}`.")
         src = src_cand.resolve()
         if not any(src.is_relative_to(root) for root in allowed_roots):
             raise ValueError(f"Staged source escapes session/shared-cache root: `{raw_src}`.")
 
-        clean_dst = raw_dst.strip().replace("\\", "/")
+        clean_dst = _strip_outer_quotes(raw_dst).replace("\\", "/")
+        if not clean_dst or any(ch in _DISALLOWED_SHARED_DST_CHARS for ch in clean_dst):
+            raise ValueError(
+                f"Target path under `shared/` contains invalid quotes or control characters: "
+                f"`{raw_dst}`."
+            )
         dst_path = Path(clean_dst)
         rel_dst = ""
         if dst_path.is_absolute():
@@ -281,7 +321,12 @@ def replace_shared_files(
             normalized = PurePosixPath(clean_dst).as_posix() if clean_dst else ""
             trimmed = normalized.lstrip("/").removeprefix("shared/")
             rel_dst = PurePosixPath(trimmed).as_posix() if trimmed else ""
-        if not rel_dst or rel_dst in (".", "shared") or ".." in PurePosixPath(rel_dst).parts:
+        if (
+            not rel_dst
+            or rel_dst in (".", "shared")
+            or ".." in PurePosixPath(rel_dst).parts
+            or any(ch in _DISALLOWED_SHARED_DST_CHARS for ch in rel_dst)
+        ):
             raise ValueError(f"Target path must stay cleanly inside `shared/`: `{raw_dst}`.")
 
         dst_cand = shared_root / rel_dst
@@ -296,20 +341,39 @@ def replace_shared_files(
         if src == dst or dst in seen_targets:
             raise ValueError(f"Self-replacing or duplicate `shared/` target: `{raw_dst}`.")
         seen_targets.add(dst)
-        pairs.append((src, dst))
+        staged.append(
+            StagedSharedFileUpdate(
+                dst=dst,
+                rel_path=dst.relative_to(session_root).as_posix(),
+                data=src.read_bytes(),
+                exec_bit=bool(os.lstat(src).st_mode & 0o111),
+            )
+        )
+    return tuple(staged)
 
+
+def apply_staged_shared_file_updates(
+    updates: Sequence[StagedSharedFileUpdate],
+    *,
+    shared_root: Path,
+) -> tuple[list[str], dict[Path, tuple[bytes, int] | None]]:
+    """Atomically write validated `StagedSharedFileUpdate` entries under an active write lock."""
+    resolved_shared = shared_root.resolve()
     snapshots: dict[Path, tuple[bytes, int] | None] = {}
     staged_tmps: list[tuple[Path, Path]] = []
     try:
-        for src, dst in pairs:
+        for entry in updates:
+            dst = entry.dst
             dst.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             dst_existed = dst.is_file()
             orig_mode = (os.lstat(dst).st_mode & 0o777) if dst_existed else None
-            snapshots[dst] = (dst.read_bytes(), orig_mode) if (dst_existed and orig_mode is not None) else None
-            exec_bit = bool((os.lstat(src).st_mode & 0o111) or ((orig_mode or 0) & 0o111))
+            snapshots[dst] = (
+                (dst.read_bytes(), orig_mode) if (dst_existed and orig_mode is not None) else None
+            )
+            exec_bit = entry.exec_bit or bool((orig_mode or 0) & 0o111)
             tmp = dst.parent / f".{dst.name}.tmp-{secrets.token_hex(6)}"
             staged_tmps.append((tmp, dst))
-            shutil.copyfile(src, tmp)
+            tmp.write_bytes(entry.data)
             os.chmod(tmp, 0o700 if exec_bit else 0o600)
         for tmp, dst in staged_tmps:
             os.replace(tmp, dst)
@@ -317,9 +381,9 @@ def replace_shared_files(
         for tmp, _ in staged_tmps:
             with suppress(OSError):
                 tmp.unlink(missing_ok=True)
-        restore_shared_files(snapshots, shared_root=shared_root)
+        restore_shared_files(snapshots, shared_root=resolved_shared)
         raise
-    return [dst.relative_to(session_root).as_posix() for _, dst in pairs], snapshots
+    return [entry.rel_path for entry in updates], snapshots
 
 
 def restore_shared_files(

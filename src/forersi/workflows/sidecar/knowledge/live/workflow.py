@@ -23,7 +23,6 @@ from forersi.workflow_runtimes.exploration_pool import (
     EXPLORATIONS_DIR_NAME,
     ExplorationItem,
     ExplorationPool,
-    resolve_item_knowledge_refs,
 )
 from forersi.workflow_runtimes.exploration_pool.task_state import (
     read_no_external_benchmarks_confirmed,
@@ -104,7 +103,7 @@ class SidecarKnowledgeLiveWorkflow(
     """Curate `<session>/knowledge/` from empirical settlements and bounded non-blocking scouting.
 
     Dual-duty background flow (100% asynchronous, zero hardware lease claims, zero Explorer lock wait):
-        event wake (opening profile/source readiness | settled batch or disproof | explicit scout focus)
+        event wake (opening profile/source readiness | settled batch | explicit scout focus)
             --> inspect unprocessed settled nodes (`processed_node_ids`) & `evaluate_proactive_scout_plan`
             --> [neither empirical batch nor deduplicated scout due] --> rest at 0 tokens (`SLEEPING`)
             +-> [batch and/or scout due] --> `curate_live_turn` (unified single turn)
@@ -347,22 +346,11 @@ class SidecarKnowledgeLiveWorkflow(
                 allow_automatic_triggers=target_live,
             )
             unprocessed_key = tuple(unprocessed)
-            items_by_id = {
-                eid: item for item in items if (eid := (item.exploration_id or "").strip())
-            }
-            has_disproved_knowledge_ref = any(
-                is_disproved
-                for nid in unprocessed
-                if (item := items_by_id.get(nid)) is not None
-                for _, is_disproved in resolve_item_knowledge_refs(item)
-            )
             batch_due = (
                 bool(unprocessed)
                 and unprocessed_key != last_unapproved_batch
-                and (
-                    has_disproved_knowledge_ref
-                    or (interval > 0 and (len(unprocessed) >= interval or not target_live))
-                )
+                and interval > 0
+                and (len(unprocessed) >= interval or not target_live)
             )
             has_primary_trigger = batch_due or scout_plan.should_scout or has_steering
             work_due = has_primary_trigger or has_pending_draft

@@ -50,6 +50,7 @@ from forersi.workflow_runtimes.exploration_pool.task_submission import (
 )
 from forersi.workflow_runtimes.monitoring.session_monitor import (
     filter_non_report_primary_paths,
+    resolve_inspected_primary_path,
     resolve_monitored_session_target,
 )
 from forersi.workflow_runtimes.monitoring.telemetry_snapshot import (
@@ -569,12 +570,20 @@ class SupervisorAgent(BaseAgent):
         except ValidationError as error:
             raise ToolError(str(error)) from error
 
+        inspected_session_dirs = _resolve_inspected_session_dirs(
+            self.workflow,
+            candidate_id=self.active_candidate_id,
+        )
+
         verified: list[str] = []
         for raw in review.inspected_files:
-            p = safe_expanduser(raw.strip())
-            if p is None or not p.exists():
+            resolved_path = resolve_inspected_primary_path(
+                raw,
+                session_dirs=inspected_session_dirs,
+            )
+            if resolved_path is None:
                 raise ToolError(f"`inspected_files` path `{raw}` does not exist on disk.")
-            verified.append(str(p.resolve()))
+            verified.append(str(resolved_path))
         primary_evidence = [
             path
             for path in filter_non_report_primary_paths(verified)
@@ -1053,9 +1062,18 @@ class CheckerAgent(BaseAgent):
         except ValidationError as error:
             raise ToolError(str(error)) from error
 
+        inspected_session_dirs = _resolve_inspected_session_dirs(
+            self.workflow,
+            candidate_id=self.active_candidate_id,
+        )
         for raw in decision.inspected_inner_records:
-            p = safe_expanduser(raw.strip())
-            if p is None or not p.exists():
+            if (
+                resolve_inspected_primary_path(
+                    raw,
+                    session_dirs=inspected_session_dirs,
+                )
+                is None
+            ):
                 raise ToolError(f"`inspected_inner_records` entry `{raw}` does not exist.")
         if (
             decision.approved
@@ -1075,6 +1093,34 @@ class CheckerAgent(BaseAgent):
                 raise ToolError(f"`confirmed_stop_condition` must be in {allowed!r}.")
         self.pending_pass2 = decision
         return {"recorded": True, "approved": decision.approved}
+
+
+def _resolve_inspected_session_dirs(
+    workflow: RsiDefaultWorkflow,
+    *,
+    candidate_id: str | None = None,
+) -> list[Path]:
+    """Return outer + managed inner session directories for reclaimed-workspace path resolution."""
+    inspected_session_dirs: list[Path] = [workflow.session_directory]
+    output_root = workflow.session_directory.parent.resolve()
+    bound_refs = (
+        workflow.checkpoint.candidate_inner_sessions.get(candidate_id, ()) if candidate_id else ()
+    )
+    inner_refs = [
+        ref.strip()
+        for ref in (
+            workflow.checkpoint.active_inner_session,
+            *workflow.checkpoint.managed_inner_sessions,
+            *bound_refs,
+        )
+        if ref and ref.strip()
+    ]
+    for ref in dict.fromkeys(inner_refs):
+        with suppress(ValueError):
+            _, _, inner_dir = resolve_monitored_session_target(output_root, ref)
+            if inner_dir not in inspected_session_dirs:
+                inspected_session_dirs.append(inner_dir)
+    return inspected_session_dirs
 
 
 def _matches_candidate_workflow_path(raw_path: object, cand_dir: Path) -> bool:

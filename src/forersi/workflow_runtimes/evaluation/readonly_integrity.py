@@ -384,7 +384,7 @@ def unlock_shared_readonly_paths(
     """Restore owner write bits (`0o600` / `0o700`) on `<session>/shared/` entries under write lock.
 
     Purpose: allow authorized `Experimenter` maintenance or contract updates to edit `shared/`.
-    Caller: `harness_rw_lock` and `deterministic_scheduler.clear_contract`.
+    Caller: `harness_rw_lock` and `deterministic_scheduler.commit_shared_update`.
     Output and side effects: restores owner write bits top-down on directories then files.
     Failure invariants: ignores symlinks and paths outside `session_directory`; callers must
         re-seal or relock symmetrically in `finally`.

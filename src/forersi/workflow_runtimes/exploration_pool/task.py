@@ -266,8 +266,8 @@ class TaskConstraints(BaseModel):
             "stride (`2..max(6, explorer_slots)`), opening-scout scope (`1..3` cards), and "
             "knowledge spend headroom to `time_budget` and evaluation speed without silencing "
             "the knowledge sidecar. Set to `0` only when the user explicitly requests disabling "
-            "automatic live knowledge curation and opening scouting (instant `is_disproved=True` "
-            "card repair still runs), or set an explicit positive integer when requested."
+            "automatic live knowledge curation and opening scouting (manual `flush_knowledge_curation` "
+            "and `knowledge_scout_focus` remain available), or set an explicit positive integer when requested."
         ),
     )
     watchdog_reflection_interval: Annotated[int, Field(strict=True, ge=0)] = Field(

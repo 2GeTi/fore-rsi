@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from contextlib import suppress
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Annotated, Literal
 
 from loguru import logger
 from mcp.server.mcpserver.exceptions import ToolError
@@ -16,7 +16,6 @@ from pydantic import BaseModel, ConfigDict, Field, NonNegativeInt, ValidationErr
 from forersi.agent_runtimes.tools.tool_mcp import register_agent_tool
 from forersi.agent_runtimes.usage.store import resolve_canonical_member_target
 from forersi.config import AgentConfig, WorkflowConfig
-from forersi.utils.paths import safe_expanduser
 from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent
 from forersi.workflow_runtimes.exploration_pool import task_state
 from forersi.workflow_runtimes.exploration_pool.coordinator import BaseCoordinatorAgent
@@ -33,7 +32,10 @@ from forersi.workflow_runtimes.exploration_pool.task_submission import (
 )
 from forersi.workflow_runtimes.handoffs.briefing import Turn1Briefing
 from forersi.workflow_runtimes.monitoring.activity_pulse import read_agent_state_rows
-from forersi.workflow_runtimes.monitoring.session_monitor import filter_non_report_primary_paths
+from forersi.workflow_runtimes.monitoring.session_monitor import (
+    filter_non_report_primary_paths,
+    resolve_inspected_primary_path,
+)
 from forersi.workflow_runtimes.runtime.loader import load_workflow_class
 from forersi.workflow_runtimes.runtime.session_records import infer_saved_workflow_name
 from forersi.workflow_runtimes.state_graph import ExpectedToolCalls
@@ -58,6 +60,16 @@ type WatchdogActionKind = Literal[
 ]
 type WatchdogHorizonMode = Literal["tight", "normal", "relaxed"]
 type WatchdogKickDisposition = Literal["preserve_node", "reset_and_retire"]
+
+_HORIZON_MODE_DESCRIPTION = (
+    "Top-level check-in posture (`'normal'`, `'tight'`, or `'relaxed'`). "
+    "Pass at top level on `submit_watchdog_audit`, never inside `wake_policy`."
+)
+_WAKE_POLICY_DESCRIPTION = (
+    "Optional nested wake-policy object (`min_quiet_seconds`, `settle_batch_size`, "
+    "`focus_members`, `snooze_members_until_step_change`, `unsnooze_members`, etc.; "
+    "excludes top-level `horizon_mode`)."
+)
 
 __all__ = [
     "AuditorAgent",
@@ -223,8 +235,14 @@ class WatchdogDecision(BaseModel):
     )
     next_check_after_seconds: int | None = Field(default=None, ge=1)
     expected_delta_evidence: str = Field(default="")
-    horizon_mode: WatchdogHorizonMode = Field(default="normal")
-    wake_policy: WatchdogWakePolicy | None = Field(default=None)
+    horizon_mode: WatchdogHorizonMode = Field(
+        default="normal",
+        description=_HORIZON_MODE_DESCRIPTION,
+    )
+    wake_policy: WatchdogWakePolicy | None = Field(
+        default=None,
+        description=_WAKE_POLICY_DESCRIPTION,
+    )
 
     def steers_map(self) -> dict[str, str]:
         """Return `{target: message}` for `steers`, coalescing duplicate targets in order."""
@@ -397,8 +415,14 @@ class AuditorAgent(BaseAgent):
         knowledge_scout_focus: str | None = None,
         next_check_after_seconds: int | None = None,
         expected_delta_evidence: str = "",
-        horizon_mode: WatchdogHorizonMode = "normal",
-        wake_policy: WatchdogWakePolicy | None = None,
+        horizon_mode: Annotated[
+            WatchdogHorizonMode,
+            Field(description=_HORIZON_MODE_DESCRIPTION),
+        ] = "normal",
+        wake_policy: Annotated[
+            WatchdogWakePolicy | None,
+            Field(description=_WAKE_POLICY_DESCRIPTION),
+        ] = None,
     ) -> dict[str, object]:
         """Submit the single-step Priority-0 Watchdog verdict and dynamic next check-in schedule."""
         self.require_tool_submission("submit_watchdog_audit")
@@ -453,9 +477,20 @@ class AuditorAgent(BaseAgent):
         except ValidationError as error:
             raise ToolError(str(error)) from error
 
+        target_dir = self.workflow.resolve_target_session_dir()
+        inner_dir = (
+            self.workflow.resolve_managed_inner_session_dir(target_dir)
+            if target_dir is not None and target_dir.is_dir()
+            else None
+        )
         for raw_path in decision.inspected_paths:
-            expanded = safe_expanduser(raw_path)
-            if expanded is None or not expanded.exists():
+            if (
+                resolve_inspected_primary_path(
+                    raw_path,
+                    session_dirs=(target_dir, inner_dir),
+                )
+                is None
+            ):
                 raise ToolError(f"`inspected_paths` entry `{raw_path}` does not exist on disk.")
         if not filter_non_report_primary_paths(decision.inspected_paths):
             raise ToolError(
