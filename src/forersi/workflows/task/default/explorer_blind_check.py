@@ -88,11 +88,44 @@ class ExplorerBlindCheckRunner:
         Updates `ExplorationPool`, `checkpoint`, `promotion_hooks`, and `slot.state`, waking peer
         slots on terminal settlement or isolated bounce.
         """
-        pending = slot.pending_conclusion
-        if pending is None or slot.active_item_id is None:
-            slot.state = ExplorerStep.SELECT_DIRECTION
-            return
         wf = self._driver.workflow
+        if slot.active_item_id is None:
+            self._driver.heal_orphan_bound_slot(slot)
+            return
+        pending = slot.pending_conclusion
+        if pending is None or pending.exploration_id != slot.active_item_id:
+            slot.pending_conclusion = None
+            active_eid = slot.active_item_id
+            try:
+                cur_item = wf.exploration_pool.get(active_eid)
+            except FileNotFoundError:
+                slot.active_item_id = None
+                self._driver.heal_orphan_bound_slot(slot)
+                return
+            if cur_item.status == "pending_confirmation":
+                wf.exploration_pool.update(active_eid, status="exploring")
+                slot.state = ExplorerStep.CONCLUDE_EXPLORATION
+            elif cur_item.status in ("queued_for_experiment", "experimenting"):
+                slot.state = ExplorerStep.AWAIT_EXPERIMENT
+            elif cur_item.status == "exploring":
+                slot.state = (
+                    ExplorerStep.CONCLUDE_EXPLORATION
+                    if cur_item.experiment_result
+                    else ExplorerStep.IMPLEMENT_AND_PROBE
+                )
+            else:
+                slot.active_item_id = None
+                self._driver.heal_orphan_bound_slot(slot)
+                return
+            logger.warning(
+                "Reconciled Explorer slot #{} `BLIND_CHECK` without matching pending conclusion "
+                "for `#{}` (pool status `{}`) -> `{}`.",
+                slot.slot_index,
+                active_eid,
+                cur_item.status,
+                slot.state,
+            )
+            return
         eid = pending.exploration_id
         item = wf.exploration_pool.get(eid)
         is_base = eid == BASELINE_ID

@@ -53,6 +53,16 @@ class ExplorerStep(StrEnum):
         """Return `True` for zero-token passive waits on `Experimenter` or blind `Checker`."""
         return self in (ExplorerStep.AWAIT_EXPERIMENT, ExplorerStep.BLIND_CHECK)
 
+    @property
+    def requires_active_item(self) -> bool:
+        """Return `True` for node-bound steps that require a live `slot.active_item_id`."""
+        return self in (
+            ExplorerStep.IMPLEMENT_AND_PROBE,
+            ExplorerStep.AWAIT_EXPERIMENT,
+            ExplorerStep.CONCLUDE_EXPLORATION,
+            ExplorerStep.BLIND_CHECK,
+        )
+
 
 class ExperimenterStep(StrEnum):
     """Explicit small-step cognitive states for each `Experimenter` worker."""

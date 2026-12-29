@@ -86,7 +86,7 @@ from forersi.workflow_runtimes.workspaces.provisioning import is_populated_check
 from forersi.workflow_runtimes.workspaces.reclamation import resolve_parent_checkout_source
 
 from .reference_adoption import is_uncalibrated_shell_target_profile
-from .state_machine import ExplorerSlot, ExplorerStep
+from .state_machine import EXPLORER_STATE_GRAPH, ExplorerSlot, ExplorerStep
 
 if TYPE_CHECKING:
     from .explorer_agent import ExplorerAgent
@@ -179,11 +179,12 @@ async def build_slot_step_prompt(
             node_duration_p50_seconds=full_node_p50,
         )
 
+    effective_template = EXPLORER_STATE_GRAPH.get(slot.state).template or template
     rendered = _render_slot_step_body(
         workflow,
         slot,
         agent,
-        template=template,
+        template=effective_template,
         slots=slots,
         primary_study_owner_slot=primary_study_owner_slot,
         pool_items_all=pool_items_all,
@@ -769,27 +770,31 @@ def _render_slot_step_body(
             }
         )
     elif slot.state in (ExplorerStep.IMPLEMENT_AND_PROBE, ExplorerStep.CONCLUDE_EXPLORATION):
-        assert slot.active_item_id is not None
+        active_item_id = slot.active_item_id
+        if active_item_id is None:
+            raise RuntimeError(
+                f"Explorer slot #{slot.slot_index} cannot render `{slot.state}` without an active_item_id."
+            )
         if (
             slot.state == ExplorerStep.CONCLUDE_EXPLORATION
-            and slot.active_item_id == BASELINE_ID
+            and active_item_id == BASELINE_ID
             and workflow.checkpoint.baseline_measured_profile_sha256 is None
         ):
             workflow.record_baseline_measured_profile_digest()
-        item = workflow.exploration_pool.get(slot.active_item_id)
+        item = workflow.exploration_pool.get(active_item_id)
         if (
             slot.state == ExplorerStep.IMPLEMENT_AND_PROBE
-            and slot.active_item_id != BASELINE_ID
+            and active_item_id != BASELINE_ID
             and not item.prior_stage_evaluations
             and not item.experiment_result
         ):
             ctx["active_peer_summaries"] = [
                 f"`#{peer.exploration_id}` {peer.name} ({peer.status})"
                 for peer in pool_items_all
-                if peer.exploration_id not in (None, BASELINE_ID, slot.active_item_id)
+                if peer.exploration_id not in (None, BASELINE_ID, active_item_id)
                 and peer.status in ACTIVE_EXPLORATION_STATUSES
             ]
-        item_dir = workflow.exploration_pool.item_directory(slot.active_item_id, item.name)
+        item_dir = workflow.exploration_pool.item_directory(active_item_id, item.name)
         parent_ws: list[tuple[str, str]] = []
         for pid in item.parent_exploration_ids:
             with suppress(FileNotFoundError):
@@ -867,15 +872,15 @@ def _render_slot_step_body(
                 "primary_parent_fallback": primary_parent_fallback,
                 "provisioned_from_parent_id": item.provisioned_from_parent_id,
                 "calibrate_target_profile": (
-                    slot.active_item_id == BASELINE_ID
+                    active_item_id == BASELINE_ID
                     and not workflow.checkpoint.target_profile_baseline_calibrated
                     and primary_study_owner_slot in (None, slot.slot_index)
                 ),
                 "inline_fast_screen_available": (
                     slot.state == ExplorerStep.IMPLEMENT_AND_PROBE
-                    and slot.active_item_id != BASELINE_ID
+                    and active_item_id != BASELINE_ID
                     and workflow.experiments.deterministic.can_run_inline_fast_screen(
-                        slot.active_item_id,
+                        active_item_id,
                         required_units=item.required_units,
                     )
                 ),

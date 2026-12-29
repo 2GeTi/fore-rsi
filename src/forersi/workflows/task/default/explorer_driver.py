@@ -152,6 +152,9 @@ class ExplorerPoolDriver:
                 return
             # Capture the wake event before any await (including sidebar pane sync on sleep).
             wake = self._slot_wake
+            if slot.active_item_id is None and slot.state.requires_active_item:
+                self.heal_orphan_bound_slot(slot)
+                continue
             locked_family = self._seats.locked_slot_model_family(slot)
             if (
                 slot.active_item_id is not None
@@ -280,7 +283,9 @@ class ExplorerPoolDriver:
                 continue
 
             if slot.state == ExplorerStep.AWAIT_EXPERIMENT:
-                assert slot.active_item_id is not None
+                if slot.active_item_id is None:
+                    self.heal_orphan_bound_slot(slot)
+                    continue
                 if slot.agent is not None:
                     slot.agent.step_next_state = None
                     family_removed = (
@@ -308,8 +313,11 @@ class ExplorerPoolDriver:
                 self.workflow.publish_agent_states()
                 if slot.agent is None:
                     await sync_workflow_sidebar_panes(self.workflow)
+                if slot.state != ExplorerStep.AWAIT_EXPERIMENT or slot.active_item_id is None:
+                    if slot.active_item_id is None and slot.state.requires_active_item:
+                        self.heal_orphan_bound_slot(slot)
+                    continue
                 watched_item_id = slot.active_item_id
-                assert watched_item_id is not None
                 await self.workflow.experiments.wait_until_measured(watched_item_id)
                 if self.workflow.should_stop_execution():
                     return
@@ -407,6 +415,10 @@ class ExplorerPoolDriver:
             agent._inline_screen_rounds_in_turn = 0
             agent._settled_inline_screen_in_turn = False
 
+            if slot.active_item_id is None and slot.state.requires_active_item:
+                self.heal_orphan_bound_slot(slot)
+                continue
+
             if slot.state == ExplorerStep.BLIND_CHECK:
                 if (
                     slot.agent is not agent
@@ -423,8 +435,10 @@ class ExplorerPoolDriver:
                 await self._seats.rotate_slot_agent_if_needed(slot, agent)
                 continue
 
-            spec = EXPLORER_STATE_GRAPH.get(slot.state)
-            assert spec.template is not None
+            dispatched_state = slot.state
+            spec = EXPLORER_STATE_GRAPH.get(dispatched_state)
+            if spec.template is None:
+                continue
             agent.refresh_system_prompt(exploration_id=slot.active_item_id)
             holding_select_gate = False
             if (
@@ -468,6 +482,12 @@ class ExplorerPoolDriver:
                     await agent.set_state(AgentState.QUEUED)
                 pool_items_all = self.workflow.exploration_pool.list()
                 await self._ensure_select_direction_scratch_workspace(slot, pool_items_all)
+                if slot.state != dispatched_state or (
+                    slot.active_item_id is None and slot.state.requires_active_item
+                ):
+                    if slot.active_item_id is None and slot.state.requires_active_item:
+                        self.heal_orphan_bound_slot(slot)
+                    continue
                 prompt = await build_slot_step_prompt(
                     self.workflow,
                     slot,
@@ -484,6 +504,12 @@ class ExplorerPoolDriver:
                 ):
                     if slot.agent is agent:
                         slot.agent = None
+                    continue
+                if slot.state != dispatched_state or (
+                    slot.active_item_id is None and slot.state.requires_active_item
+                ):
+                    if slot.active_item_id is None and slot.state.requires_active_item:
+                        self.heal_orphan_bound_slot(slot)
                     continue
 
                 usage_nodes = (
@@ -856,6 +882,7 @@ class ExplorerPoolDriver:
                 if slot.agent is not None
                 else self.resolve_slot_seat_name(slot.slot_index, slot.saved_agent_name)
             )
+            effective_state = self._resolve_effective_slot_step(slot)
             is_spawned = (
                 (
                     slot.agent is not None
@@ -867,15 +894,17 @@ class ExplorerPoolDriver:
             out.append(
                 ExplorerSlotCheckpoint(
                     explorer_name=name,
-                    step_state=str(slot.state),
+                    step_state=str(effective_state),
                     item_id=slot.active_item_id,
                     suggested_direction=(
                         slot.suggested_direction if slot.active_item_id is None else None
                     ),
-                    prose_fix_used=slot.prose_fix_used,
+                    prose_fix_used=(slot.prose_fix_used and slot.active_item_id is not None),
                     dormant=not is_spawned,
                     no_viable_direction_parked=(
-                        slot.no_viable_direction_parked and slot.active_item_id is None
+                        slot.no_viable_direction_parked
+                        and slot.active_item_id is None
+                        and effective_state == ExplorerStep.SELECT_DIRECTION
                     ),
                     prenode_settled_at_elapsed=slot.prenode_settled_at_elapsed,
                     pending_conclusion=(
@@ -927,9 +956,43 @@ class ExplorerPoolDriver:
     # Capacity, checkpoint recovery, scratch workspaces, and foundation claims
     # ------------------------------------------------------------------
 
+    def heal_orphan_bound_slot(self, slot: ExplorerSlot) -> ExplorerStep:
+        """Self-heal an unbound slot stuck on a node-bound step, log a warning, and persist."""
+        prior_step = slot.state
+        healed_step = self._resolve_effective_slot_step(slot)
+        slot.state = healed_step
+        slot.pending_conclusion = None
+        slot.prose_fix_used = False
+        slot.feedback = None
+        slot.no_viable_direction_parked = False
+        slot.kick_reset_target = None
+        slot.kick_preserve_node = False
+        if slot.agent is not None:
+            slot.agent.step_next_state = None
+        if healed_step != ExplorerStep.STUDY_PRIMARY:
+            slot.study_mode = None
+        self._sync_foundation_owner_claims(slot, healed_step)
+        slot_label = (
+            slot.agent.agent_name
+            if slot.agent is not None
+            else self.resolve_slot_seat_name(slot.slot_index, slot.saved_agent_name)
+        )
+        logger.warning(
+            "Self-healed orphan Explorer slot #{} ({}) from node-bound step `{}` "
+            "with `active_item_id=None` to `{}`.",
+            slot.slot_index,
+            slot_label,
+            prior_step,
+            healed_step,
+        )
+        self.workflow.save_checkpoint()
+        self.workflow.publish_agent_states()
+        return healed_step
+
     def restore_from_checkpoint(self) -> None:
         """Restore `ExplorerSlot` step positions and reconcile interrupted pool items."""
         saved_slots = list(self.workflow.checkpoint.explorer_pool_slots)
+        authorized_slots = self.workflow.authorized_explorer_slots()
         self.slots = []
         self.primary_study_owner_slot = None
         self.baseline_claim_owner_slot = None
@@ -939,9 +1002,21 @@ class ExplorerPoolDriver:
                 step = ExplorerStep(saved.step_state)
             except ValueError:
                 step = ExplorerStep.SELECT_DIRECTION
-            item_id = saved.item_id
+            item_id = (saved.item_id or "").strip() or None
             restored_pending_conclusion: PendingConclusionSubmission | None = None
-            if item_id:
+            healed_orphan_step = False
+            if item_id is not None and item_id in claimed_items:
+                logger.warning(
+                    "Self-healing duplicate Explorer slot #{} ({}) sharing already-claimed "
+                    "node `#{}` to `select_direction`.",
+                    idx,
+                    saved.explorer_name,
+                    item_id,
+                )
+                item_id = None
+                step = ExplorerStep.SELECT_DIRECTION
+                healed_orphan_step = True
+            elif item_id:
                 try:
                     item = self.workflow.exploration_pool.get(item_id)
                     if item.status == "pending_confirmation":
@@ -979,9 +1054,20 @@ class ExplorerPoolDriver:
                     step = ExplorerStep.SELECT_DIRECTION
             if item_id:
                 claimed_items.add(item_id)
+            if item_id is None and step.requires_active_item:
+                logger.warning(
+                    "Self-healing orphan Explorer slot #{} ({}) from node-bound step `{}` "
+                    "with `item_id=None` to `select_direction`.",
+                    idx,
+                    saved.explorer_name,
+                    step,
+                )
+                step = ExplorerStep.SELECT_DIRECTION
+                restored_pending_conclusion = None
+                healed_orphan_step = True
             restored_study_mode = None
             if step == ExplorerStep.STUDY_PRIMARY and item_id is None:
-                if self.primary_study_owner_slot is None:
+                if self.primary_study_owner_slot is None and idx < authorized_slots:
                     self.primary_study_owner_slot = idx
                     if (
                         not self.workflow.target_profile_path.is_file()
@@ -999,15 +1085,26 @@ class ExplorerPoolDriver:
                         restored_study_mode = "self_requested"
                 else:
                     step = ExplorerStep.SELECT_DIRECTION
+                    healed_orphan_step = True
             elif (
                 step in (ExplorerStep.PREPARE_BASELINE, ExplorerStep.ADOPT_REFERENCE)
                 and item_id is None
-                and not self.workflow.has_baseline_item()
             ):
-                if self.baseline_claim_owner_slot is None:
+                if self.workflow.has_baseline_item():
+                    logger.warning(
+                        "Self-healing Explorer slot #{} ({}) from stale `{}` to "
+                        "`select_direction` because baseline `#0` already exists.",
+                        idx,
+                        saved.explorer_name,
+                        step,
+                    )
+                    step = ExplorerStep.SELECT_DIRECTION
+                    healed_orphan_step = True
+                elif self.baseline_claim_owner_slot is None and idx < authorized_slots:
                     self.baseline_claim_owner_slot = idx
                 else:
                     step = ExplorerStep.SELECT_DIRECTION
+                    healed_orphan_step = True
             restored_saved_name = (
                 None
                 if (saved.dormant and item_id is None)
@@ -1021,10 +1118,11 @@ class ExplorerPoolDriver:
                     study_mode=restored_study_mode,  # type: ignore[arg-type]
                     active_item_id=item_id,
                     suggested_direction=saved.suggested_direction if item_id is None else None,
-                    prose_fix_used=saved.prose_fix_used,
+                    prose_fix_used=(saved.prose_fix_used and item_id is not None),
                     prenode_settled_at_elapsed=saved.prenode_settled_at_elapsed,
                     no_viable_direction_parked=(
                         saved.no_viable_direction_parked
+                        and not healed_orphan_step
                         and item_id is None
                         and step == ExplorerStep.SELECT_DIRECTION
                     ),
@@ -1032,7 +1130,7 @@ class ExplorerPoolDriver:
                 )
             )
 
-        self.trim_idle_slots(self.workflow.authorized_explorer_slots())
+        self.trim_idle_slots(authorized_slots)
 
         for item in self.workflow.exploration_pool.list():
             eid = item.exploration_id
@@ -1057,11 +1155,21 @@ class ExplorerPoolDriver:
                         else ExplorerStep.IMPLEMENT_AND_PROBE
                     )
                 )
-                free_slot = next((s for s in self.slots if s.active_item_id is None), None)
+                free_slot = next(
+                    (
+                        s
+                        for s in self.slots
+                        if s.active_item_id is None
+                        and self.primary_study_owner_slot != s.slot_index
+                        and self.baseline_claim_owner_slot != s.slot_index
+                    ),
+                    None,
+                )
                 if free_slot is not None:
                     self.return_direction(free_slot)
                     free_slot.active_item_id = eid
                     free_slot.state = step
+                    free_slot.study_mode = None
                     free_slot.no_viable_direction_parked = False
                     if not free_slot.saved_agent_name:
                         free_slot.saved_agent_name = self.resolve_slot_seat_name(
@@ -2155,6 +2263,43 @@ class ExplorerPoolDriver:
                 else self.default_reset_origin()
             )
         return ExplorerStep.SELECT_DIRECTION
+
+    def _resolve_effective_slot_step(self, slot: ExplorerSlot) -> ExplorerStep:
+        """Return a state-invariant-consistent `ExplorerStep` for `slot` without mutating it.
+
+        Prevents split-brain serialization or recovery whenever a mid-turn settlement tool clears
+        `slot.active_item_id` (or commits `#0`) before `run_slot_loop` applies `agent.step_next_state`.
+        """
+        step = slot.state
+        if slot.active_item_id is not None:
+            return step
+        pending_next = slot.agent.step_next_state if slot.agent is not None else None
+        if step.requires_active_item:
+            if (
+                pending_next is not None
+                and not pending_next.requires_active_item
+                and (
+                    pending_next != ExplorerStep.STUDY_PRIMARY
+                    or self.primary_study_owner_slot == slot.slot_index
+                )
+                and (
+                    pending_next
+                    not in (ExplorerStep.PREPARE_BASELINE, ExplorerStep.ADOPT_REFERENCE)
+                    or not self.workflow.has_baseline_item()
+                )
+            ):
+                return pending_next
+            if self.primary_study_owner_slot == slot.slot_index:
+                return ExplorerStep.STUDY_PRIMARY
+            return ExplorerStep.SELECT_DIRECTION
+        if (
+            step in (ExplorerStep.PREPARE_BASELINE, ExplorerStep.ADOPT_REFERENCE)
+            and self.workflow.has_baseline_item()
+        ):
+            if self.primary_study_owner_slot == slot.slot_index:
+                return ExplorerStep.STUDY_PRIMARY
+            return ExplorerStep.SELECT_DIRECTION
+        return step
 
     def _sync_foundation_owner_claims(
         self,
