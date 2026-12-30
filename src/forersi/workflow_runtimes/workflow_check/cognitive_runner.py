@@ -21,6 +21,7 @@ from forersi.agent_runtimes.authentication import (
 )
 from forersi.agent_runtimes.usage.pricing import estimate_call_cost
 from forersi.config import AgentConfig, CanonicalHarness, Config
+from forersi.utils.prompt_renderer import render_prompt_from_dirs
 from forersi.workflow_runtimes.agent_scheduler import infer_model_family
 
 from .models import (
@@ -38,6 +39,18 @@ __all__ = [
 ]
 
 DEFAULT_COGNITIVE_CHECK_TIMEOUT_SECONDS = 900.0
+_PROMPTS_DIR = Path(__file__).resolve().parents[1] / "prompts"
+_REFERENCE_ARTIFACT_CANDIDATES: tuple[str, ...] = (
+    "explorations/exploration_map.md",
+    "explorations/lineage.sqlite3",
+    "report.md",
+    "runtime/private_eval",
+    "knowledge/index.md",
+    "watchdog",
+    "subworkflows/watchdog/watchdog",
+    "runtime/harnesses",
+    "runtime/workflow/heritage",
+)
 _TASK_HARNESS_RE = re.compile(
     r"(?:--harness\s+|harness\s*[:=]\s*`?|`)(pi|codex|claude|agy|antigravity)\b|\b(agy|antigravity)\b",
     re.IGNORECASE,
@@ -198,6 +211,17 @@ async def resolve_check_harness(config: Config, *, task_text: str = "") -> Canon
     raise RuntimeError("No signed-in ForeRSI CLI harness available; pass `--static-only`.")
 
 
+def _discover_reference_session(ref_dir: Path) -> dict[str, object]:
+    """Collect existing primary session evidence paths under a read-only `--reference` directory."""
+    resolved = ref_dir.resolve()
+    artifacts = [
+        str(candidate)
+        for rel_path in _REFERENCE_ARTIFACT_CANDIDATES
+        if (candidate := resolved / rel_path).exists()
+    ]
+    return {"root": str(resolved), "artifacts": artifacts}
+
+
 def build_source_walkthrough_prompt(
     bundle: WorkflowCheckBundle,
     *,
@@ -223,12 +247,6 @@ def build_source_walkthrough_prompt(
             if "__pycache__" not in file_path.parts
         )
     )
-    context_lines = [
-        f"- Read-only `--reference`: `{ref_dir.resolve()}`" for ref_dir in reference_directories
-    ]
-    if task_file is not None and task_file.is_file():
-        context_lines.insert(0, f"- Operator `--task`: `{task_file.resolve()}`")
-
     graph_lines = [
         f"- `{graph.graph_name}` ({graph.role_name}): "
         + "; ".join(
@@ -244,45 +262,23 @@ def build_source_walkthrough_prompt(
         )
         for role_name, role_tools in bundle.mcp_schemas.items()
     ]
-    return "\n\n".join(
-        [
-            f"# Pre-Flight Workflow Logic Walkthrough: `{bundle.workflow_name}` (`{bundle.workflow_spec}`)\n\n"
-            "You are an independent, zero-history, read-only pre-flight reviewer answering directly to the operator. "
-            "Layer-1 verified syntax, `StateGraph` topology, `.j2` template resolution, and FastMCP schemas.\n"
-            "Start by stating what healthy execution requires, then read the complete real Python source files and "
-            "`.j2` templates on disk firsthand via read-only tools (`read`, `grep`, `find`, `ls`) before trusting any "
-            "summary or comment. Never edit files.",
-            "## Real Source Paths (Read Firsthand)\n"
-            "### Directories\n"
-            + "\n".join(f"- `{directory}`" for directory in bundle.source_dirs)
-            + f"\n### Shared Runtime Root\n- `{runtime_root}` "
-            "(follow cross-layer calls into `base_agent.py`, `exploration_pool/`, `handoffs/`, `knowledge/`, `monitoring/`)\n"
-            + "### Python Modules\n"
-            + ("\n".join(f"- `{file_path}`" for file_path in python_files) or "- (none)")
-            + "\n### Jinja2 Templates\n"
-            + ("\n".join(f"- `{file_path}`" for file_path in template_files) or "- (none)")
-            + "\n### Context\n"
-            + ("\n".join(context_lines) or "- No `--task` or `--reference` supplied."),
-            "## Verified Contracts\n### StateGraphs\n"
-            + ("\n".join(graph_lines) or "- (none)")
-            + "\n### FastMCP Tools (`*`=required)\n"
-            + ("\n".join(tool_lines) or "- (none)"),
-            "## Defects to Hunt For\n"
-            "1. Concurrency races & liveness: slot collapse, wakeup starvation, lock ordering hazards, blocking event-loop I/O, unsafe cancellation.\n"
-            "2. State-machine deadlocks & recovery: stuck transitions, broken resume/standby reload, stale locks, lost cross-turn handoffs.\n"
-            "3. Rollback & isolation gaps: `.workflow-switch` or rollback holes, `--reference` mutation risk, blind-review leakage, uncleaned failure paths.\n"
-            "4. Prompt vs code contradictions: `.j2` variables, instructions, or exit rules disagreeing with Python call-sites, MCP schemas, or `StateGraph` edges.\n"
-            "5. Overfitting, noise & ceiling protection: check whether evaluation and blind review guard against held-out tuning, metric variance, and gradual bloat from `#0`, while protecting working first-generation architecture shifts and clean subtractive rebuilds instead of choking them with local-tweak bias.\n"
-            "6. Research depth & scalable living knowledge: check whether roles have real room and incentives for deep study (first-principles modeling of failure cases, external papers/repos/docs, clean rebuilds, cross-branch recombination), whether `knowledge/` cards are actively merged, revised, and pruned instead of piling up stale or unread, and whether lookup scales to hundreds or thousands of cards (progressive two-level `index.md` -> `<category>/index.md` + `rg` on demand, never dumping full cards or giant flat indexes into every prompt) while treating cards as falsifiable hypotheses.\n"
-            "7. Progress velocity & experiment efficiency: check whether the workflow avoids long plateaus and high-rejection churn, gives `Experimenter` full autonomy to optimize experiment commands (fast screening, early stopping, batching, hot reuse rather than burning slow full evals for debugging), and supports causal root-cause diagnosis on flat/regressed results instead of blind black-box retries.\n"
-            "8. Design cleanliness & task purity: flag redundant wrapper layers, hardcoded single-task heuristics, negative ban walls over clear positive goals, or (when `--task` is provided) unverified micro-hypotheses and prior-session bias baked into the task spec that lock explorers into narrow local grooves.",
-            "## Three-Pillar Gate Output\n"
-            "Start directly with this Markdown table (`READY`=exit 0, `RISK`=exit 3, `BLOCKED`=exit 1), citing real `path:line` read firsthand:\n\n"
-            "| Pillar | Verdict | Primary Source Evidence & Consequence (`path:line`) |\n"
-            "| --- | --- | --- |\n"
-            "| Pillar 1 (Goal & Deliverable Integrity) | READY / RISK / BLOCKED | ... |\n"
-            "| Pillar 2 (Concurrency, State Machine & Rollback Safety) | READY / RISK / BLOCKED | ... |\n"
-            "| Pillar 3 (Prompt, Tool Contract & Principle Alignment) | READY / RISK / BLOCKED | ... |\n\n"
-            "Follow with concise `## Findings` (`path:line`) and `## Actionable Fixes` if any pillar is not `READY`.",
-        ]
+    resolved_task = (
+        str(task_file.resolve()) if (task_file is not None and task_file.is_file()) else None
     )
+    reference_sessions = [_discover_reference_session(ref_dir) for ref_dir in reference_directories]
+    return render_prompt_from_dirs(
+        "workflow_check/walkthrough.j2",
+        (_PROMPTS_DIR,),
+        {
+            "workflow_name": bundle.workflow_name,
+            "workflow_spec": bundle.workflow_spec,
+            "source_dirs": [str(directory) for directory in bundle.source_dirs],
+            "runtime_root": str(runtime_root),
+            "python_files": [str(file_path) for file_path in python_files],
+            "template_files": [str(file_path) for file_path in template_files],
+            "task_file": resolved_task,
+            "reference_sessions": reference_sessions,
+            "graph_lines": graph_lines,
+            "tool_lines": tool_lines,
+        },
+    ).strip()
