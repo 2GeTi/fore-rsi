@@ -150,7 +150,9 @@ class InnerSessionPaneRegistry:
                     continue
                 pfx = f"forersi.inner.{inner.name}."
                 v_keys = tuple(
-                    sorted(k for k, p in panes.items() if k.startswith(pfx) and p.pane_id in viewed_ids)
+                    sorted(
+                        k for k, p in panes.items() if k.startswith(pfx) and p.pane_id in viewed_ids
+                    )
                 )
                 c_pane = panes.get(f"{pfx}{_br.member_pane_key('global', 'coordinator')}")
                 c_live = bool(inner.live and c_pane and c_pane.pane_id in viewed_ids)
@@ -179,6 +181,7 @@ class InnerSessionPaneRegistry:
                     tuple(sorted(probe.viewed_sigs.items())) if inner.live else probe.inactive_sigs
                 )
                 sig = (
+                    str(inner.directory),
                     inner.live,
                     inner.state,
                     c_live,
@@ -243,6 +246,7 @@ class InnerSessionPaneRegistry:
                                 is_zh=is_zh,
                             )
                     m_sig = (
+                        str(inner.directory),
                         inner.live,
                         is_c,
                         attach,
@@ -254,7 +258,11 @@ class InnerSessionPaneRegistry:
                         tx_sig,
                     )
                     dormant_ready = (not viewed) or (pane.dormant_text_loaded if pane else False)
-                    mode_ok = pane is not None and pane.dormant == (not attach) and (attach or dormant_ready)
+                    mode_ok = (
+                        pane is not None
+                        and pane.dormant == (not attach)
+                        and (attach or dormant_ready)
+                    )
                     if mode_ok and mounted.member_signatures.get((wg, ag)) == m_sig:
                         continue
                     toks = {

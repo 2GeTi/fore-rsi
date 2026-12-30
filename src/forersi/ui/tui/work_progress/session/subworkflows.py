@@ -369,6 +369,20 @@ def summarize_inner_sessions(
     if act_name and act_name not in m_order:
         m_order.append(act_name)
     m_set, act_m = set(m_order), act_name or (m_order[-1] if m_order else None)
+    nested_sub_dirs: set[Path] = set()
+    nested_owners: list[Path] = []
+    if act_m and (ad := tdirs.get(act_m)) is not None and ad.resolve().parent != sub_r:
+        nested_owners.append(ad)
+    for mn in m_order:
+        if mn != act_m and (md := tdirs.get(mn)) is not None and md.resolve().parent != sub_r:
+            nested_owners.append(md)
+    for owner_dir in nested_owners:
+        for ns in discover_session_subworkflows(owner_dir):
+            if ns.name in tdirs:
+                continue
+            if (reg_name := _reg(ns.name, ns.directory)) is not None:
+                sub_map.setdefault(reg_name, ns)
+                nested_sub_dirs.add(tdirs[reg_name].resolve())
     if not tdirs:
         return ()
 
@@ -408,7 +422,7 @@ def summarize_inner_sessions(
         pid = live_nid or (bound[-1] if bound else None)
         pname = by_id[pid].name if (pid and pid in by_id) else ""
         esum = (bs.summary if (bs and bs.summary) else "") or (stxt if not live else "")
-        is_subwf = cdir.resolve().parent == sub_r
+        is_subwf = cdir.resolve().parent == sub_r or cdir.resolve() in nested_sub_dirs
         any_live_det = any_live_det or (live and not is_subwf)
         prov.append(
             InnerSessionSummary(
