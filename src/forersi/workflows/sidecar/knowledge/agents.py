@@ -713,8 +713,10 @@ class KnowledgeAgent(BaseAgent):
             raise ToolError(
                 f"Knowledge card size limit ({MAX_KNOWLEDGE_CARD_UTF8_BYTES:,} UTF-8 bytes / 25 KB) "
                 f"exceeded by: {details}. Measure UTF-8 bytes (`len(text.encode('utf-8'))`, not "
-                "character count), tighten/merge verbose logs in place inside the draft directory, "
-                "and call `submit_knowledge_turn` again."
+                "character count). Split distinct sub-mechanisms, paradigms, or failure families "
+                "into focused single-topic sibling cards cross-linked via `Related Work` (and prune "
+                "superseded trial chronicles) inside the draft directory rather than compressing "
+                "unrelated topics into one dense card, then call `submit_knowledge_turn` again."
             )
 
         # Capture raw bytes strictly for touched non-index files before publish for `KnowledgeTurnDiff`.
