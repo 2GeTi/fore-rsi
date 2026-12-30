@@ -13,9 +13,9 @@ For everyday session commands, see the [User Guide](guide.md) and [CLI Reference
 
 ## Built-in workflows
 
-Omitting `--workflow` starts `rsi-default`, which launches a managed inner task session (or adopts an existing mid-run Layer-1 session directly via `--attach-inner <session>`) while an outer supervisor evolves workflow code and prompts when recurring process bottlenecks appear. Pass `--workflow task-default` or `--workflow task-inference` when you want a direct single-layer task run.
+Omitting `--workflow` starts `rsi-default`, which launches a managed inner task session (or adopts an existing mid-run Layer-1 session via `--attach-inner <session>`). Its outer supervisor evolves workflow code and prompts when recurring process bottlenecks appear. Pass `--workflow task-default` or `--workflow task-inference` for a direct single-layer run.
 
-Each built-in workflow documents its own roles, directory conventions, and extension points in a `README.md` next to its `workflow.py` source:
+Each built-in workflow documents its roles, directory conventions, and extension points in a `README.md` next to its `workflow.py` source:
 
 | Layer | `--workflow` value | What it does | Guide |
 | --- | --- | --- | --- |
@@ -40,8 +40,8 @@ BaseWorkflow (async Python loop)
 ```
 
 - `BaseWorkflow`: Controls the loop in async Python, deciding when to start roles, what prompt to send next, and when the run finishes.
-- `Workgroup`: Groups collaborating agent instances with terminal panes, `runtime/messages/` team boards and point-to-point `scope="member"` inbox delivery, saved member identities and inboxes, and shared teardown (isolate code branches on disk with separate directories or `ExplorationPool` checkouts as needed).
-- `step_models`: Pydantic schemas attached to a `BaseAgent`. ForeRSI exposes the active schema as a loopback MCP tool for that turn, validates the agent's submission, and returns the typed object to `await agent.ask(...)`.
+- `Workgroup`: Groups collaborating agent instances with terminal panes, `runtime/messages/` team boards, point-to-point `scope="member"` inbox delivery, saved identities, and shared teardown. Isolate code branches on disk with separate directories or `ExplorationPool` checkouts as needed.
+- `step_models`: Pydantic schemas attached to a `BaseAgent`. ForeRSI exposes the active schema as a loopback MCP tool for that turn, validates the submission, and returns the typed object to `await agent.ask(...)`.
 
 ## Write and run a workflow
 
@@ -147,9 +147,9 @@ Launch it from the same directory by passing `module:ClassName` (or a file path)
 forersi --session review-1 --workflow review_workflow:ReviewWorkflow --task task.md
 ```
 
-ForeRSI opens the terminal workspace focused on Author, runs the implementation turn, and wakes Reviewer in the background with the draft summary. Once Reviewer approves, `run_workflow` returns `None` and the session finishes as completed. Returning `WorkflowState.STOPPED` instead saves the checkpoint so you can continue later with `forersi resume`.
+ForeRSI opens the terminal workspace focused on Author, runs the implementation turn, and wakes Reviewer in the background with the draft summary. Once Reviewer approves, `run_workflow` returns `None` and the session completes. Returning `WorkflowState.STOPPED` saves the checkpoint so you can continue later with `forersi resume`.
 
-Each `BaseAgent` subclass can also set `activity_kind` (default `"working"`) so active-runtime progress charts order and color member activity lanes without hardcoding role names:
+Each `BaseAgent` subclass can set `activity_kind` (default `"working"`) so active-runtime progress charts order and color member lanes without hardcoding role names:
 
 | `activity_kind` | Typical role responsibility |
 | --- | --- |
@@ -189,7 +189,7 @@ super().__init__(
 )
 ```
 
-Keyword-only parameters bound in `register_agent_tool` (`author=self`) stay in Python, so the model sees only `note: str` in the MCP tool schema. Raising `ToolError` asks the agent to fix its arguments and retry in the same turn, and standard validation, lookup, or OS errors raised inside `register_agent_tool` convert automatically with their exception class and message intact.
+Keyword-only parameters bound in `register_agent_tool` (`author=self`) stay in Python, so the model sees only `note: str` in the MCP tool schema. Raising `ToolError` asks the agent to fix its arguments and retry in the same turn. Standard validation, lookup, or OS errors raised inside the handler convert automatically with their exception class and message intact.
 
 ## Where to write files
 
@@ -197,22 +197,35 @@ Keyword-only parameters bound in `register_agent_tool` (`author=self`) stay in P
 
 - `self.session_directory`: User-facing deliverables and reports under `<output-dir>/<session>/`.
 - `self.workflow_runtime_directory`: Internal workflow checkpoints under `<session>/runtime/workflow/`.
-- `self.shared_cache`: Cloned repositories (`SharedCache.repos_dir`), unpacked full-text papers (`SharedCache.literature_dir`), weights, and build caches shared across sessions. Running `forersi delete` removes the session directory and isolated session working directory while keeping `self.shared_cache`.
+- `self.shared_cache`: Cloned repositories (`SharedCache.repos_dir`), unpacked full-text papers (`SharedCache.literature_dir`), weights, and build caches shared across sessions. Running `forersi delete` removes the session and isolated working directories while keeping `self.shared_cache`.
 
-By default, agent panes start in an isolated `self.agent_working_directory` inside the ForeRSI state directory so parent repositories' `AGENTS.md` or `CLAUDE.md` instructions do not leak into task runs, while `self.working_directory` points to the host launch directory for relative path resolution and workspace provisioning. Set `binds_launch_repository_cwd = True` on a `BaseWorkflow` subclass only when agents are meant to work directly inside the launch repository and inherit its instructions, as `forersi-maintain` does.
+Agent panes start in an isolated `self.agent_working_directory` inside the ForeRSI state directory so parent repositories' `AGENTS.md` or `CLAUDE.md` rules do not leak into task runs, while `self.working_directory` stays at the host launch directory.
 
-When passing large artifacts or evaluations between workgroups, write them to files on disk and pass the file path in the next prompt rather than pasting long transcripts into chat history. Loopback MCP tools, `delegate_subagent`, and Pi's native tool hook fold outputs above 16 KB inline to head lines, middle diagnostics, and tail lines while saving full logs under `<session>/runtime/tool_outputs/` (retaining up to 128 files or 64 MB), while Codex, Claude Code, and Antigravity pair loopback MCP folding with their native CLI shell output caps.
+Set `binds_launch_repository_cwd = True` on a subclass only when agents work directly inside the launch repo and inherit its instructions, as `forersi-maintain` does.
 
-Once a unit of work settles at a clean step boundary, call `await author.rotate_conversation_if_needed()` (or `retire_agent_onto_successor_seat` on pooled seats). ForeRSI auto-compacts at 512,000 tokens, keeps conversations alive across uncompacted turns and after the first compaction (never cutting mid-window on TTL expiry) so prompt KV caches stay warm, and rotates onto a `-2` or `-3` successor seat with lossless raw-archive handoff only after two auto-compactions have fired and context usage rebounds to the 55% high-water mark (decoupling seat shift rotation from candidate non-adoption and keeping active nodes, worktrees, and in-flight experiments bound to the logical seat). After any same-window compaction below the rotation threshold, ForeRSI appends a plain-language tail reminder pointing the agent to its full raw transcript and core anchor files so it re-reads firsthand context from start to finish without touching the cached system prefix. Anchor turns (Turn 1, post-2-compaction 55% boundary rotation, model-quota failover, and task updates) deliver a single-source Turn-1 briefing under 12 KB with stable prefix bytes pointing directly to the latest 3 shifts' lossless raw transcripts, the shift directory index, and persistent working registers, whereas in-place credential switches and `preempt_steer` preserve the live session without re-injecting `Turn1Briefing`. `Checker` blind reviews remain zero-context and `kick_and_respawn` isolates poisoned reasoning:
+Write large artifacts or evaluation logs to disk and pass their path between workgroups instead of pasting transcripts into chat. Loopback MCP tools, `delegate_subagent`, and Pi's native hook fold outputs over 16 KB inline and save full logs under `<session>/runtime/tool_outputs/` (retaining up to 128 files or 64 MB). Codex, Claude Code, and Antigravity pair loopback MCP folding with their native CLI shell caps.
+
+### Context compaction and seat rotation
+
+At clean step boundaries, call `await author.rotate_conversation_if_needed()` (or `retire_agent_onto_successor_seat` on pooled seats). ForeRSI auto-compacts at 512,000 tokens and keeps conversations warm across uncompacted turns and after the first compaction, never cutting mid-window on TTL expiry.
+
+Rotation onto a `-2` or `-3` successor seat happens only after two auto-compactions fire and context usage rebounds to the 55% high-water mark. Rotation is decoupled from candidate non-adoption, keeping active nodes, worktrees, and in-flight experiments bound to the logical seat.
+
+Anchor turns (Turn 1, 55% boundary rotation, model-quota failover, and task updates) deliver a single-source Turn-1 briefing under 12 KB with stable prefix bytes. In-place credential switches and `preempt_steer` preserve the live session without re-injecting `Turn1Briefing`, `Checker` reviews stay zero-context, and `kick_and_respawn` isolates drifted reasoning:
 
 | Lifecycle transition | Persisted files under `<session>/runtime/` | What carries forward |
 | --- | --- | --- |
-| Same-window auto-compaction (`< 2` compactions or `< 55%` refill) | Active raw transcript under `harnesses/` + `workflow/heritage/<workgroup>--<seat_base>_index.md` | Same-window KV prefix stays untouched; a plain-language tail note points to the full raw transcript, active `operator_intent.md`, and working register so the agent re-reads firsthand context from start to finish |
-| Post-2-compaction 55% boundary rotation or model-quota failover | Latest 3 shifts' raw transcripts under `harnesses/`, `workflow/heritage/<workgroup>--<seat_base>_index.md`, `registers/<seat>.md` | Zero lossy handoff summaries: direct full-read paths to the latest 3 shifts' raw transcripts, a chronological index for browsing earlier shifts on demand, complete seat register (with its protected bottom scratchpad section), and `< 12 KB` single-source live pointers |
+| Same-window auto-compaction (`< 2` compactions or `< 55%` refill) | Active raw transcript under `harnesses/` + `workflow/heritage/<workgroup>--<seat_base>_index.md` | System KV prefix stays untouched; a plain-language tail note points to the full raw transcript, active `operator_intent.md`, and working register so the agent re-reads firsthand context |
+| Post-2-compaction 55% boundary rotation or model-quota failover | Latest 3 shifts' raw transcripts under `harnesses/`, `workflow/heritage/<workgroup>--<seat_base>_index.md`, `registers/<seat>.md` | Direct full-read paths to the latest 3 shifts' lossless raw transcripts, a chronological index for earlier shifts on demand, complete seat register (with protected bottom scratchpad), and `< 12 KB` live pointers |
 
 ## Extend `TaskDefaultWorkflow`
 
-If your domain fits parallel exploration, benchmark evaluation, and blind promotion, subclass `TaskDefaultWorkflow` instead of writing worker pools from scratch. Subclasses inherit the 5-step nonlinear `Explorer` StateGraph (`STUDY <-> SELECT_DIRECTION <-> WORK <-> AWAIT_EXPERIMENT`, with `WORK -> BLIND_CHECK -> SELECT_DIRECTION | WORK | STUDY` as the sole exit gate) plus dual-engine primary research across mounted `knowledge/` packages (reading full nine-section `<category>/<slug>.md` articles and `<category>/<slug>/` companion scripts beyond `index.md`) and external repositories or papers cached in `SharedCache`. Every role treats knowledge articles, companion probes, skills, papers, upstream or vendor libraries, and prior records as falsifiable hypotheses verified against current code; whenever a settled node disproves a cited knowledge card, `sidecar-knowledge-live` wakes asynchronously right away to revise or delete that card in place instead of waiting for a full curation batch. Breaking ceilings relies equally on first-principles modeling from problem structure and raw error cases, clean architectural simplification or rebuilds from a clean parent or `#0`, combining complementary wins across branches, and lock-free `STUDY` research. In `SELECT_DIRECTION`, each branch writes a plain-human plan and expectation (`description` / `expected_outcome`), picks any settled parent anchor (`#0`, current leader, historical node, multi-parent merge, or greenfield root), and enters `WORK` with an isolated CoW checkout. Inside `WORK`, explorers test risky assumptions cheaply when practical (without a rigid mandatory pre-coding slice ritual), queue verification questions via `submit_experiment`, read complete raw logs and `artifacts/` on return, and route every acceptance or retirement through `submit_for_check` (`BLIND_CHECK`) so independent `Checker` writes the official node conclusion and expectation reconciliation. Retired checkouts are reclaimed automatically after exporting `workspace.patch`. `ExplorationPool` renders a structured `record.md` under 8 KB directly from SQLite and projects the whole-tree causal overview table into `explorations/exploration_map.md`. Subclasses also inherit open-queue `Experimenter` orchestration with per-seat `runtime/eval/workers/<seat>/` workspaces, multi-label `ExperimentResultRecord` reporting via `submit_result`, and physical `<output-dir>/.private_eval/<session>/` (`private_eval_dir`) holdout isolation while letting you layer domain prompts, knowledge packages, and validation hooks in a small package:
+If your domain fits parallel exploration, benchmark evaluation, and blind promotion, subclass `TaskDefaultWorkflow` instead of building worker pools from scratch. Subclasses inherit the full exploration and evaluation runtime while letting you layer domain prompts, knowledge packages, and validation hooks:
+
+- Nonlinear 5-step `Explorer` StateGraph: Runs `STUDY <-> SELECT_DIRECTION <-> WORK <-> AWAIT_EXPERIMENT`, with `WORK -> BLIND_CHECK` as the sole exit gate. Branches open isolated CoW checkouts from any settled parent (`#0`, a frontier mature node, a historical node, a multi-parent merge, or a greenfield root) and reclaim checkouts after exporting `workspace.patch`.
+- Dual-engine primary research: Combines mounted nine-section `knowledge/` articles (plus `<category>/<slug>/` probes) with external repos and papers in `SharedCache`. Every role treats cards, skills, papers, vendor libraries, and prior records as falsifiable hypotheses; whenever a settled node disproves a cited card, `sidecar-knowledge-live` wakes immediately to revise or delete it in place.
+- First-principles modeling and clean rebuilds: Combines problem-structure modeling, architectural simplification from a clean parent or `#0`, cross-branch synthesis, and lock-free `STUDY` research. Inside `WORK`, explorers probe risky assumptions cheaply, queue experiments via `submit_experiment`, read raw logs and `artifacts/`, and route all acceptances or retirements through independent `Checker`.
+- Single-source SQLite lineage: `ExplorationPool` renders a structured `record.md` under 8 KB directly from `lineage.sqlite3` and projects the whole-tree overview into `explorations/exploration_map.md`.
 
 ```python
 from pathlib import Path
@@ -254,17 +267,35 @@ class KernelTaskWorkflow(TaskDefaultWorkflow):
             raise WorkflowValidationError("Include a concise measured outcome summary.")
 ```
 
-Templates in `PACKAGE_DIR / "prompts"` override named blocks from `task-default` via `{% extends "task-default/explorer/work.j2" %}` (or `study.j2` / `select_direction.j2`). Built-in Screen-1 briefings and hot indexes summarize frontier line-count deltas against `#0`, largest modified module sizes, evaluation turnaround ratios, active search-tree cadence settings in `TaskConstraints`, candidate expected net gains over their strongest parent, unabsorbed stepping stones awaiting synthesis, top unclosed bottleneck shares, and verified dead-end triples.
+Templates in `PACKAGE_DIR / "prompts"` override named blocks from `task-default` via `{% extends "task-default/explorer/work.j2" %}` (or `study.j2` / `select_direction.j2`).
 
-`Experimenter` seats own evaluation orchestration directly inside per-seat `runtime/eval/workers/<seat>/` directories (isolated writes, peer-readable, and direct peer messaging when running multiple seats). Each seat inspects the full queue with `list_experiment_queue()`, runs single candidates, concurrent batches, or tiered fast-then-full checks as the workload demands, schedules its own check-in timer (`schedule_checkin`) while background jobs run so stalled or clearly failing runs stop early, and sleeps at zero tokens when idle. Every `submit_result(...)` call appends a verdict-free `ExperimentResultRecord` under a free-form `label` into `lineage.sqlite3` and wakes the owning `Explorer` immediately; for tasks with a blind holdout set, per-item raw logs live outside `<session>` under `<output-dir>/.private_eval/<session>/` (`private_eval_dir`, visible only to `Experimenter`, `Checker`, and `Watchdog`) while aggregate metrics and checks remain open to `Explorer`. Pausing a session (including `--pause-after-cost`) leaves running background experiments and warm services untouched; only explicit stop or deletion runs optional per-seat `cleanup.sh` scripts. Aligned canonical evaluation and cross-family blind review remain mandatory before any derived node adopts global `mature` conditions, while non-scalar or stepping-stone wins promote with `adopted_conditions=[]`.
+Built-in Turn-1 briefings and hot indexes summarize frontier line-count deltas against `#0`, largest modified modules, evaluation turnaround ratios, and `TaskConstraints` cadence settings. They also surface expected gains over strongest parents, unabsorbed stepping stones, top unclosed bottlenecks, and verified dead-end triples.
 
-Candidates that verify an orthogonal sub-module gain on an older parent after a sibling trunk advances, fix a verified correctness or evaluation bug, add reusable evaluation tooling, or establish a clean higher-ceiling solver foundation promote to `mature` with empty `adopted_conditions` as stepping stones. Both `starting_anchors` and `explorations/exploration_map.md` surface diverse mature anchors alongside unabsorbed stepping stones and reconstructible retired nodes until a new mature trunk merges them.
+### Evaluation orchestration and stepping stones
 
-Base submission hooks check parent anchors, released hardware resources, non-empty `artifacts/` directories on valid measurements, and valid-backed adopted conditions before calling your overrides. Call `super()` first and raise `WorkflowValidationError` to ask an agent to fix invalid arguments in the same turn; unexpected runtime exceptions roll back a live-switched workflow overlay to the previous verified snapshot in under 1 ms.
+`Experimenter` seats own benchmark orchestration inside per-seat `runtime/eval/workers/<seat>/` workspaces (isolated writes, peer-readable, with direct peer messaging). Each seat reads the full queue with `list_experiment_queue()`, runs single jobs, concurrent batches, or tiered fast-then-full checks, schedules `schedule_checkin` self-checks during background runs, and sleeps at zero tokens when idle.
+
+Every `submit_result(...)` call appends a verdict-free `ExperimentResultRecord` under a free-form `label` into `lineage.sqlite3` and wakes the owning `Explorer` immediately.
+
+For tasks with a blind holdout set, per-item raw logs live outside `<session>` under `<output-dir>/.private_eval/<session>/` (`private_eval_dir`, visible only to `Experimenter`, `Checker`, and `Watchdog`), while aggregate metrics stay open to `Explorer`.
+
+Pausing a session (including `--pause-after-cost`) leaves running background experiments and warm services untouched; only explicit stop or deletion runs optional per-seat `cleanup.sh` scripts. Adopting global `mature` conditions requires aligned canonical evaluation and cross-family blind review.
+
+Stepping-stone wins promote to `mature` with empty `adopted_conditions` without overwriting the top canonical benchmark node. This covers orthogonal sub-module gains verified on an older parent, verified bug or eval-fidelity fixes, reusable evaluation tooling, and clean higher-ceiling solver foundations.
+
+Both `starting_anchors` and `explorations/exploration_map.md` surface unabsorbed stepping stones and reconstructible retired nodes until a new trunk merges them.
+
+Base submission hooks check parent anchors, released hardware resources, non-empty `artifacts/` on valid measurements, and valid-backed adopted conditions before calling your overrides. Call `super()` first and raise `WorkflowValidationError` for same-turn retries; unexpected runtime exceptions roll back a live-switched workflow overlay to its previous verified snapshot in under 1 ms.
 
 ### Bundle skills and knowledge packages
 
-Declare optional skills and read-only knowledge packages on any `BaseWorkflow` subclass, or pass `--skill` and `--knowledge` on the CLI. Knowledge packages under `knowledge/` and `local/knowledge/` pair `index.md` with nine-section cognitive articles at `<category>/<slug>.md`, while companion source coordinates (`code_refs.md`), multi-file implementations, 15-second probes, and private local overlays live in the matching `<category>/<slug>/` directory (see the [Knowledge Guide](../knowledge/README.md)). Across live curation, distillation, and external surveys, `sidecar-knowledge-*` mounts `general/research-and-learning` meta-knowledge by default, recording exact measurement provenance in Section 5 while parameterizing host constants and stratifying cross-platform applicability into three tiers in Sections 2 and 6. ForeRSI snapshots mounted packages and merged local overlays into `<session>/runtime/knowledge/`, keeping them separate from the live `<session>/knowledge/` folder curated by `sidecar-knowledge-live`:
+Declare optional skills and read-only knowledge packages on any `BaseWorkflow` subclass, or pass `--skill` and `--knowledge` on the CLI.
+
+Knowledge packages under `knowledge/` and `local/knowledge/` pair `index.md` with nine-section articles at `<category>/<slug>.md`. Companion scripts, source coordinates (`code_refs.md`), 15-second probes, and local overlays live in `<category>/<slug>/` (see the [Knowledge Guide](../knowledge/README.md)).
+
+Across live curation, distillation, and external surveys, `sidecar-knowledge-*` mounts `general/research-and-learning` meta-knowledge by default. It records exact measurement provenance in Section 5 while parameterizing host constants and separating cross-platform applicability into three tiers in Sections 2 and 6.
+
+ForeRSI snapshots mounted packages and merged local overlays into `<session>/runtime/knowledge/`, keeping them separate from the live `<session>/knowledge/` folder curated by `sidecar-knowledge-live`:
 
 | Capability | Class attribute or hook | Runtime behavior |
 | --- | --- | --- |
@@ -289,11 +320,13 @@ Token usage and cost roll up into the parent session automatically, and the chil
 
 ## Check workflow contracts
 
-Before starting a multi-hour session, verify your workflow package, task file, and any `--reference` sessions with `forersi check`. Layer 1 finishes in under a second at zero LLM tokens, checking `StateGraph` reachability and reset-origin liveness, `.j2` template syntax, links, and block overrides, live FastMCP tool schemas, and package hygiene (`__all__` exports, orphan `__pycache__` directories, and knowledge trees).
+Before starting a multi-hour session, verify your workflow package, task file, and `--reference` sessions with `forersi check`. Layer 1 finishes in under a second at zero LLM tokens, validating `StateGraph` reachability and reset-origin liveness, `.j2` template syntax and block overrides, live FastMCP schemas, and package hygiene (`__all__`, orphan `__pycache__`, and knowledge trees).
 
-Layer 2 starts a zero-history read-only reviewer and passes the real on-disk workflow Python modules, `.j2` templates, inherited base packages, companion sidecars, coupled inner task workflow (for `rsi-default`), `--task`, and `--reference` directories directly through read-only tool permissions without copying files or modifying `--output-dir` or `--reference`. The reviewer reads complete source files firsthand to catch concurrency races, state-machine deadlocks, rollback or isolation gaps, prompt-to-code contradictions, and principle violations.
+Layer 2 starts a zero-history read-only reviewer with direct access to on-disk workflow Python modules, `.j2` templates, inherited bases, companion sidecars, coupled inner workflows (`rsi-default`), `--task`, and `--reference`.
 
-Run a full pre-flight check or add `--static-only` in CI hooks for the zero-token static check. Use `--timeout` to cap wall-clock seconds, `--budget` on `pi` to cap estimated USD spend, or `--allow-risk` after reviewing conditional `RISK` findings:
+Nothing is copied or modified under `--output-dir` or `--reference`. The reviewer reads complete source files to catch concurrency races, deadlocks, rollback or isolation gaps, prompt-to-code contradictions, and principle violations.
+
+Run a static check in CI with `--static-only`, or run the full walkthrough with optional `--timeout`, `--budget` (on `pi`), or `--allow-risk` after reviewing conditional `RISK` findings:
 
 ```bash
 forersi check --workflow ./my_workflow --static-only
@@ -301,7 +334,7 @@ forersi check --workflow ./my_workflow --task task.md --timeout 600 --budget 0.5
 forersi check --workflow ./my_workflow --task task.md --allow-risk
 ```
 
-The Layer 2 output prints a three-pillar verdict table with token and USD estimates to standard output and saves the full report under `check-reports/` in the ForeRSI state directory:
+Layer 2 prints a three-pillar verdict table with token and USD estimates to stdout and saves the full report under `check-reports/` in the ForeRSI state directory:
 
 | Outcome | Exit code | Meaning |
 | --- | --- | --- |

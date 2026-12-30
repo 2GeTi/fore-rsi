@@ -127,7 +127,7 @@ forersi --session my-serving \
 
 启动自有任务时重点确认以下四项：
 
-- 选对 `--workflow`：省略 `--workflow` 默认运行双层 `rsi-default`，无需额外的外层冷启动推理开销即可直接拉起内层任务会话，内层健康推进期外层保持 0 Token 休眠，仅在浮现流程瓶颈或整波结算时唤醒改进工作流。需要纯单层直跑时，代码工程、算法竞赛与表格建模传 `--workflow task-default`，大模型推理优化传 `--workflow task-inference` 并自动挂载内置五项推理加速技能。
+- 选对 `--workflow`：省略 `--workflow` 默认运行双层 `rsi-default`，无需额外的外层冷启动推理开销即可直接拉起内层任务会话，内层健康推进期外层保持 0 Token 休眠，仅在浮现流程瓶颈或整波结算时唤醒改进工作流（也可传 `--attach-inner <会话>` 让新开的第二层直接接管一个跑到一半的底层任务会话，无需从头重跑）。需要纯单层直跑时，代码工程、算法竞赛与表格建模传 `--workflow task-default`，大模型推理优化传 `--workflow task-inference` 并自动挂载内置五项推理加速技能。
 - 写好 `my-task.md`：写清目标指标与不可退让的公平边界、结果写入 `$ARTIFACTS_DIR` 的评测命令、本地显卡配额或通过免密 `ssh` 与 `rsync` 驱动远端常驻容器的方式，以及角色并发和时长或费用预算（见[编写任务说明](docs/guide_zh.md#编写任务说明)与[示例任务](tasks/README_zh.md)）。
 - 挂载技能与知识包：在命令行传入 `--skill` 或 `--knowledge` 指定目录路径，或指定放在 Git 忽略目录 `local/skills/`、`local/knowledge/` 及用户配置目录里的名称，ForeRSI 会将它们快照进会话 `runtime/skills/` 与 `runtime/knowledge/`（见[挂载自定义与私有技能](docs/guide_zh.md#挂载自定义与私有技能)与[挂载自定义与私有知识包](docs/guide_zh.md#挂载自定义与私有知识包)）。
 - 单队列多方向开 `--elastic-slots`：多条 `Explorer` 探索分支共用单台实验机或单个远端容器排队评测时，加上 `--elastic-slots` 允许角色在前序分支等待评测期间扩展至最高 2 倍槽位继续写新方案，防止实验排队堵住探索。
@@ -153,7 +153,7 @@ SESSION       WORKFLOW     WORKFLOW_STATE  TERMINAL_SERVER
 house-prices  rsi-default  running         running
 ```
 
-当会话因触达时长、美元（默认 `$80`）或 Token 预算上限暂停时，执行 `forersi --session house-prices` 打开面板点击顶部提示栏的 `[+2h 并恢复]` 或 `[+$80 并恢复]`（或按 `b` 修改预算上限）。想开启新一轮会话并只读继承上一轮已验证的前沿节点时，传入 `--reference house-prices`。
+当会话因触达时长、美元（默认 `$80`）或 Token 预算上限暂停时，执行 `forersi --session house-prices` 打开面板点击顶部提示栏的 `[+2h 并恢复]` 或 `[+$80 并恢复]`（或按 `b` 修改预算上限）。传入 `--ssh <主机>` 可将远端服务器上的运行会话流式渲染到本机终端工作区，传入 `--pause-after-cost <美元>` 可按增量花费自动暂停复核，传入 `--reference house-prices` 可开启新一轮会话并只读继承上一轮已验证的前沿节点。
 
 正式启动长任务前，可用 `forersi check` 做半秒级零 Token 静态检查或只读源码走查，核对工作流状态图、工具签名与模板（`--timeout` 与 `--budget` 参数见 [CLI 参考](docs/cli_zh.md)）：
 
@@ -189,7 +189,7 @@ ForeRSI 把自主改进拆成三个衔接的层次，并从效果（目标指标
 | Coordinator | 会话入口 | 解析任务目标与约束，运行中调整团队规模与预算，转达用户指令 |
 | Explorer | 探索池 | 调研外部一手源码与已挂载知识，在独立工作区用探针核验假设，对照测量数据结项 |
 | Checker | 独立审查 | 在全新上下文中独立核对基线、代码改动、评测一致性、知识修订与任务结束条件 |
-| Experimenter | 实验池 | 管理共享硬件槽位，执行评测并核实进程与设备清理干净 |
+| Experimenter | 实验池 | 主动演进评测基建、统筹全局需求调度以打满共享硬件槽位、按需调研高效评测与复用方案，并核实进程与设备清理干净 |
 | Watchdog | 全程巡检 | 在物理进度异常时唤醒，核对代码改动与退出码，向健康槽位同步客观事实，打断跑偏回合以干净交接书重开，并修正无效测量记录 |
 | Knowledge | 知识池 | 基于一手源码与实验轨迹提炼经核验的九小节知识文章，写时原地修订或删除已被推翻的旧结论，并异步主动拓荒未覆盖主瓶颈 |
 

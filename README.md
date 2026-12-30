@@ -127,7 +127,7 @@ forersi --session my-serving \
 
 Four choices shape how your run executes:
 
-- Choose a workflow: Omit `--workflow` to run default two-layer `rsi-default`, which launches the inner task session with zero outer cold-start LLM overhead and keeps outer supervision asleep at 0 tokens unless workflow-level friction or a full settled wave wakes it. Pass `--workflow task-default` for single-layer coding, competition, or ML tasks, or `--workflow task-inference` for single-layer LLM serving optimization where built-in inference skills mount automatically.
+- Choose a workflow: Omit `--workflow` to run default two-layer `rsi-default`, which launches the inner task session with zero outer cold-start LLM overhead and keeps outer supervision asleep at 0 tokens unless workflow-level friction or a full settled wave wakes it (pass `--attach-inner <session>` to adopt an existing mid-run Layer-1 session directly without restarting it). Pass `--workflow task-default` for single-layer coding, competition, or ML tasks, or `--workflow task-inference` for single-layer LLM serving optimization where built-in inference skills mount automatically.
 - Write `my-task.md`: State the target metric and fairness rules, the evaluation command writing outputs to `$ARTIFACTS_DIR`, local GPU limits or remote SSH plus `rsync` container access, and role concurrency with runtime or USD budgets (see [Write a task](docs/guide.md#write-a-task) and [Example Tasks](tasks/README.md)).
 - Mount skills and knowledge: Pass `--skill` or `--knowledge` with a folder path or a name stored under Git-ignored `local/skills/` and `local/knowledge/` (or your user config directory) so ForeRSI snapshots them into `runtime/skills/` and `runtime/knowledge/` (see [Mount custom and private skills](docs/guide.md#mount-custom-and-private-skills) and [Mount custom and private knowledge](docs/guide.md#mount-custom-and-private-knowledge)).
 - Enable `--elastic-slots` on shared queues: When multiple `Explorer` directions share one bottleneck `Experimenter` rig or remote container, `--elastic-slots` opens up to 2x role slots so new branches keep coding while earlier branches wait for benchmarks.
@@ -153,7 +153,7 @@ SESSION       WORKFLOW     WORKFLOW_STATE  TERMINAL_SERVER
 house-prices  rsi-default  running         running
 ```
 
-When a runtime, USD (default `$80`), or token budget cap pauses a session, reopen `forersi --session house-prices` and click `[+2h & Resume]` or `[+$80 & Resume]` in the top alert bar (or press `b` to edit budgets). To start a fresh round inheriting a prior session's verified frontier nodes read-only, pass `--reference house-prices`.
+When a runtime, USD (default `$80`), or token budget cap pauses a session, reopen `forersi --session house-prices` and click `[+2h & Resume]` or `[+$80 & Resume]` in the top alert bar (or press `b` to edit budgets). Pass `--ssh <host>` to stream a remote server's live session into your local terminal workspace, `--pause-after-cost <USD>` to pause automatically after an incremental spend window, or `--reference house-prices` to start a fresh round inheriting prior frontier nodes read-only.
 
 Before launching a long run, run `forersi check` to verify workflow state graphs, tool schemas, and templates with a sub-second 0-token static check or a read-only source walkthrough (see [CLI Reference](docs/cli.md) for `--timeout` and `--budget` flags):
 
@@ -189,7 +189,7 @@ Six built-in roles divide that work:
 | Coordinator | Session entry | Parses goals and constraints, updates team size and budgets live, and relays user directions |
 | Explorer | Exploration pool | Studies external primary sources and mounted knowledge, probes hypotheses in isolated workspaces, and concludes branches from measurements |
 | Checker | Blind verification | Independently checks baselines, code edits, evaluation parity, knowledge diffs, and stop conditions in a fresh context |
-| Experimenter | Experiment pool | Manages shared hardware slots, runs benchmarks, and confirms processes and devices are released |
+| Experimenter | Experiment pool | Owns evaluation infrastructure, schedules fair concurrent batches to saturate shared hardware slots, researches faster evaluation/serving practices, and confirms processes and devices are released |
 | Watchdog | Session oversight | Wakes on physical progress anomalies to check raw diffs and exit codes, steer healthy slots, reset drifted turns with clean handoff briefings, and repair invalid pool records |
 | Knowledge | Knowledge pool | Synthesizes empirical trajectories and primary sources into verified 9-section articles, prunes disproved claims at write time, and scouts uncovered primary bottlenecks non-blockingly |
 

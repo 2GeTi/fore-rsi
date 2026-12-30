@@ -5,9 +5,11 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 # `sidecar-knowledge-distill`
 
-`sidecar-knowledge-distill` runs a one-shot distillation pass over one or more `--reference` sessions, merging generalizable primary mechanisms and conditioned failure boundaries into a target 5-tier knowledge package and exiting `COMPLETED`.
+`sidecar-knowledge-distill` runs a one-shot pass over one or more `--reference` sessions, consolidates reusable mechanisms and conditioned failure boundaries into a target knowledge package, and exits `COMPLETED`.
 
-## Launch
+## Quick start
+
+Distill findings from a completed session into a local package:
 
 ```bash
 forersi run --workflow sidecar-knowledge-distill \
@@ -15,7 +17,8 @@ forersi run --workflow sidecar-knowledge-distill \
   --task "Distill reusable KV-cache and kernel mechanisms into local/knowledge/inference"
 ```
 
-## Responsibilities
+## How it works
 
-- Primary-source synthesis: Mounts `general/research-and-learning` meta-knowledge plus any domain packages snapshotted on `--reference` sessions, inspecting workspace source modules, patches, raw `artifacts/`, `experiment_report.json`, raw transcripts, and cached repos/papers first before cross-checking `<ref>/knowledge/` cards or `record.md` summaries.
-- Private-draft incremental publishing and recursive indexing: Edits inside `runtime/workflow/draft/` targeting the 5-tier directory declared via `submit_task(output_dir=...)`, queries `search_knowledge` to merge/rewrite overlapping cards and delete obsolete/disproved ones (overwriting `code_refs.md` in place), splits crowded directories past roughly 30 to 50 cards into topic subdirectories, blocks machine-local path leaks on public packages while supporting `local/knowledge/<pkg>/<dir/...>/<slug>/` companion overlays, incrementally rebuilds recursive `index.md` files, verifies path safety and relative link existence, and publishes atomically into the target package.
+- Primary evidence first: Mounts `general/research-and-learning` plus domain packages snapshotted on the reference sessions. `knowledge-1` inspects workspace modules, patches, raw `artifacts/`, `experiment_report.json`, transcripts, and cached papers before reading prior cards or `record.md`.
+- Deduplication and structure: Inside `runtime/workflow/draft/`, it queries `search_knowledge` to merge overlapping cards, retire obsolete entries, overwrite `code_refs.md` in place, and split directories past 30 to 50 cards into topic subdirectories.
+- Scoped atomic publishing: Targets the package declared via `submit_task(output_dir=...)`, blocks machine-local path leaks in public packages while supporting `local/knowledge/` companion overlays, rebuilds recursive `index.md` files, verifies path and relative-link safety, and publishes atomically.

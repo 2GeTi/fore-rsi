@@ -3,14 +3,21 @@ SPDX-License-Identifier: Apache-2.0
 SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 -->
 
-# `sidecar/knowledge`: Three-Mode Living Wiki Sidecars
+# `sidecar/knowledge`
 
-ForeRSI's three knowledge workflows share one sole writer (`knowledge-1`) and pure-Markdown nine-section knowledge packages without YAML frontmatter, binary files, or OS symlinks. Each package supports an arbitrary-depth recursive directory tree (`<category>/<slug>.md` or `<domain>/<subdomain>/<topic>/<slug>.md`, with sibling `<slug>/` treated as a companion directory that never receives an `index.md`). `rebuild_knowledge_index()` maintains a compact `index.md` in every non-companion directory (listing only direct subdirectories with recursive card counts and one-line summaries plus direct cards, staying 2 to 5 KB per file even at 100,000 cards when directories split into subtopics past roughly 30 to 50 cards) while keeping public `knowledge/<pkg>/` and private `local/knowledge/<pkg>/` overlays cleanly isolated (and never auto-injecting a session's `<session>/knowledge/` into new tasks).
+ForeRSI's three knowledge sidecars share one sole writer (`knowledge-1`) and pure-Markdown nine-section packages without YAML frontmatter, binary files, or OS symlinks.
 
-`knowledge-1` edits strictly inside a private draft workspace (`runtime/workflow/draft/`), keeping warm drafts synced incrementally across turns (preserving unfinished drafts across restarts without copying untouched files) and publishing changed cards plus their ancestor `index.md` chain atomically via temp-file replacement on `submit_knowledge_turn`. A local derived SQLite FTS5 + BM25 cache stored outside Git (`<session>/runtime/cache/knowledge_fts.sqlite3` or `<XDG_CACHE_HOME>/forersi/knowledge-fts/`) powers the read-only `search_knowledge` MCP tool for millisecond pre-write deduplication and ranked card lookup. Disk validation enforces path safety and relative link existence incrementally on changed paths or across full trees, while `Watchdog` spot-checks published cards asynchronously against primary evidence.
+## Modes
 
-| Workflow | Guide | Mode and target output |
+| Workflow | Guide | Purpose |
 | --- | --- | --- |
-| `sidecar-knowledge-live` | [live/README.md](live/README.md) | Non-blocking background living-wiki sidecar attached across `task-*`, `rsi-default`, and `forersi-maintain` (or standalone with `--reference`): runs an async opening pioneer pass once `#0` settles, then wakes gently on a periodic timer or direct teammate/`Watchdog` messages |
-| `sidecar-knowledge-distill` | [distill/README.md](distill/README.md) | One-shot post-session distillation consolidating transferable primary mechanisms and conditioned failure boundaries from `--reference` sessions into an explicit 5-tier `output_dir` package |
-| `sidecar-knowledge-survey` | [survey/README.md](survey/README.md) | One-shot two-stage survey (`SURVEY_AND_SCREEN` then `AUTHOR_KNOWLEDGE`) synthesizing official specs, cloned repos, and unpacked full-text papers into a target package |
+| `sidecar-knowledge-live` | [live/README.md](live/README.md) | Background living-wiki sidecar for active runs or read-only `--reference` sessions; runs an opening pass after `#0` settles, then wakes on a gentle timer or direct messages |
+| `sidecar-knowledge-distill` | [distill/README.md](distill/README.md) | One-shot post-session distillation consolidating reusable mechanisms and conditioned failure boundaries from `--reference` sessions into a target package |
+| `sidecar-knowledge-survey` | [survey/README.md](survey/README.md) | One-shot two-stage survey synthesizing official specifications, cloned repositories, and full-text papers into a target package |
+
+## Shared storage and publishing
+
+- Recursive directory tree: Packages store cards at any topic depth (`<category>/<slug>.md` or deeper subdirectories) with optional `<slug>/` companion folders. `rebuild_knowledge_index()` maintains a compact `index.md` in every non-companion directory, splitting topics cleanly past 30 to 50 cards.
+- Public and private isolation: Public `knowledge/<pkg>/` packages and private `local/knowledge/<pkg>/` overlays stay cleanly separated. Session outputs under `<session>/knowledge/` never auto-inject into new tasks.
+- Private draft publishing: `knowledge-1` edits inside `runtime/workflow/draft/` across turns and calls `submit_knowledge_turn` to rebuild affected ancestor `index.md` files, verify path and relative-link safety, and publish atomically.
+- Local search and oversight: A derived SQLite FTS5 cache outside Git powers the read-only `search_knowledge` tool for fast deduplication and lookup. `Watchdog` spot-checks published cards asynchronously against primary evidence.
