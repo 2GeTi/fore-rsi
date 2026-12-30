@@ -33,4 +33,4 @@ Wheel-packaged reference for fresh-context blind verification (`Checker`) across
 
 ## 3. Four-Field Verdict Contract
 
-- Submit `next_step` (`select_direction`, `work`, or `study`), `outcome` (`accept`, `retire`, or `revise`), `feedback` (persisted on disk for the Explorer and later re-review rounds without hidden holdout leakage), and `reason` (firsthand on-disk evidence and official conclusion).
+- Submit `next_step` (`select_direction`, `reflect`, `work`, or `study`), `outcome` (`accept`, `retire`, or `revise`), `feedback` (persisted on disk for the Explorer and later re-review rounds without hidden holdout leakage), and `reason` (firsthand on-disk evidence and official conclusion).

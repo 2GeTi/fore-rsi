@@ -493,9 +493,14 @@ def format_session_snapshot(
         lines.append(f"Eval workers dir: `{snapshot.eval_workers_dir}`")
     if snapshot.private_eval_dir is not None:
         lines.append(f"Private holdout eval dir (restricted): `{snapshot.private_eval_dir}`")
-    if include_spend and snapshot.checker_review_history_dir is not None:
+    exploration_map_path = (
+        snapshot.session_directory / "explorations" / "exploration_map.md"
+    ).resolve()
+    if exploration_map_path.is_file():
+        lines.append(f"Global exploration map (full DAG & slice table): `{exploration_map_path}`")
+    if snapshot.checker_review_history_dir is not None:
         lines.append(f"Checker verdict history dir: `{snapshot.checker_review_history_dir}`")
-    if include_spend and snapshot.session_knowledge_dir is not None:
+    if snapshot.session_knowledge_dir is not None:
         lines.append(f"Session knowledge dir: `{snapshot.session_knowledge_dir}`")
 
     live_members = [m for m in snapshot.members if m.state != "retired"]
@@ -506,7 +511,7 @@ def format_session_snapshot(
             step_clause = f" step={m.step}" if m.step else ""
             sub_clause = f" [{m.subworkflow}]" if m.subworkflow else ""
             tx_clause = ""
-            if include_spend and m.transcript_path:
+            if m.transcript_path:
                 tx_file = Path(m.transcript_path)
                 if transcript_text_view_dir is not None and tx_file.is_file():
                     text_view, full_raw = materialize_transcript_text_view(
@@ -534,17 +539,29 @@ def format_session_snapshot(
     nodes_to_show: list[NodeSnapshot] = []
     seen_ids: set[str] = set()
     for node in snapshot.nodes:
-        if node.exploration_id == BASELINE_ID or node.exploration_id in focus_set:
+        if (
+            node.exploration_id == BASELINE_ID
+            or node.exploration_id in focus_set
+            or node.status == "mature"
+        ):
             nodes_to_show.append(node)
             seen_ids.add(node.exploration_id)
+    non_mature_added = 0
     for node in reversed(snapshot.nodes):
-        if len(nodes_to_show) >= 12:
+        if non_mature_added >= 10:
             break
         if node.exploration_id not in seen_ids:
             nodes_to_show.append(node)
             seen_ids.add(node.exploration_id)
+            non_mature_added += 1
     if nodes_to_show:
-        lines.append("Key nodes:")
+        omitted = max(0, len(snapshot.nodes) - len(nodes_to_show))
+        header = (
+            f"Key nodes (all mature + active/recent; {omitted} older non-mature in exploration_map.md):"
+            if omitted > 0
+            else "Key nodes:"
+        )
+        lines.append(header)
         for node in nodes_to_show:
             parents = ",".join(f"#{p}" for p in node.parent_ids) if node.parent_ids else "root"
             metric_parts = [

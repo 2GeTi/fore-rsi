@@ -1,0 +1,21 @@
+{#
+SPDX-License-Identifier: Apache-2.0
+SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
+#}
+
+Reflection step (`REFLECT`, lock-free; task charter: `{{ operator_intent_path }}`).
+{% if active_item is defined and active_item %}- Active branch preserved across `REFLECT <-> WORK`: `#{{ active_item.exploration_id }}` ({{ active_item.name }}, workspace `{{ active_workspace_path or active_item.code_workspace_path }}`).
+{% endif %}{% if feedback is defined and feedback %}- Trigger / Checker feedback: {{ feedback }}
+{% endif %}- Global exploration map: `{{ exploration_map_path }}` | Knowledge store: `{{ knowledge_store.directory }}`.
+{% if peer_slot_activities is defined and peer_slot_activities %}- Active peers: {{ peer_slot_activities | join("; ") }}.
+{% endif %}
+
+Pause briefly before coding or pitching the next branch (do not edit workspace files in this step):
+1. Compare what actually happened against what you originally expected: which assumption turned out false, incomplete, or untested before you committed to the branch?
+2. Distill what concrete shift in understanding or verification habit you will apply next (if you disproved a `knowledge/` card or uncovered a trap a teammate is about to hit, notify `knowledge/knowledge-1` or that teammate directly via `send_team_message(scope="member", ...)` right now).
+3. Call `complete_reflection(summary=..., next_step=...)` with a concise plain-language takeaway:
+{% if active_item is defined and active_item %}   - `next_step="work"`: return to `#{{ active_item.exploration_id }}` with a clear structural fix or submit it to `BLIND_CHECK`.
+   - `next_step="study"`: step into lock-free `STUDY` first to verify missing underlying principles or inspect primary sources.
+{% else %}   - `next_step="select_direction"`: move to `SELECT_DIRECTION` with updated judgment.
+   - `next_step="study"`: step into lock-free `STUDY` first to ground key assumptions before pitching the next direction.
+{% endif %}

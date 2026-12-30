@@ -79,6 +79,7 @@ _RUNNING_STEPS = {
     "check_reference_adoption": "Reviewing reference adoption…",
     "adopt_reference": "Reviewing reference adoption…",
     "select_direction": "Selecting direction…",
+    "reflect": "Reflecting…",
     "scope_and_design": "Scoping design…",
     "check_knowledge": "Verifying knowledge cards…",
     "curate_batch": "Curating knowledge…",

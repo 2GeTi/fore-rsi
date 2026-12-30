@@ -148,35 +148,6 @@ def render_proposal_view(details: ProgressDetails, item: ExplorationItem) -> Ren
         parts.extend(_node_subworkflows_section(details, item.exploration_id, ns))
         parts.append(Text(""))
 
-    if checker_text := (item.checker_conclusion or "").strip():
-        rh, re_open = details.collapsible_section_heading(
-            tr("Review conclusion"), section_key="node:checker_conclusion"
-        )
-        parts.append(rh)
-        if re_open:
-            parts.append(
-                DisclosureBody(
-                    MaxWidthBlock(
-                        details.cached_markdown(
-                            localize_system_summary(checker_text, app.language)
-                        ),
-                        max_width=PROSE_MAX_WIDTH,
-                    )
-                )
-            )
-        parts.append(Text(""))
-
-    callouts: list[RenderableType] = []
-    if item.analysis_summary:
-        callouts.append(
-            details.cached_markdown(localize_system_summary(item.analysis_summary, app.language))
-        )
-    norm_c = " ".join(item.causal_notes.split())
-    if norm_c and norm_c not in (
-        " ".join((item.analysis_summary or "").split()),
-        " ".join((item.branch_stop_reason or "").split()),
-    ):
-        callouts.append(details.cached_markdown(item.causal_notes))
     mc = ProseText()
     if item.adopted_conditions:
         _append_meta(
@@ -190,16 +161,47 @@ def render_proposal_view(details: ProgressDetails, item: ExplorationItem) -> Ren
         _append_meta(
             mc, tr("Blocked"), clean_inline_latex(blk), f"bold {COLOR_LAVENDER}", COLOR_LAVENDER
         )
-    if mc:
-        callouts.append(mc)
-    if callouts:
-        ch, ce = details.collapsible_section_heading(
-            tr("Conclusion"), section_key="node:conclusion"
+
+    author_notes: list[RenderableType] = []
+    if item.analysis_summary:
+        author_notes.append(
+            details.cached_markdown(localize_system_summary(item.analysis_summary, app.language))
         )
-        parts.append(ch)
-        if ce:
-            parts.append(DisclosureBody(MaxWidthBlock(Group(*callouts), max_width=PROSE_MAX_WIDTH)))
+    norm_c = " ".join(item.causal_notes.split())
+    if norm_c and norm_c not in (
+        " ".join((item.analysis_summary or "").split()),
+        " ".join((item.branch_stop_reason or "").split()),
+    ):
+        author_notes.append(details.cached_markdown(item.causal_notes))
+
+    checker_text = (item.checker_conclusion or "").strip()
+    if checker_text:
+        rh, re_open = details.collapsible_section_heading(
+            tr("Review conclusion"), section_key="node:checker_conclusion"
+        )
+        parts.append(rh)
+        if re_open:
+            review_blocks: list[RenderableType] = [
+                details.cached_markdown(localize_system_summary(checker_text, app.language))
+            ]
+            if mc:
+                review_blocks.append(mc)
+            parts.append(
+                DisclosureBody(MaxWidthBlock(Group(*review_blocks), max_width=PROSE_MAX_WIDTH))
+            )
         parts.append(Text(""))
+    else:
+        callouts = [*author_notes, *([mc] if mc else [])]
+        if callouts:
+            ch, ce = details.collapsible_section_heading(
+                tr("Conclusion"), section_key="node:conclusion"
+            )
+            parts.append(ch)
+            if ce:
+                parts.append(
+                    DisclosureBody(MaxWidthBlock(Group(*callouts), max_width=PROSE_MAX_WIDTH))
+                )
+            parts.append(Text(""))
 
     dh, de = details.collapsible_section_heading(
         tr("Proposal summary"), section_key="node:proposal_summary"
@@ -228,7 +230,50 @@ def render_proposal_view(details: ProgressDetails, item: ExplorationItem) -> Ren
             parts.append(MaxWidthBlock(pm, max_width=PROSE_MAX_WIDTH, indent="  "))
         parts.extend(_proposal_expected_targets(details, item))
 
+    if (ws_prog := details.cached_workspace_progress(item)) is not None:
+        parts.append(Text(""))
+        wh, we = details.collapsible_section_heading(
+            tr("Live workspace progress"), section_key="node:live_workspace"
+        )
+        parts.append(wh)
+        if we:
+            wp = ProseText()
+            if ws_prog.tracked_files == 0 and ws_prog.untracked_files == 0:
+                wp.append(tr("No workspace file edits yet"), style="dim")
+            else:
+                summary_bits: list[str] = []
+                if ws_prog.tracked_files > 0:
+                    summary_bits.append(
+                        tr("{count} modified (+{ins} / -{dels})").format(
+                            count=ws_prog.tracked_files,
+                            ins=ws_prog.insertions,
+                            dels=ws_prog.deletions,
+                        )
+                    )
+                if ws_prog.untracked_files > 0:
+                    summary_bits.append(
+                        tr("{count} new files").format(count=ws_prog.untracked_files)
+                    )
+                wp.append("  ·  ".join(summary_bits), style=COLOR_BLUE)
+                for pline in ws_prog.preview_lines:
+                    wp.append(f"\n{pline}", style="dim")
+                extra = (ws_prog.tracked_files + ws_prog.untracked_files) - len(
+                    ws_prog.preview_lines
+                )
+                if extra > 0:
+                    wp.append(f"\n{tr('+{count} more files').format(count=extra)}", style="dim")
+            parts.append(MaxWidthBlock(wp, max_width=PROSE_MAX_WIDTH, indent="  "))
+
     disclosures: list[list[RenderableType]] = []
+    if checker_text and author_notes:
+        eh, ee = details.collapsible_section_heading(
+            tr("Explorer notes"), section_key="node:explorer_notes", default_expanded=False
+        )
+        disclosures.append(
+            [eh, DisclosureBody(MaxWidthBlock(Group(*author_notes), max_width=PROSE_MAX_WIDTH))]
+            if ee
+            else [eh]
+        )
     if probe_md := _fast_probe_md(item):
         disclosures.append(_md_disclosure(details, tr("Fast probe (<15s)"), "node:probe", probe_md))
     rp = details.item_record_path(item)

@@ -7,7 +7,10 @@ from __future__ import annotations
 
 import asyncio
 import re
+import subprocess
+import time
 from collections import OrderedDict, defaultdict
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, cast
 
@@ -78,7 +81,92 @@ if TYPE_CHECKING:
     from forersi.workflow_runtimes.knowledge.shared_docs import SharedDocEntry
     from forersi.workflow_runtimes.knowledge.store import CompanionAsset, KnowledgeEntry
 
-__all__ = ["SESSION_TABS", "ProgressDetails"]
+__all__ = ["SESSION_TABS", "LiveWorkspaceProgress", "ProgressDetails"]
+
+_LIVE_PROGRESS_STATUSES = frozenset({"exploring", "queued_for_experiment", "pending_confirmation"})
+_WORKSPACE_PROGRESS_TTL_SECONDS = 5.0
+
+
+@dataclass(frozen=True, slots=True)
+class LiveWorkspaceProgress:
+    """Zero-token read-only snapshot of live edits inside an in-progress node workspace."""
+
+    tracked_files: int
+    insertions: int
+    deletions: int
+    untracked_files: int
+    preview_lines: tuple[str, ...]
+
+
+def _probe_live_workspace_progress(ws_path: Path) -> LiveWorkspaceProgress | None:
+    """Inspect git working-tree edits off-thread with a strict timeout and zero mutations."""
+    if not ws_path.is_dir() or not (ws_path / ".git").exists():
+        return None
+    try:
+        st = subprocess.run(
+            ["git", "-C", str(ws_path), "status", "--porcelain=v1", "--untracked-files=normal"],
+            capture_output=True,
+            text=True,
+            timeout=1.5,
+            check=False,
+        )
+        if st.returncode != 0:
+            return None
+        diff = subprocess.run(
+            ["git", "-C", str(ws_path), "diff", "--numstat", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=1.5,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+    numstat: dict[str, tuple[int, int]] = {}
+    total_ins = 0
+    total_del = 0
+    if diff.returncode == 0:
+        for raw in diff.stdout.splitlines():
+            parts = raw.split("\t", 2)
+            if len(parts) != 3:
+                continue
+            ins = int(parts[0]) if parts[0].isdigit() else 0
+            dels = int(parts[1]) if parts[1].isdigit() else 0
+            total_ins += ins
+            total_del += dels
+            numstat[parts[2].strip()] = (ins, dels)
+
+    tracked: list[tuple[str, str]] = []
+    untracked: list[str] = []
+    for line in st.stdout.splitlines():
+        if len(line) < 4:
+            continue
+        code = line[:2]
+        rel = line[3:].strip()
+        if not rel:
+            continue
+        if code == "??":
+            untracked.append(rel)
+        else:
+            tracked.append((code.strip() or "M", rel))
+
+    preview: list[str] = []
+    for code, rel in tracked[:6]:
+        if rel in numstat:
+            ins, dels = numstat[rel]
+            preview.append(f"{code} {rel} (+{ins} / -{dels})")
+        else:
+            preview.append(f"{code} {rel}")
+    rem_slots = max(0, 6 - len(preview))
+    for rel in untracked[:rem_slots]:
+        preview.append(f"+ {rel}")
+    return LiveWorkspaceProgress(
+        tracked_files=len(tracked),
+        insertions=total_ins,
+        deletions=total_del,
+        untracked_files=len(untracked),
+        preview_lines=tuple(preview),
+    )
 
 SESSION_TABS = ("overview-tab", "cost-tab", "shared-tab", "knowledge-tab")
 _TAB_META = (
@@ -144,6 +232,7 @@ class ProgressDetails(Vertical):
         self.expanded_shared_keys: set[str] = set()
         self.toggled_shared_keys: set[str] = set()
         self.file_cache: dict[Path, tuple[int, int, str, RenderableType | None]] = {}
+        self.workspace_progress_cache: dict[Path, tuple[float, LiveWorkspaceProgress | None]] = {}
         self.markdown_cache: OrderedDict[str, Markdown] = OrderedDict()
         self.disclosed_lines_cache: dict[tuple[object, ...], list[list[Segment]]] = {}
         self.pane_signatures: dict[str, object] = {}
@@ -582,7 +671,14 @@ class ProgressDetails(Vertical):
             return
         rp = self.item_record_path(item)
         rc = self.file_cache.get(rp) if rp is not None else None
-        prop_sig = (base_node_sig, vis.blocker, app.team_snapshot.members, rc[:2] if rc else None)
+        ws_prog = self.cached_workspace_progress(item)
+        prop_sig = (
+            base_node_sig,
+            vis.blocker,
+            app.team_snapshot.members,
+            rc[:2] if rc else None,
+            ws_prog,
+        )
         if self.pane_signatures.get(pane_id) != prop_sig:
             self.update_pane_if_changed(
                 pane_id, body_id, prop_sig, render_proposal_view(self, item)
@@ -1176,14 +1272,35 @@ class ProgressDetails(Vertical):
             if self.app.selected_watchdog_report == rep and (changed or err != self.read_error):
                 self.read_error = err
                 self.show_selection()
-        elif (
-            (it := self.app.selected_exploration_item) is not None
-            and self.tab == "proposal-tab"
-            and (rec := self.app.resolve_item_record_path(it)) is not None
-        ):
-            changed, _ = await self.cache_markdown_file(rec[0], rec[1], record_item=it)
+        elif (it := self.app.selected_exploration_item) is not None and self.tab == "proposal-tab":
+            changed = False
+            if (rec := self.app.resolve_item_record_path(it)) is not None:
+                changed = (await self.cache_markdown_file(rec[0], rec[1], record_item=it))[0]
+            if it.status in _LIVE_PROGRESS_STATUSES and it.code_workspace_path:
+                changed = (
+                    await self.cache_workspace_progress(Path(it.code_workspace_path))
+                ) or changed
             if changed and self.app.selected_exploration_item == it and self.tab == "proposal-tab":
                 self.show_selection()
+
+    def cached_workspace_progress(self, item: ExplorationItem) -> LiveWorkspaceProgress | None:
+        """Return cached zero-token live workspace diff summary for an active node, if any."""
+        if item.status not in _LIVE_PROGRESS_STATUSES or not item.code_workspace_path:
+            return None
+        ws_path = Path(item.code_workspace_path).expanduser()
+        entry = self.workspace_progress_cache.get(ws_path)
+        return entry[1] if entry is not None else None
+
+    async def cache_workspace_progress(self, ws_path: Path) -> bool:
+        """Refresh `workspace_progress_cache[ws_path]` off-thread with a short TTL."""
+        resolved = ws_path.expanduser()
+        now = time.monotonic()
+        prev = self.workspace_progress_cache.get(resolved)
+        if prev is not None and (now - prev[0]) < _WORKSPACE_PROGRESS_TTL_SECONDS:
+            return False
+        latest = await asyncio.to_thread(_probe_live_workspace_progress, resolved)
+        self.workspace_progress_cache[resolved] = (now, latest)
+        return prev is None or prev[1] != latest
 
 
 class DetailScroll(VerticalScroll):

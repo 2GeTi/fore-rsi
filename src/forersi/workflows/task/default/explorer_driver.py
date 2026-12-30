@@ -197,7 +197,7 @@ class ExplorerPoolDriver:
         try:
             agent = await self.ensure_slot_agent(slot, workspace_id)
             if (
-                slot.state in (ExplorerStep.STUDY, ExplorerStep.SELECT_DIRECTION)
+                slot.state in (ExplorerStep.STUDY, ExplorerStep.REFLECT, ExplorerStep.SELECT_DIRECTION)
                 and slot.active_item_id is None
                 and agent.needs_boundary_seat_account_switch()
             ):
@@ -361,9 +361,11 @@ class ExplorerPoolDriver:
             publish=not is_retire,
             is_finish=is_finish,
             requested_adopted_conditions=() if is_retire else pending.adopted_conditions,
-            author_claim_headline=f"[Retire request] {pending.summary}"
-            if is_retire
-            else pending.summary,
+            author_claim_headline=(
+                f"[Retire request] {pending.summary}".strip()
+                if is_retire
+                else pending.summary
+            ),
         )
         try:
             check, c_name, c_model = await wf.checker_sidecar.review_publication(
@@ -435,12 +437,22 @@ class ExplorerPoolDriver:
         if settled:
             wf.notify_knowledge_curation_progress()
             slot.active_item_id, slot.pending_check = None, None
-            slot.feedback = feedback if raw_next == "study" else None
-        nxt = (
-            ExplorerStep.STUDY
-            if raw_next == "study"
-            else (ExplorerStep.SELECT_DIRECTION if settled else ExplorerStep.WORK)
-        )
+            slot.feedback = (
+                f"Node #{eid} ({raw_out}) Checker feedback: {feedback}" if feedback else None
+            )
+            if raw_next == "study":
+                nxt = ExplorerStep.STUDY
+            elif raw_next == "reflect":
+                nxt = ExplorerStep.REFLECT
+            else:
+                nxt = ExplorerStep.SELECT_DIRECTION
+        else:
+            if raw_next == "study":
+                nxt = ExplorerStep.STUDY
+            elif raw_next == "reflect":
+                nxt = ExplorerStep.REFLECT
+            else:
+                nxt = ExplorerStep.WORK
         EXPLORER_STATE_GRAPH.validate_transition(ExplorerStep.BLIND_CHECK, nxt)
         slot.state = nxt
         if settled:
@@ -721,6 +733,11 @@ class ExplorerPoolDriver:
         if slot.state == ExplorerStep.STUDY:
             ctx.update(
                 study_rounds=wf.checkpoint.study_rounds,
+                active_item=active,
+                active_workspace_path=str(ws) if ws else None,
+            )
+        elif slot.state == ExplorerStep.REFLECT:
+            ctx.update(
                 active_item=active,
                 active_workspace_path=str(ws) if ws else None,
             )

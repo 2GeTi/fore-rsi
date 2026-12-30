@@ -311,6 +311,8 @@ class ExplorerAgent(BaseAgent):
         tools = [
             register_agent_tool(self.complete_study),
             register_agent_tool(self.enter_study),
+            register_agent_tool(self.enter_reflect),
+            register_agent_tool(self.complete_reflection),
             register_agent_tool(self.submit_exploration_item),
             register_agent_tool(self.report_no_viable_direction),
             register_agent_tool(self.switch_primary_parent),
@@ -468,6 +470,54 @@ class ExplorerAgent(BaseAgent):
             "next_step": str(ExplorerStep.STUDY),
             "active_item_id": self.bound_slot.active_item_id if self.bound_slot else None,
             "focus": cleaned,
+        }
+
+    async def enter_reflect(self, focus: str) -> dict[str, object]:
+        """Enter lock-free `REFLECT` on demand from `SELECT_DIRECTION` or `WORK`."""
+        self.require_tool_submission("enter_reflect")
+        cleaned = focus.strip()
+        if not cleaned:
+            raise ToolError(
+                "State concisely what expectation gap, surprise, or assumption to reflect on in `focus`."
+            )
+        if self.bound_slot is not None:
+            self.bound_slot.feedback = cleaned
+        self.step_next_state = ExplorerStep.REFLECT
+        return {
+            "next_step": str(ExplorerStep.REFLECT),
+            "active_item_id": self.bound_slot.active_item_id if self.bound_slot else None,
+            "focus": cleaned,
+        }
+
+    async def complete_reflection(
+        self,
+        summary: str,
+        next_step: Literal["select_direction", "work", "study"],
+    ) -> dict[str, object]:
+        """Conclude a lock-free `REFLECT` turn and carry the updated takeaway into the next step."""
+        self.require_tool_submission("complete_reflection")
+        slot = self.bound_slot
+        assert slot is not None
+        cleaned_summary = summary.strip()
+        if not cleaned_summary:
+            raise ToolError(
+                "Provide a concise plain-language reflection `summary` (what changed in your understanding and what you will do differently next)."
+            )
+        if next_step == "work" and slot.active_item_id is None:
+            raise ToolError(
+                "No active exploration branch is open; pass `next_step='select_direction'` or `'study'`."
+            )
+        if next_step == "select_direction" and slot.active_item_id is not None:
+            raise ToolError(
+                f"Active branch `#{slot.active_item_id}` is still open; return to `'work'` (to revise or call `submit_for_check`) or `'study'`."
+            )
+        slot.feedback = f"Reflection takeaway: {cleaned_summary}"
+        self.step_next_state = ExplorerStep(next_step)
+        self.workflow.save_checkpoint()
+        return {
+            "next_step": next_step,
+            "active_item_id": slot.active_item_id,
+            "summary": cleaned_summary,
         }
 
     # ------------------------------------------------------------------
@@ -834,7 +884,7 @@ class ExplorerAgent(BaseAgent):
         self,
         exploration_id: str,
         intent: CheckIntent,
-        summary: str,
+        summary: str = "",
         *,
         adopted_conditions: list[str] | None = None,
         causal_notes: str = "",
@@ -845,15 +895,13 @@ class ExplorerAgent(BaseAgent):
         reusable_contributions: list[str] | None = None,
         orthogonal_parallel_tracks: int | None = None,
     ) -> dict[str, object]:
-        """Submit `exploration_id` to `BLIND_CHECK` with process notes (`summary`); `Checker` writes the official node conclusion and expectation reconciliation."""
+        """Submit `exploration_id` to `BLIND_CHECK`; `summary` is an optional brief pointer while `Checker` writes the node's official progress recap and conclusion."""
         self.require_tool_submission("submit_for_check")
         slot = self.bound_slot
         assert slot is not None
         eid = exploration_id.strip().lstrip("#")
         item = self.workflow.exploration_pool.get(eid)
         cleaned_summary = summary.strip()
-        if not cleaned_summary:
-            raise ToolError("Provide a concise plain-language `summary` of findings or disproof.")
         clean_adopted = (
             []
             if intent == "retire"
@@ -865,7 +913,9 @@ class ExplorerAgent(BaseAgent):
             else None
         )
 
-        updates: dict[str, Any] = {"analysis_summary": cleaned_summary}
+        updates: dict[str, Any] = {}
+        if cleaned_summary:
+            updates["analysis_summary"] = cleaned_summary
         if causal_notes.strip():
             updates["causal_notes"] = causal_notes.strip()
         if probe_command is not None:

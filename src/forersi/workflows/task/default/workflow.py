@@ -2284,17 +2284,13 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         item: ExplorationItem,
         *,
         action: CheckIntent | str,
-        analysis_summary: str,
+        analysis_summary: str = "",
         adopted_conditions: Sequence[str],
         publish: bool,
         conclusion_markdown: str | None = None,
     ) -> None:
         """Validate physical workspace and `'valid'`-measurement backing on conclusion or promotion submissions."""
-        _ = conclusion_markdown
-        if not analysis_summary.strip():
-            raise WorkflowValidationError(
-                "Provide a non-empty `analysis_summary` explaining the measured outcome or promotion basis."
-            )
+        _ = analysis_summary, conclusion_markdown
         clean_adopted = [c.strip() for c in adopted_conditions if c and c.strip()]
         if (publish or action == "finish") and item.exploration_id != BASELINE_ID:
             if item.drifted_during_measurement() or (

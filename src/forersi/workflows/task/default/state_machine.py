@@ -1,20 +1,21 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Declarative 5-step small-step state graphs and slot scaling for `TaskDefaultWorkflow`.
+"""Declarative 6-step small-step state graphs and slot scaling for `TaskDefaultWorkflow`.
 
 All legal cognitive steps, Jinja2 templates, mandatory MCP exit tools, and outgoing transitions
 for `Explorer` and `Experimenter` live in `EXPLORER_STATE_GRAPH` and `EXPERIMENTER_STATE_GRAPH`.
 
-Explorer nonlinear 5-step graph:
-    STUDY <--> SELECT_DIRECTION <--> WORK <--> AWAIT_EXPERIMENT
-      ^                               |
-      |                               v
-      +-------- BLIND_CHECK <---------+
-                     |
-                     +--> SELECT_DIRECTION (accepted or confirmed retired)
-                     +--> WORK             (revise / fix bug / keep attacking)
-                     +--> STUDY            (deepen research before continuing)
+Explorer nonlinear 6-step graph:
+    STUDY <--> REFLECT <--> SELECT_DIRECTION <--> WORK <--> AWAIT_EXPERIMENT
+      ^          ^                                  |
+      |          +----------------------------------+
+      |          +-------- BLIND_CHECK <------------+
+      +-------------------------|
+                                +--> SELECT_DIRECTION (accepted cleanly)
+                                +--> REFLECT          (Checker-routed expectation/assumption check)
+                                +--> WORK             (revise / fix bug / keep attacking)
+                                +--> STUDY            (deepen research before continuing)
 """
 
 from __future__ import annotations
@@ -49,9 +50,10 @@ type CheckIntent = Literal["accept", "retire", "finish"]
 
 
 class ExplorerStep(StrEnum):
-    """Explicit 5-step nonlinear cognitive states for each autonomous `ExplorerSlot`."""
+    """Explicit 6-step nonlinear cognitive states for each autonomous `ExplorerSlot`."""
 
     STUDY = "study"
+    REFLECT = "reflect"
     SELECT_DIRECTION = "select_direction"
     WORK = "work"
     AWAIT_EXPERIMENT = "await_experiment"
@@ -91,6 +93,23 @@ EXPLORER_STATE_GRAPH: StateGraph[ExplorerStep] = StateGraph(
             ),
         ),
         StepSpec(
+            state=ExplorerStep.REFLECT,
+            purpose=(
+                "Lock-free focused reflection (on-demand via Explorer or routed by Checker): "
+                "reconcile expectation vs reality, update assumptions, notify peers or "
+                "knowledge-1 if useful, then route to SELECT_DIRECTION, WORK, or STUDY."
+            ),
+            template="explorer/reflect.j2",
+            exit_tools=frozenset({"complete_reflection"}),
+            allowed_next=frozenset(
+                {
+                    ExplorerStep.SELECT_DIRECTION,
+                    ExplorerStep.WORK,
+                    ExplorerStep.STUDY,
+                }
+            ),
+        ),
+        StepSpec(
             state=ExplorerStep.SELECT_DIRECTION,
             purpose=(
                 "Inspect frontier and peer directions, coordinate directly if overlapping, and "
@@ -100,6 +119,7 @@ EXPLORER_STATE_GRAPH: StateGraph[ExplorerStep] = StateGraph(
             exit_tools=frozenset(
                 {
                     "enter_study",
+                    "enter_reflect",
                     "submit_exploration_item",
                     "report_no_viable_direction",
                 }
@@ -107,6 +127,7 @@ EXPLORER_STATE_GRAPH: StateGraph[ExplorerStep] = StateGraph(
             allowed_next=frozenset(
                 {
                     ExplorerStep.STUDY,
+                    ExplorerStep.REFLECT,
                     ExplorerStep.WORK,
                     ExplorerStep.SELECT_DIRECTION,
                 }
@@ -116,12 +137,13 @@ EXPLORER_STATE_GRAPH: StateGraph[ExplorerStep] = StateGraph(
             state=ExplorerStep.WORK,
             purpose=(
                 "Implement, run local diagnostics, inspect raw experiment results, then enter "
-                "STUDY, queue an experiment (AWAIT_EXPERIMENT), or submit to BLIND_CHECK."
+                "STUDY or REFLECT, queue an experiment (AWAIT_EXPERIMENT), or submit to BLIND_CHECK."
             ),
             template="explorer/work.j2",
             exit_tools=frozenset(
                 {
                     "enter_study",
+                    "enter_reflect",
                     "submit_experiment",
                     "submit_for_check",
                 }
@@ -129,6 +151,7 @@ EXPLORER_STATE_GRAPH: StateGraph[ExplorerStep] = StateGraph(
             allowed_next=frozenset(
                 {
                     ExplorerStep.STUDY,
+                    ExplorerStep.REFLECT,
                     ExplorerStep.AWAIT_EXPERIMENT,
                     ExplorerStep.BLIND_CHECK,
                 }
@@ -150,13 +173,14 @@ EXPLORER_STATE_GRAPH: StateGraph[ExplorerStep] = StateGraph(
             state=ExplorerStep.BLIND_CHECK,
             purpose=(
                 "Unique settlement/exit gate: independent blind Checker verifies firsthand code "
-                "and artifacts and decides next step (SELECT_DIRECTION, WORK, or STUDY)."
+                "and artifacts and decides next step (SELECT_DIRECTION, REFLECT, WORK, or STUDY)."
             ),
             template=None,
             exit_tools=frozenset(),
             allowed_next=frozenset(
                 {
                     ExplorerStep.SELECT_DIRECTION,
+                    ExplorerStep.REFLECT,
                     ExplorerStep.WORK,
                     ExplorerStep.STUDY,
                 }

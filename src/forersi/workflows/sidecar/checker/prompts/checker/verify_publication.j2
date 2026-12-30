@@ -16,6 +16,7 @@ Before reading raw code or artifacts, state clearly what healthy work (or genuin
 ### Step 1: Primary Evidence & Checkouts (Inspect Completely From Start to Finish First)
 
 {{ snapshot_brief }}
+- Full global exploration tree & per-slice overview (freely inspect this map plus any sibling workspace, other node's `record.md`/`artifacts/`, `knowledge/`, `shared/`, prior Checker verdicts, or teammate transcript under `{{ target_session_directory }}` whenever global context helps judge variance, overlap, or merge value): `{{ exploration_map_path }}`
 {% if eval_workers_dir %}
 - Experimenter eval scripts/logs (inspect if scores or timings look anomalous): `{{ eval_workers_dir }}`
 {% endif %}{% if private_eval_dir %}
@@ -44,8 +45,8 @@ Before reading raw code or artifacts, state clearly what healthy work (or genuin
 ### Step 3: Write Official Conclusion & Submit Verdict
 
 Explain your independent findings plainly in visible prose (never judging from a single score alone: stay skeptical of special-case overfitting, weigh added complexity against mechanism value and expectation fulfillment rather than casually promoting bulky micro-tweaks stacked onto overgrown legacy code, send back noise-band gains or inexplicable jumps on untouched slices for `Experimenter` re-run confirmation, actively protect clean first-generation new architectures, new representations, or major simplifying rebuilds that visibly open a higher ceiling by accepting and flagging them for follow-up iterations, prefer `revise` (`next_step="work"`) to strip peripheral patches and rescue hybrid nodes that carry a genuinely promising new model or mechanism instead of retiring the whole asset outright, and on `finish` checks verify a clean deliverable workspace plus clean-environment one-shot reproducibility before confirming `stop_confirmation`), then call `{{ tool }}` in this turn with four core fields per candidate:
-- `next_step`: `select_direction` (accepted into tree or genuinely retired -> open new branch), `work` (fix bug/module conflict or keep pushing instead of giving up), or `study` (recalibrate underlying understanding when expectations miss or study is shallow).
+- `next_step`: `select_direction` (cleanly accepted -> open new branch), `reflect` (pause 1 lock-free turn to reconcile missed expectations, retired premises, or repeated blind spots before acting next), `work` (fix bug/module conflict or keep pushing instead of giving up), or `study` (recalibrate underlying understanding when study is shallow).
 - `outcome`: `accept` (verified win, genuine single-domain/sub-mechanism breakthrough, or clean higher-ceiling architectural or simplifying foundation worth follow-up iterations or multi-parent merge), `retire` (confirmed physical falsification), or `revise`.
 - `feedback`: clear, actionable guidance persisted for the Explorer (collaborative attribution on flat/regressed/retire nodes; zero hidden holdout item/answer leakage).
-- `reason`: this node's official objective conclusion written to `record.md` and `exploration_map.md`, citing firsthand code, full-log, and per-slice evidence and explicitly reconciling whether the author's original plan expectation held up and why any discrepancy happened.
+- `reason`: this node's sole official progress recap and objective conclusion written to `record.md` and `exploration_map.md`: concisely state what the branch actually changed/built and how experiments progressed from firsthand code, full-log, and per-slice evidence, explicitly reconcile whether the author's original plan expectation held up and why any discrepancy happened, and note any reusable assets worth building on.
 {% block extra_publication_verification_guidance %}{% endblock %}

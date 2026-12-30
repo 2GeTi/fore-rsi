@@ -67,7 +67,7 @@ from forersi.workflow_runtimes.workspaces.provisioning import (
 if TYPE_CHECKING:
     from .workflow import SidecarCheckerWorkflow
 
-type CheckerNextStep = Literal["select_direction", "work", "study"]
+type CheckerNextStep = Literal["select_direction", "work", "study", "reflect"]
 type CheckerOutcome = Literal["accept", "retire", "revise"]
 type SubmissionIntent = Literal["promote", "retire", "finish"]
 type ConclusionValidator = Callable[[ExplorationItem, Sequence[str], bool, str], None]
@@ -133,8 +133,9 @@ class PublicationVerdict(BaseModel):
     exploration_item_id: RequiredText
     next_step: CheckerNextStep = Field(
         description=(
-            "Where the Explorer routes next: `'select_direction'` (accepted into tree or "
-            "confirmed genuine falsification -> pick a new branch), `'work'` (revise code/fix bug "
+            "Where the Explorer routes next: `'select_direction'` (cleanly accepted -> pick a new "
+            "branch), `'reflect'` (pause 1 lock-free turn to digest expectation misses, disproved "
+            "assumptions, or repeated pitfalls before acting next), `'work'` (revise code/fix bug "
             "or push this branch instead of giving up), or `'study'` (deepen primary study first)."
         ),
     )
@@ -154,12 +155,14 @@ class PublicationVerdict(BaseModel):
     )
     reason: RequiredText = Field(
         description=(
-            "Official objective conclusion, causal attribution, and expectation reconciliation for "
-            "this node written into `record.md` and `exploration_map.md`: cite firsthand on-disk "
-            "evidence (full source modules, start-to-finish raw logs, per-slice/per-domain metrics, "
-            "`#0` & parent deltas, and any `runtime/eval/workers/` or `.private_eval/<session>/` "
-            "checks), and state plainly whether the author's original plan expectation held up and "
-            "why any discrepancy occurred."
+            "Sole official progress recap, objective conclusion, causal attribution, and "
+            "expectation reconciliation for this node written into `record.md` and "
+            "`exploration_map.md`: briefly summarize what the branch actually changed and how "
+            "experiments progressed from firsthand on-disk evidence (full source modules, "
+            "start-to-finish raw logs, per-slice/per-domain metrics, `#0` & parent deltas, and "
+            "any `runtime/eval/workers/` or `.private_eval/<session>/` checks), state plainly "
+            "whether the author's original plan expectation held up and why any discrepancy "
+            "occurred, and note any reusable assets worth carrying forward."
         ),
     )
 
@@ -592,6 +595,9 @@ class CheckerAgent(BaseAgent):
                 "stop_conditions_text": stops_txt,
                 "standards_text": standards,
                 "snapshot_brief": snapshot_brief,
+                "exploration_map_path": (
+                    target_dir / "explorations" / "exploration_map.md"
+                ).resolve(),
                 "eval_workers_dir": snapshot.eval_workers_dir,
                 "private_eval_dir": snapshot.private_eval_dir,
                 "candidate_entries": candidate_entries,
@@ -684,18 +690,23 @@ class CheckerAgent(BaseAgent):
         normalized_verdicts: list[PublicationVerdict] = []
         for cid, spec in active_req.specs.items():
             verdict = by_id[cid]
-            if verdict.outcome == "accept" and verdict.next_step != "select_direction":
+            if verdict.outcome == "accept" and verdict.next_step not in (
+                "select_direction",
+                "reflect",
+                "study",
+            ):
                 raise ToolError(
-                    f"Candidate #{cid} has outcome='accept', so next_step must be 'select_direction'."
+                    f"Candidate #{cid} has outcome='accept'; route next_step to "
+                    "'select_direction', 'reflect', or 'study'."
                 )
             if verdict.outcome == "retire" and verdict.next_step == "work":
                 raise ToolError(
                     f"Candidate #{cid} has outcome='retire'; route next_step to "
-                    "'select_direction' or 'study' (use outcome='revise' to keep working on it)."
+                    "'reflect', 'study', or 'select_direction' (use outcome='revise' to keep working on it)."
                 )
             if verdict.outcome == "revise" and verdict.next_step == "select_direction":
                 raise ToolError(
-                    f"Candidate #{cid} has outcome='revise'; route next_step to 'work' or 'study'."
+                    f"Candidate #{cid} has outcome='revise'; route next_step to 'work', 'reflect', or 'study'."
                 )
             if verdict.outcome == "accept":
                 item = pool.get(cid, viewer="checker")

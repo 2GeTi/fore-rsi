@@ -190,6 +190,7 @@ _KNOWLEDGE_CATEGORIES: dict[str, tuple[str | None, str]] = {
 }
 _PROVISIONAL_STEPS: dict[str, tuple[str, str, str]] = {
     "select_direction": ("Selecting direction", "Selecting", "选方向"),
+    "reflect": ("Reflecting", "Reflecting", "反思复盘"),
     "study": ("Studying sources", "Studying", "调研学习"),
     "study_primary": ("Studying sources", "Studying", "调研学习"),
     "study_framework": ("Studying sources", "Studying", "调研学习"),
@@ -1569,7 +1570,13 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Checker": "审查",
     "Experimenter": "实验",
     "Design & iteration log": "方案与推进记录",
-    "Review conclusion": "审查结论",
+    "Review conclusion": "审查结论与推进复盘",
+    "Explorer notes": "探索补充说明",
+    "Live workspace progress": "实时工作区进展",
+    "No workspace file edits yet": "暂未修改工作区文件（阅读或调研中）",
+    "{count} modified (+{ins} / -{dels})": "已改 {count} 个文件（+{ins} / -{dels}）",
+    "{count} new files": "新增 {count} 个文件",
+    "+{count} more files": "其余 {count} 个文件",
     "Conclusion": "方案结论",
     "Experiment request": "实验需求",
     "Commands": "执行命令",

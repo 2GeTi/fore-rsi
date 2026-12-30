@@ -112,6 +112,8 @@ STRUCTURED_SUBMISSION_TOOLS = frozenset(
         "complete_closeout_verification",
         "complete_study",
         "enter_study",
+        "enter_reflect",
+        "complete_reflection",
         "complete_primary_study",
         "submit_primary_study",
         "submit_reference_adoption",
