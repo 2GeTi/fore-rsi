@@ -1045,7 +1045,9 @@ async def stage_managed_inner_session_files(
         roles: dict[str, list[AgentAllocation]] = {}
         for role_name, raw_allocs in workflow.checkpoint.staged_inner_roles.items():
             with suppress(ValidationError):
-                if parsed_allocs := [AgentAllocation.model_validate(a) for a in raw_allocs]:
+                if parsed_allocs := [
+                    AgentAllocation.model_validate(a, strict=False) for a in raw_allocs
+                ]:
                     roles[role_name] = parsed_allocs
         roles.setdefault("Explorer", [alloc.model_copy()])
         chk = (outer_sub.agent_team.roles.get("Checker") or [alloc])[0].model_copy(

@@ -61,6 +61,7 @@ class ExplorerPoolDriver:
         self.has_published_blocker: bool = False
         self._slot_tasks: dict[int, asyncio.Task[None]] = {}
         self._slot_locks: dict[int, asyncio.Lock] = {}
+        self._direction_selection_lock = asyncio.Lock()
         self._checker_fault_streaks: dict[str, int] = {}
 
     def _slot_lock(self, slot_index: int) -> asyncio.Lock:
@@ -95,6 +96,11 @@ class ExplorerPoolDriver:
                 wf.save_checkpoint()
                 wf.publish_agent_states()
                 await self._rotate_slot_agent_if_needed(slot, agent)
+            elif slot.state == ExplorerStep.SELECT_DIRECTION:
+                async with self._direction_selection_lock:
+                    if wf.should_stop_execution() or slot not in self.slots:
+                        break
+                    await self._run_llm_step_turn(slot, agent, fault_guard=guard)
             else:
                 await self._run_llm_step_turn(slot, agent, fault_guard=guard)
 
