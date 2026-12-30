@@ -309,13 +309,6 @@ def build_inner_experiment_pulse(
     for key, obs_l in comp.items():
         if (row := _frontier_row(key, obs_l, bases.get(key), by_id, landmarks)) is not None:
             by_cond.setdefault(key[0], []).append(row)
-    for rows in by_cond.values():
-        rows.sort(
-            key=lambda r: (
-                0 if (r.gain_pct is not None and r.gain_pct >= 0.05) else 1,
-                -(r.gain_pct if r.gain_pct is not None else float("-inf")),
-            )
-        )
     qs = list(by_cond.values())
     frontier = [
         q[i] for i in range(max((len(q) for q in qs), default=0)) for q in qs if i < len(q)

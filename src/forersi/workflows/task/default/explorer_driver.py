@@ -61,11 +61,40 @@ class ExplorerPoolDriver:
         self.has_published_blocker: bool = False
         self._slot_tasks: dict[int, asyncio.Task[None]] = {}
         self._slot_locks: dict[int, asyncio.Lock] = {}
-        self._direction_selection_lock = asyncio.Lock()
+        self._direction_selection_event = asyncio.Event()
+        self._direction_selection_inflight: int = 0
         self._checker_fault_streaks: dict[str, int] = {}
 
     def _slot_lock(self, slot_index: int) -> asyncio.Lock:
         return self._slot_locks.setdefault(slot_index, asyncio.Lock())
+
+    def notify_direction_selection_limit_changed(self) -> None:
+        """Wake slots waiting to enter `SELECT_DIRECTION` after Coordinator/Watchdog tunes the cap."""
+        self._direction_selection_event.set()
+
+    async def _acquire_direction_selection_slot(self, slot: ExplorerSlot) -> bool:
+        """Wait until concurrent `SELECT_DIRECTION` turns stay within the live dynamic cap (default 2)."""
+        wf = self.workflow
+        while True:
+            if wf.should_stop_execution() or slot not in self.slots:
+                return False
+            limit = max(
+                1,
+                wf.effective_exploration_policy().max_concurrent_direction_selections,
+            )
+            if self._direction_selection_inflight < limit:
+                self._direction_selection_inflight += 1
+                return True
+            self._direction_selection_event.clear()
+            await wf.wait_for_first_signal(
+                self._direction_selection_event.wait(),
+                wf.stop_requested.wait(),
+                wf.task.wait_for_stop(),
+            )
+
+    def _release_direction_selection_slot(self) -> None:
+        self._direction_selection_inflight = max(0, self._direction_selection_inflight - 1)
+        self._direction_selection_event.set()
 
     # Primary 5-step slot loop
 
@@ -97,10 +126,14 @@ class ExplorerPoolDriver:
                 wf.publish_agent_states()
                 await self._rotate_slot_agent_if_needed(slot, agent)
             elif slot.state == ExplorerStep.SELECT_DIRECTION:
-                async with self._direction_selection_lock:
+                if not await self._acquire_direction_selection_slot(slot):
+                    break
+                try:
                     if wf.should_stop_execution() or slot not in self.slots:
                         break
                     await self._run_llm_step_turn(slot, agent, fault_guard=guard)
+                finally:
+                    self._release_direction_selection_slot()
             else:
                 await self._run_llm_step_turn(slot, agent, fault_guard=guard)
 
@@ -561,9 +594,11 @@ class ExplorerPoolDriver:
         """Align `self.slots` with `max_slots` and spawn worker coroutines."""
         wf, cap = self.workflow, max(1, int(max_slots))
         self._trim_idle_slots(cap)
-        dstep = self.default_reset_origin()
         while len(self.slots) < cap:
-            self.slots.append(ExplorerSlot(slot_index=len(self.slots), state=dstep))
+            # Brand-new cold-start slots start symmetrically in lock-free `STUDY` so late-joining
+            # Explorers can orient on code, verifiers, SharedCache, and external literature before
+            # claiming a direction (and may leave `STUDY` immediately once grounded).
+            self.slots.append(ExplorerSlot(slot_index=len(self.slots), state=ExplorerStep.STUDY))
         if (wid := wf.active_pool_workspace_id) is None or wf.should_stop_execution():
             return
         for s in sorted(self.slots, key=lambda x: (x.active_item_id is None, x.slot_index)):

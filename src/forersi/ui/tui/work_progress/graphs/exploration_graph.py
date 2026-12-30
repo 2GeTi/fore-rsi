@@ -1616,7 +1616,6 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
         by_id = self.app.items_by_id or {
             it.exploration_id: it for it in self.app.items if it.exploration_id is not None
         }
-        has_ref = any(m.status == "reference" and m.value is not None for m in item.measurements)
         for sn in ("valid", "reference"):
             if ms := [m for m in item.measurements if m.status == sn and m.value is not None]:
                 lead = select_card_measurements(
@@ -1626,17 +1625,16 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
                     max_rows=1,
                     allow_reference=sn == "reference",
                 )[0]
-                row, gain = self._metric_row(item, lead, by_id, False, self.app.language)
-                if (gain is not None and abs(gain) > 0.05) or sn == "reference" or not has_ref:
-                    return (
-                        (left, row.delta, row.delta_style)
-                        if row.delta
-                        else (
-                            left,
-                            format_card_metric(row.value, row.unit, sig_figs=3),
-                            row.value_style,
-                        )
+                row, _ = self._metric_row(item, lead, by_id, False, self.app.language)
+                return (
+                    (left, row.delta, row.delta_style)
+                    if row.delta
+                    else (
+                        left,
+                        format_card_metric(row.value, row.unit, sig_figs=3),
+                        row.value_style,
                     )
+                )
         if any(m.status == "failed" for m in item.measurements):
             return left, self.app.tr("Failed"), COLOR_ROSE
         if len(ps := item.parent_exploration_ids) >= 2:
@@ -1796,28 +1794,6 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
             for i, k in enumerate(bases):
                 c_rk.setdefault(compact_condition_label(k[0]) or k[0], i)
             if is_b:
-                prio: dict[str, tuple[int, int]] = {}
-                if len(c_rk) > 3:
-                    pos, mov = defaultdict(set), defaultdict(set)
-                    for o in by_id.values():
-                        if o.exploration_id and o.exploration_id != BASELINE_ID:
-                            for om in o.measurements:
-                                ck = compact_condition_label(om.condition) or om.condition
-                                if om.status == "reference" and om.value is not None:
-                                    mov[ck].add(o.exploration_id)
-                                elif (
-                                    om.status == "valid"
-                                    and om.value is not None
-                                    and (
-                                        og := improvement_percent(om, bases.get(comparison_key(om)))
-                                    )
-                                    is not None
-                                    and abs(og) > 0.05
-                                ):
-                                    mov[ck].add(o.exploration_id)
-                                    if og > 0.05:
-                                        pos[ck].add(o.exploration_id)
-                    prio = {ck: (len(pos[ck]), len(mov[ck])) for ck in c_rk}
                 out: list[CardMetricRow | Text] = [
                     self._metric_row(item, m, by_id, multi_c, lang)[0]
                     for m in (
@@ -1826,7 +1802,6 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
                             bases,
                             is_baseline=True,
                             max_rows=5,
-                            condition_priority=prio or None,
                         )
                         if val
                         else ()
@@ -1846,16 +1821,18 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
                     )
                 return tuple(out)
 
-            mov_e, flt_e, ref_e, seq = [], [], [], 0
+            entries: list[tuple[tuple[int, int], CardMetricRow]] = []
+            seq = 0
             for m in select_card_measurements(val, bases, is_baseline=False) if val else ():
-                row, g = self._metric_row(item, m, by_id, multi_c, lang)
-                ent = (
-                    (c_rk.get(compact_condition_label(m.condition) or m.condition, len(c_rk)), seq),
-                    row,
+                row, _ = self._metric_row(item, m, by_id, multi_c, lang)
+                entries.append(
+                    (
+                        (c_rk.get(compact_condition_label(m.condition) or m.condition, len(c_rk)), seq),
+                        row,
+                    )
                 )
                 seq += 1
-                (flt_e if (g is not None and abs(g) <= 0.05) else mov_e).append(ent)
-            if ref and len(mov_e) < MAX_CARD_METRIC_ROWS:
+            if ref and len(entries) < MAX_CARD_METRIC_ROWS:
                 vc = {compact_condition_label(m.condition) or m.condition for m in val}
                 cr = (
                     [
@@ -1866,13 +1843,12 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
                     if val
                     else ref
                 )
-                rb = MAX_CARD_METRIC_ROWS - len(mov_e) - int(bool(flt_e))
-                rb = 2 if (rb <= 0 and not mov_e) else rb
+                rb = MAX_CARD_METRIC_ROWS - len(entries)
                 if cr and rb > 0:
                     for m in select_card_measurements(
                         cr, bases, is_baseline=False, max_rows=rb, allow_reference=True
                     ):
-                        ref_e.append(
+                        entries.append(
                             (
                                 (
                                     c_rk.get(
@@ -1885,12 +1861,7 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
                             )
                         )
                         seq += 1
-            return tuple(
-                r
-                for _, r in sorted(
-                    [*mov_e, *ref_e, *flt_e][:MAX_CARD_METRIC_ROWS], key=lambda p: p[0]
-                )
-            )
+            return tuple(r for _, r in sorted(entries[:MAX_CARD_METRIC_ROWS], key=lambda p: p[0]))
 
         if fail_n:
             if st in ("pending_confirmation", "approved", "exploring"):

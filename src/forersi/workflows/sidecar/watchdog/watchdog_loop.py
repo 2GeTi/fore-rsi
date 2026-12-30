@@ -27,6 +27,7 @@ from forersi.workflow_runtimes.exploration_pool import (
 )
 from forersi.workflow_runtimes.exploration_pool.task_pool_workflow import operator_intent_file_path
 from forersi.workflow_runtimes.handoffs.briefing import DeadEndAutopsy, Turn1Briefing, VerifiedFact
+from forersi.workflow_runtimes.handoffs.history import session_transcript_text_views_directory
 from forersi.workflow_runtimes.handoffs.register import (
     append_working_register_reminder,
     archive_and_clear_seat_scratchpad,
@@ -268,13 +269,24 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
 
             inner_target_dir = workflow.resolve_managed_inner_session_dir(target_dir)
             auditor.sync_accessible_directories()
+            text_view_dir = session_transcript_text_views_directory(workflow.session_directory)
             snapshot = await asyncio.to_thread(capture_session_snapshot, target_dir)
-            snapshot_brief = format_session_snapshot(snapshot, include_spend=True)
+            snapshot_brief = await asyncio.to_thread(
+                format_session_snapshot,
+                snapshot,
+                include_spend=True,
+                transcript_text_view_dir=text_view_dir,
+            )
             inner_snap: SessionSnapshot | None = None
             inner_brief = ""
             if inner_target_dir is not None:
                 inner_snap = await asyncio.to_thread(capture_session_snapshot, inner_target_dir)
-                inner_brief = format_session_snapshot(inner_snap, include_spend=True)
+                inner_brief = await asyncio.to_thread(
+                    format_session_snapshot,
+                    inner_snap,
+                    include_spend=True,
+                    transcript_text_view_dir=text_view_dir,
+                )
 
             followups, still_open = reconcile_pending_interventions(
                 workflow.checkpoint.pending_interventions,
@@ -873,6 +885,30 @@ async def apply_watchdog_decision(
             )
             report_lines.append(f"- Adjusted inner role quotas: {inner_quotas}")
 
+    # 5b. Dynamically tune Explorer SELECT_DIRECTION concurrency (default 2) when requested.
+    if decision.max_concurrent_direction_selections is not None and parent is not None:
+        new_dir_cap = int(decision.max_concurrent_direction_selections)
+        if resolved_inner_dir is not None:
+            await asyncio.to_thread(
+                _enqueue_cross_process_watchdog_action,
+                resolved_inner_dir,
+                {
+                    "action": "direction_concurrency",
+                    "sender": auditor.get_full_name(),
+                    "max_concurrent_direction_selections": new_dir_cap,
+                },
+            )
+            report_lines.append(
+                f"- Queued inner `max_concurrent_direction_selections={new_dir_cap}`."
+            )
+        else:
+            cadence_hook = getattr(parent, "apply_watchdog_exploration_policy", None)
+            if callable(cadence_hook):
+                cadence_hook(max_concurrent_direction_selections=new_dir_cap)
+                report_lines.append(
+                    f"- Updated `max_concurrent_direction_selections={new_dir_cap}`."
+                )
+
     # 6. Record verified platform issues into `<session>/upstream_issues.md`.
     cleaned_grad = (decision.upstream_graduation_note or "").strip()
     if cleaned_grad and parent is not None:
@@ -1197,6 +1233,26 @@ async def consume_cross_process_watchdog_inbox(parent: TaskPoolWorkflow) -> int:
                     delivered_count += 1
             except Exception as exc:
                 logger.warning("Cross-process Watchdog restore failed: {}", exc)
+            continue
+
+        if action == "direction_concurrency":
+            raw_cap = payload.get("max_concurrent_direction_selections")
+            cadence_hook = getattr(parent, "apply_watchdog_exploration_policy", None)
+            if (
+                isinstance(raw_cap, int)
+                and not isinstance(raw_cap, bool)
+                and raw_cap >= 1
+                and callable(cadence_hook)
+            ):
+                try:
+                    cadence_hook(max_concurrent_direction_selections=raw_cap)
+                    delivered_count += 1
+                except Exception as exc:
+                    logger.warning(
+                        "Cross-process Watchdog direction_concurrency={} failed: {}",
+                        raw_cap,
+                        exc,
+                    )
             continue
 
         if action == "role_quotas":

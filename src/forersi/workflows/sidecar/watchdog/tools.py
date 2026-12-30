@@ -296,6 +296,15 @@ class WatchdogDecision(BaseModel):
             "Explorer concurrency to micromanage frontline formations."
         ),
     )
+    max_concurrent_direction_selections: int | None = Field(
+        default=None,
+        ge=1,
+        description=(
+            "Optional dynamic concurrency cap for Explorer `SELECT_DIRECTION` turns (defaults to "
+            "`2`; lower to `1` if simultaneous direction claims collide on a tight bottleneck, or "
+            "raise to `3`-`6` when domains/sub-problems are cleanly orthogonal)."
+        ),
+    )
     upstream_graduation_note: str | None = Field(
         default=None,
         description="Verified ForeRSI platform/runtime bug or gap to record into `upstream_issues.md`.",
@@ -320,6 +329,7 @@ class WatchdogDecision(BaseModel):
             or self.restore_node_ids
             or self.restart_seats
             or self.role_quotas
+            or self.max_concurrent_direction_selections is not None
             or (self.upstream_graduation_note or "").strip()
             or (self.pause_session_reason or "").strip()
         )
@@ -435,6 +445,7 @@ class AuditorAgent(BaseAgent):
         restore_node_ids: list[str] | None = None,
         restart_seats: list[SeatRestart] | None = None,
         role_quotas: list[WatchdogRoleQuota] | None = None,
+        max_concurrent_direction_selections: int | None = None,
         upstream_graduation_note: str | None = None,
         pause_session_reason: str | None = None,
         next_check_after_seconds: int | None = None,
@@ -450,6 +461,11 @@ class AuditorAgent(BaseAgent):
                 restore_node_ids=restore_node_ids or [],
                 restart_seats=restart_seats or [],
                 role_quotas=role_quotas or [],
+                max_concurrent_direction_selections=(
+                    int(max_concurrent_direction_selections)
+                    if max_concurrent_direction_selections is not None
+                    else None
+                ),
                 upstream_graduation_note=upstream_graduation_note,
                 pause_session_reason=pause_session_reason,
                 next_check_after_seconds=(

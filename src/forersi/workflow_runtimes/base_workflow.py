@@ -2277,10 +2277,11 @@ class BaseWorkflow(ABC):
                 raise ValueError("Independent Checker agents do not accept team messages.")
             effective_urgent = bool(urgent) and is_orchestration_or_oversight(sender)
             resolved_audience = target_agent.get_full_name()
+            logical_audience = target_agent.logical_seat_full_name
             channel_path = root_wf.shared_docs.append_message(
                 sender=sender_id,
                 scope="member",
-                audience=resolved_audience,
+                audience=logical_audience,
                 message=clean_msg,
             )
             if await target_wf.deliver_agent_notice(
@@ -2311,10 +2312,18 @@ class BaseWorkflow(ABC):
             if resolved_audience == sender_id:
                 raise ValueError("Cannot send a direct message to yourself.")
             effective_urgent_saved = bool(urgent) and is_orchestration_or_oversight(sender)
+            from forersi.agent_runtimes.usage.transcript_heritage import (
+                resolve_logical_seat_identity,
+            )
+
+            _, logical_saved_audience, _ = resolve_logical_seat_identity(
+                saved_workgroup.workgroup_name,
+                saved_name,
+            )
             channel_path = root_wf.shared_docs.append_message(
                 sender=sender_id,
                 scope="member",
-                audience=resolved_audience,
+                audience=logical_saved_audience,
                 message=clean_msg,
             )
             saved_workgroup.stash_saved_inbox(

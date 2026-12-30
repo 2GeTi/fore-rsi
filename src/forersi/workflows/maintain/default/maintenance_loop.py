@@ -367,6 +367,7 @@ async def execute_maintenance_decision(
                 status="exploring",
                 checker_name=active_checker.agent_name,
                 checker_model=active_checker.agent_runtime.agent_config.model,
+                checker_conclusion=verdict.reason,
                 record_entry=f"\n## Blind Checker Review (REJECTED: {verdict.rejection_kind})\n\n{verdict.reason}\n",
             )
         workflow.checkpoint.pending_feedback = (
@@ -381,6 +382,7 @@ async def execute_maintenance_decision(
             verified_workspace_fingerprint=after_fp,
             checker_name=active_checker.agent_name,
             checker_model=active_checker.agent_runtime.agent_config.model,
+            checker_conclusion=verdict.reason,
             experiment_result="succeeded",
             experiment_summary=decision.experiment_summary or "Verified maintenance milestone.",
             analysis_summary=decision.analysis_summary,

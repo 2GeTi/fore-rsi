@@ -75,6 +75,7 @@ class TaskDefaultWorkflowCheckpoint(BaseModel):
     network_reachability: str = ""
     max_inflight_syntheses_override: int | None = None
     min_non_merge_nodes_between_syntheses_override: int | None = None
+    max_concurrent_direction_selections_override: int | None = None
     knowledge_curation_interval_override: int | None = None
     watchdog_reflection_interval_override: int | None = None
     exploration_policy_revision: int = 0

@@ -449,9 +449,9 @@ def _render_header(
             else f"Pool summary: {total} total ({counts['mature']} mature, {active_count} active, {counts['retired']} retired, {counts['rejected']} rejected)"
         ),
         (
-            "目录约定：节点记录 `explorations/<id>-<slug>/record.md`、节点代码目录 `workspaces/<id>-<slug>/`、共享脚手架 `shared/`、知识目录 `knowledge/`。"
+            "目录约定：节点记录 `explorations/<id>-<slug>/record.md`、节点代码目录 `workspaces/<id>-<slug>/`、知识目录 `knowledge/`。"
             if is_zh
-            else "Directory layout: records `explorations/<id>-<slug>/record.md`, checkouts `workspaces/<id>-<slug>/`, shared tools `shared/`, knowledge `knowledge/`."
+            else "Directory layout: records `explorations/<id>-<slug>/record.md`, checkouts `workspaces/<id>-<slug>/`, knowledge `knowledge/`."
         ),
     ]
     for opt in (budget_line, exec_line, cadence_line):
@@ -578,9 +578,9 @@ def _render_catalog(entries: Sequence[CatalogMetricEntry], limit: int, is_zh: bo
         ext = format_catalog_external_anchor_clauses(e, is_zh=is_zh)
         ext_s = f" | {' | '.join(ext)}" if ext else ""
         if is_zh:
-            lbl = "当前最强" if e.is_canonical_series else "当前最优"
+            lbl = "已入树最高" if e.is_canonical_series else "当前最佳观测"
             return f"- {scope}`{e.condition} / {e.metric}`（{e.unit}，{'越高越好' if e.direction == 'higher' else '越低越好'}）：初始基线 {base_note} | {lbl} {best_note}{ext_s}"
-        lbl = "Strongest" if e.is_canonical_series else "Best"
+        lbl = "Best settled" if e.is_canonical_series else "Best observed"
         return f"- {scope}`{e.condition} / {e.metric}` ({e.unit}, {e.direction} is better): Baseline {base_note} | {lbl} {best_note}{ext_s}"
 
     canon = [e for e in shown if e.is_canonical_series]
@@ -978,9 +978,9 @@ def _render_mechanism_lines(
             else ""
         )
         fp_line = (
-            f"- 主干工作区体量（`#{lead.exploration_id}`）：{fp['source_files']} 个源码文件、共 {fp['total_lines']} 行{dt}；Top-3: {top_txt}；`shared/` {fp['shared_files']} 个文件（{fp['shared_total_lines']} 行）"
+            f"- 参考工作区体量（`#{lead.exploration_id}`）：{fp['source_files']} 个源码文件、共 {fp['total_lines']} 行{dt}；Top-3: {top_txt}"
             if is_zh
-            else f"- Trunk footprint (`#{lead.exploration_id}`): {fp['source_files']} source file(s), {fp['total_lines']} lines{dt}; Top-3: {top_txt}; `shared/`: {fp['shared_files']} file(s) ({fp['shared_total_lines']} lines)"
+            else f"- Reference workspace footprint (`#{lead.exploration_id}`): {fp['source_files']} source file(s), {fp['total_lines']} lines{dt}; Top-3: {top_txt}"
         )
     if not buckets and not fp_line:
         return []

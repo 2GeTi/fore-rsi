@@ -794,32 +794,37 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             (
                 "max_inflight_syntheses",
                 "min_non_merge_nodes_between_syntheses",
+                "max_concurrent_direction_selections",
                 "knowledge_curation_interval",
                 "watchdog_reflection_interval",
             ),
             previous=previous,
             current=current,
         )
+        self.explorers.notify_direction_selection_limit_changed()
 
     def apply_watchdog_exploration_policy(
         self,
         *,
         max_inflight_syntheses: int | None = None,
         min_non_merge_nodes_between_syntheses: int | None = None,
+        max_concurrent_direction_selections: int | None = None,
         impasse_restudy_streak: int | None = None,
         knowledge_curation_interval: int | None = None,
         watchdog_reflection_interval: int | None = None,
     ) -> dict[str, int]:
-        """Atomically persist Watchdog-tuned synthesis, knowledge, and reflection cadence overrides."""
+        """Atomically persist Watchdog-tuned synthesis, direction concurrency, knowledge, and reflection cadence overrides."""
         _ = impasse_restudy_streak
         applied = self._apply_watchdog_cadence_overrides(
             max_inflight_syntheses=max_inflight_syntheses,
             min_non_merge_nodes_between_syntheses=min_non_merge_nodes_between_syntheses,
+            max_concurrent_direction_selections=max_concurrent_direction_selections,
             knowledge_curation_interval=knowledge_curation_interval,
             watchdog_reflection_interval=watchdog_reflection_interval,
             persist_synthesis_fields=True,
         )
         if applied:
+            self.explorers.notify_direction_selection_limit_changed()
             self.explorers.wake_all()
             self.request_report_refresh()
         return applied

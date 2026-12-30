@@ -294,16 +294,17 @@ def render_turn1_briefing_markdown(
 
 
 def build_agent_compaction_note(agent: BaseAgent, *, max_bytes: int | None = None) -> str:
-    """Build a natural-language tail reminder to re-read full primary records after compaction."""
+    """Build a natural-language tail reminder to selectively re-ground via filtered text + raw transcript."""
     if agent.role_name == "Checker":
         return ""
     from forersi.workflow_runtimes.handoffs.history import build_compaction_heritage_lines
 
     msg = (
         "Your conversation just compacted at the 512K limit, so earlier messages were condensed "
-        "into a lossy summary. Before continuing, read the complete raw transcript of this shift "
-        "from beginning to end (do not rely only on the compaction summary or skim only the tail) "
-        "along with the core files below so you recover the full causal arc:"
+        "into a lossy summary. Anchor first on the live on-disk files below, then use `read_file` "
+        "selectively across the full arc of the filtered text transcript in as many passes as "
+        "needed (never read only the tail), and open specific `[Lstart-Lend]` ranges in the "
+        "complete raw transcript only for tool calls, outputs, or state you care about:"
     )
     rows = build_compaction_heritage_lines(agent)
     blocks = [_format_focus_headline(agent, msg)]
@@ -947,9 +948,11 @@ def consume_pending_turn1_briefing(
 
     if kind == "overflow":
         headline = (
-            "Context overflow reset: anchor on the live on-disk files below and selectively "
-            "inspect the compact transcript across the full arc (early decisions through recent "
-            "turns, never tail-only and never dumping multi-megabyte raw logs verbatim)."
+            "Context overflow reset: anchor first on the live on-disk files below, then use "
+            "`read_file` selectively across the full arc of the filtered text transcript in as "
+            "many passes as needed (never read only the tail), and open specific `[Lstart-Lend]` "
+            "ranges in the complete raw transcript only for tool calls, outputs, or state you "
+            "care about."
         )
     elif kind == "kick":
         headline = (
@@ -959,10 +962,11 @@ def consume_pending_turn1_briefing(
     else:
         headline = (
             f"Clean-boundary shift handoff ({reason or 'post_compaction_55pct_watermark'}): "
-            "anchor on the seat register and active workspace files below, then strategically and "
-            "selectively inspect the latest 3 shifts' compact transcript files across the full "
-            "causal arc (never skim only the tail, and never dump multi-megabyte raw logs or "
-            "`transcript_full.jsonl` verbatim into context) before continuing."
+            "anchor first on the seat register and live workspace files below, then use "
+            "`read_file` selectively across the full arc of the filtered text transcript views in "
+            "as many passes as needed (never read only the tail), and open specific "
+            "`[Lstart-Lend]` ranges in the complete raw transcripts only for tool calls, outputs, "
+            "or state you care about before continuing."
         )
 
     seat_continuity_lines: list[str] = []

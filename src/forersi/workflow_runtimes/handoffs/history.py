@@ -1,18 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Lossless raw-archive shift index for seat handoffs and post-compaction re-anchoring.
+"""Two-layer transcript heritage index for seat handoffs and post-compaction re-anchoring.
 
-Replaces lossy intermediate handoff writers (`shift_*.md` stitchers and `_live_heritage.md`
-principle dumps) with a single `<= 8 KB` rolling directory index pointing directly to each
-shift's raw original on-disk transcript files:
-  - Cross-window rotation (2 compactions + 55% refill): successor reads the latest 3 shifts'
-    complete raw original transcripts from start to finish in parallel `<42 KB` (`<= 720` line)
-    slices and opens any earlier shift from the index on demand.
-  - Same-window `512K` compaction: appends a plain-language tail note pointing to the active
-    shift's complete raw original transcript(s), `operator_intent.md`, `exploration_map.md`
-    (or `frontier_brief.md`), active worktree/worker dir, and seat working register so the seat
-    restores the full causal arc from start to finish without altering the system prefix.
+Pairs each shift's mechanically filtered text view (zero LLM rewriting, ~90% smaller across
+`agy`, `codex`, `claude`, and `pi`, with exact `[Lstart-Lend]` pointers) with the complete raw
+JSONL transcript inside a single `<= 8 KB` rolling directory index:
+  - Cross-window rotation (2 compactions + 55% refill) and same-window compaction: anchor first on
+    live on-disk files (`operator_intent.md`, `exploration_map.md`, active workspace, and seat
+    register), then use `read_file` selectively across the full arc of the filtered text view in
+    as many passes as needed (never read only the tail), and jump to specific `[Lstart-Lend]`
+    ranges in the complete raw transcript via `read_file` only for tool calls, outputs, or state
+    you care about.
   - Blind `Checker`: strictly returns empty bundles/lines so zero author history leaks.
 """
 
@@ -33,6 +32,8 @@ from forersi.agent_runtimes.usage.saved_transcript import (
     list_saved_member_transcript_files,
 )
 from forersi.agent_runtimes.usage.transcript_heritage import (
+    format_transcript_file_stats,
+    materialize_transcript_text_view,
     resolve_heritage_transcript_paths,
     resolve_logical_seat_identity,
 )
@@ -50,29 +51,26 @@ if TYPE_CHECKING:
     from forersi.workflow_runtimes.base_agent import BaseAgent
 
 LIVE_HERITAGE_DIR_NAME = "heritage"
+TEXT_VIEWS_DIR_NAME = "text"
 MAX_LINEAGE_TOC_BYTES = 8_192
-DEFAULT_SLICE_MAX_BYTES = 40_000
-DEFAULT_SLICE_MAX_LINES = 720
 RECENT_FULL_READ_SHIFTS = 3
 
 _SAFE_SEAT_TOKEN_RE = re.compile(r"[^A-Za-z0-9._-]+")
 
 __all__ = [
     "BRIEFINGS_DIR_NAME",
-    "DEFAULT_SLICE_MAX_BYTES",
-    "DEFAULT_SLICE_MAX_LINES",
     "LIVE_HERITAGE_DIR_NAME",
     "MAX_LINEAGE_TOC_BYTES",
+    "TEXT_VIEWS_DIR_NAME",
     "SeatHeritageBundle",
     "build_compaction_heritage_lines",
     "build_seat_heritage_handoff_lines",
-    "compute_read_file_slices",
-    "format_read_file_slice_plan",
     "lineage_heritage_path",
     "live_heritage_path",
     "persist_rotation_seat_heritage",
     "session_briefings_directory",
     "session_live_heritage_directory",
+    "session_transcript_text_views_directory",
 ]
 
 
@@ -132,58 +130,28 @@ def live_heritage_path(
     return lineage_heritage_path(session_directory, workgroup_name, agent_name)
 
 
-def compute_read_file_slices(
-    path: Path,
-    max_bytes: int = DEFAULT_SLICE_MAX_BYTES,
-    max_lines: int = DEFAULT_SLICE_MAX_LINES,
-) -> tuple[tuple[int, int], ...]:
-    """Compute contiguous 1-indexed `(StartLine, EndLine)` slices (`<= max_bytes`, `<= max_lines`)."""
-    try:
-        raw_bytes = path.read_bytes()
-    except OSError:
-        return ()
-    if not raw_bytes:
-        return ()
-    eff_max_bytes = max(1_024, int(max_bytes))
-    eff_max_lines = max(1, int(max_lines))
-    lines = raw_bytes.decode("utf-8", errors="replace").splitlines(keepends=True)
-    if not lines:
-        return ()
-
-    slices: list[tuple[int, int]] = []
-    slice_start = 1
-    slice_bytes = 0
-    for lineno, line in enumerate(lines, start=1):
-        line_bytes = len(line.encode("utf-8"))
-        if lineno > slice_start and (
-            (lineno - slice_start + 1) > eff_max_lines or (slice_bytes + line_bytes) > eff_max_bytes
-        ):
-            slices.append((slice_start, lineno - 1))
-            slice_start = lineno
-            slice_bytes = line_bytes
-        else:
-            slice_bytes += line_bytes
-    slices.append((slice_start, len(lines)))
-    return tuple(slices)
+def session_transcript_text_views_directory(session_directory: Path) -> Path:
+    """Return `<session>/runtime/workflow/heritage/text` caching filtered text transcript views."""
+    return session_live_heritage_directory(session_directory) / TEXT_VIEWS_DIR_NAME
 
 
-def format_read_file_slice_plan(
+def _format_transcript_pair_ref(
     path: Path,
     *,
-    max_bytes: int = DEFAULT_SLICE_MAX_BYTES,
-    max_lines: int = DEFAULT_SLICE_MAX_LINES,
+    text_views_dir: Path,
+    stem_hint: str = "",
 ) -> str:
-    """Format concise `read_file(StartLine=..., EndLine=...)` coordinates for `path`."""
-    resolved = path.expanduser().resolve()
-    slices = compute_read_file_slices(resolved, max_bytes=max_bytes, max_lines=max_lines)
-    if not slices:
-        return f"`{resolved}`"
-    if len(slices) == 1:
-        s, e = slices[0]
-        return f"`{resolved}` (`StartLine={s}, EndLine={e}`)"
-    shown = ", ".join(f"`{s}-{e}`" for s, e in slices[:8])
-    extra = f" (+{len(slices) - 8} slices)" if len(slices) > 8 else ""
-    return f"`{resolved}` ({len(slices)} `<42KB` slices: {shown}{extra})"
+    """Materialize and format a `(text_view -> complete_raw)` transcript reference pair."""
+    text_view, full_raw = materialize_transcript_text_view(
+        path,
+        output_dir=text_views_dir,
+        stem_hint=stem_hint,
+    )
+    full_stats = format_transcript_file_stats(full_raw)
+    if text_view is not None and text_view.is_file():
+        text_stats = format_transcript_file_stats(text_view)
+        return f"text=`{text_view}` {text_stats} -> full=`{full_raw}` {full_stats}"
+    return f"`{full_raw}` {full_stats}"
 
 
 def _collect_seat_raw_shifts(
@@ -289,19 +257,19 @@ def _render_raw_shift_directory_index(
     qualified_seat: str,
     current_label: str,
     shifts: Sequence[tuple[str, tuple[Path, ...]]],
+    text_views_dir: Path,
 ) -> str:
-    """Render a `<= 8 KB` rolling raw-archive directory indexing all shifts (newest first)."""
+    """Render a `<= 8 KB` rolling archive directory indexing all shifts (newest first)."""
     lines: list[str] = [
-        f"# Raw Shift Archive Index ({qualified_seat})",
+        f"# Shift Transcript Index ({qualified_seat})",
         f"- Active member: `{current_label}` | Logical seat: `{qualified_seat}` | Recorded shifts: `{len(shifts)}`",
         (
-            f"- Reading rule: anchor first on live on-disk files (`operator_intent.md`, "
-            f"`exploration_map.md`, active `record.md`, workspace code, and seat register), then "
-            f"strategically and selectively inspect the latest {RECENT_FULL_READ_SHIFTS} shifts' "
-            "compact `transcript.jsonl` across the full arc from early decisions to recent turns "
-            "(never skim only the tail, and never dump multi-megabyte raw logs or "
-            "`transcript_full.jsonl` verbatim into context; open a specific line in "
-            "`transcript_full.jsonl` only when `truncated_fields` hides a needed detail)."
+            "- Reading rule: anchor first on live on-disk files (`operator_intent.md`, "
+            "`exploration_map.md`, active `record.md`, workspace code, and seat register). "
+            "Then use `read_file` selectively across the full arc of the filtered `text=` view "
+            "in as many passes as needed (never read only the tail), and jump to specific "
+            "`[Lstart-Lend]` ranges in the complete `full=` transcript via `read_file` only for "
+            "tool calls, outputs, or state you care about."
         ),
         "",
         "## Shifts (Newest First)",
@@ -311,21 +279,20 @@ def _render_raw_shift_directory_index(
         reversed(list(enumerate(shifts, start=1))), start=1
     ):
         tag = (
-            "(latest 3 shifts; inspect strategically across full arc, never tail-only)"
+            "(recent shift; inspect filtered text view selectively across full arc, never tail-only)"
             if rev_idx <= RECENT_FULL_READ_SHIFTS
             else "(earlier shift; open on demand)"
         )
-        file_parts: list[str] = []
-        for path in paths:
-            size_bytes = 0
-            line_count = 0
-            with suppress(OSError):
-                raw = path.read_bytes()
-                size_bytes = len(raw)
-                line_count = raw.count(b"\n") + (1 if raw and not raw.endswith(b"\n") else 0)
-            file_parts.append(f"`{path}` ({line_count}L, {size_bytes:,}B)")
+        file_parts = [
+            _format_transcript_pair_ref(
+                path,
+                text_views_dir=text_views_dir,
+                stem_hint=f"{label}_s{shift_num:02d}",
+            )
+            for path in paths
+        ]
         lines.append(
-            f"- Shift `#{shift_num:02d}/{total:02d}` (`{label}`) {tag}: " + ", ".join(file_parts)
+            f"- Shift `#{shift_num:02d}/{total:02d}` (`{label}`) {tag}: " + "; ".join(file_parts)
         )
     rendered = "\n".join(lines).rstrip() + "\n"
     if len(rendered.encode("utf-8")) > MAX_LINEAGE_TOC_BYTES:
@@ -360,12 +327,14 @@ def persist_rotation_seat_heritage(
     )
 
     index_file = lineage_heritage_path(session_dir, wg_name, agent_short)
+    text_views_dir = session_transcript_text_views_directory(session_dir)
     written_index: Path | None = index_file if index_file.is_file() else None
     if shifts:
         index_md = _render_raw_shift_directory_index(
             qualified_seat=qualified_seat,
             current_label=current_label,
             shifts=shifts,
+            text_views_dir=text_views_dir,
         )
         try:
             write_private_text(index_file, index_md)
@@ -428,11 +397,31 @@ def build_seat_heritage_handoff_lines(
         else min(bundle.generation_count or len(recent_files), len(recent_files))
     )
     if recent_files:
-        plans = "; ".join(format_read_file_slice_plan(p) for p in recent_files)
+        text_views_dir = (
+            session_transcript_text_views_directory(agent.base_workflow.session_directory)
+            if agent is not None
+            else (
+                bundle.lineage_file.parent / TEXT_VIEWS_DIR_NAME
+                if bundle.lineage_file is not None
+                else recent_files[0].parent
+            )
+        )
+        stem_base = agent.get_full_name() if agent is not None else "shift"
+        refs = "; ".join(
+            _format_transcript_pair_ref(
+                p,
+                text_views_dir=text_views_dir,
+                stem_hint=f"{stem_base}_{idx}",
+            )
+            for idx, p in enumerate(recent_files, start=1)
+        )
         file_note = f", {len(recent_files)} file(s)" if len(recent_files) != shown_shifts else ""
         rows.append(
-            f"- Latest {shown_shifts} shift(s) raw original record(s) (read in full from start "
-            f"to finish on Turn 1{file_note}; never skim only the tail or rely on summaries): {plans}"
+            f"- Latest {shown_shifts} shift(s) transcripts{file_note} (use `read_file` "
+            "selectively across the full arc of the filtered `text=` view in as many passes as "
+            "needed—never read only the tail—then `read_file` specific `[Lstart-Lend]` ranges in "
+            f"the complete `full=` file only for tool calls, outputs, or state you care about): "
+            f"{refs}"
         )
 
     if bundle.lineage_file is not None and bundle.lineage_file.is_file():
@@ -504,12 +493,20 @@ def build_compaction_heritage_lines(agent: BaseAgent) -> tuple[str, ...]:
 
     rows: list[str] = []
     if active_raw:
-        plans = "; ".join(format_read_file_slice_plan(p) for p in active_raw[-2:])
+        text_views_dir = session_transcript_text_views_directory(session_dir)
+        refs = "; ".join(
+            _format_transcript_pair_ref(
+                p,
+                text_views_dir=text_views_dir,
+                stem_hint=f"{agent.get_full_name()}_active_{idx}",
+            )
+            for idx, p in enumerate(active_raw[-2:], start=1)
+        )
         rows.append(
-            f"- Compact transcript of this shift (inspect strategically across the full arc from "
-            f"early decisions to recent turns—never only the tail, and never dump multi-megabyte "
-            f"`transcript_full.jsonl` verbatim; open a specific `_full` line only when "
-            f"`truncated_fields` matters): {plans}"
+            "- Transcript of this shift (use `read_file` selectively across the full arc of the "
+            "filtered `text=` view in as many passes as needed—never read only the tail—then "
+            "`read_file` specific `[Lstart-Lend]` ranges in the complete `full=` file only for "
+            f"tool calls, outputs, or state you care about): {refs}"
         )
     from forersi.workflow_runtimes.knowledge.shared_docs import (
         OPERATOR_INTENT_FILENAME,

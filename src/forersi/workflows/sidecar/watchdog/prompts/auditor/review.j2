@@ -33,7 +33,7 @@ Follow-through on prior interventions:
 {% include "auditor/owner_reflection.j2" %}
 {%- else -%}
 1. State your healthy expectation for this moment BEFORE opening files.
-2. Inspect firsthand primary files from start to finish (never only tail lines or final summaries): active seats' full `transcript.jsonl`, recent code diffs, full raw `artifacts/` logs and per-slice outputs, `runtime/eval/workers/`, `private_eval_dir` (`.private_eval/<session>/`, if present), and spot-check recently accepted or retired `Checker` nodes (`review_history/`) plus `<session>/knowledge/` cards.
+2. Inspect firsthand primary files directly (never only tail lines or final summaries): for active seats' transcripts, use `read_file` selectively across the full arc of the filtered `text=` view in as many passes as needed (never read only the tail) and jump to specific `[Lstart-Lend]` ranges in the complete `full=` transcript for tool calls, outputs, or state you care about; also check recent code diffs, raw `artifacts/` logs and per-slice outputs, `runtime/eval/workers/`, `private_eval_dir` (`.private_eval/<session>/`, if present), and spot-check recently accepted or retired `Checker` nodes (`review_history/`) plus `<session>/knowledge/` cards.
 3. Compare reality against your expectation across both incremental parent delta and cumulative `#0 -> #N` trajectory. Verify whether prior interventions landed on disk. If the team is spinning in place or micro-tweaking homogeneously, call out the exact firsthand facts directly to wake everyone up (or pause for human review on sustained empty burn) without shrinking concurrency to micromanage frontline formations.
 {%- endif %}
 

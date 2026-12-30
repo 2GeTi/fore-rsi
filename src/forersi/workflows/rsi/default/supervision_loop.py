@@ -446,7 +446,8 @@ async def _apply_decision(
             workflow.exploration_pool.update(
                 cid,
                 status="mature",
-                analysis_summary=decision.analysis_summary or verdict.reason,
+                analysis_summary=decision.analysis_summary,
+                checker_conclusion=verdict.reason,
                 experiment_summary=decision.experiment_summary,
                 measurements=decision.measurements or item.measurements,
                 checker_name=checker.get_full_name(),
@@ -489,6 +490,7 @@ async def _apply_decision(
         workflow.exploration_pool.update(
             cid,
             status="retired",
+            checker_conclusion=verdict.reason,
             branch_stop_reason=f"Blind Checker rejected (premise/bloat): {verdict.reason}",
             checker_name=checker.get_full_name(),
             checker_model=checker.agent_runtime.agent_config.model,

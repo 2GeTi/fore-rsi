@@ -230,6 +230,29 @@ def _compute_stat_digest(stats: _FileStatMap) -> str:
     return digest.hexdigest()
 
 
+MAX_KNOWLEDGE_CARD_UTF8_BYTES = 25 * 1024
+
+
+def _find_oversized_knowledge_cards(
+    draft_kb_dir: Path,
+    dirty_kb_rels: Sequence[str],
+    *,
+    max_bytes: int = MAX_KNOWLEDGE_CARD_UTF8_BYTES,
+) -> list[tuple[str, int]]:
+    """Return `(rel_path, utf8_bytes)` for any touched non-index card `.md` exceeding `max_bytes`."""
+    oversized: list[tuple[str, int]] = []
+    for rel in dirty_kb_rels:
+        if not rel.endswith(".md") or _is_auto_index_rel(rel):
+            continue
+        candidate = draft_kb_dir / rel
+        if not candidate.is_file():
+            continue
+        size = candidate.stat().st_size
+        if size > max_bytes:
+            oversized.append((rel, size))
+    return oversized
+
+
 def _diff_stat_maps(
     before_stats: _FileStatMap,
     after_stats: _FileStatMap,
@@ -672,6 +695,19 @@ class KnowledgeAgent(BaseAgent):
         dirty_overlay_rels = [
             rel for rel in all_dirty_rels if rel.startswith(LOCAL_OVERLAY_SNAPSHOT_PREFIX)
         ]
+
+        if oversized_cards := await asyncio.to_thread(
+            _find_oversized_knowledge_cards,
+            draft_kb_dir,
+            dirty_kb_rels,
+        ):
+            details = ", ".join(f"`{rel}` ({sz:,} UTF-8 bytes)" for rel, sz in oversized_cards)
+            raise ToolError(
+                f"Knowledge card size limit ({MAX_KNOWLEDGE_CARD_UTF8_BYTES:,} UTF-8 bytes / 25 KB) "
+                f"exceeded by: {details}. Measure UTF-8 bytes (`len(text.encode('utf-8'))`, not "
+                "character count), tighten/merge verbose logs in place inside the draft directory, "
+                "and call `submit_knowledge_turn` again."
+            )
 
         # Capture raw bytes strictly for touched non-index files before publish for `KnowledgeTurnDiff`.
         before_subset = await asyncio.to_thread(

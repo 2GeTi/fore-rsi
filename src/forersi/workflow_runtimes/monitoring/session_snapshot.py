@@ -34,6 +34,10 @@ from forersi.agent_runtimes.usage.summary import (
     format_token_count,
     format_usd,
 )
+from forersi.agent_runtimes.usage.transcript_heritage import (
+    format_transcript_file_stats,
+    materialize_transcript_text_view,
+)
 from forersi.config import WorkflowConfig
 from forersi.reporting import BASELINE_ID
 from forersi.sessions.location import is_foreign_os_path, read_session_workflow_record
@@ -484,6 +488,7 @@ def format_session_snapshot(
     include_spend: bool = True,
     focus_node_ids: Sequence[str] = (),
     verification_workspaces: Mapping[str, Path] | None = None,
+    transcript_text_view_dir: Path | None = None,
 ) -> str:
     """Render a compact 1-2 KB pure-fact index for Watchdog, Checker, Coordinator, and TUI."""
     lines: list[str] = [
@@ -517,11 +522,26 @@ def format_session_snapshot(
             item_clause = f" items=[{','.join('#' + i for i in m.item_ids)}]" if m.item_ids else ""
             step_clause = f" step={m.step}" if m.step else ""
             sub_clause = f" [{m.subworkflow}]" if m.subworkflow else ""
-            tx_clause = (
-                f" transcript=`{m.transcript_path}`"
-                if (include_spend and m.transcript_path)
-                else ""
-            )
+            tx_clause = ""
+            if include_spend and m.transcript_path:
+                tx_file = Path(m.transcript_path)
+                if transcript_text_view_dir is not None and tx_file.is_file():
+                    text_view, full_raw = materialize_transcript_text_view(
+                        tx_file,
+                        output_dir=transcript_text_view_dir,
+                        stem_hint=f"{snapshot.session_name}_{m.member}",
+                    )
+                    full_stats = format_transcript_file_stats(full_raw)
+                    if text_view is not None and text_view.is_file():
+                        text_stats = format_transcript_file_stats(text_view)
+                        tx_clause = (
+                            f" text=`{text_view}` {text_stats} "
+                            f"full=`{full_raw}` {full_stats}"
+                        )
+                    else:
+                        tx_clause = f" transcript=`{full_raw}` {full_stats}"
+                else:
+                    tx_clause = f" transcript=`{m.transcript_path}`"
             lines.append(
                 f"  - {m.member}{sub_clause} ({m.role or 'seat'}, {m.state}{step_clause}"
                 f"{item_clause}, tools={m.tool_calls}{tx_clause})"

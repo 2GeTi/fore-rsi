@@ -45,13 +45,13 @@
 {%- if metric_progress %}
 
 {% if has_external_landmarks -%}
-| {{ '工况与指标' if is_zh else 'Condition and metric' }} | {{ '初始基线' if is_zh else 'Baseline' }} | {{ '当前最强节点' if is_zh else 'Strongest node' }} | {{ '外部参考与差距' if is_zh else 'External anchors and gap' }} |
+| {{ '工况与指标' if is_zh else 'Condition and metric' }} | {{ '初始基线' if is_zh else 'Baseline' }} | {{ '已入树最高' if is_zh else 'Best settled' }} | {{ '外部参考与差距' if is_zh else 'External anchors and gap' }} |
 | --- | ---: | ---: | --- |
 {% for row in metric_progress -%}
 | {{ markdown_cell(row.label) }} | {{ markdown_cell(row.baseline) }} | {{ markdown_cell(row.best) }} | {{ markdown_cell(row.external or '—') }} |
 {% endfor -%}
 {% else -%}
-| {{ '工况与指标' if is_zh else 'Condition and metric' }} | {{ '初始基线' if is_zh else 'Baseline' }} | {{ '当前最强节点' if is_zh else 'Strongest node' }} |
+| {{ '工况与指标' if is_zh else 'Condition and metric' }} | {{ '初始基线' if is_zh else 'Baseline' }} | {{ '已入树最高' if is_zh else 'Best settled' }} |
 | --- | ---: | ---: |
 {% for row in metric_progress -%}
 | {{ markdown_cell(row.label) }} | {{ markdown_cell(row.baseline) }} | {{ markdown_cell(row.best) }} |

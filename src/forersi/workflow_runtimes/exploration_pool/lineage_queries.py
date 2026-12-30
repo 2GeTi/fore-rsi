@@ -408,7 +408,11 @@ def build_comparison_catalog(
         best_obs: Observation | None = None
         best_oriented: float | None = None
         for obs in observations:
-            if obs.measurement.status != "valid" or obs.measurement.value is None:
+            if (
+                obs.measurement.status != "valid"
+                or obs.measurement.value is None
+                or status_by_id.get(obs.exploration_id) in ("retired", "rejected")
+            ):
                 continue
             val = obs.measurement.value
             oriented = val if direction == "higher" else -val
@@ -441,7 +445,7 @@ def build_comparison_catalog(
                 obs.exploration_id == BASELINE_ID
                 or obs.measurement.status != "reference"
                 or obs.measurement.value is None
-                or status_by_id.get(obs.exploration_id) == "rejected"
+                or status_by_id.get(obs.exploration_id) in ("retired", "rejected")
             ):
                 continue
             val = obs.measurement.value

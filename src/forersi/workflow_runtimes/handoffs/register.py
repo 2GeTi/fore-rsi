@@ -634,9 +634,21 @@ def append_working_register_reminder(
         if not effective_dynamic:
             effective_dynamic = _extract_persisted_dynamic_sections(reg_file)
 
+    header_stale = False
+    if reg_file.is_file():
+        expected_step = f"step={active_step}" if active_step else ""
+        expected_comp = f"compactions={compaction_events}"
+        with suppress(OSError):
+            first_lines = "\n".join(
+                reg_file.read_text(encoding="utf-8", errors="replace").splitlines()[:6]
+            )
+            header_stale = (bool(expected_step) and expected_step not in first_lines) or (
+                expected_comp not in first_lines
+            )
     should_write = (
         needs_full
         or not reg_file.is_file()
+        or header_stale
         or bool(touched_paths or planned_paths or effective_dynamic)
     )
     if should_write:

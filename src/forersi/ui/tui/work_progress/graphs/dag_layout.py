@@ -23,7 +23,6 @@ from forersi.reporting import (
     MeasuredBaseline,
     comparison_key,
     format_improvement_percent,
-    improvement_percent,
 )
 from forersi.ui.tui.work_progress.graphs.canvas_view import (
     BakedCometBox,
@@ -131,7 +130,7 @@ _INNER_WIDTH = BOX_WIDTH - 4
 MAX_ELASTIC_BOX_WIDTH = 56
 _SINGLE_LINE_TITLE_MAX = 48
 CARD_HEIGHT = 5
-MAX_CARD_METRIC_ROWS = 3
+MAX_CARD_METRIC_ROWS = 5
 MAX_BASELINE_CARD_METRIC_ROWS = 8
 WATCHDOG_BOX_WIDTH = 20
 WATCHDOG_CARD_HEIGHT = 3
@@ -622,43 +621,19 @@ def select_card_measurements(
         by_c[_cond_key(m.condition)].append(m)
     ord_c = sorted(enumerate(by_c.items()), key=lambda p: (c_rk.get(p[1][0], len(c_rk)), p[0]))
 
-    def _gain(m: ExperimentMetricResult) -> float | None:
-        return improvement_percent(
-            m, baselines.get(comparison_key(m)), allow_reference=allow_reference
-        )
-
     if len(ord_c) >= 2:
-        cands: list[tuple[int, float | None, ExperimentMetricResult]] = []
-        for idx, (_, (_, cms)) in enumerate(ord_c):
-            lead = _lead_metric(cms, baselines)
-            if is_baseline or not baselines:
-                cands.append((idx, None, lead))
-            elif lead.value is not None:
-                cands.append((idx, _gain(lead), lead))
-            elif scored := [(g, m) for m in cms if (g := _gain(m)) is not None]:
-                bg, bm = max(scored, key=lambda p: (p[0] > 0.05, abs(p[0]), p[0]))
-                cands.append((idx, bg, bm))
-            else:
-                cands.append((idx, None, lead))
+        cands = [
+            (idx, _lead_metric(cms, baselines))
+            for idx, (_, (_, cms)) in enumerate(ord_c)
+        ]
         if is_baseline and len(cands) > max_rows and condition_priority:
             top = sorted(
                 cands,
-                key=lambda e: (*condition_priority.get(_cond_key(e[2].condition), (0, 0)), -e[0]),
+                key=lambda e: (*condition_priority.get(_cond_key(e[1].condition), (0, 0)), -e[0]),
                 reverse=True,
             )[:max_rows]
-            return [m for _, _, m in sorted(top, key=lambda e: e[0])]
-        if is_baseline or not baselines or len(cands) <= max_rows:
-            return [m for _, _, m in cands[:max_rows]]
-        mov = [e for e in cands if e[1] is not None and abs(e[1]) > 0.05]
-        if len(mov) >= max_rows:
-            top = sorted(
-                mov, key=lambda e: ((e[1] or 0.0) > 0.05, abs(e[1] or 0.0), -e[0]), reverse=True
-            )[:max_rows]
-            return [m for _, _, m in sorted(top, key=lambda e: e[0])]
-        rest = [e for e in cands if e[1] is None] + [
-            e for e in cands if e[1] is not None and abs(e[1]) <= 0.05
-        ]
-        return [m for _, _, m in sorted([*mov, *rest][:max_rows], key=lambda e: e[0])]
+            return [m for _, m in sorted(top, key=lambda e: e[0])]
+        return [m for _, m in cands[:max_rows]]
 
     ord_ms = [
         m
@@ -667,21 +642,7 @@ def select_card_measurements(
             key=lambda p: (b_rk.get(comparison_key(p[1]), len(b_rk)), p[0]),
         )
     ]
-    lead = ord_ms[0]
-    if is_baseline or not baselines or len(ord_ms) == 1:
-        return ord_ms[:max_rows]
-    scored_s = [(g, m) for m in ord_ms if (g := _gain(m)) is not None]
-    if not scored_s:
-        return [lead]
-    lg = _gain(lead)
-    rest_s = sorted(
-        (p for p in scored_s if p[1] is not lead),
-        key=lambda p: (p[0] > 0.05, abs(p[0]), p[0]),
-        reverse=True,
-    )
-    if lg is not None and abs(lg) <= 0.05 and any(abs(g) > 0.05 for g, _ in rest_s):
-        return [m for _, m in rest_s[:max_rows]]
-    return [lead, *(m for _, m in rest_s)][:max_rows]
+    return ord_ms[:max_rows]
 
 
 def _is_cjk(ch: str) -> bool:

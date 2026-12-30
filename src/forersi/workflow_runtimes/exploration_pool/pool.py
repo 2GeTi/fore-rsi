@@ -768,7 +768,6 @@ class ExplorationPool:
             "status": "exploring",
             "experiment_result": None,
             "experiment_summary": None,
-            "measurements": [],
             "measured_at_seconds": None,
             "evaluation_step": None,
             "experiment_duration_seconds": None,
@@ -785,6 +784,10 @@ class ExplorationPool:
             "causal_notes": "",
             "adopted_conditions": [],
         }
+        if mode == "retry":
+            # Only wipe measurements when retrying changed code; `mode="advance"` runs an additional
+            # condition/stage on the unchanged workspace and must keep earlier conditions visible.
+            changes["measurements"] = []
 
         duration_secs = item.current_experiment_seconds()
         unit_secs = (
