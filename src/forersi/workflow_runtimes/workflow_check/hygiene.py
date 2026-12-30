@@ -132,19 +132,21 @@ def check_workflow_hygiene(
     for entry_path in entries:
         if entry_path.is_file():
             source_files.append(entry_path)
-            for ancestor in entry_path.parents:
-                if ancestor.is_relative_to(root) and _is_knowledge_root(
-                    ancestor, relative_base=root
-                ):
-                    knowledge_roots.add(ancestor.resolve())
-                    break
+            if outer_kb := _find_enclosing_knowledge_package_root(
+                entry_path.parent, relative_base=root
+            ):
+                knowledge_roots.add(outer_kb)
             if entry_path.name == "workflow.py":
                 sibling_knowledge = entry_path.parent / "knowledge"
                 if _is_knowledge_root(sibling_knowledge, relative_base=root):
                     knowledge_roots.add(sibling_knowledge.resolve())
         elif entry_path.is_dir():
             relative_base = root if entry_path.is_relative_to(root) else entry_path
-            if _is_knowledge_root(entry_path, relative_base=relative_base):
+            if outer_kb := _find_enclosing_knowledge_package_root(
+                entry_path, relative_base=relative_base
+            ):
+                knowledge_roots.add(outer_kb)
+            elif _is_knowledge_root(entry_path, relative_base=relative_base):
                 knowledge_roots.add(entry_path.resolve())
             for marker in (*entry_path.rglob("index.md"), *entry_path.rglob("workflow.py")):
                 candidate_kb = (
@@ -161,9 +163,24 @@ def check_workflow_hygiene(
                     source_files.append(candidate_file.resolve())
 
     if knowledge_roots:
-        from forersi.workflow_runtimes.knowledge.store import validate_knowledge_tree
+        from forersi.workflow_runtimes.knowledge.store import (
+            is_multi_package_collection_dir,
+            validate_knowledge_tree,
+        )
 
-        for knowledge_root in sorted(knowledge_roots):
+        # Keep only outermost package roots (drop nested recursive `<topic>/index.md` subdirs).
+        outer_roots = [
+            kb
+            for kb in sorted(knowledge_roots)
+            if not is_multi_package_collection_dir(kb)
+            and not any(
+                other != kb
+                and not is_multi_package_collection_dir(other)
+                and kb.is_relative_to(other)
+                for other in knowledge_roots
+            )
+        ]
+        for knowledge_root in outer_roots:
             try:
                 validate_knowledge_tree(knowledge_root, source=knowledge_source)
             except (OSError, UnicodeError, ValueError) as error:
@@ -208,6 +225,27 @@ def check_workflow_hygiene(
                 _check_dunder_all_exports(relative_path, tree, violations)
 
     return WorkflowHygieneReport(str(root), tuple(inspected), tuple(violations))
+
+
+def _find_enclosing_knowledge_package_root(
+    directory: Path,
+    *,
+    relative_base: Path,
+) -> Path | None:
+    """Climb from `directory` to the outermost non-collection knowledge package root inside `relative_base`."""
+    from forersi.workflow_runtimes.knowledge.store import is_multi_package_collection_dir
+
+    outer: Path | None = None
+    cur = directory.resolve()
+    while cur.is_relative_to(relative_base):
+        if is_multi_package_collection_dir(cur):
+            break
+        if _is_knowledge_root(cur, relative_base=relative_base):
+            outer = cur
+        if cur == relative_base or cur.parent == cur:
+            break
+        cur = cur.parent
+    return outer
 
 
 def _is_knowledge_root(directory: Path, *, relative_base: Path) -> bool:

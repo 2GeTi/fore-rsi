@@ -293,6 +293,7 @@ class ExplorerAgent(BaseAgent):
     """Stateful research and engineering worker driven by the 5-step `EXPLORER_STATE_GRAPH`."""
 
     role_name = "Explorer"
+    enables_knowledge_search = True
 
     def __init__(
         self,
@@ -1173,6 +1174,7 @@ class ExperimenterAgent(BaseAgent):
 
     role_name = "Experimenter"
     activity_kind = "measuring"
+    enables_knowledge_search = True
 
     def __init__(
         self,

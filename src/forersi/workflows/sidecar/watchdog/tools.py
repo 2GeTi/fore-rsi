@@ -291,6 +291,7 @@ class AuditorAgent(BaseAgent):
 
     role_name = "Watchdog"
     activity_kind = "oversight"
+    enables_knowledge_search = True
     system_template_dir = "auditor"
     audit_tools = ExpectedToolCalls(
         step="watchdog_review",
@@ -313,6 +314,26 @@ class AuditorAgent(BaseAgent):
 
     def extra_system_prompt_context(self) -> dict[str, object]:
         return {"standalone_readonly_mode": self.workflow.attached_parent is None}
+
+    def knowledge_search_roots(self) -> tuple[Path, ...]:
+        """Search target session `<session>/knowledge/` plus mounted/inherited knowledge packages."""
+        from forersi.workflow_runtimes.knowledge.store import (
+            KNOWLEDGE_DIR_NAME,
+            discover_effective_session_knowledge_roots,
+        )
+
+        roots: list[Path] = []
+        target_session = self.workflow.resolve_target_session_dir()
+        candidates: list[Path] = []
+        if target_session is not None:
+            candidates.append(target_session / KNOWLEDGE_DIR_NAME)
+            candidates.extend(discover_effective_session_knowledge_roots(target_session))
+        candidates.extend(super().knowledge_search_roots())
+        for cand in candidates:
+            resolved = cand.expanduser().resolve()
+            if resolved.is_dir() and not resolved.is_symlink() and resolved not in roots:
+                roots.append(resolved)
+        return tuple(roots)
 
     async def submit_watchdog_audit(
         self,

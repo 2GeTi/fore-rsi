@@ -1175,7 +1175,9 @@ class SidecarGraphPollCache:
         self, entry: KnowledgeEntry, known: set[str]
     ) -> tuple[tuple[str, ...], tuple[str, ...]]:
         def _load() -> tuple[tuple[str, ...], tuple[str, ...]]:
-            rels, eids, root = [], [], entry.path.parent.parent.resolve()
+            depth = len(entry.category.split("/")) if entry.category else 1
+            rels, eids = [], []
+            root = entry.path.parents[min(depth, len(entry.path.parents) - 1)].resolve()
             with suppress(OSError, UnicodeError, ValueError):
                 _, lead, secs = parse_knowledge_markdown(
                     entry.path.read_text(encoding="utf-8"), source_label=str(entry.path)

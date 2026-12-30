@@ -15,8 +15,8 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 Wake (`#0` baseline results ready | gentle periodic timer with new progress | direct teammate/Watchdog message)
   --> inspect primary workspaces/`artifacts/`/transcripts/`cache/` FIRST (author `record.md` last)
   --> edit private `runtime/workflow/draft/` (merge/rewrite/retire first, overwrite `code_refs.md` in place)
-  --> `submit_knowledge_turn` rebuilds two-level `index.md` + `<category>/index.md`, checks path/link safety,
-      and atomically mirrors into `<session>/knowledge/` (zero dirty reads, zero stale shadows)
+  --> `submit_knowledge_turn` incrementally rebuilds recursive ancestor `index.md` files, checks dirty path/link safety,
+      and publishes atomically into `<session>/knowledge/` (zero full-tree recopies, zero dirty reads)
 ```
 
 1. Opening pioneer turn after `#0` settles: Once `#0` produces baseline results, `knowledge-1` wakes asynchronously to inspect `#0`'s real bottlenecks in code and `artifacts/`, actively search external primary sources (official docs, cloned repos, full-text papers, post-mortems) into `SharedCache`, and publish 1 to 3 high-leverage cards.

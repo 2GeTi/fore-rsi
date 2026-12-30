@@ -68,7 +68,7 @@ SURVEY_KNOWLEDGE_GRAPH: StateGraph[SurveyStep] = StateGraph(
             template="knowledge/author_knowledge.j2",
             purpose=(
                 "Merge, rewrite, retire, or author 9-section Markdown cards in the private draft "
-                "workspace and publish atomically with two-level hierarchical indexes."
+                "workspace and publish incrementally with recursive per-directory indexes."
             ),
             exit_tools=frozenset({"submit_knowledge_turn"}),
             allowed_next=frozenset({SurveyStep.SURVEY_AND_SCREEN}),

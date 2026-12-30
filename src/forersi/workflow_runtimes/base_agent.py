@@ -202,6 +202,7 @@ class BaseAgent:
     operator_chat_owned: ClassVar[bool] = False
     mounts_session_skills: ClassVar[bool] = True
     mounts_session_knowledge: ClassVar[bool] = True
+    enables_knowledge_search: ClassVar[bool] = False
     allows_team_messaging: ClassVar[bool] = True
     turn_timeout_seconds: ClassVar[float | None] = None
     turn_timeout_retry_limit: ClassVar[int] = 1
@@ -292,6 +293,15 @@ class BaseAgent:
             tool.__name__ == send_team_message.__name__ for tool in bound_tools
         ):
             bound_tools.append(register_agent_tool(send_team_message, caller=self))
+        if (
+            self.enables_knowledge_search
+            and self.mounts_session_knowledge
+            and self.role_name != "Checker"
+            and not any(tool.__name__ == "search_knowledge" for tool in bound_tools)
+        ):
+            from forersi.workflow_runtimes.knowledge.search import search_agent_knowledge
+
+            bound_tools.append(register_agent_tool(search_agent_knowledge, caller=self))
         if not any(tool.__name__ == delegate_subagent.__name__ for tool in bound_tools):
             bound_tools.append(register_agent_tool(delegate_subagent, caller=self))
         self.core_tools: tuple[AgentTool, ...] = tuple(bound_tools)
@@ -498,6 +508,22 @@ class BaseAgent:
     def mounted_knowledge_directories(self) -> tuple[Path, ...]:
         """Return physical `<session>/runtime/knowledge/<slug>` directories mounted onto this member."""
         return tuple(kb.directory for kb in self.mounted_knowledge())
+
+    def knowledge_search_roots(self) -> tuple[Path, ...]:
+        """Return readable knowledge roots searched by the read-only `search_knowledge` MCP tool."""
+        if not self.mounts_session_knowledge or self.role_name == "Checker":
+            return ()
+        from forersi.workflow_runtimes.knowledge.store import KNOWLEDGE_DIR_NAME
+
+        roots: list[Path] = []
+        session_kb = (self.base_workflow.session_directory / KNOWLEDGE_DIR_NAME).resolve()
+        if session_kb.is_dir() and not session_kb.is_symlink():
+            roots.append(session_kb)
+        for directory in self.mounted_knowledge_directories():
+            resolved = directory.expanduser().resolve()
+            if resolved.is_dir() and not resolved.is_symlink() and resolved not in roots:
+                roots.append(resolved)
+        return tuple(roots)
 
     def seat_knowledge_store(self, base_store: "KnowledgeStore") -> "KnowledgeStore":
         """Return a `KnowledgeStore` view scoped to this member's allocated `knowledge` plus `<session>/knowledge/`."""
