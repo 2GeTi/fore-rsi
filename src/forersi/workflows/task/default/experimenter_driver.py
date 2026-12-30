@@ -813,7 +813,7 @@ class ExperimenterDriver:
             if workspace_fingerprint is not None:
                 updates["verified_workspace_fingerprint"] = workspace_fingerprint
             if current_item.status in _ACTIVE_EVAL_STATUSES:
-                updates["status"] = "exploring"
+                updates["status"] = "exploring" if current_item.direction_committed else "selecting"
             return updates
 
         self.workflow.exploration_pool.append_experiment_results(
@@ -847,9 +847,10 @@ class ExperimenterDriver:
         item = self.workflow.exploration_pool.get(eid)
         if item.status not in _ACTIVE_EVAL_STATUSES:
             raise ValueError(f"Candidate `#{eid}` is `{item.status}`, not awaiting evaluation.")
+        restore_status = "exploring" if item.direction_committed else "selecting"
         self.workflow.exploration_pool.update(
             eid,
-            status="exploring",
+            status=restore_status,
             experiment_result=None,
             experiment_summary=cleaned[:240],
             experimenter_name=experimenter_name,

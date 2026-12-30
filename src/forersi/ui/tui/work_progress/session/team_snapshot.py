@@ -487,7 +487,7 @@ def build_agent_team_snapshot(
             if bex and (bex not in slot_meta or slot_meta[bex] == (None, None)):
                 slot_meta[bex] = ("await_experiment", eid)
         elif (
-            it.status == "exploring"
+            it.status in ("exploring", "selecting")
             and not it.branch_stop_reason
             and not has_current_round_evaluation(it)
         ):
@@ -1565,7 +1565,7 @@ def _item_visual(
         and (live or bool(tctx.active_leases_by_node))
         and _nt.is_co_lease_standby_node(item, tctx)
     ) or (
-        item.status == "exploring"
+        item.status in ("exploring", "selecting")
         and not done
         and item.exploration_id
         and not item.branch_stop_reason
@@ -1604,7 +1604,17 @@ def _item_visual(
             STATUS_GLYPHS.get(st, "◦"),
         )
 
-    ph_lbl = tr(_SUBPHASE_KEYS[sp]) if sp else tr(_i18n.STATUS_STYLES[st][0])
+    if sp:
+        ph_lbl = tr(_SUBPHASE_KEYS[sp])
+    elif st == "selecting":
+        live_step = _selecting_live_step(item, team)
+        ph_lbl = (
+            _i18n.provisional_step_label(live_step, lang, mini=False)
+            if live_step
+            else tr(_i18n.STATUS_STYLES[st][0])
+        )
+    else:
+        ph_lbl = tr(_i18n.STATUS_STYLES[st][0])
     lbl = (
         tr("{phase} ({state})").format(phase=ph_lbl, state=inact)
         if (inact and sp not in ("awaiting_quota", "awaiting_auth"))
@@ -1613,9 +1623,35 @@ def _item_visual(
     wrk = (
         live
         and not item.branch_stop_reason
-        and (sp == "reviewing" or (st in ("exploring", "approved", "experimenting") and sp is None))
+        and (
+            sp == "reviewing"
+            or (st in ("selecting", "exploring", "approved", "experimenting") and sp is None)
+        )
     )
     return NodeVisualState(st, sp, gl, col, lbl, ph_lbl, inact, blocker, wrk)
+
+
+def _selecting_live_step(item: ExplorationItem, team: AgentTeamSnapshot) -> str | None:
+    """Return the bound Explorer's live cognitive step (`study`, `reflect`, `select_direction`) for a `selecting` node."""
+    eid = item.exploration_id
+    if not eid:
+        return None
+    for m in team.members:
+        if m.workgroup in ("experimenters", "checkers") or m.role in ("Experimenter", "Checker"):
+            continue
+        if eid in m.item_ids:
+            step = (m.step or m.slot_stage or "").strip().lower()
+            if step in ("study", "reflect", "select_direction"):
+                return step
+    if item.explorer_name:
+        wh, bare = split_member_reference(item.explorer_name)
+        ewg = item.workgroup_name or wh or ""
+        for m in team.members:
+            if (m.agent == bare or bare in m.prior_agents) and (not ewg or m.workgroup == ewg):
+                step = (m.step or m.slot_stage or "").strip().lower()
+                if step in ("study", "reflect", "select_direction"):
+                    return step
+    return None
 
 
 def _alert_sp(ms: Sequence[AgentMemberSnapshot]) -> _i18n.LiveItemSubphase | None:
@@ -1673,7 +1709,7 @@ def _subphase(
             return None
         exps = [m for m in bound if m.workgroup == "experimenters" or m.role == "Experimenter"]
         return _alert_sp(exps) if (exps and not any(m.state == "running" for m in exps)) else None
-    if live and st in ("exploring", "approved", "mature"):
+    if live and st in ("selecting", "exploring", "approved", "mature"):
         if any(p == "reviewing" for p, _ in tctx.live_turn_starts_by_node.get(eid, ())) or any(
             (m.workgroup == "checkers" or m.role == "Checker") and m.state == "running"
             for m in bound
@@ -1696,7 +1732,7 @@ def _subphase(
             ):
                 return al
             return "queued_for_review"
-    if st not in ("exploring", "approved") and not unleased_obs:
+    if st not in ("selecting", "exploring", "approved") and not unleased_obs:
         return None
     auths = [
         m
@@ -1819,6 +1855,8 @@ def _provisional_nodes(
                 uns_seat.update(((iwg, pf.lower(), sn), ("", pf.lower(), sn)))
     cands = []
     for m in team.members:
+        if m.workgroup == "explorers" or m.role == "Explorer":
+            continue
         if (wr := aord.get(m.workgroup)) is None or any(c not in settled for c in m.item_ids):
             continue
         if any((m.workgroup, a) in uns_ag or ("", a) in uns_ag for a in (m.agent, *m.prior_agents)):

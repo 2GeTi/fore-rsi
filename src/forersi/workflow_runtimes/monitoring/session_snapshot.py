@@ -187,6 +187,10 @@ class SessionSnapshot:
         return tuple(n for n in self.nodes if n.status == "mature")
 
     @property
+    def reference_nodes(self) -> tuple[NodeSnapshot, ...]:
+        return tuple(n for n in self.nodes if n.status == "reference")
+
+    @property
     def mature_items(self) -> int:
         return len(self.mature_nodes)
 
@@ -477,6 +481,7 @@ def format_session_snapshot(
         f"state={snapshot.state}, workflow={snapshot.workflow_spec or 'unknown'}, "
         f"baseline_#0={'settled' if snapshot.baseline_settled else 'pending'}, "
         f"nodes={snapshot.total_nodes} (mature={len(snapshot.mature_nodes)}, "
+        f"reference={len(snapshot.reference_nodes)}, "
         f"active={len(snapshot.active_nodes)})."
     ]
     if include_spend:
@@ -540,7 +545,7 @@ def format_session_snapshot(
         if (
             node.exploration_id == BASELINE_ID
             or node.exploration_id in focus_set
-            or node.status == "mature"
+            or node.status in ("mature", "reference")
         ):
             nodes_to_show.append(node)
             seen_ids.add(node.exploration_id)

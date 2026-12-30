@@ -119,6 +119,7 @@ def normalize_external_ref_entry(raw_entry: str) -> str:
 
 
 type ExplorationItemStatus = Literal[
+    "selecting",
     "pending_confirmation",
     "approved",
     "rejected",
@@ -132,6 +133,7 @@ type ExplorationItemStatus = Literal[
 
 ACTIVE_EXPLORATION_STATUSES: frozenset[ExplorationItemStatus] = frozenset(
     {
+        "selecting",
         "pending_confirmation",
         "approved",
         "exploring",
@@ -317,6 +319,13 @@ class ExplorationItem(ExplorationSubmission):
         description="Path within the item's directory to its Markdown plan, design notes, experiments and conclusions.",
     )
     status: ExplorationItemStatus = "pending_confirmation"
+    direction_committed: bool = Field(
+        default=True,
+        description=(
+            "True once `submit_exploration_item` commits the direction and freezes parent anchors; "
+            "False while auto-allocated in `selecting`."
+        ),
+    )
     branch_stop_reason: RequiredText | None = Field(
         default=None,
         description="Why the workflow stopped this branch early, independent of the item's status.",

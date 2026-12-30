@@ -54,10 +54,7 @@ from forersi.workflow_runtimes.types import RequiredText, SingleLineText
 from forersi.workflow_runtimes.workgroup import Workgroup
 from forersi.workflow_runtimes.workspaces.provisioning import compute_workspace_fingerprint
 from forersi.workflow_runtimes.workspaces.reclamation import (
-    WorkspaceReplacement,
-    provision_workspace_from_parent,
     reclaim_retired_workspaces,
-    resolve_parent_checkout_source,
 )
 
 from .checkpoint import (
@@ -249,7 +246,8 @@ class CoordinatorAgent(BaseCoordinatorAgent):
         if not cleaned:
             raise ToolError("`direction` must be non-empty.")
         already_claimed = any(
-            s.active_item_id is None and s.suggested_direction == cleaned
+            not workflow.explorers.slot_has_committed_direction(s)
+            and s.suggested_direction == cleaned
             for s in workflow.explorers.slots
         )
         if not already_claimed and cleaned not in workflow.checkpoint.requested_directions:
@@ -312,8 +310,8 @@ class ExplorerAgent(BaseAgent):
             register_agent_tool(self.enter_study),
             register_agent_tool(self.enter_reflect),
             register_agent_tool(self.complete_reflection),
+            register_agent_tool(self.set_parents),
             register_agent_tool(self.submit_exploration_item),
-            register_agent_tool(self.switch_primary_parent),
             register_agent_tool(self.submit_experiment),
             register_agent_tool(self.submit_for_check),
         ]
@@ -389,17 +387,16 @@ class ExplorerAgent(BaseAgent):
             raise ToolError(
                 "Pass either `discovered_landmarks=[...]` or `no_external_benchmarks=True`, not both."
             )
-        resolved_next = next_step or (
-            "work" if slot.active_item_id is not None else "select_direction"
-        )
-        if slot.active_item_id is not None and resolved_next == "select_direction":
+        has_committed = self.workflow.explorers.slot_has_committed_direction(slot)
+        resolved_next = next_step or ("work" if has_committed else "select_direction")
+        if has_committed and resolved_next == "select_direction":
             raise ToolError(
-                f"Active node `#{slot.active_item_id}` is still open; return to `next_step='work'` "
-                "(and call `submit_for_check` from `WORK` if retiring or settling this branch)."
+                f"Active node `#{slot.active_item_id}` already committed its direction; return to `next_step='work'` "
+                "(and call `submit_for_check` if retiring or settling this branch)."
             )
-        if slot.active_item_id is None and resolved_next == "work":
+        if not has_committed and resolved_next == "work":
             raise ToolError(
-                "No active workspace is open yet; use `next_step='select_direction'` to open a branch first."
+                "No committed direction is open yet; use `next_step='select_direction'` and call `submit_exploration_item` first."
             )
 
         if not self.workflow.checkpoint.network_reachability:
@@ -501,13 +498,14 @@ class ExplorerAgent(BaseAgent):
             raise ToolError(
                 "Provide a concise plain-language reflection `summary` (what changed in your understanding and what you will do differently next)."
             )
-        if next_step == "work" and slot.active_item_id is None:
+        has_committed = self.workflow.explorers.slot_has_committed_direction(slot)
+        if next_step == "work" and not has_committed:
             raise ToolError(
-                "No active exploration branch is open; pass `next_step='select_direction'` or `'study'`."
+                "No committed exploration branch is open yet; pass `next_step='select_direction'` or `'study'`."
             )
-        if next_step == "select_direction" and slot.active_item_id is not None:
+        if next_step == "select_direction" and has_committed:
             raise ToolError(
-                f"Active branch `#{slot.active_item_id}` is still open; return to `'work'` (to revise or call `submit_for_check`) or `'study'`."
+                f"Active branch `#{slot.active_item_id}` already committed its direction; return to `'work'` (to revise or call `submit_for_check`) or `'study'`."
             )
         slot.feedback = f"Reflection takeaway: {cleaned_summary}"
         self.step_next_state = ExplorerStep(next_step)
@@ -519,8 +517,58 @@ class ExplorerAgent(BaseAgent):
         }
 
     # ------------------------------------------------------------------
-    # Step 2: SELECT_DIRECTION (any parent: #0, historical, merge, or greenfield)
+    # Step 2: SELECT_DIRECTION (metadata-only `set_parents` + direction commit)
     # ------------------------------------------------------------------
+
+    async def set_parents(
+        self,
+        parent_exploration_ids: list[str],
+    ) -> dict[str, object]:
+        """Update parent metadata on the slot's pre-commit `selecting` `#N` without copying or cloning files."""
+        slot = self.bound_slot
+        if slot is None or slot.active_item_id is None:
+            raise ToolError("No active exploration node is bound to this slot yet.")
+        eid = slot.active_item_id
+        try:
+            item = self.workflow.exploration_pool.get(eid)
+        except FileNotFoundError as error:
+            raise ToolError(str(error)) from error
+        if item.direction_committed or item.status != "selecting":
+            raise ToolError(
+                f"Parents of `#{eid}` are frozen after `submit_exploration_item` "
+                f"(status=`{item.status}`)."
+            )
+        if eid == BASELINE_ID and parent_exploration_ids:
+            raise ToolError("Baseline `#0` has no parents; pass `parent_exploration_ids=[]`.")
+
+        if not parent_exploration_ids:
+            parents: list[str] = []
+        else:
+            try:
+                parents, _ = validate_and_select_parent_anchors(
+                    self.workflow.exploration_pool,
+                    parent_exploration_ids,
+                )
+            except ValueError as error:
+                raise ToolError(str(error)) from error
+            if eid in parents:
+                raise ToolError(f"Exploration `#{eid}` cannot list itself as a parent.")
+
+        primary = parents[0] if parents else None
+        try:
+            updated = self.workflow.exploration_pool.update(
+                eid,
+                parent_exploration_ids=parents,
+                provisioned_from_parent_id=primary,
+            )
+        except DOMAIN_TOOL_ERRORS as error:
+            raise ToolError(str(error)) from error
+        return {
+            "exploration_id": eid,
+            "parent_exploration_ids": list(updated.parent_exploration_ids),
+            "provisioned_from_parent_id": updated.provisioned_from_parent_id,
+            "code_workspace_path": updated.code_workspace_path,
+        }
 
     async def submit_exploration_item(
         self,
@@ -540,34 +588,53 @@ class ExplorerAgent(BaseAgent):
         experiment_spec: str | None = None,
         supersede_queued_ids: list[str] | None = None,
     ) -> dict[str, object]:
-        """Open `#0` baseline or branch `#k` into `WORK` with a plain-human plan (`description`) and expectation (`expected_outcome`)."""
+        """Commit direction & freeze parents on `#N` (`selecting` -> `exploring`) and enter `WORK`."""
         self.require_tool_submission("submit_exploration_item")
         slot = self.bound_slot
         assert slot is not None
-        is_baseline = not self.workflow.has_baseline_item()
+        existing_eid = slot.active_item_id
+        existing_item: ExplorationItem | None = None
+        if existing_eid is not None:
+            with suppress(FileNotFoundError):
+                existing_item = self.workflow.exploration_pool.get(existing_eid)
+            if existing_item is not None and existing_item.direction_committed:
+                raise ToolError(
+                    f"Node `#{existing_eid}` has already committed its direction; continue in `WORK`."
+                )
+
+        is_baseline = (existing_eid == BASELINE_ID) or (not self.workflow.has_baseline_item())
         chosen_parent: str | None = None
         try:
             if is_baseline:
                 parents: list[str] = []
             elif parent_exploration_ids is not None and len(parent_exploration_ids) == 0:
                 parents = []
+            elif parent_exploration_ids is None and existing_item is not None and existing_item.parent_exploration_ids:
+                parents, chosen_parent = validate_and_select_parent_anchors(
+                    self.workflow.exploration_pool,
+                    existing_item.parent_exploration_ids,
+                    primary_parent_id=primary_parent_id,
+                )
             else:
                 parents, chosen_parent = validate_and_select_parent_anchors(
                     self.workflow.exploration_pool,
                     parent_exploration_ids or [BASELINE_ID],
                     primary_parent_id=primary_parent_id,
                 )
+            if existing_eid is not None and existing_eid in parents:
+                raise ValueError(f"Exploration `#{existing_eid}` cannot list itself as a parent.")
 
             spec_md = (
                 experiment_spec.strip() if (experiment_spec and experiment_spec.strip()) else None
             )
+            effective_spec = spec_md if spec_md is not None else (existing_item.experiment_spec if existing_item else None)
             sub = ExplorationSubmission(
                 name=name.strip(),
                 description=description.strip(),
                 expected_outcome=expected_outcome.strip(),
                 parent_exploration_ids=parents,
                 code_workspace_path=code_workspace_path,
-                experiment_spec=spec_md,
+                experiment_spec=effective_spec,
                 required_units=max(1, int(required_units)),
                 expected_duration_seconds=(
                     int(expected_duration_seconds)
@@ -611,14 +678,33 @@ class ExplorerAgent(BaseAgent):
                     pool_items=pool_items_now,
                     items_by_id=items_by_id,
                     superseded_queued_ids=validated_supersede_ids,
+                    exclude_exploration_id=existing_eid,
                 )
 
         rev = self.workflow.task.current_task
         rev_num = rev.revision_number if rev is not None else 1
 
-        eid = self.workflow.exploration_pool.add(
-            ExplorationItem(
-                exploration_id=BASELINE_ID if is_baseline else None,
+        explicit_ws = (
+            Path(code_workspace_path).expanduser().resolve()
+            if (code_workspace_path and Path(code_workspace_path).expanduser().is_dir())
+            else None
+        )
+
+        if existing_eid is not None and existing_item is not None:
+            eid = existing_eid
+            if is_baseline and explicit_ws is not None:
+                target_ws = explicit_ws
+            elif existing_item.code_workspace_path:
+                target_ws = Path(existing_item.code_workspace_path).expanduser().resolve()
+                target_ws.mkdir(mode=0o755, parents=True, exist_ok=True)
+            else:
+                target_ws = (self.workflow.workspaces_directory / str(eid)).resolve()
+                target_ws.mkdir(mode=0o755, parents=True, exist_ok=True)
+
+            merged_ext_refs = list(dict.fromkeys([*existing_item.external_refs, *sub.external_refs]))
+            merged_kb_refs = list(dict.fromkeys([*existing_item.knowledge_refs, *sub.knowledge_refs]))
+            self.workflow.exploration_pool.update(
+                eid,
                 name=sub.name,
                 description=sub.description,
                 expected_outcome=sub.expected_outcome,
@@ -629,54 +715,53 @@ class ExplorerAgent(BaseAgent):
                 expected_duration_seconds=sub.expected_duration_seconds,
                 target_metrics=sub.target_metrics,
                 mechanism_family=sub.mechanism_family,
-                external_refs=sub.external_refs,
-                knowledge_refs=sub.knowledge_refs,
+                external_refs=merged_ext_refs,
+                knowledge_refs=merged_kb_refs,
+                code_workspace_path=str(target_ws),
                 status="exploring",
+                direction_committed=True,
                 workgroup_name=self.workgroup.workgroup_name,
                 explorer_name=self.agent_name,
                 explorer_model=self.agent_runtime.agent_config.model,
                 workflow_source=self.workflow.active_workflow_source(),
-            ),
-            task_revision_number=rev_num,
-        )
+            )
+        else:
+            # Hot-reload fallback when an older session entered `SELECT_DIRECTION` without auto-allocation.
+            eid = self.workflow.exploration_pool.add(
+                ExplorationItem(
+                    exploration_id=BASELINE_ID if is_baseline else None,
+                    name=sub.name,
+                    description=sub.description,
+                    expected_outcome=sub.expected_outcome,
+                    parent_exploration_ids=parents,
+                    provisioned_from_parent_id=chosen_parent,
+                    experiment_spec=sub.experiment_spec,
+                    required_units=sub.required_units,
+                    expected_duration_seconds=sub.expected_duration_seconds,
+                    target_metrics=sub.target_metrics,
+                    mechanism_family=sub.mechanism_family,
+                    external_refs=sub.external_refs,
+                    knowledge_refs=sub.knowledge_refs,
+                    status="exploring",
+                    direction_committed=True,
+                    workgroup_name=self.workgroup.workgroup_name,
+                    explorer_name=self.agent_name,
+                    explorer_model=self.agent_runtime.agent_config.model,
+                    workflow_source=self.workflow.active_workflow_source(),
+                ),
+                task_revision_number=rev_num,
+            )
+            if is_baseline and explicit_ws is not None:
+                target_ws = explicit_ws
+            else:
+                target_ws = (self.workflow.workspaces_directory / str(eid)).resolve()
+                target_ws.mkdir(mode=0o755, parents=True, exist_ok=True)
+            self.workflow.exploration_pool.update(eid, code_workspace_path=str(target_ws))
+
         if validated_supersede_ids:
             await self._retire_superseded_queued_items(
                 validated_supersede_ids, superseded_by_id=eid
             )
-
-        explicit_ws = (
-            Path(code_workspace_path).expanduser().resolve()
-            if (code_workspace_path and Path(code_workspace_path).expanduser().is_dir())
-            else None
-        )
-        if explicit_ws is not None:
-            target_ws = explicit_ws
-        else:
-            target_ws = (
-                self.workflow.workspaces_directory / f"{eid}-{slugify_workspace_label(sub.name)}"
-            ).resolve()
-            if not target_ws.exists():
-                provisioned = False
-                if chosen_parent is not None:
-                    has_src = (
-                        await asyncio.to_thread(
-                            resolve_parent_checkout_source,
-                            self.workflow.exploration_pool,
-                            chosen_parent,
-                        )
-                        is not None
-                    )
-                    if has_src:
-                        provisioned = await asyncio.to_thread(
-                            provision_workspace_from_parent,
-                            self.workflow.exploration_pool,
-                            chosen_parent,
-                            target_ws,
-                        )
-                if not provisioned:
-                    target_ws.mkdir(mode=0o755, parents=True, exist_ok=True)
-
-        self.workflow.exploration_pool.update(eid, code_workspace_path=str(target_ws))
         if orthogonal_parallel_tracks is not None and orthogonal_parallel_tracks >= 1:
             self.workflow.checkpoint.suggested_orthogonal_tracks = max(
                 self.workflow.checkpoint.suggested_orthogonal_tracks,
@@ -695,52 +780,12 @@ class ExplorerAgent(BaseAgent):
         }
 
     # ------------------------------------------------------------------
-    # Step 3: WORK (code, probe, queue experiment -> AWAIT_EXPERIMENT, or submit_for_check -> BLIND_CHECK)
+    # Step 3: WORK & pre-commit evaluation / blind check
     # ------------------------------------------------------------------
-
-    async def switch_primary_parent(
-        self,
-        exploration_id: str,
-        primary_parent_id: str,
-        reason: str,
-        target_metrics: list[MetricTarget] | None = None,
-    ) -> dict[str, object]:
-        """Re-provision an `exploring` multi-parent checkout onto a different `primary_parent_id`."""
-        eid = exploration_id.strip().lstrip("#")
-        item = self.workflow.exploration_pool.get(eid)
-        try:
-            _, chosen_primary = validate_and_select_parent_anchors(
-                self.workflow.exploration_pool,
-                item.parent_exploration_ids,
-                primary_parent_id=primary_parent_id,
-            )
-        except ValueError as error:
-            raise ToolError(str(error)) from error
-        if not item.code_workspace_path:
-            raise ToolError(f"Candidate `#{eid}` has no workspace path.")
-        ws = Path(item.code_workspace_path)
-        replacement = await asyncio.to_thread(
-            WorkspaceReplacement.prepare,
-            self.workflow.exploration_pool,
-            chosen_primary,
-            ws,
-        )
-        if replacement is None:
-            raise ToolError(f"Parent `#{chosen_primary}` has no reconstructible checkout.")
-        updates: dict[str, Any] = {"provisioned_from_parent_id": chosen_primary}
-        if target_metrics is not None:
-            updates["target_metrics"] = target_metrics
-        try:
-            self.workflow.exploration_pool.update(eid, updates)
-        except DOMAIN_TOOL_ERRORS as error:
-            await asyncio.to_thread(replacement.restore)
-            raise ToolError(f"Failed to switch primary parent checkout: {error}") from error
-        await asyncio.to_thread(replacement.discard)
-        return {"switched_to": chosen_primary, "reason": reason.strip()}
 
     async def submit_experiment(
         self,
-        exploration_id: str,
+        exploration_id: str | None = None,
         *,
         evaluation_mode: EvaluationMode = "full",
         experiment_spec: str | None = None,
@@ -758,13 +803,17 @@ class ExplorerAgent(BaseAgent):
         knowledge_refs: list[str] | None = None,
         reusable_contributions: list[str] | None = None,
     ) -> dict[str, object]:
-        """Queue `exploration_id` to `Experimenter` stating what question to verify (never binding command execution) and enter `AWAIT_EXPERIMENT`."""
+        """Queue `#N` to `Experimenter` (from `WORK`, `SELECT_DIRECTION`, or `STUDY`) and enter `AWAIT_EXPERIMENT`."""
         self.require_tool_submission("submit_experiment")
         if not self.workflow.has_team_experimenter():
             raise ToolError(
                 "No `Experimenter` is configured on this team; evaluate locally and call `submit_for_check`."
             )
-        eid = exploration_id.strip().lstrip("#")
+        slot = self.bound_slot
+        raw_eid = exploration_id if exploration_id is not None else (slot.active_item_id if slot else None)
+        if not raw_eid:
+            raise ToolError("No active exploration node is bound; pass `exploration_id` explicitly.")
+        eid = raw_eid.strip().lstrip("#")
         item = self.workflow.exploration_pool.get(eid)
         spec_md = (
             (experiment_spec.strip() or None)
@@ -818,7 +867,7 @@ class ExplorerAgent(BaseAgent):
             )
 
         has_unarchived = bool(
-            item.status == "exploring"
+            item.status in ("exploring", "selecting")
             and not item.cleanup_pending
             and (item.experiment_result is not None or item.measurements or item.experiment_results)
         )
@@ -843,8 +892,9 @@ class ExplorerAgent(BaseAgent):
         except DOMAIN_TOOL_ERRORS as error:
             raise ToolError(str(error)) from error
         self.workflow.experiments.enqueue_experiment(eid, evaluation_mode=evaluation_mode)
-        if self.bound_slot is not None:
-            self.bound_slot.feedback = None
+        if slot is not None:
+            slot.experiment_return_step = slot.state
+            slot.feedback = None
         self.step_next_state = ExplorerStep.AWAIT_EXPERIMENT
         return {
             "exploration_id": eid,
@@ -855,7 +905,7 @@ class ExplorerAgent(BaseAgent):
 
     async def submit_for_check(
         self,
-        exploration_id: str,
+        exploration_id: str | None = None,
         summary: str = "",
         *,
         causal_notes: str = "",
@@ -866,11 +916,14 @@ class ExplorerAgent(BaseAgent):
         reusable_contributions: list[str] | None = None,
         orthogonal_parallel_tracks: int | None = None,
     ) -> dict[str, object]:
-        """Submit `exploration_id` to `BLIND_CHECK`; blind `Checker` decides `mature`, `reference`, `retire`, or `revise`."""
+        """Submit `#N` to `BLIND_CHECK` (from `WORK`, `SELECT_DIRECTION`, or `STUDY`); blind `Checker` settles `mature`, `reference`, `retire`, or `revise`."""
         self.require_tool_submission("submit_for_check")
         slot = self.bound_slot
         assert slot is not None
-        eid = exploration_id.strip().lstrip("#")
+        raw_eid = exploration_id if exploration_id is not None else slot.active_item_id
+        if not raw_eid:
+            raise ToolError("No active exploration node is bound; pass `exploration_id` explicitly.")
+        eid = raw_eid.strip().lstrip("#")
         item = self.workflow.exploration_pool.get(eid)
         cleaned_summary = summary.strip()
         clean_reusable = (
@@ -896,6 +949,11 @@ class ExplorerAgent(BaseAgent):
             ]
         if clean_reusable is not None:
             updates["reusable_contributions"] = list(clean_reusable)
+        if item.code_workspace_path and Path(item.code_workspace_path).is_dir():
+            updates["submitted_workspace_fingerprint"] = await asyncio.to_thread(
+                compute_workspace_fingerprint,
+                Path(item.code_workspace_path),
+            )
 
         preview_item = item.model_copy(
             update={k: v for k, v in updates.items() if k in ExplorationItem.model_fields}
@@ -996,34 +1054,28 @@ class ExplorerAgent(BaseAgent):
                 " ".join(e.split()) for e in reusable_contributions if str(e).strip()
             ]
         if parent_exploration_ids is not None and eid != BASELINE_ID:
-            try:
-                updated_parents, _ = validate_and_select_parent_anchors(
-                    self.workflow.exploration_pool,
-                    parent_exploration_ids,
+            if len(parent_exploration_ids) == 0:
+                updated_parents: list[str] = []
+            else:
+                try:
+                    updated_parents, _ = validate_and_select_parent_anchors(
+                        self.workflow.exploration_pool,
+                        parent_exploration_ids,
+                    )
+                except ValueError as error:
+                    raise ToolError(str(error)) from error
+            if item.direction_committed and updated_parents != list(item.parent_exploration_ids):
+                raise ToolError(
+                    f"Parents of `#{eid}` are frozen after `submit_exploration_item` "
+                    f"(current parents: {list(item.parent_exploration_ids)})."
                 )
-            except ValueError as error:
-                raise ToolError(str(error)) from error
-            pool_items_now = self.workflow.exploration_pool.list()
-            items_by_id = {
-                item_id: existing
-                for existing in pool_items_now
-                if (item_id := (existing.exploration_id or "").strip())
-            }
-            if is_multi_parent_synthesis(updated_parents, items_by_id):
-                self._enforce_synthesis_cadence_guard(
-                    updated_parents,
-                    pool_items=pool_items_now,
-                    items_by_id=items_by_id,
-                    superseded_queued_ids=_clean_supersede_ids(
-                        supersede_queued_ids, exclude_eid=eid
-                    ),
-                    exclude_exploration_id=eid,
-                    check_cadence_limits=not is_multi_parent_synthesis(
-                        item.parent_exploration_ids,
-                        items_by_id,
-                    ),
+            if not item.direction_committed:
+                if eid in updated_parents:
+                    raise ToolError(f"Exploration `#{eid}` cannot list itself as a parent.")
+                updates["parent_exploration_ids"] = updated_parents
+                updates["provisioned_from_parent_id"] = (
+                    updated_parents[0] if updated_parents else None
                 )
-            updates["parent_exploration_ids"] = updated_parents
         if item.code_workspace_path and Path(item.code_workspace_path).is_dir():
             current_fp = await asyncio.to_thread(
                 compute_workspace_fingerprint,

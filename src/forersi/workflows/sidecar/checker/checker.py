@@ -623,7 +623,7 @@ class CheckerAgent(BaseAgent):
             pool_for_names = self.workflow.effective_target_pool() or ExplorationPool(
                 target_dir, read_only=True
             )
-            inflight_entries: list[tuple[str, str, str, str]] = []
+            inflight_entries: list[tuple[str, str, bool, str]] = []
             for spec in specs:
                 node_name = ""
                 with suppress(FileNotFoundError, OSError):
@@ -632,7 +632,7 @@ class CheckerAgent(BaseAgent):
                     (
                         spec.exploration_id,
                         self.get_full_name(),
-                        "baseline" if spec.is_baseline else "review",
+                        spec.is_baseline,
                         node_name,
                     )
                 )
@@ -710,16 +710,18 @@ class CheckerAgent(BaseAgent):
                     f"Candidate #{cid} has outcome={verdict.outcome!r}; route next_step to "
                     "'select_direction', 'reflect', or 'study' (use outcome='revise' to keep working on it)."
                 )
-            if verdict.outcome == "revise" and verdict.next_step not in (
-                "work",
-                "reflect",
-                "study",
-            ):
-                raise ToolError(
-                    f"Candidate #{cid} has outcome='revise'; route next_step to 'work', 'reflect', or 'study'."
+            item = pool.get(cid, viewer="checker")
+            if verdict.outcome == "revise":
+                allowed_revise_next = (
+                    ("work", "reflect", "study")
+                    if item.direction_committed
+                    else ("select_direction", "work", "reflect", "study")
                 )
+                if verdict.next_step not in allowed_revise_next:
+                    raise ToolError(
+                        f"Candidate #{cid} has outcome='revise'; route next_step to one of {allowed_revise_next!r}."
+                    )
             if verdict.outcome in ("mature", "reference"):
-                item = pool.get(cid, viewer="checker")
                 if not spec.is_baseline:
                     cand_dir = pool.item_directory(cid, item.name)
                     rep_file = cand_dir / EXPERIMENT_REPORT_FILENAME

@@ -116,9 +116,11 @@ class WatchdogMessage(BaseModel):
     urgent: bool = Field(
         default=False,
         description=(
-            "Keep `False` for routine step-boundary queueing. Set `True` ONLY for emergencies "
-            "(cheating, infinite loops, or runaway resource/hardware blowup) needing immediate "
-            "mid-turn interruption."
+            "Keep `False` for routine step-boundary queueing. Set `True` immediately whenever "
+            "waiting for the next step boundary would waste real work (cheating, infinite loops, "
+            "runaway resource/hardware blowup, active peer duplication, `STUDY` pileups starving "
+            "experiments, or Explorers looping `schedule` timers inside `REFLECT`/`STUDY`/"
+            "`SELECT_DIRECTION`)."
         ),
     )
     layer: _WatchdogTargetLayer | None = Field(

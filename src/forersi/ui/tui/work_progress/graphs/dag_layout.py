@@ -142,6 +142,7 @@ CANVAS_PAD_X = 2
 CANVAS_PAD_Y = 1
 
 STATUS_GLYPHS: dict[DisplayStatus, str] = {
+    "selecting": "∷",
     "pending_confirmation": "◌",
     "approved": "●",
     "rejected": "✕",

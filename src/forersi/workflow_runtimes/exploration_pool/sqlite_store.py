@@ -75,6 +75,7 @@ EXPLORATION_TABLE_COLUMNS: tuple[tuple[str, str], ...] = (
     ("description", "TEXT NOT NULL"),
     ("expected_outcome", "TEXT NOT NULL DEFAULT ''"),
     ("status", "TEXT NOT NULL"),
+    ("direction_committed", "INTEGER NOT NULL DEFAULT 1"),
     ("parent_exploration_ids", "TEXT NOT NULL"),
     ("required_parent_exploration_id", "TEXT"),
     ("provisioned_from_parent_id", "TEXT"),
@@ -156,6 +157,7 @@ ADDITIVE_EXPLORATION_COLUMNS: dict[str, str] = {
     "expected_duration_seconds": "INTEGER",
     "experiment_results": "TEXT NOT NULL DEFAULT '[]'",
     "expected_outcome": "TEXT NOT NULL DEFAULT ''",
+    "direction_committed": "INTEGER NOT NULL DEFAULT 1",
     "checker_conclusion": "TEXT",
 }
 
@@ -394,6 +396,7 @@ def row_values(item: ExplorationItem) -> dict[str, object]:
         "description": item.description,
         "expected_outcome": item.expected_outcome,
         "status": item.status,
+        "direction_committed": int(bool(item.direction_committed)),
         "branch_stop_reason": item.branch_stop_reason,
         "cleanup_pending": item.cleanup_pending,
         "reused_from": item.reused_from,
@@ -499,6 +502,10 @@ def item_from_row(
         fields["experiment_results"] = []
     if "cleanup_pending" in fields:
         fields["cleanup_pending"] = bool(fields["cleanup_pending"])
+    if fields.get("direction_committed") is None:
+        fields["direction_committed"] = fields.get("status") != "selecting"
+    else:
+        fields["direction_committed"] = bool(fields["direction_committed"])
     if fields.get("required_units") is None:
         fields["required_units"] = 1
     if (

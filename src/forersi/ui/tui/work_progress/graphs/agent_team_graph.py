@@ -1508,7 +1508,7 @@ class AgentTeamGraph(VirtualizedCardCanvas[TeamPlacedCard]):
         bi = self.app.effective_items_by_id.get(item_id)
         return bool(
             bi
-            and bi.status in ("exploring", "approved")
+            and bi.status in ("selecting", "exploring", "approved")
             and not bi.branch_stop_reason
             and has_current_round_evaluation(bi)
         )

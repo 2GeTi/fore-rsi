@@ -273,6 +273,8 @@ Built-in Turn-1 briefings and hot indexes summarize frontier line-count deltas a
 
 ### Evaluation orchestration and stepping stones
 
+Each eligible `Explorer` slot receives its real `#N` (`status="selecting"`) and empty numeric workspace `workspaces/<N>/` at cycle start (legacy `<N>-<slug>/` checkouts remain compatible). Explorers copy or merge files directly from any settled parent directory under `workspaces/`, optionally record parent metadata via `set_parents(parent_exploration_ids=[...])` (metadata-only, no auto-cloning; frozen once `submit_exploration_item` commits `#N` into `WORK`), run optional pre-commit profiling via `submit_experiment` (returning to `SELECT_DIRECTION` or `STUDY` in `selecting`), or hand profiling/disproof work directly to `submit_for_check` for blind `Checker` settlement as `reference` or `retire`.
+
 `Experimenter` seats own benchmark orchestration inside per-seat `runtime/eval/workers/<seat>/` workspaces (isolated writes, peer-readable, with direct peer messaging). Each seat reads the full queue with `list_experiment_queue()`, runs single jobs, concurrent batches, or tiered fast-then-full checks, schedules `schedule_checkin` self-checks during background runs, and sleeps at zero tokens when idle.
 
 Every `submit_result(...)` call appends a verdict-free `ExperimentResultRecord` under a free-form `label` into `lineage.sqlite3` and wakes the owning `Explorer` immediately.

@@ -271,6 +271,8 @@ class KernelTaskWorkflow(TaskDefaultWorkflow):
 
 ### 评测编排与垫脚石晋级
 
+每个有资格启动的 `Explorer` 槽位在周期伊始即自动分配真实 `#N`（`status="selecting"`）与干净的数字目录 `workspaces/<N>/`（兼容既有 `<N>-<slug>/` 工作区）。探索者可直接从 `workspaces/` 下任意已结项父节点拷贝或合并文件，在提交方向前按需调用 `set_parents(parent_exploration_ids=[...])` 更新父节点元数据（仅改元数据、不自动克隆文件；调用 `submit_exploration_item` 提交进入 `WORK` 后即锁定父节点），也可在 `SELECT_DIRECTION` 或 `STUDY` 直接调用 `submit_experiment` 跑剖析/边界预实验（完成后回到原步并保持 `selecting`）或通过 `submit_for_check` 交由独立 `Checker` 结算为 `reference` 或 `retire`。
+
 评测编排、并发批跑与后台盯防归口给 `Experimenter`。每个席位在各自的 `runtime/eval/workers/<seat>/` 目录维护脚本与日志（写隔离、同伴可读且可直发消息），通过 `list_experiment_queue()` 查看全队列，按实况单跑、并发批跑或先快筛后全量，长跑期间用 `schedule_checkin` 定时自查，空闲时零 Token 休眠。
 
 每次 `submit_result(...)` 提交不含晋升裁定的 `ExperimentResultRecord` 后立即落库 `lineage.sqlite3` 并唤醒 `Explorer`。需要隐藏留出集的任务将原题、答案与逐题日志物理隔离在 `<output-dir>/.private_eval/<session>/`（`private_eval_dir`，仅 `Experimenter`、`Checker`、`Watchdog` 可见），总分与分项仍对 `Explorer` 公开。

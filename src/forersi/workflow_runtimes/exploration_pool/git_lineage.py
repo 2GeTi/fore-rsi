@@ -1271,7 +1271,7 @@ def standalone_repo_holds_surviving_refs(
         other_item = items_by_id.get(node_id)
         if other_item is None:
             continue
-        if other_item.status == "mature":
+        if other_item.status in ("mature", "reference"):
             return True
         if node_id not in existing_checkout_by_id and node_id not in bundle_refs:
             return True

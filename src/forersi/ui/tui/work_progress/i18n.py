@@ -140,9 +140,10 @@ COLOR_LAVENDER = "#7c3aed"
 COLOR_SLATE = "#64748b"
 
 ACTIVE_STATUSES: frozenset[DisplayStatus] = frozenset(
-    {"pending_confirmation", "approved", "exploring", "experimenting"}
+    {"selecting", "pending_confirmation", "approved", "exploring", "experimenting"}
 )
 STATUS_STYLES: dict[DisplayStatus, tuple[str, str]] = {
+    "selecting": ("Selecting", COLOR_BLUE),
     "pending_confirmation": ("Queued for review", COLOR_SKY),
     "approved": ("Approved", COLOR_GREEN),
     "rejected": ("Rejected", "default"),
@@ -1708,6 +1709,7 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Workflow log": "运行日志",
     "Recent workflow.log error excerpt": "workflow.log 尾部异常摘录",
     "New node": "新节点",
+    "Selecting": "选方向中",
     "Selecting direction": "选方向中",
     "Reflecting": "反思复盘中",
     "Studying sources": "调研学习中",

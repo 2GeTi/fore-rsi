@@ -100,7 +100,7 @@ _WD_REFL = re.compile(
 )
 _WD_ROUT = re.compile(r"incremental\s+circuit-breaker|routine\s+wakeup|增量熔断|常规增量", re.I)
 _CHK_H2 = re.compile(
-    r"^##\s+Node\s+`?#([A-Za-z0-9][A-Za-z0-9._-]*)`?\s+\((APPROVED|MATURE|REFERENCE|ACCEPT|RETIRE|REVISE|REJECTED[^)]*)\)",
+    r"^##\s+Node\s+`?#([A-Za-z0-9][A-Za-z0-9._-]*)`?\s+\(((?:APPROVED|MATURE|REFERENCE|ACCEPT|RETIRE|REVISE|REJECTED)[^)]*)\)",
     re.I,
 )
 _REL_MD = re.compile(
@@ -1023,7 +1023,7 @@ class SidecarGraphPollCache:
 
         mat, exp = (
             sum(1 for it in items if it.status == "mature"),
-            sum(1 for it in items if it.status == "exploring"),
+            sum(1 for it in items if it.status in ("exploring", "selecting")),
         )
         runs = [
             it.exploration_id

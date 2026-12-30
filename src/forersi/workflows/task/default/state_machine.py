@@ -76,16 +76,19 @@ EXPLORER_STATE_GRAPH: StateGraph[ExplorerStep] = StateGraph(
         StepSpec(
             state=ExplorerStep.STUDY,
             purpose=(
-                "Lightweight lock-free study carrying any active workspace: map bottlenecks and "
-                "ceilings, survey primary docs/repos/papers, and update target_profile.md or landmarks."
+                "Lightweight lock-free study carrying the slot's active `#N` workspace: map "
+                "bottlenecks and ceilings, survey primary docs/repos/papers, optionally run "
+                "pre-commit profiling or disproof checks, and update target_profile.md or landmarks."
             ),
             template="explorer/study.j2",
-            exit_tools=frozenset({"complete_study"}),
+            exit_tools=frozenset({"complete_study", "submit_experiment", "submit_for_check"}),
             allowed_next=frozenset(
                 {
                     ExplorerStep.STUDY,
                     ExplorerStep.SELECT_DIRECTION,
                     ExplorerStep.WORK,
+                    ExplorerStep.AWAIT_EXPERIMENT,
+                    ExplorerStep.BLIND_CHECK,
                 }
             ),
         ),
@@ -109,8 +112,10 @@ EXPLORER_STATE_GRAPH: StateGraph[ExplorerStep] = StateGraph(
         StepSpec(
             state=ExplorerStep.SELECT_DIRECTION,
             purpose=(
-                "Inspect frontier and peer directions, coordinate directly if overlapping, and "
-                "pick any parent anchor (#0, historical node, multi-parent merge, or greenfield #0)."
+                "Inspect frontier and peer directions, coordinate directly if overlapping, "
+                "optionally record parent metadata (`set_parents`) or run pre-commit profiling "
+                "(`submit_experiment` / `submit_for_check`), and commit `#N` into `WORK` via "
+                "`submit_exploration_item`."
             ),
             template="explorer/select_direction.j2",
             exit_tools=frozenset(
@@ -118,6 +123,8 @@ EXPLORER_STATE_GRAPH: StateGraph[ExplorerStep] = StateGraph(
                     "enter_study",
                     "enter_reflect",
                     "submit_exploration_item",
+                    "submit_experiment",
+                    "submit_for_check",
                 }
             ),
             allowed_next=frozenset(
@@ -125,6 +132,8 @@ EXPLORER_STATE_GRAPH: StateGraph[ExplorerStep] = StateGraph(
                     ExplorerStep.STUDY,
                     ExplorerStep.REFLECT,
                     ExplorerStep.WORK,
+                    ExplorerStep.AWAIT_EXPERIMENT,
+                    ExplorerStep.BLIND_CHECK,
                 }
             ),
         ),
@@ -161,6 +170,7 @@ EXPLORER_STATE_GRAPH: StateGraph[ExplorerStep] = StateGraph(
                 {
                     ExplorerStep.WORK,
                     ExplorerStep.SELECT_DIRECTION,
+                    ExplorerStep.STUDY,
                 }
             ),
         ),
@@ -249,6 +259,7 @@ class ExplorerSlot:
     agent: ExplorerAgent | None = None
     state: ExplorerStep = ExplorerStep.STUDY
     active_item_id: str | None = None
+    experiment_return_step: ExplorerStep | None = None
     suggested_direction: str | None = None
     feedback: str | None = None
     kick_reset_target: ExplorerStep | None = None
@@ -346,11 +357,21 @@ def collect_peer_slot_activities(
             fam = f", family `{active_it.mechanism_family}`" if active_it.mechanism_family else ""
             parents = (
                 ", ".join(f"#{pid}" for pid in dict.fromkeys(active_it.parent_exploration_ids))
-                or "root"
+                or ("unset" if not active_it.direction_committed else "root")
             )
             focus_part = f", focus: {focus_snippet}" if focus_snippet else ""
+            status_part = (
+                "selecting"
+                if (active_it.status == "selecting" and not active_it.direction_committed)
+                else ""
+            )
+            title_part = (
+                f"{active_it.name}{fam}, {status_part}"
+                if status_part
+                else f"{active_it.name}{fam}"
+            )
             activities.append(
-                f"`explorers/{label}` on `#{peer.active_item_id}` ({active_it.name}{fam}, "
+                f"`explorers/{label}` on `#{peer.active_item_id}` ({title_part}, "
                 f"parents: {parents}, step `{peer.state}`{focus_part})"
             )
         elif peer.state == ExplorerStep.STUDY and (peer.agent or peer.saved_agent_name):

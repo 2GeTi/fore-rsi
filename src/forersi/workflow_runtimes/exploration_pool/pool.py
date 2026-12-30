@@ -710,9 +710,9 @@ class ExplorationPool:
             raise ValueError(
                 "Confirm experiment resource cleanup before starting another evaluation round."
             )
-        if item.status != "exploring":
+        if item.status not in ("exploring", "selecting"):
             raise ValueError(
-                f"Can only {mode} an 'exploring' node (got status={item.status!r} on #{item.exploration_id})."
+                f"Can only {mode} an 'exploring' or 'selecting' node (got status={item.status!r} on #{item.exploration_id})."
             )
 
         assert item.exploration_id is not None
@@ -730,7 +730,7 @@ class ExplorationPool:
         )
 
         changes: dict[str, object] = {
-            "status": "exploring",
+            "status": item.status,
             "experiment_result": None,
             "experiment_summary": None,
             "measured_at_seconds": None,
@@ -895,7 +895,7 @@ class ExplorationPool:
                     "queued_for_experiment",
                     "experimenting",
                 ):
-                    updates["status"] = "exploring"
+                    updates["status"] = "exploring" if item.direction_committed else "selecting"
 
                 last_summary = next(
                     (

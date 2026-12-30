@@ -1051,7 +1051,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             it.exploration_id
             for it in items
             if it.exploration_id
-            and it.status == "exploring"
+            and it.status in ("exploring", "selecting")
             and (
                 bool(it.experiment_result)
                 or bool(it.measurements)
@@ -1128,6 +1128,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         mature_conds: set[str] = set()
         for it in items:
             if it.status in (
+                "selecting",
                 "exploring",
                 "queued_for_experiment",
                 "experimenting",
@@ -1364,6 +1365,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                 "experimenter_claims": self.experiments.snapshot_claims(),
                 "explorer_pool_agents": self.explorers.snapshot_agent_names(),
                 "queued_experiments": self.experiments.snapshot_queue(),
+                "experiment_return_steps": self.explorers.snapshot_experiment_return_steps(),
                 "pending_checks": self.explorers.snapshot_pending_checks(),
                 "pending_agent_inboxes": self.workgroups.snapshot_pending_inboxes(),
                 "retired_records": retired_records,
@@ -1407,7 +1409,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         claimed = {
             s.suggested_direction
             for s in tuple(self.explorers.slots)
-            if s.active_item_id is None and s.suggested_direction
+            if not self.explorers.slot_has_committed_direction(s) and s.suggested_direction
         }
         for direction in cleaned:
             if direction not in claimed and direction not in self.checkpoint.requested_directions:
@@ -1962,7 +1964,9 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                         if effective_preserve:
                             self.exploration_pool.update(
                                 active_eid,
-                                status="exploring",
+                                status=(
+                                    "exploring" if active_item.direction_committed else "selecting"
+                                ),
                                 experiment_result=None,
                                 experiment_summary=f"Interrupted for clean Turn-1 continuation: {reason}",
                             )
@@ -2232,6 +2236,12 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         evaluation_mode: EvaluationMode | None,
     ) -> None:
         """Validate physical submission contracts before queuing an experiment."""
+        if not item.direction_committed:
+            if evaluation_mode is not None and not (experiment_spec or "").strip():
+                raise WorkflowValidationError(
+                    "Pass a non-empty `experiment_spec` describing the profiling or diagnostic check to run on this pre-commit node."
+                )
+            return
         effective_record = (
             render_exploration_record_markdown(item) if record_markdown is None else record_markdown
         )
@@ -2280,48 +2290,48 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         analysis_summary: str = "",
         conclusion_markdown: str | None = None,
     ) -> None:
-        """Validate workspace integrity and measurement fingerprint alignment for `mature` and measured `reference` settlements."""
+        """Validate workspace integrity and fingerprint alignment for `mature` and `reference` settlements."""
         _ = analysis_summary, conclusion_markdown
         if outcome not in ("mature", "reference") or item.exploration_id == BASELINE_ID:
             return
-        if item.drifted_during_measurement() or (
-            item.verified_workspace_fingerprint
-            and item.submitted_workspace_fingerprint
-            and item.verified_workspace_fingerprint != item.submitted_workspace_fingerprint
-        ):
-            raise WorkflowValidationError(
-                f"Cannot settle `#{item.exploration_id}` as `{outcome}` because its workspace "
-                "fingerprint drifted from the measured checkout "
-                f"(`submitted={item.submitted_workspace_fingerprint}`, "
-                f"`verified={item.verified_workspace_fingerprint}`). Re-evaluate the current "
-                "checkout first."
-            )
-        if (
-            outcome == "mature"
-            and self.has_team_experimenter()
-            and (
-                item.prior_retry_evaluations
-                or item.prior_stage_evaluations
-                or item.experiment_result is not None
-                or item.measurements
-                or item.experiment_results
-            )
-            and not (
-                (
-                    item.measurements
-                    or item.experiment_results
-                    or item.experiment_result == "succeeded"
+        if outcome == "mature":
+            if item.drifted_during_measurement() or (
+                item.verified_workspace_fingerprint
+                and item.submitted_workspace_fingerprint
+                and item.verified_workspace_fingerprint != item.submitted_workspace_fingerprint
+            ):
+                raise WorkflowValidationError(
+                    f"Cannot promote `#{item.exploration_id}` to `mature` because its workspace "
+                    "fingerprint drifted from the measured checkout "
+                    f"(`submitted={item.submitted_workspace_fingerprint}`, "
+                    f"`verified={item.verified_workspace_fingerprint}`). Re-evaluate the current "
+                    "checkout first."
                 )
+            if (
+                self.has_team_experimenter()
                 and (
-                    not item.code_workspace_path
-                    or item.verified_workspace_fingerprint is not None
+                    item.prior_retry_evaluations
+                    or item.prior_stage_evaluations
+                    or item.experiment_result is not None
+                    or item.measurements
+                    or item.experiment_results
                 )
-            )
-        ):
-            raise WorkflowValidationError(
-                f"Cannot promote `#{item.exploration_id}` to `mature` without settled measurements "
-                "or objective experiment results matching its verified workspace fingerprint."
-            )
+                and not (
+                    (
+                        item.measurements
+                        or item.experiment_results
+                        or item.experiment_result == "succeeded"
+                    )
+                    and (
+                        not item.code_workspace_path
+                        or item.verified_workspace_fingerprint is not None
+                    )
+                )
+            ):
+                raise WorkflowValidationError(
+                    f"Cannot promote `#{item.exploration_id}` to `mature` without settled measurements "
+                    "or objective experiment results matching its verified workspace fingerprint."
+                )
         if item.code_workspace_path:
             ws_dir = Path(item.code_workspace_path).expanduser()
             if not ws_dir.is_dir():
@@ -2329,27 +2339,20 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                     f"Cannot settle `#{item.exploration_id}` as `{outcome}` because its checkout "
                     f"`{item.code_workspace_path}` is missing on disk."
                 )
-            if item.verified_workspace_fingerprint or (
-                outcome == "mature" and item.submitted_workspace_fingerprint
-            ):
+            check_verified = outcome == "mature" and bool(item.verified_workspace_fingerprint)
+            check_submitted = bool(item.submitted_workspace_fingerprint)
+            if check_verified or check_submitted:
                 live_fp = compute_workspace_fingerprint(ws_dir.resolve())
-                if (
-                    item.verified_workspace_fingerprint
-                    and live_fp != item.verified_workspace_fingerprint
-                ):
+                if check_verified and live_fp != item.verified_workspace_fingerprint:
                     raise WorkflowValidationError(
-                        f"Cannot settle `#{item.exploration_id}` as `{outcome}` because live "
+                        f"Cannot promote `#{item.exploration_id}` to `mature` because live "
                         f"checkout `{ws_dir}` (`{live_fp}`) was modified after measurement "
                         f"(`verified={item.verified_workspace_fingerprint}`). Re-evaluate or "
                         "revert unmeasured edits first."
                     )
-                if (
-                    outcome == "mature"
-                    and item.submitted_workspace_fingerprint
-                    and live_fp != item.submitted_workspace_fingerprint
-                ):
+                if check_submitted and live_fp != item.submitted_workspace_fingerprint:
                     raise WorkflowValidationError(
-                        f"Cannot promote `#{item.exploration_id}` to `mature` because live "
+                        f"Cannot settle `#{item.exploration_id}` as `{outcome}` because live "
                         f"checkout `{ws_dir}` (`{live_fp}`) was modified after submission "
                         f"(`submitted={item.submitted_workspace_fingerprint}`). Re-submit and "
                         "verify the current checkout first."

@@ -111,6 +111,7 @@ _STATUS_ORDER: tuple[DisplayStatus, ...] = (
     "blocked",
     "approved",
     "exploring",
+    "selecting",
     "pending_confirmation",
     "retired",
     "rejected",

@@ -37,7 +37,14 @@ type _Iv = tuple[float, float]
 _EXP_KINDS = frozenset({"working", "supervising", "execution"})
 _REV_KINDS = frozenset({"reviewing", "verification"})
 _ACTIVE_TIMED = frozenset(
-    {"exploring", "approved", "queued_for_experiment", "experimenting", "pending_confirmation"}
+    {
+        "selecting",
+        "exploring",
+        "approved",
+        "queued_for_experiment",
+        "experimenting",
+        "pending_confirmation",
+    }
 )
 _TERMINAL = frozenset({"mature", "reference", "retired", "rejected", "blocked", None})
 _PHASE_STYLES: dict[ActiveNodePhase, str] = {
@@ -669,7 +676,7 @@ def format_card_phase_breakdown_row(
                 else (
                     "reviewing"
                     if status == "pending_confirmation"
-                    else ("exploring" if status in ("exploring", "approved") else None)
+                    else ("exploring" if status in ("selecting", "exploring", "approved") else None)
                 )
             )
         )
@@ -753,7 +760,7 @@ def resolve_node_phase_timings(
             act = "experimenting"
         elif subphase == "reviewing" or status == "pending_confirmation":
             act = "reviewing" if has_rev else "queued"
-        elif status in ("exploring", "approved") and subphase is None:
+        elif status in ("selecting", "exploring", "approved") and subphase is None:
             act = "exploring"
 
     c_exp = list(context.closed_exploring_by_node.get(eid, ()))
@@ -946,7 +953,7 @@ def resolve_node_phase_timings(
         or es > 0
         or (
             not item.reused_from
-            and status in ("exploring", "approved")
+            and status in ("selecting", "exploring", "approved")
             and item.started_at_seconds is not None
         ),
         act == "queued" or status == "queued_for_experiment" or standby or qs > 0,

@@ -2276,7 +2276,7 @@ class TaskPoolWorkflow(BaseWorkflow):
             if eid and eid != BASELINE_ID:
                 with suppress(FileNotFoundError):
                     item = self.exploration_pool.get(eid)
-                    if item.status == "mature":
+                    if item.status in ("mature", "reference"):
                         self.exploration_pool.update(
                             eid,
                             status="retired",

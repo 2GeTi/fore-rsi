@@ -1310,14 +1310,14 @@ def acquire_reclaim_workspace_lock(workspaces_root: Path) -> Generator[None]:
 
 
 def register_active_switch_temp_path(path: Path) -> None:
-    """Register an in-flight `switch_primary_parent` backup path so reclamation skips it."""
+    """Register an in-flight `WorkspaceReplacement` backup path so reclamation skips it."""
     resolved = path.resolve()
     with ACTIVE_SWITCH_TEMP_GUARD:
         ACTIVE_SWITCH_TEMP_PATHS.add(resolved)
 
 
 def unregister_active_switch_temp_path(path: Path) -> None:
-    """Unregister a settled `switch_primary_parent` backup path."""
+    """Unregister a settled `WorkspaceReplacement` backup path."""
     resolved = path.resolve()
     with ACTIVE_SWITCH_TEMP_GUARD:
         ACTIVE_SWITCH_TEMP_PATHS.discard(resolved)

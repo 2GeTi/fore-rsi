@@ -435,9 +435,9 @@ def _render_header(
             else f"Pool summary: {total} total ({counts['mature']} mature, {counts['reference']} reference, {active_count} active, {counts['retired']} retired, {counts['rejected']} rejected)"
         ),
         (
-            "目录约定：节点记录 `explorations/<id>-<slug>/record.md`、节点代码目录 `workspaces/<id>-<slug>/`、知识目录 `knowledge/`。"
+            "目录约定：节点记录 `explorations/<id>-<slug>/record.md`、节点代码目录 `workspaces/<id>/`（兼容历史 `<id>-<slug>/`）、知识目录 `knowledge/`。"
             if is_zh
-            else "Directory layout: records `explorations/<id>-<slug>/record.md`, checkouts `workspaces/<id>-<slug>/`, knowledge `knowledge/`."
+            else "Directory layout: records `explorations/<id>-<slug>/record.md`, checkouts `workspaces/<id>/` (legacy `<id>-<slug>/` compatible), knowledge `knowledge/`."
         ),
     ]
     for opt in (budget_line, exec_line, cadence_line):
@@ -956,7 +956,7 @@ def _render_mechanism_lines(items: Sequence[ExplorationItem], *, is_zh: bool) ->
             it
             for it in reversed(items)
             if it.exploration_id != BASELINE_ID
-            and it.status in ("mature", "reference", "exploring", "queued_for_experiment")
+            and it.status in ("mature", "reference", "exploring", "selecting", "queued_for_experiment")
             and is_populated_checkout_directory(it.code_workspace_path)
         ),
         base_item,

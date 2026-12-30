@@ -80,6 +80,13 @@ def write_operator_pause_state(
         with suppress(OSError):
             _bp.operator_pause_state_path(session_directory).unlink(missing_ok=True)
         return None
+    existing = _bp.read_operator_pause_state(session_directory)
+    if (
+        existing is not None
+        and existing.active_target_cost_usd is not None
+        and math.isclose(existing.active_target_cost_usd, target, rel_tol=1e-6, abs_tol=1e-4)
+    ):
+        return existing
     resolved = session_directory.resolve()
     spent = (
         _bp.resolve_effective_session_budget_and_usage(resolved).combined_usage.total.cost_usd

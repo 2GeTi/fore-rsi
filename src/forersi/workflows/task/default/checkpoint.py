@@ -84,6 +84,7 @@ class TaskDefaultWorkflowCheckpoint(BaseModel):
     experimenter_checkins: dict[str, str] = Field(default_factory=dict)
     experimenter_claims: dict[str, list[str]] = Field(default_factory=dict)
     queued_experiments: list[tuple[str, EvaluationMode]] = Field(default_factory=list)
+    experiment_return_steps: dict[str, str] = Field(default_factory=dict)
     pending_checks: dict[str, PendingCheckCheckpoint] = Field(default_factory=dict)
     pending_agent_inboxes: dict[str, list[InboxNoticeCheckpoint]] = Field(default_factory=dict)
     retired_records: dict[str, list[str]] = Field(default_factory=dict)

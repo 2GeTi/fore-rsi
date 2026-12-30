@@ -39,7 +39,7 @@ forersi check --workflow task-default --task house-prices-cpu
 | --- | --- |
 | Task inputs | `--task` file or Coordinator chat goal, plus optional read-only `--reference` sessions |
 | Session briefs | `operator_intent.md`, `target_profile.md`, `reference_landmarks.json`, `report.md`, and `report_assets/` at the session root |
-| Exploration store | Isolated checkouts in `workspaces/<id>-<slug>/`, summaries and `artifacts/` in `explorations/<id>-<slug>/`, `explorations/exploration_map.md`, and `explorations/lineage.sqlite3` |
+| Exploration store | Isolated checkouts in `workspaces/<id>/` (legacy `<id>-<slug>/` compatible), summaries and `artifacts/` in `explorations/<id>-<slug>/`, `explorations/exploration_map.md`, and `explorations/lineage.sqlite3` |
 | Evaluation and holdouts | Per-seat scripts and optional `cleanup.sh` in `runtime/eval/workers/<seat>/`; hidden holdout data stays isolated outside the session under `<output-dir>/.private_eval/<session>/` |
 | Knowledge | Mounted package snapshots in `runtime/knowledge/` and session-curated nine-section articles with recursive `index.md` files under `knowledge/` |
 
@@ -48,7 +48,7 @@ forersi check --workflow task-default --task house-prices-cpu
 - Baseline bootstrap: When code already exists, `Experimenter` evaluates `#0` while explorers profile bottlenecks in parallel. When the repository starts empty, `Explorer-1` builds a minimal runnable `#0` first before sibling seats fan out.
 - Objective evaluation facts: `Experimenter` batches runs, tiers fast screens ahead of full sweeps, and submits `ExperimentResultRecord` facts via `submit_result(...)` without deciding promotion. New evaluation criteria add a fresh label paired with a `#0` baseline run.
 - Idle sleep and pause safety: `Experimenter` sleeps at zero token cost when idle and wakes on its own timers during long jobs to catch hangs early. Pausing pauses LLM seats without killing running experiments; only explicit `stop` runs `cleanup.sh` and reaps local process groups.
-- Immutability and nonlinear branching: Baseline `#0`, published checkouts, `--reference` sessions, and `SharedCache` stay read-only. Follow-up edits branch from any settled node, merge multiple parents, or start fresh from `#0`.
+- Immutability and nonlinear branching: Baseline `#0`, published checkouts, `--reference` sessions, and `SharedCache` stay read-only. Each eligible Explorer receives its `#N` (`status="selecting"`) and writable `workspaces/<N>/` at cycle start, pulls or merges code directly from any settled parent checkout, records parent metadata with `set_parents` before locking it via `submit_exploration_item`, and may run pre-commit profiling or disproof checks before committing.
 - Blind settlement and direct feedback: Explorers message `knowledge/knowledge-1` directly when primary evidence disproves a card. Both promotions and retirements pass through blind `Checker` review, which routes the explorer to `SELECT_DIRECTION`, `WORK`, or `STUDY`.
 - Context rotation and live hot-switch: Long-lived seats rotate cleanly to successor seats after two compactions rebound to 55% context usage. Under `rsi-default`, updated prompts, hooks, and quotas swap live while in-flight nodes finish on their starting workflow.
 

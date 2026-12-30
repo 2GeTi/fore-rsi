@@ -371,11 +371,16 @@ def render_frontier_lineage_graph(
             for it in ordered
             if it.exploration_id and it.status in ACTIVE_EXPLORATION_STATUSES
         ][-MAX_FRONTIER_ACTIVE_ITEMS:]
+        reference_recent = [
+            it.exploration_id
+            for it in ordered
+            if it.exploration_id and it.status == "reference"
+        ][-MAX_FRONTIER_ACTIVE_ITEMS:]
         kept: set[str] = set()
         for sid in core:
             kept.add(sid)
             kept.update(aid for aid in ancestors_by_id.get(sid, ()) if aid in by_id)
-        for sid in [*active_recent, *ranked_mature_ids]:
+        for sid in [*active_recent, *ranked_mature_ids, *reference_recent]:
             if len(kept) >= MAX_FRONTIER_GRAPH_NODES:
                 break
             if sid in by_id and sid not in kept:

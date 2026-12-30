@@ -450,7 +450,7 @@ class RemoteSessionMirror:
             if completed_initial and initial_paths is not None and op_rel not in initial_paths:
                 with suppress(OSError):
                     operator_pause_state_path(target_root).unlink(missing_ok=True)
-            if completed_initial or op_rel in changed_paths:
+            if completed_initial or op_rel in changed_paths or scope not in self.synced_operator_pause:
                 self.synced_operator_pause[scope] = _read_local_operator_pause_bytes(target_root)
         return changed_paths
 

@@ -94,6 +94,7 @@ MAX_REPORT_USAGE_NODE_ROWS = 25
 MAX_REPORT_CHART_SERIES = 8
 
 _ZH_STATUS = {
+    "selecting": "选方向中",
     "pending_confirmation": "待确认",
     "approved": "已批准",
     "rejected": "已拒绝",
@@ -104,7 +105,7 @@ _ZH_STATUS = {
     "retired": "未采纳",
     "mature": "已成熟",
 }
-_EN_STATUS = {"queued_for_experiment": "queued"}
+_EN_STATUS = {"selecting": "selecting", "queued_for_experiment": "queued"}
 
 
 def write_task_report(
@@ -1039,6 +1040,12 @@ def _build_review_snapshot(
         mature_non_base = sum(
             1 for it in items if it.status == "mature" and it.exploration_id != BASELINE_ID
         )
+        reference_n = sum(1 for it in items if it.status == "reference")
+        ref_part = (
+            (f"、参考 {reference_n} 个" if is_zh else f", {reference_n} reference")
+            if reference_n
+            else ""
+        )
         gain_parts: list[str] = []
         for entry in canonical_catalog:
             if entry.best_source and entry.best_source != "#0" and entry.best_vs_baseline:
@@ -1050,15 +1057,15 @@ def _build_review_snapshot(
         if gain_parts:
             sep = "；" if is_zh else "; "
             bullets.append(
-                f"前沿净增：新增成熟 {mature_non_base} 个（共 {len(items)} 个节点）；{sep.join(gain_parts)}"
+                f"前沿净增：新增成熟 {mature_non_base} 个{ref_part}（共 {len(items)} 个节点）；{sep.join(gain_parts)}"
                 if is_zh
-                else f"Frontier net gain: {mature_non_base} mature beyond #0 ({len(items)} total); {sep.join(gain_parts)}"
+                else f"Frontier net gain: {mature_non_base} mature beyond #0{ref_part} ({len(items)} total); {sep.join(gain_parts)}"
             )
         else:
             bullets.append(
-                f"前沿净增：新增成熟 {mature_non_base} 个（共 {len(items)} 个节点），暂无相对 #0 的正式指标净增"
+                f"前沿净增：新增成熟 {mature_non_base} 个{ref_part}（共 {len(items)} 个节点），暂无相对 #0 的正式指标净增"
                 if is_zh
-                else f"Frontier net gain: {mature_non_base} mature beyond #0 ({len(items)} total), no validated metric gain over #0 yet"
+                else f"Frontier net gain: {mature_non_base} mature beyond #0{ref_part} ({len(items)} total), no validated metric gain over #0 yet"
             )
 
         retired_n = sum(1 for it in items if it.status == "retired")

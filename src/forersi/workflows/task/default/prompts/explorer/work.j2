@@ -7,7 +7,7 @@ Work on node `#{{ exploration_item.exploration_id }}` ({{ exploration_item.name 
 
 {{ exploration_item.description }}
 - Writable checkout: `{{ exploration_item.code_workspace_path }}` | Working record: `{{ exploration_record_path }}` | Raw `artifacts/`: `{{ artifacts_directory }}`
-- Parent node(s): {{ exploration_item.parent_exploration_ids | human_list(prefix="#", empty="none (root)", code=true) }}{% if parent_workspaces is defined and parent_workspaces %} ({% for pid, pws in parent_workspaces %}`#{{ pid }}` at `{{ pws }}`{% if not loop.last %}, {% endif %}{% endfor %}){% endif %}{% if provisioned_from_parent_id is defined and provisioned_from_parent_id %}; workspace initialized from `#{{ provisioned_from_parent_id }}`{% endif %}.
+- Parent node(s) (frozen at commit): {{ exploration_item.parent_exploration_ids | human_list(prefix="#", empty="none (root)", code=true) }}{% if parent_workspaces is defined and parent_workspaces %} ({% for pid, pws in parent_workspaces %}`#{{ pid }}` at `{{ pws }}`{% if not loop.last %}, {% endif %}{% endfor %}){% endif %}. Copy or merge any needed files directly from settled parent checkouts under `workspaces/` into `{{ exploration_item.code_workspace_path }}`.
 {% block extra_context_paths %}{% endblock %}{% if peer_slot_activities is defined and peer_slot_activities %}- Active peers: {{ peer_slot_activities | join("; ") }}.
 {% endif %}{% if reference_directories is defined and reference_directories %}- Read-only `--reference` directories: {{ reference_directories | human_list(code=true) }}.
 {% endif %}{% if feedback is defined and feedback %}- Feedback from Checker / Experimenter / Watchdog: {{ feedback }}

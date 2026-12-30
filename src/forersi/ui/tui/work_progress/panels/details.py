@@ -83,7 +83,9 @@ if TYPE_CHECKING:
 
 __all__ = ["SESSION_TABS", "LiveWorkspaceProgress", "ProgressDetails"]
 
-_LIVE_PROGRESS_STATUSES = frozenset({"exploring", "queued_for_experiment", "pending_confirmation"})
+_LIVE_PROGRESS_STATUSES = frozenset(
+    {"selecting", "exploring", "queued_for_experiment", "pending_confirmation"}
+)
 _WORKSPACE_PROGRESS_TTL_SECONDS = 5.0
 
 
