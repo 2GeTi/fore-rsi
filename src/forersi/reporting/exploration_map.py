@@ -329,15 +329,18 @@ def _render_causal_table(
     lines = [
         "## 探索总览表" if is_zh else "## Exploration Map Table",
         "",
-        "| 节点 | 父节点 | 状态 | 方案一句话 | 客观分项变化 | 官方结论 |"
+        "| 节点 | 父节点 | 状态 | 方案一句话 | 立项预期 | 客观分项变化 | 官方结论 |"
         if is_zh
-        else "| Node | Parents | Status | Approach | Metric Delta | Official Conclusion |",
-        "| --- | --- | --- | --- | --- | --- |",
+        else "| Node | Parents | Status | Approach | Expected | Metric Delta | Official Conclusion |",
+        "| --- | --- | --- | --- | --- | --- | --- |",
     ]
     for it in shown:
         eid = it.exploration_id or ""
         parents = ", ".join(f"#{p}" for p in it.parent_exploration_ids) or "—"
         approach = _escape_table_cell(compact_report_cell(it.name or it.description, max_chars=44))
+        expected_txt = _escape_table_cell(
+            compact_report_cell(it.expected_outcome or "—", max_chars=52)
+        )
         nm = metrics.by_node.get(eid)
         metric_txt = (
             compact_report_cell("; ".join(nm.headlines[:2]), max_chars=72)
@@ -358,7 +361,7 @@ def _render_causal_table(
         )
         conclusion = _escape_table_cell(compact_report_cell(conclusion_raw, max_chars=72))
         lines.append(
-            f"| `#{eid}` | {parents} | `{it.status}` | {approach} | {_escape_table_cell(metric_txt)} | {conclusion} |"
+            f"| `#{eid}` | {parents} | `{it.status}` | {approach} | {expected_txt} | {_escape_table_cell(metric_txt)} | {conclusion} |"
         )
     if len(ordered) > len(shown):
         om = len(ordered) - len(shown)
