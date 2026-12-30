@@ -876,7 +876,7 @@ class SidecarGraphPollCache:
                     ("chk:0",) if "0" in inc else (),
                     _bi(
                         zh,
-                        f"九小节本场知识库盲审通过（{len(skb)} 篇卡片）",
+                        f"九小节本场知识库审查通过（{len(skb)} 篇卡片）",
                         f"Verified 9-section session knowledge ({len(skb)} cards)",
                     ),
                     knowledge_entry=skb[0],
@@ -899,7 +899,7 @@ class SidecarGraphPollCache:
         else:
             q_st = _bi(
                 zh,
-                f"独立盲审目标（共 {len(items)} 节点）",
+                f"独立审查目标（共 {len(items)} 节点）",
                 f"Standalone audit target ({len(items)} nodes)",
             )
         cards = [
@@ -943,7 +943,7 @@ class SidecarGraphPollCache:
                 TeamContextCard(
                     "downstream",
                     "Verification & cards",
-                    _bi(zh, "独立盲审裁决报告", "Blind verification reports"),
+                    _bi(zh, "独立审查裁决报告", "Blind verification reports"),
                     translate("Review report", lang),
                     f"#{lv}",
                     "✓",

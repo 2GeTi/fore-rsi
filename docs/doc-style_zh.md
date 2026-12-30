@@ -111,7 +111,7 @@ SIGKILL / OOM 执行自动拉起）在额度重置后自动恢复。
 （`validate_direction_submission`、`validate_experiment_report` 等）。
 
 正例：
-如果任务适合“多路探索 + 实验评测 + 独立盲审”模式，直接继承 `TaskDefaultWorkflow`
+如果任务适合“多路探索 + 实验评测 + 独立审查”模式，直接继承 `TaskDefaultWorkflow`
 就能复用整套调度池，在子类中叠加领域提示词与内置知识包：
 
 class KernelTaskWorkflow(TaskDefaultWorkflow):

@@ -201,7 +201,7 @@ forersi stop --session sglang-throughput`,
     heroEyebrow: "最好的 AI 使用者，是 AI 自己",
     heroTitleHtml: '面向 Agent 团队的<br class="desk-br" />递归自我改进框架',
     heroDesc:
-      "模型权重保持固定不变，ForeRSI 在隔离的 Git 工作树里协同本机 Claude Code、Codex、Antigravity 与 Pi 组成研发团队。成员自动深读一手源码、跑真机基准、过零上下文盲审，并持续演进任务代码、Python 工作流与基础设施。",
+      "模型权重保持固定不变，ForeRSI 在隔离的 Git 工作树里协同本机 Claude Code、Codex、Antigravity 与 Pi 组成研发团队。成员自动深读一手源码、跑真机基准、过零上下文审查，并持续演进任务代码、Python 工作流与基础设施。",
     copy: "复制",
     copied: "已复制",
     btnStart: "快速开始",
@@ -240,9 +240,9 @@ forersi stop --session sglang-throughput`,
     tabCost: "成本与用量",
     wd1: "◈ 巡查报告 #1 / 阶段进展审视",
     wd2: "◈ 巡查报告 #2 / 主干合流建议",
-    whyTitle: "经真机与盲审核验的硬核实证",
+    whyTitle: "经真机与审查核验的硬核实证",
     whyDesc:
-      "隔离 Git 工作树、只读评测锁与零上下文全新会话盲审，确保每一项晋升收益都在满量压测与独立复核下成立。",
+      "隔离 Git 工作树、只读评测锁与零上下文全新会话审查，确保每一项晋升收益都在满量压测与独立复核下成立。",
     tr1Tag: "SGLang / GLM-5.3-Flash（分离式推理）",
     tr1Title: "SGLang 推理吞吐",
     tr1Delta: "1.78×",
@@ -489,7 +489,7 @@ window.FORERSI_WALKTHROUGH = {
     team: [
       ["✓ coordinator", "gemini-4-carbon", "统筹分布式 SGLang 三阶段约束与合流", "#cbd5e1"],
       ["● watchdog-1", "gemini-4-carbon", "核查 Roofline 边界与评测队列负载", "#a78bfa"],
-      ["✓ checker-1", "gemini-4-carbon", "零上下文通读相对 #0 累积差异盲审", "#52b788"],
+      ["✓ checker-1", "gemini-4-carbon", "零上下文通读相对 #0 累积差异审查", "#52b788"],
       ["✓ knowledge-1", "gemini-4-carbon", "提炼 19 篇推理知识卡与可运行探针", "#52b788"],
       ["✓ explorer-1", "gemini-4-carbon", "64 通道 WY6 与四卡头岛分片（#122）", "#52b788"],
       ["✓ explorer-2", "gemini-4-carbon", "无损双流门铃（#217，c32 1.68×）", "#52b788"],
@@ -562,7 +562,7 @@ window.FORERSI_SCENARIOS = [
       c0: [
         ["✓ coordinator", "gemini-4-carbon", { en: "Coordinated SGLang stages & constraints", zh: "统筹分布式 SGLang 三阶段约束与合流" }, "#253349"],
         ["✓ watchdog-1", "gemini-4-carbon", { en: "Audited Roofline bounds & NIC parity", zh: "核查 Roofline 边界与网卡归因" }, "#5b4699"],
-        ["✓ checker-1", "gemini-4-carbon", { en: "Zero-context full diff audit (0 cheats)", zh: "零上下文累积差异盲审（0 作弊）" }, "#1f6f43"],
+        ["✓ checker-1", "gemini-4-carbon", { en: "Zero-context full diff audit (0 cheats)", zh: "零上下文累积差异审查（0 作弊）" }, "#1f6f43"],
         ["✓ knowledge-1", "gemini-4-carbon", { en: "Distilled 19 inference cards & probes", zh: "提炼 19 篇推理知识卡与探针" }, "#1f6f43"],
       ],
       c1: [
@@ -864,7 +864,7 @@ window.FORERSI_SCENARIOS = [
       zh: [
         ["inference/attention-state/chunked-linear-attention-and-hybrid-prefix-checkpoints.md", "适配 64 通道波前与零寄存器溢出的 WY6 并行 KDA 验证核，并明示 BF16 状态池精度折中边界。"],
         ["inference/disaggregated-serving/prefill-decode-separation-and-balanced-kv-handoff.md", "双 PCIe 根四网卡 Mooncake 条带化（同代码消融净增 +5.10%）与 POST_REPLAY 双缓冲去同步。"],
-        ["inference/measurement-simulation/critical-path-roofline-and-teacher-forced-kl-verification.md", "关闭前缀缓存（#cached-token=0）、双态 KL、GSM8K 29/30 持平与全量累积 diff 盲审。"],
+        ["inference/measurement-simulation/critical-path-roofline-and-teacher-forced-kl-verification.md", "关闭前缀缓存（#cached-token=0）、双态 KL、GSM8K 29/30 持平与全量累积 diff 审查。"],
       ],
     },
     cost: {
@@ -1541,7 +1541,7 @@ window.FORERSI_CURVES = {
     lanes: [
       ["explorer-1..4", [[0.03, 0.26, "#13", "mature"], [0.29, 0.40, "#87", "mature"], [0.43, 0.51, "#81", "retired"], [0.53, 0.69, "#222", "mature"], [0.74, 0.89, "#231", "mature"]], { en: "61.9h / 3-stage", zh: "61.9h 三阶段" }, { en: "0 cheats", zh: "0 作弊" }, "working"],
       ["experimenter-1", [[0.04, 0.07, "#0", "lease"], [0.23, 0.28, "#13", "lease"], [0.36, 0.41, "#87", "lease"], [0.65, 0.70, "#222", "lease"], [0.85, 0.91, "#231", "lease"]], { en: "full sweep", zh: "满量压测" }, { en: "1792 req", zh: "1792 请求" }, "measuring"],
-      ["checker-1", [[0.07, 0.10, "#0"], [0.28, 0.31, "#13"], [0.56, 0.59, "#122"], [0.70, 0.73, "#222"], [0.91, 0.94, "#231"]], { en: "blind diff", zh: "零上下文盲审" }, { en: "KL PASS", zh: "KL 通过" }, "reviewing"],
+      ["checker-1", [[0.07, 0.10, "#0"], [0.28, 0.31, "#13"], [0.56, 0.59, "#122"], [0.70, 0.73, "#222"], [0.91, 0.94, "#231"]], { en: "blind diff", zh: "零上下文审查" }, { en: "KL PASS", zh: "KL 通过" }, "reviewing"],
       ["watchdog-1", [[0.13, 0.15], [0.25, 0.27], [0.36, 0.38], [0.49, 0.52, "", "intv"], [0.61, 0.63], [0.77, 0.79], [0.94, 0.97]], { en: "Roofline audit", zh: "Roofline 核查" }, "GSM8K 29/30", "oversight"],
     ],
   },
@@ -1584,7 +1584,7 @@ window.FORERSI_CURVES = {
     points: [
       { t: 0.06, val: 0.1462, kind: "base", id: "0", label: "#0  0.1462" },
       { t: 0.31, val: 0.1241, kind: "step", id: "1", label: "#1  0.1241" },
-      { t: 0.48, val: 0.1462, kind: "gated", id: "2", label: { en: "#2  Checker ✕", zh: "#2  盲审拦截 ✕" } },
+      { t: 0.48, val: 0.1462, kind: "gated", id: "2", label: { en: "#2  Checker ✕", zh: "#2  审查拦截 ✕" } },
       { t: 0.69, val: 0.1186, kind: "step", id: "3", label: "#3  0.1186" },
       { t: 0.89, val: 0.1142, kind: "win", id: "4", label: "#4  0.1142 (-21.9%)" },
     ],

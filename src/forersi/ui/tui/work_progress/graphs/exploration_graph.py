@@ -902,14 +902,14 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
         pair = f"{aa} → {ca}" if (aa and ca) else (ca or aa)
         nc = len(n.adopted_conditions)
         scopes = {
-            "adopted": (f"采纳 {nc} 工况" if nc else "独立盲审通过")
+            "adopted": (f"采纳 {nc} 工况" if nc else "独立审查通过")
             if zh
             else (f"{nc} cond adopted" if nc else "blind review approved"),
             "stepping_stone": "正交机制垫脚石"
             if zh
             else ("stepping stone" if iw < 38 else "orthogonal stepping stone"),
-            "reviewing": "独立盲审中" if zh else "blind review active",
-            "rejected": "盲审未通过" if zh else "verdict rejected",
+            "reviewing": "独立审查中" if zh else "blind review active",
+            "rejected": "审查未通过" if zh else "verdict rejected",
         }
         sc = (
             ("基准真值锚点" if zh else "ground-truth anchor")

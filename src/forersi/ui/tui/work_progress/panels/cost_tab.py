@@ -333,7 +333,7 @@ def _build_efficiency_yield_rows(
     if failed_evals:
         fault_bits.append(f"{failed_evals} {'评测失败' if zh else 'eval fail'}")
     if rejected:
-        fault_bits.append(f"{rejected} {'盲审驳回' if zh else 'rejected'}")
+        fault_bits.append(f"{rejected} {'审查驳回' if zh else 'rejected'}")
     if retired:
         fault_bits.append(f"{retired} {'未采纳' if zh else 'retired'}")
     if blocked:

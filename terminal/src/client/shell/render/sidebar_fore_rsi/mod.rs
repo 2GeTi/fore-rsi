@@ -1867,8 +1867,8 @@ fn format_wait_target_tier<'a>(
         let item = item_tag.trim();
         if !item.is_empty() {
             return Some(Cow::Owned(match (is_zh, tier) {
-                (true, WaitLabelTier::Full) => format!("等 {item} 盲审"),
-                (true, WaitLabelTier::Compact) => format!("等{item}盲审"),
+                (true, WaitLabelTier::Full) => format!("等 {item} 审查"),
+                (true, WaitLabelTier::Compact) => format!("等{item}审查"),
                 (true, WaitLabelTier::Tight) => format!("等{item}审"),
                 (false, WaitLabelTier::Full) => format!("await {item} review"),
                 (false, WaitLabelTier::Compact) => format!("{item} rev"),
@@ -1899,7 +1899,7 @@ fn format_wait_target_tier<'a>(
             "await eval"
         })),
         "review" => Some(Cow::Borrowed(if is_zh {
-            "等盲审"
+            "等审查"
         } else if compact {
             "review"
         } else {

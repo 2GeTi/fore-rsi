@@ -1089,7 +1089,7 @@ def _render_knowledge_lines(
         rel_p = _rel_posix(p_dir / "candidate_files", session_dir)
         prev = ", ".join(f"`{f}`" for f in changed[:4])
         out.append(
-            f"- [待盲审暂存] `{rel_p}/`：{prev}"
+            f"- [待审查暂存] `{rel_p}/`：{prev}"
             if is_zh
             else f"- [pending blind review] `{rel_p}/`: {prev}"
         )
