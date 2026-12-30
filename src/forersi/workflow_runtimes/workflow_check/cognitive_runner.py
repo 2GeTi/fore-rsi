@@ -204,7 +204,8 @@ def build_source_walkthrough_prompt(
     task_file: Path | None = None,
     reference_directories: Sequence[Path] = (),
 ) -> str:
-    """Build a first-screen-inversion read-only charter pointing directly to real `.py` and `.j2` files."""
+    """Build a read-only walkthrough prompt pointing directly to real `.py` and `.j2` files."""
+    runtime_root = Path(__file__).resolve().parents[1]
     python_files = list(
         dict.fromkeys(
             file_path.resolve()
@@ -248,12 +249,15 @@ def build_source_walkthrough_prompt(
             f"# Pre-Flight Workflow Logic Walkthrough: `{bundle.workflow_name}` (`{bundle.workflow_spec}`)\n\n"
             "You are an independent, zero-history, read-only pre-flight reviewer answering directly to the operator. "
             "Layer-1 verified syntax, `StateGraph` topology, `.j2` template resolution, and FastMCP schemas.\n"
-            "Apply first-screen physical inversion: define what healthy execution requires first, then read the complete "
-            "real Python source files and `.j2` templates on disk via read-only tools (`read`, `grep`, `find`, `ls`). Never edit files.",
+            "Start by stating what healthy execution requires, then read the complete real Python source files and "
+            "`.j2` templates on disk firsthand via read-only tools (`read`, `grep`, `find`, `ls`) before trusting any "
+            "summary or comment. Never edit files.",
             "## Real Source Paths (Read Firsthand)\n"
             "### Directories\n"
             + "\n".join(f"- `{directory}`" for directory in bundle.source_dirs)
-            + "\n### Python Modules\n"
+            + f"\n### Shared Runtime Root\n- `{runtime_root}` "
+            "(follow cross-layer calls into `base_agent.py`, `exploration_pool/`, `handoffs/`, `knowledge/`, `monitoring/`)\n"
+            + "### Python Modules\n"
             + ("\n".join(f"- `{file_path}`" for file_path in python_files) or "- (none)")
             + "\n### Jinja2 Templates\n"
             + ("\n".join(f"- `{file_path}`" for file_path in template_files) or "- (none)")
@@ -268,7 +272,10 @@ def build_source_walkthrough_prompt(
             "2. State-machine deadlocks & recovery: stuck transitions, broken resume/standby reload, stale locks, lost cross-turn handoffs.\n"
             "3. Rollback & isolation gaps: `.workflow-switch` or rollback holes, `--reference` mutation risk, blind-review leakage, uncleaned failure paths.\n"
             "4. Prompt vs code contradictions: `.j2` variables, instructions, or exit rules disagreeing with Python call-sites, MCP schemas, or `StateGraph` edges.\n"
-            "5. Principle violations: redundant wrapper bloat, negative ban walls over positive expectations, single-task hardcoded heuristics, or unverified green lights.",
+            "5. Overfitting, noise & ceiling protection: check whether evaluation and blind review guard against held-out tuning, metric variance, and gradual bloat from `#0`, while protecting working first-generation architecture shifts and clean subtractive rebuilds instead of choking them with local-tweak bias.\n"
+            "6. Research depth & scalable living knowledge: check whether roles have real room and incentives for deep study (first-principles modeling of failure cases, external papers/repos/docs, clean rebuilds, cross-branch recombination), whether `knowledge/` cards are actively merged, revised, and pruned instead of piling up stale or unread, and whether lookup scales to hundreds or thousands of cards (progressive two-level `index.md` -> `<category>/index.md` + `rg` on demand, never dumping full cards or giant flat indexes into every prompt) while treating cards as falsifiable hypotheses.\n"
+            "7. Progress velocity & experiment efficiency: check whether the workflow avoids long plateaus and high-rejection churn, gives `Experimenter` full autonomy to optimize experiment commands (fast screening, early stopping, batching, hot reuse rather than burning slow full evals for debugging), and supports causal root-cause diagnosis on flat/regressed results instead of blind black-box retries.\n"
+            "8. Design cleanliness & task purity: flag redundant wrapper layers, hardcoded single-task heuristics, negative ban walls over clear positive goals, or (when `--task` is provided) unverified micro-hypotheses and prior-session bias baked into the task spec that lock explorers into narrow local grooves.",
             "## Three-Pillar Gate Output\n"
             "Start directly with this Markdown table (`READY`=exit 0, `RISK`=exit 3, `BLOCKED`=exit 1), citing real `path:line` read firsthand:\n\n"
             "| Pillar | Verdict | Primary Source Evidence & Consequence (`path:line`) |\n"
