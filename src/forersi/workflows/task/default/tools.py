@@ -314,7 +314,6 @@ class ExplorerAgent(BaseAgent):
             register_agent_tool(self.enter_reflect),
             register_agent_tool(self.complete_reflection),
             register_agent_tool(self.submit_exploration_item),
-            register_agent_tool(self.report_no_viable_direction),
             register_agent_tool(self.switch_primary_parent),
             register_agent_tool(self.submit_experiment),
             register_agent_tool(self.submit_for_check),
@@ -361,7 +360,7 @@ class ExplorerAgent(BaseAgent):
     def on_inbox_message(self, *, sender: BaseAgent | None) -> None:
         """Wake `ExplorerPoolDriver` when a direct peer or oversight message arrives."""
         _ = sender
-        self.workflow.explorers.wake_all(reconsider_parked=False)
+        self.workflow.explorers.wake_all()
 
     # ------------------------------------------------------------------
     # Step 1: STUDY (lock-free, carries any active workspace)
@@ -443,7 +442,7 @@ class ExplorerAgent(BaseAgent):
         self.workflow.save_checkpoint()
         if resolved_next != "study":
             self.workflow.notify_knowledge_curation_progress()
-            self.workflow.explorers.wake_all(reconsider_parked=False)
+            self.workflow.explorers.wake_all()
         out: dict[str, object] = {
             "study_rounds": self.workflow.checkpoint.study_rounds,
             "next_step": resolved_next,
@@ -688,37 +687,12 @@ class ExplorerAgent(BaseAgent):
         slot.suggested_direction = None
         slot.feedback = None
         self.step_next_state = ExplorerStep.WORK
-        self.workflow.explorers.wake_all(reconsider_parked=bool(validated_supersede_ids))
+        self.workflow.explorers.wake_all()
         return {
             "exploration_id": eid,
             "provisioned_from_parent_id": chosen_parent,
             "code_workspace_path": str(target_ws),
             "next_step": str(ExplorerStep.WORK),
-        }
-
-    async def report_no_viable_direction(self, reason: str) -> dict[str, object]:
-        """Park this Explorer slot at 0 tokens and notify Watchdog (urgently if all slots stall)."""
-        self.require_tool_submission("report_no_viable_direction")
-        cleaned = reason.strip()
-        if self.bound_slot is not None:
-            self.bound_slot.suggested_direction = None
-            self.bound_slot.no_viable_direction_parked = True
-        all_parked = self.workflow.explorers.publish_all_parked_stall_if_needed(
-            member=self.get_full_name(),
-            reason=cleaned,
-        )
-        if not all_parked:
-            self.workflow.request_watchdog_review(
-                f"explorer_reported_no_viable_direction("
-                f"member={self.get_full_name()},reason={' '.join(cleaned.split())[:180] or 'unspecified'})",
-                urgent=False,
-            )
-        self.step_next_state = ExplorerStep.SELECT_DIRECTION
-        return {
-            "parked": True,
-            "all_slots_parked": all_parked,
-            "next_step": str(ExplorerStep.SELECT_DIRECTION),
-            "reason": cleaned,
         }
 
     # ------------------------------------------------------------------

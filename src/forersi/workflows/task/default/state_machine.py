@@ -121,7 +121,6 @@ EXPLORER_STATE_GRAPH: StateGraph[ExplorerStep] = StateGraph(
                     "enter_study",
                     "enter_reflect",
                     "submit_exploration_item",
-                    "report_no_viable_direction",
                 }
             ),
             allowed_next=frozenset(
@@ -129,7 +128,6 @@ EXPLORER_STATE_GRAPH: StateGraph[ExplorerStep] = StateGraph(
                     ExplorerStep.STUDY,
                     ExplorerStep.REFLECT,
                     ExplorerStep.WORK,
-                    ExplorerStep.SELECT_DIRECTION,
                 }
             ),
         ),
@@ -258,7 +256,6 @@ class ExplorerSlot:
     active_item_id: str | None = None
     suggested_direction: str | None = None
     feedback: str | None = None
-    no_viable_direction_parked: bool = False
     kick_reset_target: ExplorerStep | None = None
     kick_preserve_node: bool = False
     preferred_settings: Any = None
@@ -359,7 +356,6 @@ def collect_peer_slot_activities(
             activities.append(f"`explorers/{label}` in `study`")
         elif (
             peer.state == ExplorerStep.SELECT_DIRECTION
-            and not peer.no_viable_direction_parked
             and (peer.agent or peer.suggested_direction)
         ):
             hint = f": {peer.suggested_direction[:120]}" if peer.suggested_direction else ""

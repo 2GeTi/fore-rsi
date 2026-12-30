@@ -948,10 +948,7 @@ def _ingest_ckpt(
             if aw is not None
             else (str(e.get("step_state") or e.get("stage") or "") or None)
         )
-        slot_meta[ex] = (
-            None if (e.get("no_viable_direction_parked") is True and iid is None) else stg,
-            iid,
-        )
+        slot_meta[ex] = (stg, iid)
         if ("explorers", ex) not in ret_ck:
             saved["explorers", ex] = ("Explorer", "paused")
 

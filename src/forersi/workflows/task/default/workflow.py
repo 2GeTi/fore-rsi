@@ -1413,7 +1413,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             if direction not in claimed and direction not in self.checkpoint.requested_directions:
                 self.checkpoint.requested_directions.append(direction)
         _ = source_summary
-        self.explorers.wake_all(reconsider_parked=False)
+        self.explorers.wake_all()
 
     async def apply_coordinator_closeout_verdict(
         self,
@@ -1525,7 +1525,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         _ = sender
         if not notice.strip() or self.shutting_down:
             return []
-        self.explorers.wake_all(reconsider_parked=False)
+        self.explorers.wake_all()
         self.save_checkpoint()
         return []
 
@@ -1625,11 +1625,11 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         wg_part, sep, _ = (target or "").partition("/")
         clean_wg = wg_part.strip() if sep else ""
         if clean_wg == EXPLORERS_WORKGROUP_NAME:
-            self.explorers.wake_all(reconsider_parked=False)
+            self.explorers.wake_all()
         elif clean_wg == EXPERIMENTERS_WORKGROUP_NAME:
             self.experiments.notify_queue()
         else:
-            self.explorers.wake_all(reconsider_parked=False)
+            self.explorers.wake_all()
             self.experiments.notify_queue()
 
     async def execute_watchdog_steers(
@@ -1740,7 +1740,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                 delivered.append(full_name)
                 woke_experimenter = True
         if woke_explorer:
-            self.explorers.wake_all(reconsider_parked=False)
+            self.explorers.wake_all()
         if woke_experimenter:
             self.experiments.notify_queue()
         return delivered
@@ -2009,7 +2009,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                         self.save_checkpoint()
                     if active_eid and (ev := self.experiments.item_events.get(active_eid)):
                         ev.set()
-                    self.explorers.wake_all(reconsider_parked=False)
+                    self.explorers.wake_all()
                     return kicked
                 slot_short_name = slot.saved_agent_name or live_agent.agent_name
 
@@ -2054,7 +2054,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             await sync_workflow_sidebar_panes(self)
             if active_eid and (ev := self.experiments.item_events.get(active_eid)):
                 ev.set()
-            self.explorers.wake_all(reconsider_parked=False)
+            self.explorers.wake_all()
             return True
 
         workgroup_exp_members = tuple(

@@ -55,7 +55,6 @@ class ExplorerPoolDriver:
         self.workflow = workflow
         self.slots: list[ExplorerSlot] = []
         self._slot_wake = asyncio.Event()
-        self.has_published_blocker: bool = False
         self._slot_tasks: dict[int, asyncio.Task[None]] = {}
         self._slot_locks: dict[int, asyncio.Lock] = {}
         self._direction_selection_event = asyncio.Event()
@@ -111,7 +110,6 @@ class ExplorerPoolDriver:
                 and wf.checkpoint.requested_directions
             ):
                 slot.suggested_direction = wf.checkpoint.requested_directions.pop(0)
-                slot.no_viable_direction_parked = False
                 wf.save_checkpoint()
             if (agent := await self._acquire_runnable_agent(slot, workspace_id)) is None:
                 continue
@@ -135,7 +133,7 @@ class ExplorerPoolDriver:
                 await self._run_llm_step_turn(slot, agent, fault_guard=guard)
 
     async def _sleep_if_ineligible(self, slot: ExplorerSlot, *, wake: asyncio.Event) -> bool:
-        """Park `slot` at 0 tokens when over cap, parked, or awaiting closeout."""
+        """Park `slot` at 0 tokens when over cap or awaiting closeout."""
         wf = self.workflow
         desired, auth = self.desired_active_slots(), wf.authorized_explorer_slots()
         group = wf.workgroups.workgroups_by_name.get(EXPLORERS_WORKGROUP_NAME)
@@ -151,27 +149,14 @@ class ExplorerPoolDriver:
                 seat, role_prefix="explorer", extra_reserved_names=reserved
             )
         )
-        was_parked = slot.no_viable_direction_parked
-        slot.no_viable_direction_parked = slot.no_viable_direction_parked and not has_mail
-        if was_parked and not slot.no_viable_direction_parked:
-            self._clear_published_blocker()
         idle = slot.active_item_id is None
-        has_dir = bool(slot.suggested_direction or wf.checkpoint.requested_directions)
-        parked = (
-            idle
-            and slot.no_viable_direction_parked
-            and slot.state == ExplorerStep.SELECT_DIRECTION
-            and not has_dir
-        )
-        if parked and slot.slot_index < desired and not self.has_published_blocker:
-            self.publish_all_parked_stall_if_needed(member=seat)
         over_cap = idle and slot.slot_index >= desired and not (has_mail and slot.slot_index < auth)
-        if not (parked or over_cap or (wf.has_pending_closeout_request() and idle)):
+        if not (over_cap or (wf.has_pending_closeout_request() and idle)):
             return False
 
         if idle and self._return_direction(slot):
             wf.save_checkpoint()
-            self.wake_all(reconsider_parked=False)
+            self.wake_all()
         is_overflow = idle and slot.slot_index >= auth
         if slot.agent and (is_overflow or wf.agent_scheduler.is_agent_over_quota(slot.agent)):
             async with self._slot_lock(slot.slot_index):
@@ -248,7 +233,7 @@ class ExplorerPoolDriver:
             EXPLORER_STATE_GRAPH.validate_transition(slot.state, nxt, trigger=str(slot.state))
             slot.state = nxt
             if nxt in (ExplorerStep.AWAIT_EXPERIMENT, ExplorerStep.BLIND_CHECK):
-                self.wake_all(reconsider_parked=False)
+                self.wake_all()
             wf.save_checkpoint()
             if (post_err := agent.post_submission_quota_error) is not None:
                 agent.post_submission_quota_error = None
@@ -619,71 +604,8 @@ class ExplorerPoolDriver:
     def clear_slot_tasks(self) -> None:
         self._slot_tasks.clear()
 
-    def is_all_slots_parked(self) -> bool:
-        """Return `True` when every eligible Explorer slot is parked with zero active items or queue."""
-        if (
-            self._pending_directions_count() > 0
-            or self.workflow.experiments.fifo_queue
-            or any(s.active_item_id is not None for s in self.slots)
-        ):
-            return False
-        desired = max(1, min(self.desired_active_slots(), len(self.slots)))
-        eligible = self.slots[:desired]
-        return bool(eligible) and all(
-            s.no_viable_direction_parked and s.state == ExplorerStep.SELECT_DIRECTION
-            for s in eligible
-        )
-
-    def publish_all_parked_stall_if_needed(
-        self,
-        *,
-        member: str = "",
-        reason: str = "",
-    ) -> bool:
-        """Publish `experiment_blocker` and trigger urgent Watchdog review when all Explorer slots stall."""
-        if not self.is_all_slots_parked():
-            return False
-        desired = max(1, min(self.desired_active_slots(), len(self.slots)))
-        summary = " ".join(reason.split())[:180] or "no viable direction reported"
-        blocker = (
-            f"All {desired} active Explorer slot(s) parked via report_no_viable_direction "
-            f"({summary})"
-        )
-        if not self.has_published_blocker and not self.workflow.storage_abandoned:
-            with suppress(OSError, PermissionError):
-                self.workflow.exploration_pool.set_experiment_blocker(blocker)
-                self.has_published_blocker = True
-        member_tag = member.strip() or "explorers"
-        self.workflow.request_watchdog_review(
-            f"all_explorer_slots_parked(slots={desired},member={member_tag},reason={summary})",
-            urgent=True,
-        )
-        if self.workflow.is_resident_coordinator_enabled():
-            self.workflow.emit_coordinator_event(
-                kind="escalation_request",
-                source="explorer-impasse",
-                coalesce_key="all_slots_parked_impasse",
-                summary=blocker,
-            )
-        return True
-
-    def _clear_published_blocker(self) -> None:
-        if self.has_published_blocker and not self.workflow.storage_abandoned:
-            self.has_published_blocker = False
-            with suppress(OSError, PermissionError):
-                self.workflow.exploration_pool.set_experiment_blocker(None)
-
-    def wake_all(self, *, reconsider_parked: bool = True) -> None:
+    def wake_all(self) -> None:
         """Wake waiting `ExplorerSlot` coroutines."""
-        if reconsider_parked:
-            for s in self.slots:
-                s.no_viable_direction_parked = False
-        if (
-            reconsider_parked
-            or self._pending_directions_count() > 0
-            or not self.is_all_slots_parked()
-        ):
-            self._clear_published_blocker()
         prior, self._slot_wake = self._slot_wake, asyncio.Event()
         prior.set()
 
@@ -803,7 +725,7 @@ class ExplorerPoolDriver:
                         wf.notify_knowledge_curation_progress()
             slot.active_item_id = slot.pending_check = slot.feedback = None
             if self._return_direction(slot):
-                self.wake_all(reconsider_parked=False)
+                self.wake_all()
             origins = EXPLORER_STATE_GRAPH.reset_origins
             target = (
                 slot.kick_reset_target
@@ -811,7 +733,7 @@ class ExplorerPoolDriver:
                 else self.default_reset_origin()
             )
         slot.kick_reset_target = None
-        slot.kick_preserve_node = slot.no_viable_direction_parked = False
+        slot.kick_preserve_node = False
         use_kick = target in EXPLORER_STATE_GRAPH.reset_origins or in_place
         if use_kick or target != prior:
             EXPLORER_STATE_GRAPH.validate_transition(
@@ -920,7 +842,7 @@ class ExplorerPoolDriver:
             self._trim_idle_slots(wf.authorized_explorer_slots())
             wf.save_checkpoint()
             wf.publish_agent_states()
-            self.wake_all(reconsider_parked=False)
+            self.wake_all()
 
     async def handle_explorer_quota_failover(
         self, slot: ExplorerSlot, agent: ExplorerAgent, error: _te.AgentQuotaExhaustedError
@@ -1000,7 +922,7 @@ class ExplorerPoolDriver:
             if worker and worker is not current and not worker.done():
                 worker.cancel()
         if returned:
-            self.wake_all(reconsider_parked=False)
+            self.wake_all()
 
     async def _isolate_slot_turn_fault(
         self,

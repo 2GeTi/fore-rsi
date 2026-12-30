@@ -462,8 +462,6 @@ def format_single_wake_reason(raw_reason: str) -> str:
                 "an in-flight worker is holding idle leased evaluation units while running repeated "
                 f"read or slice-read calls in one turn ({detail})"
             )
-        if head == "explorer_reported_no_viable_direction":
-            return f"an Explorer slot parked via report_no_viable_direction ({detail})"
         if head == "zero_hardware_local_self_retire_streak":
             return (
                 "Explorers retired consecutive candidates locally without running a single "
