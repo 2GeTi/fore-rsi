@@ -480,6 +480,22 @@ def _rank_candidates(
     return assessed
 
 
+def _should_preempt_warm_lease(
+    current: ProfileRunwayAssessment,
+    best: ProfileRunwayAssessment,
+) -> bool:
+    """Yield a warm lease at turn end when another eligible profile expires on an earlier day."""
+    if best.profile.profile_id == current.profile.profile_id:
+        return False
+    if best.pi_tier > current.pi_tier:
+        return False
+    if best.is_desktop_active and not current.is_desktop_active:
+        return False
+    if current.effective_deadline_at is None or best.effective_deadline_at is None:
+        return False
+    return int(best.effective_deadline_at // 86400) < int(current.effective_deadline_at // 86400)
+
+
 def _desired_seat_profile(
     normalized: str,
     pool: _SessionOAuthPoolSnapshot,
@@ -525,28 +541,6 @@ def _desired_seat_profile(
     if not candidates:
         return (None, None, False)
     loads = _weighted_profile_loads(normalized, pool, exclude_seat=base_full, home=home)
-
-    # Preserve prompt cache on an active healthy lease unless a clean conversation boundary allows yielding.
-    if (
-        not allow_switch
-        and lease is not None
-        and lease.lease_state != "quota_exhausted"
-        and lease.profile_id in by_id
-        and lease.profile_id not in excluded
-    ):
-        current = by_id[lease.profile_id]
-        current_assessment = evaluate_profile_runway_slack(
-            normalized,
-            current,
-            model=default_model,
-            lease=lease,
-            active_seat_count=loads.get(current.profile_id, 0.0),
-            home=home,
-            now=now,
-        )
-        if current_assessment is not None:
-            return (current, current_assessment, False)
-
     ranked = _rank_candidates(
         normalized,
         candidates,
@@ -557,7 +551,29 @@ def _desired_seat_profile(
         home=home,
         now=now,
     )
-    return (ranked[0].profile, ranked[0], False) if ranked else (None, None, False)
+    if not ranked:
+        return (None, None, False)
+
+    # Preserve prompt cache on an active healthy lease unless a clean conversation boundary or
+    # strictly earlier-expiring deadline day (e.g. current profile just reset to a new weekly cycle)
+    # warrants yielding.
+    if (
+        not allow_switch
+        and lease is not None
+        and lease.lease_state != "quota_exhausted"
+        and lease.profile_id in by_id
+        and lease.profile_id not in excluded
+    ):
+        current_assessment = next(
+            (item for item in ranked if item.profile.profile_id == lease.profile_id),
+            None,
+        )
+        if current_assessment is not None and not _should_preempt_warm_lease(
+            current_assessment, ranked[0]
+        ):
+            return (current_assessment.profile, current_assessment, False)
+
+    return (ranked[0].profile, ranked[0], False)
 
 
 def resolve_member_session_oauth_profile_id(
@@ -860,13 +876,37 @@ def reconcile_seat_oauth_lease_after_turn(
             now=now,
             allow_switch=allow_conversation_switch,
         )
+        current_assessment = (
+            evaluate_profile_runway_slack(
+                normalized,
+                current_profile,
+                model=model,
+                lease=existing,
+                desktop_identity=(
+                    _desktop_agy_identity_fingerprint(home=home)
+                    if normalized == "antigravity"
+                    else ("", "")
+                ),
+                home=home,
+                now=now,
+            )
+            if current_profile is not None
+            else None
+        )
+        preempt_warm = bool(
+            current_assessment is not None
+            and assessment is not None
+            and _should_preempt_warm_lease(current_assessment, assessment)
+        )
         should_switch = (
             desired is not None
             and desired.profile_id != profile_id
             and (
                 is_explicit
                 or allow_conversation_switch
+                or preempt_warm
                 or current_profile is None
+                or current_assessment is None
                 or not is_profile_quota_healthy(
                     normalized, current_profile, model=model, home=home, now=now
                 )
@@ -892,9 +932,6 @@ def reconcile_seat_oauth_lease_after_turn(
             return desired.profile_id
 
         if current_profile is not None:
-            current_assessment = evaluate_profile_runway_slack(
-                normalized, current_profile, model=model, lease=existing, home=home, now=now
-            )
             post_turn = (
                 now
                 if (current_assessment and current_assessment.crossed_long_reset_at is not None)

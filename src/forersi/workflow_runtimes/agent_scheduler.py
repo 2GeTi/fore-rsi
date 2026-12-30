@@ -1118,12 +1118,14 @@ class AgentScheduler:
                 )
                 if yielded_to is not None and yielded_to != resolved_profile:
                     runtime.sync_profile_reload_if_needed()
+                    boundary = "fresh-conversation" if allow_switch else "earlier-deadline turn"
                     logger.info(
-                        "Yielded {} seat {} from {} to {} at fresh-conversation boundary to prioritize tighter quota window",
+                        "Yielded {} seat {} from {} to {} at {} boundary to prioritize tighter quota window",
                         harness,
                         agent.get_full_name(),
                         resolved_profile,
                         yielded_to,
+                        boundary,
                     )
 
     def is_pair_exhausted(self, harness: CanonicalHarness, model: str | None) -> bool:
