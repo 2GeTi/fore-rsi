@@ -233,6 +233,7 @@ def _sync_seat_occupancy(
                 "organization_id": profile.organization_id,
                 "model_key": model_key or "*",
                 "weight": seat_load_weight(workgroup_name, agent_name),
+                "host": socket.gethostname(),
                 "pid": os.getpid(),
                 "updated_at": timestamp,
             }
@@ -414,8 +415,17 @@ def _weighted_profile_loads(
             continue
         loads[entry.profile_id] = loads.get(entry.profile_id, 0.0) + entry.weight
     if not occupancy:
+        healthy_ids = {
+            p.profile_id
+            for p in pool.enabled_profiles
+            if is_profile_quota_healthy(normalized, p, home=home)
+        }
         for seat, lease in pool.seat_leases.items():
-            if seat != exclude_seat and lease.lease_state != "quota_exhausted":
+            if (
+                seat != exclude_seat
+                and lease.lease_state != "quota_exhausted"
+                and lease.profile_id in healthy_ids
+            ):
                 loads[lease.profile_id] = loads.get(lease.profile_id, 0.0) + seat_load_weight(
                     "", seat
                 )
@@ -476,11 +486,20 @@ def _rank_candidates(
             if (math.isfinite(deadline) and earliest_deadline is not None)
             else float("inf")
         )
+        low_short_pressure = (
+            1
+            if (
+                item.short_remaining_fraction is not None
+                and item.short_remaining_fraction < 0.35
+            )
+            else 0
+        )
         return (
             item.pi_tier,
             0 if (item.needs_long_ignition or item.needs_urgent_short_ignition) else 1,
             1 if item.is_desktop_active else 0,
             deadline_wave,
+            low_short_pressure,
             int(item.active_seat_count),
             item.active_seat_count,
             deadline,
@@ -508,7 +527,17 @@ def _should_preempt_warm_lease(
     delta_deadline = current.effective_deadline_at - best.effective_deadline_at
     if delta_deadline >= 86400.0:
         return True
-    return delta_deadline > -86400.0 and (current.active_seat_count - best.active_seat_count) >= 2.0
+    if delta_deadline <= -86400.0:
+        return False
+    if (
+        current.short_remaining_fraction is not None
+        and best.short_remaining_fraction is not None
+        and current.short_remaining_fraction < 0.35
+        and (best.short_remaining_fraction - current.short_remaining_fraction) >= 0.30
+    ):
+        return True
+    # Both counts are computed with `exclude_seat=base_full`, so `>= 1.0` equals a real >=2-seat skew.
+    return (current.active_seat_count - best.active_seat_count) >= 1.0
 
 
 def _desired_seat_profile(

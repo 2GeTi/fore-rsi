@@ -261,6 +261,7 @@ class InboxMessage(RuntimeInboxMessage):
 
     coalesce_key: NotRequired[str]
     recipient: NotRequired[str]
+    urgent: NotRequired[bool]
 
 
 @dataclass(frozen=True)

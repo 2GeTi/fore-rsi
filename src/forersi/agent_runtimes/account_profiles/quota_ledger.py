@@ -19,6 +19,7 @@ import json
 import math
 import os
 import re
+import socket
 import time
 import tomllib
 from collections.abc import Collection, Mapping, Sequence
@@ -1996,7 +1997,14 @@ def _occupancy_entry_is_live(entry: Mapping[str, object], *, now: float) -> bool
     if updated_at is None or now - updated_at > _OCCUPANCY_TTL_SECONDS:
         return False
     raw_pid = entry.get("pid")
-    if isinstance(raw_pid, int) and not isinstance(raw_pid, bool) and not _is_pid_alive(raw_pid):
+    entry_host = str(entry.get("host") or "").strip()
+    current_host = socket.gethostname()
+    if (
+        isinstance(raw_pid, int)
+        and not isinstance(raw_pid, bool)
+        and (not entry_host or entry_host == current_host)
+        and not _is_pid_alive(raw_pid)
+    ):
         return False
     session_dir_raw = str(entry.get("session_dir") or "").strip()
     if session_dir_raw and (session_dir := Path(session_dir_raw)).is_dir():

@@ -341,7 +341,7 @@ def agy_healthy_family_model_slugs(
             )
         )
     if "gemini" in clean_family:
-        preferred_pro = ("gemini-4-neon", "gemini-4-carbon")
+        preferred_pro = ("gemini-4-neon",)
         return tuple(
             dict.fromkeys(
                 [
@@ -531,11 +531,9 @@ def agy_base_environment(
 
 
 def resolve_agy_model_args(model: str | None, effort: str | None) -> list[str]:
-    """Build `agy` `--model` / `--effort` flags, normalizing display names and suffixed/standalone models."""
-    clean_model = (model or "").strip()
+    """Build `agy` `--model` / `--effort` flags, pinning default `gemini-4-neon` so `agy` never drifts to carbon."""
+    clean_model = (model or "").strip() or "gemini-4-neon"
     clean_effort = (effort or "").strip().lower()
-    if not clean_model:
-        return ["--effort", clean_effort] if clean_effort else []
 
     families, standalones, _ = _effective_agy_catalog()
     canonical, embedded_effort = canonicalize_agy_model_slug(clean_model)

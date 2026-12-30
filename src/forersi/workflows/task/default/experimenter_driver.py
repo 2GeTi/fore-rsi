@@ -808,6 +808,30 @@ class ExperimenterDriver:
             else None
         )
 
+        _LOWER_IS_BETTER_SUFFIXES = (
+            "_loss",
+            "_mae",
+            "_mse",
+            "_rmse",
+            "_err",
+            "_error",
+            "_ms",
+            "_ms_per_step",
+            "_sec",
+            "_seconds",
+            "_hours",
+            "_latency",
+            "_runtime",
+            "_cost",
+        )
+        _DIAGNOSTIC_LABEL_PREFIXES = (
+            "fast_early_stop",
+            "early_stop",
+            "smoke",
+            "diag",
+            "debug",
+        )
+
         def _merge_in_transaction(
             current_item: Any,
             all_records: list[ExperimentResultRecord],
@@ -816,14 +840,34 @@ class ExperimenterDriver:
             for tm in current_item.target_metrics:
                 target_meta[tm.metric] = (tm.unit, tm.direction)
             merged = {(m.condition, m.metric): m for m in current_item.measurements}
+            label_lower = normalized_record.label.strip().lower()
+            is_diagnostic_label = any(
+                label_lower.startswith(prefix) for prefix in _DIAGNOSTIC_LABEL_PREFIXES
+            )
+            has_declared_targets = bool(target_meta) and any(
+                name in target_meta for name in normalized_record.metrics
+            )
             for name, val in normalized_record.metrics.items():
-                unit, direction = target_meta.get(name, ("score", "higher"))
+                if has_declared_targets and name not in target_meta:
+                    continue
+                if name in target_meta:
+                    unit, direction = target_meta[name]
+                else:
+                    lower_name = name.strip().lower()
+                    inferred_dir = (
+                        "lower"
+                        if lower_name.endswith(_LOWER_IS_BETTER_SUFFIXES)
+                        else "higher"
+                    )
+                    unit, direction = ("score", inferred_dir)
                 merged[normalized_record.label, name] = ExperimentMetricResult(
                     condition=normalized_record.label,
                     metric=name,
                     unit=unit or "score",
                     direction=direction,
-                    status="valid" if all_checks_ok else "reference",
+                    status=(
+                        "valid" if (all_checks_ok and not is_diagnostic_label) else "reference"
+                    ),
                     value=val,
                     evidence=evidence,
                 )

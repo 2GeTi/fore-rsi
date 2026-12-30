@@ -47,6 +47,7 @@ class InboxNoticeCheckpoint(BaseModel):
     message: str
     coalesce_key: str | None = None
     recipient: str | None = None
+    urgent: bool = False
 
 
 class Workgroup:
@@ -748,6 +749,7 @@ class Workgroups(Mapping[str, Workgroup]):
                         and str(entry["recipient"]).strip()
                         else None
                     ),
+                    urgent=bool(entry.get("urgent")),
                 )
                 for entry in coalesced
                 if entry.get("message")
@@ -773,6 +775,8 @@ class Workgroups(Mapping[str, Workgroup]):
                     item["coalesce_key"] = notice.coalesce_key
                 if notice.recipient:
                     item["recipient"] = notice.recipient
+                if notice.urgent:
+                    item["urgent"] = True
                 restored.append(item)
             group.stash_saved_inbox(member_name, restored)
 
