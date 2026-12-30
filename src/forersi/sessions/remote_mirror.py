@@ -45,6 +45,7 @@ from forersi.sessions.portability import rebase_relocated_session_directory
 from forersi.sessions.remote_responder import (
     HEARTBEAT_INTERVAL_SECONDS,
     INNER_MIRROR_PREFIX,
+    REMOTE_OPERATOR_PAUSE_RELATIVE_PATH,
     REMOTE_PROTOCOL_PREFIX,
 )
 from forersi.utils.paths import remove_directory_tree, replace_path, write_private_bytes
@@ -60,6 +61,7 @@ from forersi.utils.terminal import (
 from forersi.workflow_runtimes.exploration_pool.task_state import TASK_DIR_NAME, TASK_STOP_FILENAME
 from forersi.workflow_runtimes.handoffs.quota_recovery import quota_auto_resume_preference
 from forersi.workflow_runtimes.handoffs.roster import resolve_external_session_member_roster
+from forersi.workflow_runtimes.monitoring.budget_pacing import operator_pause_state_path
 from forersi.workflow_runtimes.types import WorkflowState
 from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 
@@ -150,6 +152,7 @@ class RemoteSessionMirror:
         self.process: asyncio.subprocess.Process | None = None
         self.synced_task_files: dict[str, tuple[str, int] | None] = {}
         self.synced_preferences: dict[str, tuple[bool | None, str | None, str | None]] = {}
+        self.synced_operator_pause: dict[str, bytes | None] = {}
         self.mounted_workspace_id: str | None = None
         self.entry_archive_path: Path | None = None
         self.member_pane_signatures: dict[tuple[str, str], tuple[object, ...]] = {}
@@ -339,14 +342,22 @@ class RemoteSessionMirror:
         if completed_initial:
             self.synced_task_files.clear()
             self.synced_preferences.clear()
+            self.synced_operator_pause.clear()
 
         changed_paths: set[str] = set()
         touched_roots: set[Path] = {self.mirror_directory} if completed_initial else set()
         for rel in staged_removed:
             self.synced_task_files.pop(rel, None)
-            if (resolved := self.resolve_mirror_entry(rel)) is not None and resolved[4].is_file():
+            if (resolved := self.resolve_mirror_entry(rel)) is None:
+                continue
+            root_dir, _, _, local_rel, target = resolved
+            if (op_root := _operator_pause_target_root(root_dir, local_rel)) is not None:
                 with suppress(OSError):
-                    resolved[4].unlink(missing_ok=True)
+                    operator_pause_state_path(op_root).unlink(missing_ok=True)
+                changed_paths.add(rel)
+            elif target.is_file():
+                with suppress(OSError):
+                    target.unlink(missing_ok=True)
                 changed_paths.add(rel)
 
         for rel, blob in staged_updates.items():
@@ -356,7 +367,9 @@ class RemoteSessionMirror:
             root_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
             touched_roots.add(root_dir)
             raw_bytes = zlib.decompress(base64.b64decode(blob))
-            if target.name == "lineage.sqlite3":
+            if (op_root := _operator_pause_target_root(root_dir, local_rel)) is not None:
+                write_private_bytes(operator_pause_state_path(op_root), raw_bytes)
+            elif target.name == "lineage.sqlite3":
                 _apply_sqlite_snapshot(target, raw_bytes)
             elif _is_mirrored_workflow_record_path(local_rel):
                 write_private_bytes(
@@ -433,6 +446,12 @@ class RemoteSessionMirror:
                 or any(p.startswith(f"{prefix}runtime/task/revision_") for p in changed_paths)
             ):
                 self.synced_preferences[scope] = _read_local_workflow_preferences(target_root)
+            op_rel = f"{prefix}{REMOTE_OPERATOR_PAUSE_RELATIVE_PATH}"
+            if completed_initial and initial_paths is not None and op_rel not in initial_paths:
+                with suppress(OSError):
+                    operator_pause_state_path(target_root).unlink(missing_ok=True)
+            if completed_initial or op_rel in changed_paths:
+                self.synced_operator_pause[scope] = _read_local_operator_pause_bytes(target_root)
         return changed_paths
 
     async def send_command(self, payload: Mapping[str, object]) -> None:
@@ -500,6 +519,22 @@ class RemoteSessionMirror:
                 if auto_res is not None:
                     pref_cmd["auto_resume_on_quota_reset"] = auto_res
                 await self.send_command(pref_cmd)
+
+            if scope in self.synced_operator_pause:
+                cur_op = _read_local_operator_pause_bytes(target_root)
+                if cur_op != self.synced_operator_pause[scope]:
+                    self.synced_operator_pause[scope] = cur_op
+                    await self.send_command(
+                        {
+                            "cmd": "set_operator_pause",
+                            "subworkflow": scope,
+                            "content_b64": (
+                                base64.b64encode(cur_op).decode("ascii")
+                                if cur_op is not None
+                                else None
+                            ),
+                        }
+                    )
 
         for scope, target_root in workflow_roots:
             stop_file = WorkflowRunner.stop_request_path(target_root)
@@ -1191,6 +1226,28 @@ def _read_local_workflow_preferences(
                 else None
             )
     return (auto_resume, harness, entry_model)
+
+
+def _operator_pause_target_root(root_dir: Path, local_rel: str) -> Path | None:
+    if local_rel == REMOTE_OPERATOR_PAUSE_RELATIVE_PATH:
+        return root_dir
+    parts = Path(local_rel).parts
+    if (
+        len(parts) == 3
+        and parts[0] == WorkflowConfig.SUBWORKFLOWS_DIR_NAME
+        and parts[2] == REMOTE_OPERATOR_PAUSE_RELATIVE_PATH
+    ):
+        return root_dir / parts[0] / parts[1]
+    return None
+
+
+def _read_local_operator_pause_bytes(workflow_directory: Path) -> bytes | None:
+    op_path = operator_pause_state_path(workflow_directory)
+    if not op_path.is_file():
+        return None
+    with suppress(OSError):
+        return op_path.read_bytes()
+    return None
 
 
 def _workflow_scope_prefix(scope: str) -> str:

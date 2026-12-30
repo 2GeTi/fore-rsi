@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import base64
 import ctypes
+import hashlib
 import json
 import math
 import os
@@ -36,6 +37,7 @@ __all__ = [
     "HEARTBEAT_INTERVAL_SECONDS",
     "INNER_MIRROR_PREFIX",
     "REMOTE_HOST_RESOURCES_RELATIVE_PATH",
+    "REMOTE_OPERATOR_PAUSE_RELATIVE_PATH",
     "REMOTE_PROTOCOL_PREFIX",
     "resolve_workflow_record_python",
     "run_remote_stdio_responder",
@@ -60,6 +62,7 @@ if os.name == "nt":
 REMOTE_PROTOCOL_PREFIX = "FORERSI_SYNC:"
 INNER_MIRROR_PREFIX = "@inner/"
 REMOTE_HOST_RESOURCES_RELATIVE_PATH = "runtime/remote_host_resources.json"
+REMOTE_OPERATOR_PAUSE_RELATIVE_PATH = ".operator-pause.json"
 HOST_RESOURCES_POLL_INTERVAL_SECONDS = 5.0
 ACCOUNT_SNAPSHOT_INTERVAL_SECONDS = 30.0
 WORKFLOW_LOG_TAIL_BYTE_CAP = 131_072
@@ -112,6 +115,7 @@ _EXCLUDED_FILES = frozenset(
         ".client-ssh",
         ".charts-overlay.json",
         ".host-location.json",
+        ".operator-pause.json",
         ".resume-request",
         ".stop-request",
         ".workflow-switch",
@@ -480,6 +484,15 @@ def _handle_control_command(
                 stop_file.unlink(missing_ok=True)
     elif kind == "update_workflow_preferences" and rec_file.is_file():
         _apply_workflow_preferences(target_name, target_dir, rec_file, msg)
+    elif kind == "set_operator_pause":
+        op_path = _operator_pause_state_path(target_dir)
+        raw_b64 = msg.get("content_b64")
+        if isinstance(raw_b64, str) and raw_b64:
+            with suppress(OSError, ValueError):
+                _write_atomic_bytes(op_path, base64.b64decode(raw_b64))
+        else:
+            with suppress(OSError):
+                op_path.unlink(missing_ok=True)
     elif kind == "account_control" and (payload_b64 := str(msg.get("payload_b64") or "").strip()):
         py = resolve_workflow_record_python(_read_json(rec_file), session_directory=target_dir)
         with suppress(OSError, subprocess.SubprocessError):
@@ -684,11 +697,33 @@ def _collect_session_delta(
                 known_sigs[vposix] = hsig
                 updates[vposix] = encoded_hr
 
+    for wf_root, vprefix in _iter_workflow_roots(scan_targets):
+        op_path = _operator_pause_state_path(wf_root)
+        if not op_path.is_file():
+            continue
+        try:
+            op_bytes = op_path.read_bytes()
+        except OSError:
+            continue
+        vposix = f"{vprefix}{REMOTE_OPERATOR_PAUSE_RELATIVE_PATH}"
+        osig = (len(op_bytes), zlib.crc32(op_bytes))
+        current_paths.add(vposix)
+        if known_sigs.get(vposix) != osig:
+            known_sigs[vposix] = osig
+            updates[vposix] = _encode_blob(op_bytes)
+
     removed = sorted(set(known_sigs) - current_paths)
     for k in removed:
         known_sigs.pop(k, None)
         streamed_offsets.pop(k, None)
     return updates, appends, removed
+
+
+def _operator_pause_state_path(target_dir: Path) -> Path:
+    digest = hashlib.sha256(str(target_dir.expanduser().resolve()).encode("utf-8")).hexdigest()[
+        :24
+    ]
+    return _user_state_dir() / "operator_pause" / f"{digest}.json"
 
 
 def _iter_workflow_roots(scan_targets: Sequence[tuple[Path, str]]) -> list[tuple[Path, str]]:

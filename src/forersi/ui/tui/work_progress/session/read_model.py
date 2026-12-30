@@ -162,6 +162,7 @@ class SessionViewSnapshot:
     client_signals: ClientSignalsSnapshot = field(default_factory=ClientSignalsSnapshot)
     pause_at_cost_usd: float | None = None
     pause_effective_spent_usd: float | None = None
+    pause_segment_usd: tuple[float, float] | None = None
     sidecar_projection: _sg.SidecarViewProjection | None = None
     report_timestamps: Mapping[Path, str] = field(default_factory=dict)
     item_record_paths: Mapping[str, tuple[Path, Path]] = field(default_factory=dict)
@@ -179,6 +180,7 @@ class SessionViewSnapshot:
             self.standby_live,
             self.stop_reason,
             self.pause_at_cost_usd,
+            self.pause_segment_usd,
             self.report_paths,
             self.has_task_report,
             u.total,
@@ -512,6 +514,7 @@ class SessionReadModel:
             c.managed and c.directory.resolve() == sdir for c in r_inner
         )
         inherited_root_pause = v_pa is None and is_managed_inner and r_pa is not None
+        active_op = r_op if inherited_root_pause else v_op
         pa_usd = r_pa if inherited_root_pause else v_pa
         pa_spent = (
             resolve_effective_session_budget_and_usage(
@@ -519,6 +522,14 @@ class SessionReadModel:
                 own_usage=None if inherited_root_pause else usage,
             ).combined_usage.total.cost_usd
             if pa_usd is not None
+            else None
+        )
+        pa_seg = (
+            (
+                max(0.0, (pa_spent if pa_spent is not None else 0.0) - active_op.baseline_cost_usd),
+                active_op.pause_after_cost_usd,
+            )
+            if (pa_usd is not None and active_op is not None)
             else None
         )
 
@@ -636,6 +647,7 @@ class SessionReadModel:
             csig,
             pa_usd,
             pa_spent,
+            pa_seg,
             sp,
             rstamps,
             rec_paths,

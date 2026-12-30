@@ -207,7 +207,9 @@ def _build_kpi_rows(
         if tot.has_cost or budgets.cost_budget is not None:
             val = format_usd(tot.cost_usd, partial=bool(summary.unpriced_models))
             tail = (
-                f" / {format_usd(budgets.cost_budget)}" if budgets.cost_budget is not None else ""
+                f" / {format_usd(budgets.cost_budget)}"
+                if budgets.cost_budget is not None
+                else f" / {tr('Unlimited')}"
             )
             pills.append(_pill(tr("Estimated cost"), val, f"bold {COLOR_GREEN}", tail))
         else:
@@ -216,10 +218,18 @@ def _build_kpi_rows(
             eff_spent = getattr(app, "pause_effective_spent_usd", None)
             spent_val = eff_spent if eff_spent is not None else tot.cost_usd
             rem = max(0.0, pause_cost - spent_val)
+            seg = getattr(app, "pause_segment_usd", None)
+            if isinstance(seg, tuple) and len(seg) == 2 and seg[1] > 0.0:
+                seg_cap = format_usd(seg[1])
+                if seg_cap.endswith(".00"):
+                    seg_cap = seg_cap[:-3]
+                p_val = f"{format_usd(seg[0])} / {seg_cap}"
+            else:
+                p_val = format_usd(pause_cost)
             pills.append(
                 _pill(
                     tr("Pause after cost"),
-                    format_usd(pause_cost),
+                    p_val,
                     f"bold {COLOR_AMBER}",
                     f" ({tr('rem')} {format_usd(rem)})",
                 )

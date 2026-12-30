@@ -874,6 +874,8 @@ def render_masthead_cost_badge(
     language: UiLanguage,
     available_columns: int | None = None,
     pause_at_cost_usd: float | None = None,
+    pause_effective_spent_usd: float | None = None,
+    pause_segment_usd: tuple[float, float] | None = None,
 ) -> None:
     tot, act_s = usage_summary.total, float(usage_summary.active_seconds or 0.0)
     has_cap = (
@@ -893,38 +895,90 @@ def render_masthead_cost_badge(
     badge_widget.display = True
     narrow = 0 < (getattr(badge_widget.app.size, "width", 0) or 120) < 62
     ck = {"@click": "app.show_cost"}
+    pause_spent = (
+        pause_effective_spent_usd if pause_effective_spent_usd is not None else tot.cost_usd
+    )
+    pause_rem = (
+        max(0.0, pause_at_cost_usd - pause_spent) if pause_at_cost_usd is not None else None
+    )
+    seg_used, seg_cap = (
+        pause_segment_usd
+        if pause_segment_usd is not None
+        else ((pause_spent, pause_at_cost_usd) if pause_at_cost_usd is not None else (0.0, 0.0))
+    )
 
-    def _cand(pcap: bool, tcap: bool, rt: bool, compact: bool = False) -> Text:
+    def _usd_clean(val: float, compact: bool, *, partial: bool = False, strip_zero: bool = False) -> str:
+        if (compact or narrow) and val >= 100.0:
+            return f"{'~$' if partial else '$'}{round(val):,}"
+        formatted = format_usd(val, partial=partial)
+        if strip_zero and formatted.endswith(".00"):
+            return formatted[:-3]
+        return formatted
+
+    def _cand(
+        *,
+        show_pause: bool,
+        show_ccap: bool,
+        show_tcap: bool,
+        show_rt: bool,
+        compact: bool = False,
+    ) -> Text:
         out, wrote = Text("[", Style(color=COLOR_BLUE, dim=True, meta=ck), no_wrap=True), False
-        if tot.has_cost or task_budgets.cost_budget is not None or pause_at_cost_usd is not None:
-            cs = (
-                f"{'~$' if usage_summary.unpriced_models else '$'}{round(tot.cost_usd):,}"
-                if ((compact or narrow) and tot.cost_usd >= 100.0)
-                else format_usd(tot.cost_usd, partial=bool(usage_summary.unpriced_models))
+        unlim = "∞" if (compact or narrow) else translate("Unlimited", language)
+        show_pause_active = show_pause and pause_at_cost_usd is not None and seg_cap > 0.0
+        if show_pause_active:
+            ps_used = _usd_clean(
+                seg_used, compact, partial=bool(usage_summary.unpriced_models), strip_zero=True
             )
+            ps_cap = _usd_clean(seg_cap, compact, strip_zero=True)
+            p_lbl = (
+                ("暂停" if (compact or narrow) else "花满暂停")
+                if language == "zh"
+                else "Pause"
+            )
+            out.append(f"{p_lbl} ", Style(color=COLOR_AMBER, meta=ck))
+            out.append(ps_used, Style(color=COLOR_AMBER, bold=True, meta=ck))
+            out.append(
+                f"/{ps_cap}" if compact else f" / {ps_cap}",
+                Style(dim=True, meta=ck),
+            )
+            wrote = True
+        if tot.has_cost or task_budgets.cost_budget is not None or pause_at_cost_usd is not None:
+            if wrote:
+                out.append(" " if compact else "  ", Style(dim=True, meta=ck))
+            if show_pause_active and not (compact or narrow):
+                out.append(
+                    "累计 " if language == "zh" else "Total ",
+                    Style(dim=True, meta=ck),
+                )
+            cs = _usd_clean(tot.cost_usd, compact, partial=bool(usage_summary.unpriced_models))
             out.append(cs, Style(color=COLOR_GREEN, bold=True, meta=ck))
-            if pcap:
-                if pause_at_cost_usd is not None:
-                    out.append(
-                        f" ‖{format_usd(pause_at_cost_usd)}", Style(color=COLOR_AMBER, meta=ck)
-                    )
-                elif task_budgets.cost_budget is not None:
-                    out.append(
-                        f" / {format_usd(task_budgets.cost_budget)}", Style(dim=True, meta=ck)
-                    )
+            if show_ccap:
+                cap_s = (
+                    _usd_clean(task_budgets.cost_budget, compact, strip_zero=True)
+                    if task_budgets.cost_budget is not None
+                    else unlim
+                )
+                out.append(f" / {cap_s}", Style(dim=True, meta=ck))
             wrote = True
         elif tot.total_tokens > 0 or task_budgets.token_budget is not None:
-            tt = format_token_count(tot.total_tokens) + (
-                f" / {format_token_count(task_budgets.token_budget)}"
-                if (pcap and task_budgets.token_budget is not None)
-                else ""
-            )
-            out.append(
-                tt
+            if wrote:
+                out.append(" " if compact else "  ", Style(dim=True, meta=ck))
+            base_tok = (
+                format_token_count(tot.total_tokens)
                 if (compact or narrow)
-                else translate("{tokens} tok", language).format(tokens=tt),
-                Style(color=COLOR_SKY, bold=True, meta=ck),
+                else translate("{tokens} tok", language).format(
+                    tokens=format_token_count(tot.total_tokens)
+                )
             )
+            out.append(base_tok, Style(color=COLOR_SKY, bold=True, meta=ck))
+            if show_ccap:
+                tcap_s = (
+                    format_token_count(task_budgets.token_budget)
+                    if task_budgets.token_budget is not None
+                    else unlim
+                )
+                out.append(f" / {tcap_s}", Style(dim=True, meta=ck))
             wrote = True
         elif not has_rt:
             ed = format_seconds(usage_summary.experiment_seconds)
@@ -933,30 +987,31 @@ def render_masthead_cost_badge(
                 Style(color=COLOR_AMBER, meta=ck),
             )
             wrote = True
-        if has_rt and (rt or not wrote):
+        if has_rt and (show_rt or not wrote):
             if wrote:
                 out.append(" " if compact else "  ", Style(dim=True, meta=ck))
             rs = format_seconds(round(act_s))
             out.append(
                 rs.replace(" ", "") if compact else rs, Style(color=COLOR_SKY, bold=True, meta=ck)
             )
-            if tcap:
+            if show_tcap:
                 if task_budgets.time_budget is not None:
                     cs = format_seconds(round(task_budgets.time_budget))
                     out.append(
                         f" / {cs.replace(' ', '') if compact else cs}", Style(dim=True, meta=ck)
                     )
                 else:
-                    unlim = "∞" if (compact or narrow) else translate("Unlimited", language)
                     out.append(f" / {unlim}", Style(dim=True, meta=ck))
         out.append("]", Style(color=COLOR_BLUE, dim=True, meta=ck))
         return out
 
     cands = (
-        _cand(True, True, True),
-        _cand(True, False, True),
-        _cand(False, False, True, True),
-        _cand(False, False, False, True),
+        _cand(show_pause=True, show_ccap=True, show_tcap=True, show_rt=True),
+        _cand(show_pause=True, show_ccap=True, show_tcap=False, show_rt=True),
+        _cand(show_pause=True, show_ccap=False, show_tcap=False, show_rt=True),
+        _cand(show_pause=True, show_ccap=False, show_tcap=False, show_rt=True, compact=True),
+        _cand(show_pause=False, show_ccap=False, show_tcap=False, show_rt=True, compact=True),
+        _cand(show_pause=False, show_ccap=False, show_tcap=False, show_rt=False, compact=True),
     )
     chosen = (
         next((c for c in cands if c.cell_len <= available_columns), cands[-1])
@@ -965,8 +1020,12 @@ def render_masthead_cost_badge(
     )
     badge_widget.update(chosen)
     tip = [translate("Click for cost & usage details", language)]
-    if pause_at_cost_usd is not None:
-        tip.append(f"{translate('Pause after cost', language)}: {format_usd(pause_at_cost_usd)}")
+    if pause_at_cost_usd is not None and pause_rem is not None:
+        tip.append(
+            f"{translate('Pause after cost', language)}: "
+            f"{format_usd(seg_used)} / {format_usd(seg_cap)} "
+            f"({translate('rem', language)} {format_usd(pause_rem)})"
+        )
     if has_rt:
         tb_label = (
             format_seconds(round(task_budgets.time_budget))

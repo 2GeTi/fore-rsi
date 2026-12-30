@@ -459,12 +459,14 @@ class ProgressDetails(Vertical):
             )
             item_sig = tuple((it.exploration_id, it.name, it.reused_from) for it in app.items)
             eff_spent = getattr(app, "pause_effective_spent_usd", None)
+            seg = getattr(app, "pause_segment_usd", None)
             budget_sig = (
                 tb.time_budget,
                 tb.token_budget,
                 tb.cost_budget,
                 getattr(app, "pause_at_cost_usd", None),
                 round(eff_spent, 2) if eff_spent is not None else None,
+                (round(seg[0], 2), round(seg[1], 2)) if isinstance(seg, tuple) else None,
                 tuple(sorted(tb.harness_budgets.items())),
             )
             sig = (

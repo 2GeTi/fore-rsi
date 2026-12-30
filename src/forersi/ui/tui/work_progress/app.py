@@ -664,6 +664,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         self.pause_alerts = PauseAlertResolution(None, None, None)
         self.pause_at_cost_usd: float | None = None
         self.pause_effective_spent_usd: float | None = None
+        self.pause_segment_usd: tuple[float, float] | None = None
         self.active_graph_mode: Literal["exploration", "team", "charts"] = "exploration"
         self.user_selected_graph_tab = False
         self.session_progress = SessionProgress()
@@ -863,6 +864,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         self.pause_alerts = snap.pause_alerts
         self.pause_at_cost_usd = snap.pause_at_cost_usd
         self.pause_effective_spent_usd = snap.pause_effective_spent_usd
+        self.pause_segment_usd = snap.pause_segment_usd
 
     async def poll_session_state(self) -> None:
         await self._sync_language_async()
@@ -2012,6 +2014,8 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             language=self.language,
             available_columns=avail,
             pause_at_cost_usd=self.pause_at_cost_usd,
+            pause_effective_spent_usd=self.pause_effective_spent_usd,
+            pause_segment_usd=self.pause_segment_usd,
         )
 
     def apply_language(self, language: UiLanguage) -> None:
