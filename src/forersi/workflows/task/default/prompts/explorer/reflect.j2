@@ -11,7 +11,7 @@ Reflection step (`REFLECT`, lock-free; task charter: `{{ operator_intent_path }}
 {% endif %}
 
 Pause briefly before coding or pitching the next branch (do not edit workspace files in this step):
-1. Compare what actually happened against what you originally expected: which assumption turned out false, incomplete, or untested before you committed to the branch?
+1. Compare what actually happened against what you originally expected by inspecting actual raw outputs, failed examples, and profiles under `explorations/<id>-<slug>/artifacts/` (not just headline metrics): which assumption turned out false, incomplete, or untested before you committed to the branch?
 2. Distill what concrete shift in understanding or verification habit you will apply next (if you disproved a `knowledge/` card or uncovered a trap a teammate is about to hit, notify `knowledge/knowledge-1` or that teammate directly via `send_team_message(scope="member", ...)` right now).
 3. Call `complete_reflection(summary=..., next_step=...)` with a concise plain-language takeaway:
 {% if active_item is defined and active_item %}   - `next_step="work"`: return to `#{{ active_item.exploration_id }}` with a clear structural fix or submit it to `BLIND_CHECK`.

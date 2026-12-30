@@ -895,13 +895,12 @@ class ExplorerPoolDriver:
             return created
 
     async def rotate_over_quota_idle_agents(self) -> None:
-        """Retire idle over-quota `Explorer` agents and spawn eligible replacements."""
-        wf, desired, wid = (
+        """Retire idle over-quota `Explorer` agents and wake slot loops asynchronously."""
+        wf, desired = (
             self.workflow,
             self.desired_active_slots(),
-            self.workflow.active_pool_workspace_id,
         )
-        to_replace, retired = [], False
+        retired = False
         order = sorted(
             tuple(self.slots),
             key=lambda s: (s.active_item_id is not None or s.slot_index < desired, -s.slot_index),
@@ -917,20 +916,11 @@ class ExplorerPoolDriver:
             async with self._slot_lock(slot.slot_index):
                 if await self._retire_slot_agent_if_over_quota(slot):
                     retired = True
-                    if wid and (slot.active_item_id is not None or slot.slot_index < desired):
-                        to_replace.append(slot)
         if retired:
             self._trim_idle_slots(wf.authorized_explorer_slots())
             wf.save_checkpoint()
             wf.publish_agent_states()
             self.wake_all(reconsider_parked=False)
-        if not wid:
-            return
-        auth = wf.authorized_explorer_slots()
-        for slot in sorted(to_replace, key=lambda s: s.slot_index):
-            if slot.slot_index < auth and wf.agent_scheduler.has_healthy_quota((ExplorerAgent,)):
-                with suppress(_te.AgentQuotaExhaustedError):
-                    await self.ensure_slot_agent(slot, wid, park_idle=True)
 
     async def handle_explorer_quota_failover(
         self, slot: ExplorerSlot, agent: ExplorerAgent, error: _te.AgentQuotaExhaustedError
@@ -1070,6 +1060,16 @@ class ExplorerPoolDriver:
         else:
             if not ag.can_retire_if_over_quota():
                 return False
+            if slot.active_item_id is not None:
+                # Preserve agents holding an active in-flight node across headcount shrinks;
+                # only hand off mid-node when the agent's model was removed (quota == 0) or depleted.
+                sched = self.workflow.agent_scheduler
+                sched_slot = sched.active_agents.get(ag) or sched.dormant_agents.get(ag)
+                if sched_slot is not None:
+                    role_cls, settings = sched_slot
+                    limit = sched.quotas.get(role_cls, {}).get(settings, 0)
+                    if limit != 0 and not sched.is_pair_exhausted(settings[0], settings[1]):
+                        return False
             if (
                 slot.slot_index < self.workflow.authorized_explorer_slots()
                 or slot.active_item_id is not None

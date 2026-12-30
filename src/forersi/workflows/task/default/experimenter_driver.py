@@ -22,6 +22,7 @@ from __future__ import annotations
 import asyncio
 import os
 import posixpath
+import re
 import shutil
 import signal
 import sys
@@ -874,6 +875,7 @@ class ExperimenterDriver:
             self.workflow.checkpoint.experimenter_checkins.pop(logical_seat, None)
             if w_idx is not None:
                 self._worker_explicit_checkin_ids.pop(w_idx, None)
+            self._sync_queue_experimenting_statuses()
             self.workflow.save_checkpoint()
             return {"seat": logical_seat, "scheduled": False}
         seconds, cleaned = max(1.0, float(wake_after_seconds)), note.strip()
@@ -885,10 +887,30 @@ class ExperimenterDriver:
         self._checkin_timers[logical_seat] = _CheckinTimer(
             time.monotonic() + seconds, cleaned, observed_epoch
         )
-        if candidate_ids is not None and w_idx is not None:
-            self._worker_explicit_checkin_ids[w_idx] = {
-                clean for raw in candidate_ids if (clean := str(raw).strip().lstrip("#"))
-            }
+        if w_idx is not None:
+            active_fifo = set(self.fifo_queue)
+            claimed_by_others = self._claimed_by_other_workers(w_idx)
+            if candidate_ids is not None:
+                explicit_ids = {
+                    clean
+                    for raw in candidate_ids
+                    if (clean := str(raw).strip().lstrip("#")) in active_fifo
+                    and clean not in claimed_by_others
+                }
+                self._worker_explicit_checkin_ids[w_idx] = explicit_ids
+                if explicit_ids:
+                    self._worker_claimed_ids[w_idx] = set(explicit_ids)
+                else:
+                    self._worker_claimed_ids.pop(w_idx, None)
+            else:
+                inferred = {
+                    cid
+                    for cid in re.findall(r"#([A-Za-z0-9_-]+)", cleaned)
+                    if cid in active_fifo and cid not in claimed_by_others
+                }
+                if inferred:
+                    self._worker_claimed_ids.setdefault(w_idx, set()).update(inferred)
+            self._sync_queue_experimenting_statuses()
         self.workflow.checkpoint.experimenter_checkins[logical_seat] = cleaned or "background run"
         self.workflow.save_checkpoint()
         return {
