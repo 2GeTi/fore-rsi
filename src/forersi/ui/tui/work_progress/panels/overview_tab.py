@@ -1430,9 +1430,15 @@ def _item_summary(
         (item.experiment_summary or item.analysis_summary or "")
         if status in ("experimenting", "queued_for_experiment")
         else (
-            (item.branch_stop_reason or item.analysis_summary or item.experiment_summary or "")
+            (
+                item.checker_conclusion
+                or item.branch_stop_reason
+                or item.analysis_summary
+                or item.experiment_summary
+                or ""
+            )
             if muted
-            else (item.analysis_summary or item.experiment_summary or "")
+            else (item.checker_conclusion or item.analysis_summary or item.experiment_summary or "")
         )
     )
     raw = _REDUNDANT_LEAD_RE.sub(

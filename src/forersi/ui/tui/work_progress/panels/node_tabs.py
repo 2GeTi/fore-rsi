@@ -148,23 +148,29 @@ def render_proposal_view(details: ProgressDetails, item: ExplorationItem) -> Ren
         parts.extend(_node_subworkflows_section(details, item.exploration_id, ns))
         parts.append(Text(""))
 
-    callouts: list[RenderableType] = []
-    if item.analysis_summary:
-        callouts.append(
-            details.cached_markdown(localize_system_summary(item.analysis_summary, app.language))
+    checker_text = (item.checker_conclusion or "").strip()
+    legacy_conclusion = (
+        (item.analysis_summary or "").strip()
+        if (
+            not checker_text
+            and not item.checker_name
+            and item.status in ("mature", "retired", "rejected")
         )
-    norm_c = " ".join(item.causal_notes.split())
-    if norm_c and norm_c not in (
-        " ".join((item.analysis_summary or "").split()),
-        " ".join((item.branch_stop_reason or "").split()),
-    ):
-        callouts.append(details.cached_markdown(item.causal_notes))
+        else ""
+    )
+    conclusion_body = checker_text or legacy_conclusion
+    callouts: list[RenderableType] = []
+    if conclusion_body:
+        callouts.append(
+            details.cached_markdown(localize_system_summary(conclusion_body, app.language))
+        )
     mc = ProseText()
     if item.adopted_conditions:
         _append_meta(
             mc, tr("Adopted conditions"), ", ".join(item.adopted_conditions), "dim", COLOR_GREEN
         )
-    if item.reusable_contributions:
+    show_contrib_in_conclusion = bool(conclusion_body or item.status == "mature")
+    if item.reusable_contributions and show_contrib_in_conclusion:
         _append_meta(mc, tr("Reusable contributions"), "; ".join(item.reusable_contributions))
     if item.branch_stop_reason and (cs := _branch_stop_reason(item)):
         _append_meta(mc, tr("Branch stop reason"), clean_inline_latex(cs), f"bold {COLOR_AMBER}")
@@ -181,6 +187,38 @@ def render_proposal_view(details: ProgressDetails, item: ExplorationItem) -> Ren
         parts.append(ch)
         if ce:
             parts.append(DisclosureBody(MaxWidthBlock(Group(*callouts), max_width=PROSE_MAX_WIDTH)))
+        parts.append(Text(""))
+
+    seen_conclusion = {
+        " ".join(text.split())
+        for text in (conclusion_body, item.branch_stop_reason or "")
+        if text and text.strip()
+    }
+    author_notes: list[RenderableType] = []
+    norm_a = " ".join((item.analysis_summary or "").split())
+    if norm_a and norm_a not in seen_conclusion:
+        author_notes.append(
+            details.cached_markdown(
+                localize_system_summary(item.analysis_summary or "", app.language)
+            )
+        )
+        seen_conclusion.add(norm_a)
+    norm_c = " ".join(item.causal_notes.split())
+    if norm_c and norm_c not in seen_conclusion:
+        author_notes.append(details.cached_markdown(item.causal_notes))
+    if item.reusable_contributions and not show_contrib_in_conclusion:
+        am = ProseText()
+        _append_meta(am, tr("Reusable contributions"), "; ".join(item.reusable_contributions))
+        author_notes.append(am)
+    if author_notes:
+        nh, ne = details.collapsible_section_heading(
+            tr("Exploration notes"), section_key="node:exploration_notes"
+        )
+        parts.append(nh)
+        if ne:
+            parts.append(
+                DisclosureBody(MaxWidthBlock(Group(*author_notes), max_width=PROSE_MAX_WIDTH))
+            )
         parts.append(Text(""))
 
     dh, de = details.collapsible_section_heading(
@@ -1236,10 +1274,15 @@ def compact_workspace_path(details: ProgressDetails, raw_path: str) -> str:
 
 
 def _branch_stop_reason(item: ExplorationItem) -> str:
-    raw, sm = (
-        " ".join((item.branch_stop_reason or "").split()),
-        " ".join((item.analysis_summary or "").split()),
-    )
-    if not raw or (sm and raw == sm):
+    raw = " ".join((item.branch_stop_reason or "").split())
+    if not raw:
         return ""
-    return raw[: -len(sm)].rstrip(" :—–-") if (sm and raw.endswith(sm)) else raw
+    for primary in (item.checker_conclusion, item.analysis_summary):
+        sm = " ".join((primary or "").split())
+        if not sm:
+            continue
+        if raw == sm:
+            return ""
+        if raw.endswith(sm):
+            raw = raw[: -len(sm)].rstrip(" :—–-")
+    return raw

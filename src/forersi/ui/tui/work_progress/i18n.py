@@ -1570,6 +1570,7 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Experimenter": "实验",
     "Design & iteration log": "方案与推进记录",
     "Conclusion": "方案结论",
+    "Exploration notes": "探索笔记",
     "Experiment request": "实验需求",
     "Commands": "执行命令",
     "Parent controls": "父节点实验对照",
