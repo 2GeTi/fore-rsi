@@ -56,6 +56,8 @@ _INJECTED_TURN1_OR_COMPACTION_PREFIXES = (
     "Your earlier conversation context was just compacted.",
 )
 _INJECTED_HANDOFF_END_MARKERS = (
+    "Turn-1 mandatory reread (`operator_intent.md` + session reference files on disk):",
+    "Re-read `operator_intent.md` and raw primary files directly in full from the paths given in your step prompt before acting.",
     "Turn-1 mandatory reread (`shared/operator_intent.md` + session reference files on disk):",
     "Re-read `shared/operator_intent.md` and raw primary files directly in full from the paths given in your step prompt before acting.",
     "Mandatory post-compaction re-anchor rule:",
@@ -786,8 +788,7 @@ def is_synthetic_api_error_record(rec: Mapping[str, object]) -> bool:
             )
             p_out = _extract_record_output_tokens(rec, payload)
             if payload.get("is_error") is True or (
-                (p_stop == "error" or bool(payload.get("error")))
-                and (p_out is None or p_out <= 0)
+                (p_stop == "error" or bool(payload.get("error"))) and (p_out is None or p_out <= 0)
             ):
                 return True
         return False

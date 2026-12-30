@@ -2039,11 +2039,11 @@ class BaseWorkflow(ABC):
               non-orchestration/non-oversight role) are restricted strictly to 1-to-1
               `scope="member"` when a specific teammate's immediate action is required; calls with
               `scope="global"` or `"workgroup"` are declined without writing broadcast files so
-              shared findings stay in `record.md`, `target_profile.md`, and `experiment_runbook.md`.
-            - `scope="member"` writes `shared/messages/direct/<wg>--<agent>.md` and delivers into
+              shared findings stay in `record.md`, `target_profile.md`, and `runtime/eval/workers/`.
+            - `scope="member"` writes `runtime/messages/direct/<wg>--<agent>.md` and delivers into
               the single addressed teammate's inbox (`<workgroup>/<agent>` or unambiguous `<agent>`).
             - `scope="global"` / `"workgroup"` (orchestration and oversight roles only) write
-              statically to `shared/messages/` without fanning out into worker inboxes.
+              statically to `runtime/messages/` without fanning out into worker inboxes.
         """
         if scope not in ("global", "workgroup", "member"):
             raise ValueError("scope must be one of: 'global', 'workgroup', 'member'.")
@@ -2052,7 +2052,8 @@ class BaseWorkflow(ABC):
             raise ValueError("message must be non-empty.")
         if len(clean_msg) > 4000:
             raise ValueError(
-                "message exceeds 4000 characters; write detailed artifacts under `<session>/shared/` "
+                "message exceeds 4000 characters; write detailed artifacts on disk "
+                "(e.g. `record.md`, `target_profile.md`, or `runtime/eval/workers/`) "
                 "and reference the file path in your message."
             )
 
@@ -2081,8 +2082,8 @@ class BaseWorkflow(ABC):
                 "guidance": (
                     "Execution roles only use 1-to-1 `scope='member'` with a specific "
                     "`target='<workgroup>/<member>'` when that single teammate must take concrete "
-                    "action. Record shared findings, falsifications, and harness updates on disk "
-                    "in `record.md`, `shared/target_profile.md`, or `shared/experiment_runbook.md`."
+                    "action. Record shared findings, falsifications, and evaluation scripts on disk "
+                    "in `record.md`, `target_profile.md`, or `runtime/eval/workers/`."
                 ),
             }
 

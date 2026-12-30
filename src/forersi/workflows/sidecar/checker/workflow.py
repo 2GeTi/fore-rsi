@@ -41,6 +41,10 @@ from forersi.workflow_runtimes.exploration_pool.task_pool_workflow import (
     stop_pool_workflow,
 )
 from forersi.workflow_runtimes.exploration_pool.task_state import read_latest_task_revision
+from forersi.workflow_runtimes.knowledge.shared_docs import (
+    TARGET_PROFILE_FILENAME,
+    resolve_session_brief_path,
+)
 from forersi.workflow_runtimes.monitoring.session_monitor import (
     collect_target_accessible_directories,
     resolve_monitored_session_target,
@@ -355,8 +359,10 @@ class SidecarCheckerWorkflow(
             "target_session_directory": target_root,
             "shared_directory": (target_root / "shared").resolve(),
             "shared_docs": self.target_shared_docs(),
-            "target_profile_path": (target_root / "shared" / "target_profile.md").resolve(),
-            "runbook_path": (target_root / "shared" / "experiment_runbook.md").resolve(),
+            "target_profile_path": resolve_session_brief_path(target_root, TARGET_PROFILE_FILENAME),
+            "eval_workers_directory": (
+                target_root / WorkflowConfig.RUNTIME_DIR_NAME / "eval" / "workers"
+            ).resolve(),
             "frontier_brief_path": (target_root / "explorations" / "frontier_brief.md").resolve(),
         }
 

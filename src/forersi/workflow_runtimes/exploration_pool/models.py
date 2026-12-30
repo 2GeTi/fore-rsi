@@ -35,7 +35,9 @@ from rich.cells import cell_len
 from forersi.workflow_runtimes.evaluation.report import (
     ExecutionMode,
     ExperimentMetricResult,
+    ExperimentResultRecord,
     MetricTarget,
+    ResultVisibilityRole,
     RetryEvaluationRecord,
     StageEvaluationRecord,
 )
@@ -683,6 +685,7 @@ class ExplorationSubmission(BaseModel):
                 "2-4 sentence proposal summary text directly instead of a path."
             )
         return value
+
     parent_exploration_ids: list[RequiredText] = Field(
         default_factory=list,
         description=(
@@ -697,9 +700,10 @@ class ExplorationSubmission(BaseModel):
     experiment_spec: RequiredText | None = Field(
         default=None,
         description=(
-            "Experiment requirements and evaluation goal for the Experimenter (what to evaluate in "
-            "code_workspace_path, target workload/conditions, configuration/entry points, and "
-            "diagnostic or acceptance criteria); null when no experiment run is needed."
+            "Question, hypothesis, workload/invariants, and diagnostic criteria you want the "
+            "Experimenter to verify in code_workspace_path (any command listed is advisory only; "
+            "Experimenter holds full authority to optimize execution, batching, tiering, and warm "
+            "reuse); null when no experiment run is needed."
         ),
     )
     required_units: PositiveInt = Field(
@@ -794,10 +798,7 @@ class ExplorationSubmission(BaseModel):
                 disproved_by_path[norm] = disproved
             elif disproved:
                 disproved_by_path[norm] = True
-        return [
-            f"{path} (disproved)" if disproved_by_path[path] else path
-            for path in ordered
-        ]
+        return [f"{path} (disproved)" if disproved_by_path[path] else path for path in ordered]
 
 
 class ExplorationItem(ExplorationSubmission):
@@ -915,6 +916,13 @@ class ExplorationItem(ExplorationSubmission):
     experiment_summary: SingleLineText | None = Field(
         default=None, description="Short outcome label submitted with the experiment report."
     )
+    experiment_results: list[ExperimentResultRecord] = Field(
+        default_factory=list,
+        description=(
+            "Append-only objective experiment results recorded across run labels "
+            "(such as `'fast'`, `'dev_150'`, `'blind_90'`, or `'ablation_1'`)."
+        ),
+    )
     measurements: list[ExperimentMetricResult] = Field(default_factory=list)
     analysis_summary: RequiredText | None = None
     causal_notes: str = Field(
@@ -954,14 +962,50 @@ class ExplorationItem(ExplorationSubmission):
     def adoptable_conditions(self) -> list[str]:
         """Return canonical condition names backed by global `valid` metrics with zero failed rows.
 
-        Consumed by `submit_next_action`, `CheckerAgent`, and reporting views so global
-        condition-adopting `mature` promotions require aligned canonical measurements, while
-        pure-`reference` screens or scoped ladder wins (`scope != 'global'`) promote with
-        `adopted_conditions=[]` as orthogonal stepping stones.
+        Consumed by promotion review and reporting views so global condition-adopting `mature`
+        promotions require aligned canonical measurements, while pure-`reference` screens or
+        scoped sub-problem wins (`scope != 'global'`) promote with `adopted_conditions=[]` as
+        orthogonal stepping stones.
         """
         if not self.experiment_result:
             return []
         return adoptable_conditions_for_measurements(self.measurements)
+
+    def results_for_viewer(
+        self,
+        viewer: ResultVisibilityRole = "explorer",
+        *,
+        label: str | None = None,
+    ) -> list[ExperimentResultRecord]:
+        """Return objective experiment results projected for `viewer` with optional `label` filter."""
+        target_label = label.strip() if label is not None else None
+        return [
+            record.for_viewer(viewer)
+            for record in self.experiment_results
+            if target_label is None or record.label == target_label
+        ]
+
+    def latest_result_by_label(
+        self,
+        viewer: ResultVisibilityRole = "explorer",
+    ) -> dict[str, ExperimentResultRecord]:
+        """Return `{label: latest_record}` projected for `viewer` in chronological order."""
+        latest: dict[str, ExperimentResultRecord] = {}
+        for record in self.experiment_results:
+            latest[record.label] = record.for_viewer(viewer)
+        return latest
+
+    def for_viewer(self, viewer: ResultVisibilityRole = "explorer") -> ExplorationItem:
+        """Return a view of this item with `experiment_results` projected for `viewer`."""
+        if not self.experiment_results:
+            return self
+        projected = [record.for_viewer(viewer) for record in self.experiment_results]
+        if all(
+            original is view
+            for original, view in zip(self.experiment_results, projected, strict=True)
+        ):
+            return self
+        return self.model_copy(update={"experiment_results": projected})
 
     def drifted_during_measurement(self) -> bool:
         """Return True when settled measurements lack a verified fingerprint after a submitted tree."""
@@ -969,7 +1013,10 @@ class ExplorationItem(ExplorationSubmission):
             self.verified_workspace_fingerprint is None
             and self.submitted_workspace_fingerprint is not None
             and not self.cleanup_pending
-            and any(m.status in ("valid", "reference") for m in self.measurements)
+            and (
+                any(m.status in ("valid", "reference") for m in self.measurements)
+                or bool(self.experiment_results)
+            )
         )
 
     def current_experiment_seconds(self) -> int:
@@ -1372,9 +1419,7 @@ def format_item_execution_efficiency(
         load_s = round(float(item.startup_load_seconds or 0.0), 1)
         act_s = round(float(item.active_eval_seconds or 0.0), 1)
         parts.append(
-            f"加载 {load_s:g}s，评测 {act_s:g}s"
-            if is_zh
-            else f"load {load_s:g}s, eval {act_s:g}s"
+            f"加载 {load_s:g}s，评测 {act_s:g}s" if is_zh else f"load {load_s:g}s, eval {act_s:g}s"
         )
     return ("，" if is_zh else ", ").join(parts)
 

@@ -51,6 +51,11 @@ from forersi.workflow_runtimes.handoffs.turn_errors import (
     AgentQuotaExhaustedError,
     AgentStepSubmissionError,
 )
+from forersi.workflow_runtimes.knowledge.shared_docs import (
+    OPERATOR_INTENT_FILENAME,
+    TARGET_PROFILE_FILENAME,
+    resolve_session_brief_path,
+)
 from forersi.workflow_runtimes.monitoring.budget_pacing import (
     compute_oversight_spend_breakdown,
     format_oversight_split_clause,
@@ -348,9 +353,8 @@ def write_coordinator_register(
         active_seconds=workflow.task.elapsed_seconds,
     )
     spend_split = compute_oversight_spend_breakdown(session_dir, eff_budget.own_usage)
-    intent_path = workflow.shared_directory / "operator_intent.md"
-    profile_path = workflow.shared_directory / "target_profile.md"
-    runbook_path = workflow.shared_directory / "experiment_runbook.md"
+    intent_path = resolve_session_brief_path(session_dir, OPERATOR_INTENT_FILENAME)
+    profile_path = resolve_session_brief_path(session_dir, TARGET_PROFILE_FILENAME)
 
     rev = workflow.task.current_task
     goal_line = (
@@ -388,7 +392,7 @@ def write_coordinator_register(
         f"- Task revision: `{rev.revision_number if rev is not None else 0}` — {goal_line}",
         f"- Stop conditions: {', '.join(f'`{c}`' for c in stop_conds) if stop_conds else '(open-ended deliverable closeout)'}",
         f"- Authoritative operator intent: `{intent_path}` ({'present' if intent_path.is_file() else 'missing'})",
-        f"- Target profile / experiment runbook: `{profile_path.name}`={'ready' if profile_path.is_file() else 'pending'}, `{runbook_path.name}`={'ready' if runbook_path.is_file() else 'pending'}",
+        f"- Target profile: `{profile_path.name}`={'ready' if profile_path.is_file() else 'pending'}",
         "",
         "## Merged Budget & Spend Ledger",
         f"- Effective elapsed runtime: `{eff_budget.effective_elapsed_seconds:.0f}s`"
@@ -744,7 +748,9 @@ async def _dispatch_coordinator_event_turn(
         "workflow_name": workflow.workflow_name,
         "session_directory": workflow.session_directory,
         "shared_directory": workflow.shared_directory,
-        "operator_intent_path": workflow.shared_directory / "operator_intent.md",
+        "operator_intent_path": resolve_session_brief_path(
+            workflow.session_directory, OPERATOR_INTENT_FILENAME
+        ),
         "coordinator_register_path": coordinator_register_path(workflow.session_directory),
         "open_watchpoints": tuple(workflow.coordinator_open_watchpoints),
         "recent_decisions": tuple(workflow.coordinator_decision_log[-6:]),

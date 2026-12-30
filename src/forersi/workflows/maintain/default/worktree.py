@@ -186,11 +186,11 @@ def refresh_maintenance_codebase_hotspots(
     workflow: ForersiMaintainWorkflow,
     maintainer: MaintainerAgent | None = None,
 ) -> Path | None:
-    """Refresh `<session>/shared/codebase_hotspots.md` from `resolve_authoritative_hotspot_root`."""
+    """Refresh `<session>/codebase_hotspots.md` from `resolve_authoritative_hotspot_root`."""
     hotspot_root = resolve_authoritative_hotspot_root(workflow, maintainer)
     if hotspot_root is None:
         return None
-    return write_codebase_hotspots(hotspot_root, workflow.shared_directory)
+    return write_codebase_hotspots(hotspot_root, workflow.session_directory)
 
 
 def resolve_parent_worktree_path(

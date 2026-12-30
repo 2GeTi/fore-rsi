@@ -91,8 +91,6 @@ from forersi.workflow_runtimes.workspaces.reclamation import (
     resolve_parent_checkout_source,
 )
 
-from .promotion_hooks import MATURE_PROMOTION_HOOK_FILENAME
-
 if TYPE_CHECKING:
     from forersi.workflow_runtimes.base_workflow import ReferenceSession
 
@@ -116,10 +114,7 @@ ADOPTED_TARGET_PROFILE_STUB_MARKER = "# Target Profile (Adopted Baseline `#0`)"
 _MAX_IMPORTED_SHARED_HELPER_FILES = 24
 
 MAX_COPIED_ARTIFACT_BYTES = 64 * 1024 * 1024
-AUTHORITATIVE_SHARED_DOCS: tuple[str, ...] = (
-    REFERENCE_LANDMARKS_FILENAME,
-    MATURE_PROMOTION_HOOK_FILENAME,
-)
+AUTHORITATIVE_SHARED_DOCS: tuple[str, ...] = (REFERENCE_LANDMARKS_FILENAME,)
 WORKGROUP_CHAT_SHARED_FILENAMES: frozenset[str] = frozenset(
     {
         "explorers.md",
@@ -893,7 +888,7 @@ def commit_reference_adoption(
 
     copy_reference_shared_docs(
         plan.nodes[0].reference.directory,
-        workflow.shared_directory,
+        workflow.session_directory,
         dest_session_dir=workflow.session_directory,
         reference_name=plan.nodes[0].reference.name,
     )
@@ -1103,9 +1098,7 @@ def is_uncalibrated_shell_target_profile(profile_path: Path) -> bool:
         or "Refresh active bottleneck shares and ceiling bounds in place against `#0`" in text
     ):
         return True
-    return not any(
-        line.strip() and not line.lstrip().startswith("#") for line in text.splitlines()
-    )
+    return not any(line.strip() and not line.lstrip().startswith("#") for line in text.splitlines())
 
 
 def import_reference_session_knowledge(workflow: TaskDefaultWorkflow) -> int:
@@ -1173,7 +1166,7 @@ def copy_extra_knowledge_shared_docs(
         if ref.directory != exclude_dir:
             copy_reference_shared_docs(
                 ref.directory,
-                workflow.shared_directory,
+                workflow.session_directory,
                 dest_session_dir=workflow.session_directory,
                 reference_name=ref.name,
             )
@@ -1186,9 +1179,7 @@ def _seed_adopted_baseline_shared_stubs(
     source_id: str,
     adopted_root: ExplorationItem,
 ) -> None:
-    """Create minimal active `shared/{target_profile,experiment_runbook}.md` stubs for settled `#0` adoption."""
-    shared_dir = workflow.shared_directory.resolve()
-    shared_dir.mkdir(mode=0o755, parents=True, exist_ok=True)
+    """Create minimal session-root `target_profile.md` stub for settled `#0` adoption."""
     ref_label = reference.name.strip() or reference.directory.resolve().name or "reference"
     archive_root = (
         workflow.session_directory.resolve() / "runtime" / "reference_shared_archive" / ref_label
@@ -1198,7 +1189,7 @@ def _seed_adopted_baseline_shared_stubs(
         workflow.workspaces_directory.resolve() / root_item_dir.name
     )
 
-    profile_path = shared_dir / "target_profile.md"
+    profile_path = workflow.target_profile_path
     if not profile_path.exists():
         archived_profile = archive_root / "target_profile.md"
         archive_line = (
@@ -1213,28 +1204,6 @@ def _seed_adopted_baseline_shared_stubs(
             f"- Active `#0` checkout: `{root_ws}` | `#0` artifacts: `{root_item_dir / 'artifacts'}`\n"
             f"{archive_line}"
             "- Refresh active bottleneck shares and ceiling bounds in place against `#0` on current hardware.\n",
-        )
-
-    runbook_path = shared_dir / "experiment_runbook.md"
-    if not runbook_path.exists():
-        archived_runbook = archive_root / "experiment_runbook.md"
-        archive_line = (
-            f"- Archived prior runbook (read-only reference, verify local paths & devices): `{archived_runbook}`\n"
-            if archived_runbook.is_file()
-            else f"- Prior reference archive directory (read-only): `{archive_root}`\n"
-        )
-        cmds_line = (
-            f"- Adopted `#0` evaluation command(s): `{'; '.join(adopted_root.experiment_commands)}`\n"
-            if adopted_root.experiment_commands
-            else ""
-        )
-        write_private_text(
-            runbook_path,
-            "# Experiment Runbook (Adopted Baseline `#0`)\n\n"
-            f"- Seeded baseline `#0` (`{adopted_root.name}`) from `{reference.name} #{source_id}`.\n"
-            f"{cmds_line}"
-            f"{archive_line}"
-            "- Verify active device topology, warm-reuse hooks, and `$ARTIFACTS_DIR` commands in place before running `#1+`.\n",
         )
 
 

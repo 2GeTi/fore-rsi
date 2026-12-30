@@ -31,6 +31,7 @@ from forersi.agent_runtimes.usage.saved_transcript import (
 from forersi.agent_runtimes.usage.store import MemberUsage, stat_sig
 from forersi.agent_runtimes.usage.summary import collect_session_usage
 from forersi.utils.process import is_pid_alive
+from forersi.workflow_runtimes.evaluation.report import ResultVisibilityRole
 from forersi.workflow_runtimes.exploration_pool import (
     EXPLORATION_DB_FILENAME,
     EXPLORATIONS_DIR_NAME,
@@ -155,7 +156,7 @@ _NON_PROSE_BLOCK_TYPES = frozenset(
     }
 )
 _MAX_TRACKED_EVIDENCE_ITEMS = 32
-_PASSIVE_CHURN_EXEMPT_STEPS = frozenset({"await_experiment", "check_experiments", "blind_check"})
+_PASSIVE_CHURN_EXEMPT_STEPS = frozenset({"await_experiment", "blind_check"})
 _READ_ONLY_WORKSPACE_ROLES = frozenset(
     {"experimenter", "checker", "watchdog", "auditor", "knowledge"}
 )
@@ -1678,12 +1679,16 @@ def _read_live_leases_by_owner(
     return {key: tuple(entries) for key, entries in grouped.items()}
 
 
-def read_pool_items_safe(session_dir: Path) -> list[ExplorationItem]:
-    """Read `ExplorationPool` items read-only when `lineage.sqlite3` exists."""
+def read_pool_items_safe(
+    session_dir: Path,
+    *,
+    viewer: ResultVisibilityRole = "explorer",
+) -> list[ExplorationItem]:
+    """Read `ExplorationPool` items read-only for `viewer` when `lineage.sqlite3` exists."""
     if not (session_dir / EXPLORATIONS_DIR_NAME / EXPLORATION_DB_FILENAME).is_file():
         return []
     with suppress(OSError, sqlite3.Error, ValueError):
-        return ExplorationPool(session_dir, read_only=True).list()
+        return ExplorationPool(session_dir, read_only=True).list(viewer=viewer)
     return []
 
 

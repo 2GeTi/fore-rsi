@@ -80,9 +80,7 @@ class WatchdogSteer(BaseModel):
     target: SingleLineText = Field(
         description="Target `<workgroup>/<agent>` (or `<agent>`) logical seat."
     )
-    message: RequiredText = Field(
-        description="Direct, candid tech-lead guidance for `target`."
-    )
+    message: RequiredText = Field(description="Direct, candid tech-lead guidance for `target`.")
 
     @field_validator("target", mode="before")
     @classmethod
@@ -119,7 +117,7 @@ class WatchdogDecision(BaseModel):
         min_length=1,
         description=(
             "Firsthand on-disk files read on this turn (complete workspace modules, raw `artifacts/` "
-            "and execution logs, `shared/` probes, and `workflow_runtimes/standards/` guides)."
+            "and execution logs, `runtime/eval/workers/` scripts, and `workflow_runtimes/standards/` guides)."
         ),
     )
     summary: str = Field(
@@ -176,7 +174,7 @@ class WatchdogDecision(BaseModel):
     )
     upstream_graduation_note: str | None = Field(
         default=None,
-        description="Optional verified workflow, harness, or runtime gap recorded into `shared/upstream_graduation.md`.",
+        description="Optional verified workflow, harness, or runtime gap recorded into `upstream_graduation.md`.",
     )
     invalidate_node_ids: list[SingleLineText] = Field(default_factory=list)
     demote_mature_node_ids: list[SingleLineText] = Field(default_factory=list)
@@ -439,7 +437,7 @@ class AuditorAgent(BaseAgent):
         if not filter_non_report_primary_paths(decision.inspected_paths):
             raise ToolError(
                 "`inspected_paths` must include at least one first-hand primary file (workspace source, "
-                "raw `artifacts/` output/log, `shared/` requirements/probe, or `workflow_runtimes/standards/` guide), "
+                "raw `artifacts/` output/log, session charter/eval script, or `workflow_runtimes/standards/` guide), "
                 "never derived `record.md` or `report.md` summaries alone."
             )
 
@@ -473,7 +471,7 @@ class AuditorAgent(BaseAgent):
                 raise ToolError(
                     "Standalone `--reference` `sidecar-watchdog` runs in read-only forensic/observation "
                     "mode without an in-process `attached_parent` and cannot steer, kick, or mutate "
-                    "another process's live agents, `shared/upstream_graduation.md`, or `ExplorationPool`; "
+                    "another process's live agents, `upstream_graduation.md`, or `ExplorationPool`; "
                     "submit `action='observe'` (leaving intervention and graduation fields empty) "
                     "to publish your primary-evidence audit report."
                 )

@@ -206,7 +206,9 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
             def load_target_snapshot(
                 session_root: Path = target_dir,
             ) -> tuple[list[dict[str, object]], list[ExplorationItem]]:
-                return read_agent_state_rows(session_root), read_pool_items_safe(session_root)
+                return read_agent_state_rows(session_root), read_pool_items_safe(
+                    session_root, viewer="watchdog"
+                )
 
             target_state_rows, target_items = await asyncio.to_thread(load_target_snapshot)
             header_lead_ws = _resolve_lead_workspace(target_items)
@@ -737,12 +739,12 @@ async def maybe_rotate_watchdog_causally(
             kind="kick",
             attribution_categories=("stochastic_worker_drift",),
             clarified_stage_goal=(
-                "Re-read `workflow_runtimes/standards/` and `shared/operator_intent.md`, inspect modified "
+                "Re-read `workflow_runtimes/standards/` and `operator_intent.md`, inspect modified "
                 "workspace modules and call chains in full, and open raw `artifacts/` and execution "
                 "logs directly before every audit verdict."
             ),
             applicable_principles=(
-                "Never stop at `git diff` snippets, `numstat` counters, or `record.md` narratives: read modified core workspace source files and their upstream/downstream call chains in full, inspect `shared/` behavioral probes, and open raw `artifacts/` outputs (including `1440px`/`375px` screenshots on visual tasks) and execution logs directly.",
+                "Never stop at `git diff` snippets, `numstat` counters, or `record.md` narratives: read modified core workspace source files and their upstream/downstream call chains in full, inspect `runtime/eval/workers/` evaluation scripts, and open raw `artifacts/` outputs (including `1440px`/`375px` screenshots on visual tasks) and execution logs directly.",
                 "Separate lean incremental circuit-breaker check-ins (snoozing verified healthy turns into `normal` quiet posture with `summary=''`) from periodic full-owner strategic reflections that confront #1 unclosed sinks, evaluation turnaround economics, and Watchdog's own spend share; cross-check `Checker`-approved `mature` nodes (recalibrating flawed or bug-inflated nodes via `repair_pool`) and uphold universal falsifiable skepticism across all `knowledge/` cards, `<category>/<slug>/` companion scripts, `SKILL.md` playbooks, papers, and vendor/OSS repositories.",
                 "Judge work strictly by net gain over each candidate's own strongest parent and remaining primary bottlenecks per unit compute cost while protecting `adopted_conditions=[]` stepping stones, fair multi-unit batch co-leasing, and `<5s` JSON settlement.",
                 "Focus structural oversight on subsystem net simplicity, official target-framework idioms, single-owner deep modules (preserving `git log` physical safeguards and synchronized reader-facing docs), real end-to-end verification, and positive causal `Turn1Briefing` handoffs without surface syntax policing or local code-patch recipes.",

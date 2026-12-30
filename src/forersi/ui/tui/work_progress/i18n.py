@@ -37,7 +37,6 @@ from forersi.reporting import (
     relative_improvement_percent,
 )
 from forersi.utils.math_text import contains_cjk
-from forersi.workflow_runtimes.evaluation.ladder import AUTO_EVAL_AGENT_NAME
 from forersi.workflow_runtimes.evaluation.report import ExperimentMetricResult
 from forersi.workflow_runtimes.exploration_pool import (
     ExplorationItem,
@@ -1116,8 +1115,6 @@ def resolve_node_agent_role(
 
 
 ZH_TRANSLATIONS: dict[str, str] = {
-    "0-token eval": "自动评测",
-    AUTO_EVAL_AGENT_NAME: "自动评测",
     "No explorations to display": "暂无可显示的探索节点",
     "No team members to display": "暂无可显示的团队成员",
     "No measured metrics to plot yet": "暂无可绘制的实验指标",
@@ -1376,7 +1373,7 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Parsing task…": "解析任务需求…",
     "Handling escalation…": "处理巡查上报…",
     "Confirming resume plan…": "确认恢复方案…",
-    "Preparing cluster & runbook…": "准备集群环境与实验手册…",
+    "Preparing eval environment…": "准备评测环境…",
     "Auditing codebase & eval rules…": "摸底代码架构与评测基准…",
     "Studying framework…": "熟悉代码库与评估规范…",
     "Preparing #0 baseline…": "准备 #0 基线…",

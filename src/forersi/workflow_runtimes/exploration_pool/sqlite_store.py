@@ -109,6 +109,7 @@ EXPLORATION_TABLE_COLUMNS: tuple[tuple[str, str], ...] = (
     ("required_units", "INTEGER NOT NULL DEFAULT 1"),
     ("target_metrics", "TEXT NOT NULL DEFAULT '[]'"),
     ("experiment_summary", "TEXT"),
+    ("experiment_results", "TEXT NOT NULL DEFAULT '[]'"),
     ("measurements", "TEXT NOT NULL DEFAULT '[]'"),
     ("analysis_summary", "TEXT"),
     ("adopted_conditions", "TEXT NOT NULL DEFAULT '[]'"),
@@ -155,6 +156,7 @@ ADDITIVE_EXPLORATION_COLUMNS: dict[str, str] = {
     "reusable_contributions": "TEXT NOT NULL DEFAULT '[]'",
     "prior_retry_evaluations": "TEXT NOT NULL DEFAULT '[]'",
     "expected_duration_seconds": "INTEGER",
+    "experiment_results": "TEXT NOT NULL DEFAULT '[]'",
 }
 
 RETIRED_EXPLORATION_COLUMNS: frozenset[str] = frozenset(
@@ -194,6 +196,7 @@ JSON_SERIALIZED_COLUMNS: tuple[str, ...] = (
     "prior_stage_evaluations",
     "prior_retry_evaluations",
     "target_metrics",
+    "experiment_results",
     "measurements",
     "adopted_conditions",
     "external_refs",
@@ -431,6 +434,10 @@ def row_values(item: ExplorationItem) -> dict[str, object]:
         ),
         "experiment_result": item.experiment_result,
         "experiment_summary": item.experiment_summary,
+        "experiment_results": json.dumps(
+            [record.model_dump(mode="json") for record in item.experiment_results],
+            ensure_ascii=False,
+        ),
         "measurements": json.dumps(
             [measurement.model_dump(mode="json") for measurement in item.measurements],
             ensure_ascii=False,
@@ -485,6 +492,8 @@ def item_from_row(
         fields["reusable_contributions"] = []
     if fields.get("prior_retry_evaluations") is None:
         fields["prior_retry_evaluations"] = []
+    if fields.get("experiment_results") is None:
+        fields["experiment_results"] = []
     if "cleanup_pending" in fields:
         fields["cleanup_pending"] = bool(fields["cleanup_pending"])
     if fields.get("required_units") is None:

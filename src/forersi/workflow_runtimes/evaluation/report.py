@@ -1,18 +1,20 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Structured experiment report models and local evidence citation verification.
+"""Objective experiment result records, legacy report adapters, and local evidence checks.
 
-Experimenters and external operators write structured metrics, profiling artifact paths, and
-executed commands directly to `experiment_report.json` (`ExperimentReportSubmission`), with
-`experiment_report.md` optional (auto-synthesizing a concise factual receipt when omitted).
-`ExperimentLeaseTable` validates them into an `ExperimentReport` before persisting rows into
-`ExplorationPool`, where `write_task_report` and `WorkProgressApp` compare candidates against
-baseline `#0` and ancestor explorations.
+Owns `ExperimentResultRecord`, the universal, verdict-free record an `Experimenter` submits for
+a candidate under any free-form `label` (such as `"fast"`, `"dev_150"`, `"blind_90"`, `"cuda_fp8"`,
+or `"ablation_1"`), together with role-scoped visibility redaction for `hidden_detail_paths`
+(`runtime/private_eval/`), local file-citation validation, and transitional structured metric
+models still read by saved sessions and viewers.
 """
 
+from __future__ import annotations
+
+import posixpath
 import re
-from collections.abc import Collection, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Annotated, Literal, Self
@@ -23,6 +25,8 @@ from pydantic import (
     Field,
     FiniteFloat,
     PositiveInt,
+    ValidationInfo,
+    field_validator,
     model_validator,
 )
 
@@ -31,23 +35,159 @@ from forersi.workflow_runtimes.types import RequiredText, SingleLineText
 __all__ = [
     "EXPERIMENT_REPORT_FILENAME",
     "EXPERIMENT_REPORT_MARKDOWN_FILENAME",
+    "PRIVILEGED_RESULT_ROLES",
     "ExecutionMode",
     "ExperimentMetricResult",
     "ExperimentReport",
     "ExperimentReportSubmission",
+    "ExperimentResultRecord",
     "MetricTarget",
     "ParentMetricValue",
+    "ResultVisibilityRole",
     "RetryEvaluationRecord",
     "StageEvaluationRecord",
-    "WarmStateHygieneReceipt",
+    "evidence_path_candidates",
+    "strip_evidence_locator",
+    "validate_local_evidence",
+    "validate_local_profile_path",
 ]
 
 type ExecutionMode = Literal["hot_reload", "warm_reuse", "cold_start"]
+type ResultVisibilityRole = Literal["explorer", "experimenter", "checker", "watchdog"]
 type NonNegativeSeconds = Annotated[FiniteFloat, Field(ge=0)]
+
+PRIVILEGED_RESULT_ROLES: frozenset[ResultVisibilityRole] = frozenset(
+    {"experimenter", "checker", "watchdog"}
+)
 
 EXPERIMENT_REPORT_FILENAME = "experiment_report.json"
 EXPERIMENT_REPORT_MARKDOWN_FILENAME = "experiment_report.md"
 MAX_EXPERIMENT_REPORT_MARKDOWN_BYTES = 1024 * 1024
+_REMOTE_LOCATOR_RE = re.compile(r"^(?:[A-Za-z][A-Za-z0-9+.-]*://|[A-Za-z0-9._@-]{2,}:(?![\\/]))")
+
+
+def _is_private_eval_path(raw_path: str) -> bool:
+    """Return True when `raw_path` references ForeRSI's physical `runtime/private_eval/` directory."""
+    normalized = posixpath.normpath(strip_evidence_locator(raw_path).replace("\\", "/"))
+    parts = [segment.lower() for segment in normalized.split("/") if segment and segment != "."]
+    while parts and parts[0] == "..":
+        parts.pop(0)
+    if not parts:
+        return False
+    if parts[0] == "private_eval":
+        return True
+    return any(
+        parts[idx] == "runtime" and parts[idx + 1] == "private_eval"
+        for idx in range(len(parts) - 1)
+    )
+
+
+class ExperimentResultRecord(BaseModel):
+    """Universal, verdict-free objective experiment result for one candidate under a run `label`.
+
+    Experimenters submit pure factual observations and never decide promotion (`passed` is
+    deliberately absent and rejected by `extra="forbid"`). Multiple records may be appended to the
+    same candidate across labels (such as `"fast"`, `"dev_150"`, `"blind_90"`, `"cuda_fp8"`, or
+    `"ablation_1"`) or repeated re-runs.
+
+    Visibility invariant:
+        `hidden_detail_paths` (for example per-item holdout logs under `runtime/private_eval/`)
+        are visible only to `Experimenter`, `Checker`, and `Watchdog`. Calling
+        `for_viewer("explorer")` (the fail-closed default) strips `hidden_detail_paths` to `[]`
+        while preserving `metrics`, `checks`, `artifacts`, `summary`, and `elapsed_seconds`.
+    """
+
+    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
+
+    candidate_id: RequiredText = Field(
+        description="Target exploration node ID (for example `'0'` or `'12'`)."
+    )
+    label: SingleLineText = Field(
+        description=(
+            "Free-form run label identifying the suite, slice, hardware, or ablation "
+            "(for example `'fast'`, `'dev_150'`, `'blind_90'`, `'cuda_fp8'`, or `'ablation_1'`)."
+        )
+    )
+    metrics: dict[SingleLineText, FiniteFloat] = Field(
+        default_factory=dict,
+        description="Optional named scalar metrics (empty for non-scalar UI, proof, or qualitative tasks).",
+    )
+    checks: dict[SingleLineText, bool] = Field(
+        default_factory=dict,
+        description="Objective factual pass/fail checks observed during the run.",
+    )
+    artifacts: list[RequiredText] = Field(
+        default_factory=list,
+        description="Paths to public raw outputs, logs, screenshots, traces, or proofs.",
+    )
+    summary: str = Field(
+        default="",
+        description="Objective factual observation, including early-stop reason if stopped early.",
+    )
+    elapsed_seconds: NonNegativeSeconds | None = Field(
+        default=None,
+        description="Optional measured wall-clock runtime in seconds.",
+    )
+    hidden_detail_paths: list[RequiredText] = Field(
+        default_factory=list,
+        description=(
+            "Paths inside `runtime/private_eval/` visible only to `Experimenter`, `Checker`, "
+            "and `Watchdog`; never exposed to `Explorer`."
+        ),
+    )
+    submitted_by: str = Field(
+        default="",
+        description="Seat or role name that submitted this factual result.",
+    )
+    submitted_at: str = Field(
+        default="",
+        description="ISO-8601 UTC timestamp recorded when this result was persisted.",
+    )
+
+    @field_validator("candidate_id", mode="before")
+    @classmethod
+    def _normalize_candidate_id(cls, value: object) -> object:
+        if isinstance(value, str):
+            return value.strip().lstrip("#")
+        return value
+
+    @field_validator("summary", "submitted_by", "submitted_at")
+    @classmethod
+    def _strip_optional_text(cls, value: str) -> str:
+        return value.strip()
+
+    @field_validator("artifacts")
+    @classmethod
+    def _reject_private_eval_in_public_artifacts(
+        cls, value: list[str], info: ValidationInfo
+    ) -> list[str]:
+        if isinstance(info.context, Mapping) and info.context.get("from_storage"):
+            return value
+        if leaked := [path for path in value if _is_private_eval_path(path)]:
+            raise ValueError(
+                "Paths under `runtime/private_eval/` must go in `hidden_detail_paths`, "
+                f"not public `artifacts`: {', '.join(leaked)}."
+            )
+        return value
+
+    def for_viewer(self, viewer: ResultVisibilityRole = "explorer") -> Self:
+        """Return a visibility-scoped record stripping `hidden_detail_paths` for `explorer`."""
+        if viewer in PRIVILEGED_RESULT_ROLES:
+            return self
+        filtered_artifacts = [path for path in self.artifacts if not _is_private_eval_path(path)]
+        if not self.hidden_detail_paths and len(filtered_artifacts) == len(self.artifacts):
+            return self
+        return self.model_copy(
+            update={
+                "artifacts": filtered_artifacts,
+                "hidden_detail_paths": [],
+            }
+        )
+
+
+# ------------------------------------------------------------------
+# Transitional structured metric & report models (read by saved sessions & viewers)
+# ------------------------------------------------------------------
 
 
 class MetricTarget(BaseModel):
@@ -65,23 +205,15 @@ class MetricTarget(BaseModel):
     direction: Literal["higher", "lower"]
     expected_value: FiniteFloat | None = Field(
         default=None,
-        description=(
-            "Optional pre-run predicted metric outcome for this specific candidate node on the "
-            "evaluation rung and condition actually requested (non-canonical ladder rungs align "
-            "to matching `reference` or canonical sub-slice baselines; canonical rungs align to "
-            "canonical baselines), bounded by the targeted sub-component's measured cost or loss "
-            "share in `target_profile.md`, diagnostic outputs (`shared/findings.json`), or "
-            "`<5-15s` probes (omit on baseline #0; bugfix or parity-decoupling nodes state honest "
-            "expected post-fix or parity values)."
-        ),
+        description="Optional pre-run predicted metric outcome on the target condition.",
     )
     rung_id: SingleLineText | None = Field(
         default=None,
-        description="Optional evaluation ladder rung ID (`'probe'`, `'screen'`, `'screen:dqi'`, `'full'`).",
+        description="Optional legacy evaluation tier tag preserved for saved session compatibility.",
     )
     scope: SingleLineText | None = Field(
         default=None,
-        description="Optional applicability scope (`'global'`, `'invsqrt'`, `'dqi'`, `'prefill'`, `'fold-0'`).",
+        description="Optional applicability scope (`'global'` or a sub-problem slice).",
     )
 
     def comparison_key(self) -> tuple[str, str, str, str]:
@@ -104,68 +236,21 @@ class ParentMetricValue(BaseModel):
 class ExperimentMetricResult(BaseModel):
     """Single quantitative metric observation (or failed attempt) under one named condition."""
 
-    model_config = ConfigDict(
-        extra="forbid",
-        strict=True,
-        frozen=True,
-        json_schema_extra={
-            "examples": [
-                {
-                    "condition": "random workload, 32 requests, concurrency 1",
-                    "metric": "output token throughput",
-                    "unit": "tok/s",
-                    "direction": "higher",
-                    "status": "valid",
-                    "value": 120.5,
-                    "evidence": "example/candidate/metrics.json#output_throughput",
-                    "parents": [
-                        {
-                            "exploration_id": "0",
-                            "value": 100.2,
-                            "evidence": "example/initial/metrics.json#output_throughput",
-                        }
-                    ],
-                }
-            ]
-        },
-    )
+    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
 
-    condition: SingleLineText = Field(
-        description=(
-            "Name the dataset or workload, sample and execution conditions. Distinguish an exploratory "
-            "slice from the canonical evaluation; reuse the exact name across comparable runs."
-        )
-    )
-    metric: SingleLineText = Field(
-        description="Metric name, including the statistic when relevant."
-    )
+    condition: SingleLineText
+    metric: SingleLineText
     unit: SingleLineText
     direction: Literal["higher", "lower"]
-    status: Literal["valid", "reference", "failed"] = Field(
-        description="Comparable and meets task constraints, reference only, or a failed attempt, respectively.",
-    )
-    value: FiniteFloat | None = Field(
-        default=None, description="Measured value; required for valid and absent for failed."
-    )
-    evidence: RequiredText = Field(
-        description="Source file or log reference for the value or failed attempt."
-    )
-    parents: list[ParentMetricValue] = Field(
-        default_factory=list,
-        description="Ancestor configurations (such as baseline #0 or direct parents) actually measured under this row's condition, metric and unit.",
-    )
-    rung_id: SingleLineText | None = Field(
-        default=None,
-        description="Optional evaluation ladder rung ID that produced this measurement.",
-    )
-    scope: SingleLineText | None = Field(
-        default=None,
-        description="Optional applicability scope (`'global'` or a sub-problem/stage slice such as `'dqi'` or `'prefill'`).",
-    )
+    status: Literal["valid", "reference", "failed"]
+    value: FiniteFloat | None = None
+    evidence: RequiredText
+    parents: list[ParentMetricValue] = Field(default_factory=list)
+    rung_id: SingleLineText | None = None
+    scope: SingleLineText | None = None
 
     @model_validator(mode="after")
-    def check_value(self) -> Self:
-        """Enforce that `valid` rows carry a finite number and `failed` rows omit `value`."""
+    def _check_value(self) -> Self:
         if self.status == "valid" and self.value is None:
             raise ValueError("A valid measurement requires a value.")
         if self.status == "failed" and self.value is not None:
@@ -173,95 +258,8 @@ class ExperimentMetricResult(BaseModel):
         return self
 
 
-class WarmStateHygieneReceipt(BaseModel):
-    """Structured state-flush and workload-conservation receipt for `warm_reuse` / `hot_reload` runs."""
-
-    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
-
-    mutable_state_flushed: bool = Field(
-        description=(
-            "True when mutable resident caches, KV/radix buffers, and per-request session state "
-            "were explicitly flushed or reset before active benchmark scoring began."
-        )
-    )
-    flushed_surfaces: list[SingleLineText] = Field(
-        min_length=1,
-        description=(
-            "Concrete resident state surfaces flushed or reset before scoring (for example "
-            "`kv_cache`, `radix_prefix_cache`, `cudagraph_workspace`, or `query_plan_cache`)."
-        ),
-    )
-    cached_hit_residual: FiniteFloat = Field(
-        default=0.0,
-        ge=0,
-        description=(
-            "Observed residual cross-run cache hit count or fraction at run start after flush "
-            "(must equal `0.0` so prior-candidate resident state never leaks into active scoring)."
-        ),
-    )
-    expected_workload_units: FiniteFloat = Field(
-        gt=0,
-        description=(
-            "Baseline `#0` or rung target workload volume for the evaluated slice "
-            "(such as request count, prompt/output tokens, samples, or circuit shots)."
-        ),
-    )
-    observed_workload_units: FiniteFloat = Field(
-        gt=0,
-        description="Actual workload volume processed and scored during this warm/hot evaluation.",
-    )
-    workload_unit: SingleLineText = Field(
-        default="units",
-        description=(
-            "Physical unit of `expected_workload_units` and `observed_workload_units` "
-            "(such as `requests`, `tokens`, `samples`, or `shots`)."
-        ),
-    )
-    max_workload_drift_pct: FiniteFloat = Field(
-        default=0.0,
-        ge=0,
-        le=5.0,
-        description=(
-            "Maximum permitted relative drift percentage between `observed_workload_units` and "
-            "`expected_workload_units` (`0.0` for exact counts; up to `5.0` only when stochastic "
-            "output length varies within `#0` parity rules)."
-        ),
-    )
-    evidence: RequiredText = Field(
-        description=(
-            "Local `artifacts/...` log or JSON citation recording the pre-run state flush "
-            "and post-run processed workload count."
-        )
-    )
-
-    @model_validator(mode="after")
-    def check_hygiene_and_workload_conservation(self) -> Self:
-        """Enforce explicit state flush, zero cross-run cache residual, and workload conservation."""
-        if not self.mutable_state_flushed:
-            raise ValueError(
-                "`warm_state_hygiene.mutable_state_flushed` must be `true` for comparable warm/hot evaluations."
-            )
-        if float(self.cached_hit_residual) != 0.0:
-            raise ValueError(
-                "`warm_state_hygiene.cached_hit_residual` must equal `0.0` after flushing mutable "
-                f"resident state (got {self.cached_hit_residual})."
-            )
-        drift_pct = (
-            abs(float(self.observed_workload_units) - float(self.expected_workload_units))
-            / float(self.expected_workload_units)
-            * 100.0
-        )
-        if drift_pct > float(self.max_workload_drift_pct) + 1e-6:
-            raise ValueError(
-                f"`warm_state_hygiene` workload drift {drift_pct:.3f}% "
-                f"(`observed={self.observed_workload_units}` vs `expected={self.expected_workload_units}` "
-                f"{self.workload_unit}) exceeds `max_workload_drift_pct={self.max_workload_drift_pct}%`."
-            )
-        return self
-
-
 class StageEvaluationRecord(BaseModel):
-    """Archived measurements and completion timing from an earlier `advance_experiment` stage."""
+    """Archived measurements and timing from an earlier evaluation stage."""
 
     model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
 
@@ -280,7 +278,7 @@ class StageEvaluationRecord(BaseModel):
     measurements: list[ExperimentMetricResult] = Field(default_factory=list)
 
     def effective_duration_seconds(self) -> int:
-        """Return recorded wall-clock seconds, falling back to `startup_load_seconds + active_eval_seconds`."""
+        """Return wall-clock seconds, falling back to `startup_load_seconds + active_eval_seconds`."""
         if self.duration_seconds > 0:
             return int(self.duration_seconds)
         span = float(self.startup_load_seconds or 0.0) + float(self.active_eval_seconds or 0.0)
@@ -288,7 +286,7 @@ class StageEvaluationRecord(BaseModel):
 
 
 class RetryEvaluationRecord(BaseModel):
-    """Archived completion timing from an earlier `retry_experiment` evaluation attempt."""
+    """Archived completion timing from an earlier evaluation retry attempt."""
 
     model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
 
@@ -300,7 +298,7 @@ class RetryEvaluationRecord(BaseModel):
 
 @dataclass(frozen=True)
 class ExperimentReport:
-    """Validated runtime representation of one exploration item's measurement outcome and cleanup status."""
+    """Validated runtime representation of one exploration item's measurement outcome."""
 
     text: str
     summary: str | None
@@ -312,7 +310,6 @@ class ExperimentReport:
     startup_load_seconds: float | None = None
     active_eval_seconds: float | None = None
     profile_paths: list[str] = field(default_factory=list)
-    warm_state_hygiene: WarmStateHygieneReceipt | None = None
 
     def validate_measurements(
         self,
@@ -321,17 +318,9 @@ class ExperimentReport:
         local_roots: Sequence[Path] = (),
         relative_base: Path | None = None,
     ) -> None:
-        """Verify unique `(condition, metric)` keys, ancestor references, and local evidence paths.
-
-        Called by `ExperimentSubflow.read_experiment_report` before accepting a report.
-
-        Validation pipeline per `ExperimentMetricResult`:
-            check unique (condition, metric) --> check unique & valid ancestor `parents` IDs
-                --> verify candidate `evidence` path --> verify each parent's `evidence` path
-        """
+        """Verify unique `(condition, metric)` keys, ancestor references, and local evidence paths."""
         seen: set[tuple[str, str]] = set()
         for measurement in self.measurements:
-            # Stage 1: Reject duplicate metric rows within the same report.
             key = measurement.condition, measurement.metric
             if key in seen:
                 raise ValueError(
@@ -339,7 +328,6 @@ class ExperimentReport:
                 )
             seen.add(key)
 
-            # Stage 2: Ensure parent comparisons reference distinct ancestors of this item.
             ids = [parent.exploration_id for parent in measurement.parents]
             if len(ids) != len(set(ids)):
                 raise ValueError(
@@ -350,7 +338,6 @@ class ExperimentReport:
                     f"Not ancestors for {key[0]!r} / {key[1]!r}: {', '.join(sorted(unrelated))}."
                 )
 
-            # Stage 3: Verify any local session or workspace file paths cited as evidence exist on disk.
             validate_local_evidence(
                 measurement.evidence, local_roots=local_roots, relative_base=relative_base
             )
@@ -364,19 +351,9 @@ class ExperimentReport:
                 local_roots=local_roots,
                 relative_base=relative_base,
             )
-        if self.warm_state_hygiene is not None:
-            validate_local_evidence(
-                self.warm_state_hygiene.evidence,
-                local_roots=local_roots,
-                relative_base=relative_base,
-            )
 
     def parent_record_entries(self) -> dict[str, str]:
-        """Format measured parent observations as attributed Markdown bullets keyed by `parent_id`.
-
-        Passed to `ExplorationPool.update(parent_entries=...)` by `ExperimentSubflow.finish_measurement`
-        so parent records link follow-up comparisons without altering parent `measurements`.
-        """
+        """Format measured parent observations as attributed Markdown bullets keyed by `parent_id`."""
         entries: dict[str, list[str]] = {}
         for measurement in self.measurements:
             for parent in measurement.parents:
@@ -393,56 +370,12 @@ class ExperimentReportSubmission(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
     exploration_id: RequiredText
-    experiment_commands: list[RequiredText] = Field(
-        default_factory=list,
-        description="Concrete shell commands actually executed (or adjusted) for this experiment, in execution order.",
-    )
-    estimated_seconds: PositiveInt | None = Field(
-        default=None,
-        description=(
-            "Optional pre-run wall-clock estimate fallback for manually relayed external runs "
-            "(omit on normal `Experimenter` runs, where pre-run estimates calibrate automatically "
-            "before measurement and are never overwritten post-run)."
-        ),
-    )
-    execution_mode: ExecutionMode | None = Field(
-        default=None,
-        description=(
-            "How this benchmark run launched: 'hot_reload' (in-place operator, hook, or weight "
-            "hot-swap on a live resident service), 'warm_reuse' (back-to-back evaluation reusing "
-            "an already-loaded resident service/container without cold reload), or 'cold_start' "
-            "(full process launch and cold model/asset initialization)."
-        ),
-    )
-    startup_load_seconds: NonNegativeSeconds | None = Field(
-        default=None,
-        description=(
-            "Wall-clock seconds spent starting processes, compiling, or loading weights/assets "
-            "before active benchmark scoring began (0.0 when already resident)."
-        ),
-    )
-    active_eval_seconds: NonNegativeSeconds | None = Field(
-        default=None,
-        description=(
-            "Wall-clock seconds spent in active benchmark workload execution after startup/load."
-        ),
-    )
-    profile_paths: list[RequiredText] = Field(
-        default_factory=list,
-        description=(
-            "Optional paths to profiling, trace, or diagnostic artifacts produced or updated "
-            "during this evaluation (such as `artifacts/...` or `shared/findings.json`)."
-        ),
-    )
-    warm_state_hygiene: WarmStateHygieneReceipt | None = Field(
-        default=None,
-        description=(
-            "Required structured state-flush and workload-conservation receipt for completed "
-            "non-`#0` `warm_reuse` and `hot_reload` evaluations (`mutable_state_flushed=true`, "
-            "`flushed_surfaces=[...]`, `cached_hit_residual=0.0`, `expected_workload_units`, "
-            "`observed_workload_units`, and local `artifacts/...` `evidence`)."
-        ),
-    )
+    experiment_commands: list[RequiredText] = Field(default_factory=list)
+    estimated_seconds: PositiveInt | None = None
+    execution_mode: ExecutionMode | None = None
+    startup_load_seconds: NonNegativeSeconds | None = None
+    active_eval_seconds: NonNegativeSeconds | None = None
+    profile_paths: list[RequiredText] = Field(default_factory=list)
     experiment_summary: SingleLineText
     resources_released: bool
     measurements: list[ExperimentMetricResult]
@@ -463,14 +396,6 @@ class ExperimentReportSubmission(BaseModel):
             lines.append(
                 "- Profile & diagnostic artifacts: "
                 + ", ".join(f"`{p}`" for p in self.profile_paths)
-            )
-        if self.warm_state_hygiene is not None:
-            hyg = self.warm_state_hygiene
-            surfaces = ", ".join(f"`{s}`" for s in hyg.flushed_surfaces)
-            lines.append(
-                f"- Warm-state hygiene: flushed {surfaces} (residual={hyg.cached_hit_residual:g}), "
-                f"workload {hyg.observed_workload_units:g}/{hyg.expected_workload_units:g} "
-                f"{hyg.workload_unit} (evidence: `{hyg.evidence}`)"
             )
         if self.experiment_commands:
             lines.append(
@@ -520,8 +445,12 @@ class ExperimentReportSubmission(BaseModel):
             float(self.startup_load_seconds) if self.startup_load_seconds is not None else None,
             float(self.active_eval_seconds) if self.active_eval_seconds is not None else None,
             list(self.profile_paths),
-            self.warm_state_hygiene,
         )
+
+
+# ------------------------------------------------------------------
+# Local evidence citation validation and locator parsing
+# ------------------------------------------------------------------
 
 
 def validate_local_evidence(
@@ -530,13 +459,7 @@ def validate_local_evidence(
     local_roots: Sequence[Path],
     relative_base: Path | None = None,
 ) -> None:
-    """Verify that explicit local file citations under `local_roots` or `artifacts/` exist on disk.
-
-    Called by `ExperimentReport.validate_measurements` and `submit_exploration_update`.
-    Absolute paths outside `local_roots` (for example remote cluster logs) and free-form
-    prose notes are left to human/Checker review; paths under `local_roots` or relative
-    `artifacts/...` paths under `relative_base` must resolve within bounds and exist.
-    """
+    """Verify that explicit local file citations under `local_roots` or `artifacts/` exist on disk."""
     resolved_roots = tuple(root.resolve() for root in local_roots)
     resolved_base = relative_base.resolve() if relative_base is not None else None
     missing: Path | None = None
@@ -564,18 +487,15 @@ def validate_local_evidence(
         raise ValueError(f"Evidence path does not exist: {missing}")
 
 
-REMOTE_LOCATOR_RE = re.compile(r"^(?:[A-Za-z][A-Za-z0-9+.-]*://|[A-Za-z0-9._@-]{2,}:(?![\\/]))")
-
-
 def validate_local_profile_path(
     profile_path: str,
     *,
     local_roots: Sequence[Path],
     relative_base: Path | None = None,
 ) -> None:
-    """Verify that local `profile_paths` entries (`artifacts/...`, `shared/...`, or local roots) exist."""
+    """Verify that local `profile_paths` entries (`artifacts/...` or local roots) exist."""
     raw = strip_evidence_locator(profile_path.strip().strip("`\"'"))
-    if not raw or REMOTE_LOCATOR_RE.match(raw):
+    if not raw or _REMOTE_LOCATOR_RE.match(raw):
         return
     resolved_roots = tuple(root.resolve() for root in local_roots)
     resolved_base = relative_base.resolve() if relative_base is not None else None
@@ -618,20 +538,14 @@ def validate_local_profile_path(
     raise ValueError(f"Profile path does not exist: {in_bounds_candidates[0]}")
 
 
-# ------------------------------------------------------------------
-# Evidence string parsing helpers
-# ------------------------------------------------------------------
-
-
 def evidence_path_candidates(evidence: str) -> list[str]:
-    """Extract candidate leading file paths from `evidence`, handling quotes/backticks and trailing prose."""
+    """Extract candidate leading file paths from `evidence`, handling quotes/backticks and prose."""
     text = evidence.strip()
     if not text:
         return []
     if text[0] in "`\"'":
         reference, closing, _ = text[1:].partition(text[0])
         return [reference] if closing else []
-    # Check the full string first (paths may contain spaces), then delimiter-trimmed prefixes and the leading token.
     candidates = [text]
     for sep in ("; ", " — ", " (", ", "):
         if sep in text:
@@ -646,6 +560,13 @@ def evidence_path_candidates(evidence: str) -> list[str]:
 
 
 def strip_evidence_locator(reference: str) -> str:
-    """Strip trailing `#json_pointer` fragments and `:line[:col]` suffixes from a file citation."""
-    without_fragment = reference.partition("#")[0].rstrip()
-    return re.sub(r":\d+(?::\d+)?$", "", without_fragment).rstrip(":")
+    """Strip trailing `#fragment` (only after the last path separator) and `:line[:col]` suffixes.
+
+    Directory segments containing `#` (such as `explorations/#0-baseline/artifacts/metrics.json`)
+    are preserved intact; `#fragment` is removed only when it follows a non-empty filename segment
+    after the final `/` or `\\`.
+    """
+    last_sep = max(reference.rfind("/"), reference.rfind("\\"))
+    hash_index = reference.find("#", last_sep + 2)
+    without_fragment = reference[:hash_index] if hash_index != -1 else reference
+    return re.sub(r":\d+(?::\d+)?$", "", without_fragment.rstrip()).rstrip(":")

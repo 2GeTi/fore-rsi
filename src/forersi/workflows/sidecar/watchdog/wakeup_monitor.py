@@ -38,7 +38,10 @@ from forersi.workflow_runtimes.exploration_pool.task_state import (
     resolve_effective_watchdog_interval_seconds,
     resolve_exploration_cadence_policy,
 )
-from forersi.workflow_runtimes.knowledge.shared_docs import SHARED_DIR_NAME
+from forersi.workflow_runtimes.knowledge.shared_docs import (
+    TARGET_PROFILE_FILENAME,
+    resolve_session_brief_path,
+)
 from forersi.workflow_runtimes.monitoring.activity_pulse import (
     MemberInFlightPulse,
     read_agent_state_rows,
@@ -281,7 +284,7 @@ async def wait_for_watchdog_anomaly(
         target_foundation_ready = bool(
             baseline_settled_now
             or ckpt.seen_target_profile_ready
-            or (target_dir / SHARED_DIR_NAME / "target_profile.md").is_file()
+            or resolve_session_brief_path(target_dir, TARGET_PROFILE_FILENAME).is_file()
         )
         reasons.extend(
             pulse_monitor.evaluate_wakeup_signals(
@@ -376,18 +379,13 @@ async def wait_for_watchdog_anomaly(
                     ckpt.seen_low_disk_free_gib_watermark = None
 
         # Stage: Cold-start foundation milestones coalesced into `#0` settlement.
-        shared_dir = target_dir / SHARED_DIR_NAME
-        if not ckpt.seen_target_profile_ready and (shared_dir / "target_profile.md").is_file():
+        if (
+            not ckpt.seen_target_profile_ready
+            and resolve_session_brief_path(target_dir, TARGET_PROFILE_FILENAME).is_file()
+        ):
             ckpt.seen_target_profile_ready = True
             if "cold_start_target_profile_ready" not in ckpt.deferred_wake_reasons:
                 ckpt.deferred_wake_reasons.append("cold_start_target_profile_ready")
-        if (
-            not ckpt.seen_experiment_runbook_ready
-            and (shared_dir / "experiment_runbook.md").is_file()
-        ):
-            ckpt.seen_experiment_runbook_ready = True
-            if "cold_start_experiment_runbook_ready" not in ckpt.deferred_wake_reasons:
-                ckpt.deferred_wake_reasons.append("cold_start_experiment_runbook_ready")
 
         if not ckpt.seen_baseline_settled and baseline_settled_now:
             ckpt.seen_baseline_settled = True
@@ -518,7 +516,7 @@ async def wait_for_watchdog_anomaly(
                             items=inner_items,
                         )
                     inner_foundation_ready = bool(
-                        (inner_dir / SHARED_DIR_NAME / "target_profile.md").is_file()
+                        resolve_session_brief_path(inner_dir, TARGET_PROFILE_FILENAME).is_file()
                         or any(
                             it.exploration_id == BASELINE_ID and it.status in ("mature", "retired")
                             for it in inner_items
@@ -1019,7 +1017,7 @@ def _evaluate_queue_circuit_breakers(
     exp_launching = any(
         (p.role or "") == "Experimenter"
         and p.state == "running"
-        and (p.step or "") in ("run_experiment", "check_experiments", "study_environment")
+        and (p.step or "") in ("run_experiment", "study_environment")
         and not p.idle_leased_units
         for p in pulses
     )
@@ -1108,11 +1106,7 @@ def _evaluate_queue_circuit_breakers(
             and p.state == "running"
             and (p.step or "").strip().lower() in ("implement_and_probe", "select_direction")
         ]
-        unsnoozed_explorers = [
-            p
-            for p in active_explorers
-            if not _is_member_step_snoozed(ckpt, p)
-        ]
+        unsnoozed_explorers = [p for p in active_explorers if not _is_member_step_snoozed(ckpt, p)]
         if (
             baseline_settled
             and total_u > 0

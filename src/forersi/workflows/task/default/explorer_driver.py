@@ -49,7 +49,6 @@ from forersi.workflow_runtimes.exploration_pool import (
 )
 from forersi.workflow_runtimes.exploration_pool.task_pool_workflow import (
     operator_intent_digest,
-    operator_intent_file_path,
 )
 from forersi.workflow_runtimes.exploration_pool.task_state import (
     DEFAULT_IMPASSE_RESTUDY_STREAK,
@@ -744,7 +743,7 @@ class ExplorerPoolDriver:
             agent.step_next_state = None
 
     def is_foundation_ready(self) -> bool:
-        """Return `True` once `#0`, calibrated `target_profile.md`, and `experiment_runbook.md` are ready."""
+        """Return `True` once `#0`, calibrated `target_profile.md`, and evaluation env are ready."""
         self.workflow.refresh_baseline_profile_calibration()
         has_settled_base = (
             self.workflow.has_baseline_item() and self.workflow.checkpoint.baseline_settled
@@ -753,12 +752,8 @@ class ExplorerPoolDriver:
             self.workflow.target_profile_path.is_file()
             and self.workflow.checkpoint.target_profile_baseline_calibrated
         )
-        runbook_ok = (
-            not self.workflow.has_team_experimenter()
-            or self.workflow.experiments.runbook_ready
-            or self.workflow.runbook_path.is_file()
-        )
-        return has_settled_base and has_calibrated_profile and runbook_ok
+        env_ok = not self.workflow.has_team_experimenter() or self.workflow.experiments.env_ready
+        return has_settled_base and has_calibrated_profile and env_ok
 
     def is_foundation_study_active(self) -> bool:
         """Return `True` only when `primary_study_owner_slot` is executing a foundation study mode."""
@@ -816,15 +811,18 @@ class ExplorerPoolDriver:
             if is_elastic
             else 0
         )
+        greenfield_pending = (
+            self.workflow.is_greenfield_task() and not self.workflow.checkpoint.baseline_settled
+        )
         return compute_desired_active_explorers(
             authorized_max_slots=max_slots,
             foundation_ready=foundation_ready,
             primary_study_in_progress=foundation_study,
             suggested_orthogonal_tracks=self.workflow.checkpoint.suggested_orthogonal_tracks,
             requested_directions_count=self._pending_directions_count(),
-            total_experiment_units=len(self.workflow.experiments.resource_units),
             in_flight_bound_slots=in_flight_bound,
             parallel_cold_start_baseline=parallel_cold_start,
+            greenfield_baseline_pending=greenfield_pending,
             mid_run_study_slots=mid_run_study_slots,
             base_role_quota=base_quota,
             passive_waiting_slots=passive_waiting,
@@ -1045,7 +1043,7 @@ class ExplorerPoolDriver:
         register_reanchor_due = agent.reanchor_due
         compaction_reanchor_due = agent.compaction_reanchor_due
         reanchor_paths = [
-            operator_intent_file_path(self.workflow.session_directory),
+            self.workflow.operator_intent_path,
             *(
                 [self.workflow.reference_landmarks_path]
                 if self.workflow.reference_landmarks_path.is_file()
@@ -1053,7 +1051,7 @@ class ExplorerPoolDriver:
             ),
             *resolve_principle_paths(("eval", "oversight", "code_style")),
         ]
-        hotspots_candidate = self.workflow.shared_directory / CODEBASE_HOTSPOTS_FILENAME
+        hotspots_candidate = self.workflow.session_directory / CODEBASE_HOTSPOTS_FILENAME
         agent.dispatched_step_turns += 1
         ctx: dict[str, Any] = {
             "feedback": slot.feedback,
@@ -1103,6 +1101,7 @@ class ExplorerPoolDriver:
                         self.workflow.reference_sessions and not self.workflow.has_baseline_item()
                     ),
                     "target_profile_exists": self.workflow.target_profile_path.is_file(),
+                    "is_greenfield": self.workflow.is_greenfield_task(),
                     "adoption_tool": "submit_reference_adoption",
                     "tool": "submit_exploration_item",
                 }
@@ -1139,9 +1138,7 @@ class ExplorerPoolDriver:
             )
             self.workflow.checkpoint.network_reachability = reachability
             own_ext_fetches, lit_names, stub_names, repo_names = (
-                seat_research_context
-                if seat_research_context is not None
-                else (0, (), (), ())
+                seat_research_context if seat_research_context is not None else (0, (), (), ())
             )
             ctx.update(
                 {
@@ -1166,7 +1163,7 @@ class ExplorerPoolDriver:
                         pool_items_all
                     ),
                     "top_bottleneck_summary": extract_target_profile_top_bottleneck(
-                        self.workflow.shared_directory,
+                        self.workflow.session_directory,
                         max_chars=240,
                     ),
                     "dead_end_triples": extract_dead_end_triples(
@@ -1231,6 +1228,28 @@ class ExplorerPoolDriver:
             report_md_candidate = item_dir / EXPERIMENT_REPORT_MARKDOWN_FILENAME
             recorded_measurement_lines: list[str] = []
             expectation_reconciliation_lines: list[str] = []
+            experiment_result_lines: list[str] = []
+            if slot.state == ExplorerStep.CONCLUDE_EXPLORATION:
+                for rec in item.results_for_viewer("explorer"):
+                    parts: list[str] = [f"`[{rec.label}]`"]
+                    if rec.metrics:
+                        parts.append(
+                            "metrics: " + ", ".join(f"{k}={v:g}" for k, v in rec.metrics.items())
+                        )
+                    if rec.checks:
+                        parts.append(
+                            "checks: "
+                            + ", ".join(
+                                f"{k}={'pass' if ok else 'fail'}" for k, ok in rec.checks.items()
+                            )
+                        )
+                    if rec.elapsed_seconds is not None:
+                        parts.append(f"elapsed: {rec.elapsed_seconds:.1f}s")
+                    if rec.summary:
+                        parts.append(rec.summary)
+                    if rec.artifacts:
+                        parts.append("artifacts: " + ", ".join(f"`{p}`" for p in rec.artifacts))
+                    experiment_result_lines.append("; ".join(parts))
             if slot.state == ExplorerStep.CONCLUDE_EXPLORATION and item.measurements:
                 items_by_id = {
                     it.exploration_id: it for it in pool_items_all if it.exploration_id is not None
@@ -1258,9 +1277,7 @@ class ExplorerPoolDriver:
                 if it.exploration_id not in (None, BASELINE_ID) and it.status == "mature"
             )
             own_ext_fetches, lit_names, stub_names, repo_names = (
-                seat_research_context
-                if seat_research_context is not None
-                else (0, (), (), ())
+                seat_research_context if seat_research_context is not None else (0, (), (), ())
             )
             ctx.update(
                 {
@@ -1271,6 +1288,7 @@ class ExplorerPoolDriver:
                     "experiment_report_markdown_path": (
                         report_md_candidate if report_md_candidate.is_file() else None
                     ),
+                    "experiment_result_lines": experiment_result_lines,
                     "recorded_measurement_lines": recorded_measurement_lines,
                     "expectation_reconciliation_lines": expectation_reconciliation_lines,
                     "eval_turnaround_summary": summarize_evaluation_turnaround_telemetry(
@@ -1287,8 +1305,7 @@ class ExplorerPoolDriver:
                         if probe_pacing is not None
                         else None
                     ),
-                    "free_eval_units_count": len(self.workflow.experiments.free_units()),
-                    "total_eval_units_count": len(self.workflow.experiments.resource_units),
+                    "is_greenfield": self.workflow.is_greenfield_task(),
                     "mature_non_baseline_count": mature_non_baseline_count,
                     "network_reachability": reachability,
                     "seat_independent_external_fetches": own_ext_fetches,
@@ -1304,14 +1321,6 @@ class ExplorerPoolDriver:
                         slot.active_item_id == BASELINE_ID
                         and not self.workflow.checkpoint.target_profile_baseline_calibrated
                         and self.primary_study_owner_slot in (None, slot.slot_index)
-                    ),
-                    "inline_fast_screen_available": (
-                        slot.state == ExplorerStep.IMPLEMENT_AND_PROBE
-                        and slot.active_item_id != BASELINE_ID
-                        and self.workflow.experiments.deterministic.can_run_inline_fast_screen(
-                            slot.active_item_id,
-                            required_units=item.required_units,
-                        )
                     ),
                     "tool": (
                         "submit_exploration_update"
@@ -1525,13 +1534,13 @@ class ExplorerPoolDriver:
         wf = self.workflow
         facts: list[VerifiedFact] = []
         rev = wf.task.current_task
-        intent_path = operator_intent_file_path(wf.session_directory)
+        intent_path = wf.operator_intent_path
         intent_exists = intent_path.is_file()
         if rev is not None:
             sub = rev.task_submission
             goal_line = (
                 f"Active task revision r{rev.revision_number} (`{rev.revision_file_path.resolve()}`; "
-                f"full goal and constraints in `{intent_path.resolve()}`)"
+                f"full goal and constraints in `{intent_path}`)"
                 if intent_exists
                 else f"Task goal: {sub.goal.strip()}"
             )
@@ -1541,7 +1550,6 @@ class ExplorerPoolDriver:
                     fact=(
                         f"{goal_line}\n"
                         f"Workspaces root: `{wf.workspaces_directory.resolve()}` | "
-                        f"Shared directory: `{wf.shared_directory.resolve()}` | "
                         f"Shared cache: `{wf.shared_cache.root.resolve()}`"
                     ),
                 )
@@ -1579,8 +1587,8 @@ class ExplorerPoolDriver:
                 VerifiedFact(
                     source=str(intent_path.resolve()),
                     fact=(
-                        f"Task requirements & user notes (`shared/operator_intent.md`, "
-                        f"sha256=`{digest}`, {size_bytes:,} bytes). Read `{intent_path.resolve()}` "
+                        f"Task requirements & user notes (`operator_intent.md`, "
+                        f"sha256=`{digest}`, {size_bytes:,} bytes). Read `{intent_path}` "
                         "in full on Turn 1 before selecting or implementing a direction."
                     ),
                 )
@@ -1597,10 +1605,6 @@ class ExplorerPoolDriver:
             (
                 wf.reference_landmarks_path,
                 "Calibrated external reference landmarks (`reference_landmarks.json`)",
-            ),
-            (
-                wf.runbook_path,
-                "Verified hardware units, locks & canonical commands (`experiment_runbook.md`)",
             ),
             (
                 wf.frontier_brief_path,
@@ -1900,7 +1904,6 @@ class ExplorerPoolDriver:
             or self.baseline_claim_owner_slot is not None
             or self._pending_directions_count() > 0
             or self.workflow.experiments.fifo_queue
-            or self.workflow.experiments.active_leases
         ):
             return False
         desired = max(1, min(self.desired_active_slots(), len(self.slots)))
@@ -1981,8 +1984,8 @@ class ExplorerPoolDriver:
                 coalesce_key="all_slots_parked_impasse",
                 summary=(
                     f"{blocker}. All active Explorer slots remain parked even after "
-                    "`restudy_impasse`; inspect `shared/target_profile.md`, `knowledge/index.md`, "
-                    "`shared/experiment_runbook.md`, and recent raw `artifacts/` to verify "
+                    "`restudy_impasse`; inspect `target_profile.md`, `knowledge/index.md`, "
+                    "and recent raw `artifacts/` to verify "
                     "whether evaluation budgets, hardware concurrency, baseline floor, or "
                     "task constraints are blocking further progress."
                 ),
@@ -2003,6 +2006,14 @@ class ExplorerPoolDriver:
         allow_parallel_cold_start_baseline = (
             not self.workflow.reference_sessions and self.workflow.authorized_explorer_slots() >= 2
         )
+
+        # Greenfield opening: Explorer-1 builds minimal runnable `#0` first before peers fan out.
+        if self.workflow.is_greenfield_task() and not has_base:
+            if self.baseline_claim_owner_slot in (None, slot.slot_index):
+                self.baseline_claim_owner_slot = slot.slot_index
+                slot.state = ExplorerStep.PREPARE_BASELINE
+                return True
+            return False
 
         # Stage 1: Cold-start `target_profile.md` overlapped with `#0` bring-up when `slots >= 2`.
         if not self.workflow.target_profile_path.is_file() and not self.workflow.reference_sessions:
@@ -2133,7 +2144,6 @@ class ExplorerPoolDriver:
             self.workflow.request_report_refresh()
 
         if verdict.approved:
-            prior_status = item.status
             mature_updates: dict[str, Any] = {
                 "status": "mature",
                 "adopted_conditions": [] if is_base else list(verdict.adopted_conditions),
@@ -2149,7 +2159,6 @@ class ExplorerPoolDriver:
                 self.workflow.refresh_baseline_profile_calibration()
             self.workflow.notify_knowledge_curation_progress()
 
-            promoted_item = self.workflow.exploration_pool.get(eid)
             await asyncio.to_thread(self.workflow.refresh_codebase_hotspots)
             is_closeout_candidate = bool(
                 check.stop_confirmation is not None or (is_finish and not is_base)
@@ -2172,7 +2181,6 @@ class ExplorerPoolDriver:
                     else verdict.reason
                 )
                 self.workflow.checkpoint.pending_closeout_candidate_id = eid
-                self.workflow.checkpoint.pending_closeout_hook_due = True
                 self.workflow.checkpoint.pending_stop_condition = stop_cond_txt
                 self.workflow.checkpoint.pending_stop_evidence = stop_ev_txt
                 self.workflow.checkpoint.pending_closeout_is_finish = bool(is_finish)
@@ -2193,11 +2201,6 @@ class ExplorerPoolDriver:
                     ),
                 )
             else:
-                await self.workflow.promotion_hooks.schedule_or_await(
-                    promoted_item,
-                    prior_status=prior_status,
-                    wait=is_closeout_candidate,
-                )
                 if is_closeout_candidate:
                     await self.workflow.knowledge_live_sidecar.flush_tail_before_closeout()
                     rev = self.workflow.task.current_task
@@ -2484,7 +2487,6 @@ class ExplorerPoolDriver:
         reusable_contributions: Sequence[str] | None = None,
     ) -> ExplorerStep:
         """Promote an unmodified `#0` baseline measured by `Experimenter` directly to `mature`."""
-        prior_status = item.status
         mature_updates: dict[str, Any] = {
             "status": "mature",
             "adopted_conditions": [],
@@ -2497,13 +2499,7 @@ class ExplorerPoolDriver:
         self.workflow.exploration_pool.update(BASELINE_ID, mature_updates)
         self.workflow.checkpoint.baseline_settled = True
         self.workflow.refresh_baseline_profile_calibration()
-        promoted_item = self.workflow.exploration_pool.get(BASELINE_ID)
         await asyncio.to_thread(self.workflow.refresh_codebase_hotspots)
-        await self.workflow.promotion_hooks.schedule_or_await(
-            promoted_item,
-            prior_status=prior_status,
-            wait=False,
-        )
         if (
             self.workflow.is_resident_coordinator_enabled()
             and not self.workflow.watchdog_sidecar_running
@@ -2767,7 +2763,7 @@ class ExplorerPoolDriver:
                         ),
                     )
                 )
-        hotspots_path = self.workflow.shared_directory / "codebase_hotspots.md"
+        hotspots_path = self.workflow.session_directory / "codebase_hotspots.md"
         if hotspots_path.is_file():
             facts.append(
                 VerifiedFact(
@@ -3379,9 +3375,7 @@ class ExplorerPoolDriver:
                     required_family=peer_family,
                 ):
                     return True
-        return bool(self.workflow.experiments.active_leases) or bool(
-            self.workflow.experiments.fifo_queue
-        )
+        return bool(self.workflow.experiments.fifo_queue)
 
     async def _retire_slot_agent_if_over_quota(
         self,

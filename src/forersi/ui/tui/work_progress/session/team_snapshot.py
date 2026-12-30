@@ -55,7 +55,6 @@ from forersi.ui.tui.work_progress.session.node_timing import (
     resolve_node_phase_timings,
     resolve_provisional_elapsed_seconds,
 )
-from forersi.workflow_runtimes.evaluation.ladder import AUTO_EVAL_AGENT_NAME
 from forersi.workflow_runtimes.exploration_pool import ExplorationItem, SessionProgress
 from forersi.workflow_runtimes.handoffs.roster import reconcile_checkpoint_seat_rosters
 
@@ -302,9 +301,6 @@ def build_agent_team_snapshot(
     slot_meta: dict[str, tuple[str | None, str | None]] = {}
     experimenter_items: dict[str, list[str]] = {}
     experimenter_units: dict[str, list[str]] = {}
-    interrupted_by_experimenter: dict[str, list[str]] = {}
-    deterministic_contract_active = False
-    deterministic_fault_reason: str | None = None
     pending_conclusion_ids: list[str] = []
     pending_slots = 0
     saved_members: dict[tuple[str, str], tuple[str, str]] = (
@@ -375,13 +371,6 @@ def build_agent_team_snapshot(
                     dst = str(link.get("to_workgroup") or "").strip()
                     if src and dst and (src, dst) not in active_links:
                         active_links.append((src, dst))
-        if raw_states.get("deterministic_contract_active") is True:
-            deterministic_contract_active = True
-        if (
-            isinstance(raw_df := raw_states.get("deterministic_fault_reason"), str)
-            and raw_df.strip()
-        ):
-            deterministic_fault_reason = raw_df.strip()
         if isinstance(raw_leases := raw_states.get("hardware_leases"), list):
             for lease in raw_leases:
                 if not isinstance(lease, Mapping):
@@ -392,10 +381,6 @@ def build_agent_team_snapshot(
                 if not agent_name:
                     continue
                 lid = str(lease.get("item_id") or "").strip()
-                if bool(lease.get("interrupted")) and lid:
-                    int_bucket = interrupted_by_experimenter.setdefault(agent_name, [])
-                    if lid not in int_bucket:
-                        int_bucket.append(lid)
                 if lid and lid not in standby_ids and not bool(lease.get("co_lease_standby")):
                     id_bucket = experimenter_items.setdefault(agent_name, [])
                     if lid not in id_bucket:
@@ -666,15 +651,6 @@ def build_agent_team_snapshot(
                         and str(pub_id) not in pending_conclusion_ids
                     ):
                         pending_conclusion_ids.append(str(pub_id))
-        if isinstance(det_ckpt := raw_checkpoint.get("deterministic_scheduler"), Mapping):
-            if det_ckpt.get("contract") is not None:
-                deterministic_contract_active = True
-            if (
-                deterministic_fault_reason is None
-                and isinstance(ck_df := det_ckpt.get("fault_reason"), str)
-                and ck_df.strip()
-            ):
-                deterministic_fault_reason = ck_df.strip()
         if isinstance(runs := raw_checkpoint.get("interrupted_runs"), Mapping):
             for item_id_key, run_val in runs.items():
                 if not isinstance(run_val, Mapping):
@@ -684,10 +660,6 @@ def build_agent_team_snapshot(
                 if not agent_name:
                     continue
                 eid_str = str(item_id_key)
-                if bool(run_val.get("interrupted")) and eid_str:
-                    int_bucket = interrupted_by_experimenter.setdefault(agent_name, [])
-                    if eid_str not in int_bucket:
-                        int_bucket.append(eid_str)
                 if eid_str not in standby_ids:
                     id_bucket = experimenter_items.setdefault(agent_name, [])
                     if eid_str not in id_bucket:
@@ -1236,54 +1208,6 @@ def build_agent_team_snapshot(
                     False,
                 )
             )
-
-    auto_item_ids, auto_units, auto_monitoring = resolve_exp_leases(AUTO_EVAL_AGENT_NAME)
-    auto_interrupted = tuple(interrupted_by_experimenter.get(AUTO_EVAL_AGENT_NAME, ()))
-    auto_measured = measured_by_experimenter.get(AUTO_EVAL_AGENT_NAME, 0)
-    if ("experimenters", AUTO_EVAL_AGENT_NAME) not in seen and (
-        deterministic_contract_active
-        or bool(auto_item_ids)
-        or bool(auto_units)
-        or bool(auto_interrupted)
-        or auto_measured > 0
-    ):
-        seen.add(("experimenters", AUTO_EVAL_AGENT_NAME))
-        has_live_members = any(
-            is_live and existing.state not in ("paused", "retired", "completed")
-            for existing, is_live in unconsolidated
-        )
-        auto_interrupted_set = set(auto_interrupted)
-        auto_running_ids = tuple(eid for eid in auto_item_ids if eid not in auto_interrupted_set)
-        if not has_live_members and not isinstance(raw_states, Mapping):
-            auto_state = "paused"
-            auto_step: str | None = "cleanup_unconfirmed" if auto_interrupted else None
-        elif auto_running_ids:
-            auto_state = "running" if has_live_members else "paused"
-            auto_step = "run_experiment"
-        elif auto_interrupted:
-            auto_state = "waiting" if has_live_members else "paused"
-            auto_step = "cleanup_unconfirmed"
-        elif deterministic_fault_reason:
-            auto_state = "paused"
-            auto_step = None
-        else:
-            auto_state = "sleeping" if has_live_members else "paused"
-            auto_step = None
-        unconsolidated.append(
-            (
-                AgentMemberSnapshot(
-                    workgroup="experimenters",
-                    agent=AUTO_EVAL_AGENT_NAME,
-                    role="Experimenter",
-                    state=auto_state,
-                    step=auto_step,
-                    item_ids=auto_item_ids,
-                    leased_units=auto_units,
-                    monitoring_gpu=auto_monitoring or bool(auto_units),
-                ),
-                has_live_members,
-            )
-        )
 
     members, seat_alias_map, consolidated_reports = _consolidate_logical_seats(
         unconsolidated,

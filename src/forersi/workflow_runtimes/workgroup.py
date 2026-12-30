@@ -597,10 +597,13 @@ class Workgroups(Mapping[str, Workgroup]):
         self.workgroups_by_name = {self.global_workgroup.workgroup_name: self.global_workgroup}
 
     def _resolve_messages_directory(self) -> Path | None:
-        """Return `<team_root>/shared/messages` so restored worker mail verifies 1-to-1 provenance."""
+        """Return `<team_root>/runtime/messages` (falling back to legacy `shared/messages`) for 1-to-1 mail provenance."""
         with suppress(Exception):
             root_wf = self.workflow.team_root_workflow()
             shared_docs = getattr(root_wf, "shared_docs", None)
+            messages_dir = getattr(shared_docs, "messages_directory", None)
+            if isinstance(messages_dir, Path):
+                return messages_dir
             shared_dir = getattr(shared_docs, "directory", None)
             if isinstance(shared_dir, Path):
                 return shared_dir / MESSAGES_DIR_NAME

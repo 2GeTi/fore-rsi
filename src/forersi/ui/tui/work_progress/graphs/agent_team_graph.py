@@ -76,7 +76,6 @@ from forersi.ui.tui.work_progress.session.team_snapshot import (
     partition_team_workgroups,
     route_bus_wire,
 )
-from forersi.workflow_runtimes.evaluation.ladder import AUTO_EVAL_AGENT_NAME
 
 if TYPE_CHECKING:
     from forersi.ui.tui.work_progress.graphs.sidecar_graphs import TeamContextCard
@@ -1011,8 +1010,6 @@ class AgentTeamGraph(VirtualizedCardCanvas[TeamPlacedCard]):
 
     def _resolve_logical_seat_parts(self, member: AgentMemberSnapshot) -> tuple[str, str]:
         """Return `(base_seat_name, shift_tag)` for consolidated multi-generation seats."""
-        if member.agent == AUTO_EVAL_AGENT_NAME:
-            return (self.app.tr("0-token eval"), "")
         if member.generation <= 1:
             return (member.agent, "")
         prefix, seat, _ = parse_member_seat_and_generation(member.agent)
@@ -1140,18 +1137,14 @@ class AgentTeamGraph(VirtualizedCardCanvas[TeamPlacedCard]):
             member.effort,
             max_cells=max(8, width - 5),
         )
-        base_glyph = (
-            "!"
-            if member.step == "cleanup_unconfirmed"
-            else {
-                "failed": "✕",
-                "auth_required": "!",
-                "quota_exhausted": "!",
-                "paused": "‖",
-                "retired": "○",
-                "completed": "✓",
-            }.get(eff_state, "○")
-        )
+        base_glyph = {
+            "failed": "✕",
+            "auth_required": "!",
+            "quota_exhausted": "!",
+            "paused": "‖",
+            "retired": "○",
+            "completed": "✓",
+        }.get(eff_state, "○")
 
         def build_interior(spinner: str | None) -> list[Text]:
             glyph = spinner if (spinner is not None and working) else base_glyph
@@ -1168,14 +1161,6 @@ class AgentTeamGraph(VirtualizedCardCanvas[TeamPlacedCard]):
                 status_row = padded_card_line(left_status, width)
             return [top_line, status_row]
 
-        if member.agent == AUTO_EVAL_AGENT_NAME:
-            if self.app.language == "zh":
-                header_right = "0-token ↗" if member.item_ids else "0-token"
-            else:
-                header_right = "↗" if member.item_ids else ""
-        else:
-            header_right = f"{model_tag} ↗" if model_tag else "↗"
-
         baked = bake_comet_box(
             width=width,
             height=_TEAM_CARD_HEIGHT,
@@ -1185,7 +1170,7 @@ class AgentTeamGraph(VirtualizedCardCanvas[TeamPlacedCard]):
             working=working,
             interior_builder=build_interior,
             header_left="",
-            header_right=header_right,
+            header_right=f"{model_tag} ↗" if model_tag else "↗",
             header_right_style="dim",
         )
         return TeamPlacedCard(
@@ -1586,7 +1571,6 @@ class AgentTeamGraph(VirtualizedCardCanvas[TeamPlacedCard]):
             and (eff_state == "waiting" or (member.monitoring_gpu and bool(active_ids)))
         )
         is_sleeping = live and not working and not is_waiting and eff_state == "sleeping"
-        cleanup_alert = member.step == "cleanup_unconfirmed" and not completed
         color, muted, name_style, status_style = self._resolve_member_card_visual(
             eff_state,
             live=live,
@@ -1596,9 +1580,8 @@ class AgentTeamGraph(VirtualizedCardCanvas[TeamPlacedCard]):
             else None,
             is_sleeping=is_sleeping,
             ready_color=COLOR_GREEN,
-            alert_override=cleanup_alert,
         )
-        is_paused = eff_state == "paused" and not cleanup_alert
+        is_paused = eff_state == "paused"
         probe_left = self._format_member_name_cell(
             member,
             name_style=name_style,
@@ -1610,9 +1593,8 @@ class AgentTeamGraph(VirtualizedCardCanvas[TeamPlacedCard]):
         units_str = ", ".join(member.leased_units)
         if units_str and cell_len(units_str) > 12:
             units_str = units_str[:11].rstrip("_-") + "…"
-        accent_color = COLOR_AMBER if cleanup_alert else COLOR_SKY
-        chip_color = "dim" if muted else (COLOR_SLATE if is_paused else accent_color)
-        badge_color = "dim" if muted else (COLOR_SLATE if is_paused else f"bold {accent_color}")
+        chip_color = "dim" if muted else (COLOR_SLATE if is_paused else COLOR_SKY)
+        badge_color = "dim" if muted else (COLOR_SLATE if is_paused else f"bold {COLOR_SKY}")
         inner_budget = max(12, width - 4)
         right_chip = Text(no_wrap=True)
         units_on_top = bool(
@@ -1839,7 +1821,7 @@ class AgentTeamGraph(VirtualizedCardCanvas[TeamPlacedCard]):
         item_tag = ", ".join(f"#{eid}" for eid in active_ids) if active_ids else ""
         if eff_state == "running":
             study_label = (
-                self.app.tr("Preparing cluster & runbook…")
+                self.app.tr("Preparing eval environment…")
                 if member.workgroup == "experimenters"
                 else (
                     self.app.tr("Auditing codebase & eval rules…")
@@ -1951,8 +1933,6 @@ class AgentTeamGraph(VirtualizedCardCanvas[TeamPlacedCard]):
                 return f"{label} ({sub_note})"
             return label
 
-        if member.step == "cleanup_unconfirmed" and not completed:
-            return self.app.tr("Experiment cleanup unconfirmed")
         if eff_state == "auth_required":
             if member.workgroup == "global" and self.snapshot.auth_required_harnesses:
                 return self.app.tr("Sign in required ({harnesses})").format(

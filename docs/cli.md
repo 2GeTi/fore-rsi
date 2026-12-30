@@ -169,15 +169,18 @@ Each local session stores its deliverables and runtime checkpoints under `<outpu
 
 ```text
 <output-dir>/<session>/
-├── report.md        # Live summary of metrics, costs, and exploration nodes
-├── report_assets/   # Generated SVG and PNG progress charts
-├── explorations/    # Node records, frontier_brief.md, and lineage.sqlite3
-├── workspaces/      # Isolated Git checkouts per candidate branch
-├── knowledge/       # Verified 9-section domain articles curated in this session
-├── shared/          # Intent, codebase_hotspots.md, target profile, runbook, inbox
-├── watchdog/        # Published Watchdog review reports and published.json index
-├── subworkflows/    # Attached sidecars and child subflows (inner rsi-default is sibling)
-└── runtime/         # State, heritage archives, registers, tool_outputs, logs, checkpoints
+├── operator_intent.md       # Active task requirements and user directives
+├── target_profile.md        # Bottleneck profile and capability bounds
+├── reference_landmarks.json # Calibrated external reference benchmarks
+├── codebase_hotspots.md     # Cross-language symbol span map (Lstart-Lend)
+├── report.md                # Live summary of metrics, costs, and exploration nodes
+├── report_assets/           # Generated SVG and PNG progress charts
+├── explorations/            # Node records, frontier_brief.md, and lineage.sqlite3
+├── workspaces/              # Isolated Git checkouts per candidate branch
+├── knowledge/               # Verified 9-section domain articles curated in this session
+├── watchdog/                # Published Watchdog review reports and published.json index
+├── subworkflows/            # Attached sidecars and child subflows (inner rsi-default is sibling)
+└── runtime/                 # eval/workers/<seat>/, private_eval/, messages/, heritage, logs, checkpoints
 ```
 
 Shared user-level files outside individual sessions live in standard OS directories (`~/.config/forersi/` and `~/.local/state/forersi/` on Linux and macOS; `%APPDATA%\forersi` and `%LOCALAPPDATA%\forersi` on Windows):

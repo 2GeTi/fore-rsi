@@ -136,7 +136,6 @@ from forersi.ui.tui.work_progress.session.team_snapshot import (
     build_node_status_projection,
     item_matches_provisional_seat,
 )
-from forersi.workflow_runtimes.evaluation.ladder import AUTO_EVAL_AGENT_NAME
 from forersi.workflow_runtimes.exploration_pool import (
     ExplorationItem,
     ExplorationPool,
@@ -1556,8 +1555,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         if not focused and resolved_subwf:
             await self.action_open_inner_session(resolved_subwf)
         elif not focused and fallback_item_id:
-            target_tab = "experiments-tab" if agent == AUTO_EVAL_AGENT_NAME else "proposal-tab"
-            await self.action_jump_to_node(fallback_item_id, target_tab)
+            await self.action_jump_to_node(fallback_item_id, "proposal-tab")
 
     async def activate_team_context_action(self, action_token: str) -> None:
         """Handle clicks on upstream/downstream `TeamContextCard`s in sidecar `AgentTeamGraph`s."""
@@ -1747,7 +1745,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         )
 
     async def action_toggle_shared_entry(self, entry_key: str) -> None:
-        """Expand or collapse one shared profile, runbook, or benchmark script inside `ProgressDetails`."""
+        """Expand or collapse one session brief or shared artifact inside `ProgressDetails`."""
         entry = next((e for e in self.shared_entries if e.key == entry_key), None)
         currently_open = (
             self.details.is_shared_entry_expanded(entry)

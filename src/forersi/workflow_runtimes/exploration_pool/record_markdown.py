@@ -296,6 +296,25 @@ def progress_markdown(item: ExplorationItem) -> str:
                 f"- `{target.condition} / {target.metric}`: {exp_clause}"
                 f"({target.unit}; {target.direction} is better)\n"
             )
+    explorer_results = item.results_for_viewer("explorer")
+    if explorer_results:
+        sections.append("\n## Experiment results\n\n")
+        for rec in explorer_results:
+            bits: list[str] = []
+            if rec.metrics:
+                bits.append("metrics: " + ", ".join(f"{k}={v:g}" for k, v in rec.metrics.items()))
+            if rec.checks:
+                bits.append(
+                    "checks: "
+                    + ", ".join(f"{k}={'pass' if ok else 'fail'}" for k, ok in rec.checks.items())
+                )
+            if rec.elapsed_seconds is not None:
+                bits.append(f"elapsed: {rec.elapsed_seconds:.1f}s")
+            if rec.summary:
+                bits.append(rec.summary)
+            if rec.artifacts:
+                bits.append("artifacts: " + ", ".join(f"`{p}`" for p in rec.artifacts))
+            sections.append(f"- `[{rec.label}]`: {'; '.join(bits) or 'recorded'}\n")
     if item.measurements:
         sections.append("\n## Measurements\n\n")
         for measurement in item.measurements:
@@ -485,9 +504,7 @@ def _render_record_markdown_at_scale(item: ExplorationItem, *, scale: float) -> 
             for path, is_disproved in resolved_kb_refs[:kb_cap]
         )
         more_kb = (
-            f" (+{len(resolved_kb_refs) - kb_cap} more)"
-            if len(resolved_kb_refs) > kb_cap
-            else ""
+            f" (+{len(resolved_kb_refs) - kb_cap} more)" if len(resolved_kb_refs) > kb_cap else ""
         )
         meta_lines.append(f"- Knowledge references: {kb_txt}{more_kb}")
     norm_analysis = " ".join((item.analysis_summary or "").split())
@@ -553,8 +570,10 @@ def _render_record_markdown_at_scale(item: ExplorationItem, *, scale: float) -> 
             eval_parts.append(f"```sh\n{cmds_txt}\n```")
         blocks.append("\n\n".join(eval_parts))
 
+    explorer_results = item.results_for_viewer("explorer")
     has_outcome = bool(
         item.measurements
+        or explorer_results
         or item.analysis_summary
         or item.experiment_summary
         or item.causal_notes
@@ -562,6 +581,40 @@ def _render_record_markdown_at_scale(item: ExplorationItem, *, scale: float) -> 
     )
     if has_outcome:
         out_parts = ["## Outcome & Causal Notes"]
+        if explorer_results:
+            res_cap = 6 if scale >= 0.5 else 4
+            r_lines: list[str] = []
+            for rec in explorer_results[:res_cap]:
+                bits: list[str] = []
+                if rec.metrics:
+                    bits.append(
+                        "metrics: " + ", ".join(f"{k}={v:g}" for k, v in rec.metrics.items())
+                    )
+                if rec.checks:
+                    bits.append(
+                        "checks: "
+                        + ", ".join(
+                            f"{k}={'pass' if ok else 'fail'}" for k, ok in rec.checks.items()
+                        )
+                    )
+                if rec.elapsed_seconds is not None:
+                    bits.append(f"elapsed: {rec.elapsed_seconds:.1f}s")
+                if rec.summary:
+                    bits.append(
+                        _clip_prose_bytes(rec.summary, max_bytes=max(80, round(180 * scale)))
+                    )
+                if rec.artifacts:
+                    art_txt = ", ".join(
+                        f"`{_clip_prose_bytes(p, max_bytes=max(48, round(80 * scale)))}`"
+                        for p in rec.artifacts[:3]
+                    )
+                    bits.append(f"artifacts: {art_txt}")
+                r_lines.append(f"- Result `[{rec.label}]`: {'; '.join(bits) or 'recorded'}")
+            if len(explorer_results) > res_cap:
+                r_lines.append(
+                    f"- (+{len(explorer_results) - res_cap} more objective experiment results in `lineage.sqlite3`)"
+                )
+            out_parts.append("\n".join(r_lines))
         if item.measurements:
             meas_cap = 6 if scale >= 0.5 else 4
             m_lines: list[str] = []

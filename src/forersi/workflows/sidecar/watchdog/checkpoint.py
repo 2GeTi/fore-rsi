@@ -330,10 +330,13 @@ class SidecarWatchdogCheckpoint(LeadCheckerCheckpoint):
     ) -> None:
         """Append one completed check-in sample while keeping `checkin_history` bounded."""
         if is_reflection:
-            self.reflection_count = max(
-                self.reflection_count,
-                sum(1 for sample in self.checkin_history if sample.is_reflection),
-            ) + 1
+            self.reflection_count = (
+                max(
+                    self.reflection_count,
+                    sum(1 for sample in self.checkin_history if sample.is_reflection),
+                )
+                + 1
+            )
             self.last_reflection_review_number = max(
                 self.last_reflection_review_number,
                 review_number,
@@ -860,7 +863,7 @@ def reconcile_pending_interventions(
         else:
             followups.append(
                 f"Check-in #{rec.review_number} escalation to `Coordinator` "
-                f'("{rec.directive_summary}"): check `shared/operator_intent.md` '
+                f'("{rec.directive_summary}"): check `operator_intent.md` '
                 "for any updated task arbitration."
             )
     return followups, still_open

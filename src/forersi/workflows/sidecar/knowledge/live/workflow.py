@@ -22,7 +22,11 @@ from forersi.workflow_runtimes.exploration_pool import (
     ExplorationItem,
     ExplorationPool,
 )
-from forersi.workflow_runtimes.knowledge.shared_docs import probe_network_reachability
+from forersi.workflow_runtimes.knowledge.shared_docs import (
+    TARGET_PROFILE_FILENAME,
+    probe_network_reachability,
+    resolve_session_brief_path,
+)
 from forersi.workflow_runtimes.monitoring.status_header import resolve_cache_subdirs
 from forersi.workflow_runtimes.types import WorkflowState
 from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
@@ -261,8 +265,8 @@ class SidecarKnowledgeLiveWorkflow(
                 "primary_node_lines": primary_lines,
                 "record_claim_lines": record_lines,
                 "active_teammates": teammates,
-                "target_profile_exists": (
-                    target_session / "shared" / "target_profile.md"
+                "target_profile_exists": resolve_session_brief_path(
+                    target_session, TARGET_PROFILE_FILENAME
                 ).is_file(),
             },
             register_lines=tuple(register_lines),

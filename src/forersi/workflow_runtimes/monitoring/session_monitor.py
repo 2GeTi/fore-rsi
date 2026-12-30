@@ -64,7 +64,12 @@ from forersi.workflow_runtimes.handoffs.briefing import (
     read_kick_respawn_counts,
     read_planned_rotation_counts,
 )
-from forersi.workflow_runtimes.knowledge.shared_docs import SHARED_DIR_NAME
+from forersi.workflow_runtimes.knowledge.shared_docs import (
+    OPERATOR_INTENT_FILENAME,
+    TARGET_PROFILE_FILENAME,
+    UPSTREAM_GRADUATION_FILENAME,
+    resolve_session_brief_path,
+)
 from forersi.workflow_runtimes.monitoring.activity_pulse import (
     InFlightPulseMonitor,
     InFlightWakeCriteria,
@@ -703,10 +708,11 @@ def capture_session_snapshot(output_dir: Path, session_ref: str) -> SessionSnaps
     settled_worker_turns = read_cached_settled_worker_turns(session_dir)
 
     counters = read_cached_pool_counters(session_dir)
-    shared_dir = session_dir / SHARED_DIR_NAME
-    target_profile_ready = (shared_dir / "target_profile.md").is_file()
-    experiment_runbook_ready = (shared_dir / "experiment_runbook.md").is_file()
-    graduation_path = shared_dir / "upstream_graduation.md"
+    target_profile_ready = resolve_session_brief_path(
+        session_dir, TARGET_PROFILE_FILENAME
+    ).is_file()
+    experiment_runbook_ready = False
+    graduation_path = resolve_session_brief_path(session_dir, UPSTREAM_GRADUATION_FILENAME)
     upstream_graduation_bytes = 0
     if graduation_path.is_file():
         with suppress(OSError):
@@ -1294,7 +1300,7 @@ def build_monitored_session_context(
             for p in raw_paths
             if isinstance(p, str)
         ]
-        intent_file = (session_dir / "shared" / "operator_intent.md").resolve()
+        intent_file = resolve_session_brief_path(session_dir, OPERATOR_INTENT_FILENAME)
         disk_free_gib: float | None = None
         with suppress(OSError):
             disk_free_gib = round(shutil.disk_usage(session_dir).free / (1024**3), 2)

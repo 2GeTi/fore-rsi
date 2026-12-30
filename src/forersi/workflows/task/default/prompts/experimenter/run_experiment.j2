@@ -3,48 +3,22 @@ SPDX-License-Identifier: Apache-2.0
 SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 #}
 
-{% set is_menu = menu_mode | default(false) %}
-{% set claim_fn = claim_tool | default("claim_experiment") %}
-{% set return_fn = return_tool | default("return_queued_experiment") %}
-{% set release_fn = release_tool | default("release_interrupted_lease") %}
-{% if is_menu %}
-Triage, claim, and launch from the pending queue ({{ menu_entries | length }} queued, {{ free_units | length }} free unit(s)).
-{% elif (assigned_entries | length) == 1 %}
-Measure assigned item `#{{ assigned_entries[0].exploration_item.exploration_id }}` ({{ assigned_entries[0].exploration_item.name }}).
-{% else %}
-Measure {{ assigned_entries | length }} assigned item(s) across your leased units.
+Your working directory: `{{ eval_worker_dir }}` (peers can read it; never overwrite peers' files).
+{% if peer_experimenters %}- Peer Experimenters (coordinate machines/batches directly via `send_team_message(scope="member", target="experimenters/<seat>")`): {% for p in peer_experimenters %}`{{ p.seat }}` (`{{ p.dir }}`){% if not loop.last %}, {% endif %}{% endfor %}.
+{% endif %}- Hidden holdout dir (Experimenter/Checker/Watchdog only, never leak raw items to Explorer): `{{ private_eval_dir }}`.
+{% if checkin_note %}- Check-in timer fired: {{ checkin_note }}
+{% endif %}{% if comparison_catalog %}- Current scoreboard: {{ comparison_catalog | human_catalog }}.
+{% endif %}{% block extra_run_context %}{% endblock %}
+{% if queue_entries %}### Open Evaluation Queue ({{ queue_entries | length }} candidate{{ 's' if (queue_entries | length) != 1 else '' }})
+{% for entry in queue_entries %}- `#{{ entry.candidate_id }}` ({{ entry.name }}) [status: `{{ entry.status }}`, requested: `{{ entry.requested_label }}`]: author `{{ entry.author or "?" }}`, parents {{ entry.parents | human_list(prefix="#", code=true) }}
+  Workspace (read-only): `{{ entry.code_workspace_path }}` | Artifacts: `{{ entry.artifacts_directory }}` | Record: `{{ entry.record_path }}`
+{% if entry.experiment_spec %}  Spec: {{ entry.experiment_spec }}
+{% endif %}{% endfor %}{% else %}No new candidates are currently queued. Check any running background jobs or inbox messages.
 {% endif %}
-
-{% block extra_run_context %}{% endblock %}- Units: free={{ free_units | human_list(empty="none", code=true) }}; active leases={{ allocations | human_runs }}.
-{% if active_experiments %}- Your active runs: {{ active_experiments | human_runs }}.
-{% endif %}{% if peer_active_experiments %}- Peer active runs: {{ peer_active_experiments | human_runs }}.
-{% endif %}{% if queued_experiments %}- Queued in pool: {{ queued_experiments | human_list(prefix="#", code=true) }}.
-{% endif %}{% if eval_turnaround_summary is defined and eval_turnaround_summary %}- Turnaround economics: {{ eval_turnaround_summary }}.
-{% endif %}{% if comparison_catalog %}- Current scores: {{ comparison_catalog | human_catalog }}.
-{% endif %}
-{% if is_menu %}
-### Queued Candidates Ready for Triage or Claim{% if ready_peer_experimenter_groups is defined and ready_peer_experimenter_groups > 0 %} (fair share up to `{{ recommended_batch_limit | default(2) }}` across `{{ ready_peer_experimenter_groups }}` idle peer group(s)){% elif recommended_batch_limit is defined %} (recommended co-leased batch up to `{{ recommended_batch_limit }}`){% endif %}
-{% for entry in menu_entries %}
-{% set topo_key = entry.topology_key if (entry.topology_key is defined and entry.topology_key) else "" -%}
-- `#{{ entry.exploration_item.exploration_id }}` ({{ entry.exploration_item.name }}){% if entry.evaluation_mode %} [mode `{{ entry.evaluation_mode }}`{% if topo_key and topo_key != "default" %}, topology `{{ topo_key }}`{% endif %}]{% elif topo_key and topo_key != "default" %} [topology `{{ topo_key }}`]{% endif %}: needs {{ entry.exploration_item.required_units }} unit(s); author: {{ entry.exploration_item.explorer_name or "?" }}{% if entry.exploration_item.explorer_model %} ({{ entry.exploration_item.explorer_model }}){% endif %}; parents: {{ entry.exploration_item.parent_exploration_ids | human_list(prefix="#", code=true) }}{% if entry.superseded_parents %} ({{ entry.superseded_parents }}){% endif %}{% if entry.declared_expected_summary is defined and entry.declared_expected_summary %}; expected: {{ entry.declared_expected_summary }}{% endif %}
-  Checkout: `{{ entry.exploration_item.code_workspace_path }}` | Record: `{{ entry.exploration_record_path }}` | Node dir: `{{ entry.item_directory }}` | Report JSON: `{{ entry.report_path }}` | Artifacts: `{{ entry.artifacts_directory }}`
-{% endfor %}
-{% else %}
-{% for entry in assigned_entries %}
-### Assigned Item `#{{ entry.exploration_item.exploration_id }}` ({{ entry.exploration_item.name }})
-- Read-only checkout: `{{ entry.exploration_item.code_workspace_path }}` | Artifacts: `{{ entry.artifacts_directory }}` | Record: `{{ entry.exploration_record_path }}` | Report JSON: `{{ entry.report_path }}`
-- Parents: {{ entry.exploration_item.parent_exploration_ids | human_list(prefix="#", code=true) }} | Ancestors: {{ entry.ancestor_ids | human_list(prefix="#", code=true) }}{% if entry.declared_expected_summary is defined and entry.declared_expected_summary %} | Expected: {{ entry.declared_expected_summary }}{% endif %}
-- Units: needs {{ entry.exploration_item.required_units }}, leased {{ entry.leased_units | human_list(empty="none", code=true) }} ({{ entry.resource_grant }})
-{% if entry.resumed_interrupted %}- Resuming after interruption{% if entry.interrupted_note %} (`{{ entry.interrupted_note }}`){% endif %}{% if entry.cleanup_command %} (cleanup: `{{ entry.cleanup_command }}`){% endif %}{% if entry.last_cleanup_status %} (last: `{{ entry.last_cleanup_status }}`){% endif %}: check live processes and `artifacts/`; re-track if healthy, settle if done, or clean and call `{{ release_fn }}`.
-{% endif %}- Experiment specification:
-{{ entry.exploration_item.experiment_spec }}
-{% endfor %}
-{% endif %}
-
 {% block domain_execution_rules %}{% endblock %}
 {% include "principles/periodic_principles_refresh.j2" %}
-Triage and execution branches (explain your choices plainly in visible prose and invoke the matching tool for every {% if is_menu %}claimed, returned, or deferred{% else %}assigned{% endif %} item in this turn):
-- Prune, defer, supersede, or fast-bounce non-`#0` (`diff -ru`, `<15s` probe notes, sink bounds): call `{{ return_fn }}` (`resources_released=true`), clear cleaned interrupted leases via `{{ release_fn }}`, or record capacity wait via `{{ track_tool }}` (`state="waiting_for_capacity"`{% if is_menu %}, or `{{ tool }}` with empty `measurements` if `required_units` exceeds inventory{% endif %}).
-- Baseline `#0` fast path: run `#0`'s command directly, save raw `artifacts/`, write `experiment_report.json`, and call `{{ tool }}` immediately—defer custom `{{ shared_directory }}/` harness wrappers and `on_mature_promoted.py` scripts until after `#0` settles.
-- Short inline run or same-topology co-leased fast-screen / warm batch (`<= ~2-3 min`, without starving free units): {% if is_menu %}group queued candidates sharing the same `topology_key` or dataset setup into one `{{ claim_fn }}(exploration_ids=[...])` batch (omit `resource_ids` to co-lease onto your held unit(s) first rather than running them 1-by-1 cold), {% endif %}pre-check off-lease, run keeping `code_workspace_path` read-only and warm services alive (checking current official docs or upstream Issues/PRs on demand if an unexpected flag/runtime error blocks launch), calibrate any new `#0` `"reference"` baseline via `record_baseline_reference_measurements`, write `experiment_report.json` in `<5s` with exact required keys (`exploration_id`, `experiment_summary`, `resources_released`, `measurements`, `experiment_commands`, `execution_mode`, `startup_load_seconds`, `active_eval_seconds`—never `summary`; include `warm_state_hygiene` on completed non-`#0` `warm_reuse`/`hot_reload` runs), and call `{{ tool }}`.
-- Longer or multi-stage / multi-node run: {% if is_menu %}claim compatible same-topology candidates together via `{{ claim_fn }}(exploration_ids=[...])` (up to `{{ recommended_batch_limit | default(3) }}` items, omitting `resource_ids` to co-lease onto held units first), {% endif %}pre-check off-lease, launch via `"hot_reload"`/`"warm_reuse"` or zero-gap detached `setsid`/`tmux` `"cold_start"` wrappers (0-token deadlock breakers + streaming `artifacts/`), and call `{{ track_tool }}` (`state="running"`, `execution_mode`, milestone-aligned `check_after_seconds`, off-box `cleanup_command`).
+What to do in this turn (explain your observations plainly in visible prose and call the matching tool):
+- Inspect any running background jobs from your check-in note first: check live logs and actual GPU/CPU utilization. Fix recoverable disconnects, or early-stop obvious duds right away to free hardware and report what you observed via `submit_result`.
+- Treat each Explorer's `Spec` as the question and invariants to verify; any suggested command is only a hint, never a binding order. You own the actual execution command, scripts, concurrent batching, tiering, early stopping, and warm reuse: replace slow or redundant commands with a faster equivalent whenever fair, and label any changed slice or protocol with a clear `label` (re-running `#0` under that `label` when needed for fair comparison). Save public outputs in each candidate's `artifacts/` directory and any hidden holdout per-item details strictly inside `{{ private_eval_dir }}` (referenced via `hidden_detail_paths`).
+- Call `submit_result` (pass `result={...}` or batch `results=[...]`) as soon as results are ready to wake Explorer immediately. Call `return_experiment` if a candidate fails to build or crashes before producing usable evaluation output (so Explorer can fix it, including greenfield `#0`).
+- If long background runs are still in progress, call `schedule_checkin(wake_after_seconds=..., note=...)` so you wake up on time to inspect them. If everything is done and idle (or peers are handling remaining items), call `schedule_checkin(wake_after_seconds=0)` after finishing or submitting so you sleep at zero cost.

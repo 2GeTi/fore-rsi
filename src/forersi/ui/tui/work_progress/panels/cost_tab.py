@@ -61,7 +61,6 @@ from forersi.ui.tui.work_progress.session.team_snapshot import (
     OAuthPoolSummarySnapshot,
     format_oauth_pool_family_counts,
 )
-from forersi.workflow_runtimes.evaluation.ladder import AUTO_EVAL_AGENT_NAME
 from forersi.workflow_runtimes.exploration_pool import format_minute_duration, format_seconds
 from forersi.workflow_runtimes.types import BASELINE_ID
 
@@ -436,16 +435,11 @@ def _render_compute_and_host_section(
                     f"bold {COLOR_GREEN}",
                     "bold",
                 )
-                owner_label = (
-                    app.tr("0-token eval")
-                    if slot.active_owner == AUTO_EVAL_AGENT_NAME
-                    else slot.active_owner
-                )
                 lease_bits = [
                     bit
                     for bit in (
                         f"#{slot.active_item_id}" if slot.active_item_id else "",
-                        owner_label,
+                        slot.active_owner,
                     )
                     if bit
                 ]

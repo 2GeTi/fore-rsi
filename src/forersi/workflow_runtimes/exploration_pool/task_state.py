@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING, Literal, cast
 
 from forersi.config import WorkflowConfig
 from forersi.utils.paths import replace_path, write_private_text
+from forersi.workflow_runtimes.knowledge.shared_docs import resolve_session_brief_path
 
 if TYPE_CHECKING:
     from forersi.workflow_runtimes.exploration_pool.task import ReferenceBenchmark
@@ -299,9 +300,12 @@ def write_discovered_landmarks(
     `<session>/shared/reference_landmarks.json` path.
     """
     resolved_session = session_directory.expanduser().resolve()
-    landmarks_path = resolved_session / SHARED_SUBDIR_NAME / REFERENCE_LANDMARKS_FILENAME
+    existing_path = resolve_session_brief_path(resolved_session, REFERENCE_LANDMARKS_FILENAME)
+    landmarks_path = resolve_session_brief_path(
+        resolved_session, REFERENCE_LANDMARKS_FILENAME, for_write=True
+    )
     existing_landmarks, existing_superseded, existing_no_benchmarks = (
-        read_discovered_landmarks_state(landmarks_path)
+        read_discovered_landmarks_state(existing_path)
     )
 
     incoming_landmarks: list[ReferenceLandmark] = []
@@ -382,8 +386,11 @@ def record_checker_falsified_landmarks(
     if not targets:
         return 0
     resolved_session = session_directory.expanduser().resolve()
-    landmarks_path = resolved_session / SHARED_SUBDIR_NAME / REFERENCE_LANDMARKS_FILENAME
-    _, existing_superseded, existing_no_benchmarks = read_discovered_landmarks_state(landmarks_path)
+    existing_path = resolve_session_brief_path(resolved_session, REFERENCE_LANDMARKS_FILENAME)
+    landmarks_path = resolve_session_brief_path(
+        resolved_session, REFERENCE_LANDMARKS_FILENAME, for_write=True
+    )
+    _, existing_superseded, existing_no_benchmarks = read_discovered_landmarks_state(existing_path)
     active_landmarks = read_reference_landmarks(resolved_session)
     if not active_landmarks:
         return 0
@@ -432,7 +439,7 @@ def record_checker_falsified_landmarks(
 def read_no_external_benchmarks_confirmed(session_directory: Path) -> bool:
     """Return `True` when `STUDY_PRIMARY` explicitly confirmed an open problem with zero external benchmarks."""
     resolved_session = session_directory.expanduser().resolve()
-    landmarks_path = resolved_session / SHARED_SUBDIR_NAME / REFERENCE_LANDMARKS_FILENAME
+    landmarks_path = resolve_session_brief_path(resolved_session, REFERENCE_LANDMARKS_FILENAME)
     _, _, no_benchmarks = read_discovered_landmarks_state(landmarks_path)
     return no_benchmarks and not bool(read_reference_landmarks(resolved_session))
 
@@ -440,19 +447,19 @@ def read_no_external_benchmarks_confirmed(session_directory: Path) -> bool:
 def read_reference_landmarks(
     session_directory: Path,
 ) -> tuple[ReferenceLandmark, ...]:
-    """Merge latest `TaskRevision` `reference_benchmarks` with `shared/reference_landmarks.json`.
+    """Merge latest `TaskRevision` `reference_benchmarks` with `reference_landmarks.json`.
 
-    Entries in `shared/reference_landmarks.json` override matching `(condition, metric, label)`
-    drafts from `runtime/task/revision_<N>.json`, and draft entries whose labels appear in
-    `superseded_labels` are excluded. Returns `()` when no external anchors exist.
+    Entries in `reference_landmarks.json` (root or legacy `shared/reference_landmarks.json`)
+    override matching `(condition, metric, label)` drafts from `runtime/task/revision_<N>.json`,
+    and draft entries whose labels appear in `superseded_labels` are excluded.
     """
     resolved_session = session_directory.expanduser().resolve()
     revision_payload = read_latest_task_revision(resolved_session)
     revision_landmarks = (
         parse_reference_landmarks(revision_payload) if revision_payload is not None else ()
     )
-    shared_path = resolved_session / SHARED_SUBDIR_NAME / REFERENCE_LANDMARKS_FILENAME
-    discovered_landmarks, superseded_labels = read_discovered_landmarks_file(shared_path)
+    landmarks_path = resolve_session_brief_path(resolved_session, REFERENCE_LANDMARKS_FILENAME)
+    discovered_landmarks, superseded_labels = read_discovered_landmarks_file(landmarks_path)
 
     if not revision_landmarks and not discovered_landmarks:
         return ()

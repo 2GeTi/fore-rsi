@@ -169,15 +169,18 @@ forersi --session multi-acct --harness agy \
 
 ```text
 <output-dir>/<session>/
-├── report.md        # 实时更新的任务进展、成本与节点汇总报告
-├── report_assets/   # 自动生成的 SVG 与 PNG 进展图表
-├── explorations/    # 节点记录、frontier_brief.md 与 lineage.sqlite3 图谱库
-├── workspaces/      # 按候选节点隔离的独立 Git 工作目录
-├── knowledge/       # 本场会话经核验产出的九小节领域与机制知识条目
-├── shared/          # 任务意图、codebase_hotspots.md、目标画像、手册与消息
-├── watchdog/        # 已发布的巡查报告与 published.json 索引
-├── subworkflows/    # 内嵌 Sidecar 与子工作流（rsi-default 内层在同级目录）
-└── runtime/         # 会话状态、交接档案、工作记录、tool_outputs 与断点日志
+├── operator_intent.md       # 当前激活的任务需求与用户指令
+├── target_profile.md        # 瓶颈画像与能力边界
+├── reference_landmarks.json # 外部参考基准标定
+├── codebase_hotspots.md     # 跨语言代码热点符号起止行号地图
+├── report.md                # 实时更新的任务进展、成本与节点汇总报告
+├── report_assets/           # 自动生成的 SVG 与 PNG 进展图表
+├── explorations/            # 节点记录、frontier_brief.md 与 lineage.sqlite3 图谱库
+├── workspaces/              # 按候选节点隔离的独立 Git 工作目录
+├── knowledge/               # 本场会话经核验产出的九小节领域与机制知识条目
+├── watchdog/                # 已发布的巡查报告与 published.json 索引
+├── subworkflows/            # 内嵌 Sidecar 与子工作流（rsi-default 内层在同级目录）
+└── runtime/                 # eval/workers/<seat>/、private_eval/、messages/、交接档案与日志
 ```
 
 跨会话共享的用户级配置与状态保存在系统标准路径下。Linux 与 macOS 默认位于 `~/.config/forersi/` 和 `~/.local/state/forersi/`，Windows 默认位于 `%APPDATA%\forersi` 和 `%LOCALAPPDATA%\forersi`：

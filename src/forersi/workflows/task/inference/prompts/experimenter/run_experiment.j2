@@ -3,9 +3,9 @@ SPDX-License-Identifier: Apache-2.0
 SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 #}
 {% extends "task-default/experimenter/run_experiment.j2" %}
-{% block extra_run_context %}- Inference compiler/weight cache: `{{ inference_cache_dir }}`{% if session_skills_directory %} | Snapshotted inference skills: `{{ session_skills_directory }}`{% endif %} | Inference KB: `{{ inference_kb_dir }}`
+{% block extra_run_context %}- Inference cache: `{{ inference_cache_dir }}`{% if session_skills_directory %} | Inference skills: `{{ session_skills_directory }}`{% endif %} | Inference KB: `{{ inference_kb_dir }}`
 {% endblock %}
-{% block domain_execution_rules %}Inference execution rules:
-- Check free accelerators (`nvidia-smi`/`rocm-smi`/`mx-smi`/`npu-smi`), `MemAvailable`, `peer_active_experiments`, and shared locks before placement (record `host`, devices, port, `<cache_dir>/<hostname>/` cache mounts on shared NFS/Lustre, and warm server state in `claim_experiment`/`track_experiment` `note`), keeping searches session-scoped.
-- Pre-build and import-check candidate C++/CUDA/ROCm/MACA/Ascend/Python edits plus `<0.1s` AST hot-reload compatibility on CPU off-lease. Honor `experiment_spec` topologies within authorized devices, make health watchdogs compiler-aware (`compile_worker`/`ptxas`/`nvcc`/`mxcc`/`tilelang`), and keep `{{ inference_cache_dir }}/captures/` and hotspot inventories (`stage_trace_inventory.py`, `layer_capture_replay.py`) current after `#0` lands.
-- Separate per-trial client cleanup from resident warm servers: hot-swap compatible edits via `hot-reload-live-server` (`"hot_reload"`, `2-8s` swap + rollback across all `DP`/`TP` and `Prefill + Decode` ranks) or `"warm_reuse"`, and chain incompatible capture/launch-arg overhauls zero-gap in one detached `tmux`/`setsid` `"cold_start"` pipeline with atomic status files across `ssh rc=255` drops.{% endblock %}
+{% block domain_execution_rules %}Inference execution notes:
+- Check live accelerators (`nvidia-smi`/`rocm-smi`/`mx-smi`/`npu-smi`), `MemAvailable`, and peer Experimenter messages before placing runs.
+- Distinguish active kernel compilation (`compile_worker`, `ptxas`, `nvcc`, `mxcc`, `tilelang`) from true deadlocks when inspecting background runs.
+- Reuse warm servers or hot-reload compatible edits when practical (flushing KV/prefix state between candidates), override slow Explorer-suggested launch commands whenever a faster fair harness exists (distinguishing changed slices by `label` and re-running `#0` as needed), and verify non-truncated request and output-token parity against `#0` on full runs.{% endblock %}

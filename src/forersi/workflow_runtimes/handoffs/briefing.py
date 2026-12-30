@@ -37,6 +37,11 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 from forersi.agent_runtimes.usage.store import COMPACTION_DROP_RATIO, COMPACTION_PEAK_FLOOR_TOKENS
 from forersi.utils.paths import replace_path, write_private_text
+from forersi.workflow_runtimes.knowledge.shared_docs import (
+    CODEBASE_HOTSPOTS_FILENAME,
+    OPERATOR_INTENT_FILENAME,
+    resolve_session_brief_path,
+)
 from forersi.workflow_runtimes.knowledge.store import (
     list_knowledge_companion_directories,
     list_knowledge_companion_files,
@@ -55,7 +60,7 @@ MAX_KICK_TURN1_BRIEFING_BYTES = 24_576
 SAFE_BRIEFING_TOKEN_RE = re.compile(r"[^A-Za-z0-9._-]+")
 FENCED_CODE_BLOCK_RE = re.compile(r"```")
 TURN1_DISK_VERIFICATION_CONTRACT = (
-    "Turn-1 disk reality check: verify `shared/operator_intent.md`, your seat working register, "
+    "Turn-1 disk reality check: verify `operator_intent.md`, your seat working register, "
     "full target modules (with callers/consumers), and raw `artifacts/` on disk before editing; "
     "state your causal reasoning plainly and call the step exit tool in the same turn."
 )
@@ -301,7 +306,7 @@ def render_turn1_briefing_markdown(
         sec_d = [f"- {entry}" for entry in briefing.invariants_and_acceptance]
         if not any("operator_intent.md" in entry for entry in sec_d):
             sec_d.append(
-                "- Turn-1 task requirements check: re-read `shared/operator_intent.md` in full "
+                "- Turn-1 task requirements check: re-read `operator_intent.md` in full "
                 "on disk before deciding or editing so user constraints and recent task notes "
                 "stay exact."
             )
@@ -321,11 +326,9 @@ def render_turn1_briefing_markdown(
         if core_rows:
             merged_sections.append(("Core Working Principles (Re-Injected on Turn 1)", core_rows))
 
-    prefix = (
-        "Turn-1 mandatory reread (`shared/operator_intent.md` + session reference files on disk): "
-    )
+    prefix = "Turn-1 mandatory reread (`operator_intent.md` + session reference files on disk): "
     default_footer = (
-        "Re-read `shared/operator_intent.md` and raw primary files directly in full from the paths "
+        "Re-read `operator_intent.md` and raw primary files directly in full from the paths "
         "given in your step prompt before acting."
     )
     if max_bytes is None or max_bytes <= 0:
@@ -452,7 +455,7 @@ def build_agent_compaction_note(agent: BaseAgent, *, max_bytes: int | None = Non
     if agent.agent_runtime.operator_chat_owned or agent.role_name == "Coordinator":
         msg = (
             "Your earlier conversation context was just compacted at the 512K token ceiling. "
-            "Active task requirements from `shared/operator_intent.md` and your persistent "
+            "Active task requirements from `operator_intent.md` and your persistent "
             "`coordinator_register.md` are included inline; before updating task requirements or "
             "steering teammates, issue parallel `read_file` calls across every mandatory `<42KB` "
             "(`StartLine..EndLine`) slice below for this shift's pre-compaction live heritage."
@@ -1242,13 +1245,13 @@ def build_default_boundary_briefing(
     bound_nodes = tuple(nid for nid in agent.active_usage_node_ids() if nid)
     if bound_nodes:
         goal_parts.append("on active candidate(s) " + ", ".join(f"`#{nid}`" for nid in bound_nodes))
-    shared_dir = getattr(base, "shared_directory", None)
-    intent_exists = isinstance(shared_dir, Path) and (shared_dir / "operator_intent.md").is_file()
+    intent_path = resolve_session_brief_path(session_dir, OPERATOR_INTENT_FILENAME)
+    intent_exists = intent_path.is_file()
     if current_rev is not None:
         if intent_exists:
             goal_parts.append(
                 f"for task revision r{current_rev.revision_number} "
-                f"(task requirements in `{(shared_dir / 'operator_intent.md').resolve()}`)"
+                f"(task requirements in `{intent_path}`)"
             )
         else:
             clean_goal = " ".join(current_rev.task_submission.goal.split())
@@ -1256,27 +1259,30 @@ def build_default_boundary_briefing(
     clarified_goal = " ".join(goal_parts).strip()
 
     facts: list[VerifiedFact] = []
-    if isinstance(shared_dir, Path):
-        if (hotspots_md := shared_dir / "codebase_hotspots.md").is_file():
-            facts.append(
-                VerifiedFact(
-                    source=str(hotspots_md.resolve()),
-                    fact="Codebase hotspot symbol spans (`Lstart-Lend`) for jumping directly to core classes, functions, and entry points.",
-                )
+    hotspots_md = resolve_session_brief_path(session_dir, CODEBASE_HOTSPOTS_FILENAME)
+    if hotspots_md.is_file():
+        facts.append(
+            VerifiedFact(
+                source=str(hotspots_md),
+                fact="Codebase hotspot symbol spans (`Lstart-Lend`) for jumping directly to core classes, functions, and entry points.",
             )
-        if (session_kb := session_dir / "knowledge" / "index.md").is_file():
-            session_companions = list_knowledge_companion_directories(session_kb.parent)
-            session_comp_files = list_knowledge_companion_files(session_kb.parent)
-            facts.append(
-                VerifiedFact(
-                    source=str(session_kb.resolve()),
-                    fact=(
-                        "Session empirical knowledge (`<session>/knowledge/index.md` + "
-                        "`<category>/<slug>.md` cards; "
-                        f"{_format_companion_dir_hint(session_kb.parent, session_companions, companion_files=session_comp_files)})."
-                    ),
-                )
+        )
+    if (
+        isinstance(getattr(base, "shared_directory", None), Path)
+        and (session_kb := session_dir / "knowledge" / "index.md").is_file()
+    ):
+        session_companions = list_knowledge_companion_directories(session_kb.parent)
+        session_comp_files = list_knowledge_companion_files(session_kb.parent)
+        facts.append(
+            VerifiedFact(
+                source=str(session_kb.resolve()),
+                fact=(
+                    "Session empirical knowledge (`<session>/knowledge/index.md` + "
+                    "`<category>/<slug>.md` cards; "
+                    f"{_format_companion_dir_hint(session_kb.parent, session_companions, companion_files=session_comp_files)})."
+                ),
             )
+        )
     pool = getattr(base, "exploration_pool", None)
     if pool is not None:
         with suppress(OSError, sqlite3.Error, ValueError):
@@ -1485,7 +1491,7 @@ def build_agent_turn1_briefing(
     if (
         kind == "kick"
         and agent.role_name != "Checker"
-        and not (target_session_dir / "shared" / "operator_intent.md").is_file()
+        and not resolve_session_brief_path(target_session_dir, OPERATOR_INTENT_FILENAME).is_file()
     ):
         goal, constraint_lines = read_task_goal_and_constraints(target_session_dir)
         intent_blocks = [*([f"- North-star goal: {goal}"] if goal else []), *constraint_lines]

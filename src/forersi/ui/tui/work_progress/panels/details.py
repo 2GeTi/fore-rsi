@@ -1066,12 +1066,15 @@ class ProgressDetails(Vertical):
         self.app.call_after_refresh(lambda: pane.scroll_to(y=desired_y, animate=False))
 
     def is_shared_entry_expanded(self, entry: SharedDocEntry) -> bool:
-        """Return whether `entry` is expanded (`shared/messages/global.md` opens by default)."""
+        """Return whether `entry` is expanded (`runtime/messages/global.md` opens by default)."""
         if entry.key in self.toggled_shared_keys:
             return entry.key in self.expanded_shared_keys
         if entry.key in self.expanded_shared_keys:
             return True
-        return entry.key == "shared/messages/global.md" and entry.message_count > 0
+        return (
+            entry.key in ("runtime/messages/global.md", "shared/messages/global.md")
+            and entry.message_count > 0
+        )
 
     def render_shared_view(self) -> RenderableType:
         """Render expandable cross-workgroup messages and files from `<session>/shared/`."""

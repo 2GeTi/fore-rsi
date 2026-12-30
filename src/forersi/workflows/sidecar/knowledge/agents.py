@@ -60,6 +60,10 @@ from forersi.workflow_runtimes.knowledge.resolver import (
     parse_knowledge_slice_spec,
     resolve_knowledge_output_target,
 )
+from forersi.workflow_runtimes.knowledge.shared_docs import (
+    TARGET_PROFILE_FILENAME,
+    resolve_session_brief_path,
+)
 from forersi.workflow_runtimes.knowledge.store import (
     IGNORED_KNOWLEDGE_ASSET_NAMES,
     INDEX_FILENAME,
@@ -1045,8 +1049,12 @@ class KnowledgeWorkflowBase[
             "paired_overlay_dir": paired_overlay_dir,
             "shared_directory": (target_session / "shared").resolve(),
             "shared_docs": self.target_shared_docs(),
-            "target_profile_path": (target_session / "shared" / "target_profile.md").resolve(),
-            "runbook_path": (target_session / "shared" / "experiment_runbook.md").resolve(),
+            "target_profile_path": resolve_session_brief_path(
+                target_session, TARGET_PROFILE_FILENAME
+            ),
+            "eval_workers_directory": (
+                target_session / WorkflowConfig.RUNTIME_DIR_NAME / "eval" / "workers"
+            ).resolve(),
             "frontier_brief_path": (
                 target_session / "explorations" / "frontier_brief.md"
             ).resolve(),

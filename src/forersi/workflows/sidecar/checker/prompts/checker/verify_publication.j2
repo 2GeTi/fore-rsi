@@ -27,17 +27,19 @@ Shared reference-frame files (open before author prose):
 {% if cand.changed_file_coordinates %}{% for row in cand.changed_file_coordinates %}  - {{ row }}
 {% endfor %}{% endif %}{% endif %}{% if cand.baseline_changed_files_summary %}- Cumulative `#0 -> #{{ cand.exploration_id }}` diff ({{ cand.baseline_changed_files_summary }}):
 {% if cand.baseline_changed_file_coordinates %}{% for row in cand.baseline_changed_file_coordinates %}  - {{ row }}
-{% endfor %}{% endif %}{% endif %}{% if cand.execution_mode %}- Execution launch mode: `{{ cand.execution_mode }}`{% if cand.warm_hygiene_summary %} (warm-state receipt: {{ cand.warm_hygiene_summary }}){% elif cand.warm_hygiene_required %} (warm-state receipt required in `experiment_report.json`; pass `warm_state_hygiene_verified=true` only after verifying clean flush and workload conservation){% endif %}
+{% endfor %}{% endif %}{% endif %}{% if cand.execution_mode %}- Execution launch mode: `{{ cand.execution_mode }}`
 {% endif %}- Raw `artifacts/`: `{{ cand.artifacts_dir }}` ({{ cand.artifacts_inventory_text | default(cand.artifacts_inventory | join(", ") if cand.artifacts_inventory else "empty") }})
-- Experiment report JSON: `{{ cand.experiment_report_json_path }}`
-{% endfor %}
+{% if cand.experiment_result_lines is defined and cand.experiment_result_lines %}- Objective experiment results (from `lineage.sqlite3`):
+{% for row in cand.experiment_result_lines %}  - {{ row }}
+{% endfor %}{% endif %}{% if cand.experiment_report_json_exists | default(false) %}- Legacy experiment report JSON: `{{ cand.experiment_report_json_path }}`
+{% endif %}{% endfor %}
 
 ### Untrusted Author Claims on Disk (Open Only After Raw Code & `artifacts/` Inspection)
 {% for cand in candidate_entries %}- Candidate `#{{ cand.exploration_id }}` (`{{ cand.name }}`): claim & causal notes `{{ cand.claim_file_path }}`; node record `{{ cand.exploration_record_path }}`.
 {% endfor %}
 
 ### Verdict Contract
-1. Inspect `{{ operator_intent_path }}`, reference-frame files, complete modified/caller modules, and raw `artifacts/` (running cheap `<3-10s` probes or holdout checks) before opening author claims.
-2. Verify independent counterexample-tested evaluation fidelity, `#0` workload parity, warm/hot-reload cache flush and output conservation (`warm_state_hygiene_verified=true` when clean), honest reconciliation of any material pre-run expectation vs actual gain, runtime, or physical-behavior discrepancy in `record.md` and `causal_notes`, strongest-parent net gain (global `adopted_conditions` require aligned canonical `"valid"` results; scoped ladder wins promote strictly with `adopted_conditions=[]`), and full requirement closure on `is_finish=true`, choosing `rejection_kind='premise_or_bloat'` vs `'prose_only'`.
+1. Inspect `{{ operator_intent_path }}`, reference-frame files, complete modified/caller modules, and raw `artifacts/` (plus any `runtime/private_eval/` hidden holdout logs listed above, without disclosing per-item hidden prompts, answers, or error cases to `Explorer`) before opening author claims.
+2. Verify independent counterexample-tested evaluation fidelity, `#0` workload parity, honest reconciliation of any material pre-run expectation vs actual gain, runtime, or physical-behavior discrepancy in `record.md` and `causal_notes`, strongest-parent net gain (global `adopted_conditions` require aligned canonical `"valid"` results; stepping-stone or non-scalar wins promote with `adopted_conditions=[]`), and full requirement closure on `is_finish=true`, choosing `rejection_kind='premise_or_bloat'` vs `'prose_only'`.
 3. Explain your independent causal reconstruction plainly in visible prose, then invoke `{{ tool }}` in this same turn with concise `independent_reconstruction` and `reason` summaries.
 {% block extra_publication_verification_guidance %}{% endblock %}

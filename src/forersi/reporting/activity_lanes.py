@@ -33,7 +33,6 @@ from forersi.agent_runtimes.usage.summary import (
 from forersi.config import WorkflowConfig
 from forersi.sessions.location import discover_managed_inner_session_dirs, session_logical_name
 from forersi.utils.paths import read_json_object
-from forersi.workflow_runtimes.evaluation.ladder import AUTO_EVAL_AGENT_NAME
 from forersi.workflow_runtimes.exploration_pool import ExplorationItem, ExplorationPool
 from forersi.workflow_runtimes.exploration_pool.task import (
     ActiveClockWindow,
@@ -390,13 +389,6 @@ def _extract_lanes(
             if ("/" in wg.strip() and wg.strip().split("/", 1)[0].startswith("sidecar-"))
             else wg.strip()
         )
-        if ag == AUTO_EVAL_AGENT_NAME:
-            nwg, ag, role, fb = (
-                "experimenters",
-                AUTO_EVAL_AGENT_NAME,
-                role or "Experimenter",
-                "measuring",
-            )
         r_role = role or infer_role_name(ag, role_lookup)
         r_kind = _rkind(r_role, explicit=explicit, fb=fb)
         if (b := builders.get((nwg, ag))) is None:
@@ -451,8 +443,6 @@ def _extract_lanes(
         cleaned = raw.strip()
         wg, ag = cleaned.rsplit("/", 1) if "/" in cleaned else ("", cleaned)
         ag = ag.strip()
-        if ag == AUTO_EVAL_AGENT_NAME:
-            return ("experimenters", AUTO_EVAL_AGENT_NAME)
         if wg.strip():
             nwg = (
                 wg.split("/", 1)[1]
@@ -522,13 +512,11 @@ def _extract_lanes(
 
     if has_struct:
         for rec in inp.records:
-            inline = rec.step == "inline_fast_screen"
             b = _ensure(
                 rec.workgroup,
                 rec.agent,
                 role=rec.role,
-                explicit=None if inline else rec.kind,
-                fb="working" if inline else rec.kind,
+                explicit=rec.kind,
             )
             p0, p1 = project(rec.start_seconds), project(rec.end_seconds)
             b.pre_clock_seconds += max(0.0, rec.pre_clock_seconds)

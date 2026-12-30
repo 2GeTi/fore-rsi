@@ -76,7 +76,6 @@ from forersi.ui.tui.work_progress.session.resource_status import (
     ResourceTelemetrySnapshot,
 )
 from forersi.ui.tui.work_progress.session.team_snapshot import effective_member_state
-from forersi.workflow_runtimes.evaluation.ladder import AUTO_EVAL_AGENT_NAME
 from forersi.workflow_runtimes.exploration_pool import format_minute_duration
 
 if TYPE_CHECKING:
@@ -835,9 +834,7 @@ def render_inner_experiment_pulse(
             if feed.leased_units:
                 meta_bits.append(", ".join(feed.leased_units))
             if feed.owner:
-                meta_bits.append(
-                    app.tr("0-token eval") if feed.owner == AUTO_EVAL_AGENT_NAME else feed.owner
-                )
+                meta_bits.append(feed.owner)
             if meta_bits:
                 line.append(f" ({', '.join(meta_bits)})", style="dim")
             line.append("  ")

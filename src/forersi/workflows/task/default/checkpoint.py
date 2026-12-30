@@ -1,11 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Durable checkpointing, hardware-lease telemetry, and identity recovery for `TaskDefaultWorkflow`.
+"""Durable checkpointing and seat identity recovery for `TaskDefaultWorkflow`.
 
-Preserves `interrupted_runs` (`{item_id: {"owner": ..., "units": [...]}}`) read by `Work progress`
-(`ui/tui/work_progress/resource_status.py`) and tolerates retired fields from older releases via
-`extra="ignore"` so `forersi resume` / `standby` / `stop` remain 100% backward compatible.
+Tolerates retired fields from older releases via `extra="ignore"` so `forersi resume`,
+`standby`, and `stop` remain backward compatible.
 """
 
 from __future__ import annotations
@@ -22,22 +21,15 @@ from forersi.agent_runtimes.usage.store import (
 )
 from forersi.config import WorkflowConfig
 from forersi.utils.paths import write_private_text
-from forersi.workflow_runtimes.evaluation.ladder import (
-    DeterministicEvalContract,
-    ReadonlyIntegrityManifest,
-)
-from forersi.workflow_runtimes.evaluation.report import ExecutionMode
 from forersi.workflow_runtimes.workgroup import InboxNoticeCheckpoint
 
 __all__ = [
     "CHECKPOINT_FILENAME",
     "EXPERIMENTERS_WORKGROUP_NAME",
     "EXPLORERS_WORKGROUP_NAME",
-    "DeterministicSchedulerCheckpoint",
     "EvaluationMode",
     "ExplorerSlotCheckpoint",
     "InboxNoticeCheckpoint",
-    "InterruptedRunCheckpoint",
     "NextAction",
     "PendingConclusionCheckpoint",
     "TargetProfileStudyMode",
@@ -55,15 +47,9 @@ EXPERIMENTERS_WORKGROUP_NAME = "experimenters"
 type EvaluationMode = str
 
 
-def is_canonical_evaluation_mode(
-    mode: str | None,
-    contract: DeterministicEvalContract | None = None,
-) -> bool:
-    """Return `True` when `mode` targets top-level canonical formal evaluation (`'full'`/`'canonical'`)."""
-    cleaned = (mode or "").strip()
-    if contract is not None:
-        return contract.is_canonical_mode(cleaned or "full")
-    return cleaned.lower() in ("", "full", "canonical")
+def is_canonical_evaluation_mode(mode: str | None) -> bool:
+    """Return `True` when `mode` requests full/canonical evaluation."""
+    return (mode or "").strip().lower() in ("", "full", "canonical")
 
 
 type TargetProfileStudyMode = Literal[
@@ -83,7 +69,7 @@ type NextAction = Literal[
 
 
 class PendingConclusionCheckpoint(BaseModel):
-    """Serializable pending `BLIND_CHECK` conclusion preserved across resumable faults and pauses."""
+    """Serializable pending `BLIND_CHECK` conclusion preserved across pauses and faults."""
 
     model_config = ConfigDict(extra="ignore", frozen=True)
 
@@ -111,44 +97,6 @@ class ExplorerSlotCheckpoint(BaseModel):
     pending_conclusion: PendingConclusionCheckpoint | None = None
 
 
-class InterruptedRunCheckpoint(BaseModel):
-    """Active or interrupted hardware unit lease persisted for TUI `resource_status.py` and recovery."""
-
-    model_config = ConfigDict(extra="ignore")
-
-    owner: str | None = None
-    units: list[str] = Field(default_factory=list)
-    unit_descriptions: dict[str, str] = Field(default_factory=dict)
-    pid: int | None = None
-    note: str = ""
-    cleanup_command: str = ""
-    interrupted: bool = False
-    last_cleanup_status: str = ""
-    evaluation_mode: EvaluationMode | None = None
-    execution_mode: ExecutionMode | None = None
-    topology_key: str = "default"
-    is_inline_fast_screen: bool = False
-    started_at_epoch: float | None = None
-    started_at_elapsed: float | None = None
-    experiment_commands: list[str] = Field(default_factory=list)
-    estimated_seconds: int | None = None
-    live_target_seconds: int | None = None
-    shared_pipeline: bool = False
-    co_lease_standby: bool | None = None
-    promoted_standby_seconds: float = 0.0
-
-
-class DeterministicSchedulerCheckpoint(BaseModel):
-    """Unified checkpoint state for `ExperimentLeaseTable`'s 0-token evaluation scheduler."""
-
-    model_config = ConfigDict(extra="ignore")
-
-    contract: DeterministicEvalContract | None = None
-    readonly_manifest: ReadonlyIntegrityManifest | None = None
-    fault_reason: str | None = None
-    resident_topology_by_group: dict[str, str] = Field(default_factory=dict)
-
-
 class TaskDefaultWorkflowCheckpoint(BaseModel):
     """Serializable orchestration checkpoint at `<session>/runtime/workflow/checkpoint.json`."""
 
@@ -171,23 +119,15 @@ class TaskDefaultWorkflowCheckpoint(BaseModel):
     watchdog_reflection_interval_override: int | None = None
     exploration_policy_revision: int = 0
     suggested_orthogonal_tracks: int = 0
-    deterministic_scheduler: DeterministicSchedulerCheckpoint | None = None
-    last_infra_frontier_id: str | None = None
-    proactive_infra_ready: bool = False
-    proactive_infra_settled_eval_count: int = 0
     requested_directions: list[str] = Field(default_factory=list)
+    experimenter_env_ready: bool = False
     experimenter_pool_agents: list[str] = Field(default_factory=list)
-    experiment_resource_units: dict[str, str] = Field(default_factory=dict)
-    experiment_resource_units_revision: int = 0
+    experimenter_checkins: dict[str, str] = Field(default_factory=dict)
     explorer_pool_slots: list[ExplorerSlotCheckpoint] = Field(default_factory=list)
     queued_experiments: list[tuple[str, EvaluationMode]] = Field(default_factory=list)
-    queued_since_elapsed: dict[str, float] = Field(default_factory=dict)
-    node_queued_seconds: dict[str, float] = Field(default_factory=dict)
-    interrupted_runs: dict[str, InterruptedRunCheckpoint] = Field(default_factory=dict)
     pending_agent_inboxes: dict[str, list[InboxNoticeCheckpoint]] = Field(default_factory=dict)
     retired_records: dict[str, list[str]] = Field(default_factory=dict)
     pending_closeout_candidate_id: str | None = None
-    pending_closeout_hook_due: bool = False
     pending_stop_condition: str | None = None
     pending_stop_evidence: str | None = None
     pending_closeout_is_finish: bool = False
@@ -208,9 +148,8 @@ class TaskDefaultWorkflowCheckpoint(BaseModel):
             elif isinstance(entry, (list, tuple)) and len(entry) == 2:
                 eid = str(entry[0]).strip()
                 raw_mode = str(entry[1]).strip() if entry[1] is not None else ""
-                mode = raw_mode or "full"
                 if eid:
-                    normalized.append((eid, mode))
+                    normalized.append((eid, raw_mode or "full"))
             else:
                 normalized.append(entry)
         return normalized
@@ -243,7 +182,7 @@ def load_checkpoint(session_directory: Path) -> TaskDefaultWorkflowCheckpoint:
     if harnesses_root.is_dir():
         for subdir in harnesses_root.iterdir():
             if subdir.is_dir():
-                discovered |= scan_harness_members(subdir)
+                discovered |= _scan_harness_members(subdir)
 
     known_explorers = {slot.explorer_name for slot in checkpoint.explorer_pool_slots}
     latest_by_role_seat: dict[tuple[str, str, int], tuple[int, str]] = {}
@@ -301,7 +240,7 @@ def save_checkpoint(session_directory: Path, checkpoint: TaskDefaultWorkflowChec
     )
 
 
-def scan_harness_members(harness_directory: Path) -> set[tuple[str, str]]:
+def _scan_harness_members(harness_directory: Path) -> set[tuple[str, str]]:
     """Decode `(workgroup_name, agent_name)` pairs from `member-<group_hex>-<agent_hex>*` entries."""
     if not harness_directory.is_dir():
         return set()

@@ -14,10 +14,12 @@ from __future__ import annotations
 import builtins
 import json
 import math
+import re
 import sqlite3
 import threading
 from collections.abc import Callable, Collection, Generator, Mapping, Sequence
 from contextlib import ExitStack, closing, contextmanager, suppress
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal
 from urllib.parse import quote
@@ -28,6 +30,8 @@ from forersi.utils.paths import remove_directory_tree, replace_path, write_priva
 from forersi.workflow_runtimes.evaluation.report import (
     EXPERIMENT_REPORT_FILENAME,
     EXPERIMENT_REPORT_MARKDOWN_FILENAME,
+    ExperimentResultRecord,
+    ResultVisibilityRole,
     RetryEvaluationRecord,
     StageEvaluationRecord,
 )
@@ -280,8 +284,13 @@ class ExplorationPool:
     # Read-only queries, snapshot views, and path resolvers
     # ------------------------------------------------------------------
 
-    def get(self, exploration_id: str) -> ExplorationItem:
-        """Fetch one registered `ExplorationItem` by ID, raising `FileNotFoundError` if absent."""
+    def get(
+        self,
+        exploration_id: str,
+        *,
+        viewer: ResultVisibilityRole = "explorer",
+    ) -> ExplorationItem:
+        """Fetch one registered `ExplorationItem` projected for `viewer`, raising `FileNotFoundError` if absent."""
         with self.cache_lock:
             self.refresh_snapshot_cache(require_db=True)
             cached = self.cached_items_by_id.get(exploration_id)
@@ -289,22 +298,23 @@ class ExplorationPool:
                 raise FileNotFoundError(
                     f"Exploration {exploration_id!r} not found in {self.directory}"
                 )
-            return cached.model_copy(deep=True)
+            return cached.model_copy(deep=True).for_viewer(viewer)
 
     def list(
         self,
         task_revision_number: int | None = None,
         *,
         statuses: Collection[ExplorationItemStatus] | None = None,
+        viewer: ResultVisibilityRole = "explorer",
     ) -> builtins.list[ExplorationItem]:
-        """Return matching exploration items in numeric-then-lexical ID order, or `[]` if no DB exists yet."""
+        """Return matching exploration items projected for `viewer` in ID order, or `[]` if no DB exists."""
         with self.cache_lock:
             try:
                 items = self.refresh_snapshot_cache(require_db=False)
             except FileNotFoundError:
                 return []
             return [
-                item.model_copy(deep=True)
+                item.model_copy(deep=True).for_viewer(viewer)
                 for item in items
                 if (
                     task_revision_number is None
@@ -312,6 +322,44 @@ class ExplorationPool:
                 )
                 and (statuses is None or item.status in statuses)
             ]
+
+    def list_experiment_queue(
+        self,
+        *,
+        viewer: ResultVisibilityRole = "experimenter",
+        include_in_progress: bool = True,
+    ) -> builtins.list[ExplorationItem]:
+        """Return all queued (and optionally in-progress) candidates across the pool, `#0` first."""
+        target_statuses: frozenset[ExplorationItemStatus] = (
+            frozenset({"queued_for_experiment", "experimenting"})
+            if include_in_progress
+            else frozenset({"queued_for_experiment"})
+        )
+        queued = self.list(statuses=target_statuses, viewer=viewer)
+        queued.sort(key=lambda item: 0 if item.exploration_id == BASELINE_ID else 1)
+        return queued
+
+    def get_experiment_results(
+        self,
+        exploration_id: str,
+        *,
+        viewer: ResultVisibilityRole = "explorer",
+        label: str | None = None,
+    ) -> builtins.list[ExperimentResultRecord]:
+        """Return recorded objective experiment results for `exploration_id` projected for `viewer`.
+
+        `hidden_detail_paths` are stripped for `viewer="explorer"` (default) and preserved only
+        for privileged roles (`"experimenter"`, `"checker"`, `"watchdog"`). Aggregate `metrics`,
+        `checks`, public `artifacts`, `summary`, and `elapsed_seconds` remain visible to all roles.
+        """
+        with self.cache_lock:
+            self.refresh_snapshot_cache(require_db=True)
+            cached = self.cached_items_by_id.get(exploration_id)
+            if cached is None:
+                raise FileNotFoundError(
+                    f"Exploration {exploration_id!r} not found in {self.directory}"
+                )
+            return cached.results_for_viewer(viewer, label=label)
 
     def is_empty(self) -> bool:
         """Return True when no exploration items (including baseline `#0`) have been registered yet."""
@@ -808,6 +856,120 @@ class ExplorationPool:
                     undo.callback(replace_path, archive, report)
 
         return changes
+
+    def append_experiment_results(
+        self,
+        results: ExperimentResultRecord | Sequence[ExperimentResultRecord],
+        *,
+        transition_to_exploring: bool = True,
+        extra_updates: Mapping[str, Mapping[str, object]] | None = None,
+        extra_updates_fn: (
+            Callable[[ExplorationItem, builtins.list[ExperimentResultRecord]], Mapping[str, object]]
+            | None
+        ) = None,
+    ) -> builtins.list[ExperimentResultRecord]:
+        """Atomically append one or more verdict-free `ExperimentResultRecord`s into SQLite.
+
+        Called by `Experimenter`'s `submit_result(...)` tool for single or batch submissions.
+        Multiple records with the same or distinct `label`s append chronologically onto each target
+        candidate without overwriting earlier runs. Optional `extra_updates` (keyed by
+        `candidate_id`) merge atomically inside the same `BEGIN IMMEDIATE` transaction.
+
+        Write flow (atomic across all candidates in the batch):
+            validate records & stamp UTC `submitted_at` --> BEGIN IMMEDIATE
+                --> fetch each `candidate_id` --> append records & merge optional `extra_updates`
+                --> transition `queued_for_experiment`/`experimenting` -> `exploring` (optional)
+                --> UPDATE `explorations` & sync `progress.md`/`record.md`
+                --> COMMIT (or rollback all rows & files) --> fire `on_update`
+        """
+        raw_batch = [results] if isinstance(results, ExperimentResultRecord) else list(results)
+        if not raw_batch:
+            return []
+
+        submitted_at_default = datetime.now(UTC).isoformat(timespec="seconds")
+        stamped_records: builtins.list[ExperimentResultRecord] = []
+        grouped: dict[str, builtins.list[ExperimentResultRecord]] = {}
+        for raw_record in raw_batch:
+            validated = ExperimentResultRecord.model_validate(raw_record)
+            record = (
+                validated
+                if validated.submitted_at
+                else validated.model_copy(update={"submitted_at": submitted_at_default})
+            )
+            stamped_records.append(record)
+            grouped.setdefault(record.candidate_id, []).append(record)
+
+        with self.write_transaction() as (database, undo):
+            now = self.sample_elapsed_seconds()
+            for candidate_id, candidate_records in grouped.items():
+                item = self.fetch_item(database, candidate_id)
+                updates: dict[str, object] = {
+                    "experiment_results": [*item.experiment_results, *candidate_records],
+                }
+                if now is not None:
+                    updates["measured_at_seconds"] = round(
+                        max(now, item.started_at_seconds or 0.0), 3
+                    )
+                if item.evaluation_step is None and candidate_id != BASELINE_ID:
+                    updates["evaluation_step"] = next_evaluation_step(database)
+                if transition_to_exploring and item.status in (
+                    "queued_for_experiment",
+                    "experimenting",
+                ):
+                    updates["status"] = "exploring"
+
+                last_summary = next(
+                    (
+                        clean
+                        for rec in reversed(candidate_records)
+                        if (clean := _clean_single_line_text(rec.summary))
+                    ),
+                    None,
+                )
+                if last_summary is not None:
+                    updates["experiment_summary"] = last_summary
+                if item.experimenter_name is None:
+                    last_submitter = next(
+                        (
+                            clean
+                            for rec in reversed(candidate_records)
+                            if (clean := _clean_single_line_text(rec.submitted_by))
+                        ),
+                        None,
+                    )
+                    if last_submitter is not None:
+                        updates["experimenter_name"] = last_submitter
+                last_elapsed = next(
+                    (
+                        rec.elapsed_seconds
+                        for rec in reversed(candidate_records)
+                        if rec.elapsed_seconds is not None
+                    ),
+                    None,
+                )
+                if last_elapsed is not None:
+                    updates["experiment_duration_seconds"] = max(0, round(float(last_elapsed)))
+                all_candidate_results = [*item.experiment_results, *candidate_records]
+                if extra_updates and (per_item_extra := extra_updates.get(candidate_id)):
+                    updates.update(per_item_extra)
+                if extra_updates_fn is not None:
+                    updates.update(extra_updates_fn(item, all_candidate_results))
+                updates["experiment_results"] = all_candidate_results
+
+                updated = ExplorationItem.model_validate(
+                    {
+                        **item.model_dump(),
+                        **updates,
+                        "exploration_id": candidate_id,
+                    },
+                    context={"from_storage": True},
+                )
+                database.execute(UPDATE_EXPLORATION_SQL, row_values(updated))
+                directory = self.item_directory(candidate_id, updated.name)
+                sync_progress_file(directory, item, updated, undo, only_if_exists=True)
+                sync_record_file(directory, item, updated, undo, only_if_exists=True)
+
+        return stamped_records
 
     def remove_unsettled_baseline(self, *, allow_settled_bootstrap: bool = False) -> bool:
         """Delete an isolated `#0` row when zero derived nodes exist so bootstrap or a new team can recreate `#0`."""
@@ -1788,6 +1950,11 @@ class ExplorationPool:
                             only_if_exists=True,
                         )
                         init_undo.pop_all()
+
+
+def _clean_single_line_text(raw: str) -> str:
+    """Normalize optional free-form text into a single printable line safe for `SingleLineText`."""
+    return re.sub(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]+", " ", " ".join(raw.split())).strip()
 
 
 def _stat_file_inode(path: Path) -> tuple[int, int] | None:

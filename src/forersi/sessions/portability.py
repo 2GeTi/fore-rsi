@@ -1071,7 +1071,6 @@ def _rebase_workflow_checkpoint_file(
     if payload is None:
         return True
     from forersi.sessions.manager import resolve_session_storage
-    from forersi.workflow_runtimes.evaluation.ladder import rebase_readonly_manifest_dict
 
     changed = False
 
@@ -1180,13 +1179,6 @@ def _rebase_workflow_checkpoint_file(
                     cyc_changed = True
         if cyc_changed:
             payload["pending_cycle_state"] = next_cyc
-            changed = True
-    if isinstance(raw_ds := payload.get("deterministic_scheduler"), dict) and isinstance(
-        raw_ro := raw_ds.get("readonly_manifest"), dict
-    ):
-        rebased_ro, ro_changed = rebase_readonly_manifest_dict(raw_ro, session_root)
-        if ro_changed:
-            payload["deterministic_scheduler"] = {**raw_ds, "readonly_manifest": rebased_ro}
             changed = True
     if relocated_copy and isinstance(raw_ir := payload.get("interrupted_runs"), dict):
         for entry in raw_ir.values():

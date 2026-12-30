@@ -74,7 +74,10 @@ from forersi.workflow_runtimes.handoffs.quota_recovery import (
     stop_detached_recovery_helpers,
 )
 from forersi.workflow_runtimes.handoffs.turn_errors import first_recoverable_fault
-from forersi.workflow_runtimes.knowledge.shared_docs import split_operator_intent_document
+from forersi.workflow_runtimes.knowledge.shared_docs import (
+    resolve_session_brief_path,
+    split_operator_intent_document,
+)
 from forersi.workflow_runtimes.loader import (
     canonicalize_workflow_spec,
     collect_workflow_files,
@@ -1442,7 +1445,9 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
                     )
 
         spend = self.combined_spend_telemetry()
-        latest_review_path = (self.session_directory / "shared" / "latest_rsi_review.md").resolve()
+        latest_review_path = resolve_session_brief_path(
+            self.session_directory, "latest_rsi_review.md"
+        )
         lines = [
             "# Upstream Graduation Handoff",
             "",
@@ -1452,7 +1457,7 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
             f"- Combined usage: {spend['combined_tokens']} tokens (${spend['combined_cost_usd']})",
             "",
             "## Re-Read Principles & Raw Primary-Content Verification Contract",
-            "- Before graduating or editing code, re-read `workflow_runtimes/standards/` and `docs/code-style.md` in full alongside complete workflow `.py` source files, upstream/downstream runtime call chains, full rendered `.j2` prompts outside `git diff`, first-hand inner `shared/target_profile.md` and `knowledge/` articles, complete candidate business source code, and raw experiment/training convergence `artifacts/` (never relying on `git diff` hunks alone, `record.md`, `watchdog` digests, or runtime counters), and state the governing principles and verified raw evidence explicitly in the review and PR record.",
+            "- Before graduating or editing code, re-read `workflow_runtimes/standards/` and `docs/code-style.md` in full alongside complete workflow `.py` source files, upstream/downstream runtime call chains, full rendered `.j2` prompts outside `git diff`, first-hand inner `target_profile.md` and `knowledge/` articles, complete candidate business source code, and raw experiment/training convergence `artifacts/` (never relying on `git diff` hunks alone, `record.md`, `watchdog` digests, or runtime counters), and state the governing principles and verified raw evidence explicitly in the review and PR record.",
             "",
             "## Verified Mature Delta Files",
             *(changed_labels or ["- None promoted beyond baseline #0 yet."]),

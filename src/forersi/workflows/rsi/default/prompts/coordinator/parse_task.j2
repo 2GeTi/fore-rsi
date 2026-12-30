@@ -6,7 +6,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 {% if global_situation_snapshot is defined and global_situation_snapshot %}
 {{ global_situation_snapshot }}
 
-{% endif %}Read `{{ startup_task_file }}` and call `submit_task` in this same turn to publish `shared/operator_intent.md`:
+{% endif %}Read `{{ startup_task_file }}` and call `submit_task` in this same turn to publish `operator_intent.md`:
 - Keep intake fast: skip exploratory shell sweeps when `{{ startup_task_file }}` is self-contained. CLI `--budget` / `--timeout`, the active backend, and the healthy cross-family default role skeleton are pre-filled at 0 tokens (pass `agent_team.roles={}` and omit `inner_roles`, `effort`, and cadence overrides unless the user explicitly requested custom models, slots, or fixed intervals).
 - Preserve every user requirement verbatim across `goal` and `task_comments`, framing genuine victory criteria and fake-compliance traps without prescribing code edits from outside (keep USD figures strictly in `constraints.cost_budget`).
 - Choose the launch path cleanly: leave `auto_launch_inner_session` enabled (with optional `inner_workflow`, `inner_roles`, or `inner_task_file` pre-seeded in one pass at 0 duplicate inner tokens) when `task-default` or `task-inference` fits directly; set `auto_launch_inner_session=false` when a novel domain (such as autonomous research) or `--reference` workflow evolution requires Layer-2 `Supervisor` to derive a customized Task-layer workflow first. State your framing briefly in plain prose, then call `submit_task`.

@@ -1,24 +1,21 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Centralized declarative multi-branch small-step state graphs and dynamic elastic slot scaling.
+"""Declarative small-step state graphs and dynamic slot scaling for `TaskDefaultWorkflow`.
 
-All legal cognitive steps, single-purpose Jinja2 templates, mandatory MCP exit tools, and outgoing
-transitions for `Explorer` and `Experimenter` live in `EXPLORER_STATE_GRAPH` and
-`EXPERIMENTER_STATE_GRAPH` below so the entire workflow control topology is readable in one screen.
+All legal cognitive steps, Jinja2 templates, mandatory MCP exit tools, and outgoing transitions
+for `Explorer` and `Experimenter` live in `EXPLORER_STATE_GRAPH` and `EXPERIMENTER_STATE_GRAPH`.
 """
 
 from __future__ import annotations
 
-import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any
 
-from forersi.workflow_runtimes.evaluation.report import ExecutionMode
 from forersi.workflow_runtimes.state_graph import StateGraph, StepSpec
 
-from .checkpoint import EvaluationMode, NextAction, TargetProfileStudyMode
+from .checkpoint import NextAction, TargetProfileStudyMode
 
 if TYPE_CHECKING:
     from .tools import ExplorerAgent
@@ -26,8 +23,6 @@ if TYPE_CHECKING:
 __all__ = [
     "EXPERIMENTER_STATE_GRAPH",
     "EXPLORER_STATE_GRAPH",
-    "ActiveExperimentLease",
-    "CompletedUnreportedRun",
     "ExperimenterStep",
     "ExplorerSlot",
     "ExplorerStep",
@@ -60,7 +55,6 @@ class ExperimenterStep(StrEnum):
     STUDY_ENVIRONMENT = "study_environment"
     AWAIT_QUEUE = "await_queue"
     RUN_EXPERIMENT = "run_experiment"
-    CHECK_EXPERIMENTS = "check_experiments"
 
 
 EXPLORER_STATE_GRAPH: StateGraph[ExplorerStep] = StateGraph(
@@ -68,7 +62,7 @@ EXPLORER_STATE_GRAPH: StateGraph[ExplorerStep] = StateGraph(
     (
         StepSpec(
             state=ExplorerStep.STUDY_PRIMARY,
-            purpose="Study primary codebase and external open-source SOTA/papers; single-writer update of shared/target_profile.md.",
+            purpose="Study primary codebase and external open-source SOTA/papers; single-writer update of target_profile.md.",
             template="explorer/study_framework.j2",
             exit_tools=frozenset({"complete_primary_study"}),
             allowed_next=frozenset(
@@ -97,7 +91,7 @@ EXPLORER_STATE_GRAPH: StateGraph[ExplorerStep] = StateGraph(
         ),
         StepSpec(
             state=ExplorerStep.PREPARE_BASELINE,
-            purpose="Establish unedited #0 baseline checkout and fast evaluation specification.",
+            purpose="Establish #0 baseline checkout (unedited brownfield repo or minimal runnable greenfield #0).",
             template="explorer/prepare_baseline.j2",
             exit_tools=frozenset({"submit_exploration_item", "submit_reference_adoption"}),
             allowed_next=frozenset(
@@ -112,7 +106,7 @@ EXPLORER_STATE_GRAPH: StateGraph[ExplorerStep] = StateGraph(
         ),
         StepSpec(
             state=ExplorerStep.SELECT_DIRECTION,
-            purpose="Verify feasibility via a <15s read-only premise/call-chain probe when applicable, then route to study or register one cohesive falsifiable hypothesis, stepping stone, or synthesis node #k.",
+            purpose="Scope one cohesive falsifiable hypothesis, stepping stone, or synthesis node #k.",
             template="explorer/select_direction.j2",
             exit_tools=frozenset(
                 {
@@ -131,7 +125,7 @@ EXPLORER_STATE_GRAPH: StateGraph[ExplorerStep] = StateGraph(
         ),
         StepSpec(
             state=ExplorerStep.IMPLEMENT_AND_PROBE,
-            purpose="Implement the node's single cohesive mechanism cleanly and verify both target gain and non-target regression boundaries via a <15s local probe before queueing.",
+            purpose="Implement the node cleanly and verify gain and regression boundaries via a quick local probe before queueing.",
             template="explorer/exploration.j2",
             exit_tools=frozenset({"submit_exploration_update"}),
             allowed_next=frozenset(
@@ -145,7 +139,7 @@ EXPLORER_STATE_GRAPH: StateGraph[ExplorerStep] = StateGraph(
         ),
         StepSpec(
             state=ExplorerStep.AWAIT_EXPERIMENT,
-            purpose="Zero-token host wait until Experimenter publishes ExperimentReport.",
+            purpose="Zero-token host wait until Experimenter submits objective results.",
             template=None,
             exit_tools=frozenset(),
             allowed_next=frozenset(
@@ -158,7 +152,7 @@ EXPLORER_STATE_GRAPH: StateGraph[ExplorerStep] = StateGraph(
         ),
         StepSpec(
             state=ExplorerStep.CONCLUDE_EXPLORATION,
-            purpose="Reconcile raw artifacts against pre-run targets and advance, promote (including zero-extra-burn adopted_conditions=[] stepping stones and bugfixes), or retire.",
+            purpose="Reconcile raw artifacts against pre-run targets and advance, promote, or retire.",
             template="explorer/conclude_exploration.j2",
             exit_tools=frozenset({"submit_next_action"}),
             allowed_next=frozenset(
@@ -194,60 +188,38 @@ EXPERIMENTER_STATE_GRAPH: StateGraph[ExperimenterStep] = StateGraph(
     (
         StepSpec(
             state=ExperimenterStep.STUDY_ENVIRONMENT,
-            purpose="Survey execution hosts/units, verify locks and caches, and write shared/experiment_runbook.md.",
+            purpose="Prepare runtime/eval/workers/<seat>/, check machines and dependencies, and unblock #0.",
             template="experimenter/study_framework.j2",
             exit_tools=frozenset({"complete_environment_study"}),
             allowed_next=frozenset({ExperimenterStep.AWAIT_QUEUE}),
         ),
         StepSpec(
             state=ExperimenterStep.AWAIT_QUEUE,
-            purpose="Zero-token host wait until a queued candidate and free hardware unit are available.",
+            purpose="Zero-token sleep until queued experiments, peer messages, or a self-scheduled check-in timer arrives.",
             template=None,
             exit_tools=frozenset(),
             allowed_next=frozenset(
                 {
                     ExperimenterStep.STUDY_ENVIRONMENT,
                     ExperimenterStep.RUN_EXPERIMENT,
-                    ExperimenterStep.CHECK_EXPERIMENTS,
                 }
             ),
         ),
         StepSpec(
             state=ExperimenterStep.RUN_EXPERIMENT,
-            purpose="Claim queued experiment(s) onto free hardware units, run isolated benchmarks, and publish ExperimentReport.",
+            purpose="Run single, batched, tiered, or ad-hoc evaluations, check background jobs, and submit objective results.",
             template="experimenter/run_experiment.j2",
             exit_tools=frozenset(
                 {
-                    "submit_experiment_report",
-                    "track_experiment",
-                    "return_queued_experiment",
-                    "release_interrupted_lease",
-                }
-            ),
-            allowed_next=frozenset(
-                {
-                    ExperimenterStep.AWAIT_QUEUE,
-                    ExperimenterStep.CHECK_EXPERIMENTS,
-                }
-            ),
-        ),
-        StepSpec(
-            state=ExperimenterStep.CHECK_EXPERIMENTS,
-            purpose="Monitor detached background experiment PIDs, settle due ExperimentReports, and zero-gap claim/launch queued waves.",
-            template="experimenter/check_experiments.j2",
-            exit_tools=frozenset(
-                {
-                    "submit_experiment_report",
-                    "track_experiment",
-                    "return_queued_experiment",
-                    "release_interrupted_lease",
+                    "submit_result",
+                    "schedule_checkin",
+                    "return_experiment",
                 }
             ),
             allowed_next=frozenset(
                 {
                     ExperimenterStep.AWAIT_QUEUE,
                     ExperimenterStep.RUN_EXPERIMENT,
-                    ExperimenterStep.CHECK_EXPERIMENTS,
                 }
             ),
         ),
@@ -320,87 +292,6 @@ class ExplorerSlot:
             return False
 
 
-@dataclass(slots=True)
-class ActiveExperimentLease:
-    """Single active, detached, or interrupted hardware-unit lease owned by one `Experimenter`."""
-
-    item_id: str
-    owner: str
-    units: tuple[str, ...]
-    evaluation_mode: EvaluationMode = "full"
-    execution_mode: ExecutionMode | None = None
-    topology_key: str = "default"
-    is_inline_fast_screen: bool = False
-    pid: int | None = None
-    note: str = ""
-    cleanup_command: str = ""
-    interrupted: bool = False
-    last_cleanup_status: str = ""
-    check_after_seconds: float = 15.0
-    due_at_monotonic: float = 0.0
-    started_at_monotonic: float | None = None
-    started_at_epoch: float | None = None
-    started_at_elapsed: float | None = None
-    experiment_commands: tuple[str, ...] = ()
-    estimated_seconds: int | None = None
-    live_target_seconds: int | None = None
-    shared_pipeline: bool = False
-    co_lease_standby: bool = False
-    promoted_standby_seconds: float = 0.0
-    # The host description can change or disappear while this run is active.
-    unit_descriptions: dict[str, str] = field(default_factory=dict)
-
-    def elapsed_seconds(
-        self,
-        *,
-        now_monotonic: float | None = None,
-        now_epoch: float | None = None,
-    ) -> int:
-        """Return non-negative rounded wall-clock seconds elapsed since this lease was claimed."""
-        span = self._raw_elapsed_seconds(now_monotonic=now_monotonic, now_epoch=now_epoch)
-        return round(span) if span is not None else 0
-
-    def measured_duration_seconds(
-        self,
-        *,
-        now_monotonic: float | None = None,
-        now_epoch: float | None = None,
-    ) -> int | None:
-        """Return measured integer wall-clock duration (`>= 1` when positive), or `None` if unrecorded."""
-        span = self._raw_elapsed_seconds(now_monotonic=now_monotonic, now_epoch=now_epoch)
-        if span is None:
-            return None
-        return max(1, round(span)) if span > 0.0 else 0
-
-    def _raw_elapsed_seconds(
-        self,
-        *,
-        now_monotonic: float | None = None,
-        now_epoch: float | None = None,
-    ) -> float | None:
-        """Compute raw non-negative elapsed seconds from monotonic clock or persisted epoch fallback."""
-        if self.started_at_monotonic is not None:
-            current_mono = time.monotonic() if now_monotonic is None else now_monotonic
-            return max(0.0, current_mono - self.started_at_monotonic)
-        if self.started_at_epoch is not None and self.started_at_epoch > 0.0:
-            current_epoch = time.time() if now_epoch is None else now_epoch
-            return max(0.0, current_epoch - self.started_at_epoch)
-        return None
-
-
-@dataclass(frozen=True, slots=True)
-class CompletedUnreportedRun:
-    """Hardware run timing captured on `release_experiment_units` awaiting `submit_experiment_report`."""
-
-    owner: str
-    duration_seconds: int | None
-    leased_unit_count: int
-    shared_pipeline: bool
-    unsettled_standby_window: float = 0.0
-    promoted_standby_seconds: float = 0.0
-    post_promote_window: float = 0.0
-
-
 def compute_desired_active_explorers(
     *,
     authorized_max_slots: int,
@@ -408,9 +299,9 @@ def compute_desired_active_explorers(
     primary_study_in_progress: bool,
     suggested_orthogonal_tracks: int,
     requested_directions_count: int,
-    total_experiment_units: int,
     in_flight_bound_slots: int,
     parallel_cold_start_baseline: bool = False,
+    greenfield_baseline_pending: bool = False,
     mid_run_study_slots: int = 0,
     base_role_quota: int | None = None,
     passive_waiting_slots: int = 0,
@@ -418,29 +309,22 @@ def compute_desired_active_explorers(
 ) -> int:
     """Compute the live desired active `Explorer` slot count (`1..authorized_max_slots`).
 
-    Scaling rules (`Effectiveness x Efficiency / Cost`):
-      1. Respect user ceiling: never exceed `authorized_max_slots` (`>= 1`).
-      2. Foundation bring-up: on multi-slot cold starts (`parallel_cold_start_baseline=True`),
-         overlap `STUDY_PRIMARY` and `#0` bring-up without freezing CPU exploration slots behind
-         `#0`'s hardware evaluation once `#0` is registered and `target_profile.md` is available.
-         Mid-run single-writer restudy (`mid_run_study_slots`) never freezes healthy peer slots.
-      3. Explicit base quota floor & per-allocation opt-in elastic expansion: honor the user's
-         explicit `base_role_quota` floor (`quota_floor`) up to `base_cap` so multi-seat base
-         allocations (even on 1 shared cluster unit with `suggested_orthogonal_tracks=1`) run all
-         configured base seats without dropping to `unit_cap + 1`, while capping active coding
-         target at `base_cap` and adding `passive_waiting_slots` (`AWAIT_EXPERIMENT` /
-         `BLIND_CHECK` from elastic allocations only) strictly when `elastic_slots=True` so
-         non-elastic sessions never bloat beyond `base_role_quota`.
+    Scaling rules:
+      1. Never exceed `authorized_max_slots` (or `base_role_quota` when `elastic_slots=False`).
+      2. Greenfield `#0`: keep 1 active Explorer (`Explorer-1`) until `#0` builds, runs, and
+         settles; once `#0` stands up, fan out all configured slots.
+      3. Brownfield cold start: overlap `STUDY_PRIMARY` and `#0` bring-up when `slots >= 2`.
+      4. Steady state: honor `base_role_quota`, expanding onto passive waiting headroom strictly
+         when `elastic_slots=True`.
     """
     cap = max(1, int(authorized_max_slots))
     quota_floor = max(0, int(base_role_quota)) if base_role_quota is not None else 0
     if not elastic_slots and base_role_quota is not None:
         cap = min(cap, max(1, quota_floor))
-    if cap == 1:
+    if cap == 1 or greenfield_baseline_pending:
         return 1
     base_cap = min(cap, max(1, quota_floor)) if quota_floor > 0 else cap
-    unit_cap = max(1, int(total_experiment_units))
-    default_parallel = min(base_cap, max(2, unit_cap + 1, quota_floor))
+    default_parallel = min(base_cap, max(2, quota_floor))
     if not foundation_ready or primary_study_in_progress:
         floor_slots = default_parallel if parallel_cold_start_baseline else 1
         study_headroom = 1 if (parallel_cold_start_baseline and primary_study_in_progress) else 0

@@ -122,6 +122,8 @@ from forersi.workflow_runtimes.handoffs.turn_errors import (
 )
 from forersi.workflow_runtimes.knowledge.shared_docs import (
     OPERATOR_INTENT_FILENAME,
+    UPSTREAM_GRADUATION_FILENAME,
+    resolve_session_brief_path,
     split_operator_intent_document,
 )
 from forersi.workflow_runtimes.knowledge.store import (
@@ -995,15 +997,20 @@ class TaskPoolWorkflow(BaseWorkflow):
         review_number: int | None = None,
         inspected_paths: Sequence[str] = (),
     ) -> Path:
-        """Append a deduplicated workflow/harness/runtime gap to `<session>/shared/upstream_graduation.md`."""
-        handoff_path = (self.shared_directory / "upstream_graduation.md").resolve()
+        """Append a deduplicated workflow/harness/runtime gap to `<session>/upstream_graduation.md`."""
+        existing_path = resolve_session_brief_path(
+            self.session_directory, UPSTREAM_GRADUATION_FILENAME
+        )
+        handoff_path = resolve_session_brief_path(
+            self.session_directory, UPSTREAM_GRADUATION_FILENAME, for_write=True
+        )
         handoff_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         cleaned = note.strip()
         if not cleaned:
             return handoff_path
         existing = (
-            handoff_path.read_text(encoding="utf-8", errors="replace")
-            if handoff_path.is_file()
+            existing_path.read_text(encoding="utf-8", errors="replace")
+            if existing_path.is_file()
             else ""
         )
         if " ".join(cleaned.split()) not in " ".join(existing.split()):
@@ -2239,6 +2246,10 @@ class TaskPoolWorkflow(BaseWorkflow):
                         and (
                             not item.experiment_spec
                             or any(m.status == "valid" for m in item.measurements)
+                            or any(
+                                not rec.checks or all(rec.checks.values())
+                                for rec in item.experiment_results
+                            )
                         )
                     )
                     pool.update(
@@ -2759,9 +2770,8 @@ class BaseCoordinatorAgent(BaseAgent):
 
     def build_coordinator_handoff_briefing(self) -> Turn1Briefing:
         """Assemble Payload Class 1 on-disk state anchors alongside deterministic user dialogue heritage."""
-        shared_dir = self.workflow.shared_directory
         verified: list[VerifiedFact] = []
-        intent_file = shared_dir / "operator_intent.md"
+        intent_file = operator_intent_file_path(self.workflow.session_directory)
         if intent_file.is_file():
             verified.append(
                 VerifiedFact(
@@ -2793,7 +2803,7 @@ class BaseCoordinatorAgent(BaseAgent):
             applicable_principles=(
                 "Preserve natural partnership continuity and exact user preferences without "
                 "repeating already-answered setup questions.",
-                "Decode true user value into `shared/operator_intent.md` and answer status "
+                "Decode true user value into `operator_intent.md` and answer status "
                 "questions directly from live session state without interrupting healthy workers.",
             ),
             verified_code_and_env_facts=tuple(verified),
@@ -2805,7 +2815,7 @@ class BaseCoordinatorAgent(BaseAgent):
         )
 
     def build_store_recovery_handoff_briefing(self) -> Turn1Briefing:
-        """Include both `shared/operator_intent.md` and `coordinator_register.md` on store recovery."""
+        """Include both `operator_intent.md` and `coordinator_register.md` on store recovery."""
         return self.build_coordinator_handoff_briefing()
 
     async def execute_operator_confirmed_rotation(self) -> bool:
@@ -2841,7 +2851,7 @@ class BaseCoordinatorAgent(BaseAgent):
                 "Your Coordinator conversation was refreshed on user confirmation. Read the "
                 "Dimension-1 immediate shift heritage file (and Dimension-2 cumulative seat "
                 "lineage file when multi-shift) listed at the top of your Turn-1 briefing in full "
-                "via `read_file`, verify `shared/operator_intent.md` and your Coordinator "
+                "via `read_file`, verify `operator_intent.md` and your Coordinator "
                 "register on disk, and post one short natural sentence letting the user know the "
                 "refreshed window is ready.",
                 step="coordinator_handoff",
@@ -3772,8 +3782,8 @@ async def commit_coordinator_task_submission(
 
 
 def operator_intent_file_path(session_directory: Path) -> Path:
-    """Return `<session>/shared/operator_intent.md` holding durable user-to-Coordinator directives."""
-    return (session_directory / "shared" / OPERATOR_INTENT_FILENAME).resolve()
+    """Return `<session>/operator_intent.md` (with legacy `<session>/shared/operator_intent.md` read fallback)."""
+    return resolve_session_brief_path(session_directory, OPERATOR_INTENT_FILENAME)
 
 
 def read_operator_intent_revision(session_directory: Path) -> int:
@@ -3877,11 +3887,12 @@ def record_operator_intent(
     interpreted_intent: str | None = None,
     expanded_checks: Sequence[str] | None = None,
 ) -> Path | None:
-    """Write or update `shared/operator_intent.md` in place without stacking multi-revision essays."""
+    """Write or update `<session>/operator_intent.md` in place without stacking multi-revision essays."""
     cleaned = note.strip()
     if not cleaned:
         return None
-    target = operator_intent_file_path(session_directory)
+    existing_path = operator_intent_file_path(session_directory)
+    target = resolve_session_brief_path(session_directory, OPERATOR_INTENT_FILENAME, for_write=True)
     target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     stamp = datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%SZ")
     header = (
@@ -3892,9 +3903,9 @@ def record_operator_intent(
         "verified against primary on-disk evidence."
     )
     existing = ""
-    if target.is_file():
+    if existing_path.is_file():
         with suppress(OSError):
-            existing = target.read_text(encoding="utf-8")
+            existing = existing_path.read_text(encoding="utf-8")
     preamble, existing_blocks = split_operator_intent_document(existing)
     if not preamble:
         preamble = header

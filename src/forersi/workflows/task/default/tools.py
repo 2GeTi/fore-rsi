@@ -6,7 +6,6 @@
 from __future__ import annotations
 
 import asyncio
-import time
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from pathlib import Path
@@ -18,15 +17,9 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from forersi.agent_runtimes.tools.tool_mcp import register_agent_tool
 from forersi.config import AgentConfig
 from forersi.reporting import BASELINE_ID
-from forersi.utils.paths import write_private_text
 from forersi.workflow_runtimes.base_agent import BaseAgent
-from forersi.workflow_runtimes.evaluation.ladder import DeterministicEvalContract
 from forersi.workflow_runtimes.evaluation.report import (
-    EXPERIMENT_REPORT_FILENAME,
-    EXPERIMENT_REPORT_MARKDOWN_FILENAME,
-    ExecutionMode,
-    ExperimentMetricResult,
-    ExperimentReportSubmission,
+    ExperimentResultRecord,
     MetricTarget,
 )
 from forersi.workflow_runtimes.exploration_pool import (
@@ -86,17 +79,6 @@ from .checkpoint import (
     TargetProfileStudyMode,
     is_canonical_evaluation_mode,
 )
-from .experiment_timing import (
-    has_overlapping_active_runner,
-    resolve_tracked_lease_duration_targets,
-    settle_lease_standby_wait,
-)
-from .lease_teardown import (
-    InterruptedLeaseDisposition,
-    find_units_requiring_cleanup_command,
-    teardown_experiment_lease,
-    verify_and_release_interrupted_lease,
-)
 from .reference_adoption import (
     ReferenceAdoptionSubmission,
     ReferenceNodeSelection,
@@ -105,7 +87,7 @@ from .reference_adoption import (
     is_uncalibrated_shell_target_profile,
     plan_reference_adoption,
 )
-from .state_machine import ExperimenterStep, ExplorerSlot, ExplorerStep, PendingConclusionSubmission
+from .state_machine import ExplorerSlot, ExplorerStep, PendingConclusionSubmission
 
 if TYPE_CHECKING:
     from .workflow import TaskDefaultWorkflow
@@ -117,7 +99,6 @@ __all__ = [
     "ExplorerAgent",
     "ParentExplorationNote",
     "ReferenceLandmarkKind",
-    "ResourceUnitSpec",
     "persist_discovered_reference_landmarks",
 ]
 
@@ -130,19 +111,6 @@ class ParentExplorationNote(BaseModel):
     parent_id: SingleLineText = Field(description="Parent exploration ID (e.g. `'0'` or `'#2'`).")
     note: RequiredText = Field(
         description="Concrete contribution or delta relative to `parent_id`."
-    )
-
-
-class ResourceUnitSpec(BaseModel):
-    """Structured hardware resource unit entry avoiding free-key JSON maps under MCP schemas."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    unit_id: RequiredText = Field(
-        description="Resource unit identifier (e.g. `'gpu0'`, `'cpu_slot_0'`)."
-    )
-    description: RequiredText = Field(
-        description="Objective hardware or concurrency topology description (never transient node IDs or scores)."
     )
 
 
@@ -240,7 +208,7 @@ type ReferenceLandmarkKind = Literal[
 
 
 class DiscoveredReferenceLandmark(ReferenceBenchmark):
-    """Calibrated external reference anchor persisted to `<session>/shared/reference_landmarks.json`."""
+    """Calibrated external reference anchor persisted to `<session>/reference_landmarks.json`."""
 
     model_config = ConfigDict(extra="forbid")
     condition: str = Field(
@@ -281,7 +249,7 @@ class CoordinatorAgent(BaseCoordinatorAgent):
         knowledge_scout_focus: str | None = None,
         workflow: TaskDefaultWorkflow,
     ) -> dict[str, object]:
-        """Publish or revise the task declaration via `task_submission` or `submission_file`, persisting `shared/operator_intent.md`."""
+        """Publish or revise the task declaration via `task_submission` or `submission_file`, persisting `operator_intent.md`."""
         resolved_submission = resolve_coordinator_task_submission(
             task_submission,
             submission_file,
@@ -328,9 +296,7 @@ class CoordinatorAgent(BaseCoordinatorAgent):
             await workflow.on_coordinator_task_revised(previous, revision)
         return {
             "revision_number": revision.revision_number,
-            "operator_intent_path": str(
-                (workflow.session_directory / "shared" / "operator_intent.md").resolve()
-            ),
+            "operator_intent_path": str(workflow.operator_intent_path),
             **workflow.apply_coordinator_knowledge_curation_directive(
                 reason=f"coordinator_revision_{revision.revision_number}",
                 flush_knowledge_curation=flush_knowledge_curation,
@@ -362,9 +328,8 @@ class CoordinatorAgent(BaseCoordinatorAgent):
             source="User direction request (`Coordinator`)",
             note=cleaned,
         )
-        intent_path = (workflow.session_directory / "shared" / "operator_intent.md").resolve()
         relayed = workflow.notify_operator_direction_queued(
-            f"New direction recorded in `{intent_path}`: {cleaned}",
+            f"New direction recorded in `{workflow.operator_intent_path}`: {cleaned}",
             sender=self.get_full_name(),
         )
         return {
@@ -375,34 +340,20 @@ class CoordinatorAgent(BaseCoordinatorAgent):
 
     async def relay_experiment_result(
         self,
-        exploration_id: str,
-        report_submission: ExperimentReportSubmission,
-        report_markdown: str | None = None,
+        result: ExperimentResultRecord,
         *,
         workflow: TaskDefaultWorkflow,
     ) -> dict[str, object]:
-        """Relay an externally executed `ExperimentReportSubmission` when `Experimenter` is omitted."""
-        item = workflow.exploration_pool.get(exploration_id.strip())
-        eid = item.exploration_id or exploration_id.strip()
-        item_dir = workflow.exploration_pool.item_directory(eid, item.name)
-        if report_markdown and report_markdown.strip():
-            write_private_text(
-                item_dir / EXPERIMENT_REPORT_MARKDOWN_FILENAME,
-                report_markdown.strip() + "\n",
-            )
-        write_private_text(
-            item_dir / EXPERIMENT_REPORT_FILENAME,
-            report_submission.model_dump_json(indent=2) + "\n",
-        )
+        """Relay an externally executed `ExperimentResultRecord` when `Experimenter` is omitted."""
         try:
-            await workflow.experiments.publish_report_from_disk_async(
-                eid,
+            return await asyncio.to_thread(
+                workflow.experiments.record_result,
+                result,
                 experimenter_name="coordinator",
                 experimenter_model=self.agent_runtime.agent_config.model,
             )
         except DOMAIN_TOOL_ERRORS as error:
             raise ToolError(str(error)) from error
-        return {"settled_experiment_id": eid}
 
 
 class ExplorerAgent(BaseAgent):
@@ -736,8 +687,6 @@ class ExplorerAgent(BaseAgent):
             checker_model=checker_model,
         )
         self.workflow.experiments.reference_adoption_resolved = True
-        if self.workflow.runbook_path.is_file():
-            self.workflow.experiments.runbook_ready = True
         self.workflow.experiments.notify_queue()
         if committed_ids:
             self.workflow.checkpoint.baseline_settled = True
@@ -791,7 +740,6 @@ class ExplorerAgent(BaseAgent):
         chosen_parent = BASELINE_ID
         search_roots: list[Path] = [
             self.workflow.session_directory,
-            self.workflow.shared_directory,
             self.workflow.workspaces_directory,
             self.agent_runtime.effective_working_directory(),
         ]
@@ -964,7 +912,7 @@ class ExplorerAgent(BaseAgent):
             await asyncio.to_thread(
                 write_codebase_hotspots,
                 ws_path,
-                self.workflow.shared_directory,
+                self.workflow.session_directory,
             )
             self.workflow.pin_node_workflow(eid)
             slot.active_item_id = eid
@@ -1328,10 +1276,7 @@ class ExplorerAgent(BaseAgent):
             )
         )
         if has_experiment and self.workflow.has_team_experimenter():
-            is_canon_mode = is_canonical_evaluation_mode(
-                evaluation_mode,
-                self.workflow.experiments.deterministic.contract,
-            )
+            is_canon_mode = is_canonical_evaluation_mode(evaluation_mode)
             has_verified_screen_for_current_fp = bool(
                 has_unarchived_attempt
                 and matches_verified_checkout
@@ -1342,85 +1287,6 @@ class ExplorerAgent(BaseAgent):
                 if has_unarchived_attempt
                 else None
             )
-            if (
-                is_canon_mode
-                and not matches_verified_checkout
-                and self._inline_screen_rounds_in_turn > 0
-                and item.prior_stage_evaluations
-            ):
-                updates["prior_stage_evaluations"] = []
-            if (
-                eid != BASELINE_ID
-                and not is_canon_mode
-                and self.workflow.experiments.deterministic.can_run_inline_fast_screen(
-                    eid,
-                    evaluation_mode=evaluation_mode,
-                    required_units=normalized_units,
-                )
-            ):
-                if self._inline_screen_rounds_in_turn >= 4:
-                    raise ToolError(
-                        "All 4 inline fast-screen rounds for this turn have been used. Promote "
-                        "an unchanged winning checkout directly to formal evaluation in this same "
-                        "turn via `submit_exploration_update(..., evaluation_mode='full')`, retire "
-                        "a disproved route via `submit_exploration_update(..., has_experiment=False, "
-                        "disproof_summary=...)`, or pass `has_experiment=False` to conclude."
-                    )
-                inline_updates = {
-                    **updates,
-                    "status": "queued_for_experiment",
-                    "estimated_seconds": None,
-                }
-                try:
-                    self.workflow.exploration_pool.update(
-                        eid,
-                        inline_updates,
-                        reset_experiment=archive_mode,
-                    )
-                    inline_outcome = (
-                        await self.workflow.experiments.deterministic.execute_inline_fast_screen(
-                            eid,
-                            explorer_name=self.agent_name,
-                            evaluation_mode=evaluation_mode,
-                            required_units=normalized_units,
-                            rounds_used_after=self._inline_screen_rounds_in_turn + 1,
-                            max_rounds_in_turn=4,
-                        )
-                    )
-                except DOMAIN_TOOL_ERRORS as error:
-                    raise ToolError(str(error)) from error
-                if inline_outcome is not None:
-                    self._inline_screen_rounds_in_turn += 1
-                    is_bounced = bool(inline_outcome.get("bounced"))
-                    self._settled_inline_screen_in_turn = not is_bounced
-                    self.step_next_state = None if is_bounced else ExplorerStep.CONCLUDE_EXPLORATION
-                    self.step_completed_ready = False
-                    return inline_outcome
-                cur_item_after_inline = self.workflow.exploration_pool.get(eid)
-                cur_lease_after_inline = self.workflow.experiments.active_leases.get(eid)
-                if (
-                    cur_item_after_inline.status == "experimenting"
-                    and cur_lease_after_inline is not None
-                    and cur_lease_after_inline.interrupted
-                ):
-                    self._settled_inline_screen_in_turn = False
-                    self.step_next_state = ExplorerStep.AWAIT_EXPERIMENT
-                    self.step_completed_ready = True
-                    return {
-                        "exploration_id": eid,
-                        "status": "experimenting",
-                        "lease_cleanup_pending": cur_lease_after_inline.last_cleanup_status,
-                    }
-                if cur_item_after_inline.status == "queued_for_experiment":
-                    self.workflow.experiments.enqueue_experiment(
-                        eid,
-                        evaluation_mode=evaluation_mode,
-                    )
-                    self._settled_inline_screen_in_turn = False
-                    self.step_next_state = ExplorerStep.AWAIT_EXPERIMENT
-                    self.step_completed_ready = True
-                    return {"exploration_id": eid, "status": "queued_for_experiment"}
-
             updates["status"] = "queued_for_experiment"
             updates["estimated_seconds"] = None
             try:
@@ -1630,14 +1496,18 @@ class ExplorerAgent(BaseAgent):
             if eid == BASELINE_ID:
                 self.workflow.refresh_baseline_profile_calibration()
                 latest_base = self.workflow.exploration_pool.get(BASELINE_ID)
+                has_valid_baseline_eval = any(
+                    m.status == "valid" and m.value is not None for m in latest_base.measurements
+                ) or any(
+                    not rec.checks or all(rec.checks.values())
+                    for rec in latest_base.experiment_results
+                )
                 can_fast_promote = (
                     action != "finish"
+                    and not self.workflow.is_greenfield_task()
                     and self.workflow.has_team_experimenter()
                     and bool(latest_base.experimenter_name)
-                    and any(
-                        m.status == "valid" and m.value is not None
-                        for m in latest_base.measurements
-                    )
+                    and has_valid_baseline_eval
                     and await asyncio.to_thread(
                         self.workflow.is_baseline_workspace_unmodified,
                         latest_base,
@@ -1714,14 +1584,10 @@ class ExplorerAgent(BaseAgent):
                 raise ToolError(
                     f"`supersede_queued_ids` item `#{sup_id}` does not exist in the exploration pool."
                 )
-            if (
-                sup_item.status != "queued_for_experiment"
-                or sup_id in self.workflow.experiments.active_leases
-            ):
+            if sup_item.status != "queued_for_experiment":
                 raise ToolError(
-                    f"`supersede_queued_ids` item `#{sup_id}` has status `{sup_item.status}` "
-                    "(or an active hardware lease); only unstarted `queued_for_experiment` drafts "
-                    "without an active lease can be superseded."
+                    f"`supersede_queued_ids` item `#{sup_id}` has status `{sup_item.status}`; "
+                    "only unstarted `queued_for_experiment` drafts can be superseded."
                 )
             sup_parents = {
                 clean_p
@@ -1831,35 +1697,9 @@ class ExplorerAgent(BaseAgent):
         is_baseline: bool,
         enforce_inventory_bound: bool,
     ) -> int:
-        """Normalize `required_units >= 1` and reject requests exceeding total logical evaluation units."""
-        normalized = max(1, int(requested_units))
-        if not self.workflow.has_team_experimenter():
-            return normalized
-        unit_inventory = dict(self.workflow.experiments.resource_units)
-        total_units = len(unit_inventory)
-        rev = self.workflow.task.current_task
-        has_explicit_revision_units = bool(
-            rev is not None and rev.task_submission.constraints.resources.experiment_resources.units
-        )
-        inventory_settled = (
-            self.workflow.experiments.runbook_ready
-            or has_explicit_revision_units
-            or list(unit_inventory) != ["default"]
-        )
-        if (
-            (enforce_inventory_bound or inventory_settled)
-            and (not is_baseline or inventory_settled)
-            and total_units >= 1
-            and normalized > total_units
-        ):
-            raise ToolError(
-                f"`required_units={normalized}` exceeds this session's total logical evaluation "
-                f"units (`total_units={total_units}`, configured `experiment_resources.units`: "
-                f"{unit_inventory}). Each logical unit represents an assignable evaluation slot "
-                "(which may already bundle multiple accelerators or hosts); pass `required_units` "
-                f"between 1 and {total_units}."
-            )
-        return normalized
+        """Normalize `required_units >= 1`."""
+        _ = is_baseline, enforce_inventory_bound
+        return max(1, int(requested_units))
 
     async def _retire_superseded_queued_items(
         self,
@@ -1867,22 +1707,20 @@ class ExplorerAgent(BaseAgent):
         *,
         superseded_by_id: str,
     ) -> None:
-        """Retire unstarted, unleased `queued_for_experiment` items superseded by `#superseded_by_id`."""
+        """Retire unstarted `queued_for_experiment` items superseded by `#superseded_by_id`."""
         retired_any = False
         for sup_id in supersede_ids:
             if not sup_id or sup_id in (superseded_by_id, BASELINE_ID):
                 continue
             with suppress(FileNotFoundError):
                 sup_item = self.workflow.exploration_pool.get(sup_id)
-                if (
-                    sup_item.status == "queued_for_experiment"
-                    and sup_id not in self.workflow.experiments.active_leases
-                ):
-                    self.workflow.experiments.return_queued_item(
+                if sup_item.status == "queued_for_experiment":
+                    self.workflow.exploration_pool.update(
                         sup_id,
-                        reason=f"Superseded by #{superseded_by_id}",
-                        retire=True,
+                        status="retired",
+                        branch_stop_reason=f"Superseded by #{superseded_by_id}",
                     )
+                    self.workflow.experiments.remove_from_queue(sup_id)
                     retired_any = True
         if retired_any:
             await asyncio.to_thread(
@@ -1895,7 +1733,7 @@ class ExplorerAgent(BaseAgent):
 
 
 class ExperimenterAgent(BaseAgent):
-    """Execution-host environment and isolated benchmark measurement owner."""
+    """Evaluation environment, experiment execution, and objective result reporting owner."""
 
     role_name = "Experimenter"
     activity_kind = "measuring"
@@ -1909,698 +1747,145 @@ class ExperimenterAgent(BaseAgent):
         workflow: TaskDefaultWorkflow,
     ) -> None:
         self.workflow = workflow
-        self.claimed_in_turn: set[str] = set()
-        self.settled_in_turn: set[str] = set()
-        self.tracked_in_turn: set[str] = set()
-        self.completed_infra_ready: bool | None = None
-        self.run_turn_started_monotonic: float | None = None
+        self.made_progress_in_turn: bool = False
 
         tools = [
             register_agent_tool(self.complete_environment_study),
-            register_agent_tool(self.register_evaluation_contract),
-            register_agent_tool(self.claim_experiment),
-            register_agent_tool(self.release_experiment_units),
-            register_agent_tool(self.set_experiment_capacity),
-            register_agent_tool(self.track_experiment),
-            register_agent_tool(self.release_interrupted_lease),
-            register_agent_tool(self.return_queued_experiment),
-            register_agent_tool(self.submit_experiment_report),
-            register_agent_tool(self.record_baseline_reference_measurements),
+            register_agent_tool(self.list_experiment_queue),
+            register_agent_tool(self.submit_result),
+            register_agent_tool(self.schedule_checkin),
+            register_agent_tool(self.return_experiment),
         ]
         super().__init__(agent_name, workgroup, agent_config, workflow=workflow, tools=tools)
         self.refresh_system_prompt()
 
-    # ------------------------------------------------------------------
-    # Read-only queries
-    # ------------------------------------------------------------------
+    def reset_turn_tracking(self) -> None:
+        """Reset per-turn progress flags before starting a `RUN_EXPERIMENT` turn."""
+        self.made_progress_in_turn = False
 
     def active_usage_node_ids(self) -> tuple[str, ...]:
-        """Expose leased node IDs actively executing on this Experimenter for `agent_states.json` and usage attribution."""
-        owned = [
-            (eid, lease)
-            for eid, lease in self.workflow.experiments.active_leases.items()
-            if lease.owner == self.agent_name
-        ]
-        non_standby = [(eid, lease) for eid, lease in owned if not lease.co_lease_standby]
-        candidates = non_standby if non_standby else owned
-        executing = tuple(
-            eid
-            for eid, lease in candidates
-            if lease.pid is not None or bool(lease.experiment_commands)
-        )
-        return executing if executing else tuple(eid for eid, _ in candidates)
+        """Expose queued/active evaluation candidate IDs for usage attribution."""
+        queue = self.workflow.experiments.fifo_queue
+        return (queue[0],) if queue else ()
 
     def has_inflight_external_wait(self) -> bool:
-        """Return `True` while holding active hardware leases or waiting on busy capacity for queued runs."""
-        table = self.workflow.experiments
-        if any(lease.owner == self.agent_name for lease in table.active_leases.values()):
-            return True
-        return bool(table.fifo_queue and table.active_leases)
+        """Return `True` when this seat has a self-scheduled background check-in timer."""
+        return self.workflow.experiments.has_pending_checkin(self.agent_name)
 
     def handoff_state_lines(self) -> tuple[str, ...]:
-        """Surface active persisted hardware leases, live PIDs, free units, and queued items across rotations."""
-        table = self.workflow.experiments
-        owned = [
-            (eid, lease)
-            for eid, lease in table.active_leases.items()
-            if lease.owner == self.agent_name
-        ]
+        """Surface this seat's worker directory, peer dirs, check-in note, and queue on rotation."""
+        driver = self.workflow.experiments
+        worker_path = driver.worker_dir(self.agent_name)
+        checkin_note = driver.checkin_note(self.agent_name)
         lines = [
-            f"- Experimenter `{self.agent_name}`: owned_leases={len(owned)}, "
-            f"free_units={table.free_units()}, queued_items={list(table.fifo_queue)}"
+            f"- Experimenter `{self.agent_name}` working dir: `{worker_path}` "
+            f"(queued candidates: {list(driver.fifo_queue)})",
         ]
-        for eid, lease in owned:
-            with suppress(FileNotFoundError):
-                item = self.workflow.exploration_pool.get(eid)
-                item_dir = self.workflow.exploration_pool.item_directory(eid, item.name)
-                extra_flags = ""
-                if lease.interrupted:
-                    extra_flags += ", interrupted=True"
-                if lease.cleanup_command:
-                    extra_flags += f", cleanup_command={lease.cleanup_command!r}"
-                if lease.last_cleanup_status:
-                    extra_flags += f", last_cleanup_status={lease.last_cleanup_status!r}"
-                lines.append(
-                    f"- Active lease `#{eid}` (`{item.name}`): units={list(lease.units)}, "
-                    f"mode=`{lease.evaluation_mode}`"
-                    f"{f', execution_mode=`{lease.execution_mode}`' if lease.execution_mode else ''}, "
-                    f"pid={lease.pid}{extra_flags}, "
-                    f"estimated_seconds={lease.estimated_seconds}, note={lease.note!r}, "
-                    f"artifacts=`{item_dir / 'artifacts'}`, report_json=`{item_dir / EXPERIMENT_REPORT_FILENAME}`"
-                )
+        if checkin_note:
+            lines.append(f"- Active background check-in note: {checkin_note}")
         return tuple(lines)
 
     def on_inbox_message(self, *, sender: BaseAgent | None) -> None:
-        """Wake `ExperimentLeaseTable` immediately when an inbox or steer notice arrives."""
+        """Wake `ExperimenterDriver` immediately when a peer or oversight message arrives."""
         _ = sender
         self.workflow.experiments.notify_queue()
 
-    # ------------------------------------------------------------------
-    # Prompt refresh and MCP tool mutations
-    # ------------------------------------------------------------------
-
-    async def complete_environment_study(
-        self,
-        resource_units: list[ResourceUnitSpec] | None = None,
-        summary: str = "",
-        *,
-        infra_ready: bool | None = None,
-        evaluation_contract: DeterministicEvalContract | None = None,
-        clear_evaluation_contract: bool = False,
-    ) -> dict[str, object]:
-        """Complete `STUDY_ENVIRONMENT` after writing `shared/experiment_runbook.md`.
-
-        Pass `evaluation_contract` whenever the task's `EvaluationLadder` (`ladder={"rungs": [...]}`)
-        runs via a standard `--workspace` / `FRSI_*` parameterized command in `shared/` so the
-        runtime's 0-token `DeterministicEvalScheduler` and read-only integrity guard execute
-        routine batches without waking LLM turns (or pass `clear_evaluation_contract=True` when
-        custom interactive `Experimenter` orchestration is required). When updating
-        `resource_units`, pass `[{"unit_id": ..., "description": ...}]` describing only objective
-        hardware or concurrency topology (never transient node IDs or frontier scores).
-        """
+    async def complete_environment_study(self, summary: str = "") -> dict[str, object]:
+        """Mark initial evaluation environment ready in `runtime/eval/workers/<seat>/`."""
         self.require_tool_submission("complete_environment_study")
-        if not self.workflow.runbook_path.is_file():
-            raise ToolError(
-                f"Write `{self.workflow.runbook_path}` on disk before calling `complete_environment_study`."
-            )
-        if evaluation_contract is not None and clear_evaluation_contract:
-            raise ToolError(
-                "Pass either `evaluation_contract={...}` or `clear_evaluation_contract=True`, not both."
-            )
-        if resource_units is not None:
-            try:
-                self.workflow.experiments.update_resource_units(
-                    {entry.unit_id: entry.description for entry in resource_units}
-                )
-            except ValueError as error:
-                raise ToolError(str(error)) from error
-        sealed_files: int | None = None
-        if clear_evaluation_contract:
-            await self.workflow.experiments.deterministic.clear_contract(owner_id=self.agent_name)
-        elif evaluation_contract is not None:
-            try:
-                manifest = await self.workflow.experiments.deterministic.register_contract(
-                    evaluation_contract,
-                    owner_id=self.agent_name,
-                )
-                sealed_files = len(manifest.entries)
-            except DOMAIN_TOOL_ERRORS as error:
-                raise ToolError(str(error)) from error
-        self.completed_infra_ready = None if infra_ready is None else bool(infra_ready)
-        self.workflow.experiments.runbook_ready = True
-        self.workflow.experiments.deterministic.ensure_wave_supervisor()
+        worker_path = self.workflow.experiments.worker_dir(self.agent_name)
+        self.workflow.experiments.env_ready = True
         self.workflow.experiments.notify_queue()
         self.workflow.explorers.wake_all()
         self.workflow.save_checkpoint()
-        payload: dict[str, object] = {
-            "runbook_ready": True,
-            "infra_ready": bool(self.completed_infra_ready),
-            "units": list(self.workflow.experiments.resource_units),
-            "deterministic_contract_active": (
-                self.workflow.experiments.deterministic.contract is not None
-            ),
+        return {
+            "env_ready": True,
+            "worker_dir": str(worker_path),
             "summary": summary.strip(),
         }
-        if sealed_files is not None:
-            payload["readonly_sealed_files"] = sealed_files
-        return payload
 
-    async def register_evaluation_contract(
-        self,
-        evaluation_contract: DeterministicEvalContract | None = None,
-        *,
-        clear: bool = False,
-        reason: str = "",
-    ) -> dict[str, object]:
-        """Register, update, or clear the session's 0-token `DeterministicEvalContract` and read-only seal."""
-        if (evaluation_contract is not None) == bool(clear):
-            raise ToolError(
-                "Pass either `evaluation_contract={...}` to arm/update 0-token deterministic "
-                "evaluation or `clear=True` to fall back to `Experimenter` LLM orchestration."
-            )
-        if clear:
-            await self.workflow.experiments.deterministic.clear_contract(owner_id=self.agent_name)
-            return {
-                "deterministic_contract_active": False,
-                "reason": reason.strip(),
-            }
-        assert evaluation_contract is not None
-        try:
-            manifest = await self.workflow.experiments.deterministic.register_contract(
-                evaluation_contract,
-                owner_id=self.agent_name,
-            )
-        except DOMAIN_TOOL_ERRORS as error:
-            raise ToolError(str(error)) from error
-        return {
-            "deterministic_contract_active": True,
-            "readonly_sealed_files": len(manifest.entries),
-            "exclusive_service": evaluation_contract.exclusive_service,
-            "supports_hot_reload": evaluation_contract.supports_hot_reload,
-            "supports_warm_reuse": evaluation_contract.supports_warm_reuse,
-            "reason": reason.strip(),
-        }
+    async def list_experiment_queue(self) -> dict[str, object]:
+        """Return the full evaluation queue across all pending and in-progress candidates.
 
-    async def set_experiment_capacity(
-        self,
-        resource_units: list[ResourceUnitSpec],
-        reason: str = "",
-    ) -> dict[str, object]:
-        """Update live assignable `experiment_resources.units` with objective hardware topology descriptions."""
-        try:
-            self.workflow.experiments.update_resource_units(
-                {entry.unit_id: entry.description for entry in resource_units}
-            )
-        except ValueError as error:
-            raise ToolError(str(error)) from error
-        if self.workflow.runbook_path.is_file():
-            self.workflow.experiments.runbook_ready = True
-        return {"units": list(self.workflow.experiments.resource_units), "reason": reason.strip()}
-
-    async def claim_experiment(
-        self,
-        exploration_id: str | None = None,
-        exploration_ids: list[str] | None = None,
-        resource_ids: list[str] | None = None,
-        execution_mode: ExecutionMode | None = None,
-        reason: str = "",
-    ) -> dict[str, object]:
-        """Claim one or more queued nodes without ending the turn.
-
-        Omit `resource_ids` or pass `[]` to share work fairly with idle peers.
-        Explicit IDs select units for the batch, including units you already hold.
-        Pass `execution_mode` (`'hot_reload'`, `'warm_reuse'`, or `'cold_start'`) when known so
-        live duration estimates immediately calibrate startup-load vs active-eval components.
+        Explorer `experiment_spec` entries describe what question or invariant to verify; any
+        attached command is advisory only. Experimenter holds full authority to optimize, batch,
+        tier, warm-reuse, or replace execution commands (using `label` + `#0` re-run if criteria change).
         """
-        calls = self.active_step_calls
-        if calls is None or calls.expected.step not in (
-            ExperimenterStep.RUN_EXPERIMENT,
-            ExperimenterStep.CHECK_EXPERIMENTS,
-        ):
-            raise ToolError(
-                "`claim_experiment` is only available during active experiment measurement turns; "
-                "finish this environment or maintenance turn first and claim queued runs on the "
-                "next measurement turn."
-            )
-        targets: list[str] = []
-        if exploration_id and exploration_id.strip():
-            clean_single = exploration_id.strip().lstrip("#")
-            if clean_single:
-                targets.append(clean_single)
-        for raw_id in exploration_ids or ():
-            clean_id = str(raw_id).strip().lstrip("#")
-            if clean_id and clean_id not in targets:
-                targets.append(clean_id)
-        if not targets:
-            raise ToolError(
-                "Pass `exploration_id` or non-empty `exploration_ids=[...]` to `claim_experiment`."
-            )
-
-        experiments = self.workflow.experiments
-        if experiments.deterministic.fault_reason is not None:
-            raise ToolError(
-                "A deterministic evaluator fault is currently awaiting `STUDY_ENVIRONMENT` repair "
-                f"({experiments.deterministic.fault_reason}); settle due leases first without "
-                "claiming new queued runs until the shared harness or contract is repaired."
-            )
-        automatic = not resource_ids
-        automatic_limit: int | None = None
-        if automatic:
-            allowance, ready_peers, _ = experiments.recommended_batch_claim_limit(
-                owner=self.agent_name, target_ids=targets
-            )
-            if ready_peers:
-                automatic_limit = allowance
-
-        leases = []
-        already_claimed_by_peer: list[str] = []
-        deferred_for_idle_peers: list[str] = []
-        hard_errors: list[str] = []
-        newly_claimed_count = 0
-
-        for target_eid in targets:
-            existing_lease = experiments.active_leases.get(target_eid)
-            if existing_lease is not None and existing_lease.owner == self.agent_name:
-                if execution_mode is not None and existing_lease.execution_mode != execution_mode:
-                    experiments.claim_units(
-                        target_eid,
-                        owner=self.agent_name,
-                        resource_ids=resource_ids,
-                        note=reason.strip(),
-                        experimenter_model=self.agent_runtime.agent_config.model,
-                        execution_mode=execution_mode,
-                    )
-                if automatic:
-                    self.claimed_in_turn.add(existing_lease.item_id)
-                    leases.append(existing_lease)
-                    continue
-            elif existing_lease is not None and existing_lease.owner:
-                already_claimed_by_peer.append(target_eid)
-                continue
-
-            if automatic_limit is not None and newly_claimed_count >= automatic_limit:
-                deferred_for_idle_peers.append(target_eid)
-                continue
-
-            try:
-                lease = experiments.claim_units(
-                    target_eid,
-                    owner=self.agent_name,
-                    resource_ids=resource_ids,
-                    note=reason.strip(),
-                    experimenter_model=self.agent_runtime.agent_config.model,
-                    execution_mode=execution_mode,
-                )
-            except ValueError as error:
-                err_msg = str(error)
-                if "already leased by" in err_msg or "not `queued_for_experiment`" in err_msg:
-                    already_claimed_by_peer.append(target_eid)
-                    continue
-                hard_errors.append(err_msg)
-                break
-            self.claimed_in_turn.add(lease.item_id)
-            leases.append(lease)
-            newly_claimed_count += 1
-
-        if leases:
-            self.workflow.save_checkpoint()
-            payload: dict[str, object] = {
-                "claimed": leases[0].item_id,
-                "claimed_ids": [lease.item_id for lease in leases],
-                "leased_units": list(leases[0].units),
-                "leases": {lease.item_id: list(lease.units) for lease in leases},
-                "estimated_seconds": {lease.item_id: lease.estimated_seconds for lease in leases},
-            }
-            if already_claimed_by_peer:
-                payload["already_claimed_by_peer"] = already_claimed_by_peer
-            if deferred_for_idle_peers:
-                payload["deferred_for_idle_peers"] = deferred_for_idle_peers
-            return payload
-
-        owned_now = [
-            eid
-            for eid, active_lease in experiments.active_leases.items()
-            if active_lease.owner == self.agent_name
-        ]
-        if deferred_for_idle_peers and owned_now:
-            return {
-                "claimed": None,
-                "claimed_ids": [],
-                "leases": {},
-                "deferred_for_idle_peers": deferred_for_idle_peers,
-                "active_owned_leases": owned_now,
-            }
-        if already_claimed_by_peer and not hard_errors:
-            remaining_queued = [
-                qid
-                for qid in experiments.ordered_queued_ids(exclude_deferred=True)
-                if qid not in already_claimed_by_peer
-            ]
-            if not remaining_queued and not owned_now:
-                if (
-                    not self.claimed_in_turn
-                    and not self.tracked_in_turn
-                    and not self.settled_in_turn
-                ):
-                    calls.outcome = "submitted"
-                    self.agent_runtime.notify_step_completed()
-                return {
-                    "claimed": None,
-                    "claimed_ids": [],
-                    "leases": {},
-                    "already_claimed_by_peer": already_claimed_by_peer,
-                    "queue_drained_by_peer": True,
-                }
-            if owned_now and not remaining_queued:
-                return {
-                    "claimed": None,
-                    "claimed_ids": [],
-                    "leases": {},
-                    "already_claimed_by_peer": already_claimed_by_peer,
-                    "active_owned_leases": owned_now,
-                }
-            raise ToolError(
-                f"Candidate(s) {already_claimed_by_peer} were just claimed by a peer Experimenter; "
-                f"remaining queued candidate(s) available to claim now: {remaining_queued}."
-            )
-        raise ToolError(
-            hard_errors[0] if hard_errors else "No eligible queued candidate could be claimed."
-        )
-
-    async def release_experiment_units(
-        self,
-        exploration_id: str,
-    ) -> dict[str, object]:
-        """Free `exploration_id`'s leased hardware units mid-turn when batching multiple runs before final report submission."""
-        try:
-            freed = self.workflow.experiments.finish_hardware_run_and_release_units(
-                exploration_id,
-                owner=self.agent_name,
-            )
-        except ValueError as error:
-            raise ToolError(str(error)) from error
-        self.workflow.save_checkpoint()
+        entries = self.workflow.experiments.list_queue()
         return {
-            "exploration_id": exploration_id.strip(),
-            "released_units": freed,
+            "count": len(entries),
+            "queue": entries,
+            "worker_dir": str(self.workflow.experiments.worker_dir(self.agent_name)),
+            "peers": self.workflow.experiments.peer_worker_dirs(self.agent_name),
         }
 
-    async def track_experiment(
+    async def submit_result(
         self,
-        exploration_id: str,
-        state: Literal["running", "waiting_for_capacity"] = "running",
-        experiment_commands: list[str] | None = None,
-        execution_mode: ExecutionMode | None = None,
-        estimated_seconds: int | None = None,
-        remaining_seconds: int | None = None,
-        note: str = "",
-        pid: int | None = None,
-        cleanup_command: str = "",
-        required_units: int | None = None,
-        check_after_seconds: float | None = None,
+        result: ExperimentResultRecord | None = None,
+        results: list[ExperimentResultRecord] | None = None,
     ) -> dict[str, object]:
-        """Track a detached background run (with optional `execution_mode`, `remaining_seconds`, or remote `cleanup_command`) or defer awaiting capacity."""
-        self.require_tool_submission("track_experiment", allow_multiple=True)
-        eid = exploration_id.strip()
-        if state == "waiting_for_capacity":
-            if required_units is not None and required_units >= 1:
-                self.workflow.exploration_pool.update(eid, required_units=int(required_units))
-            if eid in self.workflow.experiments.active_leases:
-                cleaned_ok, cleanup_detail = await teardown_experiment_lease(
-                    self.workflow.experiments,
-                    eid,
-                    reason=f"Deferred waiting_for_capacity ({self.agent_name})",
-                    requeue=True,
-                    deferred=True,
-                )
-                if not cleaned_ok:
-                    raise ToolError(
-                        f"Could not free active lease on `#{eid}` ({cleanup_detail}); "
-                        "verify process termination and call `release_interrupted_lease`."
-                    )
-            else:
-                self.workflow.experiments.release_item_lease(eid, requeue=True, deferred=True)
-            self.tracked_in_turn.add(eid)
-            self.workflow.save_checkpoint()
-            return {"exploration_id": eid, "state": "waiting_for_capacity"}
+        """Submit one or a batch of pure objective `ExperimentResultRecord` entries and wake Explorers immediately.
 
-        item = self.workflow.exploration_pool.get(eid)
-        if item.status not in ("queued_for_experiment", "experimenting"):
-            raise ToolError(
-                f"Item `#{eid}` is `{item.status}`, not active; verify host cleanup and call "
-                "`release_interrupted_lease` to free its leased units."
-            )
+        Pass either `result={...}` for a single candidate or `results=[{...}, ...]` for a batch.
+        Use `label` to distinguish protocol slices or faster harnesses (re-running `#0` under the
+        same `label` when needed for fair comparison). Never decides promotion; every submitted
+        candidate wakes its Explorer immediately.
+        """
+        self.require_tool_submission("submit_result", allow_multiple=True)
+        batch: list[ExperimentResultRecord] = []
+        if result is not None:
+            batch.append(result)
+        if results:
+            batch.extend(results)
+        if not batch:
+            raise ToolError("Pass `result={...}` or non-empty `results=[...]` to `submit_result`.")
 
-        lease = self.workflow.experiments.active_leases.get(eid)
-        prospective_units = (
-            list(lease.units)
-            if lease is not None
-            else self.workflow.experiments.free_units()[: max(1, item.required_units)]
-        )
-        effective_commands = (
-            tuple(experiment_commands)
-            if experiment_commands
-            else (lease.experiment_commands if lease is not None else ())
-        )
-        effective_cleanup = cleanup_command.strip() or (
-            lease.cleanup_command if lease is not None else ""
-        )
-        remote_units = find_units_requiring_cleanup_command(
-            prospective_units,
-            lease.unit_descriptions
-            if lease is not None
-            else self.workflow.experiments.resource_units,
-            experiment_commands=effective_commands,
-        )
-        if remote_units and not effective_cleanup:
-            raise ToolError(
-                f"Remote or unidentified unit(s) {remote_units} require a non-empty "
-                "`cleanup_command` in `track_experiment` (for example `colab-pool -a <acct> "
-                "stop -s <job>` or `ssh <host> 'kill -TERM -<pgid>'`) so interrupted, "
-                "invalidated, or paused runs tear down remote compute cleanly."
-            )
-
-        live_pool_updates: dict[str, object] = {}
-        if item.status == "queued_for_experiment" and lease is not None:
-            live_pool_updates.update(
-                status="experimenting",
-                experimenter_name=self.agent_name,
-                experimenter_model=self.agent_runtime.agent_config.model,
-            )
-        if lease is None:
+        settled: list[dict[str, object]] = []
+        for entry in batch:
             try:
-                lease = self.workflow.experiments.claim_units(
-                    eid,
-                    owner=self.agent_name,
-                    resource_ids=None,
-                    note=note.strip(),
+                outcome = await asyncio.to_thread(
+                    self.workflow.experiments.record_result,
+                    entry,
+                    experimenter_name=self.agent_name,
                     experimenter_model=self.agent_runtime.agent_config.model,
-                    execution_mode=execution_mode,
-                )
-            except ValueError as error:
-                raise ToolError(str(error)) from error
-        elif lease.co_lease_standby and not has_overlapping_active_runner(
-            self.workflow.experiments,
-            lease,
-        ):
-            settle_lease_standby_wait(self.workflow.experiments, lease)
-        prev_exec_mode = lease.execution_mode
-        lease.owner = self.agent_name
-        lease.pid = pid
-        lease.note = note.strip()
-        if execution_mode is not None and lease.execution_mode != execution_mode:
-            lease.execution_mode = execution_mode
-            live_pool_updates["execution_mode"] = execution_mode
-        if cleanup_command.strip():
-            lease.cleanup_command = cleanup_command.strip()
-        lease.interrupted = False
-        lease.last_cleanup_status = ""
-        if experiment_commands:
-            cleaned_cmds = [cmd.strip() for cmd in experiment_commands if str(cmd).strip()]
-            if cleaned_cmds:
-                lease.experiment_commands = tuple(cleaned_cmds)
-                live_pool_updates["experiment_commands"] = cleaned_cmds
-        baseline_estimate, live_target = resolve_tracked_lease_duration_targets(
-            self.workflow.exploration_pool.list(),
-            lease=lease,
-            explorer_expected_seconds=item.expected_duration_seconds,
-            target_conditions=[tm.condition for tm in item.target_metrics],
-            target_scopes=[tm.scope for tm in item.target_metrics],
-            topology_key=lease.topology_key,
-            required_units=item.required_units,
-            execution_mode=execution_mode,
-            previous_execution_mode=prev_exec_mode,
-            explicit_estimated_seconds=estimated_seconds,
-            remaining_seconds=remaining_seconds,
-        )
-        if lease.estimated_seconds != baseline_estimate:
-            lease.estimated_seconds = baseline_estimate
-            live_pool_updates["estimated_seconds"] = baseline_estimate
-        lease.live_target_seconds = live_target
-        if live_pool_updates:
-            self.workflow.exploration_pool.update(eid, live_pool_updates)
-        lease.check_after_seconds = max(1.0, float(check_after_seconds or 10.0))
-        lease.due_at_monotonic = time.monotonic() + lease.check_after_seconds
-        self.tracked_in_turn.add(eid)
-        self.workflow.save_checkpoint()
-        self.workflow.publish_agent_states()
-        return {
-            "exploration_id": eid,
-            "state": "running",
-            "leased_units": list(lease.units),
-            "execution_mode": lease.execution_mode,
-            "estimated_seconds": lease.estimated_seconds,
-            "live_target_seconds": lease.live_target_seconds,
-            "cleanup_command": lease.cleanup_command,
-        }
-
-    async def release_interrupted_lease(
-        self,
-        exploration_id: str,
-        verification_note: str,
-        *,
-        disposition: InterruptedLeaseDisposition = "requeue",
-        run_cleanup_command: bool = True,
-    ) -> dict[str, object]:
-        """Verify local/remote process termination and release an interrupted hardware lease directly."""
-        self.require_tool_submission("release_interrupted_lease", allow_multiple=True)
-        eid = exploration_id.strip()
-        try:
-            result = await verify_and_release_interrupted_lease(
-                self.workflow.experiments,
-                eid,
-                experimenter_name=self.agent_name,
-                verification_note=verification_note,
-                disposition=disposition,
-                run_cleanup_command=run_cleanup_command,
-            )
-        except ValueError as error:
-            raise ToolError(str(error)) from error
-        self.settled_in_turn.add(eid)
-        return result
-
-    async def return_queued_experiment(
-        self,
-        exploration_id: str,
-        reason: str,
-        *,
-        disposition: Literal["bounce", "retire", "supersede", "defer"] = "bounce",
-        retire: bool = False,
-        resources_released: bool = True,
-    ) -> dict[str, object]:
-        """Bounce a pre-launch build fault back to `Explorer`, or retire/defer a redundant queued item."""
-        self.require_tool_submission("return_queued_experiment", allow_multiple=True)
-        if not resources_released:
-            raise ToolError(
-                "Terminate item processes and set `resources_released=True` before returning an experiment."
-            )
-        eid = exploration_id.strip()
-        try:
-            cur_item = self.workflow.exploration_pool.get(eid)
-        except FileNotFoundError as error:
-            raise ToolError(str(error)) from error
-        if cur_item.status not in ("queued_for_experiment", "experimenting"):
-            raise ToolError(
-                f"Item `#{eid}` is `{cur_item.status}`, not awaiting measurement; verify host "
-                "cleanup and call `release_interrupted_lease` to free any residual leased units."
-            )
-        if eid == BASELINE_ID and (retire or disposition in ("retire", "supersede")):
-            raise ToolError("Baseline `#0` cannot be retired by `return_queued_experiment`.")
-        should_retire = retire or disposition in ("retire", "supersede")
-        cleaned_reason = reason.strip()
-        if eid in self.workflow.experiments.active_leases:
-            if disposition == "defer":
-                cleaned_ok, cleanup_detail = await teardown_experiment_lease(
-                    self.workflow.experiments,
-                    eid,
-                    reason=f"Deferred by {self.agent_name}: {cleaned_reason}",
-                    requeue=True,
-                    deferred=True,
-                    owner_confirmed_released=resources_released,
-                )
-            else:
-                cleaned_ok, cleanup_detail = await teardown_experiment_lease(
-                    self.workflow.experiments,
-                    eid,
-                    reason=cleaned_reason,
-                    retire_reason=cleaned_reason if should_retire else None,
-                    bounce_reason=(
-                        None if should_retire else f"Bounced before measurement: {cleaned_reason}"
-                    ),
-                    owner_confirmed_released=resources_released,
-                )
-            if not cleaned_ok:
-                self.workflow.save_checkpoint()
-                raise ToolError(
-                    f"Could not free active lease on `#{eid}` ({cleanup_detail}); "
-                    "verify process termination and call `release_interrupted_lease`."
-                )
-            self.settled_in_turn.add(eid)
-            self.workflow.save_checkpoint()
-            self.workflow.explorers.wake_all()
-            return {"exploration_id": eid, "disposition": disposition}
-
-        if disposition == "defer":
-            self.workflow.experiments.release_item_lease(eid, requeue=True, deferred=True)
-        else:
-            try:
-                self.workflow.experiments.return_queued_item(
-                    eid,
-                    reason=cleaned_reason,
-                    retire=should_retire,
                 )
             except DOMAIN_TOOL_ERRORS as error:
                 raise ToolError(str(error)) from error
-        self.settled_in_turn.add(eid)
-        self.workflow.save_checkpoint()
-        self.workflow.explorers.wake_all()
-        return {"exploration_id": eid, "disposition": disposition}
+            settled.append(outcome)
+        self.made_progress_in_turn = True
+        return {"submitted": len(settled), "results": settled}
 
-    async def submit_experiment_report(self, exploration_id: str) -> dict[str, object]:
-        """Validate `experiment_report.json` (plus optional `experiment_report.md`), persist metrics, and free units."""
-        self.require_tool_submission("submit_experiment_report", allow_multiple=True)
-        eid = exploration_id.strip()
-        try:
-            report = await self.workflow.experiments.publish_report_from_disk_async(
-                eid,
-                experimenter_name=self.agent_name,
-                experimenter_model=self.agent_runtime.agent_config.model,
-                fallback_started_monotonic=self.run_turn_started_monotonic,
-            )
-        except DOMAIN_TOOL_ERRORS as error:
-            raise ToolError(str(error)) from error
-        self.settled_in_turn.add(eid)
-        self.workflow.save_checkpoint()
-        self.workflow.explorers.wake_all()
-        return {
-            "exploration_id": eid,
-            "measurements_recorded": len(report.measurements),
-        }
-
-    async def record_baseline_reference_measurements(
+    async def schedule_checkin(
         self,
-        measurements: list[ExperimentMetricResult],
-        summary: str = "",
-        experiment_commands: list[str] | None = None,
+        wake_after_seconds: float,
+        note: str = "",
     ) -> dict[str, object]:
-        """Incrementally record or update `status='reference'` fast-screen baselines on `#0` without altering `#0.status` or `valid` metrics."""
+        """Schedule a simple check-in timer to inspect running background jobs (`<= 0` clears timer and sleeps at $0)."""
+        self.require_tool_submission("schedule_checkin", allow_multiple=True)
+        return self.workflow.experiments.schedule_checkin(
+            self.agent_name,
+            wake_after_seconds=wake_after_seconds,
+            note=note,
+        )
+
+    async def return_experiment(
+        self,
+        exploration_id: str,
+        reason: str,
+    ) -> dict[str, object]:
+        """Return a crashing or unrunnable candidate (including greenfield `#0`) to its Explorer for fixing."""
+        self.require_tool_submission("return_experiment", allow_multiple=True)
         try:
-            recorded_count, conditions = await asyncio.to_thread(
-                self.workflow.experiments.record_baseline_reference_measurements,
-                measurements,
-                summary=summary,
-                experiment_commands=experiment_commands or (),
+            outcome = await asyncio.to_thread(
+                self.workflow.experiments.return_experiment,
+                exploration_id,
+                reason=reason,
                 experimenter_name=self.agent_name,
-                experimenter_model=self.agent_runtime.agent_config.model,
             )
         except DOMAIN_TOOL_ERRORS as error:
             raise ToolError(str(error)) from error
-        self.workflow.explorers.wake_all()
-        return {
-            "exploration_id": BASELINE_ID,
-            "reference_measurements_recorded": recorded_count,
-            "conditions": conditions,
-        }
+        self.made_progress_in_turn = True
+        return outcome
 
 
 # ------------------------------------------------------------------

@@ -48,6 +48,10 @@ from forersi.workflow_runtimes.handoffs.register import (
     read_task_goal_and_constraints,
     working_register_path,
 )
+from forersi.workflow_runtimes.knowledge.shared_docs import (
+    CODEBASE_HOTSPOTS_FILENAME,
+    resolve_session_brief_path,
+)
 from forersi.workflow_runtimes.knowledge.store import list_knowledge_companion_files
 
 if TYPE_CHECKING:
@@ -1065,12 +1069,8 @@ def collect_role_dimension4_anchors(
 
     for extra_mandatory in mandatory[6:]:
         add_ecosystem(extra_mandatory)
-    for rel_doc in (
-        "shared/codebase_hotspots.md",
-        "explorations/frontier_brief.md",
-        "shared/experiment_runbook.md",
-    ):
-        add_ecosystem(target_session_dir / rel_doc)
+    add_ecosystem(resolve_session_brief_path(target_session_dir, CODEBASE_HOTSPOTS_FILENAME))
+    add_ecosystem(target_session_dir / "explorations" / "frontier_brief.md")
     if (session_kb_dir := (target_session_dir / "knowledge").resolve()).is_dir():
         for comp_file in list_knowledge_companion_files(session_kb_dir)[:4]:
             add_ecosystem(comp_file)

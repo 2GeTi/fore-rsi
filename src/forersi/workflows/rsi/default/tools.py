@@ -63,6 +63,7 @@ from forersi.workflow_runtimes.exploration_pool.task_pool_workflow import (
     scrub_unauthorized_quota_switches,
 )
 from forersi.workflow_runtimes.exploration_pool.task_state import CADENCE_CONSTRAINT_FIELDS
+from forersi.workflow_runtimes.knowledge.shared_docs import resolve_session_brief_path
 from forersi.workflow_runtimes.loader import (
     copy_workflow_tree,
     discover_builtin_workflows,
@@ -1852,8 +1853,10 @@ def write_latest_rsi_review_ledger(
     workflow: RsiDefaultWorkflow,
     review: EvidenceAndDynamicsReview,
 ) -> Path:
-    """Persist `shared/latest_rsi_review.md` recording explicitly stated principles and raw evidence."""
-    review_file = (workflow.shared_directory / "latest_rsi_review.md").resolve()
+    """Persist `<session>/latest_rsi_review.md` recording explicitly stated principles and raw evidence."""
+    review_file = resolve_session_brief_path(
+        workflow.session_directory, "latest_rsi_review.md", for_write=True
+    )
     review_file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     lines = [
         "# Latest Outer Supervisor Primary-Evidence & Principle Review",

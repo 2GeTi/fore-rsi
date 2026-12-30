@@ -74,7 +74,6 @@ from forersi.ui.tui.work_progress.panels.overview_tab import (
 from forersi.ui.tui.work_progress.session.node_timing import ActiveNodePhase, NodePhaseTimings
 from forersi.ui.tui.work_progress.session.subworkflows import NodeInnerSession
 from forersi.ui.tui.work_progress.session.team_snapshot import resolve_provisional_visual
-from forersi.workflow_runtimes.evaluation.ladder import AUTO_EVAL_AGENT_NAME
 from forersi.workflow_runtimes.evaluation.report import ExperimentMetricResult
 from forersi.workflow_runtimes.exploration_pool import (
     format_knowledge_ref_label,
@@ -958,24 +957,21 @@ def render_node_header_block(
             )
     if item.experimenter_name or experimenter_model:
         eval_wg_hint, bare_experimenter = split_member_reference(item.experimenter_name)
-        if bare_experimenter == AUTO_EVAL_AGENT_NAME:
-            attribution_segments.append(app.tr("0-token eval"))
-        else:
-            eval_role = resolve_node_agent_role(
-                app, item.experimenter_name, eval_wg_hint or None, "Experimenter"
-            )
-            key = (bare_experimenter, eval_role)
-            if not bare_experimenter or key not in seen_participants:
-                attribution_segments.append(
-                    format_role_owner(
-                        app.tr(eval_role),
-                        bare_experimenter or None,
-                        experimenter_model,
-                        account_badge=experimenter_acct,
-                    )
+        eval_role = resolve_node_agent_role(
+            app, item.experimenter_name, eval_wg_hint or None, "Experimenter"
+        )
+        key = (bare_experimenter, eval_role)
+        if not bare_experimenter or key not in seen_participants:
+            attribution_segments.append(
+                format_role_owner(
+                    app.tr(eval_role),
+                    bare_experimenter or None,
+                    experimenter_model,
+                    account_badge=experimenter_acct,
                 )
-                if bare_experimenter:
-                    seen_participants.add(key)
+            )
+            if bare_experimenter:
+                seen_participants.add(key)
     if not item.reused_from and (item.checker_name or checker_model):
         chk_wg_hint, bare_checker = split_member_reference(item.checker_name)
         reviewer_role = resolve_node_agent_role(

@@ -20,7 +20,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 | `--workflow` | 什么时候选它 | 启动后的行为 |
 | --- | --- | --- |
 | `task-default` | 软件工程、算法竞赛、表格建模与通用科研课题的单层直跑 | 直接运行探索、实验、独立 `Checker` 盲审与 `Watchdog` 巡检循环，全部预算直接投入解题 |
-| `task-inference` | 针对固定模型、加速卡芯片与负载的大模型或深度学习推理优化单层直跑 | 先建立分阶段热点与 Roofline 画像（`shared/target_profile.md` 与 `shared/experiment_runbook.md`），持久化编译缓存至 `<cache-dir>/workflows/task-inference/`，并自动挂载内置 `skills/inference/` 五项加速技能 |
+| `task-inference` | 针对固定模型、加速卡芯片与负载的大模型或深度学习推理优化单层直跑 | 先建立分阶段热点与 Roofline 画像（`target_profile.md` 与各席位 `runtime/eval/workers/<seat>/`），持久化编译缓存至 `<cache-dir>/workflows/task-inference/`，并自动挂载内置 `skills/inference/` 五项加速技能 |
 | `rsi-default`（省略时默认） | 常规及数小时以上的无人值守任务，或基于 `--reference` 历史会话演进独立 `--workflow` 目录 | 无需额外的外层冷启动推理开销即可直接拉起预置好的内层 `task-default` 或 `task-inference` 会话（共享同一总预算），内层健康推进期外层保持 0 Token 静默休眠，仅在浮现流程摩擦或整波结算时唤醒演进工作流 |
 
 此外，仓库自维护使用 `forersi-maintain`，独立盲审、会话体检修复、运行期轨迹入库、跨会话经验提炼与多源领域调研可分别调用 `sidecar-checker`、`sidecar-watchdog`、`sidecar-knowledge-live`、`sidecar-knowledge-distill` 与 `sidecar-knowledge-survey`。
@@ -48,12 +48,12 @@ ForeRSI 会在真实内层任务运行中验证改版效果，并将通过盲审
 
 ## 编写任务说明
 
-省略 `--task` 可直接在 Coordinator 对话窗输入需求。写三五句目标说明搭配默认 `$80` 单场预算就能直接开跑，Coordinator 会自动在 `shared/operator_intent.md` 补全正向预期、早期 `screen` 快筛节点与公平边界。
+省略 `--task` 可直接在 Coordinator 对话窗输入需求。写三五句目标说明搭配默认 `$80` 单场预算就能直接开跑，Coordinator 会自动在 `operator_intent.md` 补全正向预期、早期 `screen` 快筛节点与公平边界。
 
 对于持续数小时的可复现长跑任务，在 Markdown 任务书中写清下面四件事并通过 `--task my-task.md` 传入：
 
 1. 目标与公平边界：写清基线参考值、达标线与冲刺目标，同时注明不可妥协的硬约束及其保护目的（例如保持 BF16 精度、上下文长度、留出集标签只读或生成质量一致）。
-2. 评测命令与指标优先级：给出把结果写进 `$ARTIFACTS_DIR` 的完整评测命令，完整评测很快时直接跑单层正式评测（免去 `#0` 重复双跑），完整评测较慢或包含多子题时可按需配置带明确适用范围 `scope`（如 `invsqrt`、`dqi`、`prefill`、`fold-0`）的 `EvaluationLadder` 分级快筛与顶层正式评测，并写明多并发或多指标并存时以哪项指标作为主判据。常规评测命令默认直通零 Token 的 `DeterministicEvalContract` 调度器并对 `shared/` 评测脚本与真值文件加只读防篡改锁。不依赖独占常驻服务且耗时在 60 秒内的快筛可在探索回合内直接执行，跑赢且未改码的候选当轮直通正式评测；共享常驻集群则按拓扑亲和度自动重排共租批次。
+2. 评测命令与指标优先级：给出把结果写进 `$ARTIFACTS_DIR` 的完整评测命令，写明快筛与正式评测口径以及多指标并存时的主判据。`Experimenter` 在各自 `runtime/eval/workers/<seat>/` 目录下自主编排单跑、并发批跑与分层评测，通过 `submit_result` 提交客观 `ExperimentResultRecord` 事实；有防过拟合隐藏测集的任务将原题、答案与逐题日志物理隔离在 `runtime/private_eval/`（仅 `Experimenter`、`Checker` 与 `Watchdog` 可见）。
 3. 硬件配额与远端机器连接方式：写明本机 CPU 或显卡限制，或说明本机 ForeRSI 如何驱动远端集群。常见实用范式是在本机开发机运行 `forersi`，由 Agent 通过 `rsync` 将候选代码同步到远端 GPU 机器，再经免密 `ssh` 在远端常驻容器内执行评测（写清 SSH 主机别名、常驻容器名、预挂载的只读权重与持久编译缓存路径，以及可用卡号与端口）。
 4. 团队并发与预算上限：给出各角色并发数与模型（通常设 2 到 4 名 `Explorer`、每条独立评测队列 1 名 `Experimenter`、1 名跨模型家族 `Checker` 与 1 名 `Watchdog`）；多条探索分支共用单条实验队列时开启 `--elastic-slots`；把代表最终达标的指标写进停止条件，把时长、Token 与美元限额（默认 `$80`）写进预算，后续追加预算不会改变优化目标。
 
@@ -417,7 +417,7 @@ forersi resume --session /data/runs/sglang-round1
 已启用的伴随子工作流 `sidecar-checker`、`sidecar-watchdog` 与 `sidecar-knowledge-live` 在任务发布时即以零 Token 预挂载到 `<session>/subworkflows/<sidecar>/`，在各自子目录下保存运行状态、对话轨迹与工作区，并将核验通过的九小节知识卡片写入外层 `<session>/knowledge/`：
 
 - Watchdog 增量熔断与周期反思：内置 Watchdog 在运行平稳时保持零 Token 休眠，常规唤醒只核对代码差异、退出码、待测队列积压、算力空置下的长回合干磨与微切片碎读、以及各席位跨节点的预期对比测量轨迹，确认方向和队列健康后将活跃步骤保持在 `normal` 免打扰状态，对跑偏或空转消耗的回合即时纠偏或用干净交接书重开。每满 `watchdog_reflection_interval` 周期（默认 5 轮，设为 0 关闭，可随时让 Coordinator 或由 Watchdog 动态调整并同步至 `rsi-default` 托管的内层会话），Watchdog 会与外层 Supervisor 一致，对照头号瓶颈、单节点净进展幅度、波次迭代提速趋势、单节点 Token 与费用效率、搜索树多样性及监督花费占比做一次全局战略反思。
-- 实时知识提炼与主动拓荒：`sidecar-knowledge-live` 在未显式指定 `knowledge_curation_interval` 时，按任务时长与活跃 `Explorer` 槽位数平滑缩放已结算节点批次步长（从短中程的 `2` 个节点平滑过渡至长程无界的 `max(6, explorer_slots)`）；在 `#0`、`shared/target_profile.md` 与 `shared/reference_landmarks.json` 就绪后，按剩余周期与轻量知识配额比例触发首轮外部与场内盲区拓荒（无外部基准的自包含任务或无剩余周期的极短探针保持零 Token 休眠），并在前沿无进展停滞、本地探针连续证伪或收到 Coordinator 与 Watchdog 定向补盲请求时（`rsi-default` 外层请求自动路由至活跃受管 `<inner_session>/knowledge/`），异步拉取一手全文文献、开源仓库与过程教程并运行 15 秒内本地探针补齐盲区，尚未经本场全量评测的先验卡片会在第 5 节与第 6 节明确标注。每次提交同回合先完成九小节结构、引用编号范围与 15 秒内伴随探针的确定性快检，再由 `sidecar-checker` 实际运行验证探针并完成独立盲审后写入 `<session>/knowledge/`，立即刷新 `explorations/frontier_brief.md`。
+- 实时知识提炼与主动拓荒：`sidecar-knowledge-live` 在未显式指定 `knowledge_curation_interval` 时，按任务时长与活跃 `Explorer` 槽位数平滑缩放已结算节点批次步长（从短中程的 `2` 个节点平滑过渡至长程无界的 `max(6, explorer_slots)`）；在 `#0`、`target_profile.md` 与 `reference_landmarks.json` 就绪后，按剩余周期与轻量知识配额比例触发首轮外部与场内盲区拓荒（无外部基准的自包含任务或无剩余周期的极短探针保持零 Token 休眠），并在前沿无进展停滞、本地探针连续证伪或收到 Coordinator 与 Watchdog 定向补盲请求时（`rsi-default` 外层请求自动路由至活跃受管 `<inner_session>/knowledge/`），异步拉取一手全文文献、开源仓库与过程教程并运行 15 秒内本地探针补齐盲区，尚未经本场全量评测的先验卡片会在第 5 节与第 6 节明确标注。每次提交同回合先完成九小节结构、引用编号范围与 15 秒内伴随探针的确定性快检，再由 `sidecar-checker` 实际运行验证探针并完成独立盲审后写入 `<session>/knowledge/`，立即刷新 `explorations/frontier_brief.md`。
 - 外部独立运行：你也可以用 `sidecar-watchdog` 搭配 `--reference` 在外部对任意会话做体检，用 `sidecar-knowledge-distill` 从已完成会话提炼持久知识包，或运行 `sidecar-knowledge-survey` 交叉调研外部源码与论文构建领域知识包。
 
 <details>
@@ -447,7 +447,7 @@ forersi resume --session /data/runs/sglang-round1
   "startup_load_seconds": 3.2,
   "active_eval_seconds": 28.5,
   "profile_paths": ["artifacts/iter-1/trace_summary.json"],
-  "experiment_commands": ["python shared/run_bench.py --concurrency 16"],
+  "experiment_commands": ["python runtime/eval/workers/experimenter-1/run_bench.py --concurrency 16"],
   "measurements": [
     {
       "condition": "random, concurrency 16",

@@ -25,6 +25,10 @@ from forersi.workflow_runtimes.handoffs.register import (
     match_sensitive_principle_paths,
     working_register_path,
 )
+from forersi.workflow_runtimes.knowledge.shared_docs import (
+    OPERATOR_INTENT_FILENAME,
+    resolve_session_brief_path,
+)
 from forersi.workflow_runtimes.monitoring.status_header import (
     build_checker_header,
     write_workflow_telemetry_summary,
@@ -239,12 +243,12 @@ def build_slice_relay_turn1_briefing(
                 ),
             )
         )
-    intent_file = (workflow.shared_directory / "operator_intent.md").resolve()
+    intent_file = resolve_session_brief_path(workflow.session_directory, OPERATOR_INTENT_FILENAME)
     if intent_file.is_file():
         facts.append(
             VerifiedFact(
                 source=str(intent_file),
-                fact="Complete user task requirements, notes, and unmet acceptance targets (`shared/operator_intent.md`).",
+                fact="Complete user task requirements, notes, and unmet acceptance targets (`operator_intent.md`).",
             )
         )
     if summary_of_evidence.strip():

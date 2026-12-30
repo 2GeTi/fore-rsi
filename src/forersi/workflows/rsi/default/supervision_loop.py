@@ -72,6 +72,12 @@ from forersi.workflow_runtimes.handoffs.turn_errors import (
     AgentStepSubmissionError,
     is_closed_runtime_turn_race,
 )
+from forersi.workflow_runtimes.knowledge.shared_docs import (
+    OPERATOR_INTENT_FILENAME,
+    REFERENCE_LANDMARKS_FILENAME,
+    TARGET_PROFILE_FILENAME,
+    resolve_session_brief_path,
+)
 from forersi.workflow_runtimes.monitoring.budget_pacing import (
     ProportionalPacingSnapshot,
     resolve_session_proportional_pacing,
@@ -802,7 +808,9 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
                         **s2_ctx,
                         "review": supervisor.current_review,
                         "step1_review": supervisor.current_review,
-                        "review_path": workflow.shared_directory / "latest_rsi_review.md",
+                        "review_path": resolve_session_brief_path(
+                            workflow.session_directory, "latest_rsi_review.md"
+                        ),
                         "requires_workflow_change": bool(
                             supervisor.current_review
                             and supervisor.current_review.requires_workflow_change
@@ -1801,15 +1809,14 @@ def _resolve_bootstrap_inner_workflow_target(workflow: RsiDefaultWorkflow) -> st
 
 
 def build_inner_primary_paths(inner_dir: Path | None) -> dict[str, object] | None:
-    """Resolve primary inner `shared/{operator_intent,target_profile,reference_landmarks,experiment_runbook}`, `knowledge/`, and source directories."""
+    """Resolve primary inner session brief files, `knowledge/`, and source directories (with legacy `shared/` fallback)."""
     if inner_dir is None:
         return None
-    shared_dir = (inner_dir / "shared").resolve()
-    operator_intent = shared_dir / "operator_intent.md"
-    target_profile = shared_dir / "target_profile.md"
+    operator_intent = resolve_session_brief_path(inner_dir, OPERATOR_INTENT_FILENAME)
+    target_profile = resolve_session_brief_path(inner_dir, TARGET_PROFILE_FILENAME)
     knowledge_index = (inner_dir / "knowledge" / "index.md").resolve()
-    reference_landmarks = shared_dir / "reference_landmarks.json"
-    experiment_runbook = shared_dir / "experiment_runbook.md"
+    reference_landmarks = resolve_session_brief_path(inner_dir, REFERENCE_LANDMARKS_FILENAME)
+    experiment_runbook = resolve_session_brief_path(inner_dir, "experiment_runbook.md")
     return {
         "session_directory": str(inner_dir.resolve()),
         "operator_intent_path": str(operator_intent),
@@ -2006,9 +2013,7 @@ def evaluate_inner_process_imbalance_wakeups(
         active_seconds=workflow.task.elapsed_seconds,
         companion_session_directory=inner_dir,
     )
-    spend = (
-        spend_telemetry if spend_telemetry is not None else workflow.combined_spend_telemetry()
-    )
+    spend = spend_telemetry if spend_telemetry is not None else workflow.combined_spend_telemetry()
     raw_cap = spend.get("cost_budget_usd") if isinstance(spend, Mapping) else None
     cost_cap = (
         float(raw_cap)
@@ -2318,7 +2323,7 @@ def build_supervisor_observe_briefing(
                         fact=f"In-flight observing workflow candidate `#{obs_id}` (`{cand.name}`).",
                     )
                 )
-    latest_review = (workflow.shared_directory / "latest_rsi_review.md").resolve()
+    latest_review = resolve_session_brief_path(workflow.session_directory, "latest_rsi_review.md")
     if latest_review.is_file():
         facts.append(
             VerifiedFact(
@@ -2329,7 +2334,7 @@ def build_supervisor_observe_briefing(
     hyp = workflow.checkpoint.first_lap_hypothesis
     invariants = [
         TURN1_DISK_VERIFICATION_CONTRACT,
-        "Keep every user requirement from outer/inner `shared/operator_intent.md` active across turns, track solved bottlenecks versus open floor or convergence gaps, and inspect full-module source, full rendered `.j2` prompts, and raw `artifacts/` outputs beyond `git diff`.",
+        "Keep every user requirement from outer/inner `operator_intent.md` active across turns, track solved bottlenecks versus open floor or convergence gaps, and inspect full-module source, full rendered `.j2` prompts, and raw `artifacts/` outputs beyond `git diff`.",
     ]
     if hyp is not None:
         invariants.append(

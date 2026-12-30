@@ -28,7 +28,6 @@ from forersi.workflow_runtimes.base_agent import BaseAgent, ExpectedToolCalls
 from forersi.workflow_runtimes.evaluation.report import (
     EXPERIMENT_REPORT_FILENAME,
     ExperimentReportSubmission,
-    validate_local_evidence,
 )
 from forersi.workflow_runtimes.exploration_pool import ExplorationItem, ExplorationPool
 from forersi.workflow_runtimes.exploration_pool.lead_checker_workflow import (
@@ -42,6 +41,11 @@ from forersi.workflow_runtimes.exploration_pool.task_pool_workflow import (
     operator_intent_file_path,
 )
 from forersi.workflow_runtimes.handoffs.turn_errors import AgentStepSubmissionError
+from forersi.workflow_runtimes.knowledge.shared_docs import (
+    REFERENCE_LANDMARKS_FILENAME,
+    TARGET_PROFILE_FILENAME,
+    resolve_session_brief_path,
+)
 from forersi.workflow_runtimes.monitoring.activity_pulse import (
     READ_TOOL_TOKENS,
     count_member_tool_breakdown,
@@ -89,9 +93,8 @@ TIMEOUT_DIAGNOSTICS_DIR_NAME = "timeout_diagnostics"
 _MAX_TIMEOUT_FILE_CLUES = 64
 
 SHARED_REFERENCE_FRAME_SPECS: tuple[tuple[str, str], ...] = (
-    ("Target bottleneck & capability-probe profile", "target_profile.md"),
-    ("Calibrated external reference landmarks", "reference_landmarks.json"),
-    ("Verified execution environment & canonical evaluation runbook", "experiment_runbook.md"),
+    ("Target bottleneck & capability-probe profile", TARGET_PROFILE_FILENAME),
+    ("Calibrated external reference landmarks", REFERENCE_LANDMARKS_FILENAME),
 )
 
 
@@ -126,18 +129,10 @@ class PublicationVerdict(BaseModel):
     made_progress: bool = False
     adopted_conditions: list[SingleLineText] = Field(default_factory=list)
     invalidate_measurements: bool = False
-    warm_state_hygiene_verified: bool | None = Field(
-        default=None,
-        description=(
-            "Set `True` when approving a non-`#0` `warm_reuse` or `hot_reload` candidate after "
-            "verifying `warm_state_hygiene` (resident cache/KV flush, zero `cached_hit_residual`, "
-            "and workload output conservation) in `experiment_report.json` and raw `artifacts/`."
-        ),
-    )
     falsified_landmark_labels: list[SingleLineText] = Field(
         default_factory=list,
         description=(
-            "Optional external reference landmark labels in `shared/reference_landmarks.json` whose "
+            "Optional external reference landmark labels in `reference_landmarks.json` whose "
             "physical disproof or protocol incompatibility under `#0` was verified firsthand by Checker "
             "on this candidate's raw code and `artifacts/`."
         ),
@@ -548,7 +543,7 @@ class CheckerAgent(BaseAgent):
         claims_dir = self.workflow.workflow_runtime_directory / "author_claims"
         claims_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         for spec in specs:
-            item = pool.get(spec.exploration_id)
+            item = pool.get(spec.exploration_id, viewer="checker")
             item_dir = pool.item_directory(spec.exploration_id, item.name)
             checkout = (
                 spec.verification_workspace
@@ -579,7 +574,6 @@ class CheckerAgent(BaseAgent):
             artifacts_inventory = summarize_artifacts_inventory(artifacts_dir)
             report_json_path = item_dir / EXPERIMENT_REPORT_FILENAME
             eff_exec_mode = item.execution_mode or ""
-            warm_hygiene_summary = ""
             if report_json_path.is_file():
                 with suppress(OSError, ValueError):
                     rep_sub = ExperimentReportSubmission.model_validate_json(
@@ -587,14 +581,34 @@ class CheckerAgent(BaseAgent):
                     )
                     if rep_sub.execution_mode:
                         eff_exec_mode = rep_sub.execution_mode
-                    if rep_sub.warm_state_hygiene is not None:
-                        hyg = rep_sub.warm_state_hygiene
-                        surfaces = ", ".join(f"`{s}`" for s in hyg.flushed_surfaces)
-                        warm_hygiene_summary = (
-                            f"flushed {surfaces}, residual `{hyg.cached_hit_residual:g}`, "
-                            f"workload `{hyg.observed_workload_units:g}/{hyg.expected_workload_units:g}` "
-                            f"`{hyg.workload_unit}` (evidence `{hyg.evidence}`)"
+            checker_results = item.results_for_viewer("checker")
+            experiment_result_lines: list[str] = []
+            for rec in checker_results:
+                parts: list[str] = [f"`[{rec.label}]`"]
+                if rec.metrics:
+                    parts.append(
+                        "metrics: " + ", ".join(f"{k}={v:g}" for k, v in rec.metrics.items())
+                    )
+                if rec.checks:
+                    parts.append(
+                        "checks: "
+                        + ", ".join(
+                            f"{k}={'pass' if ok else 'fail'}" for k, ok in rec.checks.items()
                         )
+                    )
+                if rec.elapsed_seconds is not None:
+                    parts.append(f"elapsed: {rec.elapsed_seconds:.1f}s")
+                if rec.summary:
+                    parts.append(rec.summary)
+                if rec.artifacts:
+                    parts.append("artifacts: " + ", ".join(f"`{p}`" for p in rec.artifacts))
+                if rec.hidden_detail_paths:
+                    parts.append(
+                        "private holdout details (Checker/Watchdog ONLY, never disclose items or "
+                        "answers in `followup_notes`): "
+                        + ", ".join(f"`{p}`" for p in rec.hidden_detail_paths)
+                    )
+                experiment_result_lines.append("; ".join(parts))
             candidate_entries.append(
                 {
                     "exploration_id": spec.exploration_id,
@@ -611,16 +625,14 @@ class CheckerAgent(BaseAgent):
                         "baseline_changed_file_coordinates"
                     ],
                     "execution_mode": eff_exec_mode,
-                    "warm_hygiene_required": bool(
-                        not spec.is_baseline and eff_exec_mode in ("warm_reuse", "hot_reload")
-                    ),
-                    "warm_hygiene_summary": warm_hygiene_summary,
+                    "experiment_result_lines": experiment_result_lines,
                     "artifacts_dir": artifacts_dir,
                     "artifacts_inventory": artifacts_inventory,
                     "artifacts_inventory_text": (
                         ", ".join(artifacts_inventory) if artifacts_inventory else "empty"
                     ),
                     "experiment_report_json_path": report_json_path,
+                    "experiment_report_json_exists": report_json_path.is_file(),
                     "claim_file_path": claim_file,
                     "exploration_record_path": item_dir / item.exploration_record_path,
                 }
@@ -854,61 +866,20 @@ class CheckerAgent(BaseAgent):
                 adopted = []
             cand_item: ExplorationItem | None = None
             if verdict.approved and not spec.is_baseline:
-                cand_item = pool.get(cid)
+                cand_item = pool.get(cid, viewer="checker")
                 cand_dir = pool.item_directory(cid, cand_item.name)
                 rep_file = cand_dir / EXPERIMENT_REPORT_FILENAME
-                rep_sub: ExperimentReportSubmission | None = None
                 if rep_file.is_file():
                     try:
-                        rep_sub = ExperimentReportSubmission.model_validate_json(
+                        ExperimentReportSubmission.model_validate_json(
                             rep_file.read_text(encoding="utf-8")
                         )
                     except (OSError, ValueError) as rep_err:
                         raise ToolError(
                             f"Cannot approve `#{cid}`: `{rep_file}` failed validation ({rep_err})."
                         ) from rep_err
-                eff_exec_mode = (
-                    rep_sub.execution_mode
-                    if (rep_sub is not None and rep_sub.execution_mode is not None)
-                    else cand_item.execution_mode
-                )
-                has_comparable = any(
-                    m.status in ("valid", "reference") and m.value is not None
-                    for m in cand_item.measurements
-                )
-                if eff_exec_mode in ("warm_reuse", "hot_reload") and has_comparable:
-                    if rep_sub is None or rep_sub.warm_state_hygiene is None:
-                        raise ToolError(
-                            f"Cannot approve `{eff_exec_mode}` candidate `#{cid}` without a valid "
-                            f"structured `warm_state_hygiene` receipt in `{rep_file}` proving "
-                            "mutable cache/KV flush and workload output conservation."
-                        )
-                    local_roots = [cand_dir, target_dir]
-                    if (
-                        cand_item.code_workspace_path
-                        and Path(cand_item.code_workspace_path).is_dir()
-                    ):
-                        local_roots.append(Path(cand_item.code_workspace_path).resolve())
-                    try:
-                        validate_local_evidence(
-                            rep_sub.warm_state_hygiene.evidence,
-                            local_roots=tuple(local_roots),
-                            relative_base=cand_dir,
-                        )
-                    except ValueError as ev_err:
-                        raise ToolError(
-                            f"Cannot approve `{eff_exec_mode}` candidate `#{cid}`: "
-                            f"`warm_state_hygiene.evidence` is invalid ({ev_err})."
-                        ) from ev_err
-                    if verdict.warm_state_hygiene_verified is not True:
-                        raise ToolError(
-                            f"Candidate `#{cid}` was measured via `{eff_exec_mode}`; inspect "
-                            f"`warm_state_hygiene` in `{rep_file}` and `{rep_sub.warm_state_hygiene.evidence}` "
-                            "directly, then pass `warm_state_hygiene_verified=True` on approval "
-                            "(or reject if resident state leaked or workload volume drifted)."
-                        )
             if verdict.approved and not spec.is_baseline and adopted:
-                item = cand_item or pool.get(cid)
+                item = cand_item or pool.get(cid, viewer="checker")
                 adoptable = set(item.adoptable_conditions)
                 unbacked = [cond for cond in adopted if cond not in adoptable]
                 if unbacked:
@@ -916,10 +887,10 @@ class CheckerAgent(BaseAgent):
                         f"Cannot adopt global condition(s) {unbacked!r} on `#{cid}` without aligned "
                         f"canonical (`status='valid'`, `scope='global'`) measurements and zero failed rows "
                         f"(canonical adoptable conditions: {sorted(adoptable)!r}); pass "
-                        "`adopted_conditions=[]` for scoped ladder or stepping-stone wins."
+                        "`adopted_conditions=[]` for non-scalar or stepping-stone wins."
                     )
             if verdict.approved and active_req.conclusion_validator is not None:
-                item = cand_item or pool.get(cid)
+                item = cand_item or pool.get(cid, viewer="checker")
                 try:
                     active_req.conclusion_validator(item, adopted, spec.publish, verdict.reason)
                 except ValueError as error:
@@ -994,11 +965,10 @@ def write_candidate_author_claim_file(
 
 
 def collect_shared_reference_frame_paths(target_dir: Path) -> list[tuple[str, Path]]:
-    """Return `(label, resolved_path)` pairs for existing shared reference-frame artifacts."""
-    shared_dir = target_dir / "shared"
+    """Return `(label, resolved_path)` pairs for existing reference-frame files (root or legacy `shared/`)."""
     found: list[tuple[str, Path]] = []
     for label, filename in SHARED_REFERENCE_FRAME_SPECS:
-        candidate = shared_dir / filename
+        candidate = resolve_session_brief_path(target_dir, filename)
         if candidate.is_file():
             found.append((label, candidate.resolve()))
     return found

@@ -39,6 +39,12 @@ from forersi.workflow_runtimes.knowledge.resolver import (
     load_snapshotted_session_knowledge,
     session_knowledge_snapshots_root,
 )
+from forersi.workflow_runtimes.knowledge.shared_docs import (
+    OPERATOR_INTENT_FILENAME,
+    TARGET_PROFILE_FILENAME,
+    UPSTREAM_GRADUATION_FILENAME,
+    resolve_session_brief_path,
+)
 from forersi.workflow_runtimes.knowledge.skills import (
     SnapshottedSkill,
     load_snapshotted_session_skills,
@@ -281,8 +287,8 @@ class SidecarWatchdogWorkflow(
                 scan_roots.append(inner_dir)
         for root_dir in scan_roots:
             candidates: list[Path] = [
-                (root_dir / "shared" / "operator_intent.md").resolve(),
-                (root_dir / "shared" / "target_profile.md").resolve(),
+                resolve_session_brief_path(root_dir, OPERATOR_INTENT_FILENAME),
+                resolve_session_brief_path(root_dir, TARGET_PROFILE_FILENAME),
                 (root_dir / EXPLORATIONS_DIR_NAME / FRONTIER_BRIEF_FILENAME).resolve(),
             ]
             for candidate in candidates:
@@ -470,11 +476,16 @@ class SidecarWatchdogWorkflow(
             "shared_directory": (target_root / "shared").resolve(),
             "shared_docs": self.target_shared_docs(),
             "knowledge_store": self.target_knowledge_store(),
-            "target_profile_path": (target_root / "shared" / "target_profile.md").resolve(),
-            "runbook_path": (target_root / "shared" / "experiment_runbook.md").resolve(),
-            "upstream_graduation_path": (
-                target_root / "shared" / "upstream_graduation.md"
+            "target_profile_path": resolve_session_brief_path(target_root, TARGET_PROFILE_FILENAME),
+            "eval_workers_directory": (
+                target_root / WorkflowConfig.RUNTIME_DIR_NAME / "eval" / "workers"
             ).resolve(),
+            "private_eval_dir": (
+                target_root / WorkflowConfig.RUNTIME_DIR_NAME / "private_eval"
+            ).resolve(),
+            "upstream_graduation_path": resolve_session_brief_path(
+                target_root, UPSTREAM_GRADUATION_FILENAME
+            ),
             "frontier_brief_path": (target_root / "explorations" / "frontier_brief.md").resolve(),
             "target_session_skills": target_skills,
             "target_session_skills_directory": skills_dir,

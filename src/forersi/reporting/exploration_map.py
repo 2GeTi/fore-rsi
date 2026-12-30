@@ -38,9 +38,10 @@ from forersi.workflow_runtimes.exploration_pool.task_state import resolve_explor
 from forersi.workflow_runtimes.knowledge.shared_docs import (
     CODEBASE_HOTSPOTS_FILENAME,
     PER_ITEM_WRAPPER_RE,
-    SHARED_DIR_NAME,
+    TARGET_PROFILE_FILENAME,
     SharedDocs,
     extract_target_profile_top_bottleneck,
+    resolve_session_brief_path,
 )
 from forersi.workflow_runtimes.knowledge.store import KnowledgeStore
 from forersi.workflow_runtimes.monitoring.budget_pacing import (
@@ -467,13 +468,15 @@ def _render_hot_index(
     session_dir: Path,
     is_zh: bool,
 ) -> list[str]:
-    sh_root = session_dir / SHARED_DIR_NAME
+    resolved_session = session_dir.expanduser().resolve()
+    profile_p = resolve_session_brief_path(resolved_session, TARGET_PROFILE_FILENAME)
+    profile_rel = profile_p.relative_to(resolved_session).as_posix()
     rows: list[str] = []
-    if top_sink := extract_target_profile_top_bottleneck(sh_root, max_chars=240):
+    if top_sink := extract_target_profile_top_bottleneck(resolved_session, max_chars=240):
         rows.append(
-            f"- 头号未闭合瓶颈占比（`shared/target_profile.md`）：{top_sink}"
+            f"- 头号未闭合瓶颈占比（`{profile_rel}`）：{top_sink}"
             if is_zh
-            else f"- Top unclosed bottleneck (`shared/target_profile.md`): {top_sink}"
+            else f"- Top unclosed bottleneck (`{profile_rel}`): {top_sink}"
         )
     unabs = find_unabsorbed_adoptable_nodes(items)
     if unabs.has_any:
@@ -495,11 +498,13 @@ def _render_hot_index(
                 if is_zh
                 else f"- Unabsorbed stepping stones & reusable assets (outside `#{unabs.primary_leader_id}`): {'; '.join(bits)}"
             )
-    if (sh_root / CODEBASE_HOTSPOTS_FILENAME).is_file():
+    hotspots_p = resolve_session_brief_path(resolved_session, CODEBASE_HOTSPOTS_FILENAME)
+    if hotspots_p.is_file():
+        hotspots_rel = hotspots_p.relative_to(resolved_session).as_posix()
         rows.append(
-            f"- 代码热点符号行号地图：`shared/{CODEBASE_HOTSPOTS_FILENAME}`"
+            f"- 代码热点符号行号地图：`{hotspots_rel}`"
             if is_zh
-            else f"- Codebase hotspot spans: `shared/{CODEBASE_HOTSPOTS_FILENAME}`"
+            else f"- Codebase hotspot spans: `{hotspots_rel}`"
         )
     if triples := extract_dead_end_triples(items, by_id, limit=4):
         rows.append("- 最近已证伪死路三元组：" if is_zh else "- Recent falsified dead-end triples:")

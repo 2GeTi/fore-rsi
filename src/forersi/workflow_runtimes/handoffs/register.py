@@ -41,9 +41,11 @@ from forersi.workflow_runtimes.exploration_pool import (
 )
 from forersi.workflow_runtimes.knowledge.shared_docs import (
     CODEBASE_HOTSPOTS_FILENAME,
+    OPERATOR_INTENT_FILENAME,
     SHARED_DIR_NAME,
     count_cached_corpus_entries,
     extract_operator_intent_headings,
+    resolve_session_brief_path,
     split_operator_intent_document,
 )
 from forersi.workflow_runtimes.knowledge.store import (
@@ -83,7 +85,7 @@ __all__ = [
 
 DEFAULT_COMPACT_OPERATOR_INTENT_MAX_BYTES = 1536
 OPERATOR_INTENT_CONTEXT_HEADING = WorkflowConfig.OPERATOR_INTENT_CONTEXT_HEADING
-OPERATOR_INTENT_DELTA_HEADING = "# Task Requirements Update (`shared/operator_intent.md` delta)"
+OPERATOR_INTENT_DELTA_HEADING = "# Task Requirements Update (`operator_intent.md` delta)"
 WORKING_REGISTER_FILENAME = "working_register.md"
 WORKING_REGISTER_HEADING = WorkflowConfig.WORKING_REGISTER_HEADING
 SEAT_SCRATCHPAD_DIVIDER = "<!-- FORERSI_SEAT_SCRATCHPAD_BELOW -->"
@@ -256,7 +258,7 @@ def read_task_goal_and_constraints(session_dir: Path) -> tuple[str, list[str]]:
     if (loaded := _latest_task_submission(session_dir)) is None:
         return "", []
     _, sub = loaded
-    intent_exists = (session_dir / SHARED_DIR_NAME / "operator_intent.md").is_file()
+    intent_exists = resolve_session_brief_path(session_dir, OPERATOR_INTENT_FILENAME).is_file()
     goal = "" if intent_exists else " ".join(str(sub.get("goal") or "").split())
     details: list[str] = []
     if isinstance(constraints := sub.get("constraints"), Mapping):
@@ -276,9 +278,9 @@ def read_task_goal_and_constraints(session_dir: Path) -> tuple[str, list[str]]:
 
 
 def read_operator_intent_snapshot(session_dir: Path) -> tuple[Path, str, int, str]:
-    """Return `(resolved_path, sha256_prefix, revision, full_text)` for `shared/operator_intent.md`."""
+    """Return `(resolved_path, sha256_prefix, revision, full_text)` for `operator_intent.md`."""
     resolved = session_dir.expanduser().resolve()
-    intent_path = (resolved / SHARED_DIR_NAME / "operator_intent.md").resolve()
+    intent_path = resolve_session_brief_path(resolved, OPERATOR_INTENT_FILENAME)
     if not intent_path.is_file():
         return intent_path, "", 0, ""
     raw_bytes = b""
@@ -1073,7 +1075,9 @@ def collect_pool_register_state(
             f"- {target_prefix} `{target_label}` (`{target_ws}`): {fp['source_files']} source files, "
             f"{fp['total_lines']} total lines{d_txt} | Largest files: {top_txt}"
         )
-    if (hotspots_file := session_dir / SHARED_DIR_NAME / CODEBASE_HOTSPOTS_FILENAME).is_file():
+    if (
+        hotspots_file := resolve_session_brief_path(session_dir, CODEBASE_HOTSPOTS_FILENAME)
+    ).is_file():
         footprint_lines.append(
             f"- Codebase hotspot symbol map (`Lstart-Lend` spans): `{hotspots_file.resolve()}`"
         )
@@ -1133,7 +1137,11 @@ def build_and_persist_working_register(
         and len(resolved.parents) >= 2
         and resolved.parents[1] == target_session
     )
-    if not goal and target_session != resolved and not (is_attached_subworkflow and target_has_intent):
+    if (
+        not goal
+        and target_session != resolved
+        and not (is_attached_subworkflow and target_has_intent)
+    ):
         goal, local_constraints = read_task_goal_and_constraints(resolved)
         if not constraint_lines:
             constraint_lines = local_constraints
@@ -1367,13 +1375,13 @@ def format_working_register_reminder(
     joined = ", ".join(f"`{p}`" for p in reanchor_paths)
     if compacted and compaction_events > 0:
         lead = (
-            f"because your context just compacted (with active `shared/operator_intent.md` "
+            f"because your context just compacted (with active `operator_intent.md` "
             f"requirements included inline above), use `git diff` only to locate changed paths "
             f"and re-open {joined} as needed alongside"
         )
     elif compacted:
         lead = (
-            f"on this anchor turn (with active `shared/operator_intent.md` requirements or summary "
+            f"on this anchor turn (with active `operator_intent.md` requirements or summary "
             f"above; open the file directly via `read_file` whenever you need exact verbatim "
             f"clauses), use `git diff` only to locate changed paths and re-open {joined} as "
             f"needed alongside"
@@ -1381,7 +1389,7 @@ def format_working_register_reminder(
     else:
         lead = (
             f"because you are touching core code, prompt, or doc files, use `git diff` only to "
-            f"locate changed paths and read {joined} in full (plus `shared/operator_intent.md` if "
+            f"locate changed paths and read {joined} in full (plus `operator_intent.md` if "
             f"not already fresh in context),"
         )
     return (
@@ -1443,7 +1451,7 @@ def _build_compact_working_register_pointer(
             f"`{reg_file}` to retain suspended branches and deferred leads across steps and shifts."
         ),
     ]
-    hotspots_candidate = target_session / SHARED_DIR_NAME / CODEBASE_HOTSPOTS_FILENAME
+    hotspots_candidate = resolve_session_brief_path(target_session, CODEBASE_HOTSPOTS_FILENAME)
     if hotspots_candidate.is_file():
         lines.append(f"- Hotspot symbol spans (`Lstart-Lend`): `{hotspots_candidate.resolve()}`")
     session_kb_index = target_session / "knowledge" / "index.md"

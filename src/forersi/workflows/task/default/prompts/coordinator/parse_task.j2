@@ -5,17 +5,22 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 {% if global_situation_snapshot is defined and global_situation_snapshot %}
 {{ global_situation_snapshot }}
 
-{% endif %}Read `{{ startup_task_file }}` and call `submit_task` in this same turn to publish `shared/operator_intent.md`:
-- Keep intake fast: skip exploratory shell sweeps when `{{ startup_task_file }}` is self-contained. CLI `--budget` / `--timeout`, the active backend, and the healthy cross-family default role skeleton are pre-filled at 0 tokens (pass `agent_team.roles={}` and omit `effort` and cadence overrides unless the user explicitly requested custom models, slot counts, or fixed intervals).
-- Preserve every user requirement verbatim across one deduplicated charter (`goal` + `task_comments`): state genuine victory criteria, strongest-parent net evaluation, `adopted_conditions=[]` stepping stones, hard isolation/leak-free split invariants, and tempting fake-compliance traps without prescribing code edits from outside (keep USD figures strictly in `constraints.cost_budget`, defaulting to `80.0` on priced models when `--budget` is omitted).
-- Set objective `experiment_resources.units` to match available compute without inventing artificial score caps (leave `elastic_slots: null` and `auto_resume_on_quota_reset: null` unless requested).{% if (session_skills is defined and session_skills) or (discoverable_skills is defined and discoverable_skills) %}
-- Skill pool (`AgentAllocation.skills` auto-snapshots slugs; mount evaluation/profiling skills onto `Experimenter` and shard subsystem skills onto specialized `Explorer` groups):
+{% endif %}Read `{{ startup_task_file }}` in full, state the goal and evaluation criteria plainly in visible prose, and publish `{{ operator_intent_path }}` via `submit_task` in this same turn.
+
+Keep intake fast and direct:
+- Skip exploratory codebase or host shell commands during intake when `{{ startup_task_file }}` is self-contained; leave codebase and environment setup to `Explorer` and `Experimenter`. CLI `--budget` / `--timeout`, the active backend, and the healthy cross-family default role skeleton are pre-filled at 0 tokens (pass `agent_team.roles={}` and omit `effort` and cadence overrides unless the user explicitly requested custom models, slot counts, or fixed intervals).
+- Preserve every user requirement verbatim across one deduplicated charter (`goal` + `task_comments`) without prescribing code patches. Clarify four things cleanly:
+  1. Genuine victory criteria, strongest-parent net evaluation, `adopted_conditions=[]` stepping stones, and tempting fake-compliance traps.
+  2. Key input paths, datasets, evaluation rules, and whether a hidden holdout split is needed under `runtime/private_eval/` to guard against overfitting.
+  3. Practical budgets: keep USD budget figures strictly inside `constraints.cost_budget` (default `80.0` on priced models when `--budget` is omitted, never inside worker-visible `goal` or `task_comments`), and set objective `experiment_resources.units` to match available compute without artificial score caps (leave `elastic_slots: null` and `auto_resume_on_quota_reset: null` unless requested).
+  4. Hard isolation, data leakage boundaries, and any visual or documentation parity requirements.{% if (session_skills is defined and session_skills) or (discoverable_skills is defined and discoverable_skills) %}
+- Skill pool (`AgentAllocation.skills` snapshots slugs; mount evaluation/profiling skills on `Experimenter` and subsystem skills on matching `Explorer` seats):
 {% if session_skills is defined and session_skills %}  Snapshotted (`{{ session_skills_directory }}`):
 {% for skill in session_skills %}  - `{{ skill.slug }}`{% if skill.description %}: {{ skill.description }}{% endif %}
 {% endfor %}{% endif %}{% if discoverable_skills is defined and discoverable_skills %}  Discoverable in `local/skills/` and `skills/`:
 {% for skill in discoverable_skills %}  - `{{ skill.slug }}`{% if skill.description %}: {{ skill.description }}{% endif %}
 {% endfor %}{% endif %}{% endif %}{% if (session_knowledge is defined and session_knowledge) or (discoverable_knowledge is defined and discoverable_knowledge) %}
-- Knowledge pool (`extra_knowledge` and `AgentAllocation.knowledge` auto-snapshot `<pkg>` or `<pkg>/<category>` slices; `knowledge: []` mounts all packages on general seats):
+- Knowledge pool (`extra_knowledge` and `AgentAllocation.knowledge` snapshot `<pkg>` or `<pkg>/<category>` slices):
 {% if session_knowledge is defined and session_knowledge %}  Snapshotted (`{{ session_knowledge_directory }}`):
 {% for kb in session_knowledge %}  - `{{ kb.slug }}` [{{ kb.origin }}]{% if kb.description %}: {{ kb.description }}{% endif %}
 {% endfor %}{% endif %}{% if discoverable_knowledge is defined and discoverable_knowledge %}  Discoverable in `local/knowledge/`, `knowledge/`, and `~/.config/forersi/knowledge/`:

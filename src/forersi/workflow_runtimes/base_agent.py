@@ -100,6 +100,10 @@ from forersi.workflow_runtimes.handoffs.turn_errors import (
     is_preempt_interruption_error,
     snapshot_git_workspace_patch,
 )
+from forersi.workflow_runtimes.knowledge.shared_docs import (
+    OPERATOR_INTENT_FILENAME,
+    resolve_session_brief_path,
+)
 from forersi.workflow_runtimes.monitoring.active_work import TurnActiveWorkTracker
 from forersi.workflow_runtimes.state_graph import (
     MAX_PROGRESS_CONTINUATION_GRANTS,
@@ -620,7 +624,9 @@ class BaseAgent:
             or has_pending_turn1_briefing(self)
         )
         inlined_intent = (
-            (self.resolve_operator_intent_session_dir() / "shared" / "operator_intent.md").resolve()
+            resolve_session_brief_path(
+                self.resolve_operator_intent_session_dir(), OPERATOR_INTENT_FILENAME
+            )
             if full_intent_inlined
             else None
         )
@@ -1814,9 +1820,7 @@ class BaseAgent:
                 return
             calls = self.active_step_calls
             step_label = (
-                calls.expected.step
-                if calls is not None
-                else (self.active_step_name or "unscoped")
+                calls.expected.step if calls is not None else (self.active_step_name or "unscoped")
             )
             wrapup_msg = self.build_soft_timeout_wrapup_message(
                 step=step_label,
@@ -3556,7 +3560,9 @@ class BaseAgent:
     def build_store_recovery_handoff_briefing(self) -> Turn1Briefing:
         """Build a Class-1 four-dimensional `Turn1Briefing` when a relocated store lacks its `.db`."""
         verified: list[VerifiedFact] = []
-        intent_file = self.base_workflow.shared_directory / "operator_intent.md"
+        intent_file = resolve_session_brief_path(
+            self.base_workflow.session_directory, OPERATOR_INTENT_FILENAME
+        )
         if intent_file.is_file():
             verified.append(
                 VerifiedFact(
@@ -3613,7 +3619,7 @@ class BaseAgent:
                 "Your Coordinator seat opened a fresh conversation window after local session "
                 "store recovery. Read the Dimension-1 immediate shift heritage file (and "
                 "Dimension-2 cumulative seat lineage file when multi-shift) listed at the top of "
-                "your Turn-1 briefing in full via `read_file`, verify `shared/operator_intent.md` "
+                "your Turn-1 briefing in full via `read_file`, verify `operator_intent.md` "
                 "and any Coordinator register on disk, and post one short natural sentence "
                 "letting the user know the window is ready.",
                 step="coordinator_handoff",

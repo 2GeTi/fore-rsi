@@ -153,7 +153,7 @@ def stage_zero_api_claude_workflow_driver(bin_dir: Path, sess_dir: Path) -> Path
         "        tools = {t.name for t in (await client.list_tools()).tools}\n"
         "        if 'submit_task' in tools and 'request_exploration_direction' in tools:\n"
         "            if 'complete_closeout_verification(' in prompt and 'complete_closeout_verification' in tools:\n"
-        "                intent_file = SESS_DIR / 'shared' / 'operator_intent.md'\n"
+        "                intent_file = SESS_DIR / 'operator_intent.md'\n"
         "                res = await client.call_tool('complete_closeout_verification', {\n"
         "                    'approved': True,\n"
         "                    'summary': 'Verified final #1 deliverable and c16 168.0 tok/s parity on disk.',\n"
@@ -197,11 +197,11 @@ def stage_zero_api_claude_workflow_driver(bin_dir: Path, sess_dir: Path) -> Path
         "        if 'submit_watchdog_audit' in tools:\n"
         "            assert 'Here is the live on-disk picture for session' in prompt\n"
         "            if flag('--resume'):\n"
-        "                assert 'Task Requirements (`shared/operator_intent.md`)' not in prompt\n"
+        "                assert 'Task Requirements (`operator_intent.md`)' not in prompt\n"
         "            else:\n"
-        "                assert 'Task Requirements (`shared/operator_intent.md`)' in prompt\n"
+        "                assert 'Task Requirements (`operator_intent.md`)' in prompt\n"
         "                assert 'Preserve fp16 numerical parity across all batch sizes.' in prompt\n"
-        "            intent_file = SESS_DIR / 'shared' / 'operator_intent.md'\n"
+        "            intent_file = SESS_DIR / 'operator_intent.md'\n"
         "            res = await client.call_tool('submit_watchdog_audit', {\n"
         "                'action': 'observe',\n"
         "                'inspected_paths': [str(intent_file)],\n"
@@ -213,47 +213,27 @@ def stage_zero_api_claude_workflow_driver(bin_dir: Path, sess_dir: Path) -> Path
         "            return\n\n"
         "        if 'complete_environment_study' in tools:\n"
         "            if 'complete_environment_study' in prompt:\n"
-        "                runbook = SESS_DIR / 'shared' / 'experiment_runbook.md'\n"
-        "                runbook.parent.mkdir(parents=True, exist_ok=True)\n"
-        "                runbook.write_text('# Experiment Runbook\\n- Unit `gpu0` ready.\\n', encoding='utf-8')\n"
         "                res = await client.call_tool('complete_environment_study', {'summary': 'Verified local eval harness.'})\n"
         "                assert not tool_err(res), res\n"
         "                return\n"
         "            pool = ExplorationPool(SESS_DIR, read_only=True)\n"
         "            target = next(it for it in pool.list() if it.status in ('experimenting', 'queued_for_experiment'))\n"
         "            eid = str(target.exploration_id)\n"
-        "            if target.status == 'queued_for_experiment':\n"
-        "                claim_res = await client.call_tool('claim_experiment', {'exploration_id': eid})\n"
-        "                assert not tool_err(claim_res), claim_res\n"
         "            item_dir = pool.item_directory(eid, target.name)\n"
         "            art_dir = item_dir / 'artifacts'\n"
         "            art_dir.mkdir(parents=True, exist_ok=True)\n"
         "            val = 100.0 if eid == '0' else 168.0\n"
-        "            (art_dir / 'eval.json').write_text(json.dumps({'throughput': val}) + '\\n', encoding='utf-8')\n"
-        "            (item_dir / 'experiment_report.md').write_text(f'# Eval #{eid}\\nMeasured {val} tok/s.\\n', encoding='utf-8')\n"
-        "            parents = [] if eid == '0' else [{\n"
-        "                'exploration_id': '0',\n"
-        "                'value': 100.0,\n"
-        "                'evidence': str(pool.item_directory('0', pool.get('0').name) / 'artifacts' / 'eval.json'),\n"
-        "            }]\n"
-        "            (item_dir / 'experiment_report.json').write_text(json.dumps({\n"
-        "                'exploration_id': eid,\n"
-        "                'experiment_commands': ['python eval_kernel.py'],\n"
-        "                'estimated_seconds': 5,\n"
-        "                'experiment_summary': f'Measured {val} tok/s on c16.',\n"
-        "                'resources_released': True,\n"
-        "                'measurements': [{\n"
-        "                    'condition': 'c16',\n"
-        "                    'metric': 'throughput',\n"
-        "                    'unit': 'tok/s',\n"
-        "                    'direction': 'higher',\n"
-        "                    'status': 'valid',\n"
-        "                    'value': val,\n"
-        "                    'evidence': 'artifacts/eval.json',\n"
-        "                    'parents': parents,\n"
-        "                }],\n"
-        "            }, indent=2) + '\\n', encoding='utf-8')\n"
-        "            res = await client.call_tool('submit_experiment_report', {'exploration_id': eid})\n"
+        "            eval_path = art_dir / 'eval.json'\n"
+        "            eval_path.write_text(json.dumps({'throughput': val}) + '\\n', encoding='utf-8')\n"
+        "            res = await client.call_tool('submit_result', {'result': {\n"
+        "                'candidate_id': eid,\n"
+        "                'label': 'c16',\n"
+        "                'metrics': {'throughput': val},\n"
+        "                'checks': {'fp16_parity': True},\n"
+        "                'artifacts': [str(eval_path)],\n"
+        "                'summary': f'Measured {val} tok/s on c16.',\n"
+        "                'elapsed_seconds': 5.0,\n"
+        "            }})\n"
         "            assert not tool_err(res), res\n"
         "            return\n\n"
         "        if 'submit_knowledge_turn' in tools:\n"
@@ -273,7 +253,7 @@ def stage_zero_api_claude_workflow_driver(bin_dir: Path, sess_dir: Path) -> Path
         "            return\n\n"
         "        if 'submit_publication_check' in tools:\n"
         "            assert 'Here is the live on-disk picture for session' in prompt\n"
-        "            assert 'Task Requirements (`shared/operator_intent.md`)' in prompt\n"
+        "            assert 'Task Requirements (`operator_intent.md`)' in prompt\n"
         "            assert 'Preserve fp16 numerical parity across all batch sizes.' in prompt\n"
         "            is_cand1 = '### Candidate `#1`:' in prompt\n"
         "            eid = '1' if is_cand1 else '0'\n"
@@ -293,7 +273,7 @@ def stage_zero_api_claude_workflow_driver(bin_dir: Path, sess_dir: Path) -> Path
         "                    'adopted_conditions': ['c16'] if is_cand1 else [],\n"
         "                    'independent_reconstruction': f'Verified raw code and artifacts for #{eid}.',\n"
         "                    'adversarial_probe_attempted': 'Checked fp16 workload parity against #0.',\n"
-        "                    'inspected_primary_paths': [str(SESS_DIR / 'shared' / 'operator_intent.md'), str(eval_json)],\n"
+        "                    'inspected_primary_paths': [str(SESS_DIR / 'operator_intent.md'), str(eval_json)],\n"
         "                    'reason': f'Candidate #{eid} verified cleanly.',\n"
         "                }],\n"
         "                'stop_confirmation': stop_conf,\n"
@@ -308,7 +288,7 @@ def stage_zero_api_claude_workflow_driver(bin_dir: Path, sess_dir: Path) -> Path
         "            if step == 'study_primary':\n"
         "                rounds = int(ckpt.get('study_rounds', 0))\n"
         "                if rounds == 0:\n"
-        "                    assert 'Task Requirements (`shared/operator_intent.md`)' in prompt\n"
+        "                    assert 'Task Requirements (`operator_intent.md`)' in prompt\n"
         "                    assert 'Preserve fp16 numerical parity across all batch sizes.' in prompt\n"
         "                    res = await client.call_tool('complete_primary_study', {\n"
         "                        'study_mode': 'cold_start',\n"
@@ -317,9 +297,9 @@ def stage_zero_api_claude_workflow_driver(bin_dir: Path, sess_dir: Path) -> Path
         "                    })\n"
         "                    assert not tool_err(res), res\n"
         "                elif rounds == 1:\n"
-        "                    assert 'Task Requirements (`shared/operator_intent.md`)' not in prompt\n"
+        "                    assert 'Task Requirements (`operator_intent.md`)' not in prompt\n"
         "                    assert 'Preserve fp16 numerical parity across all batch sizes.' not in prompt\n"
-        "                    tp = SESS_DIR / 'shared' / 'target_profile.md'\n"
+        "                    tp = SESS_DIR / 'target_profile.md'\n"
         "                    tp.parent.mkdir(parents=True, exist_ok=True)\n"
         "                    tp.write_text('# Target Profile\\n- HBM roof calibrated.\\n', encoding='utf-8')\n"
         "                    res = await client.call_tool('complete_primary_study', {\n"
@@ -331,7 +311,7 @@ def stage_zero_api_claude_workflow_driver(bin_dir: Path, sess_dir: Path) -> Path
         "                    })\n"
         "                    assert not tool_err(res), res\n"
         "                else:\n"
-        "                    tp = SESS_DIR / 'shared' / 'target_profile.md'\n"
+        "                    tp = SESS_DIR / 'target_profile.md'\n"
         "                    tp.write_text('# Target Profile\\n- Calibrated against #0 100 tok/s.\\n', encoding='utf-8')\n"
         "                    res = await client.call_tool('complete_primary_study', {\n"
         "                        'study_mode': 'calibrate_baseline',\n"
@@ -360,7 +340,7 @@ def stage_zero_api_claude_workflow_driver(bin_dir: Path, sess_dir: Path) -> Path
         "                return\n"
         "            if step == 'select_direction':\n"
         "                assert 'Live Working Register' in prompt\n"
-        "                intent_doc = (SESS_DIR / 'shared' / 'operator_intent.md').resolve()\n"
+        "                intent_doc = (SESS_DIR / 'operator_intent.md').resolve()\n"
         "                assert str(intent_doc) in prompt\n"
         "                assert 'Preserve fp16 numerical parity across all batch sizes.' not in prompt\n"
         "                assert 'Preserve fp16 numerical parity across all batch sizes.' in intent_doc.read_text(encoding='utf-8')\n"
@@ -556,12 +536,12 @@ async def test_task_default_full_lifecycle_with_attached_checker_and_watchdog(
         )
         assert "## Fast Probe (<15s)" in win_record_text
         assert "knowledge/inference/naive-unroll.md" in win_record_text
-        assert {p.name for p in (sess_dir / "shared").glob("*.md")} == {
+        assert {
             "operator_intent.md",
             "target_profile.md",
-            "experiment_runbook.md",
             "codebase_hotspots.md",
-        }
+            "report.md",
+        }.issubset({p.name for p in sess_dir.glob("*.md")})
         assert (sess_dir / "report.md").is_file()
         assert (sess_dir / "explorations" / "frontier_brief.md").is_file()
 
@@ -988,12 +968,11 @@ def test_reference_frontier_adoption_and_sidecar_knowledge_curation(
     assert (archive_dir / "one_off_scratch_dump.py").is_file()
     assert (archive_dir / "target_profile.md").is_file()
     assert (archive_dir / "experiment_runbook.md").is_file()
-    assert (next_wf.shared_directory / "target_profile.md").is_file()
-    assert (next_wf.shared_directory / "experiment_runbook.md").is_file()
-    assert (next_wf.shared_directory / "eval_probe.py").is_file()
-    assert not (next_wf.shared_directory / "messages").exists()
-    assert not (next_wf.shared_directory / "explorers.md").exists()
-    assert not (next_wf.shared_directory / "one_off_scratch_dump.py").exists()
+    assert (next_wf.session_directory / "target_profile.md").is_file()
+    assert (next_wf.session_directory / "eval_probe.py").is_file()
+    assert not (next_wf.session_directory / "messages").exists()
+    assert not (next_wf.session_directory / "explorers.md").exists()
+    assert not (next_wf.session_directory / "one_off_scratch_dump.py").exists()
 
     # Adopting a reclaimed `status="mature"` node alone directly seeds `#0`.
     direct_runner = WorkflowRunner(
@@ -1046,7 +1025,7 @@ async def test_custom_workflow_overlay_hot_switch_rollback_and_rsi_first_lap(
         wf.task.publish_task(
             build_sample_submission("Verify live overlay hot-switch and rollback.")
         )
-        write_private_text(sess_dir / "shared" / "operator_intent.md", "# Operator Intent\n")
+        write_private_text(wf.operator_intent_path, "# Operator Intent\n")
         write_private_text(
             sess_dir / "runtime" / "workflow.json",
             json.dumps(
@@ -1092,9 +1071,8 @@ async def test_custom_workflow_overlay_hot_switch_rollback_and_rsi_first_lap(
             bad_wf.render_role_prompt("explorer/broken.j2")
 
         write_private_text(wf.target_profile_path, "# Target Profile\n")
-        write_private_text(wf.runbook_path, "# Experiment Runbook\n")
         wf.save_checkpoint()
-        assert "interrupted_runs" in json.loads(
+        assert "experimenter_checkins" in json.loads(
             (sess_dir / "runtime" / "workflow" / "checkpoint.json").read_text(encoding="utf-8")
         )
         assert {"explorer_slots", "queued_experiment_ids", "control_pools"}.issubset(
