@@ -207,7 +207,7 @@ def collect_inherited_overlay_entries(
         builtins = discover_builtin_workflows()
         for sidecar_name, subdir in (
             ("sidecar-checker", "checker"),
-            ("sidecar-watchdog", "auditor"),
+            ("sidecar-watchdog", "watchdog"),
             ("sidecar-knowledge-live", "knowledge"),
         ):
             decl = builtins.get(sidecar_name)

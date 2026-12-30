@@ -45,11 +45,11 @@ from forersi.workflow_runtimes.subworkflows import (
 
 from . import PROMPTS_DIR
 from .checkpoint import (
-    AUDITORS_WORKGROUP_NAME,
     CHECKPOINT_FILENAME,
+    WATCHDOGS_WORKGROUP_NAME,
     SidecarWatchdogCheckpoint,
 )
-from .tools import AuditorAgent, CoordinatorAgent, resolve_target_task_declaration_path
+from .tools import CoordinatorAgent, WatchdogAgent, resolve_target_task_declaration_path
 from .watchdog_loop import run_watchdog_loop
 
 if TYPE_CHECKING:
@@ -58,31 +58,28 @@ if TYPE_CHECKING:
     from forersi.agent_runtimes.tools.tool_mcp import AgentTool
 
 __all__ = [
-    "AUDITORS_WORKGROUP_NAME",
-    "CHECKPOINT_FILENAME",
-    "SidecarWatchdogCheckpoint",
     "SidecarWatchdogWorkflow",
 ]
 
 
 class SidecarWatchdogWorkflow(
-    LeadCheckerPoolWorkflow[SidecarWatchdogCheckpoint, AuditorAgent, AuditorAgent]
+    LeadCheckerPoolWorkflow[SidecarWatchdogCheckpoint, WatchdogAgent, WatchdogAgent]
 ):
-    """Orchestrate continuous resident `Watchdog` (`AuditorAgent`) oversight across all roles."""
+    """Orchestrate continuous resident `Watchdog` (`WatchdogAgent`) oversight across all roles."""
 
     workflow_name = "sidecar-watchdog"
     prompts_dirs: ClassVar[tuple[Path, ...]] = (PROMPTS_DIR,)
     agent_roles: ClassVar[Mapping[str, type[BaseAgent]]] = {
         CoordinatorAgent.role_name: CoordinatorAgent,
-        AuditorAgent.role_name: AuditorAgent,
+        WatchdogAgent.role_name: WatchdogAgent,
     }
     checkpoint_cls = SidecarWatchdogCheckpoint
     coordinator_role_cls = CoordinatorAgent
-    lead_role_cls = AuditorAgent
-    checker_role_cls = AuditorAgent
-    lead_workgroup_name = AUDITORS_WORKGROUP_NAME
-    checker_workgroup_name = AUDITORS_WORKGROUP_NAME
-    lead_checkpoint_field = "auditor_name"
+    lead_role_cls = WatchdogAgent
+    checker_role_cls = WatchdogAgent
+    lead_workgroup_name = WATCHDOGS_WORKGROUP_NAME
+    checker_workgroup_name = WATCHDOGS_WORKGROUP_NAME
+    lead_checkpoint_field = "watchdog_name"
     session_concluded_reason = "Watchdog sidecar session concluded."
     owns_exploration_pool: ClassVar[bool] = False
 
@@ -95,7 +92,7 @@ class SidecarWatchdogWorkflow(
     ) -> None:
         super().__init__(config, session_directory, cache_directory=cache_directory)
         self.synced_parent_revision: int = -1
-        self.synced_auditor_allocations: tuple[AgentAllocation, ...] = ()
+        self.synced_watchdog_allocations: tuple[AgentAllocation, ...] = ()
         self.synced_parent_prompts: tuple[Path, ...] = ()
         self.attached_close_event = asyncio.Event()
 
@@ -113,8 +110,8 @@ class SidecarWatchdogWorkflow(
 
     async def after_lead_subflow(self) -> None:
         """Retire `watchdog-*` seats cleanly if disabled on the parent session."""
-        if self.attached_parent is not None and not self._has_active_role_quota(AuditorAgent):
-            await self.retire_over_quota_workgroup_seats(self.lead_workgroup_name, AuditorAgent)
+        if self.attached_parent is not None and not self._has_active_role_quota(WatchdogAgent):
+            await self.retire_over_quota_workgroup_seats(self.lead_workgroup_name, WatchdogAgent)
             self.publish_agent_states()
             await sync_workflow_sidebar_panes(self)
 
@@ -309,7 +306,7 @@ class SidecarWatchdogWorkflow(
         """Forward read-only inspection tools from `attached_parent.extra_role_tools`."""
         from .attach import resolve_attached_watchdog_extra_tools
 
-        if self.attached_parent is not None and isinstance(agent, AuditorAgent):
+        if self.attached_parent is not None and isinstance(agent, WatchdogAgent):
             return resolve_attached_watchdog_extra_tools(self.attached_parent, agent)
         return super().extra_role_tools(agent)
 
@@ -337,7 +334,7 @@ class SidecarWatchdogWorkflow(
             *tuple(self.agent_scheduler.active_agents),
             *tuple(self.agent_scheduler.dormant_agents),
         ):
-            if isinstance(member, AuditorAgent) and member.state != AgentState.RUNNING:
+            if isinstance(member, WatchdogAgent) and member.state != AgentState.RUNNING:
                 member.sync_extra_role_tools(self.extra_role_tools(member))
                 if prompts_changed:
                     member.refresh_system_prompt()
@@ -350,10 +347,12 @@ class SidecarWatchdogWorkflow(
             allow_zero_quota=True,
         )
         assert new_submission is not None
-        next_auditor_allocs = tuple(new_submission.agent_team.roles.get(AuditorAgent.role_name, ()))
+        next_watchdog_allocs = tuple(
+            new_submission.agent_team.roles.get(WatchdogAgent.role_name, ())
+        )
         if (
             parent_revision.revision_number != self.synced_parent_revision
-            or next_auditor_allocs != self.synced_auditor_allocations
+            or next_watchdog_allocs != self.synced_watchdog_allocations
         ):
             had_synced_revision = self.synced_parent_revision >= 0
             revision_bumped = parent_revision.revision_number != self.synced_parent_revision
@@ -374,10 +373,10 @@ class SidecarWatchdogWorkflow(
                 self,
                 new_submission=new_submission,
                 constraints=parent_revision.task_submission.constraints,
-                zero_preserve_role=AuditorAgent.role_name,
+                zero_preserve_role=WatchdogAgent.role_name,
             )
             self.synced_parent_revision = parent_revision.revision_number
-            self.synced_auditor_allocations = next_auditor_allocs
+            self.synced_watchdog_allocations = next_watchdog_allocs
             requirements_changed = had_synced_revision and (
                 previous_parent_rev is None
                 or not parent.same_task_requirements(previous_parent_rev, parent_revision)
@@ -391,7 +390,7 @@ class SidecarWatchdogWorkflow(
                 self.checkpoint.pending_wake_reasons.append("task_revision_updated")
 
         await self.agent_scheduler.sync_exhaustion_from(parent.agent_scheduler)
-        await self.retire_over_quota_workgroup_seats(self.lead_workgroup_name, AuditorAgent)
+        await self.retire_over_quota_workgroup_seats(self.lead_workgroup_name, WatchdogAgent)
         self.publish_agent_states()
         await sync_workflow_sidebar_panes(self)
         if disabled_on_parent:
@@ -405,11 +404,11 @@ class SidecarWatchdogWorkflow(
         *,
         exploration_id: str | None = None,
     ) -> str:
-        """Render `template`, propagating parent/overlay `auditor/` prompts with `<1ms` rollback."""
+        """Render `template`, propagating parent/overlay `watchdog/` prompts with `<1ms` rollback."""
         return self.render_attached_sidecar_prompt(
             template,
             context,
-            allowed_prefixes=("auditor/",),
+            allowed_prefixes=("watchdog/",),
             exploration_id=exploration_id,
             use_node_overlay=False,
             shared_docs=self.target_shared_docs(),

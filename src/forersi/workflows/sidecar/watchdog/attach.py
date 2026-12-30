@@ -33,7 +33,7 @@ from forersi.workflow_runtimes.subworkflows import (
     subworkflows_directory,
 )
 
-from .tools import AuditorAgent
+from .tools import WatchdogAgent
 from .watchdog_loop import consume_cross_process_watchdog_inbox
 from .workflow import SidecarWatchdogWorkflow
 
@@ -74,7 +74,7 @@ _MUTATING_EXTRA_TOOL_PREFIXES: tuple[str, ...] = (
 
 
 class _ReadOnlyCheckerRoleProbe:
-    """Delegate attribute access to `AuditorAgent` while probing `role_name == 'Checker'` inspection tools."""
+    """Delegate attribute access to `WatchdogAgent` while probing `role_name == 'Checker'` inspection tools."""
 
     role_name = "Checker"
     activity_kind = "verification"
@@ -174,7 +174,7 @@ async def run_attached_watchdog_sidecar(parent: TaskPoolWorkflow) -> None:
             bound_prompts: tuple[Path, ...] = prompts_dirs,
             bound_rev: int = revision.revision_number if revision else -1,
             bound_allocs: tuple[Any, ...] = tuple(
-                submission.agent_team.roles.get(AuditorAgent.role_name, ())
+                submission.agent_team.roles.get(WatchdogAgent.role_name, ())
             ),
             bound_mounted: list[SidecarWatchdogWorkflow] = mounted,
         ) -> None:
@@ -183,7 +183,7 @@ async def run_attached_watchdog_sidecar(parent: TaskPoolWorkflow) -> None:
             sub_base.cached_standby_targets = parent.cached_standby_targets
             sub_base.parent_prompts_dirs = bound_prompts
             sub_base.synced_parent_revision = bound_rev
-            sub_base.synced_auditor_allocations = bound_allocs
+            sub_base.synced_watchdog_allocations = bound_allocs
             sub_base.synced_parent_prompts = bound_prompts
             bound_mounted.append(sub_base)
 
@@ -313,7 +313,7 @@ def build_watchdog_sidecar_submission(
     if not any(alloc.quota != 0 for alloc in raw_watchdog_allocs) and not allow_zero_quota:
         return None
 
-    auditor_allocs = [
+    watchdog_allocs = [
         alloc.model_copy(
             update={
                 "quota": 1 if alloc.quota != 0 else 0,
@@ -331,7 +331,7 @@ def build_watchdog_sidecar_submission(
             a.model,
             a.effort,
         )
-        for a in auditor_allocs
+        for a in watchdog_allocs
     }
     for donor_role, donor_allocs in effective_roles.items():
         if donor_role in ("Coordinator", "Watchdog"):
@@ -347,17 +347,17 @@ def build_watchdog_sidecar_submission(
             if donor_key in seen_models:
                 continue
             seen_models.add(donor_key)
-            auditor_allocs.append(
+            watchdog_allocs.append(
                 donor.model_copy(
                     update={"quota": 0, "specialty": "", "skills": (), "knowledge": ()}
                 )
             )
-    if not auditor_allocs:
+    if not watchdog_allocs:
         fallback_model = parent.config.entry_model or default_harness_allocation_model(
             default_harness,
             session_directory=parent.session_directory,
         )
-        auditor_allocs.append(
+        watchdog_allocs.append(
             AgentAllocation(
                 harness=default_harness,
                 model=fallback_model,
@@ -373,7 +373,7 @@ def build_watchdog_sidecar_submission(
     sidecar_team = parent_sub.agent_team.model_copy(
         update={
             "roles": {
-                AuditorAgent.role_name: auditor_allocs,
+                WatchdogAgent.role_name: watchdog_allocs,
             },
         }
     )

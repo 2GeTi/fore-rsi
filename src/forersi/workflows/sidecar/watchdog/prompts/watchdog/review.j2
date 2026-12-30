@@ -30,7 +30,7 @@ Follow-through on prior interventions:
 2. Evaluation speed and hygiene: inspect `runtime/eval/workers/` scripts and logs (if present) for reasonable turnaround and clean worker isolation.
 3. Private holdout isolation: if `private_eval_dir` (`.private_eval/<session>/`) exists, confirm hidden items, answers, and per-item logs stay isolated from Explorer workspaces while aggregate metrics remain visible.
 {% elif is_reflection -%}
-{% include "auditor/owner_reflection.j2" %}
+{% include "watchdog/owner_reflection.j2" %}
 {%- else -%}
 1. State your healthy expectation for this moment BEFORE opening files.
 2. Inspect firsthand primary files directly (never only tail lines or final summaries): for active seats' transcripts, use `read_file` selectively across the full arc of the filtered `text=` view in as many passes as needed (never read only the tail) and jump to specific `[Lstart-Lend]` ranges in the complete `full=` transcript for tool calls, outputs, or state you care about; also check recent code diffs, raw `artifacts/` logs and per-slice outputs, `runtime/eval/workers/`, `private_eval_dir` (`.private_eval/<session>/`, if present), and spot-check recently accepted or retired `Checker` nodes (`review_history/`) plus `<session>/knowledge/` cards.

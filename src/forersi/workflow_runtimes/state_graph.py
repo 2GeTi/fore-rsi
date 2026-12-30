@@ -3,7 +3,7 @@
 
 """Declarative multi-branch small-step state graph primitives shared across ForeRSI workflows.
 
-Every stateful execution loop (`Explorer`, `Experimenter`, `Supervisor`, `Auditor`) declares its
+Every stateful execution loop (`Explorer`, `Experimenter`, `Supervisor`, `Watchdog`) declares its
 entire control flow in one immutable `StateGraph` table mapping each `StepState` to:
   1. One dedicated Jinja2 prompt template (`None` for zero-token host wait states);
   2. The exact set of strong-typed MCP exit tools allowed to complete that small step;

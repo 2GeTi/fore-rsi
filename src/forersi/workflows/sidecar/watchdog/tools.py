@@ -55,33 +55,29 @@ from .checkpoint import (
 if TYPE_CHECKING:
     from .workflow import SidecarWatchdogWorkflow
 
-type WatchdogTargetLayer = Literal["inner", "outer"]
+type _WatchdogTargetLayer = Literal["inner", "outer"]
 
 __all__ = [
-    "AuditorAgent",
     "CoordinatorAgent",
     "NodeInvalidation",
     "SeatRestart",
-    "SteerableTargetMembers",
+    "WatchdogAgent",
     "WatchdogDecision",
     "WatchdogMessage",
     "WatchdogRoleQuota",
-    "WatchdogTargetLayer",
-    "parse_layered_ref",
-    "resolve_steerable_target_members",
     "resolve_target_task_declaration_path",
 ]
 
 
-def parse_layered_ref(
+def _parse_layered_ref(
     raw_value: str,
-    explicit_layer: WatchdogTargetLayer | None = None,
+    explicit_layer: _WatchdogTargetLayer | None = None,
     *,
     strip_hash: bool = False,
-) -> tuple[WatchdogTargetLayer | None, str]:
+) -> tuple[_WatchdogTargetLayer | None, str]:
     """Parse optional `inner:` / `outer:` prefix alongside an explicit `layer` field."""
     cleaned = normalize_watchdog_member_key(raw_value)
-    prefix_layer: WatchdogTargetLayer | None = None
+    prefix_layer: _WatchdogTargetLayer | None = None
     low = cleaned.lower()
     if low.startswith("inner:"):
         prefix_layer = "inner"
@@ -125,7 +121,7 @@ class WatchdogMessage(BaseModel):
             "mid-turn interruption."
         ),
     )
-    layer: WatchdogTargetLayer | None = Field(
+    layer: _WatchdogTargetLayer | None = Field(
         default=None,
         description="Optional layer scope (`'inner'` or `'outer'`) on two-layer `rsi-default` runs.",
     )
@@ -142,7 +138,7 @@ class WatchdogMessage(BaseModel):
 
     @model_validator(mode="after")
     def _extract_layer_prefix(self) -> Self:
-        layer, target = parse_layered_ref(self.target, self.layer)
+        layer, target = _parse_layered_ref(self.target, self.layer)
         if not target:
             raise ValueError("`target` cannot be empty.")
         self.layer = layer
@@ -163,7 +159,7 @@ class NodeInvalidation(BaseModel):
     evidence: RequiredText = Field(
         description="Firsthand on-disk evidence proving why this node is invalid (recorded for audit & undo)."
     )
-    layer: WatchdogTargetLayer | None = Field(
+    layer: _WatchdogTargetLayer | None = Field(
         default=None,
         description="Target pool layer (`'inner'` for task node, `'outer'` for workflow candidate) on two-layer `rsi-default` runs.",
     )
@@ -180,7 +176,7 @@ class NodeInvalidation(BaseModel):
 
     @model_validator(mode="after")
     def _extract_layer_prefix(self) -> Self:
-        layer, nid = parse_layered_ref(self.node_id, self.layer, strip_hash=True)
+        layer, nid = _parse_layered_ref(self.node_id, self.layer, strip_hash=True)
         if not nid:
             raise ValueError("`node_id` cannot be empty.")
         self.layer = layer
@@ -207,7 +203,7 @@ class SeatRestart(BaseModel):
         default=False,
         description="Route a restarted Explorer into primary study before picking new edits.",
     )
-    layer: WatchdogTargetLayer | None = Field(
+    layer: _WatchdogTargetLayer | None = Field(
         default=None,
         description="Optional target layer (`'inner'` or `'outer'`) on two-layer `rsi-default` runs.",
     )
@@ -224,7 +220,7 @@ class SeatRestart(BaseModel):
 
     @model_validator(mode="after")
     def _extract_layer_prefix(self) -> Self:
-        layer, target = parse_layered_ref(self.target, self.layer)
+        layer, target = _parse_layered_ref(self.target, self.layer)
         if not target:
             raise ValueError("`target` cannot be empty.")
         self.layer = layer
@@ -246,7 +242,7 @@ class WatchdogRoleQuota(BaseModel):
     quota: NonNegativeInt | Literal["unlimited"] = Field(
         description="Non-negative integer seat count (`0` stops a low-ROI sidecar) or `'unlimited'`."
     )
-    layer: WatchdogTargetLayer | None = Field(
+    layer: _WatchdogTargetLayer | None = Field(
         default=None,
         description="Target layer (`'inner'` or `'outer'`) on two-layer `rsi-default` runs (required for `Checker`).",
     )
@@ -386,13 +382,13 @@ class CoordinatorAgent(BaseCoordinatorAgent):
         )
 
 
-class AuditorAgent(BaseAgent):
+class WatchdogAgent(BaseAgent):
     """Continuous full-team and self-auditing resident `Watchdog`."""
 
     role_name = "Watchdog"
     activity_kind = "oversight"
     enables_knowledge_search = True
-    system_template_dir = "auditor"
+    system_template_dir = "watchdog"
     audit_tools = ExpectedToolCalls(
         step="watchdog_review",
         tools=frozenset({"submit_watchdog_audit"}),
@@ -499,18 +495,18 @@ class AuditorAgent(BaseAgent):
         inner_dir = self.workflow.resolve_managed_inner_session_dir(target_dir)
 
         if decision.messages or decision.restart_seats:
-            targets = resolve_steerable_target_members(self.workflow)
+            targets = _resolve_steerable_target_members(self.workflow)
             has_inner = inner_dir is not None and inner_dir.is_dir()
 
-            def _format_layer_seats(layer_name: WatchdogTargetLayer) -> str:
+            def _format_layer_seats(layer_name: _WatchdogTargetLayer) -> str:
                 seats = targets.inner_seats if layer_name == "inner" else targets.outer_seats
                 return ", ".join(f"`{name}`" for name in seats) or "(none active)"
 
             def _resolve_layered_target(
                 label: str,
                 raw: str,
-                explicit_layer: WatchdogTargetLayer | None,
-            ) -> tuple[WatchdogTargetLayer, str]:
+                explicit_layer: _WatchdogTargetLayer | None,
+            ) -> tuple[_WatchdogTargetLayer, str]:
                 if explicit_layer is not None:
                     if explicit_layer == "inner" and not has_inner:
                         raise ToolError(
@@ -521,7 +517,9 @@ class AuditorAgent(BaseAgent):
                         if explicit_layer == "inner"
                         else targets.outer_aliases
                     )
-                    seats = targets.inner_seats if explicit_layer == "inner" else targets.outer_seats
+                    seats = (
+                        targets.inner_seats if explicit_layer == "inner" else targets.outer_seats
+                    )
                     resolved = aliases.get(raw) or resolve_canonical_member_target(raw, seats)
                     if resolved is None:
                         raise ToolError(
@@ -624,7 +622,7 @@ class AuditorAgent(BaseAgent):
             )
             resolved_invalidations: list[NodeInvalidation] = []
             for entry in decision.invalidate_nodes:
-                layer: WatchdogTargetLayer = entry.layer or "outer"
+                layer: _WatchdogTargetLayer = entry.layer or "outer"
                 if inner_dir is not None and entry.layer is None:
                     in_outer, in_inner = entry.node_id in outer_ids, entry.node_id in inner_ids
                     if in_inner and not in_outer:
@@ -646,7 +644,7 @@ class AuditorAgent(BaseAgent):
         if decision.role_quotas:
             resolved_quotas: list[WatchdogRoleQuota] = []
             for entry in decision.role_quotas:
-                q_layer: WatchdogTargetLayer = entry.layer or "outer"
+                q_layer: _WatchdogTargetLayer = entry.layer or "outer"
                 if inner_dir is not None and entry.layer is None:
                     if entry.role in ("Explorer", "Experimenter", "Knowledge"):
                         q_layer = "inner"
@@ -665,7 +663,7 @@ class AuditorAgent(BaseAgent):
             cleaned_restore: list[str] = []
             for raw_id in decision.restore_node_ids:
                 try:
-                    req_layer, nid = parse_layered_ref(raw_id, strip_hash=True)
+                    req_layer, nid = _parse_layered_ref(raw_id, strip_hash=True)
                 except ValueError as err:
                     raise ToolError(str(err)) from err
                 active_matches: list[str] = []
@@ -719,7 +717,7 @@ _WORKGROUP_TO_ROLE: dict[str, str] = {
 
 
 @dataclass(frozen=True, slots=True)
-class SteerableTargetMembers:
+class _SteerableTargetMembers:
     """Layer-aware index of steerable seats across outer and optional managed inner sessions."""
 
     outer_aliases: dict[str, str]
@@ -745,7 +743,7 @@ def _infer_role_from_seat(canonical_seat: str, explicit_role: str = "") -> str:
 
 def _preemptable_roles_for_layer(
     workflow: SidecarWatchdogWorkflow,
-    layer: WatchdogTargetLayer,
+    layer: _WatchdogTargetLayer,
     *,
     target_dir: Path | None,
     inner_dir: Path | None,
@@ -772,9 +770,9 @@ def _preemptable_roles_for_layer(
     return frozenset()
 
 
-def resolve_steerable_target_members(
+def _resolve_steerable_target_members(
     workflow: SidecarWatchdogWorkflow,
-) -> SteerableTargetMembers:
+) -> _SteerableTargetMembers:
     """Return layer-aware steerable seats covering EVERY seat across outer and managed inner sessions."""
     outer_aliases: dict[str, str] = {}
     outer_seats: list[str] = []
@@ -786,7 +784,7 @@ def resolve_steerable_target_members(
     target_dir = workflow.resolve_target_session_dir()
 
     def register(
-        layer: WatchdogTargetLayer,
+        layer: _WatchdogTargetLayer,
         full_name: str,
         short_name: str,
         *,
@@ -874,7 +872,7 @@ def resolve_steerable_target_members(
                 for saved_lead in parent.saved_workgroup_member_names(lead_wg):
                     register("outer", f"{lead_wg}/{saved_lead}", saved_lead, role=lead_role)
 
-    def _scan_dir(layer: WatchdogTargetLayer, scan_dir: Path) -> None:
+    def _scan_dir(layer: _WatchdogTargetLayer, scan_dir: Path) -> None:
         for row in read_agent_state_rows(scan_dir, include_subworkflows=True):
             state = str(row.get("state") or "").strip().lower()
             wg = str(row.get("workgroup") or "").strip()
@@ -902,7 +900,7 @@ def resolve_steerable_target_members(
 
     outer_seats.sort()
     inner_seats.sort()
-    return SteerableTargetMembers(
+    return _SteerableTargetMembers(
         outer_aliases=outer_aliases,
         outer_seats=tuple(outer_seats),
         outer_roles=outer_roles,

@@ -1067,7 +1067,7 @@ async def test_custom_workflow_overlay_hot_switch_rollback_and_rsi_first_lap(
                 validate_candidate_workflow_directory(bad_tpl_dir, label="BadTemplateWorkflow")
 
             # Verify `#55`: sidecar `common/system.j2` stays sidecar-owned while parent
-            # domain overrides (`task-inference` `checker/system.j2` and `auditor/system.j2`) still apply.
+            # domain overrides (`task-inference` `checker/system.j2` and `watchdog/system.j2`) still apply.
             inf_dir = isolated_forersi_sandbox.output_dir / "inf-parent"
             inf_wf = forersi.TaskInferenceWorkflow(
                 WorkflowConfig(workflow_name="task-inference"),
@@ -1097,12 +1097,12 @@ async def test_custom_workflow_overlay_hot_switch_rollback_and_rsi_first_lap(
             )
             sidecar_watchdog.attached_parent = inf_wf
             rendered_watchdog_common = sidecar_watchdog.render_role_prompt(
-                "common/system.j2", {"role_name": "Auditor"}
+                "common/system.j2", {"role_name": "Watchdog"}
             )
             assert "sidecar-watchdog" in rendered_watchdog_common
             assert "task-inference" not in rendered_watchdog_common
             rendered_watchdog_system = sidecar_watchdog.render_role_prompt(
-                "auditor/system.j2", {"role_name": "Auditor"}
+                "watchdog/system.j2", {"role_name": "Watchdog"}
             )
             assert "Inference serving supervision" in rendered_watchdog_system
 

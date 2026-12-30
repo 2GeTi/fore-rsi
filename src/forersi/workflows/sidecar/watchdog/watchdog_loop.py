@@ -64,7 +64,7 @@ from .checkpoint import (
     format_watchdog_self_telemetry,
     reconcile_pending_interventions,
 )
-from .tools import AuditorAgent, WatchdogDecision, resolve_target_task_declaration_path
+from .tools import WatchdogAgent, WatchdogDecision, resolve_target_task_declaration_path
 
 if TYPE_CHECKING:
     from forersi.workflow_runtimes.task_pool_workflow import TaskPoolWorkflow
@@ -72,15 +72,11 @@ if TYPE_CHECKING:
     from .workflow import SidecarWatchdogWorkflow
 
 __all__ = [
-    "WATCHDOG_INBOX_FILENAME",
-    "apply_watchdog_decision",
     "consume_cross_process_watchdog_inbox",
-    "deliver_watchdog_message_on_workflow",
     "run_watchdog_loop",
-    "wait_for_watchdog_patrol",
 ]
 
-WATCHDOG_INBOX_FILENAME = "watchdog_inbox.jsonl"
+_WATCHDOG_INBOX_FILENAME = "watchdog_inbox.jsonl"
 _OPENING_POLL_SECONDS = 3.0
 
 
@@ -100,7 +96,7 @@ def _is_baseline_settled_lightweight(target_dir: Path) -> bool:
     return False
 
 
-async def wait_for_watchdog_patrol(
+async def _wait_for_watchdog_patrol(
     workflow: SidecarWatchdogWorkflow,
     target_dir: Path,
 ) -> list[str]:
@@ -203,12 +199,12 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
     """Drive the continuous KV-cached `Watchdog` patrol loop with periodic strategic self-audit.
 
     Lifecycle:
-        wait_for_watchdog_patrol() (0-token sleep until `#0` first result, timer, or urgent wake)
+        _wait_for_watchdog_patrol() (0-token sleep until `#0` first result, timer, or urgent wake)
             --> ensure_lead_member() + check causal reset / lossless 2x512K-55% shift rotation
             --> capture single read-only SQLite `SessionSnapshot` (1-2 KB factual index)
-            --> render `auditor/review.j2` (+ `auditor/owner_reflection.j2` every N-th check-in)
+            --> render `watchdog/review.j2` (+ `watchdog/owner_reflection.j2` every N-th check-in)
             --> request_submission(`submit_watchdog_audit`)
-            --> apply_watchdog_decision() + schedule gentle next patrol
+            --> _apply_watchdog_decision() + schedule gentle next patrol
     """
     standalone_one_shot = workflow.attached_parent is None
     while (
@@ -226,12 +222,12 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
             rec = WorkflowRunner.read_workflow_session(target_dir)
             target_live = isinstance(rec, dict) and rec.get("state") == WorkflowState.RUNNING.value
             wake_reasons = (
-                await wait_for_watchdog_patrol(workflow, target_dir)
+                await _wait_for_watchdog_patrol(workflow, target_dir)
                 if target_live
                 else ["standalone_forensic_audit"]
             )
         else:
-            wake_reasons = await wait_for_watchdog_patrol(workflow, target_dir)
+            wake_reasons = await _wait_for_watchdog_patrol(workflow, target_dir)
 
         if not wake_reasons or workflow.shutting_down:
             return
@@ -242,7 +238,7 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
                 or workflow.attached_close_event.is_set()
                 or workflow.stop_requested.is_set()
                 or workflow.task.should_stop
-                or not workflow._has_active_role_quota(AuditorAgent)
+                or not workflow._has_active_role_quota(WatchdogAgent)
             ):
                 return
 
@@ -252,23 +248,23 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
             and "opening_reality_check_#0" in wake_reasons
         )
         try:
-            auditor = await workflow.ensure_lead_member(workspace_id)
-            auditor = await _maybe_rotate_or_reset_watchdog(
+            watchdog = await workflow.ensure_lead_member(workspace_id)
+            watchdog = await _maybe_rotate_or_reset_watchdog(
                 workflow,
-                auditor,
+                watchdog,
                 target_dir,
                 workspace_id=workspace_id,
             )
             dispatched_feedback = workflow.checkpoint.pending_feedback
             if dispatched_feedback:
-                auditor.add_to_inbox(
+                watchdog.add_to_inbox(
                     format_direct_speaker_note("coordinator", dispatched_feedback),
                     sender="coordinator",
                     coalesce_key="operator_steering",
                 )
 
             inner_target_dir = workflow.resolve_managed_inner_session_dir(target_dir)
-            auditor.sync_accessible_directories()
+            watchdog.sync_accessible_directories()
             text_view_dir = session_transcript_text_views_directory(workflow.session_directory)
             snapshot = await asyncio.to_thread(capture_session_snapshot, target_dir)
             snapshot_brief = await asyncio.to_thread(
@@ -322,7 +318,7 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
                 str(p) for p in resolve_principle_paths(("oversight", "eval", "code_style"))
             ]
             review_body = workflow.render_role_prompt(
-                "auditor/review.j2",
+                "watchdog/review.j2",
                 {
                     "review_number": rev_num,
                     "is_opening_check": is_opening_check,
@@ -354,14 +350,14 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
                         if not rec.restored
                     ],
                     "principle_paths": standards,
-                    "compaction_reanchor_due": auditor.compaction_reanchor_due,
+                    "compaction_reanchor_due": watchdog.compaction_reanchor_due,
                 },
             )
             user_hdr = workflow.render_role_prompt(
                 "common/user.j2",
                 {
-                    "viewer_workgroup": auditor.workgroup.workgroup_name,
-                    "viewer_member": auditor.get_full_name(),
+                    "viewer_workgroup": watchdog.workgroup.workgroup_name,
+                    "viewer_member": watchdog.get_full_name(),
                 },
             )
             outbound_prompt = append_working_register_reminder(
@@ -369,45 +365,45 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
                 workflow.session_directory,
                 target_session_directory=target_dir,
                 active_step="watchdog_review",
-                active_member=auditor.get_full_name(),
-                compaction_events=auditor.observed_compaction_events,
-                compaction_reanchor_due=auditor.reanchor_due,
+                active_member=watchdog.get_full_name(),
+                compaction_events=watchdog.observed_compaction_events,
+                compaction_reanchor_due=watchdog.reanchor_due,
                 default_topics=("oversight", "eval", "code_style"),
             )
 
-            auditor.pending_decision = None
+            watchdog.pending_decision = None
             try:
-                ok = await auditor.request_submission(
+                ok = await watchdog.request_submission(
                     outbound_prompt,
-                    auditor.audit_tools,
+                    watchdog.audit_tools,
                     retry_prompt=(
                         "Your oversight findings are already in context: call "
                         "`submit_watchdog_audit` directly now."
                     ),
                 )
-                if not ok or auditor.pending_decision is None:
+                if not ok or watchdog.pending_decision is None:
                     raise AgentStepSubmissionError(
-                        f"{auditor.get_full_name()} did not call `submit_watchdog_audit`.",
-                        agent=auditor,
-                        step=auditor.audit_tools.step,
+                        f"{watchdog.get_full_name()} did not call `submit_watchdog_audit`.",
+                        agent=watchdog,
+                        step=watchdog.audit_tools.step,
                     )
             except AgentKickedTurnError:
                 continue
             except AgentQuotaExhaustedError as quota_error:
                 if await workflow.failover_exhausted_agent(
                     quota_error,
-                    required_roles=(AuditorAgent,),
+                    required_roles=(WatchdogAgent,),
                 ):
                     continue
                 raise
             except AgentTurnError as turn_err:
                 if not is_conversation_local_turn_fault(
                     turn_err,
-                    model_verified=auditor.ensure_model_verified_from_history(),
+                    model_verified=watchdog.ensure_model_verified_from_history(),
                     include_exhausted_transient=True,
                 ):
                     raise
-                await isolate_local_worker_fault(auditor, reason=f"watchdog_review: {turn_err}")
+                await isolate_local_worker_fault(watchdog, reason=f"watchdog_review: {turn_err}")
                 if standalone_one_shot:
                     raise
                 workflow.checkpoint.next_check_at_epoch = time.time() + 120.0
@@ -416,22 +412,22 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
             except RuntimeError as rt_err:
                 if is_closed_runtime_turn_race(
                     rt_err,
-                    auditor,
+                    watchdog,
                     workflow_stopping=(
                         workflow.shutting_down
                         or workflow.stop_requested.is_set()
                         or workflow.task.should_stop
                     ),
                 ):
-                    if auditor.agent_name in auditor.workgroup.agents:
-                        await auditor.workgroup.discard_member(auditor)
+                    if watchdog.agent_name in watchdog.workgroup.agents:
+                        await watchdog.workgroup.discard_member(watchdog)
                     continue
                 raise
 
-            decision = auditor.pending_decision
-            new_interventions, report_published = await apply_watchdog_decision(
+            decision = watchdog.pending_decision
+            new_interventions, report_published = await _apply_watchdog_decision(
                 workflow,
-                auditor,
+                watchdog,
                 decision,
                 target_dir=target_dir,
                 snapshot=snapshot,
@@ -483,7 +479,7 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
                 wake_reasons=wake_reasons,
             )
             workflow.save_checkpoint()
-            await workflow.rotate_lead_if_needed(auditor, allow_active_worktree_relay=True)
+            await workflow.rotate_lead_if_needed(watchdog, allow_active_worktree_relay=True)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -505,11 +501,11 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
 
 async def _maybe_rotate_or_reset_watchdog(
     workflow: SidecarWatchdogWorkflow,
-    auditor: AuditorAgent,
+    watchdog: WatchdogAgent,
     target_dir: Path,
     *,
     workspace_id: str,
-) -> AuditorAgent:
+) -> WatchdogAgent:
     """Apply outer causal reset if requested, or unified lossless 2x512K-55% shift rotation."""
     reset_marker = target_dir / WorkflowConfig.RUNTIME_DIR_NAME / WATCHDOG_CAUSAL_RESET_FILENAME
     if reset_marker.is_file():
@@ -520,26 +516,26 @@ async def _maybe_rotate_or_reset_watchdog(
         workflow.checkpoint.reset_for_causal_replacement()
         archive_and_clear_seat_scratchpad(
             workflow.session_directory,
-            auditor.get_full_name(),
+            watchdog.get_full_name(),
             reason="causal_watchdog_reset",
         )
-        await auditor.reset_conversation(preserve_heritage=False)
+        await watchdog.reset_conversation(preserve_heritage=False)
         if note:
-            auditor.add_to_inbox(
+            watchdog.add_to_inbox(
                 format_direct_speaker_note("supervisor", note),
                 sender="supervisor",
                 coalesce_key="causal_reset",
             )
-        return auditor
+        return watchdog
 
-    if await workflow.rotate_lead_if_needed(auditor, allow_active_worktree_relay=True):
+    if await workflow.rotate_lead_if_needed(watchdog, allow_active_worktree_relay=True):
         return await workflow.ensure_lead_member(workspace_id)
-    return auditor
+    return watchdog
 
 
-async def apply_watchdog_decision(
+async def _apply_watchdog_decision(
     workflow: SidecarWatchdogWorkflow,
-    auditor: AuditorAgent,
+    watchdog: WatchdogAgent,
     decision: WatchdogDecision,
     *,
     target_dir: Path,
@@ -558,7 +554,7 @@ async def apply_watchdog_decision(
 
     # 1. Direct natural human messages to any seat (independent high-priority Watchdog channel).
     for idx, msg_entry in enumerate(decision.messages, start=1):
-        plain_text = format_direct_speaker_note(auditor.get_full_name(), msg_entry.message)
+        plain_text = format_direct_speaker_note(watchdog.get_full_name(), msg_entry.message)
         effective_layer = msg_entry.layer or (
             "inner"
             if (
@@ -573,7 +569,7 @@ async def apply_watchdog_decision(
             target=msg_entry.target,
             message=plain_text,
             urgent=msg_entry.urgent,
-            sender=auditor.get_full_name(),
+            sender=watchdog.get_full_name(),
             coalesce_key=f"watchdog:{review_number}:{idx}",
             layer=msg_entry.layer,
             inner_dir=resolved_inner_dir,
@@ -688,7 +684,7 @@ async def apply_watchdog_decision(
                     resolved_inner_dir,
                     {
                         "action": "invalidate_nodes",
-                        "sender": auditor.get_full_name(),
+                        "sender": watchdog.get_full_name(),
                         "node_ids": inner_ids,
                         "reason": reason_text,
                     },
@@ -722,7 +718,7 @@ async def apply_watchdog_decision(
                         resolved_inner_dir,
                         {
                             "action": "restore_node",
-                            "sender": auditor.get_full_name(),
+                            "sender": watchdog.get_full_name(),
                             "backup": backup.model_dump(mode="json"),
                         },
                     )
@@ -787,7 +783,7 @@ async def apply_watchdog_decision(
                     resolved_inner_dir,
                     {
                         "action": "kick",
-                        "sender": auditor.get_full_name(),
+                        "sender": watchdog.get_full_name(),
                         "target": restart.target,
                         "reason": restart.reason,
                         "preserve_node": restart.preserve_node,
@@ -803,7 +799,7 @@ async def apply_watchdog_decision(
                     reason=restart.reason,
                     requires_restudy=restart.requires_restudy,
                     preserve_node=restart.preserve_node,
-                    sender=auditor.get_full_name(),
+                    sender=watchdog.get_full_name(),
                 )
                 if (
                     not restarted_ok
@@ -816,7 +812,7 @@ async def apply_watchdog_decision(
                         resolved_inner_dir,
                         {
                             "action": "kick",
-                            "sender": auditor.get_full_name(),
+                            "sender": watchdog.get_full_name(),
                             "target": restart.target,
                             "reason": restart.reason,
                             "preserve_node": restart.preserve_node,
@@ -878,7 +874,7 @@ async def apply_watchdog_decision(
                 resolved_inner_dir,
                 {
                     "action": "role_quotas",
-                    "sender": auditor.get_full_name(),
+                    "sender": watchdog.get_full_name(),
                     "role_quotas": inner_quotas,
                     "reason": quota_reason,
                 },
@@ -894,7 +890,7 @@ async def apply_watchdog_decision(
                 resolved_inner_dir,
                 {
                     "action": "direction_concurrency",
-                    "sender": auditor.get_full_name(),
+                    "sender": watchdog.get_full_name(),
                     "max_concurrent_direction_selections": new_dir_cap,
                 },
             )
@@ -915,7 +911,7 @@ async def apply_watchdog_decision(
         grad_path = await asyncio.to_thread(
             parent.record_upstream_graduation_note,
             cleaned_grad,
-            source=auditor.get_full_name(),
+            source=watchdog.get_full_name(),
             review_number=review_number,
             inspected_paths=decision.inspected_paths,
         )
@@ -926,7 +922,7 @@ async def apply_watchdog_decision(
     if cleaned_pause and parent is not None:
         parent.notify_intent_ambiguity(
             cleaned_pause,
-            source=auditor.get_full_name(),
+            source=watchdog.get_full_name(),
         )
         parent.request_operator_stop(cleaned_pause, finish_task=False)
         report_lines.append(f"- Paused session for human review: {cleaned_pause}")
@@ -940,8 +936,8 @@ async def apply_watchdog_decision(
     def _publish_report_sync() -> Path:
         report_root = target_dir if parent is not None else workflow.session_directory
         reports = WatchdogReports(report_root)
-        report_num = reports.next_available_review_number(auditor.agent_name, review_number)
-        draft_path = reports.start_review(auditor.agent_name, report_num)
+        report_num = reports.next_available_review_number(watchdog.agent_name, review_number)
+        draft_path = reports.start_review(watchdog.agent_name, report_num)
         lines = [f"# Review #{report_num}", ""]
         if cleaned_summary:
             lines.append(cleaned_summary)
@@ -963,7 +959,7 @@ async def apply_watchdog_decision(
     return interventions, True
 
 
-async def deliver_watchdog_message_on_workflow(
+async def _deliver_watchdog_message_on_workflow(
     parent: TaskPoolWorkflow,
     *,
     target: str,
@@ -1103,7 +1099,7 @@ def _enqueue_cross_process_watchdog_action(inner_dir: Path, payload: dict[str, o
         inner_dir
         / WorkflowConfig.RUNTIME_DIR_NAME
         / WorkflowConfig.WORKFLOW_RUNTIME_DIR_NAME
-        / WATCHDOG_INBOX_FILENAME
+        / _WATCHDOG_INBOX_FILENAME
     )
     inbox_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     row = {"timestamp_utc": datetime.now(UTC).isoformat(), **payload}
@@ -1121,12 +1117,12 @@ async def consume_cross_process_watchdog_inbox(parent: TaskPoolWorkflow) -> int:
         parent.session_directory
         / WorkflowConfig.RUNTIME_DIR_NAME
         / WorkflowConfig.WORKFLOW_RUNTIME_DIR_NAME
-        / WATCHDOG_INBOX_FILENAME
+        / _WATCHDOG_INBOX_FILENAME
     )
     if not inbox_path.is_file():
         return 0
     processing_path = inbox_path.with_name(
-        f"{WATCHDOG_INBOX_FILENAME}.processing.{os.getpid()}.{time.time_ns()}"
+        f"{_WATCHDOG_INBOX_FILENAME}.processing.{os.getpid()}.{time.time_ns()}"
     )
     try:
         os.replace(inbox_path, processing_path)
@@ -1282,7 +1278,7 @@ async def consume_cross_process_watchdog_inbox(parent: TaskPoolWorkflow) -> int:
             str(payload.get("coalesce_key") or "").strip()
             or f"watchdog:cross_process:{time.time_ns()}:{idx}"
         )
-        ok = await deliver_watchdog_message_on_workflow(
+        ok = await _deliver_watchdog_message_on_workflow(
             parent,
             target=target,
             message=msg,
@@ -1333,7 +1329,7 @@ async def _deliver_watchdog_message(
         )
         return True
 
-    if await deliver_watchdog_message_on_workflow(
+    if await _deliver_watchdog_message_on_workflow(
         parent,
         target=target,
         message=message,

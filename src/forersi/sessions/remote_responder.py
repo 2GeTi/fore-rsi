@@ -362,7 +362,7 @@ def _refresh_account_pools_snapshot(session_directory: Path, *, background: bool
     argv = [
         remote_py,
         "-m",
-        "forersi.agent_runtimes.session_profiles",
+        "forersi.agent_runtimes.account_profiles.pool_bridge",
         "--snapshot-remote-accounts",
         str(session_directory),
     ]
@@ -487,7 +487,7 @@ def _handle_control_command(
                 [
                     py,
                     "-m",
-                    "forersi.agent_runtimes.session_profiles",
+                    "forersi.agent_runtimes.account_profiles.pool_bridge",
                     "--apply-account-control",
                     str(target_dir),
                     payload_b64,

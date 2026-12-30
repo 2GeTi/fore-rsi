@@ -119,7 +119,7 @@ def test_session_stores_and_git_lineage_lifecycle(
         message="Warm server harness ready.",
     )
     docs.append_message(
-        sender="watchdog/auditor-1",
+        sender="watchdogs/watchdog-1",
         scope="member",
         audience="explorers/explorer-2",
         message="Avoid duplicating #1.",

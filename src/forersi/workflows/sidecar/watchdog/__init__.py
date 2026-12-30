@@ -10,10 +10,10 @@ if TYPE_CHECKING:
     from .attach import ATTACHED_WATCHDOG_SIDECAR_NAME, run_attached_watchdog_sidecar
     from .checkpoint import WATCHDOG_CAUSAL_RESET_FILENAME, SidecarWatchdogCheckpoint
     from .tools import (
-        AuditorAgent,
         CoordinatorAgent,
         NodeInvalidation,
         SeatRestart,
+        WatchdogAgent,
         WatchdogDecision,
         WatchdogMessage,
         WatchdogRoleQuota,
@@ -28,12 +28,12 @@ __all__ = [
     "PACKAGE_DIR",
     "PROMPTS_DIR",
     "WATCHDOG_CAUSAL_RESET_FILENAME",
-    "AuditorAgent",
     "CoordinatorAgent",
     "NodeInvalidation",
     "SeatRestart",
     "SidecarWatchdogCheckpoint",
     "SidecarWatchdogWorkflow",
+    "WatchdogAgent",
     "WatchdogDecision",
     "WatchdogMessage",
     "WatchdogRoleQuota",
@@ -56,10 +56,10 @@ def __getattr__(name: str) -> object:
 
         return getattr(checkpoint, name)
     if name in (
-        "AuditorAgent",
         "CoordinatorAgent",
         "NodeInvalidation",
         "SeatRestart",
+        "WatchdogAgent",
         "WatchdogDecision",
         "WatchdogMessage",
         "WatchdogRoleQuota",

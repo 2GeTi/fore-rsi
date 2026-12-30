@@ -2446,7 +2446,7 @@ class LeadCheckerPoolWorkflow[
                 raw_parent_dirs = active_hook() if callable(active_hook) else parent.prompts_dirs
                 eff_parent_dirs = tuple(Path(p).resolve() for p in raw_parent_dirs)
             # Parent prompt directories take precedence for role-specific templates (such as
-            # `checker/system.j2` and `auditor/system.j2`) while `common/` is excluded above so
+            # `checker/system.j2` and `watchdog/system.j2`) while `common/` is excluded above so
             # parent common prompts never hijack sidecars (#55).
             search_dirs = tuple(dict.fromkeys((*eff_parent_dirs, *self.prompts_dirs)))
             try:

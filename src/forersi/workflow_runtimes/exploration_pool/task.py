@@ -1105,7 +1105,7 @@ class Task:
     def budget_status(self) -> dict[str, object] | None:
         """Return live elapsed and remaining time, token, and USD budget telemetry when configured.
 
-        Consumed by strategic oversight roles (`sidecar-watchdog` `AuditorAgent`) using raw numeric
+        Consumed by strategic oversight roles (`sidecar-watchdog` `WatchdogAgent`) using raw numeric
         seconds/tokens/USD fields; returns `None` before revision 1 is published or without budget caps.
         """
         revision = self.current_task

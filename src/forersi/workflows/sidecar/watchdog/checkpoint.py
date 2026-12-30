@@ -5,11 +5,11 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from forersi.agent_runtimes.usage.summary import TokenUsage, format_token_count, format_usd
 from forersi.workflow_runtimes.lead_checker_workflow import (
@@ -22,7 +22,7 @@ from forersi.workflow_runtimes.monitoring.budget_pacing import (
 )
 from forersi.workflow_runtimes.monitoring.session_snapshot import SessionSnapshot
 
-AUDITORS_WORKGROUP_NAME = "watchdogs"
+WATCHDOGS_WORKGROUP_NAME = "watchdogs"
 WATCHDOG_CAUSAL_RESET_FILENAME = ".watchdog-causal-reset"
 DEFAULT_PATROL_INTERVAL_SECONDS = 300
 MIN_PATROL_INTERVAL_SECONDS = 60
@@ -30,15 +30,14 @@ MAX_PATROL_INTERVAL_SECONDS = 1800
 _MAX_CHECKIN_HISTORY_SAMPLES = 24
 
 __all__ = [
-    "AUDITORS_WORKGROUP_NAME",
     "CHECKPOINT_FILENAME",
     "DEFAULT_PATROL_INTERVAL_SECONDS",
     "MAX_PATROL_INTERVAL_SECONDS",
     "MIN_PATROL_INTERVAL_SECONDS",
+    "WATCHDOGS_WORKGROUP_NAME",
     "WATCHDOG_CAUSAL_RESET_FILENAME",
     "InvalidatedNodeBackup",
     "SidecarWatchdogCheckpoint",
-    "WatchdogCheckinSample",
     "WatchdogInterventionRecord",
     "format_watchdog_self_telemetry",
     "normalize_watchdog_member_key",
@@ -110,8 +109,18 @@ class SidecarWatchdogCheckpoint(LeadCheckerCheckpoint):
 
     model_config = ConfigDict(extra="ignore")
 
-    auditor_name: str | None = None
+    watchdog_name: str | None = None
     target_session: str | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _migrate_legacy_auditor_name(cls, value: object) -> object:
+        if isinstance(value, Mapping) and "watchdog_name" not in value and "auditor_name" in value:
+            migrated = dict(value)
+            migrated["watchdog_name"] = migrated.get("auditor_name")
+            return migrated
+        return value
+
     review_number: int = 0
     opening_reality_check_done: bool = False
     next_check_after_seconds: int = DEFAULT_PATROL_INTERVAL_SECONDS
