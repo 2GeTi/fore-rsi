@@ -344,20 +344,10 @@ class ExplorerPoolDriver:
             raise
 
         verdict = check.verdicts[0]
-        if verdict.falsified_landmark_labels:
-            _ts.record_checker_falsified_landmarks(
-                wf.session_directory, verdict.falsified_landmark_labels, falsified_by_node_id=eid
-            )
-            wf.request_report_refresh()
-
         raw_out, raw_next = verdict.outcome, verdict.next_step
-        feedback = str(getattr(verdict, "feedback", None) or verdict.reason).strip()
-        is_accept = raw_out == "accept" or (raw_out is None and verdict.approved and not is_retire)
-        is_ret = not is_base and (
-            raw_out == "retire"
-            or (raw_out is None and verdict.approved and is_retire)
-            or (raw_out is None and raw_next == "select_direction" and not is_accept)
-        )
+        feedback = (verdict.feedback or verdict.reason).strip()
+        is_accept = raw_out == "accept"
+        is_ret = not is_base and raw_out == "retire"
         meta: dict[str, Any] = {
             "checker_name": c_name,
             "checker_model": c_model,
@@ -367,7 +357,8 @@ class ExplorerPoolDriver:
             meta["reusable_contributions"] = list(pending.reusable_contributions)
 
         if is_accept:
-            adopted = [] if is_base else list(verdict.adopted_conditions)
+            adoptable = set(item.adoptable_conditions)
+            adopted = [] if is_base else [c for c in pending.adopted_conditions if c in adoptable]
             pool.update(eid, {**meta, "status": "mature", "adopted_conditions": adopted})
             wf.checkpoint.baseline_settled = wf.checkpoint.baseline_settled or is_base
             await wf.handle_approved_candidate_closeout(
@@ -382,24 +373,9 @@ class ExplorerPoolDriver:
         else:
             if is_ret:
                 await asyncio.to_thread(_reclaim.archive_pool_item_workspace, pool, item)
-            if verdict.invalidate_measurements:
-                pool.invalidate_measurements(
-                    eid,
-                    f"Blind Checker invalidated measurements: {verdict.reason}",
-                    retire=is_ret,
-                    pending_analysis_summary=pending.summary if is_ret else None,
-                    pending_reusable_contributions=pending.reusable_contributions
-                    if is_ret
-                    else None,
-                    checker_name=c_name,
-                    checker_model=c_model,
-                    checker_conclusion=verdict.reason.strip() if is_ret else None,
-                )
-            elif is_ret:
                 meta["status"] = "retired"
-                meta["branch_stop_reason"] = f"Blind Checker confirmed retirement: {verdict.reason}"
+                meta["branch_stop_reason"] = verdict.reason.strip()
                 pool.update(eid, meta)
-            if is_ret:
                 await asyncio.to_thread(
                     _reclaim.reclaim_retired_workspaces,
                     pool,

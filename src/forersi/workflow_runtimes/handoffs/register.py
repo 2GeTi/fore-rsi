@@ -51,7 +51,7 @@ from forersi.workflow_runtimes.knowledge.store import (
     KnowledgeStore,
     list_knowledge_companion_files,
 )
-from forersi.workflow_runtimes.monitoring.status_header import resolve_cache_subdirs
+from forersi.workflow_runtimes.monitoring.session_snapshot import resolve_cache_subdirs
 from forersi.workflow_runtimes.standards import PrincipleTopic, resolve_principle_paths
 from forersi.workflow_runtimes.types import BASELINE_ID
 

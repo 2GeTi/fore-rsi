@@ -37,7 +37,7 @@ from forersi.workflow_runtimes.exploration_pool.task_pool_workflow import (
     resolve_coordinator_task_submission,
 )
 from forersi.workflow_runtimes.handoffs.briefing import check_boundary_rotation_due
-from forersi.workflow_runtimes.monitoring.session_monitor import filter_non_report_primary_paths
+from forersi.workflow_runtimes.monitoring.session_snapshot import filter_non_report_primary_paths
 from forersi.workflow_runtimes.monitoring.watchdog_reports import WatchdogReports
 from forersi.workflow_runtimes.standards import resolve_principle_paths
 from forersi.workflow_runtimes.types import RequiredText

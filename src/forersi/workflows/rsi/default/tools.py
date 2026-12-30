@@ -74,13 +74,10 @@ from forersi.workflow_runtimes.monitoring.budget_pacing import (
     resolve_session_proportional_pacing,
     write_parent_outer_session_pointer,
 )
-from forersi.workflow_runtimes.monitoring.session_monitor import (
-    derive_session_checkin_horizon_seconds,
+from forersi.workflow_runtimes.monitoring.session_snapshot import (
+    collect_session_telemetry_metrics,
     filter_non_report_primary_paths,
     resolve_monitored_session_target,
-)
-from forersi.workflow_runtimes.monitoring.status_header import (
-    collect_session_telemetry_metrics,
     summarize_full_evaluation_durations,
 )
 from forersi.workflow_runtimes.standards import PRINCIPLES_DIR, resolve_principle_paths
@@ -89,7 +86,7 @@ from forersi.workflow_runtimes.workflow_check import verify_workflow_contracts
 from forersi.workflow_runtimes.workflow_check.hygiene import check_workflow_hygiene
 from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 from forersi.workflow_runtimes.workgroup import Workgroup
-from forersi.workflows.sidecar.watchdog.wakeup_monitor import WATCHDOG_CAUSAL_RESET_FILENAME
+from forersi.workflows.sidecar.watchdog.checkpoint import WATCHDOG_CAUSAL_RESET_FILENAME
 from forersi.workflows.task.default.workflow import find_hot_switch_incompatible_overrides
 
 from .checkpoint import DEFAULT_OUTER_WAKE_EVENTS, MIN_OUTER_WAKE_EVENTS, FirstLapHypothesis
@@ -1796,7 +1793,9 @@ def read_inner_full_evaluation_summary(inner_dir: Path | None) -> tuple[float | 
         return None, "no settled full evaluations yet"
     with suppress(OSError, sqlite3.Error, ValueError):
         inner_items = ExplorationPool(inner_dir, read_only=True).list()
-        return summarize_full_evaluation_durations(inner_items)
+        median_s, count = summarize_full_evaluation_durations(inner_items)
+        if median_s is not None and count > 0:
+            return median_s, f"{count} full eval(s), median {median_s:.1f}s"
     return None, "no settled full evaluations yet"
 
 
@@ -1810,28 +1809,13 @@ def derive_inner_verification_horizon_seconds(
     if inner_dir is None or not inner_dir.is_dir():
         return None
     full_node_p50, _ = read_inner_full_evaluation_summary(inner_dir)
-    snap = workflow.inner_monitor.snapshot(str(inner_dir))
-    snap_node_p50 = (
-        snap.settled_node_p50_seconds
-        if snap is not None and snap.settled_node_p50_seconds > 0
-        else None
-    )
     pacing = resolve_session_proportional_pacing(
         workflow.session_directory,
         active_seconds=fallback_elapsed_seconds or None,
-        node_duration_p50_seconds=full_node_p50 or snap_node_p50,
+        node_duration_p50_seconds=full_node_p50,
         companion_session_directory=inner_dir,
     )
-    derived_snap = derive_session_checkin_horizon_seconds(
-        snap,
-        fallback_elapsed_seconds=fallback_elapsed_seconds,
-    )
-    # A `.workflow-switch` overlay needs at least one full inner node lifecycle (coding + probing
-    # + eval + blind check), never just raw single-eval seconds (e.g. 4s on CPU tasks).
-    return max(
-        pacing.outer_verification_horizon_seconds,
-        int(derived_snap) if derived_snap is not None and derived_snap > 0 else 0,
-    )
+    return pacing.outer_verification_horizon_seconds
 
 
 def supervisor_principle_file_paths() -> tuple[Path, ...]:

@@ -30,6 +30,7 @@ from forersi.utils.paths import remove_directory_tree, replace_path, write_priva
 from forersi.workflow_runtimes.evaluation.report import (
     EXPERIMENT_REPORT_FILENAME,
     EXPERIMENT_REPORT_MARKDOWN_FILENAME,
+    ExperimentMetricResult,
     ExperimentResultRecord,
     ResultVisibilityRole,
     RetryEvaluationRecord,
@@ -1232,6 +1233,60 @@ class ExplorationPool:
             with logger.catch(message="Exploration settled but settlement notification failed"):
                 self.on_settled()
         return affected_conditions
+
+    def restore_node_snapshot(
+        self,
+        exploration_id: str,
+        *,
+        status: str,
+        adopted_conditions: Sequence[str],
+        measurements: Sequence[Mapping[str, object]],
+        analysis_summary: str | None = None,
+        checker_conclusion: str | None = None,
+        verified_workspace_fingerprint: str | None = None,
+        reason: str = "Restored prior node state after invalidation reversal.",
+    ) -> bool:
+        """Atomically restore an invalidated node's status, adopted conditions, measurements, and metadata."""
+        clean_reason = " ".join(reason.split()).strip() or "Restored prior node state."
+        restored_measurements = [ExperimentMetricResult.model_validate(m) for m in measurements]
+        with self.write_transaction() as (database, undo):
+            item = self.fetch_item(database, exploration_id)
+            restored = ExplorationItem.model_validate(
+                {
+                    **item.model_dump(),
+                    "exploration_id": exploration_id,
+                    "status": status,
+                    "adopted_conditions": list(adopted_conditions),
+                    "measurements": restored_measurements,
+                    "analysis_summary": (
+                        analysis_summary if analysis_summary is not None else item.analysis_summary
+                    ),
+                    "checker_conclusion": (
+                        checker_conclusion
+                        if checker_conclusion is not None
+                        else item.checker_conclusion
+                    ),
+                    "verified_workspace_fingerprint": (
+                        verified_workspace_fingerprint
+                        if verified_workspace_fingerprint is not None
+                        else item.verified_workspace_fingerprint
+                    ),
+                    "branch_stop_reason": None if status == "mature" else item.branch_stop_reason,
+                },
+                context={"from_storage": True},
+            )
+            database.execute(UPDATE_EXPLORATION_SQL, row_values(restored))
+            directory = self.item_directory(exploration_id, restored.name)
+            sync_report_json_measurements(
+                directory,
+                restored_measurements,
+                restored.prior_stage_evaluations,
+                active_changed=True,
+                prior_changed=False,
+                undo=undo,
+            )
+            sync_record_file(directory, item, restored, undo, extra_entry=clean_reason)
+        return True
 
     def _settle_candidate_timing_and_spans(
         self,

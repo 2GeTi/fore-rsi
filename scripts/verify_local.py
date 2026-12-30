@@ -322,7 +322,9 @@ def run_fast_pulse_check(
     if target_src_dir.is_dir() and str(target_src_dir) not in sys.path:
         sys.path.insert(0, str(target_src_dir))
 
-    from forersi.workflow_runtimes.monitoring.host_pulse import run_host_fast_pulse
+    from forersi.workflow_runtimes.monitoring.session_snapshot import (
+        compute_touched_file_line_deltas,
+    )
     from forersi.workflows.maintain.default.state_machine import scan_orphan_new_files
 
     base_ref = resolve_git_merge_base(resolved_root)
@@ -357,16 +359,31 @@ def run_fast_pulse_check(
         changed_rel_paths = sorted({*diff_names, *untracked_names})
 
     orphans = scan_orphan_new_files(resolved_root, git_base=base_ref)
-    return run_host_fast_pulse(
+    deltas = compute_touched_file_line_deltas(
         resolved_root,
-        base_ref=base_ref,
+        diff_target=diff_target,
         changed_rel_paths=changed_rel_paths,
-        diff_stat=diff_stat,
-        orphan_files=orphans,
-        register_file=register_file,
-        export_handoff_path=export_handoff_path,
-        emit_pulse_stdout=emit_pulse_stdout,
     )
+    lines = [
+        "# ForeRSI Fast Pulse",
+        f"Base ref: {diff_target} | Changed files: {len(changed_rel_paths)} | Orphans: {len(orphans)}",
+    ]
+    if diff_stat:
+        lines.append(diff_stat)
+    for rel, base_n, cur_n, tag in deltas[:24]:
+        lines.append(f"  {rel}: {base_n} -> {cur_n} ({cur_n - base_n:+d}, {tag})")
+    lines.append(
+        "Zero-Caller Orphan New Python Files: " + (", ".join(orphans) if orphans else "none")
+    )
+    if register_file is not None and register_file.is_file():
+        lines.extend(["", register_file.read_text(encoding="utf-8", errors="replace").strip()])
+    summary_text = "\n".join(lines).rstrip() + "\n"
+    if export_handoff_path is not None:
+        export_handoff_path.parent.mkdir(parents=True, exist_ok=True)
+        export_handoff_path.write_text(summary_text, encoding="utf-8")
+    if emit_pulse_stdout:
+        print(summary_text, end="")
+    return 0
 
 
 def check_repo_hygiene(root_directory: Path) -> list[str]:
@@ -766,22 +783,22 @@ def build_remote_verification_script(
 export PATH="$HOME/.local/bin:$HOME/.cargo/bin:/usr/local/bin:$PATH"
 export {VERIFY_REMOTE_ACTIVE_ENV_VAR}=1
 export FORERSI_VERIFY_LOCAL_ONLY=1
-export FORERSI_VERIFY_TERMINAL={'1' if include_terminal_hooks else '0'}
+export FORERSI_VERIFY_TERMINAL={"1" if include_terminal_hooks else "0"}
 export CARGO_BUILD_JOBS={shlex.quote(remote_cargo_jobs)}
-export CARGO_TARGET_DIR={shlex.quote(build_cache + '/cargo-target')}
-export ZIG_LOCAL_CACHE_DIR={shlex.quote(build_cache + '/zig-cache')}
-export FORERSI_TERMINAL_CACHE_DIR={shlex.quote(cache_home + '/forersi/terminal-bin')}
-export PRE_COMMIT_HOME={shlex.quote(cache_home + '/pre-commit')}
-export UV_CACHE_DIR={shlex.quote(cache_home + '/uv')}
-export UV_TOOL_DIR={shlex.quote(cache_home + '/uv-tools')}
-export UV_PYTHON_INSTALL_DIR={shlex.quote(cache_home + '/uv-python')}
-export MPLCONFIGDIR={shlex.quote(cache_home + '/matplotlib')}
-export XDG_DATA_HOME={shlex.quote(cache_home + '/xdg-data')}
-export XDG_STATE_HOME={shlex.quote(cache_home + '/xdg-state')}
+export CARGO_TARGET_DIR={shlex.quote(build_cache + "/cargo-target")}
+export ZIG_LOCAL_CACHE_DIR={shlex.quote(build_cache + "/zig-cache")}
+export FORERSI_TERMINAL_CACHE_DIR={shlex.quote(cache_home + "/forersi/terminal-bin")}
+export PRE_COMMIT_HOME={shlex.quote(cache_home + "/pre-commit")}
+export UV_CACHE_DIR={shlex.quote(cache_home + "/uv")}
+export UV_TOOL_DIR={shlex.quote(cache_home + "/uv-tools")}
+export UV_PYTHON_INSTALL_DIR={shlex.quote(cache_home + "/uv-python")}
+export MPLCONFIGDIR={shlex.quote(cache_home + "/matplotlib")}
+export XDG_DATA_HOME={shlex.quote(cache_home + "/xdg-data")}
+export XDG_STATE_HOME={shlex.quote(cache_home + "/xdg-state")}
 export TMPDIR="/dev/shm/forersi-verify-{slug}-$$"
 mkdir -p "$TMPDIR" "$CARGO_TARGET_DIR" "$ZIG_LOCAL_CACHE_DIR"
 trap 'rm -rf "$TMPDIR" {shlex.quote(remote_workspace + ".staging")}' EXIT
-exec 9>{shlex.quote(remote_workspace + '.lock')}
+exec 9>{shlex.quote(remote_workspace + ".lock")}
 flock -x 9
 cd {shlex.quote(remote_workspace)}
 if [ ! -d .git ]; then

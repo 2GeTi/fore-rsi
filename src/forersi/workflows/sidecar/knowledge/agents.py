@@ -85,7 +85,7 @@ from forersi.workflow_runtimes.knowledge.store import (
     validate_companion_overlay_tree,
     validate_knowledge_tree,
 )
-from forersi.workflow_runtimes.monitoring.session_monitor import (
+from forersi.workflow_runtimes.monitoring.session_snapshot import (
     collect_target_accessible_directories,
     resolve_monitored_session_target,
 )

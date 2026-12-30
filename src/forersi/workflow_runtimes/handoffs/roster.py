@@ -21,6 +21,7 @@ from forersi.agent_runtimes.base_runtime import (
 )
 from forersi.agent_runtimes.usage.saved_transcript import (
     agent_sort_key,
+    count_member_tool_calls,
     discover_saved_members,
     normalize_transcript_model_label,
     workgroup_order,
@@ -32,7 +33,6 @@ from forersi.agent_runtimes.usage.store import (
 from forersi.config import WorkflowConfig
 from forersi.workflow_runtimes.agent_scheduler import AgentAllocation, infer_model_family
 from forersi.workflow_runtimes.exploration_pool.task_state import read_task_stop
-from forersi.workflow_runtimes.monitoring.activity_pulse import count_member_tool_calls
 
 __all__ = [
     "KERNEL_INFERENCE_OR_RSI_KEYWORDS",

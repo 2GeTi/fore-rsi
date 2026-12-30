@@ -29,7 +29,7 @@ from forersi.workflow_runtimes.knowledge.shared_docs import (
     OPERATOR_INTENT_FILENAME,
     resolve_session_brief_path,
 )
-from forersi.workflow_runtimes.monitoring.status_header import (
+from forersi.workflow_runtimes.monitoring.session_snapshot import (
     build_checker_header,
     write_workflow_telemetry_summary,
 )

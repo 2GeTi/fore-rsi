@@ -24,7 +24,6 @@ from forersi.reporting import BASELINE_ID
 from forersi.utils.paths import prune_covered_directories
 from forersi.workflow_runtimes.agent_scheduler import AgentQuotaExhaustedError, infer_model_family
 from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent
-from forersi.workflow_runtimes.evaluation.metrics import EXPLORATION_MAP_FILENAME
 from forersi.workflow_runtimes.exploration_pool import (
     ACTIVE_EXPLORATION_STATUSES,
     EXPLORATION_DB_FILENAME,
@@ -42,11 +41,7 @@ from forersi.workflow_runtimes.exploration_pool.task_pool_workflow import (
     stop_pool_workflow,
 )
 from forersi.workflow_runtimes.exploration_pool.task_state import read_latest_task_revision
-from forersi.workflow_runtimes.knowledge.shared_docs import (
-    TARGET_PROFILE_FILENAME,
-    resolve_session_brief_path,
-)
-from forersi.workflow_runtimes.monitoring.session_monitor import (
+from forersi.workflow_runtimes.monitoring.session_snapshot import (
     collect_target_accessible_directories,
     resolve_monitored_session_target,
 )
@@ -285,11 +280,9 @@ class SidecarCheckerWorkflow(
                 "",
             ]
             for v in all_verdicts:
-                status = "APPROVED" if v.approved else f"REJECTED ({v.rejection_kind})"
-                lines.append(f"## Node `#{v.exploration_item_id}` ({status})")
-                lines.append(f"- Independent reconstruction: {v.independent_reconstruction}")
-                lines.append(f"- Adversarial probe: {v.adversarial_probe_attempted}")
-                lines.append(f"- Verdict reason: {v.reason}\n")
+                lines.append(f"## Node #{v.exploration_item_id} ({v.outcome} -> {v.next_step})")
+                lines.append(f"- Feedback: {v.feedback}")
+                lines.append(f"- Firsthand basis: {v.reason}\n")
             draft = reports.start_review(checker_name, review_num)
             draft.write_text("\n".join(lines), encoding="utf-8")
             reports.publish(draft, draft, is_intervention=False)
@@ -353,20 +346,13 @@ class SidecarCheckerWorkflow(
             if isinstance(raw, Mapping):
                 inherited.update(raw)
         target_root = self.resolve_target_session_dir()
+        exploration_map_path = (target_root / "explorations" / "exploration_map.md").resolve()
         return {
             **inherited,
             "session_directory": self.session_directory,
             "workspaces_directory": self.workspaces_directory,
             "target_session_directory": target_root,
-            "shared_directory": (target_root / "shared").resolve(),
-            "shared_docs": self.target_shared_docs(),
-            "target_profile_path": resolve_session_brief_path(target_root, TARGET_PROFILE_FILENAME),
-            "eval_workers_directory": (
-                target_root / WorkflowConfig.RUNTIME_DIR_NAME / "eval" / "workers"
-            ).resolve(),
-            "exploration_map_path": (
-                target_root / EXPLORATIONS_DIR_NAME / EXPLORATION_MAP_FILENAME
-            ).resolve(),
+            "exploration_map_path": exploration_map_path,
         }
 
     def preferred_peer_family(
@@ -813,7 +799,7 @@ class SidecarCheckerWorkflow(
         return self.render_attached_sidecar_prompt(
             template,
             context,
-            allowed_prefixes=("common/", "checker/"),
+            allowed_prefixes=("checker/",),
             exploration_id=exploration_id,
             shared_docs=self.target_shared_docs(),
             inherit_parent_node_context=True,
@@ -829,6 +815,7 @@ class SidecarCheckerWorkflow(
         message: str | None = None,
         *,
         steer: bool = False,
+        sender: BaseAgent | str | None = None,
     ) -> None:
         """Stage shared `Checker` notices under `_steering_lock` and steer all running `Checker` slots."""
         async with self._steering_lock:
@@ -838,11 +825,12 @@ class SidecarCheckerWorkflow(
                 checkers = (
                     checker_group.members_of_role(CheckerAgent) if checker_group is not None else []
                 )
+                effective_sender = sender if sender is not None else self.coordinator
                 if steer:
                     for member in checkers:
                         if member.state == AgentState.RUNNING and await member.preempt_and_steer(
                             cleaned_msg,
-                            sender=self.coordinator,
+                            sender=effective_sender,
                         ):
                             self._preempted_in_turn.setdefault(member.agent_name, []).append(
                                 cleaned_msg

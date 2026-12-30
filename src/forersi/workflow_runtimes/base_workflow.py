@@ -1039,8 +1039,8 @@ class BaseWorkflow(ABC):
 
     def workflow_accessible_directories(self) -> tuple[Path, ...]:
         """Return deduplicated host directories all roles in this workflow may access outside `Path.cwd()`."""
-        # Break import cycle with session_monitor -> base_workflow.
-        from forersi.workflow_runtimes.monitoring.session_monitor import (
+        # Break import cycle with session_snapshot -> base_workflow.
+        from forersi.workflow_runtimes.monitoring.session_snapshot import (
             collect_target_accessible_directories,
         )
 
@@ -2825,8 +2825,10 @@ class BaseWorkflow(ABC):
         include_saved: bool = False,
     ) -> bool:
         """Refresh `self.member_tool_call_counts` and live pane step badges off the `asyncio` event loop."""
-        from forersi.agent_runtimes.usage.saved_transcript import discover_saved_members
-        from forersi.workflow_runtimes.monitoring.activity_pulse import count_member_tool_calls
+        from forersi.agent_runtimes.usage.saved_transcript import (
+            count_member_tool_calls,
+            discover_saved_members,
+        )
 
         live_targets: list[tuple[str, str, BaseAgent, tuple[Path, ...]]] = []
         for group in tuple(self.workgroups.values()):

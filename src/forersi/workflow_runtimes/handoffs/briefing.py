@@ -1379,7 +1379,7 @@ def build_agent_turn1_briefing(
         persist_rotation_seat_heritage,
     )
     from forersi.workflow_runtimes.handoffs.register import read_task_goal_and_constraints
-    from forersi.workflow_runtimes.monitoring.status_header import build_screen1_hot_index
+    from forersi.workflow_runtimes.monitoring.session_snapshot import build_status_header
 
     session_dir = agent.base_workflow.session_directory.expanduser().resolve()
     target_session_dir = agent.resolve_operator_intent_session_dir()
@@ -1453,11 +1453,13 @@ def build_agent_turn1_briefing(
     if target_session_dir.is_dir():
         hot_index_text = ""
         with suppress(OSError, sqlite3.Error, ValueError, RuntimeError):
-            hot_index_text = build_screen1_hot_index(
-                target_session_dir,
-                max_bytes=3_200 if kind == "kick" else 2_300,
-                include_spend=(agent.role_name in ("Coordinator", "Watchdog", "Supervisor")),
-            ).strip()
+            hot_index_text = utf8_clip(
+                build_status_header(
+                    target_session_dir,
+                    include_spend=(agent.role_name in ("Coordinator", "Watchdog", "Supervisor")),
+                ).strip(),
+                3_200 if kind == "kick" else 2_300,
+            )
         if hot_index_text:
             sections.append(
                 (

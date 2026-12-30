@@ -869,7 +869,7 @@ class TaskPoolWorkflow(BaseWorkflow):
 
     def global_situation_snapshot(self) -> str:
         """Build a zero-LLM read-only Stigmergy snapshot for `Coordinator` operator interactions."""
-        from forersi.workflow_runtimes.monitoring.status_header import (
+        from forersi.workflow_runtimes.monitoring.session_snapshot import (
             build_session_overview,
         )
 

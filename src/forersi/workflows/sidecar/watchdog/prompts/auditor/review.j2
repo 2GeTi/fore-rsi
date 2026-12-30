@@ -2,36 +2,40 @@
 SPDX-License-Identifier: Apache-2.0
 SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 #}
-{{ telemetry_header }}
-{%- if inner_telemetry_header is defined and inner_telemetry_header %}
+{{ snapshot_brief }}
+{%- if inner_snapshot_brief %}
 
-{{ inner_telemetry_header }}
+Managed inner session:
+{{ inner_snapshot_brief }}
 {%- endif %}
-{%- if watchdog_self_telemetry is defined and watchdog_self_telemetry %}
 
 {{ watchdog_self_telemetry }}
-{%- endif %}
 
-{% if is_owner_reflection_turn | default(false) -%}
-Check-in #{{ review_number }} on `{{ target_session_directory }}`{% if inner_session_directory is defined and inner_session_directory %} (managed inner `{{ inner_session_directory }}`){% endif %}: Full-Owner Strategic Reflection #{{ reflection_cycle_number }} (every `{{ watchdog_reflection_interval }}` check-ins; woke on {{ wake_reasons | human_wake_reasons }}).
-{%- else -%}
-Incremental check-in #{{ review_number }} on `{{ target_session_directory }}`{% if inner_session_directory is defined and inner_session_directory %} (managed inner `{{ inner_session_directory }}`){% endif %}: woke on {{ wake_reasons | human_wake_reasons }}{% if (next_reflection_in | default(0)) > 0 %} (next reflection in {{ next_reflection_in }} check-in(s) at #{{ next_reflection_review_number }}){% endif %}.
-{%- endif %}{% if active_wake_policy_summary is defined and active_wake_policy_summary %} Armed wake policy: {{ active_wake_policy_summary }}.{% endif %}{% if combined_spend_telemetry is defined and combined_spend_telemetry %} Combined spend: {{ combined_spend_telemetry | human_budget }}.{% endif %} {% if operator_intent_exists | default(false) %}Task charter: `{{ operator_intent_path }}` (raw: `{{ raw_task_declaration_path }}`){% else %}Cold-start task: `{{ raw_task_declaration_path }}`{% endif %}{% if local_operator_intent_path and local_operator_intent_path is not boolean %}; standalone notes: `{{ local_operator_intent_path }}`{% endif %}; principle guides: {{ principle_paths | human_list(code=true) }}.
-{%- if intervention_followups is defined and intervention_followups %}
+Check-in #{{ review_number }} on `{{ target_session_directory }}`{% if inner_session_directory %} (inner `{{ inner_session_directory }}`){% endif %}; trigger: {{ wake_reasons | join(", ") }}. Task charter: `{% if operator_intent_exists %}{{ operator_intent_path }}{% else %}{{ raw_task_declaration_path }}{% endif %}`; principles: {{ principle_paths | join(", ") }}.
+{%- if eval_workers_dir %} Eval workers dir: `{{ eval_workers_dir }}`.{% endif %}{% if private_eval_dir %} Private holdout dir: `{{ private_eval_dir }}`.{% endif %}{% if checker_review_history_dir %} Checker verdict history: `{{ checker_review_history_dir }}`.{% endif %}{% if session_knowledge_dir %} Session knowledge dir: `{{ session_knowledge_dir }}`.{% endif %}{% if reversible_invalidations %} Active reversible invalidations: {{ reversible_invalidations | join(", ") }}.{% endif %}
+{%- if intervention_followups %}
 
-Physical follow-through on prior interventions:
-{% for item in intervention_followups %}- {{ item }}
+Follow-through on prior interventions:
+{% for line in intervention_followups %}- {{ line }}
 {% endfor %}{%- endif %}
 {% if compaction_reanchor_due | default(false) %}
 
 {% include "principles/periodic_principles_refresh.j2" -%}
 {% endif %}
-{% if is_owner_reflection_turn | default(false) -%}
+{% if is_opening_check -%}
+### Opening Reality Check (`#0` First Result)
+
+`#0` just produced its first result before full exploration fans out. Before reading files, state what a healthy `#0` baseline and evaluation setup should look like, then inspect directly on disk:
+1. Baseline `#0` authenticity: open raw `artifacts/` and code to confirm outputs and metrics are real (not all-zero, placeholder, or broken).
+2. Evaluation speed and hygiene: inspect `runtime/eval/workers/` scripts and logs (if present) for reasonable turnaround and clean worker isolation.
+3. Private holdout isolation: if `runtime/private_eval/` exists, confirm hidden items, answers, and per-item logs stay isolated from Explorer workspaces while aggregate metrics remain visible.
+{% elif is_reflection -%}
 {% include "auditor/owner_reflection.j2" %}
 {%- else -%}
-1. Use `Tree digest delta` to skip unchanged files, opening newly changed `<= 800`-line modules, woken transcripts, and new raw `artifacts/` (on #1, verify `#0` parity, `#0` `"reference"` baselines, mounted `SKILL.md`/`knowledge/` grounding, and external landmarks).
-2. Check Priority-0 alarms first: slow zero-output spinning, pre-`#0` wrapper bloat, loose builder self-checks, or ceremony mismatched to eval-to-budget ratio. Then verify evaluation-queue drain and idle-hardware Explorer pacing (when free units sit with 0 queued runs while Explorers grind serial probes, long turns, or micro-slice reads—especially with `0` promoted non-`#0` nodes and tight remaining time—deliver a lightweight principle-based nudge to bank verified wins early rather than prescribing code patches), parallel Explorer independent research depth (`independent ext search/fetch` and genuine full-text `cache/literature/` without `/abs/` HTML stubs), node velocity/token ROI vs strongest parent, expectation accuracy, uncovered bottlenecks (`knowledge_scout_focus`), and landing of prior interventions (`expected_delta_evidence`).
-3. Keep a lightweight cross-round strategic lens even on incremental check-ins: ask whether active branches are actually closing the gap to external floors/targets or merely tuning a local plateau, whether consecutive non-improving nodes signal a structural dead end needing a paradigm shift or fresh primary study, whether any large expected-vs-actual discrepancy went unreconciled, and spot-check recent `<session>/knowledge/` updates against primary evidence (flagging append-only pileups, bloated cards, appended `code_refs.md`, or "permanent dead wall" claims directly to `knowledge/knowledge-1`).
-4. Explain your causal findings plainly in visible prose matching the task's language, then call `submit_watchdog_audit` ({% if standalone_readonly_mode | default(false) %}`action="observe"` with a thorough forensic `summary`{% else %}snooze healthy `(step, item_ids)` turns with `horizon_mode="normal"` and `summary=""`, `corruption_self_and_peer_check=""`; otherwise apply targeted `queue_steer`, `preempt_steer`, `kick_respawn`, `repair_pool`, cadence/scouting updates, or upstream escalations{% endif %}).
+1. State your healthy expectation for this moment BEFORE opening files.
+2. Inspect firsthand primary files from start to finish (never only tail lines or final summaries): active seats' full `transcript.jsonl`, recent code diffs, full raw `artifacts/` logs and per-slice outputs, `runtime/eval/workers/`, `runtime/private_eval/` (if present), and spot-check recently accepted or retired `Checker` nodes (`review_history/`) plus `<session>/knowledge/` cards.
+3. Compare reality against your expectation across both incremental parent delta and cumulative `#0 -> #N` trajectory. Verify whether prior interventions landed on disk. If the team is spinning in place or micro-tweaking homogeneously, call out the exact firsthand facts directly to wake everyone up (or pause for human review on sustained empty burn) without shrinking concurrency to micromanage frontline formations.
 {%- endif %}
+
+Explain your findings plainly in visible prose matching the task's language, then call `submit_watchdog_audit` ({% if standalone_readonly_mode %}provide a forensic `summary` with empty action fields{% else %}leave `summary=""` when healthy so no routine peace-day report is published, choose a calm `next_check_after_seconds`, or apply only needed interventions{% endif %}).
 {% block extra_review_guidance %}{% endblock %}

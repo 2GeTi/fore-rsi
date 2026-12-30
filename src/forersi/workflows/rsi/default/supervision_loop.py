@@ -82,9 +82,11 @@ from forersi.workflow_runtimes.monitoring.budget_pacing import (
     ProportionalPacingSnapshot,
     resolve_session_proportional_pacing,
 )
-from forersi.workflow_runtimes.monitoring.session_monitor import (
+from forersi.workflow_runtimes.monitoring.session_snapshot import (
     SessionSnapshot,
     build_monitored_session_context,
+    build_status_header,
+    collect_session_telemetry_metrics,
     count_settled_candidates_behind_external_reference,
     count_settled_nodes_for_workflow_source,
     matches_workflow_source,
@@ -93,7 +95,6 @@ from forersi.workflow_runtimes.monitoring.session_monitor import (
     resolve_monitored_session_target,
 )
 from forersi.workflow_runtimes.monitoring.sidebar_panes import sync_workflow_sidebar_panes
-from forersi.workflow_runtimes.monitoring.status_header import build_status_header
 from forersi.workflow_runtimes.standards import resolve_principle_paths
 from forersi.workflow_runtimes.state_graph import ExpectedToolCalls, StateGraph, StepSpec
 from forersi.workflow_runtimes.types import WorkflowState
@@ -539,13 +540,7 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
         supervisor = await workflow.ensure_lead_member(workspace_id)
         supervisor.refresh_system_prompt()
         inner_dir = resolve_active_inner_dir(workflow)
-        pulses = (
-            await workflow.inner_monitor.sample_inflight_pulses_async(
-                workflow.checkpoint.active_inner_session
-            )
-            if workflow.checkpoint.active_inner_session
-            else ()
-        )
+        pulses: tuple[object, ...] = ()
         first_lap_summary = compute_first_lap_slot_summary(
             inner_dir, workflow.checkpoint.first_lap_hypothesis
         )
@@ -1146,7 +1141,7 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
             workflow.notify_knowledge_curation_progress()
             await supervisor.kick_and_respawn(
                 KickDirective(
-                    reason=f"RSI Checker Option-A rejection on #{cid}: {verdict.reason[:180]}",
+                    reason=f"RSI Checker rejected #{cid}: {verdict.reason[:180]}",
                     sender=checker.get_full_name(),
                     briefing=Turn1Briefing(
                         kind="kick",
@@ -1989,8 +1984,6 @@ def evaluate_inner_process_imbalance_wakeups(
     rec = WorkflowRunner.read_workflow_session(inner_dir)
     if not isinstance(rec, Mapping) or rec.get("state") != WorkflowState.RUNNING.value:
         return [], None, None
-
-    from forersi.workflow_runtimes.monitoring.status_header import collect_session_telemetry_metrics
 
     try:
         metrics = collect_session_telemetry_metrics(inner_dir)

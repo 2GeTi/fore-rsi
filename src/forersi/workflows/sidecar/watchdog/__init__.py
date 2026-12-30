@@ -1,15 +1,23 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Built-in `sidecar-watchdog` workflow for zero-idle-token Priority-0 work-logic oversight."""
+"""Built-in `sidecar-watchdog` workflow for continuous full-team and self-auditing oversight."""
 
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from .attach import ATTACHED_WATCHDOG_SIDECAR_NAME, run_attached_watchdog_sidecar
-    from .checkpoint import WatchdogWakePolicy
-    from .tools import AuditorAgent, CoordinatorAgent, WatchdogDecision
+    from .checkpoint import WATCHDOG_CAUSAL_RESET_FILENAME, SidecarWatchdogCheckpoint
+    from .tools import (
+        AuditorAgent,
+        CoordinatorAgent,
+        NodeInvalidation,
+        SeatRestart,
+        WatchdogDecision,
+        WatchdogMessage,
+        WatchdogRoleQuota,
+    )
     from .workflow import SidecarWatchdogWorkflow
 
 PACKAGE_DIR = Path(__file__).resolve().parent
@@ -19,11 +27,16 @@ __all__ = [
     "ATTACHED_WATCHDOG_SIDECAR_NAME",
     "PACKAGE_DIR",
     "PROMPTS_DIR",
+    "WATCHDOG_CAUSAL_RESET_FILENAME",
     "AuditorAgent",
     "CoordinatorAgent",
+    "NodeInvalidation",
+    "SeatRestart",
+    "SidecarWatchdogCheckpoint",
     "SidecarWatchdogWorkflow",
     "WatchdogDecision",
-    "WatchdogWakePolicy",
+    "WatchdogMessage",
+    "WatchdogRoleQuota",
     "run_attached_watchdog_sidecar",
 ]
 
@@ -38,11 +51,19 @@ def __getattr__(name: str) -> object:
         from . import attach
 
         return getattr(attach, name)
-    if name == "WatchdogWakePolicy":
-        from .checkpoint import WatchdogWakePolicy
+    if name in ("WATCHDOG_CAUSAL_RESET_FILENAME", "SidecarWatchdogCheckpoint"):
+        from . import checkpoint
 
-        return WatchdogWakePolicy
-    if name in ("AuditorAgent", "CoordinatorAgent", "WatchdogDecision"):
+        return getattr(checkpoint, name)
+    if name in (
+        "AuditorAgent",
+        "CoordinatorAgent",
+        "NodeInvalidation",
+        "SeatRestart",
+        "WatchdogDecision",
+        "WatchdogMessage",
+        "WatchdogRoleQuota",
+    ):
         from . import tools
 
         return getattr(tools, name)

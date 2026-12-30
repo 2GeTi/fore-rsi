@@ -819,11 +819,11 @@ class SessionPollCache:
         """Backfill `tool_calls` and saved members from transcripts when `agent_states.json` is absent or legacy."""
         from forersi.agent_runtimes.base_runtime import COMPLETED_WORKFLOW_TOKENS
         from forersi.agent_runtimes.usage.saved_transcript import (
+            count_member_tool_calls,
             discover_saved_members,
             infer_member_role_name,
         )
         from forersi.workflow_runtimes.handoffs.roster import read_saved_role_quota_caps
-        from forersi.workflow_runtimes.monitoring.activity_pulse import count_member_tool_calls
 
         raw_members = (
             raw_states.get("members")

@@ -964,7 +964,7 @@ class BaseAgent:
                         )
                     live_non_mcp_tools: int | None = None
                     if not self.base_workflow.storage_abandoned and not self.agent_runtime.closed:
-                        from forersi.workflow_runtimes.monitoring.activity_pulse import (
+                        from forersi.agent_runtimes.usage.saved_transcript import (
                             count_member_tool_breakdown,
                         )
 
@@ -2419,7 +2419,7 @@ class BaseAgent:
         )
         non_mcp_tools = in_mem_tools
         if not self.base_workflow.storage_abandoned and not self.agent_runtime.closed:
-            from forersi.workflow_runtimes.monitoring.activity_pulse import (
+            from forersi.agent_runtimes.usage.saved_transcript import (
                 count_member_tool_breakdown,
             )
 
@@ -3242,7 +3242,7 @@ class BaseAgent:
         if self.state != state:
             self.state = state
             if not self.base_workflow.storage_abandoned and not self.agent_runtime.closed:
-                from forersi.workflow_runtimes.monitoring.activity_pulse import (
+                from forersi.agent_runtimes.usage.saved_transcript import (
                     count_member_tool_calls,
                 )
 
@@ -3690,7 +3690,7 @@ class BaseAgent:
         coalesce_key: str | None = None,
         recipient: str | None = None,
     ) -> None:
-        """Append or coalesce a workflow/teammate notice without interrupting an active turn."""
+        """Append or coalesce a notice via `coalesce_inbox_messages`, preserving oversight priority."""
         sender_label = self.sender_label(sender)
         clean_key = (
             coalesce_key.strip() if isinstance(coalesce_key, str) and coalesce_key.strip() else None
@@ -3698,35 +3698,15 @@ class BaseAgent:
         clean_recipient = (
             recipient.strip() if isinstance(recipient, str) and recipient.strip() else None
         )
-        entry: InboxMessage
+        entry: InboxMessage = {"sender": sender_label, "message": message}
         if clean_key is not None:
-            self.inbox = [
-                existing for existing in self.inbox if existing.get("coalesce_key") != clean_key
-            ]
-            entry = {
-                "sender": sender_label,
-                "message": message,
-                "coalesce_key": clean_key,
-            }
-        else:
-            self.inbox = [
-                existing
-                for existing in self.inbox
-                if not (
-                    existing.get("sender") == sender_label
-                    and existing.get("message") == message
-                    and not existing.get("coalesce_key")
-                )
-            ]
-            entry = {
-                "sender": sender_label,
-                "message": message,
-            }
+            entry["coalesce_key"] = clean_key
         if clean_recipient is not None:
             entry["recipient"] = clean_recipient
-        self.inbox.append(entry)
-        if len(self.inbox) > self.MAX_INBOX_MESSAGES:
-            del self.inbox[: -self.MAX_INBOX_MESSAGES]
+        self.inbox = coalesce_inbox_messages(
+            [*self.inbox, entry],
+            max_messages=self.MAX_INBOX_MESSAGES,
+        )
         self.on_inbox_message(sender=sender if isinstance(sender, BaseAgent) else None)
 
     def on_inbox_message(self, *, sender: "BaseAgent | None") -> None:

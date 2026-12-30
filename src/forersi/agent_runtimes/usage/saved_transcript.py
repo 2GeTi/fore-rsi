@@ -13,7 +13,7 @@ import sqlite3
 import subprocess
 import threading
 from collections import OrderedDict
-from collections.abc import Callable, Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from contextlib import suppress
 from dataclasses import dataclass
@@ -86,6 +86,8 @@ __all__ = [
     "clip_fold_tool_output",
     "collect_mirrored_codex_thread_ids",
     "collect_seat_lineage_transcripts",
+    "count_member_tool_breakdown",
+    "count_member_tool_calls",
     "discover_saved_members",
     "encode_dormant_fold_marker",
     "extract_human_dialogue_heritage",
@@ -100,6 +102,7 @@ __all__ = [
     "infer_member_role_name",
     "inspect_transcript_principle_reads",
     "is_transient_continuation_prompt",
+    "iter_transcript_tool_calls",
     "list_saved_member_transcript_files",
     "member_transcript_signature",
     "mount_saved_member_panes",
@@ -335,7 +338,6 @@ async def mount_saved_member_panes(
 async def _watch_and_hydrate_lazy_panes(terminal_session_name: str) -> None:
     """Hydrate focused dormant saved member panes on demand and evict oldest LRU panes back to stubs."""
     from forersi.ui.tui.coordinator_attach import query_outer_pane_views
-    from forersi.workflow_runtimes.monitoring.activity_pulse import count_member_tool_calls
 
     hydrated_lru: OrderedDict[str, None] = OrderedDict()
 
@@ -2065,6 +2067,93 @@ def transcript_files_have_substantive_work(paths: Sequence[Path]) -> bool:
     return False
 
 
+def iter_transcript_tool_calls(
+    transcript_paths: Sequence[Path],
+) -> Iterator[tuple[str, object]]:
+    """Yield `(tool_name, args_payload)` structurally across all four harness JSONL formats."""
+    for tx_path in transcript_paths:
+        try:
+            text = tx_path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        for raw_line in text.splitlines():
+            stripped = raw_line.strip()
+            if not stripped.startswith("{"):
+                continue
+            try:
+                entry = json.loads(stripped)
+            except ValueError:
+                continue
+            if not isinstance(entry, dict):
+                continue
+            if entry.get("type") in {"function_call", "tool_call"} and isinstance(
+                entry.get("name"), str
+            ):
+                yield entry["name"], entry.get("arguments") or entry.get("input")
+            for key in ("toolCall", "tool_info", "payload"):
+                obj = entry.get(key)
+                if isinstance(obj, dict) and isinstance(obj.get("name"), str):
+                    yield (
+                        obj["name"],
+                        obj.get("parameters") or obj.get("arguments") or obj.get("input"),
+                    )
+            msg = entry.get("message")
+            blocks = msg.get("content") if isinstance(msg, dict) else entry.get("content")
+            if isinstance(blocks, list):
+                for blk in blocks:
+                    if (
+                        isinstance(blk, dict)
+                        and blk.get("type") in {"tool_use", "toolCall", "function_call"}
+                        and isinstance(blk.get("name"), str)
+                    ):
+                        yield blk["name"], blk.get("input") or blk.get("arguments")
+
+
+def count_member_tool_breakdown(
+    session_directory: Path,
+    workgroup: str,
+    agent_name: str,
+    *,
+    active_files: Sequence[Path] = (),
+) -> tuple[int, int]:
+    """Count `(total_tool_calls, non_mcp_tool_calls)` across saved and active JSONL transcripts."""
+    seen_files: list[Path] = []
+    seen_set: set[Path] = set()
+    for raw in (
+        *active_files,
+        *list_saved_member_transcript_files(session_directory, workgroup, agent_name),
+    ):
+        resolved = raw.expanduser().resolve()
+        if resolved not in seen_set and resolved.is_file():
+            seen_set.add(resolved)
+            seen_files.append(resolved)
+
+    total = 0
+    non_mcp = 0
+    for name, _ in iter_transcript_tool_calls(seen_files):
+        total += 1
+        if not name.lower().startswith(("mcp__", "forersi")):
+            non_mcp += 1
+    return total, non_mcp
+
+
+def count_member_tool_calls(
+    session_directory: Path,
+    workgroup: str,
+    agent_name: str,
+    *,
+    active_files: Sequence[Path] = (),
+) -> int:
+    """Count total tool calls recorded across saved and active JSONL transcripts."""
+    total, _ = count_member_tool_breakdown(
+        session_directory,
+        workgroup,
+        agent_name,
+        active_files=active_files,
+    )
+    return total
+
+
 def has_substantive_saved_member_work(
     session_directory: Path,
     workgroup_name: str,
@@ -2073,8 +2162,6 @@ def has_substantive_saved_member_work(
     extra_files: Sequence[Path] = (),
 ) -> bool:
     """Return `True` when `(workgroup_name, agent_name)` recorded any tool step or assistant reply."""
-    from forersi.workflow_runtimes.monitoring.activity_pulse import count_member_tool_calls
-
     if (
         count_member_tool_calls(
             session_directory,

@@ -86,9 +86,51 @@ class AttachedKnowledgeLiveSidecar:
         self._synced_role_allocations: tuple[AgentAllocation, ...] = ()
         self._synced_prompts_dirs: tuple[Path, ...] = ()
         self._pending_focuses: list[str] = []
+        self._pending_watchdog_notes: list[tuple[str, bool, str]] = []
         self._periodic_wait_pending = False
         self.closing = False
         self._closing_event = asyncio.Event()
+
+    async def enqueue_watchdog_note(
+        self,
+        message: str,
+        *,
+        urgent: bool = False,
+        sender: str = "watchdogs/watchdog-1",
+    ) -> bool:
+        """Deliver a Watchdog note immediately if running, or buffer until `sidecar-knowledge-live` starts."""
+        cleaned = message.strip()
+        if not cleaned:
+            return False
+        sub_wf = self.subworkflow
+        if sub_wf is not None and not sub_wf.shutting_down:
+            await sub_wf.wake_lead_member(
+                "watchdog_guidance",
+                cleaned,
+                steer=urgent,
+                sender=sender,
+            )
+            self.wake_event.set()
+            return True
+        for idx, (existing_msg, existing_urgent, existing_sender) in enumerate(
+            self._pending_watchdog_notes
+        ):
+            if existing_msg == cleaned and existing_sender == sender:
+                if urgent and not existing_urgent:
+                    self._pending_watchdog_notes[idx] = (cleaned, True, sender)
+                self.wake_event.set()
+                return True
+        self._pending_watchdog_notes.append((cleaned, urgent, sender))
+        self.wake_event.set()
+        return True
+
+    async def _flush_pending_watchdog_notes(self, sub_wf: SidecarKnowledgeLiveWorkflow) -> None:
+        if not self._pending_watchdog_notes:
+            return
+        queued = list(self._pending_watchdog_notes)
+        self._pending_watchdog_notes.clear()
+        for msg, urgent, sender in queued:
+            await sub_wf.wake_lead_member("watchdog_guidance", msg, steer=urgent, sender=sender)
 
     def _is_stopping(self, *, allow_natural_completion: bool = False) -> bool:
         return (
@@ -434,6 +476,7 @@ class AttachedKnowledgeLiveSidecar:
                 and not self.runner_task.done()
                 and not self.subworkflow.shutting_down
             ):
+                await self._flush_pending_watchdog_notes(self.subworkflow)
                 return self.subworkflow
 
             submission = build_knowledge_live_sidecar_submission(self.parent, revision)
@@ -501,6 +544,7 @@ class AttachedKnowledgeLiveSidecar:
                 submission.agent_team.roles.get(KnowledgeAgent.role_name, ())
             )
             self._synced_prompts_dirs = prompts_dirs
+            await self._flush_pending_watchdog_notes(started_subworkflow)
             return started_subworkflow
 
 

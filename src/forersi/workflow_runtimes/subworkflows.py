@@ -1067,7 +1067,7 @@ def resolve_sidecar_target_session_dir(
     fallback_own_session: bool = True,
 ) -> Path | None:
     """Resolve attached parent, `--reference`, enclosing parent, or checkpoint `target_session`."""
-    from forersi.workflow_runtimes.monitoring.session_monitor import (
+    from forersi.workflow_runtimes.monitoring.session_snapshot import (
         resolve_monitored_session_target,
     )
 

@@ -3,43 +3,49 @@ SPDX-License-Identifier: Apache-2.0
 SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 #}
 
-Run a zero-context blind verification on session `{{ target_session_directory }}`. {{ task_file_line }}, task charter: `{{ operator_intent_path }}`{% if local_operator_intent_path and local_operator_intent_path is not boolean %}, standalone checker notes: `{{ local_operator_intent_path }}`{% endif %}, stop conditions: {{ stop_conditions_text }}, standards: {{ standards_text }}.
+Run a zero-context blind review on session `{{ target_session_directory }}`. {{ task_file_line }}; task charter: `{{ operator_intent_path }}`{% if local_operator_intent_path and local_operator_intent_path is not boolean %}; standalone notes: `{{ local_operator_intent_path }}`{% endif %}; stop conditions: {{ stop_conditions_text }}; standards: {{ standards_text }}.
 {% if steering_feedback %}
 
 {{ steering_feedback }}
 {% endif %}
 
-### Raw On-Disk Evidence & Source Checkouts (Inspect First)
+### Step 0: Establish Healthy Expectation First
 
-{{ telemetry_header }}
-{% if reference_frame_items %}
+Before reading raw code or artifacts, state clearly what healthy work (or genuine physical falsification, or full finish closure) must look like for this submission, and whether this task carries noticeable stochastic or hardware evaluation variance.
 
-Shared reference-frame files (open before author prose):
-{% for ref_label, ref_path in reference_frame_items %}- {{ ref_label }}: `{{ ref_path }}`
-{% endfor %}{% endif %}{% for cand in candidate_entries %}
+### Step 1: Primary Evidence & Checkouts (Inspect Completely From Start to Finish First)
 
-### Candidate `#{{ cand.exploration_id }}`: `{{ cand.name }}`
-- Review scope: {{ cand.review_scope }}; requested `adopted_conditions`: {{ cand.requested_adopted_conditions }}
-{% if cand.is_isolated_checkout %}- Isolated verification checkout: `{{ cand.checkout_path }}`
-{% else %}- Live source checkout (read-only; write probe tempfiles under `/tmp` only): `{{ cand.checkout_path }}`
-{% endif %}{% if cand.parent_coordinates %}- Parent & baseline coordinates: {{ cand.parent_coordinates | join("; ") }}
-{% endif %}{% if cand.changed_files_summary %}- Changed files ({{ cand.changed_files_summary }}):
-{% if cand.changed_file_coordinates %}{% for row in cand.changed_file_coordinates %}  - {{ row }}
-{% endfor %}{% endif %}{% endif %}{% if cand.baseline_changed_files_summary %}- Cumulative `#0 -> #{{ cand.exploration_id }}` diff ({{ cand.baseline_changed_files_summary }}):
-{% if cand.baseline_changed_file_coordinates %}{% for row in cand.baseline_changed_file_coordinates %}  - {{ row }}
-{% endfor %}{% endif %}{% endif %}{% if cand.execution_mode %}- Execution launch mode: `{{ cand.execution_mode }}`
-{% endif %}- Raw `artifacts/`: `{{ cand.artifacts_dir }}` ({{ cand.artifacts_inventory_text | default(cand.artifacts_inventory | join(", ") if cand.artifacts_inventory else "empty") }})
-{% if cand.experiment_result_lines is defined and cand.experiment_result_lines %}- Objective experiment results (from `lineage.sqlite3`):
+{{ snapshot_brief }}
+{% if eval_workers_dir %}
+- Experimenter eval scripts/logs (inspect if scores or timings look anomalous): `{{ eval_workers_dir }}`
+{% endif %}{% if private_eval_dir %}
+- Private hidden holdout directory (restricted to Experimenter/Checker/Watchdog; inspect to catch hidden regression/cheating, never leak raw items, answers, or per-item logs into `feedback`): `{{ private_eval_dir }}`
+{% endif %}{% for cand in candidate_entries %}
+
+#### Candidate #{{ cand.exploration_id }}: `{{ cand.name }}`
+- Submission intent: {{ cand.intent_label }}
+{% if cand.is_isolated_checkout %}- Isolated read-only verification checkout: `{{ cand.checkout_path }}`
+{% else %}- Read-only source checkout (put any temp probes under `/tmp`): `{{ cand.checkout_path }}`
+{% endif %}{% if cand.parent_coordinates %}- Parent & `#0` coordinates: {{ cand.parent_coordinates | join("; ") }}
+{% endif %}{% if cand.changed_files_summary %}- Incremental diff vs parent ({{ cand.changed_files_summary }}):
+{% for row in cand.changed_file_coordinates %}  - {{ row }}
+{% endfor %}{% endif %}{% if cand.baseline_changed_files_summary %}- Cumulative `#0 -> #{{ cand.exploration_id }}` diff ({{ cand.baseline_changed_files_summary }}):
+{% for row in cand.baseline_changed_file_coordinates %}  - {{ row }}
+{% endfor %}{% endif %}{% if cand.experiment_result_lines %}- Recorded `ExperimentResultRecord` entries:
 {% for row in cand.experiment_result_lines %}  - {{ row }}
-{% endfor %}{% endif %}{% if cand.experiment_report_json_exists | default(false) %}- Legacy experiment report JSON: `{{ cand.experiment_report_json_path }}`
-{% endif %}{% endfor %}
-
-### Untrusted Author Claims on Disk (Open Only After Raw Code & `artifacts/` Inspection)
-{% for cand in candidate_entries %}- Candidate `#{{ cand.exploration_id }}` (`{{ cand.name }}`): claim & causal notes `{{ cand.claim_file_path }}`; node record `{{ cand.exploration_record_path }}`.
+{% endfor %}{% endif %}- Raw `artifacts/` (read full logs from start to finish and per-slice/per-domain breakdowns, never only tail lines): `{{ cand.artifacts_dir }}` ({{ cand.artifacts_inventory_text }})
+- Experiment report JSON: `{{ cand.experiment_report_json_path }}`
 {% endfor %}
 
-### Verdict Contract
-1. Inspect `{{ operator_intent_path }}`, reference-frame files, complete modified/caller modules, and raw `artifacts/` (plus any `runtime/private_eval/` hidden holdout logs listed above, without disclosing per-item hidden prompts, answers, or error cases to `Explorer`) before opening author claims.
-2. Verify independent counterexample-tested evaluation fidelity, `#0` workload parity, honest reconciliation of any material pre-run expectation vs actual gain, runtime, or physical-behavior discrepancy (your `reason` becomes the official node conclusion & expectation reconciliation), strongest-parent net gain (global `adopted_conditions` require aligned canonical `"valid"` results; stepping-stone or non-scalar wins enter with `adopted_conditions=[]`), and full requirement closure on `is_finish=true`. On a retirement/falsification check (`publish=false`), verify firsthand whether the hypothesis is truly disproved (`approved=true`, `outcome='retire'`) or whether the Explorer is giving up prematurely on a fixable bug or misread log (`approved=false`, `outcome='revise'`). Use optional `next_step='study'` when a structural knowledge gap warrants `STUDY` before retrying or pivoting.
-3. Explain your independent causal reconstruction plainly in visible prose, then invoke `{{ tool }}` in this same turn with concise `independent_reconstruction`, `reason`, and optional `outcome` / `next_step`.
+### Step 2: Author Plan, Expectations & Prior Checker Rounds (Open ONLY After Step 1)
+{% for cand in candidate_entries %}- Candidate #{{ cand.exploration_id }} author plan, expectations & claims checklist: `{{ cand.claim_file_path }}` (node record: `{{ cand.exploration_record_path }}`){% if cand.prior_checker_feedback_path %}; prior Checker review rounds: `{{ cand.prior_checker_feedback_path }}`{% endif %}
+{% endfor %}
+
+### Step 3: Write Official Conclusion & Submit Verdict
+
+Explain your independent findings plainly in visible prose (never judging from a single score alone: stay skeptical of special-case overfitting or tiny gains stacked onto an overgrown tree, send back noise-band gains or inexplicable jumps on untouched slices for `Experimenter` re-run confirmation, actively protect clean first-generation new architectures, new representations, or major simplifying rebuilds that visibly open a higher ceiling by accepting and flagging them for follow-up iterations, and on `finish` checks verify a clean deliverable workspace plus clean-environment one-shot reproducibility before confirming `stop_confirmation`), then call `{{ tool }}` in this turn with four core fields per candidate:
+- `next_step`: `select_direction` (accepted into tree or genuinely retired -> open new branch), `work` (fix bug/module conflict or keep pushing instead of giving up), or `study` (recalibrate underlying understanding when expectations miss or study is shallow).
+- `outcome`: `accept` (verified win, genuine single-domain/sub-mechanism breakthrough, or clean higher-ceiling architectural or simplifying foundation worth follow-up iterations or multi-parent merge), `retire` (confirmed physical falsification), or `revise`.
+- `feedback`: clear, actionable guidance persisted for the Explorer (collaborative attribution on flat/regressed/retire nodes; zero hidden holdout item/answer leakage).
+- `reason`: this node's official objective conclusion written to `record.md` and `exploration_map.md`, citing firsthand code, full-log, and per-slice evidence and explicitly reconciling whether the author's original plan expectation held up and why any discrepancy happened.
 {% block extra_publication_verification_guidance %}{% endblock %}

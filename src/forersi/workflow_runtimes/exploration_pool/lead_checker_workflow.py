@@ -96,8 +96,8 @@ from forersi.workflow_runtimes.handoffs.turn_errors import (
 )
 from forersi.workflow_runtimes.knowledge.shared_docs import SharedDocs
 from forersi.workflow_runtimes.monitoring.member_snapshot import build_saved_member_state_entry
+from forersi.workflow_runtimes.monitoring.session_snapshot import write_workflow_telemetry_summary
 from forersi.workflow_runtimes.monitoring.sidebar_panes import sync_workflow_sidebar_panes
-from forersi.workflow_runtimes.monitoring.status_header import write_workflow_telemetry_summary
 from forersi.workflow_runtimes.monitoring.watchdog_reports import WatchdogReports
 from forersi.workflow_runtimes.state_graph import StepModelValidator
 from forersi.workflow_runtimes.types import BASELINE_ID, WorkflowState
@@ -2121,6 +2121,7 @@ class LeadCheckerPoolWorkflow[
         message: str | None = None,
         *,
         steer: bool = False,
+        sender: BaseAgent | str | None = None,
     ) -> None:
         """Deliver or buffer `message` for `lead_role_cls` and signal `operator_interrupt`."""
         lead_group = self.workgroups.workgroups_by_name.get(self.lead_workgroup_name)
@@ -2134,7 +2135,7 @@ class LeadCheckerPoolWorkflow[
                 delivered = await self.deliver_agent_notice(
                     lead,
                     message,
-                    sender=self.coordinator,
+                    sender=sender if sender is not None else self.coordinator,
                     steer=steer,
                 )
                 if delivered and steer and was_running and len(lead.inbox) == inbox_before:
@@ -2365,7 +2366,7 @@ class LeadCheckerPoolWorkflow[
                         delivered.append(full_name)
                         queued_for_next_turn = True
                 continue
-            if not preempt and saved_by_full:
+            if saved_by_full:
                 resolved_saved = resolve_canonical_member_target(target, tuple(saved_by_full))
                 if resolved_saved is not None:
                     saved_short = saved_by_full[resolved_saved]

@@ -21,6 +21,7 @@ from forersi.config import WorkflowConfig
 from forersi.workflow_runtimes._run_settlement import drain_tasks_uncancelled
 from forersi.workflow_runtimes.agent_scheduler import AgentAllocation
 from forersi.workflow_runtimes.exploration_pool.task import TaskRevision, TaskSubmission
+from forersi.workflow_runtimes.monitoring.budget_pacing import read_parent_outer_session_dir
 from forersi.workflow_runtimes.subworkflows import (
     is_attached_parent_stopping,
     reclaim_disabled_subworkflow_if_empty,
@@ -29,6 +30,7 @@ from forersi.workflow_runtimes.subworkflows import (
 )
 
 from .tools import AuditorAgent
+from .watchdog_loop import consume_cross_process_watchdog_inbox
 from .workflow import SidecarWatchdogWorkflow
 
 if TYPE_CHECKING:
@@ -47,6 +49,7 @@ __all__ = [
 ]
 
 ATTACHED_WATCHDOG_SIDECAR_NAME = "sidecar-watchdog"
+_OUTER_WATCHDOG_INBOX_POLL_SECONDS = 1.5
 _MUTATING_EXTRA_TOOL_PREFIXES: tuple[str, ...] = (
     "submit_",
     "commit_",
@@ -133,11 +136,24 @@ async def run_attached_watchdog_sidecar(parent: TaskPoolWorkflow) -> None:
             build_watchdog_sidecar_submission(parent, revision) if revision is not None else None
         )
         if submission is None:
-            await parent.wait_for_first_signal(
-                parent.agent_scheduler.quota_changed.wait(),
-                parent.stop_requested.wait(),
-                parent.task.wait_for_stop(),
-            )
+            if _is_supervised_by_outer_watchdog(parent):
+                with suppress(Exception):
+                    await consume_cross_process_watchdog_inbox(parent)
+                with suppress(TimeoutError):
+                    await asyncio.wait_for(
+                        parent.wait_for_first_signal(
+                            parent.agent_scheduler.quota_changed.wait(),
+                            parent.stop_requested.wait(),
+                            parent.task.wait_for_stop(),
+                        ),
+                        timeout=_OUTER_WATCHDOG_INBOX_POLL_SECONDS,
+                    )
+            else:
+                await parent.wait_for_first_signal(
+                    parent.agent_scheduler.quota_changed.wait(),
+                    parent.stop_requested.wait(),
+                    parent.task.wait_for_stop(),
+                )
             continue
 
         active_prompts_fn = getattr(parent, "active_prompts_dirs", None)
@@ -263,13 +279,30 @@ async def run_attached_watchdog_sidecar(parent: TaskPoolWorkflow) -> None:
             )
 
 
+def _is_supervised_by_outer_watchdog(parent: TaskPoolWorkflow) -> bool:
+    """Return `True` when an enclosing Layer-2 `rsi-default` session owns a unified Watchdog."""
+    outer_dir = read_parent_outer_session_dir(parent.session_directory)
+    return bool(
+        outer_dir is not None
+        and outer_dir.resolve() != parent.session_directory.resolve()
+        and (outer_dir / "subworkflows" / ATTACHED_WATCHDOG_SIDECAR_NAME).is_dir()
+    )
+
+
 def build_watchdog_sidecar_submission(
     parent: TaskPoolWorkflow,
     revision: TaskRevision,
     *,
     allow_zero_quota: bool = False,
 ) -> TaskSubmission | None:
-    """Derive a budget-neutral `TaskSubmission` for `SidecarWatchdogWorkflow`, or `None` if disabled."""
+    """Derive a budget-neutral `TaskSubmission` for `SidecarWatchdogWorkflow`, or `None` if disabled.
+
+    Preserves operator/config-specified `Watchdog` model allocations verbatim (compatible with
+    Pillar 1's zero-hardcoded-model rule) and skips spawning a duplicate inner Watchdog when an
+    enclosing Layer-2 `rsi-default` session already supervises both layers with one unified Watchdog.
+    """
+    if _is_supervised_by_outer_watchdog(parent) and not allow_zero_quota:
+        return None
     parent_sub = revision.task_submission
     effective_roles = parent.effective_revision_team_roles(revision)
     raw_watchdog_allocs = list(effective_roles.get("Watchdog", ()))

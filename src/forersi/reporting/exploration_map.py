@@ -46,7 +46,7 @@ from forersi.workflow_runtimes.knowledge.store import KnowledgeStore
 from forersi.workflow_runtimes.monitoring.budget_pacing import (
     resolve_effective_session_budget_and_usage,
 )
-from forersi.workflow_runtimes.monitoring.status_header import extract_dead_end_triples
+from forersi.workflow_runtimes.monitoring.session_snapshot import extract_dead_end_triples
 from forersi.workflow_runtimes.workspaces.provisioning import (
     is_imported_code_snapshot,
     is_populated_checkout_directory,

@@ -39,7 +39,7 @@ from forersi.workflow_runtimes.handoffs.turn_errors import (
     AgentTransientTurnError,
     is_closed_runtime_turn_race,
 )
-from forersi.workflow_runtimes.monitoring.host_pulse import compute_touched_file_line_deltas
+from forersi.workflow_runtimes.monitoring.session_snapshot import compute_touched_file_line_deltas
 from forersi.workflow_runtimes.workflow_check.hygiene import find_stray_build_artifacts
 from forersi.workflow_runtimes.workspaces.patches import archive_retired_workspace
 from forersi.workflow_runtimes.workspaces.provisioning import (
@@ -832,7 +832,7 @@ async def execute_maintenance_decision(
                     archive_and_clear_seat_scratchpad(
                         workflow.session_directory,
                         maintainer.get_full_name(),
-                        reason=f"Blind Checker premise/bloat reset on #{decision.candidate_id}",
+                        reason=f"Premise/bloat reset on #{decision.candidate_id}",
                     )
                     await maintainer.reset_conversation(preserve_heritage=False)
                 reason_lines = [
@@ -840,9 +840,9 @@ async def execute_maintenance_decision(
                 ][:16]
                 patch_hint = f" (`{patch_path}`)" if patch_path and patch_path.is_file() else ""
                 workflow.checkpoint.pending_feedback = (
-                    f"Blind review found a premise or bloat issue on #{decision.candidate_id}, so "
-                    f"I archived the rejected diff{patch_hint}, reset the worktree, and cleared the "
-                    "prior conversation. Please re-derive from blank-slate primary evidence:\n"
+                    f"Candidate #{decision.candidate_id} hit a premise or bloat defect, so "
+                    f"the diff was archived{patch_hint}, the worktree reset, and the prior "
+                    "conversation cleared. Re-derive from blank-slate primary evidence:\n"
                     + "\n".join(reason_lines)
                 )
                 return False, ("checker_premise_reset_requested",)
@@ -852,10 +852,10 @@ async def execute_maintenance_decision(
                 status="exploring",
                 checker_name=checker_name,
                 checker_model=checker_model,
-                record_entry=f"\n## Blind Checker Review (REWORK REQUESTED)\n\n{verdict.reason}\n",
+                record_entry=f"\n## Review Rework Requested\n\n{verdict.reason}\n",
             )
             notice = (
-                f"Blind review asked for rework on #{decision.candidate_id} before promotion: "
+                f"Candidate #{decision.candidate_id} needs rework before promotion: "
                 f"{verdict.reason}"
             )
             workflow.checkpoint.pending_feedback = (
@@ -888,7 +888,7 @@ async def execute_maintenance_decision(
             experiment_summary=decision.experiment_summary or "Verified ForeRSI milestone.",
             analysis_summary=decision.analysis_summary,
             record_entry=(
-                f"\n## Blind Checker Review (APPROVED)\n\n{verdict.reason}{notes_md}\n\n"
+                f"\n## Review Accepted\n\n{verdict.reason}{notes_md}\n\n"
                 f"### Maintainer Summary\n\n{decision.analysis_summary}\n"
             ),
         )

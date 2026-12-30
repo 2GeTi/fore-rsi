@@ -57,6 +57,7 @@ __all__ = [
     "discover_workflow_state_graphs",
     "format_bounded_inbox_notes",
     "format_direct_speaker_note",
+    "inbox_message_priority",
     "is_direct_oversight_sender",
     "send_team_message",
     "step_model_tool_name",
@@ -341,7 +342,7 @@ def coalesce_inbox_messages(
     *,
     max_messages: int,
 ) -> list[InboxMessage]:
-    """Deduplicate keyed or identical inbox entries keeping the latest copy, capped at `max_messages`."""
+    """Deduplicate keyed or identical inbox entries keeping direct oversight notes on trim."""
     coalesced: list[InboxMessage] = []
     for entry in entries:
         key = entry.get("coalesce_key")
@@ -358,23 +359,61 @@ def coalesce_inbox_messages(
                 )
             ]
         coalesced.append(entry)
-    if len(coalesced) > max_messages:
-        return coalesced[-max_messages:]
-    return coalesced
+    if len(coalesced) <= max_messages:
+        return coalesced
+
+    # Preserve tiered priority on cap: tier 2 (Watchdog) > tier 1 (other oversight/operator) >
+    # tier 0 (routine workflow/system/peer notices), keeping newest messages per tier in order.
+    kept_indices: list[int] = []
+    for tier in (2, 1, 0):
+        remaining_slots = max_messages - len(kept_indices)
+        if remaining_slots <= 0:
+            break
+        tier_indices = [
+            idx for idx, entry in enumerate(coalesced) if inbox_message_priority(entry) == tier
+        ]
+        if tier_indices:
+            kept_indices.extend(tier_indices[-remaining_slots:])
+    kept_indices.sort()
+    return [coalesced[idx] for idx in kept_indices]
 
 
 _DIRECT_SYSTEM_SENDERS = frozenset({"", "workflow", "operator", "system", "host"})
-_DIRECT_OVERSIGHT_ROLE_PREFIXES = (
-    "coordinator",
-    "watchdog",
-    "auditor",
-    "supervisor",
-    "checker",
+_WATCHDOG_ROLE_PREFIXES = ("watchdog", "auditor")
+_OTHER_OVERSIGHT_ROLE_PREFIXES = ("coordinator", "supervisor", "checker")
+_DIRECT_OVERSIGHT_ROLE_PREFIXES = (*_WATCHDOG_ROLE_PREFIXES, *_OTHER_OVERSIGHT_ROLE_PREFIXES)
+_MACHINE_SHELL_PREFIX_RE = re.compile(
+    r"^(?:"
+    r"\[(?:watchdog|auditor|coordinator|supervisor|checker|system|workflow|operator|host|urgent|preempt|notice|watchdogs?/[a-z0-9._-]+|global/[a-z0-9._-]+|\d{4}-\d{2}-\d{2}[t ]\d{2}:\d{2}(?::\d{2})?z?)\]\s*[:：-]?\s*"
+    r"|(?:看门狗|协调员|监督员|盲审|系统|宿主)(?:发来|转发|提醒|提示|通知|消息)?\s*[:：]\s*"
+    r"|(?:来自|from)\s+(?:watchdog|auditor|coordinator|supervisor|checker|system|workflow|看门狗|协调员|系统)\s*[:：]\s*"
+    r")",
+    re.IGNORECASE,
 )
 
 
+def inbox_message_priority(entry: InboxMessage) -> int:
+    """Classify inbox priority tier (`2`: Watchdog, `1`: other oversight/operator, `0`: routine)."""
+    raw = str(entry.get("sender") or "").strip().lower()
+    short = raw.rsplit("/", 1)[-1].strip()
+    key = str(entry.get("coalesce_key") or "").strip().lower()
+    if (
+        key.startswith("watchdog")
+        or raw.startswith("sidecar-watchdog")
+        or any(short == p or short.startswith(f"{p}-") for p in _WATCHDOG_ROLE_PREFIXES)
+    ):
+        return 2
+    if (
+        short == "operator"
+        or raw.startswith("sidecar-checker")
+        or any(short == p or short.startswith(f"{p}-") for p in _OTHER_OVERSIGHT_ROLE_PREFIXES)
+    ):
+        return 1
+    return 0
+
+
 def is_direct_oversight_sender(sender: str) -> bool:
-    """Return `True` when `sender` is workflow/operator or an oversight/coordination role."""
+    """Return `True` when `sender` should omit speaker prefixes in rendered direct-speech notes."""
     raw = sender.strip().lower()
     short = raw.rsplit("/", 1)[-1].strip()
     if short in _DIRECT_SYSTEM_SENDERS:
@@ -388,7 +427,7 @@ def is_direct_oversight_sender(sender: str) -> bool:
 
 
 def strip_self_speaker_prefix(sender: str, message: str) -> str:
-    """Strip redundant leading `{sender}:` or `{short_sender}：` tags from `message`."""
+    """Strip machine wrappers (`[Watchdog]`, `看门狗发来：`, `系统转发：`) and redundant `{sender}:` tags."""
     cleaned = message.strip()
     if not cleaned:
         return ""
@@ -399,7 +438,14 @@ def strip_self_speaker_prefix(sender: str, message: str) -> str:
         key=len,
         reverse=True,
     )
-    while candidates and cleaned:
+    while cleaned:
+        shell_match = _MACHINE_SHELL_PREFIX_RE.match(cleaned)
+        if shell_match is not None:
+            remainder = cleaned[shell_match.end() :].lstrip()
+            if not remainder:
+                break
+            cleaned = remainder
+            continue
         low = cleaned.lower()
         matched_len = 0
         for candidate_prefix in candidates:
@@ -422,7 +468,7 @@ def format_direct_speaker_note(
     *,
     multi_speaker: bool = False,
 ) -> str:
-    """Format `message` without path prefixes, tagging short peer names only across mixed batches."""
+    """Render `message` as natural direct human speech without machine shells or path prefixes."""
     cleaned = strip_self_speaker_prefix(sender, message)
     if not cleaned:
         return ""
@@ -440,26 +486,29 @@ def format_bounded_inbox_notes(
     *,
     max_bytes: int,
 ) -> str:
-    """Format `pending` notices directly in human prose within `max_bytes` UTF-8."""
+    """Render `pending` inbox messages as direct human notes within `max_bytes`, preserving Watchdog first."""
     public_entries = [
-        (str(entry["sender"]).strip() or "workflow", str(entry["message"]).strip())
+        (
+            str(entry["sender"]).strip() or "workflow",
+            str(entry["message"]).strip(),
+            is_direct_oversight_sender(str(entry.get("sender") or "")),
+            inbox_message_priority(entry),
+        )
         for entry in pending
         if str(entry.get("message") or "").strip()
     ]
     if not public_entries:
         return ""
 
-    def render_entries(items: Sequence[tuple[str, str]], omitted_count: int = 0) -> str:
+    def render_entries(items: Sequence[tuple[str, str, bool, int]]) -> str:
         rows: list[str] = []
-        if omitted_count > 0:
-            rows.append(
-                f"({omitted_count} earlier message(s) omitted; see `shared/messages/` for full history.)"
-            )
-        distinct_speakers = {
-            sender.rsplit("/", 1)[-1].strip().lower() for sender, _ in items if sender.strip()
+        distinct_peers = {
+            sender.rsplit("/", 1)[-1].strip().lower()
+            for sender, _, omit_prefix, _ in items
+            if sender.strip() and not omit_prefix
         }
-        multi_speaker = len(distinct_speakers) > 1
-        for sender, msg in items:
+        multi_speaker = len(distinct_peers) > 1
+        for sender, msg, _, _ in items:
             formatted = format_direct_speaker_note(
                 sender,
                 msg,
@@ -473,34 +522,32 @@ def format_bounded_inbox_notes(
     if len(full_text.encode("utf-8")) <= max_bytes:
         return full_text
 
-    kept: list[tuple[str, str]] = []
-    for candidate in reversed(public_entries):
-        trial_omitted = len(public_entries) - (len(kept) + 1)
-        trial_text = render_entries([candidate, *kept], omitted_count=trial_omitted)
-        if len(trial_text.encode("utf-8")) <= max_bytes:
-            kept.insert(0, candidate)
-        else:
-            break
+    # Independent high-priority channel: pack Watchdog (tier 2) first, then other oversight/operator
+    # (tier 1), then routine workflow/system/peer notes (tier 0), preserving chronological order.
+    kept_indices: list[int] = []
+    for tier in (2, 1, 0):
+        tier_indices = [idx for idx, (_, _, _, prio) in enumerate(public_entries) if prio == tier]
+        for idx in reversed(tier_indices):
+            trial = sorted([idx, *kept_indices])
+            if len(render_entries([public_entries[i] for i in trial]).encode("utf-8")) <= max_bytes:
+                kept_indices = trial
 
-    if kept:
-        return render_entries(kept, omitted_count=len(public_entries) - len(kept))
+    if kept_indices:
+        return render_entries([public_entries[i] for i in kept_indices])
 
-    newest_sender, newest_msg = public_entries[-1]
-    omitted = len(public_entries) - 1
+    highest_tier = max(prio for _, _, _, prio in public_entries)
+    priority_entry = next(entry for entry in reversed(public_entries) if entry[3] == highest_tier)
+    newest_sender, newest_msg, newest_omit, newest_prio = priority_entry
 
-    def render_clipped(prefix_len: int, include_omitted: bool) -> str:
+    def render_clipped(prefix_len: int) -> str:
         clipped_msg = newest_msg[:prefix_len].rstrip() + "..."
-        return render_entries(
-            [(newest_sender, clipped_msg)],
-            omitted_count=omitted if include_omitted else 0,
-        )
+        return render_entries([(newest_sender, clipped_msg, newest_omit, newest_prio)])
 
-    use_omitted = len(render_clipped(0, True).encode("utf-8")) <= max_bytes
     lo, hi = 0, len(newest_msg)
-    best = render_clipped(0, use_omitted)
+    best = render_clipped(0)
     while lo <= hi:
         mid = (lo + hi) // 2
-        candidate_text = render_clipped(mid, use_omitted)
+        candidate_text = render_clipped(mid)
         if len(candidate_text.encode("utf-8")) <= max_bytes:
             best = candidate_text
             lo = mid + 1
@@ -609,16 +656,11 @@ async def send_team_message(
     *,
     caller: BaseAgent,
 ) -> dict[str, object]:
-    """Send a 1-to-1 `scope="member"` note when a specific teammate's concrete action is required.
+    """Send a direct 1-to-1 `scope="member"` note when a teammate needs concrete coordination.
 
-    Worker roles (`Explorer`, `Experimenter`, `Maintainer`, `Knowledge`) support `scope="member"`
-    exclusively (`target="<workgroup>/<agent>"` or unambiguous `"<agent>"`), keeping routine
-    progress, falsifications, promotions, and evaluation pre-syncs at zero chat messages (write
-    shared technical truth to `record.md`, `shared/target_profile.md`, or
-    `shared/experiment_runbook.md` instead). Peer worker notes always queue cleanly into the
-    recipient's `inbox` for the next step/turn boundary without interrupting active tool execution;
-    orchestration/oversight roles must also leave `urgent=False` unless an immediate mid-turn stop
-    is required to prevent a hard constraint violation or wasted expensive evaluation.
+    Peer notes queue cleanly into the recipient's inbox for the next step boundary without
+    interrupting active tool execution; oversight roles keep `urgent=False` by default and reserve
+    `urgent=True` strictly for emergencies (cheating, infinite loops, or runaway resource waste).
     """
     from mcp.server.mcpserver.exceptions import ToolError
 

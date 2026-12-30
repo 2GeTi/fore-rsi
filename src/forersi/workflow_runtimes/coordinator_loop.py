@@ -61,7 +61,7 @@ from forersi.workflow_runtimes.monitoring.budget_pacing import (
     format_oversight_split_clause,
     resolve_effective_session_budget_and_usage,
 )
-from forersi.workflow_runtimes.monitoring.status_header import build_session_overview
+from forersi.workflow_runtimes.monitoring.session_snapshot import build_session_overview
 from forersi.workflow_runtimes.state_graph import ExpectedToolCalls, StateGraph, StepSpec
 
 if TYPE_CHECKING:

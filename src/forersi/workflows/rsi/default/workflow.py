@@ -89,7 +89,7 @@ from forersi.workflow_runtimes.monitoring.budget_pacing import (
     SIDECAR_KNOWLEDGE_ROLE_NAMES,
     write_parent_outer_session_pointer,
 )
-from forersi.workflow_runtimes.monitoring.session_monitor import (
+from forersi.workflow_runtimes.monitoring.session_snapshot import (
     SessionMonitor,
     collect_target_accessible_directories,
     resolve_monitored_session_target,
@@ -1710,9 +1710,7 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
         if member is None:
             if saved_short is None:
                 return False
-            self.checkpoint.pending_feedback = (
-                f"Outer Watchdog (`{sender}`) triggered an anti-corruption reset: {reason}"
-            )
+            self.checkpoint.pending_feedback = reason
             if "watchdog_kick_respawn" not in self.checkpoint.pending_wake_reasons:
                 self.checkpoint.pending_wake_reasons.append("watchdog_kick_respawn")
             await self._retire_unspawned_lead_watchdog_kick(
@@ -1730,9 +1728,7 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
             )
         )
         if kicked:
-            self.checkpoint.pending_feedback = (
-                f"Outer Watchdog (`{sender}`) triggered an anti-corruption reset: {reason}"
-            )
+            self.checkpoint.pending_feedback = reason
             if "watchdog_kick_respawn" not in self.checkpoint.pending_wake_reasons:
                 self.checkpoint.pending_wake_reasons.append("watchdog_kick_respawn")
             self.mark_prenode_cycle_settled()

@@ -9,11 +9,12 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from .attach import ATTACHED_SIDECAR_NAME, AttachedCheckerSidecar
     from .checker import (
+        CheckerNextStep,
+        CheckerOutcome,
         PublicationCandidateSpec,
         PublicationCheck,
         PublicationVerdict,
-        ReferenceCheckDecision,
-        RejectionKind,
+        SubmissionIntent,
         TaskStopConfirmation,
     )
     from .workflow import SidecarCheckerWorkflow
@@ -26,12 +27,13 @@ __all__ = [
     "PACKAGE_DIR",
     "PROMPTS_DIR",
     "AttachedCheckerSidecar",
+    "CheckerNextStep",
+    "CheckerOutcome",
     "PublicationCandidateSpec",
     "PublicationCheck",
     "PublicationVerdict",
-    "ReferenceCheckDecision",
-    "RejectionKind",
     "SidecarCheckerWorkflow",
+    "SubmissionIntent",
     "TaskStopConfirmation",
 ]
 
@@ -47,11 +49,12 @@ def __getattr__(name: str) -> object:
 
         return getattr(attach, name)
     if name in (
+        "CheckerNextStep",
+        "CheckerOutcome",
         "PublicationCandidateSpec",
         "PublicationCheck",
         "PublicationVerdict",
-        "ReferenceCheckDecision",
-        "RejectionKind",
+        "SubmissionIntent",
         "TaskStopConfirmation",
     ):
         from . import checker

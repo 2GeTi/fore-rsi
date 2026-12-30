@@ -21,7 +21,7 @@ from collections import OrderedDict
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
 from pathlib import Path
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, cast
 
 from forersi.config import WorkflowConfig
 from forersi.reporting import BASELINE_ID
@@ -43,7 +43,6 @@ from forersi.workflow_runtimes.workspaces.provisioning import (
 
 if TYPE_CHECKING:
     from forersi.workflow_runtimes.exploration_pool import ExplorationItem, ExplorationPool
-    from forersi.workflow_runtimes.monitoring.activity_pulse import MemberInFlightPulse
 
 MAX_DIFFABLE_TEXT_BYTES = 2 * 1024 * 1024
 REFERENCE_SHARED_ARCHIVE_DIR_NAME = "reference_shared_archive"
@@ -1188,7 +1187,9 @@ def _build_diff_coordinates_against_anchor(
         coord_rows.append(
             f"... +{len(ordered_deltas) - _MAX_COORDINATE_FILES} additional changed file(s) under `{checkout}`"
         )
-    label_clause = fallback_label_note if (used_fallback and fallback_label_note) else f"vs {base_label}"
+    label_clause = (
+        fallback_label_note if (used_fallback and fallback_label_note) else f"vs {base_label}"
+    )
     summary = (
         f"{len(deltas)} file(s) changed {label_clause} (`+{total_added}/-{total_deleted}` lines)"
     )
@@ -1262,8 +1263,10 @@ def collect_candidate_diff_coordinates(
 
     baseline_summary = ""
     baseline_coords: tuple[str, ...] = ()
-    if eid != BASELINE_ID and BASELINE_ID in resolved_anchors and (
-        base_id != BASELINE_ID or len(parent_ids) > 1
+    if (
+        eid != BASELINE_ID
+        and BASELINE_ID in resolved_anchors
+        and (base_id != BASELINE_ID or len(parent_ids) > 1)
     ):
         root_item, root_ws, _ = resolved_anchors[BASELINE_ID]
         root_fp = (
@@ -1633,7 +1636,7 @@ def build_screen1_footprint_lines(
     mature_candidates: Sequence[ExplorationItem],
     *,
     candidate_ids: Sequence[str] = (),
-    pulses: Sequence[MemberInFlightPulse] = (),
+    pulses: Sequence[Any] = (),
     review_tree_delta: Mapping[str, object] | None = None,
     incremental_watchdog_turn: bool = False,
     verification_workspaces: Mapping[str, Path] | None = None,

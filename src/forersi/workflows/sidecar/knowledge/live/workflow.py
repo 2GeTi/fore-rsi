@@ -27,7 +27,7 @@ from forersi.workflow_runtimes.knowledge.shared_docs import (
     probe_network_reachability,
     resolve_session_brief_path,
 )
-from forersi.workflow_runtimes.monitoring.status_header import resolve_cache_subdirs
+from forersi.workflow_runtimes.monitoring.session_snapshot import resolve_cache_subdirs
 from forersi.workflow_runtimes.types import WorkflowState
 from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 

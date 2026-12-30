@@ -44,7 +44,7 @@ from forersi.workflow_runtimes.loader import (
     load_workflow_class_from_directory,
 )
 from forersi.workflow_runtimes.monitoring.activity_log import read_activity_records
-from forersi.workflow_runtimes.monitoring.status_header import (
+from forersi.workflow_runtimes.monitoring.session_snapshot import (
     build_status_header,
     collect_session_telemetry_metrics,
 )
@@ -189,7 +189,7 @@ def stage_zero_api_claude_workflow_driver(bin_dir: Path, sess_dir: Path) -> Path
         "            assert not tool_err(res), res\n"
         "            return\n\n"
         "        if 'submit_watchdog_audit' in tools:\n"
-        "            assert 'Here is the live on-disk picture for session' in prompt\n"
+        "            assert 'Session `' in prompt\n"
         "            if flag('--resume'):\n"
         "                assert 'Task Requirements (`operator_intent.md`)' not in prompt\n"
         "            else:\n"
@@ -197,11 +197,8 @@ def stage_zero_api_claude_workflow_driver(bin_dir: Path, sess_dir: Path) -> Path
         "                assert 'Preserve fp16 numerical parity across all batch sizes.' in prompt\n"
         "            intent_file = SESS_DIR / 'operator_intent.md'\n"
         "            res = await client.call_tool('submit_watchdog_audit', {\n"
-        "                'action': 'observe',\n"
         "                'inspected_paths': [str(intent_file)],\n"
         "                'next_check_after_seconds': 900,\n"
-        "                'expected_delta_evidence': '#0 and #1 settle cleanly.',\n"
-        "                'horizon_mode': 'normal',\n"
         "            })\n"
         "            assert not tool_err(res), res\n"
         "            return\n\n"
@@ -246,13 +243,11 @@ def stage_zero_api_claude_workflow_driver(bin_dir: Path, sess_dir: Path) -> Path
         "            assert not tool_err(res), res\n"
         "            return\n\n"
         "        if 'submit_publication_check' in tools:\n"
-        "            assert 'Here is the live on-disk picture for session' in prompt\n"
+        "            assert 'Session `' in prompt\n"
         "            assert 'Task Requirements (`operator_intent.md`)' in prompt\n"
         "            assert 'Preserve fp16 numerical parity across all batch sizes.' in prompt\n"
-        "            is_cand1 = '### Candidate `#1`:' in prompt\n"
+        "            is_cand1 = '#### Candidate #1:' in prompt\n"
         "            eid = '1' if is_cand1 else '0'\n"
-        "            pool = ExplorationPool(SESS_DIR, read_only=True)\n"
-        "            eval_json = pool.item_directory(eid, pool.get(eid).name) / 'artifacts' / 'eval.json'\n"
         "            stop_conf = (\n"
         "                {\n"
         "                    'stop_condition': 'Confirmed c16 throughput >= 160 tok/s',\n"
@@ -263,11 +258,9 @@ def stage_zero_api_claude_workflow_driver(bin_dir: Path, sess_dir: Path) -> Path
         "            res = await client.call_tool('submit_publication_check', {\n"
         "                'verdicts': [{\n"
         "                    'exploration_item_id': eid,\n"
-        "                    'approved': True,\n"
-        "                    'adopted_conditions': ['c16'] if is_cand1 else [],\n"
-        "                    'independent_reconstruction': f'Verified raw code and artifacts for #{eid}.',\n"
-        "                    'adversarial_probe_attempted': 'Checked fp16 workload parity against #0.',\n"
-        "                    'inspected_primary_paths': [str(SESS_DIR / 'operator_intent.md'), str(eval_json)],\n"
+        "                    'next_step': 'select_direction',\n"
+        "                    'outcome': 'accept',\n"
+        "                    'feedback': f'Candidate #{eid} verified cleanly.',\n"
         "                    'reason': f'Candidate #{eid} verified cleanly.',\n"
         "                }],\n"
         "                'stop_confirmation': stop_conf,\n"
@@ -405,7 +398,7 @@ def stage_zero_api_claude_workflow_driver(bin_dir: Path, sess_dir: Path) -> Path
         "                    wd_ckpt = SESS_DIR / 'subworkflows' / 'sidecar-watchdog' / 'runtime' / 'workflow' / 'checkpoint.json'\n"
         "                    deadline = time.monotonic() + 8.0\n"
         "                    while time.monotonic() < deadline:\n"
-        "                        if wd_ckpt.is_file() and json.loads(wd_ckpt.read_text(encoding='utf-8')).get('initial_checkin_done'):\n"
+        "                        if wd_ckpt.is_file() and json.loads(wd_ckpt.read_text(encoding='utf-8')).get('opening_reality_check_done'):\n"
         "                            break\n"
         "                        time.sleep(0.05)\n"
         "                    res = await client.call_tool('submit_for_check', {\n"
@@ -599,36 +592,21 @@ async def test_task_default_full_lifecycle_with_attached_checker_and_watchdog(
                 for locked_p in reversed(locked_dirs):
                     locked_p.chmod(0o700)
 
-        # 2. Verify attached `sidecar-watchdog` persisted adaptive horizon & expectation evidence.
+        # 2. Verify attached `sidecar-watchdog` persisted quiet patrol state without peace-day files.
         wd_dir = sess_dir / "subworkflows" / "sidecar-watchdog"
         wd_ckpt = load_pool_checkpoint(wd_dir, SidecarWatchdogCheckpoint)
-        assert wd_ckpt.initial_checkin_done is True
+        assert wd_ckpt.opening_reality_check_done is True
         assert wd_ckpt.next_check_after_seconds == 900
         assert wd_ckpt.next_check_at_epoch is not None
-        assert wd_ckpt.expected_delta_evidence == "#0 and #1 settle cleanly."
         assert not (sess_dir / "watchdog" / "published.json").exists()
 
-        # 3. Verify telemetry metrics read `study_rounds`, `network_reachability`, and separated cache counts
-        #    directly from `runtime/workflow/checkpoint.json` and `runtime/workflow.json`.
+        # 3. Verify unified read-only snapshot metrics and factual header.
         metrics = collect_session_telemetry_metrics(sess_dir)
-        assert metrics["study_rounds"] == 3
-        assert metrics["network_reachability"] == "open"
-        assert metrics["cached_fulltext_papers"] == 2
-        assert metrics["cached_external_repos"] == 1
-        telemetry_hdr = build_status_header(
-            sess_dir,
-            prior_expectation={
-                "expected_delta_evidence": wd_ckpt.expected_delta_evidence,
-                "prior_due_reason": "initial_cold_start_checkin",
-                "last_checkin_metrics": {"elapsed_seconds": 1, "nodes_total": 0},
-            },
-        )
-        assert "What changed since our last check-in" in telemetry_hdr
-        assert "Codebase footprint on lead checkout" in telemetry_hdr
-        assert (
-            "3 study round(s) completed, 2 unpacked full-text paper(s) in `cache/literature/`, "
-            "1 cloned external repo(s)"
-        ) in telemetry_hdr
+        assert int(metrics["nodes_total"]) >= 2
+        assert int(metrics["baseline_settled"]) == 1
+        telemetry_hdr = build_status_header(sess_dir)
+        assert "Session `" in telemetry_hdr
+        assert "Key nodes:" in telemetry_hdr
 
         # 4. Verify parsimonious frontier ranking (`45L` outranks `420L` within `<= 1e-4` equivalence).
         ws_bloated = sess_dir / "workspaces" / "2-bloated-tie"
@@ -1223,8 +1201,8 @@ async def test_custom_workflow_overlay_hot_switch_rollback_and_rsi_first_lap(
             assert lap_summary["slots_pinned_to_legacy_workflow"] == 1
             assert lap_summary["slots_on_active_workflow"] == 1
             first_lap_hdr = build_status_header(sess_dir, first_lap_summary=lap_summary)
-            assert "Active workflow-switch first-lap hypothesis" in first_lap_hdr
-            assert "1 slot(s) currently run the new workflow" in first_lap_hdr
+            assert "Workflow-switch first-lap:" in first_lap_hdr
+            assert "1 slot(s) on new workflow" in first_lap_hdr
         finally:
             await wf.close_workflow()
             await rsi_wf.close_workflow()

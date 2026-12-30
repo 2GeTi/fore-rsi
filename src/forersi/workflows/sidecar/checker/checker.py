@@ -1,12 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Fresh-context blind `CheckerAgent`, Zero-Prose verification prompts, and verdict schemas."""
+"""Fresh-context cross-family blind `CheckerAgent`, Screen-1 inversion prompts, and 4-field verdicts."""
 
 from __future__ import annotations
 
 import asyncio
 import json
+import os
+import threading
 from collections.abc import Callable, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
@@ -19,7 +21,11 @@ from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from forersi.agent_runtimes.tools.tool_mcp import register_agent_tool
-from forersi.agent_runtimes.usage.saved_transcript import list_saved_member_transcript_files
+from forersi.agent_runtimes.usage.saved_transcript import (
+    count_member_tool_breakdown,
+    iter_transcript_tool_calls,
+    list_saved_member_transcript_files,
+)
 from forersi.config import AgentConfig
 from forersi.reporting import BASELINE_ID
 from forersi.utils.paths import write_private_text
@@ -41,18 +47,13 @@ from forersi.workflow_runtimes.exploration_pool.task_pool_workflow import (
     operator_intent_file_path,
 )
 from forersi.workflow_runtimes.handoffs.turn_errors import AgentStepSubmissionError
-from forersi.workflow_runtimes.knowledge.shared_docs import (
-    REFERENCE_LANDMARKS_FILENAME,
-    TARGET_PROFILE_FILENAME,
-    resolve_session_brief_path,
-)
-from forersi.workflow_runtimes.monitoring.activity_pulse import (
+from forersi.workflow_runtimes.monitoring.session_snapshot import (
     READ_TOOL_TOKENS,
-    count_member_tool_breakdown,
+    capture_session_snapshot,
+    format_session_snapshot,
 )
-from forersi.workflow_runtimes.monitoring.status_header import build_checker_header
 from forersi.workflow_runtimes.standards import resolve_principle_paths
-from forersi.workflow_runtimes.types import RequiredText, SingleLineText
+from forersi.workflow_runtimes.types import RequiredText
 from forersi.workflow_runtimes.workgroup import Workgroup
 from forersi.workflow_runtimes.workspaces.change_summary import (
     collect_candidate_diff_coordinates,
@@ -66,106 +67,104 @@ from forersi.workflow_runtimes.workspaces.provisioning import (
 if TYPE_CHECKING:
     from .workflow import SidecarCheckerWorkflow
 
-type RejectionKind = Literal["none", "prose_only", "premise_or_bloat"]
+type CheckerNextStep = Literal["select_direction", "work", "study"]
+type CheckerOutcome = Literal["accept", "retire", "revise"]
+type SubmissionIntent = Literal["promote", "retire", "finish"]
 type ConclusionValidator = Callable[[ExplorationItem, Sequence[str], bool, str], None]
 
 __all__ = [
     "CHECKER_SOFT_WRAPUP_RATIO",
+    "REVIEW_HISTORY_DIR_NAME",
     "TIMEOUT_DIAGNOSTICS_DIR_NAME",
     "UNATTENDED_CHECKER_TURN_TIMEOUT_SECONDS",
     "CheckerAgent",
+    "CheckerNextStep",
+    "CheckerOutcome",
     "ConclusionValidator",
     "CoordinatorAgent",
     "PublicationCandidateSpec",
     "PublicationCheck",
     "PublicationVerdict",
-    "ReferenceCheckDecision",
-    "RejectionKind",
+    "SubmissionIntent",
     "TaskStopConfirmation",
-    "collect_shared_reference_frame_paths",
     "extract_inspected_file_clues",
+    "load_prior_checker_verdicts",
+    "persist_checker_verdict",
     "provision_verification_workspace",
 ]
 
 UNATTENDED_CHECKER_TURN_TIMEOUT_SECONDS = 1800.0
 CHECKER_SOFT_WRAPUP_RATIO = 0.75
 TIMEOUT_DIAGNOSTICS_DIR_NAME = "timeout_diagnostics"
+REVIEW_HISTORY_DIR_NAME = "review_history"
 _MAX_TIMEOUT_FILE_CLUES = 64
-
-SHARED_REFERENCE_FRAME_SPECS: tuple[tuple[str, str], ...] = (
-    ("Target bottleneck & capability-probe profile", TARGET_PROFILE_FILENAME),
-    ("Calibrated external reference landmarks", REFERENCE_LANDMARKS_FILENAME),
-)
+_VERDICT_APPEND_LOCK = threading.Lock()
 
 
 @dataclass(frozen=True, slots=True)
 class PublicationCandidateSpec:
-    """Immutable inputs describing one candidate node submitted for blind `Checker` sign-off."""
+    """Immutable inputs describing one candidate submitted for blind `Checker` review."""
 
     exploration_id: str
-    is_baseline: bool
-    publish: bool
-    is_finish: bool
-    requested_adopted_conditions: tuple[str, ...]
-    author_claim_headline: str
+    submission_intent: SubmissionIntent = "promote"
+    is_baseline: bool = False
+    publish: bool = False
+    is_finish: bool = False
+    requested_adopted_conditions: tuple[str, ...] = ()
+    author_claim_headline: str = ""
     verification_workspace: Path | None = None
+    previous_checker_feedback: tuple[str, ...] = ()
+
+    @property
+    def effective_intent(self) -> SubmissionIntent:
+        """Resolve effective intent across `promote`, `retire`, and `finish`."""
+        if self.is_finish:
+            return "finish"
+        return self.submission_intent
 
 
 class PublicationVerdict(BaseModel):
-    """Blind verification verdict for one candidate node in `submit_publication_check`."""
+    """Four-field blind verification verdict for one candidate in `submit_publication_check`."""
 
     model_config = ConfigDict(extra="forbid")
 
     exploration_item_id: RequiredText
-    approved: bool
-    outcome: Literal["accept", "retire", "revise"] | None = Field(
-        default=None,
+    next_step: CheckerNextStep = Field(
         description=(
-            "Optional explicit `BLIND_CHECK` outcome: `'accept'` (enter tree as `mature`), "
-            "`'retire'` (confirm retirement), or `'revise'` (return to `WORK`/`STUDY` with "
-            "actionable feedback). When omitted, inferred from `approved` and `publish`."
+            "Where the Explorer routes next: `'select_direction'` (accepted into tree or "
+            "confirmed genuine falsification -> pick a new branch), `'work'` (revise code/fix bug "
+            "or push this branch instead of giving up), or `'study'` (deepen primary study first)."
         ),
     )
-    next_step: Literal["select_direction", "work", "study"] | None = Field(
-        default=None,
+    outcome: CheckerOutcome = Field(
         description=(
-            "Optional next Explorer step: `'select_direction'` after accept/retire, `'work'` "
-            "to keep iterating in the same checkout, or `'study'` as a structural brake before "
-            "retrying or pivoting."
+            "Settlement outcome: `'accept'` (verified win, stepping stone, or baseline), "
+            "`'retire'` (confirmed genuine physical falsification/retirement), or `'revise'` "
+            "(send back to fix defects, overclaims, or rash surrender)."
         ),
     )
-    rejection_kind: RejectionKind = Field(
-        default="none",
+    feedback: RequiredText = Field(
         description=(
-            "Use `'none'` when `approved=True`; `'prose_only'` ONLY when code and measurements are "
-            "100% valid/clean and solely the conclusion text overstated scope; `'premise_or_bloat'` "
-            "when direction, premise, workload parity, metric gain, or code cleanliness failed."
+            "Actionable feedback persisted to disk for the Explorer and later Checker rounds. "
+            "Never leak raw hidden holdout items, answers, or per-item failure logs from "
+            "`runtime/private_eval/`."
         ),
     )
-    made_progress: bool = False
-    adopted_conditions: list[SingleLineText] = Field(default_factory=list)
-    invalidate_measurements: bool = False
-    falsified_landmark_labels: list[SingleLineText] = Field(
-        default_factory=list,
+    reason: RequiredText = Field(
         description=(
-            "Optional external reference landmark labels in `reference_landmarks.json` whose "
-            "physical disproof or protocol incompatibility under `#0` was verified firsthand by Checker "
-            "on this candidate's raw code and `artifacts/`."
+            "Official objective conclusion, causal attribution, and expectation reconciliation for "
+            "this node written into `record.md` and `exploration_map.md`: cite firsthand on-disk "
+            "evidence (full source modules, start-to-finish raw logs, per-slice/per-domain metrics, "
+            "`#0` & parent deltas, and any `runtime/eval/workers/` or `runtime/private_eval/` "
+            "checks), and state plainly whether the author's original plan expectation held up and "
+            "why any discrepancy occurred."
         ),
     )
-    independent_reconstruction: RequiredText = Field(
-        description=(
-            "Concise summary of the applied review principles, full post-edit modules and callers "
-            "verified on disk, and raw `artifacts/` behavior compared against `#0`, external floors, "
-            "and target ceilings."
-        )
-    )
-    adversarial_probe_attempted: RequiredText = Field(
-        description="Concrete boundary, parity, or adversarial check executed or verified against raw files."
-    )
-    inspected_primary_paths: list[RequiredText] = Field(min_length=1)
-    followup_notes: list[RequiredText] = Field(default_factory=list)
-    reason: RequiredText
+
+    @property
+    def approved(self) -> bool:
+        """Return `True` when this candidate was accepted into the tree."""
+        return self.outcome == "accept"
 
 
 class TaskStopConfirmation(BaseModel):
@@ -186,15 +185,6 @@ class PublicationCheck(BaseModel):
     stop_confirmation: TaskStopConfirmation | None = None
 
 
-class ReferenceCheckDecision(BaseModel):
-    """Blind verification verdict on a `--reference` frontier adoption proposal."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    approved: bool
-    reason: RequiredText
-
-
 @dataclass(slots=True)
 class _PublicationReviewRequest:
     """Request-scoped immutable candidate specs and verdict sink for one `verify_publication_batch` call."""
@@ -202,13 +192,6 @@ class _PublicationReviewRequest:
     specs: dict[str, PublicationCandidateSpec]
     conclusion_validator: ConclusionValidator | None
     verdict: PublicationCheck | None = None
-
-
-@dataclass(slots=True)
-class _ReferenceReviewRequest:
-    """Request-scoped verdict sink for one `verify_reference_adoption` call."""
-
-    decision: ReferenceCheckDecision | None = None
 
 
 class CoordinatorAgent(BaseCoordinatorAgent):
@@ -277,7 +260,7 @@ class CoordinatorAgent(BaseCoordinatorAgent):
 
 
 class CheckerAgent(BaseAgent):
-    """Fresh-context cross-family blind reviewer for `--reference` adoption and candidate promotions."""
+    """Fresh-context cross-family blind reviewer for promote, retire, and finish submissions."""
 
     role_name = "Checker"
     mounts_session_skills = False
@@ -287,10 +270,6 @@ class CheckerAgent(BaseAgent):
     turn_timeout_retry_limit = 0
     turn_soft_wrapup_ratio = CHECKER_SOFT_WRAPUP_RATIO
     activity_kind = "reviewing"
-    reference_tools = ExpectedToolCalls(
-        step="check_reference_adoption",
-        tools=frozenset({"submit_reference_check"}),
-    )
     publication_tools = ExpectedToolCalls(
         step="check_publication",
         tools=frozenset({"submit_publication_check"}),
@@ -307,12 +286,7 @@ class CheckerAgent(BaseAgent):
         self.workflow = workflow
         self._review_lock = asyncio.Lock()
         self._active_publication_request: _PublicationReviewRequest | None = None
-        self._active_reference_request: _ReferenceReviewRequest | None = None
-
-        tools = [
-            register_agent_tool(self.submit_reference_check),
-            register_agent_tool(self.submit_publication_check),
-        ]
+        tools = [register_agent_tool(self.submit_publication_check)]
         super().__init__(agent_name, workgroup, agent_config, workflow=workflow, tools=tools)
         self.refresh_system_prompt()
 
@@ -328,32 +302,23 @@ class CheckerAgent(BaseAgent):
         elapsed_seconds: float,
         timeout_seconds: float,
     ) -> str | None:
-        """Compose a gentle non-destructive wrap-up reminder near the Checker wall-clock timeout."""
+        """Compose a direct wrap-up notice near the hard blind-review wall-clock limit."""
+        if self._active_publication_request is None and step != self.publication_tools.step:
+            return None
         remaining = max(0, round(timeout_seconds - elapsed_seconds))
         elapsed_int = max(0, round(elapsed_seconds))
         timeout_int = max(1, round(timeout_seconds))
-        if self._active_publication_request is not None or step == self.publication_tools.step:
-            tool_name = "submit_publication_check"
-            ids = (
-                sorted(self._active_publication_request.specs)
-                if self._active_publication_request
-                else []
-            )
-            target_clause = (
-                f" for candidate(s) {', '.join(f'`#{cid}`' for cid in ids)}" if ids else ""
-            )
-        elif self._active_reference_request is not None or step == self.reference_tools.step:
-            tool_name = "submit_reference_check"
-            target_clause = " for the `--reference` adoption plan"
-        else:
-            return None
+        ids = (
+            sorted(self._active_publication_request.specs)
+            if self._active_publication_request
+            else []
+        )
+        target_clause = f" for {', '.join(f'#{cid}' for cid in ids)}" if ids else ""
         return (
-            f"Time budget notice ({elapsed_int}s/{timeout_int}s elapsed, ~{remaining}s remaining "
-            f"before hard turn timeout): stop expanding new deep-dive reads{target_clause} and "
-            f"converge now based on the primary code, raw `artifacts/`, and probes you have already "
-            f"verified. If a critical verification check could not finish in time, state that gap "
-            f"honestly and reject rather than letting the review time out without a verdict, then "
-            f"call `{tool_name}` promptly."
+            f"You have ~{remaining}s left ({elapsed_int}s/{timeout_int}s used): "
+            f"wrap up new reads{target_clause} and converge on the primary code and raw "
+            f"artifacts you already verified. If a critical check did not finish, state that gap "
+            f"honestly with outcome='revise' and call submit_publication_check now."
         )
 
     def record_turn_timeout_diagnostic(
@@ -364,7 +329,7 @@ class CheckerAgent(BaseAgent):
         timeout_seconds: float,
         soft_wrapup_sent: bool,
     ) -> Path | None:
-        """Persist a structured JSON diagnostic summary when a blind Checker review hits hard timeout."""
+        """Persist a structured JSON diagnostic when a blind Checker turn hits hard timeout."""
         now_utc = datetime.now(UTC)
         calls = self.active_step_calls
         submitted_tools = sorted(calls.successful_tools) if calls is not None else []
@@ -396,32 +361,17 @@ class CheckerAgent(BaseAgent):
                 tool_calls_total = max(tool_calls_total, disk_total)
                 non_mcp_tool_calls = disk_non_mcp
         except (OSError, ValueError) as error:
-            logger.warning(
-                "Could not compute tool breakdown for timed-out Checker {}: {}",
-                self.get_full_name(),
-                error,
-            )
+            logger.warning("Could not count tool breakdown for {}: {}", self.get_full_name(), error)
 
         inspected_clues = extract_inspected_file_clues(transcript_paths)
         target_summary: dict[str, object] = {
-            "review_kind": "unknown",
             "target_session_directory": str(self.workflow.resolve_target_session_dir()),
+            "candidate_ids": (
+                list(self._active_publication_request.specs)
+                if self._active_publication_request is not None
+                else []
+            ),
         }
-        if self._active_publication_request is not None:
-            target_summary.update(
-                {
-                    "review_kind": "publication",
-                    "candidate_ids": list(self._active_publication_request.specs),
-                    "verification_workspaces": {
-                        cid: str(spec.verification_workspace)
-                        for cid, spec in self._active_publication_request.specs.items()
-                        if spec.verification_workspace is not None
-                    },
-                }
-            )
-        elif self._active_reference_request is not None:
-            target_summary["review_kind"] = "reference"
-
         payload: dict[str, object] = {
             "timestamp_utc": now_utc.isoformat(),
             "checker": self.get_full_name(),
@@ -431,7 +381,6 @@ class CheckerAgent(BaseAgent):
             "elapsed_seconds": round(max(0.0, float(elapsed_seconds)), 3),
             "timeout_seconds": round(max(0.0, float(timeout_seconds)), 3),
             "soft_wrapup_sent": bool(soft_wrapup_sent),
-            "observed_call_count": self.observed_call_count,
             "tool_calls_total": tool_calls_total,
             "non_mcp_tool_calls": non_mcp_tool_calls,
             "submitted_tools": submitted_tools,
@@ -445,9 +394,8 @@ class CheckerAgent(BaseAgent):
             "".join(ch if ch.isalnum() or ch in "-_." else "-" for ch in self.agent_name)
             or "checker"
         )
-        safe_step = "".join(ch if ch.isalnum() or ch in "-_." else "-" for ch in step) or "review"
         stamp = now_utc.strftime("%Y%m%dT%H%M%SZ")
-        diag_path = (diag_dir / f"{stamp}-{safe_agent}-{safe_step}.json").resolve()
+        diag_path = (diag_dir / f"{stamp}-{safe_agent}.json").resolve()
         latest_path = (diag_dir / "latest.json").resolve()
         serialized = json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
         try:
@@ -455,22 +403,8 @@ class CheckerAgent(BaseAgent):
             write_private_text(diag_path, serialized)
             write_private_text(latest_path, serialized)
         except OSError as error:
-            logger.warning(
-                "Failed to persist Checker timeout diagnostic at {}: {}",
-                diag_path,
-                error,
-            )
+            logger.warning("Failed to persist Checker timeout diagnostic: {}", error)
             return None
-
-        logger.warning(
-            "Persisted Checker timeout diagnostic for {} ({:.0f}s/{:.0f}s, {} tool calls, {} inspected file clues) to {}",
-            self.get_full_name(),
-            elapsed_seconds,
-            timeout_seconds,
-            tool_calls_total,
-            len(inspected_clues),
-            diag_path,
-        )
         return diag_path
 
     def on_turn_timeout_diagnostic_recorded(
@@ -481,7 +415,7 @@ class CheckerAgent(BaseAgent):
         timeout_seconds: float,
         diagnostic_path: Path | None,
     ) -> None:
-        """Wake attached Watchdog on the event-loop thread once the timeout diagnostic is persisted."""
+        """Notify attached Watchdog once a Checker timeout diagnostic is persisted."""
         _ = timeout_seconds
         if diagnostic_path is None:
             return
@@ -493,20 +427,18 @@ class CheckerAgent(BaseAgent):
         )
         if callable(notify_fn):
             notify_fn(
-                f"checker_turn_timeout(checker={self.get_full_name()},step={step},"
-                f"elapsed={round(elapsed_seconds)}s,diagnostic={diagnostic_path})",
+                f"Checker {self.get_full_name()} timed out on {step} after "
+                f"{round(elapsed_seconds)}s (diagnostic: {diagnostic_path}).",
                 urgent=True,
             )
 
     async def _prepare_fresh_blind_conversation(self) -> None:
-        """Archive any prior transcript and guarantee a brand-new zero-history conversation UUID."""
+        """Archive any prior transcript and guarantee a brand-new zero-history conversation."""
         self.clear_pending_inbox()
-        prior_conversation_id = str(getattr(self.agent_runtime, "conversation_id", "") or "")
+        prior_id = str(getattr(self.agent_runtime, "conversation_id", "") or "")
         await self.reset_conversation()
-        current_conversation_id = str(getattr(self.agent_runtime, "conversation_id", "") or "")
-        if (
-            prior_conversation_id and current_conversation_id == prior_conversation_id
-        ) or self.observed_call_count != 0:
+        current_id = str(getattr(self.agent_runtime, "conversation_id", "") or "")
+        if (prior_id and current_id == prior_id) or self.observed_call_count != 0:
             await self.reset_conversation()
         self.clear_pending_inbox()
 
@@ -514,11 +446,10 @@ class CheckerAgent(BaseAgent):
         self,
         specs: Sequence[PublicationCandidateSpec],
         *,
-        telemetry_header_override: str | None = None,
         local_operator_intent_path: Path | None = None,
         steering_feedback: str | None = None,
     ) -> str:
-        """Assemble the de-primed blind-check prompt: principles -> raw evidence -> on-disk claim to falsify -> restated principles."""
+        """Assemble Screen-1 inverted blind-check prompt: primary files first, claims and prior rounds last."""
         target_dir = self.workflow.resolve_target_session_dir()
         pool = self.workflow.effective_target_pool() or ExplorationPool(target_dir, read_only=True)
         rev = (
@@ -534,9 +465,9 @@ class CheckerAgent(BaseAgent):
             for p in resolve_principle_paths(("code_review", "eval", "code_style", "ui_copy"))
         )
         task_file_line = (
-            f"The task revision file is `{rev.revision_file_path.resolve()}`"
+            f"Task revision file: `{rev.revision_file_path.resolve()}`"
             if rev is not None
-            else "No task revision file is persisted yet"
+            else "No task revision file persisted yet"
         )
         stops_txt = format_human_list(stop_conditions, empty="none declared", code=True)
 
@@ -545,19 +476,20 @@ class CheckerAgent(BaseAgent):
             for s in specs
             if s.verification_workspace is not None
         }
-        header = (
-            telemetry_header_override
-            if telemetry_header_override is not None
-            else build_checker_header(
-                target_dir,
-                candidate_ids=[s.exploration_id for s in specs],
-                verification_workspaces=verification_ws_map,
-            )
+        snapshot = capture_session_snapshot(target_dir)
+        snapshot_brief = format_session_snapshot(
+            snapshot,
+            include_spend=False,
+            focus_node_ids=[s.exploration_id for s in specs],
+            verification_workspaces=verification_ws_map,
         )
-        ref_frame_items = collect_shared_reference_frame_paths(target_dir)
-        candidate_entries: list[dict[str, object]] = []
+
         claims_dir = self.workflow.workflow_runtime_directory / "author_claims"
         claims_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        history_dir = self.workflow.workflow_runtime_directory / REVIEW_HISTORY_DIR_NAME
+        history_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+
+        candidate_entries: list[dict[str, object]] = []
         for spec in specs:
             item = pool.get(spec.exploration_id, viewer="checker")
             item_dir = pool.item_directory(spec.exploration_id, item.name)
@@ -567,42 +499,30 @@ class CheckerAgent(BaseAgent):
                 else (Path(item.code_workspace_path) if item.code_workspace_path else item_dir)
             )
             artifacts_dir = item_dir / "artifacts"
-            mode_bits: list[str] = []
+            intent = spec.effective_intent
             if spec.is_baseline:
-                mode_bits.append("baseline #0 calibration")
-            if spec.publish:
-                mode_bits.append("candidate acceptance / tree entry check")
+                intent_label = "baseline #0 reality calibration"
+            elif intent == "retire":
+                intent_label = "retire request (verify genuine falsification vs rash surrender)"
+            elif intent == "finish":
+                intent_label = "whole-task finish sign-off"
             else:
-                mode_bits.append(
-                    "retirement / falsification check (`approved=True` or `outcome='retire'` "
-                    "confirms retirement; `approved=False` or `outcome='revise'` blocks hasty "
-                    "abandonment and sends Explorer back to `WORK`/`STUDY`)"
-                )
-            if spec.is_finish:
-                mode_bits.append("requesting whole-task finish sign-off")
-            mode_txt = "; ".join(mode_bits)
-            req_conds = format_human_list(
-                spec.requested_adopted_conditions,
-                empty="none (stepping-stone / infrastructure / external-floor parity candidate)",
-                code=True,
-            )
-            claim_file = write_candidate_author_claim_file(
+                intent_label = "tree promotion request"
+
+            claim_file = _write_candidate_author_claim_file(
                 claims_dir,
                 spec=spec,
                 item=item,
                 agent_name=self.agent_name,
             )
+            prior_file = _write_prior_checker_feedback_file(
+                history_dir,
+                exploration_id=spec.exploration_id,
+                extra_feedback=spec.previous_checker_feedback,
+            )
             diff_coords = collect_candidate_diff_coordinates(pool, item, checkout)
             artifacts_inventory = summarize_artifacts_inventory(artifacts_dir)
             report_json_path = item_dir / EXPERIMENT_REPORT_FILENAME
-            eff_exec_mode = item.execution_mode or ""
-            if report_json_path.is_file():
-                with suppress(OSError, ValueError):
-                    rep_sub = ExperimentReportSubmission.model_validate_json(
-                        report_json_path.read_text(encoding="utf-8")
-                    )
-                    if rep_sub.execution_mode:
-                        eff_exec_mode = rep_sub.execution_mode
             checker_results = item.results_for_viewer("checker")
             experiment_result_lines: list[str] = []
             for rec in checker_results:
@@ -627,7 +547,7 @@ class CheckerAgent(BaseAgent):
                 if rec.hidden_detail_paths:
                     parts.append(
                         "private holdout details (Checker/Watchdog ONLY, never disclose items or "
-                        "answers in `followup_notes`): "
+                        "answers in `feedback`): "
                         + ", ".join(f"`{p}`" for p in rec.hidden_detail_paths)
                     )
                 experiment_result_lines.append("; ".join(parts))
@@ -635,8 +555,8 @@ class CheckerAgent(BaseAgent):
                 {
                     "exploration_id": spec.exploration_id,
                     "name": item.name,
-                    "review_scope": mode_txt,
-                    "requested_adopted_conditions": req_conds,
+                    "submission_intent": intent,
+                    "intent_label": intent_label,
                     "checkout_path": checkout,
                     "is_isolated_checkout": spec.verification_workspace is not None,
                     "parent_coordinates": diff_coords["parent_coordinates"],
@@ -646,19 +566,18 @@ class CheckerAgent(BaseAgent):
                     "baseline_changed_file_coordinates": diff_coords[
                         "baseline_changed_file_coordinates"
                     ],
-                    "execution_mode": eff_exec_mode,
                     "experiment_result_lines": experiment_result_lines,
                     "artifacts_dir": artifacts_dir,
-                    "artifacts_inventory": artifacts_inventory,
                     "artifacts_inventory_text": (
                         ", ".join(artifacts_inventory) if artifacts_inventory else "empty"
                     ),
                     "experiment_report_json_path": report_json_path,
-                    "experiment_report_json_exists": report_json_path.is_file(),
                     "claim_file_path": claim_file,
+                    "prior_checker_feedback_path": prior_file,
                     "exploration_record_path": item_dir / item.exploration_record_path,
                 }
             )
+
         primary_eid = specs[0].exploration_id if len(specs) == 1 else None
         return self.workflow.render_role_prompt(
             "checker/verify_publication.j2",
@@ -670,8 +589,9 @@ class CheckerAgent(BaseAgent):
                 "steering_feedback": steering_feedback,
                 "stop_conditions_text": stops_txt,
                 "standards_text": standards,
-                "telemetry_header": header,
-                "reference_frame_items": ref_frame_items,
+                "snapshot_brief": snapshot_brief,
+                "eval_workers_dir": snapshot.eval_workers_dir,
+                "private_eval_dir": snapshot.private_eval_dir,
                 "candidate_entries": candidate_entries,
                 "tool": "submit_publication_check",
             },
@@ -684,12 +604,7 @@ class CheckerAgent(BaseAgent):
         *,
         validate_conclusion_fn: ConclusionValidator | None = None,
     ) -> PublicationCheck:
-        """Run a fresh zero-context blind check on one or more candidate nodes.
-
-        Serialized per-agent under `self._review_lock` with request-scoped `_PublicationReviewRequest`
-        bindings and a brand-new conversation UUID on every call so concurrent blind checks can
-        never overwrite `expected_ids` or bleed prior candidate context across turns.
-        """
+        """Run a fresh zero-context blind check on one or more candidate submissions."""
         async with self._review_lock:
             target_dir = self.workflow.resolve_target_session_dir()
             local_intent_path, steering_feedback = await self.workflow.acquire_steering_context(
@@ -710,21 +625,9 @@ class CheckerAgent(BaseAgent):
                 s.exploration_id for s in specs if s.exploration_id != BASELINE_ID
             )
             try:
-                verification_ws_map = {
-                    s.exploration_id: s.verification_workspace
-                    for s in specs
-                    if s.verification_workspace is not None
-                }
-                precomputed_header = await asyncio.to_thread(
-                    build_checker_header,
-                    target_dir,
-                    candidate_ids=[s.exploration_id for s in specs],
-                    verification_workspaces=verification_ws_map,
-                )
                 prompt = await asyncio.to_thread(
                     self.build_publication_verification_prompt,
                     specs,
-                    telemetry_header_override=precomputed_header,
                     local_operator_intent_path=local_intent_path,
                     steering_feedback=steering_feedback,
                 )
@@ -732,8 +635,8 @@ class CheckerAgent(BaseAgent):
                     prompt,
                     self.publication_tools,
                     retry_prompt=(
-                        "Your visible blind-review analysis is already in context: call "
-                        "`submit_publication_check` directly now without repeating your prose."
+                        "Your blind-review findings are already in context: call "
+                        "`submit_publication_check` directly now."
                     ),
                 )
                 if not ok or request.verdict is None:
@@ -752,106 +655,16 @@ class CheckerAgent(BaseAgent):
                 if self._active_publication_request is request:
                     self._active_publication_request = None
 
-    async def verify_reference_adoption(self, plan_summary: str) -> ReferenceCheckDecision:
-        """Run a fresh zero-context blind check on a `--reference` adoption plan."""
-        async with self._review_lock:
-            target_dir = self.workflow.resolve_target_session_dir()
-            local_intent_path, steering_feedback = await self.workflow.acquire_steering_context(
-                self,
-                target_dir,
-            )
-            await self._prepare_fresh_blind_conversation()
-            self.refresh_system_prompt()
-            self.sync_accessible_directories()
-            request = _ReferenceReviewRequest()
-            self._active_reference_request = request
-            try:
-                claims_dir = self.workflow.workflow_runtime_directory / "author_claims"
-                claims_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-                safe_agent = (
-                    "".join(ch if ch.isalnum() or ch in "-_." else "-" for ch in self.agent_name)
-                    or "checker"
-                )
-                claim_file = (claims_dir / f"reference-adoption-{safe_agent}.md").resolve()
-                write_private_text(
-                    claim_file,
-                    (
-                        "# Untrusted `--reference` Frontier Adoption Plan to Falsify\n\n"
-                        "Inspect the primary `--reference` checkouts, raw `artifacts/`, and task "
-                        "constraints on disk first before reading this proposed adoption summary.\n\n"
-                        f"{plan_summary.strip() or '(none supplied)'}\n"
-                    ),
-                )
-                intent_path = operator_intent_file_path(target_dir)
-                standards = ", ".join(
-                    f"`{p}`" for p in resolve_principle_paths(("eval", "code_review", "oversight"))
-                )
-                telemetry_hdr = await asyncio.to_thread(build_checker_header, target_dir)
-                prompt = self.workflow.render_role_prompt(
-                    "checker/verify_reference_adoption.j2",
-                    {
-                        "telemetry_header": telemetry_hdr,
-                        "target_session_directory": target_dir,
-                        "operator_intent_path": intent_path,
-                        "local_operator_intent_path": local_intent_path,
-                        "steering_feedback": steering_feedback,
-                        "standards_text": standards,
-                        "reference_frame_items": collect_shared_reference_frame_paths(target_dir),
-                        "claim_file_path": claim_file,
-                        "tool": "submit_reference_check",
-                    },
-                )
-                ok = await self.request_submission(
-                    prompt,
-                    self.reference_tools,
-                    retry_prompt=(
-                        "Your visible analysis is already in context: call `submit_reference_check` "
-                        "directly now without repeating your prose."
-                    ),
-                )
-                if not ok or request.decision is None:
-                    raise AgentStepSubmissionError(
-                        f"{self.get_full_name()} did not call `submit_reference_check`.",
-                        agent=self,
-                        step=self.reference_tools.step,
-                    )
-                await self.workflow.commit_consumed_steering_feedback(
-                    steering_feedback,
-                    checker=self,
-                )
-                return request.decision
-            finally:
-                if self._active_reference_request is request:
-                    self._active_reference_request = None
-
-    async def submit_reference_check(
-        self,
-        *,
-        approved: bool,
-        reason: str,
-    ) -> dict[str, object]:
-        """Submit the blind verification decision for a `--reference` frontier adoption proposal."""
-        self.require_tool_submission("submit_reference_check")
-        active_req = self._active_reference_request
-        if active_req is None:
-            raise ToolError("No active `--reference` adoption check is bound on this Checker.")
-        try:
-            decision = ReferenceCheckDecision(approved=approved, reason=reason)
-        except ValidationError as error:
-            raise ToolError(str(error)) from error
-        active_req.decision = decision
-        return {"recorded": True, "approved": decision.approved}
-
     async def submit_publication_check(
         self,
         verdicts: list[PublicationVerdict],
         stop_confirmation: TaskStopConfirmation | None = None,
     ) -> dict[str, object]:
-        """Submit blind verification verdicts (and optional whole-task `stop_confirmation`)."""
+        """Validate, persist `feedback` to disk, and record blind verification verdicts."""
         self.require_tool_submission("submit_publication_check")
         active_req = self._active_publication_request
         if active_req is None:
-            raise ToolError("No active publication verification batch is bound on this Checker.")
+            raise ToolError("No active verification batch is bound on this Checker.")
         try:
             check = PublicationCheck(verdicts=verdicts, stop_confirmation=stop_confirmation)
         except ValidationError as error:
@@ -869,95 +682,82 @@ class CheckerAgent(BaseAgent):
         normalized_verdicts: list[PublicationVerdict] = []
         for cid, spec in active_req.specs.items():
             verdict = by_id[cid]
-            for raw_path in verdict.inspected_primary_paths:
-                if not Path(raw_path).expanduser().exists():
-                    raise ToolError(
-                        f"`inspected_primary_paths` entry `{raw_path}` does not exist on disk."
-                    )
-            is_accept = verdict.outcome == "accept" or (
-                verdict.outcome is None and verdict.approved and spec.publish
-            )
-            is_retire_confirm = verdict.outcome == "retire" or (
-                verdict.outcome is None and verdict.approved and not spec.publish
-            )
-            effective_kind: RejectionKind = (
-                "none"
-                if (is_accept or is_retire_confirm)
-                else (
-                    "premise_or_bloat"
-                    if (verdict.invalidate_measurements or verdict.rejection_kind == "none")
-                    else verdict.rejection_kind
-                )
-            )
-            adopted = [c.strip() for c in verdict.adopted_conditions if c.strip()]
-            if not is_accept or spec.is_baseline:
-                adopted = []
-            cand_item: ExplorationItem | None = None
-            if is_accept and not spec.is_baseline:
-                cand_item = pool.get(cid, viewer="checker")
-                cand_dir = pool.item_directory(cid, cand_item.name)
-                rep_file = cand_dir / EXPERIMENT_REPORT_FILENAME
-                if rep_file.is_file():
-                    try:
-                        ExperimentReportSubmission.model_validate_json(
-                            rep_file.read_text(encoding="utf-8")
-                        )
-                    except (OSError, ValueError) as rep_err:
-                        raise ToolError(
-                            f"Cannot approve `#{cid}`: `{rep_file}` failed validation ({rep_err})."
-                        ) from rep_err
-            if is_accept and not spec.is_baseline and adopted:
-                item = cand_item or pool.get(cid, viewer="checker")
-                adoptable = set(item.adoptable_conditions)
-                unbacked = [cond for cond in adopted if cond not in adoptable]
-                if unbacked:
-                    raise ToolError(
-                        f"Cannot adopt global condition(s) {unbacked!r} on `#{cid}` without aligned "
-                        f"canonical (`status='valid'`, `scope='global'`) measurements and zero failed rows "
-                        f"(canonical adoptable conditions: {sorted(adoptable)!r}); pass "
-                        "`adopted_conditions=[]` for non-scalar or stepping-stone wins."
-                    )
-            if is_accept and active_req.conclusion_validator is not None:
-                item = cand_item or pool.get(cid, viewer="checker")
-                try:
-                    active_req.conclusion_validator(item, adopted, True, verdict.reason)
-                except ValueError as error:
-                    raise ToolError(str(error)) from error
-            normalized_verdicts.append(
-                verdict.model_copy(
-                    update={
-                        "exploration_item_id": cid,
-                        "rejection_kind": effective_kind,
-                        "adopted_conditions": adopted,
-                    }
-                )
-            )
-
-        if check.stop_confirmation is not None:
-            if not any(
-                v.outcome == "accept"
-                or (
-                    v.outcome is None
-                    and v.approved
-                    and active_req.specs[v.exploration_item_id].publish
-                )
-                for v in normalized_verdicts
-            ):
+            if verdict.outcome == "accept" and verdict.next_step != "select_direction":
                 raise ToolError(
-                    "Cannot confirm `stop_confirmation` when no candidate was approved for acceptance."
+                    f"Candidate #{cid} has outcome='accept', so next_step must be 'select_direction'."
                 )
-            rev = (
-                self.workflow.attached_parent.task.current_task
-                if self.workflow.attached_parent is not None
-                else self.workflow.task.current_task
+            if verdict.outcome == "retire" and verdict.next_step == "work":
+                raise ToolError(
+                    f"Candidate #{cid} has outcome='retire'; route next_step to "
+                    "'select_direction' or 'study' (use outcome='revise' to keep working on it)."
+                )
+            if verdict.outcome == "revise" and verdict.next_step == "select_direction":
+                raise ToolError(
+                    f"Candidate #{cid} has outcome='revise'; route next_step to 'work' or 'study'."
+                )
+            if verdict.outcome == "accept":
+                item = pool.get(cid, viewer="checker")
+                if not spec.is_baseline:
+                    cand_dir = pool.item_directory(cid, item.name)
+                    rep_file = cand_dir / EXPERIMENT_REPORT_FILENAME
+                    if rep_file.is_file():
+                        try:
+                            ExperimentReportSubmission.model_validate_json(
+                                rep_file.read_text(encoding="utf-8")
+                            )
+                        except (OSError, ValueError) as rep_err:
+                            raise ToolError(
+                                f"Cannot approve `#{cid}`: `{rep_file}` failed validation ({rep_err})."
+                            ) from rep_err
+                if active_req.conclusion_validator is not None:
+                    try:
+                        active_req.conclusion_validator(
+                            item,
+                            list(spec.requested_adopted_conditions),
+                            True,
+                            verdict.reason,
+                        )
+                    except ValueError as error:
+                        raise ToolError(str(error)) from error
+            normalized_verdicts.append(verdict.model_copy(update={"exploration_item_id": cid}))
+
+        rev = (
+            self.workflow.attached_parent.task.current_task
+            if self.workflow.attached_parent is not None
+            else self.workflow.task.current_task
+        )
+        allowed_stops = (
+            list(rev.task_submission.constraints.stop_conditions) if rev is not None else []
+        )
+        has_accepted_finish = any(
+            v.outcome == "accept" and active_req.specs[v.exploration_item_id].is_finish
+            for v in normalized_verdicts
+        )
+        if has_accepted_finish and allowed_stops and check.stop_confirmation is None:
+            raise ToolError(
+                "This task declares explicit `stop_conditions` "
+                f"({allowed_stops!r}); accepting an `is_finish=True` closeout candidate requires "
+                "verifying and supplying `stop_confirmation` (or returning `outcome='revise'` if "
+                "no stop condition is met yet)."
             )
-            allowed_stops = (
-                list(rev.task_submission.constraints.stop_conditions) if rev is not None else []
-            )
+        if check.stop_confirmation is not None:
+            if not any(v.outcome == "accept" for v in normalized_verdicts):
+                raise ToolError("Cannot confirm `stop_confirmation` without an accepted candidate.")
             if allowed_stops and check.stop_confirmation.stop_condition not in allowed_stops:
                 raise ToolError(
                     f"`stop_confirmation.stop_condition` must match one of {allowed_stops!r}."
                 )
+
+        # Persist feedback durably to disk so it is never lost and future re-reviews can reference it.
+        history_dir = self.workflow.workflow_runtime_directory / REVIEW_HISTORY_DIR_NAME
+        for verdict in normalized_verdicts:
+            await asyncio.to_thread(
+                persist_checker_verdict,
+                history_dir,
+                verdict,
+                checker_name=self.get_full_name(),
+                checker_model=self.agent_runtime.agent_config.model or "",
+            )
 
         active_req.verdict = PublicationCheck(
             verdicts=normalized_verdicts,
@@ -966,48 +766,129 @@ class CheckerAgent(BaseAgent):
         return {"recorded": True, "count": len(normalized_verdicts)}
 
 
-def write_candidate_author_claim_file(
+def _safe_node_token(exploration_id: str) -> str:
+    return "".join(ch if ch.isalnum() or ch in "-_." else "-" for ch in exploration_id) or "item"
+
+
+def persist_checker_verdict(
+    history_dir: Path,
+    verdict: PublicationVerdict,
+    *,
+    checker_name: str,
+    checker_model: str = "",
+) -> Path:
+    """Atomically append one durable verdict record to `<history_dir>/node-<id>.jsonl`."""
+    history_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    path = (history_dir / f"node-{_safe_node_token(verdict.exploration_item_id)}.jsonl").resolve()
+    with _VERDICT_APPEND_LOCK:
+        prior = load_prior_checker_verdicts(history_dir, verdict.exploration_item_id)
+        row = {
+            "round": len(prior) + 1,
+            "timestamp_utc": datetime.now(UTC).isoformat(),
+            "checker": checker_name,
+            "model": checker_model,
+            "outcome": verdict.outcome,
+            "next_step": verdict.next_step,
+            "feedback": verdict.feedback,
+            "reason": verdict.reason,
+        }
+        encoded = (json.dumps(row, ensure_ascii=False) + "\n").encode("utf-8")
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        try:
+            os.write(fd, encoded)
+        finally:
+            os.close(fd)
+    return path
+
+
+def load_prior_checker_verdicts(
+    history_dir: Path,
+    exploration_id: str,
+) -> list[dict[str, object]]:
+    """Load persisted prior Checker rounds for `exploration_id` in chronological order."""
+    path = history_dir / f"node-{_safe_node_token(exploration_id)}.jsonl"
+    if not path.is_file():
+        return []
+    rows: list[dict[str, object]] = []
+    with suppress(OSError, UnicodeError):
+        for raw_line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+            stripped = raw_line.strip()
+            if not stripped:
+                continue
+            with suppress(ValueError):
+                parsed = json.loads(stripped)
+                if isinstance(parsed, dict):
+                    rows.append(parsed)
+    return rows
+
+
+def _write_prior_checker_feedback_file(
+    history_dir: Path,
+    *,
+    exploration_id: str,
+    extra_feedback: Sequence[str] = (),
+) -> Path | None:
+    """Write a post-inspection Markdown summary of prior Checker rounds when re-reviewing a node."""
+    prior_rows = load_prior_checker_verdicts(history_dir, exploration_id)
+    extra_clean = [note.strip() for note in extra_feedback if note and note.strip()]
+    if not prior_rows and not extra_clean:
+        return None
+    lines = [
+        f"# Prior Checker Review History for Candidate #{exploration_id}",
+        "",
+        "Open this file only after inspecting the current code and raw artifacts directly.",
+        "Use it to keep standards consistent across review rounds and avoid ping-ponging the Explorer.",
+    ]
+    for row in prior_rows:
+        lines.extend(
+            [
+                "",
+                f"## Round {row.get('round', '?')} ({row.get('outcome', '')} -> {row.get('next_step', '')})",
+                f"- Feedback given to Explorer: {row.get('feedback', '')}",
+                f"- Firsthand basis: {row.get('reason', '')}",
+            ]
+        )
+    if extra_clean:
+        lines.extend(["", "## Additional Prior Review Notes", *[f"- {n}" for n in extra_clean]])
+    out_path = (history_dir / f"node-{_safe_node_token(exploration_id)}-prior.md").resolve()
+    write_private_text(out_path, "\n".join(lines).rstrip() + "\n")
+    return out_path
+
+
+def _write_candidate_author_claim_file(
     claims_dir: Path,
     *,
     spec: PublicationCandidateSpec,
     item: ExplorationItem,
     agent_name: str = "checker",
 ) -> Path:
-    """Persist untrusted author claim headline and post-run causal notes to disk outside Turn 1."""
+    """Persist untrusted author plan, expectation, and claim text outside Screen-1."""
     safe_agent = (
         "".join(ch if ch.isalnum() or ch in "-_." else "-" for ch in agent_name) or "checker"
     )
-    safe_id = "".join(ch if ch.isalnum() or ch in "-_." else "-" for ch in spec.exploration_id)
-    claim_path = (claims_dir / f"candidate-{safe_agent}-{safe_id or 'item'}.md").resolve()
+    claim_path = (
+        claims_dir / f"candidate-{safe_agent}-{_safe_node_token(spec.exploration_id)}.md"
+    ).resolve()
     sections = [
-        f"# Untrusted Author Submission to Falsify: Candidate `#{spec.exploration_id}` (`{item.name}`)",
+        f"# Untrusted Author Plan, Expectation & Claims to Reconcile: Candidate #{spec.exploration_id} ({item.name})",
         "",
-        "Treat every statement below as an author hypothesis to test against complete source modules, "
-        "raw `artifacts/`, and independent probe/holdout runs.",
+        f"Submission intent: {spec.effective_intent}",
         "",
-        "## Author Claim Headline",
+        "## Author Original Plan & Expectation",
+        item.description.strip() or "(none supplied)",
+        *(
+            ["", "## Stated Expected Outcome", item.expected_outcome.strip()]
+            if (getattr(item, "expected_outcome", None) or "").strip()
+            else []
+        ),
+        "",
+        "## Author Claim Summary",
         spec.author_claim_headline.strip() or "(none supplied)",
     ]
     if item.causal_notes.strip():
-        sections.extend(
-            [
-                "",
-                "## Author Post-Run Causal Notes",
-                item.causal_notes.strip(),
-            ]
-        )
+        sections.extend(["", "## Author Causal Notes", item.causal_notes.strip()])
     write_private_text(claim_path, "\n".join(sections).rstrip() + "\n")
     return claim_path
-
-
-def collect_shared_reference_frame_paths(target_dir: Path) -> list[tuple[str, Path]]:
-    """Return `(label, resolved_path)` pairs for existing reference-frame files (root or legacy `shared/`)."""
-    found: list[tuple[str, Path]] = []
-    for label, filename in SHARED_REFERENCE_FRAME_SPECS:
-        candidate = resolve_session_brief_path(target_dir, filename)
-        if candidate.is_file():
-            found.append((label, candidate.resolve()))
-    return found
 
 
 def provision_verification_workspace(
@@ -1028,7 +909,6 @@ def provision_verification_workspace(
 
 
 def _extract_path_candidates_from_mapping(payload: dict[str, object]) -> list[str]:
-    """Extract plausible file-path strings from a tool-call input dictionary."""
     found: list[str] = []
     for key in (
         "path",
@@ -1053,80 +933,24 @@ def extract_inspected_file_clues(
     *,
     limit: int = _MAX_TIMEOUT_FILE_CLUES,
 ) -> tuple[str, ...]:
-    """Scan active Checker JSONL transcripts for read/inspect file path clues without raising on bad lines."""
+    """Scan active Checker JSONL transcripts for read/inspect file path clues."""
     clues: list[str] = []
     seen: set[str] = set()
-
-    def _record_clue(raw: str) -> None:
-        cleaned = raw.strip()
-        if cleaned and cleaned not in seen and len(clues) < limit:
-            seen.add(cleaned)
-            clues.append(cleaned)
-
-    def _inspect_tool_call(name: str, args: object) -> None:
+    for name, args in iter_transcript_tool_calls(transcript_paths):
+        if len(clues) >= limit:
+            break
         low_name = name.strip().lower().rsplit(".", 1)[-1].rsplit(":", 1)[-1]
         if low_name not in READ_TOOL_TOKENS:
-            return
+            continue
         if isinstance(args, str):
             try:
                 args = json.loads(args)
             except ValueError:
-                return
+                continue
         if isinstance(args, dict):
             for candidate in _extract_path_candidates_from_mapping(args):
-                _record_clue(candidate)
-
-    for tx_path in transcript_paths:
-        if len(clues) >= limit:
-            break
-        try:
-            text = tx_path.read_text(encoding="utf-8", errors="replace")
-        except OSError as error:
-            logger.warning(
-                "Could not read Checker transcript {} for timeout clues: {}", tx_path, error
-            )
-            continue
-        for raw_line in text.splitlines():
-            if len(clues) >= limit:
-                break
-            stripped = raw_line.strip()
-            if not stripped.startswith("{"):
-                continue
-            try:
-                entry = json.loads(stripped)
-            except ValueError:
-                continue
-            if not isinstance(entry, dict):
-                continue
-            # Handle Codex function_call / tool_call top-level entries.
-            if entry.get("type") in {"function_call", "tool_call"} and isinstance(
-                entry.get("name"), str
-            ):
-                _inspect_tool_call(entry["name"], entry.get("arguments") or entry.get("input"))
-            # Handle Antigravity TOOL_CALL / step_update entries.
-            for tool_obj_key in ("toolCall", "tool_info", "payload"):
-                tool_obj = entry.get(tool_obj_key)
-                if isinstance(tool_obj, dict) and isinstance(tool_obj.get("name"), str):
-                    _inspect_tool_call(
-                        tool_obj["name"],
-                        tool_obj.get("parameters")
-                        or tool_obj.get("arguments")
-                        or tool_obj.get("input"),
-                    )
-            # Handle Claude / Pi assistant message content blocks.
-            msg = entry.get("message")
-            blocks = msg.get("content") if isinstance(msg, dict) else entry.get("content")
-            if isinstance(blocks, list):
-                for block in blocks:
-                    if not isinstance(block, dict):
-                        continue
-                    if block.get("type") in {
-                        "tool_use",
-                        "toolCall",
-                        "function_call",
-                    } and isinstance(block.get("name"), str):
-                        _inspect_tool_call(
-                            block["name"],
-                            block.get("input") or block.get("arguments"),
-                        )
+                cleaned = candidate.strip()
+                if cleaned and cleaned not in seen and len(clues) < limit:
+                    seen.add(cleaned)
+                    clues.append(cleaned)
     return tuple(clues)
