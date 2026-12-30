@@ -1,11 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Task-layer `TaskDefaultWorkflow` uniting declarative small-step state graphs, Stigmergy, and overlays.
+"""Task-layer `TaskDefaultWorkflow` uniting declarative small-step state graphs and Stigmergy.
 
 Preserves the public Custom Workflow SDK (`docs/workflows.md`), SQLite/JSON storage schemas,
-`Work progress` TUI `team_graph_metadata()`, `forersi run/attach/standby/resume/stop/--reference`,
-and `<session>/runtime/.workflow-switch` with `<1ms` automatic fault rollback:
+`Work progress` TUI `team_graph_metadata()`, and `forersi run/attach/standby/resume/stop/--reference`:
 
     Coordinator (submit_task)
         --> ExplorerPoolDriver (EXPLORER_STATE_GRAPH slots)
@@ -18,21 +17,14 @@ and `<session>/runtime/.workflow-switch` with `<1ms` automatic fault rollback:
 from __future__ import annotations
 
 import asyncio
-import json
 import os
 import re
 import sqlite3
 import sys
-import traceback
-import weakref
-from collections.abc import Callable, Coroutine, Mapping, Sequence
+from collections.abc import Coroutine, Mapping, Sequence
 from contextlib import suppress
 from pathlib import Path
 from typing import Any, ClassVar, Literal, cast
-
-from jinja2 import TemplateError
-from loguru import logger
-from mcp.server.mcpserver.exceptions import ToolError
 
 from forersi.agent_runtimes import canonical_harness_name
 from forersi.agent_runtimes.tools.tool_mcp import AgentTool
@@ -48,12 +40,7 @@ from forersi.reporting import (
     group_measurements,
 )
 from forersi.sessions.location import (
-    PORTABLE_ACTIVE_WORKFLOW_DIR_NAME,
-    PORTABLE_WORKFLOW_DIR_NAME,
     read_session_workflow_record,
-    rebase_session_internal_path,
-    resolve_archived_workflow_source,
-    resolve_local_workflow_spec_dir,
 )
 from forersi.utils.prompt_renderer import render_prompt_from_dirs
 from forersi.workflow_runtimes import HandoffSection
@@ -97,17 +84,8 @@ from forersi.workflow_runtimes.handoffs.turn_errors import (
     archive_and_reset_git_workspace,
     snapshot_git_workspace_patch,
 )
-from forersi.workflow_runtimes.knowledge.resolver import (
-    snapshot_session_knowledge,
-)
 from forersi.workflow_runtimes.knowledge.shared_docs import (
     NETWORK_REACHABILITY_ENV_VAR,
-)
-from forersi.workflow_runtimes.knowledge.skills import snapshot_session_skills
-from forersi.workflow_runtimes.loader import (
-    append_workflow_transition_history,
-    archive_prior_session_workflow,
-    evict_dynamic_workflow_package,
 )
 from forersi.workflow_runtimes.monitoring.budget_pacing import (
     resolve_effective_session_budget_and_usage,
@@ -115,7 +93,6 @@ from forersi.workflow_runtimes.monitoring.budget_pacing import (
 from forersi.workflow_runtimes.monitoring.member_snapshot import build_saved_member_state_entry
 from forersi.workflow_runtimes.monitoring.sidebar_panes import sync_workflow_sidebar_panes
 from forersi.workflow_runtimes.types import WorkflowState
-from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 from forersi.workflow_runtimes.workspaces.change_summary import (
     collect_workspace_file_deltas,
     collect_workspace_numstat_lines,
@@ -148,39 +125,17 @@ from .experimenter_driver import (
     clear_eval_cleanup_marker,
 )
 from .explorer_driver import ExplorerPoolDriver
-from .overlay import (
-    ACTIVE_WORKFLOW_STATE_NAME,
-    HOT_SWITCH_INCOMPATIBLE_OVERRIDES,
-    MAX_OVERLAY_FALLBACK_STACK,
-    OVERLAY_HOOK_RUNTIME_ERRORS,
-    WORKFLOW_SWITCH_REQUEST_NAME,
-    WorkflowOverlay,
-    WorkflowValidationError,
-    compile_workflow_overlay,
-    find_hot_switch_incompatible_overrides,
-    normalize_team_role_allocations,
-    write_active_workflow_state,
-)
 from .state_machine import CheckIntent, ExperimenterStep, ExplorerSlot, ExplorerStep
 from .tools import CoordinatorAgent, ExperimenterAgent, ExplorerAgent
 
 __all__ = [
-    "HOT_SWITCH_INCOMPATIBLE_OVERRIDES",
     "TaskDefaultWorkflow",
-    "WorkflowOverlay",
     "WorkflowValidationError",
-    "find_hot_switch_incompatible_overrides",
 ]
 
-OVERLAY_COMPILE_ERRORS = (
-    ImportError,
-    OSError,
-    RuntimeError,
-    SyntaxError,
-    TemplateError,
-    TypeError,
-    ValueError,
-)
+
+class WorkflowValidationError(ValueError):
+    """Intentional workflow submission rejection raised by `validate_*` hooks."""
 
 
 class TaskDefaultWorkflow(TaskPoolWorkflow):
@@ -218,7 +173,6 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         *,
         cache_directory: Path | None = None,
     ) -> None:
-        self.node_overlays: dict[str, WorkflowOverlay | None] = {}
         super().__init__(config, session_directory, cache_directory=cache_directory)
         self.operator_intent_path = (
             self.session_directory / self.OPERATOR_INTENT_FILENAME
@@ -246,12 +200,6 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         )
 
         self.explorer_quota_cap: int | None = type(self).explorer_quota_cap
-        self.host_workflow: TaskDefaultWorkflow = self
-        self.active_overlay: WorkflowOverlay | None = None
-        self.overlay_fallback_stack: list[WorkflowOverlay] = []
-        self.rolled_back_overlays: weakref.WeakSet[type[TaskDefaultWorkflow]] = weakref.WeakSet()
-        self.syncing_overlay_team = False
-        self.overlay_resync_task: asyncio.Task[None] | None = None
 
         self.checker_sidecar = AttachedCheckerSidecar(
             self,
@@ -284,7 +232,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
 
         Execution flow:
             restore_saved_state (if resume/standby) --> start Coordinator
-                --> spawn stop/resume/.workflow-switch/report watchers + receive_task
+                --> spawn stop/resume/report watchers + receive_task
                 --> wait_until_active & TaskRevision ready --> sync hardware units & start clock
                 --> run ExplorerSlot loops + Experimenter workers + Watchdog sidecar + extra workers
                 --> on stop signal or worker fault: cancel workers & close Checker sidecar
@@ -319,7 +267,6 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
 
         self.subflow_tasks.create_task(self.watch_stop_requests())
         self.subflow_tasks.create_task(self.watch_resume_requests())
-        self.subflow_tasks.create_task(self.watch_workflow_switches())
         self.subflow_tasks.create_task(self.publish_task_reports())
         if self.is_resident_coordinator_enabled():
             receive_task_worker = (
@@ -647,20 +594,13 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         return WorkflowState.STOPPED if task_stop.cause == "operator" else None
 
     async def close_workflow(self) -> None:
-        """Close `Task` submission intake, wake pool monitors, and drain sidecars/overlay tasks."""
+        """Close `Task` submission intake, wake pool monitors, and drain attached sidecars."""
         self.watchdog_wake.set()
         concluding_completed = self.is_concluding_as_completed()
-
-        async def _close_overlay_resync() -> None:
-            if self.overlay_resync_task is not None and not self.overlay_resync_task.done():
-                await drain_tasks_uncancelled((self.overlay_resync_task,), cancel=True)
-            self.overlay_resync_task = None
-
         await run_teardown_sequence(
             lambda: self.knowledge_live_sidecar.close(completed=concluding_completed),
             lambda: self.checker_sidecar.close(completed=concluding_completed),
             super().close_workflow,
-            _close_overlay_resync,
         )
 
     @classmethod
@@ -696,15 +636,6 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
     # ------------------------------------------------------------------
     # Read-only session, quota, TUI, telemetry, and briefing queries
     # ------------------------------------------------------------------
-
-    @staticmethod
-    def workflow_switch_request_path(session_directory: Path) -> Path:
-        """Return `<session>/runtime/.workflow-switch`."""
-        return WorkflowRunner.runtime_directory(session_directory) / WORKFLOW_SWITCH_REQUEST_NAME
-
-    def active_workflow_state_path(self) -> Path:
-        """Return `<session>/runtime/active_workflow.json`."""
-        return WorkflowRunner.runtime_directory(self.session_directory) / ACTIVE_WORKFLOW_STATE_NAME
 
     @property
     def active_pool_workspace_id(self) -> str | None:
@@ -1330,40 +1261,12 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         return [r for _, r in ranked]
 
     def active_workflow_source(self) -> str:
-        """Return active workflow spec or mounted overlay path governing newly created nodes."""
-        overlay = self.dispatch_overlay(self.active_overlay)
-        return str(overlay.package_dir) if overlay is not None else str(self.config.workflow_name)
+        """Return active workflow spec governing newly created nodes."""
+        return str(self.config.workflow_name)
 
     def active_prompts_dirs(self) -> tuple[Path, ...]:
-        """Return active prompt directories (overlay-first when mounted)."""
-        overlay = self.dispatch_overlay(self.active_overlay)
-        return (
-            overlay.prompts_dirs
-            if overlay is not None
-            else tuple(Path(p).resolve() for p in self.prompts_dirs)
-        )
-
-    def overlay_for_node(self, exploration_id: str | None) -> WorkflowOverlay | None:
-        """Return pinned `WorkflowOverlay` for `exploration_id`, or `self.active_overlay`."""
-        if self is not self.host_workflow:
-            return None
-        if exploration_id and exploration_id in self.node_overlays:
-            pinned = self.node_overlays[exploration_id]
-            if pinned is None:
-                return None
-            if pinned.workflow_cls not in self.rolled_back_overlays:
-                return pinned
-        return self.dispatch_overlay(self.active_overlay)
-
-    def dispatch_overlay(self, overlay: WorkflowOverlay | None) -> WorkflowOverlay | None:
-        """Return `overlay` on the host workflow, or `None` inside `super()` delegate calls."""
-        if (
-            overlay is None
-            or self is not self.host_workflow
-            or overlay.workflow_cls in self.rolled_back_overlays
-        ):
-            return None
-        return overlay
+        """Return active prompt directories for this workflow."""
+        return tuple(Path(p).resolve() for p in self.prompts_dirs)
 
     def default_compaction_reanchor_paths(self, target_agent: BaseAgent) -> tuple[Path, ...]:
         """Return built-in Stigmergy priority paths (excluding inline `operator_intent.md`) after compaction."""
@@ -1385,7 +1288,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         return tuple(priority)
 
     # ------------------------------------------------------------------
-    # State mutations, checkpointing, Watchdog actions, and `.workflow-switch`
+    # State mutations, checkpointing, and Watchdog actions
     # ------------------------------------------------------------------
 
     def live_protected_workspace_ids(self) -> set[str]:
@@ -1630,8 +1533,6 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             with suppress(FileNotFoundError):
                 if self.exploration_pool.get(BASELINE_ID).status == "mature":
                     self.checkpoint.baseline_settled = True
-        self.restore_active_workflow_overlay()
-        self.restore_pinned_node_overlays()
         self.sync_exploration_policy_from_revision()
         self.experiments.restore_from_checkpoint()
         self.explorers.restore_from_checkpoint()
@@ -1639,11 +1540,6 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             self.workgroups.ensure(EXPLORERS_WORKGROUP_NAME)
         if self.experiments.saved_agent_names:
             self.workgroups.ensure(EXPERIMENTERS_WORKGROUP_NAME)
-
-    def request_report_refresh(self) -> None:
-        """Prune settled node workflow pins and wake the background `report.md` publisher."""
-        self.prune_settled_node_overlays()
-        super().request_report_refresh()
 
     async def relay_operator_intent_update(
         self,
@@ -2307,549 +2203,43 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             "updated_role_quotas": updated_quotas,
         }
 
-    def restore_active_workflow_overlay(self) -> None:
-        """Restore `self.active_overlay` (and prior fallback entry) from `<session>/runtime/active_workflow.json` on resume."""
-        state_path = self.active_workflow_state_path()
-        if not state_path.is_file():
-            return
-        try:
-            payload = json.loads(state_path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeError, json.JSONDecodeError):
-            return
-        if not isinstance(payload, Mapping):
-            return
-
-        status = str(payload.get("status") or "").strip()
-        if status == "active":
-            raw_target = str(payload.get("workflow_dir") or "").strip()
-        elif status in ("rolled_back", "rejected"):
-            raw_target = str(payload.get("fallback_dir") or "").strip()
-        else:
-            return
-        if not raw_target:
-            return
-
-        saved_host_spec = str(payload.get("host_workflow_spec") or "").strip()
-        current_host_spec = str(self.config.workflow_name).strip()
-        launch_dir = resolve_local_workflow_spec_dir(current_host_spec)
-        saved_host_dir = (
-            resolve_local_workflow_spec_dir(
-                rebase_session_internal_path(saved_host_spec, self.session_directory)
-            )
-            if saved_host_spec
-            else None
-        )
-        is_portable_launch = (
-            launch_dir is not None and launch_dir.name == PORTABLE_WORKFLOW_DIR_NAME
-        )
-        saved_record_spec = ""
-        record_file = self.runtime_directory / WorkflowConfig.SESSION_RECORD_NAME
-        if record_file.is_file():
-            with suppress(OSError, UnicodeError, json.JSONDecodeError):
-                rec = json.loads(record_file.read_text(encoding="utf-8"))
-                if isinstance(rec, Mapping):
-                    saved_record_spec = str(rec.get("workflow_spec") or "").strip()
-        is_default_builtin_config = (
-            current_host_spec == self.workflow_name and saved_record_spec == saved_host_spec
-        )
-        if (
-            saved_host_spec
-            and current_host_spec != saved_host_spec
-            and not is_portable_launch
-            and not is_default_builtin_config
-            and (
-                launch_dir is None
-                or saved_host_dir is None
-                or launch_dir.resolve() != saved_host_dir.resolve()
-            )
-        ):
-            return
-
-        target_dir = resolve_saved_overlay_directory(
-            self.session_directory,
-            raw_target,
-            allow_portable_active=(status == "active"),
-        )
-        if target_dir is None or (
-            launch_dir is not None and target_dir.resolve() == launch_dir.resolve()
-        ):
-            return
-
-        try:
-            overlay = compile_workflow_overlay(self, target_dir.resolve())
-        except OVERLAY_COMPILE_ERRORS as error:
-            logger.warning(
-                "Skipping unresolvable saved active workflow overlay {}: {}",
-                target_dir,
-                error,
-            )
-            return
-
-        if status == "active":
-            raw_prev = str(payload.get("previous_workflow_dir") or "").strip()
-            if raw_prev:
-                prev_dir = resolve_saved_overlay_directory(
-                    self.session_directory,
-                    raw_prev,
-                    allow_portable_active=False,
-                )
-                if (
-                    prev_dir is not None
-                    and prev_dir.resolve() != overlay.package_dir
-                    and (launch_dir is None or prev_dir.resolve() != launch_dir.resolve())
-                ):
-                    with suppress(*OVERLAY_COMPILE_ERRORS):
-                        self.overlay_fallback_stack.append(
-                            compile_workflow_overlay(self, prev_dir.resolve())
-                        )
-
-        self._snapshot_overlay_packages(overlay)
-        self.active_overlay = overlay
-        self.apply_active_overlay_assets()
-
-    def restore_pinned_node_overlays(self) -> None:
-        """Reconstruct `self.node_overlays` from `ExplorationItem.workflow_source` on resume."""
-        current_source = self.active_workflow_source()
-        root_source = str(self.config.workflow_name)
-        cached_by_dir: dict[Path, WorkflowOverlay] = {}
-        for item in self.exploration_pool.list():
-            eid = item.exploration_id
-            src = item.workflow_source
-            if not eid or item.status not in ACTIVE_EXPLORATION_STATUSES:
-                continue
-            if not src or src == current_source:
-                continue
-            if src == root_source:
-                self.node_overlays[eid] = None
-                continue
-            src_path = Path(rebase_session_internal_path(src, self.session_directory)).expanduser()
-            if src_path.is_file() and src_path.name == "workflow.py":
-                src_path = src_path.parent
-            if not src_path.is_dir():
-                archived = resolve_archived_workflow_source(self.session_directory, src)
-                if archived is None:
-                    continue
-                src_path = archived
-            resolved = src_path.resolve()
-            if resolved not in cached_by_dir:
-                try:
-                    cached_by_dir[resolved] = compile_workflow_overlay(self, resolved)
-                except OVERLAY_COMPILE_ERRORS as error:
-                    logger.warning(
-                        "Skipping unresolvable pinned node overlay {} for #{}: {}",
-                        resolved,
-                        eid,
-                        error,
-                    )
-            if resolved in cached_by_dir:
-                self.node_overlays[eid] = cached_by_dir[resolved]
-
-    def pin_node_workflow(self, exploration_id: str) -> None:
-        """Pin the active workflow overlay onto `exploration_id` so in-flight rules stay consistent."""
-        self.prune_settled_node_overlays()
-        if exploration_id:
-            self.node_overlays.setdefault(exploration_id, self.active_overlay)
-
-    def prune_settled_node_overlays(self) -> None:
-        """Drop settled node pins and evict unused dynamic overlays."""
-        if not self.node_overlays:
-            return
-        dropped_list: list[WorkflowOverlay] = []
-        for eid in tuple(self.node_overlays):
-            try:
-                settled = self.exploration_pool.get(eid).status not in ACTIVE_EXPLORATION_STATUSES
-            except FileNotFoundError:
-                settled = True
-            if settled and (dropped := self.node_overlays.pop(eid, None)) is not None:
-                dropped_list.append(dropped)
-        for dropped in dropped_list:
-            self.evict_overlay_if_unused(dropped)
-
-    def evict_overlay_if_unused(self, overlay: WorkflowOverlay | None) -> None:
-        """Evict `overlay`'s dynamic `sys.modules` entry once unreferenced."""
-        if overlay is None:
-            return
-        referenced: set[type[TaskDefaultWorkflow]] = set()
-        if self.active_overlay is not None:
-            referenced.add(self.active_overlay.workflow_cls)
-        for stacked in self.overlay_fallback_stack:
-            referenced.add(stacked.workflow_cls)
-        for pinned in self.node_overlays.values():
-            if pinned is not None:
-                referenced.add(pinned.workflow_cls)
-        if overlay.workflow_cls not in referenced:
-            evict_dynamic_workflow_package(
-                overlay.workflow_cls,
-                force=False,
-                ignore_referrers=(overlay, overlay.delegate),
-            )
-
-    async def activate_workflow_directory(self, candidate_dir: Path) -> WorkflowOverlay:
-        """Hot-switch this live session to `candidate_dir` while pinning in-flight nodes.
-
-        Called directly or by `watch_workflow_switches` on `<session>/runtime/.workflow-switch`.
-
-        Hot-switch & rollback flow:
-            compile_workflow_overlay(candidate_dir)
-                --> archive prior workflow snapshot + pin in-flight nodes to prior overlay
-                --> push prior active_overlay onto fallback stack (max 3) & mount new overlay
-                --> apply_active_overlay_assets() + write active_workflow.json + sync_live_overlay_team()
-                --> [on subsequent hook/template fault]: rollback_overlay() in <1ms to fallback stack
-        """
-        overlay = await asyncio.to_thread(compile_workflow_overlay, self, candidate_dir)
-        if overlay.resolved_extra_knowledge or overlay.resolved_extra_skills:
-            await asyncio.to_thread(self._snapshot_overlay_packages, overlay)
-        switched_at = round(self.task.elapsed_seconds, 3)
-        with suppress(OSError):
-            await asyncio.to_thread(
-                archive_prior_session_workflow,
-                self.session_directory,
-                overlay.package_dir,
-                action="hot_switch",
-                switched_at_elapsed_seconds=switched_at,
-            )
-        for item in self.exploration_pool.list():
-            if item.exploration_id and item.status in ACTIVE_EXPLORATION_STATUSES:
-                self.pin_node_workflow(item.exploration_id)
-
-        previous_dir = (
-            self.active_overlay.package_dir
-            if self.active_overlay is not None
-            and self.active_overlay.package_dir != overlay.package_dir
-            else None
-        )
-        if (
-            self.active_overlay is not None
-            and self.active_overlay.package_dir != overlay.package_dir
-        ):
-            self.overlay_fallback_stack.append(self.active_overlay)
-            while len(self.overlay_fallback_stack) > MAX_OVERLAY_FALLBACK_STACK:
-                dropped = self.overlay_fallback_stack.pop(0)
-                self.evict_overlay_if_unused(dropped)
-        self.active_overlay = overlay
-        self.apply_active_overlay_assets()
-        if not self.storage_abandoned:
-            await asyncio.to_thread(
-                write_active_workflow_state,
-                self.session_directory,
-                host_workflow_spec=str(self.config.workflow_name),
-                status="active",
-                workflow_dir=overlay.package_dir,
-                class_name=overlay.workflow_cls.__name__,
-                previous_dir=previous_dir,
-                switched_at_elapsed_seconds=switched_at,
-            )
-        await self.sync_live_overlay_team()
-        return overlay
-
-    async def watch_workflow_switches(self) -> None:
-        """Watch `<session>/runtime/.workflow-switch` for live workflow directory hot-switches."""
-        request_file = self.workflow_switch_request_path(self.session_directory)
-        while not self.shutting_down:
-            if request_file.is_file():
-                raw_target = ""
-                try:
-                    raw_target = request_file.read_text(encoding="utf-8", errors="replace").strip()
-                except OSError:
-                    raw_target = ""
-                finally:
-                    request_file.unlink(missing_ok=True)
-                if raw_target:
-                    try:
-                        await self.activate_workflow_directory(Path(raw_target))
-                    except OVERLAY_COMPILE_ERRORS as error:
-                        logger.warning("Rejected live workflow switch to {}: {}", raw_target, error)
-                        if not self.storage_abandoned:
-                            err_tb = traceback.format_exc()
-                            await asyncio.to_thread(
-                                write_active_workflow_state,
-                                self.session_directory,
-                                host_workflow_spec=str(self.config.workflow_name),
-                                status="rejected",
-                                workflow_dir=Path(raw_target).expanduser(),
-                                fallback_dir=(
-                                    self.active_overlay.package_dir if self.active_overlay else None
-                                ),
-                                error=err_tb,
-                                switched_at_elapsed_seconds=self.task.elapsed_seconds,
-                            )
-            await asyncio.sleep(WorkflowConfig.STOP_POLL_INTERVAL_SECONDS)
-
     def on_session_knowledge_refreshed(self) -> None:
-        """Sync `base_knowledge_roots`, active overlay assets, idle worker prompts, and `report.md`."""
+        """Sync `base_knowledge_roots` and refresh `report.md`."""
         self.base_knowledge_roots = self.effective_knowledge_roots() or tuple(
             Path(p).resolve() for p in self.knowledge_dirs
         )
         super().on_session_knowledge_refreshed()
-        if hasattr(self, "explorers"):
-            self.apply_active_overlay_assets()
-
-    def _snapshot_overlay_packages(self, overlay: WorkflowOverlay) -> None:
-        """Materialize pre-resolved overlay `knowledge` and `skills` into session snapshots."""
-        if overlay.resolved_extra_knowledge:
-            self.session_knowledge = snapshot_session_knowledge(
-                self.session_directory,
-                overlay.resolved_extra_knowledge,
-                additive=True,
-            )
-            self._sync_scheduler_available_knowledge()
-            self.base_knowledge_roots = (
-                self.effective_knowledge_roots() or self.base_knowledge_roots
-            )
-        if overlay.resolved_extra_skills:
-            self.session_skills = snapshot_session_skills(
-                self.session_directory,
-                overlay.resolved_extra_skills,
-                additive=True,
-            )
-            self._sync_scheduler_available_skills()
-
-    def apply_active_overlay_assets(self) -> None:
-        """Sync `knowledge_store.package_roots`, `explorer_quota_cap`, extra tools, and system prompts."""
-        overlay = self.active_overlay
-        if overlay is None:
-            self.knowledge_store.package_roots = self.base_knowledge_roots
-            cap = type(self).explorer_quota_cap
-        else:
-            self.knowledge_store.package_roots = tuple(
-                dict.fromkeys((*overlay.knowledge_dirs, *self.base_knowledge_roots))
-            )
-            raw_cap = getattr(overlay.workflow_cls, "explorer_quota_cap", None)
-            cap = (
-                raw_cap
-                if isinstance(raw_cap, int) and not isinstance(raw_cap, bool) and raw_cap >= 1
-                else None
-            )
-        self.explorer_quota_cap = cap
-        for member in (
-            *tuple(self.agent_scheduler.active_agents),
-            *tuple(self.agent_scheduler.dormant_agents),
-        ):
-            member.agent_runtime.skill_directories = member.mounted_skill_directories()
-            member.sync_extra_role_tools(self.extra_role_tools(member))
-            if isinstance(member, ExperimenterAgent) or (
-                isinstance(member, ExplorerAgent)
-                and (member.bound_slot is None or member.bound_slot.active_item_id is None)
-            ):
-                member.refresh_system_prompt()
-        self.explorers.wake_all()
-
-    async def sync_live_overlay_team(self) -> None:
-        """Re-apply `effective_team_roles` onto `AgentScheduler` and sidecars after hot-switch."""
-        current_rev = self.task.current_task
-        if current_rev is None or self.syncing_overlay_team:
-            return
-        self.syncing_overlay_team = True
-        try:
-            team = current_rev.task_submission.agent_team
-            effective_roles = await self.with_standby_harness_allocations(
-                self.effective_team_roles(team.roles),
-                constraints=current_rev.task_submission.constraints,
-            )
-            async with self.agent_scheduler.role_quota_update(
-                effective_roles,
-                auto_compact_tokens=team.effective_auto_compact_tokens,
-                elastic_slots=team.elastic_slots,
-            ):
-                pass
-            await self.checker_sidecar.ensure_ready_if_enabled(current_rev)
-            self.notify_knowledge_curation_progress()
-            self.ensure_worker_pool_capacity()
-            self.explorers.wake_all()
-            self.experiments.notify_queue()
-        finally:
-            self.syncing_overlay_team = False
-
-    def rollback_overlay(
-        self,
-        failed_overlay: WorkflowOverlay,
-        hook_name: str,
-        error: BaseException,
-    ) -> None:
-        """Roll back a faulting `WorkflowOverlay` in `<1ms` to the previous healthy version."""
-        _ = hook_name
-        tb = "".join(traceback.format_exception(type(error), error, error.__traceback__))
-        was_active = self.active_overlay is failed_overlay
-        self.rolled_back_overlays.add(failed_overlay.workflow_cls)
-        self.overlay_fallback_stack = [
-            c
-            for c in self.overlay_fallback_stack
-            if c.workflow_cls is not failed_overlay.workflow_cls
-        ]
-        for nid in [
-            eid
-            for eid, pinned in self.node_overlays.items()
-            if pinned is not None and pinned.workflow_cls is failed_overlay.workflow_cls
-        ]:
-            self.node_overlays.pop(nid, None)
-        if was_active:
-            next_overlay: WorkflowOverlay | None = None
-            while self.overlay_fallback_stack:
-                cand = self.overlay_fallback_stack.pop()
-                if cand.workflow_cls not in self.rolled_back_overlays:
-                    next_overlay = cand
-                    break
-            self.active_overlay = next_overlay
-            self.apply_active_overlay_assets()
-            if not self.syncing_overlay_team and not self.shutting_down and self.task.current_task:
-                with suppress(RuntimeError):
-                    loop = asyncio.get_running_loop()
-                    if self.overlay_resync_task is None or self.overlay_resync_task.done():
-                        self.overlay_resync_task = loop.create_task(self.sync_live_overlay_team())
-            fallback_target = self.active_overlay.package_dir if self.active_overlay else None
-            switched_at = round(self.task.elapsed_seconds, 3)
-            with suppress(OSError):
-                append_workflow_transition_history(
-                    self.session_directory,
-                    action="rollback",
-                    previous_workflow_spec=str(failed_overlay.package_dir),
-                    next_workflow_spec=(
-                        str(fallback_target) if fallback_target else str(self.config.workflow_name)
-                    ),
-                    switched_at_elapsed_seconds=switched_at,
-                )
-            if not self.storage_abandoned:
-                write_active_workflow_state(
-                    self.session_directory,
-                    host_workflow_spec=str(self.config.workflow_name),
-                    status="rolled_back",
-                    workflow_dir=failed_overlay.package_dir,
-                    class_name=failed_overlay.workflow_cls.__name__,
-                    fallback_dir=fallback_target,
-                    error=tb,
-                    switched_at_elapsed_seconds=switched_at,
-                    snapshot_portable=False,
-                )
-        evict_dynamic_workflow_package(failed_overlay.workflow_cls, force=True)
-
-    def invoke_overlay_hook(
-        self,
-        hook_name: str,
-        default_fn: Callable[..., Any],
-        *args: object,
-        overlay: WorkflowOverlay | None = None,
-        allow_validation_rejection: bool = False,
-        **kwargs: object,
-    ) -> Any:
-        """Invoke `hook_name` on `overlay`, rolling back in `<1ms` on unhandled runtime errors.
-
-        Intentional validation rejections raised as `WorkflowValidationError` (or `ToolError`) from
-        `validate_*` hooks (`allow_validation_rejection=True`) propagate to the calling MCP tool;
-        accidental `ValueError` exceptions (`json.JSONDecodeError`, `pydantic.ValidationError`, parse
-        faults) and `OVERLAY_HOOK_RUNTIME_ERRORS` trigger `<1ms` `rollback_overlay`.
-        """
-        target = self.dispatch_overlay(self.active_overlay if overlay is None else overlay)
-        if target is None:
-            return default_fn(*args, **kwargs)
-        candidate_fn = getattr(target.workflow_cls, hook_name, None)
-        root_fn = getattr(type(self), hook_name, None)
-        base_fn = getattr(TaskDefaultWorkflow, hook_name, None)
-        if not callable(candidate_fn) or candidate_fn is root_fn or candidate_fn is base_fn:
-            return default_fn(*args, **kwargs)
-        try:
-            return candidate_fn(target.delegate, *args, **kwargs)
-        except (WorkflowValidationError, ToolError) as error:
-            if allow_validation_rejection:
-                raise
-            self.rollback_overlay(target, hook_name, error)
-        except OVERLAY_HOOK_RUNTIME_ERRORS as error:
-            self.rollback_overlay(target, hook_name, error)
-        return default_fn(*args, **kwargs)
 
     # ------------------------------------------------------------------
     # Public Custom Workflow SDK hooks (`docs/workflows.md`)
     # ------------------------------------------------------------------
 
     def compaction_reanchor_paths(self, agent: BaseAgent) -> tuple[Path, ...]:
-        """Prioritize Stigmergy task requirements, profile, runbook, and frontier brief paths."""
+        """Prioritize Stigmergy task requirements, profile, runbook, and exploration map paths."""
         if agent.role_name == "Checker":
             return ()
-        overlay = self.dispatch_overlay(self.active_overlay)
-        if overlay is None:
-            return self.default_compaction_reanchor_paths(agent)
-        raw = self.invoke_overlay_hook(
-            "compaction_reanchor_paths",
-            self.default_compaction_reanchor_paths,
-            agent,
-            overlay=overlay,
-        )
-        if isinstance(raw, (str, bytes)) or not isinstance(raw, Sequence):
-            self.rollback_overlay(
-                overlay, "compaction_reanchor_paths", TypeError("Expected Sequence[Path]")
-            )
-            return self.default_compaction_reanchor_paths(agent)
-        return tuple(
-            Path(item) for item in raw if isinstance(item, (str, Path)) and Path(item).is_file()
-        )
+        return self.default_compaction_reanchor_paths(agent)
 
     def handoff_sections(self, agent: BaseAgent) -> tuple[HandoffSection, ...]:
         """Return task-pool Turn-1 handoff sections for non-blind roles."""
         if agent.role_name == "Checker":
             return ()
-        base_fn = super().handoff_sections
-        overlay = self.dispatch_overlay(self.active_overlay)
-        if overlay is None:
-            return base_fn(agent)
-        raw = self.invoke_overlay_hook(
-            "handoff_sections",
-            base_fn,
-            agent,
-            overlay=overlay,
-        )
-        if isinstance(raw, (str, bytes)) or not isinstance(raw, Sequence):
-            self.rollback_overlay(
-                overlay, "handoff_sections", TypeError("Expected Sequence[HandoffSection]")
-            )
-            return base_fn(agent)
-        return tuple(raw)  # type: ignore[arg-type]
+        return super().handoff_sections(agent)
 
     def effective_team_roles(
         self,
         roles: Mapping[str, Sequence[AgentAllocation]],
     ) -> dict[str, list[AgentAllocation]]:
         """Return non-entry team role allocations derived from `TaskSubmission.agent_team.roles`."""
-        base_roles = {
+        return {
             name: list(allocs)
             for name, allocs in roles.items()
             if name != CoordinatorAgent.role_name
         }
-        overlay = self.dispatch_overlay(self.active_overlay)
-        if overlay is None:
-            return base_roles
-        raw = self.invoke_overlay_hook(
-            "effective_team_roles",
-            lambda r: r,
-            base_roles,
-            overlay=overlay,
-        )
-        try:
-            return normalize_team_role_allocations(
-                raw,
-                allowed_roles={*self.agent_roles, *self.companion_role_names},
-                required_role_names=self.required_team_role_names,
-                entry_role_name=CoordinatorAgent.role_name,
-            )
-        except (TypeError, ValueError) as error:
-            self.rollback_overlay(overlay, "effective_team_roles", error)
-            return base_roles
 
     def extra_role_tools(self, agent: BaseAgent) -> Sequence[AgentTool]:
         """Return workflow-injected extra MCP tools for `agent`."""
-        overlay = self.dispatch_overlay(self.active_overlay)
-        if overlay is None:
-            return super().extra_role_tools(agent)
-        raw = self.invoke_overlay_hook(
-            "extra_role_tools",
-            super().extra_role_tools,
-            agent,
-            overlay=overlay,
-        )
-        if isinstance(raw, (str, bytes)) or not isinstance(raw, Sequence):
-            self.rollback_overlay(
-                overlay, "extra_role_tools", TypeError("Expected Sequence[AgentTool]")
-            )
-            return super().extra_role_tools(agent)
-        return tuple(tool for tool in raw if callable(tool))
+        return super().extra_role_tools(agent)
 
     def extra_subflow_workers(
         self,
@@ -2884,16 +2274,6 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             raise WorkflowValidationError(
                 f"Declared `code_workspace_path` does not exist on disk: `{submission.code_workspace_path}`."
             )
-        overlay = self.dispatch_overlay(self.active_overlay)
-        if overlay is not None:
-            self.invoke_overlay_hook(
-                "validate_direction_submission",
-                lambda _s, _r: None,
-                submission,
-                effective_record,
-                overlay=overlay,
-                allow_validation_rejection=True,
-            )
 
     def validate_exploration_submission(
         self,
@@ -2903,7 +2283,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         experiment_spec: str | None,
         evaluation_mode: EvaluationMode | None,
     ) -> None:
-        """Validate physical submission contracts and dispatch optional workflow-overlay hooks."""
+        """Validate physical submission contracts before queuing an experiment."""
         effective_record = (
             render_exploration_record_markdown(item) if record_markdown is None else record_markdown
         )
@@ -2918,18 +2298,6 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         ):
             raise WorkflowValidationError(
                 "Pass concrete evaluation flags/invariants in `experiment_spec` or declare `target_metrics` before queuing an experiment."
-            )
-        overlay = self.overlay_for_node(item.exploration_id)
-        if overlay is not None:
-            self.invoke_overlay_hook(
-                "validate_exploration_submission",
-                lambda *_a, **_kw: None,
-                item,
-                overlay=overlay,
-                allow_validation_rejection=True,
-                record_markdown=effective_record,
-                experiment_spec=experiment_spec,
-                evaluation_mode=evaluation_mode,
             )
 
     def validate_experiment_report(
@@ -2955,16 +2323,6 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                 raise WorkflowValidationError(
                     f"Candidate workspace `{item.code_workspace_path}` is missing on disk for `'valid'` report submission."
                 )
-        overlay = self.overlay_for_node(item.exploration_id)
-        if overlay is not None:
-            self.invoke_overlay_hook(
-                "validate_experiment_report",
-                lambda _i, _r: None,
-                item,
-                report,
-                overlay=overlay,
-                allow_validation_rejection=True,
-            )
 
     def validate_conclusion_submission(
         self,
@@ -2977,6 +2335,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         conclusion_markdown: str | None = None,
     ) -> None:
         """Validate physical workspace and `'valid'`-measurement backing on conclusion or promotion submissions."""
+        _ = conclusion_markdown
         if not analysis_summary.strip():
             raise WorkflowValidationError(
                 "Provide a non-empty `analysis_summary` explaining the measured outcome or promotion basis."
@@ -3057,20 +2416,6 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                         f"Cannot adopt condition(s) {unbacked!r} on `#{item.exploration_id}` without canonical global `'valid'` measurements (and zero failed rows) "
                         f"(adoptable conditions: {sorted(adoptable)!r}); pass `adopted_conditions=[]` for stepping-stone promotions or run a valid evaluation first."
                     )
-        overlay = self.overlay_for_node(item.exploration_id)
-        if overlay is not None:
-            self.invoke_overlay_hook(
-                "validate_conclusion_submission",
-                lambda *_a, **_kw: None,
-                item,
-                overlay=overlay,
-                allow_validation_rejection=True,
-                action=action,
-                analysis_summary=analysis_summary,
-                adopted_conditions=adopted_conditions,
-                publish=publish,
-                conclusion_markdown=conclusion_markdown,
-            )
 
     def effective_sidebar_wait_target(
         self,
@@ -3145,18 +2490,9 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         }
 
     def active_prompt_context(self, exploration_id: str | None = None) -> dict[str, object]:
-        """Return active workflow and node-pinned overlay Jinja2 variables for `exploration_id`."""
-        overlay = self.overlay_for_node(exploration_id)
-        base_ctx = dict(self.extra_prompt_context())
-        if overlay is not None:
-            extra = self.invoke_overlay_hook(
-                "extra_prompt_context",
-                lambda: base_ctx,
-                overlay=overlay,
-            )
-            if isinstance(extra, Mapping):
-                base_ctx = {**base_ctx, **extra}
-        return base_ctx
+        """Return active workflow Jinja2 variables for `exploration_id`."""
+        _ = exploration_id
+        return dict(self.extra_prompt_context())
 
     def render_role_prompt(
         self,
@@ -3165,36 +2501,10 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         *,
         exploration_id: str | None = None,
     ) -> str:
-        """Render `template` across active or node-pinned prompt roots with `<1ms` fault rollback."""
-        overlay = self.overlay_for_node(exploration_id)
+        """Render `template` across `self.prompts_dirs` with merged workflow context."""
         merged: dict[str, object] = {
             **self.active_prompt_context(exploration_id),
             **(context or {}),
         }
         self._apply_coordinator_prompt_defaults(template, merged)
-        if overlay is not None:
-            try:
-                return render_prompt_from_dirs(template, overlay.prompts_dirs, merged)
-            except (TemplateError, TypeError, ValueError) as error:
-                self.rollback_overlay(overlay, f"render_role_prompt({template})", error)
         return render_prompt_from_dirs(template, self.prompts_dirs, merged)
-
-
-def resolve_saved_overlay_directory(
-    session_directory: Path,
-    raw_target: str,
-    *,
-    allow_portable_active: bool,
-) -> Path | None:
-    """Resolve a saved `active_workflow.json` directory across local, portable, or archived snapshots."""
-    rebased = rebase_session_internal_path(raw_target, session_directory)
-    resolved_dir = resolve_local_workflow_spec_dir(rebased)
-    if resolved_dir is not None:
-        return resolved_dir
-    if allow_portable_active:
-        portable_active = (
-            WorkflowRunner.runtime_directory(session_directory) / PORTABLE_ACTIVE_WORKFLOW_DIR_NAME
-        )
-        if (portable_active / "workflow.py").is_file():
-            return portable_active.resolve()
-    return resolve_archived_workflow_source(session_directory, raw_target)

@@ -102,8 +102,10 @@ if TYPE_CHECKING:
         SidecarKnowledgeSurveyWorkflow,
     )
     from forersi.workflows.sidecar.watchdog.workflow import SidecarWatchdogWorkflow
-    from forersi.workflows.task.default.overlay import WorkflowValidationError
-    from forersi.workflows.task.default.workflow import TaskDefaultWorkflow
+    from forersi.workflows.task.default.workflow import (
+        TaskDefaultWorkflow,
+        WorkflowValidationError,
+    )
     from forersi.workflows.task.inference.workflow import TaskInferenceWorkflow
 
 LAZY_EXPORTS = {
@@ -160,7 +162,7 @@ LAZY_EXPORTS = {
     "Workgroups": "forersi.workflow_runtimes.workgroup:Workgroups",
     "WorkflowConfig": "forersi.config:WorkflowConfig",
     "WorkflowState": "forersi.workflow_runtimes.types:WorkflowState",
-    "WorkflowValidationError": "forersi.workflows.task.default.overlay:WorkflowValidationError",
+    "WorkflowValidationError": "forersi.workflows.task.default.workflow:WorkflowValidationError",
     "collect_session_usage": "forersi.agent_runtimes.usage.summary:collect_session_usage",
     "diff_knowledge_snapshots": "forersi.workflow_runtimes.knowledge.store:diff_knowledge_snapshots",
     "knowledge_template_path": "forersi.workflow_runtimes.knowledge.store:knowledge_template_path",

@@ -902,12 +902,12 @@ def _ingest_ckpt(
             slot_meta.setdefault(ag_c, (rst, None))
         elif raw_mst.get(ag_c) in ("quota_exhausted", "auth_required"):
             fb = (
-                ("bootstrap_baseline" if not items else "diagnose_inner")
+                "supervise"
                 if is_s
                 else (
                     rst
                     if (rst and sl not in ("settle_turn", "blind_check", "await_instruction"))
-                    else "scope_and_design"
+                    else "work"
                 )
             )
             slot_meta.setdefault(ag_c, (fb, None))
@@ -1735,7 +1735,7 @@ def _subphase(
     if rsi_obs and (
         live
         or not any(
-            m.slot_stage in ("diagnose_inner", "evolve_or_observe", "bootstrap_baseline")
+            m.slot_stage in ("supervise", "diagnose_inner", "evolve_or_observe", "bootstrap_baseline")
             for m in auths
         )
     ):
@@ -1834,10 +1834,10 @@ def _provisional_nodes(
         if rs.lower() in _POST_NODE_STEPS:
             continue
         fb = (
-            ("bootstrap_baseline" if not items else "diagnose_inner")
+            "supervise"
             if m.workgroup == "supervisors"
             else (
-                "scope_and_design"
+                "work"
                 if m.workgroup == "maintainers"
                 else ("study" if not items else "select_direction")
             )

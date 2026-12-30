@@ -325,12 +325,30 @@ class AttachedKnowledgeLiveSidecar:
 
             items = await asyncio.to_thread(self.parent.exploration_pool.list)
             settled_count = count_settled_nodes(items)
-            has_new_settled = settled_count > sub_wf.checkpoint.last_seen_settled_count
+            settled_delta = settled_count - sub_wf.checkpoint.last_seen_settled_count
+            has_new_settled = settled_delta > 0
+            policy_fn = getattr(self.parent, "effective_exploration_policy", None)
+            policy = policy_fn() if callable(policy_fn) else None
+            raw_kb_interval = (
+                getattr(policy, "knowledge_curation_interval", None) if policy is not None else None
+            )
+            kb_interval: int | None = (
+                max(0, int(raw_kb_interval))
+                if isinstance(raw_kb_interval, int) and not isinstance(raw_kb_interval, bool)
+                else None
+            )
+            periodic_enabled = kb_interval is None or kb_interval > 0
+            nodes_ready = (
+                settled_delta >= kb_interval
+                if (kb_interval is not None and kb_interval > 0)
+                else has_new_settled
+            )
             has_message = sub_wf.has_pending_lead_wakeup() or bool(
                 sub_wf.checkpoint.pending_focuses
             )
             opening_due = (
-                allow_proactive_scouting
+                periodic_enabled
+                and allow_proactive_scouting
                 and not sub_wf.checkpoint.opening_pioneer_done
                 and has_settled_baseline(items)
             )
@@ -338,14 +356,17 @@ class AttachedKnowledgeLiveSidecar:
                 time.time() - sub_wf.checkpoint.last_turn_epoch
             ) >= self.interval_seconds
             periodic_due = (
-                sub_wf.checkpoint.opening_pioneer_done and has_new_settled and interval_elapsed
+                periodic_enabled
+                and sub_wf.checkpoint.opening_pioneer_done
+                and nodes_ready
+                and interval_elapsed
             )
             closeout_due = not allow_proactive_scouting and explicit_flush and has_new_settled
 
             if not (has_message or explicit_flush or opening_due or periodic_due or closeout_due):
-                # Arm timer ONLY when new settled nodes exist and are waiting out the gentle interval.
+                # Arm timer only when periodic curation is enabled and enough settled nodes await the gentle interval.
                 self._periodic_wait_pending = (
-                    sub_wf.checkpoint.opening_pioneer_done and has_new_settled
+                    periodic_enabled and sub_wf.checkpoint.opening_pioneer_done and nodes_ready
                 )
                 return False
             if not allow_proactive_scouting and not closeout_due and not has_message:

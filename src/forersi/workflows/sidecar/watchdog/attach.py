@@ -17,11 +17,15 @@ from forersi.agent_runtimes.authentication import (
     default_effort_for_harness_model,
     default_harness_allocation_model,
 )
+from forersi.agent_runtimes.usage.summary import SessionUsageSummary
 from forersi.config import WorkflowConfig
 from forersi.workflow_runtimes._run_settlement import drain_tasks_uncancelled
 from forersi.workflow_runtimes.agent_scheduler import AgentAllocation
 from forersi.workflow_runtimes.exploration_pool.task import TaskRevision, TaskSubmission
-from forersi.workflow_runtimes.monitoring.budget_pacing import read_parent_outer_session_dir
+from forersi.workflow_runtimes.monitoring.budget_pacing import (
+    is_outer_supervising_session,
+    read_parent_outer_session_dir,
+)
 from forersi.workflow_runtimes.subworkflows import (
     is_attached_parent_stopping,
     reclaim_disabled_subworkflow_if_empty,
@@ -282,10 +286,10 @@ async def run_attached_watchdog_sidecar(parent: TaskPoolWorkflow) -> None:
 def _is_supervised_by_outer_watchdog(parent: TaskPoolWorkflow) -> bool:
     """Return `True` when an enclosing Layer-2 `rsi-default` session owns a unified Watchdog."""
     outer_dir = read_parent_outer_session_dir(parent.session_directory)
-    return bool(
-        outer_dir is not None
-        and outer_dir.resolve() != parent.session_directory.resolve()
-        and (outer_dir / "subworkflows" / ATTACHED_WATCHDOG_SIDECAR_NAME).is_dir()
+    if outer_dir is None or outer_dir.resolve() == parent.session_directory.resolve():
+        return False
+    return (outer_dir / "subworkflows" / ATTACHED_WATCHDOG_SIDECAR_NAME).is_dir() or (
+        is_outer_supervising_session(outer_dir, SessionUsageSummary())
     )
 
 

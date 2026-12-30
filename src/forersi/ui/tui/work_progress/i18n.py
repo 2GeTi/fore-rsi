@@ -206,6 +206,7 @@ _PROVISIONAL_STEPS: dict[str, tuple[str, str, str]] = {
     "settle_turn": ("Settling turn", "Settling", "结项收口"),
     "diagnose_inner": ("Diagnosing run", "Diagnosing", "诊断内层"),
     "evolve_or_observe": ("Evolving workflow", "Evolving", "演进流程"),
+    "supervise": ("Supervising inner run", "Supervising", "督导演进"),
 }
 MODEL_BADGE_ALIASES = {
     "gemini-4-neon": "neon",

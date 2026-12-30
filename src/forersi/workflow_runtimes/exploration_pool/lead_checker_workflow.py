@@ -2402,10 +2402,15 @@ class LeadCheckerPoolWorkflow[
         include_overview_report: bool = False,
         inherit_parent_node_context: bool = False,
     ) -> str:
-        """Render an attached sidecar prompt across parent/overlay roots with `<1ms` fault rollback."""
+        """Render an attached sidecar prompt: keep `common/` sidecar-owned while allowing parent overrides on `allowed_prefixes`."""
+        _ = use_node_overlay
         parent = getattr(self, "attached_parent", None)
         parent_dirs: tuple[Path, ...] = tuple(getattr(self, "parent_prompts_dirs", ()) or ())
-        if (parent is not None or parent_dirs) and template.startswith(allowed_prefixes):
+        if (
+            (parent is not None or parent_dirs)
+            and not template.startswith("common/")
+            and template.startswith(allowed_prefixes)
+        ):
             eff_docs = shared_docs if shared_docs is not None else self.shared_docs
             eff_kb = knowledge_store if knowledge_store is not None else self.knowledge_store
             merged: dict[str, Any] = {
@@ -2436,30 +2441,18 @@ class LeadCheckerPoolWorkflow[
                     merged["shared_docs"] = eff_docs
             if context:
                 merged.update(context)
-            target_overlay = None
             eff_parent_dirs = parent_dirs
-            if parent is not None and callable(
-                ov_hook := getattr(parent, "overlay_for_node", None)
-            ):
-                target_overlay = ov_hook(exploration_id if use_node_overlay else None)
-                if target_overlay is not None and getattr(target_overlay, "prompts_dirs", None):
-                    eff_parent_dirs = tuple(Path(p).resolve() for p in target_overlay.prompts_dirs)
-                elif not eff_parent_dirs or use_node_overlay:
-                    eff_parent_dirs = tuple(Path(p).resolve() for p in parent.prompts_dirs)
+            if parent is not None and not eff_parent_dirs:
+                active_hook = getattr(parent, "active_prompts_dirs", None)
+                raw_parent_dirs = active_hook() if callable(active_hook) else parent.prompts_dirs
+                eff_parent_dirs = tuple(Path(p).resolve() for p in raw_parent_dirs)
+            # Parent prompt directories take precedence for role-specific templates (such as
+            # `checker/system.j2` and `auditor/system.j2`) while `common/` is excluded above so
+            # parent common prompts never hijack sidecars (#55).
             search_dirs = tuple(dict.fromkeys((*eff_parent_dirs, *self.prompts_dirs)))
             try:
                 return render_prompt_from_dirs(template, search_dirs, merged)
             except (TemplateError, TypeError, ValueError) as error:
-                if (
-                    parent is not None
-                    and target_overlay is not None
-                    and callable(rb_hook := getattr(parent, "rollback_overlay", None))
-                ):
-                    rb_hook(
-                        target_overlay,
-                        f"{self.workflow_name}.render_role_prompt({template})",
-                        error,
-                    )
                 logger.warning(
                     "Falling back to built-in {} template {}: {}",
                     self.workflow_name,

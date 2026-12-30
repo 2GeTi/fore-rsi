@@ -5,30 +5,11 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 # `forersi-maintain`
 
-`ForersiMaintainWorkflow` (`--workflow forersi-maintain`) evolves ForeRSI's own core runtimes, CLI, TUI, built-in terminal, built-in workflows, knowledge packages, and documentation inside isolated Git worktrees. Mounting `knowledge/workflows/` (`knowledge = ("workflows",)`), it drives `Maintainer` through causal design, slice-by-slice implementation, fast real-data capability probes, and two-pass fresh blind `Checker` verification, sharing the same verification script and conventions as [.agents/skills/forersi-maintain/SKILL.md](../../../../../.agents/skills/forersi-maintain/SKILL.md).
+`ForersiMaintainWorkflow` (`--workflow forersi-maintain`) is ForeRSI's Layer-3 Infrastructure maintenance workflow.
 
-Use `forersi-maintain` for autonomous repository maintenance, PR reviews, or folding verified `rsi-default` improvements (`shared/upstream_graduation.md`) back into the ForeRSI codebase.
+## Core flow
 
-## Launch and modes
-
-Run against the repository root or reference an upstream `rsi-default` session to graduate verified workflow upgrades:
-
-```bash
-forersi --session consolidate-runtime \
-  --workflow forersi-maintain \
-  --reference rsi-inference
-```
-
-Depending on the task goal, `forersi-maintain` supports isolated worktree evolution (`evolve`), read-only architecture and session audits (`audit`), and independent pull-request reviews (`review_pr`). `Watchdog` oversight can be allocated in the team specification at startup, and activates automatically with `quota: 1` whenever `Maintainer` freezes a `major_structural` plan in `evolve` mode while `Watchdog` is `0`.
-
-## Inputs and outputs
-
-- Inputs: Maintenance or review goal from `--task` or Coordinator chat, target repository root, optional `--reference` sessions, and an explicit remote-PR authorization flag that defaults to off.
-- Candidate worktrees and slice plans: Isolated Git worktrees under `workspaces/` tracked in `explorations/lineage.sqlite3`, paired with per-cycle slice plans saved under the workflow runtime directory.
-- Blind review and verification outputs: Maintainer audit reports and Watchdog oversight reviews tracked separately under `watchdog/`, two-pass Checker blind verdicts persisted on `ExplorationPool` records, pre-closeout verification by the resident Coordinator, clean-boundary slice relay briefings, and `report.md`.
-
-## Operating boundaries
-
-- Local-only by default: Remote `git push` and `gh pr` commands remain blocked unless `allow_remote_pr_actions` is explicitly enabled by the operator through Coordinator.
-- Verification discipline: Changes must pass `uv run --no-sync python scripts/verify_local.py` (`pre-commit` across 3 OSes, clean-room wheel build, `twine check --strict`, and isolated `pytest tests/`) with zero leftover `dist/`, `build/`, `_site/`, or `*.egg-info` directories before settlement, without adding isolated unit tests or internal mocks to `tests/`.
-- Task-agnostic core boundary: Core runtimes (`workflow_runtimes/`, `agent_runtimes/`, `ui/`, `terminal/`) and general workflows must remain free of single-task assumptions or domain-specific constants.
+1. Read `upstream_issues.md` (and legacy `upstream_graduation.md` on older `--reference` sessions) alongside repository source and `git log -S/-L` to verify real platform bugs firsthand, pruning fixed or falsified items from writable `upstream_issues.md`.
+2. Allocate an isolated Git worktree under `workspaces/<id>-<slug>/` via `create_maintenance_candidate`, implement the Pass-0 net-subtractive fix cleanly (zero new isolated unit tests or mocks in `tests/`), and verify with `uv run --no-sync python scripts/verify_local.py`.
+3. Submit for zero-history cross-family blind `Checker` verification (`BLIND_CHECK`), where the host computes the worktree git fingerprint before and after review and rejects promotion immediately if the worktree mutates during review.
+4. Remote `git push` and `gh pr` commands remain blocked by default (`allow_remote_pr_actions=false`) unless explicitly authorized through `CoordinatorAgent.authorize_remote_pr_actions`.

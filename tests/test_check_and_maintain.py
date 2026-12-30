@@ -20,7 +20,6 @@ import forersi
 from forersi.config import AgentConfig, WorkflowConfig
 from forersi.utils.paths import write_private_text
 from forersi.workflow_runtimes.exploration_pool import ExplorationItem, ExplorationPool
-from forersi.workflow_runtimes.handoffs.briefing import consume_pending_turn1_briefing
 from forersi.workflow_runtimes.handoffs.register import (
     append_working_register_reminder,
     working_register_path,
@@ -33,22 +32,12 @@ from forersi.workflow_runtimes.workflow_check import (
     verify_all_builtin_workflows,
     verify_workflow_contracts,
 )
-from forersi.workflows.maintain.default.state_machine import (
-    MaintainStep,
-    build_maintain_blind_check_header,
-    build_slice_relay_turn1_briefing,
-    scan_orphan_new_files,
-)
 from forersi.workflows.maintain.default.tools import (
-    CandidateRouteTradeoff,
-    CausalAndAssetAudit,
     MaintainerAgent,
-    PlannedMaintenanceSlice,
-    ScopeAndDesignPlan,
-    SliceExecutionReport,
+    MaintenanceTurnDecision,
+    commit_maintenance_turn,
     create_maintenance_candidate,
-    validate_scope_and_design_plan,
-    validate_slice_execution,
+    prune_upstream_issue,
 )
 
 from .conftest import ForersiSandbox, write_cli_launcher
@@ -476,170 +465,45 @@ async def test_forersi_maintain_worktree_lifecycle_slice_relay_and_fast_pulse(
         )
         assert isinstance(maintainer, MaintainerAgent)
 
-        # 1. Stage-1 requires external refs & >=2 bidirectional route tradeoffs on major_structural evolve.
-        bad_plan = ScopeAndDesignPlan(
-            mode="evolve",
-            scope="major_structural",
-            repository_root=str(repo_root),
-            inspected_primary_paths=[str(repo_root / "src" / "core.py")],
-            causal_and_asset_audit=CausalAndAssetAudit(
-                blocks_primary_failure_mode=True,
-                upstream_dissolution_checked=True,
-                maintenance_liability_risk="Low risk; replaces two helpers with one.",
-                rationale="Blocks root cause cleanly.",
-            ),
-            historical_invariants="Preserve return type.",
-            symmetric_surfaces=["CLI", "runtime"],
-            external_primary_references=[],
-            route_tradeoffs=[],
-            design_and_routes="Single route only.",
-            planned_slices=[
-                PlannedMaintenanceSlice(
-                    slice_id="slice-1",
-                    target_modules=["src/core.py"],
-                    fast_probe_command="uv run --no-sync pytest tests/test_check_and_maintain.py",
-                    expected_net_direction="neutral_refactor",
-                )
-            ],
-            verification_plan=["uv run --no-sync python scripts/verify_local.py"],
+        # 1. Verify root `upstream_issues.md` pruning and isolated Git worktree provisioning (#1).
+        issues_path = sess_dir / "upstream_issues.md"
+        write_private_text(
+            issues_path,
+            "# Upstream Platform Issues\n\n"
+            "- `src/core.py:1`: stale bug already fixed\n"
+            "- `src/app.py:1`: real open bug\n",
         )
-        with pytest.raises(ToolError, match="external_primary_references"):
-            validate_scope_and_design_plan(maintainer, bad_plan)
+        pruned = await prune_upstream_issue(str(issues_path), ["stale bug"], maintainer=maintainer)
+        assert pruned["removed_lines"] == 1
+        assert "stale bug" not in issues_path.read_text(encoding="utf-8")
+        assert "real open bug" in issues_path.read_text(encoding="utf-8")
 
-        good_plan = bad_plan.model_copy(
-            update={
-                "external_primary_references": ["docs/code-style.md"],
-                "route_tradeoffs": [
-                    CandidateRouteTradeoff(
-                        route_name="Route A (upstream simplification)",
-                        benefits="Removes wrapper layer.",
-                        inherent_drawbacks="Touches two callers.",
-                        failure_boundary="Missing caller migration.",
-                        hedging_design="Sweep callers with rg.",
-                    ),
-                    CandidateRouteTradeoff(
-                        route_name="Route B (autonomous boundary)",
-                        benefits="Minimal diff.",
-                        inherent_drawbacks="Keeps wrapper.",
-                        failure_boundary="Long-run drift.",
-                        hedging_design="Contract check.",
-                    ),
-                ],
-                "planned_slices": [
-                    PlannedMaintenanceSlice(
-                        slice_id="slice-1-core",
-                        target_modules=["src/core.py"],
-                        fast_probe_command="uv run --no-sync pytest tests/test_check_and_maintain.py -k static",
-                        expected_net_direction="neutral_refactor",
-                    ),
-                    PlannedMaintenanceSlice(
-                        slice_id="slice-2-follow",
-                        target_modules=["src/core.py"],
-                        fast_probe_command="uv run --no-sync pytest tests/test_check_and_maintain.py -k maintain",
-                        expected_net_direction="net_subtraction",
-                    ),
-                ],
-            }
-        )
-        validated_plan = validate_scope_and_design_plan(maintainer, good_plan)
-        assert len(validated_plan.planned_slices) == 2
-
-        # 2. Provision candidate worktree #1 via `create_maintenance_candidate` and verify orphan scan.
         created = await create_maintenance_candidate(
             name="CoreConsolidation",
-            description="Slice candidate worktree",
+            description="Minimal net-subtractive candidate worktree",
             repository_path=str(repo_root),
             maintainer=maintainer,
         )
         cid = str(created["candidate_id"])
         worktree_dir = Path(str(created["worktree_path"]))
         write_private_text(worktree_dir / "src" / "core.py", "def run() -> int:\n    return 2\n")
-        write_private_text(worktree_dir / "src" / "unused_helper.py", "VALUE = 1\n")
-        assert scan_orphan_new_files(worktree_dir) == ["src/unused_helper.py"]
-        (worktree_dir / "src" / "unused_helper.py").unlink()
 
-        # 3. Verify `allow_remote_pr_actions=False` blocks `git push` / `gh pr`, `next_slice` relays
-        #    cleanly on the intact worktree, and premature `ready_to_settle` is rejected.
-        relay_report = SliceExecutionReport(
-            action="next_slice",
+        # 2. Verify `allow_remote_pr_actions=False` blocks `git push` / `gh pr`, and clean worktree promotes.
+        base_turn = MaintenanceTurnDecision(
+            action="promote_candidate",
             candidate_id=cid,
-            completed_slice_ids=["slice-1-core"],
-            fast_probe_commands_executed=[
-                "uv run --no-sync pytest tests/test_check_and_maintain.py -k static"
-            ],
-            touched_or_reviewed_files=["src/core.py"],
-            complete_modules_read=["src/core.py"],
-            commands_executed=[
-                "uv run --no-sync pytest tests/test_check_and_maintain.py -k static"
-            ],
-            local_verification_passed=False,
-            summary_of_evidence="Completed slice-1-core and passed fast probe.",
+            commands_executed=["uv run --no-sync python scripts/verify_local.py"],
+            analysis_summary="Verified net-subtractive fix in isolated Git worktree.",
         )
         with pytest.raises(ToolError, match="allow_remote_pr_actions=False"):
-            validate_slice_execution(
+            commit_maintenance_turn(
                 maintainer,
-                relay_report.model_copy(update={"commands_executed": ["git push origin HEAD"]}),
+                base_turn.model_copy(update={"commands_executed": ["git push origin HEAD"]}),
             )
+        committed = commit_maintenance_turn(maintainer, base_turn)
+        assert committed.candidate_id == cid
 
-        validated_relay = validate_slice_execution(maintainer, relay_report)
-        assert validated_relay.action == "next_slice"
-        assert wf.checkpoint.completed_slice_ids == ["slice-1-core"]
-
-        with pytest.raises(ToolError, match="slice-2-follow"):
-            validate_slice_execution(
-                maintainer,
-                relay_report.model_copy(
-                    update={
-                        "action": "ready_to_settle",
-                        "completed_slice_ids": [],
-                        "local_verification_passed": True,
-                    }
-                ),
-            )
-
-        briefing = build_slice_relay_turn1_briefing(
-            wf,
-            candidate_id=cid,
-            worktree_path=worktree_dir,
-            summary_of_evidence=validated_relay.summary_of_evidence,
-        )
-        rotated = await wf.rotate_lead_if_needed(
-            maintainer,
-            next_reasons=("slice_checkpoint_relay",),
-            allow_active_worktree_relay=True,
-            force_relay=True,
-            relay_reason="clean_slice_relay",
-            relay_briefing=briefing,
-        )
-        assert rotated is True
-        assert maintainer.state.value == "retired"
-        assert wf.saved_lead_agent_name == "maintainer-1-2"
-        assert wf.exploration_pool.get(cid).status == "exploring"
-        assert (worktree_dir / "src" / "core.py").read_text(encoding="utf-8") == (
-            "def run() -> int:\n    return 2\n"
-        )
-
-        maintainer = maintainer_cls(
-            wf.saved_lead_agent_name,
-            wf.workgroups.ensure("maintainers"),
-            AgentConfig(harness="pi", model="gpt-5.4"),
-            workflow=wf,
-        )
-        assert isinstance(maintainer, MaintainerAgent)
-        maintainer.active_step_name = MaintainStep.IMPLEMENT_SLICE_AND_VERIFY.value
-        rendered_handoff = consume_pending_turn1_briefing(maintainer)
-        assert rendered_handoff is not None
-        assert "slice-1-core" in rendered_handoff and "slice-2-follow" in rendered_handoff
-
-        header = build_maintain_blind_check_header(
-            wf,
-            change_ledger_headline="Objective change ledger: 1 file (+1/-1)",
-            candidate=wf.exploration_pool.get(cid),
-            orphan_new_files=[],
-        )
-        assert "Frozen slices: 1/2 completed" in header
-
-        # 4. Enforce mature/`#0` parent anchor contract on `create_maintenance_candidate`.
+        # 3. Enforce mature/`#0` parent anchor contract on `create_maintenance_candidate`.
         retired_mid = wf.exploration_pool.add(
             ExplorationItem(
                 name="RetiredMaintainTry",
@@ -680,7 +544,7 @@ async def test_forersi_maintain_worktree_lifecycle_slice_relay_and_fast_pulse(
         first_prompt = append_working_register_reminder(
             "Step 1 instructions.",
             sess_dir,
-            active_step="implement_slice_and_verify",
+            active_step="work",
             active_member="maintainers/maintainer-1",
             compaction_events=0,
             dynamic_sections=(("Pending Slices", ["- [PENDING] slice-old: legacy draft"]),),
@@ -745,6 +609,6 @@ async def test_forersi_maintain_worktree_lifecycle_slice_relay_and_fast_pulse(
         assert completed.returncode == 0, completed.stderr
         assert elapsed < 4.0
         assert "ForeRSI Fast Pulse" in completed.stdout
+        assert "Changed files: 1" in completed.stdout
         assert str((sess_dir / "shared" / "operator_intent.md").resolve()) in completed.stdout
-        assert "Zero-Caller Orphan New Python Files" in completed.stdout
         await wf.close_workflow()

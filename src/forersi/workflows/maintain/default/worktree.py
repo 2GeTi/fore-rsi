@@ -1,34 +1,43 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Git worktree provisioning, base-revision/diff-ledger queries, and worktree hygiene for `forersi-maintain`."""
+"""Git worktree provisioning, diff ledger, archival, hygiene, and `upstream_issues.md` helpers."""
 
 from __future__ import annotations
 
+import asyncio
 import re
 import subprocess
 from collections.abc import Sequence
+from contextlib import suppress
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from mcp.server.mcpserver.exceptions import ToolError
 
 from forersi.reporting import BASELINE_ID
+from forersi.utils.paths import write_private_text
 from forersi.utils.process import BACKGROUND_PROCESS_FLAGS
 from forersi.workflow_runtimes.exploration_pool import ExplorationItem
+from forersi.workflow_runtimes.knowledge.shared_docs import (
+    UPSTREAM_ISSUES_FILENAME,
+    resolve_session_brief_path,
+)
 from forersi.workflow_runtimes.workflow_check.hygiene import (
     check_workflow_hygiene,
     find_stray_build_artifacts,
 )
+from forersi.workflow_runtimes.workspaces.patches import archive_retired_workspace
 from forersi.workflow_runtimes.workspaces.provisioning import (
     acquire_git_worktree_lock,
+    compute_workspace_fingerprint,
     is_git_working_tree_dirty,
     provision_workspace_checkout,
+    remove_provisioned_workspace,
     resolve_git_common_dir,
 )
 from forersi.workflows.rsi.change_ledger import (
     WorkspaceChangeLedger,
-    collect_git_worktree_files,
     compute_workspace_change_ledger,
     run_git_query,
 )
@@ -38,248 +47,162 @@ if TYPE_CHECKING:
     from .workflow import ForersiMaintainWorkflow
 
 __all__ = [
+    "archive_and_retire_candidate",
     "compute_candidate_change_ledger",
-    "discover_git_changed_paths",
-    "enforce_evolve_worktree_cleanliness",
-    "find_pool_item_for_worktree",
+    "discover_upstream_issues_paths",
+    "enforce_worktree_cleanliness",
     "provision_candidate_git_worktree",
+    "prune_upstream_issue_lines",
     "require_maintenance_candidate_item",
     "reset_maintenance_worktree_to_base",
-    "resolve_active_maintainer_worktree",
     "resolve_git_repository_root",
     "resolve_parent_worktree_path",
     "resolve_worktree_base_revision",
     "slugify_candidate_name",
 ]
 
-SLUG_CLEAN_RE = re.compile(r"[^a-z0-9]+")
+_SLUG_CLEAN_RE = re.compile(r"[^a-z0-9]+")
 
 
-# ------------------------------------------------------------------
-# Read-only repository, worktree, parent, and diff-ledger queries
-# ------------------------------------------------------------------
+def _run_git(
+    cwd: Path, args: Sequence[str], *, timeout: int = 30
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["git", "-C", str(cwd), *args],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=timeout,
+        check=False,
+        creationflags=BACKGROUND_PROCESS_FLAGS,
+    )
 
 
 def resolve_git_repository_root(candidate_path: Path) -> Path:
-    """Resolve `candidate_path` to its enclosing Git repository top-level directory."""
     resolved = candidate_path.expanduser().resolve()
     if not resolved.exists():
         raise ToolError(f"Repository path does not exist: {resolved}")
-    top = run_git_query(resolved, ["rev-parse", "--show-toplevel"]).strip()
-    if not top:
+    if not (top := run_git_query(resolved, ["rev-parse", "--show-toplevel"]).strip()):
         raise ToolError(f"`{resolved}` is not inside a Git repository.")
     return Path(top).resolve()
 
 
 def require_maintenance_candidate_item(
-    workflow: ForersiMaintainWorkflow,
-    candidate_id: str,
+    workflow: ForersiMaintainWorkflow, candidate_id: str
 ) -> ExplorationItem:
-    """Look up `candidate_id` in `workflow.exploration_pool` or raise a `ToolError`."""
     try:
         return workflow.exploration_pool.get(candidate_id)
     except FileNotFoundError as error:
-        existing_ids = [item.exploration_id for item in workflow.exploration_pool.list()]
+        ids = [it.exploration_id for it in workflow.exploration_pool.list()]
+        raise ToolError(f"Candidate #{candidate_id} not found (existing: {ids}).") from error
+
+
+def discover_upstream_issues_paths(
+    workflow: ForersiMaintainWorkflow, repository_root: Path | None = None
+) -> list[Path]:
+    """Locate `upstream_issues.md` (and legacy `upstream_graduation.md`) across session, refs, and repo."""
+    candidates = [
+        resolve_session_brief_path(workflow.session_directory, UPSTREAM_ISSUES_FILENAME),
+        resolve_session_brief_path(workflow.session_directory, "upstream_graduation.md"),
+    ]
+    if repository_root is not None:
+        candidates.append(repository_root / UPSTREAM_ISSUES_FILENAME)
+    for ref in workflow.reference_sessions:
+        candidates.extend(
+            (
+                resolve_session_brief_path(ref.directory, UPSTREAM_ISSUES_FILENAME),
+                resolve_session_brief_path(ref.directory, "upstream_graduation.md"),
+            )
+        )
+    found: list[Path] = []
+    for cand in candidates:
+        if (resolved := cand.expanduser().resolve()).is_file() and resolved not in found:
+            found.append(resolved)
+    return found
+
+
+def prune_upstream_issue_lines(issues_file: Path, match_substrings: Sequence[str]) -> int:
+    """Remove fixed or falsified bullet lines matching any substring from writable `issues_file`."""
+    resolved = issues_file.expanduser().resolve()
+    if not resolved.is_file():
+        raise ToolError(f"`upstream_issues.md` does not exist: {resolved}")
+    needles = [s.strip().lower() for s in match_substrings if s and s.strip()]
+    if not needles:
         raise ToolError(
-            f"Candidate #{candidate_id} not found (existing IDs: {existing_ids})."
-        ) from error
-
-
-def find_pool_item_for_worktree(
-    workflow: ForersiMaintainWorkflow,
-    worktree_base: Path,
-) -> ExplorationItem | None:
-    """Look up the exploration pool item whose `code_workspace_path` matches `worktree_base`."""
-    resolved = worktree_base.expanduser().resolve()
-    return next(
-        (
-            entry
-            for entry in workflow.exploration_pool.list()
-            if entry.code_workspace_path and Path(entry.code_workspace_path).resolve() == resolved
-        ),
-        None,
-    )
-
-
-def resolve_active_maintainer_worktree(maintainer: MaintainerAgent) -> Path:
-    """Resolve the active candidate worktree directory (or fallback repository root) on disk."""
-    cid = (
-        maintainer.current_execution.candidate_id
-        if maintainer.current_execution is not None
-        else maintainer.active_candidate_id
-    )
-    if cid:
-        try:
-            item = maintainer.workflow.exploration_pool.get(cid.strip().lstrip("#"))
-            if item.code_workspace_path and Path(item.code_workspace_path).is_dir():
-                return Path(item.code_workspace_path).resolve()
-        except FileNotFoundError:
-            pass
-    if maintainer.workflow.checkpoint.repository_root:
-        repo = Path(maintainer.workflow.checkpoint.repository_root).expanduser().resolve()
-        if repo.is_dir():
-            return repo
-    return Path.cwd().resolve()
+            "Provide at least one non-empty substring to prune from `upstream_issues.md`."
+        )
+    kept, removed = [], 0
+    for line in resolved.read_text(encoding="utf-8").splitlines():
+        if line.lstrip().startswith(("-", "*")) and any(n in line.lower() for n in needles):
+            removed += 1
+        else:
+            kept.append(line)
+    if removed > 0:
+        write_private_text(resolved, "\n".join(kept).rstrip() + "\n")
+    return removed
 
 
 def resolve_parent_worktree_path(
-    workflow: ForersiMaintainWorkflow,
-    worktree_base: Path,
-    candidate_item: ExplorationItem | None = None,
+    workflow: ForersiMaintainWorkflow, worktree_base: Path, candidate_item: ExplorationItem
 ) -> Path | None:
-    """Resolve a derived (`#1+`) parent worktree checkout directory, omitting `#0` host `repository_root`."""
     resolved_wt = worktree_base.expanduser().resolve()
-    item = candidate_item or find_pool_item_for_worktree(workflow, resolved_wt)
-    if item is not None:
-        ordered_parents = list(item.parent_exploration_ids)
-        if item.provisioned_from_parent_id and item.provisioned_from_parent_id in ordered_parents:
-            ordered_parents = [
-                item.provisioned_from_parent_id,
-                *(pid for pid in ordered_parents if pid != item.provisioned_from_parent_id),
-            ]
-        for pid in ordered_parents:
-            if pid == BASELINE_ID:
-                continue
-            try:
-                parent_item = workflow.exploration_pool.get(pid)
-            except FileNotFoundError:
-                continue
-            if parent_item.code_workspace_path and Path(parent_item.code_workspace_path).is_dir():
-                resolved_parent = Path(parent_item.code_workspace_path).resolve()
-                if resolved_parent != resolved_wt:
-                    return resolved_parent
+    for pid in candidate_item.parent_exploration_ids:
+        if pid == BASELINE_ID:
+            continue
+        with suppress(FileNotFoundError):
+            parent = workflow.exploration_pool.get(pid)
+            if (
+                parent.code_workspace_path
+                and Path(parent.code_workspace_path).is_dir()
+                and (rp := Path(parent.code_workspace_path).resolve()) != resolved_wt
+            ):
+                return rp
     return None
 
 
 def resolve_worktree_base_revision(
-    workflow: ForersiMaintainWorkflow,
-    worktree_base: Path,
-    candidate_item: ExplorationItem | None = None,
+    workflow: ForersiMaintainWorkflow, worktree_base: Path, candidate_item: ExplorationItem
 ) -> str | None:
-    """Resolve the base Git revision against which `worktree_base` is diffed."""
-    resolved_wt = worktree_base.expanduser().resolve()
-    item = candidate_item or find_pool_item_for_worktree(workflow, resolved_wt)
-    cur_head = (
-        run_git_query(resolved_wt, ["rev-parse", "HEAD"]).strip()
-        if (resolved_wt / ".git").exists()
-        else ""
-    )
-    recorded = (
-        workflow.checkpoint.candidate_base_revisions.get(item.exploration_id, "").strip()
-        if item is not None and item.exploration_id is not None
-        else ""
-    )
-    if workflow.checkpoint.active_mode == "review_pr" and (not recorded or recorded == cur_head):
-        for ref_name in ("origin/main", "main"):
-            merge_base = run_git_query(resolved_wt, ["merge-base", ref_name, "HEAD"]).strip()
-            if merge_base and merge_base != cur_head:
-                return merge_base
-        if workflow.checkpoint.repository_root:
-            repo_path = Path(workflow.checkpoint.repository_root).expanduser().resolve()
-            repo_head = run_git_query(repo_path, ["rev-parse", "HEAD"]).strip()
-            if repo_head and repo_head != cur_head:
-                return (
-                    run_git_query(resolved_wt, ["merge-base", repo_head, "HEAD"]).strip()
-                    or repo_head
-                )
-    if recorded:
-        return recorded
-    parent = resolve_parent_worktree_path(workflow, resolved_wt, item)
-    if parent is not None and (parent / ".git").exists():
-        parent_sha = run_git_query(parent, ["rev-parse", "HEAD"]).strip()
-        if parent_sha:
-            return parent_sha
-    if workflow.checkpoint.repository_root:
-        repo_path = Path(workflow.checkpoint.repository_root).expanduser().resolve()
-        if (repo_path / ".git").exists():
-            return run_git_query(repo_path, ["rev-parse", "HEAD"]).strip() or None
+    if candidate_item.exploration_id and (
+        rec := workflow.checkpoint.candidate_base_revisions.get(
+            candidate_item.exploration_id, ""
+        ).strip()
+    ):
+        return rec
+    parent = resolve_parent_worktree_path(workflow, worktree_base, candidate_item)
+    if (
+        parent
+        and (parent / ".git").exists()
+        and (sha := run_git_query(parent, ["rev-parse", "HEAD"]).strip())
+    ):
+        return sha
+    if (
+        workflow.checkpoint.repository_root
+        and ((repo := Path(workflow.checkpoint.repository_root).resolve()) / ".git").exists()
+    ):
+        return run_git_query(repo, ["rev-parse", "HEAD"]).strip() or None
     return None
 
 
-def discover_git_changed_paths(
-    root_directory: Path,
-    git_base: str | None = None,
-    *,
-    parent_directory: Path | None = None,
-) -> list[Path]:
-    """Return existing modified, added, or untracked files under `root_directory` via `git`."""
-    resolved_root = root_directory.expanduser().resolve()
-    if parent_directory is not None and parent_directory.is_dir():
-        resolved_parent = parent_directory.expanduser().resolve()
-        if (
-            resolved_parent != resolved_root
-            and (resolved_parent / ".git").exists()
-            and is_git_working_tree_dirty(resolved_parent)
-        ):
-            parent_map = collect_git_worktree_files(resolved_parent)
-            child_map = collect_git_worktree_files(resolved_root)
-            return sorted(
-                (resolved_root / rel).resolve()
-                for rel in (set(parent_map) | set(child_map))
-                if parent_map.get(rel) != child_map.get(rel) and (resolved_root / rel).is_file()
-            )
-    git_queries: list[list[str]] = []
-    if git_base:
-        git_queries.append(["diff", "--name-only", git_base])
-    git_queries.append(["diff", "--name-only", "HEAD"])
-    git_queries.append(["ls-files", "--others", "--exclude-standard"])
-
-    discovered: set[Path] = set()
-    for args in git_queries:
-        for line in run_git_query(resolved_root, args).splitlines():
-            cleaned_line = line.strip()
-            if not cleaned_line:
-                continue
-            cand = (resolved_root / cleaned_line).resolve()
-            if cand.is_file():
-                discovered.add(cand)
-    return sorted(discovered)
-
-
 def compute_candidate_change_ledger(
-    workflow: ForersiMaintainWorkflow,
-    worktree_dir: Path,
-    candidate_item: ExplorationItem | None = None,
+    workflow: ForersiMaintainWorkflow, worktree_dir: Path, candidate_item: ExplorationItem
 ) -> tuple[str | None, Path | None, WorkspaceChangeLedger]:
-    """Resolve candidate base revision, parent worktree, and objective diff ledger in one call."""
     base_rev = resolve_worktree_base_revision(workflow, worktree_dir, candidate_item)
     parent_wt = resolve_parent_worktree_path(workflow, worktree_dir, candidate_item)
-    ledger = compute_workspace_change_ledger(
-        worktree_dir,
-        base_directory=parent_wt,
-        git_base=base_rev,
+    return (
+        base_rev,
+        parent_wt,
+        compute_workspace_change_ledger(worktree_dir, base_directory=parent_wt, git_base=base_rev),
     )
-    return base_rev, parent_wt, ledger
 
 
-def enforce_evolve_worktree_cleanliness(
-    worktree_base: Path,
-    *,
-    target_paths: Sequence[str] | None,
-    expected_deleted: Sequence[str],
-    check_hygiene: bool = True,
-    check_stray: bool = True,
-) -> None:
-    """Enforce mechanical workflow hygiene and absence of stray build artifacts in `worktree_base`."""
-    if check_hygiene:
-        hygiene_report = check_workflow_hygiene(
-            worktree_base,
-            target_paths=list(target_paths) if target_paths else None,
-            expected_deleted_paths=list(expected_deleted),
-        )
-        if hygiene_report.violations:
-            raise ToolError(f"Mechanical hygiene checks failed: {list(hygiene_report.violations)}")
-    if check_stray:
-        stray = find_stray_build_artifacts(worktree_base)
-        if stray:
-            raise ToolError(
-                f"Remove temporary packaging/build artifacts before submitting ({stray})."
-            )
-
-
-# ------------------------------------------------------------------
-# Worktree provisioning, reset mutations, and pure slug formatting
-# ------------------------------------------------------------------
+def enforce_worktree_cleanliness(worktree_base: Path) -> None:
+    if (hygiene := check_workflow_hygiene(worktree_base)).violations:
+        raise ToolError(f"Worktree hygiene checks failed: {list(hygiene.violations)}")
+    if stray := find_stray_build_artifacts(worktree_base):
+        raise ToolError(f"Remove temporary build/packaging artifacts before submitting: {stray}")
 
 
 def provision_candidate_git_worktree(
@@ -297,88 +220,87 @@ def provision_candidate_git_worktree(
         ):
             raise ToolError(f"Failed to provision candidate worktree from `{parent_workspace}`.")
         return
-
-    lock_target = resolve_git_common_dir(repository_root) or repository_root
-    with acquire_git_worktree_lock(lock_target):
-        subprocess.run(
-            ["git", "-C", str(repository_root), "worktree", "prune"],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=15,
-            check=False,
-            creationflags=BACKGROUND_PROCESS_FLAGS,
-        )
-        proc = subprocess.run(
-            [
-                "git",
-                "-C",
-                str(repository_root),
-                "worktree",
-                "add",
-                "--detach",
-                str(worktree_dir),
-                git_revision,
-            ],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
+    with acquire_git_worktree_lock(resolve_git_common_dir(repository_root) or repository_root):
+        _run_git(repository_root, ["worktree", "prune"], timeout=15)
+        proc = _run_git(
+            repository_root,
+            ["worktree", "add", "--detach", str(worktree_dir), git_revision],
             timeout=60,
-            check=False,
-            creationflags=BACKGROUND_PROCESS_FLAGS,
         )
     if proc.returncode != 0:
-        detail = (proc.stderr or proc.stdout).strip()
-        raise ToolError(f"`git worktree add` failed for {git_revision!r}: {detail}")
+        raise ToolError(
+            f"`git worktree add` failed for {git_revision!r}: {(proc.stderr or proc.stdout).strip()}"
+        )
 
 
 def reset_maintenance_worktree_to_base(
-    worktree_path: Path,
-    *,
-    parent_base: Path | None = None,
-    git_base: str | None = None,
+    worktree_path: Path, *, parent_base: Path | None = None, git_base: str | None = None
 ) -> None:
-    """Hard-reset a misdirected/bloated candidate Git worktree back to its clean parent or base commit."""
+    """Hard-reset a rejected candidate Git worktree back to its clean parent or base commit."""
     resolved_wt = worktree_path.expanduser().resolve()
     if not resolved_wt.is_dir():
         return
-    resolved_parent = (
-        parent_base.expanduser().resolve()
-        if parent_base is not None and parent_base.is_dir()
-        else None
-    )
+    rp = parent_base.expanduser().resolve() if parent_base and parent_base.is_dir() else None
     if (
-        resolved_parent is not None
-        and resolved_parent != resolved_wt
-        and (not (resolved_wt / ".git").exists() or is_git_working_tree_dirty(resolved_parent))
+        rp
+        and rp != resolved_wt
+        and (not (resolved_wt / ".git").exists() or is_git_working_tree_dirty(rp))
     ):
-        provision_workspace_checkout(resolved_parent, resolved_wt, overwrite_non_empty=True)
+        provision_workspace_checkout(rp, resolved_wt, overwrite_non_empty=True)
         return
     if (resolved_wt / ".git").exists():
-        parent_head = (
-            run_git_query(resolved_parent, ["rev-parse", "HEAD"]).strip()
-            if resolved_parent is not None and (resolved_parent / ".git").exists()
-            else ""
+        _run_git(resolved_wt, ["reset", "--hard", (git_base or "").strip() or "HEAD"])
+        _run_git(resolved_wt, ["clean", "-fdx"])
+
+
+async def archive_and_retire_candidate(
+    workflow: ForersiMaintainWorkflow,
+    candidate_id: str,
+    *,
+    reason: str,
+    experiment_summary: str | None = None,
+    maintainer: MaintainerAgent | None = None,
+) -> None:
+    """Archive `workspace.patch`, remove worktree checkout, and mark candidate `retired`."""
+    cid = candidate_id.strip()
+    if workflow.checkpoint.active_candidate_id == cid:
+        workflow.checkpoint.active_candidate_id = None
+    if maintainer is not None and maintainer.active_candidate_id == cid:
+        maintainer.active_candidate_id = None
+    if not cid or cid == BASELINE_ID:
+        return
+    with suppress(FileNotFoundError):
+        cand = workflow.exploration_pool.get(cid)
+        if cand.status in ("mature", "retired"):
+            return
+        base_repo = (
+            Path(workflow.checkpoint.repository_root)
+            if workflow.checkpoint.repository_root
+            and Path(workflow.checkpoint.repository_root).is_dir()
+            else None
         )
-        rev = (git_base or "").strip() or parent_head or "HEAD"
-        for cmd in (["reset", "--hard", rev], ["clean", "-fdx"]):
-            subprocess.run(
-                ["git", "-C", str(resolved_wt), *cmd],
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=30,
-                check=False,
-                creationflags=BACKGROUND_PROCESS_FLAGS,
+        retired_fp: str | None = None
+        if cand.code_workspace_path and Path(cand.code_workspace_path).is_dir():
+            wt = Path(cand.code_workspace_path)
+            retired_fp = await asyncio.to_thread(compute_workspace_fingerprint, wt)
+            patch = workflow.exploration_pool.item_directory(cid, cand.name) / "workspace.patch"
+            parent = (
+                await asyncio.to_thread(resolve_parent_worktree_path, workflow, wt, cand)
+                or base_repo
             )
+            await asyncio.to_thread(archive_retired_workspace, wt, patch, base_checkout=parent)
+            await asyncio.to_thread(remove_provisioned_workspace, wt, base_repo)
+        workflow.exploration_pool.update(
+            cid,
+            status="retired",
+            verified_workspace_fingerprint=retired_fp or cand.verified_workspace_fingerprint,
+            experiment_result="failed",
+            experiment_summary=experiment_summary or "Retired maintenance candidate.",
+            branch_stop_reason=reason,
+            analysis_summary=reason,
+        )
+    workflow.save_checkpoint()
 
 
 def slugify_candidate_name(name: str) -> str:
-    """Normalize `name` into a clean directory suffix for `<id>-<slug>` candidate worktrees."""
-    return SLUG_CLEAN_RE.sub("-", name.lower()).strip("-")[:36].strip("-") or "maintenance-change"
+    return _SLUG_CLEAN_RE.sub("-", name.lower()).strip("-")[:36].strip("-") or "maintenance-change"

@@ -625,7 +625,6 @@ class ExplorerAgent(BaseAgent):
                     target_ws.mkdir(mode=0o755, parents=True, exist_ok=True)
 
         self.workflow.exploration_pool.update(eid, code_workspace_path=str(target_ws))
-        self.workflow.pin_node_workflow(eid)
         if orthogonal_parallel_tracks is not None and orthogonal_parallel_tracks >= 1:
             self.workflow.checkpoint.suggested_orthogonal_tracks = max(
                 self.workflow.checkpoint.suggested_orthogonal_tracks,

@@ -31,6 +31,7 @@ __all__ = [
     "TARGET_PROFILE_FILENAME",
     "TEXT_EXTENSIONS",
     "UPSTREAM_GRADUATION_FILENAME",
+    "UPSTREAM_ISSUES_FILENAME",
     "WORKGROUPS_SHARED_DIR_NAME",
     "NetworkReachability",
     "SharedDocEntry",
@@ -61,7 +62,8 @@ SHARED_DIR_NAME = "shared"
 OPERATOR_INTENT_FILENAME = "operator_intent.md"
 TARGET_PROFILE_FILENAME = "target_profile.md"
 REFERENCE_LANDMARKS_FILENAME = "reference_landmarks.json"
-UPSTREAM_GRADUATION_FILENAME = "upstream_graduation.md"
+UPSTREAM_ISSUES_FILENAME = "upstream_issues.md"
+UPSTREAM_GRADUATION_FILENAME = UPSTREAM_ISSUES_FILENAME
 
 
 def resolve_session_brief_path(

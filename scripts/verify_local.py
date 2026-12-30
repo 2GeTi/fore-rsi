@@ -325,7 +325,6 @@ def run_fast_pulse_check(
     from forersi.workflow_runtimes.monitoring.session_snapshot import (
         compute_touched_file_line_deltas,
     )
-    from forersi.workflows.maintain.default.state_machine import scan_orphan_new_files
 
     base_ref = resolve_git_merge_base(resolved_root)
     diff_target = base_ref or "HEAD"
@@ -358,7 +357,6 @@ def run_fast_pulse_check(
         )
         changed_rel_paths = sorted({*diff_names, *untracked_names})
 
-    orphans = scan_orphan_new_files(resolved_root, git_base=base_ref)
     deltas = compute_touched_file_line_deltas(
         resolved_root,
         diff_target=diff_target,
@@ -366,15 +364,12 @@ def run_fast_pulse_check(
     )
     lines = [
         "# ForeRSI Fast Pulse",
-        f"Base ref: {diff_target} | Changed files: {len(changed_rel_paths)} | Orphans: {len(orphans)}",
+        f"Base ref: {diff_target} | Changed files: {len(changed_rel_paths)}",
     ]
     if diff_stat:
         lines.append(diff_stat)
     for rel, base_n, cur_n, tag in deltas[:24]:
         lines.append(f"  {rel}: {base_n} -> {cur_n} ({cur_n - base_n:+d}, {tag})")
-    lines.append(
-        "Zero-Caller Orphan New Python Files: " + (", ".join(orphans) if orphans else "none")
-    )
     if register_file is not None and register_file.is_file():
         lines.extend(["", register_file.read_text(encoding="utf-8", errors="replace").strip()])
     summary_text = "\n".join(lines).rstrip() + "\n"

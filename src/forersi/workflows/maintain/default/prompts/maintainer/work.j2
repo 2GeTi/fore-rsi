@@ -1,0 +1,21 @@
+{#
+SPDX-License-Identifier: Apache-2.0
+SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
+#}
+
+Maintenance turn for task revision {{ revision }} (`{{ task_file }}`; woke on {{ (wake_reasons | default([])) | human_wake_reasons }}).
+- Repository root: `{{ repository_root }}` | Active candidate: `{{ ("#" ~ active_candidate_id) if (active_candidate_id is defined and active_candidate_id) else "none" }}` | Remote PR actions: `{{ "allowed" if (allow_remote_pr_actions | default(false)) else "disabled (local only)" }}`.
+{% if operator_intent_path is defined and operator_intent_path %}- Task charter: `{{ operator_intent_path }}`.
+{% endif %}{% if upstream_issues_paths is defined and upstream_issues_paths %}- `upstream_issues.md` file(s): {{ upstream_issues_paths | human_list(code=true) }}.
+{% endif %}{% if principle_paths is defined and principle_paths %}- Standards: {{ principle_paths | human_list(code=true) }}.
+{% endif %}{% if stop_conditions is defined and stop_conditions %}- Stop conditions: {{ stop_conditions | human_list(code=true) }}.
+{% endif %}{% if pool_items is defined and pool_items %}- Candidates in pool:
+{% for item in pool_items %}  - `#{{ item.exploration_id }}` ({{ item.name }}, status `{{ item.status }}`){% if item.code_workspace_path %} at `{{ item.code_workspace_path }}`{% endif %}
+{% endfor %}{% endif %}{% if feedback is defined and feedback %}
+Feedback:
+{{ feedback }}
+{% endif %}
+
+1. Read any `upstream_issues.md` entries, `{{ task_file }}`, complete target source modules + callers, and `git log -S/-L` firsthand. Prune confirmed-fixed or falsified bullets from writable `upstream_issues.md` via `prune_upstream_issue`.
+2. Allocate or continue an isolated Git worktree via `{{ create_tool }}` (unless already active), implement the Pass-0 net-subtractive fix cleanly (zero new isolated unit tests or mocks in `tests/`), remove temporary `./tmp/` probes and build artifacts, and run `uv run --no-sync python scripts/verify_local.py`.
+3. Never run `git push` or `gh pr` while `allow_remote_pr_actions` is disabled. Explain your firsthand verification plainly, then call `{{ tool }}` (`promote_candidate`, `retire_candidate`, `continue_iteration`, or `finish`) with `commands_executed`.

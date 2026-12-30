@@ -13,7 +13,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 ## Three-Layer RSI Design and Sidecars
 
 - Task layer (`workflows/task/`: `task-default`, `task-inference`, `--workflow <dir>`): solves engineering, algorithm, or research goals and delivers a verified codebase, `report.md`, and `<session>/knowledge/`.
-- Workflow layer (`workflows/rsi/`: `rsi-default`): evolves `workflow.py`, `prompts/*.j2`, and `README.md` against inner task runs via `<inner>/runtime/.workflow-switch` (`< 1 ms` rollback) and `shared/upstream_graduation.md`.
+- Workflow layer (`workflows/rsi/`: `rsi-default`): evolves `workflow.py`, `prompts/*.j2`, and `README.md` against inner task runs via immutable workflow directories switched cleanly at step boundaries (with automatic rollback to previous/`v0`) and plain Markdown `upstream_issues.md` at the session root.
 - Infrastructure layer (`workflows/maintain/`: `forersi-maintain` / skill): evolves runtimes, CLI, TUI, Rust terminal, workflows, and docs in Git worktrees verified by `scripts/verify_local.py` and Pass-0-to-4 review.
 - Sidecars (`workflows/sidecar/`: `sidecar-checker`, `sidecar-watchdog`, `sidecar-knowledge-{live,distill,survey}`): attachable under `<session>/subworkflows/`, callable via `BaseWorkflow.run_subworkflow(...)`, or standalone (`--reference <session>`). `Watchdog` acts as a Level-0 circuit breaker without editing `.py`/`.j2` or ghostwriting `shared/`/`knowledge/`; `sidecar-knowledge-*` mounts `general/research-and-learning` meta-knowledge and curates 9-section Markdown trees (`<category>/<slug>/` probes, write-time revision, non-blocking scouting in `live`) verified by `sidecar-checker`.
 

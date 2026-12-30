@@ -1,0 +1,29 @@
+{#
+SPDX-License-Identifier: Apache-2.0
+SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
+#}
+{{ change_ledger_headline | default("Objective change ledger vs clean v0: unavailable") }}
+{% if inner_telemetry_header is defined and inner_telemetry_header %}
+
+{{ inner_telemetry_header }}
+{% endif %}
+
+Zero-history blind Workflow-layer review for task revision {{ revision }} (`{{ task_file }}`).
+- Target: `{{ "whole-session finish sign-off" if (is_finish is defined and is_finish) else (("workflow candidate #" ~ candidate.exploration_id ~ " (" ~ candidate.name ~ ")") if (candidate is defined and candidate) else "workflow candidate") }}`
+{% if candidate is defined and candidate %}- Candidate directory: `{{ candidate.code_workspace_path }}` (parents: {{ candidate.parent_exploration_ids | human_list(prefix="#", code=true) }})
+{% endif %}{% if baseline_path is defined and baseline_path %}- Clean `v0` baseline (`#0`): `{{ baseline_path }}`
+{% endif %}- Active inner session: `{{ (active_inner_session | default(none)) or "none" }}`{% if output_directory is defined and output_directory %} (root `{{ output_directory }}`){% endif %}.
+{% if operator_intent_path is defined and operator_intent_path %}- Task charter: `{{ operator_intent_path }}`
+{% endif %}{% if principle_paths is defined and principle_paths %}- Standards: {{ principle_paths | human_list(code=true) }}
+{% endif %}{% if spend_telemetry is defined and spend_telemetry %}- Combined spend: {{ spend_telemetry | human_budget }}
+{% endif %}{% if proposed_measurements is defined and proposed_measurements %}- Proposed measurements: {{ proposed_measurements | human_metrics }}
+{% endif %}{% if stop_conditions is defined and stop_conditions %}- Stop conditions: {{ stop_conditions | human_list(code=true) }}{% if confirmed_stop_condition is defined and confirmed_stop_condition %} (claimed: `{{ confirmed_stop_condition }}`){% endif %}
+{% endif %}
+
+1. Inspect firsthand candidate `.py`/`.j2`/`README.md` files alongside clean `v0` (`#0`) FIRST (`inspected_files`): verify superseded rules were deleted before rewriting, no patch tower or ban wall accumulated, no platform-bug workarounds leaked into workflow code, and syntax/templates load cleanly.
+2. Inspect raw inner trajectories (`<inner>/runtime/harnesses/`), `lineage.sqlite3`, `runtime/active_workflow.json`, `workflow_archive/history.jsonl`, and raw `artifacts/` directly to verify real behavioral change and proposed measurements (if any).
+{% if author_summary is defined and author_summary %}
+Author claim list (treat strictly as unverified claims to check against the firsthand files above):
+{{ author_summary }}
+{% endif %}
+3. Explain your independent findings plainly, then call `{{ tool | default("submit_workflow_check") }}` in this same turn.

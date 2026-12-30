@@ -11,7 +11,6 @@ import os
 import shutil
 import subprocess
 import sys
-import time
 from pathlib import Path
 
 import pytest
@@ -32,7 +31,6 @@ from forersi.workflow_runtimes.evaluation.report import ExperimentMetricResult, 
 from forersi.workflow_runtimes.exploration_pool import (
     ExplorationItem,
     ExplorationPool,
-    ExplorationSubmission,
 )
 from forersi.workflow_runtimes.exploration_pool.lead_checker_workflow import load_pool_checkpoint
 from forersi.workflow_runtimes.exploration_pool.task import read_task_active_windows
@@ -49,9 +47,11 @@ from forersi.workflow_runtimes.monitoring.session_snapshot import (
     collect_session_telemetry_metrics,
 )
 from forersi.workflow_runtimes.workspaces.patches import archive_retired_workspace
-from forersi.workflows.rsi.default.checkpoint import FirstLapHypothesis
-from forersi.workflows.rsi.default.supervision_loop import compute_first_lap_slot_summary
-from forersi.workflows.rsi.default.tools import SupervisorAgent
+from forersi.workflows.rsi.default.supervision_loop import compute_remaining_sleep_seconds
+from forersi.workflows.rsi.default.tools import (
+    SupervisorAgent,
+    validate_candidate_workflow_directory,
+)
 from forersi.workflows.sidecar.watchdog.checkpoint import SidecarWatchdogCheckpoint
 
 from .conftest import ForersiSandbox, write_cli_launcher
@@ -1043,68 +1043,83 @@ async def test_custom_workflow_overlay_hot_switch_rollback_and_rsi_first_lap(
         )
         rsi_wf.task.publish_task(build_sample_submission("Evolve task workflow."))
         try:
-            overlay = await wf.activate_workflow_directory(good_overlay)
-            assert overlay.workflow_cls.__name__ == "EvolvedTaskDefaultWorkflow"
-            assert (sess_dir / "runtime" / "active_workflow.json").is_file()
-            assert (sess_dir / "runtime" / "workflow_archive" / "history.jsonl").is_file()
-
-            sample_sub = ExplorationSubmission(
-                name="Short Note Check",
-                description="Valid two-sentence candidate description for hook check.",
-                parent_exploration_ids=["0"],
-            )
-            with pytest.raises(ValueError, match="concise causal hypothesis"):
-                wf.validate_direction_submission(sample_sub, "too short")
-
-            await wf.activate_workflow_directory(broken_overlay)
-            t0 = time.perf_counter()
-            wf.validate_direction_submission(
-                sample_sub,
-                "Valid causal hypothesis note long enough to satisfy the healthy fallback overlay.",
-            )
-            elapsed_ms = (time.perf_counter() - t0) * 1000.0
-            assert (
-                wf.active_overlay is not None
-                and wf.active_overlay.workflow_cls.__name__ == "EvolvedTaskDefaultWorkflow"
-            )
-            active_state = json.loads(
-                (sess_dir / "runtime" / "active_workflow.json").read_text(encoding="utf-8")
-            )
-            assert active_state.get("status") == "rolled_back"
-            assert elapsed_ms < 50.0
-
-            bad_tpl_overlay = isolated_forersi_sandbox.root / "bad_tpl_overlay"
-            (bad_tpl_overlay / "prompts" / "explorer").mkdir(
-                mode=0o700, parents=True, exist_ok=True
-            )
-            write_private_text(bad_tpl_overlay / "README.md", "# Bad Template Overlay\n")
+            # Verify immutable workflow directory validation (syntax, import, templates) and clean rejection.
+            validate_candidate_workflow_directory(good_overlay, label="GoodWorkflow")
+            bad_tpl_dir = isolated_forersi_sandbox.root / "bad_tpl_overlay"
+            (bad_tpl_dir / "prompts" / "explorer").mkdir(mode=0o700, parents=True, exist_ok=True)
+            write_private_text(bad_tpl_dir / "README.md", "# Bad Template\n")
             write_private_text(
-                bad_tpl_overlay / "prompts" / "explorer" / "study.j2",
-                "Bad json filter: {{ missing_overlay_variable | tojson }}\n",
+                bad_tpl_dir / "prompts" / "explorer" / "broken_syntax.j2",
+                "{% if unclosed_if %}oops\n",
             )
             write_private_text(
-                bad_tpl_overlay / "workflow.py",
+                bad_tpl_dir / "workflow.py",
                 "from pathlib import Path\n"
                 "from typing import ClassVar\n"
                 "from forersi.workflows.task.default.workflow import TaskDefaultWorkflow\n"
-                "__all__ = ['BadTemplateOverlayWorkflow']\n"
+                "__all__ = ['BadTemplateWorkflow']\n"
                 "WORKFLOW_DIR = Path(__file__).resolve().parent\n"
-                "class BadTemplateOverlayWorkflow(TaskDefaultWorkflow):\n"
+                "class BadTemplateWorkflow(TaskDefaultWorkflow):\n"
                 "    workflow_name = 'task-default'\n"
                 "    prompts_dirs: ClassVar[tuple[Path, ...]] = (WORKFLOW_DIR / 'prompts', *TaskDefaultWorkflow.prompts_dirs)\n",
             )
-            await wf.activate_workflow_directory(bad_tpl_overlay)
-            fallback_rendered = wf.render_role_prompt(
-                "explorer/study.j2",
-                {"task_file": sess_dir / "runtime" / "task" / "revision_1.json", "feedback": None},
-            )
-            assert "STUDY" in fallback_rendered
-            assert (
-                wf.active_overlay is not None
-                and wf.active_overlay.workflow_cls.__name__ == "EvolvedTaskDefaultWorkflow"
-            )
+            with pytest.raises(ToolError, match="syntax"):
+                validate_candidate_workflow_directory(bad_tpl_dir, label="BadTemplateWorkflow")
 
-            # Verify `RsiDefaultWorkflow` parent-anchor contract and `FirstLapHypothesis` slot pinning summary.
+            # Verify `#55`: sidecar `common/system.j2` stays sidecar-owned while parent
+            # domain overrides (`task-inference` `checker/system.j2` and `auditor/system.j2`) still apply.
+            inf_dir = isolated_forersi_sandbox.output_dir / "inf-parent"
+            inf_wf = forersi.TaskInferenceWorkflow(
+                WorkflowConfig(workflow_name="task-inference"),
+                inf_dir,
+                cache_directory=isolated_forersi_sandbox.cache_dir,
+            )
+            sidecar_checker = forersi.SidecarCheckerWorkflow(
+                WorkflowConfig(workflow_name="sidecar-checker"),
+                inf_dir / "subworkflows" / "sidecar-checker",
+                cache_directory=isolated_forersi_sandbox.cache_dir,
+            )
+            sidecar_checker.attached_parent = inf_wf
+            rendered_checker_common = sidecar_checker.render_role_prompt(
+                "common/system.j2", {"role_name": "Checker"}
+            )
+            assert "sidecar-checker" in rendered_checker_common
+            assert "task-inference" not in rendered_checker_common
+            rendered_checker_system = sidecar_checker.render_role_prompt(
+                "checker/system.j2", {"role_name": "Checker"}
+            )
+            assert "Inference verification" in rendered_checker_system
+
+            sidecar_watchdog = forersi.SidecarWatchdogWorkflow(
+                WorkflowConfig(workflow_name="sidecar-watchdog"),
+                inf_dir / "subworkflows" / "sidecar-watchdog",
+                cache_directory=isolated_forersi_sandbox.cache_dir,
+            )
+            sidecar_watchdog.attached_parent = inf_wf
+            rendered_watchdog_common = sidecar_watchdog.render_role_prompt(
+                "common/system.j2", {"role_name": "Auditor"}
+            )
+            assert "sidecar-watchdog" in rendered_watchdog_common
+            assert "task-inference" not in rendered_watchdog_common
+            rendered_watchdog_system = sidecar_watchdog.render_role_prompt(
+                "auditor/system.j2", {"role_name": "Auditor"}
+            )
+            assert "Inference serving supervision" in rendered_watchdog_system
+
+            # Verify upstream single-Watchdog guard: managed inner sessions pointing to an outer
+            # `rsi-default` session never spawn a second inner Watchdog sidecar.
+            from forersi.workflow_runtimes.monitoring.budget_pacing import (
+                write_parent_outer_session_pointer,
+            )
+            from forersi.workflows.sidecar.watchdog.attach import build_watchdog_sidecar_submission
+
+            rsi_wf.save_checkpoint()
+            write_parent_outer_session_pointer(inf_dir, rsi_dir)
+            inf_rev = inf_wf.task.publish_task(build_sample_submission("Managed inner inference."))
+            assert build_watchdog_sidecar_submission(inf_wf, inf_rev) is None
+            await inf_wf.close_workflow()
+
+            # Verify `RsiDefaultWorkflow` parent-anchor contract, root `upstream_issues.md` (no `shared/`), and pause-safe timer (#70).
             sup = SupervisorAgent(
                 "supervisor-1",
                 rsi_wf.workgroups.ensure("supervisors"),
@@ -1117,20 +1132,20 @@ async def test_custom_workflow_overlay_hot_switch_rollback_and_rsi_first_lap(
                 source_workflow="task-default",
             )
             ret_cand = await sup.create_workflow_candidate(
-                name="RetiredOverlay",
-                description="Retired workflow overlay",
+                name="RetiredVariant",
+                description="Retired immutable workflow",
                 parent_exploration_ids=["0"],
             )
             rsi_wf.exploration_pool.update(str(ret_cand["candidate_id"]), status="retired")
             with pytest.raises(ToolError, match="mature"):
                 await sup.create_workflow_candidate(
-                    name="UnanchoredOverlay",
+                    name="UnanchoredVariant",
                     description="Must reject retired-only parent",
                     parent_exploration_ids=[str(ret_cand["candidate_id"])],
                 )
             anchored_cand = await sup.create_workflow_candidate(
-                name="AnchoredOverlay",
-                description="Valid anchored overlay",
+                name="AnchoredVariant",
+                description="Valid anchored immutable workflow",
                 parent_exploration_ids=[str(ret_cand["candidate_id"]), "0"],
             )
             assert (
@@ -1139,70 +1154,20 @@ async def test_custom_workflow_overlay_hot_switch_rollback_and_rsi_first_lap(
                 ).provisioned_from_parent_id
                 == "0"
             )
+            issues_res = await sup.record_upstream_issue(
+                location="src/forersi/workflow_runtimes/subworkflows.py:1",
+                summary="Verify root upstream_issues.md plain Markdown logging.",
+            )
+            issues_file = Path(issues_res["upstream_issues_path"])
+            assert issues_file == (rsi_dir / "upstream_issues.md").resolve()
+            assert issues_file.is_file()
+            assert not (rsi_dir / "shared").exists()
 
-            old_wf_dir = str(rsi_wf.exploration_pool.get("0").code_workspace_path)
-            new_wf_dir = str(good_overlay.resolve())
-            wf.exploration_pool.add(
-                ExplorationItem(
-                    name="LegacyNode",
-                    description="Pinned to prior workflow",
-                    status="exploring",
-                    workflow_source=old_wf_dir,
-                ),
-                task_revision_number=1,
-            )
-            wf.exploration_pool.add(
-                ExplorationItem(
-                    name="ActiveOverlayNode",
-                    description="Running on switched workflow",
-                    status="exploring",
-                    workflow_source=new_wf_dir,
-                ),
-                task_revision_number=1,
-            )
-            write_private_text(
-                sess_dir / "runtime" / "active_workflow.json",
-                json.dumps({"workflow_dir": new_wf_dir}) + "\n",
-            )
-            write_private_text(
-                sess_dir / "runtime" / "agent_states.json",
-                json.dumps(
-                    {
-                        "members": [
-                            {
-                                "workgroup": "explorers",
-                                "agent": "explorer-1",
-                                "role": "Explorer",
-                                "state": "running",
-                                "item_ids": ["0"],
-                            },
-                            {
-                                "workgroup": "explorers",
-                                "agent": "explorer-2",
-                                "role": "Explorer",
-                                "state": "running",
-                                "item_ids": ["1"],
-                            },
-                        ]
-                    }
-                )
-                + "\n",
-            )
-            hyp = FirstLapHypothesis(
-                switched_workflow_dir=new_wf_dir,
-                target_mechanism="concise hypothesis check",
-                expected_observable_delta="record_markdown >= 16 chars",
-                falsification_signal="short notes slip through",
-                verification_horizon_sec=360,
-                switched_at_elapsed=12.0,
-            )
-            lap_summary = compute_first_lap_slot_summary(sess_dir, hyp)
-            assert lap_summary is not None
-            assert lap_summary["slots_pinned_to_legacy_workflow"] == 1
-            assert lap_summary["slots_on_active_workflow"] == 1
-            first_lap_hdr = build_status_header(sess_dir, first_lap_summary=lap_summary)
-            assert "Workflow-switch first-lap:" in first_lap_hdr
-            assert "1 slot(s) on new workflow" in first_lap_hdr
+            rsi_wf.checkpoint.next_check_after_seconds = 600
+            rsi_wf.checkpoint.sleep_started_elapsed_seconds = 100.0
+            rsi_wf.task.base_elapsed_seconds = 350.0
+            rsi_wf.task.active_since = None
+            assert compute_remaining_sleep_seconds(rsi_wf) == pytest.approx(350.0)
         finally:
             await wf.close_workflow()
             await rsi_wf.close_workflow()
