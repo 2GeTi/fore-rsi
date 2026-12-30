@@ -129,25 +129,45 @@ class ExplorerPoolDriver:
         """Wake slots waiting to enter `SELECT_DIRECTION` after Coordinator/Watchdog tunes the cap."""
         self._direction_selection_event.set()
 
-    async def _acquire_direction_selection_slot(self, slot: ExplorerSlot) -> bool:
+    async def _acquire_direction_selection_slot(
+        self, slot: ExplorerSlot, agent: ExplorerAgent | None = None
+    ) -> bool:
         """Wait until concurrent `SELECT_DIRECTION` turns stay within the live dynamic cap (default 2)."""
         wf = self.workflow
-        while True:
-            if wf.should_stop_execution() or slot not in self.slots:
-                return False
-            limit = max(
-                1,
-                wf.effective_exploration_policy().max_concurrent_direction_selections,
-            )
-            if self._direction_selection_inflight < limit:
-                self._direction_selection_inflight += 1
-                return True
-            self._direction_selection_event.clear()
-            await wf.wait_for_first_signal(
-                self._direction_selection_event.wait(),
-                wf.stop_requested.wait(),
-                wf.task.wait_for_stop(),
-            )
+        queued_marked = False
+        try:
+            while True:
+                if wf.should_stop_execution() or slot not in self.slots:
+                    return False
+                limit = max(
+                    1,
+                    wf.effective_exploration_policy().max_concurrent_direction_selections,
+                )
+                if self._direction_selection_inflight < limit:
+                    self._direction_selection_inflight += 1
+                    return True
+                if (
+                    agent is not None
+                    and not queued_marked
+                    and not agent.state.is_terminal
+                    and agent.state != AgentState.QUEUED
+                ):
+                    await agent.set_state(AgentState.QUEUED)
+                    queued_marked = True
+                self._direction_selection_event.clear()
+                await wf.wait_for_first_signal(
+                    self._direction_selection_event.wait(),
+                    wf.stop_requested.wait(),
+                    wf.task.wait_for_stop(),
+                )
+        finally:
+            if (
+                queued_marked
+                and agent is not None
+                and agent.state == AgentState.QUEUED
+                and (wf.should_stop_execution() or slot not in self.slots)
+            ):
+                await agent.set_state(agent.idle_state)
 
     def _release_direction_selection_slot(self) -> None:
         self._direction_selection_inflight = max(0, self._direction_selection_inflight - 1)
@@ -164,23 +184,9 @@ class ExplorerPoolDriver:
             if slot.state == ExplorerStep.AWAIT_EXPERIMENT:
                 await self._run_await_experiment_step(slot)
                 continue
-            if (
-                slot.state == ExplorerStep.SELECT_DIRECTION
-                and not self.slot_has_committed_direction(slot)
-                and slot.suggested_direction is None
-                and wf.checkpoint.requested_directions
-            ):
-                slot.suggested_direction = wf.checkpoint.requested_directions.pop(0)
-                wf.save_checkpoint()
             if (agent := await self._acquire_runnable_agent(slot, workspace_id)) is None:
                 continue
             agent.bound_slot, agent.step_next_state = slot, None
-            if slot.active_item_id is None and slot.state in (
-                ExplorerStep.STUDY,
-                ExplorerStep.REFLECT,
-                ExplorerStep.SELECT_DIRECTION,
-            ):
-                await self._maybe_auto_allocate_node(slot, agent)
             if slot.state == ExplorerStep.BLIND_CHECK:
                 wf.publish_agent_states()
                 await self.execute_blind_check_step(slot, agent)
@@ -188,15 +194,37 @@ class ExplorerPoolDriver:
                 wf.publish_agent_states()
                 await self._rotate_slot_agent_if_needed(slot, agent)
             elif slot.state == ExplorerStep.SELECT_DIRECTION:
-                if not await self._acquire_direction_selection_slot(slot):
+                if not await self._acquire_direction_selection_slot(slot, agent):
                     break
                 try:
-                    if wf.should_stop_execution() or slot not in self.slots:
+                    if (
+                        wf.should_stop_execution()
+                        or slot not in self.slots
+                        or slot.agent is not agent
+                        or agent.agent_runtime.closed
+                        or agent.state.is_terminal
+                    ):
                         break
+                    if (
+                        not self.slot_has_committed_direction(slot)
+                        and slot.suggested_direction is None
+                        and wf.checkpoint.requested_directions
+                    ):
+                        slot.suggested_direction = wf.checkpoint.requested_directions.pop(0)
+                        wf.save_checkpoint()
+                    if slot.active_item_id is None:
+                        await self._maybe_auto_allocate_node(slot, agent)
                     await self._run_llm_step_turn(slot, agent, fault_guard=guard)
                 finally:
+                    if agent.state == AgentState.QUEUED:
+                        await agent.set_state(agent.idle_state)
                     self._release_direction_selection_slot()
             else:
+                if slot.active_item_id is None and slot.state in (
+                    ExplorerStep.STUDY,
+                    ExplorerStep.REFLECT,
+                ):
+                    await self._maybe_auto_allocate_node(slot, agent)
                 await self._run_llm_step_turn(slot, agent, fault_guard=guard)
 
     async def _sleep_if_ineligible(self, slot: ExplorerSlot, *, wake: asyncio.Event) -> bool:
